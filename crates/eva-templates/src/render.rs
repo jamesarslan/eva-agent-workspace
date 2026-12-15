@@ -57,6 +57,22 @@ pub fn fill_template(
     template: &Template,
     provided: &BTreeMap<String, String>,
 ) -> Result<FilledTemplate, TemplateError> {
+    fill(template, provided, usize::MAX)
+}
+
+/// Bound the expanded preview too. A single answer can appear many times.
+pub fn fill_preview(
+    template: &Template,
+    provided: &BTreeMap<String, String>,
+) -> Result<FilledTemplate, TemplateError> {
+    fill(template, provided, 2 * 1024 * 1024)
+}
+
+fn fill(
+    template: &Template,
+    provided: &BTreeMap<String, String>,
+    limit: usize,
+) -> Result<FilledTemplate, TemplateError> {
     let mut values = BTreeMap::new();
     let mut missing = Vec::new();
 
@@ -74,7 +90,7 @@ pub fn fill_template(
         return Err(TemplateError::MissingBlanks(missing));
     }
 
-    let rendered = substitute_placeholders(&template.words, &values);
+    let rendered = substitute_placeholders(&template.words, &values, limit)?;
 
     Ok(FilledTemplate {
         id: template.id.clone(),
@@ -87,12 +103,19 @@ pub fn fill_template(
     })
 }
 
-fn substitute_placeholders(words: &str, values: &BTreeMap<String, String>) -> String {
-    let mut out = String::with_capacity(words.len());
+fn substitute_placeholders(
+    words: &str,
+    values: &BTreeMap<String, String>,
+    limit: usize,
+) -> Result<String, TemplateError> {
+    let mut out = String::with_capacity(words.len().min(limit));
     let bytes = words.as_bytes();
     let mut i = 0;
 
     while i < bytes.len() {
+        if out.len() > limit {
+            return Err(TemplateError::PreviewTooLarge);
+        }
         if bytes[i] == b'{' {
             if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
                 out.push('{');
@@ -102,6 +125,9 @@ fn substitute_placeholders(words: &str, values: &BTreeMap<String, String>) -> St
             if let Some(close_rel) = words[i + 1..].find('}') {
                 let candidate = &words[i + 1..i + 1 + close_rel];
                 if let Some(val) = values.get(candidate) {
+                    if val.len() > limit - out.len() {
+                        return Err(TemplateError::PreviewTooLarge);
+                    }
                     out.push_str(val);
                     i += close_rel + 2;
                     continue;
@@ -118,5 +144,8 @@ fn substitute_placeholders(words: &str, values: &BTreeMap<String, String>) -> St
         i += ch.len_utf8();
     }
 
-    out
+    if out.len() > limit {
+        return Err(TemplateError::PreviewTooLarge);
+    }
+    Ok(out)
 }

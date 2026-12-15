@@ -45,7 +45,9 @@ export function createFolderBrowser({ idPrefix = "proj", machine = "local", onCh
     if (onChange) onChange();
   };
 
+  let generation = 0;
   async function load(path = "", { focusList = false, quiet = false, machine: nextMachine } = {}) {
+    const ticket = ++generation;
     if (typeof nextMachine === "string" && nextMachine !== state.machine) {
       state.machine = nextMachine || "local";
       state.homePath = "";
@@ -56,9 +58,11 @@ export function createFolderBrowser({ idPrefix = "proj", machine = "local", onCh
     changed();
     try {
       const listing = await fetchFolders(path, { machine: state.machine });
+      if (ticket !== generation) return;
       state.listing = listing;
       if (listing && listing.parent === null) state.homePath = listing.path;
     } catch (err) {
+      if (ticket !== generation) return;
       if (err && err.unauthorized) {
         state.loading = false;
         if (onUnauthorized) onUnauthorized();
@@ -69,10 +73,12 @@ export function createFolderBrowser({ idPrefix = "proj", machine = "local", onCh
         // The folder may be gone or outside the home folder: go back to the home folder.
         if (!quiet) state.error = errorText(err, "Could not open that folder.");
         try {
-          const home = await fetchFolders("");
+          const home = await fetchFolders("", { machine: state.machine });
+          if (ticket !== generation) return;
           state.listing = home;
           state.homePath = home.path;
         } catch (fallback) {
+          if (ticket !== generation) return;
           if (fallback?.unauthorized && onUnauthorized) onUnauthorized();
           state.error = errorText(fallback, "Could not list your folders.");
         }
@@ -80,6 +86,7 @@ export function createFolderBrowser({ idPrefix = "proj", machine = "local", onCh
         state.error = errorText(err, "Could not list your folders.");
       }
     } finally {
+      if (ticket !== generation) return;
       state.loading = false;
       changed();
       if (focusList) {
@@ -203,6 +210,7 @@ export function createFolderBrowser({ idPrefix = "proj", machine = "local", onCh
 // ------------------------------------------------------------------------------------------------
 
 let pickerReturnFocus = null;
+let pickerGeneration = 0;
 
 function pickerDialog() {
   let dlg = document.getElementById(PICKER_ID);
@@ -253,16 +261,28 @@ export function openFolderPickerDialog({
   startPath = "",
   confirmLabel = "Use this folder",
   allowMachines = false,
+  onPickPaired,
   machines = [],
+  loadProjects,
   onPick,
   projects = [],
 } = {}) {
   const dlg = pickerDialog();
+  const request = ++pickerGeneration;
   pickerReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   document.getElementById(PICKER_ID + "-title").textContent = title;
   const body = document.getElementById(PICKER_ID + "-body");
-  const shown = (Array.isArray(projects) ? projects : []).filter((p) => p && p.folder && p.shown !== false);
+  const displayable = (rows) => (Array.isArray(rows) ? rows : []).filter((p) => p?.folder && p.shown !== false);
+  let shown = displayable(projects);
+  if (loadProjects) {
+    loadProjects().then((result) => {
+      if (!dlg.open || request !== pickerGeneration) return;
+      shown = displayable(result?.projects);
+      if (shown.length) render();
+    }).catch(() => { /* The folder browser works independently. */ });
+  }
 
+  let machineError = "";
   let availableMachines = [
     { id: "local", label: "This computer" },
     ...(Array.isArray(machines) ? machines : [])
@@ -270,21 +290,23 @@ export function openFolderPickerDialog({
       .map((m) => ({ id: m.name || m.id || m.label, label: m.label || m.name || m.id })),
   ];
 
-  const pick = (path) => {
-    const clean = String(path || "").trim();
-    if (!clean) return;
-    if (dlg.open) dlg.close();
+  const pick = (path, handler = onPick) => {
+    if (!dlg.open || request !== pickerGeneration || (handler === onPickPaired && browser.state.loading)) return;
+    const clean = String(path || "");
+    if (!clean.trim()) return;
+    const machine = browser.state.machine || "local";
+    dlg.close();
     announce("Chose the folder " + clean + ".");
-    if (onPick) onPick(clean, browser.state.machine || "local");
+    if (handler) handler(clean, machine);
   };
 
   const browser = createFolderBrowser({
     idPrefix: "fpick",
     onChange: () => render(),
     onUnauthorized: () => {
-      if (dlg.open) dlg.close();
+      if (request === pickerGeneration && dlg.open) dlg.close();
     },
-    getContainer: () => body,
+    getContainer: () => request === pickerGeneration && dlg.open ? body : null,
   });
 
   if (allowMachines && typeof fetch === "function") {
@@ -303,21 +325,29 @@ export function openFolderPickerDialog({
         ];
         if (dlg.open) render();
       })
-      .catch(() => {});
+      .catch(() => {
+        machineError = "Could not load paired computers.";
+        render();
+      });
   }
 
   function render() {
-    if (!body) return;
+    if (!body || request !== pickerGeneration || !dlg.open) return;
     const focusWasInside = Boolean(document.activeElement && body.contains(document.activeElement));
     const hadFocusId = focusWasInside ? document.activeElement.id : "";
+    const priorField = body.querySelector("#fpick-address");
+    const priorValue = priorField?.dataset.machine === browser.state.machine && !priorField.disabled &&
+      priorField.value !== priorField.defaultValue ? priorField.value : null;
     clear(body);
     const activeMachine = browser.state.machine || "local";
     const machineObj = availableMachines.find((m) => m.id === activeMachine) || availableMachines[0];
+    const paired = Boolean(onPickPaired && activeMachine !== "local");
     body.append(
       el("p", {
         class: "muted proj-intro",
         text: activeMachine === "local"
           ? "Folders on the computer Eva runs on."
+          : paired ? "Check an existing Eva project on " + activeMachine + ", or keep separate notes on this computer."
           : "Folders on paired SSH machine " + (machineObj?.label || activeMachine) + ".",
       }),
     );
@@ -326,7 +356,7 @@ export function openFolderPickerDialog({
         class: "folder-pick-machines",
         attrs: { role: "group", "aria-label": "Computer or paired SSH device" },
       });
-      for (const m of availableMachines) {
+      for (const m of new Map(availableMachines.map((m) => [m.id, m])).values()) {
         const pressed = m.id === activeMachine;
         mBar.append(
           el("button", {
@@ -337,7 +367,7 @@ export function openFolderPickerDialog({
             attrs: { "aria-pressed": pressed ? "true" : "false" },
             on: {
               click: () => {
-                if (m.id === browser.state.machine) return;
+                if (request !== pickerGeneration || !dlg.open || m.id === browser.state.machine) return;
                 browser.load("", { machine: m.id, focusList: true, quiet: true });
               },
             },
@@ -345,13 +375,18 @@ export function openFolderPickerDialog({
         );
       }
       body.append(el("h3", { class: "proj-section-title", text: "Device" }), mBar);
+      if (machineError || availableMachines.length < 2) {
+        body.append(el("p", { class: "hint" }, machineError || "Looking for another device? ",
+          el("a", { class: "link", href: "#/machines", text: "Manage SSH connections", on: { click: () => dlg.close() } })));
+      }
     }
     if (browser.state.error) {
       body.append(el("p", { class: "folder-pick-error", attrs: { role: "alert" }, text: browser.state.error }));
     }
-    if (shown.length && activeMachine === "local") {
+    const hereProjects = shown.filter((p) => (p.machine || "local") === activeMachine);
+    if (hereProjects.length) {
       const chips = el("div", { class: "folder-pick-chips", attrs: { role: "list", "aria-label": "Your projects" } });
-      shown.forEach((p, i) => {
+      hereProjects.forEach((p, i) => {
         chips.append(
           el(
             "div",
@@ -373,22 +408,43 @@ export function openFolderPickerDialog({
     body.append(el("h3", { class: "proj-section-title", text: "Choose a folder" }), ...browser.render());
     const listing = browser.state.listing;
     const here = browser.currentLabel();
+    const jump = el("input", { type: "text", id: "fpick-address",
+      placeholder: "Folder path", value: priorValue ?? listing?.path ?? "", disabled: browser.state.loading,
+      attrs: { "aria-label": "Folder path on " + (machineObj?.label || activeMachine), autocomplete: "off", spellcheck: "false" } });
+    jump.dataset.machine = activeMachine;
+    jump.defaultValue = listing?.path || "";
+    const canChoose = () => listing && !browser.state.loading && jump.value === listing.path;
+    const syncChoice = () => {
+      for (const action of body.querySelectorAll("#fpick-choose, #fpick-paired")) action.disabled = !canChoose();
+    };
+    jump.addEventListener("input", syncChoice);
+    body.append(el("form", { class: "proj-inline", on: { submit: (event) => {
+      event.preventDefault();
+      const value = jump.value.trim().replace(/^"([^"]+)"$/, "$1");
+      if (value) browser.load(value, { focusList: true });
+    } } }, jump, el("button", { type: "submit", class: "btn", disabled: browser.state.loading, text: "Open path" })));
     body.append(
       el(
         "div",
         { class: "proj-add-row folder-pick-actions" },
+        paired && el("button", {
+          class: "btn primary", type: "button", id: "fpick-paired",
+          disabled: !listing || browser.state.loading, text: "Check remote memory",
+          on: { click: () => canChoose() && jump.isConnected && pick(listing.path, onPickPaired) },
+        }),
         el("button", {
-          class: "btn primary",
+          class: paired ? "btn" : "btn primary",
           type: "button",
           id: "fpick-choose",
           disabled: !listing || browser.state.loading,
-          text: listing ? (confirmLabel === "Use this folder" ? "Use “" + here + "”" : confirmLabel) : confirmLabel,
+          text: paired ? "Keep notes here" : listing ? (confirmLabel === "Use this folder" ? "Use “" + here + "”" : confirmLabel) : confirmLabel,
           attrs: listing ? { "data-path": listing.path } : {},
-          on: { click: () => listing && pick(listing.path) },
+          on: { click: () => canChoose() && jump.isConnected && pick(listing.path) },
         }),
         el("button", { class: "btn quiet", type: "button", id: "fpick-cancel", text: "Cancel", on: { click: () => dlg.close() } }),
       ),
     );
+    syncChoice();
     const again = hadFocusId ? document.getElementById(hadFocusId) : null;
     if (again && !again.disabled) {
       again.focus();

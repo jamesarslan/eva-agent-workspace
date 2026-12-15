@@ -3,8 +3,10 @@
 
 mod common;
 
+#[cfg(unix)]
+use common::write_fake_executable;
 use common::{
-    accept_with_timeout, prepend_path, run_eva_cmd, wait_child_with_timeout, write_fake_executable,
+    accept_with_timeout, prepend_path, run_eva_cmd, wait_child_with_timeout,
     DEFAULT_ACCEPT_TIMEOUT, DEFAULT_CMD_TIMEOUT,
 };
 
@@ -1290,4 +1292,169 @@ fn setup_server_plans_binds_and_names_the_next_step_without_a_start_up_unit() {
         cfg_text,
         "nothing more changes"
     );
+}
+
+#[test]
+fn try_requires_a_person_for_clipboard_access_and_rejects_json_before_setup() {
+    let scratch = ScratchDir::new("try-guard");
+    let help = run_eva(&["try", "--help"], &scratch);
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(help.status.success() && text.contains("--no-open"));
+    assert!(text.contains("--copy-token") && text.contains("Clipboard history"));
+    for from_worker in [false, true] {
+        let mut cmd = eva_cmd(&["try", "--copy-token", "--no-open"], &scratch);
+        if from_worker {
+            cmd.env("EVA_STARTED_BY_EVA", "1");
+        }
+        let refused = run_eva_cmd(&mut cmd);
+        assert_eq!(refused.status.code(), Some(2));
+        assert!(refused.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("person at this computer"));
+    }
+    let refused = run_eva(&["try", "--json"], &scratch);
+    let report: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(report["error"].as_str().unwrap().contains("foreground"));
+    assert!(scratch.eva_home().read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn try_uses_only_sibling_programs_isolates_setup_and_keeps_data_when_startup_fails() {
+    let scratch = ScratchDir::new("try-sibling");
+    let bin = scratch.path.join("unpacked bin");
+    let temp = scratch.path.join("temp");
+    let installed = scratch.path.join("installed");
+    for folder in [&bin, &temp, &installed] {
+        fs::create_dir(folder).unwrap();
+    }
+    let cli = bin.join(format!("eva{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(eva_bin(), &cli).unwrap();
+    let old_config = scratch.eva_home().join("eva.toml");
+    fs::write(&old_config, "keep this install").unwrap();
+    let run = || {
+        let mut cmd = Command::new(&cli);
+        cmd.args(["try", "--no-open"])
+            .env("HOME", scratch.home())
+            .env("USERPROFILE", scratch.home())
+            .env("EVA_HOME", scratch.eva_home())
+            .env("TEMP", &temp)
+            .env("TMP", &temp)
+            .env("TMPDIR", &temp)
+            .env("PATH", &installed)
+            .env("EVA_NO_FIXED_PATHS", "1")
+            .env("EVA_API_BEARER_TOKEN", "synthetic-override");
+        run_eva_cmd(&mut cmd)
+    };
+    let name = format!("eva-d{}", std::env::consts::EXE_SUFFIX);
+    fs::write(installed.join(&name), b"wrong copy").unwrap();
+    let absent = run();
+    assert!(!absent.status.success());
+    assert!(String::from_utf8_lossy(&absent.stderr).contains("same folder"));
+    assert!(temp.read_dir().unwrap().next().is_none());
+    // An unrelated executable cannot claim readiness or inherit auth settings.
+    #[cfg(unix)]
+    write_executable(
+        &bin.join(&name),
+        r#"#!/bin/sh
+[ "$1" = "--home" ] && [ "$2" = "$EVA_HOME" ] || exit 1
+[ "$HOME" = "$USERPROFILE" ] && [ "$EVA_STARTED_BY_EVA" = "1" ] || exit 1
+[ "$EVA_TRIAL" = "1" ] || exit 1
+[ "${#EVA_TRIAL_FILE_ID}" = "32" ] || exit 1
+[ -z "$EVA_API_BEARER_TOKEN" ] || exit 1
+printf '%s' "$EVA_TRIAL_FILE_ID" > "$HOME/checked"
+printf 'untrusted child output\n'
+printf 'untrusted child error\n' >&2
+"#,
+    );
+    #[cfg(windows)]
+    common::write_rust_fake_exe(
+        &bin,
+        "eva-d",
+        "trial-exit",
+        r#"
+fn main() {
+    use std::{env,fs,path::Path};
+    assert_eq!(env::args().nth(1).unwrap(), "--home");
+    assert_eq!(env::args().nth(2).unwrap(), env::var("EVA_HOME").unwrap());
+    assert_eq!(env::var("HOME").unwrap(), env::var("USERPROFILE").unwrap());
+    assert_eq!(env::var("EVA_STARTED_BY_EVA").unwrap(), "1");
+    assert_eq!(env::var("EVA_TRIAL").unwrap(), "1");
+    assert!(env::var_os("EVA_API_BEARER_TOKEN").is_none());
+    fs::write(Path::new(&env::var("HOME").unwrap()).join("checked"), env::var("EVA_TRIAL_FILE_ID").unwrap()).unwrap();
+    println!("untrusted child output");
+    eprintln!("untrusted child error");
+}
+"#,
+    );
+    let failed = run();
+    let stdout = String::from_utf8(failed.stdout).unwrap();
+    let stderr = String::from_utf8(failed.stderr).unwrap();
+    assert!(!failed.status.success());
+    assert!(stderr.contains("sign-in enabled"), "{stderr}");
+    assert!(!stdout.contains("is ready"));
+    assert!(!stdout.contains("untrusted") && !stderr.contains("untrusted"));
+    let trial = temp.read_dir().unwrap().next().unwrap().unwrap().path();
+    assert!(trial
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("eva-try-"));
+    assert!(trial.join("home/checked").is_file());
+    let practice = trial.join("home").join("work");
+    assert!(practice.is_dir());
+    assert!(stdout.contains(&format!("Work folder in {}", practice.display())));
+    assert!(stdout.contains("without your saved projects, accounts or plugin settings"));
+    let data = trial.join("data");
+    let config: toml::Value = fs::read_to_string(data.join("eva.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let bind: std::net::SocketAddr = config["server"]["bind"].as_str().unwrap().parse().unwrap();
+    assert_eq!(bind.ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert_ne!(bind.port(), 0);
+    assert_eq!(config["lanes"][0]["enabled"].as_bool(), Some(false));
+    let wb = Path::new(config["workbench"]["wb_bin"].as_str().unwrap());
+    assert_eq!(wb.parent(), Some(bin.as_path()));
+    let level: Value =
+        serde_json::from_slice(&fs::read(data.join("work-level.json")).unwrap()).unwrap();
+    assert_eq!(level["level"], "safe");
+    let generated = fs::read_to_string(data.join("secrets.env")).unwrap();
+    let file_id = fs::read_to_string(trial.join("home/checked")).unwrap();
+    assert_eq!(file_id.len(), 32);
+    assert!(file_id
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')));
+    let mut lines = generated.lines();
+    let token = lines
+        .next()
+        .unwrap()
+        .strip_prefix("EVA_API_BEARER_TOKEN=")
+        .unwrap();
+    assert!(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(lines.next() == Some(format!("# Eva trial {file_id}").as_str()));
+    assert!(lines.next().is_none());
+    assert!(!token.contains(&file_id) && !stdout.contains(&file_id) && !stderr.contains(&file_id));
+    assert!(!stdout.contains(token) && !stderr.contains(token));
+    assert_eq!(
+        fs::read_to_string(&old_config).unwrap(),
+        "keep this install"
+    );
+    assert_eq!(scratch.eva_home().read_dir().unwrap().count(), 1);
+    assert!(scratch.home().read_dir().unwrap().next().is_none());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(trial).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(data.join("secrets.env"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
 }

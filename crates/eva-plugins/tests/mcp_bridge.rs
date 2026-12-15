@@ -62,7 +62,7 @@ impl Vault for CountingVault {
 #[test]
 fn catalogue_entries_classify_reachability_and_needs() {
     let catalog = Catalog::default_shipped().expect("shipped catalog");
-    assert_eq!(catalog.entries().len(), 36);
+    assert_eq!(catalog.entries().len(), 40);
 
     let mut hosted = 0usize;
     let mut local_node = 0usize;
@@ -91,8 +91,14 @@ fn catalogue_entries_classify_reachability_and_needs() {
             } => {
                 assert!(!command.is_empty());
                 if command == "eva" {
-                    assert_eq!(entry.id, "eva-browser");
-                    assert!(needs.is_empty());
+                    match entry.id.as_str() {
+                        "eva-browser" => assert!(needs.is_empty()),
+                        "github-cli" => assert_eq!(needs, ["gh"]),
+                        "notion-cli" => assert_eq!(needs, ["ntn"]),
+                        "neptune-memory" => assert_eq!(needs, ["neptune-memory"]),
+                        "firecrawl-local" => assert_eq!(needs, ["cargo", "rustc", "cc"]),
+                        _ => panic!("unexpected built-in plugin"),
+                    }
                     local_eva += 1;
                     continue;
                 }
@@ -115,16 +121,123 @@ fn catalogue_entries_classify_reachability_and_needs() {
         }
     }
 
-    assert_eq!(hosted, 10);
+    assert_eq!(hosted, 11);
     assert_eq!(local_node, 13);
-    assert_eq!(local_uv, 7);
+    assert_eq!(local_uv, 6);
     assert_eq!(local_python, 4);
-    assert_eq!(local_eva, 1);
+    assert_eq!(local_eva, 5);
     assert_eq!(not_tool_server, 1);
     assert_eq!(
         hosted + local_node + local_uv + local_python + local_eva + not_tool_server,
         catalog.entries().len()
     );
+}
+
+#[test]
+fn windows_npx_setup_requires_a_complete_installation_in_one_directory() {
+    let tmp = TempDir::new().unwrap();
+    let node = tmp.path().join("Node with spaces");
+    let other = tmp.path().join("different version");
+    fs::create_dir_all(node.join("node_modules/npm/bin")).unwrap();
+    fs::create_dir(&other).unwrap();
+    let present = || eva_mcp::windows_npx_available([node.clone(), other.clone()]);
+    fs::write(node.join("npx.cmd"), "").unwrap();
+    fs::write(other.join("node.exe"), "").unwrap();
+    assert!(!present());
+    fs::write(node.join("node.exe"), "").unwrap();
+    assert!(!present());
+    fs::write(node.join("node_modules/npm/bin/npx-cli.js"), "").unwrap();
+    assert!(present());
+    fs::remove_file(node.join("npx.cmd")).unwrap();
+    assert!(!present());
+    fs::write(other.join("npx.exe"), "").unwrap();
+    assert!(present());
+}
+
+#[test]
+fn slack_template_and_read_only_launch_use_only_the_reviewed_permissions() {
+    let url = eva_plugins::catalog::slack_manifest_url().unwrap();
+    let url = url::Url::parse(&url).unwrap();
+    assert_eq!(url.origin().ascii_serialization(), "https://api.slack.com");
+    assert_eq!(url.path(), "/apps");
+    let query: Vec<_> = url.query_pairs().collect();
+    assert_eq!(query.len(), 2);
+    assert_eq!(query[0], ("new_app".into(), "1".into()));
+    assert_eq!(query[1].0, "manifest_json");
+    let manifest: serde_json::Value = serde_json::from_str(&query[1].1).unwrap();
+    assert_eq!(manifest["oauth_config"], json!({"scopes":{"bot":[
+        "channels:history","channels:read","groups:history","groups:read","users:read"
+    ]}}));
+    assert!(manifest["features"]["bot_user"]["display_name"].is_string());
+    let tmp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(tmp.path(), MemoryVault::new()).unwrap();
+    let token = "demo-slack-app-value-123456";
+    let account = store
+        .save_unassigned_account("slack", "Team", &map(&[]), &map(&[("bot_token", token)]))
+        .unwrap();
+    assert!(account.read_only);
+    assert!(account.allowed_tools.is_empty());
+    let cfg = store
+        .mcp_config(&account.id, &FakeProgramLookup::new(&["node", "npx"]))
+        .unwrap();
+    let TransportConfig::Stdio { args, env, secret_env, .. } = cfg.transport else {
+        panic!("expected local Slack adapter");
+    };
+    assert!(env.is_empty());
+    assert_eq!(secret_env.len(), 1);
+    assert_eq!(secret_env["SLACK_MCP_XOXB_TOKEN"], SecretValue::new(token));
+    assert_eq!(args, [
+        "-y", "slack-mcp-server@1.3.0", "--transport", "stdio", "--no-cache",
+        "--enabled-tools", "channels_me,conversations_history,conversations_replies",
+    ]);
+}
+
+#[test]
+fn browser_plugins_launch_with_isolated_profiles() {
+    let tmp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(tmp.path(), CountingVault::new()).unwrap();
+    for service in ["playwright", "chrome-devtools"] {
+        let account = store
+            .save_unassigned_account(service, "Browser", &map(&[]), &map(&[]))
+            .unwrap();
+        let config = store
+            .mcp_config(&account.id, &FakeProgramLookup::new(&["node", "npx"]))
+            .unwrap();
+        let TransportConfig::Stdio { args, secret_env, .. } = config.transport else {
+            panic!("expected a local browser");
+        };
+        assert!(args.contains(&"--isolated".to_string()));
+        assert_eq!(args.contains(&"--headless".to_string()), cfg!(target_os = "linux"));
+        assert!(secret_env.is_empty());
+        assert!(config.allowed_without_asking.is_empty());
+        if service == "chrome-devtools" {
+            assert!(args.contains(&"--no-usage-statistics".to_string()));
+            assert!(args.contains(&"--no-performance-crux".to_string()));
+        }
+    }
+    assert_eq!(store.vault().get_count(), 0);
+}
+
+#[test]
+fn free_firecrawl_keeps_paid_accounts_separate_and_requires_no_credentials() {
+    let tmp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(tmp.path(), CountingVault::new()).unwrap();
+    let paid = store.catalog().get("firecrawl-cloud").unwrap();
+    assert!(paid.fields.iter().any(|f| f.slot == "api_key" && f.secret && f.required));
+    let free = store.catalog().get("firecrawl-free").unwrap();
+    assert!(free.fields.is_empty() && free.needs().is_empty());
+    assert_eq!(free.auth, eva_plugins::AuthKind::None);
+    let account = store
+        .save_account(&free.id, "Web", &map(&[]), &map(&[]), None, &[])
+        .unwrap();
+    let config = store.mcp_config(&account.id, &FakeProgramLookup::empty()).unwrap();
+    let TransportConfig::Http { url, headers, secret_headers } = config.transport else {
+        panic!("expected hosted Firecrawl");
+    };
+    assert_eq!(url, "https://mcp.firecrawl.dev/v2/mcp");
+    assert!(headers.is_empty() && secret_headers.is_empty());
+    assert!(config.allowed_without_asking.is_empty());
+    assert_eq!(store.vault().get_count(), 0);
 }
 
 #[test]
@@ -312,7 +425,7 @@ fn mcp_config_for_local_stdio_entries_node_uv_and_python() {
         )
         .unwrap();
 
-    let node_only = FakeProgramLookup::new(&["node"]);
+    let node_only = FakeProgramLookup::new(&["node", "npx"]);
     let gl_cfg = store.mcp_config(&gl.id, &node_only).unwrap();
     match &gl_cfg.transport {
         TransportConfig::Stdio {
@@ -353,7 +466,7 @@ fn mcp_config_for_local_stdio_entries_node_uv_and_python() {
         )
         .unwrap();
 
-    let uv_only = FakeProgramLookup::new(&["uv"]);
+    let uv_only = FakeProgramLookup::new(&["uv", "uvx"]);
     let pg_cfg = store.mcp_config(&pg.id, &uv_only).unwrap();
     match &pg_cfg.transport {
         TransportConfig::Stdio {
@@ -409,7 +522,7 @@ fn mcp_config_for_local_stdio_entries_node_uv_and_python() {
 fn mcp_config_for_blender_passes_the_optional_program_path_only_when_set() {
     let tmp = TempDir::new().unwrap();
     let store = PluginStore::with_default_catalog(tmp.path(), MemoryVault::new()).unwrap();
-    let launcher = FakeProgramLookup::new(&["uv", "uvx"]);
+    let launcher = FakeProgramLookup::new(&["uv", "uvx", "git"]);
 
     // Without a path, the server finds `blender` on PATH, so no BLENDER_PATH is set.
     let plain = store
@@ -437,7 +550,7 @@ fn mcp_config_for_blender_passes_the_optional_program_path_only_when_set() {
                 args,
                 &[
                     "--from",
-                    "git+https://projects.blender.org/lab/blender_mcp.git@v1.0.3#subdirectory=mcp",
+                    "git+https://projects.blender.org/lab/blender_mcp.git@2cea8d566dde07fbac28a61d698909d69724e853#subdirectory=mcp",
                     "blender-mcp",
                 ]
             );
@@ -459,7 +572,7 @@ fn mcp_config_for_blender_passes_the_optional_program_path_only_when_set() {
             &[],
         )
         .unwrap();
-    let programs = FakeProgramLookup::new(&["uv", "uvx", mac]);
+    let programs = FakeProgramLookup::new(&["uv", "uvx", "git", mac]);
     let cfg = store.mcp_config(&with_path.id, &programs).unwrap();
     match &cfg.transport {
         TransportConfig::Stdio { env, .. } => {
@@ -488,7 +601,7 @@ fn blender_windows_folders_and_quoted_executables_work_for_eva_and_omp() {
     let store = PluginStore::with_default_catalog(tmp.path(), MemoryVault::new()).unwrap();
     let folder = r"C:\Program Files\Blender Foundation\Blender 5.3";
     let exe = format!(r"{folder}\blender.exe");
-    let programs = FakeProgramLookup::new(&["uv", "uvx", &exe]);
+    let programs = FakeProgramLookup::new(&["uv", "uvx", "git", &exe]);
     for (i, input) in [
         folder.to_string(),
         format!("\"{folder}\\\""),
@@ -555,7 +668,7 @@ fn blender_reloads_saved_windows_folder_and_explains_a_missing_program() {
     old["accounts"][&account.id]["fields"]["blender_path"] = json!(r"D:\Apps\Blender");
     fs::write(&path, old.to_string()).unwrap();
 
-    let missing = FakeProgramLookup::new(&["uv", "uvx"]);
+    let missing = FakeProgramLookup::new(&["uv", "uvx", "git"]);
     let ready = store.test_account_ready(&account.id, &missing).unwrap();
     assert!(!ready.ready && ready.summary.contains("blender.exe"));
     let err = store.mcp_config(&account.id, &missing).unwrap_err();
@@ -563,7 +676,7 @@ fn blender_reloads_saved_windows_folder_and_explains_a_missing_program() {
     assert!(err.to_string().contains("blender.exe"));
 
     let exe = r"D:\Apps\Blender\blender.exe";
-    let programs = FakeProgramLookup::new(&["uv", "uvx", exe]);
+    let programs = FakeProgramLookup::new(&["uv", "uvx", "git", exe]);
     let cfg = store.mcp_config(&account.id, &programs).unwrap();
     let TransportConfig::Stdio { env, .. } = cfg.transport else {
         panic!("expected local Blender server")
@@ -589,7 +702,7 @@ fn mcp_config_fails_with_plain_sentences_for_non_server_missing_key_and_missing_
     let tmp = TempDir::new().unwrap();
     let vault = MemoryVault::new();
     let store = PluginStore::with_default_catalog(tmp.path(), vault).unwrap();
-    let all_programs = FakeProgramLookup::new(&["node", "uv", "python"]);
+    let all_programs = FakeProgramLookup::new(&["node", "npx", "uv", "uvx", "git", "python"]);
 
     // 1. Not a tool server (`imap`).
     let imap = store
@@ -695,7 +808,7 @@ fn secrets_never_appear_in_debug_display_errors_disk_or_catalogue_lines() {
     let tmp = TempDir::new().unwrap();
     let vault = MemoryVault::new();
     let store = PluginStore::with_default_catalog(tmp.path(), vault).unwrap();
-    let all_programs = FakeProgramLookup::new(&["node", "uv", "python"]);
+    let all_programs = FakeProgramLookup::new(&["node", "npx", "uv", "uvx", "git", "python"]);
 
     let http_secret = "demo-secret-http-alpha-7741";
     let stdio_secret = "demo-secret-stdio-beta-8852";
@@ -1005,7 +1118,7 @@ fn local_plugin_setup_identifies_the_host_and_preserves_program_paths() {
                 &[],
             )
             .unwrap();
-        let programs = FakeProgramLookup::new(&["uv", "uvx", path]);
+        let programs = FakeProgramLookup::new(&["uv", "uvx", "git", path]);
         let setup = store.test_account_ready(&saved.id, &programs).unwrap();
         assert!(setup.ready && setup.summary.contains("without starting"));
         let config = store.mcp_config(&saved.id, &programs).unwrap();
@@ -1028,6 +1141,324 @@ fn local_plugin_setup_identifies_the_host_and_preserves_program_paths() {
         .unwrap_err();
     assert_eq!(missing.kind(), ErrorKind::MissingProgram);
     assert!(missing.message().contains("Eva CLI") && !missing.message().contains("PATH"));
+}
+
+#[test]
+fn neptune_requires_a_new_unshared_account_per_registered_graph() {
+    let temp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(temp.path(), CountingVault::new()).unwrap();
+    let service = "neptune-memory";
+    let fields = |alias: &str| map(&[("graph", alias)]);
+    let save = |alias: &str, id: Option<&str>| {
+        store.save_account(service, "Demo", &fields(alias), &map(&[]), id, &[])
+    };
+    for alias in [
+        "",
+        "https://example.invalid",
+        "--profile",
+        "studio 1",
+        "Studio",
+    ] {
+        assert!(save(alias, None).is_err());
+    }
+    let legacy = map(&[
+        ("endpoint", "https://example.invalid"),
+        ("region", "us-east-1"),
+    ]);
+    assert!(store
+        .save_unassigned_account(service, "Demo", &legacy, &map(&[]))
+        .is_err());
+    assert!(store
+        .save_unassigned_account(
+            service,
+            "Demo",
+            &fields("studio"),
+            &map(&[("key", "reject")])
+        )
+        .is_err());
+    assert!(!store.store_path().exists());
+    let account = save("studio", None).unwrap();
+    assert_eq!(account.enabled.eva, Some(false));
+    assert!(account.enabled.harnesses.is_empty() && account.enabled.projects.is_empty());
+    assert!(!account.enabled.freehand_chat_only);
+    assert!(account.enabled.omp_chat_tools.is_empty() && account.enabled.pi_chat_tools.is_empty());
+    assert!(account.has.is_empty() && account.allowed_tools.is_empty());
+    assert!(!account.read_only && !account.read_only_enforced);
+    assert!(store.set_read_only(&account.id, true).is_err());
+    let exe = std::env::current_exe()
+        .unwrap()
+        .with_file_name(format!("eva{}", std::env::consts::EXE_SUFFIX));
+    let companion = exe.to_str().unwrap();
+    let missing = store
+        .test_account_ready(
+            &account.id,
+            &FakeProgramLookup::new(&[companion, "uv", "uvx"]),
+        )
+        .unwrap();
+    assert!(!missing.ready && missing.summary.contains("2.45.2"));
+    let installed = FakeProgramLookup::new(&[companion, service]);
+    let config = store.mcp_config(&account.id, &installed).unwrap();
+    let TransportConfig::Stdio {
+        command,
+        args,
+        env,
+        secret_env,
+    } = config.transport
+    else {
+        unreachable!()
+    };
+    assert_eq!(command, companion);
+    assert_eq!(args, ["mcp", "neptune"]);
+    assert_eq!(env, map(&[("EVA_NEPTUNE_GRAPH", "studio")]));
+    assert!(secret_env.is_empty() && config.allowed_without_asking.is_empty());
+    store.allow_tool(&account.id, "ServerVersion").unwrap();
+    let initial = fs::read(store.store_path()).unwrap();
+    assert!(save("another", Some(&account.id)).is_err());
+    assert_eq!(fs::read(store.store_path()).unwrap(), initial);
+
+    // Accounts from the endpoint template must never gain access to a graph.
+    let mut old: serde_json::Value = serde_json::from_slice(&initial).unwrap();
+    old["accounts"][&account.id]["fields"] = serde_json::json!(legacy);
+    let old = serde_json::to_vec(&old).unwrap();
+    fs::write(store.store_path(), &old).unwrap();
+    assert!(store.mcp_config(&account.id, &installed).is_err());
+    assert!(save("studio", Some(&account.id)).is_err());
+    assert_eq!(fs::read(store.store_path()).unwrap(), old);
+}
+
+#[test]
+fn github_cli_scope_is_required_immutable_and_uses_only_the_companion_cli() {
+    let temp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(temp.path(), CountingVault::new()).unwrap();
+    let fields = |login: &str, repo: &str| map(&[("login", login), ("repository", repo)]);
+    for (login, repo) in [
+        ("", "user/demo"),
+        ("@user", "user/demo"),
+        ("demo user", "user/demo"),
+        ("--hostname", "user/demo"),
+        ("user", "https://github.com/user/demo"),
+        ("user", "user/demo.git"),
+        ("user", "../demo"),
+        ("user", "user/.."),
+        ("user", "user/demo/source"),
+        ("user", "user/demo?arg"),
+        ("user", "user/a;b"),
+    ] {
+        assert!(store
+            .save_unassigned_account("github-cli", "Demo", &fields(login, repo), &map(&[]))
+            .is_err());
+    }
+    assert!(!store.store_path().exists());
+    let account = store
+        .save_unassigned_account(
+            "github-cli",
+            "Demo",
+            &fields("demo-user", "demo-org/demo-repo"),
+            &map(&[]),
+        )
+        .unwrap();
+    assert!(account.read_only);
+    assert!(store.set_read_only(&account.id, false).unwrap().read_only);
+    let exe = std::env::current_exe()
+        .unwrap()
+        .with_file_name(format!("eva{}", std::env::consts::EXE_SUFFIX));
+    let companion = exe.to_str().unwrap();
+    assert!(
+        !store
+            .test_account_ready(&account.id, &FakeProgramLookup::new(&["gh", "eva"]))
+            .unwrap()
+            .ready
+    );
+    let programs = FakeProgramLookup::new(&["gh", companion]);
+    let config = store.mcp_config(&account.id, &programs).unwrap();
+    let TransportConfig::Stdio {
+        command,
+        args,
+        env,
+        secret_env,
+    } = config.transport
+    else {
+        unreachable!()
+    };
+    assert_eq!(command, companion);
+    assert_eq!(args, ["mcp", "github"]);
+    assert_eq!(
+        env,
+        map(&[
+            ("EVA_GITHUB_LOGIN", "demo-user"),
+            ("EVA_GITHUB_REPOSITORY", "demo-org/demo-repo")
+        ])
+    );
+    assert!(secret_env.is_empty() && config.allowed_without_asking.is_empty());
+    store
+        .allow_tool(&account.id, "github_recent_releases")
+        .unwrap();
+    let initial = fs::read(store.store_path()).unwrap();
+    for changed in [
+        map(&[("login", "another")]),
+        map(&[("repository", "demo-org/another")]),
+    ] {
+        assert!(store
+            .save_account(
+                "github-cli",
+                "Demo",
+                &changed,
+                &map(&[]),
+                Some(&account.id),
+                &[]
+            )
+            .is_err());
+        assert_eq!(fs::read(store.store_path()).unwrap(), initial);
+    }
+    assert_eq!(store.vault().get_count(), 0);
+}
+
+#[test]
+fn notion_cli_scope_is_required_immutable_and_never_uses_an_account_secret() {
+    let temp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(temp.path(), CountingVault::new()).unwrap();
+    let workspace = "10000000-0000-4000-8000-000000000001";
+    let connection = "20000000-0000-4000-8000-000000000002";
+    let page = "30000000-0000-4000-8000-000000000003";
+    let fields = |id: &str| {
+        map(&[
+            ("workspace_id", workspace),
+            ("connection_id", connection),
+            ("page_id", id),
+        ])
+    };
+    for bad in [
+        "",
+        "other",
+        "v1/users/me",
+        "https://example.com/page",
+        "00000000000000000000000000000000",
+        "--help",
+    ] {
+        assert!(store
+            .save_unassigned_account("notion-cli", "Demo", &fields(bad), &map(&[]))
+            .is_err());
+    }
+    assert!(store
+        .save_unassigned_account(
+            "notion-cli",
+            "Demo",
+            &fields(page),
+            &map(&[("token", "unsupported")])
+        )
+        .is_err());
+    assert!(!store.store_path().exists());
+    let compact = page.replace('-', "");
+    let account = store
+        .save_unassigned_account("notion-cli", "Demo", &fields(&compact), &map(&[]))
+        .unwrap();
+    assert!(account.read_only && store.set_read_only(&account.id, false).unwrap().read_only);
+    let cli = std::env::current_exe()
+        .unwrap()
+        .with_file_name(format!("eva{}", std::env::consts::EXE_SUFFIX));
+    let companion = cli.to_str().unwrap();
+    assert!(
+        !store
+            .test_account_ready(&account.id, &FakeProgramLookup::new(&["ntn", "eva"]))
+            .unwrap()
+            .ready
+    );
+    let cfg = store
+        .mcp_config(&account.id, &FakeProgramLookup::new(&["ntn", companion]))
+        .unwrap();
+    let TransportConfig::Stdio {
+        command,
+        args,
+        env,
+        secret_env,
+    } = cfg.transport
+    else {
+        unreachable!()
+    };
+    assert_eq!(command, companion);
+    assert_eq!(args, ["mcp", "notion"]);
+    assert_eq!(
+        env,
+        map(&[
+            ("EVA_NOTION_WORKSPACE", workspace),
+            ("EVA_NOTION_CONNECTION", connection),
+            ("EVA_NOTION_PAGE", page)
+        ])
+    );
+    assert!(secret_env.is_empty() && cfg.allowed_without_asking.is_empty());
+    store
+        .allow_tool(&account.id, "notion_page_summary")
+        .unwrap();
+    let initial = fs::read(store.store_path()).unwrap();
+    for field in ["workspace_id", "connection_id", "page_id"] {
+        let changed = map(&[(field, "40000000-0000-4000-8000-000000000004")]);
+        assert!(store
+            .save_account(
+                "notion-cli",
+                "Demo",
+                &changed,
+                &map(&[]),
+                Some(&account.id),
+                &[]
+            )
+            .is_err());
+        assert_eq!(fs::read(store.store_path()).unwrap(), initial);
+    }
+    assert_eq!(store.vault().get_count(), 0);
+}
+
+#[test]
+fn runtime_without_its_launcher_fails_setup_and_tool_discovery() {
+    let tmp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(tmp.path(), MemoryVault::new()).unwrap();
+    for (service, runtime, launcher) in [
+        ("playwright", "node", "npx"),
+        ("chrome-devtools", "node", "npx"),
+        ("aws", "uv", "uvx"),
+        ("blender", "uv", "uvx"),
+    ] {
+        let account = store
+            .save_account(service, "Demo", &map(&[]), &map(&[]), None, &[])
+            .unwrap();
+        let programs = FakeProgramLookup::new(&[runtime]);
+        let setup = store.test_account_ready(&account.id, &programs).unwrap();
+        assert!(!setup.ready);
+        assert_eq!(setup.missing_programs, [launcher]);
+        let error = store.mcp_config(&account.id, &programs).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MissingProgram);
+        assert_eq!(setup.summary, error.message());
+        let installed = FakeProgramLookup::new(&[runtime, launcher, "git"]);
+        assert!(store.test_account_ready(&account.id, &installed).unwrap().ready);
+    }
+}
+
+#[test]
+fn blender_requires_git_and_accepts_a_mac_application_bundle() {
+    let tmp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(tmp.path(), MemoryVault::new()).unwrap();
+    let exe = "/Applications/Blender Studio.app/Contents/MacOS/Blender";
+    let account = store
+        .save_account(
+            "blender",
+            "Studio",
+            &map(&[("blender_path", "'/Applications/Blender Studio.app/'")]),
+            &BTreeMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(account.fields["blender_path"], exe);
+    let missing = FakeProgramLookup::new(&["uv", "uvx", exe]);
+    let check = store.test_account_ready(&account.id, &missing).unwrap();
+    assert!(!check.ready);
+    assert_eq!(check.missing_programs, ["git"]);
+    assert_eq!(store.mcp_config(&account.id, &missing).unwrap_err().message(), check.summary);
+    let installed = FakeProgramLookup::new(&["uv", "uvx", "git", exe]);
+    let cfg = store.mcp_config(&account.id, &installed).unwrap();
+    let TransportConfig::Stdio { env, .. } = cfg.transport else {
+        panic!("expected local Blender server")
+    };
+    assert_eq!(env["BLENDER_PATH"], exe);
 }
 
 #[test]

@@ -12,8 +12,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{mpsc, watch, Semaphore};
 
-use super::{omp, Accounts, Result, MODEL, PROVIDER};
+use super::{omp, Accounts, Result, Revision, MODEL, PROVIDER};
 use crate::work_sessions::HarnessKind;
+use crate::work_sessions::omp_plugins::{Host, CHANGED};
 
 const WRONG: &str = "The agent requested a different model, route or tool. No request was sent.";
 const STOPPED: &str =
@@ -32,6 +33,7 @@ struct Turn {
     allowed: bool,
     closed: bool,
     failed: Option<&'static str>,
+    answered: bool,
     permit: Arc<Semaphore>,
 }
 
@@ -47,6 +49,12 @@ impl Turn {
     }
 }
 
+// One bridge cannot change purpose or gain tools partway through a turn.
+enum Scope {
+    OmpWork(Option<Arc<Host>>),
+    PairedText(Value),
+}
+
 struct Route {
     accounts: Arc<Accounts>,
     id: String,
@@ -56,6 +64,7 @@ struct Route {
     cancelled: watch::Sender<u64>,
     // At most one active call plus two obsolete upstream calls winding down.
     workers: Arc<Semaphore>,
+    scope: std::sync::OnceLock<Scope>,
 }
 impl Route {
     fn state(&self) -> MutexGuard<'_, Turn> {
@@ -68,6 +77,9 @@ impl Route {
         state.epoch = state.epoch.wrapping_add(1);
         state.permit = Arc::new(Semaphore::new(1));
         self.cancelled.send_replace(state.epoch);
+        if let Some(Scope::OmpWork(Some(host))) = self.scope.get() {
+            host.cancel_all();
+        }
     }
     fn fail(&self, epoch: u64, msg: &'static str) -> &'static str {
         let mut state = self.state();
@@ -88,9 +100,16 @@ impl Route {
     }
     fn key(&self, epoch: u64) -> Result<String> {
         self.check(epoch)?;
-        let key = self.accounts.key_for(&self.id, self.revision)?;
+        let key = self.accounts.key_for(&self.id, self.revision.clone())?;
+        self.check_access()?;
         self.check(epoch)?;
         Ok(key)
+    }
+    fn check_access(&self) -> Result<()> {
+        if matches!(self.scope.get(), Some(Scope::OmpWork(Some(host))) if !host.current()) {
+            return Err(CHANGED);
+        }
+        Ok(())
     }
     async fn stopped(&self, epoch: u64) {
         let mut rx = self.cancelled.subscribe();
@@ -102,12 +121,22 @@ pub(crate) struct Bridge {
     pub(crate) home: PathBuf,
     pub(crate) base: String,
     pub(crate) run: Option<omp::RunHome>,
+    temporary: bool,
+    pub(crate) chat_bin: Option<PathBuf>,
     route: Arc<Route>,
     server: tokio::task::JoinHandle<()>,
 }
 impl Drop for Bridge {
     fn drop(&mut self) {
         self.close();
+        if self.temporary {
+            self.run.take();
+            let _ = std::fs::remove_dir(self.home.join("sessions"));
+            let _ = std::fs::remove_dir(&self.home);
+            if let Some(parent) = self.home.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
     }
 }
 
@@ -121,6 +150,9 @@ fn home(accounts: &Accounts, session: &str, harness: HarnessKind) -> Result<Path
     let mut path = accounts.db.data_dir().canonicalize().map_err(|_| SETUP)?;
     for part in ["model-sessions", session, harness.as_str()] {
         path.push(part);
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -148,7 +180,25 @@ fn home(accounts: &Accounts, session: &str, harness: HarnessKind) -> Result<Path
 }
 
 impl Bridge {
-    #[cfg(test)]
+    pub(crate) async fn chat(
+        accounts: Arc<Accounts>,
+        id: &str,
+        engine: crate::config::ChatEngine,
+    ) -> Result<Self> {
+        let harness = match engine {
+            crate::config::ChatEngine::Harness => HarnessKind::Eva,
+            // Pi uses the same isolated OpenAI-compatible relay. This selects
+            // the temporary directory only, never a Work runtime.
+            crate::config::ChatEngine::Omp | crate::config::ChatEngine::Pi => HarnessKind::Omp,
+            _ => return Err(super::MISSING),
+        };
+        let session = format!("ws_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let mut bridge = Self::start(accounts, id, &session, harness).await?;
+        bridge.temporary = true;
+        bridge.enable_for(bridge.ticket())?;
+        Ok(bridge)
+    }
+
     pub(crate) async fn start(
         accounts: Arc<Accounts>,
         id: &str,
@@ -182,10 +232,12 @@ impl Bridge {
                 allowed: false,
                 closed: false,
                 failed: None,
+                answered: false,
                 permit: Arc::new(Semaphore::new(1)),
             }),
             cancelled: watch::channel(0).0,
             workers: Arc::new(Semaphore::new(3)),
+            scope: std::sync::OnceLock::new(),
         });
         let router = Router::new()
             .route(&format!("{path}/chat/completions"), post(completions))
@@ -198,11 +250,53 @@ impl Bridge {
             base,
             home,
             run: None,
+            temporary: false,
+            chat_bin: None,
             route,
             server,
         })
     }
 
+    pub(crate) fn pin_omp_work(&self, tools: Option<Arc<Host>>) -> Result<()> {
+        self.route.scope.set(Scope::OmpWork(tools)).map_err(|_| WRONG)
+    }
+    pub(crate) fn pin_paired_text(&self, transcript: &[eva_harness::Message]) -> Result<()> {
+        let messages = serde_json::to_value(transcript).map_err(|_| WRONG)?;
+        self.route.scope.set(Scope::PairedText(messages)).map_err(|_| WRONG)
+    }
+    pub(crate) fn plugins(&self) -> Option<&Arc<Host>> {
+        match self.route.scope.get()? {
+            Scope::OmpWork(host) => host.as_ref(),
+            Scope::PairedText(_) => None,
+        }
+    }
+    pub(crate) fn active(&self, epoch: u64) -> bool {
+        self.route.check(epoch).is_ok()
+    }
+    /// Blocking worker only. Recheck the local account revision, sharing and
+    /// turn without an extra provider request or handing a key to the plugin.
+    pub(crate) fn plugin_call_allowed(&self, epoch: u64) -> bool {
+        self.plugins().is_some() && self.route.key(epoch).is_ok()
+    }
+    pub(crate) async fn check_plugin_revision(&self) -> Result<()> {
+        let route = self.route.clone();
+        let epoch = self.ticket();
+        tokio::task::spawn_blocking(move || {
+            route.state().check(epoch)?;
+            route.accounts.key_for(&route.id, route.revision.clone())?;
+            route.check_access()?;
+            route.state().check(epoch)
+        }).await.map_err(|_| STOPPED)?
+    }
+    pub(crate) fn id(&self) -> &str {
+        &self.route.id
+    }
+    pub(crate) fn answered(&self) -> bool {
+        self.route.state().answered
+    }
+    pub(crate) fn model(&self) -> &str {
+        self.route.revision.model()
+    }
     pub(crate) fn ticket(&self) -> u64 {
         self.route.state().epoch
     }
@@ -239,8 +333,9 @@ impl Bridge {
         tokio::select! {
             biased;
             _=r.stopped(epoch)=>return Err(STOPPED),
-            result=r.accounts.verify(&r.id,Some(r.revision))=>{result?;}
+            result=r.accounts.verify(&r.id,Some(r.revision.clone()))=>{result?;}
         }
+        r.check_access()?;
         r.state().check(epoch)
     }
     #[cfg(test)]
@@ -249,8 +344,73 @@ impl Bridge {
     }
 }
 
-fn pinned(mut body: Value) -> Result<Value> {
-    if body["model"] != MODEL
+fn work_tools(body: &Value, extra: &[String]) -> Result<()> {
+    let known = |name: &str| matches!(name, "read" | "write" | "edit") || extra.iter().any(|a| a == name);
+    if let Some(tools) = body.get("tools") {
+        let mut seen = std::collections::HashSet::new();
+        for tool in tools.as_array().ok_or(WRONG)? {
+            let name = tool["function"]["name"].as_str().ok_or(WRONG)?;
+            if !known(name) || !seen.insert(name) {
+                return Err(WRONG);
+            }
+        }
+    }
+    if let Some(choice) = body.get("tool_choice") {
+        if !matches!(choice.as_str(), Some("auto" | "required" | "none"))
+            && !(choice["type"] == "function" && choice["function"]["name"].as_str().is_some_and(known))
+        {
+            return Err(WRONG);
+        }
+    }
+    Ok(())
+}
+
+/// Coding CLIs can insert their working directory even with a custom system
+/// prompt. For paired text, use only Eva's reviewed transcript. Run after
+/// pinned() so model selection, streaming and price limits are still enforced.
+fn paired_text(mut body: Value, messages: &Value) -> Result<Value> {
+    if body.get("tools").is_some_and(|t| !t.as_array().is_some_and(Vec::is_empty))
+        || body.get("tool_choice").is_some_and(|c| c != "none")
+        || body["parallel_tool_calls"] == true
+    {
+        return Err(WRONG);
+    }
+    let obj = body.as_object_mut().ok_or(WRONG)?;
+    obj.retain(|name, value| match name.as_str() {
+        "model" | "stream" | "provider" => true,
+        "max_tokens" | "max_completion_tokens" => value.is_u64(),
+        "reasoning_effort" => matches!(
+            value.as_str(), Some("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+        ),
+        _ => false,
+    });
+    obj.insert("messages".into(), messages.clone());
+    Ok(body)
+}
+
+#[test]
+fn paired_text_limits_the_cli_to_the_reviewed_chat_without_tools() {
+    let chat = json!([{"role":"user","content":"hello"}]);
+    let policy = json!({"max_price":{"prompt":0,"completion":0,"request":0}});
+    let mut body = json!({
+        "model":"sample/free","stream":true,"provider":policy,
+        "messages":[{"role":"user","content":"local working folder"}],
+        "tools":[],"tool_choice":"none","stream_options":{"extra":"path"},
+        "reasoning_effort":"max","max_tokens":1234,"stop":["other path"]
+    });
+    assert_eq!(paired_text(body.clone(), &chat).unwrap(), json!({
+        "model":"sample/free","stream":true,"provider":policy,
+        "messages":chat,"reasoning_effort":"max","max_tokens":1234
+    }));
+    body["tool_choice"] = json!("required");
+    assert!(paired_text(body.clone(), &chat).is_err());
+    body["tool_choice"] = json!("none");
+    body["tools"] = json!([{"type":"function","function":{"name":"read"}}]);
+    assert!(paired_text(body, &chat).is_err());
+}
+
+fn pinned(mut body: Value, revision: &Revision) -> Result<Value> {
+    if body["model"] != revision.model()
         || !body["messages"].as_array().is_some_and(|m| !m.is_empty())
         || body["stream"] != true
     {
@@ -304,10 +464,18 @@ fn pinned(mut body: Value) -> Result<Value> {
                 | "response_format"
         )
     });
-    obj.insert(
-        "provider".into(),
-        json!({"max_price":{"prompt":0,"completion":0,"request":0}}),
-    );
+    if revision.openrouter() && (revision.model() == MODEL || revision.model().ends_with(":free")) {
+        obj.insert(
+            "provider".into(),
+            json!({"max_price":{"prompt":0,"completion":0,"request":0}}),
+        );
+    }
+    if let Some(rec) = &revision.shared {
+        obj.remove("reasoning_effort");
+        if !matches!(rec.reasoning_effort.as_str(), "" | "auto") {
+            obj.insert("reasoning_effort".into(), json!(rec.reasoning_effort));
+        }
+    }
     Ok(body)
 }
 
@@ -368,6 +536,7 @@ fn forward(
             if !produced {
                 return Err(RESPONSE);
             }
+            route.state().answered = true;
             normalized.extend_from_slice(b"data: [DONE]\n\n");
         } else {
             let frame: Value = serde_json::from_str(data).map_err(|_| RESPONSE)?;
@@ -433,7 +602,17 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
     };
     let body = match serde_json::from_slice(&raw)
         .map_err(|_| WRONG)
-        .and_then(pinned)
+        .and_then(|body| pinned(body, &route.revision))
+        .and_then(|body| {
+            match route.scope.get() {
+                Some(Scope::OmpWork(plugins)) => {
+                    work_tools(&body, plugins.as_ref().map_or(&[], |h| h.names()))?;
+                }
+                Some(Scope::PairedText(messages)) => return paired_text(body, messages),
+                None => {}
+            }
+            Ok(body)
+        })
     {
         Ok(value) => value,
         Err(e) => return error(route.fail(epoch, e)),
@@ -463,7 +642,11 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
             if begin.is_closed() {
                 return Err(STOPPED);
             }
-            route.accounts.provider.chat(&key, body)
+            match &route.revision.shared {
+                Some(rec) if rec.provider == "openai_compat" =>
+                    route.accounts.provider.compatible_chat(&rec.base_url, &key, body),
+                _ => route.accounts.provider.chat(&key, body),
+            }
         });
         if begin.is_closed() {
             return;

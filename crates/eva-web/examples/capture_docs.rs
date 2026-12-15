@@ -225,6 +225,8 @@ fn wait_script_for_shot(shot: &DocShot) -> String {
         "chat-approval.png" => r##"
             await waitForState(() => {
               const h1 = document.querySelector("#main-content h1");
+              const group = document.getElementById("chat-approvals");
+              if (group && !group.open) group.open = true;
               const card = document.querySelector('.approval-card[data-approval-status="pending"]');
               return Boolean(h1 && h1.textContent.trim() === "Chat" && card && card.getBoundingClientRect().height > 0);
             }, "Chat view with pending approval card");
@@ -276,7 +278,8 @@ fn wait_script_for_shot(shot: &DocShot) -> String {
         "models.png" => r##"
             await waitForState(() => {
               const h1 = document.querySelector("#main-content h1");
-              return Boolean(h1 && h1.textContent.trim() === "Models" && document.querySelector(".rec-card"));
+              return Boolean(h1 && h1.textContent.trim() === "Models" &&
+                document.querySelector(".models-accounts #models-who-answers") && document.querySelector(".models-local-link"));
             }, "Models view");
         "##,
         "packs.png" => r##"

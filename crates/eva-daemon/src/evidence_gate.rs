@@ -110,12 +110,21 @@ fn token_tail_bytes(rest: &str, allow_dot: bool, allow_slash: bool) -> usize {
     len
 }
 
+fn is_secret_lock(text: &str) -> bool {
+    let Some(body) = text.strip_prefix("$$").and_then(|v| v.strip_suffix(":L$$")) else {
+        return false;
+    };
+    let Some((kind, id)) = body.rsplit_once('_') else { return false };
+    !kind.is_empty() && kind.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        && id.len() == 8 && id.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
 fn is_placeholder_value(val: &str) -> bool {
     let trimmed = val.trim();
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.starts_with("$$")
+    if is_secret_lock(trimmed)
         || trimmed.starts_with("${")
         || trimmed.starts_with('<')
         || trimmed.starts_with("[REDACTED")
@@ -140,7 +149,7 @@ fn skip_placeholder_locks(text: &str) -> Vec<(usize, usize)> {
         let start = pos + rel;
         if let Some(end_rel) = text[start + 2..].find("$$") {
             let end = start + 2 + end_rel + 2;
-            if end - start <= 96 && !text[start + 2..end - 2].contains('\n') {
+            if end - start <= 96 && is_secret_lock(&text[start..end]) {
                 locks.push((start, end));
                 pos = end;
                 continue;
@@ -152,7 +161,7 @@ fn skip_placeholder_locks(text: &str) -> Vec<(usize, usize)> {
 }
 
 fn inside_ranges(start: usize, end: usize, ranges: &[(usize, usize)]) -> bool {
-    ranges.iter().any(|&(rs, re)| start < re && end > rs)
+    ranges.iter().any(|&(rs, re)| start >= rs && end <= re)
 }
 
 /// Find non-overlapping byte spans of secrets, API keys, tokens, and inline credentials.
@@ -232,6 +241,26 @@ pub fn find_secret_spans(text: &str) -> Vec<SecretSpan> {
         }
     }
 
+    // Opaque HTTP bearer tokens need not be JWTs.
+    let lower = text.to_ascii_lowercase();
+    for (start, _) in lower.match_indices("bearer") {
+        let separator = start + "bearer".len();
+        if !is_boundary_before(bytes, start) || !matches!(bytes.get(separator), Some(b' ' | b'\t')) {
+            continue;
+        }
+        let tail = text[separator..].trim_start_matches([' ', '\t']);
+        let offset = text.len() - tail.len();
+        let n = token_tail_bytes(tail, true, true);
+        if n >= 12 && !tail.starts_with("eyJ") && !is_placeholder_value(&tail[..n]) {
+            spans.push(SecretSpan {
+                start: offset,
+                end: offset + n,
+                kind: "BEARER_TOKEN",
+                label: "Bearer token detected",
+            });
+        }
+    }
+
     // 3. Prefixed provider tokens and API keys.
     struct PrefixRule {
         prefix: &'static str,
@@ -242,6 +271,7 @@ pub fn find_secret_spans(text: &str) -> Vec<SecretSpan> {
         label: &'static str,
     }
     const PREFIX_RULES: &[PrefixRule] = &[
+        PrefixRule { prefix: "xai-", min_tail: 20, allow_dot: false, require_boundary: true, kind: "XAI_KEY", label: "xAI API key detected" },
         PrefixRule { prefix: "sk-or-v1-", min_tail: 8, allow_dot: false, require_boundary: true, kind: "OPENROUTER_KEY", label: "OpenRouter API key detected" },
         PrefixRule { prefix: "sk-ant-", min_tail: 8, allow_dot: false, require_boundary: true, kind: "ANTHROPIC_KEY", label: "Anthropic API key detected" },
         PrefixRule { prefix: "sk-proj-", min_tail: 10, allow_dot: false, require_boundary: true, kind: "OPENAI_KEY", label: "OpenAI API key detected" },
@@ -361,26 +391,8 @@ pub fn find_secret_spans(text: &str) -> Vec<SecretSpan> {
     }
 
     // 5. Inline key-value credentials (password=, password:, passwd=, api_key=, secret_key=, access_token=, etc.).
-    let lower = text.to_ascii_lowercase();
-    if lower.len() == text.len() {
-        // Safe ASCII-length-aligned fast path; fall back char-by-char if non-ASCII shifts byte length.
-        scan_inline_kv_spans(text, &lower, &mut spans);
-    } else {
-        // Scan line-by-line where each line's ASCII keywords match at ASCII byte indices.
-        let mut line_offset = 0usize;
-        for line in text.split_inclusive('\n') {
-            let line_low = line.to_ascii_lowercase();
-            if line_low.len() == line.len() {
-                let before_len = spans.len();
-                scan_inline_kv_spans(line, &line_low, &mut spans);
-                for s in &mut spans[before_len..] {
-                    s.start += line_offset;
-                    s.end += line_offset;
-                }
-            }
-            line_offset += line.len();
-        }
-    }
+    // ASCII-only lowercasing preserves the byte offsets, including non-ASCII text.
+    scan_inline_kv_spans(text, &lower, &mut spans);
 
     // Remove spans inside existing $$...$$ lock placeholders, then sort and deduplicate overlaps.
     spans.retain(|s| s.end > s.start && !inside_ranges(s.start, s.end, &locked));
@@ -399,28 +411,41 @@ pub fn find_secret_spans(text: &str) -> Vec<SecretSpan> {
 }
 
 fn scan_inline_kv_spans(text: &str, lower: &str, spans: &mut Vec<SecretSpan>) {
-    const KV_KEYS: &[(&str, usize, &str, &str)] = &[
-        ("password=", 1, "INLINE_SECRET", "Possible inline password literal detected"),
-        ("password:", 1, "INLINE_SECRET", "Possible inline password literal detected"),
-        ("passwd=", 1, "INLINE_SECRET", "Possible inline password literal detected"),
-        ("api_key=", 8, "INLINE_SECRET", "Possible inline API key literal detected"),
-        ("api_key:", 8, "INLINE_SECRET", "Possible inline API key literal detected"),
-        ("secret_key=", 8, "INLINE_SECRET", "Possible inline secret key literal detected"),
-        ("secret_key:", 8, "INLINE_SECRET", "Possible inline secret key literal detected"),
-        ("access_token=", 8, "INLINE_SECRET", "Possible inline access token literal detected"),
-        ("access_token:", 8, "INLINE_SECRET", "Possible inline access token literal detected"),
-        ("auth_token=", 8, "INLINE_SECRET", "Possible inline auth token literal detected"),
-        ("auth_token:", 8, "INLINE_SECRET", "Possible inline auth token literal detected"),
-        ("client_secret=", 8, "INLINE_SECRET", "Possible inline client secret literal detected"),
-        ("client_secret:", 8, "INLINE_SECRET", "Possible inline client secret literal detected"),
+    const KV_KEYS: &[(&str, usize, &str)] = &[
+        ("password", 1, "Possible inline password literal detected"),
+        ("passwd", 1, "Possible inline password literal detected"),
+        ("api_key", 8, "Possible inline API key literal detected"),
+        ("secret_key", 8, "Possible inline secret key literal detected"),
+        ("access_token", 8, "Possible inline access token literal detected"),
+        ("auth_token", 8, "Possible inline auth token literal detected"),
+        ("client_secret", 8, "Possible inline client secret literal detected"),
     ];
-    for &(pat, min_len, kind, label) in KV_KEYS {
-        let mut pos = 0usize;
-        while let Some(rel) = lower[pos..].find(pat) {
-            let start = pos + rel;
-            let mut val_start = start + pat.len();
-            while val_start < text.len() && matches!(text.as_bytes()[val_start], b' ' | b'\t') {
+    for &(pat, min_len, label) in KV_KEYS {
+        for (start, _) in lower.match_indices(pat) {
+            // Accept quoted JSON keys and spaces around the separator.
+            let bytes = text.as_bytes();
+            let mut separator = start + pat.len();
+            if matches!(bytes.get(separator), Some(b'"' | b'\'')) {
+                separator += 1;
+            }
+            while matches!(bytes.get(separator), Some(b' ' | b'\t')) {
+                separator += 1;
+            }
+            if !matches!(bytes.get(separator), Some(b'=' | b':')) {
+                continue;
+            }
+            let mut val_start = separator + 1;
+            while matches!(bytes.get(val_start), Some(b' ' | b'\t')) {
                 val_start += 1;
+            }
+            // Pretty-printed JSON and quoted configuration values may wrap
+            // after the separator. Never consume a free-form following line.
+            if matches!(bytes.get(val_start), Some(b'\r' | b'\n')) {
+                let next = text[val_start..].trim_start_matches([' ', '\t', '\r', '\n']);
+                if !next.starts_with(['"', '\'']) {
+                    continue;
+                }
+                val_start = text.len() - next.len();
             }
             let quote = text
                 .as_bytes()
@@ -434,6 +459,10 @@ fn scan_inline_kv_spans(text: &str, lower: &str, spans: &mut Vec<SecretSpan>) {
             while val_end < text.len() {
                 let b = text.as_bytes()[val_end];
                 if let Some(q) = quote {
+                    if b == b'\\' && val_end + 1 < text.len() {
+                        val_end += 2;
+                        continue;
+                    }
                     if b == q || b == b'\n' || b == b'\r' {
                         break;
                     }
@@ -449,21 +478,20 @@ fn scan_inline_kv_spans(text: &str, lower: &str, spans: &mut Vec<SecretSpan>) {
                     spans.push(SecretSpan {
                         start: val_start,
                         end: val_end,
-                        kind,
+                        kind: "INLINE_SECRET",
                         label,
                     });
-                } else if min_len == 1 && raw_val.is_empty() && !text[start + pat.len()..].trim_start().starts_with("$$") {
+                } else if min_len == 1 && raw_val.is_empty() && !text[separator + 1..].trim_start().starts_with("$$") {
                     // Legacy bare `password=` with trailing space counts as a detection span over the key marker.
-                    let end = (start + pat.len()).min(text.len());
+                    let end = separator + 1;
                     spans.push(SecretSpan {
                         start,
                         end,
-                        kind,
+                        kind: "INLINE_SECRET",
                         label,
                     });
                 }
             }
-            pos = start + pat.len();
         }
     }
 }
@@ -960,11 +988,35 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_credentials_preserve_unrelated_lines_and_configuration_examples() {
+        let value = ["synthetic", "private", "fixture"].join("-");
+        for input in [
+            format!("Réponse\n{{\"api_key\":\r\n   \"{value}\"}}\nEnd"),
+            format!("client_secret =\n  '{value}'\nEnd"),
+            format!("Authorization: Bearer\t  {value}\nEnd"),
+        ] {
+            let spans = find_secret_spans(&input);
+            assert_eq!(spans.len(), 1);
+            assert!(input[spans[0].start..spans[0].end] == value);
+        }
+        for safe in [
+            "api_key:\nUse the configured value.",
+            "password:\nSet this in the provider settings.",
+            "client_secret =\n  \"$CLIENT_SECRET\"",
+            "{\"password\":\n  \"example\", \"enabled\":true}",
+            "const bearer = getHeader();",
+        ] {
+            assert!(find_secret_spans(safe).is_empty());
+        }
+    }
+
+    #[test]
     fn broadened_secret_scanner_catches_provider_keys_without_false_positives() {
         let google = format!("{}{}", "AIza", "SyDummyKeyForLocalUnitTest_12345");
         let oauth = format!("{}{}", "ya29.", "a0ARrdaM9FakeOAuthToken1234567890");
         let openai = format!("{}{}", "sk-", "proj-abcdefghijklmnopqrstuvwxyz1234");
         let generic_sk = format!("{}{}", "sk-", "testsecret1234567890");
+        let xai = format!("{}{}", "xai-", "A9cde".repeat(12));
         let hf = format!("{}{}", "hf_", "AbCdEfGhIjKlMnOpQrStUvWxYz1234");
         let gl = format!("{}{}", "glpat-", "AbCdEfGhIjKlMnOpQrSt");
         let stripe = format!("{}{}", "whsec_", "1234567890abcdef123456");
@@ -980,6 +1032,7 @@ mod tests {
             oauth.as_str(),
             openai.as_str(),
             generic_sk.as_str(),
+            xai.as_str(),
             hf.as_str(),
             gl.as_str(),
             stripe.as_str(),

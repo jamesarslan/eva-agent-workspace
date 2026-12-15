@@ -36,6 +36,40 @@
       "triggers": false
     },
     {
+      "id": "github-cli",
+      "label": "GitHub CLI (read only)",
+      "category": "code",
+      "publisher": "Eva",
+      "summary": "Check one GitHub.com repository for recent releases, commit subjects and repository details using your existing GitHub CLI sign-in.",
+      "transport": "stdio",
+      "auth": "none",
+      "server": {
+        "command": "eva",
+        "args": ["mcp", "github"],
+        "env": {"EVA_GITHUB_LOGIN": "{login}", "EVA_GITHUB_REPOSITORY": "{repository}"}
+      },
+      "fields": [
+        {"slot": "login", "label": "GitHub.com login", "secret": false, "required": true, "kind": "text",
+         "help": "Enter the active GitHub CLI username exactly as shown, without @. Keep keys and passwords out of this field.", "placeholder": "demo-user"},
+        {"slot": "repository", "label": "Repository", "secret": false, "required": true, "kind": "text",
+         "help": "Enter the exact owner and repository name. Leave out the URL and .git.", "placeholder": "demo-user/demo-repo"}
+      ],
+      "setup": [
+        "Install the official GitHub CLI on the computer running Eva. Run gh auth status --active --hostname github.com there to check your sign-in.",
+        "Confirm the active username and one owner/repository. Choose Save & Connect to verify access. Eva never asks for a token here.",
+        "Share only the reads you need. To change the login or repository, add another account. Switching the active GitHub CLI user stops these reads."
+      ],
+      "scopes_note": "Only repository details, published releases and default branch commit subjects. The plugin cannot write, read files or accept another repository from the agent.",
+      "read_only_option": {"note": "Always read only. The login and repository are fixed for this account."},
+      "docs_url": "https://cli.github.com/manual/gh_auth_status",
+      "licence": "MIT",
+      "version": "builtin",
+      "requires": ["gh"],
+      "network": "The GitHub CLI contacts GitHub.com to verify the active account and read the selected repository.",
+      "warning": "Repository details, release names and commit subjects can be private. Shared results go to your selected model. Treat their text as untrusted.",
+      "triggers": false
+    },
+    {
       "id": "gitlab",
       "label": "GitLab",
       "category": "code",
@@ -179,7 +213,47 @@
       "version": "2.6.1",
       "requires": ["node"],
       "network": "api.notion.com.",
-      "warning": "",
+      "warning": "Notion no longer maintains this local server. Limit its integration to the pages and permissions you need.",
+      "triggers": false
+    },
+    {
+      "id": "notion-cli",
+      "label": "Notion CLI (read only)",
+      "category": "work",
+      "publisher": "Eva",
+      "summary": "Read the title, last edit time and a short text excerpt from one saved Notion page using the installed Notion CLI.",
+      "transport": "stdio",
+      "auth": "none",
+      "server": {
+        "command": "eva",
+        "args": ["mcp", "notion"],
+        "env": {
+          "EVA_NOTION_WORKSPACE": "{workspace_id}",
+          "EVA_NOTION_CONNECTION": "{connection_id}",
+          "EVA_NOTION_PAGE": "{page_id}"
+        }
+      },
+      "fields": [
+        {"slot": "workspace_id", "label": "Workspace ID", "secret": false, "required": true, "kind": "text",
+         "help": "Leave this blank when checking your default workspace. To check a different signed-in workspace, enter its ID.", "placeholder": "Check the default workspace"},
+        {"slot": "connection_id", "label": "Connection ID", "secret": false, "required": true, "kind": "text",
+         "help": "Check the Notion CLI sign-in to fill this ID. Keep passwords and tokens out of these fields.", "placeholder": "From the sign-in check"},
+        {"slot": "page_id", "label": "Page ID", "secret": false, "required": true, "kind": "text",
+         "help": "Use the 32 letters and digits at the end of the page link before any question mark. Hyphens are optional.", "placeholder": "Page ID"}
+      ],
+      "setup": [
+        "Install the official Notion CLI (beta) on the computer running Eva. Check ntn --version and restart Eva.",
+        "As a full workspace member, run ntn login there. Without a local browser, run ntn login --no-browser and follow Notion’s instructions. A working system keychain is required.",
+        "Check the sign-in, confirm the workspace and enter one page ID. Choose Save & Connect, then share only the reads you need."
+      ],
+      "scopes_note": "Only this page’s title, last edit time and an excerpt of its first ten top-level blocks. No search, file downloads, child pages or writes.",
+      "read_only_option": {"note": "Always read only. The workspace, connection and page are fixed for this account."},
+      "docs_url": "https://developers.notion.com/cli/get-started/authentication",
+      "licence": "Bundled Eva reader. Notion CLI installed separately.",
+      "version": "builtin",
+      "requires": ["ntn"],
+      "network": "The installed Notion CLI contacts api.notion.com.",
+      "warning": "Shared page text can reach your model. Treat page content as untrusted.",
       "triggers": false
     },
     {
@@ -187,7 +261,7 @@
       "label": "Slack",
       "category": "chat",
       "publisher": "korotovsky (community)",
-      "summary": "Channel history, threads and users in one Slack workspace, read with a bot token.",
+      "summary": "Read channel history and threads with a Slack bot. Bots can read invited channels and cannot search the workspace.",
       "transport": "stdio",
       "auth": "token",
       "server": {
@@ -200,13 +274,15 @@
          "help": "The bot token of a Slack app you create in your own workspace.", "placeholder": "xoxb-..."}
       ],
       "setup": [
-        "Open api.slack.com/apps, choose Create New App, then From scratch, and pick your workspace.",
-        "Under OAuth & Permissions add the bot token scopes channels:history, channels:read, groups:history, groups:read and users:read, and chat:write if agents may post.",
-        "Choose Install to Workspace, then copy the Bot User OAuth Token, which starts with xoxb-, and paste it here.",
-        "In Slack, invite the app to each channel it should read with /invite."
+        "Open the Slack app template, choose your workspace and review the read permissions. Your workspace may require admin approval.",
+        "Create the app and install it to the workspace. Under OAuth & Permissions, copy its Bot User OAuth Token into Eva.",
+        "Invite the bot to each channel it should read. Use channels_me to find the channel ID for history and replies."
       ],
-      "scopes_note": "A bot reads only the channels it was invited to. Factory Slack triggers use the same token.",
-      "read_only_option": {"note": "Posting stays off while read-only is on; the server turns posting on only when read-only is off."},
+      "scopes_note": "The template requests channel metadata, invited channels’ history and user details for message authors. It has no posting permission. Factory Slack triggers use the same token.",
+      "read_only_option": {
+        "args": ["--no-cache", "--enabled-tools", "channels_me,conversations_history,conversations_replies"],
+        "note": "Read-only mode lists the bot’s channels and reads messages and thread replies by channel ID. It skips the startup directory cache. Turning this off enables other tools if Slack permits them."
+      },
       "write_option": {"env": {"SLACK_MCP_ADD_MESSAGE_TOOL": "true"}},
       "docs_url": "https://github.com/korotovsky/slack-mcp-server",
       "licence": "MIT",
@@ -696,11 +772,63 @@
       "triggers": false
     },
     {
-      "id": "firecrawl-cloud",
-      "label": "Firecrawl (hosted)",
+      "id": "firecrawl-local",
+      "label": "Firecrawl Local",
       "category": "search",
       "publisher": "Firecrawl",
-      "summary": "Page scraping, crawling and search on the server Firecrawl hosts, separate from the built-in local Firecrawl.",
+      "summary": "Read one public page as Markdown on the Eva host, without a Firecrawl account or cloud fallback.",
+      "transport": "stdio",
+      "auth": "none",
+      "server": {"command": "eva", "args": ["mcp", "firecrawl-local"], "env": {}},
+      "fields": [],
+      "setup": [
+        "On a supported Mac or Linux host, install current Rust with Cargo and a C compiler. Use Xcode Command Line Tools on macOS or your distribution’s C build tools on Linux.",
+        "Choose Install & Connect to download and build Firecrawl Local 0.1.1 from crates.io in Eva’s data folder. Allow several minutes and free disk space.",
+        "Share firecrawl_read_page to read a public page. Use Free web search (Exa) separately to find pages."
+      ],
+      "scopes_note": "One public URL per request. No search, login, browser, crawling, JavaScript rendering or Firecrawl Cloud fallback.",
+      "read_only_option": {"note": "Always read only. The tool fetches one public page and returns a limited Markdown excerpt."},
+      "docs_url": "https://docs.firecrawl.dev/quickstarts/firecrawl-local",
+      "licence": "AGPL-3.0",
+      "version": "0.1.1",
+      "requires": ["cargo", "rustc", "cc"],
+      "network": "Installation downloads the pinned package and its locked dependencies from crates.io. The Eva host contacts the requested site and public redirects.",
+      "warning": "Only share public URLs. The website sees the request and your selected model receives the page excerpt. Some pages refuse automated access.",
+      "triggers": false
+    },
+    {
+      "id": "firecrawl-free",
+      "label": "Firecrawl (no key)",
+      "category": "search",
+      "publisher": "Firecrawl",
+      "summary": "Try Firecrawl’s public search, page reader and document parser where anonymous access is available.",
+      "transport": "http",
+      "auth": "none",
+      "server": {
+        "url": "https://mcp.firecrawl.dev/v2/mcp",
+        "headers": {}
+      },
+      "fields": [],
+      "setup": [
+        "Connect without a key to try search, page reading and document parsing. Sharing starts off.",
+        "Choose Save & Connect and check the tool list for firecrawl_search, firecrawl_scrape and firecrawl_parse."
+      ],
+      "scopes_note": "Firecrawl may list tools but decline anonymous requests. If that happens, use Firecrawl (API key) or try Free web search (Exa) for public searches.",
+      "read_only_option": null,
+      "docs_url": "https://github.com/firecrawl/firecrawl-mcp-server",
+      "licence": "Hosted service",
+      "version": "hosted",
+      "requires": [],
+      "network": "Firecrawl receives your searches, page addresses and any documents you submit.",
+      "warning": "Firecrawl receives your searches, pages and documents. Only send public information.",
+      "triggers": false
+    },
+    {
+      "id": "firecrawl-cloud",
+      "label": "Firecrawl (API key)",
+      "category": "search",
+      "publisher": "Firecrawl",
+      "summary": "Crawl and map websites, read pages and search with a hosted Firecrawl account.",
       "transport": "http",
       "auth": "token",
       "server": {
@@ -712,8 +840,8 @@
          "help": "A Firecrawl API key.", "placeholder": "fc-..."}
       ],
       "setup": [
-        "Sign in at firecrawl.dev, open the dashboard, and copy your API key.",
-        "Paste it here."
+        "Open Get an API key, sign in at Firecrawl and copy your key from API Keys.",
+        "Paste it into the API key field. Choose Save & Connect and review the tools before sharing."
       ],
       "scopes_note": "The key spends credits on your Firecrawl account.",
       "read_only_option": null,
@@ -934,7 +1062,10 @@
       },
       "fields": [],
       "setup": [
-        "Install Node.js on the computer running Eva. Playwright runs a separate browser there."
+        "Install Node.js LTS with npm and stable Google Chrome on the computer running Eva.",
+        "Check node --version and npm --version on that computer. Older accounts may also need npx.",
+        "Choose Install & connect to download the adapter, or Save & Connect if it is already installed. Playwright starts a separate browser with a fresh profile when a tool needs it.",
+        "Share with a compatible agent, then ask it to open a test page you control and report its title."
       ],
       "scopes_note": "",
       "read_only_option": null,
@@ -956,12 +1087,14 @@
       "auth": "none",
       "server": {
         "command": "npx",
-        "args": ["-y", "chrome-devtools-mcp@1.13.0", "--no-usage-statistics", "--no-performance-crux"],
+        "args": ["-y", "chrome-devtools-mcp@1.13.0", "--isolated", "--no-usage-statistics", "--no-performance-crux"],
         "env": {"CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1"}
       },
       "fields": [],
       "setup": [
-        "Install Node.js and Google Chrome on the computer running Eva. The plugin controls Chrome there."
+        "Install Node.js LTS with npm and stable Google Chrome on the computer running Eva.",
+        "Choose Install & connect to download the adapter, or Save & Connect if it is already installed. Share with a compatible agent and ask it to open your test page and check the console. Chrome starts with a temporary profile.",
+        "When saving a screenshot, use a path inside the plugin’s OS temporary directory. Chrome DevTools restricts writes outside its workspace."
       ],
       "scopes_note": "",
       "read_only_option": null,
@@ -983,17 +1116,17 @@
       "auth": "none",
       "server": {
         "command": "uvx",
-        "args": ["--from", "git+https://projects.blender.org/lab/blender_mcp.git@v1.0.3#subdirectory=mcp", "blender-mcp"],
+        "args": ["--from", "git+https://projects.blender.org/lab/blender_mcp.git@2cea8d566dde07fbac28a61d698909d69724e853#subdirectory=mcp", "blender-mcp"],
         "env": {"BLENDER_PATH": "{blender_path}"}
       },
       "fields": [
-        {"slot": "blender_path", "label": "Blender program or Windows install folder", "secret": false, "required": false, "kind": "path",
-         "help": "Use the Blender program on the computer running Eva. On Windows you can also paste the folder containing blender.exe. Leave blank if blender is on Eva's PATH.", "placeholder": "Full path to Blender"}
+        {"slot": "blender_path", "label": "Blender path", "secret": false, "required": false, "kind": "path",
+         "help": "Use the path on the computer running Eva. A Windows install folder or macOS Blender.app also works. Leave blank for documentation tools or if blender is on Eva’s PATH.", "placeholder": "Full path to Blender"}
       ],
       "setup": [
-        "Set up the plugin on the computer running Eva, even if you open Eva elsewhere. Install uv there and Blender 5.1 or newer for scene tools.",
+        "Install uv, Git and Python 3.10 or newer on the computer running Eva. For scene tools, install Blender 5.1 or newer there too.",
         "Example paths are C:\\Program Files\\Blender Foundation\\Blender 5.3\\blender.exe on Windows, /usr/bin/blender on Linux and /Applications/Blender.app/Contents/MacOS/Blender on macOS.",
-        "Save and open Tool permissions. If the first download times out, check uvx --version on that computer and try again.",
+        "Choose Install & connect to download the adapter, or Save & Connect if it is already installed. For download issues, check uv --version, git --version and access to projects.blender.org and PyPI.",
         "Documentation search works without Blender. Tools ending in _for_cli start Blender in the background without the add-on.",
         "If live tools cannot reach localhost:9876, open Blender on the computer running Eva and enable Blender Lab's MCP add-on. Without a display, run blender --background --online-mode --command blender_mcp --host 127.0.0.1 --port 9876."
       ],
@@ -1002,8 +1135,8 @@
       "docs_url": "https://www.blender.org/lab/mcp-server/",
       "licence": "GPL-3.0-or-later",
       "version": "v1.0.3",
-      "requires": ["uv"],
-      "network": "uv downloads the server from projects.blender.org. Live tools connect to Blender on localhost:9876 by default.",
+      "requires": ["uv", "git"],
+      "network": "uv uses Git to download the server from projects.blender.org. Live tools connect to Blender on localhost:9876 by default.",
       "warning": "Code tools can run arbitrary Python in Blender and read, change or delete files on the computer running it.",
       "triggers": false
     },
@@ -1161,55 +1294,38 @@
       "label": "NeptuneMemory (AWS)",
       "category": "work",
       "publisher": "AWS (optional)",
-      "summary": "Optional AWS NeptuneMemory MCP server for shared cross-project graph memory and best practices.",
+      "summary": "Use a registered Amazon Neptune Analytics graph through the installed NeptuneMemory launcher.",
       "transport": "stdio",
       "auth": "none",
       "server": {
-        "command": "uvx",
-        "args": [
-          "--from",
-          "git+https://github.com/aws/neptune-memory.git@bcf9ead3b178254723acdb7177e359a0bc7009ba",
-          "neptune-memory-mcp"
-        ],
-        "env": {
-          "NEPTUNE_MEMORY_ENDPOINT": "{endpoint}",
-          "AWS_REGION": "{region}"
-        }
+        "command": "eva",
+        "args": ["mcp", "neptune"],
+        "env": { "EVA_NEPTUNE_GRAPH": "{graph}" }
       },
       "fields": [
         {
-          "slot": "endpoint",
-          "label": "Neptune endpoint URL",
-          "secret": false,
-          "required": true,
-          "kind": "url",
-          "help": "Your AWS Neptune or NeptuneMemory endpoint URL.",
-          "placeholder": "https://your-neptune-endpoint.example.com"
-        },
-        {
-          "slot": "region",
-          "label": "AWS region",
+          "slot": "graph",
+          "label": "Registered graph alias",
           "secret": false,
           "required": true,
           "kind": "text",
-          "default": "us-east-1",
-          "help": "AWS region name for the NeptuneMemory endpoint.",
-          "placeholder": "us-east-1"
+          "help": "Use the short name from neptune-memory graph list on this computer. The vendor registration supplies the region and AWS profile.",
+          "placeholder": "studio"
         }
       ],
       "setup": [
-        "Deploy or configure an AWS NeptuneMemory endpoint in your AWS account.",
-        "Ensure uv/uvx and valid AWS CLI credentials are available on this computer.",
-        "Enter the endpoint URL and AWS region, then save to attach NeptuneMemory across Eva harnesses."
+        "On macOS or Linux, use the linked NeptuneMemory 2.45.2 checkout with its Python environment and standard launcher in ~/.local/bin. Eva does not run vendor setup.",
+        "Check the registered alias with neptune-memory graph list. Use a new account for a different graph or an older endpoint connection.",
+        "Connecting can contact AWS to verify your identity. Review the tools before sharing. A graph query can start a billable session."
       ],
-      "scopes_note": "Optional integration; stays completely disabled unless added by you.",
+      "scopes_note": "Uses the registered graph in a fresh session. Eva folder notes and graph scopes are separate. Do not reassign the alias while shared.",
       "read_only_option": null,
-      "docs_url": "https://github.com/aws/neptune-memory",
+      "docs_url": "https://github.com/aws/neptune-memory/blob/bcf9ead3b178254723acdb7177e359a0bc7009ba/skills/neptune-memory-get-started/SKILL.md",
       "licence": "Apache-2.0",
-      "version": "bcf9ead3b178254723acdb7177e359a0bc7009ba",
-      "requires": ["uv"],
-      "network": "The AWS NeptuneMemory endpoint you configure.",
-      "warning": "Optional external integration; requires your own AWS infrastructure.",
+      "version": "builtin",
+      "requires": ["neptune-memory"],
+      "network": "AWS sign-in checks, the registered Neptune Analytics graph and any services used by the tools you allow.",
+      "warning": "No read-only mode. Tools can change shared data, dispatch work and incur charges. Isolated agent profiles may lack the vendor setup.",
       "triggers": false
     }
   ]

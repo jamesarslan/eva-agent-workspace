@@ -306,12 +306,14 @@ pub enum TemplateError {
     Io(String),
     NotFound(String),
     MissingBlanks(Vec<String>),
+    PreviewTooLarge,
 }
 
 impl fmt::Display for TemplateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(msg) => f.write_str(msg),
+            Self::PreviewTooLarge => f.write_str("Shorten the answers to fit a 2 MiB preview."),
             Self::NotFound(id) => write!(
                 f,
                 "No template with id '{id}'. Run `eva templates list` to see available templates."

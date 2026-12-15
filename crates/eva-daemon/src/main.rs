@@ -16,6 +16,7 @@ mod agent_profiles;
 mod approvals_exec;
 mod artifacts_api;
 mod auth_limit;
+mod channels;
 mod chat_route;
 mod config;
 mod connectors;
@@ -322,6 +323,7 @@ fn serve_app_asset(st: &AppState, headers: &HeaderMap, path: &str) -> Response {
         (header::CONTENT_TYPE, item.content_type),
         (header::CONTENT_SECURITY_POLICY, eva_web::CSP),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
         (header::CACHE_CONTROL, cache),
     ];
     if is_html {
@@ -356,6 +358,7 @@ async fn api_health(State(st): State<AppState>) -> Json<Value> {
         "cf_access_enforced": !st.cfg.server.cf_access_allowed_emails.is_empty(),
         "bearer_auth_enforced": bearer_enforced,
         "features": health_features(st.local_socket, &st.cfg),
+        "provider_presets": local::provider_presets(),
         "templates": true,
         "sessions": true,
         "custom_mcp": true,
@@ -366,6 +369,16 @@ async fn api_health(State(st): State<AppState>) -> Json<Value> {
     });
     if !bearer_enforced {
         body["sign_in"] = json!("not set up");
+    } else if st.cfg.server.bind.starts_with("127.0.0.1:")
+        && std::env::var_os("EVA_TRIAL").is_some_and(|v| v == "1")
+    {
+        body["trial"] = json!(true);
+        // A public marker for the file picker. It never authenticates a request.
+        if let Ok(id) = std::env::var("EVA_TRIAL_FILE_ID") {
+            if id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
+                body["trial_file_id"] = json!(id);
+            }
+        }
     }
     Json(body)
 }
@@ -397,6 +410,7 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("machines");
     f.push("models");
     f.push("templates");
+    f.push("personal_templates");
     f.push("sessions");
     f.push("custom_mcp");
     f.push("makers");
@@ -416,6 +430,19 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("terminal");
     f.push("mcp_server");
     f.push("plugin_crud");
+    f.push("plugin_sharing_batch");
+    f.push("first_plugin_setup");
+    f.push("chat_plugin_scope");
+    f.push("chat_channels");
+    f.push("vendor_chat_plugins");
+    f.push("memory_consolidation");
+    f.push("paired_project_memory");
+    f.push("openrouter_models");
+    f.push("plugin_project_access");
+    f.push("desktop_review");
+    f.push("omp_work_plugins");
+    #[cfg(unix)]
+    f.push("pi_chat_signin");
     f.push("session_tool_allows");
     f.push("work_sessions");
     f.push("model_connections");
@@ -424,6 +451,7 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("freehand_connection_switch");
     f.push("freehand_callback_relay");
     f.push("proofs");
+    f.push("offline_checks");
     f
 }
 
@@ -660,7 +688,7 @@ fn parse_chat_turn_overrides(
                 return Err((
                     StatusCode::BAD_REQUEST,
                     Json(json!({
-                        "error": format!("Unknown chat_engine `{raw}` (expected harness|freehand|omp|claude|codex|agy|classic)")
+                        "error": format!("Unknown chat_engine `{raw}` (expected harness|freehand|omp|pi|claude|codex|agy|classic)")
                     })),
                 )
                     .into_response());
@@ -802,6 +830,9 @@ async fn api_chat_dot(
     Path(dot_id): Path<String>,
     Json(body): Json<ChatInput>,
 ) -> impl IntoResponse {
+    if headers.contains_key("x-eva-local-desktop") {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"Desktop review needs a live chat stream.", "code":"local_desktop"}))).into_response();
+    }
     let actor = match check_cf_access(&st.cfg, &headers) {
         Ok(a) => a,
         Err(e) => return e.into_response(),
@@ -824,6 +855,7 @@ async fn api_chat_dot(
         .secrets_vault
         .obfuscate_if_enabled(&st.db, &user_text)
         .text;
+    let chat_engine = chat_engine.or_else(|| routed.is_none().then(|| st.cfg.chat_engine_for(&dot_id)));
     let route = match chat_route::prepare(&st, &headers, routed.is_some(), body.route, chat_engine, latest_message_id).await {
         Ok(route) => route,
         Err(resp) => return resp,
@@ -832,6 +864,7 @@ async fn api_chat_dot(
     let db = st.db.clone();
     let tid = body.thread_id.clone();
     let turn_opts = agent::TurnRunOptions {
+        desktop: None,
         latest_message_id,
         route,
         chat_engine,
@@ -874,7 +907,7 @@ async fn api_chat_dot(
         Err(e) if e == db::CHAT_CHANGED => {
             (StatusCode::CONFLICT, Json(json!({ "code": "chat_changed", "error": e }))).into_response()
         }
-        Err(e) if e == chat_route::REVIEW || e == chat_route::TOO_LONG => {
+        Err(e) if e == chat_route::REVIEW || e == chat_route::TOO_LONG || e == chat_route::PLUGIN_REVIEW => {
             (StatusCode::CONFLICT, Json(json!({ "code": "chat_route", "error": e }))).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -951,6 +984,8 @@ fn flush_filtered_delta(
 async fn api_chat_dot_stream(
     State(st): State<AppState>,
     routed: Option<axum::Extension<chat_route::Endpoint>>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: HeaderMap,
     Path(dot_id): Path<String>,
     Json(body): Json<ChatInput>,
@@ -977,16 +1012,30 @@ async fn api_chat_dot_stream(
         .secrets_vault
         .obfuscate_if_enabled(&st.db, &user_text)
         .text;
+    let chat_engine = chat_engine.or_else(|| routed.is_none().then(|| st.cfg.chat_engine_for(&dot_id)));
+    let (tx, rx) = mpsc::unbounded_channel::<Event>();
+    let desktop = if headers.contains_key("x-eva-local-desktop") {
+        let guarded = routed.is_some() && query.is_none() && dot_id == "eva"
+            && chat_engine == Some(config::ChatEngine::Harness) && chat_mode.as_deref() == Some("chat")
+            && latest_message_id.is_some() && body.route.is_some();
+        match local::plugin_desktop::chat::open(&st.db, &headers, peer.map(|p| p.0.0), guarded, &body.thread_id, &tx).await {
+            Ok(turn) => Some(turn),
+            Err(resp) => return resp,
+        }
+    } else { None };
     let route = match chat_route::prepare(&st, &headers, routed.is_some(), body.route, chat_engine, latest_message_id).await {
         Ok(route) => route,
         Err(resp) => return resp,
     };
-    let (tx, rx) = mpsc::unbounded_channel::<Event>();
+    if desktop.is_some() && route.as_ref().and_then(chat_route::Route::profile).is_none() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"Choose a saved model account for this request.", "code":"local_desktop"}))).into_response();
+    }
     let cfg = Arc::clone(&st.cfg);
     let db = st.db.clone();
     let tid = body.thread_id;
     let questions = Arc::clone(&st.questions);
     let turn_opts = agent::TurnRunOptions {
+        desktop,
         latest_message_id,
         route,
         chat_engine,
@@ -1100,7 +1149,7 @@ async fn api_chat_dot_stream(
                 sse_event("reply", &payload)
             }
             Err(e) if e == db::CHAT_CHANGED => sse_event("error", &json!({ "code": "chat_changed", "error": e })),
-            Err(e) if e == chat_route::REVIEW || e == chat_route::TOO_LONG => sse_event("error", &json!({ "code": "chat_route", "error": e })),
+            Err(e) if e == chat_route::REVIEW || e == chat_route::TOO_LONG || e == chat_route::PLUGIN_REVIEW => sse_event("error", &json!({ "code": "chat_route", "error": e })),
             Err(e) => sse_event("error", &json!({ "error": e })),
         };
         let _ = tx.send(terminal);
@@ -1270,7 +1319,7 @@ async fn api_patch_memory(
     };
     match st.db.patch_core_state(&body.key, &body.value, &body.category) {
         Ok(()) => {
-            st.db.append_audit(&actor, "patch_memory", &format!("{}={}", body.key, body.value));
+            st.db.append_audit(&actor, "patch_memory", "Saved a core note");
             Json(json!({ "ok": true, "core_yaml": st.db.render_core_memory_yaml() })).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -1834,6 +1883,12 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    // A package version check must not open settings, create a database,
+    // bind a port or start background work.
+    if matches!(args.as_slice(), [flag] if matches!(flag.as_str(), "--version" | "-V")) {
+        println!("eva-d {VERSION}");
+        return;
+    }
     if let Some(dir) = home_override {
         config::set_home_override(dir);
     }
@@ -1941,9 +1996,7 @@ async fn main() {
     // 2. Connector registry: cached background health probe of omp's MCP servers (no model calls).
     connectors::spawn(Arc::clone(&cfg), db.clone());
 
-    // 3. Background Telegram Bot + Daily Morning Brief + Vertex ADC Expiry Watchdog
-    telegram::spawn_telegram_and_routines(Arc::clone(&cfg), db.clone());
-    // Routines (v0.9.1 runner): Workbench watcher (the read-only Sentinel poll), Vertex watchdog,
+    // 3. Routines (v0.9.1 runner): Workbench watcher (the read-only Sentinel poll), Vertex watchdog,
     // morning brief, and custom routines. Each run is recorded; overlaps are skipped; failures produce one notice.
     routines::spawn(Arc::clone(&cfg), db.clone(), interrupted_runs, interrupted_custom_runs);
 
@@ -2009,7 +2062,10 @@ async fn main() {
             }
         });
     }
-    let app = build_router(state);
+    // Reuse the configured bot listener for opt-in project chats.
+    let hub = channels::Hub::start_host(state.clone());
+    telegram::spawn_telegram_and_routines(Arc::clone(&cfg), state.db.clone(), hub.clone());
+    let app = build_router_with_channels(state, hub);
 
     let listener = tokio::net::TcpListener::bind(&cfg.server.bind)
         .await
@@ -2088,7 +2144,13 @@ fn model_order_hook(cfg: Arc<EvaConfig>, cache: Arc<RwLock<CachedSystemHealth>>)
     })
 }
 
+#[cfg(test)]
 fn build_router(state: AppState) -> Router {
+    // Router tests never start a poller or open a webhook port.
+    build_router_with_channels(state.clone(), channels::Hub::for_routes(state))
+}
+
+fn build_router_with_channels(state: AppState, hub: channels::Hub) -> Router {
     let ws_manager = state.work_sessions.clone().unwrap_or_else(|| {
         Arc::new(work_sessions::WorkSessionManager::new(
             Arc::clone(&state.cfg),
@@ -2142,6 +2204,7 @@ fn build_router(state: AppState) -> Router {
             Some(model_order_hook(Arc::clone(&state.cfg), Arc::clone(&state.health_cache))),
         ))
         .merge(local::routes_with_db(Arc::clone(&state.cfg), state.db.clone()))
+        .merge(factories_api::routes(Arc::clone(&state.cfg), state.db.clone(), hub.batches.clone()))
         .merge(memory::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(secrets::routes(
             state.db.clone(),
@@ -2163,8 +2226,9 @@ fn build_router(state: AppState) -> Router {
             Arc::clone(&state.cfg),
             state.db.clone(),
             normalize_bearer(state.api_bearer.as_deref()).is_some(),
+            Arc::clone(&ws_manager),
         ))
-        .merge(templates_api::routes(Arc::clone(&state.cfg)))
+        .merge(templates_api::routes(Arc::clone(&state.cfg), &state.db))
         .merge(mcp_api::routes(Arc::clone(&state.cfg), state.db.data_dir()))
         .merge(makers_api::routes(Arc::clone(&state.cfg), state.db.data_dir()))
         .merge(projects_api::routes(Arc::clone(&state.cfg), state.db.clone()))
@@ -2177,6 +2241,7 @@ fn build_router(state: AppState) -> Router {
                 .delete(phone_pair::api_cancel),
         )
         .route("/api/local/phone/addresses", delete(phone_pair::api_forget))
+        .merge(hub.router())
         // only the static sign-in shell/assets, /api/health, the phone's one-time code claim,
         // and the ticket-authenticated Web Terminal socket below stay outside `require_api_bearer`.
         .route_layer(middleware::from_fn_with_state(state.clone(), require_api_bearer))
@@ -2330,6 +2395,8 @@ mod tests {
             turn_outcome: None,
             route_engine: None,
             route_profile: None,
+            route_plugins: None,
+            route_plugins_reset: false,
             sender: "assistant".into(),
             model_used: "vertex/gemini-4-hydrogen".into(),
             content: "pong".into(),
@@ -2665,7 +2732,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    fn offline_state(dir: &std::path::Path) -> AppState {
+    pub(super) fn offline_state(dir: &std::path::Path) -> AppState {
         let mut cfg = EvaConfig::default();
         cfg.models.tier1_vertex_adc.enabled = false;
         cfg.models.tier3_codex_wrapper.enabled = false;
@@ -3781,7 +3848,7 @@ mod tests {
         format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
     }
 
-    fn make_openai_lane(id: &str, label: &str, base_url: &str, model: &str, read_only: bool) -> config::LaneConfig {
+    pub(super) fn make_openai_lane(id: &str, label: &str, base_url: &str, model: &str, read_only: bool) -> config::LaneConfig {
         config::LaneConfig {
             id: id.into(),
             label: label.into(),
@@ -8023,7 +8090,7 @@ for raw in sys.stdin:
         assert!(!line.contains("Eva Runtime"));
     }
 
-    async fn spawn_scripted_openai_server<F>(handler: F) -> (String, Arc<std::sync::Mutex<Vec<Value>>>)
+    pub(super) async fn spawn_scripted_openai_server<F>(handler: F) -> (String, Arc<std::sync::Mutex<Vec<Value>>>)
     where
         F: Fn(&str, usize, Option<&Value>) -> (StatusCode, &'static str, String) + Send + Sync + 'static,
     {

@@ -54,49 +54,50 @@
     </nav>
     <article class="article">
       <section id="install">
-        <div class="eyebrow"><i></i> Setup guide &nbsp;/&nbsp; v0.20.1</div>
+        <div class="eyebrow"><i></i> Setup guide &nbsp;/&nbsp; v0.21.0</div>
         <h1>Install Eva</h1>
-        <p class="lead">Start on the computer that holds your code. Choose a method below, then try the demo. Already set up? <a href="#sign-ins">Choose who answers in Chat</a>.</p>
+        <p class="lead">Start on the computer that holds your code. Already set up? <a href="#sign-ins">Choose who answers in Chat</a>.</p>
+        <p>Want to try Eva first? After verifying and unpacking a native download, run <code>./bin/eva try</code> on macOS or Linux, or <code>.\bin\eva.exe try</code> in PowerShell. Follow the <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/setup-and-service.md#try-eva-without-installing-it">trial sign-in steps</a>. Use a practice folder. The trial keeps its own data and installs no service.</p>
         <div class="methods">
           <details name="platform" id="macos">
             <summary>macOS <span>Apple silicon or Intel</span></summary>
-            <p>Check <strong>About This Mac</strong>. Save the archive for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.20.1/eva-0.20.1-macos-aarch64.tar.gz">Apple silicon</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.20.1/eva-0.20.1-macos-x86_64.tar.gz">Intel Mac</a> in an empty folder. Open a terminal there as a regular user.</p>
-            <pre class="copyable"><code>shasum -a 256 eva-0.20.1-macos-*.tar.gz</code></pre>
-            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.20.1/SHA256SUMS">SHA256SUMS</a>. Only continue if they match. The binaries are unsigned. The installer clears the quarantine mark on the copies it installs.</p>
-            <pre class="copyable"><code>tar -xzf eva-0.20.1-macos-*.tar.gz
-cd eva-0.20.1-macos-*/
+            <p>Check <strong>About This Mac</strong>. Save the archive for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.21.0/eva-0.21.0-macos-aarch64.tar.gz">Apple silicon</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.21.0/eva-0.21.0-macos-x86_64.tar.gz">Intel Mac</a> in an empty folder. Open a terminal there as a regular user.</p>
+            <pre class="copyable"><code>shasum -a 256 eva-0.21.0-macos-*.tar.gz</code></pre>
+            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.21.0/SHA256SUMS">SHA256SUMS</a>. Only continue if they match. The binaries are unsigned. The installer clears the quarantine mark on the copies it installs.</p>
+            <pre class="copyable"><code>tar -xzf eva-0.21.0-macos-*.tar.gz
+cd eva-0.21.0-macos-*/
 ./install.sh</code></pre>
             <a class="more" href="#setup">Start the service →</a>
           </details>
           <details name="platform" id="linux">
             <summary>Linux <span>x86_64 or ARM64</span></summary>
-            <p>Run <code>uname -m</code>. Save the archive for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.20.1/eva-0.20.1-linux-x86_64.tar.gz">x86_64</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.20.1/eva-0.20.1-linux-aarch64.tar.gz">aarch64</a> in an empty folder. Open a terminal there as a regular user.</p>
-            <pre class="copyable"><code>sha256sum eva-0.20.1-linux-*.tar.gz</code></pre>
-            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.20.1/SHA256SUMS">SHA256SUMS</a>. These builds are unsigned. Only continue if the hashes match.</p>
-            <pre class="copyable"><code>tar -xzf eva-0.20.1-linux-*.tar.gz
-cd eva-0.20.1-linux-*/
+            <p>Run <code>uname -m</code>. Save the archive for <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.21.0/eva-0.21.0-linux-x86_64.tar.gz">x86_64</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.21.0/eva-0.21.0-linux-aarch64.tar.gz">aarch64</a> in an empty folder. Open a terminal there as a regular user.</p>
+            <pre class="copyable"><code>sha256sum eva-0.21.0-linux-*.tar.gz</code></pre>
+            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.21.0/SHA256SUMS">SHA256SUMS</a>. These builds are unsigned. Only continue if the hashes match.</p>
+            <pre class="copyable"><code>tar -xzf eva-0.21.0-linux-*.tar.gz
+cd eva-0.21.0-linux-*/
 ./install.sh</code></pre>
             <a class="more" href="#setup">Start the service →</a>
           </details>
           <details name="platform" id="windows">
             <summary>Windows <span>x64 · PowerShell</span></summary>
-            <p>Save the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.20.1/eva-0.20.1-windows-x86_64.zip">Windows x64 ZIP</a> in an empty folder. Open PowerShell there as a regular user.</p>
-            <pre class="copyable"><code>(Get-FileHash .\eva-0.20.1-windows-x86_64.zip -Algorithm SHA256).Hash</code></pre>
-            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.20.1/SHA256SUMS">SHA256SUMS</a>, ignoring uppercase and lowercase. These builds are unsigned. Only continue if the hashes match.</p>
-            <pre class="copyable"><code>Expand-Archive .\eva-0.20.1-windows-x86_64.zip .
-Set-Location .\eva-0.20.1-windows-x86_64
+            <p>Save the <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.21.0/eva-0.21.0-windows-x86_64.zip">Windows x64 ZIP</a> in an empty folder. Open PowerShell there as a regular user.</p>
+            <pre class="copyable"><code>(Get-FileHash .\eva-0.21.0-windows-x86_64.zip -Algorithm SHA256).Hash</code></pre>
+            <p>Compare the hash with your filename in <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.21.0/SHA256SUMS">SHA256SUMS</a>, ignoring uppercase and lowercase. These builds are unsigned. Only continue if the hashes match.</p>
+            <pre class="copyable"><code>Expand-Archive .\eva-0.21.0-windows-x86_64.zip .
+Set-Location .\eva-0.21.0-windows-x86_64
 .\install.ps1 -DryRun</code></pre>
             <p>Check where Eva will go, then install it for your Windows account.</p>
             <pre class="copyable"><code>.\install.ps1</code></pre>
             <p>Use the exact setup command if the installer prints one. For the default folder, this works immediately without changing PATH.</p>
             <pre class="copyable"><code>&amp; "$env:LOCALAPPDATA\Programs\Eva\eva.exe" setup</code></pre>
-            <p>Choose <strong>Safe</strong> and follow the startup and sign-in instructions. If Task Scheduler denies access, follow the <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/first-steps.md#3-start-the-daemon">manual startup steps</a>. Keep the first window open and use a second for other commands. For a desktop launcher, run <code>eva shortcut</code> using the same executable.</p>
+            <p>Choose <strong>Safe</strong> and follow the startup and sign-in instructions. If Task Scheduler denies access, follow the <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/first-steps.md#3-start-the-daemon">manual startup steps</a>. Keep the first window open and use a second for other commands. For a desktop launcher, run <code>eva shortcut</code> using the same executable.</p>
             <a class="more" href="#starters">After sign-in →</a>
           </details>
           <details name="platform" id="docker">
             <summary>Docker <span>Linux AMD64 or ARM64</span></summary>
-            <p>Use a separate workspace with a persistent data volume. This container has its own files. To use your host’s projects and tools, read about <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/hosting.md#use-the-tools-already-installed-on-the-server-server-mode">server mode</a> first.</p>
-            <pre class="copyable"><code>docker run -d --name eva -p 127.0.0.1:4310:4310 -v eva-data:/data ghcr.io/jamesarslan/eva-agent-workspace:0.20.1</code></pre>
+            <p>Use a separate workspace with a persistent data volume. This container has its own files. To use your host’s projects and tools, read about <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/hosting.md#use-the-tools-already-installed-on-the-server-server-mode">server mode</a> first.</p>
+            <pre class="copyable"><code>docker run -d --name eva -p 127.0.0.1:4310:4310 -v eva-data:/data ghcr.io/jamesarslan/eva-agent-workspace:0.21.0</code></pre>
             <p>Once the container starts, request a one-time sign-in code.</p>
             <pre class="copyable"><code>docker exec -it eva eva connect</code></pre>
             <p>Open <code>http://127.0.0.1:4310</code> on this computer and paste the code. The service is already running. For later commands, replace <code>eva</code> with <code>docker exec -it eva eva</code>.</p>
@@ -104,15 +105,15 @@ Set-Location .\eva-0.20.1-windows-x86_64
           </details>
           <details name="platform" id="source">
             <summary>From source <span>Git and stable Rust</span></summary>
-            <p>Build the release from Git. Omit <code>--branch v0.20.1</code> to try the latest development branch.</p>
-            <pre class="copyable"><code>git clone --depth 1 --branch v0.20.1 https://github.com/jamesarslan/eva-agent-workspace.git
+            <p>Build the release from Git. Omit <code>--branch v0.21.0</code> to try the latest development branch.</p>
+            <pre class="copyable"><code>git clone --depth 1 --branch v0.21.0 https://github.com/jamesarslan/eva-agent-workspace.git
 cd eva-agent-workspace
 cargo build --workspace --locked</code></pre>
             <p>For the commands below, use <code>./target/debug/eva</code> in place of <code>eva</code> or add the build folder to your PATH.</p>
             <a class="more" href="#setup">Start the service →</a>
           </details>
         </div>
-        <p class="subtle">The native installers check the included file hashes and install in your personal bin folder. <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.20.1">All downloads ↗</a></p>
+        <p class="subtle">The native installers check the included file hashes and install in your personal bin folder. <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.21.0">All downloads ↗</a></p>
       </section>
       <section id="setup">
         <h2>Start the service</h2>
@@ -124,57 +125,59 @@ eva service status</code></pre>
         <p>If it’s stopped, run <code>eva service start</code>. Open Eva, then copy your sign-in token and paste it into the local Eva sign-in screen.</p>
         <pre class="copyable"><code>eva open
 eva setup token --copy</code></pre>
-        <p>Need help? Try <code>eva doctor</code> or see <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/setup-and-service.md">setup and service</a>.</p>
+        <p>Need help? Try <code>eva doctor</code> or see <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/setup-and-service.md">setup and service</a>.</p>
       </section>
       <section id="starters">
         <div class="eyebrow"><i></i> First steps</div>
         <h2>Settings and starter templates</h2>
-        <p>Open <strong>Settings guide</strong> in First steps or Settings, or type either request in Chat. Review the proposed start page, then apply the change or close the guide.</p>
+        <p>In <strong>First steps</strong>, choose <strong>Run offline checks</strong> to test file edits and folder memory with temporary files. No provider account is needed.</p>
+        <p>To change your start page, open <strong>Settings guide</strong> or type either request in Chat. Review the change before applying it.</p>
         <pre class="copyable request"><code>/settings Open Today first</code></pre>
         <pre class="copyable request"><code lang="sv">/inställningar Öppna Idag först</code></pre>
-        <p>The guide works in your browser without a model. Permissions stay the same. <a href="../#settings">Try the sample</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/guide.md">see more settings</a>.</p>
+        <p>The guide works in your browser without a model. Permissions stay the same. <a href="../#settings">Try the sample</a> or <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/guide.md">see more settings</a>.</p>
         <h3>Choose a starting prompt</h3>
         <p>In <strong>Templates</strong>, try one of these prompts. Each asks for a reply in the language you use. Follow a link to read the full prompt.</p>
         <ul>
-          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/crates/eva-templates/templates/project-first-check.toml">Find a first check</a> for a project, including the folder, tools and expected result.</li>
-          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/crates/eva-templates/templates/compare-evidence.toml">Compare two sources</a> and identify what could explain conflicting results.</li>
-          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/crates/eva-templates/templates/cleanup-review.toml">Review cleanup candidates</a> to see what depends on each file and what to keep.</li>
-          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/crates/eva-templates/templates/draft-skill.toml">Draft a skill</a> from two examples of the same task.</li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/crates/eva-templates/templates/project-first-check.toml">Find a first check</a> for a project, including the folder, tools and expected result.</li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/crates/eva-templates/templates/compare-evidence.toml">Compare two sources</a> and identify what could explain conflicting results.</li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/crates/eva-templates/templates/cleanup-review.toml">Review cleanup candidates</a> to see what depends on each file and what to keep.</li>
+          <li><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/crates/eva-templates/templates/draft-skill.toml">Draft a skill</a> from two examples of the same task.</li>
         </ul>
         <p>For a preview in a terminal, use <code>--print</code>. This fills in the prompt without starting a task.</p>
         <pre class="copyable"><code>eva templates use project-first-check --set 'goal=Find the smallest local test' --print</code></pre>
-        <p>Remove private details and review the tool’s permissions before sending a prompt. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/templates.md#a-first-run-in-english-or-swedish">Follow a first run in English or Swedish →</a></p>
+        <p>Remove private details and review the tool’s permissions before sending a prompt. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/templates.md#a-first-run-in-english-or-swedish">Follow a first run in English or Swedish →</a></p>
       </section>
       <section id="watch">
         <h2>Try Watch factory</h2>
         <p>Type <code>/watch-factory</code> in Chat and choose <strong>Demo</strong>. Follow the date bug from a tester’s report to a human decision. The sample exchanges go to fictional agents.</p>
-        <p>Once you have sessions, switch to <strong>Live</strong> and pick a project. Select a desk to follow a session. Open Work to answer questions and review approvals. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/web.md#watch-factory">See what Live can show</a>.</p>
+        <p>Once you have sessions, switch to <strong>Live</strong> and pick a project. Select a desk to follow a session. Open Work to answer questions and review approvals. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/web.md#watch-factory">See what Live can show</a>.</p>
       </section>
       <section id="sign-ins">
         <h2>Connect models and sign-ins</h2>
-        <p>Install a <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/first-steps.md#6-pick-who-answers">supported agent</a> on the computer running Eva, or add a shared OpenRouter or OpenAI-compatible key in <strong>Models</strong> so all installed agents can use one default model. You can also manage local inference engines in <strong>Models → Local Models &amp; Engines</strong> or relay OAuth callback URLs from a browser when signing in remotely.</p>
-        <ol>
-          <li>Open <strong>Models → Routing &amp; Accounts → + Add account or provider</strong>. Choose a shared API key (usable across coding agents) or sign in to Codex, Claude Code, OMP or FreeHand.</li>
-          <li>For a separate CLI sign-in on another computer, paste the OAuth redirect callback link into Eva’s callback relay or finish with the provider. Pasted API keys in Chat, Work or Memory are automatically vaulted in memory.</li>
-          <li>Open <strong>Chat → New chat</strong>, pick a mode and model below your draft, and send a question.</li>
-        </ol>
+        <p>If your agent already works on this computer, choose <strong>Agent default</strong>. Otherwise open <strong>Models → Add account</strong>.</p>
+        <ul>
+          <li><strong>Subscription.</strong> For an eligible ChatGPT account, choose Codex or OMP for Chat and Work, or Pi for Chat only. Sign in separately for each agent. From another device, use <strong>Device code</strong> with Codex or Pi.</li>
+          <li><strong>API.</strong> Pick OpenRouter or a compatible provider, name the account and choose a model. API usage can cost extra. Use <strong>Add model</strong> on an eligible saved account to reuse its connection and billing.</li>
+          <li><strong>Local.</strong> Set up an engine in <strong>Models → Local Models &amp; Engines</strong> or connect a local server.</li>
+        </ul>
+        <p>Keep keys out of messages. In <strong>Chat → New chat</strong>, check the agent and account below your draft, then try this question.</p>
         <pre class="copyable"><code>I pick Friday, but after a refresh I see Thursday. What would you check first?</code></pre>
         <h3>Review a switch</h3>
         <p>After the reply, try “Could the time zone explain this?” Choose another agent or account, then <strong>Review switch</strong>. Check the name. If you choose <strong>Share and send</strong>, the new agent can read earlier questions and replies. The provider may count them toward usage.</p>
-        <p><strong>Cancel</strong> keeps your draft. Choose <strong>New chat</strong> to leave the earlier messages behind. <a href="../#chat">Try the sample switch</a> or see <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/agent-sign-ins.md">setup and limits for each agent</a>.</p>
+        <p><strong>Cancel</strong> keeps your draft. Choose <strong>New chat</strong> to leave the earlier messages behind. <a href="../#chat">Try the sample switch</a> or see <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/agent-sign-ins.md">setup and limits for each agent</a>.</p>
       </section>
       <section id="work">
         <h2>Start a Work session</h2>
-        <p>Work starts a separate conversation inside a project’s folder boundary sandbox by default, keeping files outside the workspace behind a prompt. Cloud tools may send project context to their providers. Review the <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/safety.md">safety settings</a> first.</p>
+        <p>Work runs a separate conversation in a project folder. Cloud agents may send project context to providers. Review <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/safety.md">safety settings</a> first. The optional Linux and macOS project sandbox starts off.</p>
         <ol>
-          <li>In <strong>Work</strong> or <strong>Chat</strong>, add a local folder or browse a connected SSH computer. Optionally enable workspace memory in <strong>Settings → Memory &amp; Best Practices</strong>.</li>
-          <li>Open <strong>Work → Start session</strong>. Choose your project, agent, preset or shared provider, and trust level.</li>
-          <li>Review requests in Work or <strong>Watch</strong>. If the agent asks to read outside the workspace folder, choose <strong>Approve once</strong>, <strong>Allow for session</strong> or <strong>Skip</strong>. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/work.md">Work controls and permissions</a>.</li>
+          <li>Add a project folder on the computer running Eva. For optional <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/memory.md">folder notes</a>, open <strong>Settings → Memory &amp; Best Practices</strong>.</li>
+          <li>In <strong>Work</strong>, use the arrow beside <strong>Start</strong> to choose the agent, model, account and access. Start with <strong>Ask for everything</strong> when available.</li>
+          <li>Open requests in Work. Choose <strong>Approve once</strong> or <strong>Skip</strong>. When offered, <strong>Allow for this session</strong> covers the scope shown on the request. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/work.md#approvals-and-questions">Review the limits</a>.</li>
         </ol>
         <pre class="copyable"><code>Find one test for a user-facing feature. Give me the file path, what it checks and the command to run it. Leave all files unchanged.</code></pre>
         <p>Use the session preview in Work to check tasks, live approvals and file previews. A session keeps its account. To use another one, start a new session. <a href="#today">Find requests in Today →</a></p>
-        <h3>Using a shared API connection or studio Build?</h3>
-        <p>A shared <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.20.1/docs/model-connections.md">OpenRouter or API connection</a> works across Chat, Work and <strong>Build</strong>’s 4-step studio. Review a Chat draft in Work before sending when handing off a task.</p>
+        <h3>Moving a draft from Chat?</h3>
+        <p>Choose <strong>Review in Work</strong> when offered. Check the project and account before sending. Chat history and approvals stay in Chat. Eva Native and OMP can use the same <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/model-connections.md">API connection</a> in both places.</p>
         <p>Named FreeHand sessions require Turbo and <strong>Experienced engineer</strong>. FreeHand can run commands without asking.</p>
       </section>
       <section id="checks">
@@ -187,24 +190,24 @@ eva setup token --copy</code></pre>
         <pre class="copyable"><code>eva factory show demo-repo --explain
 eva factory run demo-repo "Keep Friday selected after reload" --dry-run</code></pre>
         <p>Verify the folder, worker and checks. Remove <code>--dry-run</code> only when you want to start. Review the diff and test output. If you enabled proof checking in Build, open the <strong>Proof ledger</strong> to see what the checks covered.</p>
-        <p><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/recipes.md#turn-a-bug-report-into-a-regression-test">Turn a bug report into a regression test →</a></p>
+        <p><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/recipes.md#turn-a-bug-report-into-a-regression-test">Turn a bug report into a regression test →</a></p>
       </section>
       <section id="routines">
         <h2>Set up a routine</h2>
-        <p>With a <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/first-steps.md#6-pick-who-answers">model configured</a>, open <strong>Routines</strong> to schedule a read-only request. Or try this command to draft a note after a Workbench run fails or is blocked on this computer.</p>
+        <p>With a <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/first-steps.md#6-pick-who-answers">model configured</a>, open <strong>Routines</strong> to schedule a read-only request. Or try this command to draft a note after a Workbench run fails or is blocked on this computer.</p>
         <pre class="copyable"><code>eva routines add "When a run fails, summarize the task and suggest one next step"</code></pre>
-        <p>Review the request and trigger before saving. Routines can’t edit files or run shell commands. Find the full answer in Chat or see <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/routines.md">other triggers and limits</a>.</p>
+        <p>Review the request and trigger before saving. Routines can’t edit files or run shell commands. Find the full answer in Chat or see <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/routines.md">other triggers and limits</a>.</p>
       </section>
       <section id="today">
         <h2>Catch up in Today</h2>
         <p>Open <strong>Today</strong> (<code>#/today</code>) in Eva to find pending decisions, live sessions, recent runs and routines. Use this command for a read-only summary in a terminal.</p>
         <pre class="copyable"><code>eva today</code></pre>
-        <p>Choose an item under <strong>Needs you</strong> to review it in the original chat, session or run. Opening Today never approves a request. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/today.md">Read the Today guide</a>.</p>
+        <p>Choose an item under <strong>Needs you</strong> to review it in the original chat, session or run. Opening Today never approves a request. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/today.md">Read the Today guide</a>.</p>
       </section>
     </article>
   </main>
   <footer class="wrap"><a class="brand" href="#top"><img src="../assets/eva-app-dark.svg" width="32" height="32" alt="">Eva</a>
-    <a href="../">Overview</a><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/local-models.md">Local models ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/main/docs/server.md#step-by-step">Remote access ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/tree/main/docs">All docs ↗</a>
+    <a href="../">Overview</a><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/local-models.md">Local models ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.21.0/docs/server.md#step-by-step">Remote access ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/tree/v0.21.0/docs">All docs ↗</a>
   </footer>
 </body>
 </html>

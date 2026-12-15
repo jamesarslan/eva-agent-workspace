@@ -115,6 +115,13 @@ pub(crate) struct CliProgramLookup;
 
 impl ProgramLookup for CliProgramLookup {
     fn exists(&self, program: &str) -> bool {
+        if matches!(program, "gh" | "ntn" | "neptune-memory") {
+            return eva_plugins::PathLookup.exists(program);
+        }
+        #[cfg(windows)]
+        if program.eq_ignore_ascii_case("npx") {
+            return eva_plugins::PathLookup.exists(program);
+        }
         crate::program_lookup::find_program(program).is_some()
     }
 }
@@ -1320,7 +1327,7 @@ mod tests {
         }
         impl ProgramLookup for FixedPrograms {
             fn exists(&self, program: &str) -> bool {
-                self.has_node && program == "node"
+                self.has_node && matches!(program, "node" | "npx")
             }
         }
 

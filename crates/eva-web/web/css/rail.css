@@ -198,17 +198,17 @@
     display: none;
   }
 
-  .nav,
-  .nav-space {
+  #rail .nav,
+  #rail .nav-space {
     align-items: center;
     justify-content: center;
     padding: 0;
   }
 
   #rail .nav-label,
-  .nav-space-text,
-  .nav-space-desc,
-  .nav-badge {
+  #rail .nav-space-text,
+  #rail .nav-space-desc,
+  #rail .nav-badge {
     position: absolute;
     width: 1px;
     height: 1px;

@@ -17,15 +17,18 @@ use crate::Error;
 
 /// Keep setup checks and connection failures consistent for remote viewers.
 pub(crate) fn missing_program_hint(service: &str, program: &str) -> String {
+    if program == "neptune-memory" {
+        return crate::neptune::MISSING.into();
+    }
     // The bundled command resolves beside Eva and never falls back to PATH.
-    if program.is_empty() || Path::new(program).is_absolute() {
+    if program == "eva" || program.is_empty() || Path::new(program).is_absolute() {
         return format!(
             "{service} needs the Eva CLI. Check that it is installed beside eva-d on the computer running Eva."
         );
     }
     let tools = match program {
-        "node" => "node and npx",
-        "uv" => "uv and uvx",
+        "node" | "npx" => "node and npx",
+        "uv" | "uvx" => "uv and uvx",
         other => other,
     };
     format!(
@@ -39,6 +42,24 @@ pub trait ProgramLookup {
     fn exists(&self, program: &str) -> bool;
 }
 
+impl ServiceEntry {
+    /// Find the first missing prerequisite without launching software or reading a key.
+    /// A runtime on PATH does not guarantee its package launcher is installed too.
+    pub fn missing_launcher(&self, programs: &dyn ProgramLookup) -> Option<&str> {
+        let Some(crate::ServerTemplate::Stdio { command, .. }) = &self.server else {
+            return None;
+        };
+        // Check the runtime and its launcher together before secondary
+        // prerequisites such as Git for a uvx source install.
+        let mut needs = self.needs().iter().map(String::as_str);
+        needs.next()
+            .into_iter()
+            .chain(std::iter::once(command.as_str()))
+            .chain(needs)
+            .find(|name| !programs.exists(&crate::catalog::bundled_command(name)))
+    }
+}
+
 /// Real system lookup checking explicit paths and the current `PATH` environment variable.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PathLookup;
@@ -48,6 +69,12 @@ impl ProgramLookup for PathLookup {
         if program.is_empty() {
             return false;
         }
+        if matches!(program, "gh" | "ntn") {
+            return crate::vendor_cli::launcher(program).is_some();
+        }
+        if program == "neptune-memory" {
+            return crate::neptune::installed();
+        }
         let path = Path::new(program);
         if path.is_absolute() || program.contains('/') || program.contains('\\') {
             return is_executable_file(path);
@@ -55,6 +82,14 @@ impl ProgramLookup for PathLookup {
         let Some(path_var) = std::env::var_os("PATH") else {
             return false;
         };
+        #[cfg(windows)]
+        if program.eq_ignore_ascii_case("npm") {
+            return crate::adapter::npm_available();
+        }
+        #[cfg(windows)]
+        if program.eq_ignore_ascii_case("npx") {
+            return eva_mcp::windows_npx_available(std::env::split_paths(&path_var));
+        }
         for dir in std::env::split_paths(&path_var) {
             if check_in_dir(&dir, program) {
                 return true;
@@ -237,25 +272,15 @@ impl<V: Vault> PluginStore<V> {
                 command,
                 mut args,
                 env,
-                needs,
+                ..
             } => {
-                let command = crate::catalog::bundled_command(&command);
-                if needs.is_empty() {
-                    if !programs.exists(&command) {
-                        return Err(Error::missing_program(missing_program_hint(
-                            &entry.label,
-                            &command,
-                        )));
-                    }
-                } else {
-                    for req in &needs {
-                        if !programs.exists(req) {
-                            return Err(Error::missing_program(missing_program_hint(
-                                &entry.label,
-                                req,
-                            )));
-                        }
-                    }
+                let mut command = crate::catalog::bundled_command(&command);
+                let adapter = self.adapter_state(entry);
+                if let Some(issue) = adapter.issue() {
+                    return Err(Error::missing_program(issue));
+                }
+                if let Some(program) = adapter.missing_launcher(programs) {
+                    return Err(Error::missing_program(missing_program_hint(&entry.label, program)));
                 }
 
                 crate::store::check_blender_program(record, programs)?;
@@ -293,6 +318,7 @@ impl<V: Vault> PluginStore<V> {
                     }
                 }
 
+                adapter.configure(&mut command, &mut args, &mut plain_env, self.data_dir(), record.managed_browser)?;
                 TransportConfig::Stdio {
                     command,
                     args,

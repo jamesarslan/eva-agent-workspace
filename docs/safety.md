@@ -10,7 +10,7 @@ One setting for the whole computer says how much Eva may do without asking. Ther
 |---|---|---|---|---|
 | **Safe** | Eva asks first. | Read and edit files inside the project's work copy; run the project's own checks. | Starting the work (the plan waits for your go-ahead), any other command, deleting, pushing, installing, changing protected files. | Guarded |
 | **Balanced** | Eva works, and stops at risky steps. | Read and edit files and run commands inside the work copy; start the build without waiting for the plan to be approved. | Deleting outside the work copy, force-pushing, installing software, changing protected files, running as administrator. | Guarded, Assisted |
-| **Turbo** | Eva never asks. | Any command your user account can run, including deleting, pushing and installing; factories run fully on their own, up to their limits. | Nothing. | Guarded, Assisted, Autonomous |
+| **Turbo** | Workers can change or delete files without asking. | Workers can run commands as you, including deleting, pushing and installing. Factories run up to their limits. | Work sessions and Chat keep their own approval rules. | Guarded, Assisted, Autonomous |
 
 Use Turbo only on a computer you can afford to lose: a spare machine, a virtual machine or a container.
 
@@ -33,9 +33,11 @@ Anything above the level is refused with a plain sentence that names the level a
 - **Factory levels**: Safe allows Guarded only, Balanced up to Assisted, Turbo up to Autonomous. `eva factory new --level`, `eva factory level`, the web wizard (`prepare` and `confirm`) and `PUT /api/local/factories/{name}/level` refuse a higher one. A factory saved at a higher level before the computer was lowered still runs, but at the highest level allowed: list, detail and graph show `effective_level` and a note such as `Saved as Autonomous but runs as Guarded because this computer is at the Safe level.`
 - **Agent capabilities** (`PUT /api/dots`): changing an agent to `worktree_write` or `orchestrator` needs Balanced. A capability that is not changed is never refused.
 - **Chat approval policy**: at Safe every daemon chat asks before any file change or command (`AllowFilesAskCommands` becomes `AskAllChanges`) and starting a coding run always asks. Balanced and Turbo keep each capability's own policy; a daemon chat never gets "allow everything".
+- **OMP in Work** uses the [session trust mode](work.md#trust-modes). Balanced and Turbo allow the same trust modes. At any level, you can grant a single file tool access to ordinary files directly in one other folder for that live session. Granting reads leaves writes and edits subject to separate approval.
 - **Terminal chat**: `eva chat --allow files` and `eva run --allow files` need Balanced; `--allow all` needs Turbo.
 - **Swarms** (`POST /api/wb/swarm`) are refused at Safe: `wb swarm` cannot be held to it.
-- **Live lookups** (the read-only `omp` helper used for chat, mail and ticket lookups): at Safe it runs with `--approval-mode always-ask`, so only omp's own read tools run (a headless run cannot answer a question, so anything else is not done). At Balanced and Turbo it passes `--auto-approve` as before; the lookup preset and its prompt keep it to reading.
+- **OMP Chat** has no built-in file or shell tools. It can use [shared plugin tools](plugins.md#sharing-tools-with-omp-chat) and enabled folder notes. Plan mode gets no tools. Open [Work](work.md) for local file access with a trust mode.
+- **Live lookups** in Classic, Eva Native’s `live_lookup` helper and scheduled briefs use OMP’s own MCP settings. At every safety level Eva runs these lookups with [`--approval-mode always-ask`](https://github.com/can1357/oh-my-pi/blob/main/docs/approval-mode.md) and no built-in file or shell tools. Existing OMP tool permissions still apply, so keep the profile’s grants limited to trusted reads. The helper cannot answer a permission prompt. If it cannot check a source, use Chat with the [specific read tools](plugins.md#sharing-tools-with-omp-chat) you approved in Eva.
 
 ### What each level does to a coding run
 
@@ -89,7 +91,7 @@ Every flag below was checked against the worker's own `--help` on the versions n
 | Claude Code (`claude-cli`, 2.1.331) | Read-only stages: `--restricted --permission-prompts none --tools Read,Glob,Grep --permission-mode plan --allowedTools Read,Glob,Grep`. Build: `--restricted --permission-prompts none --tools Read,Edit,Write,Glob,Grep,Bash --permission-mode acceptEdits --allowedTools Read Edit Write Glob Grep Bash(<each check command>)`: anything that would prompt is refused. | Read-only stages: `--permission-mode plan --allowedTools Read,Glob,Grep`. Build: `--permission-mode acceptEdits --allowedTools Read,Edit,Write,Glob,Grep,Bash` (as before). |
 | Codex (`codex-cli`, 0.171.0) | Read-only stages: `exec --sandbox read-only`. Build: refused (Codex can be kept to its work folder, but not to the project's own checks). | Read-only stages: `exec --sandbox read-only`. Build: `exec --sandbox workspace-write`. |
 | Antigravity (`agy-cli`, 1.5.24) | Read-only stages: `--mode plan --sandbox`. Build: `--mode accept-edits --sandbox`. | Read-only stages: `--mode plan`. Build: `--mode auto` (as before). |
-| omp (`omp-*`, 19.1.0) | Refused. | As before: `--approval-mode yolo` for builds (or `--auto-approve` / `--yolo` on older omp). |
+| OMP (`omp`, `omp-*`, 19.4.9) | Refused. | Builds keep the permissions set in OMP. For planning and review, Workbench restricts tools to `read`, `grep` and `glob`. It stops if the client cannot apply that restriction. |
 | pi (`pi-*`) | Refused. | As before. Not checked: pi is not installed on the computer these flags were checked on. |
 | Text-only profiles (`replay`, `local-*`, `openrouter`, `deepseek-flash`, `auto-code`) | Allowed: they only return text, which wb writes inside the work copy, respecting protected paths. | As before. |
 
@@ -252,7 +254,9 @@ In the web interface, review the request in its chat before you approve or decli
 
 ### Allowing a tool for one chat
 
-When a chat turn pauses on a repeatable tool, the approval card offers **Allow for this chat** next to **Approve** and **Decline** (and as a matching **Allow in this chat** button on Telegram). Choosing it lets that tool type run without re-prompting in the same chat thread, while keeping every other chat thread and every broad shell safe:
+When Eva Native asks about a repeatable action, choose **Approve** for one call or **Allow for this chat** to remember the tool shown on the card. For example, allowing `cargo` covers later Cargo commands in that chat, even with different arguments. The choice survives a restart. It leaves other chats, saved plugin permissions and the computer’s safety level unchanged.
+
+Open **Review** beside the allowed tool count and choose **Ask again** for one tool. **Reset all** clears the chat’s remembered choices. Moving the chat to a different project, moving it to **No project** or removing its project also clears them. Finish or stop an active Eva Native reply before moving the chat.
 
 - **Offered for**:
   - A specific plugin tool (`plugin:<plugin>:<tool>`, for example Blender's `execute_blender_code` while iterating on one 3D scene).
@@ -262,7 +266,7 @@ When a chat turn pauses on a repeatable tool, the approval card offers **Allow f
   - Broad shells (`sh`, `bash`, `zsh`, `fish`, `dash`, `ash`, `cmd`, `powershell`, `pwsh`) or generic runners (`eval`, `exec`, `env`, `xargs`).
   - Privileged or destructive commands (`sudo`, `su`, `doas`, `rm`, `rmdir`, `dd`, `mkfs`, `shutdown`, `reboot`, `kill`, `pkill`, `chmod`, `chown`).
   - Starting Workbench runs (`start_workbench_run`), unattended routines, or turns answered by a read-only backup lane.
-- **Thread-scoped and revocable**: allowances are stored per `(agent, thread)` in SQLite, recorded in the audit log (`approval_session_allowed`), and deleted when the thread is deleted. A new chat always asks again. When any tool is allowed in the current chat, a chip in Chat lets you reset it in one click (via `GET` / `DELETE /api/dots/{dot}/session-allows`; see [Newer API](api-newer.md#session-scoped-tool-approvals)).
+- Eva stores these approvals per agent and chat in SQLite and records `approval_session_allowed` in the audit log. See the [API for listing and clearing approvals](api-newer.md#session-scoped-tool-approvals).
 
 When a step is skipped in chat after a "no" or a timeout, the step summary uses one of three plain wordings (with `<action>` describing the step in plain words, such as `running git status` or `writing notes.txt`):
 
@@ -303,6 +307,14 @@ Web reading adds two more boundaries:
 
 - `read_page` and `search_web` wrap their output in an untrusted-data framing block.
 - Addresses on this computer (loopback) and private networks are refused before fetching and after every redirect. See [Web reading](web-reading.md).
+
+## Pasting into Chat and Work
+
+**Settings → Safety & Sandbox → Pasted secrets protection** controls masking. Auto replaces recognized credentials with placeholders. Always hide also checks values the running host already knows. Off sends the original prompt. Detection can miss a secret, so use **Models** to connect an account.
+
+The browser keeps draft values in memory. On HTTPS or localhost it can also register pasted values with the Eva host. **Clear session secret vault** clears this tab and the host. A restart clears the host vault. Old locks cannot restore newly pasted values.
+
+If local tool restoration is enabled, Eva Native can substitute a value only in local command arguments, and only for a lock in the current message. Review the program and arguments carefully. A program can write files, expose its arguments or send data elsewhere. Plugins, background routines and Work agents receive placeholders. Memory refuses detected secrets and protected placeholders.
 
 ## Where secrets live
 
@@ -350,7 +362,7 @@ Running `eva doctor` checks the local environment and prints a plain fix for any
 | `page-reading` | Which page-reading service each program is set to use, and whether it answers. `eva chat` and `eva run` read `web.reader_url` from `settings.toml`; Eva's own chat (`eva-d`) reads `reader_url` under `[web]` in `eva.toml`. The row names both files when they differ, asks each address once, and is a warning when one does not answer. With no address in either file it reports the built-in page reader, or a local page-reading service already answering on `http://127.0.0.1:3002`; either way it says how to set a service for each program. |
 | `chat-engine` | Which chat engine (`harness` or `classic`) is active for `eva-d` and which file set it (or whether it is the default). |
 | `other-eva-copy` | Shown when another copy of `eva-d` is answering on the configured port with a different data folder. |
-| `work-level` | The safety level: ok at Safe and Balanced; a plain warning at Turbo (`Turbo: Eva never asks before changing or deleting anything on this computer.`) or when the level file is broken. |
+| `work-level` | Reports OK at Safe and Balanced. Warns at Turbo (`Turbo: Workers can change or delete files without asking.`) or when the level file is broken. |
 | `google-signin` | Shown when `model.provider` is `vertex`: checks that `gcloud` is installed and has valid Application Default Credentials. |
 
 For storage locations and what can leave your computer, see [Privacy and security](privacy-and-security.md).

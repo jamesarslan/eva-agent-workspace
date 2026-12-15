@@ -1,11 +1,14 @@
 // Unified Models hub (#/models?tab=routing|agents|local):
 // - Tab 1: Default model & unified routing (accounts + API/local routes), guided sign-in wizard, accounts.
-// - Tab 2: Coding agents & per-machine defaults + install batteries.
+// - Tab 2: Coding agents and defaults on the computer running Eva.
 // - Tab 3: Local models & inference engine manager (install/update engine, start/stop server, download/remove models).
 
+import { agentSetup, freeHandTools } from "./agent-setup.js";
+import { openRouterPicker } from "./openrouter-models.js";
 import { clear, el, formatSize } from "./dom.js";
 import {
   chip,
+  commandBox,
   customSelect,
   empty,
   kv,
@@ -18,11 +21,8 @@ import {
 } from "./components.js";
 import {
   addModelRouterProvider,
-  authorizeModelConnection,
   cancelLocalModelDownload,
-  completeModelConnection,
   deleteLocalModel,
-  deleteModelRouterProvider,
   downloadLocalModel,
   fetchHarnessDefaults,
   fetchLocalEngineJob,
@@ -33,16 +33,18 @@ import {
   fetchLocalServers,
   fetchModelRouter,
   installHarnessBatteries,
+  currentSessionRevision,
   installLocalEngine,
-  relayOAuthCallback,
   saveHarnessDefault,
+  saveOmpWorkPreset,
   setModelRouterDefault,
   startLocalServer,
   stopLocalServer,
 } from "./api.js";
 import { plainLaneKind } from "./view-settings.js";
-import { agentProfiles } from "./agent-profiles.js";
-import { connectionAccounts } from "./connection-accounts.js";
+import { addAgentProfile, agentProfiles, piSignInTitle, preferRemoteSignIn } from "./agent-profiles.js";
+import { accountSetupPreview, addOpenRouterAccount, connectionAccounts, deepSeekModels, effortOptions, invalidKeyFile, openRouterKeyFile, refreshConnectionAccounts } from "./connection-accounts.js";
+import { guardSavedText } from "./secrets.js";
 
 function fitLabel(fit) {
   switch (String(fit || "").toLowerCase()) {
@@ -241,10 +243,14 @@ let modelsHubState = {
   actionNotice: "",
   actionError: "",
   batteriesResult: null,
+  batteriesError: "",
   lastEngineJob: null,
 };
 
+let activeProviderWizard = null;
+
 export function stopModels() {
+  activeProviderWizard?.close();
   modelsVisitToken += 1;
   if (activePollTimer) {
     clearTimeout(activePollTimer);
@@ -255,20 +261,15 @@ export function stopModels() {
   }
   modelsChangedHandler = null;
   activeEngineJobId = "";
-}
-
-function extractOAuthCode(raw) {
-  const txt = String(raw || "").trim();
-  if (!txt) return "";
-  if (txt.includes("://")) {
-    try {
-      const parsed = new URL(txt);
-      return (parsed.searchParams.get("code") || "").trim();
-    } catch (_err) {
-      return "";
-    }
-  }
-  return txt;
+  modelsHubState.router = null;
+  modelsHubState.defaultsData = null;
+  modelsHubState.presetsData = null;
+  modelsHubState.machinesData = null;
+  modelsHubState.actionNotice = modelsHubState.actionError = "";
+  modelsHubState.batteriesResult = null;
+  modelsHubState.batteriesError = "";
+  if (modelsHubState.busyAction === "batteries") modelsHubState.busyAction = "";
+  modelsHubState.selectedMachine = "local";
 }
 
 function normalizeModelsTab(raw) {
@@ -286,7 +287,7 @@ function changeOrderLink(onOpenModelOrder) {
       class: "link",
       href: "#/settings",
       id: "models-change-order",
-      text: "Reorder fallback priority",
+      text: "Change Eva’s fallback order",
       on: {
         click: (ev) => {
           if (!onOpenModelOrder) return;
@@ -300,58 +301,146 @@ function changeOrderLink(onOpenModelOrder) {
   return wrap;
 }
 
-function openAddProviderWizard(refreshHost) {
-  let providerChoice = "codex";
+function vertexGuide() {
+  const section = (title, ...content) => el("details", { class: "wizard-relay" },
+    el("summary", { text: title }), ...content);
+  return el("div", { class: "wizard-step-body", id: "vertex-guide" },
+    el("h3", { text: "Gemini on Google Vertex AI" }),
+    el("p", { text: "Use a Google Cloud project with billing and the Vertex AI API enabled. Google Cloud charges for model use." }),
+    el("p", { text: "Use Application Default Credentials (ADC) for the user running Eva. If ADC is already set up, keep it." }),
+    section("Set up Google Cloud sign-in",
+      el("p", { text: "Run this in a terminal on the computer running Eva only if needed. It replaces that user’s previous ADC sign-in, which other apps may use." }),
+      commandBox("gcloud auth application-default login"),
+      el("p", { text: "A regular gcloud login is separate. Never paste credentials into Eva." })),
+    section("Use with Eva Native",
+      el("p", { text: "Already listed in Models? Choose Set as default there, or pick the model for one Work session." }),
+      el("p", { text: "Otherwise, add a connection to eva.toml on the Eva host and restart Eva. Replace the example project and choose a supported model and location." }),
+      notice("warn", "The first [[lanes]] entry replaces the older [models] list. Keep any existing models you need in the new list."),
+      el("pre", { text: ['[[lanes]]', 'id = "vertex"', 'label = "Google Vertex AI"', 'kind = "vertex"',
+        'enabled = true', 'project_id = "example-project"', 'location = "global"', 'model = "gemini-4-neon"'].join("\n") })),
+    section("Use with OMP",
+      el("p", { text: "Make GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION available to the process running Eva. In OMP, use /models to set the default role to a model such as google-vertex/gemini-4-neon." }),
+      el("p", { text: "In Chat or Work, choose OMP and Agent default. To save a preset for Work, use /modelpreset save vertex in OMP, then choose it in Models → Agents & Defaults. OMP controls its models and sign-in." })),
+  );
+}
+
+function confirmVertexDefault(route, apply) {
+  activeProviderWizard?.close();
+  const handle = stepWizardDialog({
+    id: "vertex-confirm", title: "Use Google Vertex AI first?",
+    onClose: () => { if (activeProviderWizard === handle) activeProviderWizard = null; },
+    steps: [{
+      title: "Review default", nextLabel: "Set as default",
+      render: () => el("div", { class: "wizard-step-body" },
+        el("p", { text: [route.label, route.model].filter(Boolean).join(" · ") }),
+        el("p", { text: "This clears the shared default, agent defaults using that account and the preferred agent sign-in. Saved project choices and other agent defaults stay in place." }),
+        el("p", { text: "Eva Native tries this model first in its model order. If it fails, another provider may receive the request. Google Cloud usage may cost money." })),
+      onNext: ({ close }) => { close(); apply(); return false; },
+    }],
+  });
+  activeProviderWizard = handle;
+}
+
+function openAddProviderWizard(refreshHost, options, returning = null) {
+  const { piSignIn, openRouterModels, providerPresets } = options;
+  let preview = returning?.preview || false;
+  let accountRouter = modelsHubState.router;
+  activeProviderWizard?.close();
+  let providerChoice = "openrouter";
+  // First steps opens the picker before the account list has finished loading.
+  const grokPreset = providerPresets?.xai ?? modelsHubState.router?.provider_presets?.xai;
+  const deepSeekPreset = providerPresets?.deepseek ?? modelsHubState.router?.provider_presets?.deepseek;
+  const presets = providerPresets?.compatible ?? modelsHubState.router?.provider_presets?.compatible;
+  const services = Array.isArray(presets) ? presets.filter(s => s?.id && s.name && s.base_url) : [];
+  const sample = (providerPresets ?? modelsHubState.router?.provider_presets)?.sign_in_preview === true;
   const providers = [
-    { id: "codex", title: "ChatGPT / Codex", sub: "Sign in with your ChatGPT account via CLI", kind: "cli", preset: "codex" },
-    { id: "claude", title: "Claude Code", sub: "Sign in with your Anthropic Claude subscription", kind: "cli", preset: "claude" },
-    { id: "omp", title: "Google Vertex / Oh-My-Pi", sub: "Sign in with Vertex AI or Gemini CLI", kind: "cli", preset: "omp" },
-    { id: "openrouter", title: "OpenRouter API", sub: "Connect OpenRouter with a single API key", kind: "api" },
-    { id: "openai_compat", title: "OpenAI-compatible server", sub: "Connect Ollama, LM Studio, or any local/remote URL", kind: "api" },
-    { id: "local_gguf", title: "Local GGUF Model", sub: "Download and run weights locally on this machine", kind: "local" },
+    { id: "codex", title: "ChatGPT with Codex",
+      sub: preferRemoteSignIn() ? "Chat and Work · device code" : "Chat and Work · browser or code", kind: "cli" },
+    { id: "omp", title: "ChatGPT with OMP", sub: "Chat and Work · other providers too", kind: "cli" },
+    ...(piSignIn ? [{ id: "pi", title: piSignInTitle(), sub: "Chat only · device code · no tools", kind: "cli" }] : []),
+    { id: "claude", title: "Claude Code", sub: "Claude plan · Chat and Work", kind: "cli" },
+    { id: "freehand", title: "FreeHand", sub: "Requires Turbo · Mac, Linux or WSL", kind: "cli" },
+    { id: "openrouter", title: "OpenRouter API", sub: sample ? "Try a model and effort" : "Browser sign-in or API key", kind: "api" },
+    ...(deepSeekPreset ? [{ id: "deepseek", title: "DeepSeek API", sub: sample ? "Try Flash or Pro" : "Flash or Pro with an API key", kind: "api" }] : []),
+    { id: "openai_compat", title: services.length ? "OpenAI & compatible APIs" : "OpenAI-compatible server",
+      sub: services.length ? "Groq, Mistral, Together or your server" : "Local server or HTTPS provider", kind: "api" },
+    ...(grokPreset ? [{ id: "xai", title: "Grok API", sub: sample ? "Try an xAI example" : "Use an xAI API key", kind: "api" }] : []),
+    { id: "vertex", title: "Google Vertex AI", sub: "Gemini setup guide", kind: "guide" },
+    { id: "local_gguf", title: "Local model", sub: "Choose a download for this computer", kind: "local" },
   ];
-  let routerSnap = null;
   let wizardHandle = null;
+  const chooserTitle = "Choose a provider";
+  const clearAccountActions = (host) => {
+    host.querySelectorAll(".wizard-foot-actions :is(#wizard-provider-save-btn, #wizard-provider-sign-in)")
+      .forEach((action) => action.remove());
+  };
+  const stepTitle = (text) => {
+    const dialog = wizardHandle?.dialog;
+    if (!dialog?.open) return;
+    clearAccountActions(dialog);
+    const title = dialog.querySelector(".dialog-title");
+    title.textContent = text;
+    title.tabIndex = -1;
+    title.focus({ preventScroll: true });
+    dialog.querySelector(".dialog-body").scrollTop = 0;
+  };
 
   wizardHandle = stepWizardDialog({
     id: "models-add-wizard",
-    title: "Add account or model provider",
-    subtitle: "Connect a subscription, API connection, or local runtime step by step.",
+    onClose: () => {
+      if (activeProviderWizard === wizardHandle) activeProviderWizard = null;
+    },
+    title: chooserTitle,
     steps: [
       {
         title: "Choose provider",
-        nextLabel: "Next",
-        render: () => {
-          const grid = el("div", { class: "wizard-provider-grid" });
-          const renderCards = () => {
-            clear(grid);
-            for (const p of providers) {
-              const selected = providerChoice === p.id;
-              grid.append(
-                el(
-                  "button",
-                  {
-                    type: "button",
-                    class: "choice-card" + (selected ? " is-selected" : ""),
-                    attrs: { "aria-pressed": selected ? "true" : "false" },
-                    on: {
-                      click: () => {
-                        providerChoice = p.id;
-                        renderCards();
-                      },
-                    },
-                  },
-                  el("div", { class: "choice-card-title", text: p.title }),
-                  el("div", { class: "choice-card-desc", text: p.sub }),
-                ),
-              );
+        hideNext: true,
+        render: ({ next }) => {
+          stepTitle(chooserTitle);
+          const group = el("div", { class: "provider-groups" });
+          const entries = [
+            ["Agent sign-ins", sample ? "Preview only. No account needed." : "Each agent signs in separately.", providers.filter(p => p.kind === "cli")],
+            ["API & local models", sample ? "Examples only. No API charges." : "Hosted APIs can charge separately.", providers.filter(p => p.kind !== "cli")],
+          ];
+          for (const [title, note, options] of entries) {
+            const grid = el("div", { class: "wizard-provider-grid", attrs: { role: "group", "aria-label": title } });
+            group.append(el("div", { class: "provider-group" }, el("h3", { text: title }),
+              el("p", { class: "hint", text: note }), grid));
+            for (const p of options) {
+              grid.append(el("button", {
+                type: "button", class: "choice-card",
+                attrs: { "data-provider": p.id, "aria-description": p.sub },
+                on: { click: () => {
+                  providerChoice = p.id;
+                  next();
+                } },
+              }, el("span", { class: "choice-card-title", text: p.title }),
+              el("span", { class: "choice-card-desc", text: p.sub })));
             }
-          };
-          renderCards();
-          return grid;
+          }
+          group.append(el("p", { class: "field-error", id: "provider-selection-error", attrs: { role: "alert" } }));
+          return group;
         },
         onNext: async () => {
           const picked = providers.find((p) => p.id === providerChoice);
+          if (picked?.kind === "api") {
+            const [isPreview, router] = await Promise.all([
+              accountSetupPreview(), modelsHubState.router || fetchModelRouter().catch(() => null),
+            ]);
+            if (!wizardHandle.dialog.isConnected || providerChoice !== picked.id) return false;
+            preview = isPreview ?? sample;
+            accountRouter = router;
+          }
+          if (picked?.kind === "cli") {
+            const opened = await addAgentProfile(picked.id, wizardHandle, () =>
+              openAddProviderWizard(refreshHost, { piSignIn, openRouterModels, providerPresets }));
+            const error = wizardHandle?.dialog.querySelector("#provider-selection-error");
+            if (!opened && error) {
+              error.textContent = "Agent sign-ins aren’t available right now. Refresh Agent sign-ins in Models and try again.";
+              error.scrollIntoView({ block: "nearest" });
+            }
+            return false;
+          }
           if (picked && picked.kind === "local") {
             wizardHandle?.close();
             window.location.hash = "#/models?tab=local";
@@ -362,347 +451,374 @@ function openAddProviderWizard(refreshHost) {
       },
       {
         title: "Connect",
-        nextLabel: "Check available routes",
+        hideNext: true,
         render: () => {
           const picked = providers.find((p) => p.id === providerChoice) || providers[0];
+          stepTitle(picked.title);
+          if (picked.kind === "guide") return vertexGuide();
           const wrap = el("div", { class: "wizard-step-body" });
-          if (picked.kind === "cli") {
-            let relayUrl = "";
-            let relayBusy = false;
-            let relayMsg = "";
-            let relayErr = "";
-            const relayStatus = el("div", { class: "wizard-relay-status" });
-            const relayInput = el("input", {
-              type: "url",
-              id: "wizard-oauth-relay-url",
-              placeholder: "Paste callback URL (localhost port with ?code=...&state=...)",
-              attrs: { "aria-label": "OAuth redirect callback URL" },
-              on: { input: (ev) => { relayUrl = ev.target.value; } },
-            });
-            const paintRelayStatus = () => {
-              clear(relayStatus);
-              if (relayErr) relayStatus.append(notice("danger", relayErr));
-              else if (relayMsg) relayStatus.append(notice("ok", relayMsg));
+          if (picked.kind === "api") {
+            const grok = picked.id === "xai";
+            const deepSeek = picked.id === "deepseek";
+            const compatible = picked.id === "openai_compat";
+            const example = picked.id === "openrouter" && preview;
+            const sampleService = preview && !example;
+            let service = null;
+            const labelBase = grok ? "Grok" : deepSeek ? "DeepSeek" : compatible ? "OpenAI-compatible server"
+              : example ? "OpenRouter example" : "OpenRouter";
+            const labels = new Set((modelsHubState.router?.routes || []).map(r => r.label?.toLowerCase()));
+            const unusedLabel = base => {
+              let name = base;
+              for (let n = 2; labels.has(name.toLowerCase()); n++) name = base + " " + n;
+              return name;
             };
-            const relayBtn = el("button", {
-              type: "button",
-              class: "btn sm",
-              id: "wizard-oauth-relay-btn",
-              text: "Deliver callback link",
-              on: {
-                click: async () => {
-                  if (relayBusy || !relayUrl.trim()) return;
-                  relayBusy = true;
-                  relayErr = "";
-                  relayMsg = "";
-                  relayBtn.disabled = true;
-                  relayBtn.textContent = "Delivering…";
-                  paintRelayStatus();
-                  try {
-                    const res = await relayOAuthCallback(relayUrl);
-                    relayMsg = (res && res.message) || "Delivered OAuth callback to local listener.";
-                  } catch (err) {
-                    relayErr = (err && err.message) || "Could not deliver callback link to localhost listener.";
-                  } finally {
-                    relayBusy = false;
-                    relayBtn.disabled = false;
-                    relayBtn.textContent = "Deliver callback link";
-                    paintRelayStatus();
-                  }
-                },
-              },
-            });
-
-            wrap.append(
-              notice(
-                "info",
-                "Eva keeps vendor sign-ins inside their own CLI tools and never copies or reads your credentials.",
-              ),
-              el("p", {
-                class: "muted",
-                text: "Desktop: click Open Agent Sign-in. Headless/SSH: run an omp login command in Terminal and paste the final localhost redirect link below.",
-              }),
-              el(
-                "div",
-                { class: "actions" },
-                el("button", {
-                  type: "button",
-                  class: "btn primary",
-                  text: "Open Agent Sign-in",
-                  on: {
-                    click: () => {
-                      wizardHandle?.close();
-                      const btn = document.querySelector("#agent-profiles .panel-actions button");
-                      if (btn) btn.click();
-                    },
-                  },
-                }),
-                el("a", {
-                  class: "btn",
-                  href: "#/terminal",
-                  text: "Open Terminal (omp login)",
-                  on: { click: () => wizardHandle?.close() },
-                }),
-              ),
-              el(
-                "div",
-                { class: "field" },
-                el("label", { attrs: { for: "wizard-oauth-relay-url" }, text: "Headless OAuth callback link relay" }),
-                el("div", { class: "proj-inline" }, relayInput, relayBtn),
-              ),
-              relayStatus,
-            );
-          } else {
-            let authMode = "api_key";
-            let labelVal = picked.id === "openrouter" ? "OpenRouter · DeepSeek v4.1 Flash" : "OpenAI-compatible server";
-            let apiKeyVal = "";
-            let modelVal = picked.id === "openrouter" ? "deepseek/deepseek-v4.1-flash-1214" : "";
-            let effortVal = picked.id === "openrouter" ? "max" : "auto";
+            let labelVal = unusedLabel(labelBase + (sampleService ? " example" : ""));
+            let modelVal = grok ? grokPreset.model : deepSeek ? deepSeekPreset.model : compatible ? "" : "openrouter/free";
+            let effortVal = "auto";
             let baseUrlVal = "";
-            let setDefVal = true;
+            let previousUrl = "";
+            let keyless = false;
+            const current = accountRouter?.active_default;
+            const preferred = ["vendor_profile", "shared_provider", "api_connection"].includes(current?.kind)
+              || (current?.kind === "lane" && accountRouter.order?.source === "owner") ? current : null;
+            const separate = accountRouter?.has_agent_defaults ?? Object.values(modelsHubState.defaultsData?.defaults?.local || {})
+              .some(d => d?.default_account_id || d?.default_preset || d?.default_model);
+            // Keep the reviewed revision even if the underlying Models page refreshes.
+            const reviewed = returning?.expected_defaults || accountRouter?.defaults_revision;
+            const canReview = Boolean(accountRouter) && reviewed !== null;
+            let setDefVal = canReview && !preferred && !separate;
+            const guardDefaults = () => setDefVal && !preview && reviewed ? { expected_defaults: reviewed } : {};
+            if (returning && picked.id === "openrouter") {
+              labelVal = returning.label;
+              modelVal = returning.model;
+              effortVal = returning.reasoning_effort;
+              setDefVal = canReview && returning.set_default;
+              returning = null;
+            }
+            let keyEntry = picked.id !== "openrouter";
             let busy = false;
             let errText = "";
             let okText = "";
-            let pkceReqId = "";
-            let pkceUrl = "";
-            let pkceCodeRaw = "";
-
-            const modeBar = el("div", { class: "segmented", attrs: { role: "group", "aria-label": "Connection method" } });
             const pane = el("div", { class: "wizard-step-body" });
-
             const renderPane = () => {
-              clear(modeBar);
               clear(pane);
-              if (picked.id === "openrouter") {
-                modeBar.append(
-                  el("button", {
-                    type: "button",
-                    class: "seg-btn",
-                    text: "API Key (All Agents)",
-                    attrs: { "aria-pressed": String(authMode === "api_key") },
-                    on: { click: () => { authMode = "api_key"; errText = ""; okText = ""; renderPane(); } },
-                  }),
-                  el("button", {
-                    type: "button",
-                    class: "seg-btn",
-                    text: "Browser OAuth / Link Paste",
-                    attrs: { "aria-pressed": String(authMode === "oauth") },
-                    on: { click: () => { authMode = "oauth"; errText = ""; okText = ""; renderPane(); } },
-                  }),
-                );
-                pane.append(modeBar);
-              }
-              if (errText) pane.append(notice("danger", errText));
-              else if (okText) pane.append(notice("ok", okText));
-
-              if (authMode === "oauth") {
-                pane.append(
-                  notice(
-                    "info",
-                    "Start OpenRouter sign-in on any device, then paste either the authorization code or full redirect callback link.",
-                  ),
-                  el("div", { class: "actions" },
-                    el("button", {
-                      type: "button",
-                      class: "btn primary sm",
-                      disabled: busy,
-                      text: busy ? "Starting…" : "Start OpenRouter sign-in",
-                      on: {
-                        click: async () => {
-                          busy = true;
-                          errText = "";
-                          renderPane();
-                          try {
-                            const res = await authorizeModelConnection({ label: labelVal.trim() || "OpenRouter" });
-                            pkceReqId = res?.request_id || "";
-                            pkceUrl = res?.url || "";
-                            okText = pkceUrl ? "Sign-in link ready. Open it, authorize, then paste the callback link or code below." : "Started sign-in.";
-                          } catch (err) {
-                            errText = (err && err.message) || "Could not start OpenRouter OAuth.";
-                          } finally {
-                            busy = false;
-                            renderPane();
-                          }
-                        },
-                      },
-                    }),
-                  ),
-                  pkceUrl
-                    ? el("p", { class: "hint" },
-                        el("a", { class: "link", href: pkceUrl, text: pkceUrl, attrs: { target: "_blank", rel: "noopener noreferrer" } }))
-                    : null,
-                  pkceReqId
-                    ? el("div", { class: "field" },
-                        el("label", { attrs: { for: "wizard-pkce-code" }, text: "Authorization code or pasted callback URL" }),
-                        el("div", { class: "proj-inline" },
-                          el("input", {
-                            type: "text",
-                            id: "wizard-pkce-code",
-                            value: pkceCodeRaw,
-                            placeholder: "Paste callback URL or code…",
-                            on: { input: (ev) => { pkceCodeRaw = ev.target.value; } },
-                          }),
-                          el("button", {
-                            type: "button",
-                            class: "btn sm primary",
-                            disabled: busy,
-                            text: "Complete sign-in",
-                            on: {
-                              click: async () => {
-                                const code = extractOAuthCode(pkceCodeRaw);
-                                if (!code) {
-                                  errText = "Paste the authorization code or callback URL first.";
-                                  renderPane();
-                                  return;
-                                }
-                                busy = true;
-                                errText = "";
-                                renderPane();
-                                try {
-                                  await completeModelConnection(pkceReqId, code);
-                                  okText = "Connected OpenRouter via OAuth.";
-                                  routerSnap = await fetchModelRouter().catch(() => null);
-                                  if (refreshHost) refreshHost(true);
-                                } catch (err) {
-                                  errText = (err && err.message) || "OpenRouter sign-in failed.";
-                                } finally {
-                                  busy = false;
-                                  renderPane();
-                                }
-                              },
-                            },
-                          }),
-                        ),
-                      )
-                    : null,
-                );
+              const manual = compatible && !service && !preview;
+              const footer = wizardHandle.dialog.querySelector(".wizard-foot");
+              clearAccountActions(footer);
+              if (okText) {
+                pane.append(notice("ok", okText), el("p", {
+                  text: sampleService ? "Example only. Try selecting it in a new chat."
+                    : setDefVal ? "Selected for new sessions with compatible agents. Send a message to test it."
+                    : "Choose it from the account menu when starting a chat or session.",
+                }), el("div", { class: "actions" },
+                  el("a", { class: "btn primary", href: "#/first-steps", text: "Continue setup", on: { click: () => wizardHandle?.close() } }),
+                  el("button", { class: "btn", type: "button", text: "Done", on: { click: () => wizardHandle?.close() } })));
+                if (pane.isConnected) footer.hidden = true;
+                pane.querySelector("a").focus();
                 return;
               }
-
+              if (errText) pane.append(notice("danger", errText));
+              const form = el("form", {
+                class: "wizard-account-form", id: "wizard-account-form", attrs: { autocomplete: "off" },
+                on: { submit: async (event) => {
+                  event.preventDefault();
+                  if (busy || okText || !form.isConnected) return;
+                  if (manual && addressChanged()) return;
+                  if (fields && !fields.valid()) return;
+                  if (catalog && !catalog.parse()) {
+                    modelInput.reportValidity();
+                    return;
+                  }
+                  if (fields) {
+                    labelVal = label.value;
+                    if (!deepSeek) modelVal = modelInput.value;
+                  }
+                  if (example || (file && !credentials.open)) {
+                    footer.querySelector("#wizard-provider-sign-in").click();
+                    return;
+                  }
+                  const importing = file?.selected();
+                  const missing = !labelVal.trim() ? "label" : manual && !baseUrlVal.trim() ? "url" :
+                    !modelVal.trim() ? "model" : !sampleService && !keyless && !importing && !keyInput.value.trim() ? "key" : "";
+                  if (missing) {
+                    const input = form.querySelector("#wizard-provider-" + missing);
+                    input.setCustomValidity(missing === "key" ? "Enter an API key." : "Fill in this field.");
+                    input.reportValidity();
+                    // A key file or the local option can replace typing in this field.
+                    input.setCustomValidity("");
+                    return;
+                  }
+                  busy = true;
+                  errText = "";
+                  okText = "";
+                  form.inert = true;
+                  const key = importing ? await file.take() : keyInput.value.trim();
+                  keyInput.value = "";
+                  if (!form.isConnected) {
+                    busy = false;
+                    return;
+                  }
+                  if (importing && !key) {
+                    busy = false;
+                    errText = invalidKeyFile;
+                    renderPane();
+                    return;
+                  }
+                  renderPane();
+                  try {
+                    const saved = await addModelRouterProvider({
+                      label: labelVal.trim(),
+                      provider: service?.id || picked.id,
+                      ...(!sampleService && {
+                        base_url: service ? "" : baseUrlVal.trim(),
+                        api_key: keyless ? "" : key,
+                        keyless,
+                        apply_to_all_agents: setDefVal,
+                      }),
+                      model: modelVal.trim(),
+                      reasoning_effort: service ? "auto" : effortVal,
+                      set_default: setDefVal,
+                      ...guardDefaults(),
+                    });
+                    if (!pane.isConnected) return;
+                    await refreshConnectionAccounts();
+                    okText = "Saved " + (saved?.label || labelVal) + " (" + (saved?.model || modelVal) + ").";
+                    if (saved?.defaults_changed) {
+                      setDefVal = false;
+                      okText += " Defaults changed while the form was open, so we kept the newer choices.";
+                    }
+                    if (refreshHost && pane.isConnected) refreshHost(true);
+                  } catch (err) {
+                    errText = sampleService ? "Choose an unused example name and a public model ID." : err?.status === 409
+                      ? "Check the account name and vault, then try again."
+                      : "Could not save this provider. Check the name, key, model and server URL.";
+                  } finally {
+                    busy = false;
+                    if (pane.isConnected) renderPane();
+                  }
+                } },
+              });
+              form.inert = busy;
+              form.setAttribute("aria-busy", String(busy));
+              pane.append(form);
+              const keyInput = el("input", {
+                type: "password",
+                id: "wizard-provider-key",
+                placeholder: picked.id === "openrouter" ? "sk-or-v1-..." : "API key or token",
+                attrs: { autocomplete: "off", spellcheck: "false", autocapitalize: "none", autocorrect: "off" },
+              });
+              // Never carry private inputs, a model or a billing choice to a new destination.
+              const clearDestination = () => {
+                keyInput.value = modelVal = errText = "";
+                keyless = setDefVal = false;
+                effortVal = "auto";
+              };
+              const addressChanged = () => {
+                const next = form.querySelector("#wizard-provider-url").value.trim();
+                const changed = previousUrl && next !== previousUrl;
+                previousUrl = baseUrlVal = next;
+                if (!changed) return false;
+                clearDestination();
+                renderPane();
+                pane.querySelector(next ? "#wizard-provider-model" : "#wizard-provider-url")?.focus();
+                return true;
+              };
+              const file = picked.id === "openrouter" ? openRouterKeyFile(keyInput, "wizard-provider-key-file") : null;
               const effortSel = customSelect({
                 id: "wizard-provider-effort",
                 ariaLabel: "Reasoning effort",
                 compact: true,
                 value: effortVal,
-                options: [
-                  { value: "auto", label: "Auto" },
-                  { value: "low", label: "Low" },
-                  { value: "medium", label: "Medium" },
-                  { value: "high", label: "High" },
-                  { value: "xhigh", label: "XHigh" },
-                  { value: "max", label: "Max" },
-                ],
+                options: effortOptions(deepSeek, grok),
                 onChange: (v) => { effortVal = v; },
               });
 
-              pane.append(
-                notice(
-                  "info",
-                  "Your API key goes straight to Eva’s credential vault (never stored in SQLite or config files) and configures a shared model route across installed coding agents.",
+              const modelInput = deepSeek ? customSelect({
+                id: "wizard-provider-model", ariaLabel: "DeepSeek model", value: modelVal,
+                options: deepSeekModels,
+                onChange: v => { modelVal = v; },
+              }) : el("input", {
+                type: "text", id: "wizard-provider-model", value: modelVal, required: true,
+                attrs: { spellcheck: "false", autocapitalize: "none", autocorrect: "off" },
+                placeholder: picked.id === "openrouter" ? "provider/model or OpenRouter link"
+                  : service ? "Exact " + service.name + " model ID" : "Server model ID",
+                on: { input: ev => { modelVal = ev.target.value; } },
+              });
+              const catalog = picked.id === "openrouter" ? openRouterPicker({
+                example,
+                input: modelInput, browse: openRouterModels,
+                select: (model, effort) => {
+                  modelVal = model;
+                  if (effort) { effortSel.setValue(effort); effortVal = effort; }
+                },
+              }) : null;
+              // Keep Save in reach on a phone. OpenRouter has two methods,
+              // so its key action belongs inside the optional key fields.
+              const submit = el("button", {
+                type: "submit", class: "btn primary", id: "wizard-provider-save-btn",
+                attrs: { form: form.id }, disabled: busy, text: busy ? "Saving…" : sampleService ? "Add example" : "Save & connect",
+              });
+              if (!file) footer.querySelector(".wizard-foot-actions").append(submit);
+              const keyFields = el("div", { class: "wizard-key-fields" },
+                keyless ? null : el("div", { class: "field" },
+                  el("label", { attrs: { for: "wizard-provider-key" }, text: service ? service.name + " API key" : "API key" }),
+                  keyInput,
                 ),
+                file?.control,
+                file ? el("div", { class: "actions" }, submit) : null,
+              );
+              const credentials = !file ? keyFields : el("details", {
+                id: "wizard-key-entry", class: "wizard-key-entry", attrs: keyEntry ? { open: "" } : {},
+                on: { toggle: (ev) => {
+                  if (!ev.currentTarget.isConnected) return;
+                  keyEntry = ev.currentTarget.open;
+                  const signIn = footer.querySelector("#wizard-provider-sign-in");
+                  signIn?.classList.toggle("primary", !keyEntry);
+                  if (!keyEntry) {
+                    keyInput.value = "";
+                    file.clear();
+                  }
+                } },
+              }, el("summary", { text: "Use an API key or .txt file" }), keyFields);
+              if (compatible && services.length) {
+                const selector = customSelect({
+                  id: "wizard-provider-service", ariaLabel: "Service", value: service?.id || "custom",
+                  options: [{ value: "custom", label: "Local or custom server" },
+                    ...services.map(s => ({ value: s.id, label: s.name + " API" }))],
+                  onChange: id => {
+                    if (busy || !form.isConnected || id === (service?.id || "custom")) return;
+                    service = services.find(s => s.id === id) || null;
+                    clearDestination();
+                    previousUrl = baseUrlVal = "";
+                    labelVal = unusedLabel((service?.name || labelBase) + (preview ? " example" : ""));
+                    renderPane();
+                    pane.querySelector("#wizard-provider-service + button")?.focus({ preventScroll: true });
+                  },
+                });
+                form.append(el("div", { class: "field" },
+                  el("label", { attrs: { for: "wizard-provider-service" }, text: "Service" }), selector,
+                  service && el("p", { class: "hint", id: "wizard-provider-target" },
+                    el("code", { text: service.base_url }), " · Automatic effort.",
+                    !sampleService && service.id === "openai_api" ? " API billing is separate from ChatGPT." : "")));
+              }
+              form.append(el("div", { class: service ? "wizard-key-fields" : "wizard-model-fields" },
                 el("div", { class: "field" },
-                  el("label", { attrs: { for: "wizard-provider-label" }, text: "Display name" }),
+                  el("label", { attrs: { for: "wizard-provider-label" }, text: example || sampleService ? "Example name" : "Display name" }),
                   el("input", {
                     type: "text",
                     id: "wizard-provider-label",
+                    attrs: catalog || service ? { maxlength: "48" } : {},
+                    required: true,
                     value: labelVal,
-                    placeholder: "e.g. OpenRouter · DeepSeek",
+                    placeholder: "e.g. Studio",
                     on: { input: (ev) => { labelVal = ev.target.value; } },
                   }),
                 ),
-                el("div", { class: "field" },
-                  el("label", { attrs: { for: "wizard-provider-key" }, text: "API key" }),
+                manual ? el("div", { class: "field" },
+                  el("label", { attrs: { for: "wizard-provider-url" }, text: "Base URL" }),
                   el("input", {
-                    type: "password",
-                    id: "wizard-provider-key",
-                    value: apiKeyVal,
-                    placeholder: picked.id === "openrouter" ? "sk-or-v1-..." : "API key or token",
-                    attrs: { autocomplete: "off" },
-                    on: { input: (ev) => { apiKeyVal = ev.target.value; } },
+                    type: "url", id: "wizard-provider-url", required: true,
+                    value: baseUrlVal, placeholder: "Server URL ending in /v1",
+                    on: { input: (ev) => { baseUrlVal = ev.target.value; }, change: addressChanged },
                   }),
-                ),
-                picked.id === "openai_compat"
-                  ? el("div", { class: "field" },
-                      el("label", { attrs: { for: "wizard-provider-url" }, text: "Base URL" }),
+                ) : null,
+                manual
+                  ? el("label", { class: "memory-toggle-row" },
                       el("input", {
-                        type: "url",
-                        id: "wizard-provider-url",
-                        value: baseUrlVal,
-                        placeholder: "127.0.0.1:11434/v1 (or full endpoint URL)",
-                        on: { input: (ev) => { baseUrlVal = ev.target.value; } },
+                        type: "checkbox",
+                        id: "wizard-provider-keyless",
+                        checked: keyless,
+                        on: { change: (ev) => {
+                          keyless = Boolean(ev.target.checked);
+                          keyInput.value = "";
+                          errText = "";
+                          renderPane();
+                          pane.querySelector("#wizard-provider-keyless").focus({ preventScroll: true });
+                        } },
                       }),
+                      el("span", { class: "memory-toggle-copy" },
+                        el("span", { class: "memory-toggle-title", text: "My local server needs no API key" }),
+                        el("span", { class: "memory-toggle-desc", text: "Only localhost, 127.0.0.1 or [::1] on Eva’s computer." }),
+                      ),
                     )
                   : null,
                 el("div", { class: "field" },
-                  el("label", { attrs: { for: "wizard-provider-model" }, text: "Model ID" }),
-                  el("input", {
-                    type: "text",
-                    id: "wizard-provider-model",
-                    value: modelVal,
-                    placeholder: "deepseek/deepseek-v4.1-flash-1214",
-                    on: { input: (ev) => { modelVal = ev.target.value; } },
-                  }),
+                  el("label", { attrs: { for: "wizard-provider-model" }, text: catalog ? "Model ID or page link" : deepSeek ? "Model" : "Model ID" }),
+                  modelInput,
                 ),
-                el("div", { class: "field" },
+                !service && el("div", { class: "field" },
                   el("label", { attrs: { for: "wizard-provider-effort" }, text: "Reasoning effort" }),
                   effortSel,
                 ),
+                catalog?.control,
+              ));
+              if (!file && !keyless && !sampleService) form.append(credentials);
+              form.append(
                 el("label", { class: "memory-toggle-row" },
                   el("input", {
                     type: "checkbox",
                     id: "wizard-provider-apply-all",
+                    disabled: !canReview,
                     checked: setDefVal,
                     on: { change: (ev) => { setDefVal = Boolean(ev.target.checked); } },
                   }),
                   el("span", { class: "memory-toggle-copy" },
-                    el("span", { class: "memory-toggle-title", text: "Set as active default across all coding agents" }),
-                    el("span", { class: "memory-toggle-desc", text: "Applies this model preset across Eva Native, OMP, FreeHand, Codex, Claude Code, and Antigravity." }),
+                    el("span", { class: "memory-toggle-title", text: "Use as default" }),
+                    el("span", { class: "memory-toggle-desc", text: "Eva Native, OMP, Pi Chat and compatible FreeHand Work sessions." }),
+                    preferred ? el("span", { class: "memory-toggle-desc", text: "Replaces " + preferred.label + " as default. Both accounts stay saved." }) : null,
+                    separate ? el("span", { class: "memory-toggle-desc", text: "Overrides individual agent defaults on this computer." }) : null,
+                    !canReview ? el("span", { class: "memory-toggle-desc", text: "Couldn’t load defaults. Save first, then choose a default in Models." }) : null,
                   ),
                 ),
-                el("div", { class: "actions" },
-                  el("button", {
-                    type: "button",
-                    class: "btn primary",
-                    id: "wizard-provider-save-btn",
-                    disabled: busy,
-                    text: busy ? "Saving…" : "Save & connect",
-                    on: {
-                      click: async () => {
-                        if (!labelVal.trim() || !modelVal.trim() || !apiKeyVal.trim()) {
-                          errText = "Display name, model ID, and API key are required.";
-                          renderPane();
-                          return;
-                        }
-                        busy = true;
-                        errText = "";
-                        okText = "";
-                        renderPane();
-                        try {
-                          const saved = await addModelRouterProvider({
-                            label: labelVal.trim(),
-                            provider: picked.id,
-                            base_url: baseUrlVal.trim(),
-                            api_key: apiKeyVal.trim(),
-                            model: modelVal.trim(),
-                            reasoning_effort: effortVal,
-                            set_default: setDefVal,
-                            apply_to_all_agents: setDefVal,
-                          });
-                          apiKeyVal = "";
-                          okText = "Saved " + (saved?.label || labelVal) + " (" + (saved?.preset_id || modelVal) + ").";
-                          routerSnap = await fetchModelRouter().catch(() => null);
-                          if (refreshHost) refreshHost(true);
-                        } catch (err) {
-                          errText = (err && err.message) || "Could not save provider.";
-                        } finally {
-                          busy = false;
-                          renderPane();
-                        }
-                      },
-                    },
-                  }),
-                ),
+                el("p", { class: "hint", text: example || sampleService ? "Preview only. Use a sample name and public model ID." : keyless
+                  ? "Your local server receives prompts and tool results."
+                  : "Your provider receives prompts and tool results. Usage may cost money." }),
               );
+              if (grok && !preview) form.append(el("p", { class: "hint", id: "wizard-provider-target" },
+                "Use an xAI API key for ", el("code", { text: grokPreset.base_url }), ". Grok subscriptions are separate."));
+              if (deepSeek && !preview) form.append(el("p", { class: "hint", id: "wizard-provider-target" },
+                "Use a DeepSeek API key for ", el("code", { text: deepSeekPreset.base_url }),
+                ". DeepSeek Harness and OpenRouter use separate sign-ins."));
+              const label = form.querySelector("#wizard-provider-label");
+              const fields = catalog || service || preview
+                ? guardSavedText(label, ...(deepSeek ? [] : [modelInput])) : null;
+              if (fields) form.append(fields.warning);
+              if (catalog) {
+                const verb = example ? "Preview" : "Sign in";
+                const method = example ? " OpenRouter" : openRouterModels ? " with OpenRouter" : " for OpenRouter Free";
+                footer.querySelector(".wizard-foot-actions").append(el("button", {
+                  id: "wizard-provider-sign-in", class: !keyEntry ? "btn primary" : "btn", type: "button",
+                  attrs: { "aria-label": verb + method },
+                  on: { click: () => {
+                    if (busy || !form.isConnected || !fields.valid()) return;
+                    if (!catalog?.parse()) { modelInput.reportValidity(); return; }
+                    if (!label.reportValidity() || !label.value.trim()) return label.focus();
+                    const choice = openRouterModels || example ? {
+                      model: modelInput.value.trim(), reasoning_effort: effortVal, set_default: setDefVal,
+                        ...guardDefaults(),
+                    } : null;
+                    const name = label.value.trim();
+                    const revision = currentSessionRevision();
+                    const back = choice && (() => {
+                      if (!activeProviderWizard && revision === currentSessionRevision()) {
+                        openAddProviderWizard(refreshHost, options, { ...choice, label: name, preview });
+                      }
+                    });
+                    if (addOpenRouterAccount(name, choice, back, preview)) {
+                      keyInput.value = "";
+                      file.clear();
+                      wizardHandle?.close();
+                    } else {
+                      errText = "OpenRouter sign-in is unavailable. Try again or use a key.";
+                      renderPane();
+                    }
+                  } },
+                }, el("span", {}, verb, el("span", { class: "models-wide", text: method }))));
+                if (!example) form.append(el("span", { class: "hint", text: openRouterModels
+                  ? "Use a browser or one-time code."
+                  : "Choose the API key option for a specific model." }));
+              }
+              if (file && !example) form.append(credentials);
             };
 
             renderPane();
@@ -710,206 +826,73 @@ function openAddProviderWizard(refreshHost) {
           }
           return wrap;
         },
-        onNext: async () => {
-          routerSnap = await fetchModelRouter().catch(() => null);
-          return true;
-        },
-      },
-      {
-        title: "Set default",
-        nextLabel: "Finish",
-        render: () => {
-          const box = el("div", { class: "wizard-step-body" });
-          const routes = Array.isArray(routerSnap?.routes) ? routerSnap.routes : [];
-          if (!routes.length) {
-            box.append(
-              empty("No active routes discovered yet", {
-                detail: "Finish signing in or adding your API account, then select Set as default on Routing & Accounts.",
-              }),
-            );
-            return box;
-          }
-          const list = el("div", { class: "rows" });
-          for (const r of routes) {
-            const isDef = Boolean(r.active || r.preferred);
-            list.append(
-              el(
-                "div",
-                { class: "row" },
-                mark(r.ready || r.reachable ? "ok" : "idle"),
-                el(
-                  "div",
-                  { class: "row-main" },
-                  el("span", { class: "row-title", text: r.label || r.id }),
-                  el("span", {
-                    class: "row-meta",
-                    text: [r.kind === "vendor_profile" ? "Signed-in account" : "Model route", r.model || ""]
-                      .filter(Boolean)
-                      .join(" · "),
-                  }),
-                ),
-                el(
-                  "div",
-                  { class: "row-end" },
-                  isDef
-                    ? chip("Default", "ok")
-                    : el("button", {
-                        type: "button",
-                        class: "btn sm",
-                        text: "Set as default",
-                        on: {
-                          click: async () => {
-                            await setModelRouterDefault({ kind: r.kind, id: r.id }).catch(() => null);
-                            wizardHandle?.close();
-                            if (refreshHost) refreshHost();
-                          },
-                        },
-                      }),
-                ),
-              ),
-            );
-          }
-          box.append(list);
-          return box;
-        },
       },
     ],
   });
+  activeProviderWizard = wizardHandle;
+  if (returning) wizardHandle.goTo(1);
 }
 
-function buildDefaultRouterPanel(lanesData, lanesUnavailable, { canChangeOrder = false, onOpenModelOrder, onRefresh } = {}) {
-  const p = panel("Default model & routing", {
-    actions: [
-      el("button", {
-        type: "button",
-        class: "btn sm primary",
-        id: "models-add-provider-btn",
-        text: "+ Add account or provider",
-        on: { click: () => openAddProviderWizard(onRefresh) },
-      }),
-    ],
-  });
+function buildDefaultRouterPanel(lanesData, lanesUnavailable, onRefresh) {
+  const p = panel("Eva Native");
   p.el.dataset.level = "chat";
   p.el.id = "models-who-answers";
-  const tail = canChangeOrder ? changeOrderLink(onOpenModelOrder) : null;
 
   const router = modelsHubState.router;
-  if (router && ((Array.isArray(router.routes) && router.routes.length) || router.active_default)) {
-    const routesList = Array.isArray(router.routes) ? router.routes : [];
-    const active =
-      (router.active_default
-        ? routesList.find((r) => r.kind === router.active_default.kind && r.id === router.active_default.id) ||
-          router.active_default
-        : null) ||
-      routesList.find((r) => r.active || r.preferred) ||
-      routesList.find((r) => r.ready || r.reachable) ||
-      routesList[0];
-    if (active) {
-      const scopeNote =
-        active.kind === "vendor_profile" && active.agent
-          ? "Applies to " + active.agent.toUpperCase() + " (native sign-in)"
-          : "Shared across coding agents";
-      const modelLabel = active.model_display || active.model || "";
-      const meta = [
-        active.kind === "vendor_profile" ? "Signed-in account" : plainLaneKind(active.provider || active.kind),
-        modelLabel ? "Model: " + modelLabel : "",
-        scopeNote,
-      ]
-        .filter(Boolean)
-        .join(" · ");
-      p.body.append(
-        el(
-          "div",
-          { class: "rows models-active-summary" },
-          el(
-            "div",
-            { class: "row" },
-            mark(active.ready !== false ? "ok" : "warn"),
-            el(
-              "div",
-              { class: "row-main" },
-              el("span", { class: "row-title", text: active.label || active.id }),
-              el("span", { class: "row-meta", text: meta }),
-            ),
-            el("div", { class: "row-end" }, chip("Active default", "ok")),
-          ),
-        ),
-      );
+  if (router && (Array.isArray(router.routes) || router.active_default)) {
+    // Managed connections already have their own row and actions.
+    const routesList = (Array.isArray(router.routes) ? router.routes : [])
+      .filter(r => r.kind === "lane" && !r.connection_id);
+    if (!routesList.length) {
+      p.el.hidden = true;
+      return p.el;
     }
-
     const list = el("div", { class: "rows models-router-list" });
     for (const r of routesList) {
-      const isDef = Boolean(
-        r.active ||
-          r.preferred ||
-          (router.active_default && router.active_default.kind === r.kind && router.active_default.id === r.id),
-      );
-      const kindLabel =
-        r.kind === "vendor_profile"
-          ? "Account"
-          : r.kind === "shared_provider"
-            ? "Shared provider"
-            : "Model route";
-      const kindChip = chip(kindLabel, r.kind === "vendor_profile" ? "accent" : r.kind === "shared_provider" ? "ok" : "");
-      const statusChip = r.ready || r.reachable ? chip("Ready", "ok") : chip("Needs check", "warn");
-      const setBtn = !isDef
-        ? el("button", {
+      const vertex = r.provider === "Google Vertex";
+      const isDef = router.active_default
+        ? router.active_default.kind === r.kind && router.active_default.id === r.id
+        : Boolean(r.active || r.preferred);
+      const off = r.enabled === false;
+      const signedIn = r.ready || r.reachable;
+      const statusChip = off ? chip("Off") : signedIn ? chip(vertex ? "ADC available" : "Ready", "ok") : chip("Needs check", "warn");
+      const first = vertex && r.is_first && (!router.active_default || router.active_default.kind === "lane");
+      const applyDefault = async () => {
+        modelsHubState.busyAction = "default:" + r.id;
+        modelsHubState.actionError = "";
+        if (onRefresh) onRefresh(false);
+        try {
+          await setModelRouterDefault({ kind: r.kind, id: r.id });
+          if (router.active_default?.kind === "vendor_profile") await refreshConnectionAccounts();
+          const label = r.label || r.id;
+          modelsHubState.actionNotice = vertex
+            ? label + " is first in Eva Native’s model order."
+            : "Default updated to " + label + ".";
+        } catch (err) {
+          modelsHubState.actionError = (err && err.message) || "Could not update default.";
+        } finally {
+          modelsHubState.busyAction = "";
+          if (onRefresh) onRefresh(true);
+        }
+      };
+      const setBtn = !isDef && !first
+        ? off || r.can_set_default === false ? null : el("button", {
             type: "button",
             class: "btn sm",
             disabled: modelsHubState.busyAction === "default:" + r.id,
             text: modelsHubState.busyAction === "default:" + r.id ? "Saving…" : "Set as default",
-            on: {
-              click: async () => {
-                modelsHubState.busyAction = "default:" + r.id;
-                modelsHubState.actionError = "";
-                if (onRefresh) onRefresh(false);
-                try {
-                  await setModelRouterDefault({ kind: r.kind, id: r.id });
-                  modelsHubState.router = await fetchModelRouter();
-                  modelsHubState.actionNotice = "Default updated to " + (r.label || r.id) + ".";
-                } catch (err) {
-                  modelsHubState.actionError = (err && err.message) || "Could not update default.";
-                } finally {
-                  modelsHubState.busyAction = "";
-                  if (onRefresh) onRefresh(false);
-                }
-              },
-            },
+            on: { click: () => vertex ? confirmVertexDefault(r, applyDefault) : applyDefault() },
           })
-        : chip("Default", "ok");
-      const removeBtn =
-        r.kind === "shared_provider"
-          ? el("button", {
-              type: "button",
-              class: "btn sm quiet",
-              disabled: modelsHubState.busyAction === "delete:" + r.id,
-              text: "Remove",
-              on: {
-                click: async () => {
-                  modelsHubState.busyAction = "delete:" + r.id;
-                  modelsHubState.actionError = "";
-                  if (onRefresh) onRefresh(false);
-                  try {
-                    await deleteModelRouterProvider(r.id);
-                    modelsHubState.router = await fetchModelRouter();
-                    modelsHubState.actionNotice = "Removed " + (r.label || r.id) + ".";
-                  } catch (err) {
-                    modelsHubState.actionError = (err && err.message) || "Could not remove provider.";
-                  } finally {
-                    modelsHubState.busyAction = "";
-                    if (onRefresh) onRefresh(false);
-                  }
-                },
-              },
-            })
-          : null;
-
+        : chip(first ? "First choice" : "Default", "ok");
       const shownModel = r.model_display || r.model || "";
+      const detail = vertex ? off ? "Disabled." : signedIn
+        ? "Google sign-in available. Model access has not been tested."
+        : "Check Google Cloud sign-in and project settings on the Eva host." : r.detail;
       list.append(
         el(
           "div",
-          { class: "row" },
-          mark(r.ready || r.reachable ? "ok" : "idle"),
+          { class: "row" + (isDef || first ? " is-default" : "") },
+          mark(!off && (r.ready || r.reachable) ? "ok" : "idle"),
           el(
             "div",
             { class: "row-main" },
@@ -917,30 +900,24 @@ function buildDefaultRouterPanel(lanesData, lanesUnavailable, { canChangeOrder =
               "div",
               { class: "rec-pick-head" },
               el("span", { class: "row-title", text: r.label || r.id }),
-              kindChip,
             ),
             el("span", {
               class: "row-meta",
-              text: [shownModel ? "Model: " + shownModel : "", r.agent ? "Agent: " + r.agent : "", r.detail || ""]
+              text: [shownModel && shownModel !== r.label ? "Model: " + shownModel : "", r.agent ? "Agent: " + r.agent : "", detail || ""]
                 .filter(Boolean)
                 .join(" · "),
             }),
           ),
-          el("div", { class: "row-end" }, statusChip, setBtn, removeBtn),
+          el("div", { class: "row-end" }, statusChip, setBtn),
         ),
       );
     }
-    p.body.append(
-      el("h3", { class: "models-subhead", text: "Unified routing order" }),
-      list,
-    );
-    if (tail) p.body.append(tail);
+    p.body.append(list);
     return p.el;
   }
 
   if (lanesUnavailable) {
     p.body.append(empty("Model status is not available on this server"));
-    if (tail) p.body.append(tail);
     return p.el;
   }
 
@@ -1001,42 +978,15 @@ function buildDefaultRouterPanel(lanesData, lanesUnavailable, { canChangeOrder =
     );
   }
 
-  if (tail) p.body.append(tail);
   return p.el;
 }
 
 function buildCompactLocalSummaryCard(recReport) {
-  const p = panel("Suggested for this computer");
-  p.el.dataset.level = "chat";
-  const rec = recReport && recReport.recommendation;
-  const wrap = el("div", { class: "rec-card" });
-  if (rec && rec.pick) {
-    const fit = rec.pick.sizing && rec.pick.sizing.fit ? fitLabel(rec.pick.sizing.fit) : "";
-    wrap.append(
-      el(
-        "div",
-        { class: "rec-pick-head" },
-        el("span", { class: "rec-pick-name", text: rec.pick.label || rec.pick.model || rec.pick.id }),
-        fit ? chip(fit, fitChipKind(rec.pick.sizing.fit)) : null,
-      ),
-      rec.reason ? el("p", { class: "rec-reason", text: rec.reason }) : null,
-    );
-  } else {
-    wrap.append(el("p", { class: "rec-reason", text: "Install or start a local model server on this computer." }));
-  }
-  wrap.append(
-    el(
-      "div",
-      { class: "actions" },
-      el("a", {
-        class: "btn sm",
-        href: "#/models?tab=local",
-        text: "Manage local models & engine →",
-      }),
-    ),
-  );
-  p.body.append(wrap);
-  return p.el;
+  const pick = recReport?.recommendation?.pick;
+  const name = pick?.label || pick?.model || pick?.id;
+  return el("a", { class: "models-local-link", href: "#/models?tab=local" },
+    el("span", { text: name ? "Suggested for this computer" : "Manage local models" }),
+    el("strong", {}, name || "", el("span", { attrs: { "aria-hidden": "true" }, text: " →" })));
 }
 
 function buildRecommendationPanel(recReport, { onDownloadAndServe } = {}) {
@@ -1112,12 +1062,85 @@ function buildRecommendationPanel(recReport, { onDownloadAndServe } = {}) {
   return p.el;
 }
 
+function ompWorkPreference(current, presets, onRefresh) {
+  const named = presets.filter(p => p.harness === "omp" && p.source === "omp_config" && p.name &&
+    p.name.toLowerCase() !== "default");
+  if (!named.length && !current) return null;
+  const options = [{ value: "", label: "Follow OMP account default" }];
+  for (const p of named) {
+    if (options.some(o => o.value === p.name)) continue;
+    const disabled = !p.ready || named.filter(other => other.name === p.name).length !== 1 ||
+      !/^[\p{L}\p{N}][\p{L}\p{N}._ -]*$/u.test(p.name) || p.name !== p.name.trim() || p.name.length > 96;
+    const label = [p.name, p.model].filter(Boolean).join(" · ");
+    options.push({ value: p.name, label: label + (disabled ? " (unavailable)" : ""), disabled });
+  }
+  if (!options.some(o => o.value === current)) {
+    options.push({ value: current, label: current + " (unavailable)", disabled: true });
+  }
+  const picker = customSelect({
+    id: "agent-default-omp-work", ariaLabel: "OMP preset for new Work projects", compact: true,
+    value: current, options,
+    onChange: value => {
+      save.disabled = value === current || !options.some(o => o.value === value && !o.disabled);
+      cancel.hidden = value === current;
+    },
+  });
+  const cancel = el("button", { type: "button", class: "btn sm", text: "Cancel", hidden: true,
+    on: { click: () => { picker.setValue(current); save.disabled = true; cancel.hidden = true; } },
+  });
+  const save = el("button", { type: "button", class: "btn sm", text: "Save", disabled: true,
+    on: { click: async () => {
+      const preset = picker.getValue();
+      save.disabled = true;
+      cancel.hidden = true;
+      modelsHubState.actionError = "";
+      try {
+        await saveOmpWorkPreset(current, preset);
+        modelsHubState.actionNotice = preset ? "Saved an OMP preset for new Work projects." : "Work now follows the OMP account default.";
+      } catch (err) {
+        modelsHubState.actionError = err?.message || "Could not save the OMP Work preset.";
+      } finally {
+        onRefresh(true);
+      }
+    } },
+  });
+  return el("div", { class: "row models-agent-row", id: "omp-work-preference" },
+    el("div", { class: "row-main" },
+      el("span", { class: "row-title", text: "OMP preset for Work" }),
+      el("span", { class: "row-meta", text: "A preset overrides the OMP account default for new Work projects and uses OMP’s own sign-in. Chat and saved projects stay unchanged." })),
+    el("div", { class: "row-end models-agent-controls" }, picker, cancel, save));
+}
+
+function confirmApiDefault(agent, current, api, apply, cancel) {
+  activeProviderWizard?.close();
+  let confirmed = false;
+  const handle = stepWizardDialog({
+    id: "agent-default-confirm", title: agent.id === "freehand" ? "Use this account in FreeHand Work?"
+      : "Replace the " + agent.label + " default?",
+    onClose: () => {
+      if (activeProviderWizard === handle) activeProviderWizard = null;
+      if (!confirmed) cancel();
+    },
+    steps: [{
+      title: "Review account", nextLabel: "Use " + api.label,
+      render: () => el("div", { class: "wizard-step-body" },
+        el("p", { text: agent.id === "freehand"
+          ? api.label + " will be the default for new FreeHand Work projects. Chat keeps " + current.label + "."
+          : api.label + " will replace " + current.label + " as the default for " + agent.label + ". The sign-in stays saved." }),
+        el("p", { text: "Existing chats, saved project choices and other agents keep their settings. API usage may cost money." })),
+      onNext: ({ close }) => { confirmed = true; close(); apply(); return false; },
+    }],
+  });
+  activeProviderWizard = handle;
+}
+
 function buildAgentsDefaultsTab(onRefresh) {
   const frag = document.createDocumentFragment();
   const data = modelsHubState.defaultsData;
   const machinesList = [
     { id: "local", label: "This computer" },
-    ...((modelsHubState.machinesData?.machines || data?.machines || []).map((m) => ({
+    ...((modelsHubState.machinesData?.machines || data?.machines || []).filter(m =>
+      m.id !== "local" && m.kind !== "local" && (m.label || m.name || m.id) !== "local").map((m) => ({
       id: m.label || m.name || m.id,
       label: m.label || m.name || m.id,
       reachable: m.reachable,
@@ -1143,74 +1166,49 @@ function buildAgentsDefaultsTab(onRefresh) {
     );
   }
 
-  const p = panel("Coding agents & defaults", {
-    actions: [
-      el("button", {
-        type: "button",
-        class: "btn sm primary",
-        id: "models-install-batteries-btn",
-        disabled: modelsHubState.busyAction === "batteries",
-        text: modelsHubState.busyAction === "batteries" ? "Installing…" : "Install agent batteries",
-        on: {
-          click: async () => {
-            modelsHubState.busyAction = "batteries";
-            modelsHubState.actionError = "";
-            onRefresh(false);
-            try {
-              const res = await installHarnessBatteries({});
-              modelsHubState.batteriesResult = res;
-              modelsHubState.actionNotice = "Installed agent skills, hooks, and MCP config.";
-            } catch (err) {
-              modelsHubState.actionError = (err && err.message) || "Could not install agent batteries.";
-            } finally {
-              modelsHubState.busyAction = "";
-              onRefresh(false);
-            }
-          },
-        },
-      }),
-    ],
-  });
+  const p = panel("Agent defaults", { id: "models-agent-defaults" });
   p.body.append(
     el("p", {
-      class: "muted",
-      text: "Choose default models and accounts for each coding agent on this computer or paired SSH machines.",
+      class: "model-account-intro",
+      text: "Choose an account for new sessions. Saved chats and project choices stay in place.",
     }),
-    notice(
-      "info",
-      "Shared API, OpenRouter, Vertex, and local routes work across all coding agents. Native subscriptions (such as ChatGPT in Codex) apply only to that agent.",
-    ),
-    machinePills,
   );
+  if (machinesList.length > 1) p.body.append(machinePills);
 
-  const savedForMachine =
-    (data && data.defaults && data.defaults[modelsHubState.selectedMachine]) || {};
+  const machine = modelsHubState.selectedMachine;
+  const savedForMachine = data?.defaults?.[machine] || {};
+  if (machine !== "local") {
+    p.body.append(el("p", { id: "paired-agent-defaults", text:
+      "Open Models on " + machine + " to choose its agents and accounts. SSH pairing does not share these settings." }));
+    if (Object.keys(savedForMachine).length) {
+      p.body.append(el("p", { class: "hint",
+        text: "Older choices for " + machine + " are kept here as a local record. They do not change its settings." }));
+    }
+    return p.el;
+  }
   const routes = Array.isArray(modelsHubState.router?.routes) ? modelsHubState.router.routes : [];
   const discoveredPresets = Array.isArray(modelsHubState.presetsData?.presets)
     ? modelsHubState.presetsData.presets
     : [];
 
   const choicesForAgent = (agentId) => {
-    const out = [{ value: "", label: "Agent built-in default" }];
+    const out = [{ value: "", label: agentId === "pi" ? "Choose an account in Chat" : "Agent built-in default" }];
     const seen = new Set([""]);
     for (const r of routes) {
       if (Array.isArray(r.compatible_harnesses) && !r.compatible_harnesses.includes(agentId)) {
         continue;
       }
-      const val = r.preset_id || r.model || (r.kind === "lane" ? r.id : "");
+      if (r.kind === "vendor_profile" || r.ready === false || r.enabled === false) continue;
+      if (agentId === "pi" && !r.connection_id) continue;
+      if (!r.connection_id && !(agentId === "eva" && r.kind === "lane" && r.native_default !== false)) continue;
+      const val = r.connection_id || "lane:" + r.id;
       if (!val || val === "Agent default" || seen.has(val)) continue;
       seen.add(val);
       out.push({
         value: val,
-        label: r.label + (val && r.label !== val ? " (" + val + ")" : ""),
+        label: [r.label, r.account_id && r.account_label, r.raw_model || r.model,
+          agentId === "freehand" && r.connection_id ? "Work only" : ""].filter(Boolean).join(" · "),
       });
-    }
-    for (const pr of discoveredPresets) {
-      if (pr.harness && pr.harness !== agentId && pr.source !== "shared_provider") continue;
-      const val = pr.name || pr.id || "";
-      if (!val || val === "default" || seen.has(val)) continue;
-      seen.add(val);
-      out.push({ value: val, label: pr.label || val });
     }
     return out;
   };
@@ -1228,47 +1226,88 @@ function buildAgentsDefaultsTab(onRefresh) {
       ];
 
   const rows = el("div", { class: "rows" });
-  for (const agent of agentDefs) {
+  for (const row of agentDefs) {
+    const agent = row.id === "harness" ? { ...row, id: "eva" } : row;
     const cur = savedForMachine[agent.id] || {};
-    let draftModel = cur.default_model || "";
+    const preferred = routes.find(r =>
+      r.kind === "vendor_profile" && r.agent === agent.id && (r.is_default || r.active));
+    if (!["eva", "omp", "pi", "freehand"].includes(agent.id)) {
+      const named = agent.id === "codex" || agent.id === "claude";
+      rows.append(el("div", { class: "row models-agent-row" },
+        mark(agent.available === false ? "idle" : "ok"),
+        el("div", { class: "row-main" },
+          el("span", { class: "row-title", text: agent.label || agent.id }),
+          el("span", { class: "row-meta", text: preferred ? preferred.label + " · Preferred sign-in" :
+            "Uses the agent’s own settings." })),
+        named ? el("a", { class: "link", href: "#/models?tab=routing", text: "Agent sign-ins" }) : null));
+      continue;
+    }
+    const oldPreset = agent.id === "omp" && !cur.default_account_id && cur.default_preset && cur.default_preset !== "default";
+    const inherited = (!cur.default_preset || oldPreset) && !cur.default_account_id &&
+      modelsHubState.presetsData?.default_harnesses?.[agent.id]?.connection_id;
+    let draftModel = cur.default_account_id || inherited ||
+      (!oldPreset && (cur.default_preset?.startsWith("lane:") ? cur.default_preset : cur.default_model)) || "";
+    if (agent.id === "freehand" && !cur.default_account_id && cur.default_preset && cur.default_preset !== "default") {
+      draftModel = cur.default_preset;
+    }
     const modelChoices = choicesForAgent(agent.id);
+    if (preferred && agent.id === "freehand") {
+      modelChoices[0] = { value: "", label: preferred.label + " · Preferred sign-in", disabled: !draftModel };
+    } else if (preferred) {
+      draftModel = preferred.id;
+      modelChoices[0] = { value: preferred.id, label: preferred.label + " · Preferred sign-in", disabled: true };
+    }
+    if (!modelChoices.some(c => c.value === draftModel)) {
+      modelChoices.push({ value: draftModel, label: "Unavailable choice", disabled: true });
+    }
+    const initial = draftModel;
+    const canSave = () => draftModel !== initial && modelsHubState.busyAction !== "save:" + agent.id &&
+      modelChoices.some(c => c.value === draftModel && !c.disabled);
     const modelSel = customSelect({
       id: "agent-default-" + agent.id,
       ariaLabel: "Default model for " + agent.label,
       compact: true,
       value: draftModel,
-      options: modelChoices.some((c) => c.value === draftModel)
-        ? modelChoices
-        : [...modelChoices, { value: draftModel, label: draftModel }],
+      options: modelChoices,
       onChange: (v) => {
         draftModel = v;
+        saveBtn.disabled = !canSave();
       },
     });
+    const save = async (api) => {
+      modelsHubState.busyAction = "save:" + agent.id;
+      modelsHubState.actionError = "";
+      onRefresh(false);
+      try {
+        const res = await saveHarnessDefault({
+          machine, harness: agent.id,
+          default_model: api ? api.preset_id || api.model : draftModel,
+          default_preset: api ? agent.id === "eva" ? "lane:" + api.id : "default" : draftModel || "default",
+          default_account_id: api?.connection_id || "",
+          ...(preferred && api ? { expected_preferred: preferred.id } : {}),
+        });
+        modelsHubState.defaultsData = { ...modelsHubState.defaultsData, ...res };
+        modelsHubState.actionNotice = "Saved default for " + agent.label + " on this computer.";
+      } catch (err) {
+        modelsHubState.actionError = (err && err.message) || "Could not save agent default.";
+      } finally {
+        modelsHubState.busyAction = "";
+        onRefresh(Boolean(api));
+      }
+    };
     const saveBtn = el("button", {
       type: "button",
       class: "btn sm",
-      disabled: modelsHubState.busyAction === "save:" + agent.id,
+      disabled: !canSave(),
       text: modelsHubState.busyAction === "save:" + agent.id ? "Saving…" : "Save",
       on: {
-        click: async () => {
-          modelsHubState.busyAction = "save:" + agent.id;
-          modelsHubState.actionError = "";
-          onRefresh(false);
-          try {
-            const res = await saveHarnessDefault({
-              machine: modelsHubState.selectedMachine,
-              harness: agent.id,
-              default_model: draftModel,
-              default_preset: cur.default_preset || "",
-              default_account: cur.default_account || "",
-            });
-            modelsHubState.defaultsData = { ...modelsHubState.defaultsData, ...res };
-            modelsHubState.actionNotice = "Saved default for " + agent.label + " on " + modelsHubState.selectedMachine + ".";
-          } catch (err) {
-            modelsHubState.actionError = (err && err.message) || "Could not save agent default.";
-          } finally {
-            modelsHubState.busyAction = "";
-            onRefresh(false);
+        click: () => {
+          if (!canSave()) return;
+          const api = routes.find(r => r.connection_id && r.connection_id === draftModel);
+          if (preferred && api) {
+            confirmApiDefault(agent, preferred, api, () => save(api), () => onRefresh(false));
+          } else {
+            save(api);
           }
         },
       },
@@ -1285,14 +1324,57 @@ function buildAgentsDefaultsTab(onRefresh) {
           el("span", { class: "row-title", text: agent.label || agent.id }),
           el("span", {
             class: "row-meta",
-            text: cur.default_model ? "Default model: " + cur.default_model : "Using agent default",
+            text: agent.id === "freehand"
+              ? "API accounts apply only to Work. Chat uses " + (preferred?.label || "FreeHand’s sign-in") + "."
+              : preferred ? "Change or clear this default in Agent sign-ins." :
+              oldPreset ? "Older preset ignored. Choose a Work preset separately." :
+              inherited ? "Uses the shared default account." :
+              cur.default_model ? "Default model: " + cur.default_model :
+              agent.id === "pi" ? "Choose a sign-in or API account in Chat." : "Using agent default",
           }),
         ),
         el("div", { class: "row-end models-agent-controls" }, modelSel, saveBtn),
       ),
     );
+    if (agent.id === "omp" &&
+        typeof modelsHubState.presetsData?.omp_work_preset === "string") {
+      const row = ompWorkPreference(modelsHubState.presetsData.omp_work_preset, discoveredPresets, onRefresh);
+      if (row) rows.append(row);
+    }
   }
   p.body.append(rows);
+  if (modelsHubState.selectedMachine === "local") p.body.append(agentSetup({ settings: data, onRecheck: (fresh) => {
+    if (modelsHubState.selectedMachine !== "local" || modelsHubState.defaultsData !== data) return;
+    modelsHubState.defaultsData = { ...data, harnesses: fresh.available_agents, agent_setup: fresh.agent_setup };
+    onRefresh(false);
+  } }));
+  if (modelsHubState.selectedMachine === "local") {
+    const tools = freeHandTools({
+      settings: data, id: "models-install-batteries-btn",
+      busy: modelsHubState.busyAction === "batteries", result: modelsHubState.batteriesResult,
+      error: modelsHubState.batteriesError,
+      onInstall: async () => {
+        if (modelsHubState.selectedMachine !== "local" || modelsHubState.busyAction || modelsHubState.defaultsData !== data) return;
+        const revision = currentSessionRevision();
+        modelsHubState.busyAction = "batteries";
+        modelsHubState.batteriesError = "";
+        modelsHubState.batteriesResult = null;
+        onRefresh(false);
+        try {
+          const result = await installHarnessBatteries({ harness: "freehand" });
+          if (currentSessionRevision() === revision) modelsHubState.batteriesResult = result;
+        } catch (error) {
+          if (currentSessionRevision() === revision) modelsHubState.batteriesError = error?.message || "Could not install FreeHand tools.";
+        } finally {
+          if (currentSessionRevision() === revision && modelsHubState.busyAction === "batteries") {
+            modelsHubState.busyAction = "";
+            onRefresh(false);
+          }
+        }
+      },
+    });
+    if (tools) p.body.append(tools);
+  }
   frag.append(p.el);
   return frag;
 }
@@ -1598,7 +1680,12 @@ export function renderModels(
     lanesData = null,
     lanesUnavailable = false,
     canChangeOrder = false,
+    piSignIn = false,
+    openRouterModels = false,
+    providerPresets,
     activeTab = "routing",
+    fromSetup = false,
+    back = null,
     onOpenModelOrder,
     onRetry,
   },
@@ -1655,6 +1742,12 @@ export function renderModels(
   const paint = () => {
     if (visitToken !== modelsVisitToken || !root.isConnected) return;
     clear(root);
+    const routing = currentTab === "routing";
+    const addProvider = el("button", {
+      type: "button", class: "btn primary", id: "models-add-provider-btn",
+      attrs: { "aria-label": "Add account or provider" },
+      on: { click: () => openAddProviderWizard(refreshHub, { piSignIn, openRouterModels, providerPresets }) },
+    }, el("span", {}, "Add account", el("span", { class: "models-wide", text: " or provider" })));
     const tabs = tabBar({
       id: "models-tabs",
       ariaLabel: "Models sections",
@@ -1665,9 +1758,17 @@ export function renderModels(
         { id: "local", label: "Local Models & Engines" },
       ],
       onSelect: (tab) => {
-        window.location.hash = tab === "routing" ? "#/models" : "#/models?tab=" + tab;
+        const route = tab === "routing" ? "#/models" : "#/models?tab=" + tab;
+        window.location.hash = route + (fromSetup ? (tab === "routing" ? "?" : "&") + "from=setup" : "");
       },
     });
+    const short = { routing: "Accounts", agents: "Agents", local: "Local" };
+    for (const tab of tabs.querySelectorAll("[data-tab]")) {
+      const label = tab.textContent;
+      tab.setAttribute("aria-label", label);
+      tab.replaceChildren(el("span", { class: "models-wide", text: label }),
+        el("span", { class: "models-narrow", text: short[tab.dataset.tab] }));
+    }
 
     const page = el(
       "div",
@@ -1679,13 +1780,14 @@ export function renderModels(
           "div",
           { class: "page-head-main" },
           el("h1", { class: "title", text: "Models", tabindex: -1 }),
-          el("p", {
-            class: "lede",
-            text: "Manage accounts, model routing, coding agent defaults, and local models.",
-          }),
         ),
-        el("div", { class: "page-head-actions" }, tabs),
+        el("div", { class: "page-head-actions" },
+          fromSetup ? el("a", { class: "btn sm", href: "#/first-steps", text: "Back to setup" })
+            : back ? el("a", { class: "btn sm", id: "models-back", href: back.href, text: back.text }) : null,
+          routing ? addProvider : null),
       ),
+      el("div", { class: "models-nav" }, tabs,
+        routing && canChangeOrder ? changeOrderLink(onOpenModelOrder) : null),
     );
 
     if (modelsHubState.actionError) {
@@ -1694,10 +1796,7 @@ export function renderModels(
       page.append(notice("ok", modelsHubState.actionNotice));
     }
 
-    if (loading && !recommendation && !models && !modelsHubState.router) {
-      if (currentTab === "routing") {
-        page.append(agentProfiles(), connectionAccounts());
-      }
+    if (!routing && loading && !recommendation && !models && !modelsHubState.router) {
       const loadPanel = panel("Loading models");
       loadPanel.body.append(skeleton(4, "models"));
       page.append(loadPanel.el);
@@ -1721,17 +1820,10 @@ export function renderModels(
       );
     }
 
-    if (currentTab === "routing") {
-      if (lanesData || lanesUnavailable || recommendation || models || modelsHubState.router) {
-        page.append(
-          buildDefaultRouterPanel(lanesData, lanesUnavailable, {
-            canChangeOrder,
-            onOpenModelOrder,
-            onRefresh: refreshHub,
-          }),
-        );
-      }
-      page.append(agentProfiles(), connectionAccounts());
+    if (routing) {
+      page.append(el("div", { class: "models-accounts" },
+        connectionAccounts(modelsHubState.router), agentProfiles(piSignIn),
+        buildDefaultRouterPanel(lanesData, lanesUnavailable, refreshHub)));
       if (recommendation) page.append(buildCompactLocalSummaryCard(recommendation));
     } else if (currentTab === "agents") {
       page.append(buildAgentsDefaultsTab(refreshHub));

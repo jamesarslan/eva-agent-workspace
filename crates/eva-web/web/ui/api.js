@@ -2,12 +2,19 @@
 
 const TOKEN_KEY = "eva.session.token";
 
+// A trial can reuse a previous loopback port. Never read or replace a
+// remembered sign-in there. Only the active page holds the trial bearer.
+const trialHost = typeof location !== "undefined" && ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
+export let trialPage = trialHost && new URLSearchParams(location.search).get("trial") === "1";
+let trialToken = "";
+
 let unauthorizedHandler = null;
 let connectionHandler = null;
 let sessionRevision = 0;
 export function currentSessionRevision() { return sessionRevision; }
 
 export function getToken() {
+  if (trialPage) return trialToken;
   try {
     const fromSession = sessionStorage.getItem(TOKEN_KEY);
     if (fromSession) return fromSession;
@@ -24,6 +31,10 @@ export function getToken() {
 export function setToken(token, { remember = false } = {}) {
   sessionRevision++;
   const clean = String(token || "").trim();
+  if (trialPage) {
+    trialToken = clean;
+    return;
+  }
   if (!clean) {
     try {
       sessionStorage.removeItem(TOKEN_KEY);
@@ -276,12 +287,34 @@ export async function request(
   return data;
 }
 
-export function fetchHealth() {
-  return request("/api/health", { skipAuth: true });
+export async function fetchHealth() {
+  const health = await request("/api/health", { skipAuth: true });
+  // The same trial can be reopened without the CLI's non-secret URL hint.
+  if (trialHost && health?.trial === true) trialPage = true;
+  return health;
+}
+
+// A trial URL hint alone must never invite the user to select a private file.
+// Only the matching authenticated loopback trial can offer the picker.
+export function trialFileId(health) {
+  const id = health?.trial_file_id;
+  return trialPage && location.protocol === "http:" && location.hostname === "127.0.0.1" &&
+    health?.trial === true && health.bearer_auth_enforced === true && health.bind === location.host &&
+    typeof id === "string" && /^[a-f0-9]{32}$/.test(id) ? id : "";
+}
+
+export async function trialFileToken(file, expected) {
+  if (!expected || file?.name !== "secrets.env" || !file.size || file.size > 160) return "";
+  const text = await file.text();
+  const match = /^EVA_API_BEARER_TOKEN=([a-f0-9]{64})\r?\n# Eva trial ([a-f0-9]{32})\r?\n$/.exec(text);
+  if (text.length !== file.size || !match || match[2] !== expected) return "";
+  // The old tab may have outlived its trial and a new process reused its port.
+  const current = await request("/api/health", { skipAuth: true, redirect: "error" });
+  return trialFileId(current) === expected ? match[1] : "";
 }
 
 export function fetchOverview({ suppressUnauthorized = false } = {}) {
-  return request("/api/overview", { suppressUnauthorized });
+  return request("/api/overview", { suppressUnauthorized, redirect: trialPage ? "error" : "follow" });
 }
 
 export function fetchWorkbenchRoute() {
@@ -379,8 +412,9 @@ export function fetchProjects() {
   return request("/api/local/projects");
 }
 
-export function addProject(folder, name = "") {
+export function addProject(folder, name = "", createChild = "") {
   const body = { folder };
+  if (createChild) body.create_child = createChild;
   if (name) body.name = name;
   return request("/api/local/projects", { method: "POST", body });
 }
@@ -445,6 +479,8 @@ function dispatchSseBlock(block, handlers) {
     handlers.onQuestions(payload);
   } else if (eventName === "todo" && handlers.onTodo) {
     handlers.onTodo(payload);
+  } else if (eventName === "desktop_request" && handlers.onDesktopRequest) {
+    handlers.onDesktopRequest(payload);
   } else if (eventName === "reply") {
     return { type: "reply", payload };
   } else if (eventName === "error") {
@@ -456,11 +492,17 @@ function dispatchSseBlock(block, handlers) {
 export async function streamChat(
   dotId = "eva",
   { message, thread_id = "", chat_mode = "", chat_engine = "", latest_message_id = null, route = null },
-  { onActivity, onStatus, onChunk, onQuestions, onTodo, signal } = {},
+  { onActivity, onStatus, onChunk, onQuestions, onTodo, onDesktopRequest, signal } = {},
 ) {
   const base = "/api/dots/" + encodeURIComponent(dotId);
   const revision = sessionRevision;
   const guard = latest_message_id == null ? null : { "X-Eva-Latest-Message-Id": String(latest_message_id) };
+  if (onDesktopRequest) {
+    if (!guard || route?.agent !== "harness" || chat_engine !== "harness" || chat_mode !== "chat" || dotId !== "eva") {
+      throw new ApiError("Review this desktop request in Eva Native.", { code: "local_desktop" });
+    }
+    guard["X-Eva-Local-Desktop"] = "review";
+  }
   const headers = buildHeaders({ accept: "text/event-stream", hasBody: true, extra: guard });
   const reqBody = { message, thread_id, notices: "separate" };
   if (route) reqBody.route = route;
@@ -471,6 +513,7 @@ export async function streamChat(
   try {
     response = await fetch(base + (route ? "/chat/routed/stream" : "/chat/stream"), {
       method: "POST",
+      ...(onDesktopRequest ? { redirect: "error" } : {}),
       headers,
       body: JSON.stringify(reqBody),
       signal,
@@ -535,7 +578,7 @@ export async function streamChat(
       while (sepIdx !== -1) {
         const block = buffer.slice(0, sepIdx);
         buffer = buffer.slice(sepIdx + 2);
-        const result = dispatchSseBlock(block, { onActivity, onStatus, onChunk, onQuestions, onTodo });
+        const result = dispatchSseBlock(block, { onActivity, onStatus, onChunk, onQuestions, onTodo, onDesktopRequest });
         if (result && result.type === "error") {
           const msg =
             result.payload && typeof result.payload.error === "string"
@@ -550,7 +593,7 @@ export async function streamChat(
       }
     }
     if (buffer.trim()) {
-      const result = dispatchSseBlock(buffer, { onActivity, onStatus, onChunk, onQuestions, onTodo });
+      const result = dispatchSseBlock(buffer, { onActivity, onStatus, onChunk, onQuestions, onTodo, onDesktopRequest });
       if (result && result.type === "error") {
         const msg =
           result.payload && typeof result.payload.error === "string"
@@ -654,6 +697,14 @@ function withFresh(path, fresh) {
 
 export function fetchLocalHardware({ fresh = false } = {}) {
   return request(withFresh("/api/local/hardware", fresh));
+}
+
+export function fetchOpenRouterModels() {
+  return request("/api/local/model-router/openrouter/models", { method: "POST", body: {} });
+}
+
+export function runOfflineChecks() {
+  return request("/api/local/offline-checks", { method: "POST", body: {} });
 }
 
 export function fetchLocalDoctor({ fresh = false } = {}) {
@@ -783,6 +834,12 @@ export function fetchLocalPluginTools(account, { signal } = {}) {
   return request("/api/local/plugins/" + encodeURIComponent(account) + "/tools", { signal });
 }
 
+export function savePluginSharing(account, expected, next, signal) {
+  return request("/api/local/plugins/" + encodeURIComponent(account) + "/sharing", {
+    method: "POST", body: { expected, next }, signal,
+  });
+}
+
 export function saveLocalPluginTools(account, allowed) {
   return request("/api/local/plugins/" + encodeURIComponent(account) + "/tools", {
     method: "POST",
@@ -792,14 +849,20 @@ export function saveLocalPluginTools(account, allowed) {
 
 export function createPluginAccount(body) {
   return request("/api/local/plugins/accounts", {
-    method: "POST",
+    method: "POST", redirect: "error",
     body,
+  });
+}
+
+export function setPluginProject(accountId, projectId, enabled) {
+  return request("/api/local/plugins/" + encodeURIComponent(accountId) + "/project", {
+    method: "POST", body: { project_id: projectId, enabled }, redirect: "error",
   });
 }
 
 export function updatePluginAccount(accountId, body) {
   return request("/api/local/plugins/accounts/" + encodeURIComponent(accountId), {
-    method: "PUT",
+    method: "PUT", redirect: "error",
     body,
   });
 }
@@ -807,6 +870,28 @@ export function updatePluginAccount(accountId, body) {
 export function deletePluginAccount(accountId) {
   return request("/api/local/plugins/accounts/" + encodeURIComponent(accountId), {
     method: "DELETE",
+  });
+}
+
+export function checkGithubLogin() {
+  return request("/api/local/plugins/github-cli/login", { method: "POST", redirect: "error", body: {} });
+}
+
+export function checkNotionLogin(workspace) {
+  return request("/api/local/plugins/notion-cli/login", {
+    method: "POST", redirect: "error", body: workspace ? { workspace_id: workspace } : {},
+  });
+}
+
+export function installPluginAdapter(accountId, service, repair) {
+  return request("/api/local/plugins/" + encodeURIComponent(accountId) + "/install", {
+    method: "POST", redirect: "error", body: { service, repair },
+  });
+}
+
+export function selectPluginBrowser(accountId, service, action, managed) {
+  return request("/api/local/plugins/" + encodeURIComponent(accountId) + "/browser", {
+    method: "POST", redirect: "error", body: { service, action, expected_managed: managed },
   });
 }
 
@@ -981,10 +1066,24 @@ export function fetchLocalTemplate(id) {
   return request("/api/local/templates/" + encodeURIComponent(id));
 }
 
-export function renderLocalTemplate(id, values = {}) {
+export function renderLocalTemplate(id, values = {}, revision) {
   return request("/api/local/templates/" + encodeURIComponent(id) + "/render", {
     method: "POST",
-    body: { values: values && typeof values === "object" ? values : {} },
+    redirect: "error",
+    body: { values: values && typeof values === "object" ? values : {}, revision },
+  });
+}
+
+export function saveLocalTemplate(id, fields) {
+  const suffix = id ? "/" + encodeURIComponent(id) : "";
+  return request("/api/local/templates" + suffix, {
+    method: id ? "PUT" : "POST", redirect: "error", body: fields,
+  });
+}
+
+export function deleteLocalTemplate(id, revision) {
+  return request("/api/local/templates/" + encodeURIComponent(id), {
+    method: "DELETE", redirect: "error", body: { revision },
   });
 }
 
@@ -1260,6 +1359,12 @@ export function fetchLocalPresets({ signal } = {}) {
   return request("/api/local/presets", { signal });
 }
 
+export function saveOmpWorkPreset(expected, preset) {
+  return request("/api/local/harness-defaults/omp-work", {
+    method: "PUT", redirect: "error", body: { expected, preset },
+  });
+}
+
 const connectionPath = "/api/local/model-connections";
 
 export function fetchModelConnections({ signal } = {}) {
@@ -1288,8 +1393,20 @@ export const completeModelConnection = (requestId, code) =>
   connectionPost("/complete", { request_id: requestId, code });
 export const cancelModelConnection = (requestId) => connectionPost("/cancel", { request_id: requestId });
 
+// Only the isolated preview serves this path. Keep it separate from OAuth
+// and allow only the public fields reviewed in the example dialog.
+export function addOpenRouterExample(label, { model, reasoning_effort, set_default }) {
+  return request("/api/preview/openrouter-account", {
+    method: "POST", redirect: "error", body: { label, model, reasoning_effort, set_default },
+  });
+}
+
 export function fetchWorkSessions({ signal, activity = false } = {}) {
   return request("/api/local/work-sessions" + (activity ? "?activity=true" : ""), { signal });
+}
+
+export function fetchWorkPlugins(projectId, { signal } = {}) {
+  return request("/api/local/work-sessions/omp-plugins?project_id=" + encodeURIComponent(projectId), { signal });
 }
 
 export function createWorkSession(payload = {}) {
@@ -1528,7 +1645,17 @@ export function setModelRouterDefault(body) {
 export function addModelRouterProvider(body) {
   return request("/api/local/model-router/provider", {
     method: "POST",
+    redirect: "error",
     body,
+  });
+}
+
+// A model inherits its account's connection. Never send provider settings here.
+export function addAccountModel(id, { label, model, reasoning_effort }) {
+  return request("/api/local/model-router/provider/" + encodeURIComponent(id) + "/models", {
+    method: "POST",
+    redirect: "error",
+    body: { label, model, reasoning_effort },
   });
 }
 
@@ -1647,12 +1774,24 @@ export function bindMemoryScope(body) {
   });
 }
 
-export function fetchMemoryEntries({ scope = "", folder = "", q = "", limit = 30 } = {}) {
+export function pairedProjectMemory(machine, folder, change, signal) {
+  return request("/api/local/memory/paired-project", {
+    method: "POST", redirect: "error", signal, body: { machine, folder, ...change },
+  });
+}
+
+export function memoryConsolidation(scope, enabled) {
+  const path = "/api/local/memory/scopes/" + encodeURIComponent(scope) + "/consolidation";
+  return request(path, enabled === undefined ? {} : { method: "PUT", body: { enabled } });
+}
+
+export function fetchMemoryEntries({ scope = "", folder = "", q = "", limit = 30, offset = 0 } = {}) {
   const params = new URLSearchParams();
   if (scope) params.set("scope", String(scope));
   if (folder) params.set("folder", String(folder));
   if (q) params.set("q", String(q));
   if (limit) params.set("limit", String(limit));
+  if (offset > 0) params.set("offset", String(offset));
   const qs = params.toString();
   return request("/api/local/memory/entries" + (qs ? "?" + qs : ""));
 }
@@ -1693,6 +1832,7 @@ export function saveSecretsConfig(body) {
 export function obfuscatePastedSecrets(body) {
   return request("/api/local/secrets/obfuscate", {
     method: "POST",
+    redirect: "error",
     body,
   });
 }

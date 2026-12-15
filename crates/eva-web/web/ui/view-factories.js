@@ -1,8 +1,12 @@
 // Code Factories view: list, guided creation wizard, and interactive SVG pipeline node view.
 
 import { clear, el, formatClockTime, formatDateTime, formatDuration } from "./dom.js";
-import { chip, commandBox, customSelect, errorWithCommand, factoryLevelBlock, notice, panel, skeleton, tabBar } from "./components.js";
+import { currentSessionRevision, fetchLocalPresets } from "./api.js";
+import { chip, commandBox, customSelect, errorWithCommand, factoryLevelBlock, icon, notice, panel, skeleton, tabBar } from "./components.js";
 import { openFolderPickerDialog } from "./folder-picker.js";
+import { batchSnapshot, withTaskList } from "./factory-batch.js";
+import { detectSecrets, guardSavedText } from "./secrets.js";
+import { handleTemplateCommand, withTemplates } from "./template-picker.js";
 import { mountEmbeddedWatch, stopWatch } from "./view-watch.js";
 
 const LOOPBACK_EXAMPLE_URL = "http" + "://127.0.0.1:4173/";
@@ -70,28 +74,29 @@ export function normalizeProofStatus(raw) {
 }
 
 function buildProjectQuickPickChips(projects, idPrefix, onPick) {
-  const shown = (Array.isArray(projects) ? projects : []).filter((p) => p && p.folder && p.shown !== false);
-  if (!shown.length) return null;
-  return el(
-    "div",
-    { class: "factory-project-chips", id: idPrefix + "-project-chips" },
-    el("span", { class: "factory-project-chips-label", text: "Your projects:" }),
-    ...shown.map((p, idx) =>
-      el("button", {
-        class: "factory-project-chip",
-        type: "button",
-        id: idPrefix + "-project-chip-" + idx,
-        text: p.name || p.folder,
-        title: p.folder,
-        attrs: {
-          "data-project-folder": p.folder,
-          "data-project-id": p.id || "",
-          "aria-label": "Use project folder " + (p.name || p.folder),
-        },
-        on: { click: () => onPick && onPick(p.folder) },
-      }),
-    ),
+  // Both factory endpoints take a path on this computer. A matching path on
+  // a paired computer is a different project and cannot be selected here.
+  const shown = (Array.isArray(projects) ? projects : []).filter(
+    p => p?.folder && p.shown !== false && (!p.machine || p.machine === "local"),
   );
+  if (!shown.length) return null;
+  const choices = shown.map((p, idx) => el("button", {
+    class: "factory-project-chip", type: "button", id: idPrefix + "-project-chip-" + idx,
+    title: p.folder,
+    attrs: {
+      "data-project-folder": p.folder,
+      "data-project-id": p.id || "",
+      "aria-label": "Use project folder " + (p.name || p.folder),
+    },
+    on: { click: () => onPick(p.folder) },
+  }, icon("folder"), el("span", { text: p.name || p.folder })));
+  return el("div", {
+    class: "factory-project-chips", id: idPrefix + "-project-chips",
+    attrs: { role: "group", "aria-label": "Local projects" },
+  }, choices.slice(0, 3), choices.length > 3
+    ? el("details", { class: "factory-project-more" },
+        el("summary", {}, "More projects", icon("chevron")), choices.slice(3))
+    : null);
 }
 
 function levelLabel(raw) {
@@ -118,8 +123,8 @@ function blockedLevelHints(workLevel, levelIds) {
       el(
         "div",
         { class: "factory-level-blocked", attrs: { "data-level-blocked": id } },
-        el("p", { class: "field-hint", text: levelLabel(id) + ": needs " + block.needsTitle + ". Switch it on at the computer:" }),
-        commandBox(block.command),
+        el("p", { class: "field-hint", text: levelLabel(id) + " needs " + block.needsTitle + "." }),
+        block.command ? commandBox(block.command) : null,
       ),
     );
   }
@@ -148,6 +153,46 @@ function svgEl(ns, tag, attrs = {}, text = "") {
   return node;
 }
 
+// The daemon sends strings. Older preview hosts wrapped each command in an object.
+export function factoryCheckCommands(rows) {
+  return (Array.isArray(rows) ? rows : [])
+    .map((row) => typeof row === "string" ? row : row?.command)
+    .filter((command) => typeof command === "string" && command.trim() && !/^git\s+status(?:\s+--?[\w-]+)*$/i.test(command.trim()));
+}
+
+function folderPlan(wizard, onField) {
+  const plan = wizard.planResult;
+  const checks = factoryCheckCommands(plan.suggested_checks);
+  const optional = factoryCheckCommands(plan.optional_checks);
+  const evidence = Array.isArray(plan.check_evidence) ? plan.check_evidence : [];
+  const card = el(
+    "div",
+    { class: "factory-blueprint-card", id: "factory-blueprint-card" },
+    el("div", { class: "factory-blueprint-title", text: "Checks from this folder" }),
+    plan.context_summary ? el("p", { class: "factory-blueprint-summary", text: plan.context_summary }) : null,
+    checks.length
+      ? el("code", { class: "factory-folder-code", text: checks.join(" && ") })
+      : notice("warn", "Choose a check or enter a command in the next step that fails when something breaks."),
+    evidence.length ? el("p", { class: "field-hint", text: "From " + evidence.join(", ") }) : null,
+  );
+  if (optional.length) {
+    const chosen = String(wizard.checkCommand || "").split(" && ");
+    card.append(el("p", { class: "field-hint", text: "Optional checks may need additional tools. Review the commands before running them." }));
+    card.append(el("div", { class: "actions" }, optional.map((command) => {
+      const checked = chosen.includes(command);
+      return el("button", {
+        type: "button", class: "btn sm",
+        text: (checked ? "Remove " : "Add ") + command,
+        attrs: { "aria-pressed": String(checked) },
+        on: { click: () => onField("checkCommand", (checked
+          ? chosen.filter((entry) => entry !== command)
+          : [...chosen, command]).filter(Boolean).join(" && ")) },
+      });
+    })));
+  }
+  return card;
+}
+
 function buildLookFindings(look) {
   const grid = el("div", { class: "factory-look-grid", id: "factory-look-findings" });
 
@@ -168,9 +213,11 @@ function buildLookFindings(look) {
   let gitText = "Not a Git repository";
   if (git.is_repo) {
     const branch = git.branch || "detached";
-    const cleanliness = git.dirty ? "uncommitted changes" : "clean working tree";
+    const clean = git.clean ?? (typeof git.dirty === "boolean" ? !git.dirty : null);
+    const cleanliness = clean == null ? "status unknown" : clean ? "clean working tree" : "uncommitted changes";
     gitText = "Branch " + branch + " · " + cleanliness;
-    if (git.remote_host) gitText += " · " + git.remote_host;
+    const remote = git.remote_hosts?.[0] || git.remote_host;
+    if (remote) gitText += " · " + remote;
   }
   grid.append(
     el(
@@ -189,20 +236,13 @@ function buildLookFindings(look) {
     el(
       "div",
       { class: "factory-look-card" },
-      el("div", { class: "factory-look-label", text: "Existing rules files" }),
+      el("div", { class: "factory-look-label", text: "Rules files" }),
       el("div", { class: "factory-look-value", text: rulesText }),
     ),
   );
 
-  const checks =
-    look.proposed_check && Array.isArray(look.proposed_check.commands)
-      ? look.proposed_check.commands
-      : [];
-  const checksText = checks.length
-    ? checks
-        .map((c) => c.command + (c.certainty ? " (" + c.certainty + ")" : ""))
-        .join(", ")
-    : "No check command guessed";
+  const checks = factoryCheckCommands(look.proposed_check?.commands);
+  const checksText = checks.length ? checks.join(" && ") : "No project check found";
   grid.append(
     el(
       "div",
@@ -226,9 +266,111 @@ function buildLookFindings(look) {
   return wrap;
 }
 
+// Match the existing Change level suggestions. Keep an empty edit empty so
+// a missing limit can never turn back into a default during review.
+const runLimits = [
+  { field: "minutes_per_run", label: "Minutes per run", initial: 20, max: 240 },
+  { field: "runs_at_once", label: "Runs at once", initial: 1, max: 10 },
+  { field: "runs_per_day", label: "Runs per day", initial: 5, max: 100 },
+];
+
+const ompPrefix = "omp-preset:";
+const workerPresets = new WeakMap();
+
+// Model accounts, synthetic defaults and other agents can also appear in
+// this response. Only offer an unambiguous name from OMP's own config.
+function savedOmpNames(report) {
+  const omp = report?.omp;
+  if (omp?.installed !== true || omp.supports_preset !== true || omp.config_found !== true ||
+      !Array.isArray(omp.presets) || !Array.isArray(report.presets)) return [];
+  const unique = rows => {
+    const names = new Map();
+    for (const row of rows) {
+      if (typeof row?.name === "string") names.set(row.name, names.has(row.name) ? null : row);
+    }
+    return names;
+  };
+  const profiles = unique(report.presets.filter(row => row?.harness === "omp"));
+  const names = [];
+  for (const [name, entry] of unique(omp.presets)) {
+    const row = profiles.get(name);
+    if (entry && row?.source === "omp_config" && row.id === "omp:" + name && row.ready === true &&
+        /^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(name) && !detectSecrets(name).length) names.push(name);
+  }
+  return names;
+}
+
+function workerField(wizard, props) {
+  const hint = el("p", { class: "field-hint", id: "factory-worker-hint" });
+  const input = el("input", {
+    id: "factory-wizard-worker", type: "text", value: wizard.worker ?? "auto",
+    attrs: { placeholder: "auto", autocomplete: "off", autocapitalize: "none", spellcheck: "false",
+      "aria-describedby": hint.id },
+    on: { input: () => { updateHint(); props.onWizardField("worker", input.value); } },
+  });
+  function updateHint() {
+    hint.textContent = input.value.trim().startsWith(ompPrefix)
+      ? "Review and approve this preset before saving. OMP keeps its own permission checks."
+      : "Leave auto for Eva to choose.";
+  }
+  updateHint();
+  const controls = el("div", { class: "factory-inline-row" }, input);
+  // Starting a new step refreshes the names. An in-step redraw must never
+  // repeat a slow probe or replace an in-progress manual edit.
+  const session = currentSessionRevision();
+  if (workerPresets.get(wizard)?.session !== session) {
+    workerPresets.set(wizard, { session, names: fetchLocalPresets().then(savedOmpNames).catch(() => []) });
+  }
+  workerPresets.get(wizard).names.then(names => {
+    const current = () => controls.isConnected && currentSessionRevision() === session;
+    if (!current() || !names.length) return;
+    const selected = () => names.find(name => input.value === ompPrefix + name) || "";
+    const picker = customSelect({
+      id: "factory-wizard-omp", ariaLabel: "Use a saved OMP preset", compact: true, align: "right",
+      value: selected(),
+      options: [{ value: "", label: "OMP presets", disabled: true },
+        ...names.map(name => ({ value: name, label: name, shortLabel: "OMP presets" }))],
+      onChange: name => {
+        if (!current() || !names.includes(name)) return;
+        input.value = ompPrefix + name;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      },
+    });
+    input.addEventListener("input", () => {
+      const value = selected();
+      if (value !== picker.getValue()) picker.setValue(value);
+    });
+    controls.append(picker);
+  });
+  return el("div", { class: "field" }, el("label", { attrs: { for: input.id }, text: "Worker profile" }), controls, hint);
+}
+
+export function factoryWizardLimits(wizard) {
+  const limits = {};
+  for (const { field, initial, max } of runLimits) {
+    const n = Number(wizard[field] ?? initial);
+    if (!Number.isInteger(n) || n < 1 || n > max) return null;
+    limits[field] = n;
+  }
+  return limits;
+}
+
+export function matchesFactoryReview(wizard, prepared) {
+  const recipe = prepared?.recipe;
+  const worker = String(wizard.worker || "").trim() || "auto";
+  if ((worker.startsWith(ompPrefix) || String(recipe?.worker).startsWith(ompPrefix)) &&
+      recipe?.worker !== worker) return false;
+  if (wizard.level !== "autonomous") return !prepared?.autonomous && recipe?.level !== "autonomous";
+  const limits = factoryWizardLimits(wizard);
+  return prepared?.autonomous === true && recipe?.level === "autonomous" &&
+    recipe.name === wizard.name.trim() && recipe.deliver?.mode === "branch" &&
+    recipe.worker === worker && Boolean(limits) &&
+    runLimits.every(({ field }) => limits[field] === recipe.limits?.[field]);
+}
+
 function buildWizard(props) {
   const { wizard, uiLevel, workLevel } = props;
-  const p = panel("Create a code factory", {
+  const p = panel("New factory", {
     id: "factory-wizard",
     actions: [
       el("button", {
@@ -242,27 +384,12 @@ function buildWizard(props) {
   });
 
   const stepNum = wizard.step || 1;
-  const steps = el(
-    "ol",
-    { class: "factory-wizard-steps" },
-    el("li", {
-      class: "factory-wizard-step" + (stepNum === 1 ? " active" : stepNum > 1 ? " done" : ""),
-      text: "1. Project & folder",
-    }),
-    el("li", {
-      class: "factory-wizard-step" + (stepNum === 2 ? " active" : stepNum > 2 ? " done" : ""),
-      text: "2. Purpose & planner",
-    }),
-    el("li", {
-      class: "factory-wizard-step" + (stepNum === 3 ? " active" : stepNum > 3 ? " done" : ""),
-      text: "3. Execution & proof",
-    }),
-    el("li", {
-      class: "factory-wizard-step" + (stepNum === 4 ? " active" : stepNum > 4 ? " done" : ""),
-      text: "4. Review & confirm",
-    }),
-  );
-  p.body.append(steps);
+  p.el.dataset.step = String(stepNum);
+  const steps = ["Choose a folder", "Purpose and checks", "Run settings", "Review and confirm"];
+  if (stepNum <= steps.length) {
+    p.body.append(el("p", { class: "factory-wizard-steps", attrs: { "aria-current": "step" } },
+      el("span", { text: "Step " + stepNum + " of " + steps.length }), steps[stepNum - 1]));
+  }
 
   if (stepNum === 1) {
     const form = el("form", {
@@ -270,7 +397,7 @@ function buildWizard(props) {
       on: {
         submit: (ev) => {
           ev.preventDefault();
-          props.onLook(wizard.folder);
+          props.onLook(folderInput.value);
         },
       },
     });
@@ -278,7 +405,7 @@ function buildWizard(props) {
       class: "btn primary",
       type: "button",
       id: "factory-wizard-next-purpose",
-      text: "Next: Purpose & planner",
+      text: "Continue",
       disabled: !String(wizard.folder || "").trim(),
       on: { click: () => props.onWizardStep(2) },
     });
@@ -305,12 +432,12 @@ function buildWizard(props) {
       class: "btn",
       type: "button",
       id: "factory-wizard-browse",
-      text: "Browse folders…",
+      text: "Browse folders",
       on: {
         click: () =>
           openFolderPickerDialog({
             title: "Choose a factory folder",
-            startPath: wizard.folder || "",
+            startPath: folderInput.value,
             confirmLabel: "Use this folder",
             projects: props.projects || [],
             onPick: pickWizardFolder,
@@ -318,46 +445,39 @@ function buildWizard(props) {
       },
     });
     const lookBtn = el("button", {
-      class: wizard.lookResult ? "btn" : "btn primary",
+      class: "btn",
       type: "submit",
       id: "factory-wizard-look-btn",
-      text: wizard.lookLoading ? "Looking…" : "Look at folder",
+      text: wizard.lookLoading ? "Inspecting…" : "Inspect folder",
       attrs: { disabled: wizard.lookLoading ? "" : null },
     });
+    const projects = buildProjectQuickPickChips(props.projects, "factory-wizard", pickWizardFolder);
+    if (projects) form.append(projects);
     form.append(
       el(
         "div",
         { class: "field" },
-        el("label", { attrs: { for: "factory-wizard-folder" }, text: "Folder path on this computer" }),
+        el("label", { attrs: { for: "factory-wizard-folder" }, text: "Folder on this computer" }),
         el(
           "div",
           { class: "factory-inline-row" },
           folderInput,
           browseBtn,
-          lookBtn,
         ),
-        buildProjectQuickPickChips(props.projects, "factory-wizard", pickWizardFolder),
         el("p", {
           class: "field-hint",
-          text: "Read-only check. Pick a folder, choose a registered project, or paste a path. Eva inspects languages, Git status, rules files, and proposed checks without running anything.",
+          text: "Inspect the folder to find languages, Git status and suggested checks. Eva only reads files at this step.",
         }),
       ),
     );
+    if (wizard.lookError) form.append(notice("danger", wizard.lookError));
+    if (wizard.lookResult) form.append(buildLookFindings(wizard.lookResult));
+    form.append(el("div", { class: "actions" }, lookBtn, nextPurposeBtn));
     p.body.append(form);
-
-    if (wizard.lookError) {
-      p.body.append(notice("danger", wizard.lookError));
-    }
-
-    if (wizard.lookResult) {
-      p.body.append(buildLookFindings(wizard.lookResult));
-    }
-
-    p.body.append(el("div", { class: "actions" }, nextPurposeBtn));
   } else if (stepNum === 2) {
     const plannerRoutes = Array.isArray(props.plannerRoutes) ? props.plannerRoutes : [];
     const plannerOptions = [
-      { value: "", label: "Active default model" },
+      { value: "", label: "No preference" },
       ...plannerRoutes.map((route) => ({
         value: route.id || route.label || "",
         label: route.label || route.id || "Model route",
@@ -366,7 +486,7 @@ function buildWizard(props) {
     ];
     const plannerSelect = customSelect({
       id: "factory-wizard-planner",
-      ariaLabel: "Planner model",
+      ariaLabel: "Saved model preference",
       value: wizard.plannerModel || "",
       options: plannerOptions,
       onChange: (val) => props.onWizardField("plannerModel", val),
@@ -378,11 +498,12 @@ function buildWizard(props) {
       rows: 3,
       value: wizard.purpose || "",
       attrs: {
-        placeholder: "Describe what this factory should achieve, keep green, or automate.",
+        placeholder: "For example, fix checkout bugs and keep the payment tests passing.",
         autocomplete: "off",
       },
       on: { input: (ev) => props.onWizardField("purpose", ev.target.value) },
     });
+    const purposeGuard = guardSavedText(purposeInput);
 
     const purposeForm = el(
       "form",
@@ -392,7 +513,7 @@ function buildWizard(props) {
         on: {
           submit: (ev) => {
             ev.preventDefault();
-            props.onPlan();
+            if (purposeGuard.valid()) props.onPlan();
           },
         },
       },
@@ -405,37 +526,22 @@ function buildWizard(props) {
       el(
         "div",
         { class: "field" },
-        el("label", { attrs: { for: "factory-wizard-purpose" }, text: "Factory purpose" }),
+        el("label", { attrs: { for: "factory-wizard-purpose" }, text: "What should this factory do? (optional)" }),
         purposeInput,
-        el("p", {
-          class: "field-hint",
-          text: "Optional but recommended. Guides what blueprint checks, worker defaults, and protected paths Eva suggests.",
-        }),
+        purposeGuard.warning,
       ),
       el(
         "div",
         { class: "field" },
-        el("label", { attrs: { for: "factory-wizard-planner" }, text: "Planner model" }),
+        el("label", { attrs: { for: "factory-wizard-planner" }, text: "Model preference (optional)" }),
         plannerSelect,
         el("p", {
           class: "field-hint",
-          text: "Select which model designs this factory blueprint using the folder's Eva context.",
+          text: "Eva saves this as a note. Checks come from local files and no model is called.",
         }),
       ),
       wizard.planError ? notice("danger", wizard.planError) : null,
-      wizard.planResult
-        ? el(
-            "div",
-            { class: "factory-blueprint-card", id: "factory-blueprint-card" },
-            el("div", { class: "factory-blueprint-title", text: "Generated factory blueprint" }),
-            wizard.planResult.context_summary
-              ? el("p", { class: "factory-blueprint-summary", text: wizard.planResult.context_summary })
-              : null,
-            wizard.planResult.rationale
-              ? el("p", { class: "field-hint", text: wizard.planResult.rationale })
-              : null,
-          )
-        : null,
+      wizard.planResult ? folderPlan(wizard, props.onWizardField) : null,
       el(
         "div",
         { class: "actions" },
@@ -450,15 +556,16 @@ function buildWizard(props) {
           class: "btn",
           type: "submit",
           id: "factory-wizard-plan-btn",
-          text: wizard.planLoading ? "Planning blueprint…" : "Generate blueprint",
+          text: wizard.planLoading ? "Reading project files…" : "Suggest checks",
           attrs: { disabled: wizard.planLoading ? "" : null },
         }),
         el("button", {
           class: "btn primary",
           type: "button",
           id: "factory-wizard-next-exec",
-          text: "Next: Execution & proof",
-          on: { click: () => props.onWizardStep(3) },
+          text: "Continue",
+          disabled: wizard.planLoading,
+          on: { click: () => { if (purposeGuard.valid()) props.onWizardStep(3); } },
         }),
       ),
     );
@@ -470,7 +577,7 @@ function buildWizard(props) {
       on: {
         submit: (ev) => {
           ev.preventDefault();
-          props.onPrepare();
+          if (prepGuard.valid()) props.onPrepare();
         },
       },
     });
@@ -495,13 +602,6 @@ function buildWizard(props) {
       value: wizard.rulesFile || "",
       attrs: { placeholder: "AGENTS.md (optional)", autocomplete: "off" },
       on: { input: (ev) => props.onWizardField("rulesFile", ev.target.value) },
-    });
-    const workerInput = el("input", {
-      id: "factory-wizard-worker",
-      type: "text",
-      value: wizard.worker || "auto",
-      attrs: { placeholder: "auto", autocomplete: "off" },
-      on: { input: (ev) => props.onWizardField("worker", ev.target.value) },
     });
     const wizardLevelIds = uiLevel === "build" ? ["guarded", "assisted", "autonomous"] : ["guarded", "assisted"];
     const wizardLevelText = {
@@ -538,31 +638,41 @@ function buildWizard(props) {
         el(
           "div",
           { class: "field" },
-          el("label", { attrs: { for: "factory-wizard-check" }, text: "Proposed check command" }),
+          el("label", { attrs: { for: "factory-wizard-check" }, text: "Check command" }),
           checkInput,
+          el("p", { class: "field-hint", text: "Use a command that fails when the project breaks. Eva waits for your approval." }),
         ),
         el(
           "div",
           { class: "field" },
-          el("label", { attrs: { for: "factory-wizard-rules" }, text: "Rules file" }),
+          el("label", { attrs: { for: "factory-wizard-rules" }, text: "Rules file (optional)" }),
           rulesInput,
         ),
+        workerField(wizard, props),
         el(
           "div",
           { class: "field" },
-          el("label", { attrs: { for: "factory-wizard-worker" }, text: "Worker" }),
-          workerInput,
-        ),
-        el(
-          "div",
-          { class: "field" },
-          el("label", { attrs: { for: "factory-wizard-level" }, text: "Level" }),
+          el("label", { attrs: { for: "factory-wizard-level" }, text: "Approval level" }),
           levelSelect,
         ),
       ),
     );
     if (wizardBlockedHints.length) {
       prepForm.append(el("div", { class: "factory-level-blocked-list" }, wizardBlockedHints));
+    }
+    if (wizard.level === "autonomous" && uiLevel === "build") {
+      prepForm.append(el("fieldset", { class: "factory-proof-fieldset", id: "factory-wizard-limits" },
+        el("legend", { class: "factory-proof-legend", text: "Autonomous limits" }),
+        el("div", { class: "factory-limits-grid" }, runLimits.map(({ field, label, initial, max }) => {
+          const id = "factory-wizard-" + field.replaceAll("_", "-");
+          return el("div", { class: "field" },
+            el("label", { attrs: { for: id }, text: label }),
+            el("input", { id, type: "number", value: String(wizard[field] ?? initial),
+              attrs: { min: "1", max: String(max), step: "1", required: "", inputmode: "numeric" },
+              on: { input: event => props.onWizardField(field, event.target.value) } }));
+        })),
+        el("p", { class: "field-hint", text:
+          "Adjust these limits for this factory. Lists run one task at a time and need at least two runs left today. Provider costs can vary." })));
     }
 
     const requireArtifactsCheck = el("input", {
@@ -601,6 +711,8 @@ function buildWizard(props) {
       },
       on: { input: (ev) => props.onWizardField("proofProtectedPaths", ev.target.value) },
     });
+    const prepGuard = guardSavedText(checkInput, browserUrlsInput, prepForm.querySelector("#factory-wizard-worker"));
+    prepForm.append(prepGuard.warning);
 
     prepForm.append(
       el(
@@ -609,7 +721,7 @@ function buildWizard(props) {
         el("legend", { class: "factory-proof-legend", text: "Proof checking" }),
         el("p", {
           class: "field-hint",
-          text: "Bind command logs, diff checks, and optional runtime artifacts to each commit. Missing required evidence stays unproven, never verified.",
+          text: "Record checks and changes for each commit. A run stays unproven if required evidence is missing.",
         }),
         el(
           "div",
@@ -667,7 +779,7 @@ function buildWizard(props) {
           class: "btn primary",
           type: "submit",
           id: "factory-wizard-prepare-btn",
-          text: wizard.prepareLoading ? "Preparing…" : "Prepare factory",
+          text: wizard.prepareLoading ? "Preparing…" : "Review setup",
           attrs: { disabled: wizard.prepareLoading ? "" : null },
         }),
       ),
@@ -695,8 +807,8 @@ function buildWizard(props) {
       el(
         "div",
         { class: "factory-look-card" },
-        el("div", { class: "factory-look-label", text: "Proposed check command" }),
-        el("div", { class: "factory-look-value", text: checksToRun.join(" && ") || "None" }),
+        el("div", { class: "factory-look-label", text: "Check command" }),
+        el("code", { class: "factory-look-value", id: "factory-review-command", text: checksToRun.join(" && ") || "None" }),
       ),
       el(
         "div",
@@ -717,6 +829,13 @@ function buildWizard(props) {
         el("div", { class: "factory-look-value", text: levelLabel(recipe.level || wizard.level) }),
       ),
     );
+    if (prep.autonomous) {
+      const limits = recipe.limits;
+      reviewGrid.append(el("div", { class: "factory-look-card", id: "factory-review-limits" },
+        el("div", { class: "factory-look-label", text: "Autonomous limits" }),
+        el("div", { class: "factory-look-value", text: limits.minutes_per_run + " min per run · " +
+          limits.runs_at_once + " at once · " + limits.runs_per_day + " per day" })));
+    }
     const reviewPurpose = recipe.purpose || wizard.purpose;
     if (reviewPurpose) {
       reviewGrid.append(
@@ -734,7 +853,7 @@ function buildWizard(props) {
         el(
           "div",
           { class: "factory-look-card" },
-          el("div", { class: "factory-look-label", text: "Planner model" }),
+          el("div", { class: "factory-look-label", text: "Saved model preference" }),
           el("div", { class: "factory-look-value", text: reviewPlanner }),
         ),
       );
@@ -800,7 +919,9 @@ function buildWizard(props) {
           text:
             "I trust " +
             (prep.folder || recipe.folder || wizard.folder) +
-            " and allow Eva to run the check command shown above.",
+            " and allow Eva to run the check command shown above." +
+            (String(recipe.worker).startsWith(ompPrefix)
+              ? " I approve OMP preset “" + recipe.worker.slice(ompPrefix.length) + "” for this factory." : ""),
         }),
       ),
     );
@@ -819,7 +940,30 @@ function buildWizard(props) {
       }
     }
 
-    const canConfirm = Boolean(wizard.trustConfirmed) && !wizard.confirmLoading;
+    const canConfirm = () => Boolean(wizard.trustConfirmed) && !wizard.confirmLoading &&
+      (!prep.autonomous || (wizard.confirmName === recipe.name && uiLevel === "build" && workLevel?.level === "turbo"));
+    const save = el("button", {
+      class: "btn primary", type: "submit", id: "factory-wizard-confirm-btn",
+      text: wizard.confirmLoading ? "Running checks and saving…" : "Confirm and save",
+      disabled: !canConfirm(),
+    });
+    if (prep.autonomous) {
+      const id = "factory-wizard-confirm-name";
+      confirmForm.append(el("div", { class: "field" },
+        el("p", { class: "field-hint", id: "factory-wizard-access", text:
+          "Once started, tasks can edit without another prompt and use model credits. Each Git run gets its own branch. Outside Git, edits happen in this folder." }),
+        el("label", { attrs: { for: id }, text: "Type " + recipe.name + " to confirm Autonomous" }),
+        el("input", { id, type: "text", value: wizard.confirmName || "", disabled: wizard.confirmLoading,
+          attrs: { autocomplete: "off", autocapitalize: "none", spellcheck: "false", required: "",
+            "aria-describedby": "factory-wizard-access" },
+          on: { input: event => {
+            props.onWizardField("confirmName", event.target.value);
+            save.disabled = !canConfirm();
+          } } })));
+      if (uiLevel !== "build" || workLevel?.level !== "turbo") {
+        confirmForm.append(notice("warn", "Autonomous requires Everything in Settings and Turbo on this computer. Go back to review the level."));
+      }
+    }
     confirmForm.append(
       el(
         "div",
@@ -828,21 +972,23 @@ function buildWizard(props) {
           class: "btn",
           type: "button",
           text: "Back",
+          disabled: wizard.confirmLoading,
           on: { click: () => props.onWizardBack() },
         }),
-        el("button", {
-          class: "btn primary",
-          type: "submit",
-          id: "factory-wizard-confirm-btn",
-          text: wizard.confirmLoading ? "Running checks and saving…" : "Confirm and save",
-          attrs: { disabled: canConfirm ? null : "" },
-        }),
+        save,
       ),
     );
     p.body.append(confirmForm);
   } else if (stepNum >= 5 && wizard.confirmResult) {
     const saved = wizard.confirmResult;
     const recipe = saved.recipe || {};
+    const local = props.data?.factories?.filter(f => !f.machine && f.name === recipe.name) || [];
+    const canDraft = recipe.level === "autonomous" && recipe.limits?.runs_per_day >= 2 &&
+      local.length === 1 && local[0].batch_supported === true && !local[0].batch_preview &&
+      local[0].folder === recipe.folder && local[0].worker === recipe.worker &&
+      JSON.stringify(local[0].checks) === JSON.stringify(recipe.checks) &&
+      local[0].effective_level === "autonomous" && local[0].checks_proven &&
+      !props.runState?.loading && !props.runState?.listPosting && !props.runState?.task && !props.runState?.hasListDraft;
     p.body.append(
       notice(
         "ok",
@@ -854,11 +1000,17 @@ function buildWizard(props) {
       el(
         "div",
         { class: "actions" },
+        canDraft && el("button", {
+          class: "btn primary", id: "factory-wizard-prepare-list", type: "button", text: "Prepare a list",
+          on: { click: () => props.onPrepareCreatedList(recipe) },
+        }),
         el("button", {
-          class: "btn primary",
+          class: canDraft ? "btn" : "btn primary",
           type: "button",
           text: "Watch factory",
-          on: { click: () => props.onWatchFactory && props.onWatchFactory({ name: recipe.name || wizard.name }) },
+          on: { click: () => props.onWatchFactory?.({
+            name: recipe.name || wizard.name, folder: recipe.folder || wizard.folder,
+          }) },
         }),
         el("button", {
           class: "btn",
@@ -1276,7 +1428,10 @@ function buildFactoryCard(factory, props) {
   const isGraphOpen = !factory.machine && graphName === factory.name;
   const card = el("article", {
     class: "factory-card" + (isGraphOpen ? " selected" : ""),
-    attrs: { "data-factory-name": factory.name },
+    attrs: {
+      "data-factory-name": factory.name,
+      "data-factory-key": JSON.stringify([factory.machine || "", factory.name, factory.folder]),
+    },
   });
 
   const checksText = factory.checks_proven ? "Setup checks proven" : "Setup checks unproven";
@@ -1288,11 +1443,11 @@ function buildFactoryCard(factory, props) {
       "div",
       { class: "factory-card-title-row" },
       el("h2", { class: "factory-card-name", text: factory.name }),
-      isRemote ? chip(factory.machine, "accent") : null,
+      isRemote ? el("span", { class: "factory-remote", text: factory.machine + " · View only" }) : null,
       factory.source === "discovered" ? chip("discovered") : null,
-      factory.planner_model ? chip("Planner: " + factory.planner_model) : null,
       chip(levelLabel(factory.level), levelChipKind(factory.level)),
-      chip(checksText, factory.checks_proven ? "ok" : "warn"),
+      el("span", { class: "factory-check-state" + (factory.checks_proven ? "" : " unproven"), text: checksText }),
+      batchSnapshot(factory),
     ),
     isRemote
       ? null
@@ -1300,24 +1455,27 @@ function buildFactoryCard(factory, props) {
           "div",
           { class: "factory-card-actions" },
           el("button", {
-            class: "btn sm",
+            class: "btn sm quiet",
             type: "button",
             text: "Watch",
-            attrs: { "data-action": "watch-factory", "data-factory": factory.name },
+            attrs: { "data-action": "watch-factory", "data-factory": factory.name, "aria-label": "Watch " + factory.name },
             on: { click: () => props.onWatchFactory && props.onWatchFactory(factory) },
           }),
           el("button", {
-            class: "btn sm",
+            class: "btn sm quiet",
             type: "button",
-            text: isGraphOpen ? "Graph open" : "Open graph",
-            attrs: { "data-action": "open-graph", "data-factory": factory.name },
+            text: isGraphOpen ? "Graph open" : "Graph",
+            attrs: { "data-action": "open-graph", "data-factory": factory.name, "aria-label": "Open graph for " + factory.name },
             on: { click: () => props.onOpenGraph(factory.name) },
           }),
           el("button", {
-            class: "btn sm primary",
+            class: "btn sm",
             type: "button",
             text: runPanelName === factory.name ? "Hide tasks" : "Tasks and runs",
-            attrs: { "data-action": "run-task", "data-factory": factory.name, "aria-expanded": String(runPanelName === factory.name) },
+            attrs: {
+              "data-action": "run-task", "data-factory": factory.name, "aria-expanded": String(runPanelName === factory.name),
+              "aria-label": (runPanelName === factory.name ? "Hide tasks for " : "Tasks and runs for ") + factory.name,
+            },
             on: { click: () => props.onToggleRunPanel(factory.name) },
           }),
         ),
@@ -1333,11 +1491,14 @@ function buildFactoryCard(factory, props) {
     el("code", { class: "factory-folder-code", text: factory.folder || "" }),
     el("span", { text: "Worker: " + (factory.worker || "auto") }),
     el("span", { text: checksSummary }),
+    factory.planner_model ? el("span", { text: "Model preference · " + factory.planner_model }) : null,
   );
 
   // Keep the safety level in view and group setup changes with their context.
+  const folder = String(factory.folder || "").split(/[\\/]/).filter(Boolean).pop();
   const settings = el("details", { class: "factory-settings" },
-    el("summary", { text: "Setup", attrs: { "aria-label": "Setup for " + factory.name } }),
+    el("summary", { attrs: { "aria-label": "Setup for " + factory.name } }, "Setup", icon("chevron"),
+      folder && folder !== factory.name ? el("span", { text: folder, title: factory.folder }) : null),
     meta,
   );
   if (!isRemote) {
@@ -1382,11 +1543,9 @@ function buildFactoryCard(factory, props) {
           }),
     ));
   }
-  card.append(
-    head,
-    factory.purpose ? el("p", { class: "factory-card-purpose", text: factory.purpose }) : null,
-    settings,
-  );
+  card.append(head);
+  if (factory.purpose) card.append(el("p", { class: "factory-card-purpose", text: factory.purpose }));
+  card.append(settings);
   const cardLevelNote = levelNote(factory.level_note);
   if (cardLevelNote) {
     cardLevelNote.dataset.levelNote = factory.name;
@@ -1399,14 +1558,15 @@ function buildFactoryCard(factory, props) {
 
   // Inline Run a task panel
   if (!isRemote && runState && runPanelName === factory.name) {
-    const taskInput = el("input", {
+    const taskInput = el("textarea", {
       id: "factory-run-task-input",
-      type: "text",
+      rows: 3,
       value: runState.task || "",
       disabled: runState.loading,
       attrs: { placeholder: "Describe the coding task to run…", autocomplete: "off" },
       on: { input: (ev) => props.onRunField(runState, "task", ev.target.value) },
     });
+    const taskGuard = guardSavedText(taskInput);
     const dryRunCheck = el("input", {
       id: "factory-run-dry-run",
       type: "checkbox",
@@ -1423,7 +1583,8 @@ function buildFactoryCard(factory, props) {
         on: {
           submit: (ev) => {
             ev.preventDefault();
-            props.onSubmitRun(runState);
+            if (handleTemplateCommand(taskInput, "Factory")) return;
+            if (taskGuard.valid()) props.onSubmitRun(runState);
           },
         },
       },
@@ -1445,7 +1606,8 @@ function buildFactoryCard(factory, props) {
         "div",
         { class: "field" },
         el("label", { attrs: { for: "factory-run-task-input" }, text: "Task" }),
-        taskInput,
+        withTemplates(taskInput, "Factory"),
+        taskGuard.warning,
       ),
       el(
         "label",
@@ -1494,7 +1656,7 @@ function buildFactoryCard(factory, props) {
         el("pre", { class: "factory-output-pre", text: lines.join("\n") }),
       );
     }
-    card.append(runForm);
+    card.append(withTaskList(runForm, factory, runState, props));
   }
 
   // Inline Change level panel
@@ -1532,7 +1694,7 @@ function buildFactoryCard(factory, props) {
       sub.append(
         el("p", {
           class: "field-hint",
-          text: "Autonomous mode is only available at the Build level in Settings.",
+          text: "To see Autonomous, choose Everything in Settings → General. It also needs Turbo, proven checks and limits.",
         }),
       );
     }
@@ -1626,7 +1788,7 @@ function buildFactoryCard(factory, props) {
               atOnceVal +
               " run at once, " +
               perDayVal +
-              " runs per day. Eva will run without pausing for approval.",
+              " runs per day. Tasks can start without another prompt. A worker may still ask for review.",
           }),
           el(
             "div",
@@ -1696,12 +1858,8 @@ function buildFactoryCard(factory, props) {
 
   return card;
 }
-function buildMakersPanel(props) {
-  const p = panel("Makers", {
-    subtitle: "Build a validated skill or a sandbox-tested MCP server directly from this page.",
-    actions: [chip("Guarded", "")],
-  });
-  p.el.id = "makers-panel";
+function buildMakersPanel(props, root) {
+  const p = panel("Create local tools", { id: "makers-panel" });
 
   if (props.makersLoading && !props.makersData) {
     p.body.append(skeleton(2, "makers"));
@@ -1735,14 +1893,6 @@ function buildMakersPanel(props) {
       ? props.makersData.validation_rules
       : [];
 
-  if (rules.length) {
-    const rulesRow = el("div", { class: "makers-rules-row", id: "makers-rules-row" });
-    for (const rule of rules) {
-      rulesRow.append(chip(String(rule), ""));
-    }
-    p.body.append(rulesRow);
-  }
-
   const skillForm = props.makerSkillForm || {
     name: "",
     description: "",
@@ -1762,22 +1912,51 @@ function buildMakersPanel(props) {
     result: null,
   };
 
-  // --- Skill Maker Card ---
-  const skillCard = el("section", { class: "maker-card", id: "maker-skill-card" });
-  skillCard.append(
-    el(
-      "div",
-      { class: "maker-card-head" },
-      el("h3", { class: "maker-card-title", text: (skillMeta && skillMeta.title) || "Skill Maker" }),
-      chip((skillMeta && skillMeta.level) || "Guarded", ""),
-    ),
-    el("p", {
-      class: "maker-card-desc",
-      text:
-        (skillMeta && skillMeta.description) ||
-        "Stage a reusable skill and validate its structure and safety checks before turning it on.",
-    }),
-  );
+  // Both drafts stay mounted. The view remembers only the open section,
+  // while form values and explicit sandbox consent belong to the controller.
+  const choices = el("div", { class: "makers-grid" });
+  const rulesRow = el("ul", { class: "makers-rules-row", id: "makers-rules-row" },
+    rules.map(rule => el("li", { text: rule })));
+  p.body.append(choices, rulesRow);
+  const makers = [];
+  function show(id) {
+    root.dataset.openMaker = id;
+    rulesRow.hidden = !id || !rules.length;
+    for (const item of makers) {
+      item.trigger.setAttribute("aria-expanded", String(item.id === id));
+      item.card.hidden = item.id !== id;
+    }
+  }
+  function addMaker(id, form, meta, title, caption, symbol) {
+    const card = el("section", {
+      class: "maker-card", id: "maker-" + id + "-card",
+      attrs: { "aria-labelledby": "maker-" + id + "-open" },
+    });
+    const trigger = el("button", {
+      type: "button", class: "maker-choice", id: "maker-" + id + "-open",
+      attrs: { "aria-controls": card.id },
+      on: { click: () => {
+        const opening = root.dataset.openMaker !== id;
+        show(opening ? id : "");
+        if (opening) p.el.scrollIntoView({ block: "nearest", behavior: "instant" });
+      } },
+    }, icon(symbol), el("span", { class: "maker-choice-label" },
+      el("strong", { text: meta?.title || title }),
+      el("span", { text: form.submitting ? "Checking…" : form.error ? "Review the error" :
+        form.result ? "View last result" : caption })), icon("chevron"));
+    choices.append(trigger);
+    makers.push({ id, card, trigger });
+    const description = id === "skill"
+      ? "Validate a reusable skill before turning it on."
+      : "Create a local MCP server. It stays disabled after its sandbox test until you review it.";
+    card.append(el("div", { class: "maker-card-head" },
+      el("p", { class: "maker-card-desc", text: meta?.description || description }),
+      meta?.level ? chip(meta.level) : null,
+    ));
+    p.body.append(card);
+    return card;
+  }
+  const skillCard = addMaker("skill", skillForm, skillMeta, "Skill Maker", "Write reusable instructions", "templates");
 
   const skillFormEl = el("form", {
     class: "maker-form",
@@ -1793,7 +1972,7 @@ function buildMakersPanel(props) {
     el(
       "label",
       { class: "field" },
-      el("span", { class: "field-label", text: "Name" }),
+      el("span", { class: "field-label", text: "Skill name" }),
       el("input", {
         class: "input",
         id: "maker-skill-name",
@@ -1806,7 +1985,7 @@ function buildMakersPanel(props) {
     el(
       "label",
       { class: "field" },
-      el("span", { class: "field-label", text: "Description" }),
+      el("span", { class: "field-label", text: "When to use it" }),
       el("input", {
         class: "input",
         id: "maker-skill-description",
@@ -1899,22 +2078,7 @@ function buildMakersPanel(props) {
     skillCard.append(resultBox);
   }
 
-  // --- MCP Maker Card ---
-  const mcpCard = el("section", { class: "maker-card", id: "maker-mcp-card" });
-  mcpCard.append(
-    el(
-      "div",
-      { class: "maker-card-head" },
-      el("h3", { class: "maker-card-title", text: (mcpMeta && mcpMeta.title) || "MCP Maker" }),
-      chip((mcpMeta && mcpMeta.level) || "Guarded", ""),
-    ),
-    el("p", {
-      class: "maker-card-desc",
-      text:
-        (mcpMeta && mcpMeta.description) ||
-        "Create a local MCP server, test its tools in a scrubbed sandbox, and keep it disabled until you review it.",
-    }),
-  );
+  const mcpCard = addMaker("mcp", mcpForm, mcpMeta, "MCP Maker", "Build and test a tool server", "plugins");
 
   const approveCheckbox = el("input", {
     type: "checkbox",
@@ -1942,7 +2106,7 @@ function buildMakersPanel(props) {
       el(
         "label",
         { class: "field" },
-        el("span", { class: "field-label", text: "ID" }),
+        el("span", { class: "field-label", text: "Server ID" }),
         el("input", {
           class: "input",
           id: "maker-mcp-id",
@@ -1955,7 +2119,7 @@ function buildMakersPanel(props) {
       el(
         "label",
         { class: "field" },
-        el("span", { class: "field-label", text: "Name" }),
+        el("span", { class: "field-label", text: "Display name" }),
         el("input", {
           class: "input",
           id: "maker-mcp-name",
@@ -1985,7 +2149,7 @@ function buildMakersPanel(props) {
       el(
         "label",
         { class: "field" },
-        el("span", { class: "field-label", text: "Tool description" }),
+        el("span", { class: "field-label", text: "What the tool does" }),
         el("input", {
           class: "input",
           id: "maker-mcp-tool-description",
@@ -2071,34 +2235,41 @@ function buildMakersPanel(props) {
     mcpCard.append(resultBox);
   }
 
-  const grid = el("div", { class: "makers-grid" }, skillCard, mcpCard);
-  p.body.append(grid);
+  show(root.dataset.openMaker);
   return p.el;
 }
 
 
 function buildMachineSwitcher(machines, selected, onChange) {
-  const seg = el("div", {
-    class: "segmented machine-switcher",
-    attrs: { role: "group", "aria-label": "Choose machine" },
-  });
   const choices = [
     { id: "local", label: "This computer" },
-    ...machines.map((m) => ({ id: m, label: m })),
+    ...machines.map(m => ({ id: m, label: m })),
     { id: "all", label: "All machines" },
   ];
-  for (const item of choices) {
-    seg.append(
-      el("button", {
-        class: "seg-btn",
-        type: "button",
-        text: item.label,
-        attrs: { "aria-pressed": String(selected === item.id) },
-        on: { click: () => onChange && onChange(item.id) },
-      }),
-    );
-  }
-  return seg;
+  const current = choices.find(item => item.id === selected);
+  const summary = el("summary", { title: "Choose a computer" },
+    icon(selected === "local" ? "computer" : "machines"),
+    el("span", { text: current?.label || selected }), icon("chevron"));
+  const menu = el("details", { class: "machine-switcher" }, summary);
+  menu.append(el("div", {
+    class: "factory-machines", attrs: { role: "group", "aria-label": "Choose a computer" },
+  }, choices.map(item => el("button", {
+    class: "btn quiet", type: "button", text: item.label,
+    attrs: { "aria-pressed": String(selected === item.id) },
+    on: { click: () => {
+      menu.open = false;
+      summary.focus();
+      if (item.id !== selected) onChange?.(item.id);
+    } },
+  }))));
+  menu.addEventListener("keydown", event => {
+    if (event.key === "Escape" && menu.open) {
+      event.preventDefault();
+      menu.open = false;
+      summary.focus();
+    }
+  });
+  return menu;
 }
 
 function proofStatusInfo(raw) {
@@ -2386,16 +2557,8 @@ function buildImportDrawer(props) {
     if (props.onPickImportFolder) props.onPickImportFolder(path);
     else if (props.onImportField) props.onImportField("folder", path);
   };
-  const p = panel("Import existing folder", {
+  const p = panel("Import a folder", {
     id: "factory-import-drawer",
-    actions: [
-      el("button", {
-        class: "btn sm quiet",
-        type: "button",
-        text: "Close",
-        on: { click: () => props.onToggleImport && props.onToggleImport() },
-      }),
-    ],
   });
   const form = el("form", {
     class: "factory-wizard-form",
@@ -2406,11 +2569,16 @@ function buildImportDrawer(props) {
       },
     },
   });
+  form.append(el("p", { class: "field-hint",
+    text: "Choose an existing factory or Git repository on this computer. Eva saves a Guarded setup without running its checks.",
+  }));
+  const projects = buildProjectQuickPickChips(props.projects, "factory-import", pickImportFolder);
+  if (projects) form.append(projects);
   form.append(
     el(
       "div",
       { class: "field" },
-      el("label", { attrs: { for: "factory-import-folder" }, text: "Folder path on this computer" }),
+      el("label", { attrs: { for: "factory-import-folder" }, text: "Folder on this computer" }),
       el(
         "div",
         { class: "factory-inline-row" },
@@ -2425,7 +2593,7 @@ function buildImportDrawer(props) {
           class: "btn",
           type: "button",
           id: "factory-import-browse",
-          text: "Browse folders…",
+          text: "Browse folders",
           on: {
             click: () =>
               openFolderPickerDialog({
@@ -2438,21 +2606,22 @@ function buildImportDrawer(props) {
           },
         }),
       ),
-      buildProjectQuickPickChips(props.projects, "factory-import", pickImportFolder),
     ),
     el(
       "div",
       { class: "field" },
-      el("label", { attrs: { for: "factory-import-name" }, text: "Name (optional)" }),
+      el("label", { attrs: { for: "factory-import-name" }, text: "Factory name (optional)" }),
       el("input", {
         id: "factory-import-name",
         type: "text",
         value: drawer.name || "",
-        attrs: { placeholder: "Derived from folder or factory.yaml", autocomplete: "off" },
+        attrs: { placeholder: "Use the existing name or folder name", autocomplete: "off" },
         on: { input: (ev) => props.onImportField && props.onImportField("name", ev.target.value) },
       }),
     ),
-    drawer.error ? notice("danger", drawer.error) : null,
+  );
+  if (drawer.error) form.append(notice("danger", drawer.error));
+  form.append(
     el(
       "div",
       { class: "actions" },
@@ -2475,44 +2644,49 @@ export function renderFactories(host, props) {
   const previous = {
     expanded: new Set(Array.from(host.querySelectorAll(".proof-card[open]"), (card) => card.dataset.proofId || card.dataset.runId)),
     status: host.querySelector('[data-proof-filter][aria-pressed="true"]')?.dataset.proofFilter,
-    setup: new Set(Array.from(host.querySelectorAll(".factory-settings[open]"), (item) => item.parentElement.dataset.factoryName)),
+    setup: new Set(Array.from(host.querySelectorAll(".factory-settings[open]"), (item) => item.parentElement.dataset.factoryKey)),
+    maker: host.querySelector(".factories-view")?.dataset.openMaker || "",
+    step: host.querySelector("#factory-wizard")?.dataset.step,
+    machines: Boolean(host.querySelector(".machine-switcher[open]")),
   };
   clear(host);
 
   const root = el("div", { class: "view factories-view", attrs: { "data-loaded": props.loading ? "false" : "true" } });
-  const importOpen = Boolean(props.importDrawer && props.importDrawer.open);
-  const factories = props.data && Array.isArray(props.data.factories) ? props.data.factories : [];
+  root.dataset.openMaker = previous.maker;
+  const machine = props.machine || "local";
+  const local = machine === "local" || machine === "all";
+  const machines = Array.isArray(props.data?.machines) ? props.data.machines : [];
+  const importOpen = local && Boolean(props.importDrawer?.open);
+  const setupOpen = local && props.wizard.open && !importOpen;
+  if (previous.step !== "3" || !setupOpen || props.wizard.step !== 3) workerPresets.delete(props.wizard);
+  const editing = importOpen || (setupOpen && props.wizard.step < 5);
+  const rows = Array.isArray(props.data?.factories) ? props.data.factories : [];
+  // Some hosts return every computer when the local filter is implicit.
+  const factories = rows.filter(f => machine === "all" ||
+    (machine === "local" ? !f.machine : f.machine === machine));
   const proofsCount = Array.isArray(props.proofsData?.proofs) ? props.proofsData.proofs.length : undefined;
   const activeTab = props.activeTab || "factories";
   if (activeTab !== "watch") stopWatch();
 
-  const head = el(
-    "div",
-    { class: "factories-head" },
+  const empty = !factories.length && !props.error && !props.loading && !editing;
+  const importButton = el("button", {
+    class: "btn quiet", type: "button", id: "factory-import-open",
+    text: importOpen ? (props.wizard.open ? "Back to setup" : "Close import") : "Import folder",
+    on: { click: () => props.onToggleImport?.() },
+  });
+  const createButton = el("button", {
+    class: "btn primary", type: "button", id: empty ? "factory-empty-create" : "factory-create-open",
+    on: { click: () => {
+      if ((empty && !props.wizard.folder) || props.wizard.step >= 5) props.onOpenWizard();
+      else props.onToggleWizard();
+    } },
+  }, icon("plus"), props.wizard.folder && props.wizard.step < 5 ? "Resume setup" : "New factory");
+  const showActions = activeTab === "factories" && local && !empty && (editing || !props.loading || factories.length);
+  const head = el("div", { class: "factories-head" },
     el("h1", { class: "title", text: "Build" }),
-    el(
-      "div",
-      { class: "factories-head-actions" },
-      el("button", {
-        class: "btn",
-        type: "button",
-        id: "factory-import-open",
-        text: importOpen ? "Hide import" : "Import folder",
-        on: { click: () => props.onToggleImport && props.onToggleImport() },
-      }),
-      el("button", {
-        class: props.wizard.open || importOpen || factories.length ? "btn" : "btn primary",
-        type: "button",
-        id: "factory-create-open",
-        hidden: activeTab === "factories" && !props.wizard.open && !props.error && factories.length === 0,
-        text: props.wizard.open ? "Hide wizard" : "New factory",
-        on: { click: () => props.onToggleWizard() },
-      }),
-    ),
+    showActions ? el("div", { class: "factories-head-actions" }, importButton, !editing && createButton) : null,
   );
-  root.append(head);
-
-  root.append(
+  const toolbar = el("div", { class: "factories-toolbar" },
     tabBar({
       id: "factories-tabs",
       ariaLabel: "Build sections",
@@ -2525,13 +2699,32 @@ export function renderFactories(host, props) {
       onSelect: (id) => props.onSelectTab && props.onSelectTab(id),
     }),
   );
+  if (activeTab === "factories" && !editing && (machines.length || !local)) {
+    const switcher = buildMachineSwitcher(machines, machine, props.onMachineChange);
+    switcher.open = previous.machines;
+    toolbar.append(switcher);
+  }
+  root.append(head, toolbar);
 
   if (activeTab === "watch") {
     const watchHost = el("div", { id: "factories-watch-host", class: "factories-watch-host" });
     root.append(watchHost);
     host.append(root);
+    // A paired machine can have a factory with exactly the same name and
+    // path. Watch reads local sessions only. Match the row the owner chose.
+    const canWatch = local && (!props.data?.machine || ["local", "all"].includes(props.data.machine));
+    const matches = factories.filter(f => !f.machine && f.name === props.watchFactoryName);
+    if (!canWatch || (props.watchFactoryName && (props.error || matches.length !== 1 ||
+        !props.watchFactoryFolder || matches[0].folder !== props.watchFactoryFolder))) {
+      stopWatch();
+      watchHost.append(notice("warn", !canWatch
+        ? "Watch shows local projects. Choose this computer in Factories."
+        : "This factory changed or is unavailable. Select it again in Factories."));
+      return;
+    }
     mountEmbeddedWatch(watchHost, {
       factoryName: props.watchFactoryName || "",
+      factoryFolder: props.watchFactoryFolder || "",
       onTerminal: props.onWatchTerminal,
     });
     return;
@@ -2541,11 +2734,6 @@ export function renderFactories(host, props) {
     root.append(buildProofLedgerPanel(props, previous));
     host.append(root);
     return;
-  }
-
-  const machines = props.data && Array.isArray(props.data.machines) ? props.data.machines : [];
-  if (machines.length > 0) {
-    root.append(buildMachineSwitcher(machines, props.machine || "local", props.onMachineChange));
   }
 
   const warnings = props.data && Array.isArray(props.data.warnings) ? props.data.warnings : [];
@@ -2558,11 +2746,29 @@ export function renderFactories(host, props) {
     root.append(buildImportDrawer(props));
   }
 
-  if (props.wizard.open) {
-    root.append(buildWizard(props));
+  if (setupOpen) {
+    const wizard = buildWizard(props);
+    root.append(wizard);
+    if (previous.step && previous.step !== wizard.dataset.step) {
+      // The app restores scroll on refresh. A new step, especially the
+      // folder and command review, must start at the top of its own panel.
+      queueMicrotask(() => {
+        if (!wizard.isConnected || document.activeElement !== document.body) return;
+        const title = wizard.querySelector(".factory-wizard-steps, .panel-body .notice");
+        if (title) {
+          title.tabIndex = -1;
+          title.focus({ preventScroll: true });
+        }
+        wizard.scrollIntoView({ block: "start", behavior: "instant" });
+      });
+    }
+  } else if (previous.step && !importOpen && local && !props.runState?.prepareList) {
+    queueMicrotask(() => {
+      if (createButton.isConnected && document.activeElement === document.body) createButton.focus();
+    });
   }
 
-  if (props.graphName) {
+  if (props.graphName && local) {
     root.append(buildGraphPanel(props));
   }
 
@@ -2588,46 +2794,50 @@ export function renderFactories(host, props) {
     );
   }
 
-  if (!factories.length && !props.error && !props.wizard.open) {
+  if (!local) {
+    root.append(el("p", { class: "factory-list-hint" },
+      "Paired factories are view only. ",
+      el("button", { class: "btn link", type: "button", text: "Switch to this computer",
+        on: { click: () => props.onMachineChange?.("local") } }),
+      " to create, import or run a factory."));
+  }
+  if (empty) {
     root.append(
       el(
         "section",
         { class: "factories-empty-card", id: "factories-empty-state" },
-        el("h2", { class: "factories-empty-title", text: "No code factories yet" }),
+        el("h2", { class: "factories-empty-title", text: local ? "Start with a project folder" : "No factories on " + machine }),
         el("p", {
           class: "factories-empty-text",
-          text: "A code factory runs tasks in one folder using your checks and approval rules.",
+          text: local
+            ? "A code factory runs tasks in one folder using your checks and approval rules. Create one here or import an existing factory or Git repository."
+            : "Select another computer to browse its factories.",
         }),
-        el(
-          "div",
-          { class: "actions" },
-          el("button", {
-            class: "btn",
-            type: "button",
-            id: "factory-empty-create",
-            text: "Create a code factory",
-            on: { click: () => props.onOpenWizard() },
-          }),
-        ),
+        local ? el("div", { class: "actions" }, createButton, importButton) : null,
       ),
     );
   } else if (factories.length) {
     const list = el("div", { class: "factories-list", id: "factories-list" });
+    if (local && !editing && !props.graphName) {
+      list.append(el("p", { class: "factory-list-hint",
+        text: "Each factory runs tasks in one folder using its own checks and approval rules.",
+      }));
+    }
     for (const factory of factories) {
       const card = buildFactoryCard(factory, {
         ...props,
         actionError: (props.actionErrorsByName && props.actionErrorsByName[factory.name]) || "",
       });
       card.querySelector(".factory-settings").open =
-        previous.setup.has(factory.name) || (!factory.machine &&
+        previous.setup.has(card.dataset.factoryKey) || (!factory.machine &&
           (props.confirmDeleteName === factory.name || props.levelPanelName === factory.name));
       list.append(card);
     }
     root.append(list);
   }
 
-  if (!props.makersUnavailable) {
-    root.append(buildMakersPanel(props));
+  if (local && !editing && !props.makersUnavailable) {
+    root.append(buildMakersPanel(props, root));
   }
 
   host.append(root);

@@ -8,7 +8,8 @@
 //! turns, routines, note summaries, the overview, `/api/local/lanes`) follows the owner's choice
 //! without knowing about it. A turn that is already running keeps the lanes it started with.
 //!
-//! Not covered: the fixed preset order of the live-tool helper (`omp_subagent.rs`).
+//! The live-tool helper follows named OMP lanes when configured and otherwise
+//! keeps its legacy lookup order (`omp_subagent.rs`).
 //!
 //! The pure parts (`apply`, `parse_change`, `plan_change`, `order_json`) are separate from the
 //! HTTP handlers so they can be tested without a server.

@@ -957,7 +957,9 @@ impl<V: Vault> PluginStore<V> {
             if entry.transport == Transport::None || !on_project(record, &root) {
                 continue;
             }
-            let server = build_server_spec(record, entry, self.native_root());
+            let mut server = build_server_spec(record, entry, self.native_root());
+            let adapter = self.adapter_state(entry);
+            let configured = adapter.configure(&mut server.command, &mut server.args, &mut server.env, self.data_dir(), record.managed_browser);
             let mut row = LaunchRow {
                 server,
                 status: RowStatus::Sent,
@@ -973,6 +975,9 @@ impl<V: Vault> PluginStore<V> {
                 row.reason = format!(
                     "Your registered server {name} is used instead of the Plugins account of that name."
                 );
+            } else if let Some(issue) = adapter.issue().or_else(|| configured.err().map(|e| e.to_string())) {
+                row.status = RowStatus::Skipped;
+                row.reason = issue;
             } else if !missing.is_empty() {
                 let label = entry
                     .fields

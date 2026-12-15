@@ -47,6 +47,80 @@ fn make_folder(dir: &TempDir, name: &str) -> PathBuf {
     fs::canonicalize(&p).unwrap()
 }
 
+#[test]
+fn omp_chat_requires_separate_account_and_tool_permissions() {
+    let (_temp, _, store) = make_store();
+    let account = store
+        .save_unassigned_account("playwright", "Browser", &map(&[]), &map(&[]))
+        .unwrap();
+    let id = account.id.as_str();
+    let initial = store.account(id).unwrap();
+    assert_eq!(initial.enabled.eva, Some(false));
+    assert!(!initial.enabled.freehand_chat_enabled());
+    assert!(initial.enabled.harnesses.is_empty());
+    store.set_harness_enabled(id, Harness::Omp, true).unwrap();
+    store.allow_tool(id, "inspect_page").unwrap();
+    assert!(store.omp_chat_accounts().unwrap().is_empty());
+    assert!(store.set_omp_chat_tools(id, &["inspect".into()]).is_err());
+    let allowed = vec!["inspect_page".to_owned()];
+    store.set_omp_chat_tools(id, &allowed).unwrap();
+    store.allow_tool(id, "click").unwrap();
+    assert_eq!(store.omp_chat_accounts().unwrap()[0].enabled.omp_chat_tools, allowed);
+    store.disallow_tool(id, "inspect_page").unwrap();
+    store.allow_tool(id, "inspect_page").unwrap();
+    assert!(store.omp_chat_accounts().unwrap().is_empty());
+    store.set_omp_chat_tools(id, &allowed).unwrap();
+    store.set_allowed_tools(id, &["click"]).unwrap();
+    assert!(store.omp_chat_accounts().unwrap().is_empty());
+    assert_eq!(store.allowed_tools(id).unwrap(), ["click"]);
+    assert!(store.set_omp_chat_tools("playwright", &[]).is_err());
+}
+
+#[test]
+fn native_pi_tools_never_inherit_project_or_omp_selection() {
+    let (_temp, _, store) = make_store();
+    let account = store
+        .save_unassigned_account("playwright", "Orbit", &map(&[]), &map(&[]))
+        .unwrap();
+    let id = account.id.as_str();
+    store.set_harness_enabled(id, Harness::Pi, true).unwrap();
+    store.set_allowed_tools(id, &["inspect", "open", "*", "list.pages", "list-pages"]).unwrap();
+    store.set_omp_chat_tools(id, &["open".into()]).unwrap();
+    assert!(store.pi_chat_accounts().unwrap().is_empty());
+    for rejected in [vec!["*".into()], vec!["unknown".into()], vec!["list.pages".into(), "list-pages".into()]] {
+        assert!(store.set_pi_chat_tools(id, &rejected).is_err());
+    }
+    store.set_pi_chat_tools(id, &["inspect".into(), "inspect".into()]).unwrap();
+    let pi = store.pi_chat_accounts().unwrap();
+    assert_eq!(pi.len(), 1);
+    assert_eq!(pi[0].enabled.pi_chat_tools, ["inspect"]);
+    assert_eq!(pi[0].enabled.omp_chat_tools, ["open"]);
+    store.disallow_tool(id, "inspect").unwrap();
+    store.allow_tool(id, "inspect").unwrap();
+    assert!(store.pi_chat_accounts().unwrap().is_empty());
+    assert_eq!(store.omp_chat_accounts().unwrap().len(), 1);
+    store.set_pi_chat_tools(id, &["inspect".into()]).unwrap();
+    store.set_allowed_tools(id, &["open"]).unwrap();
+    assert!(store.pi_chat_accounts().unwrap().is_empty());
+    assert_eq!(store.omp_chat_accounts().unwrap().len(), 1);
+}
+
+#[test]
+fn omp_chat_does_not_transfer_a_grant_to_another_identity() {
+    let (_temp, _, store) = make_store();
+    let account = save_github(&store, "Demo", &test_token());
+    let id = account.id.as_str();
+    store.allow_tool(id, "list_issues").unwrap();
+    store.set_omp_chat_tools(id, &["list_issues".into()]).unwrap();
+    store.set_pi_chat_tools(id, &["list_issues".into()]).unwrap();
+    store.rename_account(id, "Demo renamed").unwrap();
+    assert_eq!(store.omp_chat_accounts().unwrap().len(), 1);
+    assert_eq!(store.pi_chat_accounts().unwrap().len(), 1);
+    store.save_account("github", "Demo renamed", &map(&[]), &map(&[("token", "new-value")]), Some(id), &[]).unwrap();
+    assert!(store.omp_chat_accounts().unwrap().is_empty());
+    assert!(store.pi_chat_accounts().unwrap().is_empty());
+}
+
 fn save_github(store: &PluginStore<MemoryVault>, label: &str, token: &str) -> AccountView {
     store
         .save_account("github", label, &map(&[]), &map(&[("token", token)]), None, &[])
@@ -125,18 +199,30 @@ fn catalog_shipped_is_complete_and_pinned() {
             };
             assert!(["npx", "uvx", "docker", "python", "eva"].contains(&command.as_str()));
             if command == "eva" {
-                assert_eq!(svc.entry.id, "eva-browser");
-                assert_eq!(svc.entry.version, "builtin");
-                assert_eq!(args, &["mcp", "browser"]);
+                let expected = if svc.entry.id == "firecrawl-local" { "0.1.1" } else { "builtin" };
+                assert_eq!(svc.entry.version, expected);
+                match svc.entry.id.as_str() {
+                    "eva-browser" => assert_eq!(args, &["mcp", "browser"]),
+                    "github-cli" => assert_eq!(args, &["mcp", "github"]),
+                    "notion-cli" => assert_eq!(args, &["mcp", "notion"]),
+                    "neptune-memory" => assert_eq!(args, &["mcp", "neptune"]),
+                    "firecrawl-local" => assert_eq!(args, &["mcp", "firecrawl-local"]),
+                    _ => panic!("unexpected built-in plugin"),
+                }
             } else if command == "python" {
                 assert_eq!(svc.entry.version, "builtin");
                 assert!(args[0].starts_with("native_plugins/") && args[0].ends_with(".py"));
             } else {
                 let pkg = args.iter().find(|a| !a.starts_with('-')).unwrap();
                 let (_, ver) = pkg.rsplit_once('@').expect("pinned version");
-                // A git source pins a tag and may name a subdirectory after `#`.
+                // Blender's release commit avoids resolving a moving tag at startup.
                 let ver = ver.split_once('#').map_or(ver, |(tag, _)| tag);
-                assert_eq!(svc.entry.version, ver);
+                if svc.entry.id == "blender" {
+                    assert_eq!(svc.entry.version, "v1.0.3");
+                    assert_eq!(ver, "2cea8d566dde07fbac28a61d698909d69724e853");
+                } else {
+                    assert_eq!(svc.entry.version, ver);
+                }
             }
             assert!(!serde_json::to_string(args).unwrap().contains('{'));
         }
@@ -831,9 +917,14 @@ fn delivery_write_option_applies_when_read_only_is_off() {
     store
         .set_enabled(&view.id, Some(Harness::Pi), Some(&project), true, false)
         .unwrap();
-    assert!(!store.servers_for(&project, Harness::Pi).unwrap()["slack-team"]
-        .env
-        .contains_key("SLACK_MCP_ADD_MESSAGE_TOOL"));
+    let servers = store.servers_for(&project, Harness::Pi).unwrap();
+    let server = &servers["slack-team"];
+    assert!(!server.env.contains_key("SLACK_MCP_ADD_MESSAGE_TOOL"));
+    assert!(server.args.ends_with(&[
+        "--no-cache".into(),
+        "--enabled-tools".into(),
+        "channels_me,conversations_history,conversations_replies".into(),
+    ]));
     store.set_read_only(&view.id, false).unwrap();
     assert_eq!(
         store.servers_for(&project, Harness::Pi).unwrap()["slack-team"].env,
@@ -1333,7 +1424,7 @@ fn set_harness_enabled_and_test_account_ready_helpers() {
 
     // Readiness checks:
     let no_progs = FakeProgramLookup::empty();
-    let with_node = FakeProgramLookup::new(&["node"]);
+    let with_node = FakeProgramLookup::new(&["node", "npx"]);
 
     let gh_ready = store.test_account_ready(&gh.id, &no_progs).unwrap();
     assert!(gh_ready.ready);
@@ -1364,4 +1455,31 @@ fn set_harness_enabled_and_test_account_ready_helpers() {
     assert!(info.ok);
     assert_eq!(info.count, 12);
     assert!(!info.at.is_empty());
+}
+
+#[test]
+fn first_connection_collision_keeps_the_winner_and_allows_separate_manual_accounts() {
+    use std::sync::{Arc, Barrier};
+    let (_dir, data, store) = make_store();
+    let gate = Arc::new(Barrier::new(3));
+    let jobs = ["Left", "Right"].map(|label| {
+        let data = data.clone();
+        let gate = gate.clone();
+        std::thread::spawn(move || {
+            let client = PluginStore::with_default_catalog(data, MemoryVault::new()).unwrap();
+            gate.wait();
+            client.add_first_connection("playwright", label, &map(&[]))
+        })
+    });
+    gate.wait();
+    let rows = jobs.map(|job| job.join().unwrap());
+    assert_eq!(rows.iter().filter(|r| r.is_ok()).count(), 1);
+    let err = rows.iter().find_map(|r| r.as_ref().err()).unwrap();
+    assert_eq!(err.kind(), eva_plugins::ErrorKind::Conflict);
+    let persisted = store.account_records().unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].enabled.eva, Some(false));
+    assert!(persisted[0].allowed_tools.is_empty());
+    store.save_unassigned_account("playwright", "Manual", &map(&[]), &map(&[])).unwrap();
+    assert_eq!(store.account_records().unwrap().len(), 2);
 }

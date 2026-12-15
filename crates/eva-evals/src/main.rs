@@ -27,6 +27,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Check the harness offline using scripted tasks in temporary folders.
+    Smoke {
+        /// Print the evaluation report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a task set through Eva's harness against an OpenAI-compatible server.
     Run {
         /// OpenAI-style server base URL (e.g. http://127.0.0.1:1234/v1).
@@ -118,6 +124,27 @@ fn main() -> ExitCode {
 
 fn run_cli(cli: Cli) -> Result<String, String> {
     match cli.command {
+        Command::Smoke { json } => {
+            let report = eva_evals::run_smoke()?;
+            if json {
+                return Ok(format!("{}\n", format_report_json(&report)?));
+            }
+            let details = report
+                .tasks
+                .iter()
+                .map(|task| {
+                    let status = if task.passed { "PASS" } else { "FAIL" };
+                    format!("[{status}] {} ({} checks)", task.title, task.checks.len())
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok(format!(
+                "Offline harness check · scripted practice tasks\n\
+                 {details}\n\
+                 {}/{} passed in temporary folders. No model server was contacted.\n",
+                report.passed, report.total
+            ))
+        }
         Command::Run {
             base_url,
             model,

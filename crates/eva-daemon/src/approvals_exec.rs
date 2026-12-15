@@ -1145,6 +1145,9 @@ pub fn decide_with_session(
     changes: Option<&RunChanges>,
     allow_session: bool,
 ) -> Result<(Decided, Option<SessionAllowRecorded>), String> {
+    if note.is_some_and(|s| db.secrets_vault.unsafe_for_memory(s)) {
+        return Err(PRIVATE_NOTE.into());
+    }
     if let Some(card) = get_card(db, card_id) {
         if card.kind == "harness_tool" {
             return decide_harness_tool(db, card, approve, note, who, claim_key, changes, allow_session);
@@ -1574,12 +1577,19 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.ok()
 }
 
+const PRIVATE_NOTE: &str =
+    "Remove credentials and protected placeholders from the note, or leave it blank.";
+
 /// `POST /api/approvals/{id}/decide` (replaces the v0.9.0 handler; same body and legacy fields).
 pub async fn api_decide(State(st): State<ExecState>, headers: HeaderMap, Path(card_id): Path<String>, Json(body): Json<DecisionInput>) -> Response {
     let actor = match owner(&st.cfg, &headers) {
         Ok(a) => a,
         Err(r) => return r,
     };
+    // Validate before truncation and before consuming an idempotency key.
+    if body.note.as_deref().is_some_and(|s| st.db.secrets_vault.unsafe_for_memory(s)) {
+        return err(StatusCode::BAD_REQUEST, "private_text", PRIVATE_NOTE);
+    }
     let approve = match body.decision.trim().to_ascii_lowercase().as_str() {
         "approve" => true,
         "decline" | "reject" => false,
@@ -1820,6 +1830,40 @@ mod tests {
 
     fn who(via: &str) -> Decider {
         Decider { actor: format!("{via}-owner"), via: via.into() }
+    }
+
+    #[tokio::test]
+    async fn private_approval_notes_leave_the_card_and_retry_key_untouched() {
+        let home = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(home.path().join("eva.db")).unwrap();
+        init_schema(&db).unwrap();
+        db.enqueue_approval_if_new("sample", "test", "review", "Review", "", "{}").unwrap();
+        let id = db.list_approvals(1).unwrap()[0].id.clone();
+        let state = ExecState { cfg: Arc::new(EvaConfig::default()), db: db.clone(), env: None };
+        let mut headers = HeaderMap::new();
+        headers.insert(IDEMPOTENCY_HEADER, "sample".parse().unwrap());
+        let submit = |note| api_decide(State(state.clone()), headers.clone(), Path(id.clone()),
+            Json(DecisionInput { decision:"decline".into(), note:Some(note),
+                overrides:None, scope:None, allow_session:None }));
+        let value = ["synthetic", "private", "fixture"].join("-");
+        for note in [
+            format!("{} api_key={value}", "x".repeat(2001)),
+            format!("api_key:\n  \"{value}\""),
+            "Use $$API_KEY_ABCD1234:L$$".into(),
+        ] {
+            let response = submit(note).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains(&value));
+            let card = get_card(&db, &id).unwrap();
+            assert_eq!(card.status, "pending");
+            assert!(card.decision_note.is_none());
+        }
+        assert_eq!(db.secrets_vault.count(), 0);
+        assert_eq!(submit("Please split this change.".into()).await.status(), StatusCode::OK);
+        let card = get_card(&db, &id).unwrap();
+        assert_eq!(card.status, "declined");
+        assert_eq!(card.decision_note.as_deref(), Some("Please split this change."));
     }
 
     #[cfg(unix)]

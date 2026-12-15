@@ -138,7 +138,7 @@ enum Commands {
         #[arg(short, long, default_value = "sdlc")]
         workflow: String,
 
-        /// Harness profile (`auto` picks subscription-first: omp-claude -> claude-cli -> pi -> agy-cli; under `--policy agy-only` it is always agy-cli)
+        /// Worker profile. Use omp-preset:NAME for one saved preset. Auto tries omp-claude, claude-cli, pi and agy-cli in order. With agy-only it uses agy-cli.
         #[arg(short, long, default_value = "auto")]
         profile: String,
 
@@ -704,7 +704,7 @@ enum Commands {
 
     /// Full hardware, RAM Guard, GPU VRAM, CLI, vault, local LLM & effective route preflight check
     Doctor {
-        /// Optional routing profile to resolve in preflight (e.g. auto, omp-gemini, omp-claude, agy-cli)
+        /// Routing profile to check, e.g. auto, omp-preset:studio, omp-gemini or agy-cli
         #[arg(short = 'p', long, default_value = "auto")]
         profile: String,
 
@@ -843,7 +843,7 @@ enum Commands {
         #[arg(short, long, default_value = ".")]
         repo: PathBuf,
 
-        /// Coding agent worker profile (e.g. claude-cli, omp-claude, codex, pi, agy-cli)
+        /// Coding agent worker profile, e.g. omp-preset:studio, claude-cli, codex, pi or agy-cli
         #[arg(short, long)]
         profile: String,
 
@@ -1797,9 +1797,9 @@ fn run_interactive_wizard(initial_repo: Option<PathBuf>) -> Result<(), String> {
     let mut choices: Vec<(String, String, String, String)> = Vec::new();
     if has_cli("omp") {
         choices.push(("omp-claude".into(), "Oh-My-Pi -> Anthropic Claude (auto-failover -> Codex -> Gemini Vertex)".into(), String::new(), String::new()));
-        choices.push(("omp-codex".into(), "Oh-My-Pi -> OpenAI Codex (`codex-sol`, auto-failover -> Gemini -> Claude)".into(), String::new(), String::new()));
+        choices.push(("omp-codex".into(), "Oh-My-Pi -> OpenAI Codex (`openai-codex`, auto-failover -> Gemini -> Claude)".into(), String::new(), String::new()));
         choices.push(("omp-gemini".into(), "Oh-My-Pi -> Google Vertex Gemini (`gemini-vertex`, auto-failover -> Antigravity CLI -> Codex -> Claude)".into(), String::new(), String::new()));
-        choices.push(("omp-yolo".into(), "Oh-My-Pi (`omp --yolo` default config + all MCPs)".into(), String::new(), String::new()));
+        choices.push(("omp".into(), "Oh-My-Pi (use this computer’s defaults and approvals)".into(), String::new(), String::new()));
         if has_or {
             choices.push(("omp-pareto".into(), "Oh-My-Pi -> OpenRouter `openrouter/auto-code` (paid API fallback)".into(), String::new(), String::new()));
             choices.push(("omp-ergo".into(), "Oh-My-Pi -> OpenRouter `amazon/ergo-1.0` (paid API + Hydrogen tools)".into(), String::new(), String::new()));

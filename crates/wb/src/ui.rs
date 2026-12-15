@@ -801,7 +801,7 @@ fn draw_harnesses_tab(f: &mut Frame, area: Rect) {
         Row::new(["pi-local", "Pi CLI + Local Qwen3.8-27B Pi LoRA (or local GGUF)", "Local model", "Lightweight prompt, local GPU"]),
         Row::new(["pi-openrouter", "Pi CLI + OpenRouter DeepSeek V4.1 Flash", "API billing", "Short coding tasks"]),
         Row::new(["claude-pareto", "Claude Code -> OpenRouter `openrouter/auto-code`", "Pareto router", "Claude tools + dynamic coding router"]),
-        Row::new(["omp-yolo", "Oh-My-Pi (OMP) CLI (`omp -p --yolo`)", "Full plugin/MCP", "Legacy OMP workspace automation"]),
+        Row::new(["omp", "Oh-My-Pi (OMP)", "Host approvals", "Use omp-preset:NAME for one saved preset"]),
         Row::new(["codex-cli", "OpenAI Codex CLI (`codex exec --full-auto`)", "CLI account", "Parallel code editing & checks"]),
         Row::new(["dream-team", "Local Critic/Review + Frontier AGY/Claude Builder", "Hybrid", "Local review with cloud builds"]),
     ];

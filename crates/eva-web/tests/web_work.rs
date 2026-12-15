@@ -1006,10 +1006,14 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
     if (peek?.hidden || currentPreview() !== "#/work/s/ws_work1" ||
         !peek?.textContent.includes("Commit the fix") || peek.querySelector("progress")?.value !== 2 ||
         peek.querySelector("progress")?.max !== 3) issues.push("running session task preview missing");
+    if (peek?.querySelector(".work-peek-watch")?.getAttribute("href") !== "#/watch-factory?project=p_notes&session=ws_work1") {
+      issues.push("live stats must follow the exact Work session");
+    }
     choosePreview("ws_demo1");
     if (!peek?.textContent.includes("2 requests") || currentPreview() !== "#/work/s/ws_demo1" ||
         peek?.querySelector("button")) issues.push("requests need review in the original session");
     choosePreview("ws_int1");
+    if (peek?.querySelector(".work-peek-watch")) issues.push("interrupted session offered live stats");
     if (!peek?.textContent.includes("Open to resume") || currentPreview() !== "#/work/s/ws_int1" ||
         peek?.querySelector("progress")) issues.push("interrupted session reused an active task");
     const ended = document.querySelector('[data-history-for="p_notes"]');
@@ -1130,6 +1134,19 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       issues.push("project options missing the sandbox explanation");
     }
     if (!optText.includes("Bubblewrap")) issues.push("project options missing the Bubblewrap backend");
+    const memory = optDlg?.querySelector('[data-work-memory="p_web"]');
+    const memoryLabel = () => document.querySelector('[data-project-id="p_web"] .work-memory-enabled');
+    if (!memory || memory.disabled || memory.checked || memoryLabel()) {
+      issues.push("folder memory should be available and off for web-app");
+    } else {
+      memory.click();
+      await waitForState(() => !memory.disabled && memory.checked && memoryLabel(), "web-app memory enabled");
+      if (document.querySelector('[data-project-id="p_notes"] .work-memory-enabled')) {
+        issues.push("enabling web-app memory also enabled the notes folder");
+      }
+      memory.click();
+      await waitForState(() => !memory.disabled && !memory.checked && !memoryLabel(), "web-app memory disabled");
+    }
     optDlg?.querySelector('[data-sandbox-value="on"]')?.click();
     await waitForState(
       () => document.querySelector('[data-project-id="p_web"]')?.textContent.includes("Sandboxed"),
@@ -1149,6 +1166,7 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       "launcher dialog",
     );
     const trustInputs = () => Array.from(launchDlg.querySelectorAll('input[name="work-launch-trust"]'));
+    if (textOf("#work-launch-level") !== "Level: Balanced") issues.push("launcher misreported the Balanced level");
     if (trustInputs().map((i) => i.value).join(",") !== "strict,ask,experienced_engineer") {
       issues.push("trust options: " + trustInputs().map((i) => i.value).join(","));
     }
@@ -1194,15 +1212,19 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
     await waitForState(
       () => {
         const opts = Array.from(launchDlg.querySelectorAll("#work-launch-preset option")).map((o) => o.textContent);
-        return opts.some((t) => t.includes("Vertex AI")) && opts.some((t) => t.includes("ChatGPT"));
+        return opts.length === 1 && opts[0] === "FreeHand default" &&
+          textOf("#work-launch-preset-uses").includes("FreeHand chooses the model");
       },
-      "FreeHand presets",
+      "FreeHand default without unsupported host connection choices",
     );
     launchDlg.querySelector('[data-harness="omp"]')?.click();
     await waitForState(
-      () => launchDlg.querySelector('.work-launcher-warnings')?.textContent.includes("Higher blast radius"),
-      "blast-radius warning for Experienced Engineer with the sandbox off",
+      () => launchDlg.querySelector('.work-launcher-warnings')?.textContent.includes("Project sandbox off"),
+      "sandbox warning for Experienced Engineer",
     );
+    if (!textOf("#work-harness-hint").includes("reads doesn’t grant write access")) {
+      issues.push("OMP should distinguish session read and write grants");
+    }
 
     // Sandbox not available: the launcher shows the error in plain words.
     const projSel = launchDlg.querySelector("#work-launch-project");
@@ -1225,6 +1247,25 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
     });
     launchDlg.close();
 
+    // A local change to Turbo should show on reopening without reloading the hub.
+    await fetch("/api/preview/work-level", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ level: "turbo" }),
+    });
+    document.querySelector('[data-work-launcher="p_notes"]')?.click();
+    const turboDlg = await waitForState(
+      () => textOf("#work-launch-level") === "Level: Turbo" &&
+        document.querySelector('dialog[data-work-dialog="launcher"][open]'),
+      "launcher shows the new Turbo level",
+    );
+    if (turboDlg.querySelector('input[data-trust]:disabled')) issues.push("Turbo unexpectedly locked trust modes");
+    const levelBanner = document.querySelector("#work-level-banner");
+    if (!levelBanner?.innerText.includes("This computer is in Turbo") || levelBanner.hidden) {
+      issues.push("the Work launcher and the Turbo warning disagree");
+    }
+    turboDlg.close();
+
     // Lower the safety level: only Strict stays selectable, the others say why.
     await fetch("/api/local/work-level", {
       method: "PUT",
@@ -1240,8 +1281,18 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       },
       "launcher shows Safe-level trust modes",
     );
-    const eeRow = safeDlg?.querySelector('[data-trust-option="experienced_engineer"]');
-    if (!eeRow?.textContent.includes("eva level balanced")) issues.push("disabled trust mode should give its reason");
+    if (textOf("#work-launch-level") !== "Level: Safe") issues.push("launcher kept the old level after lowering");
+    if (!levelBanner?.hidden) issues.push("stale Turbo warning after lowering");
+    const access = safeDlg.querySelector(".work-access");
+    if (!access || access.open || !access.querySelector("summary")?.innerText.includes("Ask for everything")) {
+      issues.push("access should summarize the saved level before opening");
+    }
+    access?.querySelector("summary")?.click();
+    if (!access?.open) issues.push("the Access control must reveal the full trust choices");
+    if (safeDlg.textContent.split("eva level balanced").length !== 2 ||
+        !safeDlg.querySelector("#work-trust-hint")?.innerText.includes("eva level balanced")) {
+      issues.push("Safe should show the local command once for both disabled trust modes");
+    }
     if (!safeDlg?.querySelector('input[data-trust="experienced_engineer"]')?.disabled) {
       issues.push("Experienced Engineer must be disabled at Safe");
     }
@@ -1309,7 +1360,15 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       body: JSON.stringify({ available: true }),
     });
 
-    // One project.
+    // A missing folder must not turn a folder-only switch into a global grant.
+    window.fetch = async (input, init) => {
+      const response = await realFetch(input, init);
+      if (new URL(input.url || input, location.href).pathname !== "/api/local/work-sessions") return response;
+      const data = await response.json();
+      const notes = data.projects?.find(p => p.id === "p_notes");
+      if (notes) notes.folder = " ";
+      return Response.json(data);
+    };
     window.location.hash = "#/work/p/p_notes";
     await waitForState(
       () =>
@@ -1318,6 +1377,20 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
         document.querySelector("#main-content h1")?.textContent.trim() === "notes-app",
       "project route",
     );
+    window.fetch = realFetch;
+    document.querySelector('[data-project-options="p_notes"]').click();
+    const options = await waitForState(() => document.querySelector('dialog[data-work-dialog="project-options"][open]'),
+      "options for unavailable folder");
+    if (options.querySelector("[data-work-memory]")) issues.push("folder memory offered without a path");
+    options.close();
+    // On POSIX a literal backslash is not the separator in /home/user/dev/web-app.
+    await realFetch("/api/local/memory/scopes/bind", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "/home/user/dev\\web-app", enabled: true }),
+    });
+    location.hash = "#/work";
+    await waitForState(() => document.querySelector('[data-project-options="p_web"]'), "original web folder");
+    if (memoryLabel()) issues.push("sibling path changed the folder memory indicator");
     "##
     );
 
@@ -1329,6 +1402,23 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
         &driver_js,
         "work-hub-result",
         &[("1280,800", false), ("1280,800", true)],
+    );
+}
+
+#[test]
+fn work_questions_keep_each_label_once_and_preserve_required_answers() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/work-question-driver.js",
+        include_str!("fixtures/work-question.js"),
+        "work-question-result",
+        &[("320,640", false), ("390,844", true), ("1280,800", false)],
     );
 }
 
@@ -1748,6 +1838,210 @@ fn settings_freehand_plan_switch_in_headless_browser() {
 }
 
 #[test]
+fn work_button_reviews_only_the_chat_draft_and_never_moves_the_thread() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/work",
+        "/chat-work-handoff-driver.js",
+        include_str!("fixtures/chat-work-handoff.js"),
+        "chat-work-handoff-result",
+        &[("320,640", true), ("390,844", false), ("1280,800", false)],
+    );
+}
+
+#[test]
+fn work_chat_routes_preserve_account_model_and_explicit_access() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+
+    let driver_js = r##"
+    const { prepareWorkLaunch, routeFromChat } = await import("/ui/view-work.js");
+    const q = sel => document.querySelector(sel);
+    const expect = (ok, why) => { if (!ok) issues.push(why); };
+    const report = await fetch("/api/preview/shared-model", {method:"POST", body:"{}"}).then(r => r.json());
+    const shared = report.model_connections[0].id;
+    const managed = "mc_" + "e".repeat(32);
+    expect(routeFromChat("harness", "", report)?.sourceProfile.preset === "agent-default",
+      "Agent default must exclude the Work model order's shared account");
+    report.model_connections.push({...report.model_connections[0], id: managed, managed: true, shared: false});
+    report.vendor_profiles = ["omp", "freehand", "codex", "claude"].map((agent, index) =>
+      ({ agent, label: "Personal", id: "vp_" + String(index).repeat(32) }));
+    for (const {agent, id} of report.vendor_profiles) {
+      const target = routeFromChat(agent, id, report);
+      expect(target?.harness === agent && target.model_connection === id && target.sourceProfile.model_connection === id &&
+        target.sourceProfile.preset === "default" && target.sourceProfile.trust_mode === "strict", "vendor pin " + agent);
+      expect(routeFromChat(agent, "", report)?.model_connection === "", "agent default " + agent);
+    }
+    for (const id of [shared, managed]) {
+      for (const agent of ["omp", "freehand"]) {
+        expect(routeFromChat(agent, id, report)?.model_connection === id, "API account " + agent);
+      }
+      const native = routeFromChat("harness", id, report);
+      expect(native?.harness === "eva" && native.chatSource === "Eva Native" && native.model_connection === "" &&
+        native.sourceProfile.preset === "lane:" + id.replace(/^shared:/, ""), "native model preset");
+    }
+    for (const [agent, account] of [["pi", shared], ["agy", ""], ["classic", ""], ["codex", shared],
+        ["claude", report.vendor_profiles[0].id], ["omp", "missing"], ["harness", report.vendor_profiles[2].id]]) {
+      expect(routeFromChat(agent, account, report) === null, "unsafe agent or account combination " + agent);
+    }
+    expect(!routeFromChat("harness", shared, {...report, model_connections: [...report.model_connections,
+      report.model_connections[0]]}), "duplicate account id should not map");
+
+    const real = window.fetch;
+    const creates = [];
+    let shadow = false, noStrict = false, legacy = false;
+    window.fetch = async (target, options = {}) => {
+      const path = new URL(target.url || target, location.href).pathname;
+      if (path === "/api/local/work-sessions" && options.method === "POST") {
+        creates.push(JSON.parse(options.body));
+        return Response.json({ error: "Synthetic refusal" }, { status: 409 });
+      }
+      const response = await real(target, options);
+      if (path === "/api/local/work-sessions") {
+        const hub = await response.json();
+        const notes = hub.projects?.find(p => p.id === "p_notes");
+        if (notes) notes.last_profile = {harness:"eva", preset:"lane:free", trust_mode:"experienced_engineer", worktree:false};
+        return Response.json(hub);
+      }
+      if (path !== "/api/local/presets") return response;
+      const data = await response.json();
+      if (noStrict) data.trust_modes = data.trust_modes.filter(m => m.id !== "strict");
+      if (legacy) data.presets = data.presets.filter(p => p.id !== "eva:agent-default");
+      if (shadow) {
+        data.model_connections = [];
+        // A local lane now has exactly the id of the vanished Chat provider.
+        data.presets.find(p => p.name === "lane:studio-router").source = "eva_lane";
+      }
+      return Response.json(data);
+    };
+    const submit = () => q("[data-launcher-submit]");
+    const preset = () => q("#work-launch-preset")?.value;
+    const review = async id => {
+      await waitForState(() => q("#chat-input"), "back in Chat");
+      prepareWorkLaunch("p_notes", "Draft only", { ...routeFromChat("harness", id, report), fromChat: true });
+      location.hash = "#/work?launch=review";
+      await waitForState(() => q("dialog[open] #work-chat-review"), "review dialog");
+    };
+    await review(shared);
+    await waitForState(() => submit() && !submit().disabled, "verified shared provider");
+    expect(preset() === "lane:studio-router" && q('[data-trust="strict"]').checked &&
+      !q("#work-launch-worktree").checked, "wrong account, permissions or checkout on handoff");
+    q('[data-harness="omp"]').click();
+    q('[data-harness="eva"]').click();
+    expect(preset() === "lane:studio-router", "agent round trip lost the Chat model");
+    shadow = true;
+    submit().click();
+    await waitForState(() => q("[data-launcher-error]")?.innerText.includes("Could not verify"), "model recheck");
+    expect(submit().disabled && !creates.length && preset() === "lane:studio-router" &&
+      q("#work-launch-prompt").value === "Draft only", "same-name local lane replaced Chat model");
+    shadow = false;
+    q("#work-launch-preset-uses button").click();
+    await waitForState(() => !submit().disabled, "provider restored");
+    submit().click();
+    await waitForState(() => creates.length && !submit().disabled, "verified provider request");
+    expect(creates[0].model_connection === "" && creates[0].preset === "lane:studio-router" &&
+      creates[0].trust_mode === "strict", "wrong native route sent");
+    q('dialog[open] a[href="#/"]').click();
+    noStrict = true;
+    await review("");
+    await waitForState(() => !q('[data-trust="strict"]') && q('[data-trust="ask"]'), "daemon without strict");
+    expect(preset() === "agent-default" && submit().disabled && q(".work-access").open &&
+      !q("[data-trust]:checked"), "silent trust or model fallback");
+    q('[data-trust="ask"]').click();
+    await waitForState(() => !submit().disabled, "explicit access");
+    legacy = true;
+    submit().click();
+    await waitForState(() => submit().disabled && q("#work-launch-preset-uses button"), "missing agent default");
+    expect(creates.length === 1 && preset() === "agent-default", "older host switched to a shared account");
+    legacy = false;
+    q("#work-launch-preset-uses button").click();
+    await waitForState(() => !submit().disabled, "verified agent default");
+    submit().click();
+    await waitForState(() => creates.length === 2, "explicit native order");
+    expect(creates[1].preset === "agent-default" && creates[1].model_connection === "" &&
+      creates[1].trust_mode === "ask", "agent default used the saved project profile");
+    "##;
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/",
+        "/work-chat-routes-driver.js",
+        driver_js,
+        "work-chat-routes-result",
+        &[("320,640", false), ("1280,800", true)],
+    );
+}
+
+#[test]
+fn work_chat_review_pins_the_folder_and_rejects_missing_destinations() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+
+    let driver_js = r##"
+    const q = sel => document.querySelector(sel);
+    const { prepareWorkLaunch } = await import("/ui/view-work.js");
+    const text = "Review the failing test without applying changes.";
+    const draft = await waitForState(() => q("#chat-input"), "Chat draft");
+    draft.value = text;
+    draft.dispatchEvent(new Event("input", { bubbles: true }));
+    let creates = 0, started = 0;
+    const send = window.fetch;
+    window.fetch = (url, opts) => {
+      if (opts?.method === "POST" && new URL(url, location.href).pathname === "/api/local/work-sessions") creates++;
+      return send(url, opts);
+    };
+    const review = (project, extra) => {
+      prepareWorkLaunch(project, text, Object.freeze({
+        fromChat: true, harness: "omp", model_connection: "deleted-connection",
+        onStarted: () => started++, ...extra,
+      }));
+      location.hash = "#/work?launch=review";
+    };
+    review("p_notes", { chatSource: "Pi", chatPlugins: true });
+    const note = await waitForState(() => q("dialog[open] #work-chat-review"), "handoff note");
+    const task = q("#work-launch-prompt");
+    const project = q("#work-launch-project");
+    if (task.value !== text || !project.disabled || project.value !== "p_notes" ||
+        !project.parentElement.querySelector(".custom-select-trigger").disabled ||
+        !note.innerText.includes("From Pi Chat") || !note.innerText.includes("Work will use OMP") ||
+        !note.innerText.includes("Chat tools stay in Chat")) issues.push("missing pinned handoff context");
+    if (!q("[data-launcher-submit]").disabled || q("#work-launch-connection")?.value !== "deleted-connection") {
+      issues.push("an unavailable account must remain visible and block Start");
+    }
+    task.value = "Only in the Work editor";
+    task.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, cancelable: true }));
+    q('[data-harness="codex"]').click();
+    if (!note.innerText.includes("Work will use Codex")) issues.push("agent change not reflected in review");
+    const back = q('dialog[open] a[href="#/"]');
+    if (back?.textContent !== "Back to Chat") issues.push("back link missing");
+    back.click();
+    await waitForState(() => location.hash === "#/" && q("#chat-input")?.value === text, "original unsent Chat draft");
+    if (q("dialog[open]") || creates || started) issues.push("Back must leave Work without launching");
+    review("", {});
+    await waitForState(() => document.body.innerText.includes("Your draft is still in Chat"), "unavailable project guidance");
+    if (q("#work-launch-prompt") || creates || started) issues.push("missing folder fell back to another project");
+    "##;
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/",
+        "/work-chat-review-driver.js",
+        driver_js,
+        "work-chat-review-result",
+        &[("320,640", true), ("390,844", false), ("1280,800", false)],
+    );
+}
+
+#[test]
 fn work_zero_horizontal_overflow_across_viewports_and_themes() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
@@ -1772,6 +2066,13 @@ fn work_zero_horizontal_overflow_across_viewports_and_themes() {
       button?.click();
       if (preview?.hidden || button?.closest(".work-session-line")?.nextElementSibling !== preview ||
           !preview?.textContent.includes("Commit the fix")) issues.push("phone preview missing below selected session");
+      const bottom = document.querySelector("#bottom-bar").getBoundingClientRect().top || innerHeight;
+      const links = Array.from(preview.querySelectorAll("a"));
+      if (links.length !== 2 || links.some(a => {
+        const r = a.getBoundingClientRect();
+        return r.height < 44 || r.bottom > bottom + 1 ||
+          !a.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+      }) || preview.scrollWidth > preview.clientWidth + 1) issues.push("phone preview links are clipped");
       checkOverflow("phone preview");
       button?.click();
       if (!preview?.hidden || button?.getAttribute("aria-pressed") !== "false") issues.push("phone preview did not close");
@@ -1782,6 +2083,22 @@ fn work_zero_horizontal_overflow_across_viewports_and_themes() {
     document.querySelector('[data-work-launcher="p_notes"]')?.click();
     await waitForState(() => document.querySelector('dialog[data-work-dialog="launcher"][open]'), "launcher open");
     checkOverflow("launcher");
+    const launchBody = document.querySelector("dialog[open] .dialog-body");
+    const task = document.querySelector("#work-launch-prompt");
+    if (!task || task.clientHeight < 100 || launchBody.scrollWidth > launchBody.clientWidth + 1) {
+      issues.push("launcher needs room to edit without sideways scrolling");
+    }
+    if (document.querySelector(".work-access")?.open || document.querySelector(".work-advanced")?.open) {
+      issues.push("extra session settings should start collapsed");
+    }
+    const access = document.querySelector(".work-access > summary");
+    access.click();
+    await waitForState(() => {
+      const option = document.querySelector(".work-trust-option").getBoundingClientRect();
+      const body = launchBody.getBoundingClientRect();
+      return option.top >= body.top - 1 && option.bottom <= body.bottom + 1;
+    }, "expanded access options above the footer");
+    access.click();
     document.querySelector('[data-harness="eva"]')?.click();
     const nativePreset = document.querySelector("#work-launch-preset");
     nativePreset.value = "local";
@@ -1803,10 +2120,16 @@ fn work_zero_horizontal_overflow_across_viewports_and_themes() {
       );
       checkOverflow(id);
       if (window.innerWidth < 1180) {
-        document.querySelector('[data-work-drawer-toggle="true"]')?.click();
+        const toggle = document.querySelector('[data-work-drawer-toggle="true"]');
+        const details = document.getElementById(toggle?.getAttribute("aria-controls"));
+        toggle?.click();
         await waitForState(() => document.querySelector('.work-session-layout[data-drawer-open="true"]'), "drawer open");
+        if (!details || document.activeElement !== details) issues.push("Details did not focus the drawer");
         checkOverflow(id + " with details open");
-        document.querySelector('[data-work-drawer-toggle="true"]')?.click();
+        details?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        if (document.activeElement !== toggle || toggle?.getAttribute("aria-expanded") !== "false") {
+          issues.push("Escape should return focus to Details");
+        }
       }
     }
     "##;
@@ -1871,7 +2194,7 @@ fn model_connections_manage_accounts_and_single_use_codes_in_headless_browser() 
       verifyPrivate();
     }
     window.fetch = accountFetch;
-    action("Add account").click();
+    action("OpenRouter Free").click();
     query("#model-account-label").value = "Travel";
     const key = query(credential);
     expect(key.type === "password" && !key.name && key.autocomplete === "off", "protected input");
@@ -1946,7 +2269,7 @@ fn model_connections_manage_accounts_and_single_use_codes_in_headless_browser() 
     submit();
     await closed();
     expect(!action("Remove") && !query(card).innerText.includes("Travel"), "refresh after remove");
-    action("Add account").click();
+    action("OpenRouter Free").click();
     query("#model-account-label").value = "Travel";
     let resolve;
     lateSignIn = new Promise((done) => { resolve = done; });
@@ -2074,7 +2397,7 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
       query('input[data-trust="ask"]').checked, "project choices preserved");
     expect(query(submit).disabled && shows(hint, "Default preset") && shows(hint, "Advisor"), "explain incompatible settings");
     expect(!query("#work-launch-preset-uses").innerText, "no contradictory provider claims");
-    expect(shows(hint, "read, write and edit local files") && shows(hint, "Eva plugins are unavailable") &&
+    expect(shows(hint, "read, write and edit local files") && shows(hint, "Select individual project tools") &&
       shows(hint, "GitHub"), "OMP limitations visible before launch even with a conflict");
     enter("#work-launch-prompt");
     expect(!creates.length, "keyboard cannot bypass conflicts");
@@ -2181,6 +2504,234 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
         "/test-model-connections.js",
         driver,
         "work-connections-result",
+        &[("1280,800", false), ("375,812", true)],
+    );
+}
+
+#[test]
+fn vertex_guide_and_omp_work_default_keep_existing_routes_separate() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-vertex-work.js",
+        concat!(include_str!("fixtures/model-connections.js"), include_str!("fixtures/vertex-work.js")),
+        "vertex-work-result",
+        &[("1280,800", false), ("375,812", true)],
+    );
+}
+
+#[test]
+fn agent_default_reviews_the_right_sign_in_and_rechecks_after_a_conflict() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    const api = { kind:"shared_provider", id:"studio", connection_id:"shared:studio",
+      label:"Studio API", compatible_harnesses:["omp","pi"], ready:true, model:"demo/v1" };
+    const personal = { kind:"vendor_profile", id:"vp_"+"a".repeat(32), agent:"omp",
+      label:"Personal", is_default:true, ready:true };
+    const other = { ...personal, id:"vp_"+"b".repeat(32), label:"Other profile" };
+    const prior = window.fetch;
+    const defaults = {local:{pi:{default_account_id:"shared:gone", default_preset:"default"}},
+      "gpu-box":{eva:{default_preset:"lane:prior"}}};
+    let current = personal;
+    let saves = 0;
+    window.fetch = async (target, options) => {
+      const path = new URL(target, location.href).pathname;
+      if (path === "/api/local/machines") return json({machines:[{name:"gpu-box"}]});
+      if (path === "/api/local/model-router") return json({
+        routes: [api,...(current ? [current] : []),
+          {kind:"lane", id:"native", ready:true, label:"Local model", native_default:true},
+          {kind:"lane", id:"cli", ready:true, label:"CLI only", native_default:false}],
+        active_default:current,
+      });
+      if (path === "/api/local/harness-defaults") {
+        if (options?.method === "PUT") {
+          saves++;
+          const body = JSON.parse(options.body);
+          expect(body.machine === "local" && body.harness === "omp" && body.default_account_id === api.connection_id &&
+            body.expected_preferred === current.id, "different account or agent than reviewed");
+          if (current === personal) {
+            current = other;
+            return json({error:"Review the preferred sign-in."},409);
+          }
+          defaults.local.omp = body;
+          current = null;
+        }
+        return json({defaults, harnesses:[{id:"omp",label:"OMP"}, {id:"pi",label:"Pi"},
+          {id:"codex",label:"Codex"}, {id:"harness",label:"Eva Native"}]});
+      }
+      return prior(target, options);
+    };
+    location.hash = "#/models?tab=agents";
+    const picker = "#agent-default-omp";
+    const confirm = "#agent-default-confirm";
+    const save = selector => query(selector).closest(".models-agent-controls").querySelector("button.btn");
+    await waitForState(() => query(picker)?.value === personal.id, "preferred sign-in");
+    const machine = name => [...document.querySelectorAll(".models-machine-pills button")].find(b => b.textContent === name);
+    expect(!query("#agent-default-codex") && query('#agent-default-eva option[value="lane:native"]') &&
+      !query('#agent-default-eva option[value="lane:cli"]') && save("#agent-default-eva").disabled,
+      "inapplicable model or unchanged choice can be saved");
+    machine("gpu-box").click();
+    expect((await ready("#paired-agent-defaults")).textContent.includes("Open Models on gpu-box") &&
+      !query(".models-agent-controls") && !query("#models-install-batteries-btn") && !saves,
+      "local settings presented as paired controls");
+    machine("This computer").click();
+    await waitForState(() => query(picker)?.value === personal.id, "restored local settings");
+    expect(save(picker).disabled && save("#agent-default-pi").disabled, "unavailable default saved");
+    expect(!query("#agent-default-pi").textContent.includes("shared:gone"), "raw unavailable id shown");
+    const review = async () => {
+      choose(picker,api.connection_id);
+      save(picker).click();
+      const dialog = await ready(confirm);
+      expect(dialog.textContent.includes(current.label) && dialog.textContent.includes(api.label) &&
+        dialog.textContent.includes("API usage") && dialog.scrollWidth <= dialog.clientWidth + 1,
+        "default review missing names, price warning or width constraint");
+    };
+    await review();
+    query(confirm + " .wizard-foot .quiet").click();
+    expect(!saves && query(picker).value === personal.id, "cancelling replaced the preferred sign-in");
+    await review();
+    query(confirm + " .wizard-foot .primary").click();
+    await waitForState(() => query(picker)?.value === other.id, "refresh conflicting preference");
+    expect(saves === 1 && !defaults.local.omp, "conflict replaced a newer choice");
+    await review();
+    query(confirm + " .wizard-foot .primary").click();
+    await waitForState(() => !current && query(picker)?.value === api.connection_id, "save reviewed connection");
+    expect(saves === 2 && !chatSends && !accountActions.length, "extra account change or prompt");
+    "##
+    );
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-agent-default-review.js",
+        driver,
+        "agent-default-review-result",
+        &[("1280,800", false), ("375,812", true)],
+    );
+}
+
+#[test]
+fn freehand_work_default_preserves_chat_and_global_replacement_needs_review() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-freehand-default.js",
+        concat!(include_str!("fixtures/model-connections.js"), include_str!("fixtures/freehand-default.js")),
+        "freehand-default-result",
+        &[("1280,800", false), ("375,812", true)],
+    );
+}
+
+#[test]
+fn work_switches_inherited_shared_accounts_per_agent_and_preserves_explicit_choices() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    const shared = label => ({
+      id: "shared:" + label.toLowerCase(), label, model: label.toLowerCase() + "/demo",
+      provider: "Compatible", billing: "Local · " + label.toLowerCase() + "/demo",
+      keyless: true, shared: true, ready: true,
+    });
+    const studio = shared("Studio"), budget = shared("Budget");
+    const native = row => ({
+      harness:"eva", name:"lane:" + row.id.slice(7), ready:true, label:row.label, source:"shared_provider",
+    });
+    saved = studio.id;
+    Object.assign(report, {
+      model_connections:[studio, budget], vendor_profiles:[],
+      default_harnesses:{
+        omp:{preset:"default",model_connection:budget.id,connection_id:budget.id},
+        eva:{preset:native(budget).name,model_connection:"",connection_id:budget.id},
+      },
+    });
+    const preview = window.fetch;
+    let profile = {harness:"omp",preset:"default",model_connection:studio.id};
+    window.fetch = async (target, options) => {
+      const path = new URL(target, location.href).pathname;
+      const response = await preview(target, options);
+      if (path === "/api/local/presets") {
+        const data = await response.json();
+        data.presets.push(native(studio), native(budget));
+        return json(data);
+      }
+      if (path === workPath && options?.method !== "POST") {
+        const data = await response.json();
+        if (data.projects) data.projects.find(p => p.id === "p_notes").last_profile = profile;
+        return json(data);
+      }
+      return response;
+    };
+    const pin = "#work-launch-connection", preset = "#work-launch-preset", submit = "[data-launcher-submit]";
+    const agent = id => query('[data-harness="' + id + '"]').click();
+    const open = async (control = "launcher") => {
+      location.hash = "#/work";
+      (await ready('[data-work-' + control + '="p_notes"]')).click();
+      await ready(preset);
+    };
+    const close = async () => {
+      query('dialog[data-work-dialog="launcher"]').close();
+      location.hash = "#/today";
+      await waitForState(() => !query('[data-work-launcher="p_notes"]'), "left Work");
+    };
+    await open();
+    await waitForState(() => query(pin)?.value === studio.id && !query(submit).disabled, "saved account");
+    expect(query(pin + " optgroup").label === "API accounts" && !query(pin + "-hint").textContent.includes("OpenRouter"),
+      "local accounts mislabeled as OpenRouter Free");
+    agent("eva");
+    expect(!query(pin) && query(preset).value === native(budget).name && !query(submit).disabled,
+      "a saved OMP connection blocked Eva Native's own default");
+    agent("omp");
+    expect(query(pin).value === studio.id && !query(submit).disabled, "lost the saved account on return");
+    choose(pin, budget.id);
+    agent("eva");
+    expect(query(pin).value === budget.id && query(submit).disabled &&
+      query(pin + "-hint").textContent.includes("Eva Native model preset"), "explicit account silently replaced");
+    agent("omp");
+    expect(query(pin).value === budget.id && !query(submit).disabled, "lost explicit account on return");
+    await close();
+    report.model_connections = [account];
+    await open();
+    await ready(pin + "-hint button:enabled");
+    expect(query(pin + " optgroup").label === "OpenRouter Free" && query(pin).selectedOptions[0].parentNode === query(pin),
+      "missing account grouped with unrelated providers");
+    agent("eva");
+    expect(query(pin)?.value === studio.id && query(submit).disabled, "missing pin silently replaced");
+    await close();
+    report.model_connections = [budget];
+    profile = {harness:"eva",preset:"lane:removed",model_connection:""};
+    await open("start");
+    expect(query(preset).value === "lane:removed" && query(submit).disabled &&
+      query(preset).selectedOptions[0].textContent === "Saved model (unavailable)", "unavailable model silently replaced");
+    choose(preset, native(budget).name);
+    expect(!query(submit).disabled && !creates.length && !chatSends, "explicit recovery didn't unlock Start");
+    "##
+    );
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-work-defaults.js",
+        driver,
+        "work-defaults-result",
         &[("1280,800", false), ("375,812", true)],
     );
 }
@@ -2623,6 +3174,280 @@ fn work_vendor_sign_ins_keep_the_agent_account_and_unsent_draft_across_recovery(
 }
 
 #[test]
+fn pasted_secret_guards_cover_chat_work_launch_followups_and_note_fields() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    const token = ["sk", "or", "v1", "fixture".repeat(4)].join("-");
+    const opaque = ["testBearer", "FakeOnly"].join("");
+    const password = ["mock", "42"].join("");
+    const raws = [token, opaque, password];
+    const safe = (text) => !raws.some((value) => text.includes(value));
+    const previous = window.fetch;
+    const sends = [];
+    let vaults = 0;
+    let releaseClear;
+    window.fetch = async (target, options = {}) => {
+      const url = new URL(target, location.href);
+      const body = String(options.body || "");
+      if (url.pathname === "/api/local/secrets/vault" && options.method === "DELETE") {
+        await new Promise(resolve => { releaseClear = resolve; });
+      }
+      if (url.pathname === "/api/local/secrets/obfuscate") {
+        expect(options.redirect === "error" && !url.search, "secret registration followed redirects or used a query");
+        vaults++;
+      } else {
+        expect(safe(body + url.href), "a secret entered a normal request");
+        if (options.method === "POST") sends.push([url.pathname, body]);
+      }
+      return previous(target, options);
+    };
+    const paste = (field, text) => {
+      const data = new DataTransfer();
+      data.setData("text/plain", text);
+      const event = new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: data });
+      field.dispatchEvent(event);
+      expect(event.defaultPrevented && safe(field.value), "a paste appeared unprotected");
+    };
+    const edit = (field, text) => {
+      field.value = text;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const privatePage = () => expect(safe(document.body.innerText + location.href
+      + JSON.stringify(localStorage) + JSON.stringify(sessionStorage)), "private text outside the draft");
+    const insert = (field, text, inputType) => {
+      field.value = text;
+      field.dispatchEvent(new InputEvent("input", { bubbles: true, inputType, data: null }));
+      expect(safe(field.value), "platform insertion left a raw value");
+    };
+    location.hash = "#/";
+    const chat = await waitForState(() => query("#chat-send-btn:not(:disabled)") && query("#chat-input"), "chat ready to send");
+    const wrapped = "{\n  \"api_key\":\n    \"" + opaque + "\"\n}";
+    insert(chat, wrapped, "insertFromPaste");
+    expect(chat.value.includes("INLINE_SECRET") && !vaults, "mobile paste registered the entire draft");
+    insert(chat, token, "insertText");
+    expect(chat.value.includes(":L$$") && !vaults, "keyboard insertion without clipboard data");
+    expect(query('#chat-secret-paste-bar a[href="#/models"]') && query('#chat-secret-paste-bar a[href="#/plugins"]'),
+      "missing credential settings links");
+    edit(chat, "");
+    paste(chat, token);
+    await ready("#chat-secret-paste-bar .secret-paste-chip");
+    expect(chat.value.includes(":L$$"), "chat lock missing");
+    privatePage();
+    edit(chat, "password = ");
+    paste(chat, password);
+    expect(chat.value.startsWith("password = $$"), "typed label plus pasted value");
+    edit(chat, "");
+    paste(chat, JSON.stringify({ password }));
+    expect(chat.value.includes("INLINE_SECRET"), "JSON password left visible");
+    edit(chat, "");
+    paste(chat, "Authorization: Bearer " + opaque);
+    expect(chat.value.includes("BEARER_TOKEN"), "opaque bearer left visible");
+    const previousLock = chat.value;
+    edit(chat, "");
+    paste(chat, token);
+    query("#chat-secret-paste-bar .secret-paste-actions button").click();
+    expect(chat.value === token, "explicit reveal should only change the draft");
+    query("#chat-send-btn").click();
+    await waitForState(() => sends.some(([p,b]) => p.endsWith("/chat/stream") && b.includes(":L$$")), "chat sent only a lock");
+    privatePage();
+
+    location.hash = "#/work";
+    (await ready('[data-work-launcher="p_notes"]')).click();
+    const first = await ready("#work-launch-prompt");
+    insert(first, "Authorization: Bearer\t  " + opaque, "insertFromDrop");
+    expect(first.value.includes("BEARER_TOKEN"), "Work drop not protected");
+    edit(first, "");
+    paste(first, token);
+    await ready("#work-launch-secret-bar .secret-paste-chip");
+    privatePage();
+    query("[data-launcher-submit]").click();
+    await waitForState(() => creates.length && query("#work-composer-input"), "created protected session");
+    expect(creates[0].prompt.includes(":L$$"), "first Work prompt not protected");
+    const follow = query("#work-composer-input");
+    paste(follow, token);
+    await ready("#work-secret-paste-bar .secret-paste-chip");
+    await waitForState(() => query(".work-status-pill")?.textContent.includes("Ready"), "ready for follow-up");
+    query("[data-composer-send]").click();
+    await waitForState(() => sends.some(([p,b]) => p.endsWith("/input") && b.includes(":L$$")), "sent protected follow-up");
+    await waitForState(() => query("#work-secret-paste-bar")?.hidden, "draft chip cleared");
+    privatePage();
+
+    location.hash = "#/settings";
+    (await ready("#settings-cat-memory")).click();
+    const body = await ready("#settings-memory-panel .memory-add-box textarea");
+    const title = query("#settings-memory-panel [placeholder='Short title']");
+    const count = vaults;
+    const oldTitle = "T".repeat(token.length);
+    edit(title, oldTitle);
+    edit(title, token);
+    expect(title.value === oldTitle, "keyboard replacement lost the previous note title");
+    edit(title, "");
+    insert(body, wrapped, "insertReplacementText");
+    expect(!body.value, "memory kept a keyboard insertion");
+    paste(title, token);
+    paste(body, token);
+    expect(!title.value && !body.value && query(".memory-add-box [role=alert]")?.innerText.includes("Remove secrets"),
+      "memory allowed a secret paste");
+    expect(query('.memory-add-box [role=alert] a[href="#/models"]') && query('.memory-add-box [role=alert] a[href="#/plugins"]'),
+      "memory did not offer credential settings");
+    edit(title, "Review");
+    edit(body, token);
+    body.closest("form").requestSubmit();
+    expect(!query(".memory-add-box [role=alert]").hidden && vaults === count,
+      "memory saved or registered a secret");
+    edit(body, "");
+    const lookup = query("#settings-memory-panel [type=search]");
+    paste(lookup, token);
+    expect(!lookup.value && vaults === count, "secret became a note query");
+    query("#settings-cat-safety").click();
+    const clear = await ready("#secrets-clear-vault-btn");
+    clear.click();
+    await waitForState(() => releaseClear, "vault clear requested");
+    location.hash = "#/today";
+    await waitForState(() => !query("#settings-secrets-panel"), "old panel removed");
+    location.hash = "#/settings";
+    (await ready("#settings-cat-safety")).click();
+    await ready("#secrets-clear-vault-btn");
+    releaseClear();
+    await waitForState(() => query("#settings-secrets-panel")?.textContent.includes("Cleared"), "vault cleared");
+    location.hash = "#/";
+    const again = await ready("#chat-input");
+    edit(again, previousLock);
+    expect(query("#chat-secret-paste-bar").hidden && !query("#chat-secret-paste-bar button"), "old lock survived clear");
+    edit(again, "");
+    paste(again, "Authorization: Bearer " + opaque);
+    expect(again.value !== previousLock, "new paste reactivated a cleared lock");
+    privatePage();
+
+    // Exercise the real controls without sending a task or deciding a real card.
+    const { buildApprovalCard } = await import("/ui/view-chat.js");
+    const { renderFactories } = await import("/ui/view-factories.js");
+    const scratch = document.createElement("div");
+    document.body.append(scratch);
+    let attempts = 0;
+    const savedCount = vaults;
+    const save = () => { attempts++; };
+    const card = buildApprovalCard({ id: "sample", status: "pending", kind: "review", body: "" },
+      { confirming: { id: "sample", decision: "decline" }, onConfirmDecide: save });
+    scratch.append(card);
+    const note = card.querySelector(".approval-note-input");
+    paste(note, token);
+    note.value = token;
+    card.querySelector(".approval-confirm-btns button").click();
+    expect(!attempts && card.querySelector(".field-error:not([hidden])"), "private denial note submitted");
+    note.value = "Review first";
+    card.querySelector(".approval-confirm-btns button").click();
+    expect(attempts === 1, "corrected denial blocked");
+    const props = { wizard: { open: true, step: 2, folder: "demo" }, data: { factories: [{name:"demo"}] },
+      runPanelName: "demo", runState: { name: "demo", checkedAt: 1, revision: "sample" },
+      onPlan: save, onWizardStep: save, onPrepare: save, onSubmitRun: save };
+    renderFactories(scratch, props);
+    const purpose = scratch.querySelector("#factory-wizard-purpose");
+    paste(purpose, wrapped);
+    purpose.value = wrapped;
+    purpose.form.requestSubmit();
+    scratch.querySelector("#factory-wizard-next-exec").click();
+    const task = scratch.querySelector("#factory-run-task-input");
+    insert(task, token, "insertFromDrop");
+    task.value = previousLock;
+    task.form.requestSubmit();
+    props.wizard.step = 3;
+    renderFactories(scratch, props);
+    const check = scratch.querySelector("#factory-wizard-check");
+    check.value = "echo " + token;
+    check.form.requestSubmit();
+    expect(attempts === 1 && vaults === savedCount, "saved or vaulted a private Factory field");
+    check.value = "cargo test";
+    check.form.requestSubmit();
+    expect(attempts === 2, "ordinary check blocked");
+    scratch.remove();
+    privatePage();
+    "##
+    );
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-protected-paste.js",
+        driver,
+        "work-protected-paste-result",
+        &[("1280,800", false), ("375,812", true)],
+    );
+}
+
+#[test]
+fn work_session_approval_shows_the_write_scope_and_no_reuse_for_sensitive_files() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    const preview = window.fetch;
+    const decisions = [];
+    const detailPath = workPath + "/ws_demo1";
+    window.fetch = async (target, options = {}) => {
+      const path = new URL(target, location.href).pathname;
+      if (path === detailPath + "/decide") {
+        decisions.push(JSON.parse(options.body));
+        return json({ ok: true });
+      }
+      const result = await preview(target, options);
+      if (path !== detailPath) return result;
+      const detail = await result.json();
+      detail.pending_approvals = [
+        { request_id: "write-1", tool_name: "write", summary: "Write ../docs/notes.md", path: "../docs/notes.md",
+          outside_folder: true, session_allow_key: "write_outside",
+          reason: "A session approval covers only ‘write’ on ordinary files directly in /example/docs." },
+        { request_id: "sensitive", tool_name: "read", summary: "Read a sensitive file", path: "../docs/.env",
+          session_allow_key: null, reason: "This file may contain passwords or keys." },
+        { request_id: "unclear", tool_name: "write", summary: "Write two files",
+          outside_folder: true, session_allow_key: null, reason: "Review both files." },
+      ];
+      detail.pending_questions = [];
+      return json(detail);
+    };
+    location.hash = "#/work/s/ws_demo1";
+    const card = (id) => query('.work-approval-card[data-approval-id="' + id + '"]');
+    const session = '[data-approval-action="allow_session"]';
+    await waitForState(() => card("write-1") && card("sensitive") && card("unclear"), "three requests");
+    expect(query('.work-session-meta a[href="#/watch-factory?project=p_api&session=ws_demo1"]'), "session lost its Watch target");
+    const scoped = card("write-1");
+    const button = scoped.querySelector(session);
+    expect(scoped.innerText.includes("/example/docs") && scoped.innerText.includes("Outside project folder"),
+      "outside folder scope missing");
+    expect(button && button.title.includes("same folder") && !button.title.includes("reading"), "write scope unclear");
+    expect(scoped.innerText.split("../docs/notes.md").length === 2, "path should appear once");
+    expect(card("sensitive").innerText.includes("../docs/.env"), "file omitted from the title must stay visible");
+    for (const id of ["sensitive", "unclear"]) {
+      expect(!card(id).querySelector(session) && card(id).querySelectorAll("[data-approval-action]").length === 2,
+        "unsafe session option for " + id);
+    }
+    expect(scoped.scrollWidth <= scoped.clientWidth + 1, "write approval overflows the screen");
+    button?.click();
+    await waitForState(() => !card("write-1") && decisions.length === 1, "scoped decision");
+    expect(decisions[0].request_id === "write-1" && decisions[0].decision === "allow_session"
+      && Object.keys(decisions[0]).length === 2, "the server must own the grant scope");
+    "##
+    );
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-work-file-grants.js",
+        driver,
+        "work-file-grants-result",
+        &[("320,640", false), ("1280,800", true)],
+    );
+}
+
+#[test]
 fn work_reviews_keep_decisions_reachable_and_ended_sessions_read_only() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
@@ -2662,6 +3487,13 @@ fn work_reviews_keep_decisions_reachable_and_ended_sessions_read_only() {
     review().click();
     await paint();
     expect(document.activeElement === query(".work-approval-card"), "review should focus the request");
+    const origin = query(".work-approval-context")?.innerText || "";
+    expect(origin.includes("OMP") && origin.includes("example-api"), "approval missing agent or project");
+    for (const key of ["Enter", "Escape"]) {
+      const event = new KeyboardEvent("keydown", { key, repeat: true, cancelable: true, bubbles: true });
+      document.activeElement.dispatchEvent(event);
+      expect(event.defaultPrevented, "key repeat should never decide a request");
+    }
     query("[data-approval-show-all]").click();
     await paint();
     expect(document.activeElement === query("[data-approval-show-all]"), "command disclosure lost focus");
@@ -2714,5 +3546,213 @@ fn work_reviews_keep_decisions_reachable_and_ended_sessions_read_only() {
         driver,
         "work-decisions-result",
         &[("320,640", false), ("390,844", true), ("1280,800", false)],
+    );
+}
+
+#[test]
+fn model_connections_import_one_device_key_only_on_save_and_keep_model_effort() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    const token = ["sk","or","v1","a".repeat(64)].join("-");
+    const model = "deepseek/deepseek-v4.1-flash-1214";
+    const fileName = "private-test-name.txt";
+    const sent = [];
+    const formRevision = "a".repeat(64);
+    let listReads = 0;
+    let reads = 0;
+    const fakeFetch = window.fetch;
+    window.fetch = (input, options={}) => {
+      const url = new URL(input, location.href);
+      const path = url.pathname;
+      if (path === "/api/local/model-router") {
+        return fakeFetch(input,options).then(async response =>
+          json({ ...await response.json(), defaults_revision: formRevision }));
+      }
+      if (path === "/api/local/harness-defaults") return Promise.resolve(json({ defaults: { local: {} } }));
+      if (path === "/api/local/model-router/openrouter/models") {
+        expect(options.method === "POST" && !url.search && options.body === "{}" && url.origin === location.origin,
+          "only a local catalog request without form data");
+        listReads++;
+        return Promise.resolve(json({ models: [
+          { id: model, tools: true, reasoning: true, input_per_million: 0.08, output_per_million: 0.10, context: 1048576 },
+          { id: "demo/writer", tools: false }, { id: "<img src=invalid>" }
+        ] }));
+      }
+      if (options.method === "POST" && [accountPath,"/api/local/model-router/provider"].includes(path)) {
+        const body = JSON.parse(options.body);
+        expect(url.origin === location.origin && !url.search && options.redirect === "error","local account request only");
+        expect(body.api_key === token && !options.body.includes(fileName), "send one trimmed key without filename");
+        if (path !== accountPath) {
+          expect(body.model === model && body.reasoning_effort === "max","model and reasoning effort preserved");
+          expect(body.set_default && body.expected_defaults === formRevision, "key signup sends reviewed defaults");
+        }
+        sent.push(path);
+        if (sent.length === 2) return Promise.resolve(json({error:token},400));
+        return Promise.resolve(json({ ok:true,id:"test-fixture",label:body.label,model,
+          defaults_changed: path !== accountPath }));
+      }
+      return fakeFetch(input,options);
+    };
+    const attach = (input, text, name=fileName) => {
+      const file = new File([text],name,{type:"text/plain"});
+      const transfer = new DataTransfer();
+      transfer.items.add(file);
+      input.files = transfer.files;
+      const item = input.files[0];
+      const read = item.text.bind(item);
+      item.text = () => { reads++; return read(); };
+      input.dispatchEvent(new Event("change",{bubbles:true}));
+    };
+    const privateCheck = () => {
+      const shown = [document.body.innerText,location.href,JSON.stringify(localStorage),JSON.stringify(sessionStorage),
+        ...Array.from(document.querySelectorAll("input:not([type=file])"), e => e.value)].join(" ");
+      expect(!shown.includes(token) && !shown.includes(fileName), "account secret and filename stay private");
+    };
+    location.hash = "#/models";
+    await ready("#model-accounts .model-account-row");
+    const add = () => Array.from(query("#model-accounts").querySelectorAll("button")).find(b=>b.textContent === "OpenRouter Free").click();
+    add();
+    const dialog = ".model-account-dialog[open]";
+    const form = await ready(dialog+" form");
+    query("#model-account-label").value = "Studio Free";
+    const file = query("#model-account-key-file");
+    const key = query("#model-account-credential");
+    expect(file.type==="file" && file.accept===".txt" && !file.multiple, "single device .txt file");
+    for (const [text,name] of [["x".repeat(8193),fileName],[token,"unsupported.json"],["",fileName]]) {
+      attach(file,text,name);
+      expect(file.files.length===0 && !key.disabled,"reject unsupported file before reading");
+    }
+    expect(sent.length===0 && reads===0,"unsupported files stayed on device");
+    attach(file,token+"\n"+token);
+    privateCheck();
+    expect(key.disabled && !key.value && reads===0,"read only on save");
+    form.requestSubmit();
+    await waitForState(()=>query(dialog+" [role=alert]")?.textContent.includes("one OpenRouter"),"reject multiple keys");
+    expect(sent.length===0 && !key.value && !file.files.length,"invalid import cleared");
+    attach(file,token+"\r\n");
+    form.requestSubmit();
+    await waitForState(()=>!query(dialog),"account saved");
+    expect(sent.length===1 && reads===2 && !file.files.length,"only valid account saved once");
+    privateCheck();
+
+    (await ready("#models-add-provider-btn")).click();
+    const wizard="#models-add-wizard";
+    const step = await ready(wizard+" .choice-card");
+    Array.from(query(wizard).querySelectorAll(".choice-card")).find(b=>b.innerText.includes("OpenRouter")).click();
+    const field = await ready("#wizard-provider-model");
+    expect(listReads === 0, "no automatic requests for models");
+    const enter = (el, value) => {
+      el.value = value;
+      el.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"insertText",data:value}));
+    };
+    enter(field, token);
+    expect(!field.value, "model field rejects a pasted API credential");
+    for (const link of ["https://example.com/demo/model","https://openrouter.ai/demo/test?key=hidden",
+                        "https://openrouter.ai/demo/test?reasoningEffort=invalid","https://openrouter.ai/demo/test#note"]) {
+      enter(field, link);
+      expect(!field.value && !field.validity.valid, "reject unsupported link without echoing it");
+    }
+    enter(field,"openrouter/free");
+    (await ready("#catalog-load")).click();
+    const search = await ready("#catalog-search");
+    await waitForState(()=>query(".catalog-item"), "catalog rows");
+    expect(listReads === 1 && document.querySelectorAll(".catalog-item").length === 2, "show clean catalog rows");
+    query("#catalog-panel input[type=checkbox]").click();
+    expect(document.querySelectorAll(".catalog-item").length === 1, "tools filter");
+    enter(search,"nothing");
+    expect(!query(".catalog-item"),"no matches");
+    enter(search,"flash deepseek");
+    expect(query(".catalog-item").innerText.includes("$0.08"),"token prices");
+    query(".catalog-item").click();
+    expect(field.value === model && query("#catalog-panel").hidden, "pick model from results");
+    enter(field,"https://openrouter.ai/"+model+"?reasoningEffort=max");
+    expect(field.value === model && query("#wizard-provider-effort").value === "max" && listReads === 1,
+      "link sets exact model and effort offline");
+    const keyEntry = query("#wizard-key-entry");
+    const defaults = query("#wizard-provider-apply-all");
+    expect(!keyEntry.open && !query("#wizard-provider-save-btn").getClientRects().length &&
+      defaults.compareDocumentPosition(query("#wizard-provider-sign-in")) & Node.DOCUMENT_POSITION_FOLLOWING,
+      "review defaults before signing in, keep optional key fields collapsed");
+    keyEntry.querySelector("summary").click();
+    await waitForState(()=>query("#wizard-provider-save-btn").getClientRects().length,"key entry");
+    for (const attempt of [2,3]) {
+      const picker = query("#wizard-provider-key-file");
+      attach(picker,token);
+      expect(sent.length === attempt-1 && !query("#wizard-provider-key").value,"wizard import waits for save");
+      privateCheck();
+      query("#wizard-provider-save-btn").click();
+      await waitForState(()=>sent.length===attempt && (attempt===2 ? query("#wizard-provider-save-btn")?.disabled===false
+        : query(wizard)?.innerText.includes("Saved")),"provider save result");
+      expect(!picker.files.length && !query("#wizard-provider-key")?.value,"wizard clears file after submit");
+      expect(attempt===2 ? query("#wizard-provider-model").value===model :
+        !query("#wizard-provider-save-btn") && query(wizard).innerText.includes(model), "model survives validation");
+      expect(!/null|undefined/.test(query(wizard).innerText), "wizard rendered an empty optional field as text");
+      privateCheck();
+    }
+    expect(query(wizard).innerText.includes("Saved"),"wizard confirms account");
+    expect(query(wizard).innerText.includes("kept the newer choices") &&
+      !query(wizard).innerText.includes("Selected for new sessions"), "stale key form reports preserved defaults");
+    expect(query(wizard).scrollWidth <= query(wizard).clientWidth + 1,"import fits wizard");
+    query(wizard + " .dialog-head button").click();
+    (await ready("#models-add-provider-btn")).click();
+    (await ready(wizard + ' [data-provider="openrouter"]')).click();
+    await ready("#wizard-provider-key");
+    const actions = [];
+    const orig = window.fetch;
+    window.fetch = async (target, options={}) => {
+      const url = new URL(target, location.href);
+      if (url.pathname === accountPath+"/authorize" || url.pathname === accountPath+"/complete") {
+        expect(!url.search && url.origin===location.origin && options.method === "POST","sign in locally");
+        const body = JSON.parse(options.body);
+        actions.push([url.pathname,body]);
+        return json(actions.length === 1 ? {request_id:"attempt", url:signInUrl, expires_in:600}
+          : {ok:true,id:"shared:connected",defaults_changed:true});
+      }
+      return orig(target,options);
+    };
+    enter(query("#wizard-provider-model"),"https://openrouter.ai/"+model+"?reasoningEffort=max");
+    enter(query("#wizard-provider-label"),"Budget");
+    query("#wizard-key-entry summary").click();
+    await waitForState(()=>query("#wizard-provider-save-btn").getClientRects().length,"optional key entry");
+    attach(query("#wizard-provider-key-file"),token);
+    const before = reads;
+    query("#wizard-key-entry summary").click();
+    await waitForState(()=>!query("#wizard-provider-key-file").files.length,"forget hidden selection");
+    expect(!query("#wizard-provider-key").value && before===reads,"switching sign-in clears credentials without reading");
+    query("#wizard-key-entry summary").click();
+    attach(query("#wizard-provider-key-file"),token);
+    query("#wizard-provider-sign-in").click();
+    await ready(dialog+" a");
+    expect(!query(wizard) && !query("#model-account-credential").value && !query("#model-account-key-file"),
+      "headless sign-in doesn't transfer the key");
+    const start = actions[0]?.[1];
+    expect(start && start.label==="Budget" && start.model===model && start.set_default===true &&
+      start.reasoning_effort==="max" && start.expected_defaults===formRevision && Object.keys(start).length===5 && reads===before,
+      "the selection is bound at authorization, without reading the user's key");
+    expect(query(".account-review").innerText.includes(model) && query(".account-review").innerText.includes("credits") &&
+      query(".account-review").innerText.includes("Default"), "review the cost and default before approval");
+    const otp=query("#model-account-credential");
+    otp.value="sample-code";
+    query(dialog+" form").requestSubmit();
+    await waitForState(()=>actions.length===2 && !query(dialog),"complete login");
+    expect(actions[1][1].request_id==="attempt" && actions[1][1].code==="sample-code" &&
+      Object.keys(actions[1][1]).length===2 && !otp.value,"single use code, no model override");
+    await waitForState(()=>query("#model-accounts")?.innerText.includes("kept the newer choices"), "stale browser login reports preserved defaults");
+    privateCheck();
+    "##
+    );
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-account-import.js",
+        driver,
+        "account-file-import-result",
+        &[("1280,800", false), ("375,812", true)],
     );
 }

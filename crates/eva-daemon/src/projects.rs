@@ -128,7 +128,7 @@ impl Home {
 // Storage
 // ------------------------------------------------------------------------------------------------
 
-/// Create the `projects` table and add `threads.project_id` to older databases.
+/// Create the `projects` table and add chat project fields to older databases.
 pub fn init_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS projects (
@@ -151,6 +151,10 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     if conn.prepare("SELECT project_id FROM threads LIMIT 0").is_err() {
         conn.execute("ALTER TABLE threads ADD COLUMN project_id TEXT", [])
             .map_err(|e| format!("SQLite threads migration failed: {e}"))?;
+    }
+    if conn.prepare("SELECT plugin_reset_through FROM threads LIMIT 0").is_err() {
+        conn.execute("ALTER TABLE threads ADD COLUMN plugin_reset_through INTEGER", [])
+            .map_err(|e| format!("SQLite chat plugin migration failed: {e}"))?;
     }
     conn.execute_batch("CREATE INDEX IF NOT EXISTS threads_by_project ON threads(project_id);")
         .map_err(|e| format!("SQLite projects index failed: {e}"))?;
@@ -330,11 +334,14 @@ pub fn add_project_with_sandbox(
         }
         id = new_project_id();
     }
-    conn.execute(
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute(
         "INSERT INTO projects (id, name, folder, shown, sandbox_enabled, created_at) VALUES (?1, ?2, ?3, 1, ?4, ?5)",
         params![id, name, folder_s, i64::from(sandbox_enabled), now_iso()],
     )
     .map_err(|e| e.to_string())?;
+    db.prepare_folder_memory(&tx, folder)?;
+    tx.commit().map_err(|e| e.to_string())?;
     get_project(db, &id)?
         .map(AddOutcome::Added)
         .ok_or_else(|| "The project was not saved.".to_string())
@@ -386,6 +393,32 @@ pub fn update_project_with_sandbox(
     get_project(db, id)
 }
 
+pub(crate) const ACTIVE_PLUGIN_CHAT: &str =
+    "Wait for the active plugin request to finish or stop it before moving the chat or removing its project.";
+pub(crate) const ACTIVE_NATIVE_CHAT: &str =
+    "Finish or stop the current Eva Native reply before moving the chat or removing its project.";
+
+// Keep this in the move transaction. A vendor CLI retains its plugin selection
+// at launch, and a pending Native approval could restore access after a move.
+fn reset_chat_access(conn: &Connection, thread: Option<&str>, project: Option<&str>) -> Result<(), String> {
+    let active: Option<String> = conn.query_row(
+        "SELECT m.route_engine FROM threads t JOIN messages m ON m.thread_id=t.id AND m.dot_id=t.dot_id
+         WHERE (t.id=?1 OR t.project_id=?2) AND m.sender='user' AND m.turn_outcome='running'
+           AND (m.route_engine='harness' OR (m.route_engine IN ('codex','claude')
+             AND m.route_plugins IS NOT NULL AND m.route_plugins <> '[]')) LIMIT 1",
+        params![thread, project], |r| r.get(0),
+    ).optional().map_err(|e| e.to_string())?;
+    if let Some(engine) = active {
+        return Err(if engine == "harness" { ACTIVE_NATIVE_CHAT } else { ACTIVE_PLUGIN_CHAT }.into());
+    }
+    conn.execute(
+        "DELETE FROM chat_session_allows WHERE (dot_id, thread_id) IN
+         (SELECT dot_id, id FROM threads WHERE id=?1 OR project_id=?2)",
+        params![thread, project],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Remove a project. Its chats stay and no longer belong to a project; the folder is never
 /// touched. Returns the chats that were in it as `(agent id, chat id)`, or `None` when there is no
 /// such project.
@@ -393,7 +426,10 @@ pub fn remove_project(db: &EvaDb, id: &str) -> Result<Option<Vec<(String, String
     if get_project(db, id)?.is_none() {
         return Ok(None);
     }
-    let conn = db.open_conn()?;
+    let mut db_conn = db.open_conn()?;
+    let conn = db_conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    reset_chat_access(&conn, None, Some(id))?;
     let chats: Vec<(String, String)> = {
         let mut stmt = conn
             .prepare("SELECT dot_id, id FROM threads WHERE project_id = ?1")
@@ -403,20 +439,31 @@ pub fn remove_project(db: &EvaDb, id: &str) -> Result<Option<Vec<(String, String
             .map_err(|e| e.to_string())?;
         rows.flatten().collect()
     };
-    conn.execute("UPDATE threads SET project_id = NULL WHERE project_id = ?1", params![id])
+    // Message IDs are global and increasing. Mark the boundary on affected chats
+    // only, without modifying their history or scanning it once per chat.
+    conn.execute("UPDATE threads SET project_id = NULL, plugin_reset_through = (SELECT MAX(id) FROM messages)
+                  WHERE project_id = ?1", params![id])
         .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM projects WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
+    conn.commit().map_err(|e| e.to_string())?;
     Ok(Some(chats))
 }
 
 /// Move a chat into a project (`Some`) or out of any project (`None`). Does not change the
 /// chat's place in the newest-first list.
 pub fn set_thread_project(db: &EvaDb, thread_id: &str, project_id: Option<&str>) -> Result<(), String> {
-    let conn = db.open_conn()?;
-    conn.execute("UPDATE threads SET project_id = ?1 WHERE id = ?2", params![project_id, thread_id])
+    let mut db_conn = db.open_conn()?;
+    let conn = db_conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    Ok(())
+    let moved = conn.execute("UPDATE threads SET project_id = ?1, plugin_reset_through = (SELECT MAX(id) FROM messages)
+                  WHERE id = ?2 AND project_id IS NOT ?1", params![project_id, thread_id])
+        .map_err(|e| e.to_string())?;
+    if moved > 0 {
+        // A conflict rolls back the move as well. Saving the same folder keeps its approvals.
+        reset_chat_access(&conn, Some(thread_id), None)?;
+    }
+    conn.commit().map_err(|e| e.to_string())
 }
 
 /// Clean a chat title: trimmed, one line, at most 80 characters. `None` when nothing is left.
@@ -437,7 +484,21 @@ pub fn rename_thread(db: &EvaDb, thread_id: &str, title: &str) -> Result<(), Str
 /// is never told about the folder it left). The messages themselves are kept.
 pub fn forget_chat_session(data_dir: &Path, dot_id: &str, thread_id: &str) {
     let id = crate::harness_chat::session_id_for_thread(dot_id, thread_id);
-    let _ = fs::remove_file(data_dir.join("harness-sessions").join(format!("{id}.jsonl")));
+    let dir = data_dir.join("harness-sessions");
+    let _ = fs::remove_file(dir.join(format!("{id}.jsonl")));
+    // Drop Eva's pointer only. FreeHand owns the original session.
+    let _ = fs::remove_file(dir.join(format!("freehand-{id}.json")));
+    // Switching back to Eva Native forks a replay after a specific message.
+    let prefix = format!("{id}_after_");
+    let Ok(files) = fs::read_dir(dir) else { return };
+    for file in files.flatten() {
+        let name = file.file_name();
+        let Some(epoch) = name.to_str().and_then(|s| s.strip_prefix(&prefix))
+            .and_then(|s| s.strip_suffix(".jsonl")) else { continue };
+        if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) {
+            let _ = fs::remove_file(file.path());
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -533,6 +594,32 @@ pub fn resolve_in_home(raw: &str, home: &Home) -> Result<PathBuf, FolderError> {
         return Err(FolderError::NotAFolder);
     }
     Ok(canonical)
+}
+
+/// Create one new, visible child of an already checked home folder. Never
+/// adopt or overwrite an existing folder, even when two requests race.
+pub fn create_project_child(parent: &Path, name: &str, home: &Home, data: &Path) -> Result<PathBuf, FolderError> {
+    let bad = || FolderError::NotAllowed("Enter a new folder name without a path or special characters.".into());
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    if name.is_empty() || name.trim() != name || name.chars().count() > 100
+        || name.starts_with('.') || name.ends_with('.') || name.chars().any(|c| c.is_control() || r#"/\:*?"<>|"#.contains(c))
+        || matches!(stem.as_str(), "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$")
+        || (stem.starts_with("LPT") || stem.starts_with("COM")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit()
+    {
+        return Err(bad());
+    }
+    let base = resolve_in_home(parent.to_str().ok_or_else(bad)?, home)?;
+    let path = base.join(name);
+    check_project_folder(&path, home, data)?;
+    fs::create_dir(&path).map_err(|e| FolderError::NotAllowed(if e.kind() == std::io::ErrorKind::AlreadyExists {
+        "That name is taken. Open the existing folder or choose a new name.".into()
+    } else {
+        "Eva could not create a folder here. Choose a writable location.".into()
+    }))?;
+    let actual = resolve_in_home(path.to_str().ok_or_else(bad)?, home)?;
+    if actual.parent() != Some(base.as_path()) { return Err(FolderError::OutsideHome); }
+    check_project_folder(&actual, home, data)?;
+    Ok(actual)
 }
 
 /// Resolve a folder named on the computer itself (the CLI): any existing folder.
@@ -777,6 +864,34 @@ mod tests {
 
     fn db_in(dir: &Path) -> EvaDb {
         EvaDb::open(dir.join("eva-data").join("eva.db")).unwrap()
+    }
+
+    #[test]
+    fn project_change_forgets_only_this_chats_native_replays_and_freehand_pointer() {
+        let home = TempDir::new("forget-replays");
+        let db = db_in(&home.0);
+        let thread = db.create_thread("eva", "Demo").unwrap();
+        db.append_message_in_thread("eva", &thread.id, "user", "", "Saved question").unwrap();
+        let sessions = db.data_dir().join("harness-sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let id = crate::harness_chat::session_id_for_thread("eva", &thread.id);
+        let other = crate::harness_chat::session_id_for_thread("forge", &thread.id);
+        let forget = [
+            format!("{id}.jsonl"), format!("{id}_after_123.jsonl"), format!("{id}_after_456.jsonl"),
+            format!("freehand-{id}.json"),
+        ];
+        let keep = [
+            format!("{id}_after_notes.jsonl"), format!("{id}_after_123.jsonl.bak"),
+            format!("{other}_after_123.jsonl"), format!("freehand-{other}.json"),
+        ];
+        for file in forget.iter().chain(&keep) {
+            fs::write(sessions.join(file), "fixture").unwrap();
+        }
+        forget_chat_session(&db.data_dir(), "eva", &thread.id);
+        for file in &forget { assert!(!sessions.join(file).exists()); }
+        for file in &keep { assert!(sessions.join(file).exists()); }
+        let saved = db.list_messages_for_thread("eva", &thread.id, 1).unwrap();
+        assert_eq!(saved[0].content, "Saved question");
     }
 
     #[test]

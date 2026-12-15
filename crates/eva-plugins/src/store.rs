@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::catalog::{
     clean_text, field_ok, is_account_id, is_service_id, is_slot, is_unicode_control, secret_ok,
-    Catalog, FieldSpec, Harness, ServiceEntry, ServiceReach, Transport,
+    Catalog, FieldSpec, Harness, ServiceEntry, Transport,
 };
 use crate::launch::SecretString;
 use crate::mcp::{missing_program_hint, PathLookup, ProgramLookup};
@@ -21,9 +21,22 @@ use crate::vault::{
 };
 use crate::{Error, MAX_ACCOUNTS, MAX_STORE, STORE_FILE, VAULT_SERVICE};
 
+mod sharing;
+pub use sharing::ToolSharing;
+
 const BAD_FOLDER: &str = "Choose an existing project folder on the computer running Eva.";
+const INVALID_PI_NAMES: &str = "Choose distinct Pi tool names using letters, numbers, underscores, dots or hyphens. Pi treats dots and hyphens as underscores.";
 const RELATIVE_FOLDER: &str =
     "Enter the full path to the project folder on the computer running Eva.";
+
+// A first setup checks the absence of this service while holding the same
+// lock as a normal save. A second window cannot replace another connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitialAccess {
+    Standard,
+    Off,
+    FirstConnection,
+}
 
 /// Per-harness and per-project enable switches stored for an account.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,11 +49,32 @@ pub struct AccountEnabled {
     /// chat. That never granted delivery to a separate project launch.
     #[serde(default)]
     pub freehand_chat_only: bool,
+    /// OMP Chat is a separate opt-in. Never infer it from project settings
+    /// or silently extend it when more tools are approved for Eva later.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omp_chat_tools: Vec<String>,
+    /// Native Pi Chat only. Neither OMP nor a Pi project preference grants access.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pi_chat_tools: Vec<String>,
+    /// Independent Chat grants. Project launch preferences never enable Chat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codex_chat_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claude_chat_tools: Vec<String>,
     pub harnesses: BTreeMap<String, bool>,
     pub projects: BTreeMap<String, bool>,
 }
 
 impl AccountEnabled {
+    fn chat_grants(&mut self) -> [&mut Vec<String>; 4] {
+        [
+            &mut self.omp_chat_tools,
+            &mut self.pi_chat_tools,
+            &mut self.codex_chat_tools,
+            &mut self.claude_chat_tools,
+        ]
+    }
+
     pub fn freehand_chat_enabled(&self) -> bool {
         self.freehand_chat_only || self.harnesses.get(Harness::Freehand.id()) == Some(&true)
     }
@@ -68,6 +102,12 @@ pub struct AccountRecord {
     pub created: String,
     pub updated: String,
     pub enabled: AccountEnabled,
+    /// Invalidates per-chat approvals when this account is replaced or disabled.
+    /// Older accounts use their original ID until the first such change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_browser: bool,
     pub read_only: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_tools: Vec<String>,
@@ -75,14 +115,31 @@ pub struct AccountRecord {
     pub tested: Option<TestedInfo>,
 }
 
-// Explorer's Copy as path includes quotes. Blender Lab expects BLENDER_PATH to
-// name a program, even when the user selected an installation directory.
+impl AccountRecord {
+    /// Claude and Codex Chat use only the exact linked folders, when set.
+    pub fn allows_chat_project(&self, project: Option<&Path>) -> bool {
+        let Some(path) = project else {
+            return self.enabled.projects.is_empty();
+        };
+        path.is_absolute() && path.is_dir() && fs::canonicalize(path).is_ok_and(|root| {
+            fold_path(&root.to_string_lossy()) == fold_path(&path.to_string_lossy())
+                && (self.enabled.projects.is_empty() || on_project(self, &root))
+        })
+    }
+}
+
+// Finder and Explorer can supply the application bundle or install directory.
+// Blender Lab expects BLENDER_PATH to name the executable inside.
 fn blender_program_path(raw: &str) -> String {
     let value = raw.trim();
     let value = ['"', '\'']
         .into_iter()
         .find_map(|q| value.strip_prefix(q)?.strip_suffix(q))
         .unwrap_or(value);
+    let app = value.trim_end_matches('/');
+    if app.starts_with('/') && app.to_ascii_lowercase().ends_with(".app") {
+        return format!("{app}/Contents/MacOS/Blender");
+    }
     if value.as_bytes().get(1) != Some(&b':') && !value.starts_with('%') {
         return value.to_string();
     }
@@ -107,14 +164,9 @@ pub(crate) fn check_blender_program(
         let expanded = crate::expand_local_path(value, &|k| std::env::var(k).ok(), None);
         if !expanded.is_some_and(|path| programs.exists(&path)) {
             return Err(Error::missing_program(
-                "Eva cannot run Blender at the saved path. Check the computer running Eva. On Windows choose blender.exe or its folder. On Linux or macOS choose the executable.",
+                "Eva cannot run Blender at the saved path. Check the computer running Eva. Choose blender.exe or its folder on Windows, Blender.app on macOS, or the executable on Linux.",
             ));
         }
-    }
-    if !programs.exists("uvx") {
-        return Err(Error::missing_program(
-            "The Blender plugin needs uvx on the computer running Eva. Install uv there and check that uvx --version works on Eva's PATH.",
-        ));
     }
     Ok(())
 }
@@ -157,6 +209,8 @@ pub struct AccountView {
     pub enabled: AccountEnabled,
     pub harnesses: BTreeMap<String, bool>,
     pub projects: Vec<ProjectStatus>,
+    #[serde(default)]
+    pub managed_browser: bool,
     pub read_only: bool,
     pub read_only_enforced: bool,
     #[serde(default)]
@@ -293,20 +347,20 @@ impl<V: Vault> PluginStore<V> {
         self.data_dir.join(STORE_FILE)
     }
 
-    /// List every saved account, sorted by `(service, label.to_lowercase())`.
-    pub fn list_accounts(&self, project: Option<&Path>) -> Result<Vec<AccountView>, Error> {
-        let root = match project {
-            Some(p) => Some(canonical_dir(p)?),
-            None => None,
-        };
-        let store = self.load_store()?;
-        let mut records: Vec<&AccountRecord> = store.accounts.values().collect();
+    /// Read saved account metadata without checking credentials or project folders.
+    pub fn account_records(&self) -> Result<Vec<AccountRecord>, Error> {
+        let mut records: Vec<_> = self.load_accounts()?.into_values().collect();
         records.sort_by(|a, b| {
             (a.service.as_str(), a.label.to_lowercase())
                 .cmp(&(b.service.as_str(), b.label.to_lowercase()))
         });
-        Ok(records
-            .into_iter()
+        Ok(records)
+    }
+
+    /// List every saved account, sorted by service and lowercase label.
+    pub fn list_accounts(&self, project: Option<&Path>) -> Result<Vec<AccountView>, Error> {
+        let root = project.map(canonical_dir).transpose()?;
+        Ok(self.account_records()?.iter()
             .map(|r| self.view_record(r, root.as_deref()))
             .collect())
     }
@@ -382,10 +436,52 @@ impl<V: Vault> PluginStore<V> {
         account_id: Option<&str>,
         forget: &[&str],
     ) -> Result<AccountView, Error> {
+        self.save_account_inner(service, label, fields, secrets, account_id, forget, InitialAccess::Standard)
+    }
+
+    /// Create an account with no engine access, even if a later setup step fails.
+    pub fn save_unassigned_account(
+        &self,
+        service: &str,
+        label: &str,
+        fields: &BTreeMap<String, String>,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<AccountView, Error> {
+        self.save_account_inner(service, label, fields, secrets, None, &[], InitialAccess::Off)
+    }
+
+    /// Create a first, unshared connection. An existing account is always left alone.
+    pub fn add_first_connection(
+        &self,
+        service: &str,
+        label: &str,
+        fields: &BTreeMap<String, String>,
+    ) -> Result<AccountView, Error> {
+        self.save_account_inner(
+            service, label, fields, &BTreeMap::new(), None, &[], InitialAccess::FirstConnection,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_account_inner(
+        &self,
+        service: &str,
+        label: &str,
+        fields: &BTreeMap<String, String>,
+        secrets: &BTreeMap<String, String>,
+        account_id: Option<&str>,
+        forget: &[&str],
+        initial: InitialAccess,
+    ) -> Result<AccountView, Error> {
         let entry = self
             .catalog
             .get(service)
             .ok_or_else(Error::no_service)?;
+        if entry.id == "firecrawl-local" {
+            if let Some(issue) = self.adapter_state(entry).issue() {
+                return Err(Error::validation(issue));
+            }
+        }
         let label = validate_label(label)?;
         let (secret_values, dropped) = clean_secrets(entry, secrets, forget)?;
 
@@ -397,8 +493,13 @@ impl<V: Vault> PluginStore<V> {
             }
         }
 
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let is_new = account_id.is_none();
+        if initial == InitialAccess::FirstConnection
+            && store.accounts.values().any(|a| a.service == entry.id)
+        {
+            return Err(Error::conflict("This plugin already has a connection. Refresh to see it."));
+        }
 
         let (ident, mut record) = match account_id {
             None => {
@@ -417,11 +518,13 @@ impl<V: Vault> PluginStore<V> {
                     has: BTreeMap::new(),
                     created: now_utc(),
                     updated: String::new(),
+                    native_revision: None,
+                    managed_browser: false,
                     enabled: AccountEnabled {
-                        eva: Some(true),
+                        eva: Some(initial == InitialAccess::Standard && !matches!(entry.id.as_str(), "neptune-memory" | "firecrawl-local")),
                         ..AccountEnabled::default()
                     },
-                    read_only: entry.read_only_enforced(),
+                    read_only: matches!(entry.id.as_str(), "github-cli" | "notion-cli" | "firecrawl-local") || entry.read_only_enforced(),
                     allowed_tools: Vec::new(),
                     tested: None,
                 };
@@ -451,7 +554,17 @@ impl<V: Vault> PluginStore<V> {
             }
         }
 
-        record.fields = clean_fields(entry, fields, &record.fields)?;
+        let next_fields = clean_fields(entry, fields, &record.fields)?;
+        if next_fields != record.fields || !secret_values.is_empty() || !dropped.is_empty() {
+            // A changed identity or endpoint requires a new sharing decision.
+            if !is_new {
+                record.native_revision = Some(random_hex_16()?);
+            }
+            for grant in record.enabled.chat_grants() {
+                grant.clear();
+            }
+        }
+        record.fields = next_fields;
         record.label = label.clone();
         record.name = unique_name(&entry.id, &label, &store.accounts, Some(&ident));
 
@@ -475,7 +588,9 @@ impl<V: Vault> PluginStore<V> {
             delete_secret(&self.vault, &ident, slot);
             record.has.remove(slot);
         }
-        record.updated = now_utc();
+        // A replaced key may leave every public field identical. Keep distinct
+        // revisions even if a sharing check and account edit take the same second.
+        record.updated = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         record.tested = None;
 
         let view = self.view_record(&record, None);
@@ -500,7 +615,7 @@ impl<V: Vault> PluginStore<V> {
 
     /// Remove an account and all of its stored secrets from the vault.
     pub fn delete_account(&self, account_id: &str) -> Result<DeleteResult, Error> {
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let record = find_account(&store.accounts, account_id)?.clone();
         let entry = self.catalog.get(&record.service);
 
@@ -557,7 +672,7 @@ impl<V: Vault> PluginStore<V> {
             Some(p) => Some(canonical_dir(p)?),
             None => None,
         };
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let service = find_account(&store.accounts, account_id)?.service.clone();
 
         if let Some(root_path) = &root {
@@ -601,6 +716,38 @@ impl<V: Vault> PluginStore<V> {
         Ok(self.view_record(&record_clone, root.as_deref()))
     }
 
+    /// Change one saved project. A stale toggle never overwrites newer decisions
+    /// on the same account. Revocation also works for a folder removed from disk.
+    pub fn toggle_project(
+        &self,
+        account_id: &str,
+        saved_path: &Path,
+        enabled: bool,
+    ) -> Result<(), Error> {
+        if !saved_path.is_absolute() {
+            return Err(Error::validation(RELATIVE_FOLDER));
+        }
+        let (_guard, mut store) = self.load_for_update()?;
+        let record = store.accounts.get_mut(account_id).ok_or_else(Error::no_account)?;
+        let key = fold_path(&saved_path.to_string_lossy());
+        let target = if enabled {
+            let path = canonical_dir(saved_path)?;
+            // A folder replaced with a link after it was added is a different target.
+            if fold_path(&path.to_string_lossy()) != key {
+                return Err(Error::conflict("Project location changed. Reopen Projects and check its folder."));
+            }
+            path
+        } else {
+            saved_path.to_owned()
+        };
+        if on_project(record, &target) == enabled {
+            return Err(Error::conflict("Project access changed. Refresh Plugins to check it."));
+        }
+        set_project(record, &target, enabled);
+        record.updated = now_utc();
+        self.write_store_atomic(&store)
+    }
+
     /// Switch an account on or off for a single harness.
     ///
     /// Accepts the account's 16-hex ID, unique account name, or unique service slug.
@@ -621,11 +768,14 @@ impl<V: Vault> PluginStore<V> {
         eva: bool,
         harnesses: &BTreeSet<Harness>,
     ) -> Result<(), Error> {
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let record = store
             .accounts
             .get_mut(account_id)
             .ok_or_else(Error::no_account)?;
+        if !eva && record.enabled.eva.unwrap_or(true) {
+            record.native_revision = Some(random_hex_16()?);
+        }
         record.enabled.eva = Some(eva);
         // A web form round-trips the effective chat choices, including the
         // legacy default. Do not turn that default into a new project grant.
@@ -640,6 +790,99 @@ impl<V: Vault> PluginStore<V> {
         self.write_store_atomic(&store)
     }
 
+    // Keep repair and installation outside the account lock. A stale selection
+    // cannot overwrite this account's newer choice or any unrelated grant.
+    pub(crate) fn select_browser(&self, id: &str, service: &str, expected: bool, managed: bool) -> Result<(), Error> {
+        let (_guard, mut store) = self.load_for_update()?;
+        let record = store.accounts.get_mut(id).ok_or_else(Error::no_account)?;
+        record.check_browser(service, expected)?;
+        if record.managed_browser == managed {
+            return Ok(());
+        }
+        record.native_revision = Some(random_hex_16()?);
+        record.managed_browser = managed;
+        record.tested = None;
+        record.updated = now_utc();
+        self.write_store_atomic(&store)
+    }
+
+    /// OMP Chat can only receive exact tool names separately approved on the account.
+    pub fn set_omp_chat_tools(&self, account_id: &str, names: &[String]) -> Result<(), Error> {
+        self.set_chat_tools(account_id, names, |enabled| &mut enabled.omp_chat_tools)
+    }
+
+    /// Native Pi's exposure map recognizes wildcard patterns. Only literal,
+    /// unambiguous tool names are eligible for its per-turn allowlist.
+    pub fn set_pi_chat_tools(&self, account_id: &str, names: &[String]) -> Result<(), Error> {
+        if !valid_pi_chat_names(names) {
+            return Err(Error::validation(INVALID_PI_NAMES));
+        }
+        self.set_chat_tools(account_id, names, |enabled| &mut enabled.pi_chat_tools)
+    }
+
+    /// Share previously approved tools with Codex Chat only.
+    pub fn set_codex_chat_tools(&self, account_id: &str, names: &[String]) -> Result<(), Error> {
+        validate_cli_names(names)?;
+        self.set_chat_tools(account_id, names, |enabled| &mut enabled.codex_chat_tools)
+    }
+
+    /// Share previously approved tools with Claude Chat only.
+    pub fn set_claude_chat_tools(&self, account_id: &str, names: &[String]) -> Result<(), Error> {
+        validate_cli_names(names)?;
+        self.set_chat_tools(account_id, names, |enabled| &mut enabled.claude_chat_tools)
+    }
+
+    fn set_chat_tools(
+        &self,
+        account_id: &str,
+        names: &[String],
+        target: fn(&mut AccountEnabled) -> &mut Vec<String>,
+    ) -> Result<(), Error> {
+        let (_guard, mut store) = self.load_for_update()?;
+        let record = store.accounts.get_mut(account_id).ok_or_else(Error::no_account)?;
+        if names.iter().any(|name| !record.allowed_tools.contains(name)) {
+            return Err(Error::validation(
+                "Only saved tools that may run without asking can be shared with Chat.",
+            ));
+        }
+        *target(&mut record.enabled) = names.iter().cloned().collect::<BTreeSet<_>>()
+            .into_iter().collect();
+        record.updated = now_utc();
+        self.write_store_atomic(&store)
+    }
+
+    /// Exact saved OMP Chat grants, without contacting servers or the vault.
+    pub fn omp_chat_accounts(&self) -> Result<Vec<AccountRecord>, Error> {
+        self.chat_accounts(|enabled| &enabled.omp_chat_tools)
+    }
+
+    /// Native Pi grants only. Project preferences, OMP and legacy settings never count.
+    pub fn pi_chat_accounts(&self) -> Result<Vec<AccountRecord>, Error> {
+        self.chat_accounts(|enabled| &enabled.pi_chat_tools)
+    }
+
+    /// Exact Codex Chat grants. Callers must also check the current project.
+    pub fn codex_chat_accounts(&self) -> Result<Vec<AccountRecord>, Error> {
+        self.chat_accounts(|enabled| &enabled.codex_chat_tools)
+    }
+
+    /// Exact Claude Chat grants. Callers must also check the current project.
+    pub fn claude_chat_accounts(&self) -> Result<Vec<AccountRecord>, Error> {
+        self.chat_accounts(|enabled| &enabled.claude_chat_tools)
+    }
+
+    fn chat_accounts(
+        &self,
+        target: fn(&AccountEnabled) -> &[String],
+    ) -> Result<Vec<AccountRecord>, Error> {
+        Ok(self.load_accounts()?.into_values().filter(|account| {
+            !target(&account.enabled).is_empty()
+                && self.catalog.get(&account.service).is_some_and(|entry| {
+                    entry.transport != Transport::None && missing_slots(account, entry).is_empty()
+                })
+        }).collect())
+    }
+
     /// Record the result of a live connection/tool-list test on an account.
     pub fn record_tested(
         &self,
@@ -647,7 +890,7 @@ impl<V: Vault> PluginStore<V> {
         ok: bool,
         count: u64,
     ) -> Result<AccountView, Error> {
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let id = find_account_record_any(&store.accounts, account_id)?.id.clone();
         let record = store
             .accounts
@@ -726,21 +969,14 @@ impl<V: Vault> PluginStore<V> {
             }
         }
 
-        if let ServiceReach::Local { command, needs, .. } = entry.reach(record.read_only) {
-            let command = crate::catalog::bundled_command(&command);
-            if needs.is_empty() {
-                if !programs.exists(&command) {
-                    missing_programs.push(command.clone());
-                    issues.push(missing_program_hint(&entry.label, &command));
-                }
-            } else {
-                for req in needs {
-                    if !programs.exists(&req) {
-                        missing_programs.push(req.clone());
-                        issues.push(missing_program_hint(&entry.label, &req));
-                    }
-                }
-            }
+        let adapter = self.adapter_state(entry);
+        if let Some(issue) = adapter.issue() {
+            issues.push(issue);
+        } else if record.managed_browser && !self.browser_available(entry) {
+            issues.push(crate::adapter::browser::UNAVAILABLE.into());
+        } else if let Some(program) = adapter.missing_launcher(programs) {
+            missing_programs.push(program.to_string());
+            issues.push(missing_program_hint(&entry.label, program));
         }
 
         if let Err(err) = check_blender_program(record, programs) {
@@ -790,11 +1026,23 @@ impl<V: Vault> PluginStore<V> {
 
     /// Set the `read_only` flag on an account.
     pub fn set_read_only(&self, account_id: &str, on: bool) -> Result<AccountView, Error> {
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let record = store
             .accounts
             .get_mut(account_id)
             .ok_or_else(Error::no_account)?;
+        if on && record.service == "neptune-memory" {
+            return Err(Error::validation("NeptuneMemory has no read-only mode. Review each tool before sharing."));
+        }
+        // The bundled readers have no write mode, including when a
+        // generic form submits a false default for services without a switch.
+        let on = on || matches!(record.service.as_str(), "github-cli" | "notion-cli" | "firecrawl-local");
+        if record.read_only != on {
+            record.native_revision = Some(random_hex_16()?);
+            for grant in record.enabled.chat_grants() {
+                grant.clear();
+            }
+        }
         record.read_only = on;
         record.updated = now_utc();
         let record_clone = record.clone();
@@ -821,12 +1069,15 @@ impl<V: Vault> PluginStore<V> {
         for &raw in tools {
             unique.insert(validate_tool_name(raw)?);
         }
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let record = store
             .accounts
             .get_mut(account_id)
             .ok_or_else(Error::no_account)?;
         record.allowed_tools = unique.into_iter().collect();
+        for grant in record.enabled.chat_grants() {
+            grant.retain(|name| record.allowed_tools.contains(name));
+        }
         record.updated = now_utc();
         let record_clone = record.clone();
         self.write_store_atomic(&store)?;
@@ -836,7 +1087,7 @@ impl<V: Vault> PluginStore<V> {
     /// Allow one tool name to run without asking for this account.
     pub fn allow_tool(&self, account_id: &str, tool: &str) -> Result<AccountView, Error> {
         let clean = validate_tool_name(tool)?;
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let record = store
             .accounts
             .get_mut(account_id)
@@ -853,12 +1104,15 @@ impl<V: Vault> PluginStore<V> {
     /// Remove one tool name from the account's allowed-without-asking list.
     pub fn disallow_tool(&self, account_id: &str, tool: &str) -> Result<AccountView, Error> {
         let clean = validate_tool_name(tool)?;
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let record = store
             .accounts
             .get_mut(account_id)
             .ok_or_else(Error::no_account)?;
         record.allowed_tools.retain(|t| t != &clean);
+        for grant in record.enabled.chat_grants() {
+            grant.retain(|t| t != &clean);
+        }
         record.updated = now_utc();
         let record_clone = record.clone();
         self.write_store_atomic(&store)?;
@@ -877,7 +1131,7 @@ impl<V: Vault> PluginStore<V> {
         if fold_path(&source.to_string_lossy()) == fold_path(&target.to_string_lossy()) {
             return Err(Error::validation("Choose two different project folders."));
         }
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let chosen_ids: Vec<String> = match ids {
             None => store.accounts.keys().cloned().collect(),
             Some(list) => {
@@ -974,6 +1228,27 @@ impl<V: Vault> PluginStore<V> {
         Ok(self.load_store()?.accounts)
     }
 
+    // Every writer replaces the whole JSON file. Lock a stable sibling before
+    // reading, including for CLI writes and connection-test metadata updates.
+    fn load_for_update(&self) -> Result<(File, StoreFile), Error> {
+        fs::create_dir_all(&self.data_dir).map_err(|_| Error::damaged())?;
+        let path = self.data_dir.join(".integrations.lock");
+        if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+            return Err(Error::damaged());
+        }
+        let mut options = fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options.open(path).map_err(|_| Error::damaged())?;
+        lock.lock()
+            .map_err(|_| Error::conflict("Plugins are busy. Try again."))?;
+        Ok((lock, self.load_store()?))
+    }
+
     fn load_store(&self) -> Result<StoreFile, Error> {
         let path = self.store_path();
         let file = match File::open(&path) {
@@ -1022,6 +1297,9 @@ impl<V: Vault> PluginStore<V> {
         let suffix = random_hex_16()?;
         let tmp_path = self.data_dir.join(format!("{STORE_FILE}.tmp.{suffix}"));
         let serialized = serde_json::to_string_pretty(store).map_err(|_| Error::damaged())?;
+        if serialized.len() > MAX_STORE {
+            return Err(Error::validation("These settings exceed the Plugins storage limit."));
+        }
         {
             let mut f = File::create(&tmp_path).map_err(|_| Error::damaged())?;
             f.write_all(serialized.as_bytes())
@@ -1076,7 +1354,10 @@ impl<V: Vault> PluginStore<V> {
                 .iter()
                 .any(|f| f.secret && f.required && effective_has.get(&f.slot).copied() != Some(true))
         });
-        let ready = entry.is_some() && missing.is_empty();
+        let ready = missing.is_empty() && entry.is_some_and(|e| {
+            (e.id != "firecrawl-local" || self.adapter_state(e).installed())
+                && (!record.managed_browser || self.browser_available(e))
+        });
         let runs = entry.and_then(|e| {
             if e.transport != Transport::None {
                 Some(e.runs(record.read_only))
@@ -1103,6 +1384,7 @@ impl<V: Vault> PluginStore<V> {
             harnesses,
             projects,
             read_only: record.read_only,
+            managed_browser: record.managed_browser,
             read_only_enforced: entry.is_some_and(ServiceEntry::read_only_enforced),
             allowed_tools: record.allowed_tools.clone(),
             missing,
@@ -1123,7 +1405,7 @@ pub(crate) fn now_utc() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-fn random_hex_16() -> Result<String, Error> {
+pub(crate) fn random_hex_16() -> Result<String, Error> {
     let mut buf = [0u8; 8];
     getrandom::getrandom(&mut buf).map_err(|_| Error::damaged())?;
     let mut out = String::with_capacity(16);
@@ -1238,7 +1520,39 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
                 .get("harnesses")
                 .is_none_or(|v| v.as_object().is_some_and(|m| m.is_empty()))
     });
+    let allowed_tools = parse_allowed_tools(obj.get("allowed_tools"));
+    let mut omp_chat_tools = parse_allowed_tools(enabled_obj.and_then(|e| e.get("omp_chat_tools")));
+    omp_chat_tools.retain(|name| allowed_tools.contains(name));
+    let mut pi_chat_tools = parse_allowed_tools(enabled_obj.and_then(|e| e.get("pi_chat_tools")));
+    pi_chat_tools.retain(|name| allowed_tools.contains(name));
+    if !valid_pi_chat_names(&pi_chat_tools) {
+        pi_chat_tools.clear();
+    }
+    let raw_projects = enabled_obj.and_then(|e| e.get("projects"));
+    let projects = parse_bool_map(raw_projects, None);
+    let cli_names = |key| {
+        let Some(raw) = enabled_obj.and_then(|e| e.get(key)).and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        // Never reinterpret a missing or damaged restriction as unrestricted.
+        if raw_projects.and_then(Value::as_object).is_none_or(|map| map.len() != projects.len()) {
+            return Vec::new();
+        }
+        let mut names: Vec<_> = raw.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+        names.sort_unstable();
+        if names.len() != raw.len()
+            || validate_cli_names(&names).is_err()
+            || names.iter().any(|name| !allowed_tools.contains(name))
+        {
+            return Vec::new();
+        }
+        names
+    };
     let enabled = AccountEnabled {
+        codex_chat_tools: cli_names("codex_chat_tools"),
+        claude_chat_tools: cli_names("claude_chat_tools"),
+        omp_chat_tools,
+        pi_chat_tools,
         eva: enabled_obj
             .and_then(|e| e.get("eva"))
             .and_then(Value::as_bool),
@@ -1249,7 +1563,7 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
             enabled_obj.and_then(|e| e.get("harnesses")),
             Some(&harness_ids),
         ),
-        projects: parse_bool_map(enabled_obj.and_then(|e| e.get("projects")), None),
+        projects,
     };
 
     let tested = obj
@@ -1284,9 +1598,42 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
             .map(|s| clean_text(s, 40))
             .unwrap_or_default(),
         enabled,
+        native_revision: match obj.get("native_revision") {
+            Some(value) => Some(value.as_str().filter(|s| is_account_id(s))?.to_owned()),
+            None => None,
+        },
+        managed_browser: obj.get("managed_browser").and_then(Value::as_bool) == Some(true),
         read_only: obj.get("read_only").and_then(Value::as_bool) == Some(true),
-        allowed_tools: parse_allowed_tools(obj.get("allowed_tools")),
+        allowed_tools,
         tested,
+    })
+}
+
+// mcp__eva_<16 hex digits>__ consumes 27 of 64 characters. Tool names
+// cannot contain a second separator, wildcards or syntax in an allowlist.
+fn validate_cli_names(names: &[String]) -> Result<(), Error> {
+    let mut seen = BTreeSet::new();
+    if names.iter().any(|name| {
+        !(1..=37).contains(&name.len())
+            || name.contains("__")
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || !seen.insert(name)
+    }) {
+        return Err(Error::validation(
+            "Claude and Codex need unique tool names of 1–37 letters (A–Z or a–z), digits, hyphens or single underscores.",
+        ));
+    }
+    Ok(())
+}
+
+fn valid_pi_chat_names(names: &[String]) -> bool {
+    let mut normalized = BTreeMap::new();
+    names.iter().all(|name| {
+        !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+            && normalized
+                .insert(name.replace(['.', '-'], "_"), name)
+                .is_none_or(|prior| prior == name)
     })
 }
 
@@ -1442,7 +1789,11 @@ fn clean_fields(
             continue;
         }
         let normalized;
-        if entry.id == "blender" && slot == "blender_path" {
+        if entry.id == "notion-cli" {
+            normalized = crate::notion::canonical_id(value).ok_or_else(|| {
+                Error::validation(format!("Enter the {} as 32 hexadecimal digits with optional hyphens.", field.label))
+            })?;
+        } else if entry.id == "blender" && slot == "blender_path" {
             normalized = blender_program_path(value);
             if normalized.contains('\\')
                 && !normalized.to_ascii_lowercase().ends_with(r"\blender.exe")
@@ -1475,7 +1826,47 @@ fn clean_fields(
             return Err(Error::validation(format!("Enter the {}.", field.label)));
         }
     }
+    if entry.id == "neptune-memory" {
+        if !fields.get("graph").is_some_and(|alias| crate::neptune::valid_alias(alias)) {
+            return Err(Error::validation("Enter a registered graph alias. Start with a lowercase letter and use up to 32 lowercase letters, digits, hyphens or underscores."));
+        }
+        if !old.is_empty() && old != &fields {
+            return Err(Error::validation("Add a new NeptuneMemory account to choose a graph. Existing sharing stays with the original account."));
+        }
+    }
+    if entry.id == "notion-cli" && !old.is_empty() && old != &fields {
+        return Err(Error::validation("Add a new Notion CLI account to change the workspace, connection or page. Existing permissions stay with the original account."));
+    }
+    if entry.id == "github-cli" {
+        let value = |key| fields.get(key).map(String::as_str).unwrap_or_default();
+        validate_github_scope(value("login"), value("repository"))?;
+        if !old.is_empty() && old != &fields {
+            return Err(Error::validation("Add a new GitHub CLI account to change the login or repository. Existing permissions stay with the original account."));
+        }
+    }
     Ok(fields)
+}
+
+/// Validate before saving and again in the companion CLI. Both values are
+/// literal GitHub names. No URL, ref, file path or shell syntax is accepted.
+pub(crate) fn validate_github_scope(login: &str, repository: &str) -> Result<(), Error> {
+    if !valid_github_login(login) {
+        return Err(Error::validation("Enter the active GitHub.com username without @ or a URL."));
+    }
+    if !repository.split_once('/').is_some_and(|(owner, name)| {
+        valid_github_login(owner) && (1..=100).contains(&name.len()) && !matches!(name, "." | "..")
+            && !name.to_ascii_lowercase().ends_with(".git")
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            && !["github_pat_", "ghp_", "gho_", "ghs_", "ghu_", "ghr_"].iter().any(|prefix| name.starts_with(prefix))
+    }) {
+        return Err(Error::validation("Enter one GitHub repository as owner/repository without a URL, branch or .git."));
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_github_login(name: &str) -> bool {
+    (1..=39).contains(&name.len()) && !name.starts_with('-') && !name.ends_with('-')
+        && !name.contains("--") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn clean_secrets(
@@ -1572,7 +1963,12 @@ pub(crate) fn canonical_dir(path: &Path) -> Result<PathBuf, Error> {
 pub(crate) fn fold_path(path: &str) -> String {
     #[cfg(windows)]
     {
-        path.replace('/', "\\").to_lowercase()
+        let path = path.replace('/', "\\").to_lowercase();
+        if let Some(unc) = path.strip_prefix(r"\\?\unc\") {
+            format!(r"\\{unc}")
+        } else {
+            path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+        }
     }
     #[cfg(not(windows))]
     {
@@ -1585,8 +1981,8 @@ pub(crate) fn on_project(record: &AccountRecord, root: &Path) -> bool {
     record
         .enabled
         .projects
-        .keys()
-        .any(|p| fold_path(p) == key)
+        .iter()
+        .any(|(p, enabled)| *enabled && fold_path(p) == key)
 }
 
 fn set_project(record: &mut AccountRecord, root: &Path, on: bool) {
@@ -1600,6 +1996,13 @@ fn set_project(record: &mut AccountRecord, root: &Path, on: bool) {
         .collect();
     if on {
         projects.insert(root.to_string_lossy().into_owned(), true);
+    }
+    // Adding another linked project or removing the last restriction must
+    // never extend a saved Chat grant to new folders.
+    let old_len = record.enabled.projects.len();
+    if old_len > 0 && (projects.is_empty() || projects.len() > old_len) {
+        record.enabled.codex_chat_tools.clear();
+        record.enabled.claude_chat_tools.clear();
     }
     record.enabled.projects = projects;
 }

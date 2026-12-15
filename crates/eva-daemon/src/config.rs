@@ -19,6 +19,8 @@ pub enum ChatEngine {
     Freehand,
     /// Oh-My-Pi (OMP) CLI agent (`omp -p --no-session --mode json`).
     Omp,
+    /// Pi CLI on an explicitly selected API connection.
+    Pi,
     /// Claude Code CLI agent (`claude -p --output-format stream-json --verbose`).
     Claude,
     /// OpenAI Codex CLI agent (`codex exec --json -`).
@@ -34,6 +36,7 @@ impl ChatEngine {
             ChatEngine::Harness => "harness",
             ChatEngine::Freehand => "freehand",
             ChatEngine::Omp => "omp",
+            ChatEngine::Pi => "pi",
             ChatEngine::Claude => "claude",
             ChatEngine::Codex => "codex",
             ChatEngine::Agy => "agy",
@@ -46,6 +49,7 @@ impl ChatEngine {
             "harness" => Some(ChatEngine::Harness),
             "freehand" => Some(ChatEngine::Freehand),
             "omp" => Some(ChatEngine::Omp),
+            "pi" => Some(ChatEngine::Pi),
             "claude" => Some(ChatEngine::Claude),
             "codex" => Some(ChatEngine::Codex),
             "agy" => Some(ChatEngine::Agy),
@@ -244,7 +248,40 @@ pub struct AgentConfig {
 pub enum PluginSelection {
     All,
     Accounts(Vec<String>),
+    /// A subset of catalog accounts for one conversation. A custom MCP
+    /// server with the same slug must never match one of these IDs.
+    CatalogOnly(Vec<String>),
     None,
+}
+
+impl PluginSelection {
+    pub fn allows_account(&self, id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::None => false,
+            Self::Accounts(ids) | Self::CatalogOnly(ids) => ids.iter().any(|a| a == id),
+        }
+    }
+
+    pub fn allows_custom(&self, id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Accounts(ids) => ids
+                .iter()
+                .any(|a| a == id || a.strip_prefix("custom:") == Some(id)),
+            Self::CatalogOnly(_) | Self::None => false,
+        }
+    }
+
+    /// Intersect with agent policy. A chat can only remove permissions.
+    pub fn within(self, limit: Option<&[String]>) -> Self {
+        let Some(ids) = limit else { return self };
+        let filtered: Vec<_> = ids.iter()
+            .filter(|id| self.allows_account(id))
+            .cloned()
+            .collect();
+        if filtered.is_empty() { Self::None } else { Self::CatalogOnly(filtered) }
+    }
 }
 
 /// Harness chat settings under `[chat]`.
@@ -473,7 +510,9 @@ pub struct EvaConfig {
 /// secret values in `Debug` output.
 #[derive(Clone, Default)]
 pub struct ResolvedLaneSecrets {
-    keys: BTreeMap<String, String>,
+    // Clones share each cached key. Removing an older Models connection
+    // invalidates its matching configuration lane across all active views.
+    keys: BTreeMap<String, Arc<RwLock<Option<String>>>>,
     not_ready: BTreeMap<String, String>,
 }
 
@@ -780,7 +819,8 @@ pub struct CodexWrapperConfig {
     pub enabled: bool,
     #[serde(default = "default_omp_bin")]
     pub omp_bin: String,
-    #[serde(default = "default_omp_preset")]
+    /// An empty name leaves the choice of model to OMP.
+    #[serde(default)]
     pub omp_preset: String,
     #[serde(default = "default_codex_bin")]
     pub codex_bin: String,
@@ -938,6 +978,24 @@ pub fn vertex_lane_label(v: &VertexAdcConfig) -> String {
     }
 }
 
+impl CodexWrapperConfig {
+    fn cli_lane(&self, bin: String) -> eva_router::LaneKind {
+        // The router supplies print-mode arguments only for a named preset.
+        // Keep the same headless, disposable invocation for OMP's own default.
+        let args = if self.omp_preset.trim().is_empty() {
+            ["-p", "--no-session", "--mode", "text"].map(String::from).to_vec()
+        } else {
+            Vec::new()
+        };
+        eva_router::LaneKind::Cli {
+            bin,
+            args,
+            preset: self.omp_preset.clone(),
+            probe_bin: self.codex_bin.clone(),
+        }
+    }
+}
+
 /// Convert the legacy `[models.tier...]` sections into the equivalent ordered lane list,
 /// preserving the legacy tier identifiers and defaults.
 pub fn lanes_from_models(m: &ModelsConfig) -> Vec<eva_router::Lane> {
@@ -1001,14 +1059,13 @@ pub fn lanes_from_models(m: &ModelsConfig) -> Vec<eva_router::Lane> {
     if t3.enabled && !t3.omp_bin.trim().is_empty() {
         lanes.push(eva_router::Lane {
             id: "tier3_codex_wrapper".into(),
-            label: format!("Codex ({})", t3.omp_preset),
-            enabled: t3.enabled,
-            kind: eva_router::LaneKind::Cli {
-                bin: t3.omp_bin.clone(),
-                args: Vec::new(),
-                preset: t3.omp_preset.clone(),
-                probe_bin: t3.codex_bin.clone(),
+            label: if t3.omp_preset.trim().is_empty() {
+                "OMP (agent default)".into()
+            } else {
+                format!("OMP ({})", t3.omp_preset)
             },
+            enabled: t3.enabled,
+            kind: t3.cli_lane(t3.omp_bin.clone()),
             purposes: Vec::new(),
             limits: eva_router::LaneLimits {
                 timeout_secs: t3.timeout_secs,
@@ -1023,14 +1080,13 @@ pub fn lanes_from_models(m: &ModelsConfig) -> Vec<eva_router::Lane> {
     if t4_ergo.enabled && !ergo_bin.trim().is_empty() {
         lanes.push(eva_router::Lane {
             id: "tier4_amazon_ergo".into(),
-            label: format!("Backup CLI ({})", t4_ergo.omp_preset),
-            enabled: t4_ergo.enabled,
-            kind: eva_router::LaneKind::Cli {
-                bin: ergo_bin,
-                args: Vec::new(),
-                preset: t4_ergo.omp_preset.clone(),
-                probe_bin: t4_ergo.codex_bin.clone(),
+            label: if t4_ergo.omp_preset.trim().is_empty() {
+                "Backup CLI (agent default)".into()
+            } else {
+                format!("Backup CLI ({})", t4_ergo.omp_preset)
             },
+            enabled: t4_ergo.enabled,
+            kind: t4_ergo.cli_lane(ergo_bin),
             purposes: Vec::new(),
             limits: eva_router::LaneLimits {
                 timeout_secs: t4_ergo.timeout_secs,
@@ -1084,8 +1140,12 @@ impl EvaConfig {
             self.lanes
                 .iter()
                 .filter_map(|l| {
-                    let key = self.lane_secrets.keys.get(&l.id).map(String::as_str);
-                    l.to_lane_with_key(key)
+                    if let Some(key) = self.lane_secrets.keys.get(&l.id) {
+                        let current = key.read().unwrap_or_else(|e| e.into_inner());
+                        l.to_lane_with_key(Some(current.as_deref()?))
+                    } else {
+                        l.to_lane_with_key(None)
+                    }
                 })
                 .collect()
         } else {
@@ -1123,6 +1183,22 @@ impl EvaConfig {
             .collect()
     }
 
+    pub(crate) fn forget_lane_vault_slot(&self, slot: &str) {
+        if slot.is_empty() {
+            return;
+        }
+        for lane in self.lanes.iter().filter(|l| l.api_key_vault.trim() == slot) {
+            if let Some(key) = self.lane_secrets.keys.get(&lane.id) {
+                *key.write().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+    }
+
+    pub(crate) fn lane_key_forgotten(&self, id: &str) -> bool {
+        self.lane_secrets.keys.get(id)
+            .is_some_and(|k| k.read().unwrap_or_else(|e| e.into_inner()).is_none())
+    }
+
     /// Plain not-ready reasons by lane `id`.
     pub fn lane_not_ready_reasons(&self) -> BTreeMap<String, String> {
         self.lane_secrets.not_ready.clone()
@@ -1158,7 +1234,7 @@ impl EvaConfig {
                     Some(val) if !val.trim().is_empty() => {
                         self.lane_secrets
                             .keys
-                            .insert(lane.id.clone(), val.trim().to_string());
+                            .insert(lane.id.clone(), Arc::new(RwLock::new(Some(val.trim().to_string()))));
                     }
                     _ => {
                         self.lane_secrets.not_ready.insert(
@@ -1172,7 +1248,7 @@ impl EvaConfig {
                     Ok(Some(val)) if !val.trim().is_empty() => {
                         self.lane_secrets
                             .keys
-                            .insert(lane.id.clone(), val.trim().to_string());
+                            .insert(lane.id.clone(), Arc::new(RwLock::new(Some(val.trim().to_string()))));
                     }
                     Ok(Some(_)) | Ok(None) | Err(eva_plugins::VaultError::NotFound) => {
                         self.lane_secrets.not_ready.insert(
@@ -1524,7 +1600,6 @@ fn default_thinking_headroom() -> u32 { 6144 }
 fn default_thinking_level() -> String { "low".into() }
 fn default_timeout() -> u64 { 60 }
 fn default_omp_bin() -> String { "omp".into() }
-fn default_omp_preset() -> String { "codex-sol".into() }
 fn default_codex_bin() -> String { "codex".into() }
 fn default_imap_port() -> u16 { 993 }
 pub fn default_telegram_api_base() -> String { "https://api.telegram.org".into() }
@@ -1549,7 +1624,7 @@ fn default_tier3_codex() -> CodexWrapperConfig {
     CodexWrapperConfig {
         enabled: false,
         omp_bin: default_omp_bin(),
-        omp_preset: default_omp_preset(),
+        omp_preset: String::new(),
         codex_bin: default_codex_bin(),
         timeout_secs: 90,
     }
@@ -1653,7 +1728,7 @@ impl Default for CodexWrapperConfig {
         Self {
             enabled: true,
             omp_bin: default_omp_bin(),
-            omp_preset: default_omp_preset(),
+            omp_preset: String::new(),
             codex_bin: default_codex_bin(),
             timeout_secs: 90,
         }
@@ -2736,6 +2811,28 @@ chat_engine = "classic"
     }
 
     #[test]
+    fn legacy_omp_tier_uses_agent_default_unless_a_preset_is_explicit() {
+        for (setting, expected) in [
+            ("", ""),
+            (r#"omp_preset = """#, ""),
+            (r#"omp_preset = "personal-plan""#, "personal-plan"),
+        ] {
+            let cfg = load_config_str(&format!("[models.tier3_codex_wrapper]\nenabled = true\n{setting}")).unwrap();
+            let lane = cfg.effective_lanes().pop().unwrap();
+            assert_eq!(lane.id, "tier3_codex_wrapper");
+            let eva_router::LaneKind::Cli { args, preset, .. } = lane.kind else { panic!() };
+            assert_eq!(preset, expected);
+            if expected.is_empty() {
+                assert_eq!(lane.label, "OMP (agent default)");
+                assert_eq!(args, ["-p", "--no-session", "--mode", "text"]);
+            } else {
+                assert_eq!(lane.label, "OMP (personal-plan)");
+                assert!(args.is_empty(), "the router must supply the selected preset");
+            }
+        }
+    }
+
+    #[test]
     fn default_config_has_no_unconfigured_lanes_and_vertex_label_is_neutral() {
         let mut cfg = EvaConfig::default();
         assert!(
@@ -2969,6 +3066,15 @@ api_key_vault = "lane:vault-ok"
         let serialized = toml::to_string(&cfg).unwrap();
         assert!(!serialized.contains(planted_env), "env secret leaked in TOML!");
         assert!(!serialized.contains(planted_vault), "vault secret leaked in TOML!");
+
+        // Deleting a mirrored account retires its cached key immediately in
+        // every clone without changing the environment lane or the file.
+        let other_view = cfg.clone();
+        cfg.forget_lane_vault_slot("lane:vault-ok");
+        assert!(other_view.lane_key_forgotten("vault-ok"));
+        assert!(!other_view.lane_key_forgotten("env-ok"));
+        assert_eq!(other_view.ready_lanes().len(), 1);
+        assert!(other_view.file_lanes().iter().all(|l| l.id != "vault-ok"));
 
         // Settings reload picks up updated vault value in memory.
         vault

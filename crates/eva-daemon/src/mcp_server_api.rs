@@ -46,11 +46,16 @@ struct EvaMcpServerState {
     questions: Arc<QuestionBroker>,
 }
 
+#[derive(Clone, Copy)]
+struct ChatCore;
+
+#[derive(Clone)]
 struct EvaMcpHandler {
     cfg: Arc<EvaConfig>,
     db: EvaDb,
     questions: Arc<QuestionBroker>,
     actor: String,
+    chat_core: bool,
 }
 
 fn tool_def(
@@ -759,6 +764,9 @@ impl McpServerHandler for EvaMcpHandler {
     }
 
     fn instructions(&self) -> Option<String> {
+        if self.chat_core {
+            return Some("Use eva_ask_user for questions, eva_todo_update for checklists and eva_send_file to deliver files. Use the separate approved servers for plugin tools.".into());
+        }
         Some(
             "Eva unified MCP server: use eva_ask_user for structured clarifying questions, \
              eva_todo_update for live checklists, eva_send_file to embed rendered images or \
@@ -770,7 +778,13 @@ impl McpServerHandler for EvaMcpHandler {
     }
 
     fn list_tools(&self) -> BoxFuture<'_, Result<Vec<McpToolDef>, McpServerError>> {
-        Box::pin(async { Ok(eva_tool_catalog()) })
+        Box::pin(async move {
+            let mut tools = eva_tool_catalog();
+            if self.chat_core {
+                tools.retain(|tool| !tool.name.starts_with("eva_plugin"));
+            }
+            Ok(tools)
+        })
     }
 
     fn call_tool(
@@ -779,6 +793,9 @@ impl McpServerHandler for EvaMcpHandler {
         arguments: Value,
     ) -> BoxFuture<'_, Result<ServerToolResult, McpServerError>> {
         Box::pin(async move {
+            if self.chat_core && name.starts_with("eva_plugin") {
+                return Err(McpServerError::method_not_found("Use the plugin servers shared with this Chat."));
+            }
             match name.as_str() {
                 "eva_ask_user" => self.handle_ask_user(arguments).await,
                 "eva_todo_update" => self.handle_todo_update(arguments),
@@ -886,18 +903,9 @@ impl McpServerHandler for EvaMcpHandler {
                         .clamp(1, 50) as usize;
                     let results = self.db.search_archive(query, limit).unwrap_or_default();
                     let core_yaml = self.db.render_core_memory_yaml();
-                    let cfg = self.db.get_memory_plugin_config();
-                    let scoped_memories = if scope.is_some()
-                        || folder.is_some()
-                        || cfg.global_memory_enabled
-                        || cfg.folder_memory_default
-                    {
-                        self.db
-                            .search_scoped_memories(scope, folder, Some(query), limit)
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
+                    let scoped_memories = self.db
+                        .recall_scoped_memories(scope, folder, Some(query), limit)
+                        .unwrap_or_default();
                     ServerToolResult::json(&json!({
                         "query": query,
                         "results": results,
@@ -932,7 +940,7 @@ impl McpServerHandler for EvaMcpHandler {
                         .patch_core_state(key, value, category)
                         .map_err(McpServerError::internal)?;
                     self.db
-                        .append_audit(&self.actor, "mcp_memory_remember", &format!("{key}={value}"));
+                        .append_audit(&self.actor, "mcp_memory_remember", "Saved a core note");
                     ServerToolResult::json(&json!({ "ok": true, "key": key, "category": category }))
                 }
                 "eva_memory_scope_list" => {
@@ -984,26 +992,10 @@ impl McpServerHandler for EvaMcpHandler {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let scope_id = if let Some(sid) = arguments
-                        .get("scope_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        sid.to_string()
-                    } else if let Some(folder) = arguments
-                        .get("folder")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        self.db
-                            .bind_memory_scope(Some(folder), None, true, false)
-                            .map_err(McpServerError::invalid_params)?
-                            .id
-                    } else {
-                        "global".to_string()
-                    };
+                    let scope_id = self.db.scope_for_note(
+                        arguments.get("scope_id").and_then(Value::as_str),
+                        arguments.get("folder").and_then(Value::as_str),
+                    ).map_err(McpServerError::invalid_params)?;
                     match self.db.record_scoped_memory(&scope_id, kind, title, body, &tags, &self.actor) {
                         Ok(entry) => ServerToolResult::json(&json!({ "ok": true, "entry": entry })),
                         Err(msg) => Ok(ServerToolResult::error_text(msg)),
@@ -1063,34 +1055,16 @@ impl McpServerHandler for EvaMcpHandler {
                     ServerToolResult::json(&json!({ "ok": true, "page": page }))
                 }
                 "eva_web_read" => {
-                    let cfg = Arc::clone(&self.cfg);
-                    let db = self.db.clone();
-                    let questions = Arc::clone(&self.questions);
-                    let actor = self.actor.clone();
+                    let h = self.clone();
                     tokio::task::spawn_blocking(move || {
-                        let h = EvaMcpHandler {
-                            cfg,
-                            db,
-                            questions,
-                            actor,
-                        };
                         h.handle_web_tool("read_page", arguments)
                     })
                     .await
                     .map_err(|e| McpServerError::internal(format!("web read panicked: {e}")))?
                 }
                 "eva_web_search" => {
-                    let cfg = Arc::clone(&self.cfg);
-                    let db = self.db.clone();
-                    let questions = Arc::clone(&self.questions);
-                    let actor = self.actor.clone();
+                    let h = self.clone();
                     tokio::task::spawn_blocking(move || {
-                        let h = EvaMcpHandler {
-                            cfg,
-                            db,
-                            questions,
-                            actor,
-                        };
                         h.handle_web_tool("search_web", arguments)
                     })
                     .await
@@ -1101,34 +1075,16 @@ impl McpServerHandler for EvaMcpHandler {
                 "eva_send_file" => self.handle_send_file(arguments),
                 "eva_plugins_list" => self.handle_plugins_list(),
                 "eva_plugin_load" => {
-                    let cfg = Arc::clone(&self.cfg);
-                    let db = self.db.clone();
-                    let questions = Arc::clone(&self.questions);
-                    let actor = self.actor.clone();
+                    let h = self.clone();
                     tokio::task::spawn_blocking(move || {
-                        let h = EvaMcpHandler {
-                            cfg,
-                            db,
-                            questions,
-                            actor,
-                        };
                         h.handle_plugin_load(arguments)
                     })
                     .await
                     .map_err(|e| McpServerError::internal(format!("plugin load panicked: {e}")))?
                 }
                 "eva_plugin_call" => {
-                    let cfg = Arc::clone(&self.cfg);
-                    let db = self.db.clone();
-                    let questions = Arc::clone(&self.questions);
-                    let actor = self.actor.clone();
+                    let h = self.clone();
                     tokio::task::spawn_blocking(move || {
-                        let h = EvaMcpHandler {
-                            cfg,
-                            db,
-                            questions,
-                            actor,
-                        };
                         h.handle_plugin_call(arguments)
                     })
                     .await
@@ -1219,6 +1175,7 @@ fn check_owner(cfg: &EvaConfig, headers: &HeaderMap) -> Result<String, Response>
 
 async fn api_mcp_post(
     State(st): State<EvaMcpServerState>,
+    chat_core: Option<axum::Extension<ChatCore>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1249,6 +1206,7 @@ async fn api_mcp_post(
         db: st.db.clone(),
         questions: Arc::clone(&st.questions),
         actor,
+        chat_core: chat_core.is_some(),
     };
     let resp = handle_http_json_with_protocol(&handler, body_str, incoming_proto).await;
     let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::OK);
@@ -1268,7 +1226,7 @@ async fn api_mcp_post(
     }
 }
 
-/// Mount `POST /api/local/mcp`.
+/// The Chat endpoint retains the core tools, with no account discovery or proxy.
 pub fn routes<S: Clone + Send + Sync + 'static>(
     cfg: Arc<EvaConfig>,
     db: EvaDb,
@@ -1276,6 +1234,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
 ) -> Router<S> {
     Router::new()
         .route("/api/local/mcp", post(api_mcp_post))
+        .route("/api/local/mcp/chat", post(api_mcp_post).layer(axum::Extension(ChatCore)))
         .with_state(EvaMcpServerState { cfg, db, questions })
 }
 
@@ -1350,6 +1309,26 @@ mod tests {
                 "eva_plugin_call",
             ] {
                 assert!(names.contains(&expected), "missing MCP tool {expected}");
+            }
+
+            // Chat's injected server keeps the same core tools. Each direct
+            // plugin must go through the separately approved ACP entry.
+            let chat = |method: &str, params: Value| -> Value {
+                ureq::post(&format!("{base_client}/api/local/mcp/chat"))
+                    .send_json(json!({"jsonrpc":"2.0","id":9,"method":method,"params":params}))
+                    .unwrap().into_json().unwrap()
+            };
+            let core = chat("tools/list", json!({}));
+            let core_names: Vec<_> = core["result"]["tools"].as_array().unwrap().iter()
+                .map(|tool| tool["name"].as_str().unwrap()).collect();
+            for name in names {
+                if name.starts_with("eva_plugin") {
+                    assert!(!core_names.contains(&name));
+                    let reply = chat("tools/call", json!({"name":name,"arguments":{}}));
+                    assert_eq!(reply["error"]["code"], -32601);
+                } else {
+                    assert!(core_names.contains(&name));
+                }
             }
 
             // 3. eva_todo_update

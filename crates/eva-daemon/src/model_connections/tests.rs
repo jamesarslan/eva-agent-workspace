@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod api;
 mod cancellation;
 mod portable;
+mod work_plugins;
 
 const A: &str = "first-fixture-value";
 const B: &str = "second-fixture-value";
@@ -88,6 +89,16 @@ impl Provider for Fixture {
             .parse()
             .unwrap());
         }
+        if mode == 11 {
+            let last = &calls.last().unwrap().1["messages"].as_array().unwrap().last().unwrap()["role"];
+            if last == "user" {
+                return Ok(frames(vec![
+                    json!({"role":"assistant","tool_calls":[{"index":0,"id":format!("call_{}",calls.len()),
+                        "type":"function","function":{"name":work_plugins::NAME,"arguments":""}}]}),
+                    json!({"tool_calls":[{"index":0,"function":{"arguments":json!({"namespace":"default"}).to_string()}}]}),
+                ], "tool_calls"));
+            }
+        }
         if calls.len() == 1 && matches!(mode, 5..=7) {
             let (name, args) = if mode == 5 {
                 ("read", json!({"path":"example.txt"}))
@@ -133,6 +144,47 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn native_availability_uses_configured_routes_without_probing_them() {
+    let scratch = Scratch::new();
+    let (mut accounts, fixture) = scratch.accounts(0);
+    for (lanes, chat, work) in [
+        ("", false, false),
+        ("kind='openai'\nenabled=false", false, false),
+        ("kind='openai'\napi_key_env='MISSING_FIXTURE_KEY'", false, false),
+        ("kind='openai'\npurposes=['fast_tool']", true, false),
+        ("kind='openai'\nmodel='test'\nbase_url='http://127.0.0.1:1/v1'", true, true),
+        ("kind='cli'\nbin='fixture-only'", true, true),
+    ] {
+        let mut cfg = if lanes.is_empty() {
+            EvaConfig::default()
+        } else {
+            toml::from_str(&format!("[[lanes]]\nid='example'\n{lanes}")).unwrap()
+        };
+        cfg.resolve_lane_keys_with(|_| None, &MemoryVault::default());
+        Arc::get_mut(&mut accounts).unwrap().cfg = Arc::new(cfg);
+        let view = accounts.report().unwrap();
+        assert_eq!(view["native_default_configured"], chat, "{lanes}");
+        assert_eq!(view["native_work_configured"], work, "{lanes}");
+        assert!(!view.to_string().contains("127.0.0.1:1"));
+    }
+    Arc::get_mut(&mut accounts).unwrap().cfg = Arc::new(EvaConfig::default());
+    for (label, selected) in [("First", false), ("Second", true)] {
+        let rec = crate::local::SharedProviderRecord {
+            account_id: None,
+            id: Uuid::new_v4().simple().to_string(), label: label.to_string(),
+            provider: "openai_compat".to_string(), model: "fixture".to_string(),
+            base_url: "http://127.0.0.1:1/v1".to_string(), vault_slot: String::new(),
+            reasoning_effort: String::new(), created_at: String::new(), keyless: true, enabled: true,
+        };
+        crate::local::save_shared_provider(&accounts.db, "owner", &rec, "", selected, false).unwrap();
+        let view = accounts.report().unwrap();
+        assert_eq!(view["native_work_configured"], selected);
+        assert_eq!(view["native_default_configured"], false);
+    }
+    assert_eq!(fixture.calls(), 0);
 }
 
 #[test]
@@ -581,6 +633,67 @@ api_key_vault="lane:demo"
     assert!(!accounts.report().unwrap()["model_connections"][0]["ready"]
         .as_bool()
         .unwrap());
+}
+
+#[test]
+fn freehand_shared_connection_requires_known_acp_release_without_echoing_input() {
+    assert!(freehand::check_version(&json!("0.1.5")).is_ok());
+    for version in [
+        json!(null),
+        json!("0.1.4"),
+        json!("0.1.5+unverified"),
+        json!({"version":"0.1.5"}),
+    ] {
+        assert_eq!(
+            freehand::check_version(&version).unwrap_err(),
+            "This model connection requires FreeHand 0.1.5 with ACP. No prompt was sent."
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn freehand_unsupported_acp_peer_stops_before_creating_a_conversation() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let scratch = Scratch::new();
+    let (accounts, fixture) = scratch.accounts(0);
+    let connection = accounts.save(accounts.target("Demo", "").unwrap(), A).unwrap();
+    let folder = scratch.0.join("project");
+    fs::create_dir(&folder).unwrap();
+    let bin = scratch.0.join("freehand");
+    fs::write(
+        &bin,
+        r#"#!/bin/sh
+IFS= read -r first || exit 1
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"freehand","version":"unsupported-private-value"}}}'
+if IFS= read -r second; then touch unexpected; fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut manager = WorkSessionManager::new(accounts.cfg.clone(), accounts.db.clone());
+    manager.accounts = accounts;
+    manager.set_test_bin("freehand", bin);
+    eva_worklevel::set(
+        &manager.db.data_dir(),
+        WorkLevel::Turbo,
+        eva_worklevel::SetFrom::Computer,
+    )
+    .unwrap();
+    let request = CreateWorkSessionRequest {
+        cwd: Some(folder.to_string_lossy().into_owned()),
+        harness: Some("freehand".into()),
+        model_connection: Some(connection),
+        trust_mode: Some("experienced_engineer".into()),
+        prompt: Some("Demo".into()),
+        ..Default::default()
+    };
+    let err = Arc::new(manager).create_session("owner", request).await.unwrap_err();
+    assert!(matches!(err, work_sessions::WorkSessionError::Conflict {
+        code: "driver_start_failed", message
+    } if message == "This model connection requires FreeHand 0.1.5 with ACP. No prompt was sent."));
+    assert!(!folder.join("unexpected").exists());
+    assert_eq!(fixture.calls(), 0);
 }
 
 #[test]

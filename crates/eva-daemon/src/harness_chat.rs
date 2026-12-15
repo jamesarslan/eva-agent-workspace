@@ -39,7 +39,6 @@ use crate::config::{expand_tilde, sanitize_key, EvaConfig, PluginSelection};
 use crate::db::{
     ChatMessage, DotProfile, EvaDb, MessageNotice, ToolUsageRecord, MAX_RECORDED_TOOLS,
 };
-use crate::memory::compact_dot_history_lanes;
 use crate::policy::CapabilityLevel;
 use crate::omp_subagent::{self, ToolLanePolicy, SINGLE_LANE_TIMEOUT_SECS};
 use crate::route::{self, BinEnv};
@@ -726,7 +725,7 @@ fn approval_step_key(tool_name: &str, args: &Value) -> String {
     format!("{}:{}", tool_name.trim(), canonical_json_trimmed(args))
 }
 
-fn looks_like_secret_key(key: &str) -> bool {
+pub(crate) fn looks_like_secret_key(key: &str) -> bool {
     let low = key.to_ascii_lowercase();
     low.contains("secret")
         || low.contains("token")
@@ -990,6 +989,8 @@ fn prompt_for_builtin_tool(req: &ApprovalRequest, workspace: &Path) -> ApprovalP
 // ------------------------------------------------------------------------------------------------
 
 mod github;
+mod plugin_consent;
+use plugin_consent::PluginConsent;
 
 /// One added plugin account offered in the model catalogue.
 #[derive(Clone, Debug)]
@@ -998,6 +999,8 @@ pub struct PluginCandidate {
     pub key: String,
     /// Account ID in `eva-plugins`.
     pub account_id: String,
+    /// Owner-side permission snapshot. Never included in the model catalogue.
+    consent: PluginConsent,
     /// Only interactive Eva Native chats use the account's engine selection.
     pub eva_enabled: bool,
     /// Display name of the plugin service (e.g. `"GitHub"`).
@@ -1015,6 +1018,11 @@ pub trait PluginLoader: Send + Sync {
         let mut candidates = self.list_candidates(selection);
         candidates.retain(|candidate| candidate.eva_enabled);
         candidates
+    }
+    fn still_shared(&self, expected: &PluginCandidate) -> bool {
+        self.chat_candidates(&PluginSelection::Accounts(vec![expected.account_id.clone()]))
+            .iter()
+            .any(|c| c.account_id == expected.account_id && c.consent == expected.consent)
     }
     fn build_mcp_config(&self, account_id: &str) -> Result<PluginConfig, eva_plugins::Error>;
     fn account_exists(&self, account_id: &str) -> bool {
@@ -1041,18 +1049,13 @@ impl<V: Vault + Send + Sync> PluginLoader for StorePluginLoader<V> {
         if matches!(selection, PluginSelection::None) {
             return Vec::new();
         }
-        let Ok(accounts) = self.store.list_accounts(None) else {
+        let Ok(accounts) = self.store.account_records() else {
             return Vec::new();
         };
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut out = Vec::new();
         for acct in accounts {
-            let allowed = match selection {
-                PluginSelection::All => true,
-                PluginSelection::Accounts(ids) => ids.iter().any(|id| id == &acct.id),
-                PluginSelection::None => false,
-            };
-            if !allowed {
+            if !selection.allows_account(&acct.id) {
                 continue;
             }
             let Some(entry) = self.store.catalog().get(&acct.service) else {
@@ -1075,6 +1078,7 @@ impl<V: Vault + Send + Sync> PluginLoader for StorePluginLoader<V> {
             };
             out.push(PluginCandidate {
                 key,
+                consent: PluginConsent::account(&acct),
                 account_id: acct.id,
                 eva_enabled: acct.enabled.eva.unwrap_or(true),
                 plugin_name: entry.label.clone(),
@@ -1102,6 +1106,7 @@ impl<V: Vault + Send + Sync> PluginLoader for StorePluginLoader<V> {
 pub struct HarnessTurnExtras {
     pub chat_mode: Option<String>,
     pub questions: Option<Arc<crate::questions_api::QuestionBroker>>,
+    pub(crate) desktop: Option<crate::local::plugin_desktop::chat::Turn>,
 }
 
 /// Loader combining `eva-plugins` accounts with enabled custom MCP servers (`custom-mcp-servers.json`).
@@ -1129,14 +1134,7 @@ impl<V: Vault + Send + Sync> PluginLoader for CompositePluginLoader<V> {
         }
         let mut used_keys: BTreeSet<String> = out.iter().map(|c| c.key.clone()).collect();
         for srv in self.custom_servers() {
-            let allowed = match selection {
-                PluginSelection::All => true,
-                PluginSelection::Accounts(ids) => {
-                    ids.iter().any(|id| id == &srv.id || id == &format!("custom:{}", srv.id))
-                }
-                PluginSelection::None => false,
-            };
-            if !allowed {
+            if !selection.allows_custom(&srv.id) {
                 continue;
             }
             let base_key = if used_keys.contains(&srv.id) {
@@ -1152,6 +1150,7 @@ impl<V: Vault + Send + Sync> PluginLoader for CompositePluginLoader<V> {
             };
             out.push(PluginCandidate {
                 key: base_key.clone(),
+                consent: PluginConsent::custom(&srv),
                 account_id: format!("custom:{}", srv.id),
                 eva_enabled: true,
                 plugin_name: srv.name.clone(),
@@ -1374,6 +1373,15 @@ impl PluginSession {
         }
     }
 
+    fn check_consent(&self, account: &PluginCandidate) -> Result<(), String> {
+        if matches!(self.approval, PluginApprovalMode::Interactive(_))
+            && !self.loader.still_shared(account)
+        {
+            return Err("Plugin access changed. Review the account in Plugins and try again.".into());
+        }
+        Ok(())
+    }
+
     fn load_plugin(&self, key: &str) -> Result<Vec<McpToolDef>, String> {
         let norm = key.trim();
         let Some(cand) = self
@@ -1384,6 +1392,7 @@ impl PluginSession {
             return Err(format!("No plugin named '{norm}' is available."));
         };
 
+        self.check_consent(cand)?;
         if let Ok(guard) = self.loaded.lock() {
             if let Some(existing) = guard.get(&cand.key) {
                 return Ok(existing.defs.clone());
@@ -1403,6 +1412,7 @@ impl PluginSession {
             .loader
             .build_mcp_config(&cand.account_id)
             .map_err(|err| unavailable(&plain_plugin_error_reason(&err)))?;
+        self.check_consent(cand)?;
         let client = Arc::new(
             McpClient::connect(&config).map_err(|err| unavailable(&err.to_string()))?,
         );
@@ -1438,6 +1448,9 @@ impl PluginSession {
     ) -> ToolOutput {
         let norm_key = plugin_key.trim();
         let norm_tool = tool_name.trim();
+        let Some(account) = self.candidates.iter().find(|c| c.key.eq_ignore_ascii_case(norm_key)) else {
+            return ToolOutput::err(format!("No plugin named '{norm_key}' is available."));
+        };
         let topic = self.github_for(norm_key);
         let needs_load = self
             .loaded
@@ -1521,19 +1534,20 @@ impl PluginSession {
                         ));
                     }
                     if !allowed_turn {
+                        if let Err(message) = self.check_consent(account) {
+                            return ToolOutput::err(message);
+                        }
+                        let consent = &account.consent;
+                        let owner_label = consent.display_name(&approval_ctx.db, &plugin_name);
                         let title = format!("Use {plugin_name}: {tool_title}");
                         let args_body = format_args_body(&arguments);
-                        let detail = format!("{plugin_name}: {tool_title}\n{args_body}");
+                        let detail = format!("{owner_label}: {tool_title}\n{args_body}");
                         let body = format!(
-                            "Plugin: {plugin_name}\nTool: {tool_title}\nArguments:\n{args_body}"
+                            "Plugin: {owner_label}\nTool: {tool_title}\nArguments:\n{args_body}"
                         );
                         let tool_id = format!("{norm_key}__{norm_tool}");
-                        let session_allow = session_allow_for_plugin_tool(
-                            &loaded_key,
-                            &plugin_name,
-                            norm_tool,
-                            &tool_title,
-                        );
+                        let session_allow = consent.allow(&owner_label, norm_tool, &tool_title);
+                        let allow_key = session_allow.as_ref().map(|(key, _)| key.clone());
                         let prompt = ApprovalPrompt {
                             tool: tool_id.clone(),
                             event_tool_name: "use_plugin_tool".to_string(),
@@ -1543,7 +1557,8 @@ impl PluginSession {
                             body,
                             detail,
                             fingerprint: format!(
-                                "plugin:{norm_key}:{norm_tool}:{}",
+                                "plugin:{}:{norm_tool}:{}",
+                                consent.scope,
                                 canonical_json(&arguments)
                             ),
                             step_key: approval_step_key(&tool_id, &arguments),
@@ -1551,11 +1566,14 @@ impl PluginSession {
                         };
                         match approval_ctx.ask(prompt) {
                             ApprovalDecision::Allow => {
-                                if let Ok(mut s) = self.approved_this_turn.lock() {
-                                    s.insert((
-                                        loaded_key.to_ascii_lowercase(),
-                                        norm_tool.to_string(),
-                                    ));
+                                // A chat grant is revocable even during this turn.
+                                // Only carry forward a one-turn approval here.
+                                if !allow_key.is_some_and(|key| approval_ctx.db.has_chat_session_allow(
+                                    &approval_ctx.dot_id, &approval_ctx.thread_id, &key,
+                                )) {
+                                    if let Ok(mut s) = self.approved_this_turn.lock() {
+                                        s.insert((loaded_key.to_ascii_lowercase(), norm_tool.to_string()));
+                                    }
                                 }
                             }
                             ApprovalDecision::Deny(reason) => {
@@ -1583,6 +1601,11 @@ impl PluginSession {
             }
         }
 
+        // The account may have changed while the model was thinking or the
+        // owner was reviewing an approval. Never dispatch on the old client.
+        if let Err(message) = self.check_consent(account) {
+            return ToolOutput::err(message);
+        }
         let timeout = client.call_timeout().min(ctx.command_timeout);
         let page = arguments["page"].as_u64().unwrap_or(1);
         match client.call_tool(&def.name, arguments, Some(timeout), Some(ctx.cancel)) {
@@ -3346,8 +3369,17 @@ pub(crate) fn build_available_agents_prompt_block(cfg: &EvaConfig, bin_env: &Bin
     if crate::freehand_chat::resolve_cli_bin(bin_env, "agy").is_some() {
         lines.push("- Antigravity (installed; chat/plan/runs; wb profile: agy-cli)".to_string());
     }
-    if crate::freehand_chat::resolve_cli_bin(bin_env, "pi").is_some() {
-        lines.push("- Pi CLI (installed; Workbench runs; wb profile: pi)".to_string());
+    if let Some(pi) = crate::freehand_chat::resolve_cli_bin(bin_env, "pi") {
+        let detail = if crate::model_connections::pi::checked_bin(bin_env, Some(pi)).is_ok() {
+            if cfg!(unix) {
+                "Chat with a selected API connection or a private Pi sign-in, and separate Workbench runs"
+            } else {
+                "Chat with a selected API connection and Workbench runs"
+            }
+        } else {
+            "Workbench runs only"
+        };
+        lines.push(format!("- Pi CLI ({detail}, wb profile pi)"));
     }
 
     let local_models: Vec<String> = cfg
@@ -3427,8 +3459,15 @@ fn open_or_replay_session(
 ) -> Result<Session, String> {
     let file_path = sessions_dir.join(format!("{session_id}.jsonl"));
     if file_path.exists() {
-        return Session::load(sessions_dir, session_id)
-            .map_err(|e| format!("Could not load harness session: {e}"));
+        let mut session = Session::load(sessions_dir, session_id)
+            .map_err(|e| format!("Could not load harness session: {e}"))?;
+        // A late save from an old turn must not restore tools or a summary
+        // from the folder this chat left. Refresh notes even in the same folder.
+        if session.workspace().is_some_and(|path| Path::new(path) != workspace_path) {
+            return Err("The saved session belongs to another folder. Start a new chat in this project.".into());
+        }
+        session.refresh_system_prompt(sys_prompt);
+        return Ok(session);
     }
 
     let mut session = Session::create_with_metadata(
@@ -3601,6 +3640,9 @@ fn fallback_or_fail(
     if cancel.load(Ordering::Relaxed) {
         return Err(STOPPED_ERR.into());
     }
+    if let Some(bridge) = db.chat_bridge() {
+        return Err(bridge.reason().unwrap_or("The selected API connection could not answer. Check it in Models. No other account was tried.").into());
+    }
     if !cfg.chat.fallback_to_classic {
         db.append_audit(
             actor,
@@ -3723,9 +3765,14 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     // A chat in a project works in the project's folder. When that folder is gone the turn stops
     // here with a plain sentence instead of working in another folder.
     let project = crate::projects::project_for_turn(db, thread_id)?;
+    let desktop = extras.desktop.is_some();
+    if desktop && (dot_id != "eva" || extras.chat_mode.as_deref() != Some("chat")
+        || db.chat_bridge().is_none() || project.as_ref().is_some_and(|p| p.sandbox_enabled))
+    {
+        return Err("Choose Eva Native in Chat and review the desktop request again.".into());
+    }
 
-    let mut lanes = crate::local::shared_provider_lanes(db);
-    lanes.extend(cfg.ready_lanes());
+    let lanes = crate::local::native_lanes(cfg, db);
     let purpose = purpose_for_dot(dot_id);
     let has_harness_lane = lanes.iter().any(|l| {
         l.enabled
@@ -3792,7 +3839,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         .as_deref()
         .and_then(crate::config::normalize_chat_mode)
         .unwrap_or("chat");
-    if active_mode == "plan" {
+    if active_mode == "plan" || desktop {
         role = ToolRole::ReadOnly;
     }
 
@@ -3830,8 +3877,8 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
             );
         }
     };
-    let core_memory_yaml = db.render_core_memory_yaml();
-    let recalled = db.search_archive(user_text, 3).unwrap_or_default();
+    let core_memory_yaml = db.chat_core_context(cfg, actor, thread_id, user_text);
+    let recalled = db.chat_archive(dot_id, thread_id, user_text);
     let recall_block = if recalled.is_empty() {
         String::new()
     } else {
@@ -3881,8 +3928,8 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         #[cfg(test)]
         tg_override: None,
     };
-    let plugin_selection = cfg.plugins_for_agent(dot_id, cap);
-    let plugin_session: Option<Arc<PluginSession>> = plugin_loader.and_then(|loader| {
+    let plugin_selection = cfg.plugins_for_agent(dot_id, cap).within(db.chat_plugins());
+    let plugin_session: Option<Arc<PluginSession>> = plugin_loader.filter(|_| !desktop).and_then(|loader| {
         let candidates = loader.chat_candidates(&plugin_selection);
         if candidates.is_empty() {
             None
@@ -3912,7 +3959,11 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         .unwrap_or_default();
     let available_agents_block = build_available_agents_prompt_block(cfg, bin_env);
     let specialist_block = specialist_prompt_block(dot_id);
-    let mode_block = interactive_mode_prompt_block(active_mode);
+    let mode_block = if desktop {
+        "For this message, only propose one action via request_desktop_action. Use the exact app the person named. If unclear, ask in plain text. Never use files or other tools to infer or perform desktop actions. Report only the observed result."
+    } else {
+        interactive_mode_prompt_block(active_mode)
+    };
     let sys_prompt = format!(
         "You are {} ({}). Capability: {}.\n{}\n{}\n{}{}\n\n{}{}{}{}{}{}{}{}",
         dot.name,
@@ -3973,10 +4024,8 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         .map(|d| expand_tilde(d))
         .collect();
 
-    let secret_hook: Arc<dyn eva_harness::ToolSecretHook> = Arc::new(crate::secrets::DaemonToolSecretHook {
-        vault: Arc::clone(&db.secrets_vault),
-        db: db.clone(),
-    });
+    let secret_hook: Arc<dyn eva_harness::ToolSecretHook> =
+        Arc::new(crate::secrets::DaemonToolSecretHook::new(db, user_text));
     let harness_config = HarnessConfig {
         system_prompt: Some(sys_prompt),
         skill_dirs,
@@ -4028,6 +4077,9 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         Arc::clone(&delivered_artifacts),
         bin_env,
     ));
+    if let Some(turn) = extras.desktop {
+        extra_tools = vec![turn.tool(db, user_text, cancel_arc.clone(), lane_read_only.clone())?];
+    }
     let extra_skills = kit_skills_for_agent(cfg, dot_id, cap, &ws_path);
 
     let request = TurnRequest {
@@ -4486,17 +4538,6 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         ),
     );
 
-    // Automatic background post-turn telegraphic compaction every 10 messages.
-    let total_msgs = db.count_messages_for_dot(dot_id);
-    if total_msgs > 0 && total_msgs % 10 == 0 {
-        let m_lanes = cfg.ready_lanes();
-        let m_db = db.clone();
-        let m_dot = dot_id.to_string();
-        std::thread::spawn(move || {
-            let _ = compact_dot_history_lanes(&m_lanes, &m_db, &m_dot);
-        });
-    }
-
     Ok((saved, false))
 }
 
@@ -4755,10 +4796,9 @@ pub(crate) fn run_routine_harness_turn_with_env(
         .map(|d| expand_tilde(d))
         .collect();
 
-    let secret_hook: Arc<dyn eva_harness::ToolSecretHook> = Arc::new(crate::secrets::DaemonToolSecretHook {
-        vault: Arc::clone(&db.secrets_vault),
-        db: db.clone(),
-    });
+    // Background routines never inherit locks from an interactive session.
+    let secret_hook: Arc<dyn eva_harness::ToolSecretHook> =
+        Arc::new(crate::secrets::DaemonToolSecretHook::new(db, ""));
     let harness_config = HarnessConfig {
         system_prompt: Some(sys_prompt),
         max_steps: max_steps.max(1),
@@ -4767,8 +4807,7 @@ pub(crate) fn run_routine_harness_turn_with_env(
         ..HarnessConfig::default()
     };
 
-    let mut lanes = crate::local::shared_provider_lanes(db);
-    lanes.extend(cfg.ready_lanes());
+    let lanes = crate::local::native_lanes(cfg, db);
     let purpose = purpose_for_dot(dot_id);
 
     let mut extra_tools: Vec<Box<dyn Tool>> = if cfg.web.enabled {
@@ -4988,6 +5027,48 @@ mod tests {
     use super::*;
 
     mod github_discovery;
+    mod native_plugin_approval;
+
+    #[test]
+    fn resumed_native_chat_refreshes_notes_without_rewriting_history_or_summary() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        let folder = home.path().join("design");
+        std::fs::create_dir(&folder).unwrap();
+        let db = EvaDb::open(home.path().join("eva.db")).unwrap();
+        let scope = db.bind_memory_scope(folder.to_str(), None, true, true).unwrap();
+        assert!(db.remember_marked_line(Some(&folder), "Decision: JadeMarker").unwrap());
+        let prompt = db.render_scoped_memory_context(Some(&folder)).unwrap();
+        let id = "chat_after_7";
+        let mut session = Session::create_with_metadata(&dir, id, folder.to_string_lossy(), "harness").unwrap();
+        session.append_message(Message::system(prompt)).unwrap();
+        session.append_message(Message::user("Start")).unwrap();
+        session.append_message(Message::assistant("First reply", None, vec![])).unwrap();
+        session.append_summary(3, "Previous plan").unwrap();
+        session.append_message(Message::user("Latest turn")).unwrap();
+        let path = session.path().to_owned();
+        drop(session);
+        let saved = std::fs::read(path.as_path()).unwrap();
+
+        db.bind_memory_scope(folder.to_str(), None, false, false).unwrap();
+        assert!(db.render_scoped_memory_context(Some(&folder)).is_none());
+        let after = open_or_replay_session(&dir, id, &folder, "Current instructions", &[]).unwrap();
+        let view = eva_harness::context::build_model_view(after.messages(), after.latest_summary(), None);
+        assert_eq!(view[0], Message::system("Current instructions"));
+        assert_eq!(view[1], Message::user("Start"));
+        assert_eq!(view[3], Message::user("Latest turn"));
+        assert!(serde_json::to_string(&view[2]).unwrap().contains("Previous plan"));
+        db.bind_memory_scope(folder.to_str(), None, true, true).unwrap();
+        let entry = db.recall_scoped_memories(Some(&scope.id), None, None, 1).unwrap().remove(0);
+        db.delete_scoped_memory(&entry.id).unwrap();
+        assert!(db.remember_marked_line(Some(&folder), "Decision: TealMarker").unwrap());
+        let prompt = db.render_scoped_memory_context(Some(&folder)).unwrap();
+        let latest = open_or_replay_session(&dir, id, &folder, &prompt, &[]).unwrap();
+        assert_eq!(latest.messages()[0], Message::system(prompt));
+        assert_eq!(after.messages()[0], Message::system("Current instructions"));
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert!(open_or_replay_session(&dir, id, home.path(), "Other folder", &[]).is_err());
+    }
 
     #[test]
     fn work_level_caps_chat_approval_policy() {
@@ -5503,7 +5584,7 @@ mod tests {
         // Verify DB & audit side effects.
         assert!(db.render_core_memory_yaml().contains("tz"));
         let audit = db.list_audit(20).unwrap();
-        assert!(audit.iter().any(|a| a.action == "memory_delta_patch" && a.detail == "tz=UTC"));
+        assert!(audit.iter().any(|a| a.action == "memory_delta_patch" && a.detail == "Saved a core note"));
         assert!(audit.iter().any(|a| a.action == "eva_save_space" && a.detail == "Notes/Plan"));
         assert!(audit.iter().any(|a| a.action == "eva_queue_draft" && a.detail.starts_with("Update ")));
         assert!(audit.iter().any(|a| a.action == "eva_delegate_forge"));
@@ -5928,6 +6009,7 @@ mod tests {
         l
     }
 
+    #[cfg(unix)]
     fn make_cli_lane_cfg(id: &str, label: &str, bin: &Path) -> crate::config::LaneConfig {
         let mut l = make_disabled_openai_lane();
         l.id = id.into();
@@ -6719,6 +6801,7 @@ mod tests {
     }
 
     /// A write-capable agent writes without asking from Balanced up; at Safe every change asks first.
+    #[cfg(unix)]
     fn at_balanced(db: &EvaDb) {
         eva_worklevel::set(&db.data_dir(), eva_worklevel::WorkLevel::Balanced, eva_worklevel::SetFrom::Computer).unwrap();
     }
@@ -6903,6 +6986,7 @@ mod tests {
     }
 
     /// `(--repo, --profile)` of each run the fake wb of [`wb_that_logs_runs`] started.
+    #[cfg(unix)]
     fn runs_in(log: &Path) -> Vec<(String, String)> {
         let value = |words: &[&str], flag: &str| {
             words.iter().position(|w| *w == flag).and_then(|i| words.get(i + 1)).map(|s| s.to_string()).unwrap_or_default()
@@ -6972,6 +7056,7 @@ mod tests {
     }
 
     /// Serves the approval routes on a loopback port for a test; returns the base URL.
+    #[cfg(unix)]
     fn serve_approval_routes(cfg: &EvaConfig, db: &EvaDb, env: Option<BinEnv>) -> (tokio::runtime::Runtime, String) {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
@@ -6982,6 +7067,7 @@ mod tests {
     }
 
     /// `POST /api/approvals/{id}/decide` with `body`: (status, answer).
+    #[cfg(unix)]
     fn post_decide(base: &str, id: &str, body: Value) -> (u16, Value) {
         match ureq::post(&format!("{base}/api/approvals/{id}/decide")).send_json(body) {
             Ok(r) => (r.status(), r.into_json().unwrap_or(Value::Null)),
@@ -6990,6 +7076,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn pending_harness_card(db: &EvaDb) -> crate::db::ApprovalCard {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -7253,10 +7340,12 @@ mod tests {
     // ---- check_runs and send_file ------------------------------------------------------------
 
     /// One request the fake Bot API received: method, Content-Type, raw body.
+    #[cfg(unix)]
     type UploadCall = (String, String, Vec<u8>);
 
     /// A fake Bot API that keeps raw bodies (uploads are multipart). `sendMessage` answers with a
     /// message id; a method listed in `fail` answers HTTP 400 with a `description`.
+    #[cfg(unix)]
     fn spawn_upload_telegram(fail: &'static [&'static str]) -> (String, Arc<Mutex<Vec<UploadCall>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7320,6 +7409,7 @@ mod tests {
     }
 
     /// The parts of a multipart body: (name, filename, content type, bytes).
+    #[cfg(unix)]
     fn multipart_parts(content_type: &str, body: &[u8]) -> Vec<(String, Option<String>, Option<String>, Vec<u8>)> {
         let boundary = content_type.split("boundary=").nth(1).expect("boundary").trim().to_string();
         let delim = format!("--{boundary}").into_bytes();
@@ -7346,8 +7436,10 @@ mod tests {
         parts
     }
 
+    #[cfg(unix)]
     const SEND_TOKEN: &str = "123456:TEST-ONLY-token-never-shown";
 
+    #[cfg(unix)]
     struct SendFixture {
         dir: PathBuf,
         ws: PathBuf,
@@ -7360,12 +7452,14 @@ mod tests {
         status_log: PathBuf,
     }
 
+    #[cfg(unix)]
     impl Drop for SendFixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
+    #[cfg(unix)]
     const LAMP_TASK: &str = "Make a 3D model of a desk lamp and export it\nKeep it simple.";
 
     #[cfg(unix)]
@@ -7396,6 +7490,7 @@ mod tests {
         SendFixture { dir, ws, repo, db, cfg, tg, calls, status_file, status_log }
     }
 
+    #[cfg(unix)]
     impl SendFixture {
         fn set_instances(&self, instances: Vec<Value>) {
             std::fs::write(&self.status_file, json!({ "instances": instances }).to_string()).unwrap();
@@ -7481,11 +7576,13 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn set_mtime(p: &Path, epoch: f64) {
         let f = std::fs::File::options().write(true).open(p).unwrap();
         f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs_f64(epoch)).unwrap();
     }
 
+    #[cfg(unix)]
     fn put(p: &Path, data: &[u8], epoch: f64) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, data).unwrap();
@@ -7493,6 +7590,7 @@ mod tests {
     }
 
     /// A wb instance as `wb status --json` gives it: times as epoch-second strings, `repo` a name.
+    #[cfg(unix)]
     fn wb_instance(id: &str, pid: i64, started: f64, updated: f64, status: &str, stage_label: &str) -> Value {
         json!({
             "instance_id": id,
@@ -7773,6 +7871,7 @@ mod tests {
             HarnessTurnExtras {
                 chat_mode: None, // default "chat" mode
                 questions: Some(broker),
+                desktop: None,
             },
         )
         .unwrap();
@@ -7889,6 +7988,7 @@ mod tests {
             HarnessTurnExtras {
                 chat_mode: Some("freeform".to_string()),
                 questions: Some(broker),
+                desktop: None,
             },
         )
         .unwrap();

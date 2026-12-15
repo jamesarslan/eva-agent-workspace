@@ -4,7 +4,7 @@ import { el, runPaused, runQueued, runStateLabel } from "./dom.js";
 
 const preferences = {
   outside: ["Discover agents started outside Eva", true],
-  floor: ["Show the animated factory floor", true],
+  floor: ["Show the session overview in Watch", true],
 };
 
 export function preference(key) {
@@ -33,18 +33,83 @@ export function watchSettings() {
 }
 
 export function inside(path, folder) {
-  if (!path || !folder || /(?:^|\/)\.\.?(?:\/|$)/.test(path)) return false;
+  if (typeof path !== "string" || typeof folder !== "string" || !path || !folder) return false;
+  // Accept Windows drive and UNC paths. A backslash is a legal filename
+  // character on Unix, so keep Unix project boundaries unchanged.
+  if (/^(?:[a-z]:[\\/]|\\\\)/i.test(folder)) {
+    path = path.replaceAll("\\", "/");
+    folder = folder.replaceAll("\\", "/");
+  }
+  if (/(?:^|\/)\.\.?(?:\/|$)/.test(path)) return false;
   const root = folder.replace(/\/+$/, "");
   return path === folder || path === root || path.startsWith(root + "/");
 }
 
 function stateOf(status) {
-  if (status === "queued" || status === "paused") return status;
+  if (["queued", "paused", "interrupted"].includes(status)) return status;
   if (["running", "starting"].includes(status)) return "active";
   if (["needs_you", "waiting", "blocked"].includes(status)) return "waiting";
   if (["ended", "done", "completed"].includes(status)) return "done";
   if (status === "failed") return "failed";
   return "idle";
+}
+
+// Never infer ownership from a title, a basename or a historical process id.
+// A measured zero is different from an unavailable counter.
+function processReadings(project, external) {
+  const index = new Map();
+  const time = Date.parse(external.sampled_at);
+  if (external.project !== project.id || external.folder !== project.folder ||
+    external.supported !== true || !Number.isFinite(time) || !Array.isArray(external.resources)) return index;
+  const direct = external.work_process_only === true;
+  const platform = direct ? "windows" : external.platform;
+  function counters({ cpu_percent: cpu, rss_bytes: memory, gpu_percent: gpu }) {
+    return {
+      cpu: Number.isFinite(cpu) && cpu >= 0 ? cpu : null,
+      memory: Number.isSafeInteger(memory) && memory >= 0 ? memory : null,
+      gpu: !direct && platform !== "macos" && Number.isFinite(gpu) && gpu >= 0 && gpu <= 100 ? gpu : null,
+    };
+  }
+  for (const sample of external.resources) {
+    if (!sample || !["Work", "Outside"].includes(sample.source) ||
+      typeof sample.session_id !== "string" || !sample.session_id ||
+      !Number.isSafeInteger(sample.pid) || sample.pid < 1 ||
+      !Number.isSafeInteger(sample.processes) || sample.processes < 1) continue;
+    if (direct && (sample.source !== "Work" || sample.processes !== 1 ||
+      typeof sample.direct_instance !== "string" || !sample.direct_instance)) continue;
+    const key = sample.source + ":" + sample.session_id;
+    index.set(key, index.has(key) ? null : {
+      time, platform, pid: sample.pid, processes: sample.processes,
+      directInstance: direct ? sample.direct_instance : null,
+      workInstance: !direct && typeof sample.work_instance === "string" ? sample.work_instance : null,
+      ...counters(sample),
+      children: !direct && sample.processes > 1 && sample.children ? counters(sample.children) : null,
+    });
+  }
+  return index;
+}
+
+export function readingText(key, value) {
+  if (!Number.isFinite(value)) return "—";
+  if (key !== "memory") return value > 0 && value < 0.1 ? "<0.1%" : Number(value.toFixed(1)) + "%";
+  if (value >= 1024 ** 3) return (value / 1024 ** 3).toFixed(2) + " GiB";
+  if (value >= 1024 ** 2) return Number((value / 1024 ** 2).toFixed(1)) + " MiB";
+  return value > 0 && value < 1024 ? "<1 KiB" : Math.round(value / 1024) + " KiB";
+}
+
+// OMP can emit an all-zero object when a provider omits accounting.
+// Events are a tail of the transcript, so never sum them into a bill.
+export function lastOmpUsage(events) {
+  const last = events.findLast(e => e.kind === "turn_end" && e.payload?.status === "turn_end");
+  const usage = last?.payload?.usage;
+  const count = usage?.totalTokens;
+  const cost = usage?.cost?.total;
+  const tokens = Number.isSafeInteger(count) && count > 0
+    ? count.toLocaleString() + (count === 1 ? " token" : " tokens") : "";
+  const estimate = !Number.isFinite(cost) || cost <= 0 ? "" :
+    cost < 0.0001 ? "under $0.0001" : "$" + Number(cost.toFixed(4));
+  if (!tokens && !estimate) return "Cost unavailable";
+  return ["Last OMP step", tokens, estimate ? "Est. " + estimate : "Cost unavailable"].filter(Boolean).join(" · ");
 }
 
 function entry(source, data, status, stage) {
@@ -60,23 +125,69 @@ export function belongsToProject(path, project, projects) {
     inside(p.folder, project.folder) && inside(path, p.folder));
 }
 
+// A direct link identifies one local Work session, even when several agents
+// share the same folder and task title. Never use a basename to resolve it.
+export function projectForSession(id, sessions, projects) {
+  if (!id) return null;
+  const matches = sessions.filter(s => s.id === id);
+  if (matches.length !== 1 || matches[0].machine) return null;
+  const session = matches[0];
+  const owners = projects.filter(p => !p.machine && p.folder && (session.project_id
+    ? p.id === session.project_id : belongsToProject(session.cwd, p, projects)));
+  const owner = owners[0];
+  return owners.length === 1 && owner.shown !== false && owner.folder_exists !== false ? owner : null;
+}
+
+// Factories and projects have separate names. Only an exact, unambiguous
+// local folder can connect them. A parent project may own unrelated files.
+export function projectForFactory(folder, projects, expectedId) {
+  if (typeof folder !== "string" || !/^(?:\/|[a-z]:[\\/]|\\\\)/i.test(folder)) return;
+  const found = projects.filter(p => !p.machine && inside(p.folder, folder) && inside(folder, p.folder));
+  const project = found.length === 1 && found[0];
+  if (!project?.id || project.shown === false || project.folder_exists === false ||
+      (expectedId && project.id !== expectedId)) return;
+  return project;
+}
+
 export function projectRows(project, projects, hub, runs, external, history) {
   const rows = [];
+  const workTitles = new Map();
+  const samples = processReadings(project, external);
   const belongs = path => belongsToProject(path, project, projects);
+  const sessionCounts = new Map();
+  for (const { id } of hub.sessions || []) sessionCounts.set(id, (sessionCounts.get(id) || 0) + 1);
   for (const session of hub.sessions || []) {
+    if (session.machine || !session.id || sessionCounts.get(session.id) !== 1) continue;
     if (session.project_id ? session.project_id !== project.id : !belongs(session.cwd)) continue;
     const pending = session.pending_questions_count || session.pending_approvals_count;
     const status = pending ? "needs_you" : session.status;
-    rows.push(entry("Work", session, status, pending ? "Needs input" : status?.replaceAll("_", " ")));
+    const row = entry("Work", session, status, pending ? "Needs input" : status?.replaceAll("_", " "));
+    row.checkedAt = hub.checked_at;
+    const same = workTitles.get(row.label);
+    if (same) same.duplicateTitle = row.duplicateTitle = true;
+    else workTitles.set(row.label, row);
+    if (session.live === true && ["active", "waiting", "idle"].includes(row.state)) {
+      row.reading = samples.get(row.id);
+      row.directOnly = external.work_process_only === true;
+      const progress = hub.progress?.[session.id];
+      if (row.state !== "idle" && Number.isSafeInteger(progress?.total) && progress.total > 0 &&
+          Number.isSafeInteger(progress.done) && progress.done >= 0 && progress.done <= progress.total) {
+        row.progress = progress;
+      }
+    }
+    rows.push(row);
   }
   for (const proc of external.sessions || []) {
     if (!belongs(proc.cwd)) continue;
     const row = entry("Outside", proc, "running", proc.pane ? "tmux " + proc.pane : "Process only");
+    const sample = samples.get(row.id);
+    if (sample?.pid === proc.pid) row.reading = sample;
     const rel = proc.cwd?.slice(external.folder?.length || project.folder.length).replace(/^\/+/, "");
     row.label = (rel || project.name) + " · " + proc.pid;
     rows.push(row);
   }
   for (const run of runs.runs || []) {
+    if (run.machine) continue;
     // Older runs sometimes only record a basename. Require a unique registration.
     const short = !run.repo?.includes("/") && projects.filter(p =>
       p.folder?.replace(/\/+$/, "").split("/").pop() === run.repo);
@@ -91,6 +202,7 @@ export function projectRows(project, projects, hub, runs, external, history) {
   if (!belongs(history.folder)) return rows;
   for (const file of history.sessions || []) {
     const row = entry("Saved", file, "idle", file.when || "History");
+    row.state = "saved";
     row.cwd = history.folder;
     rows.push(row);
   }
@@ -136,7 +248,7 @@ export function workLines(events) {
   return lines.filter(line => line.text).slice(-12);
 }
 
-// This example has no tool, terminal, or API handle. Each desk can be stopped,
+// This example has no tool, terminal, or API handle. Each task can be stopped,
 // steered and advanced independently, including the review checkpoint.
 const sample = [
   ["Fix date filter", "OMP", "A date disappears after a refresh.", "Found a timezone conversion before saving.", "Keep the local date in the filter.", "Midnight and daylight saving tests passed."],

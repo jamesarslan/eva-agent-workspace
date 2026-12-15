@@ -8,6 +8,50 @@ use eva_web::preview::{PreviewScenario, PreviewServer};
 use std::time::Instant;
 
 #[test]
+fn appearance_palettes_preserve_device_mode_contrast_and_browser_preferences() {
+    let Some(browser) = find_headless_browser() else {
+        eprintln!("Skipping palette checks. No headless browser installed.");
+        return;
+    };
+    let deadline = Instant::now() + HEADLESS_TEST_TIMEOUT;
+    let mut session = CdpSession::launch(browser, deadline).expect("launch isolated browser");
+    for (width, height, dark) in [(1360, 860, false), (390, 844, true), (320, 640, false)] {
+        let handle = PreviewServer::bind("127.0.0.1:0").unwrap().spawn();
+        let addr = handle.addr();
+        wait_for_http_ready(addr, "/", DEFAULT_SERVER_READY_TIMEOUT).expect("preview ready");
+        let url = format!("http://{addr}/#/settings");
+        session
+            .open_and_wait(
+                &url,
+                width,
+                height,
+                dark,
+                "!!document.querySelector('#settings-palette-classic')",
+                "appearance settings",
+                DEFAULT_STATE_WAIT_TIMEOUT,
+            )
+            .unwrap();
+        let result = session
+            .eval_promise(include_str!("fixtures/settings-palettes.js"), deadline, "color palettes")
+            .unwrap();
+        assert_eq!(result, serde_json::json!([]), "palettes at {width}x{height}");
+
+        // A fresh document on the same origin keeps the last successful choice.
+        session.navigate_and_wait_dom_ready("about:blank", deadline, "leave Eva").unwrap();
+        session.navigate_and_wait_dom_ready(&url, deadline, "return to Eva").unwrap();
+        let restored = session
+            .eval_promise(
+                "[document.documentElement.dataset.palette, document.documentElement.dataset.themeChoice]",
+                deadline,
+                "restored appearance",
+            )
+            .unwrap();
+        handle.stop();
+        assert_eq!(restored, serde_json::json!(["ocean", "system"]));
+    }
+}
+
+#[test]
 fn a_delayed_setup_check_preserves_chat_input_and_local_previews() {
     let Some(browser) = find_headless_browser() else {
         eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
@@ -42,6 +86,48 @@ fn a_delayed_setup_check_preserves_chat_input_and_local_previews() {
             .expect("evaluate first-run check");
         handle.stop();
         assert_eq!(result, serde_json::json!("ok"), "first visit with {action}");
+    }
+}
+
+#[test]
+fn settings_hub_keeps_chat_defaults_explicit_at_every_width() {
+    let Some(browser) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let deadline = Instant::now() + HEADLESS_TEST_TIMEOUT;
+    let mut session = CdpSession::launch(browser, deadline).expect("launch isolated browser");
+    for (width, height, dark) in [(1360, 860, false), (390, 844, true), (320, 640, false)] {
+        let handle =
+            PreviewServer::bind_with_scenario("127.0.0.1:0", PreviewScenario::NothingSetUp)
+                .expect("bind loopback preview")
+                .spawn();
+        let addr = handle.addr();
+        wait_for_http_ready(addr, "/", DEFAULT_SERVER_READY_TIMEOUT).expect("preview ready");
+        session
+            .open_and_wait(
+                &format!("http://{addr}/#/first-steps"),
+                width,
+                height,
+                dark,
+                "!!document.querySelector('#first-steps-ask-btn:disabled')",
+                "first steps without a model",
+                DEFAULT_STATE_WAIT_TIMEOUT,
+            )
+            .expect("open first steps");
+        let issues = session
+            .eval_promise(
+                include_str!("fixtures/settings-hub.js"),
+                deadline,
+                "settings navigation and explicit Chat defaults",
+            )
+            .expect("evaluate settings navigation");
+        handle.stop();
+        assert_eq!(
+            issues,
+            serde_json::json!([]),
+            "settings at {width}x{height}"
+        );
     }
 }
 

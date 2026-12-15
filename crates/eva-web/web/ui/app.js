@@ -20,7 +20,11 @@ import {
   fetchCustomRoutineRuns,
   fetchCustomRoutines,
   fetchHealth,
+  trialFileId,
+  trialFileToken,
+  trialPage,
   fetchLocalDoctor,
+  runOfflineChecks,
   fetchLocalHardware,
   fetchLocalKits,
   fetchLocalLanes,
@@ -52,7 +56,7 @@ import {
   patchThread,
   removeLocalPack,
   runCustomRoutine,
-  saveLocalPluginTools,
+  saveLocalPluginTools, savePluginSharing,
   setToken,
   startLocalPackSetup,
   stopChat,
@@ -101,6 +105,8 @@ import {
   updatePluginAccount,
   deletePluginAccount,
   testPluginAccount,
+  installPluginAdapter,
+  selectPluginBrowser,
   fetchHarnessSettings,
   saveHarnessSettings,
   installFreehandBatteries,
@@ -139,16 +145,23 @@ import {
   quickRunFolderChoices,
   quickRunProfileChoices,
   quickRunWorkflowChoices,
+  canUseChatEngine,
   renderBringChatPanel,
   renderChat,
 } from "./view-chat.js";
+import { createTrialChat } from "./trial-chat.js";
 import { renderComputer } from "./view-computer.js";
 import {
   openAddProjectDialog,
+  chooseTaskProject,
+  closeProjectDialog,
   openChatOptionsDialog,
   openProjectOptionsDialog,
 } from "./view-projects.js";
 import {
+  factoryCheckCommands,
+  factoryWizardLimits,
+  matchesFactoryReview,
   parseLoopbackBrowserUrls,
   parseProtectedPaths,
   renderFactories,
@@ -157,9 +170,11 @@ import { evaluateFirstSteps, hasAnsweringLane, renderFirstSteps, selectedChatToo
 import { renderMachines } from "./view-machines.js";
 import { renderModels, stopModels } from "./view-models.js";
 import { stopConnectionAccounts } from "./connection-accounts.js";
-import { stopAgentProfiles } from "./agent-profiles.js";
-import { chatSignIn, checkedSignIn, modelConnectionInfo, signIns } from "./model-connections.js";
+import { protectedDraftText } from "./secrets.js";
+import { addAgentProfile, stopAgentProfiles } from "./agent-profiles.js";
+import { chatSignIn, checkedSignIn, defaultChatAccount, directChatAccounts, modelConnectionInfo, signIns } from "./model-connections.js";
 import { renderPacks } from "./view-packs.js";
+import { chooseChatPlugins, dismissChatPlugins, isVendorEngine } from "./chat-plugins.js";
 import { pluginAccountsList, pluginToolsExpanded, renderCustomMcpSection, renderPlugins } from "./view-plugins.js";
 import { renderRoutines } from "./view-routines.js";
 import {
@@ -172,13 +187,16 @@ import {
   runAgentChoices,
   runFolderChoices,
 } from "./view-runs.js";
-import { phoneCountdownText, renderSettings } from "./view-settings.js";
+import { clearSettingsSession, phoneCountdownText, renderSettings } from "./view-settings.js";
 import { closeSettingsGuide, isSettingsCommand, showSettingsGuide } from "./settings-guide.js";
 import { renderTemplates } from "./view-templates.js";
+import { closeTemplateEditor } from "./template-editor.js";
+import { closeTemplatePicker, handleTemplateCommand, templateQuery } from "./template-picker.js";
+import { closeDesktopReview, desktopStream, isDesktopCommand, openDesktopChat } from "./plugin-desktop.js";
 import { renderSessions } from "./view-sessions.js";
 import { renderWatch, stopWatch } from "./view-watch.js";
 import { renderToday, stopToday, refreshToday } from "./view-today.js";
-import { discardWorkLaunch, prepareWorkLaunch, refreshWorkActivity, renderWork, stopWork } from "./view-work.js";
+import { discardWorkLaunch, prepareWorkLaunch, refreshWorkActivity, renderWork, routeFromChat, stopWork } from "./view-work.js";
 import {
   AnsiScreenBuffer,
   detachTerminalObservers,
@@ -293,6 +311,38 @@ function runReplyDefaults() {
   };
 }
 
+// These settings, connection labels and pending actions belong to one sign-in.
+function emptyHarnessSettings() {
+  return {
+    harnessLoading: false,
+    harnessUnavailable: false,
+    harnessError: "",
+    harnessData: null,
+    harnessDraft: null,
+    harnessSaving: false,
+    harnessSavedMessage: "",
+    harnessSaveError: "",
+    freehandInstallingBatteries: false,
+    freehandBatteriesResult: null,
+    freehandBatteriesError: "",
+    presetsSandbox: null,
+    freehandConnections: [],
+    freehandActiveConnection: "",
+    freehandActiveProvider: "",
+    freehandChatgptSignedIn: null,
+    freehandLimitSaving: false,
+    freehandLimitError: "",
+    freehandSwitchedInSession: false,
+    freehandSwitchingId: "",
+    freehandSwitchMessage: "",
+    freehandSwitchError: "",
+    freehandSwitchUnavailable: false,
+    freehandCallbackBusy: false,
+    freehandCallbackMessage: "",
+    freehandCallbackError: "",
+  };
+}
+
 const state = {
   route: { name: "chat", params: {} },
   // Runs
@@ -381,6 +431,7 @@ const state = {
   },
   factoriesActiveTab: "factories",
   factoriesWatchName: "",
+  factoriesWatchFolder: "",
   factoriesPlannerRoutes: [],
   factoriesWizard: {
     open: false,
@@ -461,15 +512,24 @@ const state = {
   chatDraft: "",
   chatConnection: "",
   chatTarget: null,
+  chatPluginDraft: undefined,
   chatLegacyAgent: "",
   chatSendIssue: "",
   chatReviewProject: null,
   chatComposers: new Map(),
   chatAccounts: null,
   chatAccountsRequest: null,
+  setupAccounts: null,
+  firstProjectChat: null,
+  connectFirstModel: false,
+  connectAgentProfile: "",
+  modelsReturn: null,
+  firstStepsProjectId: "",
+  firstStepsProjects: null,
   chatStreaming: null,
   chatAbort: null,
   chatMode: "chat",
+  chatModeOverride: "",
   chatEngine: "",
   chatQuickRun: chatQuickRunDefaults(),
   chatPendingQuestions: [],
@@ -477,33 +537,7 @@ const state = {
   chatQuestionSubmittingId: "",
   chatQuestionErrors: {},
   chatTodosCollapsed: false,
-  // Chat engine & FreeHand settings
-  harnessLoading: false,
-  harnessUnavailable: false,
-  harnessError: "",
-  harnessData: null,
-  harnessDraft: null,
-  harnessSaving: false,
-  harnessSavedMessage: "",
-  harnessSaveError: "",
-  freehandInstallingBatteries: false,
-  freehandBatteriesResult: null,
-  freehandBatteriesError: "",
-  presetsSandbox: null,
-  freehandConnections: [],
-  freehandActiveConnection: "",
-  freehandActiveProvider: "",
-  freehandChatgptSignedIn: null,
-  freehandLimitSaving: false,
-  freehandLimitError: "",
-  freehandSwitchedInSession: false,
-  freehandSwitchingId: "",
-  freehandSwitchMessage: "",
-  freehandSwitchError: "",
-  freehandSwitchUnavailable: false,
-  freehandCallbackBusy: false,
-  freehandCallbackMessage: "",
-  freehandCallbackError: "",
+  ...emptyHarnessSettings(),
   // Web Terminal
   terminalLoading: false,
   terminalEnabled: true,
@@ -585,6 +619,7 @@ const state = {
   kitsData: null,
   pluginsTab: "plugins",
   pluginsSearch: "",
+  pluginAccessSelection: null,
   expandedPluginIds: new Set(),
   expandedKitIds: new Set(),
   pluginToolsByAccount: {},
@@ -682,10 +717,12 @@ const state = {
   phonePairTickTimer: 0,
   pendingSettingsAnchor: "",
   // First steps
+  offlineCheck: null,
   firstStepsLoading: false,
   firstStepsError: "",
   firstStepsSkipped: readStorage(FIRST_STEPS_SKIPPED_STORAGE_KEY) === "1",
   firstStepsChecked: false,
+  setupChatFocus: null,
   firstStepsAllDone: false,
   firstStepsEvaluated: false,
   firstStepsLastAnnouncement: "",
@@ -725,7 +762,11 @@ function applyTheme(choice, { alreadySaved = false } = {}) {
   const text = THEME_LABELS[valid];
   const railLabel = $("theme-toggle-label");
   const moreLabel = $("more-theme-label");
-  if (railLabel) railLabel.textContent = text;
+  if (railLabel) {
+    railLabel.textContent = text;
+    $("theme-toggle").title = text;
+    $("theme-toggle").setAttribute("aria-label", text);
+  }
   if (moreLabel) moreLabel.textContent = text;
   if (state.route && state.route.name === "settings" && !state.needsSignIn) {
     renderCurrentRoute();
@@ -786,7 +827,7 @@ function syncNavigationForLevel() {
     for (const heading of railNav.querySelectorAll("[data-level-heading]")) {
       heading.hidden = !railNav.querySelector("a[data-route][data-level]:not([hidden])");
     }
-    // Essentials has a single system destination, so keep Models one click away.
+    // Open the essentials directly. The advanced view groups additional system tools.
     const system = $("rail-system");
     if (system) {
       const single = current === "chat";
@@ -939,7 +980,7 @@ function buildHiddenViewBanner(minLevel) {
     },
     el("span", {
       class: "level-hidden-banner-text",
-      text: "This tool is not in your side bar yet. Show it under Tools & System?",
+      text: "This tool is hidden in Essentials.",
     }),
     el("button", {
       class: "btn sm primary",
@@ -1019,7 +1060,7 @@ function isLoopbackHost(hostname = window.location.hostname) {
 
 function syncSignInRememberDefault() {
   const box = $("signin-remember");
-  if (box) box.checked = isLoopbackHost();
+  if (box) box.checked = !trialPage && isLoopbackHost();
 }
 
 // A one-time code from `eva connect`, taken from the address and waiting for one click on
@@ -1071,7 +1112,7 @@ function pairRefusalMessage(err) {
 // The sign-in page shows either the form for an access token, or, when a connect link was
 // opened, one button that connects this browser.
 function syncSignInMode() {
-  const pairing = Boolean(pendingPairCode);
+  const pairing = !trialPage && Boolean(pendingPairCode);
   const setHidden = (id, hidden) => {
     const node = $(id);
     if (node) node.hidden = hidden;
@@ -1080,9 +1121,98 @@ function syncSignInMode() {
   setHidden("signin-pair-connect", !pairing);
   setHidden("signin-pair-cancel", !pairing);
   setHidden("signin-lede", pairing);
-  setHidden("signin-cmd-host", pairing);
+  setHidden("signin-cmd-host", pairing || trialPage);
+  setHidden("signin-remember-field", trialPage);
   setHidden("signin-token-field", pairing);
   setHidden("signin-submit", pairing);
+  const fileSignIn = Boolean(trialFileId(state.health));
+  setHidden("signin-trial-file", !fileSignIn);
+  if (trialPage) {
+    $("signin-title").textContent = "Sign in to your Eva trial";
+    $("signin-lede").replaceChildren("In the trial window, find “Trial sign-in file”. ",
+      fileSignIn ? "Choose " : "Open ", el("code", { text: "secrets.env" }),
+      fileSignIn ? " from that folder. No copying needed." : " privately.");
+    $("signin-token-field").querySelector("label").textContent = fileSignIn ? "Or paste the trial token" : "Trial access token";
+    $("signin-token-hint").textContent = "Use only the value after the equals sign on the first line.";
+    $("signin-connect-hint").textContent = "Reloading asks you to sign in again with this same trial file.";
+    $("signin-submit").classList.toggle("primary", !fileSignIn);
+    $("signin-private-file").value = "";
+    setHidden("signin-token-toggle", true);
+    clear($("signin-pair-card"));
+    clear($("signin-cmd-host"));
+    const input = $("signin-token");
+    input.removeAttribute("name");
+    input.value = "";
+    input.type = "password";
+    $("signin-token-toggle").textContent = "Show";
+    $("signin-token-toggle").setAttribute("aria-pressed", "false");
+  }
+}
+
+// Do not let a missed drop navigate the browser to the file itself. Accept
+// a single, matching file only inside the visible, loopback-only trial card.
+function bindTrialFilePicker() {
+  const field = $("signin-private-file");
+  const zone = $("signin-trial-file");
+  $("signin-choose-file").addEventListener("click", () => {
+    if (state.needsSignIn && trialFileId(state.health) && !$("signin-submit").disabled) field.click();
+  });
+  field.addEventListener("change", () => {
+    const file = field.files?.length === 1 ? field.files[0] : null;
+    field.value = "";
+    if (file) signInFromTrialFile(file);
+  });
+  function dropping(event) {
+    if (!trialPage || !state.needsSignIn || !event.dataTransfer?.types.includes("Files")) return;
+    event.preventDefault();
+    const inside = !zone.hidden && zone.contains(event.target) &&
+      trialFileId(state.health) && !$("signin-submit").disabled;
+    if (event.type === "dragover") {
+      zone.classList.toggle("is-over", Boolean(inside));
+      event.dataTransfer.dropEffect = inside ? "copy" : "none";
+      return;
+    }
+    zone.classList.remove("is-over");
+    if (!inside) return;
+    const files = event.dataTransfer.files;
+    if (files.length === 1) signInFromTrialFile(files[0]);
+    else showSignIn("Choose just the sign-in file for this running trial.");
+  }
+  window.addEventListener("dragover", dropping);
+  window.addEventListener("drop", dropping);
+  zone.addEventListener("dragleave", event => {
+    if (!zone.contains(event.relatedTarget)) zone.classList.remove("is-over");
+  });
+}
+
+async function signInFromTrialFile(file) {
+  const id = trialFileId(state.health);
+  const submit = $("signin-submit");
+  const choose = $("signin-choose-file");
+  if (!file || !id || !state.needsSignIn || submit.disabled) return;
+  const revision = currentSessionRevision();
+  $("signin-token").value = "";
+  submit.disabled = choose.disabled = true;
+  try {
+    let token;
+    try {
+      token = await trialFileToken(file, id);
+    } catch (_err) {
+      token = "";
+    }
+    if (!state.needsSignIn || revision !== currentSessionRevision()) return;
+    if (!token || trialFileId(state.health) !== id) {
+      showSignIn("Use the sign-in file from this running trial. Files from other trials or installations won’t work.");
+      return;
+    }
+    try {
+      await finishSignIn(token);
+    } catch (err) {
+      showSignIn(tokenRefusalMessage(err));
+    }
+  } finally {
+    submit.disabled = choose.disabled = false;
+  }
 }
 
 // Stores the token, loads the first data with it and leaves the sign-in page. Throws, with the
@@ -1107,6 +1237,10 @@ async function finishSignIn(token) {
 }
 
 function tokenRefusalMessage(err) {
+  if (trialPage) {
+    if (err?.status === 401) return "That trial token was not accepted. Use the sign-in file from the trial window that is still open.";
+    return "Could not sign in to this trial. Check that the trial window is still open and try again.";
+  }
   if (err && err.status === 401) return "That token was not accepted. Check it and try again.";
   if (err && err.status === 0) {
     return "Eva did not answer. Check that the server is running and try again.";
@@ -1165,16 +1299,21 @@ async function connectPendingPairCode() {
 }
 
 function showSignIn(message = "") {
+  trialChat.clear();
+  state.modelsReturn = null;
   closeSettingsGuide();
   stopAgentProfiles();
   stopConnectionAccounts();
   discardWorkLaunch();
+  closeProjectDialog();
   stopWork();
   state.chatAccountsRequest?.abort();
   state.chatAccountsRequest = null;
   state.chatAccounts = null;
   state.chatConnection = "";
   state.chatTarget = null;
+  state.chatPluginDraft = undefined;
+  dismissChatPlugins();
   state.chatLegacyAgent = "";
   state.chatSendIssue = "";
   closeChatHandoff();
@@ -1184,9 +1323,16 @@ function showSignIn(message = "") {
   chatLoadSeq++;
   state.chatDraft = "";
   state.chatComposers.clear();
+  chatMoves.clear();
+  historyVersion++;
+  state.chatModeOverride = "";
+  state.chatNewProjectId = "";
+  state.projectFocusId = null;
   stopWatch();
   stopToday();
-  clearTemplateDetail();
+  clearTemplateSession();
+  closeDesktopReview();
+  state.offlineCheck = null;
   state.needsSignIn = true;
   $("main-content").hidden = true;
   $("signin-view").hidden = false;
@@ -1203,7 +1349,8 @@ function showSignIn(message = "") {
   updatePageChrome("Sign in", "Sign in");
   updateSignOutVisibility();
   updateWorkLevelBanner();
-  const focusTarget = pendingPairCode ? $("signin-pair-connect") : $("signin-token");
+  const focusTarget = pendingPairCode ? $("signin-pair-connect") :
+    trialFileId(state.health) ? $("signin-choose-file") : $("signin-token");
   if (focusTarget) focusTarget.focus();
 }
 
@@ -1362,7 +1509,7 @@ const PALETTE_ITEMS = [
   { id: "view-sessions", group: "Tool", label: "Session history", hint: "Tools & System", href: "#/sessions", minLevel: "work", keywords: "coding terminal history sessions" },
   { id: "view-routines", group: "Tool", label: "Routines", hint: "Tools & System", href: "#/routines", minLevel: "work", keywords: "schedules automation cron" },
   { id: "view-packs", group: "Tool", label: "Packs", hint: "Tools & System", href: "#/packs", minLevel: "work", keywords: "bundles install" },
-  { id: "view-plugins", group: "Tool", label: "Plugins", hint: "Tools & System", href: "#/plugins", minLevel: "work", keywords: "tools mcp extensions kits" },
+  { id: "view-plugins", group: "Tool", label: "Plugins", hint: "Tools & System", href: "#/plugins", minLevel: "chat", keywords: "tools mcp extensions kits" },
   { id: "view-machines", group: "Tool", label: "Machines", hint: "Tools & System", href: "#/machines", minLevel: "work", keywords: "computers remote nodes" },
   { id: "view-computer", group: "Tool", label: "This computer", hint: "Tools & System", href: "#/computer", minLevel: "work", keywords: "hardware doctor servers local" },
   { id: "view-terminal", group: "Tool", label: "Terminal", hint: "Tools & System", href: "#/terminal", minLevel: "work", keywords: "shell bash pty login freehand cli" },
@@ -1583,6 +1730,7 @@ function openCommandPalette(opener = null) {
 function scrollToApprovals() {
   const section = $("chat-approvals");
   if (!section) return;
+  if (section.tagName === "DETAILS") section.open = true;
   try {
     section.scrollIntoView({
       behavior: prefersReducedMotion() ? "auto" : "smooth",
@@ -1615,12 +1763,15 @@ function workLevelSupported() {
   return healthHasFeature("work_level") && !state.workLevelMissing;
 }
 
-function updateWorkLevelBanner() {
+function updateWorkLevelBanner(level = state.workLevel?.level) {
   const banner = $("work-level-banner");
   if (!banner) return;
   const isTurbo = Boolean(
-    workLevelSupported() && !state.needsSignIn && state.workLevel && state.workLevel.level === "turbo",
+    workLevelSupported() && !state.needsSignIn && level === "turbo",
   );
+  if (trialPage && isTurbo && banner.hidden) {
+    banner.querySelector("span").textContent = "This trial is in Turbo. Workers can change or delete files without asking. Work sessions and agents may still ask.";
+  }
   banner.hidden = !isTurbo;
 }
 
@@ -1688,7 +1839,7 @@ async function handleSetWorkLevel(id) {
     if (data && typeof data === "object") state.workLevel = data;
     state.workLevelConfirmId = "";
     const title = workLevelTitle(state.workLevel, (state.workLevel && state.workLevel.level) || id);
-    state.workLevelNotice = "This computer is now at " + title + ".";
+    state.workLevelNotice = (trialPage ? "This trial is now at " : "This computer is now at ") + title + ".";
     announce(state.workLevelNotice);
     // Factories run at a level capped by this setting, so their notes may have changed.
     state.factoriesData = null;
@@ -2134,6 +2285,7 @@ function projectPanelProps(idPrefix, fromSheet) {
       state.historyFilter = value;
     },
     onAddProject: (openerId) => openAddProject(openerId, fromSheet),
+    draftHistory: draftHistory(),
     onNewChatIn: (projectId) => {
       if (fromSheet) closeChatThreadsSheet({ restoreFocus: false });
       startNewChat(projectId);
@@ -2145,44 +2297,76 @@ function projectPanelProps(idPrefix, fromSheet) {
   };
 }
 
-// After a change the view is drawn again: put focus back on the same control, or on a nearby one.
-function restoreFocusAfterRender(focusId) {
-  const visible = (node) => node && node.getClientRects().length > 0;
-  const target = focusId ? document.getElementById(focusId) : null;
-  if (visible(target)) {
-    target.focus();
-    return;
+// Keep a slow move attached to its own conversation, even after its
+// options dialog closes. Other chats are free to send in the meantime.
+const chatMoves = new Map();
+let historyVersion = 0;
+let historyRequest = 0;
+function movingChat() {
+  return chatMoves.get(composerKey()) || "";
+}
+
+async function saveChatChange(dot, id, changes) {
+  const key = composerKey(dot, id, false);
+  if (state.needsSignIn || chatMoves.has(key)) throw new Error("Wait for the current change to finish.");
+  const revision = currentSessionRevision();
+  const valid = () => revision === currentSessionRevision() && !state.needsSignIn;
+  const moving = Object.hasOwn(changes, "project_id");
+  const here = () => valid() && key === composerKey();
+  if (moving) {
+    if (!here() || state.chatStreaming || state.chatCreatingThread) throw new Error("Open this chat again before moving it.");
+    const label = changes.project_id ? state.projects?.find(p => p.id === changes.project_id)?.name : "";
+    chatMoves.set(key, label ? "Moving to " + label + "…" : "Moving chat…");
+    state.chatSendIssue = "";
+    if (state.route.name === "chat") renderKeepingFocus();
   }
-  for (const id of ["side-add-project", "chat-threads-btn"]) {
-    const node = document.getElementById(id);
-    if (visible(node)) {
-      node.focus();
-      return;
+  try {
+    const result = await patchThread(dot, id, changes);
+    const saved = result?.thread || result;
+    if (saved?.id !== id || (moving && (saved.project_id || "") !== (changes.project_id || ""))) {
+      throw new Error("Eva could not confirm the change. Refresh this chat to check.");
     }
+    if (valid() && dot === state.chatDotId) {
+      historyVersion++;
+      if (moving && here()) {
+        resetProjectPlugins(saved.project_id);
+        state.projectFocusId = saved.project_id || "";
+      }
+      state.chatThreads = state.chatThreads.map(t => t.id === id ? { ...t, ...saved } : t);
+    }
+    return result;
+  } catch (err) {
+    if (moving && here()) state.chatSendIssue = err.message || "Could not move this chat. Check the project and try again.";
+    throw err;
+  } finally {
+    if (moving && valid()) chatMoves.delete(key);
+    if (valid() && dot === state.chatDotId && state.route.name === "chat") renderKeepingFocus();
   }
 }
 
 async function refreshProjectsAndThreads() {
   if (state.needsSignIn) return;
-  const focusId = document.activeElement && document.activeElement.id ? document.activeElement.id : "";
+  const request = ++historyRequest;
+  const dot = state.chatDotId, version = historyVersion;
+  const current = () => dot === state.chatDotId && version === historyVersion && request === historyRequest && !state.needsSignIn;
   try {
     const [projectsSettled, threadsRes] = await Promise.all([
       fetchProjectsSettled(),
       fetchThreads(state.chatDotId, { limit: THREADS_LIMIT }),
     ]);
+    if (!current()) return;
     applyProjectsResult(projectsSettled);
     if (threadsRes && Array.isArray(threadsRes.threads)) {
+      const current = threadsRes.threads.find(t => t.id === state.chatThreadId);
+      if (current) resetProjectPlugins(current.project_id);
       state.chatThreads = threadsRes.threads;
       state.chatThreadsHasMore = Boolean(threadsRes.has_more);
     }
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (!current() || err?.unauthorized) return;
     state.chatError = err && err.message ? err.message : "Could not load your chats.";
   }
-  if (state.route.name === "chat") {
-    renderCurrentRoute();
-    restoreFocusAfterRender(focusId);
-  }
+  if (state.route.name === "chat") renderKeepingFocus();
 }
 
 function openAddProject(openerId, fromSheet) {
@@ -2193,7 +2377,17 @@ function openAddProject(openerId, fromSheet) {
     openerId: fromSheet ? "chat-threads-btn" : openerId,
     fallbackId: "side-add-project",
     onAdded: (project) => {
-      if (project && project.id) state.projectFocusId = project.id;
+      const blank = state.route.name === "chat" && !state.chatThreadId && !state.chatStreaming &&
+        !state.chatMessages?.length && !$("chat-input")?.value && !state.chatReview;
+      if (project?.id) {
+        state.projectFocusId = project.id;
+        // Set the destination before loading projects without erasing an open conversation.
+        if (blank) {
+          resetProjectPlugins(project.id);
+          state.chatNewDraft = true;
+          state.chatNewProjectId = project.id;
+        }
+      }
       refreshProjectsAndThreads();
     },
   });
@@ -2219,10 +2413,7 @@ function openChatOptions(thread, openerId) {
     projects: state.projects || [],
     openerId,
     fallbackId: "chat-threads-btn",
-    onChanged: (saved) => {
-      if (saved && saved.id === state.chatThreadId) state.projectFocusId = saved.project_id || "";
-      refreshProjectsAndThreads();
-    },
+    save: saveChatChange,
   });
 }
 
@@ -2300,20 +2491,30 @@ function wireModeSwitcherAndRail() {
   }
 
   const collapseBtn = $("rail-collapse-btn");
-  const applyCollapsed = (collapsed) => {
-    document.body.classList.toggle("rail-collapsed", Boolean(collapsed));
+  const narrow = window.matchMedia("(max-width: 1030px)");
+  let compact = readStorage(RAIL_COLLAPSED_STORAGE_KEY) !== "0";
+  const applyCollapsed = () => {
+    const collapsed = compact || narrow.matches;
+    document.body.classList.toggle("rail-collapsed", collapsed);
     if (collapseBtn) {
       collapseBtn.setAttribute("aria-pressed", collapsed ? "true" : "false");
       collapseBtn.title = collapsed ? "Expand sidebar" : "Collapse sidebar";
+      collapseBtn.setAttribute("aria-label", collapseBtn.title);
     }
   };
-  applyCollapsed(readStorage(RAIL_COLLAPSED_STORAGE_KEY) === "1");
-  if (collapseBtn) {
-    collapseBtn.addEventListener("click", () => {
-      const next = !document.body.classList.contains("rail-collapsed");
-      writeStorage(RAIL_COLLAPSED_STORAGE_KEY, next ? "1" : "");
-      applyCollapsed(next);
-    });
+  applyCollapsed();
+  narrow.addEventListener?.("change", applyCollapsed);
+  collapseBtn?.addEventListener("click", () => {
+    compact = !compact;
+    writeStorage(RAIL_COLLAPSED_STORAGE_KEY, compact ? "1" : "0");
+    applyCollapsed();
+  });
+
+  // Keep the full label in the accessible name when the compact rail
+  // shows its short caption. Counts remain visible on their links.
+  for (const link of $("rail").querySelectorAll("[data-short]")) {
+    const name = link.querySelector(".nav-label")?.textContent;
+    if (name) link.title = name;
   }
 }
 
@@ -2326,6 +2527,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   const prevSidebarScroll = prevSidebar ? prevSidebar.scrollTop : 0;
 
   const { name, params } = state.route;
+  if (name !== "chat") trialChat.clear();
   if (name !== "terminal") detachTerminalObservers();
   if (name !== "work") stopWork();
   if (name !== "models") {
@@ -2338,14 +2540,56 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   const keptSettingsFocus = name === "settings" ? settingsFocusKey(host) : null;
 
   syncNavCurrent(name);
+  if (document.body.dataset.page !== name) document.body.dataset.page = name;
   syncModeSwitcher(name);
   const threadsBtn = $("chat-threads-btn");
   if (threadsBtn) threadsBtn.hidden = name !== "chat";
 
   if (name === "first-steps") {
     updatePageChrome("First steps", "First steps");
+    const agentRevision = harnessRevision;
     renderFirstSteps(host, {
+      firstSetup: healthHasFeature("first_plugin_setup") && healthHasFeature("plugin_sharing_batch"),
       modelConnectionsAvailable: healthHasFeature("model_connections"),
+      checks: offlineCheckProps(),
+      accounts: state.setupAccounts,
+      agentId: state.chatDotId,
+      onRecheckAgents: (data) => {
+        if (state.needsSignIn || state.route.name !== "first-steps" || state.harnessSaving || agentRevision !== harnessRevision) return;
+        ++harnessRevision;
+        applyHarnessSettingsResponse(data);
+        updateFirstStepsNavVisibility();
+        renderKeepingFocus();
+      },
+      folderChat: state.firstProjectChat,
+      onReviewPlugins: (engine, service, account) => {
+        selectPluginAccess(state.chatDotId, engine);
+        if (service && account) {
+          state.pluginAccessSelection = { reviewNative: account, focusNative: true };
+          state.expandedPluginIds.add(service);
+          state.pluginToolsOpenByAccount[account] = false;
+        }
+      },
+      onConnectModel: () => { state.connectFirstModel = true; },
+      onFolderMode: (chat) => {
+        state.firstProjectChat = chat;
+        renderKeepingFocus();
+      },
+      projects: state.firstStepsProjects,
+      savedProjectId: state.firstStepsProjectId,
+      onPickProject: id => { state.firstStepsProjectId = id; },
+      onOpenFolder: openSetupProject,
+      onAddFolder: (chat, engine) => {
+        const revision = currentSessionRevision();
+        openAddProjectDialog({
+          projects: state.firstStepsProjects || state.projects || [], openerId: "setup-project",
+          allowExisting: true,
+          onAdded: (project) => {
+            if (revision === currentSessionRevision()) openSetupProject(project, chat, engine);
+          },
+        });
+      },
+      onStartChat: (engine) => startSetupChat("", engine),
       onSettingsGuide: openSettingsGuide,
       loading: state.firstStepsLoading,
       error: state.firstStepsError || state.harnessSaveError,
@@ -2365,7 +2609,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onOpenWorkLevel: () => openWorkLevelSetting(),
       harnessSettings: state.harnessData,
       harnessSaving: state.harnessSaving,
-      onSelectChatEngine: (engine) => handleQuickSwitchChatEngine(engine),
+      onSelectChatEngine: handleQuickSwitchChatEngine,
       plugins: state.pluginsData,
       onPickStarterFlow: (flow) => handlePickStarterFlow(flow, { fromFirstSteps: true }),
     });
@@ -2397,6 +2641,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       lanesData: state.lanesData,
       lanesUnavailable: state.lanesUnavailable,
       showFirstRunWelcome,
+      trialPractice: trialChat,
       recommendation: state.recommendation,
       machinesData: state.machinesData,
       packsData: state.packsData,
@@ -2404,6 +2649,8 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onDismissWelcome: () => dismissWelcome(),
       streaming: state.chatStreaming,
       draft: state.chatDraft,
+      templateScope: () => JSON.stringify([composerKey(), activeChatProjectId(), state.chatConnection,
+        state.chatTarget?.agent, state.chatTarget?.profile]),
       decidingApprovalId: state.decidingApprovalId,
       decidingApprovalSession: state.decidingApprovalSession,
       confirmingApproval: state.confirmingApproval,
@@ -2417,6 +2664,10 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onOpenBringChat: () => openBringChatDialog(),
       onDraftChange: (val) => {
         state.chatDraft = val;
+        // Once typing starts an empty, threadless composer belongs to the
+        // new chat. A refresh must not attach it to a new incoming thread.
+        if (val.trim() && !state.chatThreadId) state.chatNewDraft = true;
+        if (val.trim() && !state.chatModeOverride) state.chatModeOverride = activeChatMode();
         // An inherited destination belongs to the draft too. A refresh or a
         // competing turn in another tab must not move it to a new account.
         if (val.trim() && !state.chatTarget && destination.guarded) {
@@ -2424,9 +2675,13 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         }
         // A late first-run check must not replace a draft or the local
         // preview it opens. Keep First steps available on the next visit.
+        if (val.trim() && destination.plugins && state.chatPluginDraft === undefined) {
+          pinChatPlugins(destination.plugins, destination.project);
+        }
         if (val.trim()) state.firstStepsChecked = true;
       },
       onSend: (text, project) => sendChatMessage(text, project),
+      onOpenChatWork: (text, project) => openChatTask(text, project, destination),
       retryReview: state.chatRetry,
       onReviewRetry: reviewChatRetry,
       onCancelRetry: cancelChatRetry,
@@ -2459,34 +2714,53 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       ...projectPanelProps("side", false),
       newChatProjectId: state.chatNewProjectId,
       onPickNewChatProject: (id) => {
+        if (state.chatThreadId || state.chatStreaming || state.chatCreatingThread || state.needsSignIn) return;
+        // Choosing the destination for a draft is an explicit move. Do not
+        // replace a different unsent message already waiting in that folder.
+        const target = composerKey(state.chatDotId, "", true, id);
+        if (target !== composerKey() && state.chatComposers.get(target)?.draft?.trim()) {
+          if (!state.chatDraft.trim() && !state.chatRetry && !state.chatConnection) return startNewChat(id);
+          state.chatSendIssue = "There’s already a draft there. Open it from Chats to keep both.";
+          renderKeepingFocus();
+          return;
+        }
+        state.chatComposers.delete(target);
+        resetProjectPlugins(id);
+        state.chatNewDraft = true;
         state.chatNewProjectId = id || "";
+        state.projectFocusId = state.chatNewProjectId;
+        state.chatSendIssue = "";
         renderCurrentRoute();
         const picker = $("chat-composer-project") || $("chat-new-project");
-        if (picker) picker.focus();
+        (picker?.parentElement?.querySelector(".custom-select-trigger") || picker)?.focus();
       },
-      onPickThreadProject: async (thread, projectId) => {
-        if (!thread || !thread.id) return;
-        const nextId = projectId || null;
-        try {
-          await patchThread(state.chatDotId, thread.id, { project_id: nextId });
-          state.projectFocusId = projectId || "";
-          refreshProjectsAndThreads();
-        } catch (err) {
-          state.chatError = err && err.message ? err.message : "Could not move chat to that project.";
-          renderCurrentRoute();
-        }
+      onPickThreadProject: (thread, projectId) => {
+        if (!thread?.id || movingChat() || thread.id !== state.chatThreadId) return;
+        // An unsuccessful move is shown in this chat, with the old selection.
+        saveChatChange(state.chatDotId, thread.id, { project_id: projectId || null }).catch(() => {});
       },
-      onChatActions: (thread, openerId) => openChatOptions(thread, openerId),
-      chatMode: state.chatMode,
+      movingProject: movingChat(),
+      onChatActions: movingChat() || state.chatStreaming || state.chatCreatingThread ? null : openChatOptions,
+      chatMode: activeChatMode(),
       chatEngine: destination.agent,
       chatProfile: destination.profile,
       chatNeedsReview: destination.review,
       chatProfileIssue: destination.issue,
       chatProfileChecking: destination.checking,
+      chatPluginIssue: destination.pluginIssue,
       chatSendIssue: state.chatSendIssue,
       chatAccounts: state.chatAccounts,
+      onReviewPlugins: selectPluginAccess,
+      chatPluginLimit: destination.plugins,
+      chatPluginOptIn: isVendorEngine(destination.agent) && healthHasFeature("vendor_chat_plugins"),
+      onChoosePlugins: healthHasFeature("chat_plugin_scope") ? openChatPlugins : null,
       chatConnection: state.chatConnection,
       chatReviewProject: state.chatReviewProject,
+      piSignIn: healthHasFeature("pi_chat_signin"),
+      onAddChatSignIn: (agent) => {
+        state.connectAgentProfile = agent;
+        window.location.hash = "#/models";
+      },
       onChangeChatConnection: (value, project) => {
         if (state.chatCreatingThread || state.chatStreaming) return;
         const vendor = isChatProfile(value);
@@ -2494,8 +2768,9 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         if (vendor && !chatSignIn(row)) return;
         const agent = vendor ? row.agent : chatDestination().agent;
         state.chatSendIssue = "";
-        selectChatTarget(agent, vendor ? value : "");
-        state.chatConnection = vendor ? "" : value;
+        const direct = directChatAccounts(state.chatAccounts, agent).some((item) => item.id === value);
+        selectChatTarget(agent, vendor || direct ? value : "");
+        state.chatConnection = vendor || direct ? "" : value;
         state.chatReviewProject = state.chatConnection ? project : null;
         renderKeepingFocus();
       },
@@ -2569,6 +2844,15 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   } else if (name === "work") {
     updatePageChrome(params?.session ? "Session" : params?.project ? "Project" : "Projects & sessions", "Work");
     renderWork(host, {
+      ompWorkPlugins: healthHasFeature("omp_work_plugins"),
+      onWorkLevel: (report) => {
+        if (state.needsSignIn || state.workLevelSaving || state.route.name !== "work") return;
+        // The hub reports only a summary. Keep the complete Settings data
+        // separate and refresh it only when the observed level changed.
+        if (Array.isArray(report.levels)) state.workLevel = report;
+        else if (report.level !== state.workLevel?.level) loadWorkLevel();
+        updateWorkLevelBanner(report.level);
+      },
       route: { name, params: params || {} },
       onNeedsYouCount: (count) => setWorkNeedsYouCount(count),
       navigate: (hash) => {
@@ -2730,6 +3014,8 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       renderError: state.templateRenderError,
       rendered: state.templateRendered,
       copied: state.templateCopied,
+      chatBlock: templateChatBlock(),
+      onTemplateChange: healthHasFeature("personal_templates") ? templateChanged : null,
       onSelectTab: (tab) => {
         state.templatesTab = tab;
         renderCurrentRoute();
@@ -2745,6 +3031,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onInputChange: (field, value) => {
         state.templateInputValues = { ...state.templateInputValues, [field]: value };
         state.templateRendered = null;
+        state.templateRenderError = "";
         state.templateCopied = false;
       },
       onSubmitRender: (id) => handleRenderTemplate(id),
@@ -2804,6 +3091,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       machine: state.factoriesMachine,
       activeTab: state.factoriesActiveTab,
       watchFactoryName: state.factoriesWatchName,
+      watchFactoryFolder: state.factoriesWatchFolder,
       plannerRoutes: state.factoriesPlannerRoutes,
       importDrawer: state.factoriesImport,
       actionErrorsByName: state.factoriesActionErrorsByName,
@@ -2814,7 +3102,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       graphData: state.factoryGraphData,
       graphZoom: state.factoryGraphZoom,
       selectedNodeId: state.factorySelectedNodeId,
-      runPanelName: state.factoryRunState?.name,
+      runPanelName: params.batch ? undefined : state.factoryRunState?.name,
       runState: state.factoryRunState,
       levelPanelName: state.factoryLevelPanelName,
       levelState: state.factoryLevelState,
@@ -2822,13 +3110,18 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       deletingName: state.factoryDeletingName,
       onSelectTab: (tab) => {
         if (tab !== "watch") stopWatch();
+        state.factoriesWatchName = state.factoriesWatchFolder = "";
+        if (tab !== "factories") cancelFactoryWizardRead();
         state.factoriesActiveTab = tab;
         if (tab === "proofs") loadProofs({ silent: Boolean(state.proofsData) });
         renderCurrentRoute();
       },
       onWatchFactory: (factory) => {
+        if (!factory?.name || factory.machine || !factory.folder) return;
         state.factoriesActiveTab = "watch";
-        state.factoriesWatchName = factory?.name || "";
+        state.factoriesWatchName = factory.name;
+        state.factoriesWatchFolder = factory.folder;
+        cancelFactoryWizardRead();
         state.factoriesWizard.open = false;
         renderCurrentRoute();
       },
@@ -2839,6 +3132,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onRetry: () => loadFactories(),
       onMachineChange: (nextMachine) => {
         if (nextMachine === state.factoriesMachine) return;
+        state.factoriesWatchName = state.factoriesWatchFolder = "";
         state.factoriesMachine = nextMachine;
         state.factoriesData = { machines: state.factoriesData?.machines, factories: [] };
         state.factoryRunState = null;
@@ -2867,6 +3161,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       onRetryProofs: () => loadProofs(),
       onToggleWizard: () => {
         state.factoriesActiveTab = "factories";
+        cancelFactoryWizardRead();
         state.factoriesWizard.open = !state.factoriesWizard.open;
         if (state.factoriesWizard.open && state.factoriesWizard.step >= 5) {
           resetFactoryWizard(true);
@@ -2879,12 +3174,24 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         renderCurrentRoute();
       },
       onCloseWizard: () => {
+        cancelFactoryWizardRead();
         state.factoriesWizard.open = false;
         renderCurrentRoute();
       },
       onWizardField: (field, value) => {
-        state.factoriesWizard[field] = value;
+        const w = state.factoriesWizard;
+        if (field === "folder" && value !== w.folder) {
+          resetFactoryWizard(true);
+          state.factoriesWizard.folder = value;
+          if (w.lookResult || w.lookError || w.lookLoading) renderCurrentRoute();
+          return;
+        }
+        const preparing = w.prepareLoading;
+        if (preparing) cancelFactoryWizardRead();
+        w[field] = value;
         if (
+          preparing ||
+          (field === "checkCommand" && w.step === 2) ||
           field === "trustConfirmed" ||
           field === "level" ||
           field === "plannerModel" ||
@@ -2894,12 +3201,22 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
           renderCurrentRoute();
         }
       },
+      onPrepareCreatedList: (recipe) => {
+        const row = localFactory(recipe.name);
+        if (state.factoriesWizard.confirmResult?.recipe !== recipe || !row?.batch_supported ||
+            row.effective_level !== "autonomous" || factoryTarget(row) !== factoryTarget(recipe)) return;
+        state.factoriesWizard.open = false;
+        state.factoryGraphName = "";
+        openFactoryTasks(recipe.name, "", true, true);
+      },
       onPickWizardFolder: (folder) => {
+        if (state.factoriesWizard.folder !== folder) resetFactoryWizard(true);
         state.factoriesWizard.folder = folder;
         state.factoriesWizard.lookError = "";
         renderCurrentRoute();
       },
       onWizardStep: (step) => {
+        cancelFactoryWizardRead();
         if (step === 2 && !state.factoriesWizard.name && state.factoriesWizard.folder) {
           state.factoriesWizard.name = defaultFactoryNameFromFolder(state.factoriesWizard.folder);
         }
@@ -2907,6 +3224,10 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         renderCurrentRoute();
       },
       onWizardBack: () => {
+        if (state.factoriesWizard.confirmLoading) return;
+        state.factoriesWizard.prepareResult = null;
+        state.factoriesWizard.trustConfirmed = false;
+        state.factoriesWizard.confirmName = "";
         state.factoriesWizard.step = 3;
         state.factoriesWizard.confirmError = "";
         state.factoriesWizard.confirmErrorCode = "";
@@ -2957,6 +3278,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         if (redraw) renderKeepingFocus();
       },
       onRefreshTasks: refreshFactoryTasks,
+      onListPolicyChange: loadWorkLevel,
       onReviewChange: reviewFactoryChange,
       onSubmitRun: handleFactoryRun,
       onToggleLevelPanel: (factory) => {
@@ -3056,6 +3378,8 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   } else if (name === "models") {
     updatePageChrome("Models", "Models");
     renderModels(host, {
+      fromSetup: params.from === "setup",
+      back: state.modelsReturn,
       loading: state.modelsLoading,
       error: state.modelsError,
       hardware: state.hardware,
@@ -3064,6 +3388,9 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       lanesData: state.lanesData,
       lanesUnavailable: state.lanesUnavailable,
       canChangeOrder: modelOrderSupported(),
+      piSignIn: healthHasFeature("pi_chat_signin"),
+      openRouterModels: healthHasFeature("openrouter_models"),
+      providerPresets: state.health?.provider_presets,
       activeTab: params.tab || "routing",
       onOpenModelOrder: () => openModelOrderSetting(),
       onRetry: () => loadModels({ fresh: true }),
@@ -3126,6 +3453,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   } else if (name === "plugins") {
     updatePageChrome("Plugins", "Plugins");
     renderPlugins(host, {
+      fromSetup: params.from === "setup",
       loading: state.pluginsLoading,
       kitsLoading: state.kitsLoading,
       error: state.pluginsError,
@@ -3133,6 +3461,21 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       kitsData: state.kitsData,
       activeTab: state.pluginsTab,
       searchQuery: state.pluginsSearch,
+      pluginAccessSelection: state.pluginAccessSelection,
+      availableAgents: state.harnessData?.available_agents || [],
+      onSelectAccess: (selection) => {
+        state.pluginAccessSelection = selection;
+        const label = document.activeElement?.getAttribute("aria-label");
+        renderCurrentRoute();
+        [...document.querySelectorAll("#plugin-access select")]
+          .find((select) => select.getAttribute("aria-label") === label)?.focus({ preventScroll: true });
+      },
+      onShareChatTools: handleShareChatTools,
+      onApplySharing: healthHasFeature("plugin_sharing_batch") ? applyPluginSharing : null,
+      projectSharing: healthHasFeature("plugin_project_access"),
+      desktopReview: healthHasFeature("desktop_review"),
+      firstSetup: healthHasFeature("first_plugin_setup") && healthHasFeature("plugin_sharing_batch"),
+      onProjectsChanged: () => loadPlugins({ fresh: true, silent: true }),
       expandedPluginIds: state.expandedPluginIds,
       expandedKitIds: state.expandedKitIds,
       pluginToolsByAccount: state.pluginToolsByAccount,
@@ -3175,7 +3518,9 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
         state.pluginFormDrafts = { ...state.pluginFormDrafts, [formKey]: draft };
       },
       onSubmitAccountForm: (formKey, payload) => handleSubmitPluginAccountForm(formKey, payload),
-      onTestPluginAccount: (accountId) => handleTestPluginAccount(accountId),
+      onTestPluginAccount: handleTestPluginAccount,
+      onInstallAdapter: handleInstallAdapter,
+      onChooseBrowser: handleBrowserChoice,
       onToggleAccountTools: (accountId, open) => {
         state.pluginToolsOpenByAccount = {
           ...state.pluginToolsOpenByAccount,
@@ -3247,6 +3592,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
   } else if (name === "settings") {
     updatePageChrome("Settings", "Settings");
     renderSettings(host, {
+      checks: offlineCheckProps(),
       onSettingsGuide: openSettingsGuide,
       level: state.level,
       themeChoice: document.documentElement.dataset.themeChoice || "system",
@@ -3371,7 +3717,8 @@ function focusIsInside(id) {
 function renderKeepingFocus() {
   const host = $("main-content");
   const active = document.activeElement;
-  const activeId = active && active.id ? active.id : "";
+  const selectId = active?.closest?.(".custom-select")?.querySelector("select")?.id;
+  const activeId = selectId || active?.id || "";
   const onHeading = Boolean(active && active.tagName === "H1" && host && host.contains(active));
   const selStart = active && typeof active.selectionStart === "number" ? active.selectionStart : null;
   const selEnd = active && typeof active.selectionEnd === "number" ? active.selectionEnd : null;
@@ -3382,7 +3729,8 @@ function renderKeepingFocus() {
     return;
   }
   if (!activeId) return;
-  const next = $(activeId);
+  const field = $(activeId);
+  const next = selectId ? field?.closest(".custom-select")?.querySelector(".custom-select-trigger") : field;
   if (!next || next === document.activeElement || typeof next.focus !== "function") return;
   next.focus({ preventScroll: true });
   if (selStart !== null && selEnd !== null && typeof next.setSelectionRange === "function") {
@@ -3416,7 +3764,7 @@ async function loadRuns({ silent = false } = {}) {
       if (state.route.name === "runs") {
         // Fresh data in the background does not redraw the page under a form that is in use:
         // an open list of choices would close and a press could be lost. The next draw shows it.
-        if (!(silent && focusIsInside("new-run-panel"))) renderKeepingFocus();
+        if (!$("template-picker") && !(silent && focusIsInside("new-run-panel"))) renderKeepingFocus();
       } else if (state.route.name === "chat") {
         patchChatAttentionStrip(state.runsData);
         syncLaunchedQuickRunLink(state.runsData);
@@ -3838,8 +4186,26 @@ function persistChatSelection() {
 
 // A draft and the Work destination it was written for travel together, only
 // in this tab. Changing conversations must not retarget an unsent prompt.
-function composerKey(dot = state.chatDotId, thread = state.chatThreadId, isNew = state.chatNewDraft) {
-  return JSON.stringify([dot, thread, isNew]);
+function composerKey(dot = state.chatDotId, thread = state.chatThreadId, isNew = state.chatNewDraft,
+    project = state.chatNewProjectId) {
+  // A thread already has a stable identity. Before its first turn we
+  // distinguish unsent chats by project (including the no-folder choice).
+  return JSON.stringify([dot, thread, isNew, isNew ? project || "" : ""]);
+}
+
+function draftHistory() {
+  const folders = [];
+  const threads = new Set();
+  for (const saved of state.chatComposers.values()) {
+    if (saved.dot !== state.chatDotId || !saved.draft?.trim()) continue;
+    if (saved.thread) threads.add(saved.thread);
+    else if (saved.isNew) folders.push(saved.newProject || "");
+  }
+  return { folders, threads };
+}
+
+function activeChatMode() {
+  return state.chatModeOverride || state.chatMode;
 }
 
 // A late title response can create an empty thread on the host. It must
@@ -3850,17 +4216,20 @@ function leavePendingChat() {
   state.chatCreatingThread = false;
 }
 
-function switchComposer(dot, thread = "", isNew = false) {
+function switchComposer(dot, thread = "", isNew = false, project = "") {
   const previous = composerKey();
-  const next = composerKey(dot, thread, isNew);
+  const next = composerKey(dot, thread, isNew, project);
   if (previous === next) return;
   leavePendingChat();
   chatLoadSeq++;
   state.chatLoading = false;
-  if (state.chatDraft || state.chatConnection || state.chatRetry || state.chatTarget) {
+  if (state.chatDraft || state.chatConnection || state.chatRetry || state.chatTarget ||
+      state.chatModeOverride || state.chatPluginDraft !== undefined) {
     state.chatComposers.set(previous, {
+      dot: state.chatDotId, thread: state.chatThreadId, isNew: state.chatNewDraft,
+      mode: state.chatModeOverride || (state.chatDraft ? activeChatMode() : ""),
       draft: state.chatDraft, connection: state.chatConnection, project: state.chatReviewProject,
-      retry: state.chatRetry, target: state.chatTarget,
+      retry: state.chatRetry, target: state.chatTarget, pluginDraft: state.chatPluginDraft,
       newProject: state.chatNewProjectId,
     });
   }
@@ -3869,7 +4238,10 @@ function switchComposer(dot, thread = "", isNew = false) {
   state.chatDraft = saved?.draft || "";
   state.chatConnection = saved?.connection || "";
   state.chatTarget = saved?.target ?? null;
-  if (isNew) state.chatNewProjectId = saved?.newProject;
+  state.chatPluginDraft = saved?.pluginDraft;
+  state.chatModeOverride = saved?.mode || "";
+  state.chatNewProjectId = isNew ? project : "";
+  state.chatPendingQuestions = [];
   state.chatSendIssue = "";
   state.chatReviewProject = saved?.project ?? null;
   state.chatRetry = saved?.retry || null;
@@ -3917,18 +4289,115 @@ function defaultNewChatProject() {
   return state.projects.some((p) => p.id === pid && p.shown !== false) ? pid : "";
 }
 
+const NO_CHAT_PLUGINS = Object.freeze([]);
+
+// A pending vendor choice belongs to the project in which it was reviewed.
+// Keep the project with the draft when switching between chats and folders.
+function pinChatPlugins(ids, project = activeChatProjectId()) {
+  state.chatPluginDraft = { ids, project };
+}
+
+function resetProjectPlugins(nextId) {
+  if ((nextId || "") === activeChatProjectId()) return;
+  if (state.chatThreadId && !state.chatNewDraft) {
+    sessionAllowsSeq += 1;
+    state.chatSessionAllows = [];
+    state.chatSessionAllowsResetting = false;
+    refreshChatSessionAllows().then(() => {
+      if (!state.needsSignIn && state.route.name === "chat") renderKeepingFocus();
+    });
+  }
+  const target = chatDestination();
+  if (isVendorEngine(target.agent) && target.plugins?.length) {
+    pinChatPlugins(NO_CHAT_PLUGINS);
+    announce("Plugins off. Choose accounts again in the new project.");
+  }
+}
+
+function openChatPlugins() {
+  if (state.chatStreaming || state.chatCreatingThread || state.chatConnection || state.needsSignIn) return;
+  const target = chatDestination();
+  const key = composerKey();
+  const project = activeChatProjectId();
+  const mode = activeChatMode();
+  const position = latestSavedMessage();
+  chooseChatPlugins({
+    agentId: state.chatDotId, engine: target.agent, profile: isChatProfile(target.profile), mode,
+    sandboxed: state.projects?.find(p => p.id === project)?.sandbox_enabled,
+    project: state.projects?.find(p => p.id === project),
+    vendorTools: healthHasFeature("vendor_chat_plugins"),
+    limit: target.plugins,
+    current: () => {
+      const now = chatDestination();
+      return !state.needsSignIn && !state.chatCreatingThread && !state.chatStreaming && !state.chatConnection &&
+        state.route.name === "chat" && key === composerKey() && project === activeChatProjectId() &&
+        mode === activeChatMode() && position === latestSavedMessage() &&
+        target.agent === now.agent && target.profile === now.profile;
+    },
+    onChoose: (ids) => {
+      pinChatPlugins(ids, project);
+      state.chatSendIssue = "";
+      renderKeepingFocus();
+    },
+    onManage: selectPluginAccess,
+  });
+}
+
+function selectPluginAccess(agent, engine) {
+  state.pluginsTab = "plugins";
+  state.pluginsSearch = "";
+  state.pluginAccessSelection = { agent, engine };
+}
+
+function openSetupProject(project, chat, engine) {
+  if (state.needsSignIn || state.route.name !== "first-steps" || !project?.id ||
+      project.shown === false || project.folder_exists === false || state.harnessSaving) return;
+  state.firstStepsChecked = true;
+  if (chat || engine === "pi") {
+    startSetupChat(project.id, engine);
+    refreshProjectsAndThreads();
+    return;
+  }
+  const harness = engine === "harness" || engine === "classic" ? "eva" : engine;
+  // Only open the review. The launcher checks its fresh account and folder
+  // list again before enabling a start.
+  prepareWorkLaunch(project.id, "", { setup: true, harness });
+  window.location.hash = "#/work";
+}
+
+function startSetupChat(projectId, engine) {
+  if (state.chatCreatingThread || state.chatStreaming || state.needsSignIn) {
+    announce("Finish the current reply before starting another chat.");
+    return;
+  }
+  state.firstStepsChecked = true;
+  startNewChat(projectId);
+  // A restored draft keeps its own destination. Only a blank composer gets
+  // the account displayed in setup. Sending still checks live availability.
+  if (!state.chatConnection && !state.chatDraft && !state.chatRetry) {
+    const agent = engine === "classic" ? "harness" : engine || "harness";
+    const account = signIns(state.setupAccounts).find(r => r.preferred && r.agent === agent) ||
+      defaultChatAccount(state.setupAccounts, agent);
+    state.chatTarget = { agent, profile: account?.id || "", accounts: new Map() };
+  }
+  // Only an explicit setup handoff should open a composer for typing.
+  // Leave touch screens free of the software keyboard.
+  if (matchMedia("(min-width: 760px) and (hover: hover)").matches) {
+    state.setupChatFocus = composerKey();
+  }
+  window.location.hash = "#/";
+}
+
 function startNewChat(projectId) {
   if (state.chatCreatingThread || state.chatStreaming || state.needsSignIn) return;
-  switchComposer(state.chatDotId, "", true);
-  if (state.chatConnection && typeof projectId === "string" && projectId !== state.chatReviewProject) {
-    state.chatReviewProject = "";
-  }
-  state.chatNewProjectId = typeof projectId === "string" ? projectId :
-    state.chatNewProjectId ?? defaultNewChatProject();
+  const target = typeof projectId === "string" ? projectId : defaultNewChatProject();
+  switchComposer(state.chatDotId, "", true, target);
   if (typeof projectId === "string") state.projectFocusId = projectId;
   state.chatNewDraft = true;
   state.chatThreadId = "";
   state.chatMessages = [];
+  if (state.chatPluginDraft?.ids?.length && state.chatPluginDraft.project !== activeChatProjectId() &&
+      isVendorEngine(chatDestination().agent)) pinChatPlugins(NO_CHAT_PLUGINS);
   sessionAllowsSeq += 1;
   state.chatSessionAllows = [];
   state.chatSessionAllowsResetting = false;
@@ -3980,6 +4449,7 @@ async function loadChatData({ silent = false, refreshOverview = false, accounts 
     if (review && state.dots.length && !state.dots.some(d => d.id === review.dot && d.enabled !== false)) {
       throw new Error("This assistant is no longer available.");
     }
+    const historyRead = historyVersion;
     const [threadsRes, defaultMsgRes, aprRes, lanesSettled, projectsSettled] = await Promise.all([
       fetchThreads(state.chatDotId, { limit: THREADS_LIMIT }),
       fetchMessages(state.chatDotId, ""),
@@ -4021,7 +4491,8 @@ async function loadChatData({ silent = false, refreshOverview = false, accounts 
         if (accounts) await accounts;
         if (seq !== chatLoadSeq || state.needsSignIn || state.route.name !== "chat") return;
         if (!state.firstStepsChecked && !selectedChatTool(state.harnessData)?.ready &&
-            !signIns(state.chatAccounts).some(chatSignIn)) {
+            !signIns(state.chatAccounts).some(chatSignIn) &&
+            !directChatAccounts(state.chatAccounts, "harness").some((row) => row.ready)) {
           state.firstStepsChecked = true;
           state.chatLoading = false;
           window.location.hash = "#/first-steps";
@@ -4031,7 +4502,8 @@ async function loadChatData({ silent = false, refreshOverview = false, accounts 
       state.firstStepsChecked = true;
     }
 
-    const threads = Array.isArray(threadsRes && threadsRes.threads) ? threadsRes.threads : [];
+    const threads = historyRead !== historyVersion ? state.chatThreads :
+      (Array.isArray(threadsRes && threadsRes.threads) ? threadsRes.threads : []);
     const defaultMsgs = Array.isArray(defaultMsgRes && defaultMsgRes.messages)
       ? defaultMsgRes.messages
       : [];
@@ -4043,7 +4515,8 @@ async function loadChatData({ silent = false, refreshOverview = false, accounts 
     // Checked agents can start a conversation without a local model. Skip
     // unrelated setup requests when the account chooser will be shown.
     const showAccounts = !state.lanesUnavailable && state.lanesData && !hasAnsweringLane(state.lanesData) &&
-      signIns(state.chatAccounts).some(chatSignIn);
+      (signIns(state.chatAccounts).some(chatSignIn) ||
+       directChatAccounts(state.chatAccounts, chatDestination().agent).some(row => row.ready));
     if (!showAccounts && threads.length === 0 && defaultMsgs.length === 0 && !state.welcomeDismissed) {
       const [recSettled, machSettled, packsSettled, serversSettled] = await Promise.allSettled([
         state.recommendation ? Promise.resolve(state.recommendation) : fetchLocalRecommendation(),
@@ -4396,12 +4869,12 @@ async function checkChatRetry(text) {
   const thread = activeApiThreadId();
   const engine = chatDestination().agent;
   const profile = chatDestination().profile;
-  const mode = state.chatMode;
+  const mode = activeChatMode();
   const seq = chatLoadSeq;
   const current = () => retry === state.chatRetry && retry.key === composerKey() && !state.needsSignIn &&
     seq === chatLoadSeq && state.route.name === "chat" && !state.chatStreaming && !state.chatConnection &&
     chatDestination().agent === engine && chatDestination().profile === profile &&
-    state.chatMode === mode && state.chatDraft.trim() === text;
+    activeChatMode() === mode && state.chatDraft.trim() === text;
   retry.checking = true;
   retry.warning = "";
   renderKeepingFocus();
@@ -4438,10 +4911,108 @@ async function checkChatRetry(text) {
   }
 }
 
+// This is an explicit handoff of the editor contents, never of the previous
+// turns, tool permissions or a saved Work profile. No session starts here.
+async function openChatTask(rawText, project, rendered) {
+  const draft = state.chatDraft;
+  const source = composerKey();
+  const revision = currentSessionRevision();
+  if (movingChat() || draft !== rawText || state.chatConnection || state.chatStreaming || state.chatCreatingThread ||
+      state.needsSignIn || state.chatRetry || state.route.name !== "chat") return;
+  const explain = message => {
+    state.chatSendIssue = message;
+    renderKeepingFocus();
+  };
+  if (isDesktopCommand(rawText)) {
+    explain("Choose Computer Use to review a local desktop request.");
+    return;
+  }
+  if (isSettingsCommand(rawText.trim()) || ["/today", "/watch-factory"].includes(rawText.trim())) {
+    explain("Use Send for an Eva shortcut. To start a task, describe the work instead.");
+    return;
+  }
+  const current = () => {
+    const now = chatDestination();
+    return revision === currentSessionRevision() && source === composerKey() && draft === state.chatDraft &&
+      !state.needsSignIn && !state.chatRetry && !state.chatConnection && !state.chatStreaming &&
+      !state.chatCreatingThread && !movingChat() && project === now.project && rendered.agent === now.agent && rendered.profile === now.profile;
+  };
+  const stillHere = () => state.route.name === "chat" && current();
+  if (!stillHere()) return;
+  const agent = rendered.agent;
+  const profile = rendered.profile;
+  const route = () => routeFromChat(agent, profile, state.chatAccounts);
+  const dest = chatDestination();
+  if (dest.checking || (dest.issue && !dest.pluginIssue)) {
+    explain(dest.issue || "Check the selected account first.");
+    return;
+  }
+  if (!route()) {
+    explain(["pi", "agy", "antigravity", "classic"].includes(agent)
+      ? chatEngineLabel(agent) + " is available in Chat only. Choose a Work agent such as OMP to take this draft into Work."
+      : "This account cannot start a Work session. Choose another account here first.");
+    return;
+  }
+  const review = folder => {
+    if (!folder?.id || !stillHere()) return;
+    const match = route();
+    const refreshed = chatDestination();
+    if (!match || refreshed.checking || refreshed.issue && !refreshed.pluginIssue) {
+      explain("The selected account changed. Check it before opening Work.");
+      return;
+    }
+    const text = protectedDraftText(draft.trim());
+    state.chatSendIssue = "";
+    prepareWorkLaunch(folder.id, text, {
+      ...match, fromChat: true, chatPlugins: Boolean(refreshed.plugins?.length),
+      onStarted: sent => {
+        if (sent === text && draft.trim() === text && current()) state.chatDraft = "";
+      },
+    });
+    window.location.hash = "#/work?launch=review";
+  };
+  if (project) return review({ id: project });
+  // Initial discovery can lag behind the provider list. A missing result
+  // is different from an empty list. Never decide to add a folder on error.
+  let folders = state.projects, suggestions = state.projectSuggestions;
+  if (!Array.isArray(folders) || !folders.length) {
+    const result = await fetchProjectsSettled();
+    if (!stillHere() || $("project-dialog")?.open) return;
+    if (!result.ok || !Array.isArray(result.value?.projects)) {
+      explain("Couldn’t load projects. Refresh and try again. Your draft is still here.");
+      return;
+    }
+    folders = result.value.projects;
+    suggestions = result.value.suggestions;
+  }
+  chooseTaskProject({ projects: folders, suggestions, onPick: review });
+}
+
 async function sendChatMessage(rawText, project = state.chatReviewProject ?? activeChatProjectId(), continuing = false) {
-  const text = String(rawText || "").trim();
-  if (!text || state.chatStreaming || state.chatCreatingThread || state.needsSignIn) return;
+  const original = protectedDraftText(String(rawText || "").trim());
+  let text = original;
+  if (!text || state.chatStreaming || state.chatCreatingThread || state.needsSignIn || movingChat()) return;
   const retry = state.chatRetry;
+  let desktop;
+  if (isDesktopCommand(rawText)) {
+    const input = $("chat-input");
+    if (continuing || retry || state.route.name !== "chat" || input?.value !== rawText) return;
+    const target = chatDestination();
+    const available = () => state.chatDotId === "eva" && !state.chatConnection && activeChatMode() === "chat" &&
+      target.guarded && target.agent === "harness" && target.profile && !target.issue &&
+      !state.projects?.some(p => p.id === target.project && p.sandbox_enabled);
+    desktop = await openDesktopChat(healthHasFeature("desktop_review"), input, available() ? target : null);
+    if (!desktop || !available() || state.route.name !== "chat" || state.chatDraft !== rawText ||
+        state.chatRetry || state.needsSignIn || state.chatStreaming || state.chatCreatingThread || movingChat()) return;
+    const after = chatDestination();
+    if (after.agent !== target.agent || after.profile !== target.profile || after.project !== target.project ||
+        after.plugins !== target.plugins || after.label !== target.label || after.issue) return;
+    text = protectedDraftText(desktop.question);
+  }
+  if (templateQuery(text) !== null) {
+    if (!continuing && !retry) handleTemplateCommand($("chat-input"), "Chat");
+    return;
+  }
   if (retry && (retry.blocked || continuing || isSettingsCommand(text) || !(await checkChatRetry(text)))) return;
   if (retry && (retry !== state.chatRetry || retry.key !== composerKey() || state.chatConnection || state.needsSignIn)) return;
   // Handle local commands before any Chat activity or Work handoff.
@@ -4455,8 +5026,8 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     openSettingsGuide(text);
     return;
   }
-  // An API connection runs via a new Work session. Never send a turn on the
-  // Chat engine, create a thread or forward the existing conversation.
+  // Only a Work-only connection gets here. Direct accounts use guarded Chat
+  // routing below, including review of any change to an existing conversation.
   if (state.chatConnection) {
     const harness = chatDestination().agent;
     if (continuing || !project || modelConnectionInfo(state.chatAccounts, harness, state.chatConnection).blocked) return;
@@ -4488,7 +5059,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
   }
 
   const destination = chatDestination();
-  if (state.chatCreatingThread || state.chatStreaming || state.needsSignIn || destination.issue) return;
+  if (state.chatCreatingThread || state.chatStreaming || state.needsSignIn || movingChat() || destination.issue) return;
   state.chatSendIssue = "";
   const position = latestSavedMessage();
   const targetKey = composerKey();
@@ -4498,12 +5069,15 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     const after = chatDestination();
     if (state.needsSignIn || state.route.name !== "chat" || targetKey !== composerKey() ||
         revision !== currentSessionRevision() || state.chatStreaming || state.chatCreatingThread ||
-        after.issue || state.chatConnection || after.agent !== destination.agent ||
-        after.profile !== destination.profile || position !== latestSavedMessage() ||
-        (!continuing && state.chatDraft.trim() !== text) || retry !== state.chatRetry) return;
+        after.issue || movingChat() || state.chatConnection || after.agent !== destination.agent ||
+        after.project !== destination.project || after.profile !== destination.profile ||
+        after.plugins !== destination.plugins || position !== latestSavedMessage() ||
+        (!continuing && state.chatDraft.trim() !== original) || retry !== state.chatRetry) return;
   }
   const guarded = destination.guarded;
   const route = guarded ? {
+    ...(destination.limitChange ? { plugins: destination.limitChange } : {}),
+    ...(destination.plugins?.length && isVendorEngine(destination.agent) ? { expected_project_id: destination.project } : {}),
     agent: destination.agent, profile_id: destination.profile || "default", confirm_history: destination.review,
   } : null;
 
@@ -4520,26 +5094,27 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
   if (state.chatNewDraft || !state.chatThreadId) {
     const attempt = ++threadCreateSeq;
     const draft = state.chatDraft;
-    const selectedProject = state.chatNewProjectId;
+    const selectedProject = activeChatProjectId();
     const current = () => attempt === threadCreateSeq && state.route.name === "chat" &&
       targetKey === composerKey() && !state.needsSignIn && revision === currentSessionRevision();
     state.chatCreatingThread = true;
     renderCurrentRoute();
     try {
-      const projectId =
-        Array.isArray(state.projects) && state.projects.some((p) => p.id === state.chatNewProjectId)
-          ? state.chatNewProjectId
-          : "";
-      const createdRes = await createThread(state.chatDotId, titleFromFirstWords(text), projectId);
+      if (selectedProject && !state.projects?.some(p => p.id === selectedProject && p.shown !== false)) {
+        throw new Error("That project is unavailable. Choose a folder again before sending.");
+      }
+      const createdRes = await createThread(state.chatDotId, titleFromFirstWords(text), selectedProject);
       const created = createdRes && createdRes.thread ? createdRes.thread : null;
       if (!current()) return;
       const after = chatDestination();
-      if (draft !== state.chatDraft || selectedProject !== state.chatNewProjectId ||
-          after.agent !== destination.agent || after.profile !== destination.profile ||
+      if (draft !== state.chatDraft || selectedProject !== activeChatProjectId() ||
+          after.agent !== destination.agent || after.profile !== destination.profile || after.plugins !== destination.plugins ||
           after.issue || state.chatConnection || state.chatStreaming || retry !== state.chatRetry) {
         throw new Error("The draft or destination changed. Review it before sending.");
       }
-      if (!created?.id) throw new Error("Could not verify the new chat. Refresh before sending.");
+      if (!created?.id || (created.project_id || "") !== selectedProject) {
+        throw new Error("Could not verify the new chat and folder. Refresh before sending.");
+      }
       if (created && created.id) {
         state.chatThreadId = created.id;
         state.chatNewDraft = false;
@@ -4567,8 +5142,12 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     content: text,
     local: true,
     route_engine: destination.agent, route_profile: destination.profile || null,
+    route_plugins: destination.plugins,
     after: Math.max(0, ...state.chatMessages.map(m => Number(m.id) || 0)),
   };
+  // Remember this choice on the scoped question, even when a reply fails.
+  // Never send an explicit reset on a later message by accident.
+  state.chatPluginDraft = undefined;
   const turnKey = composerKey();
   state.chatMessages = [...state.chatMessages, userMsg];
 
@@ -4679,6 +5258,13 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
   };
   const controller = new AbortController();
   state.chatAbort = controller;
+  const review = desktop && desktopStream(desktop, controller.signal, () => {
+    const now = chatDestination();
+    return state.route.name === "chat" && turnKey === composerKey() && currentSessionRevision() === revision &&
+      state.chatAbort === controller && !state.needsSignIn && !state.chatConnection && !movingChat() &&
+      now.agent === "harness" && now.profile === desktop.profile && now.project === destination.project &&
+      !now.issue && activeChatMode() === "chat";
+  });
   renderCurrentRoute();
   scrollViewToBottom();
 
@@ -4693,11 +5279,12 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
         thread_id: apiThreadId,
         latest_message_id: retry?.latestId ?? (guarded ? position : null),
         route,
-        chat_mode: state.chatMode || "",
+        chat_mode: activeChatMode(),
         chat_engine: activeEngine,
       },
       {
         signal: controller.signal,
+        onDesktopRequest: review?.receive,
         onActivity: (snap) => {
           if (!state.chatStreaming || !snap) return;
           if (snap.turn_id) userMsg.turn_id = snap.turn_id;
@@ -4854,9 +5441,13 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     }
   } catch (err) {
     if (turnKey !== composerKey() || state.needsSignIn) return;
-    if (err?.code === "chat_route" || (!retry && err?.code === "chat_changed")) {
+    if (err?.code === "chat_route" || (!retry && err?.code === "chat_changed") || (desktop && err?.code === "local_desktop")) {
       state.chatMessages = state.chatMessages.filter(m => m !== userMsg);
-      if (!continuing && (!state.chatDraft || state.chatDraft === retry?.priorDraft)) state.chatDraft = text;
+      if (destination.plugins) {
+        const stale = err.code === "chat_changed" && isVendorEngine(destination.agent);
+        pinChatPlugins(stale ? NO_CHAT_PLUGINS : destination.plugins, destination.project);
+      }
+      if (!continuing && (!state.chatDraft || state.chatDraft === retry?.priorDraft)) state.chatDraft = original;
       if (retry) state.chatRetry = retry;
       if (err.code === "chat_changed") {
         try {
@@ -4875,6 +5466,10 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     if (retry && err?.code === "chat_changed") {
       // Another tab won the guarded insert. This provisional turn never ran.
       state.chatMessages = state.chatMessages.filter(m => m !== userMsg);
+      if (destination.plugins) {
+        const stale = err.code === "chat_changed" && isVendorEngine(destination.agent);
+        pinChatPlugins(stale ? NO_CHAT_PLUGINS : destination.plugins, destination.project);
+      }
       if (state.chatDraft === retry.priorDraft) {
         state.chatDraft = text;
         state.chatRetry = retry;
@@ -4923,6 +5518,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
       }
     }
   } finally {
+    review?.finish();
     state.chatStreaming = null;
     state.chatAbort = null;
     if (reconcile) userMsg.turn_outcome = "checking";
@@ -4931,9 +5527,10 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
       renderCurrentRoute();
       scrollViewToBottom();
       if (reconcile) refreshChatReply(userMsg);
+      const historyRead = historyVersion;
       fetchThreads(state.chatDotId, { limit: THREADS_LIMIT })
         .then((res) => {
-          if (turnKey === composerKey() && !state.needsSignIn && res && Array.isArray(res.threads)) {
+          if (historyRead === historyVersion && turnKey === composerKey() && !state.needsSignIn && res && Array.isArray(res.threads)) {
             state.chatThreads = res.threads;
             state.chatThreadsHasMore = Boolean(res.has_more);
             if (state.route.name === "chat") renderCurrentRoute();
@@ -4972,31 +5569,36 @@ async function refreshChatSessionAllows({ dotId = state.chatDotId, threadId = ac
 }
 
 async function handleResetSessionAllows(allowKey = "") {
-  if (state.needsSignIn || state.chatSessionAllowsResetting) return;
+  if (state.needsSignIn || state.chatSessionAllowsResetting || state.chatNewDraft || !state.chatThreadId) return;
   const dotId = state.chatDotId;
   const threadId = activeApiThreadId();
-  sessionAllowsSeq += 1;
-  state.chatSessionAllowsResetting = true;
+  const revision = currentSessionRevision();
+  const problem = "Couldn’t confirm the tool approval reset. Refresh this chat to check.";
+  if (state.chatSendIssue === problem) state.chatSendIssue = "";
+  // A second chat can start its own reset while this one is still waiting.
+  const reset = ++sessionAllowsSeq;
+  state.chatSessionAllowsResetting = reset;
+  const current = () => state.chatSessionAllowsResetting === reset && revision === currentSessionRevision() &&
+    dotId === state.chatDotId && threadId === activeApiThreadId() && !state.needsSignIn;
   if (state.route.name === "chat") renderCurrentRoute();
   try {
-    await clearSessionAllows(dotId, threadId, allowKey);
-    if (dotId === state.chatDotId && threadId === activeApiThreadId()) {
-      if (allowKey) {
-        state.chatSessionAllows = state.chatSessionAllows.filter(
-          (a) => a && a.allow_key !== allowKey,
-        );
-      } else {
-        state.chatSessionAllows = [];
-      }
-      announce("Cleared tools allowed for this chat.");
+    const result = await clearSessionAllows(dotId, threadId, allowKey);
+    if (!current()) return;
+    if (!result?.ok || result.unsupported || result.dot_id !== dotId || result.thread_id !== threadId ||
+        !Array.isArray(result.allows)) {
+      throw new Error(problem);
     }
+    sessionAllowsSeq += 1;
+    state.chatSessionAllows = result.allows;
+    if (result.allows.some(a => !allowKey || a.allow_key === allowKey)) state.chatSendIssue = problem;
+    else announce(allowKey ? "Reset this tool’s chat approval." : "Reset this chat’s tool approvals.");
   } catch (err) {
-    if (err && err.unauthorized) return;
-    state.chatError = err && err.message ? err.message : "Could not reset allowed tools.";
+    if (!current() || err?.unauthorized) return;
+    state.chatSendIssue = problem;
   } finally {
-    state.chatSessionAllowsResetting = false;
-    if (!state.needsSignIn && state.route.name === "chat") {
-      renderCurrentRoute();
+    if (current()) {
+      state.chatSessionAllowsResetting = false;
+      if (state.route.name === "chat") renderKeepingFocus();
     }
   }
 }
@@ -5020,7 +5622,7 @@ async function handleDecideApproval(id, decision, note = "", overrides = null, o
       allowSession ? { allowSession: true } : null,
     );
     const updatedCard = res && (res.card || res.approval) ? res.card || res.approval : null;
-    const sessionAllowed = Boolean(allowSession || (res && res.session_allowed));
+    const sessionAllowed = res?.session_allowed === true;
     const applyUpdate = (card) => {
       if (!card || card.id !== id) return card;
       if (updatedCard) {
@@ -5045,15 +5647,6 @@ async function handleDecideApproval(id, decision, note = "", overrides = null, o
         _shownInChat: true,
       };
     };
-    const existingCard =
-      updatedCard ||
-      state.approvals.find((a) => a && a.id === id) ||
-      (state.chatStreaming &&
-        Array.isArray(state.chatStreaming.approvals) &&
-        state.chatStreaming.approvals.find((a) => a && a.id === id)) ||
-      (state.chatStreaming && state.chatStreaming.approval && state.chatStreaming.approval.id === id
-        ? state.chatStreaming.approval
-        : null);
     state.approvals = state.approvals.map(applyUpdate);
     if (state.approvalRunChoices[id]) {
       const { [id]: _done, ...rest } = state.approvalRunChoices;
@@ -5079,22 +5672,7 @@ async function handleDecideApproval(id, decision, note = "", overrides = null, o
       };
     });
     if (sessionAllowed) {
-      const payload = parseApprovalPayloadSafe(existingCard);
-      const allowKey =
-        (res && typeof res.session_allow_key === "string" && res.session_allow_key.trim()) ||
-        (payload && typeof payload.session_allow_key === "string" && payload.session_allow_key.trim()) ||
-        "";
-      const allowLabel =
-        (res && typeof res.session_allow_label === "string" && res.session_allow_label.trim()) ||
-        (payload && typeof payload.session_allow_label === "string" && payload.session_allow_label.trim()) ||
-        allowKey;
-      if (allowKey) {
-        const filtered = state.chatSessionAllows.filter((a) => a && a.allow_key !== allowKey);
-        state.chatSessionAllows = [
-          ...filtered,
-          { allow_key: allowKey, label: allowLabel, created_at: new Date().toISOString() },
-        ];
-      }
+      // The person may already be viewing a different chat. Read its own grants.
       refreshChatSessionAllows().then(() => {
         if (!state.needsSignIn && state.route.name === "chat") {
           renderCurrentRoute();
@@ -5616,8 +6194,33 @@ async function handleDeleteRoutine(routine) {
 
 // --- Templates gallery ---
 
+let templateListRevision = 0;
+function clearTemplateSession() {
+  closeTemplateEditor();
+  closeTemplatePicker();
+  templateListRevision++;
+  state.templatesLoading = false;
+  state.templatesError = "";
+  state.templatesData = null;
+  state.templatesTab = "all";
+  clearTemplateDetail();
+}
+
+function templateChanged(id) {
+  if (state.needsSignIn || state.route.name !== "templates") return;
+  const answers = id && id === state.templateSelectedId ? state.templateInputValues : null;
+  clearTemplateSession();
+  if (answers) {
+    openTemplateDetail(id, answers);
+    loadTemplates();
+  } else {
+    window.location.hash = id ? "#/templates/" + encodeURIComponent(id) : "#/templates";
+  }
+}
+
 async function loadTemplates({ silent = false } = {}) {
   if (state.templatesLoading || state.needsSignIn) return;
+  const listRevision = ++templateListRevision;
   state.templatesLoading = true;
   if (!silent) {
     state.templatesError = "";
@@ -5625,15 +6228,16 @@ async function loadTemplates({ silent = false } = {}) {
   }
   try {
     const data = await fetchLocalTemplates();
+    if (listRevision !== templateListRevision) return;
     state.templatesData = data || { templates: [] };
     state.templatesError = "";
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (listRevision !== templateListRevision || err?.unauthorized) return;
     state.templatesError = (err && err.message) || "Could not load templates.";
   } finally {
-    state.templatesLoading = false;
-    if (!state.needsSignIn && state.route.name === "templates") {
-      renderCurrentRoute();
+    if (listRevision === templateListRevision) {
+      state.templatesLoading = false;
+      if (!state.needsSignIn && state.route.name === "templates") renderCurrentRoute();
     }
   }
 }
@@ -5652,7 +6256,7 @@ function clearTemplateDetail() {
   state.templateCopied = false;
 }
 
-async function openTemplateDetail(id) {
+async function openTemplateDetail(id, answers = null) {
   const cleanId = String(id || "").trim();
   if (!cleanId || state.needsSignIn) return;
   clearTemplateDetail();
@@ -5664,16 +6268,9 @@ async function openTemplateDetail(id) {
     const detail = await fetchLocalTemplate(cleanId);
     if (revision !== templateRevision) return;
     state.templateDetail = detail;
-    const initialValues = {};
-    if (detail && Array.isArray(detail.inputs)) {
-      for (const inp of detail.inputs) {
-        if (inp && inp.name) {
-          initialValues[inp.name] =
-            inp.default !== undefined && inp.default !== null ? String(inp.default) : "";
-        }
-      }
-    }
-    state.templateInputValues = initialValues;
+    state.templateInputValues = Object.fromEntries((detail.inputs || []).map(field => [
+      field.name, answers && Object.hasOwn(answers, field.name) ? answers[field.name] : field.default ?? "",
+    ]));
     state.templateDetailError = "";
   } catch (err) {
     if (err && err.unauthorized) return;
@@ -5699,7 +6296,7 @@ async function handleRenderTemplate(id) {
   state.templateCopied = false;
   if (state.route.name === "templates") renderCurrentRoute();
   try {
-    const res = await renderLocalTemplate(cleanId, inputs);
+    const res = await renderLocalTemplate(cleanId, inputs, state.templateDetail?.revision);
     if (revision !== templateRevision || state.templateInputValues !== inputs) return;
     state.templateRendered = res;
     state.templateRenderError = "";
@@ -5717,13 +6314,28 @@ async function handleRenderTemplate(id) {
   }
 }
 
-function handleSendTemplateToChat(renderedText) {
-  state.chatDraft = String(renderedText || "");
-  announce("Opening Chat with your rendered prompt.");
+function templateChatBlock() {
+  if (state.chatRetry || state.chatDraft) return "Chat already has a draft. Copy this prompt or finish that message first.";
+  if (state.chatCreatingThread || state.chatStreaming) return "Chat is busy. Copy this prompt or wait for the reply.";
+  return "";
+}
+
+function handleSendTemplateToChat(text) {
+  if (!text || text !== state.templateRendered?.rendered || state.needsSignIn || state.route.name !== "templates") return;
+  if (templateChatBlock()) {
+    renderCurrentRoute();
+    return;
+  }
+  state.chatDraft = text;
+  state.firstStepsChecked = true;
+  announce("Opening a draft in Chat.");
   window.location.hash = "#/chat";
 }
 
 async function handleCopyTemplatePrompt(renderedText) {
+  const preview = state.templateRendered;
+  const current = () => preview && preview === state.templateRendered && !state.needsSignIn && state.route.name === "templates";
+  if (!current() || renderedText !== preview.rendered) return;
   const text = String(renderedText || "");
   let copied = false;
   if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -5734,6 +6346,7 @@ async function handleCopyTemplatePrompt(renderedText) {
       copied = false;
     }
   }
+  if (!current()) return;
   if (!copied) {
     try {
       const ta = document.createElement("textarea");
@@ -5851,11 +6464,18 @@ let factoriesSeq = 0;
 let factoryGraphSeq = 0;
 async function loadFactories({ silent = false } = {}) {
   const seq = ++factoriesSeq;
+  const route = state.route;
+  const visit = route.name === "factories" && route.params?.batch;
+  const prior = state.factoryRunState;
+  if (visit) {
+    state.factoriesActiveTab = "factories";
+    state.factoriesMachine = "local";
+  }
   loadProofs({ silent: Boolean(state.proofsData) });
   if (typeof fetchModelRouter === "function") {
     fetchModelRouter().then((router) => {
       if (router && Array.isArray(router.routes)) {
-        state.factoriesPlannerRoutes = router.routes.filter((r) => r && r.available !== false);
+        state.factoriesPlannerRoutes = router.routes.filter((r) => r && r.available !== false && !r.chat_only);
         if (state.route.name === "factories" && state.factoriesWizard.open) renderCurrentRoute();
       }
     }).catch(() => {});
@@ -5877,7 +6497,14 @@ async function loadFactories({ silent = false } = {}) {
     state.factoriesData = data || { factories: [] };
     state.factoriesError = "";
     const run = state.factoryRunState;
-    if (run && !localFactory(run.name)) state.factoryRunState = null;
+    if (visit && state.route === route && !state.needsSignIn) {
+      // Only a fresh local catalog can open a Watch link. Consume the visit
+      // once, so a later refresh never opens a panel the owner just closed.
+      delete route.params.batch;
+      if (run === prior && state.factoriesActiveTab === "factories") {
+        openWatchedList(route.params.factory, visit);
+      }
+    } else if (run && !localFactory(run.name)) state.factoryRunState = null;
     else if (run && !run.loading) refreshFactoryTasks(run);
   } catch (err) {
     if (seq !== factoriesSeq || err?.unauthorized) return;
@@ -6015,43 +6642,59 @@ async function handleMakerMcpSubmit() {
   }
 }
 
+// A folder, step or route change invalidates any pending inspection. Returning
+// to the same folder later must not revive an older response or its commands.
+function cancelFactoryWizardRead() {
+  const w = state.factoriesWizard;
+  w.pendingRead = null;
+  w.lookLoading = w.planLoading = w.prepareLoading = false;
+}
+
+function beginFactoryWizardRead(w, loading) {
+  cancelFactoryWizardRead();
+  const route = state.route;
+  const request = {};
+  w.pendingRead = request;
+  w[loading] = true;
+  return {
+    current: () => w.pendingRead === request && state.factoriesWizard === w && w.open &&
+      state.route === route && !state.needsSignIn,
+    finish: () => {
+      if (w.pendingRead !== request || state.factoriesWizard !== w) return;
+      w.pendingRead = null;
+      w[loading] = false;
+      if (!state.needsSignIn && state.route.name === "factories") renderCurrentRoute();
+    },
+  };
+}
+
 async function handleFactoryLook(rawFolder) {
+  const w = state.factoriesWizard;
   const folder = String(rawFolder || "").trim();
   if (!folder) {
-    state.factoriesWizard.lookError = "Enter a folder path on this computer first.";
+    w.lookError = "Enter a folder path on this computer first.";
     renderCurrentRoute();
     return;
   }
-  state.factoriesWizard.folder = folder;
-  state.factoriesWizard.lookLoading = true;
-  state.factoriesWizard.lookError = "";
-  state.factoriesWizard.prepareError = "";
+  const read = beginFactoryWizardRead(w, "lookLoading");
+  w.folder = folder;
+  w.lookError = w.prepareError = "";
+  w.lookResult = w.planResult = null;
+  w.checkCommand = w.rulesFile = w.proofProtectedPaths = "";
   renderCurrentRoute();
   try {
     const res = await fetchLocalLook(folder);
-    state.factoriesWizard.lookResult = res;
-    state.factoriesWizard.folder = (res && res.folder) || folder;
-    if (!state.factoriesWizard.name) {
-      state.factoriesWizard.name = defaultFactoryNameFromFolder(state.factoriesWizard.folder);
-    }
-    const proposed =
-      res && res.proposed_check && Array.isArray(res.proposed_check.commands)
-        ? res.proposed_check.commands[0]
-        : null;
-    if (proposed && proposed.command) {
-      state.factoriesWizard.checkCommand = proposed.command;
-    }
-    const rules = res && Array.isArray(res.agent_rules) ? res.agent_rules[0] : null;
-    if (rules && rules.path) {
-      state.factoriesWizard.rulesFile = rules.path;
-    }
+    if (!read.current()) return;
+    w.lookResult = res;
+    w.folder = res?.folder || folder;
+    if (!w.name) w.name = defaultFactoryNameFromFolder(w.folder);
+    w.checkCommand = factoryCheckCommands(res?.proposed_check?.commands).join(" && ");
+    w.rulesFile = res?.agent_rules?.[0]?.path || "";
   } catch (err) {
-    if (err && err.unauthorized) return;
-    state.factoriesWizard.lookError = err && err.message ? err.message : "Could not inspect that folder.";
-    state.factoriesWizard.lookResult = null;
+    if (!read.current() || err?.unauthorized) return;
+    w.lookError = err?.message || "Could not inspect that folder.";
   } finally {
-    state.factoriesWizard.lookLoading = false;
-    if (state.route.name === "factories") renderCurrentRoute();
+    read.finish();
   }
 }
 
@@ -6063,7 +6706,8 @@ async function handleFactoryPlan() {
     renderCurrentRoute();
     return;
   }
-  w.planLoading = true;
+  const read = beginFactoryWizardRead(w, "planLoading");
+  w.planResult = null;
   w.planError = "";
   renderCurrentRoute();
   try {
@@ -6072,26 +6716,22 @@ async function handleFactoryPlan() {
       purpose: String(w.purpose || "").trim(),
       planner_model: String(w.plannerModel || "").trim(),
     });
+    if (!read.current()) return;
     w.planResult = plan || null;
     if (plan) {
-      if (plan.suggested_name && !w.name) w.name = plan.suggested_name;
-      else if (plan.suggested_name) w.name = plan.suggested_name;
-      if (Array.isArray(plan.suggested_checks) && plan.suggested_checks.length) {
-        w.checkCommand = plan.suggested_checks.join(" && ");
-      }
-      if (plan.suggested_rules_file) w.rulesFile = plan.suggested_rules_file;
-      if (plan.suggested_worker) w.worker = plan.suggested_worker;
-      if (plan.suggested_level) w.level = plan.suggested_level;
-      if (Array.isArray(plan.suggested_protected_paths) && plan.suggested_protected_paths.length) {
-        w.proofProtectedPaths = plan.suggested_protected_paths.join("\n");
-      }
+      if (plan.suggested_name) w.name = plan.suggested_name;
+      w.checkCommand = factoryCheckCommands(plan.suggested_checks).join(" && ");
+      w.rulesFile = plan.suggested_rules_file || "";
+      w.worker = plan.suggested_worker || "auto";
+      w.level = plan.suggested_level || "guarded";
+      w.proofProtectedPaths = Array.isArray(plan.suggested_protected_paths)
+        ? plan.suggested_protected_paths.join("\n") : "";
     }
   } catch (err) {
-    if (err && err.unauthorized) return;
-    w.planError = (err && err.message) || "Could not generate a factory blueprint.";
+    if (!read.current() || err?.unauthorized) return;
+    w.planError = err?.message || "Could not suggest checks for this folder.";
   } finally {
-    w.planLoading = false;
-    if (state.route.name === "factories") renderCurrentRoute();
+    read.finish();
   }
 }
 
@@ -6100,6 +6740,13 @@ async function handleFactoryPrepare() {
   const folder = String(w.folder || "").trim();
   const name = String(w.name || "").trim();
   const checkCmd = String(w.checkCommand || "").trim();
+  const autonomous = w.level === "autonomous";
+  if (autonomous && (state.level !== "build" || state.workLevel?.level !== "turbo" || !factoryWizardLimits(w))) {
+    w.prepareError = "Autonomous requires Everything in Settings, Turbo on this computer and three valid run limits.";
+    w.prepareErrorCommand = "";
+    renderCurrentRoute();
+    return;
+  }
   if (!folder || !name) {
     w.prepareError = "Enter both a folder path and a factory name.";
     renderCurrentRoute();
@@ -6118,7 +6765,7 @@ async function handleFactoryPrepare() {
   const proofEnabled = Boolean(
     requireArtifacts || freshVerifier || urlCheck.urls.length > 0 || proofProtectedPaths.length > 0,
   );
-  w.prepareLoading = true;
+  const read = beginFactoryWizardRead(w, "prepareLoading");
   w.prepareError = "";
   w.prepareErrorCommand = "";
   renderCurrentRoute();
@@ -6137,6 +6784,7 @@ async function handleFactoryPrepare() {
         protected_paths: proofProtectedPaths,
       },
     };
+    if (autonomous) payload.limits = factoryWizardLimits(w);
     if (String(w.rulesFile || "").trim()) {
       payload.rules_file = String(w.rulesFile).trim();
     }
@@ -6147,27 +6795,34 @@ async function handleFactoryPrepare() {
       payload.planner_model = String(w.plannerModel).trim();
     }
     const res = await prepareLocalFactory(payload);
+    if (!read.current()) return;
+    if (!matchesFactoryReview(w, res)) {
+      w.prepareError = "Eva returned different run settings. Check the worker, level and limits and review again.";
+      return;
+    }
     w.prepareResult = res;
     w.step = 4;
     w.trustConfirmed = false;
+    w.confirmName = "";
     w.confirmError = "";
     w.confirmErrorCode = "";
     w.confirmFailedCommand = "";
     w.confirmOutputTail = "";
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (!read.current() || err?.unauthorized) return;
     w.prepareError = err && err.message ? err.message : "Could not prepare that factory.";
     w.prepareErrorCommand = (err && err.command) || "";
     noteWorkLevelError(err);
   } finally {
-    w.prepareLoading = false;
-    if (state.route.name === "factories") renderCurrentRoute();
+    read.finish();
   }
 }
 
 async function handleFactoryConfirm() {
   const w = state.factoriesWizard;
-  if (!w.prepareResult || !w.prepareResult.confirm_id || !w.trustConfirmed) return;
+  if (!w.prepareResult?.confirm_id || !w.trustConfirmed || w.confirmLoading || !matchesFactoryReview(w, w.prepareResult)) return;
+  if (w.prepareResult.autonomous && (state.level !== "build" || state.workLevel?.level !== "turbo" ||
+      w.confirmName !== w.prepareResult.recipe.name)) return;
   w.confirmLoading = true;
   w.confirmError = "";
   w.confirmErrorCode = "";
@@ -6180,9 +6835,7 @@ async function handleFactoryConfirm() {
       confirm_id: w.prepareResult.confirm_id,
       trust: true,
     };
-    if (w.prepareResult.autonomous && w.prepareResult.recipe && w.prepareResult.recipe.name) {
-      payload.confirm = w.prepareResult.recipe.name;
-    }
+    if (w.prepareResult.autonomous) payload.confirm = w.confirmName;
     const res = await confirmLocalFactory(payload);
     w.confirmResult = res;
     w.step = 5;
@@ -6244,13 +6897,39 @@ function factoryTarget(recipe, effective = recipe?.effective_level) {
   return JSON.stringify([recipe.name, recipe.folder, recipe.worker, recipe.level, effective || recipe.level, recipe.checks]);
 }
 
-function openFactoryTasks(name, draft = "", requirePin = false) {
-  const target = factoryTarget(localFactory(name));
-  if (!target || state.route.name !== "factories") return;
-  const run = { name, target, task: draft, dryRun: true, requirePin, version: 0 };
+function openWatchedList(name, id) {
+  const factory = localFactory(name);
+  const target = factoryTarget(factory);
+  const previous = state.factoryRunState;
+  const machine = state.factoriesData?.machine;
+  if (!target || factory.batch_supported !== true || factory.batch_preview || (machine && machine !== "local") ||
+      !/^[a-zA-Z0-9_-]{1,64}$/.test(name) ||
+      !/^[a-zA-Z0-9_-]{1,80}$/.test(id)) {
+    state.factoriesError = "This task list is unavailable on this computer.";
+    return;
+  }
+  if (previous?.loading || previous?.listPosting) {
+    state.factoriesError = "Wait for the current request to finish, then reopen the task list.";
+    return;
+  }
+  if (previous && previous.target !== target && (previous.task || previous.hasListDraft)) {
+    state.factoriesError = "Close the open task panel before following another task list.";
+    return;
+  }
+  const run = previous?.target === target ? previous :
+    { name, target, task: "", dryRun: true, requirePin: true, version: 0 };
+  run.watchList = id;
   state.factoryRunState = run;
   refreshFactoryTasks(run);
-  $("factory-run-task-input")?.focus({ preventScroll: true });
+}
+
+function openFactoryTasks(name, draft = "", requirePin = false, prepareList = false) {
+  const target = factoryTarget(localFactory(name));
+  if (!target || state.route.name !== "factories") return;
+  const run = { name, target, task: draft, dryRun: true, requirePin, prepareList, version: 0 };
+  state.factoryRunState = run;
+  refreshFactoryTasks(run);
+  if (!prepareList) $("factory-run-task-input")?.focus({ preventScroll: true });
 }
 
 function markFactoryChanged(run) {
@@ -6550,17 +7229,28 @@ async function loadPlugins({ fresh = false, silent = false } = {}) {
     state.pluginsLoading = false;
     if (!state.needsSignIn && state.route.name === "plugins") {
       renderCurrentRoute();
+      const review = state.pluginAccessSelection?.reviewNative;
+      if (review && state.pluginAccessSelection.focusNative && state.route.params.from === "setup") {
+        state.pluginAccessSelection.focusNative = false;
+        const toggle = $("acc-h-" + review + "-eva");
+        if (toggle && !toggle.closest("[hidden]")) {
+          toggle.scrollIntoView({ block: "center" });
+          toggle.focus({ preventScroll: true });
+        }
+      }
     }
   }
 }
 
 // --- Multi-question batches, Chat mode/engine controls & inline Quick Run ---
 
+// Legacy daemons have no agent report. Pi requires an explicit positive report.
 const BUILTIN_CHAT_ENGINES = ["harness", "freehand", "omp", "claude", "codex", "agy", "classic"];
 const BUILTIN_ENGINE_LABELS = {
   harness: "Eva Native",
   freehand: "FreeHand",
   omp: "Oh-My-Pi (OMP)",
+  pi: "Pi CLI",
   claude: "Claude Code",
   codex: "Codex CLI",
   agy: "Antigravity",
@@ -6579,13 +7269,8 @@ function chatEngineLabel(id) {
 }
 
 function isAllowedChatEngine(clean) {
-  if (!clean) return false;
-  if (BUILTIN_CHAT_ENGINES.includes(clean)) return true;
-  const avail =
-    state.harnessData && Array.isArray(state.harnessData.available_agents)
-      ? state.harnessData.available_agents
-      : [];
-  return avail.some((a) => a && String(a.id || "").toLowerCase() === clean && a.supports_chat === true);
+  if (!state.harnessData?.available_agents?.length) return BUILTIN_CHAT_ENGINES.includes(clean);
+  return canUseChatEngine(state.harnessData, clean);
 }
 
 function activeChatProjectId() {
@@ -6674,7 +7359,7 @@ function toggleChatQuickRun() {
     return;
   }
   const draftText = String(state.chatDraft || "").trim();
-  if (draftText && !isSettingsCommand(draftText)) {
+  if (draftText && !isDesktopCommand(draftText) && !isSettingsCommand(draftText)) {
     qr.task = draftText;
   }
   const workflows = quickRunWorkflowChoices(state.harnessData);
@@ -6828,39 +7513,27 @@ async function submitChatQuickRun() {
   }
 }
 
-async function handleChangeChatMode(mode) {
-  const clean = String(mode || "chat").trim().toLowerCase();
-  if (!["chat", "freeform", "plan", "build"].includes(clean)) return;
-  state.chatMode = clean;
-  if (state.harnessDraft) {
-    state.harnessDraft = { ...state.harnessDraft, chat_mode: clean };
-  }
+function handleChangeChatMode(mode) {
+  if (!["chat", "freeform", "plan", "build"].includes(mode) ||
+      state.needsSignIn || state.chatStreaming || state.chatCreatingThread) return;
+  state.chatModeOverride = mode;
   if (state.route.name === "chat") renderKeepingFocus();
-  if (state.harnessUnavailable || state.needsSignIn) return;
-  try {
-    const updated = await saveHarnessSettings({
-      chat_engine: state.chatEngine || "harness",
-      chat_mode: clean,
-    });
-    if (updated && typeof updated === "object" && state.chatMode === clean) {
-      applyHarnessSettingsResponse(updated);
-    }
-  } catch (err) {
-    if (err && err.unauthorized) return;
-    if (err && err.status === 404) {
-      state.harnessUnavailable = true;
-    }
-  }
 }
 
 function handlePickStarterFlow(flow, { fromFirstSteps = false } = {}) {
   if (!flow || typeof flow !== "object") return;
+  if (state.chatCreatingThread || state.chatStreaming || state.needsSignIn) {
+    announce("Finish the current reply before using a starter.");
+    return;
+  }
+  if (fromFirstSteps) startSetupChat("", state.harnessData?.chat_engine);
+  if (state.chatDraft?.trim() || state.chatRetry || state.chatConnection) {
+    announce("Your draft is still here. Send or clear it before using a starter.");
+    return;
+  }
   const nextMode = String(flow.mode || "chat").trim().toLowerCase();
   if (["chat", "freeform", "plan", "build"].includes(nextMode)) {
-    state.chatMode = nextMode;
-    if (state.harnessDraft) {
-      state.harnessDraft = { ...state.harnessDraft, chat_mode: nextMode };
-    }
+    state.chatModeOverride = nextMode;
   }
   if (typeof flow.prompt === "string" && flow.prompt.trim()) {
     state.chatDraft = flow.prompt.trim();
@@ -6906,29 +7579,73 @@ function chatDestination() {
   const rows = state.chatNewDraft ? [] : state.chatMessages;
   const prev = rows.findLast(m => m.sender === "user");
   const connected = Array.isArray(state.chatAccounts?.vendor_profiles) || healthHasFeature("agent_profiles");
-  const preferred = !rows.length && !state.chatTarget && !state.chatConnection
-    ? signIns(state.chatAccounts).find(r => r.preferred) : null;
-  const agent = state.chatTarget?.agent || prev?.route_engine || preferred?.agent || (!connected && state.chatLegacyAgent) || state.chatEngine ||
-    state.harnessData?.chat_engine || "harness";
-  const profile = state.chatTarget?.profile ?? prev?.route_profile ?? preferred?.id ?? "";
-  const guarded = Boolean(profile || prev?.route_profile || (connected && (state.chatTarget || prev?.route_engine)));
+  const fresh = !rows.length && !state.chatTarget && !state.chatConnection;
+  // A configured assistant chooses its own engine. A matching account can
+  // still be preferred, and existing conversations keep their saved route.
+  const override = fresh ? state.harnessData?.assistant_engines?.[state.chatDotId] : null;
+  const assistant = typeof override === "string" ? override : "";
+  const preferred = fresh ? signIns(state.chatAccounts).find(r =>
+    r.preferred && (!assistant || r.agent === assistant)) : null;
+  const configured = assistant || state.chatEngine || state.harnessData?.chat_engine || "harness";
+  const freshShared = fresh && !assistant &&
+    configured === "classic" && defaultChatAccount(state.chatAccounts, "harness");
+  const agent = state.chatTarget?.agent || prev?.route_engine || preferred?.agent ||
+    (!connected && state.chatLegacyAgent) || (freshShared ? "harness" : configured);
+  const model = fresh ? defaultChatAccount(state.chatAccounts, agent) : null;
+  const profile = state.chatTarget?.profile ?? prev?.route_profile ?? preferred?.id ?? model?.id ?? "";
+  const project = activeChatProjectId();
+  const previousLimit = prev?.route_plugins_reset ? NO_CHAT_PLUGINS :
+    Array.isArray(prev?.route_plugins) ? prev.route_plugins : null;
+  const draft = state.chatPluginDraft;
+  const plugins = !draft ? previousLimit : isVendorEngine(agent) && draft.project !== project
+    ? NO_CHAT_PLUGINS : draft.ids;
+  const limitChange = plugins ? { accounts: plugins } : previousLimit ? "restore_defaults" : null;
+  const guarded = Boolean(limitChange || profile || prev?.route_profile || (connected && (state.chatTarget || prev?.route_engine)));
   const review = Boolean(guarded && rows.length &&
     (prev?.route_engine !== agent || (prev?.route_profile || "") !== profile));
-  const row = profile && signIns(state.chatAccounts).find(r => r.agent === agent && r.id === profile);
-  const checking = Boolean(profile && !state.chatAccounts && state.chatAccountsRequest);
+  const api = profile && !isChatProfile(profile);
+  const row = profile && (api
+    ? directChatAccounts(state.chatAccounts, agent).find((item) => item.id === profile)
+    : signIns(state.chatAccounts).find(r => r.agent === agent && r.id === profile));
+  const pendingDefault = fresh && ((!state.harnessData && state.harnessLoading) || state.chatAccountsRequest);
+  const checking = Boolean(pendingDefault ||
+    ((profile || ["pi", "harness", "classic"].includes(agent)) && !state.chatAccounts && state.chatAccountsRequest));
   let issue = "";
-  if (checking) {
-    issue = "Checking this sign-in…";
+  let pluginIssue = false;
+  if (limitChange && !healthHasFeature("chat_plugin_scope")) {
+    issue = "Update Eva on this computer to keep the plugin limit for this chat.";
+  } else if (plugins?.length && isVendorEngine(agent) && (!healthHasFeature("vendor_chat_plugins") ||
+      activeChatMode() === "plan" || state.projects?.find(p => p.id === activeChatProjectId())?.sandbox_enabled)) {
+    pluginIssue = true;
+    issue = "Turn off Plugins for this chat to continue with the selected agent and mode.";
+  } else if (!state.chatConnection && !isAllowedChatEngine(agent)) {
+    issue = "This agent is unavailable in Chat. Choose another agent or check its installation.";
+  } else if (checking) {
+    issue = pendingDefault ? "Checking the default agent and account…" : "Checking this sign-in…";
+  } else if (fresh && (state.harnessData?.assistant_engines || healthHasFeature("agent_profiles")) &&
+      (!state.chatAccounts || (!state.harnessData && state.harnessError))) {
+    // A failed lookup is not permission to use a host account instead.
+    issue = "Could not check the default agent and account. Refresh before sending.";
+  } else if (agent === "pi" && !profile) {
+    issue = healthHasFeature("pi_chat_signin") ? "Choose a Pi sign-in or a shared API account." : "Choose a saved API account for Pi.";
+  } else if (api) {
+    if (!row?.ready) issue = row?.detail || "That API account is unavailable. Choose another account in Models.";
   } else if (profile && checkedSignIn(row) && !chatSignIn(row)) {
     issue = row.agent === "freehand"
       ? "FreeHand runs commands without asking. Choose another agent at this safety level."
+      : row.agent === "pi" && !row.model ? "Choose a model for this Pi profile in Models."
       : "This agent is unavailable in Chat. Choose another agent.";
   } else if (profile && !checkedSignIn(row)) {
     issue = row?.detail || (state.chatAccounts
       ? "This sign-in is unavailable. Choose another account."
       : "Could not verify this sign-in. Refresh or check Models.");
+  } else if (!profile && !state.chatConnection && (agent === "harness" || agent === "classic") &&
+      state.chatAccounts?.native_default_configured === false) {
+    issue = directChatAccounts(state.chatAccounts, agent).some(item => item.ready) ||
+      signIns(state.chatAccounts).some(chatSignIn)
+      ? "Choose an account to send." : "Connect a model before sending.";
   }
-  return { agent, profile, review, guarded, issue, checking, label: row?.label || "Agent default",
+  return { agent, profile, project, plugins, limitChange, review, guarded, issue, pluginIssue, checking, label: row?.label || "Agent default",
     sameAgent: prev?.route_engine === agent };
 }
 
@@ -6938,8 +7655,16 @@ function selectChatTarget(agent, profile) {
   const prior = chatDestination();
   const accounts = new Map(state.chatTarget?.accounts);
   if (!state.chatConnection) accounts.set(prior.agent, prior.profile);
-  const remembered = state.chatConnection ? "" : accounts.get(agent);
-  state.chatTarget = { agent, profile: profile ?? remembered ?? "", accounts };
+  const remembered = state.chatConnection ? undefined : accounts.get(agent);
+  const preferred = signIns(state.chatAccounts).find(r => r.preferred && r.agent === agent) ||
+    defaultChatAccount(state.chatAccounts, agent);
+  const next = profile ?? remembered ?? preferred?.id ?? "";
+  if ((agent !== prior.agent || next !== prior.profile) && healthHasFeature("vendor_chat_plugins") &&
+      (isVendorEngine(prior.agent) || isVendorEngine(agent))) {
+    // A previous agent’s list must never opt the next account into a new CLI.
+    pinChatPlugins(NO_CHAT_PLUGINS);
+  }
+  state.chatTarget = { agent, profile: next, accounts };
 }
 
 function chooseNextAgent(engine) {
@@ -6947,14 +7672,21 @@ function chooseNextAgent(engine) {
   if (!isAllowedChatEngine(agent) || state.chatStreaming || state.chatCreatingThread) return;
   if (agent === chatDestination().agent) return;
   state.chatSendIssue = "";
-  if (state.chatAccounts && !Array.isArray(state.chatAccounts.vendor_profiles) && !healthHasFeature("agent_profiles")) {
+  if (state.chatAccounts && !Array.isArray(state.chatAccounts.vendor_profiles) && !healthHasFeature("agent_profiles") &&
+      !directChatAccounts(state.chatAccounts, agent).length) {
     // Older servers offer API connections for Work only. Keep the last CLI
     // available on new drafts without changing the saved harness settings.
     state.chatLegacyAgent = agent;
   }
-  selectChatTarget(agent);
-  // An API connection belongs to a separate Work draft. Keep it visible
-  // until its owner chooses another account or returns to Agent default.
+  const direct = state.chatConnection &&
+    directChatAccounts(state.chatAccounts, agent).some((row) => row.id === state.chatConnection);
+  if (direct) {
+    selectChatTarget(agent, state.chatConnection);
+    state.chatConnection = "";
+    state.chatReviewProject = null;
+  } else {
+    selectChatTarget(agent);
+  }
   renderKeepingFocus();
   announce(chatEngineLabel(agent) + " selected for this chat.");
 }
@@ -6999,30 +7731,36 @@ function confirmChatHandoff(destination) {
 
 async function handleQuickSwitchChatEngine(engine) {
   const clean = String(engine || "").trim().toLowerCase();
-  if (!isAllowedChatEngine(clean)) return;
+  if (state.harnessSaving || !isAllowedChatEngine(clean)) return;
   const previous = state.chatEngine;
   state.harnessSaveError = "";
   state.chatEngine = clean;
   if (state.harnessDraft) {
     state.harnessDraft = { ...state.harnessDraft, chat_engine: clean };
   }
+  const save = !state.harnessUnavailable && !state.needsSignIn;
+  if (save) {
+    ++harnessRevision;
+    state.harnessSaving = true;
+  }
   if (state.route.name === "chat" || state.route.name === "first-steps") {
     renderKeepingFocus();
   }
-  if (state.harnessUnavailable || state.needsSignIn) return;
-  state.harnessSaving = true;
+  if (!save) return;
+  const revision = currentSessionRevision();
   try {
     const updated = await saveHarnessSettings({
       chat_engine: clean,
       chat_mode: state.chatMode || "chat",
     });
+    if (revision !== currentSessionRevision() || state.needsSignIn) return;
     if (updated && typeof updated === "object" && state.chatEngine === clean) {
       applyHarnessSettingsResponse(updated);
       if (state.route.name === "first-steps") updateFirstStepsNavVisibility();
     }
     announce("Switched chat agent to " + chatEngineLabel(clean) + ".");
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (err?.unauthorized || revision !== currentSessionRevision() || state.needsSignIn) return;
     if (state.chatEngine === clean) {
       state.chatEngine = previous;
       if (state.harnessDraft) state.harnessDraft.chat_engine = previous;
@@ -7032,14 +7770,16 @@ async function handleQuickSwitchChatEngine(engine) {
       state.harnessUnavailable = true;
     }
   } finally {
-    state.harnessSaving = false;
-    if (
-      !state.needsSignIn &&
-      (state.route.name === "chat" ||
-        state.route.name === "first-steps" ||
-        state.route.name === "settings")
-    ) {
-      renderKeepingFocus();
+    if (revision === currentSessionRevision()) {
+      state.harnessSaving = false;
+      if (
+        !state.needsSignIn &&
+        (state.route.name === "chat" ||
+          state.route.name === "first-steps" ||
+          state.route.name === "settings")
+      ) {
+        renderKeepingFocus();
+      }
     }
   }
 }
@@ -7140,6 +7880,20 @@ function handleClosePluginAccountForm(formKey) {
   renderCurrentRoute();
 }
 
+// A local build may outlive this browser login. A late reply must not
+// clear or update an identically named form opened after sign-in.
+function pluginWriteGuard(key) {
+  const revision = currentSessionRevision();
+  state.pluginFormSavingKey = key;
+  return () => revision === currentSessionRevision() && !state.needsSignIn && state.pluginFormSavingKey === key;
+}
+
+function finishPluginWrite(current) {
+  if (!current()) return;
+  state.pluginFormSavingKey = "";
+  if (state.route.name === "plugins") renderCurrentRoute();
+}
+
 async function handleSubmitPluginAccountForm(formKey, payload) {
   if (!formKey || !payload || state.needsSignIn || state.pluginFormSavingKey) return;
   if (payload._validationError) {
@@ -7148,7 +7902,7 @@ async function handleSubmitPluginAccountForm(formKey, payload) {
     return;
   }
   const isEdit = formKey.startsWith("edit:");
-  state.pluginFormSavingKey = formKey;
+  const current = pluginWriteGuard(formKey);
   state.pluginFormErrors = { ...state.pluginFormErrors, [formKey]: "" };
   state.pluginAccountNotice = "";
   renderCurrentRoute();
@@ -7165,6 +7919,7 @@ async function handleSubmitPluginAccountForm(formKey, payload) {
         body.secrets = payload.secrets;
       }
       await updatePluginAccount(payload.accountId, body);
+      if (!current()) return;
       state.pluginEditAccountId = "";
       state.pluginAccountNotice = "Saved plugin account changes.";
     } else {
@@ -7177,9 +7932,11 @@ async function handleSubmitPluginAccountForm(formKey, payload) {
         allow_read_only_tools: Boolean(payload.allow_read_only_tools),
         enabled_harnesses: Array.isArray(payload.enabled_harnesses)
           ? payload.enabled_harnesses
-          : ["eva", "freehand"],
+          : [],
       };
+      if (payload.install_adapter === true) body.install_adapter = true;
       const saved = await createPluginAccount(body);
+      if (!current()) return;
       accountId = saved?.account?.id;
       if (accountId) state.pluginToolsOpenByAccount[accountId] = true;
       state.pluginFormOpenIds.delete(payload.service);
@@ -7197,18 +7954,95 @@ async function handleSubmitPluginAccountForm(formKey, payload) {
     }
     announce(state.pluginAccountNotice);
     await loadPlugins({ fresh: true, silent: true });
+    return accountId;
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (!current() || err?.unauthorized) return;
     state.pluginFormErrors = {
       ...state.pluginFormErrors,
-      [formKey]: (err && err.message) || "Could not save plugin account.",
+      [formKey]: (err && err.message) || (payload.install_adapter
+        ? "Could not install this adapter. Check the prerequisites and connection on the Eva host."
+        : "Could not save plugin account."),
     };
   } finally {
-    state.pluginFormSavingKey = "";
-    if (!state.needsSignIn && state.route.name === "plugins") {
-      renderCurrentRoute();
-    }
+    finishPluginWrite(current);
   }
+}
+
+async function handleInstallAdapter(id, service, repair) {
+  if (!id || !service || state.pluginFormSavingKey || state.needsSignIn || state.route.name !== "plugins") return;
+  const plugin = state.pluginsData?.plugins?.find((p) => p.id === service);
+  if (!plugin?.setup?.installable || plugin.setup.installed !== repair ||
+      !plugin.accounts?.some((a) => a.id === id)) return;
+  const key = "adapter:" + service;
+  const current = pluginWriteGuard(key);
+  state.pluginAccountNotice = "";
+  delete state.pluginFormErrors[key];
+  renderCurrentRoute();
+  try {
+    const installed = await installPluginAdapter(id, service, repair);
+    if (!current()) return;
+    if (!installed?.installed) throw new Error("Installation could not be verified. Check the adapter again.");
+    // All accounts for this service use the same local adapter. Retire
+    // old discovery data, including any result still in flight.
+    for (const account of plugin.accounts) {
+      delete state.pluginToolsByAccount[account.id];
+      delete state.pluginTestResults[account.id];
+    }
+    state.pluginAccountNotice = plugin.label + " adapter installed. Your sharing choices are unchanged.";
+    announce(state.pluginAccountNotice);
+    await loadPlugins({ fresh: true, silent: true });
+  } catch (error) {
+    if (current() && !error?.unauthorized) {
+      state.pluginFormErrors[key] = error?.message || "Could not install this adapter.";
+    }
+  } finally {
+    finishPluginWrite(current);
+  }
+}
+
+async function handleBrowserChoice(id, service, action, managed) {
+  if (!id || state.needsSignIn || state.pluginFormSavingKey || state.route.name !== "plugins") return;
+  const plugin = state.pluginsData?.plugins?.find((p) => p.id === service);
+  const account = plugin?.accounts?.find((a) => a.id === id);
+  const b = plugin?.setup?.browser;
+  if (!account || !b || (account.managed_browser === true) !== managed ||
+      !["playwright", "chrome-devtools"].includes(service) ||
+      !["install", "repair", "use", "system"].includes(action)) return;
+  if (action !== "system" && (!b.supported || !plugin.setup.installed ||
+      (action === "use" ? !b.installed : b.missing_launcher))) return;
+  const key = "browser:" + id;
+  const current = pluginWriteGuard(key);
+  delete state.pluginFormErrors[key];
+  state.pluginAccountNotice = "";
+  renderCurrentRoute();
+  try {
+    const result = await selectPluginBrowser(id, service, action, managed);
+    if (!current()) return;
+    const headless = action !== "system";
+    if (!result?.ok || result.managed_browser !== headless || (headless && !result.browser_installed)) {
+      throw new Error("Couldn’t confirm the browser choice. Refresh Plugins to check.");
+    }
+    const affected = action === "repair" || action === "install"
+      ? state.pluginsData.plugins.filter((p) => p.setup?.browser).flatMap((p) => p.accounts || []) : [account];
+    for (const a of affected) {
+      if (a.id !== id && !a.managed_browser) continue;
+      delete state.pluginToolsByAccount[a.id];
+      delete state.pluginTestResults[a.id];
+    }
+    const name = account.label || plugin.label;
+    state.pluginAccountNotice = (headless ? "Headless browser" : "System browser") +
+      " selected for " + name + ". Tool permissions are unchanged.";
+    announce(state.pluginAccountNotice);
+    await loadPlugins({ fresh: true, silent: true });
+  } catch (error) {
+    if (!current() || error?.unauthorized) return;
+    if (error?.status === 409) {
+      state.pluginFormErrors[key] = "Browser choice changed elsewhere. Review the current selection.";
+      await loadPlugins({ fresh: true, silent: true });
+    } else {
+      state.pluginFormErrors[key] = error?.message || "Could not update the browser. Refresh Plugins before trying again.";
+    }
+  } finally { finishPluginWrite(current); }
 }
 
 async function handleTestPluginAccount(accountId) {
@@ -7226,13 +8060,85 @@ async function handleTestPluginAccount(accountId) {
     if (state.pluginTestResults[accountId] !== pending) return;
     const ok = res?.ok === true && res.ready === true;
     state.pluginTestResults[accountId] = { ...res, ok, checkedAt: Date.now() };
-    announce(ok ? "Plugin check passed." : "Plugin check failed.");
+    announce(!ok ? "Plugin check failed." : res.sign_in_verified === false ?
+      "Tools listed. Sign-in unverified." : "Plugin check passed.");
   } catch (err) {
     if (err?.unauthorized || state.pluginTestResults[accountId] !== pending) return;
     state.pluginTestResults[accountId] = {
       ok: false, detail: err?.message || "Could not check this plugin.", checkedAt: Date.now(),
     };
   } finally {
+    if (!state.needsSignIn && state.route.name === "plugins") renderCurrentRoute();
+  }
+}
+
+async function applyPluginSharing(id, expected, next) {
+  const snapshot = state.pluginToolsByAccount[id];
+  if (!id || state.needsSignIn || state.route.name !== "plugins" || state.pluginTogglingHarnessId ||
+      state.pluginToolsSaving[id] || !snapshot?.data?.reachable) throw new Error("Review expired.");
+  state.pluginTogglingHarnessId = id;
+  state.pluginAccountNotice = "";
+  state.pluginAccountActionErrors[id] = "";
+  const current = () => !state.needsSignIn && state.pluginToolsByAccount[id] === snapshot;
+  try {
+    const saved = await pluginCheck(
+      (signal) => savePluginSharing(id, expected, next, signal),
+      "Refresh Plugins to check the saved choices.",
+    );
+    if (!current() || !saved?.ok || saved.account?.id !== id || !Object.keys(next).every((field) => {
+      const actual = saved.account[field];
+      return Array.isArray(actual) && actual.length === next[field].length &&
+        next[field].every((name) => actual.includes(name));
+    })) throw new Error("Unconfirmed permissions.");
+    const account = (state.pluginsData?.plugins || []).flatMap(pluginAccountsList).find((a) => a.id === id);
+    if (account) Object.assign(account, next);
+    const granted = new Set(next.allowed_tools);
+    const tools = snapshot.data.tools.map((t) => ({ ...t, allowed: granted.has(t.name) }));
+    state.pluginToolsByAccount[id] = { ...snapshot, data: { ...snapshot.data, tools } };
+    state.pluginToolDrafts[id] = new Set(tools.filter((t) => t.allowed).map((t) => t.name));
+    state.pluginToolsSaveErrors[id] = "";
+    state.pluginToolsSaved[id] = "";
+    state.pluginAccountNotice = "Saved tool permissions and Chat sharing.";
+    announce(state.pluginAccountNotice);
+    await loadPlugins({ fresh: true, silent: true });
+  } catch (e) {
+    if (current()) {
+      delete state.pluginToolsByAccount[id];
+      delete state.pluginTestResults[id];
+      delete state.pluginToolDrafts[id];
+      await loadPlugins({ fresh: true, silent: true });
+    }
+    throw e;
+  } finally {
+    if (state.pluginTogglingHarnessId === id) state.pluginTogglingHarnessId = "";
+    if (!state.needsSignIn && state.route.name === "plugins") renderCurrentRoute();
+  }
+}
+
+async function handleShareChatTools(account, engine, names) {
+  const id = account?.id;
+  if (!["omp", "pi"].includes(engine)) return;
+  const field = engine + "_chat_tools";
+  const label = engine === "pi" ? "Pi" : "OMP";
+  if (!id || state.needsSignIn || state.pluginTogglingHarnessId || state.pluginToolsSaving[id]) return;
+  state.pluginTogglingHarnessId = id;
+  state.pluginAccountNotice = "";
+  state.pluginAccountActionErrors = { ...state.pluginAccountActionErrors, [id]: "" };
+  renderCurrentRoute();
+  try {
+    const saved = await updatePluginAccount(id, { [field]: names });
+    const shared = saved?.account?.[field];
+    if (!Array.isArray(shared) || shared.length !== names.length || names.some((name) => !shared.includes(name))) {
+      throw new Error("Eva could not confirm " + label + " sharing. Refresh Plugins to check the saved permissions.");
+    }
+    state.pluginAccountNotice = shared.length ? "Saved " + label + " Chat sharing." : "Stopped sharing this account with " + label + " Chat.";
+    announce(state.pluginAccountNotice);
+    await loadPlugins({ fresh: true, silent: true });
+  } catch (err) {
+    if (err?.unauthorized) return;
+    state.pluginAccountActionErrors = { ...state.pluginAccountActionErrors, [id]: err?.message || "Could not save " + label + " sharing." };
+  } finally {
+    state.pluginTogglingHarnessId = "";
     if (!state.needsSignIn && state.route.name === "plugins") renderCurrentRoute();
   }
 }
@@ -7344,8 +8250,14 @@ function applyPresetsForHarness(presets) {
   }
 }
 
-async function loadHarnessSettings({ silent = false } = {}) {
-  if (state.needsSignIn || state.harnessLoading) return;
+// Do not let a slower settings read undo an agent selected during setup.
+let harnessRevision = 0;
+let harnessRead = 0;
+async function loadHarnessSettings({ silent = false, setup = false } = {}) {
+  if (state.needsSignIn) return;
+  const started = harnessRevision;
+  const request = ++harnessRead;
+  const current = () => request === harnessRead && !state.needsSignIn;
   state.harnessLoading = true;
   if (!silent) {
     state.harnessError = "";
@@ -7354,8 +8266,11 @@ async function loadHarnessSettings({ silent = false } = {}) {
   try {
     const [harnessRes, presetsRes] = await Promise.allSettled([
       fetchHarnessSettings(),
-      fetchLocalPresets(),
+      // Project options load their own sandbox details. Chat and setup only
+      // need the agent list and should not wait for a preset scan.
+      state.route.name === "settings" ? fetchLocalPresets() : null,
     ]);
+    if (!current() || started !== harnessRevision || state.harnessSaving) return;
     if (presetsRes.status === "fulfilled" && presetsRes.value) {
       applyPresetsForHarness(presetsRes.value);
     }
@@ -7381,7 +8296,7 @@ async function loadHarnessSettings({ silent = false } = {}) {
       throw harnessRes.reason;
     }
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (!current() || started !== harnessRevision || state.harnessSaving || err?.unauthorized) return;
     if (err && err.status === 404) {
       state.harnessUnavailable = true;
       state.harnessData = null;
@@ -7390,9 +8305,9 @@ async function loadHarnessSettings({ silent = false } = {}) {
       state.harnessError = (err && err.message) || "Could not load chat engine settings.";
     }
   } finally {
-    state.harnessLoading = false;
+    if (request === harnessRead) state.harnessLoading = false;
     if (
-      !state.needsSignIn &&
+      current() && !setup &&
       (state.route.name === "settings" ||
         state.route.name === "chat" ||
         state.route.name === "first-steps")
@@ -7405,10 +8320,12 @@ async function loadHarnessSettings({ silent = false } = {}) {
 async function handleSaveHarnessSettings() {
   if (state.harnessSaving || state.needsSignIn || !state.harnessDraft) return;
   const d = state.harnessDraft;
+  ++harnessRevision;
   state.harnessSaving = true;
   state.harnessSavedMessage = "";
   state.harnessSaveError = "";
   if (state.route.name === "settings") renderCurrentRoute();
+  const revision = currentSessionRevision();
   try {
     const body = {
       chat_engine: d.chat_engine,
@@ -7422,16 +8339,19 @@ async function handleSaveHarnessSettings() {
       },
     };
     const updated = await saveHarnessSettings(body);
+    if (revision !== currentSessionRevision() || state.needsSignIn) return;
     applyHarnessSettingsResponse(updated);
     state.harnessSavedMessage = "Saved engine settings.";
     announce(state.harnessSavedMessage);
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (err?.unauthorized || revision !== currentSessionRevision() || state.needsSignIn) return;
     state.harnessSaveError = (err && err.message) || "Could not save engine settings.";
   } finally {
-    state.harnessSaving = false;
-    if (!state.needsSignIn && state.route.name === "settings") {
-      renderCurrentRoute();
+    if (revision === currentSessionRevision()) {
+      state.harnessSaving = false;
+      if (!state.needsSignIn && state.route.name === "settings") {
+        renderCurrentRoute();
+      }
     }
   }
 }
@@ -7447,8 +8367,10 @@ async function handleToggleFreehandSwitchOnLimit(next) {
     state.harnessData = { ...state.harnessData, freehand: { ...state.harnessData.freehand, switch_on_limit: on } };
   }
   if (state.route.name === "settings") renderKeepingFocus();
+  const revision = currentSessionRevision();
   try {
     const updated = await saveHarnessSettings({ freehand: { switch_on_limit: on } });
+    if (revision !== currentSessionRevision() || state.needsSignIn) return;
     if (updated && typeof updated === "object") {
       state.harnessData = updated;
     }
@@ -7458,35 +8380,39 @@ async function handleToggleFreehandSwitchOnLimit(next) {
         : "FreeHand will stay on Gemini when it reaches its limit.",
     );
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (err?.unauthorized || revision !== currentSessionRevision() || state.needsSignIn) return;
     if (state.harnessData && state.harnessData.freehand) {
       state.harnessData = { ...state.harnessData, freehand: { ...state.harnessData.freehand, switch_on_limit: !on } };
     }
     state.freehandLimitError = (err && err.message) || "Could not save this choice.";
   } finally {
-    state.freehandLimitSaving = false;
-    if (!state.needsSignIn && state.route.name === "settings") {
-      renderKeepingFocus();
+    if (revision === currentSessionRevision()) {
+      state.freehandLimitSaving = false;
+      if (!state.needsSignIn && state.route.name === "settings") {
+        renderKeepingFocus();
+      }
     }
   }
 }
 
 async function handleInstallFreehandBatteries() {
   if (state.freehandInstallingBatteries || state.needsSignIn) return;
+  const revision = currentSessionRevision();
   state.freehandInstallingBatteries = true;
   state.freehandBatteriesError = "";
   state.freehandBatteriesResult = null;
   if (state.route.name === "settings") renderCurrentRoute();
   try {
     const res = await installFreehandBatteries();
+    if (revision !== currentSessionRevision() || state.needsSignIn) return;
     state.freehandBatteriesResult = res;
-    announce("FreeHand batteries installed.");
+    announce("FreeHand tools installed.");
     await loadHarnessSettings({ silent: true });
   } catch (err) {
-    if (err && err.unauthorized) return;
-    state.freehandBatteriesError = (err && err.message) || "Could not install FreeHand batteries.";
+    if (err?.unauthorized || revision !== currentSessionRevision()) return;
+    state.freehandBatteriesError = err?.message || "Could not install FreeHand tools.";
   } finally {
-    state.freehandInstallingBatteries = false;
+    if (revision === currentSessionRevision()) state.freehandInstallingBatteries = false;
     if (!state.needsSignIn && state.route.name === "settings") {
       renderCurrentRoute();
     }
@@ -7503,8 +8429,10 @@ async function handleSwitchFreehandConnection(connectionId) {
   state.freehandCallbackMessage = "";
   state.freehandCallbackError = "";
   if (state.route.name === "settings") renderCurrentRoute();
+  const revision = currentSessionRevision();
   try {
     const res = await switchFreehandConnection({ connection: id });
+    if (revision !== currentSessionRevision() || state.needsSignIn) return;
     state.freehandSwitchedInSession = true;
     const activeId = (res && res.active_connection) || id;
     state.freehandActiveConnection = activeId;
@@ -7530,7 +8458,7 @@ async function handleSwitchFreehandConnection(connectionId) {
       (res && (res.message || res.status_line)) || "Switched FreeHand connection.";
     announce(state.freehandSwitchMessage);
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (err?.unauthorized || revision !== currentSessionRevision() || state.needsSignIn) return;
     if (err && err.status === 404) {
       state.freehandSwitchUnavailable = true;
       state.freehandSwitchError = "";
@@ -7538,9 +8466,11 @@ async function handleSwitchFreehandConnection(connectionId) {
       state.freehandSwitchError = (err && err.message) || "Could not switch FreeHand connection.";
     }
   } finally {
-    state.freehandSwitchingId = "";
-    if (!state.needsSignIn && state.route.name === "settings") {
-      renderCurrentRoute();
+    if (revision === currentSessionRevision()) {
+      state.freehandSwitchingId = "";
+      if (!state.needsSignIn && state.route.name === "settings") {
+        renderCurrentRoute();
+      }
     }
   }
 }
@@ -7551,8 +8481,10 @@ async function handleRelayFreehandCallback(url) {
   state.freehandCallbackMessage = "";
   state.freehandCallbackError = "";
   if (state.route.name === "settings") renderCurrentRoute();
+  const revision = currentSessionRevision();
   try {
     const res = await relayFreehandCallback(url);
+    if (revision !== currentSessionRevision() || state.needsSignIn) return;
     state.freehandSwitchedInSession = true;
     if (res && typeof res.chatgpt_signed_in === "boolean") {
       state.freehandChatgptSignedIn = res.chatgpt_signed_in;
@@ -7570,7 +8502,7 @@ async function handleRelayFreehandCallback(url) {
       (res && res.message) || "Delivered callback to local FreeHand sign-in listener.";
     announce(state.freehandCallbackMessage);
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (err?.unauthorized || revision !== currentSessionRevision() || state.needsSignIn) return;
     if (err && err.status === 404) {
       state.freehandSwitchUnavailable = true;
       state.freehandCallbackError = "";
@@ -7578,9 +8510,11 @@ async function handleRelayFreehandCallback(url) {
       state.freehandCallbackError = (err && err.message) || "Could not relay the sign-in callback.";
     }
   } finally {
-    state.freehandCallbackBusy = false;
-    if (!state.needsSignIn && state.route.name === "settings") {
-      renderCurrentRoute();
+    if (revision === currentSessionRevision()) {
+      state.freehandCallbackBusy = false;
+      if (!state.needsSignIn && state.route.name === "settings") {
+        renderCurrentRoute();
+      }
     }
   }
 }
@@ -8298,7 +9232,12 @@ async function handleSavePluginTools(accountId) {
     // The returned probe may omit tools that disappeared during the save.
     // Keep the full replacement list for the next permission review.
     const account = (state.pluginsData?.plugins || []).flatMap(pluginAccountsList).find((a) => a.id === accountId);
-    if (account) account.allowed_tools = allowed.slice();
+    if (account) {
+      account.allowed_tools = allowed.slice();
+      for (const field of ["omp_chat_tools", "pi_chat_tools"]) {
+        if (Array.isArray(account[field])) account[field] = account[field].filter((name) => allowed.includes(name));
+      }
+    }
     const savedAllowed = Array.isArray(res?.tools) && res.reachable
       ? res.tools.filter((tool) => tool.allowed).map((tool) => tool.name)
       : Array.isArray(res?.allowed) ? res.allowed : allowed;
@@ -8380,25 +9319,29 @@ async function loadPacks({ silent = false } = {}) {
 
 async function loadPackPlan(packId) {
   if (!packId || state.needsSignIn) return;
-  state.packPlanLoadingById = { ...state.packPlanLoadingById, [packId]: true };
+  // Reopening a pack or changing the model choice supersedes an older plan.
+  const request = Symbol();
+  state.packPlanLoadingById = { ...state.packPlanLoadingById, [packId]: request };
+  const current = () => state.packPlanLoadingById[packId] === request;
   state.packPlanErrorsById = { ...state.packPlanErrorsById, [packId]: "" };
   if (state.route.name === "packs") renderCurrentRoute();
 
   try {
     const withoutLocalModel = Boolean(state.packWithoutLocalModelById[packId]);
     const plan = await fetchLocalPackPlan(packId, { withoutLocalModel });
+    if (!current()) return;
     state.packPlansById = { ...state.packPlansById, [packId]: plan };
     state.packPlanErrorsById = { ...state.packPlanErrorsById, [packId]: "" };
   } catch (err) {
-    if (err && err.unauthorized) return;
+    if (!current() || err?.unauthorized) return;
     state.packPlanErrorsById = {
       ...state.packPlanErrorsById,
       [packId]: err && err.message ? err.message : "Could not load the plan for this pack.",
     };
   } finally {
-    state.packPlanLoadingById = { ...state.packPlanLoadingById, [packId]: false };
-    if (!state.needsSignIn && state.route.name === "packs") {
-      renderCurrentRoute();
+    if (current()) {
+      state.packPlanLoadingById = { ...state.packPlanLoadingById, [packId]: false };
+      if (!state.needsSignIn && state.route.name === "packs") renderCurrentRoute();
     }
   }
 }
@@ -8998,6 +9941,7 @@ function restoreSettingsFocus(host, kept) {
 
 function updateFirstStepsNavVisibility() {
   const { allDone } = evaluateFirstSteps({
+    accounts: state.setupAccounts,
     harnessSettings: state.harnessData,
     hardware: state.hardware,
     doctor: state.doctor,
@@ -9022,14 +9966,56 @@ function skipFirstSteps() {
 }
 
 function askFirstQuestion(question) {
-  state.chatDraft = String(question || "");
-  state.firstStepsChecked = true;
-  announce("Opening Chat with a starter question.");
-  window.location.hash = "#/";
+  handlePickStarterFlow({ prompt: String(question || "") }, { fromFirstSteps: true });
 }
 
+const trialChat = createTrialChat(() => {
+  if (state.needsSignIn || state.route.name !== "chat" || !state.chatLoaded ||
+      state.chatThreadId || state.chatStreaming || state.chatCreatingThread ||
+      state.chatMessages.length || state.chatRetry || state.chatConnection) return null;
+  return { health: state.health, composer: composerKey(), projects: state.projects, projectId: activeChatProjectId() };
+});
+
+function offlineCheckProps() {
+  if (!healthHasFeature("offline_checks")) return null;
+  return { ...state.offlineCheck, onRun: checkSetupOffline };
+}
+
+async function checkSetupOffline() {
+  if (state.needsSignIn || state.offlineCheck?.running || !healthHasFeature("offline_checks")) return;
+  const source = state.route.name;
+  const job = { running: true };
+  state.offlineCheck = job;
+  renderKeepingFocus();
+  const scroll = $("view-host")?.scrollTop;
+  try {
+    job.report = await runOfflineChecks();
+  } catch (e) {
+    job.error = e?.status === 409
+      ? "Another check is running. Try again shortly."
+      : "Could not finish the checks. Check this computer’s temporary storage and try again.";
+  } finally {
+    job.running = false;
+    if (state.offlineCheck === job && !state.needsSignIn && ["settings", "first-steps"].includes(state.route.name)) {
+      // Reveal a result below the phone toolbar only if the user stayed
+      // with the check. A slow response must not pull them back to it.
+      const reveal = source === state.route.name && scroll === $("view-host")?.scrollTop &&
+        (document.activeElement === document.body || focusIsInside("run-offline-checks"));
+      renderKeepingFocus();
+      if (reveal) {
+        $("run-offline-checks")?.closest(".offline-checks")?.querySelector(".offline-result")
+          ?.scrollIntoView({ block: "nearest", behavior: "instant" });
+      }
+    }
+  }
+}
+
+let setupRead = 0;
 async function loadFirstSteps({ fresh = false, silent = false } = {}) {
-  if (state.firstStepsLoading || state.needsSignIn) return;
+  if (state.needsSignIn) return;
+  const revision = currentSessionRevision();
+  const request = ++setupRead;
+  const current = () => request === setupRead && !state.needsSignIn && revision === currentSessionRevision();
   state.firstStepsLoading = true;
   if (!silent) {
     state.firstStepsError = "";
@@ -9037,7 +10023,14 @@ async function loadFirstSteps({ fresh = false, silent = false } = {}) {
   }
 
   try {
-    const [hwRes, docRes, srvRes, lanesRes, packsRes, pluginsRes] = await Promise.allSettled([
+    // Let the user open a draft as soon as its folder, agent and account are
+    // known. Doctor, hardware and tool discovery can take seconds on Windows.
+    const quick = Promise.allSettled([
+      fetchProjectsSettled(),
+      healthHasFeature("model_connections") ? fetchModelConnections() : null,
+      loadHarnessSettings({ silent: true, setup: true }),
+    ]);
+    const diagnostics = Promise.allSettled([
       fetchLocalHardware({ fresh }),
       fetchLocalDoctor({ fresh }),
       fetchLocalServers({ fresh }),
@@ -9045,9 +10038,16 @@ async function loadFirstSteps({ fresh = false, silent = false } = {}) {
       fetchLocalPacks(),
       loadPlugins({ fresh, silent: true }),
     ]);
-
-    if (state.needsSignIn) return;
-    for (const r of [hwRes, docRes, srvRes, lanesRes, packsRes, pluginsRes]) {
+    const [projectsRes, accountsRes] = await quick;
+    if (!current()) return;
+    const saved = projectsRes.status === "fulfilled" && projectsRes.value?.ok
+      ? projectsRes.value.value?.projects : null;
+    state.firstStepsProjects = Array.isArray(saved) ? saved : [];
+    state.setupAccounts = accountsRes.status === "fulfilled" ? accountsRes.value : null;
+    if (state.route.name === "first-steps") renderKeepingFocus();
+    const [hwRes, docRes, srvRes, lanesRes, packsRes, pluginsRes] = await diagnostics;
+    if (!current()) return;
+    for (const r of [hwRes, docRes, srvRes, lanesRes, packsRes, pluginsRes, accountsRes]) {
       if (r.status === "rejected" && r.reason && r.reason.unauthorized) return;
     }
 
@@ -9095,6 +10095,7 @@ async function loadFirstSteps({ fresh = false, silent = false } = {}) {
 
     state.firstStepsError = anyOk ? "" : firstErr || "Could not check setup status.";
     const evalRes = evaluateFirstSteps({
+      accounts: state.setupAccounts,
       harnessSettings: state.harnessData,
       hardware: state.hardware,
       doctor: state.doctor,
@@ -9113,9 +10114,9 @@ async function loadFirstSteps({ fresh = false, silent = false } = {}) {
       announce(summaryMsg);
     }
   } finally {
-    state.firstStepsLoading = false;
-    if (!state.needsSignIn && state.route.name === "first-steps") {
-      renderCurrentRoute();
+    if (current()) {
+      state.firstStepsLoading = false;
+      if (state.route.name === "first-steps") renderKeepingFocus();
     }
   }
 }
@@ -9183,6 +10184,7 @@ async function handleFirstStepsLiveCheck() {
         ? modelsRes.value.models
         : [];
     const evalRes = evaluateFirstSteps({
+      accounts: state.setupAccounts,
       harnessSettings: state.harnessData,
       hardware: state.hardware,
       doctor: state.doctor,
@@ -9231,16 +10233,47 @@ async function handleFirstStepsLiveCheck() {
 
 function handleRouteChange({ moveFocus = true } = {}) {
   closeSettingsGuide();
+  closeTemplateEditor();
+  closeTemplatePicker();
+  closeDesktopReview();
   closeChatHandoff();
+  if (state.route.name === "chat" && parseHash(window.location.hash).name !== "chat") closeProjectDialog();
   leavePendingChat();
+  const connectFirstModel = state.connectFirstModel && state.route.name === "first-steps";
+  state.connectFirstModel = false;
+  const connectAgent = state.route.name === "chat" && state.connectAgentProfile;
+  state.connectAgentProfile = "";
+  const previous = state.route;
   state.route = parseHash(window.location.hash);
+  const setupFocus = state.setupChatFocus;
+  state.setupChatFocus = null;
+  // Keep the return path in this signed-in tab. No draft, arbitrary URL or
+  // project path belongs in the Models link. Preserve it across its tabs.
+  if (state.needsSignIn || state.route.name !== "models") state.modelsReturn = null;
+  else if (previous.name === "chat") state.modelsReturn = { text: "Back to Chat", href: "#/" };
+  else if (previous.name === "work") {
+    const { project, session, launch } = previous.params;
+    const suffix = session ? "/s/" + encodeURIComponent(session) : project ? "/p/" + encodeURIComponent(project) : "";
+    const review = !session && ["1", "review"].includes(launch) ? "?launch=" + launch : "";
+    state.modelsReturn = { text: "Back to Work", href: "#/work" + suffix + review };
+  } else if (previous.name !== "models") state.modelsReturn = null;
   state.chatAccountsRequest?.abort();
   state.chatAccountsRequest = null;
   state.chatAccounts = null;
+  if (state.route.name !== "plugins" || state.route.params.tab === "kits") {
+    // Keep ordinary unsaved edits, never a secret from a form the user left.
+    for (const draft of Object.values(state.pluginFormDrafts)) draft.secrets = {};
+  }
   if (state.route.name === "plugins" && state.route.params.tab === "kits") state.pluginsTab = "kits";
   if (state.route.name === "templates" && state.route.params.id !== state.templateSelectedId) clearTemplateDetail();
   if (state.route.name !== "settings") stopPhonePairTimers();
   if (state.needsSignIn) return;
+  // Recheck saved projects on entry. The previous list may refer to a
+  // removed folder, even when the other setup cards can render from cache.
+  if (state.route.name === "first-steps") {
+    state.firstStepsProjects = null;
+    state.firstStepsLoading = true;
+  }
   // The first Build render can contain a previous ledger. Follow a deep link
   // only once the request for this visit settles, even on a silent refresh.
   if (state.route.name === "factories" && state.route.params.focus === "proofs") state.proofsLoading = true;
@@ -9248,7 +10281,6 @@ function handleRouteChange({ moveFocus = true } = {}) {
 
   if (state.route.name === "first-steps") {
     state.firstStepsChecked = true;
-    loadHarnessSettings({ silent: true });
     loadFirstSteps({
       fresh: false,
       silent: Boolean(state.hardware && state.doctor && state.lanesData && state.packsData),
@@ -9257,7 +10289,16 @@ function handleRouteChange({ moveFocus = true } = {}) {
     if (!state.harnessData && !state.harnessUnavailable && !state.harnessLoading) {
       loadHarnessSettings({ silent: true });
     }
-    loadChatData({ silent: state.chatLoaded, accounts: loadChatAccounts() });
+    const route = state.route;
+    const chat = loadChatData({ silent: state.chatLoaded, accounts: loadChatAccounts() });
+    if (setupFocus) chat.then(() => {
+      if (state.needsSignIn || state.route !== route || composerKey() !== setupFocus ||
+          state.chatStreaming || document.querySelector("dialog[open]")) return;
+      const active = document.activeElement;
+      if (active === document.body || (active?.tagName === "H1" && $("main-content")?.contains(active))) {
+        $("chat-input")?.focus({ preventScroll: true });
+      }
+    });
     refreshWorkNeedsYou();
   } else if (state.route.name === "templates") {
     loadTemplates({ silent: Boolean(state.templatesData) });
@@ -9299,6 +10340,10 @@ function handleRouteChange({ moveFocus = true } = {}) {
     if (!state.recommendation || !state.models) {
       loadModels({ fresh: false });
     }
+    // Only the explicit first-run action opens the chooser. A bookmark or
+    // refresh returns to the list and never restarts account setup.
+    if (connectFirstModel && state.route.params.from === "setup") $("models-add-provider-btn")?.click();
+    if (connectAgent) void addAgentProfile(connectAgent);
   } else if (state.route.name === "packs") {
     loadPacks({ silent: Boolean(state.packsData) });
     if (state.packActiveJobId) {
@@ -9362,6 +10407,8 @@ function wireShellControls() {
 
   const moreSheet = $("more-sheet");
   wireDialogBackdropClose(moreSheet);
+  const railTools = $("rail-tools-menu");
+  railTools?.addEventListener("click", () => openDialogWithReturn(moreSheet, railTools));
   const barMoreBtn = $("bar-more");
   barMoreBtn.addEventListener("click", () => {
     openDialogWithReturn(moreSheet, barMoreBtn);
@@ -9546,15 +10593,16 @@ function wireShellControls() {
   $("more-signout-btn").addEventListener("click", performSignOut);
 
   const signinCmdHost = $("signin-cmd-host");
-  if (signinCmdHost) {
+  if (signinCmdHost && !trialPage) {
     clear(signinCmdHost);
-    signinCmdHost.append(commandBox("eva setup token --copy"));
+    signinCmdHost.append(commandBox(signinCmdHost.dataset.command));
   }
   syncSignInRememberDefault();
 
   const signinTokenToggle = $("signin-token-toggle");
   if (signinTokenToggle) {
     signinTokenToggle.addEventListener("click", () => {
+      if (trialPage) return;
       const input = $("signin-token");
       if (!input) return;
       const showing = input.type === "text";
@@ -9564,8 +10612,11 @@ function wireShellControls() {
     });
   }
 
+  bindTrialFilePicker();
+
   $("signin-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    if ($("signin-submit").disabled) return;
     // With a connect link open, Enter does what the one button does.
     if (pendingPairCode) {
       connectPendingPairCode();
@@ -9575,13 +10626,17 @@ function wireShellControls() {
     const submitBtn = $("signin-submit");
     const raw = input.value.trim();
     if (!raw) {
-      showSignIn("Enter your access token or one-time code before signing in.");
+      showSignIn(trialPage ? "Enter the token for this trial." : "Enter your access token or one-time code before signing in.");
+      return;
+    }
+    if (trialPage && raw.startsWith("EVA_API_BEARER_TOKEN=")) {
+      showSignIn("Paste only the value after the equals sign in the trial file.");
       return;
     }
     submitBtn.disabled = true;
     try {
       // A pasted connect link or one-time code goes the same way as an opened link.
-      const code = pairCodeFromText(raw);
+      const code = trialPage ? "" : pairCodeFromText(raw);
       if (code) {
         try {
           await connectWithPairCode(code, { fallbackToken: code === raw.toLowerCase() ? raw : "" });
@@ -9632,6 +10687,10 @@ function wireShellControls() {
 // After a connect link was taken from the address: show the one-click card, or say what is
 // wrong with the link. Returns whether the sign-in page is now showing.
 function openPairLink() {
+  if (trialPage) {
+    pendingPairCode = pairLinkProblem = "";
+    return false;
+  }
   if (pendingPairCode && state.authEnforced) {
     showSignIn();
     return true;
@@ -9648,12 +10707,25 @@ function openPairLink() {
 }
 
 function performSignOut({ expired = false } = {}) {
+  $("plugin-sharing")?.close();
+  $("plugin-first-setup")?.close();
+  clearSettingsSession();
+  state.setupAccounts = null;
+  state.offlineCheck = null;
+  state.firstProjectChat = null;
+  state.firstStepsProjects = null;
+  state.firstStepsProjectId = "";
+  state.firstStepsLoading = false;
+  ++setupRead;
+  ++harnessRead;
+  ++harnessRevision;
   stopAgentProfiles();
   stopConnectionAccounts();
   state.needsSignIn = true;
   stopWatch();
   stopToday();
-  clearTemplateDetail();
+  clearTemplateSession();
+  closeDesktopReview();
   stopChatStream({ notify: !expired });
   stopWork();
   setWorkNeedsYouCount(0);
@@ -9763,6 +10835,7 @@ function performSignOut({ expired = false } = {}) {
   state.pluginsData = null;
   state.kitsData = null;
   state.pluginsSearch = "";
+  state.pluginAccessSelection = null;
   state.expandedPluginIds.clear();
   state.expandedKitIds.clear();
   state.pluginToolsByAccount = {};
@@ -9786,13 +10859,7 @@ function performSignOut({ expired = false } = {}) {
   state.chatQuestionDrafts = {};
   state.chatQuestionSubmittingId = "";
   state.chatQuestionErrors = {};
-  state.harnessData = null;
-  state.harnessDraft = null;
-  state.harnessError = "";
-  state.harnessSavedMessage = "";
-  state.harnessSaveError = "";
-  state.freehandBatteriesResult = null;
-  state.freehandBatteriesError = "";
+  Object.assign(state, emptyHarnessSettings());
   state.workbenchRoute = null;
   state.routePickSaving = "";
   state.modelOrder = null;
@@ -9925,7 +10992,7 @@ async function boot() {
   // with the link); nothing is sent to the server until that button is pressed.
   const showingPairLink = openedPairLink && openPairLink();
   if (!showingPairLink) {
-    if (state.authEnforced && !hasToken()) {
+    if ((state.authEnforced || trialPage) && !hasToken()) {
       showSignIn();
     } else {
       hideSignIn();

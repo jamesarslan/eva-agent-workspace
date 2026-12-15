@@ -26,6 +26,27 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "ui/openrouter-browser.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/openrouter-browser.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/openrouter-return.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/openrouter-return.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "openrouter.html",
+        Asset {
+            bytes: include_bytes!("../web/openrouter.html"),
+            content_type: "text/html; charset=utf-8",
+        },
+    ),
+    (
         "css/tokens.css",
         Asset {
             bytes: include_bytes!("../web/css/tokens.css"),
@@ -78,6 +99,27 @@ const ASSETS: &[(&str, Asset)] = &[
         "css/agent-profiles.css",
         Asset {
             bytes: include_bytes!("../web/css/agent-profiles.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/models.css",
+        Asset {
+            bytes: include_bytes!("../web/css/models.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/first-steps.css",
+        Asset {
+            bytes: include_bytes!("../web/css/first-steps.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/plugins.css",
+        Asset {
+            bytes: include_bytes!("../web/css/plugins.css"),
             content_type: "text/css; charset=utf-8",
         },
     ),
@@ -148,6 +190,27 @@ const ASSETS: &[(&str, Asset)] = &[
         "css/watch.css",
         Asset {
             bytes: include_bytes!("../web/css/watch.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/watch-flow.css",
+        Asset {
+            bytes: include_bytes!("../web/css/watch-flow.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/settings-hub.css",
+        Asset {
+            bytes: include_bytes!("../web/css/settings-hub.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "css/settings-messaging.css",
+        Asset {
+            bytes: include_bytes!("../web/css/settings-messaging.css"),
             content_type: "text/css; charset=utf-8",
         },
     ),
@@ -243,6 +306,13 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "ui/agent-setup.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/agent-setup.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
         "ui/agent-profiles.js",
         Asset {
             bytes: include_bytes!("../web/ui/agent-profiles.js"),
@@ -267,6 +337,62 @@ const ASSETS: &[(&str, Asset)] = &[
         "ui/view-packs.js",
         Asset {
             bytes: include_bytes!("../web/ui/view-packs.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/work-plugins.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/work-plugins.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/openrouter-models.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/openrouter-models.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/chat-plugins.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/chat-plugins.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/plugin-browser.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/plugin-browser.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/plugin-desktop.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/plugin-desktop.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/plugin-setup.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/plugin-setup.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/plugin-start.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/plugin-start.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/plugin-sharing.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/plugin-sharing.js"),
             content_type: "application/javascript; charset=utf-8",
         },
     ),
@@ -299,9 +425,30 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "ui/settings-messaging.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/settings-messaging.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
         "ui/view-settings.js",
         Asset {
             bytes: include_bytes!("../web/ui/view-settings.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/template-picker.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/template-picker.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/template-editor.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/template-editor.js"),
             content_type: "application/javascript; charset=utf-8",
         },
     ),
@@ -348,6 +495,34 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "ui/watch-flow.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/watch-flow.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/watch-art.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/watch-art.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/watch-automation.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/watch-automation.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/factory-batch.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/factory-batch.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
         "ui/factory-floor.js",
         Asset {
             bytes: include_bytes!("../web/ui/factory-floor.js"),
@@ -372,6 +547,20 @@ const ASSETS: &[(&str, Asset)] = &[
         "ui/folder-picker.js",
         Asset {
             bytes: include_bytes!("../web/ui/folder-picker.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/memory-remote.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/memory-remote.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/trial-chat.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/trial-chat.js"),
             content_type: "application/javascript; charset=utf-8",
         },
     ),

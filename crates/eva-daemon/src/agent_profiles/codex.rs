@@ -1,5 +1,6 @@
-//! Stdio only. Codex owns authentication, including its loopback callback
-//! and all credential operations. Only the initiating owner receives a link.
+//! Codex app-server uses stdio only. Pi uses its private device terminal.
+//! Other supported agents open their own browser on the Eva host. All
+//! methods use the same owner-bound cancellation, lease and expiry.
 use super::*;
 use std::process::Stdio;
 use tokio::{
@@ -138,7 +139,7 @@ pub(super) async fn models(cmd: Command) -> Result<Vec<String>> {
     }).await.map_err(|_| TIMEOUT)?
 }
 
-fn challenge(v: &Value, device: bool) -> Result<Value> {
+pub(super) fn challenge(v: &Value, device: bool) -> Result<Value> {
     let kind = if device {
         "chatgptDeviceCode"
     } else {
@@ -170,18 +171,18 @@ fn challenge(v: &Value, device: bool) -> Result<Value> {
     {
         return Err(LOGIN_FAILED);
     }
-    let mut result = json!({"url":url.as_str(),"method":if device{"device"}else{"browser"},"expires_in":LIFETIME.as_secs()});
     if device {
-        let code = v["userCode"]
-            .as_str()
-            .filter(|c| {
-                (4..=32).contains(&c.len())
-                    && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-            .ok_or(LOGIN_FAILED)?;
-        result["user_code"] = json!(code);
+        return device_challenge(url.as_str(), v["userCode"].as_str().ok_or(LOGIN_FAILED)?);
     }
-    Ok(result)
+    Ok(json!({"url":url.as_str(),"method":"browser","expires_in":LIFETIME.as_secs()}))
+}
+
+// Each CLI's parser validates the exact provider URL before reaching here.
+pub(super) fn device_challenge(url: &str, code: &str) -> Result<Value> {
+    if !(4..=32).contains(&code.len()) || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(LOGIN_FAILED);
+    }
+    Ok(json!({"url":url,"method":"device","user_code":code,"expires_in":LIFETIME.as_secs()}))
 }
 struct Flow {
     owner: String,
@@ -193,7 +194,48 @@ struct Flow {
 #[derive(Default)]
 pub(crate) struct Logins(Mutex<HashMap<String, Flow>>);
 
-async fn launch(cmd: Command, device: bool) -> Result<(Client, String, Value)> {
+#[cfg(all(test, unix))]
+pub(super) fn expire(accounts: &Accounts, request_id: &str) {
+    let mut flows = accounts.native_logins.0.lock().unwrap();
+    flows.get_mut(request_id).unwrap().start -= LIFETIME + START + Duration::from_secs(16);
+}
+
+enum Active {
+    Codex(Client, String),
+    Pi(pi::Device),
+    Host(host_browser::Login),
+}
+
+impl Active {
+    async fn finish(&mut self, db: &EvaDb, row: &Row, bin: &Path) -> Result<Identity> {
+        match self {
+            Self::Codex(client, login) => {
+                client.finished(login).await?;
+                timeout(Duration::from_secs(15), client.read()).await.unwrap_or(Err(TIMEOUT))
+            }
+            Self::Pi(device) => {
+                device.finished().await?;
+                pi::status(db, row, bin).await
+            }
+            Self::Host(login) => login.finish(db, row, bin).await,
+        }
+    }
+}
+
+async fn launch(db: &EvaDb, row: &Row, bin: &Path, method: &str) -> Result<(Active, Value)> {
+    if method == "host_browser" {
+        let login = host_browser::Login::launch(db, row, bin)?;
+        return Ok((
+            Active::Host(login),
+            json!({"method":method, "expires_in":LIFETIME.as_secs()}),
+        ));
+    }
+    let device = method == "device";
+    if row.agent == "pi" {
+        let (terminal, response) = pi::Device::launch(db, row, bin).await?;
+        return Ok((Active::Pi(terminal), response));
+    }
+    let cmd = row.command(db, bin)?;
     let mut client = Client::start(cmd).await?;
     let result = client
         .request(
@@ -208,7 +250,7 @@ async fn launch(cmd: Command, device: bool) -> Result<(Client, String, Value)> {
         .ok_or(LOGIN_FAILED)?
         .to_owned();
     match challenge(&result, device) {
-        Ok(response) => Ok((client, login, response)),
+        Ok(response) => Ok((Active::Codex(client, login), response)),
         Err(e) => {
             client.cancel(&login).await;
             Err(e)
@@ -222,6 +264,9 @@ pub(super) async fn begin(
     id: &str,
     method: &str,
 ) -> Result<Value> {
+    if method == "host_browser" && !host_browser::has_desktop() {
+        return Err(INVALID);
+    }
     begin_using(accounts, owner, id, method, None).await
 }
 
@@ -232,19 +277,19 @@ pub(super) async fn begin_using(
     method: &str,
     injected: Option<PathBuf>,
 ) -> Result<Value> {
-    let device = match method {
-        "device" => true,
-        "browser" => false,
-        _ => return Err(INVALID),
-    };
     let db = &accounts.db;
     let lease = Lease::claim(db, id, true)?;
     let row = lookup(db, id)?;
-    if row.agent != "codex" || row.existing {
+    let allowed = match method {
+        "host_browser" => host_browser::eligible(&row),
+        "browser" => row.agent == "codex",
+        "device" => row.agent == "codex" || (row.agent == "pi" && row.fingerprint.is_none()),
+        _ => false,
+    };
+    if row.existing || !allowed {
         return Err(INVALID);
     }
-    let bin = binary(&accounts.cfg, "codex", injected)?;
-    let cmd = row.command(db, &bin)?;
+    let bin = binary(&accounts.cfg, &row.agent, injected)?;
     let (tx, rx) = oneshot::channel();
     let request_id = Uuid::new_v4().simple().to_string();
     {
@@ -265,37 +310,37 @@ pub(super) async fn begin_using(
             },
         );
     }
-    let started = timeout(START, launch(cmd, device))
+    let started = timeout(START, launch(db, &row, &bin, method))
         .await
         .map_err(|_| TIMEOUT)
         .and_then(|r| r);
-    let (mut client, login, mut result) = match started {
+    let (mut active, mut result) = match started {
         Ok(v) => v,
         Err(e) => {
             if let Ok(mut flows) = accounts.native_logins.0.lock() {
                 flows.remove(&request_id);
+            }
+            if row.agent == "pi" {
+                let _ = record(db, &row, Err(e));
             }
             return Err(e);
         }
     };
     result["request_id"] = json!(request_id);
     tokio::spawn(async move {
-        let outcome = tokio::select! {
+        let checked = tokio::select! {
             biased;
             _=rx=>Err(EXPIRED),
             _=tokio::time::sleep(LIFETIME)=>Err(EXPIRED),
-            done=client.finished(&login)=>done,
+            done=active.finish(&accounts.db, &row, &bin)=>done,
         };
-        let checked = match outcome {
-            Ok(()) => timeout(Duration::from_secs(15), client.read())
-                .await
-                .unwrap_or(Err(TIMEOUT)),
-            Err(e) => {
-                client.cancel(&login).await;
-                Err(e)
+        if checked.is_err() {
+            if let Active::Codex(client, login) = &mut active {
+                client.cancel(login).await;
             }
-        };
-        drop(client);
+        }
+        // Drop the login child before releasing the account, even on timeout.
+        drop(active);
         if let Ok(mut flows) = accounts.native_logins.0.lock() {
             if let Some(flow) = flows.get_mut(&request_id) {
                 if flow.stop.take().is_some() {
@@ -332,7 +377,7 @@ pub(super) fn progress(
     if let Some(result) = flow.done.take() {
         result?;
         let row = lookup(&accounts.db, &flow.id)?;
-        return Ok(json!({"state":"complete","profile":row.public(&accounts.cfg,&accounts.db)}));
+        return Ok(json!({"state":"complete","profile":row.public(&accounts.cfg,&accounts.db)?}));
     }
     if let Some(tx) = flow.stop.take() {
         let _ = tx.send(());

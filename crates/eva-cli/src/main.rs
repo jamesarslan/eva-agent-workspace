@@ -7,6 +7,7 @@ mod daemon_client;
 mod engines_cmd;
 mod factory_cmd;
 mod freehand_cmd;
+mod vendor_mcp;
 mod harness_cmd;
 mod history_cmd;
 mod import_cmd;
@@ -35,6 +36,7 @@ mod setup_cmd;
 mod shortcut_cmd;
 mod templates_cmd;
 mod today_cmd;
+mod try_cmd;
 mod update_cmd;
 mod work_cmd;
 
@@ -84,6 +86,10 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
             HelpCommandEntry {
                 name: "today",
                 summary: "Check pending requests, live sessions, recent runs, proofs, and routines",
+            },
+            HelpCommandEntry {
+                name: "try",
+                summary: "Try Eva locally with fresh data and no installation",
             },
             HelpCommandEntry {
                 name: "setup",
@@ -263,6 +269,7 @@ const GROUPED_COMMANDS_HELP: &str = "\
 Chat (start here):
   chat        Start an interactive chat with Eva
   today       Check pending requests, live sessions, recent runs, proofs, and routines
+  try         Try Eva locally with fresh data and no installation
   setup       Set up Eva on this computer, remove it, or copy the sign-in token
   open        Open Eva's web interface in your default browser
   phone       Connect the iPhone app to this computer
@@ -332,6 +339,9 @@ pub(crate) struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Try Eva locally with fresh data and no installation. Press Ctrl+C to stop.
+    Try(try_cmd::TryArgs),
+
     /// Set up Eva on this computer, remove it, or copy the sign-in token.
     Setup(setup_cmd::SetupArgs),
 
@@ -944,7 +954,7 @@ fn run_main() -> io::Result<ExitCode> {
         program_lookup::disable_fixed_paths();
     }
     let style = Style::detect(cli.json);
-    // Account changes must distinguish the caller from the children we mark below.
+    // Account changes and trial clipboard access must distinguish the caller from our children.
     let started_by_eva = eva_worklevel::started_by_eva();
 
     // Everything except the two commands that may raise the safety level marks itself, so whatever
@@ -965,6 +975,7 @@ fn run_main() -> io::Result<ExitCode> {
         eva_worklevel::mark_started_by_eva();
     }
     match cli.command {
+        Command::Try(args) => try_cmd::run_try(args, cli.json, started_by_eva),
         Command::Setup(args) => setup_cmd::run_setup(args, cli.json, &style),
         Command::Packs { action } => packs_cmd::run_packs(action, cli.json, &style),
         Command::Service(args) => service_cmd::run_service(args, cli.json, &style),
@@ -1160,8 +1171,8 @@ fn check_work_level(data_dir: &Path) -> DoctorRow {
             WORK_LEVEL_CHECK_ID,
             title,
             DoctorStatus::Warn,
-            "Turbo: Eva never asks before changing or deleting anything on this computer.",
-            "Keep Turbo for a spare machine or a container; lower it with: eva level balanced",
+            format!("Turbo: {}", c.level.tagline()),
+            "Use Turbo only on a spare machine or a container. To lower it, run eva level balanced.",
         ),
         Ok(c) => DoctorRow::ok(
             WORK_LEVEL_CHECK_ID,

@@ -123,6 +123,8 @@ pub struct AutoSkipped {
 pub struct OmpCapabilities {
     pub version: String,
     pub supports_preset: bool,
+    #[serde(default)]
+    pub supports_tool_list: bool,
     pub supports_approval_mode: bool,
     pub supports_auto_approve: bool,
     pub supports_yolo: bool,
@@ -207,27 +209,56 @@ pub fn probe_all_clis() -> Vec<CliProbe> {
 }
 
 pub fn resolve_bin(bin: &str) -> Option<PathBuf> {
+    let agent = matches!(bin, "omp" | "pi");
     let env_key = format!("WB_{}_BIN", bin.to_ascii_uppercase().replace('-', "_"));
     if let Ok(custom) = std::env::var(&env_key) {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
+            if agent {
+                return agent_program(&p).then_some(p);
+            }
             if p.is_file() {
                 return Some(p);
             }
         }
     }
+    #[cfg(windows)]
+    if agent {
+        let exe = format!("{bin}.exe");
+        if let Some(p) = which::which(&exe).ok()
+            .or_else(|| home_program(&crate::vault::home_dir(), &exe, true))
+        {
+            return Some(p);
+        }
+    }
     if let Ok(p) = which::which(bin) {
         return Some(p);
     }
-    let home = crate::vault::home_dir();
+    home_program(&crate::vault::home_dir(), bin, agent)
+}
+
+fn agent_program(path: &Path) -> bool {
+    if !path.is_absolute() || !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return path.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0);
+    }
+    #[cfg(not(unix))]
+    true
+}
+
+fn home_program(home: &Path, bin: &str, agent: bool) -> Option<PathBuf> {
     let extras = [
         home.join(".local").join("bin").join(bin),
         home.join(".cargo").join("bin").join(bin),
         home.join(".pi").join("agent").join("bin").join(bin),
         home.join(".bun").join("bin").join(bin),
     ];
-    extras.into_iter().find(|p| p.is_file())
+    extras.into_iter().find(|p| if agent { agent_program(p) } else { p.is_file() })
 }
 
 /// Parse ONLY preset key names under `presets:` in an OMP `config.yml`.
@@ -268,7 +299,7 @@ pub fn parse_omp_preset_names(yaml_text: &str) -> Vec<String> {
         if indent == target_indent {
             if let Some((key, _)) = trimmed.split_once(':') {
                 let name = key.trim().trim_matches('"').trim_matches('\'');
-                if !name.is_empty() && !presets.iter().any(|p| p == name) {
+                if !name.is_empty() {
                     presets.push(name.to_string());
                 }
             }
@@ -284,7 +315,15 @@ pub fn default_omp_config_path() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    crate::vault::home_dir().join(".omp").join("agent").join("config.yml")
+    if let Some(dir) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir).join("config.yml");
+    }
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").filter(|p| !p.is_empty())
+        .map(PathBuf::from).unwrap_or_else(crate::vault::home_dir);
+    #[cfg(windows)]
+    let home = crate::vault::home_dir();
+    home.join(".omp").join("agent").join("config.yml")
 }
 
 pub fn parse_omp_capabilities_from_output(
@@ -297,7 +336,12 @@ pub fn parse_omp_capabilities_from_output(
         .find(|l| !l.trim().is_empty())
         .map(|l| l.trim().to_string())
         .unwrap_or_else(|| "unknown".into());
-    let supports_preset = help_out.contains("--preset");
+    // A description can mention a flag an older client doesn't implement.
+    let offers = |flag: &str| help_out.lines().any(|line| {
+        line.split_whitespace().next().is_some_and(|arg| arg.split('=').next() == Some(flag))
+    });
+    let supports_preset = offers("--preset");
+    let supports_tool_list = offers("--no-tools") && offers("--tools");
     let supports_approval_mode = help_out.contains("--approval-mode");
     let supports_auto_approve = help_out.contains("--auto-approve");
     let supports_yolo = help_out.lines().any(|l| {
@@ -312,6 +356,7 @@ pub fn parse_omp_capabilities_from_output(
     OmpCapabilities {
         version,
         supports_preset,
+        supports_tool_list,
         supports_approval_mode,
         supports_auto_approve,
         supports_yolo,
@@ -362,13 +407,40 @@ pub fn probe_omp_capabilities(bin: &Path, config_override: Option<&Path>) -> Omp
 
 pub fn omp_preset_chain(profile: &str) -> Option<&'static [&'static str]> {
     match profile {
-        "omp-claude" => Some(&["anthropic-subscription", "codex-sol", "gemini-vertex"]),
-        "omp-codex" => Some(&["codex-sol", "gemini-vertex", "anthropic-subscription"]),
-        "omp-gemini" => Some(&["gemini-vertex", "codex-sol", "anthropic-subscription"]),
+        "omp-claude" => Some(&["anthropic-subscription", "openai-codex", "gemini-vertex"]),
+        "omp-codex" => Some(&["openai-codex", "gemini-vertex", "anthropic-subscription"]),
+        "omp-gemini" => Some(&["gemini-vertex", "openai-codex", "anthropic-subscription"]),
         "omp-pareto" => Some(&["openrouter-pareto"]),
         "omp-ergo" => Some(&["amazon-ergo", "gemini-vertex"]),
         _ => None,
     }
+}
+
+/// Only an exact name from OMP's own preset list may select a pinned worker.
+/// This route never joins a provider chain, even on a quota error.
+pub(crate) const OMP_PRESET_PREFIX: &str = "omp-preset:";
+
+pub(crate) fn named_omp_preset<'a>(
+    profile: &'a str,
+    model_override: &str,
+    caps: &OmpCapabilities,
+) -> Result<&'a str, String> {
+    let name = profile.strip_prefix(OMP_PRESET_PREFIX).unwrap_or_default();
+    if name.len() > 96
+        || !name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("Choose a saved OMP preset by its exact name.".into());
+    }
+    if !model_override.is_empty() {
+        return Err("A saved OMP preset already selects the model. Remove the model override.".into());
+    }
+    if !caps.supports_preset || !caps.config_found
+        || caps.available_presets.iter().filter(|p| p.as_str() == name).count() != 1
+    {
+        return Err("The selected OMP preset is unavailable or ambiguous. Check this computer’s OMP settings.".into());
+    }
+    Ok(name)
 }
 
 pub fn build_omp_argv(
@@ -400,24 +472,19 @@ pub fn build_omp_argv(
         argv.push(p.into());
     }
     let approval_mode = if read_only {
+        if !caps.supports_tool_list {
+            return Err("missing capability: this OMP cannot restrict review tools. Upgrade OMP or choose another reviewer.".into());
+        }
+        argv.extend(["--no-tools".into(), "--tools".into(), "read,grep,glob".into()]);
         "read-only".to_string()
-    } else if caps.supports_approval_mode {
-        argv.push("--approval-mode".into());
-        argv.push("yolo".into());
-        "approval-mode=yolo".to_string()
-    } else if caps.supports_auto_approve {
-        argv.push("--auto-approve".into());
-        "auto-approve".to_string()
-    } else if caps.supports_yolo {
-        argv.push("--yolo".into());
-        "yolo".to_string()
     } else {
-        return Err(format!(
-            "missing capability: installed omp ({}) advertises neither `--approval-mode`, `--auto-approve`, nor `--yolo` for writable runs",
-            caps.version
-        ));
+        // Respect OMP's configured policy. A headless refusal must stop the run.
+        "host-default".to_string()
     };
     if !model_override.is_empty() {
+        if model_override.trim_start().starts_with('-') || model_override.chars().any(char::is_control) {
+            return Err("Choose a valid model name.".into());
+        }
         argv.push("--model".into());
         argv.push(model_override.into());
     }
@@ -443,6 +510,9 @@ pub fn filter_omp_chain_for_host(
         usable = chain.iter().map(|s| (*s).to_string()).collect();
     }
 
+    if !model_override.is_empty() && usable.first().map(String::as_str) != chain.first().copied() {
+        return (Vec::new(), skipped, "The selected model's primary preset is unavailable. No provider switch.".into());
+    }
     if !model_override.is_empty() && usable.len() > 1 {
         let primary = usable[0].clone();
         let kept = vec![primary.clone()];
@@ -482,7 +552,7 @@ const AGY_FALLBACK_LABEL: &str = "Antigravity CLI (Gemini subscription)";
 
 /// The `omp-gemini` chain with the Antigravity CLI as the link right after `gemini-vertex`: when
 /// Vertex cannot be used, Gemini continues on the subscription before the chain leaves Gemini for
-/// `codex-sol` / `anthropic-subscription`. When `gemini-vertex` is not set up on this host the
+/// `openai-codex` / `anthropic-subscription`. When `gemini-vertex` is not set up on this host the
 /// Antigravity CLI comes first. A pinned `--model` keeps the existing rule: no cross-provider
 /// failover at all.
 pub fn gemini_chain_with_agy(
@@ -778,7 +848,7 @@ fn resolve_single_profile_route(
             res.effective_model = "deterministic-replay".into();
             res.fallback_decision = "offline deterministic replay".into();
         }
-        "omp" | "omp-yolo" | "omp-claude" | "omp-codex" | "omp-gemini" | "omp-pareto" | "omp-ergo" => {
+        p if p.starts_with(OMP_PRESET_PREFIX) || matches!(p, "omp" | "omp-yolo") || omp_preset_chain(p).is_some() => {
             res.harness = "omp".into();
             if let Some(p) = env.omp_bin {
                 res.binary_path = p.to_string_lossy().to_string();
@@ -790,7 +860,26 @@ fn resolve_single_profile_route(
             };
             res.harness_version = caps.version.clone();
             res.available_presets = caps.available_presets.clone();
-            if let Some(chain) = omp_preset_chain(effective_profile) {
+            if effective_profile.starts_with(OMP_PRESET_PREFIX) {
+                let named = named_omp_preset(effective_profile, model_override, caps);
+                match named.and_then(|preset| {
+                    let (argv, approval) = build_omp_argv(caps, Some(preset), read_only, "")?;
+                    Ok((preset, argv, approval))
+                }) {
+                    Ok((preset, mut argv, approval)) => {
+                        res.effective_model = format!("preset:{preset}");
+                        res.fallback_chain = vec![preset.to_owned()];
+                        res.fallback_decision = "One selected OMP preset. No provider fallback.".into();
+                        argv.push("<stdin>".into());
+                        res.resolved_argv = argv;
+                        res.approval_mode = approval;
+                    }
+                    Err(reason) => {
+                        res.ready = false;
+                        res.blocking_reason = Some(reason);
+                    }
+                }
+            } else if let Some(chain) = omp_preset_chain(effective_profile) {
                 let (usable, skipped, decision) = if effective_profile == "omp-gemini" {
                     gemini_chain_with_agy(caps, chain, model_override, env.agy_bin.is_some())
                 } else {
@@ -1013,7 +1102,7 @@ pub fn harness_badge(profile: &str) -> &'static str {
         "pi-local" | "pi-local-qwen" | "local-qwen" | "local-api" => "PI+QWEN",
         "local-auto" => "LOCAL",
         "pi-openrouter" | "deepseek-flash" | "openrouter" => "DEEPSEEK",
-        "omp-yolo" | "omp" | "omp-claude" | "omp-codex" | "omp-gemini" | "omp-pareto" | "omp-ergo" => "OMP",
+        p if p.starts_with(OMP_PRESET_PREFIX) || matches!(p, "omp" | "omp-yolo") || omp_preset_chain(p).is_some() => "OMP",
         "codex-cli" | "codex" => "CODEX",
         "freehand" | "freehand-chatgpt" | "freehand-claude" | "freehand-copilot"
         | "freehand-local" => "FREEHAND",
@@ -1119,11 +1208,17 @@ pub fn invoke_profile(opts: &InvokeOpts) -> Result<HarnessResponse, String> {
         "pi-pareto-small" => invoke_pi(opts, "openrouter", OPENROUTER_AUTO_CODE, true, Some("low")),
         "pi-pareto-high" => invoke_pi(opts, "openrouter", OPENROUTER_AUTO_CODE, true, Some("high")),
         "omp-yolo" | "omp" => invoke_omp(opts, None),
-        "omp-claude" => invoke_omp_with_failover(opts, &["anthropic-subscription", "codex-sol", "gemini-vertex"]),
-        "omp-codex" => invoke_omp_with_failover(opts, &["codex-sol", "gemini-vertex", "anthropic-subscription"]),
+        profile if profile.starts_with(OMP_PRESET_PREFIX) => {
+            let bin = resolve_bin("omp").ok_or("missing capability: OMP is not installed")?;
+            let caps = probe_omp_capabilities(&bin, None);
+            let name = named_omp_preset(profile, &opts.model_override, &caps)?;
+            invoke_omp_with_caps(opts, &bin, &caps, Some(name))
+        }
         "omp-gemini" => invoke_omp_gemini(opts),
-        "omp-pareto" => invoke_omp(opts, Some("openrouter-pareto")),
-        "omp-ergo" => invoke_omp_with_failover(opts, &["amazon-ergo", "gemini-vertex"]),
+        profile if omp_preset_chain(profile).is_some() => {
+            let chain = omp_preset_chain(profile).ok_or("Unknown OMP profile")?;
+            invoke_omp_with_failover(opts, chain)
+        }
         "codex-cli" | "codex" => invoke_codex(opts),
         "freehand" => invoke_freehand(opts, None, false),
         "freehand-chatgpt" => invoke_freehand(opts, Some("openai-responses"), false),
@@ -3216,11 +3311,32 @@ fn replay_response(opts: &InvokeOpts, t0: Instant) -> HarnessResponse {
 mod tests {
     use super::*;
 
+    #[test]
+    fn standalone_agents_use_executable_home_fallbacks() {
+        let home = std::env::temp_dir().join(format!("wb-agents-{}", uuid::Uuid::new_v4().simple()));
+        for (dir, name) in [(".local/bin", "omp"), (".pi/agent/bin", "pi")] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+            for file in [name.to_string(), format!("{name}.exe")] {
+                let path = home.join(dir).join(&file);
+                std::fs::write(&path, "fixture only").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(home_program(&home, &file, true), None);
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+                }
+                assert_eq!(home_program(&home, &file, true), Some(path));
+            }
+        }
+        assert!(!agent_program(Path::new("omp")));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     fn fedora_omp_caps() -> OmpCapabilities {
         parse_omp_capabilities_from_output(
             "omp/19.4.0\n",
-            "      --preset=<value> Start on a saved model preset\n      --approval-mode=<value> Override tools.approvalMode\n      --auto-approve Auto-approve\n      --config=<value> Overlay\n",
-            Some("presets:\n  gemini-vertex:\n    default: neon\n  codex-sol:\n    default: codex\n  anthropic-subscription:\n    default: sonnet\n"),
+            "      --preset=<value> Start on a saved model preset\n      --no-tools\n      --tools=<names>\n      --approval-mode=<value> Override tools.approvalMode\n      --auto-approve Auto-approve\n      --config=<value> Overlay\n",
+            Some("presets:\n  gemini-vertex:\n    default: neon\n  openai-codex:\n    default: codex\n  anthropic-subscription:\n    default: sonnet\n"),
         )
     }
 
@@ -3228,7 +3344,7 @@ mod tests {
         parse_omp_capabilities_from_output(
             "omp/19.2.1\n",
             "      --profile=<value> Use an isolated profile for auth\n      --approval-mode=<value> Override tools.approvalMode\n      --auto-approve Auto-approve\n",
-            Some("presets:\n  codex-sol:\n    default: codex\n  anthropic-subscription:\n    default: sonnet\n  windows-qwen:\n    default: qwen3.8\n"),
+            Some("presets:\n  openai-codex:\n    default: codex\n  anthropic-subscription:\n    default: sonnet\n  windows-qwen:\n    default: qwen3.8\n"),
         )
     }
 
@@ -3251,7 +3367,7 @@ modelPresets:
   gemini-vertex:
     default: google-vertex/gemini
     apiKey: never-read-me
-  codex-sol:
+  openai-codex:
     default: openai-codex/gpt
   "windows-qwen":
     default: local-qwen/qwen3.8
@@ -3259,7 +3375,7 @@ otherTopLevel:
   nested: value
 "#;
         let names = parse_omp_preset_names(yaml);
-        assert_eq!(names, vec!["gemini-vertex", "codex-sol", "windows-qwen"]);
+        assert_eq!(names, vec!["gemini-vertex", "openai-codex", "windows-qwen"]);
         assert_eq!(
             parse_omp_preset_names("presets:\n  alpha:\n    default: x\n"),
             vec!["alpha"]
@@ -3267,16 +3383,77 @@ otherTopLevel:
     }
 
     #[test]
+    fn named_omp_profile_requires_the_exact_host_preset_without_overrides_or_failover() {
+        let mut caps = fedora_omp_caps();
+        caps.available_presets.push("Review_3.4-Max".into());
+        let route = |profile: &str, model: &str, policy: &str, caps: &OmpCapabilities| {
+            resolve_route_with_env(profile, model, false, policy, Some(caps), None)
+        };
+        let name = "omp-preset:Review_3.4-Max";
+        let result = route(name, "", "default", &caps);
+        assert!(result.ready, "{:?}", result.blocking_reason);
+        assert_eq!(result.harness, "omp");
+        assert_eq!(result.effective_model, "preset:Review_3.4-Max");
+        assert_eq!(result.fallback_chain, vec!["Review_3.4-Max"]);
+        assert_eq!(result.resolved_argv, vec![
+            "-p", "--no-session", "--mode", "json", "--preset", "Review_3.4-Max", "<stdin>"
+        ]);
+        assert_eq!(harness_badge(name), "OMP");
+        for bad in ["", "-abc", "--yolo", "a b", "a:b", "a/b", "a.. b", ".x", "review_3.4-max",
+            "Review_3.4-Max ", "Review_3.4-Max\n", "ç", &"a".repeat(97)] {
+            let r = route(&format!("omp-preset:{bad}"), "", "default", &caps);
+            assert!(!r.ready && r.resolved_argv.is_empty(), "accepted {bad:?}");
+        }
+        // A manually supplied model cannot change the approved preset.
+        for policy in [POLICY_AGY_ONLY, POLICY_LOCAL_ONLY] {
+            assert!(!route(name, "", policy, &caps).ready);
+        }
+        assert!(!route(name, "provider/override", "default", &caps).ready);
+        let mut malformed = caps.clone();
+        malformed.available_presets.push("Review_3.4-Max".into());
+        assert!(!route(name, "", "default", &malformed).ready);
+        malformed.available_presets.clear();
+        assert!(!route(name, "", "default", &malformed).ready);
+        malformed = caps.clone();
+        malformed.config_found = false;
+        assert!(!route(name, "", "default", &malformed).ready);
+        malformed = caps.clone();
+        malformed.supports_preset = false;
+        assert!(!route(name, "", "default", &malformed).ready);
+    }
+
+    #[test]
+    fn named_omp_writes_keep_host_approvals_and_reviews_have_only_inspection_tools() {
+        let help = "--preset=<value> Pick\n--no-tools\n--tools=<value> Names\n--approval-mode\n--yolo\n--auto-approve";
+        let cfg = Some("modelPresets:\n  primary:\n    default: example\n");
+        let caps = parse_omp_capabilities_from_output("test", help, cfg);
+        let (argv, approval) = build_omp_argv(&caps, Some("primary"), false, "").unwrap();
+        assert_eq!(approval, "host-default");
+        assert_eq!(argv, vec!["-p", "--no-session", "--mode", "json", "--preset", "primary"]);
+        let (args, _) = build_omp_argv(&caps, Some("primary"), true, "").unwrap();
+        assert!(args.windows(3).any(|s| s == ["--no-tools", "--tools", "read,grep,glob"]));
+        for partial in ["--tools", "--no-tools", "--no-tools-extra\n--tools-v2", "use --no-tools with --tools"] {
+            let incomplete = parse_omp_capabilities_from_output("test", partial, cfg);
+            assert!(build_omp_argv(&incomplete, None, true, "").is_err(), "{partial}");
+        }
+        assert!(build_omp_argv(&caps, None, false, "--yolo").is_err());
+        let mut other_only = caps.clone();
+        other_only.available_presets = vec!["openai-codex".into()];
+        let pinned = resolve_route_with_env("omp-gemini", "provider/pinned", false, "default", Some(&other_only), None);
+        assert!(!pinned.ready);
+    }
+
+    #[test]
     fn omp_19_4_vs_19_2_golden_argv_and_missing_preset_preflight() {
         let fed = fedora_omp_caps();
         let r_fed = resolve_route_with_env("omp-gemini", "", false, "default", Some(&fed), None);
         assert!(r_fed.ready, "expected fedora omp-gemini ready: {:?}", r_fed.blocking_reason);
-        assert_eq!(r_fed.approval_mode, "approval-mode=yolo");
+        assert_eq!(r_fed.approval_mode, "host-default");
         assert_eq!(
             r_fed.resolved_argv,
-            vec!["-p", "--no-session", "--mode", "json", "--preset", "gemini-vertex", "--approval-mode", "yolo", "<stdin>"]
+            vec!["-p", "--no-session", "--mode", "json", "--preset", "gemini-vertex", "<stdin>"]
         );
-        assert_eq!(r_fed.fallback_chain, vec!["gemini-vertex", "codex-sol", "anthropic-subscription"]);
+        assert_eq!(r_fed.fallback_chain, vec!["gemini-vertex", "openai-codex", "anthropic-subscription"]);
 
         // Read-only route omits approval-mode=yolo
         let r_ro = resolve_route_with_env("omp-gemini", "", true, "default", Some(&fed), None);
@@ -3292,22 +3469,22 @@ otherTopLevel:
         assert!(r_win.blocking_reason.as_deref().unwrap_or("").contains("--preset"));
         assert!(!r_win.resolved_argv.iter().any(|a| a == "--profile"));
 
-        // Bare `omp` works on 19.2.1 with --approval-mode yolo
+        // Bare `omp` keeps the host approval policy on 19.2.1
         let r_bare = resolve_route_with_env("omp", "", false, "default", Some(&win), None);
         assert!(r_bare.ready);
         assert_eq!(
             r_bare.resolved_argv,
-            vec!["-p", "--no-session", "--mode", "json", "--approval-mode", "yolo", "<stdin>"]
+            vec!["-p", "--no-session", "--mode", "json", "<stdin>"]
         );
 
         // Missing preset on 19.4.0 skips cleanly to remaining host presets
         let mut fed_no_gemini = fedora_omp_caps();
-        fed_no_gemini.available_presets = vec!["codex-sol".into(), "anthropic-subscription".into()];
+        fed_no_gemini.available_presets = vec!["openai-codex".into(), "anthropic-subscription".into()];
         let r_skip = resolve_route_with_env("omp-gemini", "", false, "default", Some(&fed_no_gemini), None);
         assert!(r_skip.ready);
         assert_eq!(r_skip.skipped_presets, vec!["gemini-vertex"]);
-        assert_eq!(r_skip.fallback_chain, vec!["codex-sol", "anthropic-subscription"]);
-        assert!(r_skip.resolved_argv.contains(&"codex-sol".to_string()));
+        assert_eq!(r_skip.fallback_chain, vec!["openai-codex", "anthropic-subscription"]);
+        assert!(r_skip.resolved_argv.contains(&"openai-codex".to_string()));
 
         // Pinned --model disables cross-preset failover to prevent carrying foreign model IDs
         let r_pin = resolve_route_with_env("omp-gemini", "google-vertex/gemini-4-neon", false, "default", Some(&fed), None);
@@ -3421,6 +3598,7 @@ exit /b 0
         let caps = OmpCapabilities {
             version: "omp/19.4.0-fake".into(),
             supports_preset: true,
+            supports_tool_list: true,
             supports_approval_mode: true,
             supports_auto_approve: true,
             supports_yolo: false,
@@ -3584,7 +3762,7 @@ exit /b 0
         let agy = fake_agy_path();
         let r = resolve_route_with_env("omp-gemini", "", false, "default", Some(&fed), Some(&agy));
         assert!(r.ready);
-        assert_eq!(r.fallback_chain, vec!["gemini-vertex", AGY_FALLBACK_LINK, "codex-sol", "anthropic-subscription"]);
+        assert_eq!(r.fallback_chain, vec!["gemini-vertex", AGY_FALLBACK_LINK, "openai-codex", "anthropic-subscription"]);
         assert!(r.fallback_decision.contains("Antigravity CLI"));
         assert!(r.resolved_argv.contains(&"gemini-vertex".to_string()));
 
@@ -3594,10 +3772,10 @@ exit /b 0
 
         // gemini-vertex not set up on this host: the Antigravity CLI comes first.
         let mut no_vertex = fedora_omp_caps();
-        no_vertex.available_presets = vec!["codex-sol".into(), "anthropic-subscription".into()];
+        no_vertex.available_presets = vec!["openai-codex".into(), "anthropic-subscription".into()];
         let r2 = resolve_route_with_env("omp-gemini", "", true, "default", Some(&no_vertex), Some(&agy));
         assert!(r2.ready);
-        assert_eq!(r2.fallback_chain, vec![AGY_FALLBACK_LINK, "codex-sol", "anthropic-subscription"]);
+        assert_eq!(r2.fallback_chain, vec![AGY_FALLBACK_LINK, "openai-codex", "anthropic-subscription"]);
         assert_eq!(r2.harness, "agy");
         assert_eq!(r2.approval_mode, "mode=plan");
         assert_eq!(r2.resolved_argv[0], "-p");
@@ -3795,14 +3973,14 @@ echo '{{"type":"message_end","message":{{"role":"assistant","model":"fake-'"$pre
         assert!(args.contains("write the complete plan text directly in your final reply"));
         assert!(!args.contains("dangerously"));
 
-        // agy itself out of quota: the chain goes on to codex-sol.
+        // agy itself out of quota: the chain goes on to openai-codex.
         let omp = fake_omp_with_vertex_error(&tmp, "omp_auth2", "invalid_grant");
         let r = invoke_gemini_chain_with(&opts, &omp, &caps, Some(&agy_quota)).unwrap();
-        assert!(r.content.contains("OMP_OK_FROM_codex-sol"), "{}", r.content);
+        assert!(r.content.contains("OMP_OK_FROM_openai-codex"), "{}", r.content);
 
-        // Without agy the old chain applies (auth -> codex-sol).
+        // Without agy the old chain applies (auth -> openai-codex).
         let r = invoke_gemini_chain_with(&opts, &omp, &caps, None).unwrap();
-        assert!(r.content.contains("OMP_OK_FROM_codex-sol"));
+        assert!(r.content.contains("OMP_OK_FROM_openai-codex"));
 
         // A plain 403 that is not about Vertex still stops the chain.
         let omp_forbidden = fake_omp_with_vertex_error(&tmp, "omp_forbidden", "HTTP 403 forbidden permission denied");
@@ -3817,7 +3995,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","model":"fake-'"$pre
 
         // gemini-vertex not set up on this host: agy first.
         let mut no_vertex = fedora_omp_caps();
-        no_vertex.available_presets = vec!["codex-sol".into(), "anthropic-subscription".into()];
+        no_vertex.available_presets = vec!["openai-codex".into(), "anthropic-subscription".into()];
         let r = invoke_gemini_chain_with(&opts, &omp_good, &no_vertex, Some(&agy_ok)).unwrap();
         assert_eq!(r.provider, "agy");
 

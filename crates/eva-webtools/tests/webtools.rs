@@ -291,6 +291,49 @@ fn firecrawl_scrape_and_search_against_loopback_server() {
     }
 }
 
+#[test]
+fn firecrawl_checks_page_status_and_distinguishes_empty_from_missing_results() {
+    struct Reply(serde_json::Value);
+    impl HttpTransport for Reply {
+        fn send(&self, _request: HttpRequest) -> Result<HttpResponse, WebError> {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&self.0).unwrap(),
+            })
+        }
+    }
+
+    let backend = |reply| {
+        FirecrawlBackend::with_network(
+            FirecrawlConfig::new("https://example.com"),
+            WebConfig::default().allow_host("192.0.2.10"),
+            Arc::new(FakeResolver::new(&[])),
+            Arc::new(Reply(reply)),
+        )
+    };
+    let read =
+        |data| backend(json!({"success":true,"data":data})).read_page("https://192.0.2.10/demo");
+    for status in [302, 403, 404, 429, 503] {
+        let err = read(json!({
+            "metadata": {"statusCode":status},
+            "markdown": "Error page content"
+        }))
+        .unwrap_err();
+        assert!(matches!(err, WebError::HttpStatus { status: s, .. } if s == status));
+        assert!(!err.to_string().contains("Error page content"));
+    }
+    assert!(matches!(read(json!({})), Err(WebError::InvalidResponse(_))));
+    assert!(read(json!({"markdown":""})).unwrap().markdown.is_empty());
+    assert_eq!(read(json!({"markdown":"Text"})).unwrap().markdown, "Text");
+    let missing = backend(json!({"success":true})).search_web("demo", 1);
+    assert!(matches!(missing, Err(WebError::InvalidResponse(_))));
+    for data in [json!({"web":[]}), json!([])] {
+        let results = backend(json!({"success":true,"data":data})).search_web("demo", 1);
+        assert!(results.unwrap().is_empty());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. FallbackBackend against canned loopback server (HTML, redirects, limits)
 // ---------------------------------------------------------------------------

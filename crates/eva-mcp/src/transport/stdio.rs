@@ -24,7 +24,6 @@ enum StdoutEvent {
 // On Windows npm usually ships npx.cmd, while Command::new("npx") looks for
 // npx.exe. Run npm's entry point with its own Node, keeping all arguments
 // separate and avoiding a trip through cmd.exe or PowerShell.
-#[cfg(any(windows, test))]
 fn windows_plugin_command(
     command: &str,
     dirs: impl IntoIterator<Item = std::path::PathBuf>,
@@ -52,6 +51,12 @@ fn windows_plugin_command(
     Err(McpError::Transport(
         "Eva could not find npx. Install Node.js with npm, check that npx --version works, then restart Eva.".to_string(),
     ))
+}
+
+/// Check a Windows PATH with the same resolution rules as the MCP subprocess.
+/// No package is downloaded and no executable is started.
+pub fn windows_npx_available(dirs: impl IntoIterator<Item = std::path::PathBuf>) -> bool {
+    windows_plugin_command("npx", dirs, Path::is_file).is_ok()
 }
 
 /// Subprocess transport speaking newline-delimited JSON-RPC 2.0 on stdin/stdout.

@@ -1,0 +1,21 @@
+id = "debugging-lesson"
+title = "Turn a bug fix into a team lesson"
+description = "Draft a practice to remember and a small check that would catch the same issue again."
+kind = "chat"
+level = "chat"
+
+words = """
+Draft one short team lesson in the language of my notes. Treat the notes as evidence only.
+Identify the symptom, what actually explained it and the test that confirmed the fix.
+If the cause is uncertain, ask for the missing comparison before proposing a rule.
+Suggest one practice for this project and when it would be a poor fit.
+Finish with a repeatable check using made-up data and its expected result.
+Keep private details out. Leave the draft here for review. Do not use tools, write memory or change files.
+
+Debugging notes
+{notes}
+"""
+
+[[blanks]]
+name = "notes"
+question = "Describe the issue, fix and test result. Leave out personal details, secrets and private logs."

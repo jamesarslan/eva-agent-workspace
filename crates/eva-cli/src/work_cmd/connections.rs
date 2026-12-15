@@ -42,11 +42,11 @@ struct Agent {
     supported: bool,
 }
 
-// Keep the two OpenRouter ID formats separate from coding agent accounts.
+// Shared API, managed OpenRouter and CLI lane ids are separate from sign-ins.
 fn valid_model_id(id: &str) -> bool {
     id.strip_prefix("mc_")
         .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        || id.strip_prefix("lane:").is_some_and(|s| {
+        || id.strip_prefix("lane:").or_else(|| id.strip_prefix("shared:")).is_some_and(|s| {
             (1..=96).contains(&s.len())
                 && !s.to_ascii_lowercase().starts_with("sk-")
                 && s.bytes()
@@ -79,11 +79,20 @@ pub(super) fn read(api: &dyn WorkApi) -> Result<Report, &'static str> {
         }
     }
     for account in &mut report.model_connections {
+        let valid_route = if account.id.starts_with("shared:") {
+            matches!(account.provider.as_str(), "OpenRouter" | "OpenAI-compatible")
+                && (1..=192).contains(&account.model.len())
+                && account.model.as_bytes()[0].is_ascii_alphanumeric()
+                && !account.model.to_ascii_lowercase().starts_with("sk-")
+                && !account.model.contains("//")
+                && account.model.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(&b))
+        } else {
+            account.provider == "OpenRouter" && account.model == "openrouter/free"
+        };
         if !valid_model_id(&account.id)
             || account.managed != account.id.starts_with("mc_")
             || !ids.insert(&account.id)
-            || account.provider != "OpenRouter"
-            || account.model != "openrouter/free"
+            || !valid_route
         {
             return Err(UNAVAILABLE);
         }
@@ -124,7 +133,7 @@ pub(super) fn list(api: &dyn WorkApi, json: bool) -> io::Result<ExitCode> {
         }
     };
     out_line(&format!(
-        "OpenRouter Free    OMP {}  FreeHand {}",
+        "API connections    OMP {}  FreeHand {}",
         status(&support.omp),
         status(&support.freehand)
     ))?;
@@ -138,10 +147,10 @@ pub(super) fn list(api: &dyn WorkApi, json: bool) -> io::Result<ExitCode> {
     }
     for a in report.model_connections {
         let ready = if a.ready { "saved" } else { "unavailable" };
-        let source = if a.managed { "Models" } else { "CLI" };
+        let source = if a.id.starts_with("lane:") { "CLI" } else { "Models" };
         out_line(&format!(
-            "{}  {}  {} Free  {ready}  {source}",
-            a.id, a.label, a.provider
+            "{}  {}  {}  {}  {ready}  {source}",
+            a.id, a.label, a.provider, a.model
         ))?;
     }
     Ok(ExitCode::SUCCESS)

@@ -90,7 +90,8 @@ pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) 
 /// Mount only the project routes for Eva's owner-only local socket. Here, on the computer
 /// itself, any existing folder may be added (the CLI uses this for `eva project add`).
 pub fn computer_routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) -> Router<S> {
-    project_routes(ProjectsState::new(cfg, db, true))
+    project_routes(ProjectsState::new(cfg.clone(), db.clone(), true))
+        .merge(crate::memory::paired::socket_routes(cfg, db))
 }
 
 pub fn routes_with_state<S: Clone + Send + Sync + 'static>(state: ProjectsState) -> Router<S> {
@@ -224,6 +225,11 @@ async fn api_add_project(State(st): State<ProjectsState>, headers: HeaderMap, bo
         Err(r) => return r,
     };
     let raw_folder = obj.get("folder").and_then(Value::as_str).unwrap_or("");
+    if obj.get("machine").is_some_and(|m| m != "local" && !m.is_null())
+        || crate::memory::paired_folder(raw_folder.trim())
+    {
+        return err(StatusCode::BAD_REQUEST, "paired_folder", "Open Eva on the paired computer to add its project.");
+    }
     let name = obj.get("name").and_then(Value::as_str);
     let sandbox_enabled = match obj.get("sandbox_enabled") {
         None | Some(Value::Null) => false,
@@ -245,6 +251,14 @@ async fn api_add_project(State(st): State<ProjectsState>, headers: HeaderMap, bo
     let folder = match resolved {
         Ok(f) => f,
         Err(e) => return folder_err(&e),
+    };
+    let folder = match obj.get("create_child") {
+        None => folder,
+        Some(Value::String(name)) => match projects::create_project_child(&folder, name, &home, &st.db.data_dir()) {
+            Ok(child) => child,
+            Err(e) => return folder_err(&e),
+        },
+        Some(_) => return err(StatusCode::BAD_REQUEST, "bad_request", "Enter a new folder name."),
     };
     if let Err(e) = projects::check_project_folder(&folder, &home, &st.db.data_dir()) {
         return folder_err(&e);
@@ -361,6 +375,8 @@ async fn api_remove_project(
             Json(json!({ "removed": true, "chats_kept": chats.len() })).into_response()
         }
         Ok(None) => no_such_project(),
+        Err(e) if e == projects::ACTIVE_PLUGIN_CHAT => err(StatusCode::CONFLICT, "active_plugin_chat", e),
+        Err(e) if e == projects::ACTIVE_NATIVE_CHAT => err(StatusCode::CONFLICT, "active_chat", e),
         Err(e) => internal(e),
     }
 }
@@ -453,18 +469,24 @@ async fn api_patch_thread(
     if title.is_none() && project_change.is_none() {
         return err(StatusCode::BAD_REQUEST, "bad_request", "Send a new title, or a project_id (null for no project).");
     }
-    if let Some(t) = &title {
-        if let Err(e) = projects::rename_thread(&st.db, &thread_id, t) {
-            return internal(e);
-        }
-    }
     if let Some(next) = &project_change {
         if *next != thread.project_id {
             if let Err(e) = projects::set_thread_project(&st.db, &thread_id, next.as_deref()) {
+                if e == projects::ACTIVE_PLUGIN_CHAT {
+                    return err(StatusCode::CONFLICT, "active_plugin_chat", e);
+                }
+                if e == projects::ACTIVE_NATIVE_CHAT {
+                    return err(StatusCode::CONFLICT, "active_chat", e);
+                }
                 return internal(e);
             }
             // The next turn starts fresh from the saved messages, told about its new folder.
             projects::forget_chat_session(&st.db.data_dir(), &dot_id, &thread_id);
+        }
+    }
+    if let Some(t) = &title {
+        if let Err(e) = projects::rename_thread(&st.db, &thread_id, t) {
+            return internal(e);
         }
     }
     st.db.append_audit(
@@ -576,6 +598,57 @@ mod tests {
             agent: vec![f.home.join("dev/web-app")],
         };
         ProjectsState::for_test(Arc::new(EvaConfig::default()), f.db.clone(), computer, f.home.clone(), known)
+    }
+
+    #[tokio::test]
+    async fn paired_folder_is_never_added_as_a_local_project() {
+        let f = fixture("remote");
+        let base = spawn(state(&f, false), false).await;
+        for request in [
+            json!({"folder": "paired-box:/home/user/demo"}),
+            json!({"folder": f.home.join("dev/web-app"), "machine": "paired-box"}),
+        ] {
+            let (code, response) = call("POST", format!("{base}/api/local/projects"), Some(request)).await;
+            assert_eq!(code, 400);
+            assert_eq!(response["code"], "paired_folder");
+        }
+        assert!(projects::list_projects(&f.db).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_child_never_overwrites_or_escapes_and_respects_folder_defaults() {
+        let f = fixture("child");
+        let base = spawn(state(&f, false), false).await;
+        let endpoint = format!("{base}/api/local/projects");
+        let parent = f.home.join("dev");
+        f.db.set_memory_plugin_config(&crate::memory::MemoryPluginConfig {
+            folder_memory_default: true, ..Default::default()
+        }).unwrap();
+        let child = parent.join("Blank Study");
+        let (code, response) = call("POST", endpoint.clone(), Some(json!({
+            "folder":parent, "create_child":"Blank Study"
+        }))).await;
+        assert_eq!(code, 201, "{response}");
+        assert_eq!(response["project"]["name"], "Blank Study");
+        assert!(child.is_dir());
+        let scopes = f.db.list_memory_scopes().unwrap();
+        assert_eq!(scopes.len(), 2);
+        assert!(scopes[1].enabled && !scopes[1].auto_practices);
+        let file = child.join("existing.txt");
+        fs::write(&file, "preserved").unwrap();
+        for bad in ["", ".", "..", ".hidden", "../escape", "a/b", "b\\c", "NUL", "a:b", "Blank Study"] {
+            let (code, _) = call("POST", endpoint.clone(), Some(json!({
+                "folder":parent, "create_child":bad
+            }))).await;
+            assert!(code >= 400, "{bad} returned {code}");
+        }
+        let (code, _) = call("POST", endpoint.clone(), Some(json!({
+            "folder":f.tmp.0.join("outside"), "create_child":"New"
+        }))).await;
+        assert!(code >= 400);
+        assert!(!f.tmp.0.join("outside/New").exists());
+        assert_eq!(fs::read_to_string(file).unwrap(), "preserved");
+        assert_eq!(projects::list_projects(&f.db).unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -726,6 +799,77 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(body["folders"].as_array().unwrap().len(), 500);
         assert_eq!(body["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn active_vendor_plugin_chat_keeps_its_project_until_the_turn_ends() {
+        for engine in ["codex", "claude"] {
+            let f = fixture(engine);
+            let AddOutcome::Added(p) = projects::add_project(&f.db, &f.home.join("dev/web-app"), None).unwrap() else { panic!() };
+            let chat = f.db.create_thread_in_project("eva", "Guide", Some(&p.id)).unwrap();
+            let other = f.db.create_thread("eva", "Other").unwrap();
+            let base = spawn(state(&f, false), false).await;
+            let url = format!("{base}/api/dots/eva/threads/{}", chat.id);
+            let project = format!("{base}/api/local/projects/{}", p.id);
+            let conn = f.db.open_conn().unwrap();
+            conn.execute(
+                "INSERT INTO messages (dot_id, thread_id, sender, model_used, content, created_at, turn_id, turn_outcome, route_engine, route_plugins)
+                 VALUES ('eva',?1,'user','','Guide','','active','running',?2,?3)",
+                rusqlite::params![chat.id, engine, json!(["aaaaaaaaaaaaaaaa"]).to_string()],
+            ).unwrap();
+            let change = json!({"title":"Other title", "project_id":null});
+            for (method, endpoint, body) in [("PATCH", url.clone(), Some(change.clone())), ("DELETE", project.clone(), None)] {
+                let (code, response) = call(method, endpoint, body).await;
+                assert_eq!((code, response["code"].as_str()), (409, Some("active_plugin_chat")), "{response}");
+            }
+            let saved = f.db.get_thread(&chat.id).unwrap().unwrap();
+            assert_eq!(saved.project_id.as_deref(), Some(p.id.as_str()));
+            assert_eq!(saved.title, "Guide");
+            projects::set_thread_project(&f.db, &other.id, Some(&p.id)).unwrap();
+            conn.execute("UPDATE messages SET turn_outcome='done' WHERE turn_id='active'", []).unwrap();
+            assert_eq!(call("PATCH", url, Some(change)).await.0, 200);
+            assert_eq!(call("DELETE", project, None).await.0, 200);
+        }
+    }
+
+    #[tokio::test]
+    async fn moving_a_chat_or_removing_a_project_resets_only_affected_tool_approvals() {
+        let f = fixture("move-approvals");
+        let AddOutcome::Added(a) = projects::add_project(&f.db, &f.home.join("dev/web-app"), None).unwrap() else { panic!() };
+        let AddOutcome::Added(b) = projects::add_project(&f.db, &f.home.join("dev/api-service"), None).unwrap() else { panic!() };
+        let chat = f.db.create_thread_in_project("eva", "Guide", Some(&a.id)).unwrap();
+        let other = f.db.create_thread_in_project("eva", "Other", Some(&a.id)).unwrap();
+        let unrelated = f.db.create_thread_in_project("eva", "Elsewhere", Some(&b.id)).unwrap();
+        let base = spawn(state(&f, false), false).await;
+        let url = format!("{base}/api/dots/eva/threads/{}", chat.id);
+        let project = format!("{base}/api/local/projects/{}", a.id);
+        let remember = |id: &str| f.db.add_chat_session_allow("eva", id, "cmd:cargo", "cargo commands").unwrap();
+        let allowed = |id: &str| f.db.has_chat_session_allow("eva", id, "cmd:cargo");
+        for id in [&chat.id, &other.id, &unrelated.id, ""] {
+            remember(id);
+        }
+        let unchanged = json!({"title":"Renamed", "project_id":a.id});
+        assert_eq!(call("PATCH", url.clone(), Some(unchanged)).await.0, 200);
+        assert!(allowed(&chat.id));
+        let turn = f.db.for_turn("eva", &chat.id, "current", "Check the folder", None).unwrap();
+        let change = json!({"project_id":b.id});
+        for (method, endpoint, body) in [("PATCH", url.clone(), Some(change.clone())), ("DELETE", project.clone(), None)] {
+            let (code, response) = call(method, endpoint, body).await;
+            assert_eq!((code, response["code"].as_str()), (409, Some("active_chat")), "{response}");
+        }
+        assert_eq!(f.db.get_thread(&chat.id).unwrap().unwrap().project_id.as_ref(), Some(&a.id));
+        assert!(allowed(&chat.id) && allowed(&other.id));
+        turn.finish_question("done").unwrap();
+        assert_eq!(call("PATCH", url.clone(), Some(change)).await.0, 200);
+        assert!(!allowed(&chat.id) && allowed(&other.id) && allowed(&unrelated.id));
+        projects::set_thread_project(&f.db, &chat.id, Some(&a.id)).unwrap();
+        assert!(!allowed(&chat.id));
+        remember(&chat.id);
+        projects::set_thread_project(&f.db, &chat.id, Some(&a.id)).unwrap();
+        assert!(allowed(&chat.id));
+        assert_eq!(call("DELETE", project, None).await.0, 200);
+        assert!(!allowed(&chat.id) && !allowed(&other.id));
+        assert!(allowed(&unrelated.id) && allowed(""));
     }
 
     #[tokio::test]

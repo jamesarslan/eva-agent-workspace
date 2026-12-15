@@ -34,10 +34,20 @@ use crate::plugins_cmd::CliProgramLookup;
 use crate::settings_cmd::{load_settings, SettingsOverrides};
 use crate::eva_data_dir;
 
+mod plugins_only;
+
 #[derive(Subcommand)]
 pub(crate) enum McpAction {
     /// Serve browser checks for a local web app in an isolated Chromium profile.
     Browser,
+    /// Serve read-only GitHub CLI checks for one saved login and repository.
+    Github,
+    /// Serve read-only Notion CLI checks for one saved workspace and page.
+    Notion,
+    /// Run the installed NeptuneMemory server for one registered graph alias.
+    Neptune,
+    /// Read public web pages with the Firecrawl Local adapter installed from Plugins.
+    FirecrawlLocal,
     /// Serve Eva workspace tools and connected plugins over MCP stdio.
     Serve(McpServeArgs),
 }
@@ -51,6 +61,32 @@ pub(crate) struct McpServeArgs {
     /// Plugin accounts to federate (`all`, `none`, or one or more account IDs/names/services).
     #[arg(long = "plugins", value_name = "all|ID", num_args = 1.., value_delimiter = ',')]
     pub(crate) plugins: Vec<String>,
+
+    /// Serve only the tools explicitly shared with OMP Chat for one exact plugin account ID.
+    #[arg(long, value_name = "ACCOUNT_ID", conflicts_with_all = ["plugins", "workspace"])]
+    pub(crate) plugins_only: Option<String>,
+
+    /// Serve only the tools explicitly shared with native Pi Chat for one exact account ID.
+    #[arg(long, value_name = "ACCOUNT_ID", conflicts_with_all = ["plugins", "workspace", "plugins_only"])]
+    pub(crate) pi_plugins_only: Option<String>,
+
+    /// Serve one account's explicitly shared Codex Chat tools.
+    #[arg(long, value_name = "ACCOUNT_ID", group = "scoped_chat", requires = "chat_tools",
+        conflicts_with_all = ["plugins", "workspace", "plugins_only", "pi_plugins_only"])]
+    pub(crate) codex_plugins_only: Option<String>,
+
+    /// Serve one account's explicitly shared Claude Chat tools.
+    #[arg(long, value_name = "ACCOUNT_ID", group = "scoped_chat", requires = "chat_tools",
+        conflicts_with_all = ["plugins", "workspace", "plugins_only", "pi_plugins_only"])]
+    pub(crate) claude_plugins_only: Option<String>,
+
+    /// Exact saved tool list at launch, sorted and comma-separated.
+    #[arg(long, value_name = "NAMES", requires = "scoped_chat")]
+    pub(crate) chat_tools: Option<String>,
+
+    /// Absolute project folder for a scoped Claude or Codex Chat turn.
+    #[arg(long, value_name = "FOLDER", requires = "scoped_chat")]
+    pub(crate) chat_project: Option<PathBuf>,
 
     /// Expose read-only operations only and refuse mutating tools.
     #[arg(long = "read-only")]
@@ -117,7 +153,7 @@ struct LoadedFederated {
 
 struct WebToolsHolder {
     read_page: Box<dyn Tool>,
-    search_web: Box<dyn Tool>,
+    search_web: Option<Box<dyn Tool>>,
 }
 
 /// Pure-Rust MCP server backing `eva mcp serve`.
@@ -532,17 +568,20 @@ impl EvaMcpServer {
         };
         if guard.is_none() {
             let mut web_cfg = WebConfig::default();
-            if let Ok(settings) = load_settings(&SettingsOverrides::default()) {
-                web_cfg.allowed_hosts = settings.web_allow_hosts.value.clone();
-                if let Some(url) = settings.web_reader_url.value.as_deref() {
-                    let mut fc = FirecrawlConfig::new(url);
-                    if let Some(key_env) = settings.web_reader_key_env.value.as_deref() {
-                        if let Ok(key) = env::var(key_env) {
-                            fc = fc.with_api_key(key);
-                        }
+            let Ok(settings) = load_settings(&SettingsOverrides::default()) else {
+                return ServerToolResult::error_text(
+                    "Eva could not load web settings. Check settings.toml with `eva settings show`.",
+                );
+            };
+            web_cfg.allowed_hosts = settings.web_allow_hosts.value.clone();
+            if let Some(url) = settings.web_reader_url.value.as_deref() {
+                let mut fc = FirecrawlConfig::new(url);
+                if let Some(key_env) = settings.web_reader_key_env.value.as_deref() {
+                    if let Ok(key) = env::var(key_env) {
+                        fc = fc.with_api_key(key);
                     }
-                    web_cfg.firecrawl = Some(fc);
                 }
+                web_cfg.firecrawl = Some(fc);
             }
             let mut built = eva_webtools::build_tools(web_cfg);
             let mut read_page: Option<Box<dyn Tool>> = None;
@@ -554,12 +593,7 @@ impl EvaMcpServer {
                     _ => {}
                 }
             }
-            if let (Some(rp), Some(sw)) = (read_page, search_web) {
-                *guard = Some(WebToolsHolder {
-                    read_page: rp,
-                    search_web: sw,
-                });
-            }
+            *guard = read_page.map(|read_page| WebToolsHolder { read_page, search_web });
         }
 
         let Some(holder) = guard.as_ref() else {
@@ -580,7 +614,12 @@ impl EvaMcpServer {
             output_limit: 64 * 1024,
         };
         let output = if is_search {
-            holder.search_web.run(args, &ctx)
+            let Some(search) = &holder.search_web else {
+                return ServerToolResult::error_text(
+                    "Web search needs a Firecrawl-compatible service. Set web.reader_url in Eva's CLI settings and restart the MCP server. Use eva_web_read to open a known public URL.",
+                );
+            };
+            search.run(args, &ctx)
         } else {
             holder.read_page.run(args, &ctx)
         };
@@ -1338,10 +1377,25 @@ pub(crate) fn run_mcp(action: McpAction) -> io::Result<ExitCode> {
     match action {
         McpAction::Serve(args) => run_mcp_serve(args),
         McpAction::Browser => crate::browser_mcp::serve(),
+        McpAction::Github => crate::vendor_mcp::github(),
+        McpAction::Notion => crate::vendor_mcp::notion(),
+        McpAction::Neptune => eva_plugins::neptune::serve(),
+        McpAction::FirecrawlLocal => crate::vendor_mcp::firecrawl_local(),
     }
 }
 
 fn run_mcp_serve(args: McpServeArgs) -> io::Result<ExitCode> {
+    use plugins_only::Engine;
+    for (id, engine) in [
+        (&args.plugins_only, Engine::Omp),
+        (&args.pi_plugins_only, Engine::Pi),
+        (&args.codex_plugins_only, Engine::Codex),
+        (&args.claude_plugins_only, Engine::Claude),
+    ] {
+        if let Some(id) = id {
+            return plugins_only::serve(eva_data_dir(), id, &args, engine);
+        }
+    }
     let workspace = match args.workspace {
         Some(dir) => dir,
         None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),

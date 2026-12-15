@@ -4,6 +4,29 @@ For **OMP** or **FreeHand** with an OpenRouter Free account, see [Use a named ac
 
 Eva separates local model selection (`eva recommend`, `eva models`, `eva serve`, `eva endpoints` — see [Local models](local-models.md)) from how the background service `eva-d` routes chat and background work across one or more model backends (`eva-router` and `eva-turns`).
 
+## Gemini on Google Vertex AI
+
+Open **Models → Add account or provider → Google Vertex AI** for setup instructions. Google Cloud bills this usage separately from a Gemini or ChatGPT subscription. If you already use [Vertex through OMP](agent-sign-ins.md#use-omp-with-chatgpt-or-vertex), you can keep using OMP without adding an Eva Native model.
+
+For **Eva Native**, use a [Google Cloud project with billing and the Vertex AI API enabled](https://docs.cloud.google.com/gemini/platform/models/start/gcp-auth). The operating system user running Eva needs the Google Cloud CLI on its path and working Application Default Credentials (ADC). A regular `gcloud auth login` is separate. If ADC already works, keep it. Otherwise, [`gcloud auth application-default login`](https://docs.cloud.google.com/sdk/gcloud/reference/auth/application-default/login) on the Eva host replaces the previous local ADC sign-in for that user and can affect other apps.
+
+If Models already lists your Vertex model, skip the file edit. Otherwise, add this example to `<EVA_HOME>/eva.toml`, replace the project ID and check [model availability by location](https://docs.cloud.google.com/gemini/platform/resources/locations). Restart Eva. The first `[[lanes]]` entry replaces the older `[models]` list, so include any existing models you want to keep.
+
+```toml
+[[lanes]]
+id = "vertex"
+label = "Google Vertex AI"
+kind = "vertex"
+enabled = true
+project_id = "example-project"
+location = "global"
+model = "gemini-4-neon"
+```
+
+**ADC available** means the sign-in check succeeded. It does not confirm access to that model, permission to charge the project or remaining quota. If the check fails, verify the host user, Google Cloud CLI and project before changing an existing sign-in.
+
+Choose **Set as default** in Models to put Vertex first in Eva Native’s model order. Review the change before confirming. This clears the preferred agent sign-in, the shared default account and local agent defaults using that account. Different agent choices, saved project choices and the OMP Work preset stay in place. If the first model fails, another model in the order may receive the request. To use just one model for a Work session, choose that model explicitly under **Eva Native**.
+
 ## Chat engine and chat modes
 
 `eva-d` supports **Eva Native**, **Microsoft FreeHand**, connected CLI agents, and `classic` mode, controlled by `chat_engine` in `<EVA_HOME>/eva.toml` or switched live from Chat and Settings (`PUT /api/settings/harness`, persisted immediately without a restart):
@@ -28,7 +51,16 @@ eva settings set chat_engine harness
 eva settings set chat_engine classic
 ```
 
-You can also override `chat_engine` for a single agent under `[agents.<id>]` in `<EVA_HOME>/eva.toml`.
+To give one assistant a different starting agent, set `chat_engine` under its section in `<EVA_HOME>/eva.toml` and restart Eva. For example, this starts new Scout conversations with OMP.
+
+```toml
+[agents.scout]
+chat_engine = "omp"
+```
+
+In Chat, select **Scout** from the assistant list. Check the agent and account beside your message. A preferred OMP sign-in or an API account chosen for OMP can apply here. A preferred sign-in for another agent cannot replace Scout’s choice. An unavailable agent stays visible so you can change it. If Eva cannot check your default account, use **Refresh** to retry with your draft intact. Existing conversations and explicit draft choices keep their destinations.
+
+**Models → Agents & Defaults → This computer** changes the Eva host you have open. To change a paired computer’s defaults, open Models in Eva on that computer. Older choices recorded here for a paired computer remain local. Pairing never transfers sign-ins or API accounts.
 
 ## Connected agents and FreeHand
 
@@ -36,7 +68,7 @@ Right above the Chat composer (and in **Settings → Chat harness and connected 
 
 ### Microsoft FreeHand
 
-Install Eva's pure-Rust FreeHand batteries (5 skills, 5 slash commands, `pre_bash` safety hook, and the Eva MCP server entry) from the command line or from Settings (**Install FreeHand batteries**):
+In **Models → Agents & Defaults → FreeHand tools** on this computer, choose **Install or update**. The six skills, five slash commands, `pre_bash` hook and Eva MCP server entry are specific to FreeHand. Existing project trust stays in place. You can also use the command line.
 
 ```sh
 eva freehand setup
@@ -197,8 +229,8 @@ enabled = false
 purposes = ["reasoning", "fast_tool"]
 project_id = "example-project"
 location = "global"
-model = "gemini-2.5-pro"
-fast_model = "gemini-2.5-flash"
+model = "gemini-4-neon"
+fast_model = "gemini-4-hydrogen"
 thinking_level = "low"
 thinking_headroom_tokens = 6144
 timeout_secs = 120

@@ -2,8 +2,8 @@
 
 use super::{percent_decode, query_param, PreviewScenario, PreviewState, ServerContext};
 use eva_templates::{
-    bundled_templates, evaluate_needs, fill_template, parse_and_validate, EnvironmentCheck,
-    Template, TemplateError, TemplateKind, TemplateLevel,
+    bundled_templates, evaluate_needs, fill_preview, parse_and_validate, personal::TemplateDraft,
+    EnvironmentCheck, Template, TemplateError, TemplateKind, TemplateLevel,
 };
 use serde_json::{json, Value};
 use std::sync::LazyLock;
@@ -84,6 +84,93 @@ struct PreviewEnv<'a> {
     scenario: PreviewScenario,
 }
 
+#[derive(Default)]
+pub(super) struct PersonalGallery {
+    records: std::collections::BTreeMap<String, (Template, String)>,
+    last: u64,
+}
+
+fn changed() -> Reply {
+    (
+        "409 Conflict",
+        json!({"code":"template_changed","error":"This template changed. Reopen it before making another change."}),
+    )
+}
+
+fn missing() -> Reply {
+    (
+        "404 Not Found",
+        json!({"code":"not_found","error":"This template is no longer available."}),
+    )
+}
+
+impl PersonalGallery {
+    fn find(&self, id: &str) -> Option<(&Template, &str)> {
+        self.records
+            .get(id)
+            .map(|(t, r)| (t, r.as_str()))
+            .or_else(|| GALLERY.iter().find(|t| t.id == id).map(|t| (t, "built-in")))
+    }
+
+    fn save(&mut self, editing: Option<String>, body: &[u8]) -> Reply {
+        let Ok(draft) = serde_json::from_slice::<TemplateDraft>(body) else {
+            return bad_request("Check the fields and try again.");
+        };
+        if editing.is_some() && draft.copy_from.is_some() {
+            return bad_request("Choose either a copy or an edit.");
+        }
+        let source = if let Some(key) = editing.as_ref().or(draft.copy_from.as_ref()) {
+            let Some((original, saved)) = self.find(key) else {
+                return missing();
+            };
+            if draft.revision.as_deref() != Some(saved)
+                || editing.is_some() && !self.records.contains_key(key)
+            {
+                return changed();
+            }
+            Some(original)
+        } else if draft.revision.is_some() {
+            return changed();
+        } else {
+            None
+        };
+        let next = self.last + 1;
+        let id = editing.unwrap_or_else(|| format!("my-{next:016x}"));
+        let t = match draft.prepare(&id, source) {
+            Ok(t) => t,
+            Err(message) => return bad_request(message),
+        };
+        let fields = format!("{}\n{}\n{}", t.title, t.description, t.words);
+        if fields.contains(":L$$")
+            || fields.split_whitespace().any(|w| {
+                ["sk-", "ghp_", "github_pat_", "password=", "access_token="]
+                    .iter()
+                    .any(|p| w.starts_with(p))
+            })
+        {
+            return bad_request("Remove secrets and protected placeholders before saving.");
+        }
+        self.last = next;
+        let revision = next.to_string();
+        self.records.insert(id.clone(), (t, revision.clone()));
+        ("200 OK", json!({"id":id,"revision":revision}))
+    }
+
+    fn delete(&mut self, id: &str, body: &[u8]) -> Reply {
+        let Ok(data) = serde_json::from_slice::<Value>(body) else {
+            return bad_request("Expected a revision.");
+        };
+        let Some((_, saved)) = self.find(id) else {
+            return missing();
+        };
+        if !self.records.contains_key(id) || data["revision"] != saved {
+            return changed();
+        }
+        self.records.remove(id);
+        ("200 OK", json!({"ok":true,"id":id}))
+    }
+}
+
 impl EnvironmentCheck for PreviewEnv<'_> {
     fn is_pack_ready(&self, id: &str) -> bool {
         self.state
@@ -121,6 +208,7 @@ impl EnvironmentCheck for PreviewEnv<'_> {
 }
 
 fn item(t: &Template, env: &PreviewEnv<'_>, detail: bool) -> Value {
+    let personal = env.state.personal_templates.records.get(&t.id);
     let status = evaluate_needs(&t.needs, env);
     let missing: Vec<_> = status.iter().filter(|n| !n.met).collect();
     let inputs: Vec<_> = t
@@ -137,10 +225,12 @@ fn item(t: &Template, env: &PreviewEnv<'_>, detail: bool) -> Value {
         .collect();
     let mut data = json!({
         "id": t.id, "title": t.title, "summary": t.description, "kind": t.kind, "level": t.level,
-        "source": "built_in", "overrides_built_in": false, "inputs": inputs,
+        "source": if personal.is_some() { "user" } else { "built_in" }, "overrides_built_in": false, "inputs": inputs,
         "needs": t.needs, "needs_status": status, "ready": missing.is_empty()
     });
     if detail {
+        data["editable"] = json!(personal.is_some());
+        data["revision"] = json!(personal.map_or("built-in", |(_, r)| r.as_str()));
         data["action"] = json!(t.effective_action());
         data["prompt"] = json!(t.words);
         data["body"] = json!(t.words);
@@ -181,6 +271,13 @@ fn list(env: &PreviewEnv<'_>, query: &str) -> Reply {
     };
     let items: Vec<_> = GALLERY
         .iter()
+        .chain(
+            env.state
+                .personal_templates
+                .records
+                .values()
+                .map(|(t, _)| t),
+        )
         .filter(|t| kind.is_none_or(|k| t.kind == k) && level.is_none_or(|l| t.level == l))
         .map(|t| item(t, env, false))
         .filter(|t| ready.is_none_or(|r| t["ready"] == r))
@@ -192,6 +289,16 @@ fn render(t: &Template, env: &PreviewEnv<'_>, body: &[u8]) -> Reply {
     let Ok(mut request) = serde_json::from_slice::<Value>(body) else {
         return bad_request("Expected a JSON request.");
     };
+    if let Some(revision) = request.get("revision") {
+        if env
+            .state
+            .personal_templates
+            .find(&t.id)
+            .is_none_or(|(_, r)| revision != r)
+        {
+            return changed();
+        }
+    }
     let values = match request.get_mut("values") {
         None => Default::default(),
         Some(raw) => match serde_json::from_value(raw.take()) {
@@ -199,7 +306,7 @@ fn render(t: &Template, env: &PreviewEnv<'_>, body: &[u8]) -> Reply {
             Err(_) => return bad_request("Template values must be text."),
         },
     };
-    match fill_template(t, &values) {
+    match fill_preview(t, &values) {
         Ok(filled) => {
             let status = evaluate_needs(&t.needs, env);
             let missing: Vec<_> = status.iter().filter(|n| !n.met).collect();
@@ -230,7 +337,23 @@ pub(super) fn response(
     query: &str,
     body: &[u8],
 ) -> Reply {
-    let state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    let rest = path
+        .strip_prefix("/api/local/templates/")
+        .unwrap_or_default();
+    if method == "POST" && path == "/api/local/templates" {
+        return state.personal_templates.save(None, body);
+    }
+    if !rest.is_empty() && !rest.contains('/') {
+        if method == "PUT" {
+            return state
+                .personal_templates
+                .save(Some(percent_decode(rest)), body);
+        }
+        if method == "DELETE" {
+            return state.personal_templates.delete(&percent_decode(rest), body);
+        }
+    }
     let env = PreviewEnv {
         state: &state,
         scenario: ctx.scenario,
@@ -239,9 +362,6 @@ pub(super) fn response(
     if get && path == "/api/local/templates" {
         return list(&env, query);
     }
-    let rest = path
-        .strip_prefix("/api/local/templates/")
-        .unwrap_or_default();
     let raw = match (method, rest.strip_suffix("/render")) {
         ("POST", Some(id)) => id,
         (_, None) if get => rest,
@@ -253,11 +373,8 @@ pub(super) fn response(
         }
     };
     let id = percent_decode(raw);
-    let Some(t) = GALLERY.iter().find(|t| t.id == id) else {
-        return (
-            "404 Not Found",
-            json!({"code": "not_found", "error": format!("Template not found: {id}")}),
-        );
+    let Some((t, _)) = state.personal_templates.find(&id) else {
+        return missing();
     };
     if get {
         ("200 OK", item(t, &env, true))
@@ -384,7 +501,10 @@ mod tests {
                     (b.name.clone(), format!("Sample {}{extra}", b.name))
                 })
                 .collect();
-            assert_eq!(rendered, fill_template(&t, &answers).unwrap().words);
+            assert_eq!(
+                rendered,
+                eva_templates::fill_template(&t, &answers).unwrap().words
+            );
             if t.kind == TemplateKind::Factory {
                 page.eval_promise(
                     "document.getElementById('template-open-factories-btn').click()",

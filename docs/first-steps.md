@@ -73,24 +73,22 @@ To see where the token file is stored, run `eva setup token`.
 
 ## 6. Pick who answers
 
-On a fresh install, Eva opens the **First steps** guide. It shows a live readiness strip (**Models**, **Connected Agents**, **Plugins**, and **Web Terminal**), what this computer has, what is still needed before Eva can answer, and four clickable starter flows (*Render a 3D scene*, *Plan with choices*, *Run a Freeform task*, and *Inspect connected plugins*).
+**First steps** helps you choose a model, an agent and a place to work. Use **Run offline checks** if you want to test temporary files and folder memory before connecting an account.
+
+1. Choose **Connect model**. Link a separate [agent sign-in](agent-sign-ins.md) or use a [shared API or local model](model-connections.md). For OpenRouter, select the model or paste its page link. You can sign in through the browser or import a key from a text file. Paid providers can charge for prompts and tool results.
+2. Choose **Back to setup** or **Continue setup**. Select your agent. OMP supports Chat and Work. Pi supports Chat. With a compatible shared API account, both can use the tools you select. You can keep an installed agent’s own settings with **Agent default**.
+3. **Browse plugins** is optional. Connect only the services you want, then choose the accounts and tools to share. For a first check, see [Plugins](plugins.md).
+4. Choose **Chat** for a conversation or **Work** for a longer coding session. Open a saved project or choose a folder. You can create one inside the picker. Choose **Chat without a folder** to start a general conversation.
+
+For offline models, check **Models → Local Models & Engines**. From the terminal you can also use `eva serve` or preview a pack with `eva packs plan <id>`. See the [settings guide](guide.md) before changing any defaults.
 
 ![First steps guide on desktop](images/first-steps.png)
 
 ![First steps guide at phone width](images/first-steps-phone.png)
 
-Choose one way for Eva to answer:
-
-- **Use a pack**: list packs with `eva packs`, preview one with `eva packs plan <id>`, and install it with `eva packs setup <id>`.
-- **Use a local model**: start a local model server with `eva serve`.
-- **Use a model service**. Under **Who answers in Chat**, expand **Use OpenRouter Free without a local model (Eva Native)**. OpenRouter sends prompts to external providers. Create a key in [OpenRouter settings](https://openrouter.ai/settings/keys). On the computer running Eva, run `eva lanes add openrouter-free --service openrouter --model openrouter/free --key-from-vault`. If Eva is outside PATH, replace `eva` with the executable path printed by the installer. Enter the key at the hidden prompt. Restart Eva so it loads the new model, then send a test question.
-- **Use Microsoft FreeHand or a connected CLI agent**: if `freehand`, `omp`, `claude`, `codex`, or `agy` is installed on this computer, pick it right above the Chat composer. For FreeHand, run `eva freehand setup` to install Eva's skills, slash commands, safety hook, and MCP tools, or sign in through the built-in **Web Terminal** (`#/terminal`, for example with the `freehand-login-vertex` or `freehand-login-chatgpt` preset).
-
-For a project session with OMP or FreeHand, keep **Agent default** to use the tool’s own sign-in. To choose a separate OpenRouter Free account, open **Models → Model connections → Add account** and [try one file in Work](model-connections.md). This uses the provider’s API and sends prompts and tool results to external providers. You can try the [settings guide](guide.md) without any account.
-
 ## 7. Say hello
 
-If you already use Oh-My-Pi (OMP), choose it under **Who answers in Chat**. It uses its own model settings. If it points at a local server, start that server before asking a question. Choosing **Eva Native** switches back to Eva's configured models. You can try Chat without installing a pack.
+If you already use Oh-My-Pi (OMP), choose it in the Chat composer. It uses its own model settings. If it points at a local server, start that server before asking a question. Choosing **Eva Native** switches back to Eva's configured models. You can try Chat without installing a pack.
 
 Once a model lane or connected agent is answering, open **Chat** in the web interface, pick a starter flow or send a short message, and switch modes (**Chat**, **Freeform**, **Plan**, **Build**) above the composer as needed.
 

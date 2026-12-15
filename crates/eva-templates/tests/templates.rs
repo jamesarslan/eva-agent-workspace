@@ -390,6 +390,16 @@ fn skill_and_evidence_drafts_keep_pasted_examples_in_chat() {
     let env = FakeEnv::default();
     let (chat, _) = list_template_entries(None, &env, Some(TemplateKind::Chat), None);
     for (id, fields) in [
+        ("agent-handoff", vec![("notes", "Klart. Nästa steg är {task}.")]),
+        ("debugging-lesson", vec![("notes", "Fixed the date filter and checked leap day.")]),
+        (
+            "layout-review",
+            vec![
+                ("task", "Navigate with Tab"),
+                ("desktop", "1440px. Focus stays on the draft."),
+                ("phone", "320px. Save is out of view."),
+            ],
+        ),
         (
             "draft-skill",
             vec![(

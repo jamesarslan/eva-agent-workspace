@@ -4,40 +4,47 @@
   color-scheme: light;
 
   /* surfaces */
-  --bg: #f8f7f4;
+  --bg: #fcfcfc;
   --surface: #ffffff;
-  --surface-sunken: #f1efe9;
-  --surface-control: #f4f2ec;
-  --surface-hover: #eae7df;
+  --surface-sunken: #f4f6f7;
+  --surface-control: #f5f6f7;
+  --surface-hover: #e9edef;
   --surface-elevated: #ffffff;
-  --overlay: rgba(20, 20, 18, 0.42);
+  --overlay: rgba(20, 28, 33, 0.32);
 
   /* lines */
-  --border: #e4e1d8;
-  --border-strong: #d2cec3;
-  --border-control: #aba69a;
+  --border: #e3e7e9;
+  --border-strong: #d5dbde;
+  --border-control: #c5ccd0;
 
   /* text */
-  --text: #1c1b18;
-  --text-muted: #57544c;
-  --text-faint: #757168;
+  --text: #191f24;
+  --text-muted: #515f68;
+  --text-faint: #5f6d76;
 
   /* accent */
-  --accent: #2563eb;
+  --ink: #1c2327;
+  --ink-hover: #313e44;
+  --on-ink: #fff;
+  --rail: #f2f4f5;
+  --classic: #08776b;
+  --ocean: #155bac;
+  --paper: #984321;
+  --accent: var(--classic);
   --brand-dot: #0284c7;
-  --accent-hover: #1d4ed8;
+  --accent-hover: #066358;
   --on-accent: #ffffff;
-  --link: #1d4ed8;
-  --accent-soft: #e8f0fe;
-  --accent-soft-text: #174ea6;
-  --focus: #2563eb;
+  --link: #076d63;
+  --accent-soft: #e0f3ef;
+  --accent-soft-text: #07594f;
+  --focus: #0f8078;
 
-  --feature-bg: #142334;
-  --feature-border: #20394c;
-  --feature-rule: #667c92;
-  --feature-spot: #85d9ff;
+  --feature-bg: #1c292d;
+  --feature-border: #253b3e;
+  --feature-rule: #738c91;
+  --feature-spot: #9de8d7;
   --feature-text: #fcfcf8;
-  --feature-copy: #c7d7e7;
+  --feature-copy: #d7e3e4;
 
   /* status */
   --ok: #178558;
@@ -49,24 +56,25 @@
   --danger: #c8323f;
   --danger-text: #8d2432;
   --danger-soft: #fcebed;
-  --info-text: #234567;
-  --info-soft: #eaf2fd;
-  --info-border: #bbcfe8;
+  --info-text: #21524e;
+  --info-soft: #edf7f6;
+  --info-border: #c6e4de;
   --idle: #7d838e;
 
   /* elevation */
-  --shadow-1: 0 1px 3px rgba(21, 36, 73, 0.05), 0 1px 2px rgba(21, 36, 73, 0.03);
-  --shadow-2: 0 12px 30px rgba(0, 0, 0, 0.13);
-  --shadow-3: 0 18px 75px rgba(0, 0, 0, 0.27);
+  --shadow-1: 0 1px 2px rgb(26 39 48 / 4%);
+  --shadow-2: 0 6px 24px rgb(26 39 48 / 10%), 0 1px 5px rgb(26 39 48 / 6%);
+  --shadow-3: 0 24px 80px rgb(26 39 48 / 18%), 0 4px 16px rgb(26 39 48 / 7%);
 
   /* type */
   --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
   --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
   --text-xs: 12px;
-  --text-sm: 12px;
+  --text-sm: 13px;
   --text-md: 13px;
   --text-base: 14px;
-  --text-lg: 15px;
+  --text-lg: 16px;
+  --text-dialog: 18px;
   --text-xl: 20px;
   --text-2xl: 28px;
   --weight-regular: 400;
@@ -90,17 +98,17 @@
   --radius-sm: 6px;
   --radius-md: 8px;
   --radius-lg: 12px;
-  --radius-xl: 14px;
-  --radius-2xl: 16px;
+  --radius-xl: 15px;
+  --radius-2xl: 19px;
   --radius-pill: 999px;
 
   /* sizes */
   --rail-w: 224px;
-  --rail-collapsed-w: 60px;
-  --header-h: 54px;
+  --rail-collapsed-w: 72px;
+  --header-h: 56px;
   --bottom-bar-h: 60px;
-  --control-h: 36px;
-  --control-h-sm: 28px;
+  --control-h: 38px;
+  --control-h-sm: 32px;
   --row-h: 44px;
   --nav-h: 36px;
   --side-w: 320px;
@@ -118,28 +126,35 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #141413;
-  --surface: #1b1b19;
-  --surface-sunken: #10100f;
-  --surface-control: #222220;
-  --surface-hover: #292926;
-  --surface-elevated: #262623;
+  --bg: #151718;
+  --surface: #1c1f21;
+  --surface-sunken: #101213;
+  --surface-control: #24282b;
+  --surface-hover: #2b3134;
+  --surface-elevated: #23272b;
   --overlay: rgba(0, 0, 0, 0.58);
-  --border: #2e2e2a;
-  --border-strong: #3f3f3a;
-  --border-control: #4a4a44;
-  --text: #f3f2ee;
-  --text-muted: #b4b2a9;
-  --text-faint: #8e8c84;
+  --border: #303638;
+  --border-strong: #3d464a;
+  --border-control: #4c575c;
+  --text: #f3f5f5;
+  --text-muted: #b1bdc1;
+  --text-faint: #96a3aa;
   --feature-border: #38495c;
-  --accent: #4c8bf5;
+  --ink: #ecf1f3;
+  --ink-hover: #cdd7db;
+  --on-ink: #17191c;
+  --rail: #101213;
+  --classic: #74d6c6;
+  --ocean: #83c4ff;
+  --paper: #ffb389;
+  --accent: var(--classic);
   --brand-dot: #5ab0ff;
-  --accent-hover: #3b7ae8;
-  --on-accent: #ffffff;
-  --link: #9cc0ff;
-  --accent-soft: #1d2a40;
-  --accent-soft-text: #c2d8ff;
-  --focus: #79adff;
+  --accent-hover: #a6ebdf;
+  --on-accent: #072e2c;
+  --link: #87dbcc;
+  --accent-soft: #1c3836;
+  --accent-soft-text: #a1eadc;
+  --focus: #78d5c6;
   --ok: #54d59a;
   --ok-text: #9fd4b9;
   --ok-soft: #14261d;
@@ -149,38 +164,161 @@
   --danger: #ff7b86;
   --danger-text: #ffc2c7;
   --danger-soft: #2a1719;
-  --info-text: #cfe0ff;
-  --info-soft: #181e2b;
-  --info-border: #343e55;
+  --info-text: #b4e8df;
+  --info-soft: #162a29;
+  --info-border: #304c4a;
   --idle: #9494a0;
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.28);
   --shadow-2: 0 12px 30px rgba(0, 0, 0, 0.5);
   --shadow-3: 0 18px 75px rgba(0, 0, 0, 0.6);
 }
 
+/* A palette changes the canvas, ink and accents together. Keep the shared
+   status colors and their meanings consistent in each light/dark mode. */
+:root[data-palette="ocean"] {
+  --bg: #eff5fd;
+  --surface: #fbfdff;
+  --surface-sunken: #e4eefb;
+  --surface-control: #e9f1fb;
+  --surface-hover: #dce8f8;
+  --surface-elevated: #ffffff;
+  --rail: #deebfa;
+  --border: #cdddef;
+  --border-strong: #b7cde5;
+  --border-control: #98b3d1;
+  --text: #132846;
+  --text-muted: #405775;
+  --text-faint: #526882;
+  --ink: #14365e;
+  --ink-hover: #204e82;
+  --accent: var(--ocean);
+  --accent-hover: #0c488b;
+  --link: #104f9a;
+  --accent-soft: #d9eaff;
+  --accent-soft-text: #0d448a;
+  --focus: #1a65bb;
+  --feature-bg: #0c2747;
+  --feature-border: #244568;
+  --feature-rule: #6787ad;
+  --feature-spot: #8dd9ff;
+  --feature-copy: #d4e6f9;
+  --info-text: #194879;
+  --info-soft: #e5f1ff;
+  --info-border: #c1d9f6;
+}
+:root[data-palette="ocean"][data-theme="dark"] {
+  --bg: #0b172b;
+  --surface: #11233d;
+  --surface-sunken: #071123;
+  --surface-control: #172d4a;
+  --surface-hover: #1d385c;
+  --surface-elevated: #152b47;
+  --rail: #071123;
+  --border: #263d5a;
+  --border-strong: #365475;
+  --border-control: #506d8d;
+  --text: #eff6ff;
+  --text-muted: #aec4df;
+  --text-faint: #99b1ce;
+  --ink: #dbecff;
+  --ink-hover: #bddcff;
+  --on-ink: #0b1c34;
+  --accent-hover: #a4d5ff;
+  --on-accent: #092442;
+  --link: #93cbff;
+  --accent-soft: #173a62;
+  --accent-soft-text: #bbdbff;
+  --focus: #86c5ff;
+  --info-text: #b6dafe;
+  --info-soft: #122f52;
+  --info-border: #30557f;
+}
+:root[data-palette="paper"] {
+  --bg: #fbf5e9;
+  --surface: #fffaf1;
+  --surface-sunken: #f3ead9;
+  --surface-control: #f6eede;
+  --surface-hover: #ede2ce;
+  --surface-elevated: #fffcf6;
+  --rail: #f0e5d1;
+  --border: #e3d6c3;
+  --border-strong: #cebea7;
+  --border-control: #b7a38b;
+  --text: #32251e;
+  --text-muted: #624f42;
+  --text-faint: #735f50;
+  --ink: #412e24;
+  --ink-hover: #604230;
+  --accent: var(--paper);
+  --accent-hover: #793419;
+  --link: #8b3c18;
+  --accent-soft: #f5dfc9;
+  --accent-soft-text: #71320f;
+  --focus: #a45126;
+  --feature-bg: #39291f;
+  --feature-border: #664a33;
+  --feature-rule: #9c816b;
+  --feature-spot: #fed0a3;
+  --feature-copy: #efdfcc;
+  --info-text: #654931;
+  --info-soft: #f6ebd9;
+  --info-border: #e6d3b9;
+}
+:root[data-palette="paper"][data-theme="dark"] {
+  --bg: #211a16;
+  --surface: #2b221d;
+  --surface-sunken: #19130f;
+  --surface-control: #372b23;
+  --surface-hover: #46362b;
+  --surface-elevated: #332720;
+  --rail: #19130f;
+  --border: #47382f;
+  --border-strong: #614d40;
+  --border-control: #806858;
+  --text: #fbf3e7;
+  --text-muted: #d0bdac;
+  --text-faint: #bba695;
+  --ink: #f6e8d6;
+  --ink-hover: #e1c9ad;
+  --on-ink: #291a12;
+  --accent-hover: #ffcca7;
+  --on-accent: #391e0b;
+  --link: #ffbc97;
+  --accent-soft: #52311d;
+  --accent-soft-text: #ffd5b5;
+  --focus: #ffb486;
+  --info-text: #f1d8bd;
+  --info-soft: #392a20;
+  --info-border: #60432f;
+}
+
 @media (max-width: 1030px) {
-  :root {
+  :root,
+  :root[data-theme] {
     --rail-w: 60px;
     --page-pad: 16px;
   }
 }
 
 @media (max-width: 719px) {
-  :root {
+  :root,
+  :root[data-theme] {
     --page-pad: 16px;
     --text-2xl: 24px;
   }
 }
 
 @media (max-height: 700px) {
-  :root {
+  :root,
+  :root[data-theme] {
     --text-2xl: 24px;
     --row-h: 40px;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  :root {
+  :root,
+  :root[data-theme] {
     --ease: 0ms;
   }
 }

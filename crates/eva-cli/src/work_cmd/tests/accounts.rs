@@ -54,6 +54,23 @@ fn connections_lists_only_public_account_and_support_fields() {
 }
 
 #[test]
+fn shared_provider_does_not_hide_existing_cli_or_managed_accounts() {
+    let api = Arc::new(FakeWorkApi::new());
+    let mut report = inventory();
+    report["model_connections"].as_array_mut().unwrap().push(json!({
+        "id":"shared:studio", "label":"Studio", "provider":"OpenRouter",
+        "model":"demo/coder", "managed":false, "ready":true, "shared":true
+    }));
+    api.get_answers.lock().unwrap().push(Ok(report.clone()));
+    let safe = serde_json::to_value(connections::read(api.as_ref()).unwrap()).unwrap();
+    assert_eq!(safe["model_connections"].as_array().unwrap().len(), 3);
+    assert_eq!(safe["model_connections"][2]["model"], "demo/coder");
+    report["model_connections"][2]["model"] = json!("invalid\ntext");
+    api.get_answers.lock().unwrap().push(Ok(report));
+    assert!(connections::read(api.as_ref()).is_err());
+}
+
+#[test]
 fn start_distinguishes_inherit_named_and_reset_without_retry() {
     for id in [None, Some("default"), Some(ACCOUNT), Some("lane:demo")] {
         let api = Arc::new(FakeWorkApi::new());

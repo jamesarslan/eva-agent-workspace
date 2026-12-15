@@ -459,7 +459,7 @@ fn preview_serves_proofs_and_freehand_connection_and_callback_routes() {
     assert!(conns.iter().any(|c| c["id"] == "chatgpt" && c["active"] == true));
     assert!(conns.iter().any(|c| c["id"] == "vertex" && c["active"] == false));
 
-    // 3. POST /api/local/freehand/callback-relay strict validation (SSRF-proof, never echoes query)
+    // Neither malformed nor well-formed callbacks can sign in to a preview.
     for bad in [
         "https://example.com/auth/callback?code=canary1&state=canary2",
         "http://localhost:1455/auth/callback?code=canary1&state=canary2",
@@ -471,7 +471,7 @@ fn preview_serves_proofs_and_freehand_connection_and_callback_routes() {
     ] {
         let payload = serde_json::json!({ "url": bad }).to_string();
         let (status, _, err_body) = http_post(addr, "/api/local/freehand/callback-relay", &payload);
-        assert_eq!(status, "HTTP/1.1 400 Bad Request", "must reject {bad:?}");
+        assert_eq!(status, "HTTP/1.1 403 Forbidden");
         assert!(
             !err_body.contains("canary1") && !err_body.contains("canary2"),
             "error must never echo query string"
@@ -483,16 +483,16 @@ fn preview_serves_proofs_and_freehand_connection_and_callback_routes() {
         "/api/local/freehand/callback-relay",
         r#"{"url":"http://127.0.0.1:1455/auth/callback?code=canary-secret-1&state=canary-state-2"}"#,
     );
-    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert_eq!(status, "HTTP/1.1 403 Forbidden");
     assert!(
         !relay_body.contains("canary-secret-1") && !relay_body.contains("canary-state-2"),
         "relay response must never echo query string"
     );
     let relayed: Value = serde_json::from_str(&relay_body).unwrap();
-    assert_eq!(relayed["ok"], true);
-    assert_eq!(relayed["chatgpt_signed_in"], true);
+    assert_eq!(relayed["ok"], false);
+    assert_eq!(relayed["code"], "preview_only");
 
-    // Subsequent switch reports chatgpt_signed_in = true
+    // The sample connection can still be selected without a sign-in.
     let (status, _, body) = http_post(
         addr,
         "/api/local/freehand/connection",
@@ -500,7 +500,7 @@ fn preview_serves_proofs_and_freehand_connection_and_callback_routes() {
     );
     assert_eq!(status, "HTTP/1.1 200 OK");
     let after: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(after["chatgpt_signed_in"], true);
+    assert_eq!(after["chatgpt_signed_in"], false);
     assert_eq!(after["model"], "gpt-5.1");
 
     // 4. Per-project sandbox toggle round-trip via projects preview
@@ -531,6 +531,160 @@ fn preview_serves_proofs_and_freehand_connection_and_callback_routes() {
     let empty_v: Value = serde_json::from_str(&body).unwrap();
     assert!(empty_v["proofs"].as_array().unwrap().is_empty());
     empty_handle.stop();
+}
+
+#[test]
+fn autonomous_wizard_requires_matching_limits_trust_and_name() {
+    let handle = spawn_preview_ready(PreviewScenario::Default);
+    let addr = handle.addr();
+    let post = |path: &str, body: Value, status: &str| {
+        let (actual, _, reply) = http_post(addr, path, &body.to_string());
+        assert!(actual.contains(status), "{path} returned {actual}, {reply}");
+        serde_json::from_str::<Value>(&reply).unwrap()
+    };
+    let level = |level| {
+        post("/api/preview/work-level", serde_json::json!({"level": level}), "200");
+    };
+    let prepare = "/api/local/factories/prepare";
+    let confirm = "/api/local/factories/confirm";
+    let mut recipe = serde_json::json!({
+        "folder": "/home/user/gallery", "name": "gallery", "worker": "pi",
+        "checks": ["node --test"], "level": "autonomous"
+    });
+    level("turbo");
+    post(prepare, recipe.clone(), "400");
+    recipe["limits"] = serde_json::json!({"minutes_per_run":3, "runs_at_once":1, "runs_per_day":2});
+    for (field, invalid) in [
+        ("minutes_per_run", serde_json::json!(0)),
+        ("runs_at_once", serde_json::json!(1.5)),
+        ("runs_per_day", Value::Null),
+    ] {
+        let mut bad = recipe.clone();
+        bad["limits"][field] = invalid;
+        post(prepare, bad, "400");
+    }
+    let review = post(prepare, recipe.clone(), "200");
+    assert_eq!(review["recipe"]["limits"], recipe["limits"]);
+    assert_eq!(review["trust_required"], true);
+    let mut payload = serde_json::json!({"confirm_id": review["confirm_id"]});
+    assert_eq!(post(confirm, payload.clone(), "400")["code"], "trust_required");
+    payload["trust"] = Value::Bool(true);
+    assert_eq!(post(confirm, payload.clone(), "400")["code"], "autonomous_confirm_required");
+    payload["confirm"] = Value::from("Gallery");
+    assert_eq!(post(confirm, payload.clone(), "400")["code"], "autonomous_confirm_failed");
+    let (_, _, list) = http_get(addr, "/api/local/factories");
+    let data: Value = serde_json::from_str(&list).unwrap();
+    assert!(data["factories"].as_array().unwrap().iter().all(|row| row["name"] != "gallery"));
+    payload["confirm"] = Value::from("gallery");
+    level("safe");
+    post(confirm, payload.clone(), "409");
+    level("turbo");
+    post(confirm, payload.clone(), "404");
+    payload["confirm_id"] = post(prepare, recipe.clone(), "200")["confirm_id"].clone();
+    let saved = post(confirm, payload.clone(), "201");
+    assert_eq!(saved["recipe"]["limits"], recipe["limits"]);
+    post(confirm, payload, "404");
+    handle.stop();
+}
+
+#[test]
+fn autonomous_wizard_review_in_headless_browser() {
+    let Some(browser) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let mut session = launch_cdp_session(browser);
+    for (width, height, dark) in [
+        (1360, 860, false), (768, 1024, true), (568, 320, false), (390, 844, true), (320, 640, false),
+    ] {
+        let handle = spawn_preview_ready(PreviewScenario::Default);
+        let (status, _, _) = http_post(handle.addr(), "/api/preview/work-level", r#"{"level":"turbo"}"#);
+        assert!(status.contains("200"));
+        session
+            .open_and_wait(
+                &format!("http://{}/#/settings", handle.addr()),
+                width,
+                height,
+                dark,
+                "!!document.querySelector('#settings-level-panel')",
+                "Everything setting",
+                DEFAULT_STATE_WAIT_TIMEOUT,
+            )
+            .expect("open Settings");
+        let result = session
+            .eval_promise(
+                include_str!("fixtures/factory-wizard-limits.js"),
+                Instant::now() + DEFAULT_STATE_WAIT_TIMEOUT,
+                "Autonomous limits and typed confirmation",
+            )
+            .expect("evaluate wizard review");
+        handle.stop();
+        assert_eq!(result, serde_json::json!("ok"), "Wizard at {width}x{height}");
+    }
+}
+
+#[test]
+fn factory_worker_picks_only_exact_available_omp_host_presets() {
+    let Some(browser) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let mut session = launch_cdp_session(browser);
+    for (width, height, dark) in [(1360, 860, false), (390, 844, true), (320, 640, false)] {
+        let handle = spawn_preview_ready(PreviewScenario::Default);
+        session
+            .open_and_wait(
+                &format!("http://{}/#/factories", handle.addr()),
+                width,
+                height,
+                dark,
+                "!!document.querySelector('#factory-create-open')",
+                "local factories",
+                DEFAULT_STATE_WAIT_TIMEOUT,
+            )
+            .expect("open Build");
+        let result = session
+            .eval_promise(
+                include_str!("fixtures/factory-wizard-omp.js"),
+                Instant::now() + DEFAULT_STATE_WAIT_TIMEOUT,
+                "OMP host presets in local factory setup",
+            )
+            .expect("evaluate worker options");
+        handle.stop();
+        assert_eq!(result, serde_json::json!("ok"), "OMP picker at {width}x{height}");
+    }
+}
+
+#[test]
+fn build_hub_preserves_maker_drafts_and_keeps_setup_local() {
+    let Some(browser) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let mut session = launch_cdp_session(browser);
+    for (width, height, dark) in [(1360, 860, false), (390, 844, true), (320, 640, false)] {
+        let handle = spawn_preview_ready(PreviewScenario::Default);
+        session
+            .open_and_wait(
+                &format!("http://{}/#/factories", handle.addr()),
+                width,
+                height,
+                dark,
+                "!!document.querySelector('#maker-skill-open')",
+                "local makers",
+                DEFAULT_STATE_WAIT_TIMEOUT,
+            )
+            .expect("open Build");
+        let result = session
+            .eval_promise(
+                include_str!("fixtures/build-hub.js"),
+                Instant::now() + DEFAULT_STATE_WAIT_TIMEOUT,
+                "Build disclosures and separate drafts",
+            )
+            .expect("evaluate Build");
+        handle.stop();
+        assert_eq!(result, serde_json::json!("ok"), "Build at {width}x{height}");
+    }
 }
 
 #[test]
@@ -728,11 +882,11 @@ function checkNoOverflow(screen) {
     );
     document.getElementById("factory-import-open").click();
 
-    // Look at folder + advance through Step 2 (Purpose & planner) -> Step 3 (Proof options) -> verify loopback check + Prepare
+    // Look at folder + advance through Step 2 (Purpose & checks) -> Step 3 (Proof options) -> verify loopback check + Prepare
     document.getElementById("factory-wizard-look-btn").click();
     await waitForState(() => document.getElementById("factory-look-findings"), "Look findings rendered");
     document.getElementById("factory-wizard-next-purpose").click();
-    await waitForState(() => document.getElementById("factory-wizard-purpose"), "Purpose & planner step rendered");
+    await waitForState(() => document.getElementById("factory-wizard-purpose"), "Purpose & checks step rendered");
     document.getElementById("factory-wizard-next-exec").click();
     await waitForState(() => document.getElementById("factory-wizard-proof-options"), "Proof options rendered");
     const reqArt = document.getElementById("factory-proof-require-artifacts");
@@ -747,11 +901,21 @@ function checkNoOverflow(screen) {
     );
     setInputValue(document.getElementById("factory-proof-browser-urls"), "http" + "://127.0.0.1:4173/");
     setInputValue(document.getElementById("factory-proof-protected-paths"), "Cargo.lock\ntests/**");
+    // A long form can leave the owner looking straight at the trust checkbox.
+    // Starting the review must show the exact folder and command first.
+    document.getElementById("factory-wizard-prepare-btn").scrollIntoView({ block: "end", behavior: "instant" });
     document.getElementById("factory-wizard-prepare-btn").click();
     await waitForState(
       () => document.getElementById("factory-prepare-review")?.textContent.includes("Proof checking"),
       "Prepare succeeded with proof options",
     );
+    const review = document.getElementById("factory-prepare-review");
+    const viewport = document.getElementById("view-host").getBoundingClientRect();
+    if (review.getBoundingClientRect().top < viewport.top ||
+        document.getElementById("factory-review-command").getBoundingClientRect().bottom > viewport.bottom ||
+        document.getElementById("factory-wizard-trust").checked) {
+      issues.push("Trust review skipped the folder or command, or preselected approval");
+    }
     checkNoOverflow("factories-wizard-step2");
 
     // 2. Per-project Sandbox toggle round-trip in Chat project options
@@ -953,9 +1117,10 @@ console.error = (...a) => { logs.push(a.map(String).join(" ")); origErr(...a); }
     let relayedMsg = "";
     let signedIn = false;
 
-    const drawSettings = (extra = {}) => {
+    const drawSettings = (extra = {}, preview = false) => {
       renderSettings(mount, {
         level: "build",
+        health: { service: preview ? "eva-web-preview" : "eva-daemon", features: [] },
         harnessSettings: {
           data: {
             chat_engine: "freehand",
@@ -982,6 +1147,26 @@ console.error = (...a) => { logs.push(a.map(String).join(" ")); origErr(...a); }
       });
     };
 
+    drawSettings({}, true);
+    if (mount.querySelector("#settings-fh-callback-url, #settings-freehand-remote-chatgpt")) {
+      issues.push("The preview asked for a callback");
+    }
+
+    // A non-preview host still uses its own supported relay. Stub just this
+    // request in the page so the private URL never leaves the test document.
+    const original = window.fetch;
+    let relays = 0;
+    window.fetch = async (target, options) => {
+      const endpoint = new URL(target, location.href);
+      if (endpoint.pathname !== "/api/local/freehand/callback-relay") return original(target, options);
+      const body = JSON.parse(options.body);
+      if (endpoint.origin !== location.origin || options.method !== "POST" ||
+          Object.keys(body).length !== 1 || !validateFreehandCallbackUrl(body.url).ok) {
+        issues.push("Wrong relay request");
+      }
+      relays++;
+      return Response.json({ ok: true, message: "Complete", chatgpt_signed_in: true });
+    };
     drawSettings();
     const helper = document.getElementById("settings-freehand-remote-chatgpt");
     if (!helper) {
@@ -1003,11 +1188,11 @@ console.error = (...a) => { logs.push(a.map(String).join(" ")); origErr(...a); }
       if ((mount.textContent || "").includes("badSecret1") || (mount.textContent || "").includes("badState2")) {
         issues.push("Validation echoed query string into DOM");
       }
-      // Submit valid loopback callback -> hits preview POST /api/local/freehand/callback-relay
+      // Only a valid loopback callback reaches the simulated production relay.
       input.value = "http" + "://127.0.0.1:1455/auth/callback?code=goodSecret9&state=goodState8";
       form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
       await new Promise((r) => setTimeout(r, 400));
-      if (!signedIn) {
+      if (!signedIn || relays !== 1) {
         issues.push("Callback relay did not complete and set chatgpt_signed_in=true");
       }
       if ((mount.textContent || "").includes("goodSecret9") || (mount.textContent || "").includes("goodState8")) {
@@ -1018,6 +1203,7 @@ console.error = (...a) => { logs.push(a.map(String).join(" ")); origErr(...a); }
       }
     }
 
+    window.fetch = original;
     // 404 fallback on FreeHand switch
     drawSettings({ freehandSwitchUnavailable: true, freehandChatgptSignedIn: true });
     const fallbackEl = document.getElementById("settings-freehand-switch-unavailable");
@@ -1101,8 +1287,9 @@ console.error = (...a) => { logs.push(a.map(String).join(" ")); origErr(...a); }
     let result_val = wait_res.expect("remote harness completed");
     assert_eq!(result_val.as_str().unwrap_or(""), "PASS");
     assert!(
-        recorded.iter().any(|r| r.method == "POST" && r.target == "/api/local/freehand/callback-relay" && r.status == 200),
-        "POST /api/local/freehand/callback-relay must succeed"
+        !recorded.iter().any(|r| r.method == "POST" && matches!(r.target.as_str(),
+            "/api/local/freehand/callback-relay" | "/api/local/oauth/relay-callback")),
+        "No sign-in callback should reach a preview server"
     );
 }
 

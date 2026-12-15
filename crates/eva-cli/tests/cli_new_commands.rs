@@ -2,18 +2,21 @@
 
 mod common;
 
-use common::{
-    accept_with_timeout, run_eva_cmd, wait_child_with_timeout, DEFAULT_ACCEPT_TIMEOUT,
-    DEFAULT_CMD_TIMEOUT,
-};
+use common::run_eva_cmd;
+#[cfg(unix)]
+use common::{accept_with_timeout, wait_child_with_timeout, DEFAULT_ACCEPT_TIMEOUT, DEFAULT_CMD_TIMEOUT};
 
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+#[cfg(unix)]
+use std::process::Stdio;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+#[cfg(unix)]
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

@@ -1,0 +1,258 @@
+//! Additional model choices are data, never independent credentials. Join by
+//! immutable account ID each time a route is resolved (including after restart).
+use super::*;
+use rusqlite::{Connection, Transaction};
+
+const MODELS: &str = "model_router.models";
+pub(in crate::local) const MODELS_ATTACHED: &str =
+    "Remove the saved models under this account before removing the account.";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedModel {
+    id: String,
+    account_id: String,
+    label: String,
+    model: String,
+    reasoning_effort: String,
+    created_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelInput {
+    label: String,
+    model: String,
+    reasoning_effort: String,
+}
+
+impl SharedProviderRecord {
+    pub(in crate::local) fn can_add_model(&self) -> bool {
+        self.account_id.is_none() && self.supported() && self.stored_slot_valid()
+    }
+
+    pub(crate) fn account_label<'a>(&self, providers: &'a [Self]) -> Option<&'a str> {
+        let id = self.account_id.as_ref()?;
+        providers
+            .iter()
+            .find(|p| p.account_id.is_none() && &p.id == id)
+            .map(|p| p.label.as_str())
+    }
+}
+
+fn free_model(model: &str) -> bool {
+    model == crate::model_connections::MODEL || model.ends_with(":free")
+}
+
+fn effort(value: &str) -> &str {
+    if value.is_empty() {
+        "auto"
+    } else {
+        value
+    }
+}
+
+impl SavedModel {
+    fn resolve(&self, parent: &SharedProviderRecord) -> Option<SharedProviderRecord> {
+        if self.account_id != parent.id
+            || !parent.can_add_model()
+            || !self
+                .id
+                .strip_prefix("model-")
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+            || crate::model_connections::account_name(&self.label).is_err()
+        {
+            return None;
+        }
+        let model = self.model.as_str();
+        let reason = effort(&self.reasoning_effort);
+        let base = parent.api_base();
+        let allowed = if parent.provider == "openrouter" {
+            !free_model(&parent.model) || free_model(model)
+        } else if base == DEEPSEEK_API_BASE {
+            matches!(model, "deepseek-flash" | "deepseek-v4-pro")
+                && matches!(reason, "auto" | "low" | "high" | "max")
+        } else if base == XAI_API_BASE {
+            reason != "max"
+        } else {
+            reason == "auto" || !HOSTED_APIS.iter().any(|(_, _, url)| *url == base)
+        };
+        let rec = SharedProviderRecord {
+            account_id: Some(parent.id.clone()),
+            id: self.id.clone(),
+            label: self.label.clone(),
+            model: self.model.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            created_at: self.created_at.clone(),
+            ..parent.clone()
+        };
+        (allowed && rec.supported()).then_some(rec)
+    }
+}
+
+pub(in crate::local) fn all(conn: &Connection) -> Result<Vec<SharedProviderRecord>, LocalError> {
+    let mut records: Vec<SharedProviderRecord> = read_setting(conn, MODEL_ROUTER_PROVIDERS_KEY)?;
+    let choices: Vec<SavedModel> = read_setting(conn, MODELS)?;
+    if choices.is_empty() {
+        return Ok(records);
+    }
+    // Never chain one saved model through another, or pick between duplicate IDs.
+    let mut ids = std::collections::HashMap::new();
+    for (pos, id) in records
+        .iter()
+        .map(|r| &r.id)
+        .chain(choices.iter().map(|c| &c.id))
+        .enumerate()
+    {
+        ids.entry(id.clone())
+            .and_modify(|v| *v = None)
+            .or_insert(Some(pos));
+    }
+    let parents = records.len();
+    for choice in choices {
+        let Some(&Some(index)) = ids.get(&choice.account_id) else {
+            continue;
+        };
+        if index < parents && ids[&choice.id].is_some() {
+            if let Some(record) = choice.resolve(&records[index]) {
+                records.push(record);
+            }
+        }
+    }
+    Ok(records)
+}
+
+enum AddError {
+    Local(LocalError),
+    Conflict(&'static str, &'static str),
+}
+impl From<LocalError> for AddError {
+    fn from(err: LocalError) -> Self {
+        Self::Local(err)
+    }
+}
+
+fn save(db: &EvaDb, actor: &str, account_id: String, input: ModelInput) -> Result<Value, AddError> {
+    let bad_model = || {
+        LocalError::BadRequest(
+            "Check the saved model name, model ID and effort for this account.".into(),
+        )
+    };
+    let label = crate::model_connections::account_name(&input.label).map_err(|_| bad_model())?;
+    let model = input.model.trim().to_owned();
+    let reason = input.reasoning_effort.trim().to_ascii_lowercase();
+    if !valid_model(&model)
+        || db.secrets_vault.scrub_output(&model) != model
+        || db.secrets_vault.scrub_output(&label) != label
+    {
+        return Err(bad_model().into());
+    }
+    let choice = SavedModel {
+        id: format!("model-{}", Uuid::new_v4().simple()),
+        account_id,
+        label,
+        model,
+        reasoning_effort: effort(&reason).into(),
+        created_at: now_iso(),
+    };
+    let mut conn = db.open_conn().map_err(LocalError::Conflict)?;
+    let tx = begin_edit(&mut conn)?;
+    let records = all(&tx)?;
+    let mut sources = records.iter().filter(|r| r.id == choice.account_id);
+    let account = sources
+        .next()
+        .ok_or_else(|| LocalError::NotFound("Account not found.".into()))?;
+    if !account.can_add_model() || sources.next().is_some() {
+        return Err(AddError::Conflict(
+            "account_unavailable",
+            "Choose an active API account.",
+        ));
+    }
+    let model = choice.resolve(account).ok_or_else(bad_model)?;
+    if !storage::unique_label(&tx, &choice.label, &records)? {
+        return Err(AddError::Conflict(
+            "duplicate_label",
+            "Choose a name that isn’t already in use.",
+        ));
+    }
+    if records.iter().any(|r| {
+        r.account_id.as_ref().unwrap_or(&r.id) == &account.id
+            && r.model == model.model
+            && effort(&r.reasoning_effort) == model.reasoning_effort
+    }) {
+        return Err(AddError::Conflict(
+            "duplicate_model",
+            "This account already has that model and effort.",
+        ));
+    }
+    let mut choices: Vec<SavedModel> = read_setting(&tx, MODELS)?;
+    choices.push(choice);
+    write_setting(&tx, MODELS, &choices, actor)?;
+    tx.commit().map_err(conflict)?;
+    db.append_audit(actor, "model_preset_added", &model.id);
+    Ok(
+        json!({"ok":true,"id":model.id,"label":model.label,"model":model.model,
+        "account_id":model.account_id,"reasoning_effort":model.reasoning_effort,
+        "preset_id":shared_provider_preset_id(&model)}),
+    )
+}
+
+pub(in crate::local) async fn add_model(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let actor = match owner(&s.cfg, &headers) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let Some(db) = s.db.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "Model settings unavailable.",
+        );
+    };
+    let Some(input) = serde_json::from_slice::<ModelInput>(&body)
+        .ok()
+        .filter(|_| body.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'{'))
+    else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Provide only a name, model ID and effort.",
+        );
+    };
+    match tokio::task::spawn_blocking(move || save(&db, &actor, id, input)).await {
+        Ok(Ok(value)) => (StatusCode::CREATED, Json(value)).into_response(),
+        Ok(Err(AddError::Local(e))) => local_err(e),
+        Ok(Err(AddError::Conflict(code, message))) => err(StatusCode::CONFLICT, code, message),
+        Err(_) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Could not save this model.",
+        ),
+    }
+}
+
+pub(in crate::local) fn remove_model(
+    tx: &Transaction<'_>,
+    target: &str,
+    actor: &str,
+) -> Result<Option<SharedProviderRecord>, LocalError> {
+    let mut choices: Vec<SavedModel> = read_setting(tx, MODELS)?;
+    if choices.iter().any(|choice| choice.account_id == target) {
+        return Err(LocalError::Conflict(MODELS_ATTACHED.into()));
+    }
+    let Some(pos) = choices.iter().position(|choice| choice.id == target) else {
+        return Ok(None);
+    };
+    let record = all(tx)?
+        .into_iter()
+        .find(|rec| rec.id == target && rec.account_id.is_some())
+        .ok_or_else(|| LocalError::Conflict("Check the account for this saved model.".into()))?;
+    choices.remove(pos);
+    write_setting(tx, MODELS, &choices, actor)?;
+    Ok(Some(record))
+}

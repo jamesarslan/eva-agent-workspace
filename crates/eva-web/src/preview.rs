@@ -11,9 +11,13 @@ use serde_json::{json, Value};
 
 use crate::{asset, CSP};
 
+mod agent_profiles;
 mod build;
+mod model_connections;
+mod paired_memory;
 mod projects;
 mod templates;
+mod threads;
 mod work;
 
 const FIXTURE_JSON: &str = include_str!("../testdata/runs.json");
@@ -131,11 +135,11 @@ struct PreviewState {
     next_routine_run_id: u64,
     threads: Vec<Value>,
     messages: Vec<Value>,
+    active_plugin_turns: std::collections::HashMap<(String, String), usize>,
     approvals: Vec<Value>,
     machines: Vec<Value>,
     pack_states: std::collections::HashMap<String, Value>,
     active_pack_job: Option<PreviewPackJob>,
-    plugin_tools_allowed: std::collections::HashMap<String, Vec<String>>,
     routines: Vec<Value>,
     routine_runs: std::collections::HashMap<String, Vec<Value>>,
     factories: Vec<Value>,
@@ -143,6 +147,7 @@ struct PreviewState {
     next_factory_confirm_id: u64,
     // Synthetic generation for this in-memory preview. No worker is launched.
     factory_revision: u64,
+    personal_templates: templates::PersonalGallery,
     local_checks: u64,
     route_policy: String,
     route_source: String,
@@ -187,7 +192,9 @@ struct PreviewState {
     terminal_sessions: Vec<Value>,
     next_terminal_session_seq: u64,
     model_router_preferred_vendor: Option<String>,
+    agent_profiles: agent_profiles::Profiles,
     shared_providers: Vec<Value>,
+    next_example_id: u64,
     default_shared_provider: Option<String>,
     harness_defaults: std::collections::HashMap<String, Value>,
     engine_ready: bool,
@@ -196,12 +203,70 @@ struct PreviewState {
     engine_job_seq: u64,
     model_downloads: std::collections::HashMap<String, Value>,
     downloaded_local_models: std::collections::HashSet<String>,
+    paired_memory: paired_memory::Demo,
     memory_config: Value,
     memory_scopes: Vec<Value>,
     memory_entries: Vec<Value>,
+    grouped_scopes: std::collections::BTreeSet<String>,
     next_memory_entry_id: u64,
     secrets_config: Value,
     secrets_vault: std::collections::HashMap<String, String>,
+}
+
+// Only the explicit preview scenario supplies automatically saved lines.
+// Creating notes through the ordinary form always produces manual entries.
+impl PreviewState {
+    fn seed_memory(&mut self) {
+        for (name, lines, manual) in [
+            ("Lantern Room", &["Check sunlight.", "Check  sunlight.", "Keep the jade finish."][..], 0),
+            ("Kite", &["Check balance.", "Check  balance."][..], 55),
+        ] {
+            let path = format!("/home/user/dev/{name}");
+            let id = format!("folder:{path}");
+            if self.memory_scopes.iter().any(|s| s["id"] == id) { continue; }
+            self.memory_scopes.push(json!({
+                "id": id, "kind":"folder", "label":name, "path":path,
+                "enabled":true, "auto_practices":true, "entry_count":lines.len()+manual
+            }));
+            for i in 0..lines.len()+manual {
+                let (source, title, body) = if let Some(line) = lines.get(i) {
+                    ("marked", "From a message".to_string(), *line)
+                } else {
+                    ("user", format!("Manual {}", i-lines.len()+1), "Review the kite before export.")
+                };
+                self.memory_entries.insert(0, json!({
+                    "id":format!("{source}_preview_{}",self.next_memory_entry_id), "scope_id":id,
+                    "source":source, "kind":"lesson", "title":title, "body":body, "tags":[],
+                    "helpful_count":0, "unhelpful_count":0, "updated_at":"2026-12-14T12:00:00Z"
+                }));
+                self.next_memory_entry_id += 1;
+            }
+        }
+    }
+
+    fn memory_preview(&self, id: &str) -> Value {
+        let mut lines: Vec<_> = self.memory_entries.iter()
+            .filter(|e| e["scope_id"] == id && e["source"] == "marked").collect();
+        let marked = lines.len();
+        let score = |e: &&Value| e["helpful_count"].as_i64().unwrap_or(0) - e["unhelpful_count"].as_i64().unwrap_or(0);
+        lines.retain(|e| score(e) >= 0);
+        lines.sort_by_key(|e| std::cmp::Reverse(score(e)));
+        let mut groups = std::collections::BTreeMap::new();
+        for e in &lines {
+            let body = e["body"].as_str().unwrap_or_default();
+            let key = (e["kind"].as_str(), body.split_whitespace().collect::<Vec<_>>());
+            let pair = groups.entry(key).or_insert((*e, 0));
+            pair.1 += 1;
+        }
+        let after = groups.len();
+        let repeated: Vec<_> = groups.into_values().filter(|(_,count)| *count > 1)
+            .map(|(e,count)| json!({"kind":e["kind"],"body":e["body"],"count":count})).collect();
+        json!({
+            "scope_id":id, "enabled":self.grouped_scopes.contains(id), "marked_count":marked,
+            "eligible_count":lines.len(), "after_count":after,
+            "repeated_count":lines.len()-after, "groups":repeated
+        })
+    }
 }
 
 /// Phone pairing as the preview plays it: one waiting code at most, and the last phone that connected.
@@ -287,9 +352,6 @@ impl PreviewState {
                 pack_states.insert("daily-helper".into(), json!({ "state": "not_set_up" }));
             }
         }
-        let mut plugin_tools_allowed = std::collections::HashMap::new();
-        plugin_tools_allowed.insert("github".into(), vec!["read_pr".into()]);
-
         let morning_last_run = json!({
             "id": "run-rt-101",
             "routine_id": "rt-morning",
@@ -522,18 +584,19 @@ impl PreviewState {
         Self {
             next_msg_id: 10,
             next_thread_id: 5,
+            active_plugin_turns: Default::default(),
             next_pack_job_id: 1,
             next_routine_id: 6,
             next_routine_run_id: 502,
             pack_states,
             active_pack_job: None,
-            plugin_tools_allowed,
             routines,
             routine_runs,
             threads: vec![
                 json!({
                     "id": "th-main",
                     "dot_id": "eva",
+                    "project_id": null,
                     "title": "General",
                     "created_at": "2026-12-03T09:00:00Z",
                     "updated_at": "2026-12-03T16:35:00Z"
@@ -541,6 +604,7 @@ impl PreviewState {
                 json!({
                     "id": "th-morning",
                     "dot_id": "eva",
+                    "project_id": null,
                     "title": "Morning check-in",
                     "created_at": "2026-12-03T08:15:00Z",
                     "updated_at": "2026-12-03T08:22:00Z"
@@ -548,6 +612,7 @@ impl PreviewState {
                 json!({
                     "id": "th-scout-1",
                     "dot_id": "scout",
+                    "project_id": null,
                     "title": "Repository health",
                     "created_at": "2026-12-02T14:00:00Z",
                     "updated_at": "2026-12-02T14:12:00Z"
@@ -555,6 +620,7 @@ impl PreviewState {
                 json!({
                     "id": "th-builder-1",
                     "dot_id": "builder",
+                    "project_id": null,
                     "title": "Settings page refactor",
                     "created_at": "2026-12-03T11:00:00Z",
                     "updated_at": "2026-12-03T11:30:00Z"
@@ -562,6 +628,7 @@ impl PreviewState {
                 json!({
                     "id": "th-forge-1",
                     "dot_id": "forge",
+                    "project_id": null,
                     "title": "Build checks",
                     "created_at": "2026-12-03T13:00:00Z",
                     "updated_at": "2026-12-03T13:05:00Z"
@@ -779,6 +846,7 @@ impl PreviewState {
             local_checks: 1,
             route_policy: "default".to_string(),
             route_source: "config".to_string(),
+            personal_templates: templates::PersonalGallery::default(),
             route_changed_at: None,
             route_first_pick: None,
             route_agy_installed: true,
@@ -859,7 +927,7 @@ impl PreviewState {
                     "key_state": "ready",
                     "read_only": true,
                     "allowed_tools": ["read_pr"],
-                    "fields": { "host": "github.com" },
+                    "fields": {},
                     "enabled_harnesses": ["eva", "freehand"],
                     "enabled_projects": []
                 }),
@@ -918,7 +986,9 @@ impl PreviewState {
                 "notes": ""
             })],
             model_router_preferred_vendor: None,
+            agent_profiles: agent_profiles::Profiles::new(scenario),
             shared_providers: Vec::new(),
+            next_example_id: 1,
             default_shared_provider: None,
             harness_defaults: std::collections::HashMap::new(),
             engine_ready: false,
@@ -927,6 +997,7 @@ impl PreviewState {
             engine_job_seq: 0,
             model_downloads: std::collections::HashMap::new(),
             downloaded_local_models: std::collections::HashSet::new(),
+            paired_memory: paired_memory::Demo::default(),
             memory_config: json!({
                 "global_memory_enabled": false,
                 "folder_memory_default": false,
@@ -943,6 +1014,7 @@ impl PreviewState {
                 "entry_count": 0
             })],
             memory_entries: Vec::new(),
+            grouped_scopes: Default::default(),
             next_memory_entry_id: 1,
             secrets_config: json!({
                 "mode": "auto",
@@ -1154,11 +1226,72 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
     let is_get = method == "GET" || method == "HEAD";
 
     // --- Projects, folder picker, Work sessions, Build proofs, FreeHand connections ---
-    if projects::handle(&mut stream, method, path, query, &req_body, &ctx.projects)? {
+    if projects::handle(&mut stream, method, path, query, &req_body, &ctx.projects, &ctx.state)? {
         return Ok(());
     }
     let work_level = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).work_level.clone();
-    if work::handle(&mut stream, method, path, query, &req_body, &ctx.work, &ctx.projects, &work_level)? {
+    let router_example = path == "/api/preview/openrouter-account";
+    if method == "POST" && (router_example || path == "/api/local/model-router/provider") {
+        let input = serde_json::from_slice(&req_body).unwrap_or(Value::Null);
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (status, response) = model_connections::example(&mut st, &input, router_example);
+        drop(st);
+        return write_json(&mut stream, status, &response, false);
+    }
+    if path == "/api/local/model-router/openrouter/models" && method == "POST" {
+        return write_json(&mut stream, "200 OK", &json!({
+            "preview": true, "models": [
+                {"id":"demo/coder","tools":true,"reasoning":true,"context":128000,"input_per_million":0.08,"output_per_million":0.10},
+                {"id":"demo/writer","tools":false,"reasoning":false,"context":64000},
+                {"id":"openrouter/free","tools":true,"reasoning":false,"context":128000,"input_per_million":0,"output_per_million":0}
+            ]
+        }), false);
+    }
+    if path == "/api/local/channels" {
+        if !is_get {
+            return write_json(
+                &mut stream,
+                "405 Method Not Allowed",
+                &json!({"error":"Messaging examples are read-only."}),
+                false,
+            );
+        }
+        return write_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "preview":true, "can_connect":false, "legacy_telegram":false,
+                "projects":[{"id":"orbit","name":"Orbit"}],
+                "agents":[{"id":"eva","name":"Eva"},{"id":"scout","name":"Scout"}],
+                "accounts":[
+                    {"id":"example-bot","kind":"telegram","label":"Orbit updates",
+                     "project_ids":["orbit"],"state":"ready","detail":"","peer_hint":""},
+                    {"id":"example-number","kind":"whatsapp","label":"Project questions",
+                     "project_ids":[],"state":"offline","detail":"","peer_hint":""}
+                ]
+            }),
+            head_only,
+        );
+    }
+    if path == "/api/local/offline-checks" && method == "POST" {
+        return write_json(&mut stream, "200 OK", &json!({
+            "offline": true, "preview": true, "elapsed_ms": 42,
+            "checks": [
+                {"id":"edit_timeout","passed":true}, {"id":"deferred_write","passed":true},
+                {"id":"folder_memory","passed":true}
+            ]
+        }), false);
+    }
+    if path == "/api/local/agent-profiles" && method == "POST" {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (status, reply) = agent_profiles::update(&mut st, &req_body);
+        return write_json(&mut stream, status, &reply, false);
+    }
+    if path == "/api/preview/shared-model" && method == "POST" {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        return write_json(&mut stream, "200 OK", &model_connections::seed(&mut st), false);
+    }
+    if work::handle(&mut stream, method, path, query, &req_body, &ctx.work, &ctx.projects, &work_level, &ctx.state)? {
         return Ok(());
     }
     if build::handle(&mut stream, method, path, query, &req_body, &ctx.build)? {
@@ -1185,6 +1318,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             "machines",
             "models",
             "templates",
+            "personal_templates",
             "makers",
             "work_level",
         ];
@@ -1211,8 +1345,20 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         features.push("today");
         features.push("chat_stop");
         features.push("freehand_connection_switch");
-        features.push("freehand_callback_relay");
         features.push("proofs");
+        features.push("model_connections");
+        features.push("offline_checks");
+        features.push("plugin_sharing_batch");
+        features.push("chat_plugin_scope");
+        features.push("vendor_chat_plugins");
+        features.push("memory_consolidation");
+        features.push("paired_project_memory");
+        features.push("pi_chat_signin");
+        features.push("openrouter_models");
+        features.push("plugin_project_access");
+        features.push("desktop_review");
+        features.push("omp_work_plugins");
+        features.push("chat_channels");
         return write_json(
             &mut stream,
             "200 OK",
@@ -1221,6 +1367,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 "version": env!("CARGO_PKG_VERSION"),
                 "bearer_auth_enforced": false,
                 "status": "ok",
+                "provider_presets": preview_provider_presets(),
                 "features": features
             }),
             head_only,
@@ -1534,47 +1681,17 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         if let Some((dot_id, sub)) = rest.split_once('/') {
             match (method, sub) {
                 ("GET" | "HEAD", "threads") => {
-                    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut threads: Vec<Value> = st
-                        .threads
-                        .iter()
-                        .filter(|t| t["dot_id"].as_str() == Some(dot_id))
-                        .cloned()
-                        .collect();
-                    threads.sort_by(|a, b| {
-                        let bt = b["updated_at"].as_str().unwrap_or("");
-                        let at = a["updated_at"].as_str().unwrap_or("");
-                        bt.cmp(at)
-                    });
-                    return write_json(
-                        &mut stream,
-                        "200 OK",
-                        &json!({ "dot_id": dot_id, "threads": threads }),
-                        head_only,
-                    );
+                    let body = threads::list(ctx, dot_id, query);
+                    return write_json(&mut stream, "200 OK", &body, head_only);
                 }
                 ("POST", "threads") => {
-                    let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
-                    let title = input["title"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("New conversation")
-                        .to_string();
-                    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let id = format!("th-{}", st.next_thread_id);
-                    let secs = (st.next_thread_id % 60) as u64;
-                    st.next_thread_id += 1;
-                    let ts = format!("2026-12-03T16:41:{secs:02}Z");
-                    let thread = json!({
-                        "id": id,
-                        "dot_id": dot_id,
-                        "title": title,
-                        "created_at": ts,
-                        "updated_at": ts
-                    });
-                    st.threads.push(thread.clone());
-                    return write_json(&mut stream, "200 OK", &json!({ "thread": thread }), false);
+                    let (status, body) = threads::save(ctx, dot_id, None, &req_body);
+                    return write_json(&mut stream, status, &body, false);
+                }
+                ("PATCH", path) if path.starts_with("threads/") => {
+                    let id = percent_decode(&path["threads/".len()..]);
+                    let (status, body) = threads::save(ctx, dot_id, Some(&id), &req_body);
+                    return write_json(&mut stream, status, &body, false);
                 }
                 ("GET" | "HEAD", "messages") => {
                     let thread_id = query_param(query, "thread_id").unwrap_or_default();
@@ -1676,7 +1793,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                         false,
                     );
                 }
-                ("POST", "chat") => {
+                ("POST", "chat" | "chat/routed") => {
                     let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
                     let user_text = input["message"].as_str().unwrap_or("").trim().to_string();
                     if user_text.is_empty() {
@@ -1689,7 +1806,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     }
                     let thread_id = input["thread_id"].as_str().unwrap_or("th-main").to_string();
                     let separate_notices = input["notices"].as_str() == Some("separate");
-                    let saved = record_canned_turn(ctx, dot_id, &thread_id, &user_text, separate_notices);
+                    let saved = record_canned_turn(ctx, dot_id, &thread_id, &user_text, separate_notices, &input);
                     return write_json(
                         &mut stream,
                         "200 OK",
@@ -1697,7 +1814,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                         false,
                     );
                 }
-                ("POST", "chat/stream") => {
+                ("POST", "chat/stream" | "chat/routed/stream") => {
                     let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
                     let user_text = input["message"].as_str().unwrap_or("").trim().to_string();
                     if user_text.is_empty() {
@@ -1710,7 +1827,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     }
                     let thread_id = input["thread_id"].as_str().unwrap_or("th-main").to_string();
                     let separate_notices = input["notices"].as_str() == Some("separate");
-                    let chat_mode = input["chat_mode"].as_str().unwrap_or("chat").to_string();
+                    let _pending = threads::plugin_turn(ctx, dot_id, &thread_id, &input);
                     return stream_canned_chat(
                         &mut stream,
                         ctx,
@@ -1718,7 +1835,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                         &thread_id,
                         &user_text,
                         separate_notices,
-                        &chat_mode,
+                        &input,
                     );
                 }
                 ("POST", "stop") => {
@@ -2776,12 +2893,12 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             let clean = eng.trim().to_ascii_lowercase();
             if !matches!(
                 clean.as_str(),
-                "harness" | "freehand" | "omp" | "claude" | "codex" | "agy" | "classic"
+                "harness" | "freehand" | "omp" | "pi" | "claude" | "codex" | "agy" | "classic"
             ) {
                 return write_json(
                     &mut stream,
                     "422 Unprocessable Entity",
-                    &json!({ "error": "Choose harness, freehand, omp, claude, codex, agy, or classic.", "code": "invalid_chat_engine" }),
+                    &json!({ "error": "Choose harness, freehand, omp, pi, claude, codex, agy, or classic.", "code": "invalid_chat_engine" }),
                     false,
                 );
             }
@@ -2910,14 +3027,15 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 st.models.off.retain(|m| m != &id);
                 st.models.stored = true;
                 st.models.changed_at = Some("2026-12-03T16:41:00Z".to_string());
-                if parsed["clear_vendor_preferred"].as_bool().unwrap_or(false) {
+                if parsed["clear_vendor_preferred"].as_bool().unwrap_or(true) {
                     st.model_router_preferred_vendor = None;
+                    model_connections::clear_defaults(&mut st, None);
                 }
                 return write_json(&mut stream, "200 OK", &json!({ "ok": true, "kind": "lane", "id": id }), false);
             }
             "vendor_profile" => {
                 st.model_router_preferred_vendor = Some(id.clone());
-                st.default_shared_provider = None;
+                model_connections::clear_defaults(&mut st, None);
                 return write_json(&mut stream, "200 OK", &json!({ "ok": true, "kind": "vendor_profile", "id": id }), false);
             }
             "shared_provider" => {
@@ -2929,8 +3047,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                         false,
                     );
                 }
-                st.default_shared_provider = Some(id.clone());
-                st.model_router_preferred_vendor = None;
+                model_connections::choose(&mut st, &id, true);
                 return write_json(&mut stream, "200 OK", &json!({ "ok": true, "kind": "shared_provider", "id": id }), false);
             }
             other => {
@@ -2944,90 +3061,26 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         }
     }
 
-    if path == "/api/local/model-router/provider" && method == "POST" {
-        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
-        let label = parsed["label"].as_str().unwrap_or("").trim().to_string();
-        let provider = parsed["provider"].as_str().unwrap_or("openrouter").trim().to_ascii_lowercase();
-        let model = parsed["model"].as_str().unwrap_or("").trim().to_string();
-        let api_key = parsed["api_key"].as_str().unwrap_or("").trim().to_string();
-        let effort = parsed["reasoning_effort"].as_str().unwrap_or("").trim().to_ascii_lowercase();
-        let set_default = parsed["set_default"].as_bool().unwrap_or(true);
-        let apply_all = parsed["apply_to_all_agents"].as_bool().unwrap_or(true);
-        if label.is_empty() || model.is_empty() || api_key.is_empty() {
-            return write_json(
-                &mut stream,
-                "400 Bad Request",
-                &json!({ "error": "Label, model, and API key are required.", "code": "bad_request" }),
-                false,
-            );
-        }
-        let id = label
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
-            .collect::<String>()
-            .trim_matches('-')
-            .to_string();
-        let id = if id.is_empty() { "shared-provider".to_string() } else { id };
-        let preset_id = if provider == "openrouter" {
-            let bare = model.strip_prefix("openrouter/").unwrap_or(&model);
-            if effort.is_empty() || effort == "auto" {
-                format!("openrouter/{bare}")
-            } else {
-                format!("openrouter/{bare}:{effort}")
-            }
-        } else {
-            model.clone()
-        };
-        let rec = json!({
-            "id": id,
-            "label": label,
-            "provider": provider,
-            "base_url": if provider == "openrouter" { "https://openrouter.ai/api/v1" } else { parsed["base_url"].as_str().unwrap_or("") },
-            "model": model,
-            "reasoning_effort": effort,
-            "enabled": true,
-        });
-        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.shared_providers.retain(|p| p["id"].as_str() != Some(id.as_str()));
-        st.shared_providers.insert(0, rec);
-        if set_default {
-            st.default_shared_provider = Some(id.clone());
-            st.model_router_preferred_vendor = None;
-        }
-        if apply_all {
-            let entry = st
-                .harness_defaults
-                .entry("local".to_string())
-                .or_insert_with(|| json!({}));
-            if let Some(obj) = entry.as_object_mut() {
-                for h in ["eva", "omp", "freehand", "codex", "claude", "agy", "pi"] {
-                    obj.insert(h.to_string(), json!({ "default_model": preset_id, "default_preset": preset_id }));
-                }
-            }
-        }
-        return write_json(
-            &mut stream,
-            "201 Created",
-            &json!({
-                "ok": true,
-                "id": id,
-                "label": label,
-                "provider": provider,
-                "model": model,
-                "reasoning_effort": effort,
-                "preset_id": preset_id,
-                "has_key": true,
-                "set_default": set_default,
-                "applied_to_all_agents": apply_all
-            }),
-            false,
-        );
-    }
-
     if let Some(raw_id) = path.strip_prefix("/api/local/model-router/provider/") {
+        if let Some(parent) = raw_id.strip_suffix("/models")
+            .filter(|id| method == "POST" && !id.is_empty() && !id.contains('/'))
+        {
+            let input: Value = serde_json::from_slice(&req_body).unwrap_or(Value::Null);
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (status, body) = model_connections::add_model(&mut st, &percent_decode(parent), &input);
+            return write_json(&mut stream, status, &body, false);
+        }
         if method == "DELETE" && !raw_id.is_empty() && !raw_id.contains('/') {
             let id = percent_decode(raw_id);
             let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.shared_providers.iter().any(|p| p["account_id"] == id) {
+                return write_json(
+                    &mut stream,
+                    "409 Conflict",
+                    &json!({"code":"models_attached","error":"Remove this account’s saved models first."}),
+                    false,
+                );
+            }
             let before = st.shared_providers.len();
             st.shared_providers.retain(|p| p["id"].as_str() != Some(id.as_str()));
             if st.shared_providers.len() == before {
@@ -3038,33 +3091,11 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     false,
                 );
             }
-            if st.default_shared_provider.as_deref() == Some(id.as_str()) {
-                st.default_shared_provider = None;
-            }
+            model_connections::clear_defaults(&mut st, Some(&id));
             return write_json(&mut stream, "200 OK", &json!({ "ok": true, "deleted": id }), false);
         }
     }
 
-    if path == "/api/local/oauth/relay-callback" && method == "POST" {
-        let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
-        let url = parsed["url"].as_str().or_else(|| parsed["callback_url"].as_str()).unwrap_or("").trim();
-        let valid = (url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:"))
-            && url.contains("code=");
-        if !valid {
-            return write_json(
-                &mut stream,
-                "400 Bad Request",
-                &json!({ "error": "Invalid OAuth callback URL.", "code": "invalid_callback_url" }),
-                false,
-            );
-        }
-        return write_json(
-            &mut stream,
-            "200 OK",
-            &json!({ "ok": true, "status": 200, "message": "Delivered OAuth callback to local listener." }),
-            false,
-        );
-    }
 
     if path == "/api/local/harness-defaults" && is_get {
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3109,23 +3140,17 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
 
     if path == "/api/local/harness-defaults" && (method == "PUT" || method == "POST") {
         let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
-        let machine = parsed["machine"].as_str().unwrap_or("local").trim().to_string();
+        let machine = parsed["machine"].as_str().unwrap_or("local").trim();
         let harness = parsed["harness"].as_str().unwrap_or("").trim().to_string();
-        if harness.is_empty() {
-            return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Harness is required." }), false);
+        if !matches!(machine, "" | "local") || !matches!(harness.as_str(), "eva" | "omp" | "pi" | "freehand") {
+            return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Choose a compatible agent on this computer." }), false);
         }
-        let key = format!("{machine}:{harness}");
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.harness_defaults.insert(
-            key,
-            json!({
-                "machine": machine,
-                "harness": harness,
-                "default_model": parsed["default_model"].as_str().unwrap_or("").trim(),
-                "default_preset": parsed["default_preset"].as_str().unwrap_or("").trim(),
-                "default_account": parsed["default_account"].as_str().unwrap_or("").trim(),
-            }),
-        );
+        st.harness_defaults.entry("local".into()).or_insert_with(|| json!({}))[&harness] = json!({
+            "default_model": parsed["default_model"].as_str().unwrap_or("").trim(),
+            "default_preset": parsed["default_preset"].as_str().unwrap_or("").trim(),
+            "default_account_id": parsed["default_account_id"].as_str().unwrap_or("").trim(),
+        });
         return write_json(&mut stream, "200 OK", &json!({ "ok": true, "defaults": st.harness_defaults }), false);
     }
 
@@ -3227,6 +3252,16 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         }
     }
 
+    if path == "/api/preview/memory" && method == "POST" {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.seed_memory();
+        return write_json(&mut stream, "200 OK", &json!({"ok":true}), false);
+    }
+    if path == "/api/local/memory/paired-project" && method == "POST" {
+        let input: Value = serde_json::from_slice(&req_body).unwrap_or_default();
+        let (status, report) = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).paired_memory.review(input);
+        return write_json(&mut stream, status, &report, false);
+    }
     if path == "/api/local/memory/config" {
         if is_get {
             let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3255,12 +3290,16 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
 
     if path == "/api/local/memory/scopes" && is_get {
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-        return write_json(&mut stream, "200 OK", &json!({ "scopes": st.memory_scopes }), head_only);
+        let mut scopes = st.memory_scopes.clone();
+        for scope in &mut scopes {
+            scope["entry_count"] = json!(st.memory_entries.iter().filter(|e| e["scope_id"] == scope["id"]).count());
+        }
+        return write_json(&mut stream, "200 OK", &json!({ "scopes":scopes,"config":st.memory_config }), head_only);
     }
 
     if path == "/api/local/memory/scopes/bind" && method == "POST" {
         let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
-        let folder = parsed["folder"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let folder = parsed["path"].as_str().or_else(|| parsed["folder"].as_str()).map(str::trim).filter(|s| !s.is_empty());
         let label = parsed["label"].as_str().map(str::trim).filter(|s| !s.is_empty());
         let enabled = parsed["enabled"].as_bool().unwrap_or(false);
         let auto_practices = parsed["auto_practices"].as_bool().unwrap_or(false);
@@ -3292,12 +3331,33 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         return write_json(&mut stream, "200 OK", &json!({ "scope": scope_obj }), false);
     }
 
+    if let Some(raw) = path.strip_prefix("/api/local/memory/scopes/").and_then(|p| p.strip_suffix("/consolidation")) {
+        let id = percent_decode(raw);
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.memory_scopes.iter().any(|s| s["id"] == id) {
+            return write_json(&mut stream, "404 Not Found", &json!({"error":"Unknown memory location"}), false);
+        }
+        if method == "PUT" {
+            let input: Value = serde_json::from_slice(&req_body).unwrap_or_default();
+            if let Some(value) = input["enabled"].as_bool() {
+                if value { st.grouped_scopes.insert(id.clone()); }
+                else { st.grouped_scopes.remove(&id); }
+            } else {
+                return write_json(&mut stream, "400 Bad Request", &json!({"error":"Choose a grouping preference"}), false);
+            }
+        }
+        return write_json(&mut stream, "200 OK", &st.memory_preview(&id), head_only);
+    }
     if path == "/api/local/memory/entries" {
         if is_get {
             let scope_filter = query_param(query, "scope");
-            let q_filter = query_param(query, "q").unwrap_or_default().trim().to_ascii_lowercase();
+            let q_filter = query_param(query, "q").unwrap_or_default().to_lowercase();
+            let separator = |c: char| !c.is_alphanumeric();
+            let words: Vec<_> = q_filter.split(separator).filter(|w| !w.is_empty()).collect();
+            let limit = query_param(query, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(20).clamp(1, 50);
+            let offset = query_param(query, "offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
             let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-            let entries: Vec<Value> = st
+            let mut entries: Vec<Value> = st
                 .memory_entries
                 .iter()
                 .filter(|e| {
@@ -3306,22 +3366,23 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                             return false;
                         }
                     }
-                    if !q_filter.is_empty() {
-                        let hay = format!(
-                            "{} {}",
-                            e["title"].as_str().unwrap_or(""),
-                            e["body"].as_str().unwrap_or("")
-                        )
-                        .to_ascii_lowercase();
-                        if !hay.contains(&q_filter) {
+                    if !words.is_empty() {
+                        let hay = [e["title"].as_str(), e["body"].as_str()].into_iter().flatten()
+                            .chain(e["tags"].as_array().into_iter().flatten().filter_map(Value::as_str))
+                            .collect::<Vec<_>>().join(" ").to_lowercase();
+                        if !words.iter().all(|word| hay.split(separator).any(|s| s == *word)) {
                             return false;
                         }
                     }
                     true
                 })
+                .skip(offset)
+                .take(limit + 1)
                 .cloned()
                 .collect();
-            return write_json(&mut stream, "200 OK", &json!({ "entries": entries }), head_only);
+            let next = (entries.len() > limit).then(|| offset.saturating_add(limit));
+            entries.truncate(limit);
+            return write_json(&mut stream, "200 OK", &json!({ "entries": entries, "next_offset": next }), head_only);
         }
         if method == "POST" {
             let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
@@ -3329,11 +3390,13 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             let body_txt = parsed["body"].as_str().unwrap_or("").trim().to_string();
             let kind = parsed["kind"].as_str().unwrap_or("decision").trim().to_string();
             let scope_id = parsed["scope_id"].as_str().unwrap_or("global").trim().to_string();
+            let tags: Vec<_> = parsed["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).take(12).collect();
             if title.is_empty() || body_txt.is_empty() {
                 return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Title and body are required." }), false);
             }
-            let combined = format!("{title}\n{body_txt}");
+            let combined = format!("{title}\n{body_txt}\n{}", tags.join(", "));
             if [
+                ":L$$",
                 "sk-",
                 "ghp_",
                 "github_pat_",
@@ -3363,9 +3426,11 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 "kind": kind,
                 "title": title,
                 "body": body_txt,
+                "source": "user",
+                "tags": tags,
                 "helpful_count": 0,
-                "harmful_count": 0,
-                "created_at": "2026-12-14T12:00:00Z"
+                "unhelpful_count": 0,
+                "updated_at": "2026-12-14T12:00:00Z"
             });
             st.memory_entries.insert(0, entry.clone());
             return write_json(&mut stream, "201 Created", &json!({ "entry": entry }), false);
@@ -3385,7 +3450,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 if helpful {
                     entry["helpful_count"] = json!(entry["helpful_count"].as_u64().unwrap_or(0) + 1);
                 } else {
-                    entry["harmful_count"] = json!(entry["harmful_count"].as_u64().unwrap_or(0) + 1);
+                    entry["unhelpful_count"] = json!(entry["unhelpful_count"].as_u64().unwrap_or(0) + 1);
                 }
                 let updated = entry.clone();
                 return write_json(&mut stream, "200 OK", &json!({ "entry": updated }), false);
@@ -3647,16 +3712,25 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         }
     }
 
+    if path == "/api/local/plugins/desktop" && method == "POST" {
+        let body: Value = serde_json::from_slice(&req_body).unwrap_or_default();
+        return if body == json!({"action":"status"}) {
+            write_json(&mut stream, "200 OK", &json!({"ok":true,"setup":{"platform":"preview"}}), false)
+        } else {
+            write_json(&mut stream, "403 Forbidden", &json!({"error":"The preview has no desktop access."}), false)
+        };
+    }
+
     // --- Plugin Accounts CRUD (/api/local/plugins/accounts*) ---
     if path == "/api/local/plugins/accounts" && method == "POST" {
         let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
         let service = input["service"].as_str().unwrap_or("").trim().to_ascii_lowercase();
         let label = input["label"].as_str().unwrap_or("").trim().to_string();
-        if service.is_empty() || label.is_empty() {
+        if service.is_empty() || label.is_empty() || !plugin_example_input(&input, true) {
             return write_json(
                 &mut stream,
                 "400 Bad Request",
-                &json!({ "error": "Enter both a plugin service and an account name." }),
+                &json!({ "error": "Choose a listed plugin and a short example name. No account details are accepted." }),
                 false,
             );
         }
@@ -3664,16 +3738,6 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         let seq = st.next_plugin_account_seq;
         st.next_plugin_account_seq += 1;
         let id = format!("a1b2c3d4e5f6{seq:04x}");
-        let fields = input
-            .get("fields")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let has_secret = input
-            .get("secrets")
-            .and_then(Value::as_object)
-            .is_some_and(|m| m.values().any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())));
-        let needs_key = matches!(service.as_str(), "github" | "linear" | "slack") && !has_secret;
         let read_only = input["read_only"].as_bool().unwrap_or(true);
         let enabled_harnesses: Vec<String> = input
             .get("enabled_harnesses")
@@ -3683,7 +3747,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     .filter_map(|v| v.as_str().map(str::to_string))
                     .collect()
             })
-            .unwrap_or_else(|| vec!["eva".to_string(), "freehand".to_string()]);
+            .unwrap_or_default();
         let slug_name = format!(
             "{service}-{}",
             label
@@ -3697,12 +3761,12 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             "service": service,
             "label": label,
             "name": slug_name,
-            "ready": !needs_key,
-            "needs_key": needs_key,
-            "key_state": if needs_key { "needed" } else { "ready" },
+            "ready": true,
+            "needs_key": false,
+            "key_state": "ready",
             "read_only": read_only,
             "allowed_tools": [],
-            "fields": fields,
+            "fields": {},
             "enabled_harnesses": enabled_harnesses,
             "enabled_projects": []
         });
@@ -3737,11 +3801,11 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                         "ok": ready,
                         "ready": ready,
                         "detail": if ready {
-                            format!("{label} is ready.")
+                            format!("{label} is ready in this preview.")
                         } else {
-                            format!("{label} needs a key before it can connect.")
+                            format!("{label} is an offline example.")
                         },
-                        "tools_count": if ready { 3 } else { 0 }
+                        "tools_count": if ready && acc["service"] == "github" { 3 } else { 0 }
                     }),
                     false,
                 );
@@ -3750,6 +3814,10 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             let query_id = percent_decode(rest);
             if method == "PUT" {
                 let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
+                if !plugin_example_input(&input, false) {
+                    return write_json(&mut stream, "400 Bad Request",
+                        &json!({"error":"Only example permissions are accepted."}), false);
+                }
                 let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(pos) = find_preview_plugin_account_idx(&st.plugin_accounts, &query_id) else {
                     return write_json(
@@ -3760,9 +3828,6 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     );
                 };
                 let acc = &mut st.plugin_accounts[pos];
-                if let Some(fields) = input.get("fields").and_then(Value::as_object) {
-                    acc["fields"] = Value::Object(fields.clone());
-                }
                 if let Some(ro) = input.get("read_only").and_then(Value::as_bool) {
                     acc["read_only"] = json!(ro);
                 }
@@ -3772,17 +3837,10 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 if let Some(projects) = input.get("enabled_projects").and_then(Value::as_array) {
                     acc["enabled_projects"] = Value::Array(projects.clone());
                 }
-                if let Some(allowed) = input.get("allowed_tools").and_then(Value::as_array) {
-                    acc["allowed_tools"] = Value::Array(allowed.clone());
-                }
-                let updated_secret = input
-                    .get("secrets")
-                    .and_then(Value::as_object)
-                    .is_some_and(|m| m.values().any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())));
-                if updated_secret {
-                    acc["ready"] = json!(true);
-                    acc["needs_key"] = json!(false);
-                    acc["key_state"] = json!("ready");
+                for field in ["allowed_tools", "omp_chat_tools", "pi_chat_tools", "codex_chat_tools", "claude_chat_tools"] {
+                    if let Some(allowed) = input.get(field).and_then(Value::as_array) {
+                        acc[field] = Value::Array(allowed.clone());
+                    }
                 }
                 let out = preview_public_account_json(acc);
                 return write_json(&mut stream, "200 OK", &json!({ "ok": true, "account": out }), false);
@@ -3805,20 +3863,70 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
 
     // --- Plugin tools (GET/POST /api/local/plugins/{account}/tools) ---
     if let Some(rest) = path.strip_prefix("/api/local/plugins/") {
+        if let Some(id) = rest.strip_suffix("/project").filter(|_| method == "POST") {
+            let input: Value = serde_json::from_slice(&req_body).unwrap_or_default();
+            let Some(on) = input["enabled"].as_bool() else {
+                return write_json(&mut stream, "400 Bad Request", &json!({"error":"Choose a project."}), false);
+            };
+            let folder = {
+                let pp = ctx.projects.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(project) = pp.find(input["project_id"].as_str().unwrap_or("")) else {
+                    return write_json(&mut stream, "404 Not Found", &json!({"error":"Unknown preview project."}), false);
+                };
+                if on && project.sandbox_enabled {
+                    return write_json(&mut stream, "409 Conflict", &json!({"error":"Use an available project without a sandbox."}), false);
+                }
+                Value::String(project.folder.clone())
+            };
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(acc) = st.plugin_accounts.iter_mut().find(|a| a["id"] == id) else {
+                return write_json(&mut stream, "404 Not Found", &json!({"error":"Unknown preview account."}), false);
+            };
+            let mut current = acc["enabled_projects"].as_array().cloned().unwrap_or_default();
+            if current.contains(&folder) == on {
+                return write_json(&mut stream, "409 Conflict", &json!({"error":"Project access changed."}), false);
+            }
+            if (on && !current.is_empty()) || (!on && current.len() == 1) {
+                acc["codex_chat_tools"] = json!([]);
+                acc["claude_chat_tools"] = json!([]);
+            }
+            if on { current.push(folder); } else { current.retain(|p| p != &folder); }
+            acc["enabled_projects"] = Value::Array(current);
+            return write_json(&mut stream, "200 OK", &json!({"ok":true,"account":preview_public_account_json(acc)}), false);
+        }
+        if let Some(id) = rest.strip_suffix("/sharing").filter(|_| method == "POST") {
+            let input: Value = serde_json::from_slice(&req_body).unwrap_or_default();
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(acc) = st.plugin_accounts.iter_mut().find(|a| a["id"] == id && a["service"] == "github") else {
+                return write_json(&mut stream, "404 Not Found", &json!({"error":"Unknown preview account."}), false);
+            };
+            let current = preview_public_account_json(acc);
+            if input["expected"]["enabled_projects"] != current["enabled_projects"] {
+                return write_json(&mut stream, "409 Conflict", &json!({"error":"Review project access again."}), false);
+            }
+            let fields = ["allowed_tools", "omp_chat_tools", "pi_chat_tools", "codex_chat_tools", "claude_chat_tools"];
+            for field in fields {
+                let mut old: Vec<String> = serde_json::from_value(current[field].clone()).unwrap_or_default();
+                old.sort();
+                if input["expected"][field] != json!(old) || !plugin_example_ids(&input["next"][field]) {
+                    return write_json(&mut stream, "409 Conflict", &json!({"error":"Review tools again."}), false);
+                }
+            }
+            for field in fields {
+                acc[field] = input["next"][field].clone();
+            }
+            let out = preview_public_account_json(acc);
+            return write_json(&mut stream, "200 OK", &json!({"ok":true,"account":out}), false);
+        }
         if let Some(raw_account) = rest.strip_suffix("/tools") {
             if !raw_account.is_empty() && !raw_account.contains('/') {
                 let account = percent_decode(raw_account);
                 if is_get {
                     let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let resolved_service = find_preview_plugin_account(&st.plugin_accounts, &account)
-                        .and_then(|a| a["service"].as_str().map(str::to_string))
-                        .unwrap_or_else(|| account.clone());
-                    if resolved_service == "github" {
-                        let allowed = st
-                            .plugin_tools_allowed
-                            .get(&account)
-                            .or_else(|| st.plugin_tools_allowed.get("github"))
-                            .cloned()
+                    let record = find_preview_plugin_account(&st.plugin_accounts, &account);
+                    if let Some(acc) = record.filter(|a| a["service"] == "github") {
+                        // Keep grants on the selected example, including a deliberately empty list.
+                        let allowed: Vec<String> = serde_json::from_value(acc["allowed_tools"].clone())
                             .unwrap_or_default();
                         return write_json(
                             &mut stream,
@@ -3827,7 +3935,18 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                             head_only,
                         );
                     }
-                    if resolved_service == "linear" {
+                    if let Some(acc) = record.filter(|a| a["ready"] == true && a["id"] == account) {
+                        return write_json(
+                            &mut stream,
+                            "200 OK",
+                            &json!({
+                                "account_id": account, "plugin_name": acc["label"],
+                                "reachable": true, "tools": []
+                            }),
+                            head_only,
+                        );
+                    }
+                    if record.is_some_and(|a| a["service"] == "linear") {
                         return write_json(
                             &mut stream,
                             "200 OK",
@@ -3835,7 +3954,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                                 "account_id": account,
                                 "plugin_name": "Linear",
                                 "reachable": false,
-                                "error": "Linear is not reachable until its API key is stored.",
+                                "error": "The Linear example is offline.",
                                 "tools": []
                             }),
                             head_only,
@@ -3850,28 +3969,27 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 }
                 if method == "POST" {
                     let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
-                    let allowed: Vec<String> = input["allowed"]
-                        .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    if !plugin_example_ids(&input["allowed"]) {
+                        return write_json(&mut stream, "400 Bad Request", &json!({"error":"Choose example tools."}), false);
+                    }
+                    let allowed = &input["allowed"];
                     let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let resolved_service = find_preview_plugin_account(&st.plugin_accounts, &account)
-                        .and_then(|a| a["service"].as_str().map(str::to_string))
-                        .unwrap_or_else(|| account.clone());
-                    if resolved_service != "github" {
+                    let Some(pos) = find_preview_plugin_account_idx(&st.plugin_accounts, &account)
+                        .filter(|&idx| st.plugin_accounts[idx]["service"] == "github") else {
                         return write_json(
                             &mut stream,
                             "404 Not Found",
                             &json!({ "error": "Tool settings are not available for this plugin." }),
                             false,
                         );
+                    };
+                    let acc = &mut st.plugin_accounts[pos];
+                    acc["allowed_tools"] = allowed.clone();
+                    for field in ["omp_chat_tools", "pi_chat_tools", "codex_chat_tools", "claude_chat_tools"] {
+                        if let Some(grants) = acc[field].as_array_mut() {
+                            grants.retain(|v| allowed.as_array().is_some_and(|tools| tools.contains(v)));
+                        }
                     }
-                    st.plugin_tools_allowed.insert(account.clone(), allowed.clone());
-                    st.plugin_tools_allowed.insert("github".to_string(), allowed.clone());
                     return write_json(
                         &mut stream,
                         "200 OK",
@@ -4156,6 +4274,9 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             .map(|f| {
                 let mut item = f.clone();
                 add_effective_level(&mut item, &st.work_level);
+                if item.get("machine").is_none() {
+                    item["batch_preview"] = json!(true);
+                }
                 item
             })
             .collect();
@@ -4196,14 +4317,6 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c.to_ascii_lowercase() } else { '-' })
             .collect();
-        let lower_purpose = purpose.to_ascii_lowercase();
-        let suggested_level = if lower_purpose.contains("autonomous") {
-            "assisted"
-        } else if lower_purpose.contains("branch") || lower_purpose.contains("feature") {
-            "assisted"
-        } else {
-            "guarded"
-        };
         return write_json(
             &mut stream,
             "200 OK",
@@ -4212,17 +4325,17 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 "purpose": purpose,
                 "planner_model": planner_model,
                 "suggested_name": suggested_name,
-                "suggested_checks": ["cargo test --locked"],
+                "planning_method": "folder_inspection",
+                "model_called": false,
+                "suggested_checks": ["cargo test"],
+                "check_evidence": ["Cargo.toml"],
+                "optional_checks": [],
                 "suggested_rules_file": "AGENTS.md",
-                "suggested_level": suggested_level,
+                "suggested_level": "guarded",
                 "suggested_worker": "auto",
                 "suggested_protected_paths": ["tests/**", "Cargo.lock"],
-                "context_summary": format!("Detected workspace context in {folder} with Cargo test suite and AGENTS.md."),
-                "rationale": if purpose.is_empty() {
-                    "Configured guarded validation and protected test/lockfile invariants.".to_string()
-                } else {
-                    format!("Aligned factory checks and safety level with purpose: {purpose}")
-                }
+                "context_summary": "18 files · Rust · cargo · AGENTS.md · Branch main",
+                "rationale": ["Runs the standard verification commands for cargo."]
             }),
             false,
         );
@@ -4284,6 +4397,21 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             }
         }
         let autonomous = level == "autonomous";
+        let limits = if autonomous {
+            let [minutes, concurrent, daily] = ["minutes_per_run", "runs_at_once", "runs_per_day"]
+                .map(|field| parsed["limits"][field].as_u64().unwrap_or(0));
+            if [minutes, concurrent, daily].iter().any(|&v| v == 0 || v > u64::from(u32::MAX)) {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": "Autonomous factories require three positive run limits." }),
+                    false,
+                );
+            }
+            json!({ "minutes_per_run": minutes, "runs_at_once": concurrent, "runs_per_day": daily })
+        } else {
+            json!({})
+        };
         let recipe = json!({
             "version": 1,
             "name": name,
@@ -4296,7 +4424,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             "level": level,
             "repair_passes": if autonomous { 3 } else { 1 },
             "deliver": { "mode": "branch", "merge_to_main": false },
-            "limits": {},
+            "limits": limits,
             "plugins": [],
             "kits": [],
             "stages": { "critic": false, "reviewers": false, "negative_test": false },
@@ -4337,7 +4465,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             );
         }
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(recipe) = st.pending_factory_confirms.remove(&confirm_id) else {
+        let Some(recipe) = st.pending_factory_confirms.get(&confirm_id).cloned() else {
             return write_json(
                 &mut stream,
                 "404 Not Found",
@@ -4345,6 +4473,25 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 false,
             );
         };
+        let level = recipe["level"].as_str().unwrap_or("guarded").to_string();
+        if let Some(refusal) = above_work_level_refusal(&level, &st.work_level) {
+            st.pending_factory_confirms.remove(&confirm_id);
+            return write_json(&mut stream, "409 Conflict", &refusal, false);
+        }
+        if level == "autonomous" && parsed["confirm"].as_str() != recipe["name"].as_str() {
+            let code = if parsed["confirm"].is_string() {
+                "autonomous_confirm_failed"
+            } else {
+                "autonomous_confirm_required"
+            };
+            return write_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({ "error": "Type the factory name exactly to confirm Autonomous.", "code": code }),
+                false,
+            );
+        }
+        st.pending_factory_confirms.remove(&confirm_id);
         let checks: Vec<String> = recipe["checks"]
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
@@ -4363,7 +4510,6 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             );
         }
         let name = recipe["name"].as_str().unwrap_or("demo-app").to_string();
-        let level = recipe["level"].as_str().unwrap_or("guarded").to_string();
         let autonomous = level == "autonomous";
         let summary = json!({
             "name": name,
@@ -4881,6 +5027,7 @@ fn record_canned_turn(
     thread_id: &str,
     user_text: &str,
     separate_notices: bool,
+    input: &Value,
 ) -> Value {
     let reply_text = canned_reply_markdown(user_text);
     let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -4895,6 +5042,9 @@ fn record_canned_turn(
         "thread_id": thread_id,
         "sender": "user",
         "model_used": "",
+        "route_engine":input["chat_engine"],
+        "route_plugins":input["route"]["plugins"]["accounts"].as_array(),
+        "route_profile":input["route"]["profile_id"].as_str().filter(|id| *id != "default"),
         "content": user_text,
         "created_at": "2026-12-03T16:40:01Z"
     }));
@@ -4928,7 +5078,11 @@ fn record_canned_turn(
         "tools_used_omitted": 2,
         "created_at": "2026-12-03T16:40:03Z"
     });
-    if separate_notices {
+    let selected = input["route"]["profile_id"].as_str().and_then(|id| id.strip_prefix("shared:"))
+        .and_then(|id| st.shared_providers.iter().find(|row| row["id"] == id));
+    if let Some(row) = selected {
+        saved["model_used"] = row["model"].clone();
+    } else if separate_notices {
         if let Some(obj) = saved.as_object_mut() {
             obj.insert(
                 "notices".into(),
@@ -4967,8 +5121,9 @@ fn stream_canned_chat(
     thread_id: &str,
     user_text: &str,
     separate_notices: bool,
-    chat_mode: &str,
+    input: &Value,
 ) -> io::Result<()> {
+    let chat_mode = input["chat_mode"].as_str().unwrap_or("chat");
     let header = format!(
         "HTTP/1.1 200 OK\r\n\
          Content-Type: text/event-stream; charset=utf-8\r\n\
@@ -5148,41 +5303,33 @@ fn stream_canned_chat(
             })
         }
         .to_string();
-        {
+        let card_id = {
             let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = st
-                .approvals
-                .iter_mut()
-                .find(|a| a["id"].as_str() == Some(card_id))
-            {
-                if should_wait {
-                    existing["status"] = json!("pending");
-                    existing["source_dot"] = json!(dot_id);
-                    existing["action_payload_json"] = json!(payload_json);
-                    existing["decided_at"] = Value::Null;
-                    existing["decision_note"] = Value::Null;
-                    existing["title"] = json!(card_title);
-                    existing["body"] = json!(card_body);
-                }
+            // Repeat requests need distinct cards. A previous decision belongs
+            // to its original turn, even when the new prompt uses the same tool.
+            let id = if st.approvals.iter().any(|a| a["id"] == card_id) {
+                format!("{card_id}-{}", st.approvals.len())
             } else {
-                st.approvals.push(json!({
-                    "id": card_id,
-                    "dedupe_key": format!("harness-tool:{card_id}"),
-                    "source_dot": dot_id,
-                    "kind": "harness_tool",
-                    "title": card_title,
-                    "body": card_body,
-                    "action_payload_json": payload_json,
-                    "status": "pending",
-                    "created_at": "2026-12-03T16:39:00Z",
-                    "decided_at": null,
-                    "decision_note": null,
-                    "decided_by": null,
-                    "decided_via": null,
-                    "execution": null
-                }));
-            }
-        }
+                card_id.to_owned()
+            };
+            st.approvals.push(json!({
+                "id": id,
+                "dedupe_key": format!("harness-tool:{id}"),
+                "source_dot": dot_id,
+                "kind": "harness_tool",
+                "title": card_title,
+                "body": card_body,
+                "action_payload_json": payload_json,
+                "status": "pending",
+                "created_at": "2026-12-03T16:39:00Z",
+                "decided_at": null,
+                "decision_note": null,
+                "decided_by": null,
+                "decided_via": null,
+                "execution": null
+            }));
+            id
+        };
         let approval_activity = json!({
             "turn_id": turn_id,
             "dot_id": dot_id,
@@ -5210,7 +5357,7 @@ fn stream_canned_chat(
                     let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.approvals
                         .iter()
-                        .find(|a| a["id"].as_str() == Some(card_id))
+                        .find(|a| a["id"] == card_id)
                         .and_then(|a| a["status"].as_str())
                         .is_some_and(|s| s != "pending")
                 };
@@ -5225,7 +5372,7 @@ fn stream_canned_chat(
         }
     }
 
-    let saved = record_canned_turn(ctx, dot_id, thread_id, user_text, separate_notices);
+    let saved = record_canned_turn(ctx, dot_id, thread_id, user_text, separate_notices, input);
     let full_text = saved["content"].as_str().unwrap_or("");
     let chunks: Vec<&str> = full_text.split("\n\n").collect();
     for (idx, part) in chunks.iter().enumerate() {
@@ -5890,6 +6037,7 @@ fn preview_harness_settings_json(st: &PreviewState, scenario: PreviewScenario) -
     let vertex_configured = st.freehand_provider == "vertex";
     let freehand_ready = st.freehand_provider == "openai-chat" || vertex_configured;
     let agy_available = st.route_agy_installed;
+    let pi_available = !st.shared_providers.is_empty() || st.agent_profiles.pi_ready();
     let fh_detail = if vertex_configured {
         "Google Vertex AI (gcloud ADC) · google/gemini-4-neon"
     } else {
@@ -5986,10 +6134,10 @@ fn preview_harness_settings_json(st: &PreviewState, scenario: PreviewScenario) -
                 "id": "pi",
                 "label": "Pi CLI",
                 "kind": "cli",
-                "available": false,
-                "ready": false,
-                "detail": "Not installed on this server",
-                "supports_chat": false,
+                "available": pi_available,
+                "ready": pi_available,
+                "detail": if pi_available { "API account in Chat" } else { "Not installed on this server" },
+                "supports_chat": pi_available,
                 "supports_runs": true,
                 "supports_plan": true,
                 "login_preset": null,
@@ -6089,141 +6237,54 @@ fn preview_public_account_json(acc: &Value) -> Value {
         "key_state": acc["key_state"],
         "read_only": acc["read_only"],
         "allowed_tools": acc["allowed_tools"],
+        "omp_chat_tools": acc.get("omp_chat_tools").cloned().unwrap_or(json!([])),
+        "pi_chat_tools": acc.get("pi_chat_tools").cloned().unwrap_or(json!([])),
+        "codex_chat_tools": acc.get("codex_chat_tools").cloned().unwrap_or(json!([])),
+        "claude_chat_tools": acc.get("claude_chat_tools").cloned().unwrap_or(json!([])),
         "fields": acc["fields"],
         "enabled_harnesses": acc["enabled_harnesses"],
         "enabled_projects": acc["enabled_projects"]
     })
 }
 
-fn local_plugins_json(checked_at: &str, accounts: &[Value]) -> Value {
-    let catalog: [(&str, &str, &str, &str, &str, Value, Value); 5] = [
-        (
-            "github",
-            "GitHub",
-            "Code",
-            "Read and work with repositories, issues and pull requests.",
-            "stdio",
-            json!([
-                {
-                    "key": "token",
-                    "label": "Personal access token",
-                    "secret": true,
-                    "required": true,
-                    "placeholder": "ghp_...",
-                    "help": "Read-only repo scope is enough for browsing issues and PRs."
-                },
-                {
-                    "key": "host",
-                    "label": "GitHub host",
-                    "secret": false,
-                    "required": false,
-                    "default": "github.com",
-                    "placeholder": "github.com",
-                    "help": "Keep github.com unless using GitHub Enterprise."
-                }
-            ]),
-            json!([
-                "Create a fine-grained personal access token in GitHub Settings.",
-                "Grant read-only access to the repositories Eva should see.",
-                "Paste the token below and save."
-            ]),
-        ),
-        (
-            "linear",
-            "Linear",
-            "Code",
-            "Read and update project issues and sprint cycles.",
-            "stdio",
-            json!([
-                {
-                    "key": "api_key",
-                    "label": "Linear API key",
-                    "secret": true,
-                    "required": true,
-                    "placeholder": "lin_api_...",
-                    "help": "Stored in your vault, never inside integrations.json."
-                }
-            ]),
-            json!([
-                "Open Linear Settings -> API -> Personal API keys.",
-                "Create a key and paste it below."
-            ]),
-        ),
-        (
-            "slack",
-            "Slack",
-            "Communication",
-            "Check channel updates and prepare status messages.",
-            "stdio",
-            json!([
-                {
-                    "key": "bot_token",
-                    "label": "Bot token",
-                    "secret": true,
-                    "required": true,
-                    "placeholder": "xoxb-...",
-                    "help": "Slack bot user OAuth token."
-                }
-            ]),
-            json!([
-                "Copy your Slack app bot token and paste it below."
-            ]),
-        ),
-        (
-            "gmail",
-            "Gmail",
-            "Communication",
-            "Read inbox threads and draft replies for your approval.",
-            "stdio",
-            json!([
-                {
-                    "key": "email",
-                    "label": "Email address",
-                    "secret": false,
-                    "required": true,
-                    "placeholder": "user@example.com",
-                    "help": "Mailbox address to connect."
-                },
-                {
-                    "key": "app_password",
-                    "label": "App password",
-                    "secret": true,
-                    "required": true,
-                    "placeholder": "xxxx xxxx xxxx xxxx",
-                    "help": "Stored safely in your vault."
-                }
-            ]),
-            json!([
-                "Create an app password in your mail provider security settings.",
-                "Enter your address and app password below."
-            ]),
-        ),
-        (
-            "calendar",
-            "Calendar",
-            "Planning",
-            "Check upcoming meetings and find open time blocks.",
-            "stdio",
-            json!([
-                {
-                    "key": "calendar_id",
-                    "label": "Calendar ID",
-                    "secret": false,
-                    "required": false,
-                    "default": "primary",
-                    "placeholder": "primary",
-                    "help": "Default calendar identifier."
-                }
-            ]),
-            json!([
-                "Choose the calendar ID to expose to Eva."
-            ]),
-        ),
-    ];
+const PREVIEW_PLUGINS: [(&str, &str, &str, &str); 5] = [
+    ("github", "GitHub", "Code", "Read and work with repositories, issues and pull requests."),
+    ("linear", "Linear", "Code", "Read and update project issues and sprint cycles."),
+    ("slack", "Slack", "Communication", "Check channel updates and prepare status messages."),
+    ("gmail", "Gmail", "Communication", "Read inbox threads and draft replies for your approval."),
+    ("calendar", "Calendar", "Planning", "Check upcoming meetings and find open time blocks."),
+];
 
-    let plugins: Vec<Value> = catalog
+// Public example settings only. The shared account form can send empty
+// containers. Never store or echo fields, secrets or custom service metadata.
+fn plugin_example_input(input: &Value, creating: bool) -> bool {
+    let Some(fields) = input.as_object() else { return false };
+    !fields.is_empty() && fields.iter().all(|(key, value)| match key.as_str() {
+        "fields" | "secrets" => value.as_object().is_some_and(|obj| obj.is_empty()),
+        "service" if creating => PREVIEW_PLUGINS.iter().any(|(id, ..)| value == id),
+        "label" if creating => value.as_str().is_some_and(|s| agent_profiles::name(s.trim())),
+        "read_only" | "allow_read_only_tools" => value.is_boolean(),
+        "enabled_harnesses" => value.as_array().is_some_and(|values| values.iter().all(|id| {
+            matches!(id.as_str(), Some("eva" | "freehand" | "omp" | "claude" | "codex"))
+        })),
+        "enabled_projects" | "allowed_tools" | "omp_chat_tools" | "pi_chat_tools"
+        | "codex_chat_tools" | "claude_chat_tools" if !creating => plugin_example_ids(value),
+        _ => false,
+    })
+}
+
+fn plugin_example_ids(value: &Value) -> bool {
+    value.as_array().is_some_and(|ids| ids.iter().all(|id| {
+        id.as_str().is_some_and(|s| (1..=128).contains(&s.len())
+            && !agent_profiles::looks_private(s)
+            && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_./".contains(&c)))
+    }))
+}
+
+fn local_plugins_json(checked_at: &str, accounts: &[Value]) -> Value {
+    let plugins: Vec<Value> = PREVIEW_PLUGINS
         .into_iter()
-        .map(|(id, label, category, summary, transport, fields, setup_steps)| {
+        .map(|(id, label, category, summary)| {
             let matching: Vec<Value> = accounts
                 .iter()
                 .filter(|a| a["service"].as_str() == Some(id))
@@ -6250,10 +6311,11 @@ fn local_plugins_json(checked_at: &str, accounts: &[Value]) -> Value {
                 "needs_key": needs_key,
                 "key_state": key_state,
                 "accounts": matching,
-                "fields": fields,
-                "setup_steps": setup_steps,
+                "preview": true,
+                "fields": [],
+                "setup_steps": [],
                 "read_only_enforced": matches!(id, "github" | "linear" | "slack" | "gmail"),
-                "transport": transport
+                "transport": "stdio"
             });
             if let Some(aid) = account_id {
                 obj["account_id"] = json!(aid);
@@ -6262,8 +6324,14 @@ fn local_plugins_json(checked_at: &str, accounts: &[Value]) -> Value {
         })
         .collect();
 
+    let ids: Vec<_> = accounts.iter().map(|a| &a["id"]).collect();
     json!({
         "checked_at": checked_at,
+        "agents": [{
+            "id": "eva", "name": "Eva", "engine": "harness", "enabled": true,
+            "policy_accounts": ids, "omp_read_only": false, "pi_read_only": false,
+            "codex_read_only": false, "claude_read_only": false
+        }],
         "plugins": plugins
     })
 }
@@ -6413,10 +6481,14 @@ fn local_lanes_json(checked_at: &str, scenario: PreviewScenario) -> Value {
     }
 }
 
+const SESSION_BUILD: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const SESSION_MIGRATIONS: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+const SESSION_README: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
 fn preview_sessions_list() -> Vec<Value> {
     vec![
         json!({
-            "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "id": SESSION_BUILD,
             "tool": "claude-code",
             "harness": "claude-code",
             "store": "claude",
@@ -6424,11 +6496,11 @@ fn preview_sessions_list() -> Vec<Value> {
             "when": "2026-12-03T15:40:00Z",
             "date": "2026-12-03T15:10:00Z",
             "updated": "2026-12-03T15:40:00Z",
-            "turns": 8,
-            "command": "claude --resume 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            "turns": preview_session_turns(SESSION_BUILD).len(),
+            "command": format!("claude --resume {SESSION_BUILD}")
         }),
         json!({
-            "id": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+            "id": SESSION_MIGRATIONS,
             "tool": "codex-cli",
             "harness": "codex-cli",
             "store": "codex",
@@ -6436,11 +6508,11 @@ fn preview_sessions_list() -> Vec<Value> {
             "when": "2026-12-03T11:15:00Z",
             "date": "2026-12-03T10:45:00Z",
             "updated": "2026-12-03T11:15:00Z",
-            "turns": 5,
-            "command": "codex resume fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+            "turns": preview_session_turns(SESSION_MIGRATIONS).len(),
+            "command": format!("codex resume {SESSION_MIGRATIONS}")
         }),
         json!({
-            "id": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            "id": SESSION_README,
             "tool": "agy/agy-default",
             "harness": "agy/agy-default",
             "store": "agy",
@@ -6448,14 +6520,28 @@ fn preview_sessions_list() -> Vec<Value> {
             "when": "2026-12-02T17:05:00Z",
             "date": "2026-12-02T16:50:00Z",
             "updated": "2026-12-02T17:05:00Z",
-            "turns": 3,
-            "command": "agy --resume abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+            "turns": preview_session_turns(SESSION_README).len(),
+            "command": format!("agy --resume {SESSION_README}")
         }),
     ]
 }
 
 fn preview_session_turns(id: &str) -> Vec<Value> {
-    if id.starts_with("fedcba") {
+    if id == SESSION_README {
+        return vec![
+            json!({
+                "speaker": "user",
+                "text": "Put the quick start first and make the README examples use the same project.",
+                "timestamp": "2026-12-02T16:51:00Z"
+            }),
+            json!({
+                "speaker": "assistant",
+                "text": "The README opens with the quick start. All three examples now use demo-repo.",
+                "timestamp": "2026-12-02T17:05:00Z"
+            }),
+        ];
+    }
+    if id == SESSION_MIGRATIONS {
         return vec![
             json!({
                 "speaker": "user",
@@ -6468,6 +6554,9 @@ fn preview_session_turns(id: &str) -> Vec<Value> {
                 "timestamp": "2026-12-03T11:15:00Z"
             }),
         ];
+    }
+    if id != SESSION_BUILD {
+        return Vec::new();
     }
     vec![
         json!({
@@ -8034,8 +8123,8 @@ fn work_level_json(st: &PreviewState) -> Value {
             {
                 "id": "turbo",
                 "title": "Turbo",
-                "tagline": "Eva never asks.",
-                "summary": "Workers run any command your user account can run, including deleting files anywhere you can. No approval, no stop. For a computer you can afford to lose (a spare machine, a virtual machine, a container).",
+                "tagline": "Workers can change or delete files without asking.",
+                "summary": "Workers can run any command your account can run, including deleting files anywhere you can. Work sessions and Chat still follow their own approval rules.",
                 "without_asking": [
                     "Any command your user account can run",
                     "Deleting files anywhere you can"
@@ -8043,7 +8132,8 @@ fn work_level_json(st: &PreviewState) -> Value {
                 "asks_first": [],
                 "factory_levels": ["guarded", "assisted", "autonomous"],
                 "limits": [
-                    "Eva can not undo what a worker deletes or changes at this level."
+                    "Each worker’s own permission checks still apply.",
+                    "Use a spare machine or a container for this level."
                 ]
             }
         ],
@@ -8074,15 +8164,15 @@ fn local_look_json(folder: &str) -> Value {
         "git": {
             "is_repo": true,
             "branch": "main",
-            "dirty": false,
-            "remote_host": "example.com"
+            "clean": true,
+            "remote_hosts": ["example.com"]
         },
         "risks": [],
         "limits": [],
         "proposed_check": {
-            "commands": [
-                { "command": "cargo test", "source": "Cargo.toml", "certainty": "guessed" }
-            ]
+            "commands": ["cargo test"],
+            "reason": "Runs the standard verification commands for cargo.",
+            "evidence": ["Cargo.toml"]
         }
     })
 }
@@ -8487,6 +8577,17 @@ fn build_preview_routine(
     Value::Object(obj)
 }
 
+fn preview_provider_presets() -> Value {
+    json!({
+        "sign_in_preview":true,
+        "xai":{"base_url":"https://api.x.ai/v1", "model":"grok-4.7"},
+        "deepseek":{"base_url":"https://api.deepseek.com/v1", "model":"deepseek-flash"},
+        "compatible": model_connections::HOSTED_APIS.map(|(id, name, base_url)| json!({
+            "id": id, "name": name, "base_url": base_url
+        }))
+    })
+}
+
 fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: PreviewScenario) -> Value {
     let mut lanes = local_lanes_json(checked_at, scenario);
     follow_model_order(&mut lanes, scenario, &st.models);
@@ -8510,27 +8611,33 @@ fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: Pre
             model.to_string()
         };
         let is_def = preferred_vp.is_none() && default_sp == Some(id);
-        routes.push(json!({
+        let mut route = json!({
             "kind": "shared_provider",
             "id": id,
             "label": sp["label"],
-            "provider": if provider == "openrouter" { "OpenRouter" } else { "OpenAI-compatible" },
+            "can_add_model": model_connections::can_add_model(sp),
+            "provider": model_connections::provider_name(sp),
             "model": preset_id,
             "preset_id": preset_id,
-            "detail": "Shared across all coding agents.",
+            "detail": "Chat with Eva Native, OMP and Pi. Work with Eva Native, OMP and FreeHand where supported.",
+            "connection_id":format!("shared:{id}"),"raw_model":model,"reasoning_effort":effort,
+            "can_set_default":true,
             "ready": true,
             "reachable": true,
             "available": true,
             "active": is_def,
             "is_default": is_def,
-            "compatible_harnesses": ["eva", "omp", "freehand", "codex", "claude", "agy", "pi"],
-        }));
+            "compatible_harnesses": ["eva", "omp", "freehand", "pi"],
+        });
+        if sp["account_id"].is_string() {
+            route["account_id"] = sp["account_id"].clone();
+            route["account_label"] = sp["account_label"].clone();
+        }
+        routes.push(route);
     }
-    for l in &lane_list {
-        let is_def = preferred_vp.is_none()
-            && default_sp.is_none()
-            && l["enabled"].as_bool().unwrap_or(false)
-            && l["reachable"].as_bool().unwrap_or(false);
+    let first_ready = lane_list.iter().position(|lane| lane["enabled"] == true && lane["reachable"] == true);
+    for (index, l) in lane_list.iter().enumerate() {
+        let is_def = preferred_vp.is_none() && default_sp.is_none() && first_ready == Some(index);
         routes.push(json!({
             "kind": "lane",
             "id": l["id"],
@@ -8539,11 +8646,12 @@ fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: Pre
             "model": l["label"],
             "detail": l["detail"],
             "enabled": l["enabled"],
-            "ready": l["reachable"],
+            "ready": l["enabled"] == true && l["reachable"] == true,
+            "can_set_default": l["enabled"] == true,
             "reachable": l["reachable"],
             "available": l["enabled"].as_bool().unwrap_or(false) && l["reachable"].as_bool().unwrap_or(false),
             "active": is_def,
-            "compatible_harnesses": ["eva", "omp", "freehand", "codex", "claude", "agy", "pi"],
+            "compatible_harnesses": ["eva"],
         }));
     }
     routes.push(json!({
@@ -8562,6 +8670,15 @@ fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: Pre
         "active": preferred_vp == Some("vp_preview_codex"),
         "compatible_harnesses": ["codex"],
     }));
+    let sign_ins = agent_profiles::rows(st);
+    for profile in &sign_ins {
+        routes.push(json!({
+            "kind":"vendor_profile", "id":profile["id"], "agent":profile["agent"],
+            "label":profile["label"], "model":profile["model"], "provider":"Preview only",
+            "ready":profile["ready"], "active":profile["preferred"],
+            "can_set_default":profile["chat_allowed"],
+        }));
+    }
     let active_default = routes
         .iter()
         .find(|r| r["active"].as_bool() == Some(true))
@@ -8569,11 +8686,12 @@ fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: Pre
         .unwrap_or(Value::Null);
     json!({
         "active_default": active_default,
+        "provider_presets": preview_provider_presets(),
         "routes": routes,
         "shared_providers": st.shared_providers,
         "lanes": lane_list,
         "order": st.models.order,
-        "vendor_profiles": [],
+        "vendor_profiles": sign_ins,
         "api_connections": [],
         "servers": local_servers_json(checked_at, scenario)["endpoints"]
     })

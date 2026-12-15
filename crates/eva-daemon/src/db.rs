@@ -98,6 +98,12 @@ pub struct ChatMessage {
     pub route_engine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_profile: Option<String>,
+    /// None uses the existing grants, an empty list mutes all Eva plugins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_plugins: Option<Vec<String>>,
+    /// Keep the recorded choice, but never reuse it after changing projects.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub route_plugins_reset: bool,
     pub sender: String, // user | assistant | system
     pub model_used: String,
     pub content: String,
@@ -339,7 +345,7 @@ impl EvaDb {
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN notices TEXT NOT NULL DEFAULT '[]'", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN tools_used TEXT NOT NULL DEFAULT '[]'", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN tools_used_omitted INTEGER NOT NULL DEFAULT 0", []);
-        for column in ["turn_id", "turn_outcome", "route_engine", "route_profile"] {
+        for column in ["turn_id", "turn_outcome", "route_engine", "route_profile", "route_plugins"] {
             let present: bool = conn
                 .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name=?1)", [column], |r| r.get(0))
                 .map_err(|e| e.to_string())?;
@@ -350,6 +356,7 @@ impl EvaDb {
         }
         let counts = crate::memory::initialize_memory(&mut conn, seeds)?;
         crate::notes::init_schema(&conn)?;
+        crate::channels::init_schema(&conn)?;
         crate::runs::init_schema(&conn)?;
         // v0.9.4: `settings` (owner's run route) and `run_launches` (policy each launch used).
         crate::route::init_schema(&conn)?;
@@ -539,6 +546,7 @@ impl EvaDb {
     ) -> Result<ChatThread, String> {
         let conn = self.conn()?;
         let now = now_iso();
+        let title = self.secrets_vault.scrub_output(title);
         let t = ChatThread {
             id: Uuid::new_v4().to_string(),
             dot_id: dot_id.into(),
@@ -603,7 +611,8 @@ impl EvaDb {
             return;
         }
         if let Ok(conn) = self.conn() {
-            let clean: String = first_msg.trim().lines().next().unwrap_or("Chat").chars().take(48).collect();
+            let safe = self.secrets_vault.scrub_output(first_msg);
+            let clean: String = safe.trim().lines().next().unwrap_or("Chat").chars().take(48).collect();
             let _ = conn.execute(
                 "UPDATE threads SET title = CASE WHEN title = 'New Chat' THEN ?1 ELSE title END, updated_at = ?2 WHERE id = ?3",
                 params![clean, now_iso(), thread_id],
@@ -616,6 +625,7 @@ impl EvaDb {
             return Ok(());
         }
         let conn = self.conn()?;
+        let title = self.secrets_vault.scrub_output(title);
         let clean: String = if title.trim().is_empty() {
             "Routine".into()
         } else {
@@ -629,24 +639,37 @@ impl EvaDb {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn list_messages(&self, dot_id: &str, limit: usize) -> Result<Vec<ChatMessage>, String> {
         self.list_messages_for_thread(dot_id, "", limit)
     }
 
     pub fn list_messages_for_thread(&self, dot_id: &str, thread_id: &str, limit: usize) -> Result<Vec<ChatMessage>, String> {
-        self.messages_before(dot_id, thread_id, limit, i64::MAX)
+        self.messages_before(dot_id, thread_id, limit, i64::MAX, false)
     }
 
-    fn messages_before(&self, dot_id: &str, thread_id: &str, limit: usize, before: i64) -> Result<Vec<ChatMessage>, String> {
+    /// Apply the same sender filter as the reviewed handoff before LIMIT.
+    /// Internal rows must neither reach the model nor displace a reviewed reply.
+    pub(crate) fn prompt_history(&self, dot: &str, thread: &str, limit: usize) -> Result<Vec<ChatMessage>, String> {
+        self.messages_before(dot, thread, limit, i64::MAX, true)
+    }
+
+    fn messages_before(&self, dot_id: &str, thread_id: &str, limit: usize, before: i64, chat_only: bool) -> Result<Vec<ChatMessage>, String> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let conn = self.conn()?;
         let mut stmt = conn
-            .prepare("SELECT id, dot_id, COALESCE(thread_id,''), sender, model_used, content, COALESCE(notices,'[]'), COALESCE(tools_used,'[]'), COALESCE(tools_used_omitted,0), created_at, turn_id, turn_outcome, route_engine, route_profile FROM messages WHERE dot_id = ?1 AND COALESCE(thread_id,'') = ?2 AND id < ?4 ORDER BY id DESC LIMIT ?3")
+            .prepare("SELECT id, dot_id, COALESCE(thread_id,''), sender, model_used, content, COALESCE(notices,'[]'), COALESCE(tools_used,'[]'), COALESCE(tools_used_omitted,0), created_at, turn_id, turn_outcome, route_engine, route_profile, route_plugins,
+                CASE WHEN sender='user' AND route_engine IN ('codex','claude') AND route_plugins <> '[]'
+                    AND id <= (SELECT plugin_reset_through FROM threads WHERE id=?2 AND dot_id=?1)
+                    THEN 1 ELSE 0 END
+                FROM messages
+                WHERE dot_id = ?1 AND COALESCE(thread_id,'') = ?2 AND id < ?4
+                AND (?5 = 0 OR sender IN ('user','assistant')) ORDER BY id DESC LIMIT ?3")
             .map_err(|e| e.to_string())?;
         let mut out: Vec<ChatMessage> = stmt
-            .query_map(params![dot_id, thread_id, limit as i64, before], |r| {
+            .query_map(params![dot_id, thread_id, limit as i64, before, chat_only], |r| {
                 let raw_notices: String = r.get(6)?;
                 let notices: Vec<MessageNotice> =
                     serde_json::from_str(&raw_notices).unwrap_or_default();
@@ -669,6 +692,9 @@ impl EvaDb {
                     turn_outcome: r.get(11)?,
                     route_engine: r.get(12)?,
                     route_profile: r.get(13)?,
+                    route_plugins: r.get::<_, Option<String>>(14)?
+                        .map(|s| serde_json::from_str(&s).unwrap_or_default()),
+                    route_plugins_reset: r.get(15)?,
                 })
             })
             .map_err(|e| e.to_string())?
@@ -687,6 +713,18 @@ impl EvaDb {
         self.claim_turn(dot, thread, id, text, latest_message_id, crate::config::ChatEngine::Harness, None)
     }
 
+    pub(crate) fn chat_bridge(&self) -> Option<&crate::model_connections::Bridge> {
+        self.turn.as_ref().and_then(|turn| turn.history.api.as_deref())
+    }
+
+    pub(crate) fn chat_plugins(&self) -> Option<&[String]> {
+        self.turn.as_ref().and_then(|turn| turn.history.plugins.as_deref())
+    }
+
+    pub(crate) fn chat_agent_default(&self) -> bool {
+        self.turn.as_ref().is_some_and(|turn| turn.history.agent_default)
+    }
+
     pub(crate) fn handoff(&self) -> Option<&str> {
         self.turn.as_ref().and_then(|turn| turn.history.block.as_deref())
     }
@@ -703,6 +741,8 @@ impl EvaDb {
         if self.get_dot(dot)?.is_none() {
             return Err(format!("Dot `{dot}` not found"));
         }
+        let safe_text = self.secrets_vault.scrub_output(text);
+        let text = safe_text.as_str();
         // Verify and claim the reviewed position in one SQLite write. Two tabs
         // reviewing the same history cannot both start work from it.
         let mut connection = self.conn()?;
@@ -710,14 +750,14 @@ impl EvaDb {
             .map_err(|e| e.to_string())?;
         let history = crate::chat_route::history(&conn, dot, thread, engine, route, latest_message_id)?;
         let inserted = conn.execute(
-            "INSERT INTO messages (dot_id, thread_id, sender, model_used, content, created_at, turn_id, turn_outcome, route_engine, route_profile)
-             SELECT ?1, ?2, 'user', '', ?3, ?4, ?5, 'running', ?7, ?8
+            "INSERT INTO messages (dot_id, thread_id, sender, model_used, content, created_at, turn_id, turn_outcome, route_engine, route_profile, route_plugins)
+             SELECT ?1, ?2, 'user', '', ?3, ?4, ?5, 'running', ?7, ?8, ?9
              WHERE ?6 IS NULL OR (
                 ?6 = COALESCE((SELECT MAX(id) FROM messages WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2), 0)
                 AND NOT EXISTS (SELECT 1 FROM messages WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2 AND turn_outcome='running')
              )",
             params![dot, thread, text, now_iso(), id, latest_message_id, engine.as_str(),
-                route.and_then(crate::chat_route::Route::profile)],
+                route.and_then(crate::chat_route::Route::profile), crate::chat_route::encoded_plugins(history.plugins.as_deref())?],
         ).map_err(|e| e.to_string())?;
         if inserted == 0 {
             return Err(CHAT_CHANGED.into());
@@ -740,10 +780,10 @@ impl EvaDb {
         &self, dot: &str, thread: &str, text: &str, limit: usize, already_saved: bool,
     ) -> Result<Vec<ChatMessage>, String> {
         if let Some(turn) = self.turn.as_ref().filter(|t| t.dot == dot && t.thread == thread) {
-            return self.messages_before(dot, thread, limit, turn.question);
+            return self.messages_before(dot, thread, limit, turn.question, true);
         }
         if already_saved {
-            let mut rows = self.list_messages_for_thread(dot, thread, limit + 1)?;
+            let mut rows = self.prompt_history(dot, thread, limit + 1)?;
             if rows.last().is_some_and(|m| m.sender == "user" && m.content == text) {
                 rows.pop();
             }
@@ -751,7 +791,7 @@ impl EvaDb {
             return Ok(rows);
         }
         let question = self.append_message_in_thread(dot, thread, "user", "", text)?;
-        self.messages_before(dot, thread, limit, question.id)
+        self.messages_before(dot, thread, limit, question.id, true)
     }
 
     pub(crate) fn finish_question(&self, outcome: &str) -> Result<(), String> {
@@ -808,18 +848,31 @@ impl EvaDb {
     ) -> Result<ChatMessage, String> {
         let conn = self.conn()?;
         let now = now_iso();
-        let notices_json = serde_json::to_string(notices).unwrap_or_else(|_| "[]".to_string());
-        let tools_json = serde_json::to_string(tools_used).unwrap_or_else(|_| "[]".to_string());
-        let turn_id = self.turn.as_ref()
-            .filter(|t| t.dot == dot_id && t.thread == thread_id && sender == "assistant")
-            .map(|t| t.id.clone());
+        // Protect both the durable record and the message returned to the UI.
+        let content = self.secrets_vault.scrub_output(content);
+        let mut notices = notices.to_vec();
+        let turn = self.turn.as_ref()
+            .filter(|t| t.dot == dot_id && t.thread == thread_id && sender == "assistant");
+        if let Some(text) = turn.and_then(|t| t.history.window_notice) {
+            notices.push(MessageNotice::new("history_window", text));
+        }
+        for notice in &mut notices {
+            notice.text = self.secrets_vault.scrub_output(&notice.text);
+        }
+        let mut tools_used = tools_used.to_vec();
+        for tool in &mut tools_used {
+            tool.summary = self.secrets_vault.scrub_output(&tool.summary);
+        }
+        let notices_json = serde_json::to_string(&notices).unwrap_or_else(|_| "[]".to_string());
+        let tools_json = serde_json::to_string(&tools_used).unwrap_or_else(|_| "[]".to_string());
+        let turn_id = turn.map(|t| t.id.clone());
         conn.execute(
             "INSERT INTO messages (dot_id, thread_id, sender, model_used, content, notices, tools_used, tools_used_omitted, created_at, turn_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![dot_id, thread_id, sender, model_used, content, notices_json, tools_json, i64::from(tools_used_omitted), now, turn_id],
         )
         .map_err(|e| e.to_string())?;
         if !thread_id.is_empty() && sender == "user" {
-            self.touch_thread_title_if_default(thread_id, content);
+            self.touch_thread_title_if_default(thread_id, &content);
         }
         Ok(ChatMessage {
             id: conn.last_insert_rowid(),
@@ -829,11 +882,13 @@ impl EvaDb {
             turn_outcome: None,
             route_engine: None,
             route_profile: None,
+            route_plugins: None,
+            route_plugins_reset: false,
             sender: sender.into(),
             model_used: model_used.into(),
-            content: content.into(),
-            notices: notices.to_vec(),
-            tools_used: tools_used.to_vec(),
+            content,
+            notices,
+            tools_used,
             tools_used_omitted,
             created_at: now,
         })
@@ -1066,6 +1121,7 @@ impl EvaDb {
     }
 
     pub fn append_audit(&self, actor: &str, action: &str, detail: &str) {
+        let detail = self.secrets_vault.scrub_output(detail);
         if let Ok(conn) = self.conn() {
             let _ = conn.execute(
                 "INSERT INTO audit_log (actor, action, detail, created_at) VALUES (?1,?2,?3,?4)",

@@ -179,7 +179,8 @@ mod tests {
                 .collect();
             assert_eq!(ids, ["safe", "balanced", "turbo"]);
             assert_eq!(b["levels"][0]["tagline"], "Eva asks first.");
-            assert_eq!(b["levels"][2]["tagline"], "Eva never asks.");
+            assert_eq!(b["levels"][2]["tagline"], "Workers can change or delete files without asking.");
+            assert!(b["levels"][2]["summary"].as_str().unwrap().contains("Work sessions and Chat still follow their own approval rules."));
             assert_eq!(b["levels"][0]["factory_levels"], json!(["guarded"]));
             assert_eq!(
                 b["levels"][2]["factory_levels"],

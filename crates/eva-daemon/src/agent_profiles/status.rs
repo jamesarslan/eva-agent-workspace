@@ -68,7 +68,7 @@ fn parse(agent: &str, output: &[u8], home: &Path) -> Result<Identity> {
         "omp" => {
             let rows = v["accounts"].as_array().ok_or(SIGN_IN)?;
             let account = match rows.as_slice() {
-                [] => return Err(SIGN_IN),
+                [] => return Err(NO_OMP_OAUTH),
                 [one] => one,
                 _ => return Err(MANY),
             };
@@ -86,13 +86,21 @@ fn parse(agent: &str, output: &[u8], home: &Path) -> Result<Identity> {
                 provider,
                 account["identityKey"].as_str(),
                 account["orgName"].as_str(),
-            )
+            ).map_err(|_| OMP_UNVERIFIED)
         }
         _ => Err(SIGN_IN),
     }
 }
 
 pub(super) async fn probe(db: &EvaDb, row: &Row, bin: &Path) -> Result<Identity> {
+    if row.agent == "pi" {
+        // A status-only check cannot promote a new or cancelled Pi profile.
+        if row.fingerprint.is_none() {
+            pi::version(db, row, bin).await?;
+            return Err(pi::SIGN_IN);
+        }
+        return pi::status(db, row, bin).await;
+    }
     let mut cmd = row.command(db, bin)?;
     if row.agent == "codex" {
         return timeout(Duration::from_secs(15), codex::status(cmd))
@@ -114,6 +122,10 @@ pub(super) async fn probe(db: &EvaDb, row: &Row, bin: &Path) -> Result<Identity>
                 .map(PathBuf::from)
         })
         .unwrap_or_else(|| db.data_dir());
+    parse(&row.agent, &output(cmd).await?, &home)
+}
+
+pub(super) async fn output(mut cmd: Command) -> Result<Vec<u8>> {
     cmd.stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped());
@@ -135,7 +147,7 @@ pub(super) async fn probe(db: &EvaDb, row: &Row, bin: &Path) -> Result<Identity>
         if size as u64 > MAX || !child.wait().await.is_ok_and(|s| s.success()) {
             return Err(SIGN_IN);
         }
-        parse(&row.agent, &buf, &home)
+        Ok(buf)
     })
     .await
     .map_err(|_| TIMEOUT)?
@@ -179,13 +191,9 @@ mod tests {
             omp(r#"{"accounts":[{"provider":"openai-codex","identityKey":"example"}]}"#).is_ok()
         );
         assert!(matches!(omp(r#"{"accounts":[{},{}]}"#), Err(MANY)));
-        for data in [
-            r#"{"accounts":[]}"#,
-            r#"{"accounts":[{"provider":"--model","identityKey":"sample"}]}"#,
-            r#"{"accounts":[{"provider":"vendor","identityKey":null}]}"#,
-        ] {
-            assert!(omp(data).is_err());
-        }
+        assert!(matches!(omp(r#"{"accounts":[]}"#), Err(NO_OMP_OAUTH)));
+        assert!(matches!(omp(r#"{"accounts":[{"provider":"vendor","identityKey":null}]}"#), Err(OMP_UNVERIFIED)));
+        assert!(omp(r#"{"accounts":[{"provider":"--model","identityKey":"sample"}]}"#).is_err());
         let plan="Signed in with ChatGPT as sample\nUsing ChatGPT plan · Manage usage\nNo API keys (none)\nProvider of new sessions: openai-responses\n";
         let freehand = |s: &str| parse("freehand", s.as_bytes(), &home);
         assert!(freehand(plan).is_ok());

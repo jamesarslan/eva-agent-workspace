@@ -3,6 +3,8 @@
 //! comparison, never account output, a browser link or a sign-in code.
 
 mod codex;
+mod host_browser;
+mod pi;
 mod status;
 #[cfg(test)]
 mod tests;
@@ -40,14 +42,18 @@ const MISSING: &str =
     "This account is unavailable. Check it in Models or choose a different account.";
 const NOT_INSTALLED: &str = "Install this agent on the computer running Eva first.";
 const BUSY: &str = "This account is in use. Finish the running session or sign-in first.";
-const DUPLICATE: &str = "That name or profile is already connected. Choose another one.";
+const NAME_TAKEN: &str = "That display name is in use. Choose a different name.";
+const ALREADY_LINKED: &str =
+    "That profile is already linked. Choose New profile for another account.";
 const STORAGE: &str = "Could not update accounts. Check Models before trying again.";
 const SIGN_IN: &str = "Sign in with the agent on the Eva host, then check this account.";
 const CLAUDE_UPDATE: &str =
     "Claude Code did not report its profile folder. Use version 2.1.268 or newer and check again.";
 const CHANGED: &str =
     "The signed-in account changed. Restore the original sign-in or add a new account.";
-const MANY: &str = "Choose an OMP profile with exactly one signed-in provider account.";
+const MANY: &str = "OMP found several accounts. Choose a separate OMP profile with one sign-in.";
+const NO_OMP_OAUTH: &str = "OMP found no OAuth sign-in in this profile. For ChatGPT, sign in through OMP. For Vertex, use OMP with Agent default.";
+const OMP_UNVERIFIED: &str = "OMP found a sign-in but could not identify the account. Choose a different profile or use OMP with Agent default.";
 const LOGIN_FAILED: &str = "Could not complete sign-in. Try again or use the agent in a terminal.";
 const EXPIRED: &str = "Sign-in cancelled or expired. Start again from Models.";
 const TIMEOUT: &str = "The agent did not respond. Check the installation and try again.";
@@ -57,7 +63,8 @@ pub(crate) fn init(conn: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS agent_profiles(
         id TEXT PRIMARY KEY, label TEXT NOT NULL, agent TEXT NOT NULL,
         profile TEXT UNIQUE, fingerprint BLOB, state TEXT NOT NULL DEFAULT 'saved',
-        checked_at TEXT, existing INTEGER NOT NULL DEFAULT 0
+        checked_at TEXT, existing INTEGER NOT NULL DEFAULT 0, omp_chatgpt INTEGER NOT NULL DEFAULT 0,
+        pi_provider TEXT
     );
     CREATE TABLE IF NOT EXISTS agent_choices(
         id TEXT PRIMARY KEY, model TEXT NOT NULL DEFAULT '', preferred INTEGER NOT NULL DEFAULT 0
@@ -68,11 +75,37 @@ pub(crate) fn init(conn: &Connection) -> Result<()> {
     CREATE UNIQUE INDEX IF NOT EXISTS unique_host_account ON agent_profiles(agent)
     WHERE existing=1 AND agent <> 'omp';",
     )
-    .map_err(|_| STORAGE)
+    .map_err(|_| STORAGE)?;
+    // Older profiles get a billing label only after a fresh check. Another
+    // process may migrate the same database while we open it.
+    let column = "SELECT omp_chatgpt FROM agent_profiles LIMIT 0";
+    if conn.prepare(column).is_err() {
+        let _ = conn.execute("ALTER TABLE agent_profiles ADD COLUMN omp_chatgpt INTEGER NOT NULL DEFAULT 0", []);
+        conn.prepare(column).map_err(|_| STORAGE)?;
+    }
+    // Pi profiles created before this column always used openai-codex.
+    let column = "SELECT pi_provider FROM agent_profiles LIMIT 0";
+    if conn.prepare(column).is_err() {
+        let _ = conn.execute("ALTER TABLE agent_profiles ADD COLUMN pi_provider TEXT", []);
+        conn.prepare(column).map_err(|_| STORAGE)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn is_vendor(id: &str) -> bool {
     native::valid_id(id)
+}
+
+pub(crate) fn is_pi_profile(db: &EvaDb, id: &str) -> bool {
+    cfg!(unix) && lookup(db, id).is_ok_and(|row| row.agent == "pi")
+}
+
+// Model preferences also accept plain names and the older tagged syntax.
+// A generated profile ID must resolve to an agent available outside Chat.
+pub(crate) fn chat_only_or_missing(db: Option<&EvaDb>, choice: &str) -> bool {
+    let value = choice.trim();
+    let id = value.strip_prefix("vendor_profile:").unwrap_or(value).trim();
+    is_vendor(id) && !db.is_some_and(|db| lookup(db, id).is_ok_and(|row| row.agent != "pi"))
 }
 
 pub(crate) fn compatible(
@@ -105,6 +138,15 @@ pub(crate) fn compatible(
     }
 }
 
+#[cfg(any(windows, test))]
+fn windows_profile_binary(env: &BinEnv, agent: &str) -> Option<PathBuf> {
+    let exe = env.resolve(agent)
+        .filter(|p| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe")));
+    // OMP's resolver already searches for standalone executables on Windows.
+    // Looking up "omp.exe" separately would ignore a pinned WB_OMP_BIN.
+    if agent == "omp" { exe } else { exe.or_else(|| env.resolve(&format!("{agent}.exe"))) }
+}
+
 fn binary(cfg: &EvaConfig, agent: &str, injected: Option<PathBuf>) -> Result<PathBuf> {
     #[cfg(not(test))]
     if injected.is_some() {
@@ -113,15 +155,14 @@ fn binary(cfg: &EvaConfig, agent: &str, injected: Option<PathBuf>) -> Result<Pat
     let env = BinEnv::from_process();
     let path = injected
         .or_else(|| match agent {
+            "pi" if cfg!(unix) => crate::freehand_chat::resolve_cli_bin(&env, agent),
             "freehand" if cfg!(unix) => {
                 crate::freehand_chat::resolve_freehand_bin_with_env(&cfg.freehand, &env)
             }
             "omp" | "claude" | "codex" => {
                 #[cfg(windows)]
                 {
-                    env.resolve(agent)
-                        .filter(|p| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe")))
-                        .or_else(|| env.resolve(&format!("{agent}.exe")))
+                    windows_profile_binary(&env, agent)
                 }
                 #[cfg(not(windows))]
                 crate::freehand_chat::resolve_cli_bin(&env, agent)
@@ -137,6 +178,9 @@ fn binary(cfg: &EvaConfig, agent: &str, injected: Option<PathBuf>) -> Result<Pat
     {
         return Err(NOT_INSTALLED);
     }
+    if agent == "pi" {
+        return crate::model_connections::pi::checked_bin(&env, Some(path));
+    }
     Ok(path)
 }
 
@@ -150,6 +194,8 @@ struct Row {
     state: String,
     checked_at: Option<String>,
     existing: bool,
+    omp_chatgpt: bool,
+    pi_provider: Option<String>,
 }
 impl Row {
     fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
@@ -162,23 +208,36 @@ impl Row {
             state: r.get(5)?,
             checked_at: r.get(6)?,
             existing: r.get(7)?,
+            omp_chatgpt: r.get(8)?,
+            pi_provider: r.get(9)?,
         })
     }
     fn valid(&self) -> bool {
-        native::matches_link(
+        self.pi_provider.as_deref().is_none_or(|provider| {
+            self.agent == "pi" && pi::PROVIDERS.contains(&provider)
+        }) && native::matches_link(
             &self.id,
             &self.agent,
             self.profile.as_deref(),
             self.existing,
         ) && native::valid_label(&self.label)
     }
-    fn public(&self, cfg: &EvaConfig, db: &EvaDb) -> Value {
+    fn public(&self, cfg: &EvaConfig, db: &EvaDb) -> Result<Value> {
+        self.view(cfg, db, &conn(db)?)
+    }
+
+    fn view(&self, cfg: &EvaConfig, db: &EvaDb, c: &Connection) -> Result<Value> {
+        let (model, preferred) = choice(c, &self.id)?;
         let program = binary(cfg, &self.agent, None);
         let installed = program.is_ok();
         let program_id = program
             .ok()
             .and_then(|path| native::program_id(&path, &db.data_dir(), &self.id));
-        let private = native::profile_dir(&db.data_dir(), &self.id, false).is_ok();
+        let private = if self.agent == "pi" {
+            pi::profile(db, self).is_ok()
+        } else {
+            native::profile_dir(&db.data_dir(), &self.id, false).is_ok()
+        };
         let occupied = in_use(db, &self.id);
         // A running reader may share the account. An exclusive sign-in,
         // readiness check or unlink temporarily prevents starting new work.
@@ -186,6 +245,8 @@ impl Row {
             "busy"
         } else if !installed {
             "missing"
+        } else if !private && self.agent == "pi" {
+            "pi_profile"
         } else if !private {
             "unavailable"
         } else {
@@ -196,7 +257,12 @@ impl Row {
             "missing" => NOT_INSTALLED,
             "changed" => CHANGED,
             "multiple" => MANY,
+            "omp_no_oauth" => NO_OMP_OAUTH,
+            "omp_unverified" => OMP_UNVERIFIED,
             "claude_update" => CLAUDE_UPDATE,
+            "pi_version" => pi::VERSION,
+            "pi_profile" => pi::PRIVATE,
+            "sign_in" if self.agent == "pi" => pi::SIGN_IN,
             "sign_in" => SIGN_IN,
             "unavailable" => MISSING,
             "timeout" => TIMEOUT,
@@ -204,19 +270,39 @@ impl Row {
             _ => "Saved. Sign in or check an existing sign-in.",
         };
         let billing = match self.agent.as_str() {
+            "omp" if state == "ready" && self.fingerprint.is_some() && self.omp_chatgpt => "ChatGPT via OMP",
             "omp" => "OMP profile",
             "claude" => "Claude account",
             "freehand" | "codex" => "ChatGPT account",
+            "pi" => pi::billing(self),
             _ => "",
         };
         let mut out = json!({"id":self.id,"label":self.label,"agent":self.agent,"installed":installed,
+            "model":model, "preferred":preferred,
             "chat_allowed":chat_allowed(db, &self.agent),
             "ready":state=="ready" && self.fingerprint.is_some(),"state":state,"detail":detail,
             "billing":billing,"program_id":program_id,"checked_at":self.checked_at,"in_use":occupied,"existing":self.existing});
         if let Some(name) = &self.profile {
             out["profile"] = json!(name);
         }
-        out
+        if host_browser::supports(&self.agent) {
+            out["can_open_browser"] = json!(installed && private && !occupied
+                && host_browser::has_desktop() && host_browser::eligible(self));
+        }
+        if self.agent == "pi" {
+            out["provider"] = json!(pi::provider(self));
+            out["can_sign_in"] = json!(cfg!(unix) && !occupied && installed && private
+                && self.fingerprint.is_none() && state != "pi_version");
+            out["chat_allowed"] = json!(cfg!(unix) && out["ready"] == true && pi::valid_model(&model));
+            if state == "ready" {
+                out["detail"] = json!(if model.is_empty() {
+                    "Choose a model to use Pi Chat. Pi verifies the profile, not the signed-in person."
+                } else {
+                    "Pi verifies the profile, not the signed-in person. Chat only, without tools."
+                });
+            }
+        }
+        Ok(out)
     }
     fn command(&self, db: &EvaDb, bin: &Path) -> Result<Command> {
         let mut cmd = Command::new(bin);
@@ -240,16 +326,18 @@ impl Row {
     }
 }
 const SELECT: &str =
-    "SELECT id,label,agent,profile,fingerprint,state,checked_at,existing FROM agent_profiles";
+    "SELECT id,label,agent,profile,fingerprint,state,checked_at,existing,omp_chatgpt,pi_provider FROM agent_profiles";
 fn conn(db: &EvaDb) -> Result<Connection> {
     db.open_conn().map_err(|_| STORAGE)
 }
 fn lookup(db: &EvaDb, id: &str) -> Result<Row> {
+    lookup_in(&conn(db)?, id)
+}
+fn lookup_in(c: &Connection, id: &str) -> Result<Row> {
     if !native::valid_id(id) {
         return Err(INVALID);
     }
-    conn(db)?
-        .query_row(&format!("{SELECT} WHERE id=?1"), [id], Row::read)
+    c.query_row(&format!("{SELECT} WHERE id=?1"), [id], Row::read)
         .optional()
         .map_err(|_| STORAGE)?
         .filter(Row::valid)
@@ -258,11 +346,18 @@ fn lookup(db: &EvaDb, id: &str) -> Result<Row> {
 pub(crate) fn chat_allowed(db: &EvaDb, agent: &str) -> bool {
     match agent {
         "codex" | "omp" | "claude" => true,
+        "pi" => cfg!(unix),
         "freehand" => {
             !cfg!(windows) && eva_worklevel::current_level(&db.data_dir()) == WorkLevel::Turbo
         }
         _ => false,
     }
+}
+
+fn can_prefer(db: &EvaDb, c: &Connection, row: &Row) -> Result<bool> {
+    Ok(row.state == "ready" && row.fingerprint.is_some() && chat_allowed(db, &row.agent)
+        && (row.agent != "pi" || (pi::profile(db, row).is_ok()
+            && pi::valid_model(&choice(c, &row.id)?.0))))
 }
 
 fn choice(c: &Connection, id: &str) -> Result<(String, bool)> {
@@ -280,11 +375,7 @@ pub(crate) fn list(cfg: &EvaConfig, db: &EvaDb, c: &Connection) -> Result<Vec<Va
     for row in rows {
         let row = row.map_err(|_| STORAGE)?;
         if row.valid() {
-            let mut view = row.public(cfg, db);
-            let (model, preferred) = choice(c, &row.id)?;
-            view["model"] = json!(model);
-            view["preferred"] = json!(preferred);
-            out.push(view);
+            out.push(row.view(cfg, db, c)?);
         }
     }
     Ok(out)
@@ -295,40 +386,88 @@ pub(crate) fn list_all(cfg: &EvaConfig, db: &EvaDb) -> Result<Vec<Value>> {
     list(cfg, db, &c)
 }
 
-pub(crate) fn set_preferred_profile(db: &EvaDb, id: Option<&str>) -> Result<()> {
+/// File detection only. Never start an agent, query its identity or open
+/// the host browser just because the owner visited Models.
+pub(crate) fn sign_in_options(cfg: &EvaConfig) -> Value {
+    let desktop = host_browser::has_desktop();
+    let mut options = serde_json::Map::new();
+    for (agent, setup) in [
+        ("codex", "https://developers.openai.com/codex/cli/"),
+        ("omp", "https://github.com/can1357/oh-my-pi"),
+        (
+            "pi",
+            "https://github.com/earendil-works/pi/tree/main/packages/coding-agent",
+        ),
+        ("claude", "https://code.claude.com/docs/en/setup"),
+        ("freehand", "https://github.com/microsoft/FreeHand"),
+    ] {
+        let installed = binary(cfg, agent, None).is_ok();
+        options.insert(
+            agent.into(),
+            json!({
+                "installed": installed,
+                "host_browser": installed && desktop && host_browser::supports(agent),
+                "setup": setup,
+            }),
+        );
+    }
+    let mut options = Value::Object(options);
+    if cfg!(unix) {
+        options["pi"]["providers"] = json!(pi::PROVIDERS);
+    }
+    options
+}
+
+/// Keep the same account identity on a paired message as in the local picker.
+/// A profile that needs attention must fail acquisition, never fall back silently.
+pub(crate) fn preferred_for(db: &EvaDb, agent: &str) -> Result<Option<String>> {
+    conn(db)?.query_row(
+        "SELECT a.id FROM agent_choices c JOIN agent_profiles a ON c.id=a.id
+         WHERE c.preferred=1 AND a.agent=?1",
+        [agent], |r| r.get(0),
+    ).optional().map_err(|_| STORAGE)
+}
+
+pub(crate) fn set_preferred_profile(db: &EvaDb, id: &str, actor: &str) -> Result<()> {
     let mut c = conn(db)?;
-    let tx = c.transaction().map_err(|_| STORAGE)?;
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| STORAGE)?;
+    let row = lookup_in(&tx, id)?;
+    if !can_prefer(db, &tx, &row)? {
+        return Err(MISSING);
+    }
+    crate::local::clear_shared_default(&tx, Some(&row.agent), actor).map_err(|_| STORAGE)?;
     tx.execute("UPDATE agent_choices SET preferred=0 WHERE preferred=1", [])
         .map_err(|_| STORAGE)?;
-    if let Some(target_id) = id {
-        let row = lookup(db, target_id)?;
-        if row.state != "ready" || !chat_allowed(db, &row.agent) {
-            return Err(MISSING);
-        }
-        tx.execute(
-            "INSERT INTO agent_choices(id,preferred) SELECT id,1 FROM agent_profiles WHERE id=?1
-             ON CONFLICT(id) DO UPDATE SET preferred=1",
-            params![target_id],
-        )
-        .map_err(|_| STORAGE)?;
-    }
-    tx.commit().map_err(|_| STORAGE)?;
-    Ok(())
+    tx.execute(
+        "INSERT INTO agent_choices(id,preferred) VALUES(?1,1)
+         ON CONFLICT(id) DO UPDATE SET preferred=1",
+        [id],
+    )
+    .map_err(|_| STORAGE)?;
+    tx.commit().map_err(|_| STORAGE)
 }
 
 #[cfg(test)]
 fn add(db: &EvaDb, agent: String, label: String, profile: Option<String>) -> Result<Row> {
     register(db, agent, label, profile, false)
 }
-fn register(
+#[cfg(test)]
+fn register(db: &EvaDb, agent: String, label: String, profile: Option<String>, existing: bool) -> Result<Row> {
+    register_provider(db, agent, label, profile, existing, None)
+}
+fn register_provider(
     db: &EvaDb,
     agent: String,
     label: String,
     profile: Option<String>,
     existing: bool,
+    provider: Option<String>,
 ) -> Result<Row> {
     let id = format!("vp_{}", Uuid::new_v4().simple());
     if !native::valid_label(&label)
+        || provider.as_deref().is_some_and(|p| agent != "pi" || !pi::PROVIDERS.contains(&p))
         || profile
             .as_deref()
             .is_some_and(|p| !native::valid_profile(p))
@@ -352,6 +491,7 @@ fn register(
     let tx = c
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| STORAGE)?;
+    let mut name_taken = false;
     {
         let mut query = tx
             .prepare("SELECT label,profile FROM agent_profiles")
@@ -364,9 +504,10 @@ fn register(
         let folded = label.to_lowercase();
         for r in rows {
             let (name, p) = r.map_err(|_| STORAGE)?;
-            if name.to_lowercase() == folded || (profile.is_some() && p == profile) {
-                return Err(DUPLICATE);
+            if profile.is_some() && p == profile {
+                return Err(ALREADY_LINKED);
             }
+            name_taken |= name.to_lowercase() == folded;
         }
     }
     if existing
@@ -379,11 +520,16 @@ fn register(
             )
             .map_err(|_| STORAGE)?
     {
-        return Err(DUPLICATE);
+        return Err(ALREADY_LINKED);
+    }
+    // Renaming alone cannot fix an existing link. Check that first even
+    // when the same display name was also submitted from another tab.
+    if name_taken {
+        return Err(NAME_TAKEN);
     }
     tx.execute(
-        "INSERT INTO agent_profiles(id,label,agent,profile,existing) VALUES(?,?,?,?,?)",
-        params![id, label, agent, profile, existing],
+        "INSERT INTO agent_profiles(id,label,agent,profile,existing,pi_provider) VALUES(?,?,?,?,?,?)",
+        params![id, label, agent, profile, existing, provider],
     )
     .map_err(|_| STORAGE)?;
     native::profile_dir(&db.data_dir(), &id, true)?;
@@ -425,12 +571,16 @@ impl Identity {
         h.finalize().to_vec()
     }
 }
-fn state(db: &EvaDb, row: &Row, name: &str, fingerprint: Option<&[u8]>) -> Result<Row> {
+fn state(db: &EvaDb, row: &Row, name: &str, verified: Option<(&[u8], &str)>) -> Result<Row> {
+    // Keep an allowlisted display flag only. Never expose an arbitrary provider
+    // string, organization or login name from the installed tool.
+    let omp_chatgpt = row.agent == "omp" && matches!(verified, Some((_, "openai-codex")));
+    let fingerprint = verified.map(|(hash, _)| hash);
     let saved = conn(db)?
         .execute(
-            "UPDATE agent_profiles SET state=?1,checked_at=?2,fingerprint=coalesce(fingerprint,?3)
+            "UPDATE agent_profiles SET state=?1,checked_at=?2,fingerprint=coalesce(fingerprint,?3),omp_chatgpt=?5
          WHERE id=?4 AND (fingerprint IS NULL OR ?3 IS NULL OR fingerprint=?3)",
-            params![name, chrono::Utc::now().to_rfc3339(), fingerprint, row.id],
+            params![name, chrono::Utc::now().to_rfc3339(), fingerprint, row.id, omp_chatgpt],
         )
         .map_err(|_| STORAGE)?;
     if saved != 1 {
@@ -446,12 +596,16 @@ fn record(db: &EvaDb, row: &Row, check: Result<Identity>) -> Result<(Row, String
                 state(db, row, "changed", None)?;
                 return Err(CHANGED);
             }
-            Ok((state(db, row, "ready", Some(&hash))?, identity.provider))
+            Ok((state(db, row, "ready", Some((&hash, &identity.provider)))?, identity.provider))
         }
         Err(e) => {
             let name = match e {
                 MANY => "multiple",
+                NO_OMP_OAUTH => "omp_no_oauth",
+                OMP_UNVERIFIED => "omp_unverified",
                 CLAUDE_UPDATE => "claude_update",
+                pi::VERSION => "pi_version",
+                pi::PRIVATE => "pi_profile",
                 TIMEOUT => "timeout",
                 NOT_INSTALLED => "missing",
                 _ => "sign_in",
@@ -467,6 +621,7 @@ pub(crate) struct Selected {
     row: Row,
     bin: PathBuf,
     provider: String,
+    pi: Option<pi::Chat>,
     _lease: Lease,
 }
 impl std::fmt::Debug for Selected {
@@ -501,9 +656,15 @@ impl Selected {
     pub(crate) fn omp_provider(&self) -> Option<&str> {
         (self.row.agent == "omp").then_some(&self.provider)
     }
+    pub(crate) fn pi_route(&self) -> Option<(&str, &str)> {
+        self.pi.as_ref().map(|p| (self.provider.as_str(), p.model.as_str()))
+    }
     pub(crate) fn bind(&self, cmd: &mut Command) -> Result<()> {
         if cmd.get_program() != self.bin.as_os_str() || cmd.get_args().next().is_some() {
             return Err(INVALID);
+        }
+        if self.row.agent == "pi" {
+            return self.pi.as_ref().ok_or(INVALID)?.bind(&self.db, &self.row, cmd);
         }
         self.row.bind(&self.db, cmd)?;
         if let Some(provider) = self.omp_provider() {
@@ -547,10 +708,16 @@ pub(crate) async fn acquire(
     }
     let bin = binary(cfg, agent, injected)?;
     let (row, provider) = record(db, &row, status::probe(db, &row, &bin).await)?;
+    let pi = if agent == "pi" {
+        Some(pi::Chat::prepare(db, &row, &bin).await?)
+    } else {
+        None
+    };
     Ok(Arc::new(Selected {
         db: db.clone(),
         row,
         provider,
+        pi,
         bin,
         _lease: lease,
     }))
@@ -579,6 +746,7 @@ enum Request {
         agent: String,
         label: String,
         profile: Option<String>,
+        provider: Option<String>,
         #[serde(default)]
         existing: bool,
     },
@@ -601,9 +769,12 @@ enum Request {
 }
 
 async fn profile_models(cfg: &EvaConfig, db: &EvaDb, row: &Row) -> Result<Vec<String>> {
-    if row.agent != "codex" || row.state != "ready" { return Err(MISSING); }
-    let bin = binary(cfg, "codex", None)?;
+    if !matches!(row.agent.as_str(), "codex" | "pi") || row.state != "ready" { return Err(MISSING); }
+    let bin = binary(cfg, &row.agent, None)?;
     record(db, row, status::probe(db, row, &bin).await)?;
+    if row.agent == "pi" {
+        return pi::models(db, row, &bin).await;
+    }
     codex::models(row.command(db, &bin)?).await
 }
 
@@ -612,19 +783,14 @@ async fn change(accounts: Arc<Accounts>, owner: String, action: Request) -> Resu
     let cfg = &accounts.cfg;
     let profile = match action {
         Request::Prefer { id, enabled } => {
-            let row = lookup(db, &id)?;
-            if enabled && (row.state != "ready" || !chat_allowed(db, &row.agent)) {
-                return Err(MISSING);
-            }
-            let mut c = conn(db)?;
-            let tx = c.transaction().map_err(|_| STORAGE)?;
             if enabled {
-                tx.execute("UPDATE agent_choices SET preferred=0 WHERE preferred=1", []).map_err(|_| STORAGE)?;
+                set_preferred_profile(db, &id, &owner)?;
+            } else {
+                lookup(db, &id)?;
+                conn(db)?.execute("UPDATE agent_choices SET preferred=0 WHERE id=?1", [&id])
+                    .map_err(|_| STORAGE)?;
             }
-            tx.execute("INSERT INTO agent_choices(id,preferred) SELECT id,?2 FROM agent_profiles WHERE id=?1
-                ON CONFLICT(id) DO UPDATE SET preferred=excluded.preferred", params![id,enabled]).map_err(|_| STORAGE)?;
-            tx.commit().map_err(|_| STORAGE)?;
-            row
+            lookup(db, &id)?
         }
         Request::Models { id } => {
             let _lease = Lease::claim(db, &id, true)?;
@@ -635,8 +801,12 @@ async fn change(accounts: Arc<Accounts>, owner: String, action: Request) -> Resu
         Request::SetModel { id, model } => {
             let _lease = Lease::claim(db, &id, true)?;
             let row = lookup(db, &id)?;
-            if row.agent != "codex" || (!model.is_empty() &&
-                (!codex::valid_model(&model) || !profile_models(cfg, db, &row).await?.contains(&model))) {
+            let valid = match row.agent.as_str() {
+                "pi" => pi::valid_model(&model),
+                "codex" => model.is_empty() || codex::valid_model(&model),
+                _ => false,
+            };
+            if !valid || (!model.is_empty() && !profile_models(cfg, db, &row).await?.contains(&model)) {
                 return Err(INVALID);
             }
             conn(db)?.execute("INSERT INTO agent_choices(id,model) VALUES(?1,?2)
@@ -647,8 +817,9 @@ async fn change(accounts: Arc<Accounts>, owner: String, action: Request) -> Resu
             agent,
             label,
             profile,
+            provider,
             existing,
-        } => register(db, agent, label, profile, existing)?,
+        } => register_provider(db, agent, label, profile, existing, provider)?,
         Request::Check { id } => {
             let _lease = Lease::claim(db, &id, true)?;
             let row = lookup(db, &id)?;
@@ -685,7 +856,7 @@ async fn change(accounts: Arc<Accounts>, owner: String, action: Request) -> Resu
             return codex::progress(&accounts, &owner, &request_id, true)
         }
     };
-    Ok(json!({"profile":profile.public(cfg,db)}))
+    Ok(json!({"profile":profile.public(cfg,db)?}))
 }
 
 pub(crate) async fn act(
@@ -714,13 +885,18 @@ pub(crate) async fn act(
                 Ok(v) => Json(v).into_response(),
                 Err(error) => {
                     let status = match error {
-                        BUSY | DUPLICATE | CHANGED | MISSING => StatusCode::CONFLICT,
+                        BUSY | NAME_TAKEN | ALREADY_LINKED | CHANGED | MISSING => StatusCode::CONFLICT,
                         EXPIRED => StatusCode::GONE,
                         STORAGE => StatusCode::SERVICE_UNAVAILABLE,
                         TIMEOUT => StatusCode::GATEWAY_TIMEOUT,
                         _ => StatusCode::BAD_REQUEST,
                     };
-                    (status, Json(json!({"error":error,"code":"agent_profile"}))).into_response()
+                    let code = match error {
+                        NAME_TAKEN => "agent_profile_name_taken",
+                        ALREADY_LINKED => "agent_profile_already_linked",
+                        _ => "agent_profile",
+                    };
+                    (status, Json(json!({"error":error,"code":code}))).into_response()
                 }
             }
         }

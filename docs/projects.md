@@ -2,9 +2,11 @@
 
 A project is a folder on the computer Eva runs on. Chats can belong to a project: a chat in a project works in that folder, and the chat history is grouped by project.
 
-Projects are optional. Chats without a project keep working the way they always did, and they show under **No project**.
+Projects are optional. Chats without a project appear above **Projects** in the sidebar.
 
 ## Adding a project
+
+To start from an empty folder in the web interface, choose **First steps → Choose folder**. Browse to the parent folder, select **New folder** and enter one name. **Create project** creates that child folder on the Eva host. Choose an existing folder directly to add it instead. Creating a folder never replaces an existing item. [Folder memory](web.md#folder-memory) can be enabled separately.
 
 You can add a project in three places.
 
@@ -87,7 +89,7 @@ eva project sandbox web-app off
 ## Switching off and removing
 
 - **Switch off** keeps the project and its chats but folds them away under **Switched off (n)** at the bottom of the history. The web interface does not offer it for new chats, but a chat can still be moved into it. **Switch on** brings it back. While it is switched off, runs do not start in its folder.
-- **Remove** forgets the project. **The folder is never touched**, and its chats are kept; they show under **No project**.
+- **Remove** forgets the project. **The folder is never touched**, and its chats are kept; they appear with your regular chats.
 
 In the web interface, use the **⋯** button next to a project's name. On the command line:
 
@@ -103,7 +105,7 @@ A project can be named by its name (any letter case) or its id (`p_…`).
 ## Chat history in the web interface
 
 - One group per project, with its name, its folder (shortened in the middle when long), and how many chats it has. Groups fold and unfold; the browser remembers which ones you folded.
-- **No project** holds chats that belong to no project.
+- A starred chat appears once under **Pinned**. Regular chats come next. Unpinned project chats appear under **Projects**.
 - Groups are ordered by their newest chat. Projects never used come after.
 - **Switched off (n)** is folded at the bottom.
 - The **+** button next to a project starts a new chat in it. **New chat** starts in the project you are looking at; the line above the empty chat lets you pick another project or none.

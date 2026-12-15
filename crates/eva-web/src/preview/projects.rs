@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
-use super::{write_json, PreviewScenario};
+use super::{threads, write_json, PreviewScenario, PreviewState};
 
 /// One preview project, shaped like the daemon's `Project`.
 #[derive(Clone, Debug)]
@@ -20,6 +20,44 @@ pub(crate) struct PreviewProject {
 }
 
 impl PreviewProject {
+    fn update(&mut self, body: &[u8]) -> Result<(), threads::Reply> {
+        let input = body_json(body);
+        if !input.is_object() {
+            return Err(threads::bad("Send a JSON object."));
+        }
+        let name = match &input["name"] {
+            Value::Null => None,
+            Value::String(raw) => Some(threads::clean_name(raw).ok_or_else(|| {
+                ("400 Bad Request", json!({"code":"empty_name","error":"A project needs a name."}))
+            })?),
+            _ => return Err(threads::bad("The name must be text.")),
+        };
+        let flag = |key: &str| match &input[key] {
+            Value::Null => Ok(None),
+            Value::Bool(value) => Ok(Some(*value)),
+            _ => Err(threads::bad(&format!("{key} must be true or false."))),
+        };
+        let shown = flag("shown")?;
+        let sandbox = flag("sandbox_enabled")?;
+        if name.is_none() && shown.is_none() && sandbox.is_none() {
+            return Err(threads::bad("Send a new name, shown true or false, or sandbox_enabled true or false."));
+        }
+        if let Some(name) = name {
+            self.name = name;
+        }
+        self.shown = shown.unwrap_or(self.shown);
+        self.sandbox_enabled = sandbox.unwrap_or(self.sandbox_enabled);
+        Ok(())
+    }
+
+    fn summary(&self, chats: &PreviewState) -> Value {
+        let rows = chats.threads.iter().filter(|t| t["project_id"] == self.id);
+        let mut out = self.to_json();
+        out["chats"] = json!(rows.clone().count());
+        out["last_chat_at"] = json!(rows.filter_map(|t| t["updated_at"].as_str()).max());
+        out
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "id": self.id,
@@ -123,13 +161,14 @@ fn body_json(body: &[u8]) -> Value {
 }
 
 /// Answers project and folder routes. Returns `Ok(true)` when the request was handled.
-pub(crate) fn handle(
+pub(super) fn handle(
     stream: &mut TcpStream,
     method: &str,
     path: &str,
     query: &str,
     body: &[u8],
     state: &Mutex<ProjectsPreview>,
+    chats: &Mutex<PreviewState>,
 ) -> io::Result<bool> {
     let is_get = method == "GET" || method == "HEAD";
     let head_only = method == "HEAD";
@@ -141,7 +180,7 @@ pub(crate) fn handle(
             .to_string();
         let raw = super::query_param(query, "path").unwrap_or_default();
         if !machine.is_empty() && !machine.eq_ignore_ascii_case("local") {
-            let known_machine = matches!(machine.as_str(), "gpu-box" | "build-box" | "fedora" | "remote");
+            let known_machine = matches!(machine.as_str(), "gpu-box" | "build-box" | "build-node" | "remote");
             if !known_machine {
                 write_json(
                     stream,
@@ -158,11 +197,11 @@ pub(crate) fn handle(
                 "200 OK",
                 &json!({
                     "path": cur,
-                    "parent": Value::Null,
-                    "folders": [
-                        { "name": "tagd-new", "path": "/home/remote/tagd-new", "is_repo": true, "is_project": false },
+                    "parent": (cur != "/home/remote").then_some("/home/remote"),
+                    "folders": if cur == "/home/remote" { json!([
+                        { "name": "sample-workspace", "path": "/home/remote/sample-workspace", "is_repo": true, "is_project": machine == "gpu-box" },
                         { "name": "factories", "path": "/home/remote/factories", "is_repo": false, "is_project": false }
-                    ],
+                    ]) } else { json!([]) },
                     "truncated": false,
                     "machine": machine
                 }),
@@ -205,18 +244,47 @@ pub(crate) fn handle(
     if path == "/api/local/projects" {
         if is_get {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
-            let list: Vec<Value> = st.projects.iter().map(PreviewProject::to_json).collect();
+            let mut list: Vec<Value> = {
+                let app = chats.lock().unwrap_or_else(|e| e.into_inner());
+                st.projects.iter().map(|p| p.summary(&app)).collect()
+            };
             let suggestions: Vec<Value> = if st.projects.iter().any(|p| p.folder == "/home/user/dev/api-service") {
                 Vec::new()
             } else {
                 vec![json!({ "folder": "/home/user/dev/api-service", "name": "api-service" })]
             };
+            drop(st);
+            // Same order as the daemon, including the project a chat just moved into.
+            list.sort_by_key(|p| (
+                p["shown"] != true,
+                std::cmp::Reverse(p["last_chat_at"].as_str().map(str::to_owned)),
+                p["name"].as_str().unwrap_or("").to_lowercase(),
+                p["id"].as_str().unwrap_or("").to_owned(),
+            ));
             write_json(stream, "200 OK", &json!({ "projects": list, "suggestions": suggestions }), head_only)?;
             return Ok(true);
         }
         if method == "POST" {
             let input = body_json(body);
             let folder = input["folder"].as_str().unwrap_or("").trim().trim_end_matches('/').to_string();
+            // A remote selection can have the same path as a local sample folder.
+            let invalid = if !input.is_object() {
+                Some(threads::bad("Send a JSON object."))
+            } else if (!input["machine"].is_null() && input["machine"] != "local")
+                || folder.split_once(':').is_some_and(|(host, path)| !host.is_empty() && !host.contains('/') && path.starts_with('/'))
+            {
+                Some(("400 Bad Request", json!({"code":"paired_folder","error":"Open Eva on the paired computer to add its project."})))
+            } else if !input["sandbox_enabled"].is_null() && !input["sandbox_enabled"].is_boolean() {
+                Some(threads::bad("sandbox_enabled must be true or false."))
+            } else if input.get("create_child").is_some_and(|name| !name.is_string()) {
+                Some(threads::bad("Enter a new folder name."))
+            } else {
+                None
+            };
+            if let Some((status, error)) = invalid {
+                write_json(stream, status, &error, false)?;
+                return Ok(true);
+            }
             if folder.is_empty() {
                 write_json(
                     stream,
@@ -235,9 +303,24 @@ pub(crate) fn handle(
                 )?;
                 return Ok(true);
             }
+            let folder = if let Some(child) = input["create_child"].as_str() {
+                let child = child.trim();
+                if child.is_empty() || child.starts_with('.') || child.contains(['/', '\\', ':']) {
+                    write_json(stream, "400 Bad Request",
+                        &json!({"error":"Choose a single folder name.", "code":"invalid", "field":"create_child"}), false)?;
+                    return Ok(true);
+                }
+                let dest = format!("{folder}/{child}");
+                if folder_children(&dest).is_some() {
+                    write_json(stream, "409 Conflict",
+                        &json!({"error":"A folder already exists there.", "code":"exists", "field":"create_child"}), false)?;
+                    return Ok(true);
+                }
+                dest
+            } else { folder };
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = st.projects.iter().find(|p| p.folder == folder) {
-                let existing = existing.to_json();
+                let existing = existing.summary(&chats.lock().unwrap_or_else(|e| e.into_inner()));
                 let name = existing["name"].as_str().unwrap_or("").to_string();
                 write_json(
                     stream,
@@ -251,12 +334,9 @@ pub(crate) fn handle(
                 )?;
                 return Ok(true);
             }
-            let name = input["name"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| folder.rsplit('/').next().unwrap_or("project").to_string());
+            let name = input["name"].as_str().and_then(threads::clean_name)
+                .or_else(|| folder.rsplit('/').next().and_then(threads::clean_name))
+                .unwrap_or_else(|| "project".into());
             let id = format!("p_new{}", st.next_id);
             st.next_id += 1;
             let project = PreviewProject {
@@ -288,49 +368,35 @@ pub(crate) fn handle(
             return Ok(true);
         };
         if method == "PATCH" {
-            let input = body_json(body);
-            let mut changed = false;
-            if let Some(name) = input["name"].as_str() {
-                let name = name.trim();
-                if name.is_empty() {
-                    write_json(
-                        stream,
-                        "400 Bad Request",
-                        &json!({ "error": "A project needs a name.", "code": "bad_request", "field": "name" }),
-                        false,
-                    )?;
-                    return Ok(true);
-                }
-                st.projects[idx].name = name.to_string();
-                changed = true;
-            }
-            if let Some(shown) = input["shown"].as_bool() {
-                st.projects[idx].shown = shown;
-                changed = true;
-            }
-            if let Some(sandbox) = input["sandbox_enabled"].as_bool() {
-                st.projects[idx].sandbox_enabled = sandbox;
-                changed = true;
-            }
-            if !changed {
-                write_json(
-                    stream,
-                    "400 Bad Request",
-                    &json!({ "error": "Nothing to change.", "code": "bad_request" }),
-                    false,
-                )?;
+            if let Err((status, error)) = st.projects[idx].update(body) {
+                drop(st);
+                write_json(stream, status, &error, false)?;
                 return Ok(true);
             }
-            write_json(stream, "200 OK", &json!({ "project": st.projects[idx].to_json() }), false)?;
+            let project = st.projects[idx].summary(&chats.lock().unwrap_or_else(|e| e.into_inner()));
+            drop(st);
+            write_json(stream, "200 OK", &json!({ "project": project }), false)?;
             return Ok(true);
         }
         if method == "DELETE" {
-            st.projects.remove(idx);
-            write_json(stream, "200 OK", &json!({ "removed": true, "chats_kept": 0 }), false)?;
+            let (status, reply) = {
+                let mut app = chats.lock().unwrap_or_else(|e| e.into_inner());
+                match threads::detach_project(&mut app, id) {
+                    Ok(count) => {
+                        st.projects.remove(idx);
+                        ("200 OK", json!({ "removed": true, "chats_kept": count }))
+                    }
+                    Err(error) => error,
+                }
+            };
+            drop(st);
+            write_json(stream, status, &reply, false)?;
             return Ok(true);
         }
         if is_get {
-            write_json(stream, "200 OK", &json!({ "project": st.projects[idx].to_json() }), head_only)?;
+            let project = st.projects[idx].summary(&chats.lock().unwrap_or_else(|e| e.into_inner()));
+            drop(st);
+            write_json(stream, "200 OK", &json!({ "project": project }), head_only)?;
             return Ok(true);
         }
     }

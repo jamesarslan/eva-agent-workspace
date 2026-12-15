@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -870,20 +871,87 @@ fn default_probe_vault<E: HostEnv + ?Sized>(env: &E) -> VaultInfo {
     }
 }
 
+/// OMP and Pi must resolve consistently in Doctor, Models, Chat and Work.
+/// The caller supplies the launch environment. Never inspect a project folder
+/// through a relative or empty PATH entry, or silently replace a pinned choice.
+pub struct AgentSearch<'a> {
+    pub windows: bool,
+    pub requested: Option<&'a str>,
+    pub path: Option<&'a OsStr>,
+    pub home: Option<&'a Path>,
+}
+
+impl AgentSearch<'_> {
+    /// Resolve an executable by metadata only, without invoking it.
+    pub fn resolve(&self, name: &str) -> Option<PathBuf> {
+        self.find(name, &RealEnv)
+    }
+
+    fn find<E: HostEnv + ?Sized>(&self, name: &str, host: &E) -> Option<PathBuf> {
+        if !matches!(name, "omp" | "pi") {
+            return None;
+        }
+        let runnable = |p: &Path| {
+            if cfg!(unix) && !self.windows {
+                host.file_mode(p).is_some_and(|mode| mode & 0o111 != 0)
+            } else {
+                host.is_file(p)
+            }
+        };
+        if let Some(value) = self.requested.map(str::trim).filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(value);
+            return (path.is_absolute() && runnable(&path)).then_some(path);
+        }
+        let mut dirs: Vec<_> = self.path.into_iter().flat_map(env::split_paths)
+            .filter(|p| p.is_absolute()).collect();
+        if let Some(home) = self.home.filter(|p| p.is_absolute()) {
+            dirs.extend([".local/bin", ".cargo/bin", ".pi/agent/bin", ".bun/bin"]
+                .map(|dir| home.join(dir)));
+        }
+        // Prefer a standalone program to a Windows npm script, including
+        // when only the script is on PATH. Shared models check .exe again.
+        let extensions: &[&str] = if self.windows { &[".exe", ".cmd", ".bat", ""] } else { &[""] };
+        for ext in extensions {
+            let file = format!("{name}{ext}");
+            if let Some(path) = dirs.iter().map(|dir| dir.join(&file)).find(|p| runnable(p)) {
+                return Some(path);
+            }
+        }
+        None
+    }
+}
+
 fn default_agent_inventory<E: HostEnv + ?Sized>(env: &E) -> Vec<AgentEntry> {
     DEFAULT_AGENTS
         .iter()
         .map(|&(name, bin)| {
-            if let Some(path) = env.which(bin) {
-                let (_, text) = env.run(&[&path, "--version"], Duration::from_secs(5));
-                let version = first_line(&text).to_string();
+            let shell = env.which(bin);
+            let found = if matches!(bin, "omp" | "pi") {
+                AgentSearch {
+                    windows: env.os() == Os::Windows,
+                    requested: env.env_var(&format!("WB_{}_BIN", bin.to_ascii_uppercase())).as_deref(),
+                    path: env.env_var("PATH").as_deref().map(OsStr::new),
+                    home: env.home_dir().as_deref(),
+                }.find(bin, env).map(|p| p.to_string_lossy().into_owned())
+            } else {
+                shell.clone()
+            };
+            if let Some(path) = found {
+                // Preserve existing PATH probes. Do not start newly detected
+                // home-folder programs as a side effect of a health check.
+                let on_path = shell.as_deref() == Some(path.as_str());
+                let version = if on_path {
+                    first_line(&env.run(&[&path, "--version"], Duration::from_secs(5)).1).to_string()
+                } else {
+                    String::new()
+                };
                 AgentEntry {
                     name: name.to_string(),
                     installed: true,
                     path,
-                    on_path: true,
+                    on_path,
                     version,
-                    hint: String::new(),
+                    hint: if on_path { String::new() } else { "Eva can use this file without changing PATH.".into() },
                 }
             } else {
                 AgentEntry {

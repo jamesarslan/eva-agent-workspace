@@ -4,6 +4,7 @@
 pub mod check;
 pub mod load;
 pub mod needs;
+pub mod personal;
 pub mod render;
 pub mod types;
 
@@ -13,7 +14,7 @@ pub use load::{
     load_templates_with_warnings, user_templates_dir,
 };
 pub use needs::{evaluate_needs, next_command, EnvironmentCheck};
-pub use render::{extract_placeholders, fill_template};
+pub use render::{extract_placeholders, fill_preview, fill_template};
 pub use types::{
     CheckIssue, CheckResult, FilledTemplate, LoadWarning, LoadedTemplate, NeedKind, NeedStatus,
     Template, TemplateAction, TemplateBlank, TemplateError, TemplateKind, TemplateLevel,

@@ -33,6 +33,10 @@ use crate::remote_machines::{
     parse_machine_selection, MachineSelection, RemoteMachineClient, RemoteWarning,
     SshRemoteMachineClient,
 };
+
+mod batch;
+pub(crate) use batch::Batches;
+
 /// Default lifetime of a one-time creation confirmation id (5 minutes).
 pub const DEFAULT_CONFIRM_TTL_SECS: u64 = 300;
 
@@ -53,6 +57,7 @@ struct PendingFactory {
 #[derive(Clone)]
 pub struct FactoriesState {
     cfg: Arc<EvaConfig>,
+    db: Option<crate::db::EvaDb>,
     eva_home: Option<PathBuf>,
     host: Arc<dyn FactoryHost + Send + Sync>,
     remote: Arc<dyn RemoteMachineClient>,
@@ -60,12 +65,14 @@ pub struct FactoriesState {
     pending_ttl: Duration,
     pending: Arc<Mutex<HashMap<String, PendingFactory>>>,
     wb_help_cache: WbHelpCache,
+    batches: batch::Batches,
 }
 
 impl FactoriesState {
-    pub fn new(cfg: Arc<EvaConfig>) -> Self {
+    pub fn new(cfg: Arc<EvaConfig>, db: Option<crate::db::EvaDb>) -> Self {
         Self {
             cfg,
+            db,
             eva_home: None,
             host: Arc::new(RealFactoryHost),
             remote: Arc::new(SshRemoteMachineClient),
@@ -73,6 +80,7 @@ impl FactoriesState {
             pending_ttl: Duration::from_secs(DEFAULT_CONFIRM_TTL_SECS),
             pending: Arc::new(Mutex::new(HashMap::new())),
             wb_help_cache: Arc::new(Mutex::new(None)),
+            batches: batch::Batches::default(),
         }
     }
 
@@ -86,6 +94,7 @@ impl FactoriesState {
     ) -> Self {
         Self {
             cfg,
+            db: None,
             eva_home: Some(eva_home),
             host,
             remote: Arc::new(SshRemoteMachineClient),
@@ -93,6 +102,7 @@ impl FactoriesState {
             pending_ttl,
             pending: Arc::new(Mutex::new(HashMap::new())),
             wb_help_cache: Arc::new(Mutex::new(None)),
+            batches: batch::Batches::default(),
         }
     }
 
@@ -146,8 +156,12 @@ fn cached_wb_capabilities(
 }
 
 /// Mount `/api/local/look` and `/api/local/factories*` using the real host.
-pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>) -> Router<S> {
-    routes_with_state(FactoriesState::new(cfg))
+pub fn routes<S: Clone + Send + Sync + 'static>(
+    cfg: Arc<EvaConfig>,
+    db: crate::db::EvaDb,
+    batches: Batches,
+) -> Router<S> {
+    routes_with_state(FactoriesState { batches, ..FactoriesState::new(cfg, Some(db)) })
 }
 
 /// Mount `/api/local/look` and `/api/local/factories*` with explicit [`FactoriesState`].
@@ -169,6 +183,7 @@ pub fn routes_with_state<S: Clone + Send + Sync + 'static>(state: FactoriesState
             put(api_set_level).post(api_set_level),
         )
         .route("/api/local/factories/{name}/run", post(api_run_factory))
+        .route("/api/local/factories/{name}/batch", get(batch::read).post(batch::change))
         .with_state(state)
 }
 
@@ -259,6 +274,10 @@ struct ImportFactoryRequest {
 struct FactoryListItem {
     name: String,
     folder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch_supported: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<serde_json::Value>,
     level: FactoryLevel,
     /// The level the factory really runs at on this computer (never above the safety level).
     #[serde(default)]
@@ -464,7 +483,10 @@ async fn api_look(
         Err(e) => return err(StatusCode::BAD_REQUEST, "invalid_folder", e.to_string()),
     };
     match tokio::task::spawn_blocking(move || eva_lookaround::look(&folder)).await {
-        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Ok(mut report)) => {
+            remove_status_checks(&mut report.proposed_check);
+            Json(report).into_response()
+        }
         Ok(Err(e)) => err(StatusCode::BAD_REQUEST, "look_failed", e.to_string()),
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -493,12 +515,100 @@ fn sanitize_suggested_factory_name(raw: &str) -> String {
     }
 }
 
+// A successful status listing says nothing about whether the project works.
+fn status_only(command: &str) -> bool {
+    command.split("&&").all(|part| {
+        let mut words = part.split_whitespace();
+        words.next() == Some("git")
+            && words.next() == Some("status")
+            && words.all(|arg| !arg.contains([';', '|', '&']))
+    })
+}
+
+fn remove_status_checks(proposal: &mut eva_lookaround::ProposedCheck) {
+    proposal.commands.retain(|cmd| !status_only(cmd));
+    if proposal.commands.is_empty() {
+        proposal.reason =
+            "No project check found. Enter a test, lint or build command before saving.".into();
+        proposal.evidence.clear();
+    }
+}
+
+// Use the bounded walk's manifest prefix. Only fixed script names can enter a
+// command, never the script body, arbitrary keys or the user's purpose text.
+fn optional_node_checks(
+    files: &eva_lookaround::walk::WalkResult,
+    tools: &[eva_lookaround::BuildTool],
+    baseline: &[String],
+) -> Vec<String> {
+    let Some(manager) = tools.iter().find(|t| {
+        matches!(t.name.as_str(), "npm" | "yarn" | "pnpm" | "bun")
+            && t.evidence.iter().any(|e| e == "package.json")
+    }) else {
+        return Vec::new();
+    };
+    let Some(manifest) = files
+        .file_heads
+        .get("package.json")
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+    else {
+        return Vec::new();
+    };
+    [
+        "test:unit",
+        "test:browser",
+        "test:e2e",
+        "test:integration",
+        "typecheck",
+        "lint",
+    ]
+    .into_iter()
+    .filter(|key| {
+        manifest["scripts"][*key]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+    })
+    .map(|key| format!("{} run {key}", manager.name))
+    .filter(|cmd| !baseline.contains(cmd))
+    .collect()
+}
+
+fn validate_planner(st: &FactoriesState, planner: Option<&str>) -> Result<(), Response> {
+    if planner.is_some_and(|id| crate::agent_profiles::chat_only_or_missing(st.db.as_ref(), id)) {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid_planner_model",
+            "Choose a model available outside Chat or clear the preference."));
+    }
+    Ok(())
+}
+
+// A recipe or task can be written to disk and shown again after restart.
+// Neither a credential nor a temporary chat lock belongs in that record.
+fn validate_saved_text<'a>(
+    st: &FactoriesState,
+    fields: impl IntoIterator<Item = &'a String>,
+) -> Result<(), Response> {
+    if fields.into_iter().any(|text| match &st.db {
+        Some(db) => db.secrets_vault.unsafe_for_memory(text),
+        None => text.contains(":L$$") || !crate::evidence_gate::find_secret_spans(text).is_empty(),
+    }) {
+        return Err(err(StatusCode::BAD_REQUEST, "private_text",
+            "Remove credentials and protected placeholders before continuing. Use Models or Plugins to sign in."));
+    }
+    Ok(())
+}
+
 async fn api_plan_factory(
     State(st): State<FactoriesState>,
     headers: HeaderMap,
     Json(req): Json<PlanFactoryRequest>,
 ) -> Response {
     if let Err(e) = owner(&st.cfg, &headers) {
+        return e;
+    }
+    if let Err(e) = validate_saved_text(&st, req.purpose.iter().chain(&req.planner_model)) {
+        return e;
+    }
+    if let Err(e) = validate_planner(&st, req.planner_model.as_deref()) {
         return e;
     }
     let folder = match eva_local::validate_existing_folder(&req.folder) {
@@ -519,76 +629,74 @@ async fn api_plan_factory(
         .map(str::to_string);
 
     match tokio::task::spawn_blocking(move || {
-        let look = eva_lookaround::look(&folder)?;
-        let dir_name = folder
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("factory");
-        let suggested_name = sanitize_suggested_factory_name(dir_name);
-
-        let mut suggested_checks = look.proposed_check.commands.clone();
-        if suggested_checks.is_empty() {
-            for bt in &look.build_tools {
-                if let Some(t) = &bt.test {
-                    if !suggested_checks.contains(&t.command) {
-                        suggested_checks.push(t.command.clone());
-                    }
-                }
-                if let Some(l) = &bt.lint {
-                    if !suggested_checks.contains(&l.command) {
-                        suggested_checks.push(l.command.clone());
-                    }
-                }
+        // Reuse the same bounded inspection and check selection as /look,
+        // keeping the manifest prefix only long enough to find optional tests.
+        use eva_lookaround::{git, tools, walk, LookOptions, RealGitRunner};
+        let files = walk::walk_folder(&folder, &LookOptions::default())?;
+        let build_tools =
+            tools::detect_build_tools(&files.all_files, &files.special_dirs, &files.file_heads);
+        let ci = tools::extract_ci_files(&files.all_files, &files.file_heads);
+        let mut proposed = tools::propose_check(&files.all_files, &ci, &build_tools);
+        remove_status_checks(&mut proposed);
+        let optional_checks = optional_node_checks(&files, &build_tools, &proposed.commands);
+        let mut evidence = proposed.evidence;
+        if !optional_checks.is_empty() && !evidence.iter().any(|file| file == "package.json") {
+            evidence.push("package.json".to_string());
+        }
+        let suggested_checks = proposed.commands;
+        let suggested_name = sanitize_suggested_factory_name(
+            folder
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("factory"),
+        );
+        let suggested_rules_file = files.agent_rules.first().map(|r| r.path.clone());
+        let mut suggested_protected_paths =
+            default_protected_paths(&suggested_checks, suggested_rules_file.as_deref());
+        for path in &evidence {
+            if matches!(
+                path.as_str(),
+                "package.json"
+                    | "package-lock.json"
+                    | "yarn.lock"
+                    | "pnpm-lock.yaml"
+                    | "bun.lock"
+                    | "bun.lockb"
+            ) && !suggested_protected_paths.contains(path)
+            {
+                suggested_protected_paths.push(path.clone());
             }
         }
-        if suggested_checks.is_empty() {
-            suggested_checks.push("git status --short".to_string());
-        }
-
-        let suggested_rules_file = look.agent_rules.first().map(|r| r.path.clone());
-        let suggested_protected_paths =
-            default_protected_paths(&suggested_checks, suggested_rules_file.as_deref());
         let suggested_level = FactoryLevel::Guarded;
-        let suggested_worker = "auto".to_string();
-
-        let langs: Vec<String> = look.languages.iter().take(4).map(|l| l.name.clone()).collect();
-        let tools: Vec<String> = look.build_tools.iter().take(4).map(|t| t.name.clone()).collect();
-        let mut summary_parts = Vec::new();
-        if !langs.is_empty() {
-            summary_parts.push(format!("Languages: {}", langs.join(", ")));
+        let suggested_worker = "auto";
+        let mut parts = vec![format!("{} files", files.size.files)];
+        parts.extend(files.languages.iter().take(3).map(|l| l.name.clone()));
+        parts.extend(build_tools.iter().take(3).map(|t| t.name.clone()));
+        if let Some(rules) = &suggested_rules_file {
+            parts.push(rules.clone());
         }
-        if !tools.is_empty() {
-            summary_parts.push(format!("Tools: {}", tools.join(", ")));
+        if let Some(branch) = git::inspect_git(&folder, &RealGitRunner).branch {
+            parts.push(format!("Branch {branch}"));
         }
-        if let Some(rf) = &suggested_rules_file {
-            summary_parts.push(format!("Rules file: {rf}"));
+        let context_summary = parts.join(" · ");
+        let mut rationale = vec![proposed.reason];
+        if !optional_checks.is_empty() {
+            rationale.push("Other checks in package.json can be added before review.".to_string());
         }
-        if look.git.is_repo {
-            let br = look.git.branch.as_deref().unwrap_or("main");
-            summary_parts.push(format!("Git branch: {br}"));
-        }
-        let context_summary = if summary_parts.is_empty() {
-            format!("Folder {} ({} files)", folder.display(), look.size.files)
-        } else {
-            summary_parts.join(" · ")
-        };
-
-        let mut rationale = vec![
-            format!("Starts in {} mode so changes wait for review before landing.", suggested_level.display_name()),
-            format!("Protects {} sensitive or lockfile path(s) by default.", suggested_protected_paths.len()),
-        ];
-        if !look.proposed_check.reason.is_empty() {
-            rationale.push(look.proposed_check.reason.clone());
-        }
-        if let Some(p) = &purpose {
-            rationale.push(format!("Tailored checks and rules around factory purpose: \"{p}\"."));
-        }
+        rationale.push(
+            "Guarded mode pauses before edits. Review each command before allowing it to run."
+                .to_string(),
+        );
 
         Ok::<_, eva_lookaround::LookError>(json!({
             "folder": folder.display().to_string(),
             "purpose": purpose,
             "planner_model": planner_model,
             "suggested_name": suggested_name,
+            "planning_method": "folder_inspection",
+            "model_called": false,
+            "check_evidence": evidence,
+            "optional_checks": optional_checks,
             "suggested_checks": suggested_checks,
             "suggested_rules_file": suggested_rules_file,
             "suggested_level": suggested_level.as_str(),
@@ -647,6 +755,8 @@ async fn api_list_factories(
                 if let Ok((recipe, state)) = store.load(&name) {
                     let autonomous = recipe.level == FactoryLevel::Autonomous;
                     items.push(FactoryListItem {
+                        batch_supported: Some(true),
+                        batch: st.batches.summary(&recipe),
                         name: recipe.name,
                         folder: recipe.folder,
                         level: recipe.level,
@@ -684,6 +794,8 @@ async fn api_list_factories(
                         let autonomous = r.level == FactoryLevel::Autonomous;
                         // The other computer's own safety level decides there; it is not known here.
                         items.push(FactoryListItem {
+                            batch_supported: None,
+                            batch: None,
                             name: r.name,
                             folder: r.folder,
                             level: r.level,
@@ -921,6 +1033,19 @@ async fn api_prepare_factory(
     if let Err(e) = owner(&st.cfg, &headers) {
         return e;
     }
+    let fields = req.purpose.iter().chain(&req.notes).chain(&req.planner_model)
+        .chain(&req.checks).chain(req.proof.iter().flat_map(|proof| &proof.browser_urls));
+    if let Err(e) = validate_saved_text(&st, fields) {
+        return e;
+    }
+    if let Err(e) = validate_planner(&st, req.planner_model.as_deref()) {
+        return e;
+    }
+
+    if crate::agent_profiles::chat_only_or_missing(st.db.as_ref(), &req.worker) {
+        return err(StatusCode::BAD_REQUEST, "invalid_worker",
+            "Choose a worker available outside Chat.");
+    }
 
     let folder = match eva_local::validate_existing_folder(&req.folder) {
         Ok(p) => p,
@@ -929,6 +1054,14 @@ async fn api_prepare_factory(
 
     if let Err(e) = validate_factory_name(&req.name) {
         return factory_err_response(e);
+    }
+
+    if !req.checks.is_empty() && req.checks.iter().all(|cmd| status_only(cmd)) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "check_required",
+            "Git status only lists changes. Add a test, lint or build command that fails when something breaks.",
+        );
     }
 
     let level = match req.level.as_deref() {
@@ -1378,6 +1511,9 @@ async fn api_run_factory(
     if let Err(e) = owner(&st.cfg, &headers) {
         return e;
     }
+    if let Err(e) = validate_saved_text(&st, [&req.task]) {
+        return e;
+    }
 
     let eva_home = st.resolve_eva_home();
     let host = Arc::clone(&st.host);
@@ -1385,6 +1521,7 @@ async fn api_run_factory(
 
     enum RunOutcome {
         Ok(RunFactoryResponse),
+        Busy,
         NotFound(String),
         Rejected(RunError),
         BadRequest(String),
@@ -1407,6 +1544,13 @@ async fn api_run_factory(
                 Err(e) => return RunOutcome::Failed(e.0),
             }
         }
+        let _claim = if req.dry_run {
+            None
+        } else if let Some(claim) = st.batches.single(&recipe) {
+            Some(claim)
+        } else {
+            return RunOutcome::Busy;
+        };
         let help_text = match host.probe_wb_run_help(&wb_bin) {
             Ok(h) => h,
             Err(e) => return RunOutcome::Failed(e.0),
@@ -1477,6 +1621,9 @@ async fn api_run_factory(
 
     match result {
         Ok(RunOutcome::Ok(resp)) => Json(resp).into_response(),
+        Ok(RunOutcome::Busy) => err(
+            StatusCode::CONFLICT, "batch_active", "Wait for the active task list in this folder to finish.",
+        ),
         Ok(RunOutcome::NotFound(msg)) => err(StatusCode::NOT_FOUND, "not_found", msg),
         Ok(RunOutcome::Rejected(RunError::Limit(e))) => {
             err(StatusCode::TOO_MANY_REQUESTS, "limit_reached", e.0)
@@ -1515,6 +1662,9 @@ async fn api_delete_factory(
     }
     let eva_home = st.resolve_eva_home();
     let name_for_resp = name.clone();
+    if st.batches.active(&name) {
+        return err(StatusCode::CONFLICT, "batch_active", "Stop the task list and wait for its current task before removing this factory.");
+    }
     match tokio::task::spawn_blocking(move || {
         let store = FactoryStore::new(&eva_home);
         store.remove(&name)
@@ -1988,6 +2138,47 @@ mod tests {
         assert!(latest_result(&ledger).is_none());
         ledger.runs[0].id = "extra text".into();
         assert!(latest_result(&ledger).is_none());
+    }
+
+    #[tokio::test]
+    async fn private_factory_text_is_refused_before_planning_recording_or_running() {
+        let home = TempDir::new("private");
+        let mut state = FactoriesState::with_test_seams(
+            Arc::new(EvaConfig::default()), home.0.clone(),
+            Arc::new(StubHost { wb_help: String::new() }),
+            Arc::new(Instant::now), Duration::from_secs(300),
+        );
+        let db = crate::db::EvaDb::open(home.0.join("eva.db")).unwrap();
+        state.db = Some(db.clone());
+        let pending = state.pending.clone();
+        let base = spawn_app(state).await;
+        tokio::task::spawn_blocking(move || {
+            let value = ["synthetic", "private", "fixture"].join("-");
+            let input = format!("Before\n{{\"api_key\":\n\"{value}\"}}\nAfter");
+            let prepare = |cmd: &str| json!({"folder":home.0, "name":"demo", "checks":[cmd]});
+            let mut notes = prepare("cargo test");
+            notes["notes"] = json!(input);
+            for (endpoint, body) in [
+                ("plan", json!({"folder":home.0, "purpose":input})),
+                ("prepare", notes),
+                ("prepare", prepare(&format!("echo 'Authorization: Bearer {value}'"))),
+                ("demo/run", json!({"task":input,"dry_run":true})),
+                ("demo/run", json!({"task":input,"dry_run":false})),
+                ("demo/run", json!({"task":"Use $$API_KEY_ABCD1234:L$$"})),
+            ] {
+                let url = format!("{base}/api/local/factories/{endpoint}");
+                let (status, response) = http_req("POST", &url, Some(body));
+                assert_eq!(status, 400);
+                assert!(response["code"] == "private_text");
+                assert!(!response.to_string().contains(&value));
+            }
+            assert!(pending.lock().unwrap().is_empty());
+            assert_eq!(db.secrets_vault.count(), 0);
+            let url = format!("{base}/api/local/factories/prepare");
+            let mut clean = prepare("cargo test");
+            clean["purpose"] = json!("Test the fixture with api_key=$EXAMPLE_KEY");
+            assert_eq!(http_req("POST", &url, Some(clean)).0, 200);
+        }).await.unwrap();
     }
 
     #[tokio::test]
@@ -2673,6 +2864,140 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn folder_checks_use_manifest_evidence_without_running_scripts_or_guessing_from_labels() {
+        let home = TempDir::new("context-home");
+        let project = TempDir::new("context-project");
+        fs::write(
+            project.0.join("package.json"),
+            r#"{
+            "scripts": {
+                "test": "echo hidden-body > unexpected-file",
+                "test:browser": "node tests/browser.mjs",
+                "test:unit": "",
+                "test:browser && other": "ignored",
+                "start": "node server.mjs"
+            }
+        }"#,
+        )
+        .unwrap();
+        fs::write(project.0.join("package-lock.json"), "{}").unwrap();
+        fs::write(project.0.join("Orbit.py"), "# scene generator").unwrap();
+
+        let state = FactoriesState::with_test_seams(
+            Arc::new(EvaConfig::default()),
+            home.0.clone(),
+            Arc::new(RealFactoryHost),
+            Arc::new(Instant::now),
+            Duration::from_secs(300),
+        );
+        let base = spawn_app(state).await;
+        tokio::task::spawn_blocking(move || {
+            let folder = project.0.display().to_string();
+            let (st, look) = http_req("GET",&format!("{base}/api/local/look?folder={folder}"),None);
+            assert_eq!(st, 200);
+            assert_eq!(look["proposed_check"]["commands"], json!(["npm test"]));
+            let url = format!("{base}/api/local/factories/plan");
+            let (st, plan) = http_req("POST",&url,Some(json!({
+                "folder": folder, "purpose": "Prefer other tools", "planner_model": "saved-model"
+            })));
+            assert_eq!(st, 200);
+            assert_eq!(plan["planning_method"], "folder_inspection");
+            assert_eq!(plan["model_called"], false);
+            assert_eq!(plan["suggested_checks"], look["proposed_check"]["commands"]);
+            assert_eq!(plan["optional_checks"], json!(["npm run test:browser"]));
+            for path in ["package.json", "package-lock.json"] {
+                for key in ["check_evidence", "suggested_protected_paths"] {
+                    assert!(plan[key].as_array().unwrap().iter().any(|entry| entry == path));
+                }
+            }
+            assert!(!plan.to_string().contains("hidden-body"));
+            let (_, plain) = http_req("POST", &url, Some(json!({"folder":folder})));
+            for key in ["suggested_checks","optional_checks","rationale"] {
+                assert_eq!(plan[key], plain[key]);
+            }
+            assert!(!project.0.join("unexpected-file").exists());
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_fallback_to_git_status_when_a_project_has_no_tests() {
+        let home = TempDir::new("empty-home");
+        let project = TempDir::new("empty-project");
+        let state = FactoriesState::with_test_seams(
+            Arc::new(EvaConfig::default()),
+            home.0.clone(),
+            Arc::new(RealFactoryHost),
+            Arc::new(Instant::now),
+            Duration::from_secs(300),
+        );
+        let base = spawn_app(state).await;
+        tokio::task::spawn_blocking(move || {
+            let folder = project.0.display().to_string();
+            let (st, plan) = http_req(
+                "POST",
+                &format!("{base}/api/local/factories/plan"),
+                Some(json!({"folder":folder})),
+            );
+            assert_eq!(st, 200);
+            assert_eq!(plan["suggested_checks"], json!([]));
+            assert_eq!(plan["optional_checks"], json!([]));
+            let ci = project.0.join(".github/workflows");
+            fs::create_dir_all(&ci).unwrap();
+            fs::write(ci.join("ci.yml"), "steps:\n  - run: git status --short\n").unwrap();
+            let (st, look) = http_req(
+                "GET",
+                &format!("{base}/api/local/look?folder={folder}"),
+                None,
+            );
+            assert_eq!(st, 200);
+            assert_eq!(look["proposed_check"]["commands"], json!([]));
+            for checks in [
+                json!(["git status --short"]),
+                json!(["git status && git status --porcelain"]),
+            ] {
+                let (st, result) = http_req(
+                    "POST",
+                    &format!("{base}/api/local/factories/prepare"),
+                    Some(json!({
+                        "folder":folder, "name":"project", "checks": checks
+                    })),
+                );
+                assert_eq!(st, 400);
+                assert_eq!(result["code"], "check_required");
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pi_sign_in_cannot_be_saved_as_a_factory_planner() {
+        let home = TempDir::new("pi-plan");
+        let db = crate::db::EvaDb::open(home.0.join("eva.db")).unwrap();
+        let id = "vp_88888888888888888888888888888888";
+        crate::agent_profiles::seed_test(&db, id, "pi", "openai-codex", id);
+        let state = FactoriesState::new(Arc::new(EvaConfig::default()), Some(db));
+        let base = spawn_app(state).await;
+        tokio::task::spawn_blocking(move || {
+            for path in ["plan", "prepare"] {
+                for planner in [id.to_owned(), format!("vendor_profile:{id}")] {
+                    let (status, response) = http_req("POST",
+                        &format!("{base}/api/local/factories/{path}"),
+                        Some(json!({"folder":home.0, "name":"project", "checks":["cargo test"], "planner_model":planner})));
+                    assert_eq!(status, 400);
+                    assert_eq!(response["code"], "invalid_planner_model");
+                }
+            }
+            let (status, response) = http_req("POST",
+                &format!("{base}/api/local/factories/prepare"),
+                Some(json!({"folder":home.0, "name":"project", "checks":["cargo test"], "worker":id})));
+            assert_eq!(status, 400);
+            assert_eq!(response["code"], "invalid_worker");
+        }).await.unwrap();
     }
 
     #[tokio::test]

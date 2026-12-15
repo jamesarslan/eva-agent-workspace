@@ -1,7 +1,7 @@
 //! Native child on every supported desktop, including Windows. Exercises the
 //! real Work manager, RPC client and loopback relay with the in-memory provider.
 use super::{work_sessions, CreateWorkSessionRequest, Scratch, WorkSessionManager, A, MODEL};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -28,6 +28,16 @@ pub(super) fn compile_omp(scratch: &Scratch) -> PathBuf {
     executable
 }
 
+/// The default is a native test executable. Explicit local verification can
+/// use an isolated Pi installation against these same synthetic providers.
+fn install_chat_binaries(manager: &WorkSessionManager, fixture: PathBuf) {
+    let pi = std::env::var_os("EVA_TEST_PI_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| fixture.clone());
+    manager.set_test_bin("pi", pi);
+    manager.set_test_bin("omp", fixture);
+}
+
 pub(super) async fn wait_for_replies(mgr: &WorkSessionManager, id: &str, count: usize) {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -48,7 +58,7 @@ pub(super) async fn wait_for_replies(mgr: &WorkSessionManager, id: &str, count: 
         }
     })
     .await
-    .expect("OMP did not finish its synthetic turn");
+    .expect("The agent did not finish its synthetic turn");
 }
 
 fn assert_model_mismatch<T>(result: Result<T, work_sessions::WorkSessionError>, expected: &str) {
@@ -57,6 +67,46 @@ fn assert_model_mismatch<T>(result: Result<T, work_sessions::WorkSessionError>, 
     };
     assert_eq!(code, expected);
     assert!(message.contains("OMP could not confirm"));
+}
+
+async fn serve_api(
+    state: crate::AppState,
+) -> (
+    tokio::task::JoinHandle<()>,
+    impl Fn(&str, &str, Option<Value>, u16) -> Value + Send,
+) {
+    let bearer = state.api_bearer.as_deref().unwrap().to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, crate::build_router(state))
+            .await
+            .unwrap()
+    });
+    let send = move |method: &str, path: &str, body: Option<Value>, status| {
+        let req = ureq::AgentBuilder::new()
+            .try_proxy_from_env(false)
+            .redirects(0)
+            .timeout(Duration::from_secs(30))
+            .build()
+            .request(method, &format!("{base}{path}"))
+            .set("Authorization", &format!("Bearer {bearer}"))
+            .set("X-Eva-Latest-Message-Id", "0");
+        let res = match body {
+            Some(data) => req.send_json(data),
+            None => req.call(),
+        };
+        let res = match res {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+            Err(e) => panic!("Local API request failed: {e}"),
+        };
+        let actual = res.status();
+        let reply: Value = res.into_json().unwrap();
+        assert!(!reply.to_string().contains(A) && !reply.to_string().contains(super::B));
+        assert_eq!(actual, status, "{method} {path}: {reply}");
+        reply
+    };
+    (server, send)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -151,4 +201,1011 @@ async fn pinned_omp_resumes_the_same_conversation_and_refuses_a_changed_model() 
     );
     let history = serde_json::to_string(&events).unwrap();
     assert!(!history.contains("127.0.0.1:") && !history.contains(A));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn one_saved_provider_pins_native_chat_omp_chat_and_work_without_a_restart() {
+    let scratch = Scratch::new();
+    let binary = compile_omp(&scratch);
+    let cwd = scratch.0.join("Demo Project");
+    fs::create_dir(&cwd).unwrap();
+    let mut state = crate::tests::offline_state(&scratch.0.join("data"));
+    let fixture = Arc::new(super::Fixture::default());
+    let manager = Arc::get_mut(state.work_sessions.as_mut().unwrap()).unwrap();
+    install_chat_binaries(manager, binary);
+    Arc::get_mut(&mut manager.accounts).unwrap().provider = fixture.clone();
+    let manager = state.work_sessions.clone().unwrap();
+    let db = state.db.clone();
+    let (server, send) = serve_api(state).await;
+    let (id, account, send) = tokio::task::spawn_blocking(move || {
+        let add = |label, key, set_default| {
+            send(
+                "POST",
+                "/api/local/model-router/provider",
+                Some(json!({
+                    "label":label, "provider":"openrouter", "model":"deepseek/deepseek-v4.1-flash-1214",
+                    "api_key":key, "reasoning_effort":"max", "set_default":set_default
+                })),
+                201,
+            )
+        };
+        let saved = add("Studio", A, true);
+        assert_eq!(saved["preset_id"], "openrouter/deepseek/deepseek-v4.1-flash-1214:max");
+        let id = saved["id"].as_str().unwrap().to_owned();
+        let account = format!("shared:{id}");
+        let other = add("Second", super::B, false);
+        assert_ne!(other["id"], id);
+        let report = send("GET", "/api/local/model-connections", None, 200);
+        let entries = report["model_connections"].as_array().unwrap();
+        let row = entries.iter().find(|r| r["id"] == account).unwrap();
+        assert_eq!(row["model"], "deepseek/deepseek-v4.1-flash-1214");
+        assert_eq!(row["preferred"], true);
+        assert_eq!(row["chat_agents"], json!(["harness", "omp", "pi"]));
+        assert_eq!(
+            report["default_harnesses"]["eva"]["preset"],
+            format!("lane:{id}")
+        );
+        for agent in ["omp", "pi", "freehand"] {
+            assert_eq!(
+                report["default_harnesses"][agent]["model_connection"],
+                account
+            );
+        }
+        assert_eq!(report["default_harnesses"]["eva"]["connection_id"], account);
+        assert!(report["default_harnesses"]["codex"].is_null());
+        let second = format!("shared:{}", other["id"].as_str().unwrap());
+        for (harness, status) in [("codex", 400), ("omp", 200)] {
+            send(
+                "PUT",
+                "/api/local/harness-defaults",
+                Some(json!({
+                    "harness":harness, "default_account_id":second, "default_model":"wrong-ignored"
+                })),
+                status,
+            );
+        }
+        let changed = send("GET", "/api/local/model-connections", None, 200);
+        assert_eq!(
+            changed["default_harnesses"]["eva"]["connection_id"],
+            account
+        );
+        assert_eq!(changed["default_harnesses"]["omp"]["connection_id"], second);
+        assert_eq!(changed["default_harnesses"]["omp"]["model"], "deepseek/deepseek-v4.1-flash-1214");
+        send(
+            "PUT",
+            "/api/local/harness-defaults",
+            Some(json!({
+                "harness":"omp", "default_preset":"default"
+            })),
+            200,
+        );
+        let reset = send("GET", "/api/local/model-connections", None, 200);
+        assert_eq!(reset["default_harnesses"]["omp"]["connection_id"], "");
+        send(
+            "PUT",
+            "/api/local/model-router/default",
+            Some(json!({
+                "kind":"shared_provider","id":id
+            })),
+            200,
+        );
+        for agent in ["harness", "omp", "pi", "claude"] {
+            let allowed = agent != "claude";
+            let reply = send(
+                "POST",
+                "/api/dots/eva/chat/routed",
+                Some(json!({
+                    "message":"ChatQuestion", "thread_id":agent, "chat_engine":agent,
+                    "route":{"agent":agent,"profile_id":account,"confirm_history":false}
+                })),
+                if allowed { 200 } else { 400 },
+            );
+            if allowed {
+                assert_eq!(reply["reply"]["content"], "Sample answer");
+                assert!(!reply.to_string().contains("127.0.0.1:"));
+            }
+        }
+        (id, account, send)
+    })
+    .await
+    .unwrap();
+    let session = manager
+        .create_session(
+            "owner",
+            CreateWorkSessionRequest {
+                cwd: Some(cwd.display().to_string()),
+                harness: Some("omp".into()),
+                trust_mode: Some("strict".into()),
+                prompt: Some("First".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(session.model_connection, account);
+    wait_for_replies(&manager, &session.id, 1).await;
+    {
+        let calls = fixture.calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        for (key, body) in calls.iter() {
+            assert!(key == A);
+            assert_eq!(body["model"], "deepseek/deepseek-v4.1-flash-1214");
+            assert_eq!(body["reasoning_effort"], "max");
+            assert!(body.get("provider").is_none());
+        }
+    }
+    for agent in ["harness", "omp", "pi"] {
+        let messages = db.list_messages_for_thread("eva", agent, 10).unwrap();
+        assert_eq!(messages[0].route_profile.as_deref(), Some(account.as_str()));
+    }
+    tokio::task::spawn_blocking(move || {
+        send(
+            "DELETE",
+            &format!("/api/local/model-router/provider/{id}"),
+            None,
+            200,
+        );
+        let report = send("GET", "/api/local/model-connections", None, 200);
+        assert_eq!(report["default_harnesses"], json!({}));
+    })
+    .await
+    .unwrap();
+    assert!(manager
+        .send_input("owner", &session.id, "send", "Second", None)
+        .await
+        .is_err());
+    assert_eq!(fixture.calls(), 4);
+    manager.end_session("owner", &session.id).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn loopback_api_defaults_route_native_and_omp_chat_and_work_without_a_key() {
+    use axum::{http::HeaderMap, response::IntoResponse, routing::post, Json, Router};
+    let scratch = Scratch::new();
+    let mut state = crate::tests::offline_state(&scratch.0.join("data"));
+    let manager = Arc::get_mut(state.work_sessions.as_mut().unwrap()).unwrap();
+    let binary = compile_omp(&scratch);
+    install_chat_binaries(manager, binary);
+    let manager = state.work_sessions.clone().unwrap();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = calls.clone();
+    let api = Router::new().route("/v1/chat/completions", post(
+        move |headers:HeaderMap, Json(body):Json<Value>| async move {
+            record.lock().unwrap().push((headers.get("authorization").cloned(),body.clone()));
+            if body["stream"] == true {
+                let frame = json!({"model":"demo/local","choices":[{"index":0,
+                    "delta":{"role":"assistant","content":"Sample answer"},"finish_reason":"stop"}]});
+                ([("content-type","text/event-stream")],format!("data: {frame}\n\ndata: [DONE]\n\n")).into_response()
+            } else {
+                Json(json!({"model":"demo/local","choices":[{"index":0,
+                    "message":{"role":"assistant","content":"Sample answer"},"finish_reason":"stop"}]})).into_response()
+            }
+        }
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let db = state.db.clone();
+    let mut memory = db.get_memory_plugin_config();
+    memory.global_memory_enabled = true;
+    db.set_memory_plugin_config(&memory).unwrap();
+    db.record_scoped_memory(
+        "global",
+        "lesson",
+        "Demo",
+        "Use short summaries",
+        &[],
+        "user",
+    )
+    .unwrap();
+    let synthetic = ["sk", "or", "v1", &"fixture".repeat(4)].join("-");
+    let question = format!("ChatQuestion {synthetic}");
+    let (server, send) = serve_api(state).await;
+    let (id, send, url) = tokio::task::spawn_blocking(move || {
+        let path = "/api/local/model-router/provider";
+        let mut local = json!({
+            "provider":"openai_compat","label":"Desk","model":"demo/local","keyless":true,
+            "reasoning_effort":"low","base_url":url
+        });
+        for invalid in [
+            "https://example.invalid/v1",
+            "http://127.0.0.1.example.invalid/v1",
+            "http://127.0.0.1@example.invalid/v1",
+            "http://192.0.2.1/v1",
+        ] {
+            local["base_url"] = json!(invalid);
+            send("POST", path, Some(local.clone()), 400);
+        }
+        local["base_url"] = json!(url);
+        local["keyless"] = json!(false);
+        send("POST", path, Some(local.clone()), 400);
+        local["keyless"] = json!(true);
+        let saved = send("POST", path, Some(local), 201);
+        assert_eq!(saved["has_key"], false);
+        assert_eq!(saved["keyless"], true);
+        let id = saved["id"].as_str().unwrap().to_string();
+        let data = send("GET", "/api/local/model-connections", None, 200);
+        let row = &data["model_connections"][0];
+        assert_eq!(row["keyless"], true);
+        assert_eq!(row["model"], "demo/local");
+        // The fixture's original lanes are unreachable, but configured.
+        // Selecting an account doesn't remove the Agent default option.
+        assert_eq!(data["native_work_configured"], true);
+        assert_eq!(data["native_default_configured"], true);
+        for agent in ["harness", "omp"] {
+            let reply = send(
+                "POST",
+                "/api/dots/eva/chat",
+                Some(json!({
+                    "message":"ChatQuestion", "thread_id":agent, "chat_engine":agent
+                })),
+                200,
+            );
+            assert_eq!(reply["reply"]["content"], "Sample answer");
+        }
+        let reply = send(
+            "POST",
+            "/api/dots/eva/chat/routed",
+            Some(json!({
+                "message":question, "thread_id":"pi", "chat_engine":"pi",
+                "route":{"agent":"pi","profile_id":format!("shared:{id}"),"confirm_history":false}
+            })),
+            200,
+        );
+        assert_eq!(reply["reply"]["content"], "Sample answer");
+        assert!(!reply.to_string().contains("127.0.0.1:"));
+        (id, send, url)
+    })
+    .await
+    .unwrap();
+    let messages = db.list_messages_for_thread("eva", "pi", 10).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert!(messages[0].content.contains(":L$$"));
+    assert!(!messages[0].content.contains(&synthetic));
+    // The Work RPC fixture below accepts a single plain word.
+    memory.global_memory_enabled = false;
+    db.set_memory_plugin_config(&memory).unwrap();
+    let cwd = scratch.0.join("Local Project");
+    fs::create_dir(&cwd).unwrap();
+    for agent in ["eva", "omp"] {
+        let session = manager
+            .create_session(
+                "owner",
+                CreateWorkSessionRequest {
+                    cwd: Some(cwd.display().to_string()),
+                    harness: Some(agent.to_owned()),
+                    trust_mode: Some("strict".into()),
+                    prompt: Some("First".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        if agent == "omp" {
+            assert_eq!(session.model_connection, format!("shared:{id}"));
+        } else {
+            assert_eq!(session.preset, format!("lane:{id}"));
+        }
+        wait_for_replies(&manager, &session.id, 1).await;
+        manager.end_session("owner", &session.id).await.unwrap();
+    }
+    tokio::task::spawn_blocking(move || {
+        for (thread, agent, effort) in [
+            ("keyed", "omp", "medium"),
+            ("automatic", "omp", "auto"),
+            ("automatic-native", "harness", "auto"),
+        ] {
+            let saved = send(
+                "POST",
+                "/api/local/model-router/provider",
+                Some(json!({
+                    "provider":"openai_compat","label":thread,"model":"demo/local",
+                    "reasoning_effort":effort,"base_url":format!("{url}/v1"),"api_key":A,
+                    "set_default":false
+                })),
+                201,
+            );
+            assert_eq!(saved["has_key"], true);
+            let account = format!("shared:{}", saved["id"].as_str().unwrap());
+            let reply = send(
+                "POST",
+                "/api/dots/eva/chat/routed",
+                Some(json!({
+                    "message":"ChatQuestion", "thread_id":thread, "chat_engine":agent,
+                    "route":{"agent":agent,"profile_id":account,"confirm_history":false}
+                })),
+                200,
+            );
+            assert_eq!(reply["reply"]["content"], "Sample answer");
+        }
+        send(
+            "DELETE",
+            &format!("/api/local/model-router/provider/{id}"),
+            None,
+            200,
+        );
+    })
+    .await
+    .unwrap();
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 8);
+    for (i, (auth, body)) in calls.iter().enumerate() {
+        assert_eq!(body["model"], "demo/local");
+        assert!(body.get("provider").is_none());
+        if i == 2 {
+            assert!(body.get("tools").is_none());
+            let prompt = body.to_string();
+            assert!(prompt.contains("Use short summaries"));
+            assert!(prompt.contains(&messages[0].content));
+            assert!(!prompt.contains(&synthetic));
+            assert!(!prompt.contains("Eva MCP endpoint"));
+        }
+        if i < 5 {
+            assert!(auth.is_none());
+            assert_eq!(body["reasoning_effort"], "low");
+        } else {
+            assert!(auth
+                .as_ref()
+                .is_some_and(|v| v == format!("Bearer {A}").as_str()));
+            if i == 5 {
+                assert_eq!(body["reasoning_effort"], "medium");
+            } else {
+                assert!(body.get("reasoning_effort").is_none());
+            }
+        }
+    }
+    server.abort();
+    upstream.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn managed_api_default_keeps_its_free_cap_and_stops_on_a_failed_chat_request() {
+    let scratch = Scratch::new();
+    let mut state = crate::tests::offline_state(&scratch.0.join("data"));
+    let fixture = Arc::new(super::Fixture::default());
+    let manager = Arc::get_mut(state.work_sessions.as_mut().unwrap()).unwrap();
+    let binary = compile_omp(&scratch);
+    install_chat_binaries(manager, binary);
+    let accounts = Arc::get_mut(&mut manager.accounts).unwrap();
+    accounts.vault = Arc::new(super::MemoryVault::default());
+    accounts.provider = fixture.clone();
+    let (server, send) = serve_api(state).await;
+    tokio::task::spawn_blocking(move || {
+        let path = "/api/local/model-connections";
+        let saved = send(
+            "POST",
+            path,
+            Some(json!({"label":"Studio","api_key":A})),
+            200,
+        );
+        let id = saved["id"].as_str().unwrap();
+        send(
+            "POST",
+            path,
+            Some(json!({"label":"Second","api_key":super::B})),
+            200,
+        );
+        send(
+            "PUT",
+            "/api/local/model-router/default",
+            Some(json!({"kind":"api_connection","id":id})),
+            200,
+        );
+        let report = send("GET", path, None, 200);
+        for agent in ["eva", "omp", "pi", "freehand"] {
+            assert_eq!(report["default_harnesses"][agent]["connection_id"], id);
+        }
+        let chat = |agent, thread, status| {
+            send(
+                "POST",
+                "/api/dots/eva/chat",
+                Some(json!({
+                    "message":"ChatQuestion","thread_id":thread,"chat_engine":agent
+                })),
+                status,
+            )
+        };
+        let pi = |thread, status| {
+            send(
+                "POST",
+                "/api/dots/eva/chat/routed",
+                Some(json!({
+                    "message":"ChatQuestion","thread_id":thread,"chat_engine":"pi",
+                    "route":{"agent":"pi","profile_id":id,"confirm_history":false}
+                })),
+                status,
+            )
+        };
+        let reply = chat("harness", "native", 200);
+        assert_eq!(reply["reply"]["content"], "Sample answer");
+        assert_eq!(pi("pi", 200)["reply"]["content"], "Sample answer");
+        fixture.mode.store(1, std::sync::atomic::Ordering::Release);
+        assert_eq!(pi("pi-failed", 400)["error"], super::super::LIMITED);
+        for agent in ["harness", "omp"] {
+            let failed = chat(agent, agent, 400);
+            assert_eq!(failed["error"], super::super::LIMITED);
+        }
+        let calls = fixture.calls.lock().unwrap();
+        assert_eq!(calls.len(), 5);
+        for (key, body) in calls.iter() {
+            assert!(key == A);
+            assert_eq!(body["model"], MODEL);
+            assert_eq!(
+                body["provider"]["max_price"],
+                json!({"prompt":0,"completion":0,"request":0})
+            );
+        }
+        drop(calls);
+        send("DELETE", &format!("{path}/{id}"), None, 200);
+        assert_eq!(send("GET", path, None, 200)["default_harnesses"], json!({}));
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn pi_chat_requires_an_explicit_api_route_and_a_confirmed_pinned_model() {
+    let scratch = Scratch::new();
+    let mut state = crate::tests::offline_state(&scratch.0.join("data"));
+    let fixture = Arc::new(super::Fixture::default());
+    let manager = Arc::get_mut(state.work_sessions.as_mut().unwrap()).unwrap();
+    manager.set_test_bin("pi", compile_omp(&scratch));
+    Arc::get_mut(&mut manager.accounts).unwrap().provider = fixture.clone();
+    let manager = state.work_sessions.clone().unwrap();
+    let db = state.db.clone();
+    let (server, send) = serve_api(state).await;
+    tokio::task::spawn_blocking(move || {
+        let saved = send(
+            "POST",
+            "/api/local/model-router/provider",
+            Some(json!({
+                "label": "Desk", "provider": "openrouter", "model": "demo/local",
+                "api_key": A, "reasoning_effort": "medium", "set_default": true
+            })),
+            201,
+        );
+        let account = format!("shared:{}", saved["id"].as_str().unwrap());
+        // The default is a picker suggestion. Pi never falls back to a host login.
+        send(
+            "POST",
+            "/api/dots/eva/chat",
+            Some(json!({
+                "message": "ChatQuestion", "thread_id": "unrouted", "chat_engine": "pi"
+            })),
+            400,
+        );
+        let chat = |id: &str, thread: &str, status: u16| {
+            send(
+                "POST",
+                "/api/dots/eva/chat/routed",
+                Some(json!({
+                    "message": format!("ChatQuestion {thread}"), "thread_id": thread, "chat_engine": "pi",
+                    "route": {"agent": "pi", "profile_id": id, "confirm_history": false}
+                })),
+                status,
+            )
+        };
+        chat("default", "default", 400);
+        chat(&format!("vp_{}", "1".repeat(32)), "vendor", 400);
+        let wrong = chat(&account, "MismatchQuestion", 400);
+        assert!(wrong["error"].as_str().unwrap().contains("different model"));
+        chat(&account, "PretendQuestion", 400);
+        assert_eq!(fixture.calls(), 0);
+        chat(&account, "SwitchedQuestion", 400);
+        assert_eq!(fixture.calls(), 1);
+        manager.set_test_bin("pi", PathBuf::from("missing-pi"));
+        chat(&account, "missing", 409);
+        assert_eq!(fixture.calls(), 1);
+        for id in ["default", "unrouted", "vendor", "missing"] {
+            assert!(db.list_messages_for_thread("eva", id, 10).unwrap().is_empty());
+        }
+        for id in ["MismatchQuestion", "PretendQuestion", "SwitchedQuestion"] {
+            let history = db.list_messages_for_thread("eva", id, 10).unwrap();
+            assert!(!history.iter().any(|m| m.content.contains("Sample answer")));
+        }
+    }).await.unwrap();
+    let root = scratch.0.join("data/model-sessions");
+    assert!(!root.exists() || fs::read_dir(root).unwrap().next().is_none());
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deepseek_shortcut_fixes_the_destination_and_separates_named_api_accounts() {
+    let scratch = Scratch::new();
+    let state = crate::tests::offline_state(&scratch.0.join("data"));
+    let db = state.db.clone();
+    let (server, send) = serve_api(state).await;
+    tokio::task::spawn_blocking(move || {
+        let path = "/api/local/model-router/provider";
+        let router = send("GET", "/api/local/model-router", None, 200);
+        let preset = &router["provider_presets"]["deepseek"];
+        assert_eq!(preset["base_url"], "https://api.deepseek.com/v1");
+        assert_eq!(preset["model"], "deepseek-flash");
+        let mut body = json!({
+            "provider":"deepseek", "label":"Studio", "model":preset["model"], "api_key":A,
+            "reasoning_effort":"max", "set_default":false, "apply_to_all_agents":false
+        });
+        for (field, value) in [
+            ("base_url", json!("https://example.com/v1")),
+            ("keyless", json!(true)),
+            ("model", json!("deepseek/deepseek-v4.1-flash-1214")),
+            ("api_key", json!("")),
+            ("reasoning_effort", json!("xhigh")),
+        ] {
+            let mut invalid = body.clone();
+            invalid[field] = value;
+            send("POST", path, Some(invalid), 400);
+        }
+        let first = send("POST", path, Some(body.clone()), 201);
+        body["label"] = json!("Second");
+        body["model"] = json!("deepseek-v4-pro");
+        body["reasoning_effort"] = json!("high");
+        let second = send("POST", path, Some(body), 201);
+        assert_ne!(first["id"], second["id"]);
+        let records = crate::local::shareable_providers(&db);
+        assert_eq!(records.len(), 2);
+        for rec in records {
+            assert_eq!(rec.provider_name(), "DeepSeek");
+            assert_eq!(rec.api_base(), "https://api.deepseek.com/v1");
+            assert!(rec.supported() && !rec.keyless);
+        }
+        let accounts = send("GET", "/api/local/model-connections", None, 200);
+        assert!(!accounts.to_string().contains(A));
+        assert_eq!(accounts["vendor_profiles"], json!([]));
+        let list = accounts["model_connections"].as_array().unwrap();
+        assert!(list.iter().any(|r| r["provider"] == "DeepSeek"
+            && r["model"] == "deepseek-flash" && r["reasoning_effort"] == "max"
+            && r["preferred"] == false));
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_api_choices_pin_destinations_and_recognize_existing_accounts_without_contact() {
+    let scratch = Scratch::new();
+    let state = crate::tests::offline_state(&scratch.0.join("data"));
+    let db = state.db.clone();
+    let (server, send) = serve_api(state).await;
+    tokio::task::spawn_blocking(move || {
+        let path = "/api/local/model-router/provider";
+        let router = send("GET", "/api/local/model-router", None, 200);
+        let choices = router["provider_presets"]["compatible"].as_array().unwrap();
+        assert_eq!(choices.len(), 4);
+        for (id, name, url) in [
+            ("openai_api", "OpenAI", "https://api.openai.com/v1"),
+            ("groq", "Groq", "https://api.groq.com/openai/v1"),
+            ("mistral", "Mistral", "https://api.mistral.ai/v1"),
+            ("together", "Together", "https://api.together.ai/v1"),
+        ] {
+            assert!(choices.contains(&json!({"id":id,"name":name,"base_url":url})));
+            let body = json!({
+                "provider":id,"label":name,"api_key":A,"model":"demo/model",
+                "reasoning_effort":"auto","set_default":false,"apply_to_all_agents":false
+            });
+            for (field, value) in [
+                ("base_url", json!("https://example.com/v1")),
+                ("keyless", json!(true)),
+                ("api_key", json!("")),
+                ("model", json!("")),
+                ("reasoning_effort", json!("high")),
+            ] {
+                let mut invalid = body.clone();
+                invalid[field] = value;
+                send("POST", path, Some(invalid), 400);
+            }
+            let saved = send("POST", path, Some(body), 201);
+            assert_eq!(saved["base_url"], url);
+            assert_eq!(saved["provider"], "openai_compat");
+            assert!(!saved.to_string().contains(A));
+            let mut record = crate::local::shareable_providers(&db)
+                .into_iter()
+                .find(|r| r.id == saved["id"])
+                .unwrap();
+            assert_eq!(record.provider_name(), name);
+            assert!(record.supported() && !record.keyless);
+            record.base_url = format!("{url}/chat/completions");
+            assert_eq!(record.provider_name(), name);
+            record.base_url = format!("{url}/other/v1");
+            assert_eq!(record.provider_name(), "OpenAI-compatible");
+        }
+        let report = send("GET", "/api/local/model-connections", None, 200);
+        assert!(!report.to_string().contains(A));
+        let accounts = report["model_connections"].as_array().unwrap();
+        assert_eq!(accounts.len(), 4);
+        assert!(accounts.iter().all(|a| a["provider"] == a["label"]
+            && a["model"] == "demo/model" && a["preferred"] == false));
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grok_shortcut_pins_its_api_without_sending_a_model_request() {
+    let scratch = Scratch::new();
+    let state = crate::tests::offline_state(&scratch.0.join("data"));
+    let db = state.db.clone();
+    let (server, send) = serve_api(state).await;
+    tokio::task::spawn_blocking(move || {
+        let path = "/api/local/model-router/provider";
+        let router = send("GET", "/api/local/model-router", None, 200);
+        let preset = &router["provider_presets"]["xai"];
+        assert_eq!(preset["base_url"], "https://api.x.ai/v1");
+        assert_eq!(preset["model"], "grok-4.7");
+        let body = json!({
+            "provider":"xai", "label":"Studio", "model":preset["model"], "api_key":A,
+            "reasoning_effort":"auto", "set_default":false, "apply_to_all_agents":false
+        });
+        for (field, value) in [
+            ("base_url", json!("https://example.com/v1")),
+            ("keyless", json!(true)),
+            ("reasoning_effort", json!("max")),
+        ] {
+            let mut invalid = body.clone();
+            invalid[field] = value;
+            send("POST", path, Some(invalid), 400);
+        }
+        let saved = send("POST", path, Some(body), 201);
+        let records = crate::local::shareable_providers(&db);
+        assert_eq!(records.len(), 1);
+        assert_eq!(saved["id"], records[0].id);
+        assert_eq!(records[0].provider, "openai_compat");
+        assert_eq!(records[0].api_base(), "https://api.x.ai/v1");
+        assert!(records[0].supported());
+        assert!(!records[0].keyless);
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_model_sign_in_keeps_a_new_per_agent_choice() {
+    let scratch = Scratch::new();
+    let mut state = crate::tests::offline_state(&scratch.0.join("data"));
+    let fixture = Arc::new(super::Fixture::default());
+    let manager = Arc::get_mut(state.work_sessions.as_mut().unwrap()).unwrap();
+    Arc::get_mut(&mut manager.accounts).unwrap().provider = fixture.clone();
+    let db = state.db.clone();
+    let (server, send) = serve_api(state).await;
+    tokio::task::spawn_blocking(move || {
+        for agent in ["omp", "pi", "freehand", "eva"] {
+            let auth = send("POST", "/api/local/model-connections/authorize", Some(json!({
+                "label":format!("Studio {agent}"),"model":"demo/base",
+                "reasoning_effort":"auto","set_default":true
+            })), 200);
+            send("PUT", "/api/local/harness-defaults", Some(json!({
+                "harness":agent,"default_preset":"default"
+            })), 200);
+            let before = crate::local::default_harnesses(&db);
+            let result = send("POST", "/api/local/model-connections/complete", Some(json!({
+                "code":"approved","request_id":auth["request_id"]
+            })), 200);
+            assert_eq!(crate::local::default_harnesses(&db), before);
+            assert_eq!(result["defaults_changed"], true);
+            assert!(crate::local::read_default_provider_id(&db).is_none());
+        }
+        assert_eq!(crate::local::list_shared_providers(&db).len(), 4);
+    }).await.unwrap();
+    server.abort();
+    assert_eq!(fixture.calls(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_forms_keep_defaults_changed_before_submission() {
+    let scratch = Scratch::new();
+    let mut state = crate::tests::offline_state(&scratch.0.join("data"));
+    let fixture = Arc::new(super::Fixture::default());
+    let manager = Arc::get_mut(state.work_sessions.as_mut().unwrap()).unwrap();
+    Arc::get_mut(&mut manager.accounts).unwrap().provider = fixture.clone();
+    let db = state.db.clone();
+    let (server, send) = serve_api(state).await;
+    tokio::task::spawn_blocking(move || {
+        let router = || send("GET", "/api/local/model-router", None, 200);
+        let original = router();
+        let reviewed = &original["defaults_revision"];
+        assert_eq!(reviewed.as_str().unwrap().len(), 64);
+        assert_eq!(original["has_agent_defaults"], false);
+        for bad in [Value::Null, json!("invalid"), json!(true)] {
+            let mut fields = json!({"label":"Invalid","model":"demo/base","reasoning_effort":"auto",
+                "set_default":true,"expected_defaults":bad});
+            send("POST", "/api/local/model-connections/authorize", Some(fields.clone()), 400);
+            fields["api_key"] = json!(A);
+            send("POST", "/api/local/model-router/provider", Some(fields), 400);
+        }
+        let post = |label| send("POST", "/api/local/model-router/provider", Some(json!({
+            "label":label,"model":"demo/model","api_key":A,
+            "set_default":true,"expected_defaults":reviewed
+        })), 201);
+        let first = post("Studio");
+        assert_eq!(first["set_default"], true);
+        let current = router();
+        assert_eq!(current["has_agent_defaults"], true);
+        let other = post("Other");
+        assert_eq!(other["set_default"], false);
+        assert_eq!(other["defaults_changed"], true);
+        assert_eq!(other["applied_to_harnesses"], json!([]));
+        assert_ne!(reviewed, &current["defaults_revision"]);
+        let auth = send("POST", "/api/local/model-connections/authorize", Some(json!({
+            "label":"Delayed","model":"demo/small","reasoning_effort":"auto",
+            "set_default":true,"expected_defaults":reviewed
+        })), 200);
+        let result = send("POST", "/api/local/model-connections/complete", Some(json!({
+            "code":"approved","request_id":auth["request_id"]
+        })), 200);
+        assert_eq!(result["defaults_changed"], true);
+        assert_eq!(router()["defaults_revision"], current["defaults_revision"]);
+        assert_eq!(crate::local::read_default_provider_id(&db).as_deref(), first["id"].as_str());
+        assert_eq!(crate::local::list_shared_providers(&db).len(), 3);
+        let auth = send("POST", "/api/local/model-connections/authorize", Some(json!({
+            "label":"Accepted","model":"demo/current","reasoning_effort":"auto",
+            "set_default":true,"expected_defaults":current["defaults_revision"]
+        })), 200);
+        send("POST", "/api/local/model-router/provider", Some(json!({
+            "label":"Unrelated","model":"demo/model","api_key":A,"set_default":false
+        })), 201);
+        let accepted = send("POST", "/api/local/model-connections/complete", Some(json!({
+            "code":"approved","request_id":auth["request_id"]
+        })), 200);
+        assert!(accepted.get("defaults_changed").is_none());
+        assert_eq!(crate::local::default_harnesses(&db)["omp"]["connection_id"], accepted["id"]);
+    }).await.unwrap();
+    server.abort();
+    assert_eq!(fixture.calls(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_models_follow_one_immutable_api_account_without_copying_keys() {
+    let scratch = Scratch::new();
+    let state = crate::tests::offline_state(&scratch.0.join("data"));
+    let db = state.db.clone();
+    let (server, send) = serve_api(state).await;
+    tokio::task::spawn_blocking(move || {
+        let path = "/api/local/model-router/provider";
+        let api = |name, key, initial| {
+            json!({"provider":"openrouter","label":name,"api_key":key,"model":"demo/base",
+                   "reasoning_effort":"auto","set_default":initial})
+        };
+        let studio = send("POST", path, Some(api("Studio", A, true)), 201);
+        let spare = send("POST", path, Some(api("Spare", super::B, false)), 201);
+        let id = studio["id"].as_str().unwrap();
+        let other = spare["id"].as_str().unwrap();
+        let url = format!("{path}/{id}/models");
+        let body = json!({"label":"Studio fast","model":"demo/quick","reasoning_effort":" High "});
+        let initial = crate::local::list_shared_providers(&db);
+        let added = send("POST", &url, Some(body.clone()), 201);
+        let child = added["id"].as_str().unwrap();
+        let connection = format!("shared:{child}");
+        assert_eq!(added["account_id"], id);
+        assert_eq!(added["reasoning_effort"], "high");
+        assert_eq!(added["preset_id"], "openrouter/demo/quick:high");
+        assert_ne!(child, id);
+        assert!(!added.to_string().contains("vault"));
+        assert_eq!(
+            crate::local::read_default_provider_id(&db).as_deref(),
+            Some(id)
+        );
+        let listed = send("GET", "/api/local/model-router", None, 200);
+        let routes = listed["routes"].as_array().unwrap();
+        let get = |key| routes.iter().find(|r| r["id"] == key).unwrap();
+        assert_eq!(get(id)["can_add_model"], true);
+        assert_eq!(get(child)["can_add_model"], false);
+        assert_eq!(get(child)["account_id"], id);
+        assert_eq!(get(child)["account_label"], "Studio");
+        assert_eq!(get(child)["connection_id"], connection);
+        for endpoint in ["/api/local/model-connections", "/api/local/presets"] {
+            let report = send("GET", endpoint, None, 200);
+            let item = report["model_connections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == connection)
+                .unwrap();
+            assert_eq!(item["account_id"], id);
+            assert_eq!(item["account_label"], "Studio");
+        }
+        let mut second = body.clone();
+        second["label"] = json!("Spare fast");
+        assert_eq!(
+            send("POST", &url, Some(second.clone()), 409)["code"],
+            "duplicate_model"
+        );
+        let another = send(
+            "POST",
+            &format!("{path}/{other}/models"),
+            Some(second.clone()),
+            201,
+        );
+        let next = another["id"].as_str().unwrap();
+        second["model"] = json!("demo/other");
+        second["label"] = json!(" studio FAST ");
+        assert_eq!(
+            send("POST", &url, Some(second.clone()), 409)["code"],
+            "duplicate_label"
+        );
+        send("POST", path, Some(api("studio FAST", A, false)), 409);
+        second["model"] = json!("demo/base");
+        second["reasoning_effort"] = json!("");
+        second["label"] = json!("Fresh");
+        assert_eq!(
+            send("POST", &url, Some(second.clone()), 409)["code"],
+            "duplicate_model"
+        );
+        assert_eq!(
+            send(
+                "POST",
+                &format!("{path}/{child}/models"),
+                Some(second.clone()),
+                409
+            )["code"],
+            "account_unavailable"
+        );
+        send(
+            "POST",
+            &format!("{path}/unknown/models"),
+            Some(second.clone()),
+            404,
+        );
+        for (field, invalid) in [
+            ("api_key", json!(super::B)),
+            ("base_url", json!("https://example.invalid/v1")),
+            ("provider", json!("openai_compat")),
+            ("set_default", json!(true)),
+            ("account_id", json!(other)),
+            ("label", json!("")),
+            ("model", json!("no spaces")),
+            ("reasoning_effort", json!("more!")),
+        ] {
+            let mut bad = second.clone();
+            bad[field] = invalid;
+            send("POST", &url, Some(bad), 400);
+        }
+        let records = crate::local::list_shared_providers(&db);
+        assert_eq!(records.len(), 4);
+        for (model, owner, key) in [(child, id, A), (next, other, super::B)] {
+            let record = records.iter().find(|x| x.id == model).unwrap();
+            assert_eq!(record.vault_slot, format!("lane:{owner}"));
+            assert!(record.stored_slot_valid() && record.supported());
+            assert!(
+                crate::local::resolve_shared_provider_key(&db, &record.vault_slot).as_deref()
+                    == Some(key)
+            );
+            assert!(
+                crate::local::resolve_shared_provider_key(&db, &format!("lane:{model}")).is_none()
+            );
+        }
+        send(
+            "PUT",
+            "/api/local/model-router/default",
+            Some(json!({"kind":"shared_provider","id":child})),
+            200,
+        );
+        let remove = |key: &str, status| send("DELETE", &format!("{path}/{key}"), None, status);
+        assert_eq!(remove(id, 409)["code"], "models_attached");
+        remove(next, 200);
+        assert_eq!(
+            crate::local::read_default_provider_id(&db).as_deref(),
+            Some(child)
+        );
+        let choices = send("GET", "/api/local/model-connections", None, 200);
+        for agent in ["omp", "pi", "freehand"] {
+            assert_eq!(
+                choices["default_harnesses"][agent]["model_connection"],
+                connection
+            );
+        }
+        assert_eq!(
+            choices["default_harnesses"]["eva"]["connection_id"],
+            connection
+        );
+        remove(child, 200);
+        remove(child, 404);
+        assert!(crate::local::read_default_provider_id(&db).is_none());
+        assert_eq!(crate::local::list_shared_providers(&db), initial);
+        assert!(
+            crate::local::resolve_shared_provider_key(&db, &format!("lane:{id}")).as_deref()
+                == Some(A)
+        );
+        let renewed = send("POST", &url, Some(body), 201);
+        assert_ne!(renewed["id"], child);
+        send(
+            "PUT",
+            "/api/local/model-router/default",
+            Some(json!({"kind":"shared_provider","id":child})),
+            404,
+        );
+        remove(renewed["id"].as_str().unwrap(), 200);
+        remove(id, 200);
+        assert!(crate::local::resolve_shared_provider_key(&db, &format!("lane:{id}")).is_none());
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_choices_respect_the_original_free_and_hosted_account_limits() {
+    let scratch = Scratch::new();
+    let state = crate::tests::offline_state(&scratch.0.join("data"));
+    let db = state.db.clone();
+    let (server, send) = serve_api(state).await;
+    tokio::task::spawn_blocking(move || {
+        let path = "/api/local/model-router/provider";
+        for (index, (provider, source, allowed, effort, rejected, forbidden)) in [
+            ("openrouter", MODEL,"demo/fast:free","auto","demo/fast","auto"),
+            ("openrouter", "demo/fast:free",MODEL,"low","demo/paid","auto"),
+            ("openai_api","demo/base","demo/fast","auto","demo/slow","max"),
+            ("mistral","demo/base","demo/fast","auto","demo/slow","high"),
+            ("groq","demo/base","demo/fast","auto","demo/slow","medium"),
+            ("together","demo/base","demo/fast","auto","demo/slow","low"),
+            ("xai","grok-4.7","demo/new","high","demo/new","max"),
+            ("deepseek","deepseek-flash","deepseek-v4-pro","max","demo/other","auto"),
+            ("deepseek","deepseek-flash","deepseek-flash","low","deepseek-v4-pro","xhigh")
+        ].into_iter().enumerate() {
+            let added = send("POST", path, Some(json!({
+                "provider":provider,"model":source,"label":format!("Desk {index}"),
+                "api_key":A,"reasoning_effort":"auto","set_default":false
+            })),201);
+            let id=added["id"].as_str().unwrap();
+            let url=format!("{path}/{id}/models");
+            let body = |model:&str,reason:&str| Some(json!({"label":format!("Quick {index}"),"model":model,"reasoning_effort":reason}));
+            let before = crate::local::list_shared_providers(&db);
+            send("POST", &url,body(rejected,forbidden),400);
+            send("POST", &url,Some(json!(["List input",allowed,effort])),400);
+            assert_eq!(crate::local::list_shared_providers(&db),before);
+            let child=send("POST", &url,body(allowed,effort),201);
+            let list=crate::local::list_shared_providers(&db);
+            let choice=list.iter().find(|r| r.id==child["id"]).unwrap();
+            let account=list.iter().find(|r| r.id==id).unwrap();
+            assert_eq!(choice.provider,account.provider);
+            assert_eq!(choice.model,allowed);
+            assert_eq!(choice.base_url,account.base_url);
+            assert_eq!(choice.vault_slot,account.vault_slot);
+            assert_eq!(choice.reasoning_effort,effort);
+            assert!(crate::local::read_default_provider_id(&db).is_none());
+        }
+    }).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_model_stops_existing_sessions_without_changing_the_account() {
+    let scratch = Scratch::new();
+    let state = crate::tests::offline_state(&scratch.0.join("data"));
+    let accounts = state.work_sessions.as_ref().unwrap().accounts.clone();
+    let (server, send) = serve_api(state).await;
+    tokio::task::spawn_blocking(move || {
+        let base = "/api/local/model-router/provider";
+        let parent = send(
+            "POST",
+            base,
+            Some(json!({"label":"Desk","model":"demo/base","api_key":A,"set_default":false})),
+            201,
+        );
+        let id = parent["id"].as_str().unwrap();
+        let body = json!({"label":"Draft","model":"demo/quick","reasoning_effort":"low"});
+        let path = format!("{base}/{id}/models");
+        let account = format!("shared:{id}");
+        let (_, original) = accounts.current(&account).unwrap();
+        let child = send("POST", &path, Some(body.clone()), 201);
+        let first = child["id"].as_str().unwrap();
+        let model = format!("shared:{first}");
+        let (_, revision) = accounts.current(&model).unwrap();
+        assert_eq!(revision.model(), "demo/quick");
+        assert!(accounts.key_for(&model, original.clone()).is_err());
+        assert!(accounts.key_for(&model, revision.clone()).is_ok());
+        send("DELETE", &format!("{base}/{first}"), None, 200);
+        let second = send("POST", &path, Some(body), 201);
+        let replacement = format!("shared:{}", second["id"].as_str().unwrap());
+        assert!(accounts.key_for(&model, revision.clone()).is_err());
+        assert!(accounts.key_for(&replacement, revision).is_err());
+        assert!(accounts.key_for(&account, original).is_ok());
+    })
+    .await
+    .unwrap();
+    server.abort();
 }

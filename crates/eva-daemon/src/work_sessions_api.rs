@@ -24,7 +24,7 @@ use crate::db::now_iso;
 use crate::projects;
 use crate::work_sessions::{
     db_list_profiles, eva_work_lanes, inspect_git_status, status_is_live, CreateWorkSessionRequest,
-    WorkSessionError, WorkSessionEvent, WorkSessionManager,
+    native_chat_default_lanes, WorkSessionError, WorkSessionEvent, WorkSessionManager, NATIVE_CHAT_DEFAULT,
 };
 
 const DEFAULT_SESSIONS_LIMIT: usize = 50;
@@ -48,6 +48,14 @@ impl WorkSessionsApiState {
     pub fn new(cfg: Arc<EvaConfig>, manager: Arc<WorkSessionManager>) -> Self {
         Self { cfg, manager }
     }
+
+    /// The agent needs its original question/options to match responses.
+    /// Only expose protected copies in the hub and session snapshots.
+    fn protected(&self, value: impl serde::Serialize) -> Value {
+        let mut public = json!(value);
+        self.manager.db().secrets_vault.scrub_event(&mut public);
+        public
+    }
 }
 
 /// Mount all Work Session and Preset endpoints for the bearer-protected router.
@@ -63,6 +71,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             "/api/local/work-sessions",
             get(api_list_work_sessions).post(api_create_work_session),
         )
+        .route("/api/local/work-sessions/omp-plugins", get(api_omp_plugins))
         .route("/api/local/work-sessions/{id}", get(api_get_work_session))
         .route(
             "/api/local/work-sessions/{id}/history",
@@ -194,53 +203,80 @@ fn eva_model_presets(cfg: &EvaConfig) -> Vec<eva_local::presets::HarnessPreset> 
 ///
 /// The harness report plus `trust_modes`: each trust mode with its label, a one-line
 /// description and whether this computer's work level allows it.
-async fn api_presets(State(st): State<WorkSessionsApiState>, headers: HeaderMap) -> Response {
+async fn api_presets(
+    State(st): State<WorkSessionsApiState>,
+    headers: HeaderMap,
+    Query(q): Query<crate::local::FreshQuery>,
+) -> Response {
     if let Err(r) = check_owner(&st.cfg, &headers) {
         return r;
     }
-    match tokio::task::spawn_blocking(eva_local::presets::discover_presets).await {
+    let fresh = q.is_fresh();
+    let cfg = Arc::clone(&st.cfg);
+    match tokio::task::spawn_blocking(move || {
+        let env = crate::route::BinEnv::from_process();
+        eva_local::presets::discover_presets_with_resolver(fresh, |name| match name {
+            "freehand" => crate::freehand_chat::resolve_freehand_bin_with_env(&cfg.freehand, &env),
+            other => crate::freehand_chat::resolve_cli_bin(&env, other),
+        })
+    }).await {
         Ok(mut report) => {
-            let native = eva_model_presets(&st.cfg);
-            let prefer_eva = !native.is_empty() && st.cfg.effective_chat_engine() == ChatEngine::Harness;
+            let providers = crate::local::shareable_providers(&st.manager.db);
+            let default = crate::local::provider_default(&st.manager.db, "eva");
+            let mut native = eva_model_presets(&st.cfg);
+            native.retain(|p| !providers.iter().any(|sp| p.name == format!("lane:{}", sp.id)));
+            let prefer_eva = (!native.is_empty() || default.is_some())
+                && st.cfg.effective_chat_engine() == ChatEngine::Harness;
+            let connections = st.manager.accounts.describe().await.ok();
             if let Some(auto) = report.presets.iter_mut().find(|p| p.id == "eva:local") {
                 auto.label = "Follow Eva’s model order".into();
-                auto.detail = "Eva can try the next model in Settings if the first one cannot answer.".into();
+                auto.ready = !connections.as_ref().is_some_and(|c| c["native_work_configured"] == false);
+                auto.detail = if !auto.ready {
+                    "Choose a model preset or connect a model before starting.".into()
+                } else if let Some(rec) = &default {
+                    format!("Uses the default account, {}.", rec.label_with_model())
+                } else {
+                    "Use Eva’s default model or the model order in Settings.".into()
+                };
+                let mut agent = auto.clone();
+                agent.name = NATIVE_CHAT_DEFAULT.into();
+                agent.id = format!("eva:{NATIVE_CHAT_DEFAULT}");
+                agent.label = "Agent default from Chat".into();
+                agent.active = false;
+                agent.ready = native_chat_default_lanes(&st.cfg, &st.manager.db).is_ok();
+                agent.detail = "Uses Eva Native’s configured models without a shared API account.".into();
+                report.presets.push(agent);
             }
             report.presets.extend(native);
-            for (index, sp) in crate::local::list_shared_providers(&st.manager.db)
-                .into_iter()
-                .filter(|p| p.enabled)
-                .enumerate()
-            {
-                let preset_id = crate::local::shared_provider_preset_id(&sp);
-                let effort = sp.reasoning_effort.trim();
-                let label = if effort.is_empty() || effort.eq_ignore_ascii_case("auto") {
-                    format!("{} · {}", sp.label, sp.model)
-                } else {
-                    format!("{} · {} ({})", sp.label, sp.model, effort)
-                };
+            if default.is_some() {
+                for preset in report.presets.iter_mut().filter(|p| p.harness == "eva") {
+                    preset.active = false;
+                }
+            }
+            // OMP and FreeHand bind these by account id in the connection
+            // picker. Only Eva Native addresses a provider as a lane preset.
+            for sp in providers {
                 report.presets.push(eva_local::presets::HarnessPreset {
-                    id: format!("shared:{}", sp.id),
-                    name: preset_id.clone(),
-                    label,
-                    harness: "omp".into(),
+                    id: format!("eva:lane:{}", sp.id),
+                    name: format!("lane:{}", sp.id),
+                    label: sp.label_with_model(),
+                    harness: "eva".into(),
                     source: "shared_provider".into(),
                     provider: Some(sp.provider.clone()),
                     model: Some(sp.model.clone()),
-                    thinking_level: if effort.is_empty() {
-                        None
-                    } else {
-                        Some(effort.to_string())
-                    },
-                    auth_kind: Some("api_key".into()),
-                    ready: true,
-                    active: index == 0,
-                    detail: "Shared model connection available across coding agents.".into(),
+                    thinking_level: (!sp.reasoning_effort.is_empty()).then(|| sp.reasoning_effort.clone()),
+                    auth_kind: (!sp.keyless).then(|| "api_key".into()),
+                    ready: sp.supported(),
+                    active: default.as_ref().is_some_and(|d| d.id == sp.id),
+                    detail: format!("Uses {} for this session. Eva will only use this connection.", sp.model),
                 });
             }
             let mut body = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
             if let Some(obj) = body.as_object_mut() {
-                if let Ok(Value::Object(connections)) = st.manager.accounts.describe().await {
+                if let Ok(preset) = crate::local::omp_work::saved(&st.manager.db) {
+                    obj.insert("omp_work_preset".into(), json!(preset));
+                }
+                if let Some(Value::Object(connections)) = connections {
                     obj.extend(connections);
                 }
                 if prefer_eva {
@@ -250,6 +286,7 @@ async fn api_presets(State(st): State<WorkSessionsApiState>, headers: HeaderMap)
                     "trust_modes".to_string(),
                     json!(crate::work_policy::trust_mode_options(st.manager.current_work_level())),
                 );
+                obj.insert("omp_session_trust".into(), json!(crate::work_sessions::OMP_SESSION_TRUST));
             }
             work_list_response(body)
         }
@@ -302,10 +339,10 @@ async fn api_list_work_sessions(
     if query.activity {
         return work_list_response(json!({
             "checked_at": now_iso(),
-            "needs_you": needs_you,
+            "needs_you": st.protected(needs_you),
             "sessions": sessions,
             "has_more": has_more,
-            "progress": progress,
+            "progress": st.protected(progress),
         }));
     }
     let sandbox = st.manager.sandbox_status();
@@ -359,11 +396,11 @@ async fn api_list_work_sessions(
 
     work_list_response(json!({
         "checked_at": now_iso(),
-        "needs_you": needs_you,
+        "needs_you": st.protected(needs_you),
         "projects": enriched_projects,
         "sessions": sessions,
         "has_more": has_more,
-        "progress": progress,
+        "progress": st.protected(progress),
         "sandbox": sandbox,
         "work_level": {
             "level": wl.as_str(),
@@ -371,6 +408,23 @@ async fn api_list_work_sessions(
             "tagline": wl.tagline(),
         },
     }))
+}
+
+#[derive(Deserialize)]
+struct OmpPluginQuery {
+    project_id: String,
+}
+
+/// Read saved sharing choices only. Never open the vault or start a plugin here.
+async fn api_omp_plugins(
+    State(st): State<WorkSessionsApiState>,
+    headers: HeaderMap,
+    Query(q): Query<OmpPluginQuery>,
+) -> Response {
+    if let Err(r) = check_owner(&st.cfg, &headers) {
+        return r;
+    }
+    Json(st.protected(st.manager.omp_plugin_choices(&q.project_id))).into_response()
 }
 
 /// `POST /api/local/work-sessions`
@@ -427,6 +481,44 @@ struct HistoryQuery {
     limit: Option<usize>,
 }
 
+// OMP registers host tools before the driver connects or accepts a prompt.
+// The launch record is historical, even if a later resume has no plugins.
+fn omp_plugin_launch(
+    st: &WorkSessionsApiState,
+    session: &crate::work_sessions::WorkSession,
+    page: &[WorkSessionEvent],
+) -> Option<Value> {
+    if session.harness != "omp"
+        || session.model_connection.is_empty()
+        || crate::agent_profiles::is_vendor(&session.model_connection)
+    {
+        return None;
+    }
+    // A tail or reconnect can omit startup. Only read the indexed prefix:
+    // session status, starting, optional plugin registration, connected.
+    const STARTUP: usize = 4;
+    let prefix;
+    let start = if page.first().is_some_and(|e| e.seq == 1) && page.len() >= STARTUP {
+        page
+    } else {
+        prefix = crate::work_sessions::db_list_events(st.manager.db(), &session.id, 0, STARTUP).ok()?;
+        &prefix
+    };
+    for event in start.iter().take(STARTUP) {
+        match (event.kind.as_str(), event.payload["state"].as_str()) {
+            ("session_status", _) | ("status", Some("starting")) => continue,
+            ("status", Some("omp_plugins")) => {
+                return Some(st.protected(json!({
+                    "tools": event.payload["tools"],
+                    "labels": event.payload["labels"],
+                })));
+            }
+            _ => break,
+        }
+    }
+    None
+}
+
 /// `GET /api/local/work-sessions/{id}`
 async fn api_get_work_session(
     State(st): State<WorkSessionsApiState>,
@@ -470,18 +562,22 @@ async fn api_get_work_session(
         .map(|live| live.snapshot_details())
         .unwrap_or_default();
 
-    Json(json!({
+    let mut detail = json!({
         "session": session,
         "events_has_more_before": has_more_before,
         "events_first_seq": events.first().map(|e| e.seq).unwrap_or(0),
         "events_last_seq": events.last().map(|e| e.seq).unwrap_or(floor),
         "events": events,
-        "pending_approvals": pending_approvals,
-        "pending_questions": pending_questions,
-        "queue": queue,
-        "todos": todos,
-    }))
-    .into_response()
+        "pending_approvals": st.protected(pending_approvals),
+        "pending_questions": st.protected(pending_questions),
+        "queue": st.protected(queue),
+        "todos": st.protected(todos),
+    });
+    if let Some(record) = omp_plugin_launch(&st, &session, &events) {
+        detail["session"]["omp_plugin_launch"] = record;
+    }
+    crate::work_sessions::annotate_work_stop(&mut detail["session"]);
+    Json(detail).into_response()
 }
 
 fn to_sse_event(ev: &WorkSessionEvent) -> Event {
@@ -708,7 +804,7 @@ async fn api_work_session_input(
             "ok": true,
             "session": session,
             "deduplicated": deduplicated,
-            "queue": queue,
+            "queue": st.protected(queue),
         }))
         .into_response(),
         Err(e) => map_err(e),
@@ -727,8 +823,8 @@ async fn api_work_session_remove_queue(
     match st.manager.remove_queued(&id, index).await {
         Ok((removed, queue)) => Json(json!({
             "ok": true,
-            "removed": removed,
-            "queue": queue,
+            "removed": st.protected(removed),
+            "queue": st.protected(queue),
         }))
         .into_response(),
         Err(e) => map_err(e),
@@ -1031,13 +1127,14 @@ mod tests {
         assert_eq!(qerr["code"], "invalid_queue_index");
 
         // 4. Inject pending approval + question, verify GET /api/local/work-sessions surfaces them in needs_you, then decide & answer.
+        let sensitive = ["sk", "or", "v1", &"fixture".repeat(4)].join("-");
         mgr.inject_test_pending_approval(
             &sid,
             PendingApproval {
                 request_id: "req-appr-1".into(),
                 tool_name: "bash".into(),
                 title: "Allow tool: bash\ngit push --force origin main".into(),
-                detail: "git push --force origin main".into(),
+                detail: format!("git push --force origin main\n{sensitive}"),
                 command: Some("git push --force origin main".into()),
                 path: None,
                 summary: "Run `git push --force origin main`".into(),
@@ -1046,6 +1143,7 @@ mod tests {
                 reason: "Force-pushing git history requires human approval.".into(),
                 outside_folder: false,
                 session_allow_key: None,
+                grant: None,
                 created_at: now_iso(),
             },
         );
@@ -1070,6 +1168,11 @@ mod tests {
         let (code, hub) = req_json("GET", format!("{base}/api/local/work-sessions"), None).await;
         assert_eq!(code, 200, "{hub}");
         assert_eq!(hub["needs_you"].as_array().unwrap().len(), 2);
+        assert!(!hub.to_string().contains(&sensitive));
+        let (code, snapshot) = req_json("GET", format!("{base}/api/local/work-sessions/{sid}"), None).await;
+        assert_eq!(code, 200);
+        assert!(!snapshot.to_string().contains(&sensitive));
+        assert!(snapshot["pending_approvals"][0]["detail"].as_str().unwrap().contains("[REDACTED]"));
         let items = hub["needs_you"].as_array().unwrap();
         let appr = items.iter().find(|i| i["kind"] == "approval").unwrap();
         assert_eq!(appr["summary"], "Run `git push --force origin main`");
@@ -1142,6 +1245,16 @@ mod tests {
         assert_eq!(code, 200, "{presets_body}");
         assert!(presets_body["presets"].is_array());
         assert!(presets_body["sandbox"]["backend"].is_string());
+        // The legacy API accepts the offline session above, but a browser
+        // must not offer to send a new question without a configured route.
+        let native = presets_body["presets"].as_array().unwrap().iter()
+            .find(|row| row["id"] == "eva:local").unwrap();
+        assert_eq!(native["ready"], false);
+        let from_chat = presets_body["presets"].as_array().unwrap().iter()
+            .find(|row| row["id"] == "eva:agent-default").unwrap();
+        assert_eq!(from_chat["ready"], false);
+        assert_eq!(from_chat["active"], false);
+        assert_eq!(presets_body["native_work_configured"], false);
         // Trust modes come with the presets; at Safe only "Ask for everything" is allowed.
         let modes = presets_body["trust_modes"].as_array().expect("trust_modes array");
         let ids: Vec<&str> = modes.iter().filter_map(|m| m["id"].as_str()).collect();
@@ -1254,6 +1367,41 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn omp_plugin_launch_survives_a_short_tail_and_empty_reconnect() {
+        let (_tmp, db, mgr, base, sid) = setup_eva_session("plugin-launch").await;
+        mgr.end_session("owner", &sid).await.unwrap();
+        let last = insert_events(&db, &sid, 325);
+        let c = db.open_conn().unwrap();
+        c.execute(
+            "UPDATE work_sessions SET harness='omp', model_connection='shared:studio' WHERE id=?1",
+            [&sid],
+        ).unwrap();
+        let set_status = |seq: i64, data: Value| {
+            c.execute("UPDATE work_session_events SET kind='status',payload_json=?3
+                       WHERE session_id=?1 AND seq=?2", rusqlite::params![sid, seq, data.to_string()]).unwrap();
+        };
+        let launch = json!({"state":"omp_plugins","tools":["mcp__demo_1__list_items"],"labels":["Studio"]});
+        set_status(3, launch.clone());
+        set_status(4, json!({"state":"connected"}));
+        set_status(last, json!({"state":"omp_plugins","tools":["mcp__demo_1__other"]}));
+        let url = format!("{base}/api/local/work-sessions/{sid}");
+        for suffix in ["?tail=1".to_string(), format!("?after={last}")] {
+            let (code, body) = req_json("GET", format!("{url}{suffix}"), None).await;
+            assert_eq!(code, 200);
+            assert_eq!(body["events_last_seq"], last);
+            assert_eq!(body["events"].as_array().unwrap().len(), usize::from(suffix == "?tail=1"));
+            let record = &body["session"]["omp_plugin_launch"];
+            assert_eq!(record["tools"], launch["tools"]);
+            assert_eq!(record["labels"], launch["labels"]);
+        }
+        // A later tool event cannot invent a selection for a plugin-free launch.
+        set_status(3, json!({"state":"connected"}));
+        set_status(4, launch);
+        let (_, body) = req_json("GET", format!("{url}?after=0"), None).await;
+        assert!(body["session"].get("omp_plugin_launch").is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

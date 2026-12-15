@@ -41,8 +41,11 @@ use crate::omp_rpc::{
 use crate::projects::{self, Project};
 use crate::route::BinEnv;
 use crate::router::{Lane, LaneKind, ModelPurpose};
+use crate::work_policy::SessionGrant;
 
 mod vendor;
+mod process;
+pub(crate) mod omp_plugins;
 pub(crate) use vendor::verify_freehand_route;
 #[cfg(test)]
 mod vendor_tests;
@@ -71,49 +74,56 @@ fn work_lanes_for_preset(cfg: &EvaConfig, preset: &str) -> Result<Vec<Lane>, Str
         .ok_or_else(|| format!("Eva model '{id}' is unavailable. Choose a ready model in Work."))
 }
 
+pub(crate) const NATIVE_CHAT_DEFAULT: &str = "agent-default";
+
+pub(crate) fn native_chat_default_lanes(cfg: &EvaConfig, db: &EvaDb) -> Result<Vec<Lane>, String> {
+    let lanes = crate::local::native_agent_lanes(cfg, db);
+    if lanes.iter().any(|lane| lane.enabled && lane.matches_purpose(ModelPurpose::Reasoning)) {
+        Ok(lanes)
+    } else {
+        Err("Eva Native’s Chat default is unavailable for Work. Choose a model before starting.".into())
+    }
+}
+
 fn work_lanes_for_preset_with_db(
     cfg: &EvaConfig,
     db: &EvaDb,
     preset: &str,
 ) -> Result<Vec<Lane>, String> {
-    let shared = crate::local::shared_provider_lanes(db);
-    if let Some(id) = preset.strip_prefix("lane:") {
-        if let Some(lane) = eva_work_lanes(cfg).find(|lane| lane.id == id) {
-            return Ok(vec![lane]);
-        }
-        if let Some(lane) = shared.into_iter().find(|lane| lane.id == id) {
-            return Ok(vec![lane]);
-        }
-        return Err(format!(
-            "Eva model '{id}' is unavailable. Choose a ready model in Work."
-        ));
+    if preset == NATIVE_CHAT_DEFAULT {
+        return native_chat_default_lanes(cfg, db);
     }
-    let mut combined = shared;
-    combined.extend(cfg.ready_lanes());
-    Ok(combined)
+    let Some(id) = preset.strip_prefix("lane:") else {
+        return Ok(crate::local::native_lanes(cfg, db));
+    };
+    let provider = crate::local::shareable_providers(db).into_iter().find(|p| p.id == id);
+    let lane = match provider {
+        Some(rec) => crate::local::shared_provider_to_lane(db, &rec),
+        None => eva_work_lanes(cfg).find(|lane| lane.id == id),
+    };
+    lane.map(|lane| vec![lane])
+        .ok_or_else(|| format!("Eva model '{id}' is unavailable. Choose a ready model in Work."))
 }
 
-fn inject_shared_omp_env(db: &EvaDb, preset: &str, cmd: &mut std::process::Command) {
+// Older requests saved a model string instead of the connection id. Upgrade
+// unambiguous choices into pinned sessions. A raw key must never be passed to
+// OMP, even on a legacy request.
+fn legacy_omp_connection(db: &EvaDb, preset: &str) -> Result<Option<String>, String> {
     let clean = preset.trim();
+    if matches!(clean, "" | "default") {
+        return Ok(None);
+    }
     let providers = crate::local::list_shared_providers(db);
-    let matched = providers
-        .into_iter()
-        .find(|p| p.enabled && crate::local::shared_provider_preset_id(p) == clean)
-        .or_else(|| {
-            if clean.is_empty() || clean.starts_with("openrouter/") {
-                crate::local::active_shared_provider(db)
-            } else {
-                None
-            }
-        });
-    if let Some(rec) = matched {
-        if let Some(key) = crate::local::resolve_shared_provider_key(db, &rec.vault_slot) {
-            if rec.provider == "openrouter" {
-                cmd.env("OPENROUTER_API_KEY", key);
-            } else {
-                cmd.env("OPENAI_API_KEY", key);
-            }
+    let mut matched = providers.iter().filter(|p| crate::local::shared_provider_preset_id(p) == clean);
+    match matched.next() {
+        None => Ok(None),
+        Some(_) if crate::local::omp_work::listed(clean)
+            || crate::local::omp_work::saved(db).is_ok_and(|s| s == clean) =>
+        {
+            Err("The OMP preset and an API model have the same name. Choose a distinct OMP preset.".into())
         }
+        Some(rec) if rec.supported() && matched.next().is_none() => Ok(Some(rec.connection_id())),
+        _ => Err("Choose the saved model connection in a new Work session.".into()),
     }
 }
 
@@ -442,8 +452,11 @@ pub struct PendingApproval {
     pub reason: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub outside_folder: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub session_allow_key: Option<String>,
+    /// The server owns the exact scope. Never restore it from an event or a client.
+    #[serde(skip)]
+    pub(crate) grant: Option<SessionGrant>,
     pub created_at: String,
 }
 
@@ -532,9 +545,15 @@ pub struct NeedsYouItem {
     pub created_at: String,
 }
 
+/// Wire-only choice for one new OMP session. Older daemons must reject the
+/// unfamiliar value instead of silently saving broader project defaults.
+pub(crate) const OMP_SESSION_TRUST: &str = "experienced_engineer_once";
+
 /// Request parameters for creating a Work Session.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CreateWorkSessionRequest {
+    #[serde(default)]
+    pub machine: Option<String>,
     #[serde(default)]
     pub project_id: Option<String>,
     #[serde(default)]
@@ -546,6 +565,9 @@ pub struct CreateWorkSessionRequest {
     /// Omit to use the project's choice for the same agent. "" explicitly clears it.
     #[serde(default)]
     pub model_connection: Option<String>,
+    /// Intent for this launch only. Never copied to a profile or to a resumed agent.
+    #[serde(default)]
+    pub omp_plugins: Vec<omp_plugins::Choice>,
     #[serde(default, alias = "trust")]
     pub trust_mode: Option<String>,
     #[serde(default)]
@@ -625,7 +647,7 @@ pub fn check_trust_ceiling(
 pub fn evaluate_policy(
     trust: TrustMode,
     work_level: WorkLevel,
-    session_allows: &HashSet<String>,
+    session_allows: &HashSet<SessionGrant>,
     project_dir: &Path,
     tool_name: &str,
     detail: &str,
@@ -971,6 +993,9 @@ pub(crate) fn compact_text_deltas(conn: &Connection, session_id: &str) -> rusqli
     }
 
     let count = done.len();
+    // A provider can split a token over several deltas. Scan the complete
+    // checkpoint again on normal completion and on startup recovery.
+    let scrubber = crate::secrets::SessionSecretVault::new();
     {
         let mut update = tx.prepare(
             "UPDATE work_session_events SET kind = ?3, payload_json = ?4
@@ -980,7 +1005,7 @@ pub(crate) fn compact_text_deltas(conn: &Connection, session_id: &str) -> rusqli
             tx.prepare("DELETE FROM work_session_events WHERE session_id = ?1 AND seq = ?2")?;
         for run in done {
             let mut payload = run.base;
-            payload.insert("text".to_string(), Value::String(run.text));
+            payload.insert("text".to_string(), Value::String(scrubber.scrub_output(&run.text)));
             let raw = serde_json::to_string(&Value::Object(payload))
                 .unwrap_or_else(|_| "{}".to_string());
             update.execute(params![session_id, run.first_seq, run.kind, raw])?;
@@ -1028,11 +1053,21 @@ fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkSession> {
     })
 }
 
+const FREEHAND_PRESET: &str =
+    "FreeHand cannot select a host preset in Work. Start a new session with FreeHand default or a saved account.";
+
+fn unsupported_freehand_preset(harness: &str, preset: &str) -> bool {
+    // FreeHand ACP 0.1.5 has no named host-connection selector. A label
+    // discovered in its settings is not a verified session binding.
+    harness == "freehand" && !matches!(preset.trim(), "" | "default")
+}
+
 /// Contract §1: resumable when stopped (`interrupted`/`failed`), the harness can resume, and Eva
 /// knows the harness's own session id. Eva's built-in lane is its own harness and keeps no
 /// separate session, so its Work Session id is enough.
 fn compute_resumable(s: &WorkSession) -> bool {
-    if s.live || !matches!(s.status.as_str(), "interrupted" | "failed") {
+    if s.live || !matches!(s.status.as_str(), "interrupted" | "failed")
+        || unsupported_freehand_preset(&s.harness, &s.preset) {
         return false;
     }
     let kind = HarnessKind::parse(&s.harness).unwrap_or(HarnessKind::Eva);
@@ -1056,6 +1091,8 @@ fn not_resumable_reason(s: &WorkSession) -> String {
         "This work session has already ended.".to_string()
     } else if s.live {
         "This work session is already running.".to_string()
+    } else if unsupported_freehand_preset(&s.harness, &s.preset) {
+        FREEHAND_PRESET.into()
     } else if !kind.capabilities().resume {
         format!(
             "{} sessions cannot be resumed. Start a new session instead.",
@@ -1098,14 +1135,27 @@ pub fn db_get_session(db: &EvaDb, id: &str) -> Result<Option<WorkSession>, Strin
 
 fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkSessionEvent> {
     let raw: String = r.get(3)?;
-    let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let mut payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let kind: String = r.get(2)?;
+    if kind == "session_status" {
+        // Older sessions kept the same reason without a separate code.
+        annotate_work_stop(&mut payload);
+    }
     Ok(WorkSessionEvent {
         session_id: r.get(0)?,
         seq: r.get(1)?,
-        kind: r.get(2)?,
+        kind,
         payload,
         created_at: r.get(4)?,
     })
+}
+
+// Only classify a confirmed stop. A resumed session may retain its previous
+// error in the database, and a plugin-free launch can fail for other reasons.
+pub(crate) fn annotate_work_stop(status: &mut Value) {
+    if status["status"] == "failed" && status["last_error"] == omp_plugins::CHANGED {
+        status["last_error_code"] = json!("omp_plugins_unavailable");
+    }
 }
 
 /// Events with `seq > after_seq`, oldest first.
@@ -1292,9 +1342,25 @@ struct LiveInner {
     pending_questions: Vec<PendingQuestion>,
     queue: VecDeque<QueuedMessage>,
     todos: Vec<Value>,
-    session_allows: HashSet<String>,
+    session_allows: HashSet<SessionGrant>,
+    grant_owner: Option<String>,
     submission_ids: HashSet<String>,
     running_turn: bool,
+}
+
+impl LiveInner {
+    // OMP can queue and interleave prompts. Once two owners have contributed,
+    // a later tool request cannot be attributed to just one of them.
+    fn note_actor(&mut self, actor: &str) {
+        if self.grant_owner.as_deref().is_some_and(|owner| !owner.eq_ignore_ascii_case(actor)) {
+            self.grant_owner = None;
+            self.session_allows.clear();
+            for a in &mut self.pending_approvals {
+                a.grant = None;
+                a.session_allow_key = None;
+            }
+        }
+    }
 }
 
 /// One live daemon-owned Work Session surviving browser disconnects.
@@ -1320,7 +1386,11 @@ pub struct LiveWorkSession {
     log: StdMutex<EventLog>,
     tx: broadcast::Sender<WorkSessionEvent>,
     memory_injected: std::sync::atomic::AtomicBool,
+    process: process::ChildSlot,
     inner: StdMutex<LiveInner>,
+    // Serialize a one-shot reply and recording its grant with the next
+    // approval evaluation. Always acquire driver first when both are needed.
+    approval_gate: Mutex<()>,
     driver: Mutex<Option<DriverControl>>,
 }
 
@@ -1356,7 +1426,12 @@ impl LiveWorkSession {
         self.append_locked(&mut log, kind, payload)
     }
 
-    fn append_locked(&self, log: &mut EventLog, kind: &str, payload: Value) -> WorkSessionEvent {
+    fn append_locked(&self, log: &mut EventLog, kind: &str, mut payload: Value) -> WorkSessionEvent {
+        // The same protected event goes to SQLite, SSE, and replay.
+        self.db.secrets_vault.scrub_event(&mut payload);
+        if kind == "session_status" {
+            annotate_work_stop(&mut payload);
+        }
         if kind == "turn_end" {
             // A turn (an OMP step, or a whole run for the other harnesses) ended: store its
             // streamed text as whole messages before the turn_end row.
@@ -1450,6 +1525,7 @@ impl LiveWorkSession {
         } else if status != "needs_you" {
             g.running_turn = false;
         }
+        let last_error = last_error.map(|e| self.db.secrets_vault.scrub_output(&e));
         if let Some(ref e) = last_error {
             g.last_error = Some(e.clone());
         }
@@ -1888,7 +1964,12 @@ impl WorkSessionManager {
         }
     }
 
-    fn harness_bin(&self, env: &BinEnv, name: &str) -> Option<PathBuf> {
+    pub(crate) fn omp_connection_bin(&self, env: &BinEnv) -> Result<PathBuf, &'static str> {
+        let injected = self.bin_overrides.lock().ok().and_then(|m| m.get("omp").cloned());
+        model_connections::omp::resolve_bin(env, injected)
+    }
+
+    pub(crate) fn harness_bin(&self, env: &BinEnv, name: &str) -> Option<PathBuf> {
         if let Some(p) = self
             .bin_overrides
             .lock()
@@ -1952,7 +2033,7 @@ impl WorkSessionManager {
 
     /// Build the in-memory handle for a session row (new or resumed). Its status starts as the
     /// row's status; the caller moves it to `starting`.
-    fn build_live(&self, row: &WorkSession) -> Result<Arc<LiveWorkSession>, WorkSessionError> {
+    fn build_live(&self, row: &WorkSession, actor: &str) -> Result<Arc<LiveWorkSession>, WorkSessionError> {
         let harness = HarnessKind::parse(&row.harness)
             .map_err(|m| WorkSessionError::bad_request("invalid_harness", m))?;
         let trust_mode = TrustMode::parse(&row.trust_mode).unwrap_or(TrustMode::Strict);
@@ -1980,6 +2061,7 @@ impl WorkSessionManager {
             }),
             tx,
             memory_injected: std::sync::atomic::AtomicBool::new(false),
+            process: process::ChildSlot::default(),
             inner: StdMutex::new(LiveInner {
                 status: row.status.clone(),
                 harness_session_id: row.harness_session_id.clone(),
@@ -1989,9 +2071,11 @@ impl WorkSessionManager {
                 queue: VecDeque::new(),
                 todos: Vec::new(),
                 session_allows: HashSet::new(),
+                grant_owner: (!actor.trim().is_empty()).then(|| actor.to_owned()),
                 submission_ids: HashSet::new(),
                 running_turn: false,
             }),
+            approval_gate: Mutex::new(()),
             driver: Mutex::new(None),
         }))
     }
@@ -2182,11 +2266,18 @@ impl WorkSessionManager {
     pub async fn create_session(
         self: &Arc<Self>,
         actor: &str,
-        req: CreateWorkSessionRequest,
+        mut req: CreateWorkSessionRequest,
     ) -> Result<WorkSession, WorkSessionError> {
         let work_level = self.current_work_level();
 
         // 1. Resolve project & saved profile defaults.
+        if req.machine.as_deref().is_some_and(|m| m != "local")
+            || req.cwd.as_deref().is_some_and(|p| crate::memory::paired_folder(p.trim()))
+        {
+            return Err(WorkSessionError::bad_request(
+                "paired_folder", "Start Work in Eva on the paired computer.",
+            ));
+        }
         let project = match req.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(target) => match self.resolve_project(target)? {
                 Some(p) => Some(p),
@@ -2262,7 +2353,35 @@ impl WorkSessionManager {
         let harness = HarnessKind::parse(&harness_str)
             .map_err(|m| WorkSessionError::bad_request("invalid_harness", m))?;
 
-        let preset = req
+        // A stored Work preset belongs to new, unpinned OMP launches only.
+        // The web launcher sends explicit choices. CLI callers may omit them.
+        if harness == HarnessKind::Omp && saved_profile.is_none()
+            && req.resume_session_id.is_none() && req.model_connection.is_none() && req.preset.is_none()
+        {
+            let name = crate::local::omp_work::saved(&self.db)
+                .map_err(|_| WorkSessionError::conflict("preset_unavailable", "Could not check the OMP Work preset."))?;
+            if !name.is_empty() {
+                if !crate::local::omp_work::listed(&name) {
+                    return Err(WorkSessionError::conflict("preset_unavailable",
+                        "The OMP Work preset is missing. Choose another preset in Models."));
+                }
+                req.preset = Some(name);
+            }
+        }
+
+        // An explicit choice, including Agent default, or a remembered project
+        // profile takes precedence. Pin the resolved choice for future resumes.
+        let default_provider = if req.model_connection.is_none()
+            && matches!(req.preset.as_deref().unwrap_or("").trim(), "" | "default")
+            && !saved_profile.as_ref().is_some_and(|p| p.harness == harness.as_str())
+            && req.resume_session_id.is_none()
+        {
+            crate::local::checked_provider_default(&self.db, harness.as_str())
+                .map_err(|msg| WorkSessionError::conflict("model_unavailable", msg))?
+        } else {
+            None
+        };
+        let mut preset = req
             .preset
             .as_deref()
             .map(str::trim)
@@ -2275,12 +2394,35 @@ impl WorkSessionManager {
             })
             .unwrap_or_default();
 
-        if harness == HarnessKind::Eva && preset.starts_with("lane:") {
+        if unsupported_freehand_preset(harness.as_str(), &preset) {
+            return Err(WorkSessionError::bad_request("preset_unavailable", FREEHAND_PRESET));
+        }
+        if harness == HarnessKind::Eva {
+            if let Some(rec) = &default_provider {
+                preset = format!("lane:{}", rec.id);
+            }
+        }
+        if harness == HarnessKind::Eva && (preset == NATIVE_CHAT_DEFAULT || preset.starts_with("lane:")) {
             work_lanes_for_preset_with_db(&self.cfg, &self.db, &preset)
                 .map_err(|msg| WorkSessionError::bad_request("model_unavailable", msg))?;
         }
 
-        let trust_mode = match req.trust_mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let requested = req.trust_mode.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let session_only = requested == Some(OMP_SESSION_TRUST);
+        let trust_mode = match requested {
+            Some(OMP_SESSION_TRUST) => {
+                if req.harness.as_deref() != Some("omp")
+                    || req.cwd.is_some()
+                    || req.resume_session_id.is_some()
+                    || !project.as_ref().is_some_and(|p| req.project_id.as_ref() == Some(&p.id))
+                {
+                    return Err(WorkSessionError::bad_request(
+                        "invalid_trust_mode",
+                        "Choose OMP and a saved local project for hands-free work.",
+                    ));
+                }
+                TrustMode::ExperiencedEngineer
+            }
             Some(raw) => TrustMode::parse(raw)
                 .map_err(|m| WorkSessionError::bad_request("invalid_trust_mode", m))?,
             None => saved_profile
@@ -2304,7 +2446,7 @@ impl WorkSessionManager {
             .or_else(|| saved_profile.as_ref().map(|p| p.worktree))
             .unwrap_or(false);
 
-        let model_connection = req
+        let mut model_connection = req
             .model_connection
             .clone()
             .or_else(|| {
@@ -2313,8 +2455,21 @@ impl WorkSessionManager {
                     .filter(|p| p.harness == harness.as_str())
                     .map(|p| p.model_connection.clone())
             })
+            .or_else(|| default_provider.filter(|_| harness != HarnessKind::Eva).map(|p| p.connection_id()))
             .unwrap_or_default();
+        if harness == HarnessKind::Omp && model_connection.is_empty() {
+            if let Some(id) = legacy_omp_connection(&self.db, &preset)
+                .map_err(|m| WorkSessionError::bad_request("model_unavailable", m))?
+            {
+                model_connection = id;
+                preset = "default".into();
+            }
+        }
         let mut selected = None;
+        // Check the explicit opt-in before acquiring accounts or launching anything.
+        let plugins = omp_plugins::Selection::requested(
+            self, &req, project.as_ref(), &model_connection, &preset, advisor, worktree,
+        ).map_err(|m| WorkSessionError::bad_request("omp_plugins_unavailable", m))?;
         let revision = if !model_connection.is_empty() {
             if req
                 .prompt
@@ -2383,14 +2538,14 @@ impl WorkSessionManager {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| truncate_title(s, 80))
+            .map(|s| truncate_title(&self.db.secrets_vault.scrub_output(s), 80))
             .or_else(|| {
                 req.prompt
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(|s| {
-                        let safe = self.db.secrets_vault.obfuscate_if_enabled(&self.db, s).text;
+                        let safe = self.db.secrets_vault.scrub_output(s);
                         truncate_title(&safe, 60)
                     })
             })
@@ -2445,7 +2600,7 @@ impl WorkSessionManager {
             .ok_or_else(|| WorkSessionError::Internal("The new work session was not saved.".to_string()))?;
         // A brand-new session has no status yet, so `starting` below counts as a change.
         row.status = String::new();
-        let live = self.build_live(&row)?;
+        let live = self.build_live(&row, actor)?;
         live.set_status_text(
             "starting",
             Some(&format!("Starting {} session in {}", harness.as_str(), project_name)),
@@ -2459,6 +2614,7 @@ impl WorkSessionManager {
                 "text": format!("Starting {} session in {}", harness.as_str(), project_name),
                 "harness": harness.as_str(),
                 "trust_mode": trust_mode.as_str(),
+                "session_only": session_only,
                 "worktree": live.worktree,
                 "sandbox_enabled": live.sandbox_enabled,
                 "sandbox_backend": live.sandbox_backend,
@@ -2468,7 +2624,7 @@ impl WorkSessionManager {
         // Start harness driver.
         self.insert_live(&live);
         if let Err(err) = self
-            .start_driver(&live, req.resume_session_id.as_deref(), false, revision, selected)
+            .start_driver(&live, req.resume_session_id.as_deref(), false, revision, selected, plugins)
             .await
         {
             live.mark_failed(&err, None, &[]);
@@ -2502,8 +2658,9 @@ impl WorkSessionManager {
                 .await?;
         }
 
-        // A failed launch must not replace the project's last working profile.
-        if let Some(ref pid) = project_id.filter(|_| live.is_live()) {
+        // A failed or one-session launch must not replace the project's last
+        // working profile. This session still records its actual trust mode.
+        if let Some(ref pid) = project_id.filter(|_| !session_only && live.is_live()) {
             let _ = db_save_profile(
                 &self.db,
                 &WorkSessionProfile {
@@ -2547,7 +2704,7 @@ impl WorkSessionManager {
                 not_resumable_reason(&row),
             ));
         }
-        if !Path::new(&row.cwd).is_dir() {
+        if crate::memory::paired_folder(&row.cwd) || !Path::new(&row.cwd).is_dir() {
             return Err(WorkSessionError::conflict(
                 "not_resumable",
                 format!(
@@ -2576,10 +2733,10 @@ impl WorkSessionManager {
                 params![id],
             );
         }
-        let live = self.build_live(&row)?;
+        let live = self.build_live(&row, actor)?;
         live.set_status_text("starting", Some("Resuming the session"), None);
         self.insert_live(&live);
-        if let Err(err) = self.start_driver(&live, None, true, None, None).await {
+        if let Err(err) = self.start_driver(&live, None, true, None, None, None).await {
             live.mark_failed(&err, None, &[]);
             self.remove_live(&live);
             return Err(WorkSessionError::conflict("driver_start_failed", err));
@@ -2602,6 +2759,7 @@ impl WorkSessionManager {
         resuming: bool,
         verified: Option<model_connections::Revision>,
         selected: Option<vendor::Lease>,
+        plugins: Option<omp_plugins::Selection>,
     ) -> Result<(), String> {
         let work_level = self.current_work_level();
         let env = BinEnv::from_process();
@@ -2676,12 +2834,7 @@ impl WorkSessionManager {
                 let bin = if let Some(account) = &selected {
                     account.bin().to_path_buf()
                 } else if bridge.is_some() {
-                    let injected = self
-                        .bin_overrides
-                        .lock()
-                        .ok()
-                        .and_then(|m| m.get("omp").cloned());
-                    model_connections::omp::resolve_bin(&env, injected)?
+                    self.omp_connection_bin(&env)?
                 } else {
                     self.harness_bin(&env, "omp").ok_or_else(|| {
                         "OMP CLI (`omp`) is not installed on this computer.".to_string()
@@ -2704,19 +2857,23 @@ impl WorkSessionManager {
                 };
                 let args = build_omp_rpc_args(&opts);
                 let mut cmd = vendor::command(live, &bin, &args, work_level, selected.as_ref())?;
-                if selected.is_none() && bridge.is_none() {
-                    inject_shared_omp_env(&self.db, &live.preset, &mut cmd);
+                if selected.is_none() && bridge.is_none()
+                    && legacy_omp_connection(&self.db, &live.preset)?.is_some()
+                {
+                    return Err("Choose the saved model connection in a new Work session.".into());
                 }
                 let (client, ev_rx) = if let Some(b) = bridge.as_mut() {
-                    b.run = Some(model_connections::omp::prepare(
+                    b.run = Some(model_connections::omp::prepare_work(
                         &mut cmd,
                         &b.home,
                         &b.base,
+                        b.model(),
                         &live.cwd,
                         &live.preset,
                         live.advisor,
+                        plugins.as_ref().map_or(&[], |p| p.names.as_slice()),
                     )?);
-                    OmpRpcClient::spawn_connected_command(cmd, &b.base).await?
+                    OmpRpcClient::spawn_connected_command(cmd, &b.base, b.model()).await?
                 } else if selected.is_some() {
                     OmpRpcClient::spawn_command(cmd).await.map_err(|_| vendor::FAILED)?
                 } else {
@@ -2725,7 +2882,7 @@ impl WorkSessionManager {
                 let client = Arc::new(client);
                 let initial_state = if let Some(b) = bridge {
                     let state =
-                        match model_connections::omp::verify(&client, &b.base, hsid.as_deref())
+                        match model_connections::omp::verify(&client, &b.base, b.model(), hsid.as_deref())
                             .await
                         {
                             Ok(state) => state,
@@ -2737,6 +2894,10 @@ impl WorkSessionManager {
                     if prior_turns && state["messageCount"].as_u64().unwrap_or(0) == 0 {
                         client.kill().await;
                         return Err("The original OMP conversation could not be verified. No prompt was sent.".into());
+                    }
+                    if let Err(error) = omp_plugins::install(plugins, &client, &live, &b).await {
+                        client.kill().await;
+                        return Err(error.into());
                     }
                     live.bridge
                         .set(b)
@@ -2845,7 +3006,7 @@ impl WorkSessionManager {
                     .await
             }
             HarnessKind::Eva => {
-                if resuming && live.preset.starts_with("lane:") {
+                if resuming && (live.preset == NATIVE_CHAT_DEFAULT || live.preset.starts_with("lane:")) {
                     work_lanes_for_preset_with_db(&self.cfg, &self.db, &live.preset)?;
                 }
                 self.start_eva_fallback_driver(live).await;
@@ -2863,7 +3024,8 @@ impl WorkSessionManager {
     ) {
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
-            while let Some(ev) = ev_rx.recv().await {
+            let _process = live.process.track(client.watch_child());
+            while let Some(mut ev) = ev_rx.recv().await {
                 if let Some(account) = &selected {
                     if ev.kind == "status" && ev.payload["state"] == "model_changed" {
                         if ev.payload["model"]["provider"].as_str() != account.omp_provider() {
@@ -2886,6 +3048,24 @@ impl WorkSessionManager {
                         mgr.handle_harness_exit(&live, reason, None, &[]).await;
                     }
                     return;
+                }
+                let host = live.bridge.get().and_then(Bridge::plugins);
+                if let Some(host) = host {
+                    match host.intercept(&mut ev, &client, &live) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(reason) => {
+                            client.kill().await;
+                            mgr.handle_harness_exit(&live, reason, None, &[]).await;
+                            return;
+                        }
+                    }
+                } else if matches!(ev.kind.as_str(), "host_tool_call" | "host_tool_cancel") {
+                    // Never forward a private host frame or run an unregistered tool.
+                    if let Some(id) = ev.payload["id"].as_str().filter(|_| ev.kind == "host_tool_call") {
+                        let _ = client.host_tool_result(id, "No host tools were selected.", true).await;
+                    }
+                    continue;
                 }
                 match ev.kind.as_str() {
                     "approval_request" => {
@@ -2924,6 +3104,17 @@ impl WorkSessionManager {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let Some(chosen) = pick_approval_option(&options, "allow") else {
+                            let _ = client.send_extension_ui_response(
+                                &req_id,
+                                &ExtensionUiResponse::Cancelled { timed_out: false },
+                            ).await;
+                            live.append_event("status", json!({
+                                "state": "warn",
+                                "text": "Eva skipped this step because the agent offered no recognized one-time approval.",
+                            }));
+                            continue;
+                        };
                         // The omp reader already pulls the bare command, the file and a plain
                         // summary out of the dialog text; read the dialog again only if it did not.
                         let subject = crate::work_policy::parse_approval_detail(&tool_name, &detail);
@@ -2945,11 +3136,18 @@ impl WorkSessionManager {
                             .map(str::to_string)
                             .unwrap_or_else(|| subject.summary.clone());
 
-                        let allows = live
+                        let _gate = live.approval_gate.lock().await;
+                        let (mut allows, single_owner) = live
                             .inner
                             .lock()
-                            .map(|g| g.session_allows.clone())
+                            .map(|g| (g.session_allows.clone(), g.grant_owner.is_some()))
                             .unwrap_or_default();
+                        // Even a prior grant for a routine read must not cover a
+                        // sensitive invocation of the same selected plugin tool.
+                        let repeatable = ev.payload["host_repeatable"].as_bool();
+                        if repeatable == Some(false) {
+                            allows.clear();
+                        }
                         let decision = evaluate_policy(
                             live.trust_mode,
                             mgr.current_work_level(),
@@ -2960,16 +3158,30 @@ impl WorkSessionManager {
                         );
                         match decision {
                             PolicyDecision::AutoAllow { reason } => {
-                                let chosen = pick_approval_option(&options, "allow")
-                                    .unwrap_or_else(|| "Approve Once".to_string());
-                                let _ = client
+                                if repeatable.is_some() && !host.is_some_and(|h| {
+                                    h.current() && h.decide(&req_id, true).is_ok()
+                                }) {
+                                    let _ = client.send_extension_ui_response(
+                                        &req_id, &ExtensionUiResponse::Cancelled { timed_out: false },
+                                    ).await;
+                                    continue;
+                                }
+                                if client
                                     .send_extension_ui_response(
                                         &req_id,
                                         &ExtensionUiResponse::Select {
                                             value: chosen.clone(),
                                         },
                                     )
-                                    .await;
+                                    .await
+                                    .is_err()
+                                {
+                                    live.append_event("status", json!({
+                                        "state": "warn",
+                                        "text": "Eva could not deliver this approval to the agent.",
+                                    }));
+                                    continue;
+                                }
                                 live.db.append_audit(
                                     "policy-engine",
                                     "work_session_auto_allow",
@@ -2995,13 +3207,15 @@ impl WorkSessionManager {
                                 reason,
                                 irreversible,
                             } => {
-                                let (outside_folder, session_allow_key) =
+                                let (outside_folder, grant) =
                                     crate::work_policy::approval_metadata(
                                         &tool_name,
                                         &detail,
                                         &live.cwd,
                                     );
-                                let session_allow_key = session_allow_key.map(str::to_string);
+                                let grant = grant.filter(|_| single_owner && !irreversible && repeatable != Some(false));
+                                let session_allow_key = grant.as_ref().map(|g| g.key().to_string());
+                                let reason = grant.as_ref().map(|g| g.describe(&reason)).unwrap_or(reason);
                                 let pa = PendingApproval {
                                     request_id: req_id.clone(),
                                     tool_name: tool_name.clone(),
@@ -3015,6 +3229,7 @@ impl WorkSessionManager {
                                     reason: reason.clone(),
                                     outside_folder,
                                     session_allow_key: session_allow_key.clone(),
+                                    grant,
                                     created_at: now_iso(),
                                 };
                                 if let Ok(mut g) = live.inner.lock() {
@@ -3238,6 +3453,7 @@ impl WorkSessionManager {
                 &mut std_cmd,
                 &b.home,
                 &b.base,
+                b.model(),
                 &live.cwd,
                 resume_session_id,
             )?;
@@ -3284,6 +3500,9 @@ impl WorkSessionManager {
                 || init_resp["result"]["agentInfo"]["name"] != "freehand")
         {
             return Err("FreeHand could not confirm the ACP session.".into());
+        }
+        if live.bridge.get().is_some() {
+            model_connections::freehand::check_version(&init_resp["result"]["agentInfo"]["version"])?;
         }
         if let Some(err) = init_resp.get("error") {
             let _ = child.kill().await;
@@ -3365,7 +3584,7 @@ impl WorkSessionManager {
             return Err("FreeHand ACP did not return a sessionId.".to_string());
         };
         if let Some(b) = live.bridge.get() {
-            model_connections::freehand::verify(&b.home, &b.base, &live.cwd, &acp_sid)?;
+            model_connections::freehand::verify(&b.home, &b.base, b.model(), &live.cwd, &acp_sid)?;
         }
         if let Some(home) = native_home {
             verify_freehand_route(&home, &live.cwd, &acp_sid)?;
@@ -3400,6 +3619,7 @@ impl WorkSessionManager {
         let session = Arc::clone(live);
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
+            let _process = session.process.track(crate::watch::WorkProcess::capture(&child));
             // Why the loop stopped: `None` = stopped by the owner, `Some(reason)` = FreeHand failed.
             let mut failure: Option<String> = None;
             loop {
@@ -3443,6 +3663,7 @@ impl WorkSessionManager {
                         model_connections::freehand::verify(
                             &b.home,
                             &b.base,
+                            b.model(),
                             &session.cwd,
                             &acp_sid,
                         )?;
@@ -3764,6 +3985,7 @@ impl WorkSessionManager {
                         continue;
                     }
                 };
+                let process = session.process.track(crate::watch::WorkProcess::capture(&child));
                 let (stderr_tail, stderr_task) = spawn_stderr_tail(child.stderr.take());
                 if let Some(mut stdin) = child.stdin.take() {
                     let _ = stdin.write_all(queued.message.as_bytes()).await;
@@ -3818,6 +4040,7 @@ impl WorkSessionManager {
                     }
                 }
                 let exit = child.wait().await.ok();
+                drop(process);
                 if let Some(h) = stderr_task {
                     let _ = tokio::time::timeout(Duration::from_millis(500), h).await;
                 }
@@ -3901,7 +4124,7 @@ impl WorkSessionManager {
 
                 // Recheck because models may have been switched off mid-session.
                 let lanes = work_lanes_for_preset_with_db(&cfg, &db, &session.preset);
-                let pinned = session.preset.starts_with("lane:");
+                let pinned = session.preset == NATIVE_CHAT_DEFAULT || session.preset.starts_with("lane:");
                 let prompt = queued.message.clone();
                 let cwd_display = session.cwd.display().to_string();
                 // This driver only sends the current message. Avoid including the
@@ -4057,7 +4280,7 @@ impl WorkSessionManager {
                             .ok()
                             .and_then(|g| g.harness_session_id.clone());
                         if let Err(e) =
-                            model_connections::omp::verify(client, &b.base, hsid.as_deref()).await
+                            model_connections::omp::verify(client, &b.base, b.model(), hsid.as_deref()).await
                         {
                             client.kill().await;
                             return Err(e);
@@ -4096,20 +4319,27 @@ impl WorkSessionManager {
             if live.status() != "ended" {
                 self.handle_harness_exit(&live, &reason, None, &[]).await;
             }
-            return Err(WorkSessionError::conflict("model_unavailable", reason));
+            let code = if reason == omp_plugins::CHANGED {
+                "omp_plugins_unavailable"
+            } else {
+                "model_unavailable"
+            };
+            return Err(WorkSessionError::conflict(code, reason));
         }
         let obf = self.db.secrets_vault.obfuscate_if_enabled(&self.db, msg);
         let msg = obf.text.as_str();
         {
             // Serialize final admission with End. A cancelled preflight must
             // not append a message or become a future queued prompt.
-            let g = live.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let _gate = live.approval_gate.lock().await;
+            let mut g = live.inner.lock().unwrap_or_else(|p| p.into_inner());
             if !status_is_live(&g.status) || cancelled() {
                 return Err(WorkSessionError::conflict(
                     "input_cancelled",
                     "The session stopped before the message was sent.",
                 ));
             }
+            g.note_actor(actor);
             live.append_event(
                 "user_message",
                 json!({
@@ -4127,7 +4357,7 @@ impl WorkSessionManager {
                 .memory_injected
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
-            if let Some(mem_block) = self.db.render_scoped_memory_context(Some(&live.cwd)) {
+            if let Some(mem_block) = self.db.render_scoped_for_request(Some(&live.cwd), msg) {
                 effective_msg = Some(format!("{mem_block}\n\n{msg}"));
             }
         }
@@ -4184,6 +4414,7 @@ impl WorkSessionManager {
 
         match delivered {
             Ok(()) => {
+                let _ = self.db.remember_marked_line(Some(&live.cwd), msg);
                 // Remember the submission only once it was delivered, so a retry after an error
                 // is not silently dropped.
                 if let Some(s) = sub_id {
@@ -4353,6 +4584,7 @@ impl WorkSessionManager {
             .map_err(|m| WorkSessionError::bad_request("invalid_answer", m))?;
 
         let restore_at = {
+            let _gate = live.approval_gate.lock().await;
             let mut g = live.inner.lock().unwrap_or_else(|p| p.into_inner());
             let Some(pos) = g
                 .pending_questions
@@ -4363,6 +4595,7 @@ impl WorkSessionManager {
                     "No pending question '{request_id}' in this session."
                 )));
             };
+            g.note_actor(actor);
             g.pending_questions.remove(pos);
             pos
         };
@@ -4421,6 +4654,8 @@ impl WorkSessionManager {
         let live = self.get_live(id).ok_or_else(|| {
             WorkSessionError::not_found("There is no live work session with that id.")
         })?;
+        let driver = live.driver.lock().await;
+        let _gate = live.approval_gate.lock().await;
         let (pending, restore_at) = {
             let mut g = live.inner.lock().unwrap_or_else(|p| p.into_inner());
             let Some(pos) = g
@@ -4432,17 +4667,46 @@ impl WorkSessionManager {
                     "No pending approval '{request_id}' in this session."
                 )));
             };
+            if norm_dec == "allow_session" {
+                let pa = &g.pending_approvals[pos];
+                if pa.irreversible
+                    || !g.grant_owner.as_deref().is_some_and(|owner| owner.eq_ignore_ascii_case(actor))
+                    || pa.grant.is_none()
+                    || pick_approval_option(&pa.options, "allow").is_none()
+                    || pa.grant != crate::work_policy::approval_metadata(&pa.tool_name, &pa.detail, &live.cwd).1
+                {
+                    return Err(WorkSessionError::conflict(
+                        "session_grant_unavailable",
+                        "This step cannot be approved for the session. Review it and approve once or deny.",
+                    ));
+                }
+            }
+            g.note_actor(actor);
             (g.pending_approvals.remove(pos), pos)
         };
 
+        let host = live.bridge.get()
+            .filter(|_| pending.tool_name.starts_with("mcp__"))
+            .and_then(|bridge| bridge.plugins().map(|host| (bridge, host)));
+        let refused = if let Some((bridge, host)) = host {
+            let allow = norm_dec != "deny";
+            (allow && bridge.check_plugin_revision().await.is_err())
+                || host.decide(request_id, allow).is_err()
+        } else {
+            false
+        };
+        let norm_dec = if refused { "deny" } else { norm_dec };
         let ui_resp = match pick_approval_option(&pending.options, norm_dec) {
             Some(opt) => ExtensionUiResponse::Select { value: opt },
             None => ExtensionUiResponse::Cancelled { timed_out: false },
         };
 
-        if let Some(DriverControl::Omp(client)) = live.driver.lock().await.as_ref() {
+        if let Some(DriverControl::Omp(client)) = driver.as_ref() {
             if let Err(e) = client.send_extension_ui_response(request_id, &ui_resp).await {
                 // Not delivered: the approval is still waiting.
+                if let Some((_, host)) = host {
+                    let _ = host.decide(request_id, false);
+                }
                 if let Ok(mut g) = live.inner.lock() {
                     let at = restore_at.min(g.pending_approvals.len());
                     g.pending_approvals.insert(at, pending);
@@ -4454,19 +4718,11 @@ impl WorkSessionManager {
                 ));
             }
         }
-        // Record session-scoped allow ONLY for non-irreversible tools (irreversible ALWAYS asks!).
-        if norm_dec == "allow_session" && !pending.irreversible {
-            if let Ok(mut g) = live.inner.lock() {
-                if let Some(ref key) = pending.session_allow_key {
-                    g.session_allows.insert(key.clone());
-                    if key != "read_outside" {
-                        g.session_allows
-                            .insert(pending.tool_name.trim().to_ascii_lowercase());
-                    }
-                } else {
-                    g.session_allows
-                        .insert(pending.tool_name.trim().to_ascii_lowercase());
-                }
+        // The underlying agent gets only a one-time response. Eva rechecks
+        // policy for every later request, including an immediate follow-up.
+        if norm_dec == "allow_session" {
+            if let (Ok(mut g), Some(grant)) = (live.inner.lock(), pending.grant) {
+                g.session_allows.insert(grant);
             }
         }
         live.refresh_status_from_pending();
@@ -4488,6 +4744,9 @@ impl WorkSessionManager {
                 pending.tool_name
             ),
         );
+        if refused {
+            return Err(WorkSessionError::conflict("omp_plugins_unavailable", omp_plugins::CHANGED));
+        }
         self.get_session(id)
     }
 
@@ -5401,8 +5660,8 @@ mod tests {
         ));
 
         let mut allows_all = HashSet::new();
-        allows_all.insert("bash".to_string());
-        allows_all.insert("send_email".to_string());
+        allows_all.insert(SessionGrant::Tool("bash".into()));
+        allows_all.insert(SessionGrant::Tool("send_email".into()));
         for (tool, cmd) in [
             ("bash", "git push --force origin main"),
             ("bash", "git push -f origin main"),
@@ -5533,6 +5792,7 @@ mod tests {
     }
 
     /// Like eva-d starting again on the same database: boot recovery, then a new manager.
+    #[cfg(unix)]
     fn restart_manager(db: &EvaDb, fake: &Path) -> Arc<WorkSessionManager> {
         recover_interrupted(db).unwrap();
         let mgr = Arc::new(WorkSessionManager::new(Arc::new(EvaConfig::default()), db.clone()));
@@ -5566,6 +5826,12 @@ for a in "$@"; do
 done
 [ -n "$SID" ] || SID="fake-$$"
 mkdir -p "$DIR/state"
+ask_file() {
+  printf '{"type":"extension_ui_request","id":"%s","method":"select","title":"Allow tool: %s\\nPath: ../%s","options":["Approve Directory: ../docs","Approve Once","Always approve","Deny"]}\n' "$1" "$2" "$3"
+}
+ask_step() {
+  printf '{"type":"extension_ui_request","id":"%s","method":"select","title":"Allow tool: %s\\n%s","options":["Approve Once","Deny"]}\n' "$1" "$2" "$3"
+}
 ok() {
   if [ -n "$2" ]; then
     printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$1" "$2"
@@ -5600,9 +5866,21 @@ while IFS= read -r line; do
           exec 0<&-
           printf '%s\n' '{"type":"agent_start"}'
           exec sleep 30 ;;
-        pause)
+        folder-grants)
           ok "$id"
           printf '%s\n' '{"type":"agent_start"}'
+          ask_file write-1 write docs/notes.md ;;
+        routine-work)
+          [ "$EVA_STARTED_BY_EVA" = "1" ] || exit 9
+          ok "$id"
+          printf '%s\n' '{"type":"agent_start"}'
+          ask_step edit write 'Path: notes.md' ;;
+        pause|watch-progress)
+          ok "$id"
+          printf '%s\n' '{"type":"agent_start"}'
+          if [ "$msg" = "watch-progress" ]; then
+            printf '%s\n' '{"type":"tool_execution_end","toolName":"todo","toolCallId":"t","isError":false,"result":{"details":{"op":"update","phases":[{"name":"Verify","tasks":[{"content":"Build","status":"completed"},{"content":"Check size","status":"in_progress"},{"content":"Review","status":"pending"}]}]}}}'
+          fi
           printf '%s\n' '{"type":"agent_end","isTerminal":false,"yielded":true}'
           while [ ! -f "$DIR/gate" ]; do sleep 0.05; done
           printf '%s\n' '{"type":"message_update","messageId":"m2","assistantMessageEvent":{"type":"text_delta","delta":"resumed work"}}'
@@ -5617,7 +5895,22 @@ while IFS= read -r line; do
           printf '%s\n' '{"type":"turn_end"}'
           printf '%s\n' '{"type":"agent_end","isTerminal":true}' ;;
       esac ;;
-    extension_ui_response) ;;
+    extension_ui_response)
+      printf '%s\n' "$line" >> "$DIR/approval-replies"
+      case "$id" in
+        edit) ask_step test bash 'Command: cargo test' ;;
+        test) ask_step publish bash 'Command: git push' ;;
+        publish) ask_step force bash 'Command: git push --force' ;;
+        force) ask_step after write 'Path: notes.md' ;;
+        after) printf '%s\n' '{"type":"agent_end","isTerminal":true}' ;;
+        write-1) ask_file write-2 write docs/notes.md ;;
+        write-2) ask_file read-1 read docs/notes.md ;;
+        read-1) ask_file read-2 read docs/notes.md ;;
+        read-2) ask_file sensitive read docs/.env ;;
+        sensitive) ask_file elsewhere write different/notes.md ;;
+        elsewhere) printf '%s\n' '{"type":"extension_ui_request","id":"lasting","method":"select","title":"Allow tool: write\nPath: ../docs/notes.md","options":["Approve workspace","Deny"]}' ;;
+        lasting) printf '%s\n' '{"type":"agent_end","isTerminal":true}' ;;
+      esac ;;
     *)
       [ -n "$id" ] && ok "$id" ;;
   esac
@@ -5648,12 +5941,27 @@ done
             .collect()
     }
 
+    #[cfg(unix)]
     fn launches(dir: &Path) -> Vec<String> {
         std::fs::read_to_string(dir.join("launches.log"))
             .unwrap_or_default()
             .lines()
             .map(str::to_string)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn paired_folder_and_remote_machine_never_start_local_work() {
+        let home = TestHome::new("remote");
+        let (mgr, db, project) = test_manager(&home);
+        for request in [
+            json!({"cwd": "paired-box:/home/user/demo"}),
+            json!({"project_id": project, "machine": "paired-box"}),
+        ] {
+            let result = mgr.create_session("owner", serde_json::from_value(request).unwrap()).await;
+            assert!(matches!(result, Err(WorkSessionError::BadRequest { code: "paired_folder", .. })));
+        }
+        assert_eq!(db.open_conn().unwrap().query_row("SELECT COUNT(*) FROM work_sessions", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     }
 
     fn omp_request(project_id: &str, prompt: Option<&str>) -> CreateWorkSessionRequest {
@@ -5668,9 +5976,68 @@ done
         }
     }
 
+    #[cfg(unix)]
     fn is_idle_with_reply(mgr: &WorkSessionManager, db: &EvaDb, sid: &str, replies: usize) -> bool {
         mgr.get_session(sid).map(|s| s.status == "idle").unwrap_or(false)
             && all_events(db, sid).iter().filter(|e| e.kind == "assistant_text").count() >= replies
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn watch_reads_a_real_child_only_during_its_work_session() {
+        let home = TestHome::new("watch");
+        let (mgr, _, project) = test_manager(&home);
+        mgr.set_test_bin("omp", write_fake_omp(&home.0));
+        let session = mgr.create_session("owner", omp_request(&project, None)).await.unwrap();
+        let attached = || mgr.watch_processes(&project, |cwd| cwd == Path::new(&session.cwd));
+        wait_until("the disposable agent", || !attached().is_empty()).await;
+        assert!(mgr.watch_processes("other-project", |_| true).is_empty());
+        assert!(mgr.watch_processes(&project, |_| false).is_empty());
+        let readings = crate::watch::sample_test_child(attached()).await;
+        let row = &readings[0];
+        assert_eq!(row["session_id"], session.id);
+        assert_eq!(row["processes"], 1);
+        assert!(row["cpu_percent"].as_f64().unwrap() >= 0.0);
+        assert!(row["rss_bytes"].as_u64().unwrap() > 0);
+        assert!(row["gpu_percent"].is_null());
+        eprintln!("Disposable Work agent measured {}% CPU, {} bytes RSS", row["cpu_percent"], row["rss_bytes"]);
+        mgr.end_session("owner", &session.id).await.unwrap();
+        assert!(attached().is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn watch_tracks_folder_session_steps_and_hides_progress_after_the_turn() {
+        let home = TestHome::new("watch-folder");
+        let (mgr, _, project) = test_manager(&home);
+        mgr.set_test_bin("omp", write_fake_omp(&home.0));
+        let root = home.0.join("example-project").canonicalize().unwrap();
+        let folder = root.join("components");
+        std::fs::create_dir(&folder).unwrap();
+        let mut req = omp_request(&project, Some("watch-progress"));
+        req.project_id = None;
+        req.cwd = Some(folder.to_string_lossy().into_owned());
+        let session = mgr.create_session("owner", req).await.unwrap();
+        assert!(session.project_id.is_none());
+        let live = mgr.get_live(&session.id).unwrap();
+        wait_until("reported tasks", || live.task_progress().is_some()).await;
+        let progress = live.task_progress().unwrap();
+        assert_eq!(progress, json!({"done":1,"total":3,"current":"Check size"}));
+        let attached = mgr.watch_processes(&project, |cwd| cwd.starts_with(&root));
+        assert_eq!(attached.len(), 1);
+        assert!(mgr.watch_processes(&project, |cwd| cwd == root).is_empty());
+        let readings = crate::watch::sample_test_child(attached).await;
+        assert_eq!(readings[0]["session_id"], session.id);
+        assert!(readings[0]["cpu_percent"].as_f64().unwrap() >= 0.0);
+        assert!(readings[0]["rss_bytes"].as_u64().unwrap() > 0);
+        eprintln!(
+            "Disposable folder session measured {}% CPU, {} bytes RSS, tasks {progress}",
+            readings[0]["cpu_percent"], readings[0]["rss_bytes"]
+        );
+        std::fs::write(home.0.join("gate"), b"").unwrap();
+        wait_until("idle", || mgr.get_session(&session.id).unwrap().status == "idle").await;
+        assert!(live.task_progress().is_none());
+        mgr.end_session("owner", &session.id).await.unwrap();
     }
 
     #[cfg(unix)]
@@ -5930,6 +6297,7 @@ done
                 reason: "Pushing needs your approval.".into(),
                 outside_folder: false,
                 session_allow_key: None,
+                grant: None,
                 created_at: now_iso(),
                 command: Some("git push".into()),
                 path: None,
@@ -6146,6 +6514,80 @@ done
         assert_eq!(status_trail(&db, &sid).iter().filter(|s| *s == "ended").count(), 1);
     }
 
+    #[tokio::test]
+    async fn freehand_never_substitutes_a_host_connection_for_an_unpinnable_preset() {
+        let home = TestHome::new("legacy-freehand-preset");
+        let (manager, db, project_id) = test_manager(&home);
+        manager.set_test_bin("freehand", home.0.join("not-installed"));
+        let old = WorkSessionProfile {
+            project_id: project_id.clone(), harness: "freehand".into(), preset: "former-host".into(),
+            model_connection: String::new(), trust_mode: "strict".into(),
+            advisor: false, worktree: false, updated_at: now_iso(),
+        };
+        let explicit = CreateWorkSessionRequest {
+            harness: Some(old.harness.clone()), preset: Some(old.preset.clone()),
+            project_id: Some(project_id.clone()), ..Default::default()
+        };
+        assert!(matches!(manager.create_session("owner", explicit).await,
+            Err(WorkSessionError::BadRequest { code:"preset_unavailable", .. })));
+        db_save_profile(&db, &old).unwrap();
+        let saved = CreateWorkSessionRequest { project_id: Some(project_id.clone()), ..Default::default() };
+        assert!(matches!(manager.create_session("owner", saved).await,
+            Err(WorkSessionError::BadRequest { code:"preset_unavailable", .. })));
+        assert_eq!(db_get_profile(&db, &project_id).unwrap().as_ref(), Some(&old));
+        assert!(db_list_sessions(&db, 1).unwrap().is_empty());
+        db.open_conn().unwrap().execute(
+            "INSERT INTO work_sessions(id,cwd,harness,preset,status,harness_session_id,created_at,updated_at)
+             VALUES ('old',?1,'freehand','former-host','interrupted','demo-session','now','now')",
+            [home.0.display().to_string()],
+        ).unwrap();
+        assert!(!manager.get_session("old").unwrap().resumable);
+        let err = manager.resume_session("owner", "old").await.unwrap_err();
+        assert!(matches!(err, WorkSessionError::Conflict { code:"not_resumable", message }
+            if message.contains("FreeHand default")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_chat_agent_default_excludes_the_work_api_default_even_after_reopening() {
+        let home = TestHome::new("agent-default");
+        let (_, db, project_id) = test_manager(&home);
+        let mut cfg: EvaConfig = toml::from_str(r#"
+            [[lanes]]
+            id = "desk"
+            kind = "openai"
+            base_url = "http://127.0.0.1:8080/v1"
+            model = "local-model"
+        "#).unwrap();
+        let rec = crate::local::SharedProviderRecord {
+            account_id: None, id: "shared-demo".into(), label: "Other account".into(),
+            provider: "openai_compat".into(), base_url: "http://127.0.0.1:8081/v1".into(),
+            model: "different-model".into(), reasoning_effort: String::new(),
+            vault_slot: String::new(), keyless: true, enabled: true, created_at: now_iso(),
+        };
+        crate::local::save_shared_provider(&db, "test", &rec, "", true, true).unwrap();
+        let routes = |cfg: &EvaConfig, preset| work_lanes_for_preset_with_db(cfg, &db, preset)
+            .map(|v| v.into_iter().map(|lane| lane.id).collect::<Vec<_>>());
+        assert_eq!(routes(&cfg, "local").unwrap(), ["shared-demo"]);
+        assert_eq!(routes(&cfg, "agent-default").unwrap(), ["desk"]);
+        let manager = Arc::new(WorkSessionManager::new(Arc::new(cfg.clone()), db.clone()));
+        let request = CreateWorkSessionRequest {
+            project_id: Some(project_id.clone()), harness: Some("eva".into()),
+            preset: Some("agent-default".into()), model_connection: Some(String::new()),
+            trust_mode: Some("strict".into()), ..Default::default()
+        };
+        let session = manager.create_session("owner", request).await.unwrap();
+        manager.end_session("owner", &session.id).await.unwrap();
+        let saved = db_get_profile(&db, &project_id).unwrap().unwrap();
+        assert_eq!(saved.preset, "agent-default");
+        cfg.lanes[0].enabled = false;
+        assert!(routes(&cfg, &saved.preset).is_err());
+        assert_eq!(routes(&cfg, "local").unwrap(), ["shared-demo"]);
+        let manager = Arc::new(WorkSessionManager::new(Arc::new(cfg), db.clone()));
+        let request = CreateWorkSessionRequest { project_id: Some(project_id), ..Default::default() };
+        assert!(matches!(manager.create_session("owner", request).await,
+            Err(WorkSessionError::BadRequest { code: "model_unavailable", .. })));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn eva_work_pins_one_provider_and_preserves_it_after_an_unsuccessful_launch() {
         let home = TestHome::new("eva-preset");
@@ -6296,6 +6738,39 @@ done
         assert_eq!(events[0].seq, 1);
         assert_eq!(events[0].kind, "assistant_text");
         assert_eq!(events[0].payload["text"], "quick reply");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn protected_work_prompt_title_events_and_split_checkpoints_survive_restart() {
+        let home = TestHome::new("protected");
+        let (mgr, db, project_id) = test_manager(&home);
+        mgr.set_test_bin("omp", write_fake_omp(&home.0));
+        let fake = ["sk", "or", "v1", &"fixture".repeat(4)].join("-");
+        let mut req = omp_request(&project_id, Some(&format!("Decision: {fake}")));
+        req.title = Some(format!("Review {fake}"));
+        let session = mgr.create_session("owner", req).await.unwrap();
+        let sid = &session.id;
+        wait_until("protected first reply", || is_idle_with_reply(&mgr, &db, sid, 1)).await;
+        mgr.send_input("owner", sid, "send", &fake, None).await.unwrap();
+        wait_until("protected follow-up", || is_idle_with_reply(&mgr, &db, sid, 2)).await;
+        let live = mgr.get_live(sid).unwrap();
+        let event = live.append_event("tool_end", json!({ "result": [{"text": &fake}] }));
+        assert!(!event.payload.to_string().contains(&fake));
+        let split = ["sk", "proj", &"sample".repeat(4)].join("-");
+        live.append_event("text_delta", json!({ "delta": &split[..6] }));
+        live.append_event("text_delta", json!({ "delta": &split[6..] }));
+        live.append_event("turn_end", json!({}));
+        mgr.end_session("owner", sid).await.unwrap();
+        let reopened = EvaDb::open(home.0.join("data").join("eva.db")).unwrap();
+        let replay = all_events(&reopened, sid);
+        let record = serde_json::to_string(&replay).unwrap();
+        assert_eq!(reopened.secrets_vault.count(), 0);
+        assert!(!session.title.contains(&fake));
+        assert!(!db_get_session(&reopened, sid).unwrap().unwrap().title.contains(&fake));
+        assert!(!record.contains(&fake) && !record.contains(&split));
+        assert!(replay.iter().any(|e| e.kind == "assistant_text" && e.payload["text"] == "[REDACTED]"));
+        assert_eq!(replay.iter().filter(|e| e.kind == "user_message" && e.payload.to_string().contains(":L$$")).count(), 2);
     }
 
     #[test]
@@ -6566,6 +7041,131 @@ done
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn omp_hands_free_is_one_launch_keeps_project_trust_and_obeys_live_lowering() {
+        let home = TestHome::new("one-launch");
+        let (mgr, db, project) = test_manager(&home);
+        mgr.set_test_bin("omp", write_fake_omp(&home.0));
+        let mut req = omp_request(&project, Some("routine-work"));
+        req.trust_mode = Some(OMP_SESSION_TRUST.into());
+        assert!(matches!(mgr.create_session("owner", req.clone()).await, Err(WorkSessionError::Forbidden(_))));
+        assert!(db_get_profile(&db, &project).unwrap().is_none());
+        eva_worklevel::set(&db.data_dir(), WorkLevel::Balanced, eva_worklevel::SetFrom::Computer).unwrap();
+        for bad in [
+            json!({"harness":"omp","project_id":"example-project"}),
+            json!({"harness":"omp","cwd":home.0}),
+            json!({"harness":"omp","project_id":project,"resume_session_id":"unrelated"}),
+            json!({"harness":"omp","project_id":project,"machine":"other"}),
+            json!({"harness":"codex","project_id":project}),
+            json!({"project_id":project}),
+        ] {
+            let mut bad: CreateWorkSessionRequest = serde_json::from_value(bad).unwrap();
+            bad.trust_mode = Some(OMP_SESSION_TRUST.into());
+            assert!(matches!(mgr.create_session("owner", bad).await, Err(WorkSessionError::BadRequest { .. })));
+        }
+        assert!(!home.0.join("launches.log").exists());
+        let first = mgr.create_session("owner", omp_request(&project, None)).await.unwrap();
+        mgr.end_session("owner", &first.id).await.unwrap();
+        let saved = || db_get_profile(&db, &project).unwrap().unwrap();
+        let before = saved();
+        assert_eq!(before.trust_mode, "strict");
+        req.advisor = Some(false);
+        let session = mgr.create_session("owner", req).await.unwrap();
+        assert_eq!(session.trust_mode, "experienced_engineer");
+        assert_eq!(saved(), before);
+        let sid = &session.id;
+        let live = mgr.get_live(sid).unwrap();
+        let pending = || live.inner.lock().unwrap().pending_approvals.first().cloned();
+        wait_until("push confirmation", || pending().is_some()).await;
+        let push = pending().unwrap();
+        assert_eq!(push.request_id, "publish");
+        assert!(!push.irreversible && push.session_allow_key.is_none());
+        let events = all_events(&db, sid);
+        assert_eq!(events.iter().filter(|e| e.payload["state"] == "policy_auto_approved").count(), 2);
+        assert!(events.iter().any(|e| e.payload["session_only"] == true));
+        mgr.decide_approval("owner", sid, "publish", "deny").await.unwrap();
+        wait_until("force push confirmation", || pending().is_some()).await;
+        let force = pending().unwrap();
+        assert_eq!(force.request_id, "force");
+        assert!(force.irreversible && force.session_allow_key.is_none());
+        eva_worklevel::lower(&db.data_dir(), WorkLevel::Safe, eva_worklevel::SetFrom::App).unwrap();
+        mgr.decide_approval("owner", sid, "force", "deny").await.unwrap();
+        wait_until("strict after lowering", || pending().is_some()).await;
+        assert_eq!(pending().unwrap().request_id, "after");
+        mgr.decide_approval("owner", sid, "after", "deny").await.unwrap();
+        wait_until("stopped", || live.status() == "idle").await;
+        mgr.end_session("owner", sid).await.unwrap();
+        assert_eq!(saved(), before);
+        let launches = std::fs::read_to_string(home.0.join("launches.log")).unwrap();
+        assert!(launches.lines().all(|args| args.contains("--approval-mode always-ask")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn omp_session_grants_cover_immediate_repeats_and_only_send_one_shot_replies() {
+        let home = TestHome::new("folder-grants");
+        let (mgr, db, project_id) = test_manager(&home);
+        let fake = write_fake_omp(&home.0);
+        mgr.set_test_bin("omp", fake.clone());
+        std::fs::create_dir(home.0.join("docs")).unwrap();
+        std::fs::create_dir(home.0.join("different")).unwrap();
+        std::fs::write(home.0.join("docs/notes.md"), "hello").unwrap();
+        let create = || omp_request(&project_id, Some("folder-grants"));
+        let sid = mgr.create_session("owner", create()).await.unwrap().id;
+        let live = mgr.get_live(&sid).unwrap();
+        let pending = || live.inner.lock().unwrap().pending_approvals.first().cloned();
+        for (request, key, decision) in [
+            ("write-1", Some("write_outside"), "allow_session"),
+            ("read-1", Some("read_outside"), "allow_session"),
+            ("sensitive", None, "deny"),
+            ("elsewhere", Some("write_outside"), "deny"),
+        ] {
+            wait_until(request, || pending().is_some()).await;
+            let pa = pending().unwrap();
+            assert_eq!(pa.request_id, request);
+            assert_eq!(pa.session_allow_key.as_deref(), key);
+            if decision == "allow_session" {
+                assert!(pa.reason.contains("docs") && pa.reason.contains(&pa.tool_name));
+            } else if key.is_none() {
+                let wire = serde_json::to_value(&pa).unwrap();
+                assert_eq!(wire.get("session_allow_key"), Some(&Value::Null));
+                assert!(wire.get("grant").is_none());
+                assert!(mgr.decide_approval("owner", &sid, request, "allow_session").await.is_err());
+            }
+            mgr.decide_approval("owner", &sid, request, decision).await.unwrap();
+        }
+        wait_until("agent end", || live.status() == "idle").await;
+        let replies: Vec<Value> = std::fs::read_to_string(home.0.join("approval-replies"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let choices: Vec<_> = replies.iter().map(|r| (r["id"].as_str(), r["value"].as_str())).collect();
+        assert_eq!(choices, [
+            (Some("write-1"), Some("Approve Once")),
+            (Some("write-2"), Some("Approve Once")),
+            (Some("read-1"), Some("Approve Once")),
+            (Some("read-2"), Some("Approve Once")),
+            (Some("sensitive"), Some("Deny")),
+            (Some("elsewhere"), Some("Deny")),
+            (Some("lasting"), None),
+        ]);
+        assert_eq!(replies.last().unwrap()["cancelled"], true);
+        assert!(all_events(&db, &sid).iter().any(|e| e.payload["state"] == "warn"
+            && e.payload["text"].as_str().is_some_and(|s| s.contains("one-time approval"))));
+        let second = mgr.create_session("owner", create()).await.unwrap().id;
+        wait_until("new session approval", || mgr.get_session(&second).unwrap().pending_approvals_count == 1).await;
+        mgr.end_session("owner", &second).await.unwrap();
+        mgr.simulate_daemon_stop().await;
+        let mgr = restart_manager(&db, &fake);
+        mgr.resume_session("owner", &sid).await.unwrap();
+        mgr.send_input("owner", &sid, "send", "folder-grants", None).await.unwrap();
+        wait_until("fresh approval after resume", || mgr.get_session(&sid).unwrap().pending_approvals_count == 1).await;
+        assert_eq!(mgr.get_live(&sid).unwrap().inner.lock().unwrap().pending_approvals[0].request_id, "write-1");
+        mgr.end_session("owner", &sid).await.unwrap();
+    }
+
     #[tokio::test]
     async fn outside_folder_read_session_allow_grants_reads_but_not_secrets() {
         let dir = std::env::temp_dir().join(format!("eva-ws-outside-{}", Uuid::new_v4().simple()));
@@ -6594,58 +7194,55 @@ done
             .unwrap()
             .id;
 
-        let outside_detail = "File: /outside/readme.md";
-        let (outside, key) = crate::work_policy::approval_metadata("read", outside_detail, &proj);
-        assert!(outside);
-        assert_eq!(key, Some("read_outside"));
-
-        mgr.inject_test_pending_approval(
-            &sid,
-            PendingApproval {
-                request_id: "appr-read-out".into(),
-                tool_name: "read".into(),
-                title: "Allow tool: read\nFile: /outside/readme.md".into(),
-                detail: outside_detail.into(),
-                command: None,
-                path: Some("/outside/readme.md".into()),
-                summary: "Read /outside/readme.md".into(),
-                options: vec!["Approve Once".into(), "Approve for Session".into(), "Deny".into()],
-                irreversible: false,
-                reason: crate::work_policy::reason::READ_OUTSIDE.into(),
-                outside_folder: true,
-                session_allow_key: Some("read_outside".into()),
-                created_at: now_iso(),
-            },
-        );
-        mgr.decide_approval("owner", &sid, "appr-read-out", "allow_session")
-            .await
-            .unwrap();
-
+        std::fs::create_dir(dir.join("docs")).unwrap();
+        std::fs::create_dir(dir.join("other")).unwrap();
+        std::fs::write(dir.join("docs/readme.md"), "hello").unwrap();
         let live = mgr.get_live(&sid).unwrap();
-        let allows = live.inner.lock().unwrap().session_allows.clone();
-        assert!(allows.contains("read_outside"));
-        assert!(matches!(
-            evaluate_policy(
-                TrustMode::ExperiencedEngineer,
-                WorkLevel::Balanced,
-                &allows,
-                &proj,
-                "read",
-                "File: /outside/other.md"
-            ),
-            PolicyDecision::AutoAllow { .. }
-        ));
-        assert!(matches!(
-            evaluate_policy(
-                TrustMode::ExperiencedEngineer,
-                WorkLevel::Balanced,
-                &allows,
-                &proj,
-                "read",
-                "File: /outside/.env"
-            ),
-            PolicyDecision::AskHuman { .. }
-        ));
+        let allowed = |tool, detail| {
+            let allows = live.inner.lock().unwrap().session_allows.clone();
+            matches!(
+                evaluate_policy(TrustMode::Strict, WorkLevel::Safe, &allows, &proj, tool, detail),
+                PolicyDecision::AutoAllow { .. }
+            )
+        };
+        for tool in ["read", "write"] {
+            let detail = "File: ../docs/readme.md";
+            assert!(!allowed(tool, detail));
+            let (outside, grant) = crate::work_policy::approval_metadata(tool, detail, &proj);
+            assert!(outside && grant.is_some());
+            mgr.inject_test_pending_approval(
+                &sid,
+                PendingApproval {
+                    request_id: tool.into(),
+                    tool_name: tool.into(),
+                    title: format!("Allow tool: {tool}\n{detail}"),
+                    detail: detail.into(),
+                    command: None,
+                    path: Some("../docs/readme.md".into()),
+                    summary: format!("{tool} ../docs/readme.md"),
+                    options: vec!["Approve Once".into(), "Approve for Session".into(), "Deny".into()],
+                    irreversible: false,
+                    reason: "Outside the project".into(),
+                    outside_folder: true,
+                    session_allow_key: grant.as_ref().map(|g| g.key().to_string()),
+                    grant,
+                    created_at: now_iso(),
+                },
+            );
+            assert!(matches!(
+                mgr.decide_approval("another", &sid, tool, "allow_session").await,
+                Err(WorkSessionError::Conflict { code: "session_grant_unavailable", .. })
+            ));
+            mgr.decide_approval("owner", &sid, tool, "allow_session").await.unwrap();
+            assert!(allowed(tool, detail));
+            assert!(allowed(tool, "File: ../docs/other.md"));
+            assert!(!allowed(tool, "File: ../other/readme.md"));
+            assert!(!allowed(tool, "File: ../docs/.env"));
+        }
+        mgr.send_input("another", &sid, "send", "Hello", None).await.unwrap();
+        assert!(!allowed("read", "File: ../docs/readme.md"));
+        assert!(!allowed("write", "File: ../docs/readme.md"));
+        mgr.end_session("owner", &sid).await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6670,16 +7267,13 @@ done
     }
 
     #[test]
-    fn inject_shared_omp_env_sets_openrouter_api_key() {
-        use eva_plugins::Vault;
+    fn legacy_omp_preset_pins_an_identity_and_refuses_ambiguous_matches_without_a_key() {
         let dir = std::env::temp_dir().join(format!("eva_ws_omp_env_{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = EvaDb::open(dir.join("eva.db")).unwrap();
         let slot = "lane:test-or-max";
-        let fallback = eva_plugins::FileVault::in_dir(&dir);
-        let test_key = ["sk", "or", "v1", "test-placeholder-value"].join("-");
-        fallback.put(eva_plugins::VAULT_SERVICE, slot, &test_key).unwrap();
         let rec = crate::local::SharedProviderRecord {
+            account_id: None,
             id: "test-or-max".into(),
             label: "OpenRouter Test".into(),
             provider: "openrouter".into(),
@@ -6687,25 +7281,27 @@ done
             model: "deepseek/deepseek-v4.1-flash-1214".into(),
             reasoning_effort: "max".into(),
             vault_slot: slot.into(),
+            keyless: false,
             enabled: true,
             created_at: now_iso(),
         };
         let conn = db.open_conn().unwrap();
         conn.execute(
             "INSERT INTO settings(key, value, updated_at, updated_by) VALUES ('model_router.providers', ?1, ?2, 'test')",
-            params![serde_json::to_string(&vec![rec]).unwrap(), now_iso()],
+            params![serde_json::to_string(&[&rec]).unwrap(), now_iso()],
         ).unwrap();
         drop(conn);
-        let mut cmd = std::process::Command::new("omp");
-        inject_shared_omp_env(&db, "openrouter/deepseek/deepseek-v4.1-flash-1214:max", &mut cmd);
-        let envs: Vec<(String, String)> = cmd
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
-            .collect();
-        assert!(
-            envs.iter().any(|(k, v)| k == "OPENROUTER_API_KEY" && v == &test_key),
-            "expected OPENROUTER_API_KEY in cmd envs, got: {envs:?}"
-        );
+        let preset = "openrouter/deepseek/deepseek-v4.1-flash-1214:max";
+        assert_eq!(legacy_omp_connection(&db, preset).unwrap().as_deref(), Some("shared:test-or-max"));
+        assert!(legacy_omp_connection(&db, "default").unwrap().is_none());
+        let other = crate::local::SharedProviderRecord {
+            id: "another".into(), vault_slot: "lane:another".into(), ..rec.clone()
+        };
+        db.open_conn().unwrap().execute(
+            "UPDATE settings SET value = ?1 WHERE key = 'model_router.providers'",
+            params![serde_json::to_string(&[rec, other]).unwrap()],
+        ).unwrap();
+        assert!(legacy_omp_connection(&db, preset).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

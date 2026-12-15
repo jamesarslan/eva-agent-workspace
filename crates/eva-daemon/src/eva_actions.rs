@@ -219,7 +219,7 @@ pub fn patch_memory(
     }
     match db.patch_core_state(key, value, category) {
         Ok(()) => {
-            db.append_audit(actor, "memory_delta_patch", &format!("{key}={value}"));
+            db.append_audit(actor, "memory_delta_patch", "Saved a core note");
             let note = memory_updated_note(key);
             ActionOutcome {
                 ok: true,
@@ -394,7 +394,7 @@ mod tests {
         let audit = db.list_audit(10).unwrap();
         assert!(audit
             .iter()
-            .any(|a| a.action == "memory_delta_patch" && a.detail == "timezone=UTC"));
+            .any(|a| a.action == "memory_delta_patch" && a.detail == "Saved a core note"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

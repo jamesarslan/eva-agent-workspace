@@ -222,3 +222,80 @@ fn legacy_sessions_and_profiles_keep_their_agent_default_on_reopen() {
         assert!(session.model_connection.is_empty() && profile.model_connection.is_empty());
     }
 }
+
+#[tokio::test]
+async fn pending_model_sign_in_keeps_a_new_preferred_profile() {
+    exercise(|api| {
+        let start = api.exact("POST", "/authorize", json!({
+            "label":"Studio","model":"demo/coder","reasoning_effort":"auto","set_default":true
+        }));
+        let db = &api.accounts.db;
+        // A separate owner picked a CLI profile while the browser was open.
+        let conn = db.open_conn().unwrap();
+        conn.execute_batch(
+            "INSERT INTO agent_profiles(id,label,agent) VALUES('sample','Design','omp');
+             INSERT INTO agent_choices(id,preferred) VALUES('sample',1);"
+        ).unwrap();
+        let complete = json!({"code":"approved","request_id":start["request_id"]});
+        let result = api.exact("POST", "/complete", complete.clone());
+        api.send(OWNER, "POST", "/complete", Some(complete), 410);
+        assert_eq!(crate::agent_profiles::preferred_for(db, "omp").unwrap().as_deref(), Some("sample"));
+        assert!(crate::local::read_default_provider_id(db).is_none());
+        assert_eq!(result["defaults_changed"], true);
+        let (key, saved) = api.accounts.current(result["id"].as_str().unwrap()).unwrap();
+        assert!(key == A);
+        assert_eq!(saved.model(), "demo/coder");
+    }).await;
+}
+
+#[tokio::test]
+async fn model_sign_in_binds_reviewed_effort_and_defaults_without_exposing_credentials() {
+    exercise(|api| {
+        let start = json!({"label":"Studio", "model":"demo/coder", "reasoning_effort":"max", "set_default":true});
+        let mut bad = start.clone();
+        bad["base_url"] = json!("https://example.com");
+        api.send(OWNER, "POST", "/authorize", Some(bad), 400);
+        for (k,v) in [("model","unsuitable?key"),("reasoning_effort","unbounded"),("label"," ")] {
+            let mut bad = start.clone();
+            bad[k] = json!(v);
+            api.send(OWNER, "POST", "/authorize", Some(bad), 400);
+        }
+        let begin = |body: Value| {
+            let response = api.exact("POST", "/authorize", body);
+            assert!(!response["url"].as_str().unwrap().contains("Studio"));
+            json!({"code":"approved","request_id":response["request_id"]})
+        };
+        let approved = begin(start.clone());
+        let cancel = begin(start.clone());
+        api.exact("POST","/cancel",json!({"request_id":cancel["request_id"]}));
+        api.send(OWNER,"POST","/complete",Some(cancel),410);
+        api.send(SECOND,"POST","/complete",Some(approved.clone()),410);
+        let mut altered = approved.clone();
+        altered["model"] = "demo/other".into();
+        api.send(OWNER,"POST","/complete",Some(altered),400);
+        assert!(crate::local::list_shared_providers(&api.accounts.db).is_empty());
+        let saved = api.exact("POST","/complete",approved.clone());
+        api.send(OWNER,"POST","/complete",Some(approved),410);
+        let id=saved["id"].as_str().unwrap();
+        assert!(id.starts_with("shared:"));
+        let (key, rev) = api.accounts.current(id).unwrap();
+        assert!(key==A);
+        assert_eq!(rev.model(), "demo/coder");
+        assert_eq!(rev.shared.unwrap().reasoning_effort, "max");
+        let list = api.send(OWNER, "GET", "", None, 200);
+        for agent in ["eva","omp","pi","freehand"] {
+            assert_eq!(list["default_harnesses"][agent]["connection_id"],id);
+        }
+        api.send(OWNER,"POST","/authorize",Some(start.clone()),400);
+        api.send(OWNER,"POST","",Some(json!({"label":"studio","api_key":B})),400);
+        let other = begin(json!({"label":"Other","set_default":false,"model":"demo/other","reasoning_effort":"medium"}));
+        let next=api.exact("POST","/complete",other);
+        assert_ne!(saved["id"], next["id"]);
+        let next_list = api.send(OWNER,"GET","",None,200);
+        assert_eq!(next_list["model_connections"].as_array().unwrap().len(),2);
+        assert_eq!(next_list["default_harnesses"]["omp"]["connection_id"],id);
+        let conn=api.accounts.db.open_conn().unwrap();
+        let data:String=conn.query_row("SELECT group_concat(value) FROM settings", [],|r|r.get(0)).unwrap();
+        assert!(!data.contains(A) && !data.contains("approved"));
+    }).await;
+}

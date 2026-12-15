@@ -47,8 +47,8 @@ const destinations = {
   account: {
     href: "#/models",
     title: ["Open model accounts", "Öppna modellkonton"],
-    detail: ["In Models, choose Add account to sign in to OpenRouter Free. Keep keys and codes out of this guide.",
-      "Öppna Models och välj Add account för att logga in på OpenRouter Free. Skriv inga nycklar eller koder här."],
+    detail: ["In Models, choose OpenRouter Free to sign in or Add account or provider to pick a model. Keep keys and codes out of this guide.",
+      "I Models väljer du OpenRouter Free för att logga in eller Add account or provider för att välja modell. Skriv inga nycklar eller koder här."],
   },
   setup: {
     href: "#/first-steps",

@@ -576,7 +576,7 @@ fn freehand_acp_and_config_dialects_render_stdio_and_http_safely() {
         .unwrap();
     let gl_plugin_cfg = ctx
         .store
-        .mcp_config(&gl_view.id, &FakeProgramLookup::new(&["node"]))
+        .mcp_config(&gl_view.id, &FakeProgramLookup::new(&["node", "npx"]))
         .unwrap();
     assert_eq!(freehand_acp_entry_from_config(&gh_plugin_cfg), resolved[0]);
     assert_eq!(freehand_acp_entry_from_config(&gl_plugin_cfg), resolved[1]);

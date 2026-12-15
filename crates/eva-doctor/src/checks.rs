@@ -53,8 +53,9 @@ fn ssh_fix(os: Os) -> &'static str {
 
 fn cli_install_fix(name: &str) -> String {
     let page = match name {
-        "OMP" => "the OMP install page",
-        "Pi" => "the Pi install page",
+        "OMP" | "Pi" => return format!(
+            "To add {name}, open First steps → Set up OMP or Pi on the computer running Eva."
+        ),
         "Claude Code" => "the Anthropic Claude Code install page",
         "Codex" => "the OpenAI Codex install page",
         "Hermes" => "the Hermes install page",
@@ -386,8 +387,7 @@ pub fn check_clis(env: &dyn HostEnv) -> Vec<Row> {
             "Agent CLIs",
             Status::Fail,
             "No agent CLI is installed.",
-            "Install at least one agent CLI (such as OMP, Claude Code, or Codex) \
-             from its vendor's install page, or run: eva setup",
+            "Eva Native works without an extra agent. For optional OMP or Pi, open First steps → Set up OMP or Pi.",
         ));
     }
 

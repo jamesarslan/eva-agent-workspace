@@ -2,7 +2,7 @@
 //! - Injects compact Tier 1 `<memory>` YAML (<= 500 tokens) + top FTS5 Tier 3 archive hits
 //! - Keeps working memory razor-thin (last 6 turns)
 //! - Supports structured delta memory patching (`patch_memory`), Forge handoffs, Spaces & drafts
-//! - Auto-triggers background telegraphic compaction every 10 turns
+//! - Default chat compaction runs only when requested.
 
 
 #[path = "eva_actions.rs"]
@@ -21,7 +21,6 @@ use serde_json::Value;
 use crate::config::{expand_tilde, EvaConfig};
 use crate::config::WorkbenchPluginConfig;
 use crate::db::{ApprovalCard, ChatMessage, DotProfile, EvaDb};
-use crate::memory::compact_dot_history_lanes;
 use crate::omp_subagent::{
     classify_live_request, disabled_servers_note, live_tool_targets, mail_servers, mcp_availability, needs_live_omp_tools,
     run_omp_readonly_subagent_with_policy, run_parallel_mcp_brief_detailed, run_parallel_sources_cancellable, single_source_prompt, skip_reason,
@@ -233,6 +232,7 @@ pub(crate) fn run_classic_fallback_turn(
 /// Per-turn options forwarded from HTTP chat handlers (`chat_engine`, `chat_mode`, `QuestionBroker`, MCP details).
 #[derive(Clone, Default)]
 pub struct TurnRunOptions {
+    pub(crate) desktop: Option<crate::local::plugin_desktop::chat::Turn>,
     /// Optional optimistic concurrency check for a reviewed retry or handoff.
     pub latest_message_id: Option<i64>,
     pub(crate) route: Option<crate::chat_route::Route>,
@@ -292,6 +292,11 @@ pub fn run_dot_turn_with_options(
         return Err(format!("Dot `{dot_id}` not found"));
     };
     let engine = opts.chat_engine.unwrap_or_else(|| cfg.chat_engine_for(dot_id));
+    if let Some(route) = opts.route.as_ref().filter(|r| r.messenger()) {
+        return crate::channels::text_turn(
+            cfg, db, &dot, thread_id, user_text, engine, route, progress, cancel,
+        );
+    }
     match engine {
         crate::config::ChatEngine::Harness => crate::harness_chat::run_harness_turn_with_extras(
             cfg,
@@ -308,6 +313,7 @@ pub fn run_dot_turn_with_options(
             crate::harness_chat::HarnessTurnExtras {
                 chat_mode: opts.chat_mode,
                 questions: opts.questions,
+                desktop: opts.desktop,
             },
         ),
         crate::config::ChatEngine::Freehand => crate::freehand_chat::run_freehand_turn(
@@ -331,6 +337,7 @@ pub fn run_dot_turn_with_options(
             },
         ),
         crate::config::ChatEngine::Omp
+        | crate::config::ChatEngine::Pi
         | crate::config::ChatEngine::Claude
         | crate::config::ChatEngine::Codex
         | crate::config::ChatEngine::Agy => {
@@ -349,6 +356,7 @@ pub fn run_dot_turn_with_options(
                 on_delta,
                 cancel,
                 crate::agent_cli_chat::AgentCliTurnContext {
+                    turn_id: turn_id.to_string(),
                     selected: opts.route.and_then(|route| route.selected),
                     chat_mode: opts.chat_mode,
                     local_mcp_url: opts.local_mcp_url,
@@ -387,7 +395,7 @@ fn run_classic_turn_inner(
     let history_rows = db.turn_history(dot_id, thread_id, user_text, 6, already_saved)?;
     let history: Vec<(String, String)> = history_rows.into_iter().map(|m| (m.sender, m.content)).collect();
     // Tier 2 Compact Core State YAML (strictly <= 500 tokens)
-    let core_memory_yaml = db.render_core_memory_yaml();
+    let core_memory_yaml = db.chat_core_context(cfg, actor, thread_id, user_text);
 
     // Live Tool Lane: explicit `/omp ...` OR queries asking about Slack/Gmail/Gleap/AWS/inbox
     // route cleanly through headless `omp` with all 7 live MCPs!
@@ -502,7 +510,7 @@ fn run_classic_turn_inner(
     }
 
     // Tier 3 Targeted FTS5 Episodic Recall (top 3 relevant memories for THIS turn only)
-    let recalled = db.search_archive(user_text, 3).unwrap_or_default();
+    let recalled = db.chat_archive(dot_id, thread_id, user_text);
     let recall_block = if recalled.is_empty() {
         String::new()
     } else {
@@ -535,7 +543,7 @@ fn run_classic_turn_inner(
         dot.name, dot.role, dot.capability, dot.instructions, PLAIN_LANGUAGE_INSTRUCTION, tool_instructions, core_memory_yaml, recall_block, wb_block
     );
 
-    let lanes = cfg.ready_lanes();
+    let lanes = crate::local::native_lanes(cfg, db);
     let turn_started = Instant::now();
     let detailed = chat_with_lanes_detailed(&lanes, &dot.name, purpose, &sys_prompt, &history, user_text, progress, DEFAULT_MAX_OUTPUT_TOKENS);
     if stopped() {
@@ -661,17 +669,6 @@ fn run_classic_turn_inner(
     progress("saving", "Saving reply…", Some(&reply.model_used));
     let saved = db.append_message_with_notices(dot_id, thread_id, "assistant", &reply.model_used, &final_text, &notices)?;
     db.append_audit(actor, "chat_dot", &format!("dot={dot_id} tier={} model={}", reply.tier_used, reply.model_used));
-    // Automatic background post-turn telegraphic compaction every 10 messages (zero latency impact)
-    let total_msgs = db.count_messages_for_dot(dot_id);
-    if total_msgs > 0 && total_msgs % 10 == 0 {
-        let m_lanes = cfg.ready_lanes();
-        let m_db = db.clone();
-        let m_dot = dot_id.to_string();
-        std::thread::spawn(move || {
-            let _ = compact_dot_history_lanes(&m_lanes, &m_db, &m_dot);
-        });
-    }
-
     Ok((saved, reply.adc_needs_reauth))
 }
 

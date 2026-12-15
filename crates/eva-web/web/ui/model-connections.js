@@ -4,18 +4,26 @@ import { el } from "./dom.js";
 // A sign-in names the installed agent. Never treat a duplicate identifier as
 // a usable account, even if the labels or agents disagree.
 export const hasSignIns = (report) => Array.isArray(report?.vendor_profiles);
+export const piSubscriptions = {
+  "openai-codex": "ChatGPT",
+  xai: "Grok",
+  "kimi-coding": "Kimi Code",
+};
+export const namedPiProfile = (row) => row.agent === "pi" && row.existing === false &&
+  typeof row.provider === "string" && Object.hasOwn(piSubscriptions, row.provider);
 export const usesSignIns = (agent) => ["codex", "claude", "omp", "freehand"].includes(agent);
 export const checkedSignIn = (row) => row?.installed === true && row.ready === true && row.state === "ready";
 // Account status and permission to use this agent in Chat are independent.
 export const chatSignIn = (row) => checkedSignIn(row) &&
-  (row.chat_allowed === true || (!("chat_allowed" in row) && row.agent !== "freehand"));
+  (row.agent === "pi" ? row.chat_allowed === true && typeof row.model === "string" && Boolean(row.model.trim())
+    : row.chat_allowed === true || (!("chat_allowed" in row) && row.agent !== "freehand"));
 
 export function signIns(report) {
   if (!hasSignIns(report)) return [];
   const found = new Map();
   for (const row of report.vendor_profiles) {
     if (typeof row?.id !== "string" || !/^vp_[a-f0-9]{32}$/.test(row.id)) continue;
-    if (found.has(row.id) || !usesSignIns(row.agent) ||
+    if (found.has(row.id) || !(usesSignIns(row.agent) || namedPiProfile(row)) ||
         typeof row.label !== "string" || !row.label.trim()) {
       found.set(row.id, null);
     } else {
@@ -31,7 +39,15 @@ export function hasModelConnections(report) {
 
 function choiceName(row, choices) {
   if (!choices.some((other) => other.id !== row.id && other.label === row.label)) return row.label;
-  return row.label + (row.managed ? " (Eva)" : " (CLI)");
+  return row.label + (row.shared ? " (" + row.model + ")" : row.managed ? " (Eva)" : " (CLI)");
+}
+
+export function connectionSummary(row) {
+  const effort = row.shared && row.reasoning_effort && row.reasoning_effort !== "auto"
+    ? row.reasoning_effort + " effort" : "";
+  const model = row.model && !row.billing?.includes(row.model) ? row.model : "";
+  const account = row.shared && row.account_id && row.account_label ? "via " + row.account_label : "";
+  return [account, row.billing, model, effort].filter(Boolean).join(" · ");
 }
 
 export function modelConnectionInfo(report, harness, id) {
@@ -47,14 +63,16 @@ export function modelConnectionInfo(report, harness, id) {
   else if (!supported) reason = support?.detail || "Named connections are unavailable for " + agent + " on this computer.";
   else if (id && !row) reason = "The saved connection is missing. Choose another account or Agent default.";
   else if (id && row.ready !== true) reason = row.detail || "This account needs attention in Models.";
-  else if (!id && !choices.length) reason = "Add an account to use OpenRouter Free.";
+  else if (!id && !choices.length) reason = "Add an API account in Models.";
   else if (!id && !choices.some((item) => item.ready === true)) reason = "Your accounts need attention in Models.";
-  // A named model does not attach Eva's plugin accounts to either runner.
+  // A connection alone never grants tool access.
   const tools = id && agent
     ? (supported && support.detail || (harness === "omp"
-      ? "OMP can only read, write and edit local files. Eva plugins are unavailable."
+      ? "OMP can read, write and edit local files. Select individual project tools when starting a supported Work session."
       : "FreeHand runs shell commands without asking. Eva plugins are unavailable.")) +
-      " For GitHub, use Eva Native in Chat with the GitHub plugin enabled."
+      (harness === "omp"
+        ? " For GitHub, use Chat with Eva Native or share approved tools with OMP Chat."
+        : " For GitHub, use Eva Native in Chat with the GitHub plugin enabled.")
     : "";
   return {
     tools,
@@ -66,7 +84,7 @@ export function modelConnectionInfo(report, harness, id) {
     reason,
     choices,
     row,
-    label: row ? [choiceName(row, choices), row.billing].filter(Boolean).join(" · ") :
+    label: row ? [choiceName(row, choices), connectionSummary(row)].filter(Boolean).join(" · ") :
       available ? "Missing connection" : "Unverified connection",
   };
 }
@@ -100,12 +118,13 @@ export function modelConnectionPicker({ report, harness, value, chat = false, lo
       value: row.id,
       selected: value === row.id,
       disabled: !info.supported || row.ready !== true,
-      text: choiceName(row, info.choices) + (row.ready === true ? "" : " (needs attention)"),
+      text: choiceName(row, info.choices) + (row.account_id && row.account_label ? " · " + row.account_label : "")
+        + (row.ready === true ? "" : " (needs attention)"),
     })),
   );
   let note = info.reason;
   if (info.row) {
-    const details = [info.agent, info.row.billing].filter(Boolean).join(" · ");
+    const details = [info.agent, !chat && info.row.label, connectionSummary(info.row)].filter(Boolean).join(" · ");
     const action = note || conflict || (chat ? "New Work session. Chat history stays here." : "");
     note = [details + ".", action, !info.blocked && info.tools].filter(Boolean).join(" ");
   } else if (!note && !chat) {
@@ -127,4 +146,36 @@ export function modelConnectionPicker({ report, harness, value, chat = false, lo
     manageAccountsLink(link),
   );
   return { ...info, select, hint };
+}
+
+// A server must explicitly advertise direct Chat routing for this agent.
+// Keep ambiguous IDs out even if one of the returned rows looks ready.
+export function directChatAccounts(report, agent) {
+  const rows = Array.isArray(report?.model_connections) ? report.model_connections : [];
+  const found = new Map();
+  for (const row of rows) {
+    if (typeof row?.id !== "string" || !/^(?:shared:|mc_).+/.test(row.id)) continue;
+    found.set(row.id, found.has(row.id) ? null : row);
+  }
+  const choices = [...found.values()].filter((row) =>
+    typeof row?.label === "string" && row.label.trim() &&
+    Array.isArray(row.chat_agents) && row.chat_agents.includes(agent));
+  // An npm launcher can run OMP itself on Windows but cannot host the
+  // isolated API route. Keep the saved identity visible and block sending.
+  const support = agent === "omp" && report?.connection_support?.omp;
+  if (support?.supported !== false) return choices;
+  return choices.map(row => ({ ...row, ready: false,
+    detail: support.detail || "This OMP installation cannot use a shared API account." }));
+}
+
+export function defaultChatAccount(report, agent) {
+  // FreeHand API accounts belong to Work. Never reinterpret one as a
+  // FreeHand Chat identity. A missing direct account still blocks sending.
+  if (!["harness", "omp", "pi"].includes(agent)) return undefined;
+  const defaults = report?.default_harnesses?.[agent === "harness" ? "eva" : agent];
+  const rows = directChatAccounts(report, agent);
+  const id = defaults?.connection_id || defaults?.model_connection;
+  if (defaults) return id ? rows.find((row) => row.id === id) ||
+    { id, label: "Unavailable API account", ready: false } : undefined;
+  return report?.default_harnesses ? undefined : rows.find((row) => row.preferred);
 }

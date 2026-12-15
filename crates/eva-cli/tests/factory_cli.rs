@@ -931,7 +931,7 @@ fn level_command_shows_and_turbo_needs_the_phrase_without_a_terminal() {
     // The explicit phrase works.
     let ok = s.run(&["level", "turbo", "--confirm", "turbo"], true, None);
     assert!(ok.status.success(), "stderr: {}", stderr_str(&ok));
-    assert!(stdout_str(&ok).contains("Eva never asks."));
+    assert!(stdout_str(&ok).contains("Workers can change or delete files without asking."));
     let json = s.run(&["level", "--json"], true, None);
     let v: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(v["level"], "turbo");
@@ -940,7 +940,7 @@ fn level_command_shows_and_turbo_needs_the_phrase_without_a_terminal() {
     // Doctor warns plainly at Turbo.
     let doc = s.run(&["doctor", "work-level"], true, None);
     let dout = stdout_str(&doc);
-    assert!(dout.contains("[warn]") && dout.contains("Eva never asks before changing or deleting anything"), "{dout}");
+    assert!(dout.contains("[warn]") && dout.contains("Workers can change or delete files without asking."), "{dout}");
 }
 
 #[test]

@@ -39,6 +39,7 @@ struct MockSession {
     cwd: String,
     harness: String,
     preset: String,
+    model_connection: String,
     trust_mode: String,
     advisor: bool,
     worktree: bool,
@@ -115,6 +116,7 @@ impl MockSession {
             cwd: cwd.to_string(),
             harness: harness.to_string(),
             preset: preset.to_string(),
+            model_connection: String::new(),
             trust_mode: trust_mode.to_string(),
             advisor: false,
             worktree: false,
@@ -395,6 +397,7 @@ impl MockSession {
             "cwd": self.cwd,
             "harness": self.harness,
             "preset": self.preset,
+            "model_connection":self.model_connection,
             "trust_mode": self.trust_mode,
             "advisor": self.advisor,
             "worktree": self.worktree,
@@ -1146,6 +1149,17 @@ fn presets_json(sandbox: Value, level: &str) -> Value {
         "detail": "Eva can try the next model in Settings if the first one cannot answer.",
     }));
     presets.push(json!({
+        "id": "eva:agent-default",
+        "name": "agent-default",
+        "label": "Agent default from Chat",
+        "harness": "eva",
+        "source": "builtin",
+        "provider": "eva",
+        "ready": true,
+        "active": false,
+        "detail": "Uses Eva Native’s configured models without a shared API account.",
+    }));
+    presets.push(json!({
         "id": "eva:lane:free",
         "name": "lane:free",
         "label": "OpenRouter Free (openrouter/free)",
@@ -1162,6 +1176,7 @@ fn presets_json(sandbox: Value, level: &str) -> Value {
         "preferred_harness": "eva",
         "sandbox": sandbox,
         "trust_modes": trust_modes_json(level),
+        "omp_session_trust": "experienced_engineer_once",
         "omp": {
             "installed": true,
             "version": "13.2.0",
@@ -1379,7 +1394,16 @@ fn create_session(
                 .filter(|t| normalize_trust(t).is_some_and(|n| trust_allowed(n, level)))
         })
         .unwrap_or_else(|| default_trust(level).to_string());
-    let Some(trust) = normalize_trust(&trust_raw) else {
+    let session_only = trust_raw == "experienced_engineer_once";
+    if session_only && (input["harness"] != "omp" || !input["cwd"].is_null()
+        || !input["resume_session_id"].is_null()
+        || !input["machine"].is_null() && input["machine"] != "local"
+        || !project.as_ref().is_some_and(|p| input["project_id"] == p.id))
+    {
+        return error(stream, "400 Bad Request", "invalid_trust_mode",
+            "Choose OMP and a saved local project for hands-free work.");
+    }
+    let Some(trust) = normalize_trust(if session_only { "experienced_engineer" } else { &trust_raw }) else {
         return error(
             stream,
             "400 Bad Request",
@@ -1453,6 +1477,8 @@ fn create_session(
         &title,
         DAY + 11 * 3600,
     );
+    s.model_connection = input["model_connection"].as_str().map(str::to_owned)
+        .or_else(|| pick("model_connection")).unwrap_or_default();
     s.advisor = advisor;
     s.worktree = worktree;
     s.push(
@@ -1462,6 +1488,7 @@ fn create_session(
             "text": format!("Starting {harness} in {project_name}"),
             "harness": harness,
             "trust_mode": trust,
+            "session_only": session_only,
             "worktree": worktree,
             "sandbox_enabled": sandbox_enabled,
             "sandbox_backend": s.sandbox_backend,
@@ -1474,13 +1501,14 @@ fn create_session(
         s.set_status("running", "Working");
         s.start_scripted_reply("I am looking at the project now. I will start with the files you named.");
     }
-    if let Some(p) = &project {
+    if let Some(p) = project.as_ref().filter(|_| !session_only) {
         st.save_profile(
             &p.id,
             json!({
                 "project_id": p.id,
                 "harness": harness,
                 "preset": preset,
+                "model_connection":s.model_connection,
                 "trust_mode": trust,
                 "advisor": advisor,
                 "worktree": worktree,
@@ -1730,7 +1758,7 @@ fn parse_i64(query: &str, name: &str) -> Option<i64> {
 
 /// Answers Work routes. Returns `Ok(true)` when the request was handled.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn handle(
+pub(super) fn handle(
     stream: &mut TcpStream,
     method: &str,
     path: &str,
@@ -1739,21 +1767,20 @@ pub(crate) fn handle(
     state: &Mutex<WorkPreview>,
     projects: &Mutex<ProjectsPreview>,
     work_level: &str,
+    app: &Mutex<super::PreviewState>,
 ) -> io::Result<bool> {
     let is_get = method == "GET" || method == "HEAD";
     let head_only = method == "HEAD";
 
-    if path == "/api/local/presets" && is_get {
-        let sandbox = state.lock().unwrap_or_else(|e| e.into_inner()).sandbox_json();
-        write_json(stream, "200 OK", &presets_json(sandbox, work_level), head_only)?;
-        return Ok(true);
-    }
-
-    // The standalone preview has no account store or provider sign-in. Omit
-    // the capability, just like a host without named connections. Browser
-    // tests supply an in-memory implementation for the full lifecycle.
-    if path == "/api/local/model-connections" && is_get {
-        write_json(stream, "200 OK", &json!({}), head_only)?;
+    if is_get && matches!(path, "/api/local/presets" | "/api/local/model-connections") {
+        let mut report = if path == "/api/local/presets" {
+            let sandbox = state.lock().unwrap_or_else(|e| e.into_inner()).sandbox_json();
+            presets_json(sandbox, work_level)
+        } else {
+            json!({})
+        };
+        super::model_connections::report(&app.lock().unwrap_or_else(|e| e.into_inner()), &mut report);
+        write_json(stream, "200 OK", &report, head_only)?;
         return Ok(true);
     }
 
@@ -1764,6 +1791,28 @@ pub(crate) fn handle(
         st.sandbox_available = input["available"].as_bool().unwrap_or(true);
         let out = json!({ "ok": true, "sandbox": st.sandbox_json() });
         write_json(stream, "200 OK", &out, false)?;
+        return Ok(true);
+    }
+
+    if path == "/api/local/work-sessions/omp-plugins" && is_get {
+        let project_id = query_param(query, "project_id").unwrap_or_default();
+        let folder = {
+            let pp = projects.lock().unwrap_or_else(|e| e.into_inner());
+            pp.find(&project_id).filter(|p| !p.sandbox_enabled).map(|p| p.folder.clone())
+        };
+        let st = app.lock().unwrap_or_else(|e| e.into_inner());
+        let accounts: Vec<_> = st.plugin_accounts.iter().filter_map(|row| {
+            let folder = folder.as_ref()?;
+            if !row["enabled_projects"].as_array()?.iter().any(|v| v.as_str() == Some(folder.as_str()))
+                || !row["enabled_harnesses"].as_array()?.iter().any(|v| v == "omp") {
+                return None;
+            }
+            let allowed = row["allowed_tools"].as_array()?;
+            let tools: Vec<_> = row["omp_chat_tools"].as_array()?.iter().filter(|v| allowed.contains(v)).collect();
+            (!tools.is_empty()).then(|| json!({"id":row["id"], "service":row["service"], "label":row["label"],
+                "tools":tools, "read_only":row["read_only"]}))
+        }).collect();
+        write_json(stream, "200 OK", &json!({"accounts":accounts}), head_only)?;
         return Ok(true);
     }
 

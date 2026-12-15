@@ -139,6 +139,13 @@ impl Tg {
         Self { base: base.trim_end_matches('/').to_string(), token: token.to_string() }
     }
 
+    /// Numeric identity only. Existing bot chat links never store a second token.
+    pub(crate) fn bot_number(&self) -> Option<&str> {
+        let (id, suffix) = self.token.split_once(':')?;
+        ((1..=20).contains(&id.len()) && !id.starts_with('0')
+            && id.bytes().all(|c| c.is_ascii_digit()) && !suffix.is_empty()).then_some(id)
+    }
+
     pub fn from_env() -> Option<Self> {
         telegram_token().map(|t| Self::new(&api_base(), &t))
     }
@@ -169,7 +176,7 @@ impl Tg {
 
     pub fn call_with_timeout(&self, method: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
         let url = format!("{}/bot{}/{method}", self.base, self.token);
-        let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+        let agent = ureq::AgentBuilder::new().redirects(0).timeout(timeout).build();
         match agent.post(&url).send_json(body.clone()) {
             Ok(resp) => {
                 let v: Value = resp.into_json().map_err(|e| format!("{method}: invalid JSON: {e}"))?;
@@ -1520,7 +1527,7 @@ fn handle_message(cfg: &Arc<EvaConfig>, db: &EvaDb, tg: &Arc<Tg>, msg: &Value) {
     start_job(cfg, db, Arc::clone(tg), chat_id, Job::Turn(text));
 }
 
-pub fn spawn_telegram_and_routines(cfg: Arc<EvaConfig>, db: EvaDb) {
+pub(crate) fn spawn_telegram_and_routines(cfg: Arc<EvaConfig>, db: EvaDb, hub: crate::channels::Hub) {
     let _ = API_BASE.set(cfg.telegram.api_base.clone());
     // 1. Telegram Long-Polling Listener
     if cfg.telegram.enabled && telegram_token().is_some() {
@@ -1532,7 +1539,8 @@ pub fn spawn_telegram_and_routines(cfg: Arc<EvaConfig>, db: EvaDb) {
                 let c = Arc::clone(&poll_cfg);
                 let d = poll_db.clone();
                 let cur_offset = offset;
-                let res = tokio::task::spawn_blocking(move || poll_updates_once(&c, &d, cur_offset)).await;
+                let chats = hub.clone();
+                let res = tokio::task::spawn_blocking(move || poll_updates_once(&c, &d, cur_offset, &chats)).await;
                 if let Ok(Ok(next_off)) = res {
                     offset = next_off;
                 } else {
@@ -1548,7 +1556,7 @@ pub fn spawn_telegram_and_routines(cfg: Arc<EvaConfig>, db: EvaDb) {
     // 2. Routines (morning brief, Vertex watchdog, Workbench watcher) moved to `routines::spawn` (v0.9.1).
 }
 
-fn poll_updates_once(cfg: &Arc<EvaConfig>, db: &EvaDb, offset: i64) -> Result<i64, String> {
+fn poll_updates_once(cfg: &Arc<EvaConfig>, db: &EvaDb, offset: i64, hub: &crate::channels::Hub) -> Result<i64, String> {
     let Some(tg) = Tg::from_env() else {
         return Err("missing token".into());
     };
@@ -1563,7 +1571,9 @@ fn poll_updates_once(cfg: &Arc<EvaConfig>, db: &EvaDb, offset: i64) -> Result<i6
                 next_offset = uid + 1;
             }
             if let Some(msg) = upd.get("message") {
-                handle_message(cfg, db, &tg, msg);
+                if !tokio::runtime::Handle::current().block_on(hub.existing_message(upd, tg.bot_number())) {
+                    handle_message(cfg, db, &tg, msg);
+                }
             } else if let Some(cq) = upd.get("callback_query") {
                 handle_callback(cfg, db, &tg, cq);
             }

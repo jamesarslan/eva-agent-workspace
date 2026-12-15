@@ -385,21 +385,28 @@ fn parse_remote_folders_output(raw: &str, machine_label: &str) -> Result<Value, 
     }))
 }
 
+/// A label and a target can both match. Never guess which saved host was intended.
+pub(crate) fn folder_machine(eva_home: &Path, name: &str) -> Result<MachineSummary, String> {
+    let name = name.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case("local") || name.eq_ignore_ascii_case("all") {
+        return Err("Choose a saved SSH computer.".into());
+    }
+    let mut matches = Machines::new(eva_home, SystemHost::new()).list().into_iter()
+        .filter(|m| m.label.eq_ignore_ascii_case(name) || m.target.eq_ignore_ascii_case(name));
+    let found = matches.next().ok_or_else(|| "Choose a saved SSH computer.".to_string())?;
+    if matches.next().is_some() {
+        return Err("More than one computer matches. Give each a distinct name.".into());
+    }
+    Ok(found)
+}
+
 /// List non-hidden directories inside a paired SSH machine's home directory (read-only).
 pub(crate) fn list_remote_folders(
     eva_home: &Path,
     machine_label: &str,
     raw_path: Option<&str>,
 ) -> Result<Value, String> {
-    let saved = Machines::new(eva_home, SystemHost::new()).list();
-    let machine = saved
-        .into_iter()
-        .find(|m| {
-            m.label.eq_ignore_ascii_case(machine_label.trim())
-                || m.target.eq_ignore_ascii_case(machine_label.trim())
-        })
-        .ok_or_else(|| format!("Unknown machine '{}'; pair it first.", machine_label.trim()))?;
-
+    let machine = folder_machine(eva_home, machine_label)?;
     let validated = validate_remote_folder_arg(raw_path)?;
     // Pure POSIX read-only listing bounded at 500 directories under $HOME.
     let probe = format!(

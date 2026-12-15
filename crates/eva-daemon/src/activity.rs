@@ -733,7 +733,7 @@ impl TurnRecorder {
                     seq: st.events.last().map(|e| e.seq + 1).unwrap_or(1),
                     ts_ms: now_ms(),
                     kind: d.kind,
-                    label: d.label,
+                    label: self.db.secrets_vault.scrub_output(&d.label),
                     tool: d.tool,
                     model: d.model,
                     source: d.source,
@@ -861,10 +861,16 @@ pub fn run_turn_recorded_with_options(
     rec: &TurnRecorder,
     opts: agent::TurnRunOptions,
 ) -> Result<(ChatMessage, bool), String> {
+    // Non-HTTP callers enter here too. Protect input before it reaches any
+    // model, transcript, progress stream, or memory capture.
+    let safe_input = db.secrets_vault.obfuscate_if_enabled(db, user_text);
+    let user_text = safe_input.text.as_str();
     let progress = |stage: &str, text: &str, model: Option<&str>| {
-        status(stage, text, model);
-        rec.progress(stage, text, model);
+        let safe = db.secrets_vault.scrub_output(text);
+        status(stage, &safe, model);
+        rec.progress(stage, &safe, model);
     };
+    let safe_delta = |delta: &str| on_delta(&db.secrets_vault.scrub_output(delta));
     let cancel = rec.cancel_flag();
     let engine = opts.chat_engine.unwrap_or_else(|| cfg.chat_engine_for(dot_id));
     let db = match db.claim_turn(dot_id, thread_id, rec.id(), user_text, opts.latest_message_id, engine, opts.route.as_ref()) {
@@ -877,6 +883,10 @@ pub fn run_turn_recorded_with_options(
     if let Some(questions) = &opts.questions {
         questions.set_active_thread(dot_id, thread_id);
     }
+    // Bind writes to the original project, even if the chat is moved during a turn.
+    let destination = crate::memory::memory_owner(cfg, actor).then(|| {
+        crate::projects::project_for_turn(&db, thread_id).ok().map(|project| project.map(|p| p.folder))
+    }).flatten();
     rec.queue();
     // A panic inside the turn must still end with an answer. Unwind safety: the turn shares only
     // the read-only config, the database (each call opens its own connection), the cancel flag and
@@ -886,7 +896,7 @@ pub fn run_turn_recorded_with_options(
         #[cfg(test)]
         test_hooks::panic_if_asked(user_text);
         agent::run_dot_turn_with_options(
-            cfg, &db, dot_id, thread_id, rec.id(), actor, user_text, &progress, on_delta, &cancel,
+            cfg, &db, dot_id, thread_id, rec.id(), actor, user_text, &progress, &safe_delta, &cancel,
             opts,
         )
     }));
@@ -908,6 +918,9 @@ pub fn run_turn_recorded_with_options(
         Ok(_) => "done",
     };
     db.finish_question(outcome)?;
+    if let Some(folder) = destination.filter(|_| outcome == "done") {
+        let _ = db.remember_marked_line(folder.as_deref(), user_text);
+    }
     if let Ok((msg, _)) = &mut res {
         msg.turn_outcome = Some(outcome.into());
     }
@@ -943,7 +956,7 @@ fn crashed_turn_reply(
     rec: &TurnRecorder,
     payload: &(dyn std::any::Any + Send),
 ) -> Result<(ChatMessage, bool), String> {
-    let why = panic_reason(payload);
+    let why = db.secrets_vault.scrub_output(&panic_reason(payload));
     eprintln!("eva-d: chat turn {} crashed (dot={dot_id} thread={thread_id}): {why}", rec.id());
     db.append_audit(actor, "chat_turn_crashed", &format!("dot={dot_id} thread={thread_id} turn={}", rec.id()));
     rec.finish_failed("the turn crashed");

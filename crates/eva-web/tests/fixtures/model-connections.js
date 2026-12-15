@@ -77,6 +77,9 @@ window.fetch = async (input, options = {}) => {
     saved = payload.model_connection;
   }
   const response = await browserFetch(input, options);
+  if (path === "/api/local/work-level" && method === "GET") {
+    return json({ ...await response.json(), level });
+  }
   if (path === "/api/local/presets" && !old) {
     const presets = await response.json();
     presets.presets = presets.presets.filter((p) => p.harness !== "omp" || p.name !== "default");

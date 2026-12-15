@@ -202,7 +202,14 @@ fn detect_python(
     let setup_cfg = find_root_or_any(all_files, "setup.cfg");
     let setup_py = find_root_or_any(all_files, "setup.py");
     let reqs = find_root_or_any(all_files, "requirements.txt");
-    let has_py_files = all_files.iter().any(|p| p.ends_with(".py"));
+    // A standalone generator or helper (for example a Blender scene) is
+    // not evidence of a test suite. Match unittest discovery's test*.py.
+    let unittest_file = all_files.iter().find(|p| {
+        Path::new(p)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("test") && n.ends_with(".py"))
+    });
 
     if pyproject.is_none()
         && pytest_ini.is_none()
@@ -211,7 +218,7 @@ fn detect_python(
         && setup_cfg.is_none()
         && setup_py.is_none()
         && reqs.is_none()
-        && !has_py_files
+        && unittest_file.is_none()
     {
         return Vec::new();
     }
@@ -361,8 +368,8 @@ fn detect_python(
             }
         }
         if ev.is_empty() {
-            if let Some(first_py) = all_files.iter().find(|p| p.ends_with(".py")) {
-                ev.push(first_py.clone());
+            if let Some(test) = unittest_file {
+                ev.push(test.clone());
             }
         }
         tools.push(BuildTool {

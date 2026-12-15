@@ -1,6 +1,7 @@
 // Shared UI component builders returning plain DOM nodes.
 
 import { $, announce, el } from "./dom.js";
+import { trialPage } from "./api.js";
 
 const MARKS = new Set(["ok", "idle", "warn", "down", "busy"]);
 
@@ -28,6 +29,40 @@ export function setMark(node, state) {
 export function chip(text, kind = "") {
   const cls = "chip" + (kind ? " " + kind : "");
   return el("span", { class: cls, text });
+}
+
+// Render only the three built-in checks. An incomplete report, unknown check
+// or stale daemon must never look like a pass.
+export function offlineChecks({ running, error, report, onRun }) {
+  const cases = [
+    ["edit_timeout", "Read back an edit"],
+    ["deferred_write", "Load a tool and write a file"],
+    ["folder_memory", "Keep two folders separate after reopening"],
+  ];
+  const results = report?.checks;
+  const complete = report?.offline === true && Array.isArray(results) && results.length === cases.length &&
+    cases.every(([id]) => results.some(r => r?.id === id && typeof r.passed === "boolean")) &&
+    Number.isSafeInteger(report.elapsed_ms) && report.elapsed_ms >= 0;
+  const status = el("div", { class: "offline-result", attrs: { role: "status", "aria-live": "polite" } });
+  if (running) status.append("Testing in temporary folders…");
+  else if (error || (report && !complete)) status.append(notice("warn", error || "Incomplete report. Run the checks again."));
+  else if (complete) {
+    const n = results.filter(r => r.passed).length;
+    status.append(el("strong", { text: (report.preview ? "Preview only · " : "") +
+      n + " of " + cases.length + " passed · " + report.elapsed_ms + " ms" }));
+    for (const [id, label] of cases) {
+      const passed = results.find(r => r.id === id).passed;
+      status.append(el("div", { class: "offline-line" }, chip(passed ? "Pass" : "Failed", passed ? "ok" : "warn"), label));
+    }
+  }
+  return el("section", { class: "offline-checks", attrs: { "aria-label": "Offline checks" } },
+    el("div", { class: "offline-caption" },
+      el("div", { class: "row-main" },
+        el("span", { class: "row-title", text: "Test files and folder memory" }),
+        el("span", { class: "row-meta", text: "Uses temporary folders and scripted replies. No provider, plugins or credits." })),
+      el("button", { class: "btn sm", id: "run-offline-checks", type: "button", disabled: Boolean(running),
+        text: running ? "Checking…" : report || error ? "Run again" : "Run offline checks", on: { click: onRun } })),
+    status);
 }
 
 export function panel(title, { count, actions, id } = {}) {
@@ -118,8 +153,16 @@ async function copyText(text) {
   }
 }
 
+// A regular terminal won't inherit the temporary home that launched this trial.
+function installedCommand(command) {
+  return trialPage && /^(?:\.[/\\])?eva(?:\.exe)?(?:\s|$)/i.test(command);
+}
+
 export function commandBox(command, { hint = "" } = {}) {
   const cmdText = String(command || "").trim();
+  if (installedCommand(cmdText)) {
+    return el("p", { class: "hint", text: "Terminal commands normally use your installed Eva. This trial runs separately." });
+  }
   const copyBtn = el("button", {
     class: "btn sm",
     type: "button",
@@ -184,19 +227,25 @@ export function factoryLevelBlock(workLevel, factoryLevel) {
   const needs = levels.find((l) => Array.isArray(l.factory_levels) && l.factory_levels.includes(wanted));
   if (!needs) return null;
   const title = needs.title || workLevelTitle(workLevel, needs.id);
-  const command = workLevelRaiseCommand(workLevel, needs.id);
+  const command = trialPage ? "" : workLevelRaiseCommand(workLevel, needs.id);
   return {
     needsId: needs.id,
     needsTitle: title,
     command,
-    text: "Needs " + title + ". Switch it on at the computer: " + command,
+    text: command ? "Needs " + title + ". Switch it on at the computer: " + command
+      : "Needs " + title + ". This trial uses " + workLevelTitle(workLevel, current.id) + ".",
   };
 }
 
 // A plain error sentence plus, when the daemon names one, the command to run at the computer.
 export function errorWithCommand(text, command, { kind = "danger", title } = {}) {
-  const box = el("div", { class: "error-with-command" }, notice(kind, text, { title }));
   const cmd = String(command || "").trim();
+  if (installedCommand(cmd) && String(text).includes(cmd)) {
+    const level = cmd.match(/\slevel\s+(balanced|turbo)$/i);
+    text = level ? "This action needs " + workLevelTitle(null, level[1].toLowerCase()) + " in this trial."
+      : "This action needs an installed copy of Eva.";
+  }
+  const box = el("div", { class: "error-with-command" }, notice(kind, text, { title }));
   if (cmd) {
     box.append(commandBox(cmd, { hint: "Run this at the computer Eva runs on." }));
   }
@@ -784,6 +833,7 @@ function normalizeSelectOptions(options) {
       return {
         value: opt.value !== undefined ? String(opt.value) : String(opt.id || opt.label || ""),
         label: String(opt.label || opt.value || opt.id || ""),
+        shortLabel: opt.shortLabel ? String(opt.shortLabel) : "",
         subtitle: opt.subtitle ? String(opt.subtitle) : "",
         group: opt.group ? String(opt.group) : "",
         disabled: Boolean(opt.disabled),
@@ -794,6 +844,7 @@ function normalizeSelectOptions(options) {
   });
 }
 
+let closeActiveSelect = null;
 export function customSelect({
   id = "",
   label = "",
@@ -869,7 +920,11 @@ export function customSelect({
 
   const syncDisplay = () => {
     const picked = opts.find((o) => o.value === current) || opts[0];
-    labelNode.textContent = picked ? picked.label : "Select…";
+    labelNode.textContent = picked ? (picked.shortLabel || picked.label) : "Select…";
+    if (picked) {
+      trigger.title = [picked.label, picked.subtitle].filter(Boolean).join(" · ");
+      trigger.setAttribute("aria-description", trigger.title);
+    }
     const builtNodes = [];
     let currentGroup = "";
     let groupEl = null;
@@ -928,6 +983,7 @@ export function customSelect({
           disabled: opt.disabled,
           attrs: {
             role: "option",
+            tabindex: "-1",
             "aria-selected": selected ? "true" : "false",
             "data-value": opt.value,
           },
@@ -951,22 +1007,76 @@ export function customSelect({
     });
   };
 
+  // At most one menu is active. Repainting an account list must not retain
+  // a document listener (and the detached page) per select for the whole visit.
+  const closeMenu = () => setOpen(false);
+  const focusOption = (node) => {
+    if (!node?.focus) return;
+    node.focus({ preventScroll: true });
+    if (!node.getBoundingClientRect) return;
+    const rect = node.getBoundingClientRect();
+    const box = listbox.getBoundingClientRect();
+    if (rect.top < box.top) listbox.scrollTop += rect.top - box.top;
+    if (rect.bottom > box.bottom) listbox.scrollTop += rect.bottom - box.bottom;
+  };
+  // Only measure open menus. Keep the list inside the viewport, including
+  // compact phone layouts and editors that open near the top of a dialog.
+  const placeMenu = () => {
+    if (!open || !listbox.getBoundingClientRect) return;
+    const host = root.closest("dialog[open]");
+    const frame = host?.getBoundingClientRect();
+    const top = frame?.top ?? document.getElementById("header")?.getBoundingClientRect().bottom ?? 0;
+    const barTop = document.getElementById("bottom-bar")?.getBoundingClientRect().top || window.innerHeight;
+    const bottom = frame?.bottom ?? barTop;
+    const box = root.getBoundingClientRect();
+    const roomAbove = box.top - top - 8;
+    const roomBelow = bottom - box.bottom - 8;
+    const clip = (frame?.right ?? window.innerWidth) - 6;
+    const left = (frame?.left ?? 0) + 6;
+    const menu = listbox.getBoundingClientRect();
+    const above = roomAbove < menu.height && roomBelow > roomAbove ? false
+      : roomBelow < menu.height && roomAbove > roomBelow ? true : dropUp;
+    const right = box.left + menu.width > clip && box.right - menu.width >= left
+      ? true : box.right - menu.width < left ? false : align === "right";
+    root.classList.toggle("is-drop-up", above);
+    root.classList.toggle("is-align-right", right);
+    const space = above ? roomAbove : roomBelow;
+    listbox.classList.toggle("short-list", space < menu.height && space >= 150);
+    listbox.classList.toggle("tight-list", space < menu.height && space < 150);
+  };
+  const outsideClick = ev => {
+    if (!root.contains || !root.contains(ev.target)) setOpen(false);
+  };
   const setOpen = (nextOpen) => {
     if (disabled) nextOpen = false;
     open = Boolean(nextOpen);
-    root.className = baseRootClass + (open ? " is-open" : "");
+    if (open) {
+      if (closeActiveSelect && closeActiveSelect !== closeMenu) closeActiveSelect();
+      closeActiveSelect = closeMenu;
+      document.addEventListener?.("click", outsideClick);
+    } else {
+      document.removeEventListener?.("click", outsideClick);
+      if (closeActiveSelect === closeMenu) closeActiveSelect = null;
+    }
+    // Keep classes applied by the caller, including responsive grid placement.
+    if (root.classList) root.classList.toggle("is-open", open);
+    else root.className = baseRootClass + (open ? " is-open" : "");
     trigger.setAttribute("aria-expanded", open ? "true" : "false");
     listbox.hidden = !open;
     if (open) {
-      activeIndex = Math.max(0, opts.findIndex((o) => o.value === current));
+      activeIndex = opts.findIndex(o => !o.disabled && o.value === current);
+      if (activeIndex < 0) activeIndex = opts.findIndex(o => !o.disabled);
       renderList();
+      placeMenu();
       const firstActive =
         (typeof listbox.querySelector === "function" &&
           (listbox.querySelector(".select-option.is-active") || listbox.querySelector(".select-option"))) ||
         null;
-      if (firstActive && typeof firstActive.focus === "function") {
-        firstActive.focus({ preventScroll: true });
-      }
+      focusOption(firstActive);
+    } else if (root.classList) {
+      root.classList.toggle("is-drop-up", dropUp);
+      root.classList.toggle("is-align-right", align === "right");
+      listbox.classList.remove("short-list", "tight-list");
     }
   };
 
@@ -991,9 +1101,7 @@ export function customSelect({
         activeIndex = idx;
         renderList();
         const nodes = typeof listbox.querySelectorAll === "function" ? listbox.querySelectorAll(".select-option") : [];
-        if (nodes[activeIndex] && typeof nodes[activeIndex].focus === "function") {
-          nodes[activeIndex].focus({ preventScroll: true });
-        }
+        focusOption(nodes[activeIndex]);
         return;
       }
     }
@@ -1012,7 +1120,12 @@ export function customSelect({
   });
 
   listbox.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") {
+    if (ev.key === "Tab") {
+      // Return to the trigger so the browser tabs to the adjacent control.
+      setOpen(false);
+      trigger.focus({ preventScroll: true });
+    } else if (ev.key === "Escape") {
+      ev.stopPropagation();
       ev.preventDefault();
       setOpen(false);
       if (typeof trigger.focus === "function") trigger.focus({ preventScroll: true });
@@ -1047,15 +1160,6 @@ export function customSelect({
         if (onChange) onChange(current, opts.find((o) => o.value === current) || null);
       }
     });
-  }
-
-  if (typeof document.addEventListener === "function") {
-    const onDocClick = (ev) => {
-      if (open && (!root.contains || !root.contains(ev.target))) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener("click", onDocClick);
   }
 
   syncDisplay();

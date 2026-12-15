@@ -266,7 +266,7 @@ Waiting for the browser to connect (press Ctrl-C to stop)...
 
 Show, set, or unset Eva's chat engine (`eva.toml`) and CLI harness model, provider, and web-reading settings (`settings.toml`).
 
-The `web.*` settings are for `eva chat` and `eva run`. Eva's own chat (`eva-d`) does not read `settings.toml`; it reads `[web]` in `eva.toml`. `eva settings set web.reader_url` says so after it sets the value. See [Web reading](web-reading.md#connecting-a-page-reading-service).
+The `web.*` settings apply to `eva chat`, `eva run` and `eva mcp serve`. Restart any running CLI MCP server after changing them. Eva Native and the daemon’s HTTP MCP server read `[web]` in `eva.toml`. See [Web reading](web-reading.md#connecting-a-page-reading-service).
 
 Valid setting keys: `chat_engine`, `model.provider`, `vertex.project`, `vertex.location`, `vertex.model`, `vertex.thinking_level`, `vertex.thinking_room_tokens`, `web.reader_url`, `web.reader_key_env`, `web.allow_hosts`.
 
@@ -348,7 +348,7 @@ Example output:
 Nothing is broken. All checks passed (19 ok, 0 warnings, 0 failed, 1 skipped).
 ```
 
-At Turbo the `Safety level` row is a warning: `Turbo: Eva never asks before changing or deleting anything on this computer.`
+At Turbo the `Safety level` row warns that workers can change or delete files without asking. Work sessions and Chat still follow their own approval rules.
 
 The `Page reading` row covers two files: `settings.toml`, which `eva chat` and `eva run` read, and `[web]` in `eva.toml`, which Eva's own chat (`eva-d`) reads. In the example above neither file names a page-reading service, so the row says how to set one in each. When one or both do, the row says which program is set to use which service and whether it answers. See [Web reading](web-reading.md#connecting-a-page-reading-service).
 
@@ -984,7 +984,7 @@ linear               Linear                                            Issues, p
 
 ### `eva freehand`
 
-Set up or inspect Eva's built-in Microsoft FreeHand batteries (5 embedded skills, 5 slash commands, the `pre_bash` safety hook, and the Eva MCP server entry) in `$FREEHAND_HOME` (default `~/.freehand`), without touching `~/.freehand/auth.json`. See [Models and lanes](models-and-lanes.md#connected-agents-and-freehand).
+Set up or inspect Eva's built-in Microsoft FreeHand batteries (6 embedded skills, 5 slash commands, the `pre_bash` safety hook, and the Eva MCP server entry) in `$FREEHAND_HOME` (default `~/.freehand`), without touching `~/.freehand/auth.json`. See [Models and lanes](models-and-lanes.md#connected-agents-and-freehand).
 
 ```sh
 eva freehand setup [--home <DIR>] [--stdio | --eva-url <URL>] [--with-hooks | --no-hooks] \
@@ -995,7 +995,7 @@ eva freehand switch <CONNECTION_OR_PROVIDER> [--model <MODEL>]
 eva freehand callback <LOOPBACK_CALLBACK_URL>
 ```
 
-- `setup`: writes Eva's 5 skills (`eva-workspace`, `eva-plan-and-ask`, `eva-verify-and-ship`, `eva-context-hygiene`, `eva-plugins`), 5 slash commands (`/plan`, `/verify`, `/eva-runs`, `/eva-sync`, `/eva-plugins`), merges `hooks.pre_bash` (`eva hook freehand-pre-bash`, unless `--no-hooks`) and `mcp_servers.eva` (`eva mcp serve` over stdio by default, or Streamable HTTP with `--eva-url <URL>` referencing `Bearer ${EVA_TOKEN}`), and optionally writes an isolated local OpenAI-compatible config to `<EVA_HOME>/freehand-local/config.json` when `--local-base-url` and `--local-model` are given.
+- `setup`: writes Eva's 6 skills (`eva-workspace`, `eva-plan-and-ask`, `eva-verify-and-ship`, `eva-context-hygiene`, `eva-plugins`, `eva-memory-practices`), 5 slash commands (`/plan`, `/verify`, `/eva-runs`, `/eva-sync`, `/eva-plugins`), merges `hooks.pre_bash` (`eva hook freehand-pre-bash`, unless `--no-hooks`) and `mcp_servers.eva` (`eva mcp serve` over stdio by default, or Streamable HTTP with `--eva-url <URL>` referencing `Bearer ${EVA_TOKEN}`), and optionally writes an isolated local OpenAI-compatible config to `<EVA_HOME>/freehand-local/config.json` when `--local-base-url` and `--local-model` are given.
 - `status`: reports whether `freehand` is installed, its version and ACP support, sign-in and Google Vertex AI (gcloud ADC) readiness (by checking `config.json` and ADC file presence, never reading credentials), which connection is active, whether Eva switches to your ChatGPT plan when a limit is reached (`[freehand] switch_on_limit`, on by default), how many batteries are installed, configured MCP servers, and whether the `pre_bash` hook is active.
 - `switch`: atomically switches the active FreeHand connection (e.g. `vertex`, `chatgpt`, `anthropic`, or a saved connection name) under `$FREEHAND_HOME/config.lock`, clears stale provider-specific keys so outgoing settings never bleed into the new provider, and invalidates stale saved ACP sessions. `chatgpt`, `openai` and `openai-responses` reuse FreeHand's own ChatGPT connection and set no model unless you pass `--model`, so FreeHand uses its own ChatGPT default. See [When Gemini reaches its limit](models-and-lanes.md#when-gemini-reaches-its-limit).
 - `callback`: relays a strictly validated local loopback OAuth callback URL (`http://127.0.0.1:<port>/auth/callback?...`) to the running `freehand login --no-browser` listener on the server without logging or storing query parameters.
@@ -1031,5 +1031,5 @@ eva version
 Example output:
 
 ```text
-eva 0.20.1
+eva 0.21.0
 ```

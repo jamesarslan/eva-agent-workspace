@@ -1,13 +1,16 @@
 // Work space: live project sessions hub (#/work, #/work/p/:project) and session screen (#/work/s/:id).
 
+import { workPluginLaunch, workPluginPicker } from "./work-plugins.js";
 import { handoff, relayCard } from "./watch-sources.js";
 import { announce, clear, el, formatDateTime, shortRunTitle } from "./dom.js";
 import { chip, commandBox, customSelect, empty, icon, kv, mark, notice, skeleton, tabBar } from "./components.js";
 import { mountEmbeddedWatch, stopWatch } from "./view-watch.js";
+import { openAddProjectDialog } from "./view-projects.js";
 import { renderMarkdown } from "./markdown.js";
-import { attachPastedSecretGuard } from "./secrets.js";
+import { attachPastedSecretGuard, protectedDraftText } from "./secrets.js";
+import { handleTemplateCommand, withTemplates } from "./template-picker.js";
 import {
-  hasModelConnections, hasSignIns, manageAccountsLink, modelConnectionInfo, modelConnectionPicker, signIns, usesSignIns,
+  directChatAccounts, hasModelConnections, hasSignIns, manageAccountsLink, modelConnectionInfo, modelConnectionPicker, signIns, usesSignIns,
 } from "./model-connections.js";
 import {
   answerWorkSessionQuestion,
@@ -18,6 +21,7 @@ import {
   fetchLocalPresets,
   fetchMemoryScopes,
   fetchModelConnections,
+  fetchWorkLevel,
   fetchWorkSession,
   fetchWorkSessionHistory,
   fetchWorkSessions,
@@ -27,6 +31,7 @@ import {
   resumeWorkSession,
   sendWorkSessionInput,
   streamWorkSessionEvents,
+  trialPage,
 } from "./api.js";
 
 export const WORK_LEDE = "Coding sessions that run in your projects, even when this page is closed.";
@@ -36,6 +41,7 @@ const SANDBOX_COPY =
   "Agents can then change files only in this project folder and cannot see your SSH keys or other projects. Off by default.";
 const NATIVE_AUTO_ACCESS = "Automatic order may run a command-line tool with its configured arguments and access.";
 const NATIVE_DIRECT_ACCESS = "A direct provider has no agent tools.";
+const NATIVE_CHAT_DEFAULT = "agent-default";
 
 // How many events a session screen loads first, and how many each "Show earlier" adds.
 const TAIL_SIZE = 300;
@@ -44,6 +50,7 @@ const HISTORY_PAGE = 200;
 const RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10000];
 // A stream that stayed open this long counts as healthy, so the next pause starts short again.
 const HEALTHY_STREAM_MS = 15000;
+const OMP_PLUGIN_STOP = "omp_plugins_unavailable";
 // Commands longer than this many lines start folded on approval cards.
 const COMMAND_PREVIEW_LINES = 4;
 const COMMAND_PREVIEW_CHARS = 360;
@@ -243,7 +250,7 @@ function isResumable(s) {
 }
 
 function sandboxBadge(enabled) {
-  return enabled ? chip("Sandboxed", "ok") : chip("Host");
+  return el("span", { class: "work-project-scope", text: enabled ? "Sandboxed" : "Host" });
 }
 
 function sandboxBackendLine(sandbox) {
@@ -262,8 +269,9 @@ function sandboxBackendLine(sandbox) {
 
 function workPresetLabel(session) {
   const preset = session.preset || "";
+  if (session.harness === "freehand" && preset && preset !== "default") return "Saved FreeHand preset";
   if (session.harness !== "eva") return preset;
-  return presetsForHarness("eva").find((p) => p.name === preset)?.label || preset.replace(/^lane:/, "");
+  return presetsForHarness("eva").find((p) => p.name === preset)?.label || (preset.startsWith("lane:") ? "Saved model" : preset);
 }
 
 function profileSummary(profile) {
@@ -271,7 +279,7 @@ function profileSummary(profile) {
   const parts = [harnessLabel(profile.harness)];
   if (profile.preset) parts.push(workPresetLabel(profile));
   if (profile.model_connection) parts.push(workConnectionInfo(state.presets, profile.harness, profile.model_connection).label);
-  parts.push(trustLabel(profile.trust_mode));
+  if (profile.trust_mode) parts.push(trustLabel(profile.trust_mode));
   return parts.join(" · ");
 }
 
@@ -281,15 +289,14 @@ function currentSandboxInfo() {
   return null;
 }
 
-function currentWorkLevel() {
-  const raw = state.hub && state.hub.work_level && state.hub.work_level.level;
-  const val = String(raw || "balanced").toLowerCase();
-  if (val === "safe" || val === "balanced" || val === "turbo") return val;
-  return "balanced";
+function currentWorkLevel(report = state.hub?.work_level) {
+  const val = String(report?.level || "").toLowerCase();
+  return ["safe", "balanced", "turbo"].includes(val) ? val : "";
 }
 
 function trustModes() {
   const list = state.presets && Array.isArray(state.presets.trust_modes) ? state.presets.trust_modes : null;
+  const safe = currentWorkLevel() === "safe";
   if (list && list.length) {
     return list
       .filter((m) => m && m.id)
@@ -297,13 +304,12 @@ function trustModes() {
         id: String(m.id),
         label: m.label || trustLabel(m.id),
         description: m.description || "",
-        allowed: m.allowed !== false,
+        allowed: m.allowed !== false && (!safe || m.id === "strict"),
         reason: m.reason || "",
         isDefault: Boolean(m.default),
       }));
   }
   // Older servers: the safety level decides (Safe allows only Strict).
-  const safe = currentWorkLevel() === "safe";
   return TRUST_FALLBACK.map((m) => ({
     ...m,
     allowed: !safe || m.id === "strict",
@@ -329,7 +335,52 @@ function defaultTrust(profileTrust) {
 
 function presetsForHarness(harness) {
   const list = state.presets && Array.isArray(state.presets.presets) ? state.presets.presets : [];
+  // FreeHand's ACP interface cannot select a named connection from its host
+  // configuration. Eva's verified sign-ins and API accounts have a separate picker.
+  if (harness === "freehand") return [{
+    harness, name: "default", label: "FreeHand default",
+    detail: "FreeHand chooses the model. Change the active connection in FreeHand.",
+  }];
   return list.filter((p) => p && String(p.harness || "").toLowerCase() === harness);
+}
+
+function missingWorkPreset(harness, preset, connection) {
+  if (harness === "eva" && preset === NATIVE_CHAT_DEFAULT) return !nativeChatPresetAvailable(state.presets, preset);
+  if (harness === "freehand" && preset && preset !== "default") return true;
+  if (harness === "eva" && preset?.startsWith("lane:")) {
+    return !presetsForHarness("eva").some(p => p.name === preset && p.ready !== false);
+  }
+  if (harness === "omp" && !connection && preset && preset !== "default" && !preset.includes("/") &&
+      typeof state.presets?.omp_work_preset === "string") {
+    const matches = presetsForHarness("omp").filter(p => p.name === preset);
+    return matches.length !== 1 || matches[0].ready === false;
+  }
+  return false;
+}
+
+// Old daemons don't report Native readiness. A named lane has its own check.
+function followsNativeOrder(harness, preset) {
+  return harness === "eva" && preset !== NATIVE_CHAT_DEFAULT && !String(preset || "").startsWith("lane:");
+}
+function needsNativeModel(harness, preset, report = state.presets) {
+  return followsNativeOrder(harness, preset) && (report?.native_work_configured === false ||
+    report?.presets?.some(p => p.harness === "eva" && p.name === "local" && p.ready === false));
+}
+
+// Named accounts have separate sign-in and binary checks. A FreeHand
+// connection may need login even when the program is already installed.
+function missingAgent(harness, connection) {
+  if (connection) return false;
+  if (harness === "omp" || harness === "freehand") return state.presets?.[harness]?.installed === false;
+  return (harness === "codex" || harness === "claude") &&
+    presetsForHarness(harness).some(p => p.name === "default" && p.source === "builtin" && p.ready === false);
+}
+
+function sessionStatus(s, report = state.presets) {
+  const status = statusInfo(s.status);
+  return status.key === "idle" && needsNativeModel(s.harness, s.preset, report)
+    ? { key: "needs_you", label: "Needs model", chipKind: "warn", markState: "warn" }
+    : status;
 }
 
 // One quiet line that says what a preset uses.
@@ -346,7 +397,7 @@ function presetUsesLine(p) {
   }
   if (harness === "claude") return "Uses your Claude Code sign-in on this computer.";
   if (harness === "codex") return "Uses your Codex sign-in on this computer.";
-  if (harness === "eva") return p.detail || "Uses Eva's own models.";
+  if (harness === "eva") return p.detail || (p.model ? "Uses " + p.model + "." : "Uses Eva's own models.");
   return p.detail || "";
 }
 
@@ -503,6 +554,48 @@ function scrollToBottom() {
 // Hand off a prompt within this tab. Chat also keeps the project and account off the URL.
 // The user still reviews the project, agent, permissions and prompt before launch.
 let preparedLaunch = null;
+
+// Chat may select a shared account, a managed API account, or an agent's
+// own sign-in. Never use a matching display name or another agent's default.
+export function routeFromChat(agent, profile, accountReport) {
+  const harness = agent === "harness" ? "eva" : agent;
+  if ((harness !== "eva" && !usesSignIns(harness)) || typeof profile !== "string") return null;
+  let preset = harness === "eva" ? NATIVE_CHAT_DEFAULT : "default";
+  let model_connection = profile;
+  if (profile && isSignIn(profile)) {
+    if (!signIns(accountReport).some(row => row.id === profile && row.agent === harness)) return null;
+  } else if (profile) {
+    const accounts = accountReport?.model_connections;
+    if (!Array.isArray(accounts) || accounts.filter(row => row?.id === profile).length !== 1) return null;
+    if (harness === "eva") {
+      if (!directChatAccounts(accountReport, "harness").some(row => row.id === profile)) return null;
+      const lane = profile.replace(/^shared:/, "");
+      if (!/^[a-zA-Z0-9._-]+$/.test(lane) || nativeChatAccount(lane) !== profile) return null;
+      preset = "lane:" + lane;
+      model_connection = "";
+    } else if (harness !== "omp" && harness !== "freehand") return null;
+  }
+  return {
+    harness, model_connection, chatSource: harnessLabel(harness),
+    sourceProfile: { harness, preset, model_connection, trust_mode: "strict" },
+  };
+}
+
+function nativeChatAccount(lane) {
+  return /^mc_[a-f0-9]{32}$/i.test(lane) ? lane : "shared:" + lane;
+}
+
+function nativeChatPresetAvailable(report, preset) {
+  if (!Array.isArray(report?.presets)) return false;
+  const choices = report.presets.filter(row => row?.harness === "eva" && row.name === preset);
+  if (choices.length !== 1 || choices[0].ready !== true) return false;
+  if (preset === NATIVE_CHAT_DEFAULT) return choices[0].id === "eva:" + preset && choices[0].source === "builtin";
+  // A removed provider can expose a previously shadowed local lane of the
+  // same name. Require both the original account and a provider-backed preset.
+  const id = nativeChatAccount(preset.slice("lane:".length));
+  const row = directChatAccounts(report, "harness").find(account => account.id === id);
+  return row?.ready === true && choices[0].source === "shared_provider" && choices[0].model === row.model;
+}
 let pausedLauncher = null;
 export function prepareWorkLaunch(projectId, prompt, choice = null) {
   preparedLaunch = { projectId: String(projectId || ""), prompt: String(prompt || ""), choice };
@@ -515,11 +608,13 @@ export function discardWorkLaunch() {
   state.pendingSubmissionId = "";
 }
 
-function watchLink(projectId) {
+function watchLink(session, preview = false) {
+  const project = session.project_id ? "project=" + encodeURIComponent(session.project_id) + "&" : "";
   return el("a", {
-    class: "btn quiet sm",
-    href: "#/watch-factory" + (projectId ? "?project=" + encodeURIComponent(projectId) : ""),
-    text: "Watch factory",
+    class: preview ? "work-peek-watch" : "btn quiet sm",
+    href: "#/watch-factory?" + project + "session=" + encodeURIComponent(session.id),
+    text: preview ? "Live stats" : "Watch factory",
+    title: "Open this session’s activity and available resource readings",
   });
 }
 
@@ -532,6 +627,20 @@ function mountHubShell(host) {
   const summary = el("p", {
     class: "work-summary sr-only",
     attrs: { "data-work-summary": "true", "aria-live": "polite" },
+  });
+  const addFolder = el("button", {
+    id: "work-add-project", class: "btn", type: "button", text: "Add project",
+    on: { click: () => {
+      const current = state.hubSlots;
+      openAddProjectDialog({
+        projects: orderedProjects(), openerId: "work-add-project",
+        onAdded: (project) => {
+          if (!project?.id || !current || current !== state.hubSlots || state.mode !== "hub") return;
+          current.launch = { projectId: project.id, prompt: "" };
+          loadHubData({ silent: true });
+        },
+      });
+    } },
   });
   const startBtn = el("button", {
     class: "btn primary",
@@ -594,10 +703,11 @@ function mountHubShell(host) {
       if (nextTab === "watch") {
         board.hidden = true;
         watchHost.hidden = false;
-        const projects = orderedProjects();
-        const pid = state.projectFilter || (projects[0] ? projects[0].id : "");
+        const slots = state.hubSlots;
+        const selected = slots.pinned && slots.available.find(s => s.id === slots.selected);
         mountEmbeddedWatch(watchHost, {
-          projectId: pid,
+          projectId: state.projectFilter || (selected ? selected.project_id || "" : orderedProjects()[0]?.id || ""),
+          sessionId: selected?.id,
           onTerminal: () => navigateTo("#/terminal"),
         });
       } else {
@@ -616,7 +726,7 @@ function mountHubShell(host) {
       { class: "work-page-head" },
       el("div", { class: "work-page-head-main" }, backSlot,
         el("div", { class: "work-heading-line" }, heading, overview), lede, summary),
-      el("div", { class: "work-page-actions" }, modeTabs, startBtn),
+      el("div", { class: "work-page-actions" }, modeTabs, addFolder, startBtn),
     ),
     bannerSlot,
     board,
@@ -626,7 +736,7 @@ function mountHubShell(host) {
   host.append(root);
   state.root = root;
   state.hubSlots = {
-    backSlot, heading, lede, summary, startBtn, bannerSlot, needsSlot, groupsSlot,
+    backSlot, heading, lede, summary, startBtn, addFolder, bannerSlot, needsSlot, groupsSlot,
     search, toolbar, filters, compact, status: "all", overview, board, inspection, watchHost,
     getViewMode: () => hubViewMode,
     selected: "", expanded: new Set(), snapshot: "", request: null, refreshPending: false,
@@ -678,7 +788,7 @@ function orderedProjects() {
 
 // The request queue counts individual decisions. Status filters count sessions.
 function sessionGroup(session) {
-  switch (statusInfo(session.status).key) {
+  switch (sessionStatus(session).key) {
     case "starting":
     case "running": return "working";
     case "needs_you": return "waiting";
@@ -697,16 +807,16 @@ function updateSessionFilters(slots, sessions) {
     counts.set(group, (counts.get(group) || 0) + 1);
   }
   const filters = [
-    ["all", "All", ""],
-    ["working", "Working", "busy"],
-    ["waiting", "Needs you", "warn"],
-    ["ready", "Ready", "ok"],
-    ["stopped", "Stopped", "down"],
-    ["ended", "Ended", "idle"],
-    ["other", "Other", "idle"],
+    ["all", "All"],
+    ["working", "Working"],
+    ["waiting", "Needs you"],
+    ["ready", "Ready"],
+    ["stopped", "Stopped"],
+    ["ended", "Ended"],
+    ["other", "Other"],
   ];
   const summary = [];
-  for (const [id, label, tone] of filters) {
+  for (const [id, label] of filters) {
     const count = counts.get(id) || 0;
     const visible = id === "all" || count > 0 || id === slots.status;
     if (count) summary.push(count + " " + (id === "waiting" && count > 1 ? "need you" : label.toLowerCase()));
@@ -722,7 +832,7 @@ function updateSessionFilters(slots, sessions) {
             renderHubProjects();
           },
         },
-      }, tone ? mark(tone) : null, label, el("span", { class: "filter-count" }));
+      }, label, el("span", { class: "filter-count" }));
       slots.filters.append(btn);
       slots.compact.append(el("option", { value: id }));
     }
@@ -754,7 +864,7 @@ function sessionPreview(slots, s) {
   box.hidden = !s;
   box.replaceChildren();
   if (!s) return;
-  const st = statusInfo(s.status);
+  const st = sessionStatus(s);
   const title = sessionTitle(s);
   const project = s.project_name || "Work session";
   const progress = activityFor(s);
@@ -767,7 +877,8 @@ function sessionPreview(slots, s) {
   fact("Agent", harnessLabel(s.harness));
   if (s.preset && s.preset !== "default") fact("Preset", workPresetLabel(s));
   if (s.model_connection) fact("Connection", workConnectionInfo(state.presets, s.harness, s.model_connection).label);
-  fact("Changes", s.sandbox_enabled ? "Sandboxed" : s.worktree ? "Host · worktree" : "Host");
+  if (s.trust_mode) fact("Access", trustLabel(s.trust_mode));
+  fact("Location", s.sandbox_enabled ? "Sandboxed" : s.worktree ? "Host · worktree" : "Host");
   if (queue) fact("Queued", plural(queue, "message", "messages"));
   if (requests.length) fact("Waiting", plural(requests.length, "request", "requests"));
   fact("Updated", formatDateTime(s.updated_at || s.created_at));
@@ -786,7 +897,7 @@ function sessionPreview(slots, s) {
       el("progress", { value: done, max: total, attrs: { "aria-label": "Tasks complete" } }),
       current ? el("p", { text: current }) : null));
   }
-  box.append(details, open);
+  box.append(details, s.live ? el("div", { class: "work-peek-links" }, open, watchLink(s, true)) : open);
 }
 
 function showPreview(slots, id) {
@@ -809,7 +920,7 @@ function showPreview(slots, id) {
 }
 
 function buildSessionRow(s) {
-  const st = statusInfo(s.status);
+  const st = sessionStatus(s);
   const when = formatDateTime(s.updated_at || s.created_at);
   const title = sessionTitle(s);
   const queued = s.live && Number.isSafeInteger(s.queue_len) && s.queue_len > 0 ? s.queue_len + " queued" : "";
@@ -836,6 +947,7 @@ function buildSessionRow(s) {
         slots.pinned = !chosen;
         slots.dismissed = chosen;
         showPreview(slots, chosen ? "" : s.id);
+        if (!chosen && slots.narrow.matches) slots.inspection.scrollIntoView({ block: "nearest", behavior: "instant" });
       },
     },
   }, icon("inspect")));
@@ -865,6 +977,7 @@ function buildProjectCard(project, sessions, filterId) {
       ),
     );
   }
+  metaBits.push(sandboxBadge(Boolean(project.sandbox_enabled)));
   const active = getHubSessions().filter((s) => s.project_id === project.id && s.live).length;
   if (active) metaBits.push(el("span", { text: plural(active, "active session", "active sessions") }));
   if (!sessions.length) metaBits.push(el("span", {
@@ -872,20 +985,28 @@ function buildProjectCard(project, sessions, filterId) {
     text: state.hub?.has_more ? "No recent sessions" : "No sessions yet.",
   }));
 
-  const lastProfile = profileSummary(project.last_profile);
-  // Start reuses the saved preset without opening the model picker.
+  const profile = project.last_profile || (state.presets && workDefault(state.presets));
+  const lastProfile = profileSummary(profile);
+  const needsModel = needsNativeModel(profile?.harness, profile?.preset);
+  const needsAgent = missingAgent(profile?.harness, profile?.model_connection);
+  const choose = needsModel ? "Choose model" : needsAgent ? "Choose agent" : "";
+  // Start reuses the saved preset or the new-project default without opening the picker.
   let access = "";
-  if (project.last_profile?.harness === "eva") {
-    access = String(project.last_profile.preset || "").startsWith("lane:") ? NATIVE_DIRECT_ACCESS : NATIVE_AUTO_ACCESS;
+  if (needsAgent) {
+    metaBits.push(el("span", { text: harnessLabel(profile.harness) + " is not installed." }));
+  } else if (profile?.harness === "eva") {
+    access = needsModel ? "Choose a model to start." :
+      String(profile.preset || "").startsWith("lane:") ? NATIVE_DIRECT_ACCESS : NATIVE_AUTO_ACCESS;
     metaBits.push(el("span", { text: "Eva Native · " + access }));
-  } else if (project.last_profile?.model_connection) {
-    const profile = project.last_profile;
+  } else if (profile?.model_connection) {
     const info = workConnectionInfo(state.presets, profile.harness, profile.model_connection, profile.trust_mode);
     access = info.tools;
     metaBits.push(el("span", {
       class: "work-project-account",
       text: [harnessLabel(profile.harness), info.label, access].filter(Boolean).join(" · "),
     }));
+  } else if (profile?.harness === "omp" && profile.preset && profile.preset !== "default") {
+    metaBits.push(el("span", { text: "OMP · " + workPresetLabel(profile) }));
   }
   const split = el(
     "div",
@@ -894,11 +1015,12 @@ function buildProjectCard(project, sessions, filterId) {
       class: "btn sm work-split-main",
       type: "button",
       disabled: isStarting,
-      text: isStarting ? "Starting…" : "Start",
-      title: lastProfile ? "Start with " + lastProfile : "Start a session",
+      text: isStarting ? "Starting…" : choose || "Start",
+      title: choose || (lastProfile ? "Start with " + lastProfile : "Start a session"),
       attrs: {
         "data-work-start": project.id,
-        "aria-label": "Start a session in " + project.name + (lastProfile ? " with " + lastProfile : "") +
+        "aria-label": choose ? choose + " for " + project.name :
+          "Start a session in " + project.name + (lastProfile ? " with " + lastProfile : "") +
           (access ? ". " + access : ""),
       },
       on: { click: () => handleQuickStart(project) },
@@ -917,61 +1039,8 @@ function buildProjectCard(project, sessions, filterId) {
     }, icon("chevron")),
   );
 
-  const normFolder = (s) => String(s || "").replace(/\\/g, "/").replace(/^\/\/\?\//, "").replace(/\/+$/, "").toLowerCase();
-  const folderScope = (state.memoryScopes || []).find(
-    (sc) => sc && sc.kind === "folder" && normFolder(sc.path) === normFolder(project.folder),
-  );
-  let memEnabled = Boolean(folderScope && folderScope.enabled);
-  const memChipBtn = el("button", {
-    type: "button",
-    class: "chip work-memory-chip" + (memEnabled ? " ok" : ""),
-    text: memEnabled ? "Memory: On" : "Memory: Off",
-    attrs: {
-      "aria-pressed": memEnabled ? "true" : "false",
-      title: "Opt-in folder memory and best practices for this project",
-    },
-    on: {
-      click: async () => {
-        memChipBtn.disabled = true;
-        try {
-          const nextEnabled = !memEnabled;
-          await bindMemoryScope({
-            path: project.folder,
-            label: project.name,
-            enabled: nextEnabled,
-            auto_practices: nextEnabled,
-          });
-          memEnabled = nextEnabled;
-          memChipBtn.textContent = memEnabled ? "Memory: On" : "Memory: Off";
-          memChipBtn.setAttribute("aria-pressed", memEnabled ? "true" : "false");
-          memChipBtn.className = "chip work-memory-chip" + (memEnabled ? " ok" : "");
-          if (Array.isArray(state.memoryScopes)) {
-            const scopesRes = await fetchMemoryScopes().catch(() => null);
-            if (scopesRes && Array.isArray(scopesRes.scopes)) state.memoryScopes = scopesRes.scopes;
-          }
-        } catch (_err) {
-          // Keep current state on error.
-        } finally {
-          memChipBtn.disabled = false;
-        }
-      },
-    },
-  });
-
-  if (project.has_agents_md || project.agents_md) {
-    metaBits.push(chip("AGENTS.md", ""));
-  }
-  if (Number(project.skills_count) > 0) {
-    metaBits.push(chip(plural(Number(project.skills_count), "skill", "skills"), ""));
-  }
-  if (Number(project.plugins_count) > 0) {
-    metaBits.push(chip(plural(Number(project.plugins_count), "plugin", "plugins"), ""));
-  }
-
-  const folderSandboxChip =
-    project.folder_sandbox !== false
-      ? chip("Folder sandbox active", "ok")
-      : null;
+  const memoryOn = Boolean(folderMemoryScope(project)?.enabled);
+  if (memoryOn) metaBits.push(el("span", { class: "work-memory-enabled", text: "Memory on" }));
 
   const card = el(
     "section",
@@ -982,7 +1051,7 @@ function buildProjectCard(project, sessions, filterId) {
     el(
       "div",
       {
-        class: "work-project-row",
+        class: "work-project-row" + (choose ? " needs-setup" : ""),
         attrs: {
           "data-project-id": project.id,
           "data-sandbox-enabled": project.sandbox_enabled ? "true" : "false",
@@ -996,9 +1065,6 @@ function buildProjectCard(project, sessions, filterId) {
           { class: "work-project-title-line" },
           icon("folder"),
           el("h2", { class: "work-project-heading" }, titleNode),
-          folderSandboxChip,
-          sandboxBadge(Boolean(project.sandbox_enabled)),
-          memChipBtn,
         ),
         el("div", { class: "work-project-meta" }, metaBits),
       ),
@@ -1008,7 +1074,7 @@ function buildProjectCard(project, sessions, filterId) {
         el("button", {
           class: "btn sm quiet work-options",
           type: "button",
-          title: "Project options",
+          title: "Project options and folder memory",
           attrs: {
             "data-project-options": project.id,
             "aria-label": "Options for " + project.name,
@@ -1084,6 +1150,8 @@ function renderHubIntoSlots() {
   slots.lede.hidden = !filterId && state.hub?.sessions?.length > 0;
 
   slots.startBtn.disabled = projects.length === 0;
+  slots.startBtn.hidden = !projects.length;
+  slots.addFolder.classList.toggle("primary", !projects.length);
 
   // Banner / error slot
   clear(slots.bannerSlot);
@@ -1208,7 +1276,7 @@ function renderHubProjects() {
   slots.overview.textContent = state.hub && (!filterId || filteredProject)
     ? [filterId ? "" : folders, liveCount + " live" + subset].filter(Boolean).join(" · ") : "";
   slots.toolbar.hidden = !visibleProjects.length && (!sessions.length || Boolean(filterId));
-  const previewFocus = slots.inspection.contains(document.activeElement);
+  const previewFocus = slots.inspection.contains(document.activeElement) && document.activeElement.getAttribute("href");
   const focused = slots.groupsSlot.contains(document.activeElement) && !previewFocus ? document.activeElement : null;
   const keep = focused && ["data-preview-session", "data-session-id", "data-work-start", "data-work-launcher",
     "data-project-options", "data-history-for", "href"].find((k) => focused.hasAttribute(k));
@@ -1237,9 +1305,10 @@ function renderHubProjects() {
   }
   if (!visibleProjects.length && !sessions.length) {
     slots.groupsSlot.append(
-      empty("No projects yet.", {
-        detail: "Add a folder in Chat to start your first session.",
-        actions: [el("a", { class: "btn sm", href: "#/", text: "Open Chat" })],
+      empty("Start with a folder", {
+        detail: "Open an existing project or create a new folder. Choose your agent and permissions before work starts.",
+        actions: [el("button", { class: "btn sm", type: "button", text: "Choose folder",
+          on: { click: () => slots.addFolder.click() } })],
       }),
     );
     return;
@@ -1303,7 +1372,10 @@ function renderHubProjects() {
   }
   slots.groupsSlot.append(groups);
   syncPreview(slots);
-  if (previewFocus) (slots.inspection.querySelector("a") || slots.search).focus({ preventScroll: true });
+  if (previewFocus) {
+    const same = Array.from(slots.inspection.querySelectorAll("a")).find(n => n.getAttribute("href") === previewFocus);
+    (same || slots.search).focus({ preventScroll: true });
+  }
   if (keep) {
     const target = Array.from(slots.groupsSlot.querySelectorAll("[" + keep + "]"))
       .find((node) => node.getAttribute(keep) === focused.getAttribute(keep));
@@ -1356,6 +1428,7 @@ async function loadHubData({ silent = false, activity = false } = {}) {
       Boolean(presetsRes && !state.presets) ||
       Boolean(memScopesRes && Array.isArray(memScopesRes.scopes));
     state.hub = hubRes;
+    if (data.work_level && currentWorkLevel(data.work_level)) state.ctx.onWorkLevel?.(data.work_level);
     slots.snapshot = nextHubJson;
     if (presetsRes) state.presets = presetsRes;
     if (memScopesRes && Array.isArray(memScopesRes.scopes)) state.memoryScopes = memScopesRes.scopes;
@@ -1366,9 +1439,10 @@ async function loadHubData({ silent = false, activity = false } = {}) {
     const launch = state.hubSlots.launch;
     if (launch && !state.openDialog) {
       state.hubSlots.launch = null;
-      if (orderedProjects().some((p) => !launch.projectId || p.id === launch.projectId)) {
+      const needsProject = launch.choice?.fromChat || launch.choice?.fromSession;
+      if ((!needsProject || launch.projectId) && orderedProjects().some((p) => !launch.projectId || p.id === launch.projectId)) {
         openLauncherDialog(launch.projectId, launch.prompt, launch.choice, launch.options);
-      } else if (launch.choice?.fromSession || launch.options) {
+      } else if (launch.choice?.fromSession || launch.choice?.setup || launch.options) {
         state.hubBanner = {
           kind: "warn", title: "Project unavailable",
           text: "The original project is unavailable. No new session was started.",
@@ -1398,8 +1472,8 @@ async function loadHubData({ silent = false, activity = false } = {}) {
   }
 }
 
-// Vendor sign-ins and OpenRouter connections use different readiness checks.
-// A saved ID stays selected even if the agent changes or the report is stale.
+// Check vendor sign-ins separately from API accounts. Keep explicit choices
+// visible even if the agent changes or the report is stale.
 const isSignIn = (id) => typeof id === "string" && id.startsWith("vp_");
 const supportsAccounts = (report) => hasSignIns(report) || hasModelConnections(report);
 
@@ -1434,7 +1508,7 @@ function workConnectionInfo(report, harness, id, trust) {
   else reason = signInIssue(row);
   return {
     row, reason, blocked: Boolean(reason),
-    label: row ? row.label + " · " + billing : hasSignIns(report) ? "Missing sign-in" : "Unverified sign-in",
+    label: row ? [row.label, row.model, billing].filter(Boolean).join(" · ") : hasSignIns(report) ? "Missing sign-in" : "Unverified sign-in",
     tools: row && row.agent === harness ? signInTools(harness, trust) + " Eva plugins are unavailable here." : "",
   };
 }
@@ -1442,8 +1516,11 @@ function workConnectionInfo(report, harness, id, trust) {
 function workConnectionPicker({ report, harness, value, trust, conflict, onChange }) {
   const named = isSignIn(value);
   const api = modelConnectionPicker({ report, harness, value: named ? "" : value, conflict, onChange });
-  if (!named && value && hasSignIns(report) && !["omp", "freehand"].includes(harness)) {
-    api.reason = "OpenRouter Free needs OMP or FreeHand. Choose another account or Agent default.";
+  const free = (row) => row.provider === "OpenRouter" && row.model === "openrouter/free" && !row.keyless;
+  if (!named && api.row && hasSignIns(report) && !["omp", "freehand"].includes(harness)) {
+    api.reason = harness === "eva" && api.row.shared
+      ? "Choose Agent default here to use the Eva Native model preset."
+      : (free(api.row) ? "OpenRouter Free" : "This connection") + " needs OMP or FreeHand. Choose another account or Agent default.";
     api.hint.replaceChildren(api.reason + " ", manageAccountsLink("Manage in Models"));
   }
   if (!named && (!hasSignIns(report) || !usesSignIns(harness))) return api;
@@ -1466,9 +1543,11 @@ function workConnectionPicker({ report, harness, value, trust, conflict, onChang
       });
     })));
   }
-  const options = Array.from(api.select?.options || []).filter((o) => o.value && !isSignIn(o.value));
+  const options = Array.from(api.select?.options || []).filter((o) =>
+    o.value && !isSignIn(o.value) && (api.row || o.value !== value));
   if (options.length && ["omp", "freehand"].includes(harness)) {
-    select.append(el("optgroup", { label: "OpenRouter Free", disabled: !api.supported }, options));
+    const label = api.choices.length && api.choices.every(free) ? "OpenRouter Free" : "API accounts";
+    select.append(el("optgroup", { label, disabled: !api.supported }, options));
   }
   if (value && !Array.from(select.options).some((o) => o.value === value)) {
     select.append(el("option", { value, text: info.label, disabled: true }));
@@ -1503,6 +1582,28 @@ function connectionConflict(project, { harness, preset, advisor, trust_mode }) {
   return changes.length ? "Please " + changes.join(" and ") + " or use Agent default." : "";
 }
 
+function workDefault(report, selected = "") {
+  const profile = signIns(report).find((row) => row.preferred && usesSignIns(row.agent));
+  const harness = selected || profile?.agent ||
+    (report?.preferred_harness === "eva" || report?.omp?.installed === false ? "eva" : "omp");
+  if (harness === "omp" && report?.omp_work_preset) {
+    return { harness, model_connection: "", preset: report.omp_work_preset };
+  }
+  const shared = report?.default_harnesses?.[harness];
+  if (harness === "freehand" && shared?.preset && shared.preset !== "default" && !shared.model_connection) {
+    return { harness, model_connection: "", preset: shared.preset };
+  }
+  if (profile?.agent === harness && !(harness === "freehand" && shared?.model_connection)) {
+    return { harness, model_connection: profile.id, preset: "default" };
+  }
+  if (harness === "eva" && !shared?.model_connection) {
+    const active = report?.presets?.find(p => p.harness === "eva" && p.active && p.ready);
+    const preset = shared?.preset === "default" ? "local" : shared?.preset || active?.name || "local";
+    return { harness, model_connection: "", preset };
+  }
+  return { harness, model_connection: shared?.model_connection || "", preset: shared?.preset || "" };
+}
+
 async function handleQuickStart(project) {
   if (!project || state.startingProjectId) return;
   const slots = state.hubSlots;
@@ -1511,10 +1612,18 @@ async function handleQuickStart(project) {
   renderHubIntoSlots();
   try {
     const payload = { project_id: project.id };
-    const preferred = signIns(state.presets).find(row => row.preferred);
-    const profile = project.last_profile || (preferred && {
-      harness: preferred.agent, model_connection: preferred.id, preset: "default",
-    });
+    const profile = project.last_profile || workDefault(state.presets);
+    if (needsNativeModel(profile.harness, profile.preset) || missingAgent(profile.harness, profile.model_connection) ||
+        missingWorkPreset(profile.harness, profile.preset, profile.model_connection)) {
+      state.startingProjectId = "";
+      renderHubIntoSlots();
+      openLauncherDialog(project.id);
+      return;
+    }
+    if (!project.last_profile) {
+      payload.harness = profile.harness;
+      if (profile.preset) payload.preset = profile.preset;
+    }
     if (supportsAccounts(state.presets)) payload.model_connection = "";
     if (profile?.model_connection) {
       const report = await fetchModelConnections().catch(() => null);
@@ -1555,8 +1664,9 @@ async function handleQuickStart(project) {
           : code === "above_work_level"
             ? "Safety level too low"
             : "Could not start the session",
-      text: (err && err.message) || "Could not start the session.",
-      command: err && err.command ? err.command : "",
+      text: trialPage && code === "above_work_level" ? "Choose a trust mode available at this trial’s safety level."
+        : (err && err.message) || "Could not start the session.",
+      command: err && err.command && !(trialPage && code === "above_work_level") ? err.command : "",
       projectId: code === "sandbox_unavailable" ? project.id : "",
     };
     renderHubIntoSlots();
@@ -1595,26 +1705,39 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         : "";
   const findProject = () => projects.find((p) => p.id === selectedProjectId) || null;
   const initProj = findProject();
+  const setupAgent = choice?.setup ? choice.harness : "";
+  if (choice?.setup) choice = null;
   const initProf = options || choice?.sourceProfile || initProj?.last_profile;
+  const reviewedProfile = choice?.fromChat ? choice.sourceProfile : null;
 
-  const preferred = () => signIns(state.presets).find(row => row.preferred);
-  const defaultHarness = () => preferred()?.agent || fallbackHarness();
-  const fallbackHarness = () => state.presets?.preferred_harness === "eva" ? "eva" : "omp";
-  let selectedHarness = String(options?.harness || choice?.harness || initProf?.harness || defaultHarness()).toLowerCase();
-  let modelTouched = Boolean(options || choice);
-  let selectedPreset = initProf?.harness === selectedHarness ? String(initProf.preset || "") : "";
-  let connection = options?.model_connection ?? choice?.model_connection ?? initProf?.model_connection ?? (!initProf && !choice ? preferred()?.id : null) ?? "";
+  const defaults = (agent) => workDefault(state.presets, agent);
+  const defaultHarness = () => defaults().harness;
+  let selectedHarness = String(options?.harness || choice?.harness || initProf?.harness || setupAgent || defaultHarness()).toLowerCase();
+  let modelTouched = Boolean(options || choice || setupAgent);
+  let selectedPreset = initProf?.harness === selectedHarness ? String(initProf.preset || "")
+    : choice ? "" : defaults(selectedHarness).preset;
+  let connection = options?.model_connection ?? choice?.model_connection ?? initProf?.model_connection ??
+    (!initProf?.harness && !choice ? defaults(selectedHarness).model_connection : "");
   let connectionReport = state.presets;
+  let inheritedConnection = options || choice ? null : connection;
   let explicitDefault = false;
   let refreshing = true;
   let savedTrust = initProf && initProf.trust_mode ? String(initProf.trust_mode).toLowerCase() : "";
-  let selectedTrust = defaultTrust(savedTrust);
+  function initialTrust() {
+    if (!choice?.fromChat) return defaultTrust(savedTrust);
+    // Chat grants never carry over. Only restore an explicit Work draft choice.
+    const modes = trustModes();
+    const allowed = id => modes.some(m => m.id === id && m.allowed);
+    if (options?.trust_mode && allowed(options.trust_mode)) return options.trust_mode;
+    return allowed("strict") ? "strict" : "";
+  }
+  let selectedTrust = initialTrust();
   let trustTouched = false;
+  let canUseOnce = false;
+  let once = null;
   let advisor = Boolean(initProf && initProf.advisor);
-  let worktree =
-    initProf && typeof initProf.worktree === "boolean"
-      ? initProf.worktree
-      : Boolean(initProj && initProj.active_sessions > 0);
+  const savedTree = initProf?.worktree ?? (reviewedProfile ? initProj?.last_profile?.worktree : undefined);
+  let worktree = typeof savedTree === "boolean" ? savedTree : Boolean(initProj?.active_sessions > 0);
   let submitting = false;
 
   const dialog = el("dialog", {
@@ -1622,21 +1745,34 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     attrs: { "aria-labelledby": "work-launcher-title", "data-work-dialog": "launcher" },
   });
 
+  const pinnedProject = Boolean(choice?.fromSession || choice?.fromChat);
+  const source = choice?.fromChat && typeof choice.chatSource === "string" ? choice.chatSource.trim() : "";
+  const chatChange = el("span", { attrs: { "aria-live": "polite" } });
+  const chatReview = choice?.fromChat ? el("div", { class: "work-chat-review", id: "work-chat-review" },
+    el("strong", { text: source ? "From " + source + " Chat" : "From Chat" }),
+    " · Only this draft comes along. ", chatChange,
+  ) : null;
   const projectBadgeSlot = el("span", { class: "work-launcher-sandbox-slot" });
+  const projectPath = el("span", { class: "work-launch-path hint", hidden: true });
   const projectSelectControl = customSelect({
     id: "work-launch-project",
-    ariaLabel: "Project",
-    disabled: Boolean(choice?.fromSession),
+    ariaLabel: pinnedProject && initProj ? "Project · " + initProj.name : "Project",
+    disabled: pinnedProject,
     value: selectedProjectId,
     options: projects.map((p) => ({ value: p.id, label: p.name, subtitle: p.folder || "" })),
     onChange: (nextVal) => {
+      if (pinnedProject) return;
+      once = null;
       selectedProjectId = nextVal;
       const p = findProject();
       const profile = p?.last_profile || {};
       modelTouched = Boolean(choice);
       selectedHarness = String(choice?.harness || profile.harness || defaultHarness()).toLowerCase();
-      selectedPreset = profile.harness === selectedHarness ? String(profile.preset || "") : "";
-      connection = choice?.model_connection ?? profile.model_connection ?? (!profile.harness && !choice ? preferred()?.id : null) ?? "";
+      selectedPreset = profile.harness === selectedHarness ? String(profile.preset || "")
+        : choice ? "" : defaults(selectedHarness).preset;
+      connection = choice?.model_connection ?? profile.model_connection ??
+        (!profile.harness && !choice ? defaults(selectedHarness).model_connection : "");
+      inheritedConnection = choice ? null : connection;
       explicitDefault = false;
       savedTrust = String(profile.trust_mode || "").toLowerCase();
       advisorCheck.checked = advisor = Boolean(profile.advisor);
@@ -1656,25 +1792,42 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     attrs: { role: "group", "aria-label": "Agent", "data-work-harness-group": "true" },
   });
   const harnessHint = el("span", { class: "hint", id: "work-harness-hint" });
+  const agentGuide = el("div", { class: "work-agent-guide" });
+  const accessGuide = el("div", { class: "work-agent-guide" });
   harnessGroup.setAttribute("aria-describedby", harnessHint.id);
   const harnessBtns = HARNESS_CHOICES.map((h) => {
+    const short = h.id === "eva" ? "Eva" : h.id === "claude" ? "Claude" : h.label;
     const btn = el("button", {
       class: "seg-btn",
       type: "button",
-      text: h.label,
-      attrs: { "data-harness": h.id, "aria-pressed": selectedHarness === h.id ? "true" : "false" },
+      attrs: { "data-harness": h.id, "aria-label": h.label, "aria-pressed": selectedHarness === h.id ? "true" : "false" },
       on: {
         click: () => {
           if (selectedHarness === h.id) return;
           modelTouched = true;
-          selectedHarness = h.id;
           const profile = findProject()?.last_profile;
-          selectedPreset = profile?.harness === selectedHarness ? String(profile.preset || "") : "";
+          // A project's shared default belongs to its agent. Keep explicit
+          // choices, account handoffs and unavailable pins visible for review.
+          const current = connection && workConnectionInfo(connectionReport, selectedHarness, connection);
+          const savedPin = profile?.harness === selectedHarness && profile.model_connection === connection;
+          const inherited = connection === inheritedConnection && !current?.blocked && (!savedPin || current?.row?.shared === true);
+          selectedHarness = h.id;
+          const preferred = defaults(selectedHarness);
+          const saved = profile?.harness === selectedHarness;
+          if (!choice && !explicitDefault && (!connection || inherited)) {
+            connection = saved ? profile.model_connection || "" : preferred.model_connection;
+            inheritedConnection = connection;
+          }
+          selectedPreset = reviewedProfile?.harness === selectedHarness ? reviewedProfile.preset
+            : saved ? String(profile.preset || "") : connection ? "default" : preferred.preset;
           syncHarnessButtons();
           syncPresets();
         },
       },
-    });
+    }, short === h.label ? h.label : [
+      el("span", { class: "work-agent-full", text: h.label }),
+      el("span", { class: "work-agent-short", text: short }),
+    ]);
     harnessGroup.append(btn);
     return btn;
   });
@@ -1682,19 +1835,32 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   function syncHarnessButtons() {
     advisorCheck.disabled = selectedHarness === "eva";
     advisorCheck.checked = !advisorCheck.disabled && advisor;
+    if (chatReview) {
+      const agent = harnessLabel(selectedHarness);
+      const changed = source ? source.toLowerCase() !== agent.toLowerCase() : choice.harness !== selectedHarness;
+      chatChange.textContent = [
+        changed && "Work will use " + agent + ".",
+        choice.chatPlugins && "Chat tools stay in Chat.",
+        choice.chatPlugins && selectedHarness === "omp" && "Choose Work tools separately.",
+      ].filter(Boolean).join(" ");
+    }
     harnessHint.textContent = selectedHarness === "omp"
-      ? "Queue a follow-up or steer the current turn."
+      ? "Session approvals cover one file tool in one folder. Approving reads doesn’t grant write access."
       : selectedHarness === "freehand"
         ? "Queue a follow-up or interrupt the current turn to change direction."
         : "";
-    if (selectedHarness === "eva") {
-      harnessHint.append(
+    if (selectedHarness === "eva" && !needsNativeModel(selectedHarness, selectedPreset)) {
+      if (chatReview) harnessHint.textContent = selectedPreset.startsWith("lane:") ? NATIVE_DIRECT_ACCESS : NATIVE_AUTO_ACCESS;
+      else harnessHint.append(
         NATIVE_DIRECT_ACCESS + " " + NATIVE_AUTO_ACCESS,
         el("br"),
         el("a", { class: "link", href: "#/", text: "Open Chat for Eva’s project tools →", on: { click: () => dialog.close() } }),
       );
     }
-    harnessHint.hidden = !harnessHint.textContent;
+    harnessHint.hidden = !harnessHint.textContent || missingAgent(selectedHarness, connection);
+    // Keep Native routing limits next to the model. File grants are explained
+    // alongside the access choices they apply to.
+    (selectedHarness === "eva" ? agentGuide : accessGuide).append(harnessHint);
     for (const btn of harnessBtns) {
       btn.setAttribute("aria-pressed", btn.dataset.harness === selectedHarness ? "true" : "false");
     }
@@ -1708,6 +1874,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     onChange: (nextVal) => {
       modelTouched = true;
       selectedPreset = nextVal;
+      if (selectedHarness === "eva") syncHarnessButtons();
+      if (reviewedProfile) return syncPresets();
       syncPresetDetail();
       syncConnection();
     },
@@ -1718,16 +1886,87 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   });
   const connectionField = el("div", { class: "field" });
   const connectionHint = el("div", { class: "work-connection-summary" });
+  const accessValue = el("span", { class: "work-setting-value" });
+  const onceTitle = el("strong");
+  const onceHint = el("span", { id: "work-once-hint", class: "hint" });
+  const onceButton = el("button", {
+    class: "btn sm", type: "button", id: "work-once-btn",
+    attrs: { "aria-describedby": "work-once-hint" },
+    on: { click: () => {
+      if (submitting || onceButton.disabled || onceBox.hidden) return;
+      if (once) {
+        selectedTrust = once.previous;
+        once = null;
+      } else {
+        once = { previous: selectedTrust, scope: launchScope() };
+        selectedTrust = "experienced_engineer";
+      }
+      trustTouched = true;
+      syncTrust();
+      syncProjectWarnings();
+      announce(once ? "Hands-free for this session. Project settings stay unchanged." : "Previous access restored.");
+    } },
+  });
+  const onceBox = el("div", { class: "work-once", hidden: true },
+    el("div", {}, onceTitle, onceHint), onceButton);
+  const launchScope = () => JSON.stringify([selectedProjectId, selectedHarness, selectedPreset, connection, worktree, advisor]);
+
+  function syncSessionAccess() {
+    const show = canUseOnce && selectedHarness === "omp" && Boolean(findProject()) &&
+      Array.isArray(state.presets?.trust_modes);
+    const allowed = show && ["balanced", "turbo"].includes(currentWorkLevel()) &&
+      state.presets.trust_modes.some(m => m?.id === "experienced_engineer" && m.allowed === true);
+    // A one-session choice never follows a change of folder, account or agent.
+    if (once && (!allowed || once.scope !== launchScope())) {
+      selectedTrust = once.previous;
+      once = null;
+      paintTrust();
+      syncProjectWarnings();
+    }
+    onceBox.hidden = !show;
+    if (!show) return;
+    onceBox.classList.toggle("is-selected", Boolean(once));
+    onceTitle.textContent = once ? "Hands-free this session" : "Hands-free edits and tests";
+    onceHint.textContent = !allowed ? "Requires at least Balanced on the computer running Eva."
+      : once ? "OMP still asks before pushes, installs and secrets. Project settings stay unchanged."
+      : selectedTrust === "experienced_engineer" ? "Already allowed. Use once to keep your saved project settings unchanged."
+      : "Let OMP make routine changes here without asking. Pushes, installs and secrets still need approval.";
+    onceButton.disabled = !allowed || refreshing;
+    onceButton.textContent = once ? "Undo" : "Use once";
+    onceButton.setAttribute("aria-label", once ? "Undo hands-free access for this session" : "Use once for hands-free work in this session");
+  }
+  const optionsValue = el("span", { class: "work-setting-value" });
+  const optionsPanel = el("details", { class: "work-advanced" });
+  const pluginPicker = workPluginPicker();
+  dialog.addEventListener("close", pluginPicker.dispose, { once: true });
 
   async function refreshConnections() {
     if (refreshing) return;
     refreshing = true;
     syncConnection();
-    const report = await fetchModelConnections().catch(() => null);
+    const native = reviewingNativePreset();
+    const report = await (native ? fetchLocalPresets() : fetchModelConnections()).catch(() => null);
     if (state.openDialog !== dialog || !dialog.open || submitting) return;
     connectionReport = report;
     refreshing = false;
+    if (native) {
+      if (report) state.presets = report;
+      syncPresets();
+      if (!presetUnavailable()) clear(errorSlot);
+      buildTrustOptions();
+      syncTrust();
+      return;
+    }
     syncConnection();
+  }
+
+  function reviewingNativePreset() {
+    return selectedHarness === "eva" && reviewedProfile?.harness === "eva" && selectedPreset === reviewedProfile.preset;
+  }
+
+  function presetUnavailable() {
+    return missingWorkPreset(selectedHarness, selectedPreset, connection) ||
+      (reviewingNativePreset() && (!connectionReport || !nativeChatPresetAvailable(state.presets, selectedPreset)));
   }
 
   function conflict() {
@@ -1736,21 +1975,36 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     });
   }
 
+  function rememberDraft(ev) {
+    if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || submitting) return;
+    pausedLauncher = {
+      routeKey: state.routeKey, launch: state.launch, projectId: selectedProjectId,
+      prompt: promptInput.value, choice,
+      options: {
+        harness: selectedHarness, preset: selectedPreset, model_connection: connection,
+        trust_mode: once?.previous ?? selectedTrust, advisor, worktree,
+      },
+    };
+  }
+
   function syncConnection() {
+    syncSessionAccess();
     const picker = workConnectionPicker({
       report: connectionReport, harness: selectedHarness, value: connection, trust: selectedTrust, conflict: conflict(),
       onChange: (value) => {
         connection = value;
+        inheritedConnection = null;
         explicitDefault = !value;
         modelTouched = true;
         syncPresets();
       },
     });
+    const absent = missingAgent(selectedHarness, connection);
     const focused = connectionField.contains(document.activeElement);
-    connectionField.hidden = !picker.visible;
+    connectionField.hidden = !picker.visible || absent;
     connectionField.replaceChildren();
     connectionHint.replaceChildren();
-    if (picker.visible) {
+    if (picker.visible && !absent) {
       if (picker.blocked) {
         picker.hint.append(" ", el("button", {
           type: "button", class: "btn quiet sm", disabled: refreshing,
@@ -1765,22 +2019,20 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         picker.select,
       );
       connectionHint.append(picker.hint);
-      picker.hint.querySelector("a").addEventListener("click", (ev) => {
-        if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || submitting) return;
-        pausedLauncher = {
-          routeKey: state.routeKey, launch: state.launch, projectId: selectedProjectId,
-          prompt: promptInput.value, choice,
-          options: {
-            harness: selectedHarness, preset: selectedPreset, model_connection: connection,
-            trust_mode: selectedTrust, advisor, worktree,
-          },
-        };
-      });
+      picker.hint.querySelector("a").addEventListener("click", rememberDraft);
       if (focused) picker.select.focus({ preventScroll: true });
     }
     // Describe the flags actually used by each CLI. OMP alone uses Eva's
     // per-tool approval policy. Never alter the user's selected trust level.
     const modes = trustModes();
+    accessValue.textContent = once ? "Experienced engineer · once" : selectedTrust
+      ? modes.find(m => m.id === selectedTrust)?.label || trustLabel(selectedTrust)
+      : "Choose access";
+    optionsValue.textContent = [
+      advisorCheck.checked && "Advisor on",
+      worktree && "Separate worktree",
+    ].filter(Boolean).join(" · ") || "Main checkout";
+    if (advisorCheck.checked && conflict()) optionsPanel.open = true;
     for (const input of trustInputs) {
       const mode = modes.find((m) => m.id === input.value);
       if (!mode?.allowed) continue;
@@ -1791,12 +2043,34 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
           ? "This sign-in needs Experienced engineer." : signInTools(selectedHarness, input.value))
         : mode.description;
     }
-    submitBtn.disabled = submitting || picker.blocked || Boolean(connection && (refreshing || conflict()));
+    pluginPicker.sync({
+      enabled: state.ctx.ompWorkPlugins && !absent, project: findProject(), agent: selectedHarness, account: connection,
+      preset: selectedPreset, trust: selectedTrust, worktree, advisor, unavailable: refreshing || picker.blocked,
+    });
+    submitBtn.disabled = submitting || picker.blocked || absent || !selectedTrust ||
+      presetUnavailable() || Boolean(choice?.fromChat && refreshing) ||
+      needsNativeModel(selectedHarness, selectedPreset) || (followsNativeOrder(selectedHarness, selectedPreset) && refreshing) ||
+      Boolean(connection && (refreshing || conflict()));
   }
 
   function syncPresetDetail() {
+    syncProjectWarnings();
     const list = presetsForHarness(selectedHarness);
-    const cur = list.find((p) => p.name === selectedPreset) || list[0] || null;
+    const cur = list.find((p) => p.name === selectedPreset) || (selectedHarness === "omp" ? null : list[0]);
+    if (missingAgent(selectedHarness, connection)) {
+      presetHint.hidden = false;
+      presetHint.replaceChildren(harnessLabel(selectedHarness) + " is not installed. Choose another agent or ",
+        el("a", { class: "link", href: "#/models?tab=agents", text: "open agent setup", on: { click: rememberDraft } }), ".");
+      return;
+    }
+    if (needsNativeModel(selectedHarness, selectedPreset)) {
+      const options = list.some(p => p.ready && p.name !== "local");
+      presetHint.hidden = false;
+      presetHint.replaceChildren(options ? "Choose a saved preset above or " : "",
+        el("a", { class: "link", href: "#/models", text: options ? "connect a model" : "Connect a model",
+          on: { click: rememberDraft } }), " to start. Your draft stays here.");
+      return;
+    }
     let line = !connection && cur ? presetUsesLine(cur) : "";
     if (!connection && selectedHarness === "eva" && cur?.ready !== false) {
       const access = selectedPreset.startsWith("lane:")
@@ -1809,7 +2083,16 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   }
 
   function syncPresets() {
-    const list = presetsForHarness(selectedHarness);
+    const list = presetsForHarness(selectedHarness).filter(p =>
+      selectedHarness !== "eva" || p.name !== NATIVE_CHAT_DEFAULT ||
+      selectedPreset === NATIVE_CHAT_DEFAULT || reviewedProfile?.preset === NATIVE_CHAT_DEFAULT);
+    if (reviewedProfile && selectedPreset === "default" && !list.some(p => p.name === "default")) {
+      list.unshift({ name: "default", label: "Agent default" });
+    }
+    if (selectedHarness === "omp" && !list.some(p => p.name === "default") &&
+        typeof state.presets?.omp_work_preset === "string") {
+      list.unshift({ name: "default", label: "OMP default", ready: state.presets.omp?.installed !== false });
+    }
     if (connection && usesSignIns(selectedHarness)) {
       if (!selectedPreset) selectedPreset = "default";
       if (!list.some((p) => p.name === "default")) list.unshift({ name: "default", label: "Default" });
@@ -1818,15 +2101,23 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       }
     }
     syncConnection();
-    if (selectedHarness === "eva" && selectedPreset.startsWith("lane:") && !list.some((p) => p.name === selectedPreset)) {
+    if (presetUnavailable()) {
       // Never silently switch a saved or explicitly chosen model to another provider.
       const unavailableOpts = [
-        { value: selectedPreset, disabled: true, label: selectedPreset.slice(5) + " (unavailable)" },
-        ...list.map((p) => ({ value: p.name, label: p.label || p.name })),
+        { value: selectedPreset, disabled: true, label: workPresetLabel({ harness: selectedHarness, preset: selectedPreset }) + " (unavailable)" },
+        ...list.filter(p => p.name !== selectedPreset).map((p) => ({ value: p.name, label: p.label || p.name })),
       ];
       presetSelectControl.setOptions(unavailableOpts, selectedPreset);
-      presetHint.textContent = "Choose an available model before starting this session.";
+      presetHint.textContent = selectedHarness === "omp" ? "Choose an available OMP preset or OMP default."
+        : selectedHarness === "freehand" ? "Choose FreeHand default, then select an account. Work can’t select a host preset."
+        : "Choose an available model before starting this session.";
       presetHint.hidden = false;
+      if (reviewingNativePreset()) {
+        presetHint.replaceChildren("The Chat model is unavailable. Choose a different preset or ",
+          el("button", { class: "btn sm quiet", type: "button", text: "Refresh", on: { click: refreshConnections } }));
+      }
+      if (missingAgent(selectedHarness, connection)) syncPresetDetail();
+      else syncProjectWarnings();
       return;
     }
     if (!list.length) {
@@ -1854,12 +2145,28 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     class: "work-trust-list",
     attrs: { role: "radiogroup", "aria-labelledby": "work-launch-trust-label", "data-work-trust-group": "true" },
   });
+  const levelBadge = el("span", { id: "work-launch-level" });
+  function showLevel(level) {
+    levelBadge.textContent = level ? "Level: " + level.replace(/^./, (c) => c.toUpperCase()) : "Level unavailable";
+    levelBadge.classList.toggle("is-turbo", level === "turbo");
+  }
+  showLevel(currentWorkLevel());
+  const trustHint = el("span", { class: "hint", id: "work-trust-hint", hidden: true });
   let trustInputs = [];
 
   function buildTrustOptions() {
     clear(trustList);
     trustInputs = [];
-    for (const m of trustModes()) {
+    const modes = trustModes();
+    const locked = modes.filter((m) => !m.allowed);
+    // Both higher modes have the same requirement. Show it once and keep
+    // the descriptions so the person can tell those choices apart.
+    const sameLimit = locked.length > 1 && locked.every((m) => m.reason.includes("eva level balanced"));
+    trustHint.hidden = !locked.length || (!trialPage && !sameLimit);
+    trustHint.textContent = trustHint.hidden ? "" : trialPage
+      ? "If your launcher offers Trial safety, choose Balanced there and reopen Work."
+      : "To unlock both options, run eva level balanced once on the computer running Eva.";
+    for (const m of modes) {
       const inputId = "work-trust-" + safeId(m.id);
       const input = el("input", {
         type: "radio",
@@ -1870,11 +2177,12 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         checked: m.id === selectedTrust,
         attrs: {
           "data-trust": m.id,
-          "aria-describedby": inputId + "-desc",
+          "aria-describedby": inputId + "-desc" + (!m.allowed && !trustHint.hidden ? " " + trustHint.id : ""),
         },
         on: {
           change: () => {
             if (!m.allowed) return;
+            once = null;
             selectedTrust = m.id;
             trustTouched = true;
             syncTrust();
@@ -1899,7 +2207,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
             el("span", {
               class: "work-trust-desc",
               id: inputId + "-desc",
-              text: m.allowed ? m.description : m.reason || "Not allowed at this computer's safety level.",
+              text: m.allowed || !trustHint.hidden ? m.description : m.reason || "Not allowed at this computer's safety level.",
             }),
           ),
         ),
@@ -1907,16 +2215,21 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     }
   }
 
-  function syncTrust() {
+  function paintTrust() {
     const modes = trustModes();
     if (!modes.some((m) => m.id === selectedTrust && m.allowed)) {
-      selectedTrust = defaultTrust(savedTrust);
+      selectedTrust = initialTrust();
     }
+    if (!selectedTrust) form.querySelector(".work-access").open = true;
     for (const input of trustInputs) {
       input.checked = input.value === selectedTrust;
       const row = input.closest(".work-trust-option");
       if (row) row.classList.toggle("is-selected", input.checked);
     }
+  }
+
+  function syncTrust() {
+    paintTrust();
     syncConnection();
   }
 
@@ -1928,21 +2241,21 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     clear(warningsSlot);
     const p = findProject();
     if (!p) return;
-    projectBadgeSlot.append(sandboxBadge(Boolean(p.sandbox_enabled)));
+    projectPath.hidden = !p.folder || !projects.some(other => other.id !== p.id && other.name === p.name);
+    projectPath.textContent = projectPath.hidden ? "" : p.folder;
+    projectBadgeSlot.textContent = p.sandbox_enabled ? "Sandboxed" : "Host";
+    projectBadgeSlot.classList.toggle("is-sandboxed", Boolean(p.sandbox_enabled));
     worktreeHint.textContent =
       p.active_sessions > 0
-        ? "Suggested: another session is already working in this folder."
+        ? "Another session is already working in this folder."
         : "Work in a separate git worktree so your main checkout stays clean.";
-    if (selectedTrust === "experienced_engineer" && !p.sandbox_enabled) {
+    const direct = selectedHarness === "eva" && selectedPreset.startsWith("lane:");
+    if (selectedTrust === "experienced_engineer" && !p.sandbox_enabled && !direct) {
       warningsSlot.append(
         notice(
           "warn",
-          "The sandbox is off for " +
-            p.name +
-            ". " +
-            trustLabel("experienced_engineer") +
-            " runs routine commands without asking, and they can reach files outside the project.",
-          { title: "Higher blast radius" },
+          "Commands run as you and can reach files outside this project.",
+          { title: "Project sandbox off" },
         ),
       );
     }
@@ -1962,14 +2275,14 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     type: "checkbox",
     id: "work-launch-worktree",
     checked: worktree,
-    on: { change: (ev) => { worktree = Boolean(ev.target.checked); } },
+    on: { change: (ev) => { worktree = Boolean(ev.target.checked); syncConnection(); } },
   });
   const promptInput = el("textarea", {
     id: "work-launch-prompt",
-    rows: 3,
+    rows: 5,
     value: initialPrompt,
     placeholder: "Describe the task, constraints and how to verify it…",
-    attrs: { "aria-keyshortcuts": "Control+Enter Meta+Enter" },
+    attrs: { "aria-keyshortcuts": "Control+Enter Meta+Enter", "aria-describedby": chatReview?.id || null },
     on: {
       keydown: (ev) => {
         if (ev.key !== "Enter" || !(ev.metaKey || ev.ctrlKey) || ev.isComposing || ev.repeat) return;
@@ -1978,6 +2291,9 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       },
     },
   });
+
+  const promptSecrets = el("div", { id: "work-launch-secret-bar", class: "secret-paste-bar", hidden: true });
+  attachPastedSecretGuard({ inputEl: promptInput, barEl: promptSecrets });
 
   const errorSlot = el("div", {
     class: "work-dialog-error",
@@ -1990,6 +2306,20 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     attrs: { "data-launcher-submit": "true" },
   });
 
+  optionsPanel.append(
+    el("summary", {}, "Session options", optionsValue, icon("chevron")),
+    el("div", { class: "work-dialog-toggles" },
+      el("label", { class: "work-check-row", htmlFor: "work-launch-advisor" },
+        advisorCheck,
+        el("span", { class: "work-check-copy" },
+          el("span", { class: "work-check-title", text: "Advisor" }),
+          el("span", { class: "work-check-desc", text: "A read-only second opinion on plans and tricky edits." }))),
+      el("label", { class: "work-check-row", htmlFor: "work-launch-worktree" },
+        worktreeCheck,
+        el("span", { class: "work-check-copy" },
+          el("span", { class: "work-check-title", text: "Separate worktree" }), worktreeHint))),
+  );
+
   const form = el(
     "form",
     {
@@ -1997,10 +2327,11 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       on: {
         submit: async (ev) => {
           ev.preventDefault();
-          if (submitting || submitBtn.disabled || conflict() ||
+          if (!submitting && handleTemplateCommand(promptInput, "Work")) return;
+          if (submitting || submitBtn.disabled || !selectedTrust || presetUnavailable() || conflict() ||
               workConnectionInfo(connectionReport, selectedHarness, connection).blocked) return;
           const p = findProject();
-          if (!p) {
+          if (!p || (pinnedProject && p.id !== initialProjectId)) {
             clear(errorSlot);
             errorSlot.append(notice("danger", "Choose a project first."));
             return;
@@ -2015,14 +2346,26 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
               project_id: p.id,
               harness: selectedHarness,
               preset: selectedPreset,
-              trust_mode: selectedTrust,
+              trust_mode: once ? "experienced_engineer_once" : selectedTrust,
               advisor: !advisorCheck.disabled && advisor,
               worktree,
             };
-            const promptText = promptInput.value.trim();
+            const tools = pluginPicker.accounts();
+            if (tools.length) payload.omp_plugins = tools;
+            const promptText = protectedDraftText(promptInput.value.trim());
             if (promptText) payload.prompt = promptText;
-            if (connection || explicitDefault || supportsAccounts(connectionReport) || p.last_profile?.model_connection) {
+            if (connection || explicitDefault || reviewedProfile || supportsAccounts(connectionReport) || p.last_profile?.model_connection) {
               payload.model_connection = connection;
+            }
+            if (reviewingNativePreset()) {
+              const latest = await fetchLocalPresets().catch(() => null);
+              if (state.openDialog !== dialog || !dialog.open) return;
+              if (!nativeChatPresetAvailable(latest, selectedPreset)) {
+                connectionReport = latest;
+                if (latest) state.presets = latest;
+                syncPresets();
+                throw new Error("Could not verify the Chat model. Your draft is still here.");
+              }
             }
             if (connection) {
               connectionReport = await fetchModelConnections().catch(() => null);
@@ -2047,117 +2390,81 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
             syncConnection();
             submitBtn.textContent = "Start session";
             clear(errorSlot);
-            const box = notice("danger", (err && err.message) || "Could not start the session.");
-            if (err && err.command) box.append(commandBox(err.command));
+            const trialLimit = trialPage && err?.code === "above_work_level";
+            const box = notice("danger", trialLimit ? "Reopen the launcher to see the trust modes available in this trial."
+              : (err && err.message) || "Could not start the session.");
+            if (err && err.command && !trialLimit) box.append(commandBox(err.command));
             errorSlot.append(box);
           }
         },
       },
     },
-    el(
-      "div",
-      { class: "field" },
-      el(
-        "div",
-        { class: "work-dialog-project-bar" },
-        el("label", { class: "field-label", htmlFor: "work-launch-project", text: "Project" }),
-        el(
-          "div",
-          { class: "work-dialog-summary-chips" },
-          chip(
-            "Level: " + String(state.workLevel || "safe").replace(/^./, (c) => c.toUpperCase()),
-            state.workLevel === "turbo" ? "ok" : state.workLevel === "balanced" ? "accent" : "",
-          ),
-          projectBadgeSlot,
-        ),
+    el("div", { class: "dialog-body work-launcher-grid" },
+      chatReview,
+      el("div", { class: "field work-dialog-project-bar" },
+        el("label", { class: "field-label", htmlFor: "work-launch-project" }, icon("folder"), "Project"),
+        projectSelect,
+        el("div", { class: "work-launch-scope" }, levelBadge, projectBadgeSlot),
+        projectPath,
       ),
-      projectSelect,
-    ),
-    el(
-      "div",
-      { class: "field" },
-      el("label", { class: "field-label", htmlFor: "work-launch-prompt", text: "What should it do? (optional)" }),
-      promptInput,
-    ),
-    el(
-      "div",
-      { class: "work-launcher-grid" },
-      el(
-        "div",
-        { class: "work-launcher-col" },
-        el("h3", { class: "work-launcher-section-title", text: "Agent & model" }),
-        el("div", { class: "field" }, el("span", { class: "field-label", text: "Agent" }), harnessGroup, harnessHint),
-        el(
-          "div",
-          { class: "work-model-fields" },
-          el("div", { class: "field" },
-            el("label", { class: "field-label", htmlFor: "work-launch-preset", text: "Model preset" }),
-            presetSelect,
-          ),
-          connectionField,
-          presetHint,
-          connectionHint,
-        ),
+      el("div", { class: "field work-launch-task" },
+        el("label", { class: "field-label", htmlFor: "work-launch-prompt" },
+          "Task", el("span", { class: "work-task-optional", text: "Optional" })),
+        withTemplates(promptInput, "Work"),
+        promptSecrets,
       ),
-      el(
-        "div",
-        { class: "work-launcher-col" },
-        el("h3", { class: "work-launcher-section-title", text: "Safety & execution" }),
-        el(
-          "div",
-          { class: "field" },
-          el("span", { class: "field-label", id: "work-launch-trust-label", text: "Trust" }),
-          trustList,
-        ),
-        warningsSlot,
-        el(
-          "div",
-          { class: "work-dialog-toggles" },
-          el(
-            "label",
-            { class: "work-check-row", htmlFor: "work-launch-advisor" },
-            advisorCheck,
-            el(
-              "span",
-              { class: "work-check-copy" },
-              el("span", { class: "work-check-title", text: "Advisor" }),
-              el("span", { class: "work-check-desc", text: "A read-only second opinion on plans and tricky edits." }),
-            ),
-          ),
-          el(
-            "label",
-            { class: "work-check-row", htmlFor: "work-launch-worktree" },
-            worktreeCheck,
-            el(
-              "span",
-              { class: "work-check-copy" },
-              el("span", { class: "work-check-title", text: "Separate worktree" }),
-              worktreeHint,
-            ),
-          ),
-        ),
+      el("div", { class: "field work-launch-agent" },
+        el("span", { class: "field-label", text: "Agent" }), harnessGroup, agentGuide),
+      el("div", { class: "work-model-fields" },
+        el("div", { class: "field" },
+          el("label", { class: "field-label", htmlFor: "work-launch-preset", text: "Model preset" }),
+          presetSelect),
+        connectionField,
+        presetHint,
+        connectionHint,
+      ),
+      el("div", { class: "work-launch-settings" },
+        onceBox,
+        el("details", { class: "work-access" },
+          el("summary", {},
+            el("span", { id: "work-launch-trust-label", text: "Access" }), accessValue, icon("chevron")),
+          trustList, trustHint, accessGuide),
+        optionsPanel,
+        pluginPicker.box,
       ),
     ),
-    errorSlot,
-    el(
-      "div",
-      { class: "work-dialog-actions" },
-      el("button", { class: "btn", type: "button", text: "Cancel", on: { click: () => dialog.close() } }),
-      submitBtn,
+    el("div", { class: "work-launch-footer" },
+      warningsSlot,
+      errorSlot,
+      el("div", { class: "work-dialog-actions" },
+        choice?.fromChat
+          ? el("a", { class: "btn quiet", href: "#/", text: "Back to Chat", on: { click: () => dialog.close() } })
+          : el("button", { class: "btn quiet", type: "button", text: "Cancel", on: { click: () => dialog.close() } }),
+        submitBtn,
+      ),
     ),
   );
 
+  // Reveal controls below the fold only after the user expands a section.
+  // Background checks can open Session options without moving the editor.
+  for (const summary of form.querySelectorAll(".work-launch-settings > details > summary")) {
+    summary.addEventListener("click", () => requestAnimationFrame(() => {
+      const section = summary.parentElement;
+      if (dialog.open && section?.open) section.scrollIntoView({ block: "nearest", behavior: "instant" });
+    }));
+  }
   dialog.append(
-    el(
-      "div",
-      { class: "dialog-head" },
+    el("div", { class: "dialog-head" },
       el("h2", {
         class: "dialog-title", id: "work-launcher-title",
         text: choice?.fromSession ? "Review a new session" : "Start a Work session",
       }),
-      el("button", { class: "btn quiet sm", type: "button", text: "Close", on: { click: () => dialog.close() } }),
+      el("button", {
+        class: "btn quiet icon", type: "button", attrs: { "aria-label": "Close" },
+        on: { click: () => dialog.close() },
+      }, icon("close")),
     ),
-    el("div", { class: "dialog-body" }, form),
+    form,
   );
 
   syncHarnessButtons();
@@ -2170,21 +2477,33 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   promptInput.focus({ preventScroll: true });
 
   // Ask again each time: the safety level may have changed at the computer since the page loaded.
-  fetchLocalPresets()
-    .then((res) => {
+  Promise.all([
+    fetchLocalPresets(),
+    currentWorkLevel() ? fetchWorkLevel().catch(() => null) : null,
+  ])
+    .then(([res, level]) => {
       if (state.openDialog !== dialog || !dialog.open || submitting) return;
       refreshing = false;
+      const liveLevel = currentWorkLevel(level);
+      if (liveLevel && state.hub) {
+        state.hub.work_level = level;
+        state.ctx.onWorkLevel?.(level);
+      }
+      showLevel(liveLevel);
       connectionReport = res;
-      if (!res) return syncConnection();
+      if (!res) return reviewingNativePreset() ? syncPresets() : syncConnection();
       state.presets = res;
+      canUseOnce = Boolean(liveLevel) && res.omp_session_trust === "experienced_engineer_once" && res.omp?.installed === true &&
+        res.omp.supports_rpc_ui === true && res.omp.supports_approval_mode === true;
       if (!modelTouched && !findProject()?.last_profile?.harness) {
         selectedHarness = defaultHarness();
-        connection = preferred()?.id || "";
-        selectedPreset = "";
+        connection = defaults().model_connection;
+        inheritedConnection = connection;
+        selectedPreset = defaults().preset;
         syncHarnessButtons();
       }
       syncPresets();
-      if (!trustTouched && !connection) selectedTrust = defaultTrust(savedTrust);
+      if (!trustTouched && (!connection || choice?.fromChat)) selectedTrust = initialTrust();
       buildTrustOptions();
       syncTrust();
       syncProjectWarnings();
@@ -2193,8 +2512,67 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       if (state.openDialog !== dialog || submitting) return;
       refreshing = false;
       connectionReport = null;
+      if (reviewingNativePreset()) return syncPresets();
       syncConnection();
     });
+}
+
+function folderMemoryScope(project) {
+  const normalize = (s) => {
+    if (typeof s !== "string" || !s.trim()) return null;
+    // A backslash is part of the folder name on macOS and Linux.
+    const windows = /^[a-z]:[\\/]/i.test(s) || s.startsWith("\\\\") || s.startsWith("//");
+    const path = windows ? s.replace(/\\/g, "/").replace(/^\/\/\?\//, "").toLowerCase() : s;
+    return path.replace(/\/+$/, "") || "/";
+  };
+  const folder = normalize(project.folder);
+  return folder && state.memoryScopes?.find(sc => sc?.kind === "folder" && normalize(sc.path) === folder);
+}
+
+function projectMemoryControl(project) {
+  // An empty path at this endpoint refers to global memory.
+  const path = project.folder;
+  if (typeof path !== "string" || !path.trim()) return null;
+  const slots = state.hubSlots;
+  const error = el("span", { class: "field-error", hidden: true, attrs: { role: "alert" } });
+  const input = el("input", {
+    type: "checkbox", checked: Boolean(folderMemoryScope(project)?.enabled),
+    disabled: !Array.isArray(state.memoryScopes), attrs: { "data-work-memory": project.id },
+    on: { change: async () => {
+      if (input.disabled || state.hubSlots !== slots) return;
+      input.disabled = true;
+      error.hidden = true;
+      const current = folderMemoryScope(project);
+      try {
+        const { scope } = await bindMemoryScope({
+          path,
+          label: current?.label || project.name,
+          enabled: input.checked,
+          auto_practices: Boolean(current?.auto_practices),
+        });
+        if (state.hubSlots !== slots) return;
+        if (scope?.kind !== "folder" || !scope.id) throw new Error("Missing folder scope");
+        input.checked = Boolean(scope.enabled);
+        state.memoryScopes = [...state.memoryScopes.filter(sc => sc?.id !== scope.id), scope];
+        renderHubProjects();
+        announce(input.checked ? "Folder memory enabled." : "Folder memory disabled.");
+      } catch {
+        input.checked = Boolean(current?.enabled);
+        error.textContent = "Could not update folder memory. Try again.";
+        error.hidden = false;
+      } finally {
+        input.disabled = false;
+      }
+    } },
+  });
+  return el("label", { class: "work-check-row work-memory-control" }, input,
+    el("span", { class: "work-check-copy" },
+      el("span", { class: "work-check-title", text: "Use memory for this folder" }),
+      el("span", { class: "work-check-desc", text: input.disabled
+        ? "Could not check memory. Refresh Work to try again."
+        : "Turning this off keeps saved notes for this folder path." }),
+      error,
+    ));
 }
 
 function openProjectOptionsDialog(project) {
@@ -2228,6 +2606,11 @@ function openProjectOptionsDialog(project) {
   const backendLine = el("p", { class: "work-sandbox-backend", text: sandboxBackendLine(currentSandboxInfo()) });
   const blastSlot = el("div", { class: "work-blast-slot" });
   const errorSlot = el("div", { class: "work-dialog-error", attrs: { role: "alert" } });
+  const resources = [
+    (project.has_agents_md || project.agents_md) && "AGENTS.md",
+    Number(project.skills_count) > 0 && plural(Number(project.skills_count), "skill", "skills"),
+    Number(project.plugins_count) > 0 && plural(Number(project.plugins_count), "plugin", "plugins"),
+  ].filter(Boolean);
 
   function syncDialogState() {
     offBtn.setAttribute("aria-pressed", sandboxOn ? "false" : "true");
@@ -2244,7 +2627,7 @@ function openProjectOptionsDialog(project) {
           "This project's last session used " +
             trustLabel("experienced_engineer") +
             " with the sandbox off, so routine commands could reach files outside the project.",
-          { title: "Higher blast radius" },
+          { title: "Project sandbox off" },
         ),
       );
     }
@@ -2288,6 +2671,7 @@ function openProjectOptionsDialog(project) {
         "div",
         { class: "work-sandbox-section" },
         el("div", { class: "work-dialog-project-path mono", text: project.folder }),
+        resources.length ? el("p", { class: "work-project-resources", text: resources.join(" · ") }) : null,
         el(
           "div",
           { class: "work-sandbox-row" },
@@ -2310,6 +2694,7 @@ function openProjectOptionsDialog(project) {
         backendLine,
         blastSlot,
         errorSlot,
+        projectMemoryControl(project),
         el(
           "div",
           { class: "work-dialog-actions" },
@@ -2340,7 +2725,7 @@ function mountSessionShell(host) {
   clear(host);
 
   const titleEl = el("h1", { class: "work-session-title", text: "Work session" });
-  const metaSlot = el("div", { class: "work-session-meta" });
+  const metaSlot = el("div", { class: "work-session-meta", id: "work-session-context" });
   const headErrorSlot = el("div", { class: "work-head-error", attrs: { role: "alert" } });
   const bannerSlot = el("div", {
     class: "work-session-banner", tabIndex: -1,
@@ -2349,9 +2734,10 @@ function mountSessionShell(host) {
   const nextSlot = el("div", { class: "work-next-session" });
 
   const interruptBtn = el("button", {
-    class: "btn sm",
+    class: "btn sm work-stop-turn",
     type: "button",
-    text: "Interrupt",
+    text: "Stop turn",
+    title: "Interrupt the current turn and keep this session open.",
     attrs: { "data-session-interrupt": "true" },
     on: { click: () => handleInterruptSession() },
   });
@@ -2359,6 +2745,7 @@ function mountSessionShell(host) {
     class: "btn sm quiet",
     type: "button",
     text: "End session",
+    title: "Close this session and clear its queue.",
     attrs: { "data-session-end": "true" },
     on: { click: () => handleEndSession() },
   });
@@ -2366,11 +2753,15 @@ function mountSessionShell(host) {
     class: "btn sm work-drawer-toggle",
     type: "button",
     text: "Details",
-    attrs: { "aria-expanded": "false", "data-work-drawer-toggle": "true" },
+    attrs: { "aria-expanded": "false", "aria-controls": "work-session-details", "data-work-drawer-toggle": "true" },
     on: {
       click: () => {
         state.drawerOpen = !state.drawerOpen;
         syncDrawerState();
+        if (state.drawerOpen) {
+          sidePane.scrollIntoView({ block: "nearest" });
+          sidePane.focus({ preventScroll: true });
+        }
       },
     },
   });
@@ -2394,7 +2785,7 @@ function mountSessionShell(host) {
     value: state.composerDraft,
     rows: 2,
     placeholder: "Message the agent…",
-    attrs: { "aria-label": "Message to the agent" },
+    attrs: { "aria-label": "Message to the agent", "aria-describedby": metaSlot.id },
     on: {
       input: (ev) => {
         state.composerDraft = ev.target.value;
@@ -2434,9 +2825,10 @@ function mountSessionShell(host) {
   });
   const composerHint = el("div", { class: "work-composer-hint" });
   const stopBtn = el("button", {
-    class: "btn sm",
+    class: "btn sm work-stop-turn",
     type: "button",
     text: "Stop",
+    title: "Interrupt the current turn and keep this session open (Esc).",
     hidden: true,
     attrs: { "data-composer-stop": "true" },
     on: { click: () => handleInterruptSession() },
@@ -2464,6 +2856,7 @@ function mountSessionShell(host) {
     class: "work-stage",
     attrs: { role: "status", "aria-atomic": "true", "data-work-stage": "" },
   });
+  const destination = el("span", { class: "work-destination" });
   const latestBtn = el("button", {
     type: "button", class: "btn sm quiet", text: "Latest ↓", hidden: true,
     on: { click: scrollToBottom },
@@ -2504,10 +2897,10 @@ function mountSessionShell(host) {
   const composer = el(
     "div",
     { class: "work-composer", attrs: { "data-work-composer": "true" } },
-    el("div", { class: "work-monitor" }, stage, reviewBtn, retryBtn, latestBtn),
+    el("div", { class: "work-monitor" }, stage, destination, reviewBtn, retryBtn, latestBtn),
     queueBar,
     workSecretBar,
-    composerInput,
+    withTemplates(composerInput, "Work"),
     composerActions,
     nextSlot,
     composerErrorEl,
@@ -2519,9 +2912,22 @@ function mountSessionShell(host) {
   const proofsSlot = el("div", { class: "work-side-section", attrs: { "data-side-section": "proofs" } });
   const infoSlot = el("div", { class: "work-side-section", attrs: { "data-side-section": "info" } });
 
+  const closeDetails = () => {
+    state.drawerOpen = false;
+    syncDrawerState();
+    drawerBtn.focus();
+  };
   const sidePane = el(
     "aside",
-    { class: "work-side", attrs: { "aria-label": "Session details", "data-work-side": "true" } },
+    {
+      class: "work-side", id: "work-session-details", tabIndex: -1,
+      attrs: { "aria-label": "Session details", "data-work-side": "true" },
+      on: { keydown: (ev) => {
+        if (ev.key !== "Escape" || !state.drawerOpen || !drawerBtn.getClientRects().length) return;
+        ev.preventDefault();
+        closeDetails();
+      } },
+    },
     el(
       "div",
       { class: "work-side-drawer-head" },
@@ -2530,12 +2936,7 @@ function mountSessionShell(host) {
         class: "btn sm quiet",
         type: "button",
         text: "Close",
-        on: {
-          click: () => {
-            state.drawerOpen = false;
-            syncDrawerState();
-          },
-        },
+        on: { click: closeDetails },
       }),
     ),
     tasksSlot,
@@ -2583,6 +2984,7 @@ function mountSessionShell(host) {
   state.sessionSlots = {
     removeScrollListener: () => scroller?.removeEventListener("scroll", onScroll),
     stage,
+    destination,
     reviewBtn,
     retryBtn,
     timelineRows: new Map(),
@@ -3242,6 +3644,9 @@ function buildTimelineBlocks(events, session) {
       if (["idle", "ended", "interrupted", "failed"].includes(st)) finishTools();
       if (st === "interrupted") {
         push({ type: "milestone", key: "m-" + seq, tone: "warn", text: "Eva restarted here, so the session stopped." });
+      } else if (st === "failed" && p.last_error_code === OMP_PLUGIN_STOP) {
+        if (prev?.type === "error" && prev.message === p.last_error) blocks.pop();
+        push({ type: "milestone", key: "m-" + seq, tone: "warn", text: "Eva stopped this session because plugin access changed." });
       } else if (st === "failed") {
         push({ type: "milestone", key: "m-" + seq, tone: "danger", text: "The agent stopped unexpectedly." });
       } else if (st === "ended") {
@@ -3397,7 +3802,8 @@ function renderTimeline() {
   if (!visible.length) {
     slots.timelineRows.clear();
     slots.timelineSlot.replaceChildren(
-      empty("The session is ready.", { detail: "Tell the agent what to do in the box below." }),
+      sessionConnection().blocked ? empty("No messages yet.") :
+        empty("The session is ready.", { detail: "Tell the agent what to do in the box below." }),
     );
     return;
   }
@@ -3486,8 +3892,9 @@ function renderSessionHeader() {
   if (s && s.title) slots.titleEl.title = s.title;
 
   clear(slots.metaSlot);
+  slots.destination.textContent = "";
   if (s) {
-    const st = statusInfo(s.status);
+    const st = sessionStatus(s, slots.connections ?? state.presets);
     slots.metaSlot.append(
       el(
         "span",
@@ -3496,9 +3903,8 @@ function renderSessionHeader() {
         el("span", { text: st.label }),
       ),
     );
-    const bits = [];
     if (s.project_id) {
-      bits.push(
+      slots.metaSlot.append(
         el("a", {
           class: "link",
           href: "#/work/p/" + encodeURIComponent(s.project_id),
@@ -3506,20 +3912,24 @@ function renderSessionHeader() {
         }),
       );
     } else if (s.project_name) {
-      bits.push(el("span", { text: s.project_name }));
+      slots.metaSlot.append(el("span", { text: s.project_name }));
     }
-    bits.push(el("span", { text: harnessLabel(s.harness) }));
-    if (s.preset && !(isSignIn(s.model_connection) && s.preset === "default")) {
-      bits.push(el("span", { text: workPresetLabel(s) }));
-    }
-    if (s.model_connection) bits.push(manageAccountsLink(sessionConnection().label));
-    bits.push(el("span", { text: trustLabel(s.trust_mode) }));
-    bits.push(el("span", { text: s.sandbox_enabled ? "Sandboxed" : "Host" }));
-    bits.push(watchLink(s.project_id));
-    bits.forEach((node, idx) => {
-      if (idx > 0) slots.metaSlot.append(el("span", { class: "work-meta-sep", text: "·", attrs: { "aria-hidden": "true" } }));
-      slots.metaSlot.append(node);
-    });
+    const agent = harnessLabel(s.harness);
+    const account = s.model_connection ? sessionConnection().label : "";
+    const preset = s.preset && !(account && s.preset === "default") ? workPresetLabel(s) : "";
+    const scope = [trustLabel(s.trust_mode), s.sandbox_enabled ? "Sandboxed" : "Host"].join(" · ");
+    const target = [agent, account || (s.preset !== "default" && preset), s.project_name].filter(Boolean).join(" · ");
+    // The composer may remain visible after the session heading scrolls away.
+    slots.destination.textContent = target;
+    slots.destination.title = [target, scope].filter(Boolean).join(" · ");
+    slots.metaSlot.append(
+      el("span", { class: "work-session-agent" },
+        el("strong", { text: agent }),
+        preset ? " " + preset : "",
+        account ? [" · ", manageAccountsLink(account)] : null),
+      el("span", { class: "work-session-scope", text: scope }),
+      watchLink(s),
+    );
     if (state.reconnecting) slots.metaSlot.append(chip("Reconnecting…", "warn"));
   }
 
@@ -3529,7 +3939,7 @@ function renderSessionHeader() {
   const canInterrupt = Boolean(s && (!s.capabilities || s.capabilities.interrupt !== false) && busy);
   slots.interruptBtn.hidden = !canInterrupt && state.headerActionBusy !== "interrupt";
   slots.interruptBtn.disabled = Boolean(state.headerActionBusy);
-  slots.interruptBtn.textContent = state.headerActionBusy === "interrupt" ? "Stopping…" : "Interrupt";
+  slots.interruptBtn.textContent = state.headerActionBusy === "interrupt" ? "Stopping…" : "Stop turn";
   slots.endBtn.hidden = ended;
   slots.endBtn.disabled = Boolean(state.headerActionBusy);
   slots.endBtn.textContent = state.headerActionBusy === "end" ? "Ending…" : "End session";
@@ -3543,6 +3953,12 @@ function renderSessionHeader() {
 function sessionConnection() {
   const slots = state.sessionSlots;
   const session = state.session;
+  if (followsNativeOrder(session?.harness, session?.preset)) {
+    if (slots?.connections === undefined) return { blocked: true, reason: "" };
+    if (needsNativeModel(session.harness, session.preset, slots.connections ?? state.presets)) {
+      return { blocked: true, needsModel: true, reason: "Connect a model to keep working in this session." };
+    }
+  }
   const info = workConnectionInfo(slots?.connections, session?.harness, session?.model_connection, session?.trust_mode);
   if (info.blocked && slots?.connections === undefined) {
     info.label = "Checking account…";
@@ -3560,8 +3976,11 @@ async function refreshSessionConnection(slots) {
   if (state.sessionSlots !== slots || state.mode !== "session" || slots.connectionRequest !== request) return false;
   // An account notice can arrive after the initial scroll and push the draft offscreen.
   const atTail = isNearBottom();
-  slots.connections = report;
+  if (report || !slots.connections || !followsNativeOrder(state.session?.harness, state.session?.preset)) {
+    slots.connections = report;
+  }
   renderSessionHeader();
+  if (followsNativeOrder(state.session?.harness, state.session?.preset)) renderTimeline();
   renderSidePane();
   syncComposerButtons();
   if (atTail) scrollToBottom();
@@ -3644,11 +4063,12 @@ function renderSessionBanner() {
     return;
   }
   if (info.blocked && info.reason) {
-    const next = canReview ? " A new session starts with just your unsent draft in this project." : "";
+    const next = info.needsModel ? " Your draft stays here." :
+      canReview ? " A new session starts with just your unsent draft in this project." : "";
     slots.bannerSlot.append(notice("warn", info.reason + next, {
-      title: "Model connection unavailable",
+      title: info.needsModel ? "Eva Native needs a model" : "Model connection unavailable",
       actions: [
-        manageAccountsLink(),
+        manageAccountsLink(info.needsModel ? "Connect a model" : undefined),
         el("button", {
           class: "btn sm", type: "button", text: "Refresh",
           on: { click: () => refreshSessionConnection(slots) },
@@ -3658,6 +4078,7 @@ function renderSessionBanner() {
     }));
   }
   if (key !== "interrupted" && key !== "failed") return;
+  const pluginStop = key === "failed" && s.last_error_code === OMP_PLUGIN_STOP;
   const resumable = isResumable(s);
   const actions = [];
   if (resumable) {
@@ -3674,11 +4095,21 @@ function renderSessionBanner() {
   }
   let text;
   let title = "";
-  if (s.model_connection && !info.blocked) actions.push(manageAccountsLink("Manage connection"));
-  if (key === "interrupted") {
+  if (s.model_connection && !info.blocked && !pluginStop) actions.push(manageAccountsLink("Manage connection"));
+  if (s.harness === "freehand" && !resumable && missingWorkPreset(s.harness, s.preset)) {
+    title = "Choose a FreeHand account";
+    text = "Work can’t select the saved host preset. Start a new session with FreeHand default or a saved account.";
+  } else if (key === "interrupted") {
     text = resumable
       ? "Eva restarted while this session was open. Resume to continue where it left off."
       : "Eva restarted while this session was open. This agent cannot pick up where it left off, so start a new session to keep working.";
+  } else if (pluginStop) {
+    title = "Plugin access changed";
+    text = resumable
+      ? "Resume keeps this conversation and model account without plugin tools."
+      : "This session cannot resume.";
+    text += " To use plugins, choose tools again in a new session.";
+    if (canReview && !info.blocked) actions.push(reviewButton());
   } else {
     title = "The agent stopped";
     const reason = String(s.last_error || "").trim() || "The agent stopped unexpectedly.";
@@ -3697,7 +4128,7 @@ function renderSessionBanner() {
         : reason + " It cannot be resumed, so start a new session to keep working.";
     }
   }
-  const box = notice(key === "failed" ? "danger" : "warn", text, { title, actions });
+  const box = notice(key === "failed" && !pluginStop ? "danger" : "warn", text, { title, actions });
   box.setAttribute("data-banner-kind", key);
   if (state.resumeError) box.append(el("p", { class: "work-banner-error", text: state.resumeError }));
   slots.bannerSlot.append(box);
@@ -3763,14 +4194,16 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
   const errText = state.approvalError.get(reqId) || "";
   const irreversible = Boolean(approval.irreversible);
   const confirming = state.approvalConfirm.has(reqId);
-  const headline = approval.summary || approval.title || "The agent wants to continue";
+  const headline = String(approval.summary || approval.title || "The agent wants to continue");
   const headId = "work-approval-" + safeId(reqId);
+  const contextId = headId + "-context";
 
   const card = el("section", {
     class: "work-approval-card",
     tabIndex: -1,
     attrs: {
       "aria-labelledby": headId,
+      "aria-describedby": contextId,
       "aria-keyshortcuts": "Enter Escape",
       "data-approval-id": reqId,
       "data-irreversible": irreversible ? "true" : "false",
@@ -3778,6 +4211,11 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
     on: {
       keydown: (ev) => {
         if (busy || ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+        // Review moves focus here. A held key must not also decide the request.
+        if ((ev.repeat || ev.isComposing) && (ev.key === "Enter" || ev.key === "Escape")) {
+          ev.preventDefault();
+          return;
+        }
         if (ev.key === "Escape") {
           ev.preventDefault();
           ev.stopPropagation();
@@ -3805,18 +4243,24 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
   const isOutsideFolder = Boolean(
     approval.outside_folder ||
       approval.reason === "read_outside" ||
-      approval.session_allow_key === "read_outside",
+      approval.session_allow_key === "read_outside" ||
+      approval.session_allow_key === "write_outside",
   );
+  // Keep the session identity separate from the tool's summary and command.
+  const session = state.session;
+  const origin = [session?.harness && harnessLabel(session.harness), session?.project_name || session?.project_id];
   card.append(
     el("p", {
-      class: "work-card-eyebrow",
+      class: "work-card-eyebrow", id: contextId,
       attrs: { "data-tone": irreversible ? "danger" : "warn" },
-      text: irreversible
+    },
+      el("span", { text: irreversible
         ? "Needs your OK · Cannot be undone"
         : isOutsideFolder
           ? "Needs your OK · Outside project folder"
-          : "Needs your OK",
-    }),
+          : "Needs your OK" }),
+      el("bdi", { class: "work-approval-context", text: origin.filter(Boolean).join(" · ") }),
+    ),
     el("h2", { class: "work-card-title", id: headId, text: headline }),
   );
 
@@ -3824,7 +4268,9 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
   if (command) {
     card.append(buildCommandBlock(reqId, command));
   } else if (approval.path) {
-    card.append(el("p", { class: "work-approval-path mono", text: approval.path }));
+    if (!headline.endsWith(" " + approval.path) && headline !== approval.path) {
+      card.append(el("p", { class: "work-approval-path mono", text: approval.path }));
+    }
   } else if (approval.detail && approval.detail !== headline) {
     card.append(el("p", { class: "work-approval-detail", text: approval.detail }));
   }
@@ -3886,15 +4332,18 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
       },
     },
   });
-  const allowSessionBtn = !irreversible
+  // Current servers send null when this request can only be decided once.
+  const canRemember = !irreversible && (approval.session_allow_key ||
+    (!isOutsideFolder && !Object.prototype.hasOwnProperty.call(approval, "session_allow_key")));
+  const allowSessionBtn = canRemember
     ? el("button", {
         class: "btn sm",
         type: "button",
         disabled: busy,
         text: isOutsideFolder ? "Allow for this session" : "Approve for this session",
-        title: isOutsideFolder
-          ? "Allow reading files outside this project folder for the rest of this session."
-          : "Approves this kind of step for the rest of this session.",
+        title: isOutsideFolder || approval.session_allow_key === "file"
+          ? "Allow this tool on ordinary files in the same folder for this live session."
+          : "Allow routine calls to this tool for this live session.",
         attrs: { "data-approval-action": "allow_session", "data-approval-id": reqId },
         on: { click: () => handleDecideApproval(reqId, "allow_session") },
       })
@@ -3933,7 +4382,7 @@ function fieldOptions(field) {
     .filter((o) => o.label || o.value);
 }
 
-function buildFormField(reqId, field, busy) {
+function buildFormField(reqId, field, busy, headingId = "") {
   const name = String(field.name || "");
   const kind = String(field.kind || "text").toLowerCase();
   const baseId = "wq-" + safeId(reqId) + "-" + safeId(name);
@@ -3943,7 +4392,11 @@ function buildFormField(reqId, field, busy) {
   const setDraft = (val) => {
     fieldDraft(reqId)[name] = val;
   };
-  const labelChildren = [label, required ? el("span", { class: "work-q-required", text: " Required" }) : null];
+  // A single prompt can name the card from inside its native label or legend.
+  const prompt = headingId ? el("span", {
+    class: "work-card-title", id: headingId, text: label, attrs: { role: "heading", "aria-level": "2" },
+  }) : label;
+  const labelChildren = [prompt, required ? el("span", { class: "work-q-required", text: " Required" }) : null];
   const wrap = el("div", { class: "work-q-field", attrs: { "data-field-name": name, "data-field-kind": kind } });
   const options = fieldOptions(field);
 
@@ -4079,8 +4532,12 @@ function buildQuestionCard(q) {
   const errText = state.questionError.get(reqId) || "";
   const fields = Array.isArray(q.fields) ? q.fields.filter((f) => f && f.name) : [];
   const method = String(q.method || "").toLowerCase();
-  const text = questionText(q);
-  const title = q.title && String(q.title).trim() && q.title !== text ? String(q.title).trim() : "";
+  // OMP ask supplies the labels joined by newlines when it has no separate
+  // message. Drop only the exact list, preserving any additional instructions.
+  const fieldList = fields.map(f => String(f.label || f.name).trim()).join("\n");
+  const text = fields.length ? String(q.text || q.message || "").trim() : questionText(q);
+  const [title, description] = [String(q.title || "").trim(), text]
+    .filter((line, i, all) => line && line !== fieldList && all.indexOf(line) === i);
   const headId = "work-question-" + safeId(reqId);
   const options = (Array.isArray(q.options) ? q.options : [])
     .map((o) => (o && typeof o === "object" ? String(o.label || o.value || o.id || "") : String(o || "")))
@@ -4094,11 +4551,13 @@ function buildQuestionCard(q) {
       "data-question-method": fields.length ? "form" : method || "input",
     },
   });
-  card.append(el("p", { class: "work-card-eyebrow", attrs: { "data-tone": "accent" }, text: "Question" }));
-  if (title) {
-    card.append(el("h2", { class: "work-card-title", id: headId, text: title }), el("p", { class: "work-question-text", text }));
+  if (!title && fields.length > 1) {
+    card.append(el("h2", { class: "work-card-eyebrow", id: headId, attrs: { "data-tone": "accent" },
+      text: fields.length + " questions" }));
   } else {
-    card.append(el("h2", { class: "work-card-title", id: headId, text }));
+    card.append(el("p", { class: "work-card-eyebrow", attrs: { "data-tone": "accent" }, text: "Question" }));
+    if (title) card.append(el("h2", { class: "work-card-title", id: headId, text: title }));
+    if (description) card.append(el("p", { class: "work-question-text", text: description }));
   }
 
   const errorNode = el("div", { class: "work-question-error", attrs: { role: "alert" } });
@@ -4137,7 +4596,8 @@ function buildQuestionCard(q) {
         },
       },
     });
-    for (const field of fields) form.append(buildFormField(reqId, field, busy));
+    const headingId = !title && fields.length === 1 ? headId : "";
+    for (const field of fields) form.append(buildFormField(reqId, field, busy, headingId));
     form.append(
       errorNode,
       el(
@@ -4249,6 +4709,8 @@ function pendingSignature() {
       (a) =>
         a.request_id +
         ":" +
+        a.session_allow_key +
+        ":" +
         (state.approvalBusy.get(a.request_id) ? "1" : "0") +
         ":" +
         (state.approvalConfirm.has(a.request_id) ? "1" : "0") +
@@ -4332,7 +4794,7 @@ function syncMonitor() {
   else if (state.reconnecting) status = "Reconnecting…";
   else if (s && !state.connected) status = "Connecting…";
   else if (pending) status = "Needs you";
-  else if (s) status = activity || statusInfo(s.status).label;
+  else if (s) status = activity || sessionStatus(s, slots.connections ?? state.presets).label;
   const label = [status, progress].filter(Boolean).join(" · ");
   if (slots.stage.textContent !== label) {
     slots.stage.textContent = label;
@@ -4400,6 +4862,7 @@ function syncComposerButtons() {
 
   slots.stopBtn.hidden = !busy || !canInterrupt;
   slots.stopBtn.disabled = Boolean(state.headerActionBusy);
+  slots.stopBtn.textContent = state.headerActionBusy === "interrupt" ? "Stopping…" : "Stop";
 
   if (closed) {
     slots.composerHint.textContent = "";
@@ -4449,10 +4912,9 @@ function renderSidePane() {
   // 1. Tasks. A phase name is shown only when the list really has more than one phase.
   clear(slots.tasksSlot);
   const doneCount = state.todos.filter((t) => todoStatusLabel(t.status).key === "completed").length;
-  slots.tasksSlot.append(sideHead("Tasks", state.todos.length ? doneCount + " of " + state.todos.length : undefined));
-  if (!state.todos.length) {
-    slots.tasksSlot.append(el("p", { class: "work-side-empty", text: "No tasks yet." }));
-  } else {
+  slots.tasksSlot.hidden = !state.todos.length;
+  if (state.todos.length) {
+    slots.tasksSlot.append(sideHead("Tasks", doneCount + " of " + state.todos.length));
     const phases = Array.from(new Set(state.todos.map((t) => String(t.phase || "").trim()).filter(Boolean)));
     const showPhases = phases.length > 1;
     const ul = el("ul", { class: "work-todo-list" });
@@ -4544,19 +5006,23 @@ function renderSidePane() {
     const sandboxText = s.sandbox_enabled
       ? "On" + (s.sandbox_backend ? " (" + s.sandbox_backend + ")" : "")
       : "Off";
+    const launch = workPluginLaunch(s);
+    const connection = s.model_connection ? sessionConnection() : null;
     slots.infoSlot.append(
       kv([
         ["Project", s.project_name || "—"],
         ["Folder", el("span", { class: "mono", text: s.cwd || "—" })],
         ["Agent", harnessLabel(s.harness)],
         ["Preset", workPresetLabel(s) || "Default"],
-        ...(s.model_connection ? [["Model connection", sessionConnection().label], ["Tools", sessionConnection().tools]] : []),
+        ...(connection ? [["Model connection", connection.label],
+          ["Tools", launch ? connection.detail : connection.tools]] : []),
         ["Trust", trustLabel(s.trust_mode)],
         ["Sandbox", sandboxText],
         ["Advisor", s.advisor ? "On" : "Off"],
         ["Worktree", s.worktree ? "Separate worktree" : "Main checkout"],
       ]),
     );
+    if (launch) slots.infoSlot.append(launch);
   }
   syncDrawerState();
 }
@@ -4655,6 +5121,7 @@ function applyIncomingEvent(ev) {
       state.session.status = next;
       state.session.live = ["starting", "running", "needs_you", "idle"].includes(next);
       if (Object.prototype.hasOwnProperty.call(p, "last_error")) state.session.last_error = p.last_error;
+      state.session.last_error_code = p.last_error_code || "";
       parts.push("header", "composer");
       needsYouChanged = true;
       if (!state.session.live) {
@@ -4954,7 +5421,9 @@ async function loadSessionData(sessionId, { quiet = false } = {}) {
     state.sessionLoading = false;
     state.sessionError = "";
     applyDetail(detail, { replaceEvents: true });
-    if (state.session?.model_connection) refreshSessionConnection(slots);
+    if (state.session?.model_connection || followsNativeOrder(state.session?.harness, state.session?.preset)) {
+      refreshSessionConnection(slots);
+    }
     renderSessionAll({ forcePending: true });
     if (!state.scrolledInitially) {
       state.scrolledInitially = true;
@@ -5016,8 +5485,9 @@ async function loadEarlier() {
 async function handleComposerSubmit(mode) {
   const slots = state.sessionSlots;
   if (!slots || state.composerBusy || state.resumeBusy || !state.session) return;
+  if (handleTemplateCommand(slots.composerInput, "Work")) return;
   const before = state.lastSeq;
-  const text = slots.composerInput.value.trim();
+  const text = protectedDraftText(slots.composerInput.value.trim());
   if (!text) return;
   const s = state.session;
   const resuming = isResumable(s);
@@ -5038,7 +5508,7 @@ async function handleComposerSubmit(mode) {
   if (resuming) renderSessionBanner();
 
   try {
-    if (s.model_connection) {
+    if (s.model_connection || followsNativeOrder(s.harness, s.preset)) {
       if (!await refreshSessionConnection(slots)) throw new Error("The connection changed. Review it before sending.");
       if (sessionConnection().blocked) throw new Error("Check the model connection before sending.");
     }
@@ -5052,6 +5522,7 @@ async function handleComposerSubmit(mode) {
     state.pendingSubmissionId = "";
     state.composerDraft = "";
     slots.composerInput.value = "";
+    slots.composerInput.dispatchEvent(new Event("input"));
     if (resuming) {
       // The server resumed the session first; load it fresh and follow it live again.
       announce("Session resumed");
@@ -5072,9 +5543,11 @@ async function handleComposerSubmit(mode) {
     const blocked = await refreshRejectedSignIn(slots, err);
     if (state.sessionSlots !== slots) return;
     state.composerBusy = false;
-    state.composerError = blocked ? "" : (err && err.message) || "Could not send the message.";
+    const pluginStop = err?.code === OMP_PLUGIN_STOP;
+    state.composerError = blocked ? "" : pluginStop ? "Your message wasn’t sent." : (err && err.message) || "Could not send the message.";
     syncComposerButtons();
-    if (resuming || blocked) renderSessionBanner();
+    if (resuming || blocked || pluginStop) renderSessionBanner();
+    if (pluginStop && isLiveSession(state.session)) refreshTailQuietly();
   }
 }
 
@@ -5087,13 +5560,14 @@ async function handleResumeSession() {
   renderSessionBanner();
   syncComposerButtons();
   try {
-    if (state.session.model_connection) {
+    if (state.session.model_connection || followsNativeOrder(state.session.harness, state.session.preset)) {
       if (!await refreshSessionConnection(slots)) throw new Error("The connection changed. Review it before resuming.");
       if (sessionConnection().blocked) throw new Error("Check the model connection before resuming.");
     }
     await resumeWorkSession(state.sessionId);
     if (state.sessionSlots !== slots) return;
     state.resumeBusy = false;
+    state.composerError = "";
     announce("Session resumed");
     await loadSessionData(state.sessionId, { quiet: true });
     if (slots === state.sessionSlots) slots.composerInput.focus({ preventScroll: true });
@@ -5294,10 +5768,14 @@ export function renderWork(host, ctx = {}) {
     // saved account. Only mount launch controls from this visit's read.
     state.hub = null;
     state.presets = null;
+    state.memoryScopes = null;
     state.hubBanner = null;
     mountHubShell(host);
     if (pausedLauncher?.routeKey === nextRouteKey && pausedLauncher.launch === launch && !preparedLaunch) {
       state.hubSlots.launch = pausedLauncher;
+    } else if (!launch && !nextProjectId && preparedLaunch?.choice?.setup) {
+      // First steps has no Chat draft. Reloading after Cancel should show Work.
+      state.hubSlots.launch = preparedLaunch;
     } else if (params.launch === "review" && preparedLaunch?.choice) {
       state.hubSlots.launch = preparedLaunch;
     } else if (params.launch === "review") {

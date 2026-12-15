@@ -2703,7 +2703,8 @@ async function runWalkthrough() {
     await waitFor(
       () => {
         const h1 = document.querySelector("#main-content h1");
-        return h1 && h1.textContent.trim() === "Models" && document.querySelector(".rec-card");
+        return h1 && h1.textContent.trim() === "Models" && document.querySelector(".models-accounts #models-who-answers")
+          && document.querySelector('.models-local-link[href="#/models?tab=local"]');
       },
       "Models heading",
     );
@@ -2963,7 +2964,7 @@ fn per_view_loading_cost_audit_in_headless_browser() {
         (
             "#/models",
             "Models",
-            r##"document.querySelector("#main-content h1")?.textContent.trim() === "Models" && Boolean(document.querySelector(".rec-card"))"##,
+            r##"document.querySelector("#main-content h1")?.textContent.trim() === "Models" && Boolean(document.querySelector(".models-accounts #models-who-answers") && document.querySelector('.models-local-link[href="#/models?tab=local"]'))"##,
         ),
         (
             "#/machines",
@@ -3075,7 +3076,7 @@ fn first_run_welcome_no_model_and_signin_in_headless_browser() {
         return;
     };
 
-    // Mock server with four modes controlled by query param on driver or path:
+    // Mock server with a separate browser driver per sign-in mode.
     // Scenario A: empty install with no reachable lanes -> welcome + no-model bar + composer usable + send dismisses welcome.
     // Scenario B: auth enforced -> sign-in page copy, command box, show/hide toggle, wrong token (401), server error, valid token.
     // Scenario D ("pair"): auth enforced and the page is opened with a link from `eva connect`
@@ -3195,6 +3196,16 @@ async function waitFor(fn, label, ms = 25000) {
   const cmdText = view.querySelector("#signin-cmd-host")?.textContent || "";
   if (!cmdText.includes("eva setup token --copy")) {
     checks.push("missing eva setup token --copy command box");
+  }
+  const enter = document.getElementById("signin-submit");
+  enter.scrollIntoView({block: "center", behavior: "instant"});
+  const rect = enter.getBoundingClientRect();
+  const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+  if (!hit || !enter.contains(hit) || rect.left < 0 || rect.right > innerWidth) {
+    checks.push("sign-in button is covered or outside the screen");
+  }
+  if (document.getElementById("bottom-bar").getClientRects().length) {
+    checks.push("signed-out navigation takes up space");
   }
   const input = document.getElementById("signin-token");
   const toggle = document.getElementById("signin-token-toggle");
@@ -3557,15 +3568,18 @@ async function signOut() {
             }
 
             let cur_mode = mode_bg.lock().unwrap().clone();
-            // Both sign-in scenarios ask for a token; "pair" also knows the hand-set one.
-            let auth_on = cur_mode == "auth" || cur_mode == "pair";
+            let trial = matches!(cur_mode.as_str(), "trial" | "trial-url");
+            let auth_on = trial || cur_mode == "auth" || cur_mode == "pair";
             let signed_in = auth_header == "bearer valid-demo-token"
+                || (cur_mode == "trial" && auth_header == format!("bearer {}", "c".repeat(64)))
                 || (cur_mode == "pair" && auth_header == format!("bearer {HAND_SET_TOKEN}"));
             let (status, ct, body): (&str, &str, Vec<u8>) = match target {
-                "/" | "/index.html" => {
+                "/" | "/index.html" | "/?trial=1" => {
                     let html = std::str::from_utf8(eva_web::asset("index.html").unwrap().bytes)
                         .unwrap();
-                    let script = if cur_mode == "auth" {
+                    let script = if trial {
+                        "/driver-trial.js"
+                    } else if cur_mode == "auth" {
                         "/driver-b.js"
                     } else if cur_mode == "pair" {
                         "/driver-d.js"
@@ -3601,8 +3615,21 @@ async function signOut() {
                     "application/javascript; charset=utf-8",
                     driver_d.as_bytes().to_vec(),
                 ),
+                "/driver-trial.js" => (
+                    "200 OK",
+                    "application/javascript; charset=utf-8",
+                    include_bytes!("fixtures/trial-signin.js").to_vec(),
+                ),
                 "/api/health" => {
-                    let body = if auth_on {
+                    let trial_health;
+                    let body = if cur_mode == "trial" {
+                        trial_health = serde_json::json!({
+                            "status":"ok", "version":"0.9.6", "bearer_auth_enforced":true,
+                            "trial":true, "trial_file_id":"4".repeat(32), "bind":addr.to_string(),
+                            "features":["work_level"]
+                        }).to_string();
+                        &trial_health
+                    } else if auth_on {
                         r#"{"status":"ok","version":"0.9.6","bearer_auth_enforced":true}"#
                     } else {
                         r#"{"status":"ok","version":"0.9.6","bearer_auth_enforced":false}"#
@@ -3636,6 +3663,11 @@ async function signOut() {
                         br#"{"error":"unauthorized"}"#.to_vec(),
                     )
                 }
+                "/api/local/work-level" if cur_mode == "trial" => (
+                    "200 OK",
+                    "application/json",
+                    br#"{"level":"turbo"}"#.to_vec(),
+                ),
                 "/api/overview" => (
                     "200 OK",
                     "application/json",
@@ -3715,14 +3747,19 @@ async function signOut() {
         ("fresh-ready", "1280,800"),
         ("auth", "1280,800"),
         ("auth", "390,844"),
+        ("auth", "320,640"),
         ("pair", "1280,800"),
         ("pair", "390,844"),
+        ("trial", "320,740"),
+        ("trial-url", "390,844"),
     ] {
         let (w, h) = parse_viewport(viewport);
         *mode.lock().unwrap() = scen.to_string();
         // The "pair" scenario opens the page the way a link from `eva connect` does.
-        let url = if scen == "pair" {
+        let url = if scen == "pair" || scen == "trial" {
             format!("http://{addr}/#pair={GOOD_PAIR_CODE}")
+        } else if scen == "trial-url" {
+            format!("http://{addr}/?trial=1")
         } else {
             format!("http://{addr}/#/")
         };
@@ -3883,6 +3920,33 @@ fn preview_serves_packs_approvals_and_plugin_tools() {
 
     let (status, _, _) = http_get(addr, "/api/local/plugins/slack/tools");
     assert_eq!(status, "HTTP/1.1 404 Not Found");
+
+    // A second example cannot inherit or overwrite the first account's grants.
+    let (status, _, body) = http_post(
+        addr,
+        "/api/local/plugins/accounts",
+        r#"{"service":"github","label":"Second example"}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    let id = created["account"]["id"].as_str().unwrap();
+    let second = format!("/api/local/plugins/{id}/tools");
+    let grants = |url: &str| {
+        let (status, _, body) = http_get(addr, url);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let data: Value = serde_json::from_str(&body).unwrap();
+        data["tools"].as_array().unwrap().iter()
+            .filter(|tool| tool["allowed"] == true)
+            .map(|tool| tool["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert!(grants(&second).is_empty());
+    assert_eq!(http_post(addr, &second, r#"{"allowed":["read_pr"]}"#).0, "HTTP/1.1 200 OK");
+    let (status, _, body) = http_post(addr, &second, r#"{"allowed":[{"key":"sample-private-value"}]}"#);
+    assert_eq!(status, "HTTP/1.1 400 Bad Request");
+    assert!(!body.contains("sample-private-value"));
+    assert_eq!(grants(&second), ["read_pr"]);
+    assert_eq!(grants("/api/local/plugins/a1b2c3d4e5f60001/tools"), ["list_issues", "read_pr"]);
 
     handle.stop();
 }
@@ -4133,9 +4197,15 @@ fn plugin_settings_and_live_checks_stay_distinct_in_headless_browser() {
         if (!options.signal?.aborted) issues.push("request did not abort at the deadline");
       }, 0);
     });
-    window.fetch = (url, opts) => {
+    window.fetch = async (url, opts) => {
       const path = new URL(url, location.href).pathname;
-      if (path === "/api/local/plugins" && ++catalogues === 1) return hang(opts);
+      if (path === "/api/local/plugins") {
+        if (++catalogues === 1) return hang(opts);
+        // Simulate production status responses, including a failed live connection check.
+        const catalogue = await (await originalFetch(url, opts)).json();
+        for (const plugin of catalogue.plugins) delete plugin.preview;
+        return Response.json(catalogue);
+      }
       if (path === "/api/local/plugins/" + id + "/tools") {
         if (opts.method !== "GET") issues.push("a check saved permissions");
         if (++listCalls === 1) return hang(opts);
@@ -4279,13 +4349,19 @@ fn plugin_tools_switches_save_and_errors_in_headless_browser() {
       issues.push("unreachable Linear showed switches");
     }
 
+    // Keep an actual 404 response in the account-level UI test.
+    const fetchTools = window.fetch;
+    window.fetch = (url, opts) => new URL(url, location.href).pathname === "/api/local/plugins/a1b2c3d4e5f60003/tools"
+      ? fetchTools("/api/local/plugins/slack/tools", opts) : fetchTools(url, opts);
     const slackSummary = Array.from(document.querySelectorAll("details.disclosure-row > summary"))
       .find((s) => s.textContent.includes("Slack"));
     slackSummary?.click();
     await waitForState(
-      () => document.querySelector('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60003"] .plugin-tools-message'),
+      () => document.querySelector('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60003"] .plugin-tools-message')
+        ?.textContent.includes("Tool settings are not available"),
       "Slack 404 message",
     );
+    window.fetch = fetchTools;
     if (document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60003"] input[role="switch"]').length !== 0) {
       issues.push("404 Slack showed switches");
     }
@@ -4507,19 +4583,34 @@ fn plugin_account_engines_and_tools_refresh_in_headless_browser() {
     } else if (bulkApproval.checked) {
       issues.push("bulk approval was preselected");
     }
-    byId("plugin-form-calendar-h-eva").click();
-    byId("plugin-form-calendar-h-freehand").click();
+    for (const engine of ["eva", "freehand", "omp", "claude", "codex"]) {
+      const box = byId("plugin-form-calendar-h-" + engine);
+      if (box.checked) issues.push("new account preselected " + engine);
+      box.click();
+      box.click();
+    }
+    // Simulate an unavailable server on the new account's first discovery.
+    const originalFetch = window.fetch;
+    let failedProbe;
+    window.fetch = (url, opts) => {
+      const match = new URL(url, location.href).pathname.match(/^\/api\/local\/plugins\/([a-f0-9]{16})\/tools$/);
+      if (match && match[1] !== gh) {
+        failedProbe = match[1];
+        return Response.json({ error: "Server offline." }, { status: 503 });
+      }
+      return originalFetch(url, opts);
+    };
     add.querySelector("button[type=submit]").click();
     const retry = await waitForState(
       () => document.querySelector('[data-plugin-id="calendar"] [data-plugin-retry-tools]'),
       "created account loaded tools and showed retry after a failed probe",
     );
     const id = retry.dataset.pluginRetryTools;
+    if (failedProbe !== id) issues.push("retry offered before trying the new account");
     if (eva(id).checked || byId("acc-h-" + id + "-freehand").checked) {
       issues.push("empty engine selection reverted to defaults");
     }
     if (!ghTool()?.checked || !eva(gh)?.checked) issues.push("unrelated account lost state");
-    const originalFetch = window.fetch;
     const saved = [];
     const names = ["list_events", "get_event", "create_event", "update_event", "delete_event"];
     const description = "Read events from a calendar. ".repeat(20) + "End of manual.";
@@ -4547,6 +4638,8 @@ fn plugin_account_engines_and_tools_refresh_in_headless_browser() {
       await waitForState(() => saved.length === count && box().textContent.includes("Saved tool permissions."),
         "bulk permission save " + count);
     };
+    const individual = box().closest(".plugin-individual");
+    if (individual && !individual.open) individual.querySelector("summary").click();
     const help = box().querySelector("details.plugin-tool-summary");
     if (!help || help.open || !help.querySelector("summary")?.getAttribute("aria-label") ||
         box().innerText.includes("End of manual.")) {
@@ -4979,6 +5072,9 @@ window.fetch = async (url, init) => {
     const afterCard = document.querySelector('.approval-card.is-inline[data-approval-id="apr-harness-wait-01"]');
     if (!afterCard || !afterCard.textContent.includes("You approved this")) {
       issues.push("card reverted after stream completed: " + (afterCard ? afterCard.textContent : "missing"));
+    }
+    if (afterCard && afterCard.textContent.includes("Approving will")) {
+      issues.push("decided card still asks for approval");
     }
     if (afterCard && afterCard.querySelectorAll("button").length !== 0) {
       issues.push("approved card still has buttons after stream completed");
@@ -7529,11 +7625,12 @@ fn three_levels_chat_work_build_in_headless_browser() {
     }
     const chatRoutes = visibleRoutes("#rail-nav a[data-route]");
     if (document.getElementById("nav-models")?.getBoundingClientRect().height < 1 ||
+        document.getElementById("nav-plugins")?.getBoundingClientRect().height < 1 ||
         document.querySelector("#rail-system summary")?.getBoundingClientRect().height > 0) {
-      issues.push("Essentials should expose Models directly");
+      issues.push("Essentials should expose Models and Plugins directly");
     }
-    if (chatRoutes.join(",") !== "today,chat,work,factories,first-steps,watch-factory,templates,models,settings") {
-      issues.push("NothingSetUp sidebar routes expected today,chat,work,factories,first-steps,watch-factory,templates,models,settings, got " + chatRoutes.join(","));
+    if (chatRoutes.join(",") !== "today,chat,work,factories,first-steps,watch-factory,templates,plugins,models,settings") {
+      issues.push("NothingSetUp sidebar routes expected today,chat,work,factories,first-steps,watch-factory,templates,plugins,models,settings, got " + chatRoutes.join(","));
     }
     const headingsAtChat = visibleHeadings();
     if (headingsAtChat.join(",") !== "Tools & System") {
@@ -7647,14 +7744,16 @@ fn three_levels_chat_work_build_in_headless_browser() {
         if (!node || !node.hidden) issues.push(id + " should exist and be hidden at Chat level");
       }
 
-      // Models at Chat level: Default model & routing tab
+      // Models at Chat level: one Accounts view and an explicit Native routing panel
       window.location.hash = "#/models";
       await waitForState(
         () => document.getElementById("models-who-answers") && document.getElementById("models-tabs"),
         "Models loaded at Chat",
       );
       const chatModelPanels = visiblePanelTitles();
-      if (!chatModelPanels.includes("Default model & routing")) {
+      if (!chatModelPanels.includes("Eva Native") ||
+          document.querySelectorAll(".models-accounts #models-who-answers").length !== 1 ||
+          !document.querySelector('#models-tabs [data-tab="routing"][aria-selected="true"]')) {
         issues.push("Chat models panels mismatch: " + chatModelPanels.join("|"));
       }
 
@@ -7665,7 +7764,7 @@ fn three_levels_chat_work_build_in_headless_browser() {
         "Routines opened with hidden-view banner",
       );
       const bannerText = document.getElementById("level-hidden-banner").textContent || "";
-      if (!bannerText.includes("This tool is not in your side bar yet. Show it under Tools & System?")) {
+      if (!bannerText.includes("This tool is hidden in Essentials.")) {
         issues.push("Unexpected hidden-view banner text: " + bannerText);
       }
       if (localStorage.getItem("eva.level") !== "chat") {
@@ -7828,6 +7927,92 @@ fn three_levels_chat_work_build_in_headless_browser() {
         "three-levels-phone-result",
         &[("390,844", false), ("390,844", true)],
         6000,
+    );
+}
+
+#[test]
+fn factory_folder_suggestions_ignore_late_reads_and_offer_declared_checks() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("Skipping factory folder suggestion test, no headless browser found");
+        return;
+    };
+    let driver = r##"
+    const field = name => document.getElementById("factory-wizard-" + name);
+    const click = name => field(name).click();
+    function selectFolder(path) {
+      const input = field("folder");
+      input.value = path;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    const originalFetch = window.fetch;
+    const respond = data => new Response(JSON.stringify(data), { headers: { "content-type": "application/json" } });
+    let deferred;
+    let planReady = false;
+    window.fetch = (path, options) => {
+      if (path === "/api/local/factories/plan" && planReady) {
+        return Promise.resolve(respond({
+          suggested_checks: ["npm test"], optional_checks: ["npm run test:browser"],
+          check_evidence: ["package.json", "package-lock.json"], model_called: false,
+        }));
+      }
+      if (String(path).startsWith("/api/local/look?") || path === "/api/local/factories/plan" ||
+          path === "/api/local/factories/prepare") {
+        return new Promise(resolve => { deferred = resolve; });
+      }
+      return originalFetch(path, options);
+    };
+    async function release(data) {
+      deferred(respond(data));
+      deferred = null;
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    await waitForState(() => document.getElementById("factory-empty-create"), "Empty factory list");
+    document.getElementById("factory-empty-create").click();
+    selectFolder("/home/user/old");
+    click("look-btn");
+    selectFolder("/home/user/model");
+    await release({ folder: "/home/user/old", proposed_check: { commands: ["stale"] } });
+    if (field("folder").value !== "/home/user/model" || document.getElementById("factory-look-findings")) {
+      issues.push("Late look replaced the current folder");
+    }
+    click("next-purpose");
+    click("plan-btn");
+    click("back-folder");
+    click("next-purpose");
+    await release({ suggested_checks: ["stale"] });
+    if (document.getElementById("factory-blueprint-card") || field("plan-btn").disabled) {
+      issues.push("Late plan revived after going back");
+    }
+    planReady = true;
+    click("plan-btn");
+    const card = await waitForState(() => document.getElementById("factory-blueprint-card"), "Folder check choices");
+    if (!card.innerText.includes("package.json") || !field("purpose-form").innerText.includes("no model is called")) {
+      issues.push("Folder evidence or local planning explanation missing");
+    }
+    card.querySelector("button").click();
+    click("next-exec");
+    if (field("check").value !== "npm test && npm run test:browser") issues.push("Optional check missing");
+    click("back-purpose");
+    document.querySelector("#factory-blueprint-card button").click();
+    click("next-exec");
+    if (field("check").value !== "npm test") issues.push("Optional check remained after removal");
+    click("prepare-btn");
+    click("back-purpose");
+    await release({ checks_to_run: ["stale"] });
+    if (!field("purpose") || document.getElementById("factory-prepare-review")) {
+      issues.push("Late preparation advanced to review");
+    }
+    window.fetch = originalFetch;
+"##;
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::NothingSetUp,
+        "#/factories",
+        "/factory-folder-suggestions.js",
+        driver,
+        "factory-folder-suggestions-result",
+        &[("1280,800", false), ("320,667", true)],
+        8000,
     );
 }
 
@@ -8192,7 +8377,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Chat Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const chatItems = visibleMapItems().join(",");
-    if (chatItems !== "general,models,privacy,phone,templates,system") {
+    if (chatItems !== "general,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,updates") {
       issues.push("Chat Settings Map items mismatch: " + chatItems);
     }
 
@@ -8263,7 +8448,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Work Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const workItems = visibleMapItems().join(",");
-    if (workItems !== "general,models,privacy,phone,templates,system,packs,plugins,routines,factories,machines,model-order,run-route") {
+    if (workItems !== "general,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route") {
       issues.push("Work Settings Map items mismatch: " + workItems);
     }
 
@@ -8311,7 +8496,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
     const buildItems = visibleMapItems().join(",");
     if (
       buildItems !==
-      "general,models,privacy,phone,templates,system,packs,plugins,routines,factories,machines,model-order,run-route"
+      "general,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route"
     ) {
       issues.push("Build Settings Map items mismatch: " + buildItems);
     }
@@ -9133,6 +9318,12 @@ fn work_level_ui_uses_daemon_route_names_and_plain_words() {
     assert!(api_js.contains("\"/api/local/work-level\""));
     let app_js = read("ui/app.js");
     assert!(app_js.contains("healthHasFeature(\"work_level\")"));
+    let settings = read("ui/view-settings.js");
+    assert!(settings.contains("isHigher && !trialPage"));
+    assert!(settings.contains("This trial has its own safety level."));
+    assert!(settings.contains("If your launcher offers Trial safety"));
+    assert!(read("ui/view-work.js").contains("If your launcher offers Trial safety"));
+    assert!(settings.contains("then type turbo to confirm."));
     let html = read("index.html");
     assert!(html.contains("id=\"work-level-banner\""));
     assert!(html.contains(
@@ -10942,6 +11133,8 @@ fn run_approval_card_folder_and_agent_in_headless_browser() {
         if (s.getBoundingClientRect().right > window.innerWidth + 1) issues.push(step + ": a select runs past the window");
       }
     }
+    let runId = "";
+    const live = () => document.querySelector(`.approval-card.is-inline[data-approval-id="${runId}"]`);
     async function askForRun() {
       const input = await waitForState(
         () => document.querySelector(".chat-thread-item") && byId("chat-input"),
@@ -10949,20 +11142,26 @@ fn run_approval_card_folder_and_agent_in_headless_browser() {
       );
       input.value = "Start a workbench run that needs approval";
       input.dispatchEvent(new Event("input", { bubbles: true }));
+      await waitForState(() => byId("chat-send-btn")?.disabled === false, "account ready to request a run");
+      if (byId("chat-input")?.value !== input.value) issues.push("run prompt lost before sending");
       byId("chat-send-btn").click();
-      return waitForState(
+      const card = await waitForState(
         () => {
-          const card = document.querySelector('.approval-card.is-inline[data-approval-id="apr-run-wait-01"][data-approval-status="pending"]');
+          const card = document.querySelector('.approval-card.is-inline[data-approval-id^="apr-run-wait-01"][data-approval-status="pending"]');
           return card && card.querySelector("select.approval-run-folder") ? card : null;
         },
         "run card with its choices",
       );
+      if (card) {
+        // A second run has its own approval, independent of the first decision.
+        const id = card.dataset.approvalId;
+        if (runId ? id === runId || !/^apr-run-wait-01-\d+$/.test(id) : id !== "apr-run-wait-01") {
+          issues.push("unexpected run approval id: " + id);
+        }
+        runId = id;
+      }
+      return card;
     }
-    // The preview asks with the same card each time: the newest answer holds the card that counts.
-    const live = () => {
-      const all = document.querySelectorAll('.approval-card.is-inline[data-approval-id="apr-run-wait-01"]');
-      return all.length ? all[all.length - 1] : null;
-    };
 
     // 1. The card offers the folder and the agent, chosen as the run would use them.
     let card = await askForRun();
@@ -10990,7 +11189,7 @@ fn run_approval_card_folder_and_agent_in_headless_browser() {
       approve?.click();
       await waitForState(() => live()?.getAttribute("data-approval-status") === "approved", "approved");
       const want = { decision: "approve", overrides: { repo: "/home/user/web-app", profile: "claude-cli" } };
-      if (sent.length !== 1 || JSON.stringify(sent[0].body) !== JSON.stringify(want)) issues.push("decide body: " + JSON.stringify(sent));
+      if (sent.length !== 1 || !sent[0].url.endsWith("/api/approvals/" + runId + "/decide") || JSON.stringify(sent[0].body) !== JSON.stringify(want)) issues.push("decide request: " + JSON.stringify(sent));
       const after = live()?.textContent || "";
       if (!after.includes("Start a Workbench run in web-app") || !after.includes("You changed the folder and the agent before approving.")) {
         issues.push("the decided card must show the final values: " + after);
@@ -11004,7 +11203,7 @@ fn run_approval_card_folder_and_agent_in_headless_browser() {
     if (card) {
       Array.from(card.querySelectorAll("button")).find((b) => b.textContent.trim() === "Approve")?.click();
       await waitForState(() => live()?.getAttribute("data-approval-status") === "approved", "approved unchanged");
-      if (sent.length !== 1 || JSON.stringify(sent[0].body) !== JSON.stringify({ decision: "approve" })) issues.push("unchanged decide body: " + JSON.stringify(sent));
+      if (sent.length !== 1 || !sent[0].url.endsWith("/api/approvals/" + runId + "/decide") || JSON.stringify(sent[0].body) !== JSON.stringify({ decision: "approve" })) issues.push("unchanged decide request: " + JSON.stringify(sent));
       if (!(live()?.textContent || "").includes("Start a Workbench run in demo-repo")) issues.push("unchanged card title");
     }
     noOverflow("after deciding");
@@ -11262,8 +11461,9 @@ fn preview_serves_harness_questions_plugin_crud_and_terminal_routes() {
     let gh = plugins.iter().find(|p| p["id"] == "github").expect("github plugin");
     assert_eq!(gh["account_id"], "a1b2c3d4e5f60001");
     assert!(!gh["accounts"].as_array().unwrap().is_empty());
-    assert!(!gh["fields"].as_array().unwrap().is_empty());
-    assert!(!gh["setup_steps"].as_array().unwrap().is_empty());
+    assert!(plugins.iter().all(|p| p["preview"] == true
+        && p["fields"] == serde_json::json!([])
+        && p["setup_steps"] == serde_json::json!([])));
 
     let (status, _, body) = http_get(addr, "/api/local/plugins/a1b2c3d4e5f60001/tools");
     assert_eq!(status, "HTTP/1.1 200 OK");
@@ -11275,15 +11475,46 @@ fn preview_serves_harness_questions_plugin_crud_and_terminal_routes() {
         "/api/local/plugins/accounts",
         r#"{"service":"gmail","label":"Work Mail","fields":{"email":"user@example.com"},"secrets":{"app_password":"demo-secret-value"},"read_only":true,"enabled_harnesses":["eva","freehand"]}"#,
     );
+    assert_eq!(status, "HTTP/1.1 400 Bad Request");
+    assert!(!body.contains("demo-secret-value") && !body.contains("user@example.com"));
+    let (status, _, body) = http_post(
+        addr,
+        "/api/local/plugins/accounts",
+        r#"{"service":"gmail","label":"Work Mail","read_only":true,"enabled_harnesses":["eva","freehand"]}"#,
+    );
     assert_eq!(status, "HTTP/1.1 200 OK");
     let created: Value = serde_json::from_str(&body).expect("created account JSON");
     assert_eq!(created["ok"], true);
     let new_acc_id = created["account"]["id"].as_str().expect("new account id").to_string();
     assert_eq!(new_acc_id.len(), 16, "account id should be 16 hex chars");
-    assert!(
-        !body.contains("demo-secret-value"),
-        "secret must never be echoed back in response"
-    );
+    assert_eq!(created["account"]["fields"], serde_json::json!({}));
+    for (field, value) in [
+        ("fields", serde_json::json!({"host":"demo-private-value"})),
+        ("secrets", serde_json::json!({"token":"demo-private-value"})),
+        ("api_key", serde_json::json!("demo-private-value")),
+        ("enabled_harnesses", serde_json::json!(["demo-private-value"])),
+    ] {
+        let mut input = serde_json::json!({"read_only":false});
+        input[field] = value;
+        let (status, _, body) = http_put(
+            addr,
+            &format!("/api/local/plugins/accounts/{new_acc_id}"),
+            &input.to_string(),
+        );
+        assert_eq!(status, "HTTP/1.1 400 Bad Request");
+        assert!(!body.contains("demo-private-value"));
+        input["label"] = serde_json::json!("Second");
+        input["service"] = serde_json::json!("github");
+        let (status, _, body) = http_post(addr, "/api/local/plugins/accounts", &input.to_string());
+        assert_eq!(status, "HTTP/1.1 400 Bad Request");
+        assert!(!body.contains("demo-private-value"));
+    }
+    let (_, _, check) = http_get(addr, "/api/local/plugins");
+    let refreshed: Value = serde_json::from_str(&check).unwrap();
+    assert!(!check.contains("demo-private-value"));
+    let gmail = refreshed["plugins"].as_array().unwrap().iter().find(|p| p["id"] == "gmail").unwrap();
+    assert_eq!(gmail["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(gmail["accounts"][0]["read_only"], true);
 
     let (status, _, body) = http_post(
         addr,
@@ -11293,6 +11524,7 @@ fn preview_serves_harness_questions_plugin_crud_and_terminal_routes() {
     assert_eq!(status, "HTTP/1.1 200 OK");
     let tested: Value = serde_json::from_str(&body).expect("tested account JSON");
     assert_eq!(tested["ready"], true);
+    assert_eq!(tested["tools_count"], 0);
 
     let (status, _, body) = http_put(
         addr,
@@ -12320,6 +12552,10 @@ fn phase4_artifacts_lightbox_freeform_vertex_in_headless_browser() {
     const input = byId("chat-input");
     input.value = "Render a 3D scene";
     input.dispatchEvent(new Event("input", { bubbles: true }));
+    // The draft can be edited before the host account has been checked.
+    // Send only when the reviewed destination becomes available.
+    await waitForState(() => byId("chat-send-btn")?.disabled === false, "render account ready");
+    if (byId("chat-input")?.value !== "Render a 3D scene") issues.push("render prompt lost during account check");
     byId("chat-send-btn")?.click();
 
     await waitForState(
@@ -12843,6 +13079,7 @@ fn session_allow_approval_flow_in_headless_browser() {
       byId("chat-send-btn")?.click();
     };
 
+    await waitForState(() => byId("chat-send-btn")?.disabled === false, "ready to request approval");
     sendPrompt("Run raw shell command that needs approval and wait");
     const noSessionSel = '.approval-card.is-inline[data-approval-id="apr-harness-nosession-01"][data-approval-status="pending"]';
     const noSessionCard = await waitForState(() => document.querySelector(noSessionSel), "raw shell card");
@@ -13101,6 +13338,10 @@ fn keyboard_question_nav_and_chat_stop_in_headless_browser() {
     const input = document.getElementById("chat-input");
     input.value = "Run check that needs approval and wait";
     input.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForState(() => document.getElementById("chat-send-btn")?.disabled === false, "agent and account ready");
+    if (document.getElementById("chat-input")?.value !== "Run check that needs approval and wait") {
+      issues.push("approval prompt lost during account check");
+    }
     document.getElementById("chat-send-btn")?.click();
     const stopBtn = await waitForState(() => document.getElementById("chat-stop-btn"), "stop button visible");
     stopBtn?.click();
@@ -13830,10 +14071,10 @@ fn redesign_features_and_preview_endpoints_work_end_to_end() {
     }
     let view_factories_js = std::str::from_utf8(eva_web::asset("ui/view-factories.js").unwrap().bytes).unwrap();
     for expected in [
-        "1. Project & folder",
-        "2. Purpose & planner",
-        "3. Execution & proof",
-        "4. Review & confirm",
+        r#"["Choose a folder", "Purpose and checks", "Run settings", "Review and confirm"]"#,
+        r#""Step " + stepNum + " of " + steps.length"#,
+        "factory-wizard-steps",
+        r#""aria-current": "step""#,
         "factories-tabs",
         "mountEmbeddedWatch",
     ] {
@@ -13869,6 +14110,18 @@ fn redesign_features_and_preview_endpoints_work_end_to_end() {
         "/api/local/harness-defaults",
         r#"{"machine":"local","harness":"codex","default_model":"gpt-5.3-codex"}"#,
     );
+    assert!(status.contains("400 Bad Request"));
+    let (status, _, _) = http_put(
+        addr,
+        "/api/local/harness-defaults",
+        r#"{"machine":"gpu-box","harness":"omp","default_preset":"default"}"#,
+    );
+    assert!(status.contains("400 Bad Request"));
+    let (status, _, _) = http_put(
+        addr,
+        "/api/local/harness-defaults",
+        r#"{"machine":"local","harness":"omp","default_preset":"default"}"#,
+    );
     assert!(status.contains("200 OK"));
 
     let (status, _, body) = http_post(addr, "/api/local/harnesses/install-batteries", r#"{"harness":"freehand"}"#);
@@ -13890,7 +14143,11 @@ fn redesign_features_and_preview_endpoints_work_end_to_end() {
     );
     assert!(status.contains("200 OK"), "factory plan: {status}");
     let plan: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(plan["suggested_level"], "assisted");
+    assert_eq!(plan["suggested_level"], "guarded");
+    assert_eq!(plan["model_called"], false);
+    assert_eq!(plan["planning_method"], "folder_inspection");
+    assert_eq!(plan["check_evidence"], serde_json::json!(["Cargo.toml"]));
+    assert_eq!(plan["suggested_checks"], serde_json::json!(["cargo test"]));
 
     // Memory defaults MUST all start false (strict opt-in).
     let (status, _, body) = http_get(addr, "/api/local/memory/config");
@@ -13979,18 +14236,20 @@ fn redesign_features_and_preview_endpoints_work_end_to_end() {
     assert!(status.contains("400 Bad Request"));
 
     // Cross-harness shared provider endpoints + OAuth callback relay + Memory global scope sync + SSH folders + UI markers.
-    let fake_or = concat!("sk-or-v1-", "previewtestkey0123456789abcdef");
     let add_sp = serde_json::json!({
         "label": "OpenRouter Preview",
         "provider": "openrouter",
-        "api_key": fake_or,
         "model": "deepseek/deepseek-v4.1-flash-1214",
         "reasoning_effort": "max",
-        "set_default": true,
-        "apply_to_all_agents": true
-    })
-    .to_string();
-    let (status, _, body) = http_post(addr, "/api/local/model-router/provider", &add_sp);
+        "set_default": true
+    });
+    for field in ["api_key", "code", "base_url"] {
+        let mut private = add_sp.clone();
+        private[field] = serde_json::json!("unsupported");
+        let (status, _, _) = http_post(addr, "/api/local/model-router/provider", &private.to_string());
+        assert!(status.contains("400 Bad Request"), "preview accepted {field}");
+    }
+    let (status, _, body) = http_post(addr, "/api/local/model-router/provider", &add_sp.to_string());
     assert!(status.contains("201 Created"), "add shared provider status: {status}");
     let sp_res: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(sp_res["preset_id"], "openrouter/deepseek/deepseek-v4.1-flash-1214:max");
@@ -14018,7 +14277,7 @@ fn redesign_features_and_preview_endpoints_work_end_to_end() {
         "/api/local/oauth/relay-callback",
         r#"{"url":"http://localhost:1455/auth/callback?code=sample_code&state=sample_state"}"#,
     );
-    assert!(status.contains("200 OK"));
+    assert!(status.contains("403 Forbidden"));
 
     let (status, _, _) = http_put(
         addr,
@@ -14044,4 +14303,46 @@ fn redesign_features_and_preview_endpoints_work_end_to_end() {
     assert!(work_js.contains("work-launcher-grid"));
 
     handle.stop();
+}
+
+#[test]
+fn preview_shared_model_persists_chat_and_work_account_identity() {
+    let handle = spawn_preview_ready(PreviewScenario::Default);
+    let addr = handle.addr();
+    let (status, _, _) = http_post(addr, "/api/preview/shared-model", "{}");
+    assert!(status.contains("200 OK"), "{status}");
+    let get = |path| -> Value {
+        let (status, _, body) = http_get(addr, path);
+        assert!(status.contains("200 OK"), "{path}: {status}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let account = "shared:studio-router";
+    for path in ["/api/local/presets", "/api/local/model-connections"] {
+        let report = get(path);
+        assert_eq!(report["model_connections"][0]["id"], account);
+        assert_eq!(report["model_connections"][0]["model"], "demo/coder");
+        assert_eq!(report["default_harnesses"]["eva"]["preset"], "lane:studio-router");
+        assert_eq!(report["default_harnesses"]["omp"]["model_connection"], account);
+        assert!(report["default_harnesses"]["codex"].is_null());
+    }
+    let body = serde_json::json!({
+        "message":"Hello","thread_id":"preview-example","chat_engine":"omp",
+        "route":{"agent":"omp","profile_id":account,"confirm_history":false}
+    });
+    let (status, _, reply) = http_post(addr, "/api/dots/eva/chat/routed", &body.to_string());
+    assert!(status.contains("200 OK"));
+    assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["reply"]["model_used"], "demo/coder");
+    let history = get("/api/dots/eva/messages?thread_id=preview-example");
+    assert_eq!(history["messages"][0]["route_profile"], account);
+    let start = serde_json::json!({
+        "project_id":"p_notes","harness":"omp","model_connection":account,
+        "preset":"default","trust_mode":"strict"
+    });
+    let (status, _, result) = http_post(addr, "/api/local/work-sessions", &start.to_string());
+    assert!(status.contains("201 Created"), "{result}");
+    assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["session"]["model_connection"], account);
+    let (status, _, _) = http_delete(addr, "/api/local/model-router/provider/studio-router");
+    assert!(status.contains("200 OK"));
+    let defaults = get("/api/local/harness-defaults");
+    assert!(defaults["defaults"]["local"]["omp"].is_null());
 }

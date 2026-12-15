@@ -19,6 +19,9 @@ use crate::{emit_error, out_line, print_json, Style};
 
 #[derive(Subcommand)]
 pub(crate) enum ProjectAction {
+    /// Exchange folder preferences with this owner's daemon over its Unix socket only.
+    #[command(hide = true)]
+    PairedMemory,
     /// List projects and folders Eva suggests.
     List,
 
@@ -108,6 +111,7 @@ pub(crate) fn run_project_with(
     _style: &Style,
 ) -> io::Result<ExitCode> {
     match action {
+        ProjectAction::PairedMemory => paired_memory(),
         ProjectAction::List => cmd_list(api, json),
         ProjectAction::Add {
             folder,
@@ -121,6 +125,47 @@ pub(crate) fn run_project_with(
         ProjectAction::Hide { target } => cmd_switch(api, &target, false, json),
         ProjectAction::Remove { target } => cmd_remove(api, &target, json),
     }
+}
+
+// Fixed SSH helper. No command-line data, credentials, or network fallback. Never
+// forward arbitrary errors, note bodies, or daemon output to the calling machine.
+fn paired_memory() -> io::Result<ExitCode> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    io::stdin().take(4097).read_to_end(&mut buf)?;
+    let Ok(input @ Value::Object(_)) = serde_json::from_slice::<Value>(&buf) else {
+        return Ok(ExitCode::FAILURE);
+    };
+    let Some(socket) = local_socket_path().filter(|_| buf.len() <= 4096) else {
+        return Ok(ExitCode::FAILURE);
+    };
+    let Some(reply) = socket_request(&socket, "POST", "/api/local/projects/paired-memory", Some(&input))
+        .ok()
+        .and_then(|(status, text)| paired_reply(status, &text))
+    else {
+        return Ok(ExitCode::FAILURE);
+    };
+    out_line(&reply.to_string())?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn paired_reply(status: u16, text: &str) -> Option<Value> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    if status != 200 {
+        // A missing route on an older daemon is not a missing project.
+        return (matches!(status, 404 | 409) && value == json!({"status":status})).then_some(value);
+    }
+    let mut result = json!({
+        "exists":value["exists"].as_bool()?,
+        "enabled":value["enabled"].as_bool()?,
+        "auto_practices":value["auto_practices"].as_bool()?,
+        "entry_count":value["entry_count"].as_u64()?,
+    });
+    if let Some(id) = value.get("confirmation_id") {
+        let id = id.as_str().filter(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))?;
+        result["confirmation_id"] = json!(id);
+    }
+    Some(result)
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -492,6 +537,19 @@ fn parse_http(raw: &[u8]) -> Option<(u16, String)> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn paired_memory_helper_returns_only_folder_flags_and_count() {
+        let report = json!({"exists":true,"enabled":false,"auto_practices":false,"entry_count":1});
+        let mut reply = report.clone();
+        reply["body"] = json!("private note");
+        assert_eq!(paired_reply(200, &reply.to_string()), Some(report));
+        reply["confirmation_id"] = json!("unexpected output");
+        assert!(paired_reply(200, &reply.to_string()).is_none());
+        assert!(paired_reply(404, "").is_none());
+        assert!(paired_reply(404, r#"{"status":404,"body":"error"}"#).is_none());
+        assert_eq!(paired_reply(409, r#"{"status":409}"#), Some(json!({"status":409})));
+    }
 
     #[derive(Default)]
     struct FakeApi {

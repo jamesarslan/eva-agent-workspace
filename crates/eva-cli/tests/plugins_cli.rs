@@ -671,3 +671,330 @@ fn chat_starts_plugin_lazily_and_handles_yes_no_and_always_answers() {
     // Nothing left running.
     assert_no_plugin_processes_running(&scratch.pid_file());
 }
+
+#[test]
+fn github_cli_stdio_server_rechecks_the_profile_before_each_read() {
+    use eva_plugins::github::SUMMARY;
+    let scratch = ScratchDir::new("github-cli");
+    let profile = scratch.home();
+    write_executable(&scratch.workspace().join("gh"), "#!/bin/sh\nexit 1\n");
+    fs::write(profile.join("signed-in"), "fixture").unwrap();
+    write_executable(
+        &scratch.bin().join("gh"),
+        r#"#!/bin/sh
+[ -f "$HOME/signed-in" ] || exit 1
+[ -z "$GH_TOKEN$GITHUB_TOKEN$GH_CONFIG_DIR$GH_HOST$EVA_INTERNAL_GITHUB_PROFILE" ] || exit 2
+echo "private diagnostic" >&2
+case "$1" in
+  auth)
+    [ "$2" = "status" ] || exit 3
+    login=demo-user
+    [ ! -e "$HOME/changed" ] || login=other-user
+    printf '[{"login":"%s","active":true,"state":"success"}]\n' "$login"
+    ;;
+  api)
+    [ "$4" = "graphql" ] && [ "$8" = "owner=demo-org" ] && [ "${10}" = "name=demo-repo" ] || exit 4
+    case "$6" in *isArchived*) : > "$HOME/changed" ;; esac
+    echo '{"data":{"viewer":{"login":"demo-user"},"repository":{"nameWithOwner":"demo-org/demo-repo","isPrivate":true,"isArchived":false}}}'
+    ;;
+  *) exit 5 ;;
+esac
+"#,
+    );
+    let mut child = eva_command(&["mcp", "github"], &scratch)
+        .current_dir(scratch.workspace())
+        .env(
+            "PATH",
+            std::env::join_paths([scratch.workspace().canonicalize().unwrap(), scratch.bin()])
+                .unwrap(),
+        )
+        .env("EVA_GITHUB_LOGIN", "demo-user")
+        .env("EVA_GITHUB_REPOSITORY", "demo-org/demo-repo")
+        .env("GH_CONFIG_DIR", scratch.workspace())
+        .env("GH_TOKEN", "ignored")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for (index, (method, params)) in [
+        ("tools/list", json!({})),
+        (
+            "tools/call",
+            json!({"name":SUMMARY,"arguments":{"repository":"other"}}),
+        ),
+        ("tools/call", json!({"name":SUMMARY,"arguments":{}})),
+        ("tools/call", json!({"name":SUMMARY,"arguments":{}})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":index+1,"method":method,"params":params})
+        )
+        .unwrap();
+    }
+    drop(input);
+    let output = wait_child_with_timeout(child, DEFAULT_CMD_TIMEOUT);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success() && !text.contains("private diagnostic"));
+    let replies: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 4);
+    let listed = replies[0]["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("List failed: {}", replies[0]));
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed[0]["name"], SUMMARY);
+    assert_eq!(listed[0]["annotations"]["readOnlyHint"], true);
+    assert_eq!(replies[1]["result"]["isError"], true);
+    let result: Value =
+        serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["private"], true);
+    assert_eq!(replies[3]["result"]["isError"], true);
+    assert!(!replies[3].to_string().contains("other-user"));
+}
+
+#[test]
+fn notion_cli_stdio_server_uses_only_the_saved_workspace_and_safe_page_reads() {
+    let scratch = ScratchDir::new("notion-cli");
+    write_executable(
+        &scratch.bin().join("ntn"),
+        r#"#!/bin/sh
+[ "$PWD" = "/" ] && [ "$NOTION_KEYRING" = "1" ] || exit 1
+[ -z "$NOTION_API_TOKEN$NOTION_TOKEN$NOTION_HOME$NOTION_WORKERS_CONFIG_FILE$NOTION_ENV" ] || exit 2
+[ "$NOTION_WORKSPACE_ID" = "10000000-0000-4000-8000-000000000001" ] || exit 3
+[ "$1" = "api" ] && [ "$3" = "-X" ] && [ "$4" = "GET" ] || exit 4
+[ "$5" = "--notion-version" ] && [ "$6" = "2026-03-11" ] || exit 5
+case "$2" in
+  v1/users/me)
+    echo '{"object":"user","id":"20000000-0000-4000-8000-000000000002","type":"bot","bot":{"workspace_id":"10000000-0000-4000-8000-000000000001"}}'
+    ;;
+  v1/pages/30000000-0000-4000-8000-000000000003)
+    echo '{"object":"page","id":"30000000-0000-4000-8000-000000000003","last_edited_time":"2026-03-11T00:00:00Z","url":"https://example.com/hidden"}'
+    ;;
+  v1/blocks/30000000-0000-4000-8000-000000000003/children)
+    [ "$7" = "page_size==10" ] || exit 6
+    echo '{"object":"list","results":[{"object":"block","type":"paragraph","parent":{"type":"page_id","page_id":"30000000-0000-4000-8000-000000000003"},"paragraph":{"rich_text":[{"type":"text","plain_text":"Demo excerpt"}]}}],"has_more":false}'
+    ;;
+  *) exit 7 ;;
+esac
+"#,
+    );
+    let mut child = eva_command(&["mcp", "notion"], &scratch)
+        .current_dir(scratch.workspace())
+        .env(
+            "EVA_NOTION_WORKSPACE",
+            "10000000-0000-4000-8000-000000000001",
+        )
+        .env(
+            "EVA_NOTION_CONNECTION",
+            "20000000-0000-4000-8000-000000000002",
+        )
+        .env("EVA_NOTION_PAGE", "30000000-0000-4000-8000-000000000003")
+        .env("NOTION_HOME", scratch.workspace())
+        .env("NOTION_API_TOKEN", "ignored")
+        .env("NOTION_WORKSPACE_ID", "other")
+        .env("NOTION_WORKERS_CONFIG_FILE", "workers.json")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})
+    )
+    .unwrap();
+    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"notion_page_excerpt","arguments":{}}})).unwrap();
+    drop(input);
+    let output = wait_child_with_timeout(child, DEFAULT_CMD_TIMEOUT);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success() && !text.contains("hidden"));
+    let replies: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2);
+    let tools = replies[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert!(tools
+        .iter()
+        .all(|tool| tool["annotations"]["readOnlyHint"] == true));
+    assert!(replies[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Demo excerpt"));
+}
+
+#[test]
+fn plugins_only_exact_account_filters_names_and_honors_live_revocation() {
+    exercise_chat_server("--plugins-only");
+}
+
+#[test]
+fn pi_plugins_only_rejects_omp_grants_and_honors_live_revocation() {
+    exercise_chat_server("--pi-plugins-only");
+}
+
+#[test]
+fn codex_and_claude_plugins_only_pin_account_tools_and_project() {
+    exercise_chat_server("--codex-plugins-only");
+    exercise_chat_server("--claude-plugins-only");
+}
+
+#[test]
+fn selected_vendor_server_rejects_an_empty_read_only_tool_list() {
+    use eva_plugins::{MemoryVault, PluginStore};
+    let scratch = ScratchDir::new("vendor-read-only");
+    install_fake_mcp_plugin(&scratch);
+    let store = PluginStore::with_default_catalog(scratch.eva_home(), MemoryVault::new()).unwrap();
+    let id = store.save_unassigned_account("kubernetes", "Demo", &Default::default(), &Default::default()).unwrap().id;
+    store.set_allowed_tools(&id, &["delete_pod"]).unwrap();
+    store.set_codex_chat_tools(&id, &["delete_pod".into()]).unwrap();
+    store.set_claude_chat_tools(&id, &["delete_pod".into()]).unwrap();
+    for flag in ["--codex-plugins-only", "--claude-plugins-only"] {
+        let args = ["mcp", "serve", flag, &id, "--read-only", "--chat-tools=delete_pod"];
+        let mut child = eva_command(&args, &scratch)
+            .current_dir(scratch.workspace())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+        drop(input);
+        let output = wait_child_with_timeout(child, DEFAULT_CMD_TIMEOUT);
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(reply["error"].is_object() && reply.get("result").is_none());
+    }
+}
+
+fn exercise_chat_server(flag: &str) {
+    use eva_plugins::{MemoryVault, PluginStore};
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+
+    let scratch = ScratchDir::new(flag);
+    install_fake_mcp_plugin(&scratch);
+    let store = PluginStore::with_default_catalog(scratch.eva_home(), MemoryVault::new()).unwrap();
+    let account = store
+        .save_unassigned_account("kubernetes", "Demo", &Default::default(), &Default::default())
+        .unwrap();
+    let id = account.id.as_str();
+    store.set_allowed_tools(id, &["list_pods", "delete_pod"]).unwrap();
+    let scoped = matches!(flag, "--codex-plugins-only" | "--claude-plugins-only");
+    let share = |names: &[String]| match flag {
+        "--codex-plugins-only" => store.set_codex_chat_tools(id, names).unwrap(),
+        "--claude-plugins-only" => store.set_claude_chat_tools(id, names).unwrap(),
+        "--pi-plugins-only" => store.set_pi_chat_tools(id, names).unwrap(),
+        "--plugins-only" => store.set_omp_chat_tools(id, names).unwrap(),
+        _ => unreachable!(),
+    };
+    if flag == "--pi-plugins-only" {
+        store.set_omp_chat_tools(id, &["delete_pod".into()]).unwrap();
+    } else {
+        store.set_pi_chat_tools(id, &["delete_pod".into()]).unwrap();
+    }
+    // Neither account approvals nor grants for another engine authorize this helper.
+    for query in [id, "kubernetes", "all"] {
+        assert!(!run_eva(&["mcp", "serve", flag, query], &scratch).status.success());
+    }
+    assert!(!run_eva(&["mcp", "serve", "--plugins-only", id, "--pi-plugins-only", id], &scratch).status.success());
+    let project = format!("--chat-project={}", scratch.workspace().canonicalize().unwrap().display());
+    if scoped {
+        let other = if flag == "--codex-plugins-only" { "--claude-plugins-only" } else { "--codex-plugins-only" };
+        let single = "--chat-tools=list_pods";
+        share(&["list_pods".into()]);
+        for extra in [vec![other, id, single], vec!["--plugins-only", id, single], vec!["--workspace", "." ,single]] {
+            let mut args = vec!["mcp", "serve", flag, id];
+            args.extend(extra);
+            assert!(!run_eva(&args, &scratch).status.success());
+        }
+        assert!(!run_eva(&["mcp","serve",other,id,single], &scratch).status.success());
+        assert!(!run_eva(&["mcp","serve",single], &scratch).status.success());
+        assert!(!run_eva(&["mcp","serve",flag,id], &scratch).status.success());
+        // A grant added after turn planning cannot silently widen the helper.
+        share(&["list_pods".into(), "delete_pod".into()]);
+        for csv in [single, "--chat-tools=*", "--chat-tools=list_pods,delete_pod", "--chat-tools=list_pods,list_pods"] {
+            assert!(!run_eva(&["mcp","serve",flag,id,csv], &scratch).status.success());
+        }
+        share(&["list_pods".into()]);
+        store.set_enabled(id, None, Some(&scratch.workspace()), true, false).unwrap();
+        assert!(!run_eva(&["mcp","serve",flag,id,single], &scratch).status.success());
+        let wrong = format!("--chat-project={}", scratch.home().display());
+        assert!(!run_eva(&["mcp","serve",flag,id,single,&wrong], &scratch).status.success());
+    }
+    assert!(!scratch.starts_file().exists());
+    for pass in 0..if scoped { 3 } else { 2 } {
+        let mut names = vec!["list_pods".to_owned()];
+        let mut args = vec!["mcp", "serve", flag, id];
+        if pass > 0 {
+            names.push("delete_pod".to_owned());
+            if pass == 1 {
+                args.push("--read-only");
+            } else {
+                store.set_read_only(id, true).unwrap();
+            }
+        }
+        share(&names);
+        if scoped {
+            args.push(&project);
+            args.push(if pass == 0 { "--chat-tools=list_pods" } else { "--chat-tools=delete_pod,list_pods" });
+        }
+        let mut child = eva_command(&args, &scratch)
+            .current_dir(scratch.workspace())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (send, receive) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if send.send(line).is_err() { break; }
+            }
+        });
+        let mut ask = |id: u32, method: &str, params: Value| {
+            let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+            writeln!(stdin, "{frame}").unwrap();
+            let line = receive.recv_timeout(DEFAULT_CMD_TIMEOUT).expect("MCP reply");
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["id"], id);
+            reply["result"].clone()
+        };
+        let init = ask(1, "initialize", json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}));
+        assert!(init["capabilities"].get("resources").is_none());
+        assert_eq!(fs::read_to_string(scratch.starts_file()).unwrap_or_default().lines().count(), pass);
+        let tools = ask(2, "tools/list", json!({}));
+        assert_eq!(tools["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(tools["tools"][0]["name"], "list_pods");
+        let call = |name| json!({"name":name,"arguments":{}});
+        let pods = ask(3, "tools/call", call("list_pods"));
+        assert_eq!(pods["content"][0]["text"], "pod-alpha, pod-beta");
+        for name in ["delete_pod", "read_file", "call_plugin", "LIST_PODS"] {
+            let denied = ask(4, "tools/call", call(name));
+            assert_eq!(denied["isError"], true, "{denied}");
+        }
+        if pass == 2 {
+            store.set_enabled(id, None, Some(&scratch.workspace()), false, false).unwrap();
+        } else {
+            share(&[]);
+        }
+        assert_eq!(ask(5, "tools/list", json!({}))["tools"], json!([]));
+        assert_eq!(ask(6, "tools/call", call("list_pods"))["isError"], true);
+        drop(stdin);
+        let output = wait_child_with_timeout(child, DEFAULT_CMD_TIMEOUT);
+        reader.join().unwrap();
+        assert!(output.status.success());
+        assert_no_plugin_processes_running(&scratch.pid_file());
+    }
+}

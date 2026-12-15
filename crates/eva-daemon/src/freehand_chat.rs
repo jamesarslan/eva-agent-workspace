@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 use crate::agent::STOPPED_ERR;
 use crate::config::{
     expand_tilde, home_dir, normalize_chat_mode, persist_harness_settings_to_toml, ChatEngine,
-    EvaConfig, FreehandConfig, HarnessRuntimeChoice,
+    EvaConfig, FreehandConfig, HarnessRuntimeChoice, PluginSelection,
 };
 use crate::db::{ChatMessage, DotProfile, EvaDb, MessageNotice, ToolUsageRecord};
 use crate::harness_chat::{
@@ -39,6 +39,8 @@ use crate::harness_chat::{
 };
 use crate::route::BinEnv;
 use crate::router::Progress;
+
+mod agent_setup;
 
 /// Recommended install/upgrade command when FreeHand is missing or PyPI 0.1.3 lacks `acp`.
 pub const FREEHAND_INSTALL_HINT: &str =
@@ -67,9 +69,19 @@ pub struct FreehandSessionRecord {
     pub freehand_home: String,
     pub provider: String,
     #[serde(default)]
+    pub workspace: Option<PathBuf>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub active_connection: Option<String>,
+}
+
+impl FreehandSessionRecord {
+    fn matches_workspace(&self, thread: &str, workspace: &Path) -> bool {
+        // A pre-upgrade named chat might have moved between folders.
+        // Only the default chat can never belong to a project.
+        self.workspace.as_deref().map_or(thread.is_empty(), |path| path == workspace)
+    }
 }
 
 /// Token usage & error details extracted from `<freehand_home>/sessions/<sid>/.state/meta.json`.
@@ -245,8 +257,14 @@ pub struct WbRunOptionsInfo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessSettingsResponse {
     pub chat_engine: String,
+    /// Only explicit [agents.<id>].chat_engine overrides. Workspace paths,
+    /// plugin policy and sign-ins stay out of this routing hint.
+    #[serde(default)]
+    pub assistant_engines: std::collections::BTreeMap<String, String>,
     pub chat_mode: String,
     pub available_agents: Vec<AvailableAgentInfo>,
+    #[serde(default)]
+    pub agent_setup: agent_setup::AgentSetup,
     pub wb_options: WbRunOptionsInfo,
     pub freehand: FreehandStatusInfo,
     pub local_lanes: Vec<LocalLaneInfo>,
@@ -265,6 +283,9 @@ pub fn default_user_freehand_home() -> PathBuf {
 
 /// Resolve a CLI binary name from [`BinEnv`] (handling `.exe`/`.cmd`/`.bat` on Windows).
 pub fn resolve_cli_bin(env: &BinEnv, name: &str) -> Option<PathBuf> {
+    if matches!(name, "omp" | "pi") {
+        return env.resolve(name);
+    }
     if let Some(found) = env.resolve(name) {
         return Some(found);
     }
@@ -1240,7 +1261,9 @@ pub fn probe_available_agents(
     let claude_avail = resolve_cli_bin(bin_env, "claude").is_some();
     let codex_avail = resolve_cli_bin(bin_env, "codex").is_some();
     let agy_avail = resolve_cli_bin(bin_env, "agy").is_some();
-    let pi_avail = resolve_cli_bin(bin_env, "pi").is_some();
+    let pi_bin = resolve_cli_bin(bin_env, "pi");
+    let pi_avail = pi_bin.is_some();
+    let pi_chat = crate::model_connections::pi::checked_bin(bin_env, pi_bin).is_ok();
 
     vec![
         AvailableAgentInfo {
@@ -1347,12 +1370,14 @@ pub fn probe_available_agents(
             kind: "cli".to_string(),
             available: pi_avail,
             ready: pi_avail,
-            detail: if pi_avail {
-                "Installed on this server (Workbench runs)".to_string()
+            detail: if pi_chat {
+                crate::model_connections::pi::CHOOSE.to_string()
+            } else if pi_avail {
+                "This installation supports Workbench runs only.".to_string()
             } else {
                 "Not installed on this server".to_string()
             },
-            supports_chat: false,
+            supports_chat: pi_chat,
             supports_runs: true,
             supports_plan: true,
             login_preset: None,
@@ -1491,7 +1516,11 @@ pub fn build_harness_settings_with_env(
     let wb_options = build_wb_options(&available_agents, &local_lanes);
     HarnessSettingsResponse {
         chat_engine: cfg.effective_chat_engine().as_str().to_string(),
+        assistant_engines: cfg.agents.iter().filter_map(|(id, agent)| {
+            agent.chat_engine.map(|engine| (id.clone(), engine.as_str().to_owned()))
+        }).collect(),
         chat_mode: cfg.effective_chat_mode(),
+        agent_setup: agent_setup::detect(bin_env),
         available_agents,
         wb_options,
         freehand,
@@ -2183,10 +2212,27 @@ pub fn read_session_meta(freehand_home: &Path, session_id: &str) -> Option<Freeh
 // MCP server list assembly for ACP (`eva-core` + enabled plugins + enabled custom MCPs)
 // ------------------------------------------------------------------------------------------------
 
+/// FreeHand runs commands without a per-tool approval request. Never send
+/// catalogue or custom servers when the agent or turn needs restricted access.
+pub(crate) fn permits_plugin_servers(
+    cap: crate::policy::CapabilityLevel,
+    level: eva_worklevel::WorkLevel,
+    mode: &str,
+    sandboxed: bool,
+) -> bool {
+    use crate::policy::CapabilityLevel;
+    cfg!(unix)
+        && !sandboxed
+        && mode != "plan"
+        && level != eva_worklevel::WorkLevel::Safe
+        && matches!(cap, CapabilityLevel::WorktreeWrite | CapabilityLevel::Orchestrator)
+}
+
 fn build_acp_mcp_servers(
     data_dir: &Path,
     local_mcp_url: Option<&str>,
     api_bearer: Option<&str>,
+    selection: &PluginSelection,
 ) -> Vec<Value> {
     let mut servers = Vec::new();
     let mut seen_names = BTreeSet::new();
@@ -2203,15 +2249,24 @@ fn build_acp_mcp_servers(
         servers.push(json!({
             "name": "eva-core",
             "type": "http",
-            "url": url,
+            // Federation on the owner endpoint would offer every account a
+            // second time, without the per-agent filters below.
+            "url": format!("{}/chat", url.trim_end_matches('/')),
             "headers": headers,
         }));
+    }
+
+    if matches!(selection, PluginSelection::None) {
+        return servers;
     }
 
     // Add enabled `eva-plugins` accounts using `McpDialect::FreehandAcp` shape.
     if let Ok(store) = PluginStore::open_default(data_dir) {
         if let Ok(accounts) = store.list_accounts(None) {
             for acct in accounts {
+                if !selection.allows_account(&acct.id) {
+                    continue;
+                }
                 if !acct.enabled.freehand_chat_enabled() || !acct.ready {
                     continue;
                 }
@@ -2233,6 +2288,9 @@ fn build_acp_mcp_servers(
     // Add enabled custom MCP servers (`custom-mcp-servers.json`).
     if let Ok(customs) = CustomMcpStore::new(data_dir).list() {
         for srv in customs {
+            if !selection.allows_custom(&srv.id) {
+                continue;
+            }
             if !srv.enabled {
                 continue;
             }
@@ -2335,19 +2393,9 @@ pub(crate) fn build_ndjson_cli_args(
     args
 }
 
-#[cfg(test)]
-fn prepare_freehand_launch(
-    cfg: &EvaConfig,
-    data_dir: &Path,
-    ws_path: &Path,
-) -> Result<PreparedLaunch, String> {
-    prepare_freehand_launch_with_user_home(cfg, data_dir, ws_path, &default_user_freehand_home())
-}
-
 pub(crate) fn prepare_freehand_launch_with_user_home(
     cfg: &EvaConfig,
     data_dir: &Path,
-    ws_path: &Path,
     user_home: &Path,
 ) -> Result<PreparedLaunch, String> {
     let fh = cfg.effective_freehand();
@@ -2431,14 +2479,14 @@ pub(crate) fn prepare_freehand_launch_with_user_home(
 
         let local_home = data_dir.join("freehand-local");
         let context_window = fh.context_window.unwrap_or(DEFAULT_LOCAL_CONTEXT_WINDOW);
-        let trusted = vec![ws_path.to_path_buf()];
+        // This profile survives the session. Opening a workspace does not trust it.
         write_local_model_config(
             &local_home,
             &base_url,
             &model,
             context_window,
             fh.enable_thinking,
-            &trusted,
+            &[],
         )
         .map_err(|e| format!("Failed writing isolated FreeHand local config: {e}"))?;
 
@@ -2483,6 +2531,26 @@ pub(crate) fn prepare_freehand_launch_with_user_home(
         freehand_home: user_home.to_path_buf(),
         use_isolated_home: false,
     })
+}
+
+fn freehand_chat_prompt(
+    db: &EvaDb,
+    cfg: &EvaConfig,
+    actor: &str,
+    thread_id: &str,
+    dot: &DotProfile,
+    mode: &str,
+    user_text: &str,
+) -> String {
+    let request = match db.handoff() {
+        Some(history) => format!("{history}\n\nCurrent request:\n{user_text}"),
+        None => user_text.to_owned(),
+    };
+    let prompt = format_prompt_for_mode(dot, mode, &request);
+    match db.memory_for_chat(cfg, actor, thread_id, user_text) {
+        Some(notes) => format!("{notes}\n\n{prompt}"),
+        None => prompt,
+    }
 }
 
 fn format_prompt_for_mode(dot: &DotProfile, mode: &str, user_text: &str) -> String {
@@ -3486,7 +3554,7 @@ fn prepare_turn_launch(
     user_home: &Path,
     ids: TurnIds<'_>,
 ) -> Result<(PreparedLaunch, Option<String>, Option<String>), String> {
-    let launch = prepare_freehand_launch_with_user_home(cfg, data_dir, ws_path, user_home)?;
+    let launch = prepare_freehand_launch_with_user_home(cfg, data_dir, user_home)?;
     let active_connection = if launch.use_isolated_home {
         None
     } else {
@@ -3494,12 +3562,13 @@ fn prepare_turn_launch(
     };
     let prev_sid = match load_freehand_session(data_dir, ids.dot_id, ids.thread_id) {
         Some(rec)
-            if session_record_matches_launch(&rec, &launch, active_connection.as_deref()) =>
+            if rec.matches_workspace(ids.thread_id, ws_path)
+                && session_record_matches_launch(&rec, &launch, active_connection.as_deref()) =>
         {
             Some(rec.session_id)
         }
         Some(_) => {
-            // Connection, provider, home, or model changed — drop stale pinned session record so
+            // Folder, connection, provider, home, or model changed — drop stale pinned session record so
             // `freehand acp` does not reuse the old session's pinned `config.json`.
             let _ = fs::remove_file(session_record_path(data_dir, ids.dot_id, ids.thread_id));
             None
@@ -3676,7 +3745,7 @@ fn run_freehand_turn_attempts(
         "Switch back in Settings or with `eva freehand switch {}`.",
         from.switch_back
     );
-    let retry_launch = prepare_freehand_launch_with_user_home(cfg, data_dir, ws_path, user_home)
+    let retry_launch = prepare_freehand_launch_with_user_home(cfg, data_dir, user_home)
         .map_err(|e| AttemptError::Failed(format!("{first_err}\n\n{e}")))?;
     let retry_active = if retry_launch.use_isolated_home {
         None
@@ -3773,16 +3842,24 @@ pub fn run_freehand_turn(
     db.turn_history(dot_id, thread_id, user_text, 0, false)?;
     let pre_turn_images = crate::artifacts_api::snapshot_artifact_images(&data_dir);
 
-    let mcp_servers = if ctx.selected.is_some() { Vec::new() } else { build_acp_mcp_servers(
-        &data_dir,
-        ctx.local_mcp_url.as_deref(),
-        ctx.api_bearer.as_deref(),
-    ) };
-    let request = match db.handoff() {
-        Some(history) => format!("{history}\n\nCurrent request:\n{user_text}"),
-        None => user_text.to_owned(),
+    let mcp_servers = if ctx.selected.is_some() {
+        Vec::new()
+    } else {
+        let cap = crate::policy::CapabilityLevel::from_str_lossy(&dot.capability);
+        let sandboxed = project.as_ref().is_some_and(|p| p.sandbox_enabled);
+        let selection = if permits_plugin_servers(cap, work_level, &mode, sandboxed) {
+            cfg.plugins_for_agent(dot_id, cap).within(db.chat_plugins())
+        } else {
+            PluginSelection::None
+        };
+        build_acp_mcp_servers(
+            &data_dir,
+            ctx.local_mcp_url.as_deref(),
+            ctx.api_bearer.as_deref(),
+            &selection,
+        )
     };
-    let effective_prompt = format_prompt_for_mode(dot, &mode, &request);
+    let effective_prompt = freehand_chat_prompt(db, cfg, actor, thread_id, dot, &mode, user_text);
 
     // Never import a default session or try another billing source for an
     // explicit profile. Only the approved text crosses this boundary.
@@ -3858,6 +3935,7 @@ pub fn run_freehand_turn(
             thread_id,
             &FreehandSessionRecord {
                 session_id: sid.clone(),
+                workspace: Some(ws_path.clone()),
                 freehand_home: launch.freehand_home.to_string_lossy().into_owned(),
                 provider: launch.provider.clone(),
                 model: launch.model.clone(),
@@ -3927,7 +4005,6 @@ pub fn run_freehand_turn(
 struct HarnessApiState {
     cfg: Arc<EvaConfig>,
     db: EvaDb,
-    local_mcp_url: String,
 }
 
 fn check_owner(cfg: &EvaConfig, headers: &HeaderMap) -> Result<String, Response> {
@@ -3954,6 +4031,22 @@ fn check_owner(cfg: &EvaConfig, headers: &HeaderMap) -> Result<String, Response>
     }
 }
 
+fn settings_with_saved_models(st: &HarnessApiState) -> HarnessSettingsResponse {
+    let mut settings = build_harness_settings(&st.cfg);
+    for agent in &mut settings.available_agents {
+        let harness = match agent.id.as_str() {
+            "harness" => "eva",
+            "omp" if agent.available => "omp",
+            _ => continue,
+        };
+        if let Some(rec) = crate::local::provider_default(&st.db, harness) {
+            agent.ready = rec.supported();
+            agent.detail = format!("Saved in Models · {}", rec.label_with_model());
+        }
+    }
+    settings
+}
+
 async fn api_get_harness_settings(
     State(st): State<HarnessApiState>,
     headers: HeaderMap,
@@ -3961,8 +4054,7 @@ async fn api_get_harness_settings(
     if let Err(resp) = check_owner(&st.cfg, &headers) {
         return resp;
     }
-    let cfg = Arc::clone(&st.cfg);
-    match tokio::task::spawn_blocking(move || build_harness_settings(&cfg)).await {
+    match tokio::task::spawn_blocking(move || settings_with_saved_models(&st)).await {
         Ok(body) => Json(body).into_response(),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3996,7 +4088,7 @@ async fn api_put_harness_settings(
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
-                    "error": "chat_engine must be \"harness\", \"freehand\", \"omp\", \"claude\", \"codex\", \"agy\", or \"classic\"."
+                    "error": "chat_engine must be \"harness\", \"freehand\", \"omp\", \"pi\", \"claude\", \"codex\", \"agy\", or \"classic\"."
                 })),
             )
                 .into_response();
@@ -4187,8 +4279,7 @@ async fn api_put_harness_settings(
         &format!("engine={} mode={}", next_engine.as_str(), next_mode),
     );
 
-    let cfg = Arc::clone(&st.cfg);
-    match tokio::task::spawn_blocking(move || build_harness_settings(&cfg)).await {
+    match tokio::task::spawn_blocking(move || settings_with_saved_models(&st)).await {
         Ok(resp) => Json(resp).into_response(),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4206,58 +4297,65 @@ async fn api_install_freehand_batteries(
         Ok(a) => a,
         Err(resp) => return resp,
     };
+    install_user_batteries(&st.cfg, Some(&st.db), &actor, "freehand_batteries_installed").await
+}
 
-    let freehand_home = default_user_freehand_home();
-    let mcp_url = st.local_mcp_url.clone();
-    let mut trusted_paths = Vec::new();
-    if let Some(repo) = st.cfg.workbench.effective_default_repo() {
-        if repo.is_dir() {
-            trusted_paths.push(repo);
-        }
+/// Both owner actions install the same FreeHand assets. Project trust is
+/// independent of installation and is only requested explicitly on the CLI.
+pub(crate) async fn install_user_batteries(
+    cfg: &EvaConfig,
+    db: Option<&EvaDb>,
+    actor: &str,
+    audit: &'static str,
+) -> Response {
+    let home = default_user_freehand_home();
+    let url = local_mcp_url_for_bind(&cfg.server.bind);
+    let result = tokio::task::spawn_blocking(move || install_batteries_at(&home, &url)).await;
+    let report = match result {
+        Ok(Ok(report)) => report,
+        Ok(Err(_)) => return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"Could not install FreeHand batteries. Check that the FreeHand folder is writable and its configuration is valid.", "code":"conflict"})),
+        ).into_response(),
+        Err(_) => return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":"FreeHand installation stopped. Try again.", "code":"internal"})),
+        ).into_response(),
+    };
+    let written_count = report.written.len();
+    let updated_count = report.updated.len();
+    let unchanged_count = report.unchanged.len();
+    let mut installed = report.written;
+    installed.extend(report.updated);
+    installed.extend(report.unchanged);
+    if let Some(db) = db {
+        db.append_audit(actor, audit, &format!("files={}", installed.len()));
     }
+    Json(json!({
+        "ok": true,
+        "installed_files": installed,
+        "written_count": written_count,
+        "updated_count": updated_count,
+        "unchanged_count": unchanged_count,
+        "config_updated": report.config_updated,
+        "trusted_paths_added": 0,
+        "mcp_configured": true,
+        "hooks_configured": true,
+    })).into_response()
+}
 
-    let res = tokio::task::spawn_blocking(move || {
-        let opts = FreehandInstallOpts {
-            update_existing: true,
-            install_hooks: true,
-            mcp: Some(FreehandMcpTransport::eva_http(&mcp_url)),
-            trusted_paths,
-            ..FreehandInstallOpts::default()
-        };
-        install_freehand_batteries(&freehand_home, &opts)
+fn install_batteries_at(home: &Path, mcp_url: &str) -> std::io::Result<eva_kits::InstallReport> {
+    // Share the connection switcher's lock so concurrent settings changes
+    // can't undo each other while merging config.json.
+    fs::create_dir_all(home)?;
+    let guard = fs::OpenOptions::new().create(true).read(true).write(true)
+        .truncate(false).open(home.join("config.lock"))?;
+    guard.try_lock()?;
+    install_freehand_batteries(home, &FreehandInstallOpts {
+        mcp: Some(FreehandMcpTransport::eva_http(mcp_url)),
+        trusted_paths: Vec::new(),
+        ..FreehandInstallOpts::default()
     })
-    .await;
-
-    match res {
-        Ok(Ok(report)) => {
-            let mut installed_files = Vec::new();
-            installed_files.extend(report.written);
-            installed_files.extend(report.updated);
-            installed_files.extend(report.unchanged);
-            st.db.append_audit(
-                &actor,
-                "freehand_batteries_installed",
-                &format!("files={}", installed_files.len()),
-            );
-            Json(json!({
-                "ok": true,
-                "installed_files": installed_files,
-                "mcp_configured": true,
-                "hooks_configured": true,
-            }))
-            .into_response()
-        }
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Installing FreeHand batteries failed: {e}") })),
-        )
-            .into_response(),
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "Installing FreeHand batteries panicked." })),
-        )
-            .into_response(),
-    }
 }
 
 /// Derive loopback MCP URL (`http://127.0.0.1:<port>/api/local/mcp`) from `[server].bind`.
@@ -4272,7 +4370,6 @@ pub fn local_mcp_url_for_bind(bind: &str) -> String {
 
 /// Mount `/api/settings/harness` and `/api/local/freehand/install-batteries`.
 pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) -> Router<S> {
-    let local_mcp_url = local_mcp_url_for_bind(&cfg.server.bind);
     Router::new()
         .route(
             "/api/settings/harness",
@@ -4282,16 +4379,68 @@ pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) 
             "/api/local/freehand/install-batteries",
             post(api_install_freehand_batteries),
         )
-        .with_state(HarnessApiState {
-            cfg,
-            db,
-            local_mcp_url,
-        })
+        .with_state(HarnessApiState { cfg, db })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installing_freehand_batteries_twice_preserves_settings_and_never_grants_project_trust() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path();
+        let url = local_mcp_url_for_bind("127.0.0.1:4310");
+        let file = home.join("config.json");
+        let already = json!({
+            "model":"demo-model",
+            "projects":{"/home/user/other":"trusted","/home/user/demo":"untrusted"},
+            "hooks":{"pre_bash":["custom-review"], "post_bash":["custom-log"]},
+            "mcp_servers":{"docs":{"command":"demo"}}
+        });
+        fs::write(&file, already.to_string()).unwrap();
+        let installed = install_batteries_at(home, &url).unwrap();
+        assert!(installed.config_updated);
+        assert_eq!(installed.written.len(), eva_kits::all_freehand_assets().len());
+        let first = fs::read(&file).unwrap();
+        let settings: Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(settings["model"], already["model"]);
+        assert_eq!(settings["projects"], already["projects"]);
+        assert_eq!(settings["hooks"]["pre_bash"][0], "custom-review");
+        assert_eq!(settings["hooks"]["pre_bash"].as_array().unwrap().len(), 2);
+        assert_eq!(settings["hooks"]["post_bash"], already["hooks"]["post_bash"]);
+        assert_eq!(settings["mcp_servers"]["docs"], already["mcp_servers"]["docs"]);
+        assert_eq!(settings["mcp_servers"]["eva"]["url"], url);
+        let repeated = install_batteries_at(home, &url).unwrap();
+        assert_eq!(repeated.unchanged, installed.written);
+        assert!(repeated.updated.is_empty() && repeated.written.is_empty() && !repeated.config_updated);
+        assert_eq!(fs::read(&file).unwrap(), first);
+        let fresh = home.join("fresh");
+        install_batteries_at(&fresh, &url).unwrap();
+        let settings: Value = serde_json::from_slice(&fs::read(fresh.join("config.json")).unwrap()).unwrap();
+        assert!(settings.get("projects").is_none());
+    }
+
+    #[test]
+    fn late_freehand_resume_pointer_cannot_restore_another_project() {
+        let home = tempfile::tempdir().unwrap();
+        let first = home.path().join("first");
+        let next = home.path().join("next");
+        let thread = "demo";
+        crate::projects::forget_chat_session(home.path(), "eva", thread);
+        let old = FreehandSessionRecord {
+            session_id: "previous".into(), workspace: Some(first.clone()), ..Default::default()
+        };
+        save_freehand_session(home.path(), "eva", thread, &old).unwrap();
+        let saved = load_freehand_session(home.path(), "eva", thread).unwrap();
+        assert!(saved.matches_workspace(thread, &first));
+        assert!(!saved.matches_workspace(thread, &next));
+        let legacy: FreehandSessionRecord = serde_json::from_str(
+            r#"{"session_id":"older","freehand_home":"demo","provider":"local"}"#,
+        ).unwrap();
+        assert!(!legacy.matches_workspace(thread, &next));
+        assert!(legacy.matches_workspace("", &first));
+    }
 
     #[test]
     fn parses_freehand_models_and_session_meta() {
@@ -4322,8 +4471,7 @@ mod tests {
     #[test]
     fn local_model_prepare_isolates_freehand_home_and_never_touches_auth_json() {
         let dir = std::env::temp_dir().join(format!("eva-fh-local-{}", uuid::Uuid::new_v4().simple()));
-        let ws = dir.join("ws");
-        fs::create_dir_all(&ws).unwrap();
+        let profile = dir.join("user-profile");
 
         let mut cfg = EvaConfig::default();
         cfg.freehand.provider = Some("openai-chat".into());
@@ -4331,7 +4479,7 @@ mod tests {
         cfg.freehand.model = Some("qwen4-35b-a3b-pi".into());
         cfg.freehand.enable_thinking = true;
 
-        let launch = prepare_freehand_launch(&cfg, &dir, &ws).expect("prepare local launch");
+        let launch = prepare_freehand_launch_with_user_home(&cfg, &dir, &profile).expect("prepare local launch");
         assert!(launch.use_isolated_home);
         assert_eq!(launch.freehand_home, dir.join("freehand-local"));
         assert!(!launch.freehand_home.join("auth.json").exists());
@@ -4342,6 +4490,14 @@ mod tests {
         .unwrap();
         assert_eq!(written["provider"], "openai-chat");
         assert_eq!(written["auth"], "none");
+        assert!(written.get("projects").is_none());
+        let mut existing = written.clone();
+        existing["projects"] = json!({"/home/user/other": "trusted"});
+        fs::write(launch.freehand_home.join("config.json"), existing.to_string()).unwrap();
+        prepare_freehand_launch_with_user_home(&cfg, &dir, &profile).unwrap();
+        assert!(!profile.exists());
+        let again: Value = serde_json::from_slice(&fs::read(launch.freehand_home.join("config.json")).unwrap()).unwrap();
+        assert_eq!(again["projects"], existing["projects"]);
         assert_eq!(written["compaction"]["enabled"], true);
         assert_eq!(
             written["request_extra"]["chat_template_kwargs"]["enable_thinking"],
@@ -4357,6 +4513,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let db = EvaDb::open(dir.join("eva.db")).unwrap();
         let mut cfg = EvaConfig::default();
+        cfg.agents.entry("scout".into()).or_default().chat_engine = Some(ChatEngine::Harness);
+        cfg.agents.entry("forge".into()).or_default().workspace = Some("demo-workspace".into());
         cfg.freehand.bin = Some(dir.join("no-such-freehand").display().to_string());
         cfg.models.tier2_windows_gpu.enabled = false;
         cfg.models.tier4_fedora_local.enabled = false;
@@ -4375,6 +4533,7 @@ mod tests {
                 .into_json()
                 .unwrap();
             assert_eq!(initial["chat_engine"], "classic");
+            assert_eq!(initial["assistant_engines"], json!({"scout": "harness"}));
             assert_eq!(initial["chat_mode"], "chat");
             assert_eq!(initial["freehand"]["install_hint"], FREEHAND_INSTALL_HINT);
 
@@ -4394,6 +4553,7 @@ mod tests {
                 .into_json()
                 .unwrap();
             assert_eq!(updated["chat_engine"], "freehand");
+            assert_eq!(updated["assistant_engines"], initial["assistant_engines"]);
             assert_eq!(updated["chat_mode"], "plan");
             assert_eq!(updated["freehand"]["provider"], "openai-chat");
             assert_eq!(updated["freehand"]["model"], "qwen4-35b-a3b-pi");
@@ -4547,6 +4707,49 @@ mod tests {
     }
 
     #[test]
+    fn freehand_plugin_servers_require_an_unrestricted_turn() {
+        use crate::policy::CapabilityLevel::*;
+        use eva_worklevel::WorkLevel::*;
+        for cap in [ReadOnly, DraftOnly, WorktreeWrite, Orchestrator] {
+            for level in [Safe, Balanced, Turbo] {
+                assert!(!permits_plugin_servers(cap, level, "plan", false));
+                assert!(!permits_plugin_servers(cap, level, "chat", true));
+                let expected = cfg!(unix) && level != Safe && matches!(cap, WorktreeWrite | Orchestrator);
+                assert_eq!(permits_plugin_servers(cap, level, "chat", false), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn freehand_prompt_only_includes_opted_in_owner_and_folder_memory() {
+        let dir = std::env::temp_dir().join(format!("eva-fh-memory-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(dir.join("data")).unwrap();
+        fs::create_dir_all(dir.join("demo")).unwrap();
+        let db = EvaDb::open(dir.join("data/eva.db")).unwrap();
+        let cfg = EvaConfig::default();
+        let dot = db.list_dots().unwrap().into_iter().find(|dot| dot.id == "eva").unwrap();
+        let folder = dir.join("demo").canonicalize().unwrap();
+        let project = match crate::projects::add_project(&db, &folder, Some("Demo")).unwrap() {
+            crate::projects::AddOutcome::Added(project) => project,
+            _ => panic!("expected new project"),
+        };
+        let scoped = db.create_thread_in_project("eva", "Demo", Some(&project.id)).unwrap();
+        let plain = db.create_thread("eva", "Other").unwrap();
+        let prompt = |actor, thread| freehand_chat_prompt(&db, &cfg, actor, thread, &dot, "chat", "Check the page");
+        assert_eq!(prompt("local-owner", &scoped.id), "Check the page");
+        let scope = db.bind_memory_scope(folder.to_str(), None, true, false).unwrap();
+        db.record_scoped_memory(&scope.id, "lesson", "Layout", "Use square corners", &[], "user").unwrap();
+        let owned = prompt("local-owner", &scoped.id);
+        assert!(owned.contains("Use square corners") && owned.ends_with("Check the page"));
+        assert_eq!(prompt("guest", &scoped.id), "Check the page");
+        assert_eq!(prompt("local-owner", &plain.id), "Check the page");
+        db.bind_memory_scope(folder.to_str(), None, false, false).unwrap();
+        assert_eq!(prompt("local-owner", &scoped.id), "Check the page");
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn build_acp_mcp_servers_wires_eva_core_http_and_custom_servers() {
         let dir = std::env::temp_dir().join(format!("eva-fh-mcp-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&dir).unwrap();
@@ -4564,13 +4767,14 @@ mod tests {
             &dir,
             Some("http://127.0.0.1:4310/api/local/mcp"),
             Some("test-bearer-xyz"),
+            &PluginSelection::All,
         );
         let eva = servers
             .iter()
             .find(|s| s["name"] == "eva-core")
             .expect("eva-core entry");
         assert_eq!(eva["type"], "http");
-        assert_eq!(eva["url"], "http://127.0.0.1:4310/api/local/mcp");
+        assert_eq!(eva["url"], "http://127.0.0.1:4310/api/local/mcp/chat");
         let auth_hdr = eva["headers"]
             .as_array()
             .unwrap()
@@ -4584,6 +4788,23 @@ mod tests {
             .find(|s| s["name"] == "eva-custom-demo-http")
             .expect("custom server entry");
         assert_eq!(custom["url"], "https://mcp.example.com/rpc");
+
+        let catalog = PluginStore::with_default_catalog(&dir, eva_plugins::MemoryVault::new()).unwrap();
+        let save = |label| catalog.save_unassigned_account("free-search", label, &Default::default(), &Default::default()).unwrap();
+        let first = save("First");
+        let second = save("Second");
+        let disabled = save("Off");
+        for id in [&first.id, &second.id] {
+            catalog.set_harness_enabled(id, eva_plugins::Harness::Freehand, true).unwrap();
+        }
+        let inspect = |selection| build_acp_mcp_servers(
+            &dir, Some("http://127.0.0.1:4310/api/local/mcp"), None, &selection,
+        ).into_iter().map(|row| row["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(inspect(PluginSelection::None), ["eva-core"]);
+        let ids = vec![first.id, disabled.id, "custom:demo-http".into()];
+        assert_eq!(inspect(PluginSelection::Accounts(ids)), [
+            "eva-core".to_string(), format!("eva-plugin-{}", first.name), "eva-custom-demo-http".to_string()
+        ]);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4617,6 +4838,9 @@ mod tests {
             home: Some(dir.clone()),
             overrides: HashMap::new(),
         };
+        let missing = build_harness_settings_with_env(&cfg, &BinEnv::default());
+        let pi = missing.available_agents.iter().find(|a| a.id == "pi").unwrap();
+        assert!(!pi.available && !pi.supports_chat);
         let built = build_harness_settings_with_env(&cfg, &bin_env);
         let ids: Vec<&str> = built.available_agents.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(
@@ -4641,7 +4865,7 @@ mod tests {
             ("claude", "claude-cli", true),
             ("codex", "codex-cli", true),
             ("agy", "agy-cli", true),
-            ("pi", "pi", false),
+            ("pi", "pi", !cfg!(windows)),
         ] {
             let a = built.available_agents.iter().find(|x| x.id == id).unwrap();
             assert_eq!(a.kind, "cli");
@@ -4693,7 +4917,7 @@ mod tests {
             assert_eq!(got["wb_options"]["workflows"].as_array().unwrap().len(), 3);
             assert!(!got["wb_options"]["profiles"].as_array().unwrap().is_empty());
 
-            for eng in ["omp", "claude", "codex", "agy", "harness", "freehand", "classic"] {
+            for eng in ["omp", "pi", "claude", "codex", "agy", "harness", "freehand", "classic"] {
                 let updated: Value = ureq::put(&format!("{base}/api/settings/harness"))
                     .send_json(json!({ "chat_engine": eng }))
                     .unwrap()
@@ -4732,10 +4956,8 @@ mod tests {
         let home = dir.join("user-home");
         let fh_home = home.join(".freehand");
         let gcloud_dir = home.join(".config").join("gcloud");
-        let ws = dir.join("ws");
         fs::create_dir_all(&fh_home).unwrap();
         fs::create_dir_all(&gcloud_dir).unwrap();
-        fs::create_dir_all(&ws).unwrap();
 
         // Non-secret config.json as created by `freehand login vertex --default`.
         fs::write(
@@ -4766,7 +4988,7 @@ mod tests {
         cfg.freehand.model = Some("google/gemini-4-neon".into());
         cfg.freehand.effort = Some("high".into());
 
-        let launch = prepare_freehand_launch_with_user_home(&cfg, &dir, &ws, &fh_home).unwrap();
+        let launch = prepare_freehand_launch_with_user_home(&cfg, &dir, &fh_home).unwrap();
         assert!(!launch.use_isolated_home, "vertex must NEVER use isolated freehand-local home");
         assert_eq!(launch.freehand_home, fh_home);
         assert!(!dir.join("freehand-local").exists());
@@ -4787,7 +5009,7 @@ mod tests {
         let mut cfg_def = EvaConfig::default();
         cfg_def.freehand.provider = Some("default".into());
         let launch_def =
-            prepare_freehand_launch_with_user_home(&cfg_def, &dir, &ws, &fh_home).unwrap();
+            prepare_freehand_launch_with_user_home(&cfg_def, &dir, &fh_home).unwrap();
         assert!(!launch_def.use_isolated_home);
         assert_eq!(cli_provider_flag(&launch_def), None);
 
@@ -5262,6 +5484,7 @@ mod tests {
         };
         let rec_vtx = FreehandSessionRecord {
             session_id: "sid-1".to_string(),
+            workspace: None,
             freehand_home: fh_home.to_string_lossy().into_owned(),
             provider: "vertex".to_string(),
             model: Some("google/gemini-4-neon".to_string()),
@@ -5270,6 +5493,7 @@ mod tests {
         assert!(!session_record_matches_launch(&rec_vtx, &launch_chatgpt, Some("chatgpt")));
         let rec_match = FreehandSessionRecord {
             session_id: "sid-2".to_string(),
+            workspace: None,
             freehand_home: fh_home.to_string_lossy().into_owned(),
             provider: "openai".to_string(),
             model: Some("gpt-6-luna".to_string()),
@@ -5554,16 +5778,14 @@ mod tests {
         let dir = scratch_dir("launch-model");
         let fh_home = dir.join(".freehand");
         let data_dir = dir.join("eva-data");
-        let ws = dir.join("ws");
         fs::create_dir_all(&fh_home).unwrap();
-        fs::create_dir_all(&ws).unwrap();
         fs::write(fh_home.join("config.json"), VERTEX_ACTIVE_CONFIG).unwrap();
 
         let launch_model = |provider: Option<&str>, model: &str| {
             let mut cfg = EvaConfig::default();
             cfg.freehand.provider = provider.map(str::to_string);
             cfg.freehand.model = Some(model.to_string());
-            prepare_freehand_launch_with_user_home(&cfg, &data_dir, &ws, &fh_home)
+            prepare_freehand_launch_with_user_home(&cfg, &data_dir, &fh_home)
                 .unwrap()
                 .model
         };
