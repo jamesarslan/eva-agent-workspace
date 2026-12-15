@@ -671,3 +671,96 @@ fn chat_starts_plugin_lazily_and_handles_yes_no_and_always_answers() {
     // Nothing left running.
     assert_no_plugin_processes_running(&scratch.pid_file());
 }
+
+#[test]
+fn plugins_only_exact_account_filters_names_and_honors_live_revocation() {
+    exercise_chat_server("--plugins-only");
+}
+
+#[test]
+fn pi_plugins_only_rejects_omp_grants_and_honors_live_revocation() {
+    exercise_chat_server("--pi-plugins-only");
+}
+
+fn exercise_chat_server(flag: &str) {
+    use eva_plugins::{MemoryVault, PluginStore};
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+
+    let scratch = ScratchDir::new("plugins-only");
+    install_fake_mcp_plugin(&scratch);
+    let store = PluginStore::with_default_catalog(scratch.eva_home(), MemoryVault::new()).unwrap();
+    let account = store
+        .save_unassigned_account("kubernetes", "Demo", &Default::default(), &Default::default())
+        .unwrap();
+    let id = account.id.as_str();
+    store.set_allowed_tools(id, &["list_pods", "delete_pod"]).unwrap();
+    let share = |names: &[String]| if flag == "--pi-plugins-only" {
+        store.set_pi_chat_tools(id, names).unwrap();
+    } else {
+        store.set_omp_chat_tools(id, names).unwrap();
+    };
+    if flag == "--pi-plugins-only" {
+        store.set_omp_chat_tools(id, &["delete_pod".into()]).unwrap();
+    } else {
+        store.set_pi_chat_tools(id, &["delete_pod".into()]).unwrap();
+    }
+    // Neither account approvals nor grants for another engine authorize this helper.
+    for query in [id, "kubernetes", "all"] {
+        assert!(!run_eva(&["mcp", "serve", flag, query], &scratch).status.success());
+    }
+    assert!(!run_eva(&["mcp", "serve", "--plugins-only", id, "--pi-plugins-only", id], &scratch).status.success());
+    assert!(!scratch.starts_file().exists());
+    for safe in [false, true] {
+        let mut names = vec!["list_pods".to_owned()];
+        let mut args = vec!["mcp", "serve", flag, id];
+        if safe {
+            names.push("delete_pod".to_owned());
+            args.push("--read-only");
+        }
+        share(&names);
+        let mut child = eva_command(&args, &scratch)
+            .current_dir(scratch.workspace())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (send, receive) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if send.send(line).is_err() { break; }
+            }
+        });
+        let mut ask = |id: u32, method: &str, params: Value| {
+            let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+            writeln!(stdin, "{frame}").unwrap();
+            let line = receive.recv_timeout(DEFAULT_CMD_TIMEOUT).expect("MCP reply");
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["id"], id);
+            reply["result"].clone()
+        };
+        let init = ask(1, "initialize", json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}));
+        assert!(init["capabilities"].get("resources").is_none());
+        assert_eq!(fs::read_to_string(scratch.starts_file()).unwrap_or_default().lines().count(), usize::from(safe));
+        let tools = ask(2, "tools/list", json!({}));
+        assert_eq!(tools["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(tools["tools"][0]["name"], "list_pods");
+        let call = |name| json!({"name":name,"arguments":{}});
+        let pods = ask(3, "tools/call", call("list_pods"));
+        assert_eq!(pods["content"][0]["text"], "pod-alpha, pod-beta");
+        for name in ["delete_pod", "read_file", "call_plugin", "LIST_PODS"] {
+            let denied = ask(4, "tools/call", call(name));
+            assert_eq!(denied["isError"], true, "{denied}");
+        }
+        share(&[]);
+        assert_eq!(ask(5, "tools/list", json!({}))["tools"], json!([]));
+        assert_eq!(ask(6, "tools/call", call("list_pods"))["isError"], true);
+        drop(stdin);
+        let output = wait_child_with_timeout(child, DEFAULT_CMD_TIMEOUT);
+        reader.join().unwrap();
+        assert!(output.status.success());
+        assert_no_plugin_processes_running(&scratch.pid_file());
+    }
+}

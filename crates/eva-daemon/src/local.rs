@@ -38,6 +38,9 @@ use uuid::Uuid;
 use crate::config::EvaConfig;
 use crate::db::{now_iso, EvaDb};
 
+mod offline;
+mod plugin_sharing;
+
 /// One tool advertised by a plugin account, together with whether the user has allowed it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginToolItem {
@@ -145,6 +148,10 @@ pub struct UpdatePluginAccountInput {
     pub enabled_projects: Option<Vec<String>>,
     #[serde(default)]
     pub allowed_tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub omp_chat_tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub pi_chat_tools: Option<Vec<String>>,
 }
 
 /// Response body for `POST /api/local/plugins/accounts/{account}/test`.
@@ -160,6 +167,7 @@ pub struct PluginAccountTestReport {
 fn map_plugin_err(e: eva_plugins::Error) -> eva_local::LocalError {
     match e.kind() {
         eva_plugins::ErrorKind::NoAccount => eva_local::LocalError::NotFound(e.to_string()),
+        eva_plugins::ErrorKind::Conflict => eva_local::LocalError::Conflict(e.to_string()),
         eva_plugins::ErrorKind::NoService
         | eva_plugins::ErrorKind::BadAgent
         | eva_plugins::ErrorKind::Validation => eva_local::LocalError::BadRequest(e.to_string()),
@@ -331,13 +339,11 @@ pub fn create_plugin_account_in_dir(
 ) -> Result<eva_local::LocalPluginAccount, eva_local::LocalError> {
     let store = eva_plugins::PluginStore::open_default(data_dir).map_err(map_plugin_err)?;
     let created = store
-        .save_account(
+        .save_unassigned_account(
             input.service.trim(),
             input.label.trim(),
             &input.fields,
             &input.secrets,
-            None,
-            &[],
         )
         .map_err(map_plugin_err)?;
 
@@ -347,9 +353,7 @@ pub fn create_plugin_account_in_dir(
             .map_err(map_plugin_err)?;
     }
 
-    let harnesses = input
-        .enabled_harnesses
-        .unwrap_or_else(|| vec!["eva".to_string(), "freehand".to_string()]);
+    let harnesses = input.enabled_harnesses.unwrap_or_default();
     apply_harnesses(&store, &created.id, &harnesses)?;
 
     if input.allow_read_only_tools == Some(true) {
@@ -442,6 +446,12 @@ pub fn update_plugin_account_in_dir(
         store
             .set_allowed_tools(&existing.id, &refs)
             .map_err(map_plugin_err)?;
+    }
+    if let Some(names) = input.omp_chat_tools {
+        store.set_omp_chat_tools(&existing.id, &names).map_err(map_plugin_err)?;
+    }
+    if let Some(names) = input.pi_chat_tools {
+        store.set_pi_chat_tools(&existing.id, &names).map_err(map_plugin_err)?;
     }
 
     let report = eva_local::plugins_with_vault(data_dir, eva_plugins::ChainedVault::for_dir(data_dir))?;
@@ -542,6 +552,16 @@ pub trait LocalProvider: Send + Sync + 'static {
         account_id: &str,
         allowed: Vec<String>,
     ) -> Result<PluginToolsReport, eva_local::LocalError>;
+    fn set_plugin_sharing(
+        &self,
+        _account_id: &str,
+        _expected: eva_plugins::ToolSharing,
+        _next: eva_plugins::ToolSharing,
+    ) -> Result<eva_local::LocalPluginAccount, eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest(
+            "This provider does not support saving plugin permissions together.".into(),
+        ))
+    }
     fn create_plugin_account(
         &self,
         _input: CreatePluginAccountInput,
@@ -930,6 +950,18 @@ impl LocalProvider for RealLocalProvider {
     ) -> Result<PluginToolsReport, eva_local::LocalError> {
         let store = eva_plugins::PluginStore::open_default(&self.data_dir).map_err(map_plugin_err)?;
         let res = set_plugin_allowed_tools_with_store(&store, account_id, &allowed, &eva_plugins::PathLookup);
+        self.cache.invalidate_plugins();
+        eva_local::invalidate_plugins_cache();
+        res
+    }
+
+    fn set_plugin_sharing(
+        &self,
+        account_id: &str,
+        expected: eva_plugins::ToolSharing,
+        next: eva_plugins::ToolSharing,
+    ) -> Result<eva_local::LocalPluginAccount, eva_local::LocalError> {
+        let res = plugin_sharing::save_in_dir(&self.data_dir, account_id, expected, next);
         self.cache.invalidate_plugins();
         eva_local::invalidate_plugins_cache();
         res
@@ -1522,6 +1554,42 @@ async fn api_machine_check(
     }
 }
 
+// Keep eligibility distinct from connectivity. This computes policy only,
+// using the same capability and per-agent settings as a Native chat turn.
+fn plugin_agent_access(
+    cfg: &EvaConfig,
+    report: &eva_local::PluginsReport,
+    agents: Vec<crate::db::DotProfile>,
+    level: eva_worklevel::WorkLevel,
+) -> Vec<eva_local::PluginAgentAccess> {
+    agents.into_iter().map(|agent| {
+        let cap = crate::policy::CapabilityLevel::from_str_lossy(&agent.capability);
+        let policy = cfg.plugins_for_agent(&agent.id, cap);
+        let policy_accounts = report.plugins.iter()
+            .filter(|plugin| plugin.transport != "none")
+            .flat_map(|plugin| &plugin.accounts)
+            .filter(|account| match &policy {
+                crate::config::PluginSelection::All => true,
+                crate::config::PluginSelection::Accounts(ids) => ids.contains(&account.id),
+                crate::config::PluginSelection::None => false,
+            })
+            .map(|account| account.id.clone())
+            .collect();
+        let read_only = matches!(cap, crate::policy::CapabilityLevel::ReadOnly | crate::policy::CapabilityLevel::DraftOnly)
+            || level == eva_worklevel::WorkLevel::Safe;
+        eva_local::PluginAgentAccess {
+            engine: cfg.chat_engine_for(&agent.id).as_str().to_string(),
+            id: agent.id,
+            name: agent.name,
+            enabled: agent.enabled,
+            omp_read_only: read_only,
+            pi_read_only: read_only,
+            freehand_server_access: crate::freehand_chat::permits_plugin_servers(cap, level, "chat", false),
+            policy_accounts,
+        }
+    }).collect()
+}
+
 async fn api_plugins(
     State(s): State<LocalState>,
     headers: HeaderMap,
@@ -1532,7 +1600,17 @@ async fn api_plugins(
     }
     let fresh = q.is_fresh();
     let provider = Arc::clone(&s.provider);
-    match tokio::task::spawn_blocking(move || provider.plugins(fresh)).await {
+    let db = s.db.clone();
+    let cfg = Arc::clone(&s.cfg);
+    match tokio::task::spawn_blocking(move || {
+        let mut report = provider.plugins(fresh)?;
+        if let Some(db) = db {
+            if let Ok(agents) = db.list_dots() {
+                report.agents = plugin_agent_access(&cfg, &report, agents, eva_worklevel::current_level(&db.data_dir()));
+            }
+        }
+        Ok(report)
+    }).await {
         Ok(Ok(mut report)) => {
             let policy = s
                 .cfg
@@ -1991,7 +2069,9 @@ fn default_local_machine() -> String {
 const HARNESS_DEFAULTS_KEY: &str = "harness.defaults";
 const MODEL_ROUTER_PROVIDERS_KEY: &str = "model_router.providers";
 const MODEL_ROUTER_DEFAULT_PROVIDER_KEY: &str = "model_router.default_provider";
-const ALL_HARNESSES: &[&str] = &["eva", "omp", "freehand", "codex", "claude", "agy", "pi"];
+mod shared;
+pub(crate) use shared::{clear_provider_defaults, default_harnesses, native_lanes, provider_default, shareable_providers};
+use shared::{provider_vault, set_provider_default, SHARED_HARNESSES};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct SharedProviderRecord {
@@ -2003,6 +2083,8 @@ pub(crate) struct SharedProviderRecord {
     #[serde(default)]
     pub reasoning_effort: String,
     pub vault_slot: String,
+    #[serde(default)]
+    pub keyless: bool,
     #[serde(default = "default_true_flag")]
     pub enabled: bool,
     #[serde(default)]
@@ -2016,7 +2098,10 @@ struct AddSharedProviderInput {
     provider: String,
     #[serde(default)]
     base_url: String,
+    #[serde(default)]
     api_key: String,
+    #[serde(default)]
+    keyless: bool,
     model: String,
     #[serde(default)]
     reasoning_effort: String,
@@ -2102,7 +2187,7 @@ pub(crate) fn read_default_provider_id(db: &EvaDb) -> Option<String> {
     raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-fn write_default_provider_id(
+pub(crate) fn write_default_provider_id(
     db: &EvaDb,
     id: Option<&str>,
     actor: &str,
@@ -2120,27 +2205,18 @@ fn write_default_provider_id(
             .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
         }
         None => {
-            let _ = conn.execute(
+            conn.execute(
                 "DELETE FROM settings WHERE key = ?1",
                 [MODEL_ROUTER_DEFAULT_PROVIDER_KEY],
-            );
+            )
+            .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
         }
     }
     Ok(())
 }
 
-pub(crate) fn active_shared_provider(db: &EvaDb) -> Option<SharedProviderRecord> {
-    let providers = list_shared_providers(db);
-    let def_id = read_default_provider_id(db)?;
-    providers
-        .into_iter()
-        .find(|p| p.enabled && p.id == def_id)
-}
-
 pub(crate) fn resolve_shared_provider_key(db: &EvaDb, vault_slot: &str) -> Option<String> {
-    use eva_plugins::Vault;
-    let vault = eva_plugins::ChainedVault::for_dir(db.data_dir());
-    vault
+    provider_vault(db, vault_slot.starts_with("model-connection:"))
         .get(eva_plugins::VAULT_SERVICE, vault_slot)
         .ok()
         .flatten()
@@ -2152,14 +2228,21 @@ pub(crate) fn shared_provider_to_lane(
     db: &EvaDb,
     rec: &SharedProviderRecord,
 ) -> Option<eva_router::Lane> {
-    let key = resolve_shared_provider_key(db, &rec.vault_slot)?;
+    if !rec.supported() {
+        return None;
+    }
+    let key = if rec.keyless {
+        String::new()
+    } else {
+        resolve_shared_provider_key(db, &rec.vault_slot)?
+    };
     let effort = rec.reasoning_effort.trim();
     Some(eva_router::Lane {
         id: rec.id.clone(),
         label: rec.label.clone(),
         enabled: rec.enabled,
         kind: eva_router::LaneKind::OpenAi {
-            base_url: rec.base_url.clone(),
+            base_url: rec.api_base(),
             model: rec.model.clone(),
             api_key: key,
         },
@@ -2176,58 +2259,6 @@ pub(crate) fn shared_provider_to_lane(
         },
         read_only: false,
     })
-}
-
-pub(crate) fn shared_provider_lanes(db: &EvaDb) -> Vec<eva_router::Lane> {
-    let def_id = read_default_provider_id(db);
-    let mut recs = list_shared_providers(db);
-    if let Some(ref did) = def_id {
-        recs.sort_by_key(|r| if &r.id == did { 0 } else { 1 });
-    }
-    recs.iter()
-        .filter(|r| r.enabled)
-        .filter_map(|r| shared_provider_to_lane(db, r))
-        .collect()
-}
-
-fn sync_shared_provider_to_eva_toml(data_dir: &Path, rec: &SharedProviderRecord) {
-    let toml_path = data_dir.join("eva.toml");
-    let raw = match std::fs::read_to_string(&toml_path) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let Ok(mut doc) = toml::from_str::<toml::Value>(&raw) else {
-        return;
-    };
-    let Some(root) = doc.as_table_mut() else {
-        return;
-    };
-    let lanes = root
-        .entry("lanes".to_string())
-        .or_insert_with(|| toml::Value::Array(Vec::new()));
-    let Some(arr) = lanes.as_array_mut() else {
-        return;
-    };
-    arr.retain(|item| item.get("id").and_then(|v| v.as_str()) != Some(rec.id.as_str()));
-    let mut tbl = toml::map::Map::new();
-    tbl.insert("id".into(), toml::Value::String(rec.id.clone()));
-    tbl.insert("label".into(), toml::Value::String(rec.label.clone()));
-    tbl.insert("kind".into(), toml::Value::String("openai".into()));
-    tbl.insert("base_url".into(), toml::Value::String(rec.base_url.clone()));
-    tbl.insert("model".into(), toml::Value::String(rec.model.clone()));
-    tbl.insert("api_key_vault".into(), toml::Value::String(rec.vault_slot.clone()));
-    tbl.insert("enabled".into(), toml::Value::Boolean(rec.enabled));
-    let effort = rec.reasoning_effort.trim();
-    if !effort.is_empty() && !effort.eq_ignore_ascii_case("auto") {
-        tbl.insert("thinking_level".into(), toml::Value::String(effort.to_string()));
-    }
-    arr.insert(0, toml::Value::Table(tbl));
-    if let Ok(formatted) = toml::to_string_pretty(&doc) {
-        let tmp = data_dir.join(format!(".eva.toml.tmp.{}", Uuid::new_v4().simple()));
-        if std::fs::write(&tmp, formatted).is_ok() {
-            let _ = std::fs::rename(&tmp, &toml_path);
-        }
-    }
 }
 
 fn sanitize_provider_slug(raw: &str) -> String {
@@ -2545,15 +2576,10 @@ async fn api_model_router(
             .cloned();
         let active_shared = default_shared_id
             .as_deref()
-            .and_then(|did| shared_providers.iter().find(|p| p.enabled && p.id == did))
-            .cloned()
-            .or_else(|| {
-                if preferred_vendor.is_none() {
-                    shared_providers.iter().find(|p| p.enabled).cloned()
-                } else {
-                    None
-                }
-            });
+            .and_then(|did| shared_providers.iter().find(|p| p.enabled && p.id == did));
+        let active_api = default_shared_id
+            .as_deref()
+            .and_then(|did| api_connections.iter().find(|p| p["id"] == did));
         let active_lane = lanes_report
             .lanes
             .iter()
@@ -2591,22 +2617,24 @@ async fn api_model_router(
                 "label": sp.label,
                 "provider": if sp.provider == "openrouter" { "OpenRouter" } else { "OpenAI-compatible" },
                 "provider_id": sp.provider,
+                "keyless": sp.keyless,
                 "model": preset_id,
                 "raw_model": sp.model,
                 "reasoning_effort": sp.reasoning_effort,
                 "preset_id": preset_id,
                 "host": sp.base_url,
                 "detail": if effort_note.is_empty() {
-                    "Shared across all coding agents.".to_string()
+                    "Eva Native, OMP and FreeHand when supported.".to_string()
                 } else {
-                    format!("Shared across all coding agents · {effort_note}")
+                    format!("Eva Native, OMP and FreeHand when supported · {effort_note}")
                 },
-                "ready": sp.enabled,
+                "ready": sp.supported(),
+                "connection_id": sp.connection_id(),
                 "active": is_default,
                 "is_default": is_default,
-                "can_set_default": true,
+                "can_set_default": sp.supported(),
                 "can_reorder": false,
-                "compatible_harnesses": ALL_HARNESSES,
+                "compatible_harnesses": SHARED_HARNESSES,
             }));
         }
         for vp in &vendor_profiles {
@@ -2641,7 +2669,7 @@ async fn api_model_router(
                 .and_then(Value::as_str)
                 .is_some_and(|f| f == lane.id);
             let is_default = preferred_vendor.is_none()
-                && active_shared.is_none()
+                && active_shared.is_none() && active_api.is_none()
                 && active_lane.as_ref().is_some_and(|a| a.id == lane.id);
             routes.push(json!({
                 "id": lane.id,
@@ -2659,23 +2687,25 @@ async fn api_model_router(
                 "is_first": is_first,
                 "can_set_default": true,
                 "can_reorder": true,
-                "compatible_harnesses": ALL_HARNESSES,
+                "compatible_harnesses": ["eva"],
             }));
         }
         for conn in &api_connections {
+            let is_default = preferred_vendor.is_none() && active_api == Some(conn);
             routes.push(json!({
                 "id": conn.get("id").and_then(Value::as_str).unwrap_or(""),
                 "kind": "api_connection",
                 "label": conn.get("label").and_then(Value::as_str).unwrap_or("API connection"),
                 "provider": "OpenRouter",
                 "model": "openrouter/free",
-                "detail": "Available in Work and Chat drafts.",
+                "connection_id": conn["id"],
+                "detail": "Eva Native, OMP and FreeHand when supported.",
                 "ready": true,
-                "active": false,
-                "is_default": false,
-                "can_set_default": false,
+                "active": is_default,
+                "is_default": is_default,
+                "can_set_default": true,
                 "can_reorder": false,
-                "compatible_harnesses": ["eva", "omp", "freehand"],
+                "compatible_harnesses": SHARED_HARNESSES,
             }));
         }
 
@@ -2698,6 +2728,11 @@ async fn api_model_router(
                 "raw_model": sp.model,
                 "reasoning_effort": sp.reasoning_effort,
                 "shared": true,
+            })
+        } else if let Some(conn) = active_api {
+            json!({
+                "kind": "api_connection", "id": conn["id"], "label": conn["label"],
+                "provider": conn["provider"], "model": conn["model"], "shared": true
             })
         } else if let Some(lane) = &active_lane {
             json!({
@@ -2777,30 +2812,29 @@ async fn api_model_router_default(
             .map_err(|e| eva_local::LocalError::BadRequest(e.message()))?;
             if input.clear_vendor_preferred {
                 let _ = crate::agent_profiles::set_preferred_profile(&db, None);
-                let _ = write_default_provider_id(&db, None, &actor);
+                clear_provider_defaults(&db, None, &actor)?;
             }
             Ok(json!({ "ok": true, "kind": "lane", "id": input.id, "order": order }))
         }
-        "shared_provider" => {
-            let found = list_shared_providers(&db)
+        "shared_provider" | "api_connection" => {
+            let found = shareable_providers(&db)
                 .into_iter()
-                .find(|p| p.id == input.id)
+                .find(|p| p.id == input.id && (input.kind == "api_connection") == (p.connection_id() == p.id))
                 .ok_or_else(|| {
                     eva_local::LocalError::NotFound("Shared provider not found.".into())
                 })?;
-            write_default_provider_id(&db, Some(&found.id), &actor)?;
-            let _ = crate::agent_profiles::set_preferred_profile(&db, None);
+            set_provider_default(&db, &found, &actor, true)?;
             db.append_audit(
                 &actor,
                 "model_router_default_shared_provider",
                 &format!("id={}", found.id),
             );
-            Ok(json!({ "ok": true, "kind": "shared_provider", "id": found.id }))
+            Ok(json!({ "ok": true, "kind": input.kind, "id": found.id }))
         }
         "vendor_profile" => {
             crate::agent_profiles::set_preferred_profile(&db, Some(&input.id))
                 .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
-            let _ = write_default_provider_id(&db, None, &actor);
+            clear_provider_defaults(&db, None, &actor)?;
             db.append_audit(&actor, "model_router_default_vendor", &format!("id={}", input.id));
             Ok(json!({ "ok": true, "kind": "vendor_profile", "id": input.id }))
         }
@@ -2873,22 +2907,25 @@ async fn api_model_router_provider_add(
     } else {
         input.base_url.trim().trim_end_matches('/').to_string()
     };
-    if label.is_empty() || model.is_empty() || api_key.is_empty() {
+    if input.keyless && (provider != "openai_compat" || !api_key.is_empty()) {
+        return err(StatusCode::BAD_REQUEST, "bad_request", "Only a server on this computer can be saved without a key. Leave its key field empty.");
+    }
+    if label.is_empty() || model.is_empty() || (!input.keyless && api_key.is_empty()) {
         return err(
             StatusCode::BAD_REQUEST,
             "bad_request",
             "Label, model, and API key are required.",
         );
     }
-    if label.contains(&api_key) {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "Do not put the API key in the provider label.",
-        );
+    if crate::model_connections::account_name(&label).is_err()
+        || !api_key.bytes().all(|b| b.is_ascii_graphic())
+        || (!api_key.is_empty() && [&label, &model, &base_url, &input.reasoning_effort].iter().any(|v| v.contains(&api_key)))
+    {
+        return err(StatusCode::BAD_REQUEST, "bad_request", "Choose a short display name and enter the key only in the API key field.");
     }
-    let id = sanitize_provider_slug(&label);
-    let vault_slot = format!("lane:{id}");
+    // A replacement with the same label must never inherit an old session.
+    let id = format!("{}-{}", sanitize_provider_slug(&label), Uuid::new_v4().simple());
+    let vault_slot = if input.keyless { String::new() } else { format!("lane:{id}") };
     let rec = SharedProviderRecord {
         id: id.clone(),
         label: label.clone(),
@@ -2897,47 +2934,38 @@ async fn api_model_router_provider_add(
         model: model.clone(),
         reasoning_effort: input.reasoning_effort.trim().to_ascii_lowercase(),
         vault_slot: vault_slot.clone(),
+        keyless: input.keyless,
         enabled: true,
         created_at: now_iso(),
     };
+    if !rec.supported() {
+        return err(StatusCode::BAD_REQUEST, "bad_request", "Check the model ID, reasoning effort and URL. Use HTTPS or a local server on this computer.");
+    }
     let set_default = input.set_default;
-    let apply_to_all = input.apply_to_all_agents;
+    let apply_to_all = set_default && input.apply_to_all_agents;
 
     match tokio::task::spawn_blocking(move || {
-        use eva_plugins::Vault;
-        let vault = eva_plugins::ChainedVault::for_dir(db.data_dir());
-        vault
-            .put(eva_plugins::VAULT_SERVICE, &vault_slot, &api_key)
-            .map_err(|e| eva_local::LocalError::Conflict(format!("Vault error: {e:?}")))?;
-
+        let vault = (!rec.keyless).then(|| provider_vault(&db, false));
         let mut providers = list_shared_providers(&db);
-        providers.retain(|p| p.id != rec.id);
+        if providers.iter().any(|p| p.label.to_lowercase() == label.to_lowercase()) {
+            return Err(eva_local::LocalError::Conflict("Choose a different name for this connection.".into()));
+        }
+        if let Some(vault) = &vault {
+            vault.put(eva_plugins::VAULT_SERVICE, &vault_slot, &api_key)
+                .map_err(|_| eva_local::LocalError::Conflict("Could not save this key to the vault.".into()))?;
+        }
+
         providers.insert(0, rec.clone());
-        write_shared_providers(&db, &providers, &actor)?;
-
-        if set_default {
-            write_default_provider_id(&db, Some(&rec.id), &actor)?;
-            let _ = crate::agent_profiles::set_preferred_profile(&db, None);
-        }
-
-        let preset_id = shared_provider_preset_id(&rec);
-        if apply_to_all {
-            let mut map = read_harness_defaults_map(&db)?;
-            let local_map = map.entry("local".to_string()).or_default();
-            for harness in ALL_HARNESSES {
-                local_map.insert(
-                    (*harness).to_string(),
-                    HarnessDefaultEntry {
-                        default_model: preset_id.clone(),
-                        default_preset: preset_id.clone(),
-                        default_account_id: String::new(),
-                    },
-                );
+        if let Err(e) = write_shared_providers(&db, &providers, &actor) {
+            if let Some(vault) = &vault {
+                let _ = vault.delete(eva_plugins::VAULT_SERVICE, &vault_slot);
             }
-            write_harness_defaults_map(&db, &map, &actor)?;
+            return Err(e);
         }
-
-        sync_shared_provider_to_eva_toml(&db.data_dir(), &rec);
+        if set_default {
+            set_provider_default(&db, &rec, &actor, apply_to_all)?;
+        }
+        let preset_id = shared_provider_preset_id(&rec);
         db.append_audit(
             &actor,
             "model_router_provider_added",
@@ -2953,9 +2981,11 @@ async fn api_model_router_provider_add(
             "model": rec.model,
             "reasoning_effort": rec.reasoning_effort,
             "preset_id": preset_id,
-            "has_key": true,
+            "has_key": !rec.keyless,
+            "keyless": rec.keyless,
             "set_default": set_default,
-            "applied_to_all_agents": apply_to_all,
+            "applied_to_all_agents": false,
+            "applied_to_harnesses": if apply_to_all { SHARED_HARNESSES } else { &[] },
         }))
     })
     .await
@@ -2988,7 +3018,6 @@ async fn api_model_router_provider_delete(
     };
     let target = id.trim().to_string();
     match tokio::task::spawn_blocking(move || {
-        use eva_plugins::Vault;
         let mut providers = list_shared_providers(&db);
         let Some(pos) = providers.iter().position(|p| p.id == target) else {
             return Err(eva_local::LocalError::NotFound(
@@ -2996,12 +3025,20 @@ async fn api_model_router_provider_delete(
             ));
         };
         let removed = providers.remove(pos);
-        write_shared_providers(&db, &providers, &actor)?;
-        if read_default_provider_id(&db).as_deref() == Some(removed.id.as_str()) {
-            let _ = write_default_provider_id(&db, None, &actor);
+        if !removed.keyless && removed.stored_slot_valid() {
+            let vault = provider_vault(&db, false);
+            match vault.delete(eva_plugins::VAULT_SERVICE, &removed.vault_slot) {
+                Ok(()) | Err(eva_plugins::VaultError::NotFound) => {
+                    // Older versions also copied this provider to eva.toml.
+                    s.cfg.forget_lane_vault_slot(&removed.vault_slot);
+                }
+                Err(_) => return Err(eva_local::LocalError::Conflict(
+                    "Unlock the vault and try removing the connection again.".into(),
+                )),
+            }
         }
-        let vault = eva_plugins::ChainedVault::for_dir(db.data_dir());
-        let _ = vault.delete(eva_plugins::VAULT_SERVICE, &removed.vault_slot);
+        write_shared_providers(&db, &providers, &actor)?;
+        clear_provider_defaults(&db, Some(&removed), &actor)?;
         db.append_audit(&actor, "model_router_provider_removed", &format!("id={}", removed.id));
         Ok::<_, eva_local::LocalError>(json!({ "ok": true, "deleted": removed.id }))
     })
@@ -3104,13 +3141,26 @@ async fn api_harness_defaults_put(
     } else {
         input.machine.trim().to_string()
     };
-    let harness = input.harness.trim().to_ascii_lowercase();
-    let entry = HarnessDefaultEntry {
+    let mut harness = input.harness.trim().to_ascii_lowercase();
+    if harness == "harness" {
+        harness = "eva".into();
+    }
+    let mut entry = HarnessDefaultEntry {
         default_model: input.default_model.trim().to_string(),
         default_preset: input.default_preset.trim().to_string(),
         default_account_id: input.default_account_id.trim().to_string(),
     };
     match tokio::task::spawn_blocking(move || {
+        let id = &entry.default_account_id;
+        if id.starts_with("shared:") || id.starts_with("mc_") {
+            if machine != "local" || !SHARED_HARNESSES.contains(&harness.as_str()) {
+                return Err(eva_local::LocalError::BadRequest("Choose a compatible agent on this computer.".into()));
+            }
+            let rec = shareable_providers(&db).into_iter()
+                .find(|p| p.connection_id() == *id && p.supported())
+                .ok_or_else(|| eva_local::LocalError::BadRequest("Choose a saved connection in Models.".into()))?;
+            entry = rec.defaults_for(&harness);
+        }
         let mut map = read_harness_defaults_map(&db)?;
         let per_machine = map.entry(machine.clone()).or_default();
         if entry.default_model.is_empty()
@@ -3242,6 +3292,10 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
     let factories_cfg = Arc::clone(&cfg);
     Router::new()
         .route("/api/local/doctor", get(api_doctor))
+        .route(
+            "/api/local/offline-checks",
+            post(offline::run).layer(axum::extract::DefaultBodyLimit::max(64)),
+        )
         .route("/api/local/hardware", get(api_hardware))
         .route("/api/local/servers", get(api_servers))
         .route("/api/local/models", get(api_models))
@@ -3289,6 +3343,7 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
             "/api/local/plugins/{account}/tools",
             get(api_plugin_tools).post(api_plugin_tools_set),
         )
+        .route("/api/local/plugins/{account}/sharing", post(plugin_sharing::save))
         .route("/api/local/kits", get(api_kits))
         .route("/api/local/kits/suggest", get(api_kits_suggest))
         .route("/api/local/sessions/carry", post(api_sessions_carry))
@@ -3752,6 +3807,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn offline_checks_are_owner_only_fixed_and_exclusive() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join("owner");
+        let (db, _) = EvaDb::open_daemon(&data).unwrap();
+        let before = std::fs::read(data.join("eva.db")).unwrap();
+        let mut cfg = EvaConfig::default();
+        cfg.server.cf_access_allowed_emails = vec!["owner@example.com".into()];
+        let app: Router = routes_with_provider_and_db(Arc::new(cfg), Arc::new(FakeProvider::new()), Some(db));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/local/offline-checks", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = tokio::task::spawn_blocking(move || {
+            let post = |suffix: &str, body: &str, owner: bool| {
+                let mut req = ureq::post(&format!("{url}{suffix}")).set("Content-Type", "application/json");
+                if owner {
+                    req = req.set("cf-access-authenticated-user-email", "owner@example.com");
+                }
+                let response = match req.send_string(body) {
+                    Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+                    Err(e) => panic!("{e}"),
+                };
+                (response.status(), response.into_json::<Value>().unwrap())
+            };
+            let slot = offline::SLOT.try_acquire().unwrap();
+            assert_eq!(post("", "{}", false).0, 403);
+            for (query, body) in [("", r#"{"folder":"example"}"#), ("?task=example", "{}"), ("", "[]"), ("", "{")] {
+                let (status, error) = post(query, body, true);
+                assert_eq!(status, 400);
+                assert!(!error.to_string().contains("example"));
+            }
+            assert_eq!(post("", "{}", true).0, 409);
+            drop(slot);
+            post("", "{}", true)
+        }).await.unwrap();
+        server.abort();
+        let (status, report) = result;
+        assert_eq!(status, 200);
+        assert!(chrono::DateTime::parse_from_rfc3339(report["checked_at"].as_str().unwrap()).is_ok());
+        assert!(report["elapsed_ms"].is_u64());
+        assert_eq!(report, json!({
+            "offline": true, "checked_at": report["checked_at"], "elapsed_ms": report["elapsed_ms"],
+            "checks": [
+                {"id":"edit_timeout", "passed":true},
+                {"id":"deferred_write", "passed":true},
+                {"id":"folder_memory", "passed":true}
+            ]
+        }));
+        assert_eq!(std::fs::read(data.join("eva.db")).unwrap(), before);
+    }
+
+    #[tokio::test]
     async fn local_routes_return_canonical_json_and_honor_fresh_and_cf_access() {
         let mut cfg = EvaConfig::default();
         cfg.server.cf_access_allowed_emails = vec!["owner@example.com".to_string()];
@@ -3874,6 +3980,33 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn plugin_agent_access_reports_only_allowed_accounts_and_read_only_limits() {
+        let temp = TempDir::new("plugin-access");
+        let db = crate::db::EvaDb::open(temp.path().join("eva.db")).unwrap();
+        let store = eva_plugins::PluginStore::with_default_catalog(temp.path(), eva_plugins::MemoryVault::new()).unwrap();
+        let add = |name| store.save_unassigned_account("playwright", name, &Default::default(), &Default::default()).unwrap().id;
+        let first = add("First");
+        let second = add("Second");
+        let mut cfg = EvaConfig::default();
+        cfg.agents.insert("eva".into(), crate::config::AgentConfig {
+            chat_engine: Some(crate::config::ChatEngine::Omp),
+            plugins: Some(vec![first.clone()]),
+            ..Default::default()
+        });
+        let report = eva_local::plugins_with_vault(temp.path(), eva_plugins::MemoryVault::new()).unwrap();
+        for level in [eva_worklevel::WorkLevel::Safe, eva_worklevel::WorkLevel::Balanced] {
+            let rows = plugin_agent_access(&cfg, &report, db.list_dots().unwrap(), level);
+            let main = rows.iter().find(|row| row.id == "eva").unwrap();
+            assert_eq!(main.engine, "omp");
+            assert_eq!(main.policy_accounts.as_slice(), [first.clone()]);
+            assert!(!main.policy_accounts.contains(&second));
+            assert_eq!(main.omp_read_only, level == eva_worklevel::WorkLevel::Safe);
+            assert_eq!(main.pi_read_only, level == eva_worklevel::WorkLevel::Safe);
+            assert_eq!(main.freehand_server_access, cfg!(unix) && level != eva_worklevel::WorkLevel::Safe);
         }
     }
 

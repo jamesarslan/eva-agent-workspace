@@ -539,6 +539,7 @@ impl EvaDb {
     ) -> Result<ChatThread, String> {
         let conn = self.conn()?;
         let now = now_iso();
+        let title = self.secrets_vault.scrub_output(title);
         let t = ChatThread {
             id: Uuid::new_v4().to_string(),
             dot_id: dot_id.into(),
@@ -603,7 +604,8 @@ impl EvaDb {
             return;
         }
         if let Ok(conn) = self.conn() {
-            let clean: String = first_msg.trim().lines().next().unwrap_or("Chat").chars().take(48).collect();
+            let safe = self.secrets_vault.scrub_output(first_msg);
+            let clean: String = safe.trim().lines().next().unwrap_or("Chat").chars().take(48).collect();
             let _ = conn.execute(
                 "UPDATE threads SET title = CASE WHEN title = 'New Chat' THEN ?1 ELSE title END, updated_at = ?2 WHERE id = ?3",
                 params![clean, now_iso(), thread_id],
@@ -616,6 +618,7 @@ impl EvaDb {
             return Ok(());
         }
         let conn = self.conn()?;
+        let title = self.secrets_vault.scrub_output(title);
         let clean: String = if title.trim().is_empty() {
             "Routine".into()
         } else {
@@ -687,6 +690,14 @@ impl EvaDb {
         self.claim_turn(dot, thread, id, text, latest_message_id, crate::config::ChatEngine::Harness, None)
     }
 
+    pub(crate) fn chat_bridge(&self) -> Option<&crate::model_connections::Bridge> {
+        self.turn.as_ref().and_then(|turn| turn.history.api.as_deref())
+    }
+
+    pub(crate) fn chat_agent_default(&self) -> bool {
+        self.turn.as_ref().is_some_and(|turn| turn.history.agent_default)
+    }
+
     pub(crate) fn handoff(&self) -> Option<&str> {
         self.turn.as_ref().and_then(|turn| turn.history.block.as_deref())
     }
@@ -703,6 +714,8 @@ impl EvaDb {
         if self.get_dot(dot)?.is_none() {
             return Err(format!("Dot `{dot}` not found"));
         }
+        let safe_text = self.secrets_vault.scrub_output(text);
+        let text = safe_text.as_str();
         // Verify and claim the reviewed position in one SQLite write. Two tabs
         // reviewing the same history cannot both start work from it.
         let mut connection = self.conn()?;
@@ -808,8 +821,18 @@ impl EvaDb {
     ) -> Result<ChatMessage, String> {
         let conn = self.conn()?;
         let now = now_iso();
-        let notices_json = serde_json::to_string(notices).unwrap_or_else(|_| "[]".to_string());
-        let tools_json = serde_json::to_string(tools_used).unwrap_or_else(|_| "[]".to_string());
+        // Protect both the durable record and the message returned to the UI.
+        let content = self.secrets_vault.scrub_output(content);
+        let mut notices = notices.to_vec();
+        for notice in &mut notices {
+            notice.text = self.secrets_vault.scrub_output(&notice.text);
+        }
+        let mut tools_used = tools_used.to_vec();
+        for tool in &mut tools_used {
+            tool.summary = self.secrets_vault.scrub_output(&tool.summary);
+        }
+        let notices_json = serde_json::to_string(&notices).unwrap_or_else(|_| "[]".to_string());
+        let tools_json = serde_json::to_string(&tools_used).unwrap_or_else(|_| "[]".to_string());
         let turn_id = self.turn.as_ref()
             .filter(|t| t.dot == dot_id && t.thread == thread_id && sender == "assistant")
             .map(|t| t.id.clone());
@@ -819,7 +842,7 @@ impl EvaDb {
         )
         .map_err(|e| e.to_string())?;
         if !thread_id.is_empty() && sender == "user" {
-            self.touch_thread_title_if_default(thread_id, content);
+            self.touch_thread_title_if_default(thread_id, &content);
         }
         Ok(ChatMessage {
             id: conn.last_insert_rowid(),
@@ -831,9 +854,9 @@ impl EvaDb {
             route_profile: None,
             sender: sender.into(),
             model_used: model_used.into(),
-            content: content.into(),
-            notices: notices.to_vec(),
-            tools_used: tools_used.to_vec(),
+            content,
+            notices,
+            tools_used,
             tools_used_omitted,
             created_at: now,
         })
@@ -1066,6 +1089,7 @@ impl EvaDb {
     }
 
     pub fn append_audit(&self, actor: &str, action: &str, detail: &str) {
+        let detail = self.secrets_vault.scrub_output(detail);
         if let Ok(conn) = self.conn() {
             let _ = conn.execute(
                 "INSERT INTO audit_log (actor, action, detail, created_at) VALUES (?1,?2,?3,?4)",

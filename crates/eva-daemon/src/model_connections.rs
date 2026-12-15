@@ -1,5 +1,5 @@
-//! Explicit model connections. Only an OpenRouter API key and the free router are
-//! supported by this bridge. Native CLI accounts have a separate launch path.
+//! Explicit API connections use a pinned provider and model. Native CLI
+//! accounts have a separate launch path and never supply API keys.
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::{Arc, Mutex};
@@ -29,10 +29,11 @@ use crate::work_sessions_api::check_owner;
 
 pub(crate) mod freehand;
 pub(crate) mod omp;
+pub(crate) mod pi;
 mod relay;
 pub(crate) use relay::Bridge;
 pub const MODEL: &str = "openrouter/free";
-const ENDPOINT: &str = "https://openrouter.ai/api/v1";
+pub(crate) const ENDPOINT: &str = "https://openrouter.ai/api/v1";
 const EXPIRES: Duration = Duration::from_secs(600);
 const MAX_PENDING: usize = 8;
 const MISSING: &str =
@@ -139,15 +140,26 @@ enum Input {
 
 /// Held only in memory. An independently updated CLI lane has no database
 /// generation, so bind its content as well as its name for the live process.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Revision {
     generation: i64,
     digest: [u8; 32],
+    // Pin endpoint, model, effort and vault identity for the entire session.
+    shared: Option<crate::local::SharedProviderRecord>,
+}
+
+impl Revision {
+    fn model(&self) -> &str {
+        self.shared.as_ref().map_or(MODEL, |p| &p.model)
+    }
+    fn openrouter(&self) -> bool {
+        self.shared.as_ref().is_none_or(|p| p.provider == "openrouter")
+    }
 }
 
 // The per-process loopback address is never part of a user-facing event.
 // Mask the full address and also a path segment quoted on its own.
-fn scrub(frame: &mut Value, base: &str) -> std::result::Result<(), String> {
+pub(crate) fn scrub(frame: &mut Value, base: &str) -> std::result::Result<(), String> {
     fn visit(value: &mut Value, base: &str, segment: &str) {
         match value {
             Value::String(s) if s.contains(segment) => {
@@ -173,7 +185,7 @@ fn opaque() -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn account_name(label: &str) -> Result<String> {
+pub(crate) fn account_name(label: &str) -> Result<String> {
     let name = label.trim();
     if name.is_empty()
         || name.chars().count() > 48
@@ -214,6 +226,24 @@ trait Provider: Send + Sync {
     fn check(&self, key: &str) -> Result<()>;
     fn exchange(&self, code: &str, verifier: &str) -> Result<String>;
     fn chat(&self, key: &str, body: Value) -> Result<ureq::Response>;
+    fn compatible_chat(&self, base: &str, key: &str, body: Value) -> Result<ureq::Response> {
+        // This URL comes exclusively from the validated saved connection.
+        let endpoint = if base.ends_with("/chat/completions") { base.to_owned() }
+            else if base.ends_with("/v1") { format!("{base}/chat/completions") }
+            else { format!("{base}/v1/chat/completions") };
+        let mut request = ureq::AgentBuilder::new()
+            .redirects(0)
+            .try_proxy_from_env(false)
+            .timeout_connect(Duration::from_secs(7))
+            .timeout(Duration::from_secs(120))
+            .build().post(&endpoint);
+        if !key.is_empty() {
+            request = request.set("Authorization", &format!("Bearer {key}"));
+        }
+        request.send_json(body)
+            .ok().filter(|r| r.status() == 200)
+            .ok_or("The selected model server did not answer. Check its address, model and API key.")
+    }
 }
 struct OpenRouter;
 
@@ -342,7 +372,7 @@ pub struct Accounts {
 fn slot(id: &str) -> String {
     format!("model-connection:{id}")
 }
-fn managed_id(id: &str) -> bool {
+pub(crate) fn managed_id(id: &str) -> bool {
     id.strip_prefix("mc_")
         .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
@@ -364,7 +394,7 @@ fn eligible_lane(l: &LaneConfig) -> bool {
 }
 fn configured(cfg: &EvaConfig, name: &str) -> bool {
     let mut matching = cfg.lanes.iter().filter(|v| v.id == name);
-    matching.next().is_some_and(eligible_lane) && matching.next().is_none()
+    !cfg.lane_key_forgotten(name) && matching.next().is_some_and(eligible_lane) && matching.next().is_none()
 }
 fn metadata(id: &str, label: &str, managed: bool, ready: bool) -> Value {
     json!({"id":id,"label":label,"model":MODEL,"provider":"OpenRouter","billing":"OpenRouter Free · API",
@@ -450,7 +480,17 @@ impl Accounts {
     }
     fn current(&self, id: &str) -> Result<(String, Revision)> {
         let mut unavailable = self.unavailable.lock().map_err(|_| STORAGE)?;
-        let (slot, generation) = if let Some(name) = id.strip_prefix("lane:") {
+        let shared = if let Some(name) = id.strip_prefix("shared:") {
+            Some(crate::local::list_shared_providers(&self.db)
+                .into_iter()
+                .find(|p| p.id == name && p.supported() && p.stored_slot_valid())
+                .ok_or(MISSING)?)
+        } else {
+            None
+        };
+        let (slot, generation) = if let Some(rec) = &shared {
+            (rec.vault_slot.clone(), 0)
+        } else if let Some(name) = id.strip_prefix("lane:") {
             // Read only the original CLI lane. A changed destination or model,
             // a disabled lane or duplicate ID must never use a cached key.
             if !configured(&self.cfg, name) || !configured(&self.lane_settings()?, name) {
@@ -460,8 +500,16 @@ impl Accounts {
         } else {
             (slot(id), self.generation(id)?)
         };
-        let key = match self.vault.get(VAULT_SERVICE, &slot) {
-            Ok(Some(key)) if key_valid(&key) => {
+        let keyless = shared.as_ref().is_some_and(|p| p.keyless);
+        let result = if keyless {
+            Ok(Some(String::new()))
+        } else if shared.is_some() {
+            Ok(crate::local::resolve_shared_provider_key(&self.db, &slot))
+        } else {
+            self.vault.get(VAULT_SERVICE, &slot)
+        };
+        let key = match result {
+            Ok(Some(key)) if keyless || key_valid(&key) || (shared.is_some() && !key.is_empty()) => {
                 unavailable.remove(id);
                 key
             }
@@ -473,6 +521,7 @@ impl Accounts {
         let revision = Revision {
             generation,
             digest: Sha256::digest(key.as_bytes()).into(),
+            shared,
         };
         Ok((key, revision))
     }
@@ -488,8 +537,10 @@ impl Accounts {
         if expected.is_some_and(|r| r != revision) {
             return Err(BUSY);
         }
-        self.provider.check(&key)?;
-        self.key_for(id, revision)?;
+        if revision.openrouter() {
+            self.provider.check(&key)?;
+        }
+        self.key_for(id, revision.clone())?;
         Ok(revision)
     }
     pub async fn verify(
@@ -561,6 +612,7 @@ impl Accounts {
     fn remove(&self, id: &str) -> Result<()> {
         let mut unavailable = self.unavailable.lock().map_err(|_| STORAGE)?;
         self.generation(id)?;
+        let removed = crate::local::shareable_providers(&self.db).into_iter().find(|p| p.id == id);
         let mut conn = self.db.open_conn().map_err(|_| STORAGE)?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -577,6 +629,9 @@ impl Accounts {
             self.vault.delete(VAULT_SERVICE, &name).map_err(|_| VAULT)?;
         }
         tx.commit().map_err(|_| STORAGE)?;
+        if let Some(rec) = removed {
+            crate::local::clear_provider_defaults(&self.db, Some(&rec), "local-owner").map_err(|_| STORAGE)?;
+        }
         unavailable.remove(id);
         Ok(())
     }
@@ -600,8 +655,33 @@ impl Accounts {
                 entries.push(metadata(&id, &label, true, ready));
             }
         }
+        let preferred = crate::local::read_default_provider_id(&self.db);
+        for entry in &mut entries {
+            entry["chat_agents"] = json!(["harness", "omp", "pi"]);
+            entry["preferred"] = json!(preferred.as_deref().is_some_and(|id| entry["id"] == id));
+        }
+        let providers = crate::local::list_shared_providers(&self.db);
+        for rec in &providers {
+            let id = rec.connection_id();
+            let ready = rec.supported() && !unavailable.contains(&id);
+            let billing = if rec.keyless {
+                format!("Local · {}", rec.model)
+            } else if rec.provider == "openrouter" && rec.model == MODEL {
+                "OpenRouter Free · API".into()
+            } else {
+                format!("{} · {}", rec.provider_name(), rec.model)
+            };
+            entries.push(json!({
+                "id": id, "label": rec.label, "model": rec.model, "provider": rec.provider_name(),
+                "billing": billing, "keyless":rec.keyless, "reasoning_effort": rec.reasoning_effort, "chat_agents": ["harness", "omp", "pi"],
+                "ready": ready, "managed": false, "shared": true, "preferred": preferred.as_ref() == Some(&rec.id),
+                "detail": if ready { "Saved in Models." } else { "Check this connection in Models." }
+            }));
+        }
         let mut fresh = None;
-        for lane in self.cfg.lanes.iter().filter(|v| eligible_lane(v)) {
+        for lane in self.cfg.lanes.iter().filter(|v| {
+            eligible_lane(v) && !self.cfg.lane_key_forgotten(&v.id) && !providers.iter().any(|p| p.id == v.id)
+        }) {
             let id = format!("lane:{}", lane.id);
             let name = if lane.label.is_empty() {
                 &lane.id
@@ -633,7 +713,8 @@ impl Accounts {
             "FreeHand runs shell commands without asking. Eva plugins, including GitHub, are unavailable here."
         };
         let vendor_profiles = crate::agent_profiles::list(&self.cfg, &self.db, &conn)?;
-        Ok(json!({"model_connections":entries,"vendor_profiles":vendor_profiles,"connection_support":{
+        Ok(json!({"model_connections":entries,"vendor_profiles":vendor_profiles,
+        "default_harnesses":crate::local::default_harnesses(&self.db),"connection_support":{
             "omp":{"supported":omp,"detail":omp_reason},
             "freehand":{"supported":fh,"detail":freehand_reason}
         }}))
@@ -701,10 +782,15 @@ impl Accounts {
                 ("model_connection_removed", id)
             }
             (Action::Check(id), Input::Empty {}) => {
-                self.check(&id, None)?;
-                return Ok(
-                    json!({"ok":true,"detail":"OpenRouter accepted this API key. Model availability can change."}),
-                );
+                let revision = self.check(&id, None)?;
+                let detail = if revision.openrouter() {
+                    "OpenRouter accepted this API key. Model availability can change."
+                } else if revision.shared.as_ref().is_some_and(|p| p.keyless) {
+                    "A local server is configured without a key. Send a message to test it."
+                } else {
+                    "The saved key is available. The model server is checked when you send a message."
+                };
+                return Ok(json!({"ok":true,"detail":detail}));
             }
             (Action::Authorize, Input::Existing { id }) => {
                 return self.begin(who, self.target("", &id)?)

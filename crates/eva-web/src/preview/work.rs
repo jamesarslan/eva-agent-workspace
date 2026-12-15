@@ -39,6 +39,7 @@ struct MockSession {
     cwd: String,
     harness: String,
     preset: String,
+    model_connection: String,
     trust_mode: String,
     advisor: bool,
     worktree: bool,
@@ -115,6 +116,7 @@ impl MockSession {
             cwd: cwd.to_string(),
             harness: harness.to_string(),
             preset: preset.to_string(),
+            model_connection: String::new(),
             trust_mode: trust_mode.to_string(),
             advisor: false,
             worktree: false,
@@ -395,6 +397,7 @@ impl MockSession {
             "cwd": self.cwd,
             "harness": self.harness,
             "preset": self.preset,
+            "model_connection":self.model_connection,
             "trust_mode": self.trust_mode,
             "advisor": self.advisor,
             "worktree": self.worktree,
@@ -1453,6 +1456,8 @@ fn create_session(
         &title,
         DAY + 11 * 3600,
     );
+    s.model_connection = input["model_connection"].as_str().map(str::to_owned)
+        .or_else(|| pick("model_connection")).unwrap_or_default();
     s.advisor = advisor;
     s.worktree = worktree;
     s.push(
@@ -1481,6 +1486,7 @@ fn create_session(
                 "project_id": p.id,
                 "harness": harness,
                 "preset": preset,
+                "model_connection":s.model_connection,
                 "trust_mode": trust,
                 "advisor": advisor,
                 "worktree": worktree,
@@ -1730,7 +1736,7 @@ fn parse_i64(query: &str, name: &str) -> Option<i64> {
 
 /// Answers Work routes. Returns `Ok(true)` when the request was handled.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn handle(
+pub(super) fn handle(
     stream: &mut TcpStream,
     method: &str,
     path: &str,
@@ -1739,21 +1745,20 @@ pub(crate) fn handle(
     state: &Mutex<WorkPreview>,
     projects: &Mutex<ProjectsPreview>,
     work_level: &str,
+    app: &Mutex<super::PreviewState>,
 ) -> io::Result<bool> {
     let is_get = method == "GET" || method == "HEAD";
     let head_only = method == "HEAD";
 
-    if path == "/api/local/presets" && is_get {
-        let sandbox = state.lock().unwrap_or_else(|e| e.into_inner()).sandbox_json();
-        write_json(stream, "200 OK", &presets_json(sandbox, work_level), head_only)?;
-        return Ok(true);
-    }
-
-    // The standalone preview has no account store or provider sign-in. Omit
-    // the capability, just like a host without named connections. Browser
-    // tests supply an in-memory implementation for the full lifecycle.
-    if path == "/api/local/model-connections" && is_get {
-        write_json(stream, "200 OK", &json!({}), head_only)?;
+    if is_get && matches!(path, "/api/local/presets" | "/api/local/model-connections") {
+        let mut report = if path == "/api/local/presets" {
+            let sandbox = state.lock().unwrap_or_else(|e| e.into_inner()).sandbox_json();
+            presets_json(sandbox, work_level)
+        } else {
+            json!({})
+        };
+        super::model_connections::report(&app.lock().unwrap_or_else(|e| e.into_inner()), &mut report);
+        write_json(stream, "200 OK", &report, head_only)?;
         return Ok(true);
     }
 

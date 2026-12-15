@@ -1205,6 +1205,7 @@ dependencies = [
  "chrono",
  "eva-catalog",
  "eva-engines",
+ "eva-evals",
  "eva-factory",
  "eva-hardware",
  "eva-harness",
@@ -1231,11 +1232,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
  "toml",
  "ureq",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

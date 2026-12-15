@@ -2,15 +2,29 @@
 
 `eva-evals` runs a repeatable set of small tasks through Eva's harness (`eva-harness`) so you can measure how reliably a model handles real tool work before you rely on it.
 
-Each task runs in its own temporary folder. Nothing outside that folder is touched or saved in the report.
+Each task runs in its own temporary folder.
+
+## Check the file tools before your first project
+
+After installing Eva, run this from any folder.
+
+```sh
+eva-evals smoke
+```
+
+From a source checkout, use `cargo run -p eva-evals --locked -- smoke`. Both commands use sample files and scripted replies. They require no account, token or model server and leave your project files alone.
+
+The first task changes one setting and checks that the other lines and a second file stayed unchanged. The second loads the write tool and creates a file. Eva reads both results back and removes the temporary folders.
+
+Look for `2/2 passed`. A failed check exits nonzero. Use `eva-evals smoke --json` to see the file contents, steps and checks from a successful run. Its `offline-scripted` report counts local replay steps and estimates tokens. Only `run` tests the capabilities of a model connected to Eva.
 
 ## Two levels: basic and hard
 
 Built-in tasks come in two sets:
 
 - **Basic (32 tasks)** — core checks for everyday harness work: reading and editing files, creating files, following starter-kit skills, loading deferred tools, resisting planted instructions, handling missing files, respecting refusals, and staying inside a context window. Use this set as a quick baseline.
-- **Hard (24 tasks)** — harder multi-file, debugging, long-context, and strict-constraint tasks designed to separate strong setups from ones that only pass simple checks.
-- **All (56 tasks)** — runs the basic set and the hard set together.
+- **Hard (31 tasks)** — multi-file edits, debugging, long reading tasks and strict constraints.
+- **All (63 tasks)** — runs the basic set and the hard set together.
 
 Choose the set with `--level basic|hard|all`. The default is `basic`. When you pass `--tasks <DIR>` to load your own `.toml` task files, `--level` filters those files too.
 
@@ -66,7 +80,7 @@ Three details in the totals line deserve attention:
 - **Timed out.** A task that hits its time limit is counted apart as `timed out` in the totals line, group summaries, and commonest failure reasons. In the task details, Eva prints how many steps were taken and whether the run was waiting for the model or for a tool when time ran out:
 
   ```text
-  Total: 19/24 passed, 3 failed, 1 ran out of steps, 1 timed out | 3.40 steps/passed, 6120.0 tokens in/passed
+  Total: 26/31 passed, 3 failed, 1 ran out of steps, 1 timed out | 3.40 steps/passed, 6120.0 tokens in/passed
   ...
   Timed out: 4 steps taken, waiting for model when time ran out
   ```
@@ -155,8 +169,8 @@ Now passing (2):
 No clear change (1):
   [~] fifteen_turn_memory (no clear change — 3 of 5 -> 4 of 5, within spread)
 
-Passed: 18/24 -> 20/24 (+2)
-Unchanged: 18 still passing, 3 still failing
+Passed: 25/31 -> 27/31 (+2)
+Unchanged: 25 still passing, 3 still failing
 Average deltas: -0.45 requests, -0.60 tool calls, -420.0 tokens in, -35.0 tokens out
 Passed-task averages: 4.10 -> 3.35 (-0.75) steps/passed, 6840.0 -> 5910.0 (-930.0) tokens in/passed
 ```

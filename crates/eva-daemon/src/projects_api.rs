@@ -246,6 +246,14 @@ async fn api_add_project(State(st): State<ProjectsState>, headers: HeaderMap, bo
         Ok(f) => f,
         Err(e) => return folder_err(&e),
     };
+    let folder = match obj.get("create_child") {
+        None => folder,
+        Some(Value::String(name)) => match projects::create_project_child(&folder, name, &home, &st.db.data_dir()) {
+            Ok(child) => child,
+            Err(e) => return folder_err(&e),
+        },
+        Some(_) => return err(StatusCode::BAD_REQUEST, "bad_request", "Enter a new folder name."),
+    };
     if let Err(e) = projects::check_project_folder(&folder, &home, &st.db.data_dir()) {
         return folder_err(&e);
     }
@@ -576,6 +584,42 @@ mod tests {
             agent: vec![f.home.join("dev/web-app")],
         };
         ProjectsState::for_test(Arc::new(EvaConfig::default()), f.db.clone(), computer, f.home.clone(), known)
+    }
+
+    #[tokio::test]
+    async fn create_child_never_overwrites_or_escapes_and_respects_folder_defaults() {
+        let f = fixture("child");
+        let base = spawn(state(&f, false), false).await;
+        let endpoint = format!("{base}/api/local/projects");
+        let parent = f.home.join("dev");
+        f.db.set_memory_plugin_config(&crate::memory::MemoryPluginConfig {
+            folder_memory_default: true, ..Default::default()
+        }).unwrap();
+        let child = parent.join("Blank Study");
+        let (code, response) = call("POST", endpoint.clone(), Some(json!({
+            "folder":parent, "create_child":"Blank Study"
+        }))).await;
+        assert_eq!(code, 201, "{response}");
+        assert_eq!(response["project"]["name"], "Blank Study");
+        assert!(child.is_dir());
+        let scopes = f.db.list_memory_scopes().unwrap();
+        assert_eq!(scopes.len(), 2);
+        assert!(scopes[1].enabled && !scopes[1].auto_practices);
+        let file = child.join("existing.txt");
+        fs::write(&file, "preserved").unwrap();
+        for bad in ["", ".", "..", ".hidden", "../escape", "a/b", "b\\c", "NUL", "a:b", "Blank Study"] {
+            let (code, _) = call("POST", endpoint.clone(), Some(json!({
+                "folder":parent, "create_child":bad
+            }))).await;
+            assert!(code >= 400, "{bad} returned {code}");
+        }
+        let (code, _) = call("POST", endpoint.clone(), Some(json!({
+            "folder":f.tmp.0.join("outside"), "create_child":"New"
+        }))).await;
+        assert!(code >= 400);
+        assert!(!f.tmp.0.join("outside/New").exists());
+        assert_eq!(fs::read_to_string(file).unwrap(), "preserved");
+        assert_eq!(projects::list_projects(&f.db).unwrap().len(), 1);
     }
 
     #[tokio::test]

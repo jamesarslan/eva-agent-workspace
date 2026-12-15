@@ -141,7 +141,7 @@ pub(crate) fn handle(
             .to_string();
         let raw = super::query_param(query, "path").unwrap_or_default();
         if !machine.is_empty() && !machine.eq_ignore_ascii_case("local") {
-            let known_machine = matches!(machine.as_str(), "gpu-box" | "build-box" | "fedora" | "remote");
+            let known_machine = matches!(machine.as_str(), "gpu-box" | "build-box" | "build-node" | "remote");
             if !known_machine {
                 write_json(
                     stream,
@@ -160,7 +160,7 @@ pub(crate) fn handle(
                     "path": cur,
                     "parent": Value::Null,
                     "folders": [
-                        { "name": "tagd-new", "path": "/home/remote/tagd-new", "is_repo": true, "is_project": false },
+                        { "name": "sample-workspace", "path": "/home/remote/sample-workspace", "is_repo": true, "is_project": false },
                         { "name": "factories", "path": "/home/remote/factories", "is_repo": false, "is_project": false }
                     ],
                     "truncated": false,
@@ -235,6 +235,21 @@ pub(crate) fn handle(
                 )?;
                 return Ok(true);
             }
+            let folder = if let Some(child) = input["create_child"].as_str() {
+                let child = child.trim();
+                if child.is_empty() || child.starts_with('.') || child.contains(['/', '\\', ':']) {
+                    write_json(stream, "400 Bad Request",
+                        &json!({"error":"Choose a single folder name.", "code":"invalid", "field":"create_child"}), false)?;
+                    return Ok(true);
+                }
+                let dest = format!("{folder}/{child}");
+                if folder_children(&dest).is_some() {
+                    write_json(stream, "409 Conflict",
+                        &json!({"error":"A folder already exists there.", "code":"exists", "field":"create_child"}), false)?;
+                    return Ok(true);
+                }
+                dest
+            } else { folder };
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = st.projects.iter().find(|p| p.folder == folder) {
                 let existing = existing.to_json();

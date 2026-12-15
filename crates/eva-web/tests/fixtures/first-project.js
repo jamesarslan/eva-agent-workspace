@@ -1,0 +1,130 @@
+// Exercise the ordinary local preview, including its project and memory handlers.
+(async () => {
+  const $ = (s) => document.querySelector(s);
+  const check = (v, why) => { if (!v) throw new Error(why); };
+  const wait = async (probe, why) => {
+    const end = performance.now() + 5500;
+    while (!probe()) {
+      if (performance.now() > end) throw new Error(why);
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }
+  };
+  const fit = (...nodes) => {
+    for (const n of [document.documentElement, ...nodes]) {
+      check(n.scrollWidth <= n.clientWidth + 1, "overflow in " + (n.id || n.className));
+    }
+  };
+  const set = (n, v) => { n.value = v; n.dispatchEvent(new Event("input", { bubbles: true })); };
+  const choose = (n, v) => { n.value = v; n.dispatchEvent(new Event("change", { bubbles: true })); };
+  const posts = [];
+  const original = window.fetch;
+  window.fetch = async (url, opts = {}) => {
+    const u = new URL(url, location.href);
+    if (u.origin !== location.origin) throw new Error("external request during first setup");
+    if (opts.method === "POST") posts.push(u.pathname);
+    if (u.pathname.endsWith("/offline-checks")) {
+      check(opts.method === "POST" && opts.body === "{}", "unexpected offline payload");
+      const count = posts.filter(path => path.endsWith("/offline-checks")).length;
+      await new Promise(resolve => setTimeout(resolve, 120));
+      if (count === 1) return Response.json({offline:true, elapsed_ms:1, checks:[]});
+    }
+    if (u.pathname.endsWith("/projects") && $("#settings-memory-panel") && $("#memory-browse-folder-btn")) {
+      // Keep directory entry interactive while the saved-project list is pending.
+      await new Promise(resolve => setTimeout(resolve, 210));
+    }
+    return original.call(window, url, opts);
+  };
+  try {
+    const r = await fetch("/api/preview/shared-model", { method: "POST", body: "{}" });
+    check(r.ok, "seed failed");
+    const id = "shared:studio-router";
+    location.hash = "#/first-steps";
+    const agent = '[data-first-steps-engine="omp"]';
+    await wait(() => $(agent) && $("#setup-project"), "agent picker did not load");
+    $(agent).click();
+    await wait(() => $(agent)?.getAttribute("aria-pressed") === "true" && !$("#setup-project")?.disabled, "agent preference");
+    await wait(() => $(".setup-path")?.innerText.includes("Studio Router"), "setup account differs from launcher");
+    fit($(".setup-path"));
+    const test = () => $("#run-offline-checks");
+    check(test() && !posts.some(path => path.endsWith("/offline-checks")), "offline test must be opt-in");
+    test().click();
+    check(test().disabled, "duplicate offline click");
+    test().click();
+    await wait(() => $(".offline-result")?.innerText.includes("Incomplete report"), "unexpected partial pass");
+    test().click();
+    await wait(() => $(".offline-result")?.innerText.includes("Preview only · 3 of 3"), "missing demo label");
+    fit($(".offline-caption"), $(".offline-result"));
+    $("#setup-project").click();
+    await wait(() => $("#proj-create"), "folder picker");
+    $("#proj-create").click();
+    const folder = "new-studio";
+    set($("#proj-child-name"), folder);
+    $("#proj-child-name").closest("form").requestSubmit();
+    await wait(() => $("#work-launch-connection")?.value === id, "shared default missing in Work");
+    const modal = $('[data-work-dialog="launcher"][open]');
+    check(modal && modal.querySelector('[data-harness="omp"][aria-pressed="true"]'), "wrong launcher");
+    check($("#work-launch-project").selectedOptions[0].textContent.includes(folder), "created project not selected");
+    fit(modal, modal.querySelector(".dialog-body"));
+    check(!location.hash.includes(folder) && !location.hash.includes(id), "route leaked");
+    modal.close();
+    location.hash = "#/settings";
+    await wait(() => $("#settings-cat-memory"), "settings missing");
+    const map = $("#settings-map");
+    check(map.hidden, "shortcuts should be collapsed");
+    set($("#settings-map-filter"), "model");
+    check(!map.hidden && !$("#settings-map-link-models").hidden, "search did not reveal models");
+    set($("#settings-map-filter"), "");
+    check(map.hidden, "shortcut search did not dismiss");
+    set($("#settings-map-filter"), "folder memory");
+    $("#settings-map-link-memory").click();
+    check($("#settings-cat-memory").getAttribute("aria-current") === "page" && map.hidden, "memory shortcut");
+    const mem = () => $("#settings-memory-panel");
+    const selectPath = async (machine, path) => {
+      await wait(() => $("#memory-browse-folder-btn") && !$("#memory-browse-folder-btn").disabled, "folder button");
+      $("#memory-browse-folder-btn").click();
+      await wait(() => $("#folder-picker-dialog[open] #fpick-machine-gpu-box"), "paired device not available");
+      if (machine) $("#fpick-machine-gpu-box").click();
+      await wait(() => $("#fpick-choose")?.dataset.path === (machine ? "/home/remote" : "/home/user"), "wrong device");
+      const dialog = $("#folder-picker-dialog");
+      fit(dialog);
+      const addr = $("#fpick-address");
+      set(addr, path);
+      addr.closest("form").requestSubmit();
+      await wait(() => $("#fpick-choose")?.dataset.path === path, "open path");
+      $("#fpick-choose").click();
+      await wait(() => $(".memory-destination")?.textContent.endsWith((machine ? machine + ":" : "") + path), "folder changed");
+      check(!$(".memory-toggle-list input:nth-child(1)")?.disabled, "folder not ready");
+    };
+    await selectPath("", "/home/user/dev");
+    const first = $("#memory-location").value;
+    set(mem().querySelector('[placeholder="Short title"]'), "Theme");
+    set(mem().querySelector("textarea"), "Favorite trim");
+    mem().querySelector("form").requestSubmit();
+    await wait(() => mem().querySelector("article")?.textContent.includes("Favorite trim"), "note did not save");
+    set(mem().querySelector("textarea"), "Keep as a draft");
+    await selectPath("gpu-box", "/home/remote/sample-workspace");
+    check(mem().querySelector("textarea").value === "" && !mem().textContent.includes("Favorite trim"), "folder data crossed devices");
+    choose($("#memory-location"), first);
+    await wait(() => mem().querySelector("article")?.textContent.includes("Favorite trim"), "note lost");
+    check(mem().querySelector("textarea").value === "Keep as a draft", "wrong draft after switching");
+    location.hash = "#/";
+    await wait(() => $("#chat-model-connection")?.value === id, "default Chat account lost");
+    fit($("#chat-composer-form"));
+    location.hash = "#/first-steps";
+    const pi = '[data-first-steps-engine="pi"]';
+    await wait(() => $(pi) && $("#setup-project"), "Pi picker missing");
+    $(pi).click();
+    await wait(() => $(pi)?.getAttribute("aria-pressed") === "true" && !$("#setup-project")?.disabled, "Pi preference");
+    check(!$('[data-setup-destination="work"]'), "Pi should only use this account in chat");
+    $("#setup-project").click();
+    await wait(() => $("#proj-create"), "Pi folder");
+    $("#proj-create").click();
+    set($("#proj-child-name"), "pi-studio");
+    $("#proj-child-name").closest("form").requestSubmit();
+    await wait(() => $("#chat-composer-engine")?.value === "pi" && $("#chat-model-connection")?.value === id, "Pi account lost");
+    await wait(() => $("#chat-composer-project")?.selectedOptions[0]?.textContent.includes("pi-studio"), "Pi folder lost");
+    fit($("#chat-composer-form"));
+    check(!posts.some(p => p.includes("/chat/") || p.endsWith("/chat") || p.endsWith("/sessions")), "setup started work");
+    return "ok";
+  } finally { window.fetch = original; }
+})()

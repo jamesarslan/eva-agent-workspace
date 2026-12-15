@@ -28,7 +28,7 @@ pub use mcp::{
 };
 pub use store::{
     AccountEnabled, AccountReadiness, AccountRecord, AccountView, CopyResult, DeleteResult,
-    PluginStore, PluginSummary, ProjectStatus, SkippedAccount, TestedInfo,
+    PluginStore, PluginSummary, ProjectStatus, SkippedAccount, TestedInfo, ToolSharing,
 };
 pub use vault::{
     is_headless_vault_error, split_chunks, ChainedVault, FileVault, MemoryVault, SystemVault,
@@ -84,6 +84,7 @@ pub enum ErrorKind {
     NoVault,
     VaultFailed,
     Validation,
+    Conflict,
     NotToolServer,
     MissingKey,
     MissingProgram,
@@ -158,6 +159,13 @@ impl Error {
         Self {
             kind: ErrorKind::Validation,
             message: message.into(),
+        }
+    }
+
+    pub(crate) fn conflict(message: &str) -> Self {
+        Self {
+            kind: ErrorKind::Conflict,
+            message: message.to_owned(),
         }
     }
 

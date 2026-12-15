@@ -9,13 +9,16 @@ use url::Url;
 
 use crate::{Error, ErrorKind};
 
+#[cfg(any(target_os = "linux", test))]
+mod linux_browsers;
+
 /// The shipped service catalogue JSON embedded in this crate.
 pub const DEFAULT_CATALOG_JSON: &str = include_str!("../assets/integrations_catalog.json");
 
 const PROGRAMS: &[&str] = &["npx", "uvx", "docker", "python"];
 const TRANSPORTS: &[&str] = &["stdio", "http", "none"];
 const AUTHS: &[&str] = &["token", "none", "server-login"];
-const REQUIRES: &[&str] = &["node", "uv", "docker", "python"];
+const REQUIRES: &[&str] = &["node", "uv", "docker", "python", "git"];
 const FIELD_KINDS: &[&str] = &["text", "url", "email", "host", "number", "path"];
 const LOOPBACK: &[&str] = &["localhost", "127.0.0.1", "::1"];
 const LOCAL_VARS: &[&str] = &["LOCALAPPDATA", "APPDATA", "USERPROFILE"];
@@ -422,7 +425,11 @@ pub struct Catalog {
 impl Catalog {
     /// Load and validate the embedded default catalogue.
     pub fn default_shipped() -> Result<Self, Error> {
-        Self::from_json_str(DEFAULT_CATALOG_JSON)
+        let catalog = Self::from_json_str(DEFAULT_CATALOG_JSON)?;
+        // Keep custom server definitions and other platforms untouched.
+        #[cfg(target_os = "linux")]
+        let catalog = linux_browsers::configure(catalog, linux_browsers::installed);
+        Ok(catalog)
     }
 
     /// Load and validate a catalogue from a JSON string.

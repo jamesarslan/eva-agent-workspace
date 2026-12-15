@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::catalog::{
     clean_text, field_ok, is_account_id, is_service_id, is_slot, is_unicode_control, secret_ok,
-    Catalog, FieldSpec, Harness, ServiceEntry, ServiceReach, Transport,
+    Catalog, FieldSpec, Harness, ServiceEntry, Transport,
 };
 use crate::launch::SecretString;
 use crate::mcp::{missing_program_hint, PathLookup, ProgramLookup};
@@ -21,7 +21,11 @@ use crate::vault::{
 };
 use crate::{Error, MAX_ACCOUNTS, MAX_STORE, STORE_FILE, VAULT_SERVICE};
 
+mod sharing;
+pub use sharing::ToolSharing;
+
 const BAD_FOLDER: &str = "Choose an existing project folder on the computer running Eva.";
+const INVALID_PI_NAMES: &str = "Choose distinct Pi tool names using letters, numbers, underscores, dots or hyphens. Pi treats dots and hyphens as underscores.";
 const RELATIVE_FOLDER: &str =
     "Enter the full path to the project folder on the computer running Eva.";
 
@@ -36,6 +40,13 @@ pub struct AccountEnabled {
     /// chat. That never granted delivery to a separate project launch.
     #[serde(default)]
     pub freehand_chat_only: bool,
+    /// OMP Chat is a separate opt-in. Never infer it from project settings
+    /// or silently extend it when more tools are approved for Eva later.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omp_chat_tools: Vec<String>,
+    /// Native Pi Chat only. Neither OMP nor a Pi project preference grants access.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pi_chat_tools: Vec<String>,
     pub harnesses: BTreeMap<String, bool>,
     pub projects: BTreeMap<String, bool>,
 }
@@ -75,14 +86,18 @@ pub struct AccountRecord {
     pub tested: Option<TestedInfo>,
 }
 
-// Explorer's Copy as path includes quotes. Blender Lab expects BLENDER_PATH to
-// name a program, even when the user selected an installation directory.
+// Finder and Explorer can supply the application bundle or install directory.
+// Blender Lab expects BLENDER_PATH to name the executable inside.
 fn blender_program_path(raw: &str) -> String {
     let value = raw.trim();
     let value = ['"', '\'']
         .into_iter()
         .find_map(|q| value.strip_prefix(q)?.strip_suffix(q))
         .unwrap_or(value);
+    let app = value.trim_end_matches('/');
+    if app.starts_with('/') && app.to_ascii_lowercase().ends_with(".app") {
+        return format!("{app}/Contents/MacOS/Blender");
+    }
     if value.as_bytes().get(1) != Some(&b':') && !value.starts_with('%') {
         return value.to_string();
     }
@@ -107,14 +122,9 @@ pub(crate) fn check_blender_program(
         let expanded = crate::expand_local_path(value, &|k| std::env::var(k).ok(), None);
         if !expanded.is_some_and(|path| programs.exists(&path)) {
             return Err(Error::missing_program(
-                "Eva cannot run Blender at the saved path. Check the computer running Eva. On Windows choose blender.exe or its folder. On Linux or macOS choose the executable.",
+                "Eva cannot run Blender at the saved path. Check the computer running Eva. Choose blender.exe or its folder on Windows, Blender.app on macOS, or the executable on Linux.",
             ));
         }
-    }
-    if !programs.exists("uvx") {
-        return Err(Error::missing_program(
-            "The Blender plugin needs uvx on the computer running Eva. Install uv there and check that uvx --version works on Eva's PATH.",
-        ));
     }
     Ok(())
 }
@@ -382,6 +392,31 @@ impl<V: Vault> PluginStore<V> {
         account_id: Option<&str>,
         forget: &[&str],
     ) -> Result<AccountView, Error> {
+        self.save_account_inner(service, label, fields, secrets, account_id, forget, true)
+    }
+
+    /// Create an account with no engine access, even if a later setup step fails.
+    pub fn save_unassigned_account(
+        &self,
+        service: &str,
+        label: &str,
+        fields: &BTreeMap<String, String>,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<AccountView, Error> {
+        self.save_account_inner(service, label, fields, secrets, None, &[], false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_account_inner(
+        &self,
+        service: &str,
+        label: &str,
+        fields: &BTreeMap<String, String>,
+        secrets: &BTreeMap<String, String>,
+        account_id: Option<&str>,
+        forget: &[&str],
+        enable_eva: bool,
+    ) -> Result<AccountView, Error> {
         let entry = self
             .catalog
             .get(service)
@@ -397,7 +432,7 @@ impl<V: Vault> PluginStore<V> {
             }
         }
 
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let is_new = account_id.is_none();
 
         let (ident, mut record) = match account_id {
@@ -418,7 +453,7 @@ impl<V: Vault> PluginStore<V> {
                     created: now_utc(),
                     updated: String::new(),
                     enabled: AccountEnabled {
-                        eva: Some(true),
+                        eva: Some(enable_eva),
                         ..AccountEnabled::default()
                     },
                     read_only: entry.read_only_enforced(),
@@ -451,7 +486,13 @@ impl<V: Vault> PluginStore<V> {
             }
         }
 
-        record.fields = clean_fields(entry, fields, &record.fields)?;
+        let next_fields = clean_fields(entry, fields, &record.fields)?;
+        if next_fields != record.fields || !secret_values.is_empty() || !dropped.is_empty() {
+            // A changed identity or endpoint requires a new sharing decision.
+            record.enabled.omp_chat_tools.clear();
+            record.enabled.pi_chat_tools.clear();
+        }
+        record.fields = next_fields;
         record.label = label.clone();
         record.name = unique_name(&entry.id, &label, &store.accounts, Some(&ident));
 
@@ -475,7 +516,9 @@ impl<V: Vault> PluginStore<V> {
             delete_secret(&self.vault, &ident, slot);
             record.has.remove(slot);
         }
-        record.updated = now_utc();
+        // A replaced key may leave every public field identical. Keep distinct
+        // revisions even if a sharing check and account edit take the same second.
+        record.updated = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         record.tested = None;
 
         let view = self.view_record(&record, None);
@@ -500,7 +543,7 @@ impl<V: Vault> PluginStore<V> {
 
     /// Remove an account and all of its stored secrets from the vault.
     pub fn delete_account(&self, account_id: &str) -> Result<DeleteResult, Error> {
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let record = find_account(&store.accounts, account_id)?.clone();
         let entry = self.catalog.get(&record.service);
 
@@ -557,7 +600,7 @@ impl<V: Vault> PluginStore<V> {
             Some(p) => Some(canonical_dir(p)?),
             None => None,
         };
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let service = find_account(&store.accounts, account_id)?.service.clone();
 
         if let Some(root_path) = &root {
@@ -621,7 +664,7 @@ impl<V: Vault> PluginStore<V> {
         eva: bool,
         harnesses: &BTreeSet<Harness>,
     ) -> Result<(), Error> {
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let record = store
             .accounts
             .get_mut(account_id)
@@ -640,6 +683,61 @@ impl<V: Vault> PluginStore<V> {
         self.write_store_atomic(&store)
     }
 
+    /// OMP Chat can only receive exact tool names separately approved on the account.
+    pub fn set_omp_chat_tools(&self, account_id: &str, names: &[String]) -> Result<(), Error> {
+        self.set_chat_tools(account_id, names, |enabled| &mut enabled.omp_chat_tools)
+    }
+
+    /// Native Pi's exposure map recognizes wildcard patterns. Only literal,
+    /// unambiguous tool names are eligible for its per-turn allowlist.
+    pub fn set_pi_chat_tools(&self, account_id: &str, names: &[String]) -> Result<(), Error> {
+        if !valid_pi_chat_names(names) {
+            return Err(Error::validation(INVALID_PI_NAMES));
+        }
+        self.set_chat_tools(account_id, names, |enabled| &mut enabled.pi_chat_tools)
+    }
+
+    fn set_chat_tools(
+        &self,
+        account_id: &str,
+        names: &[String],
+        target: fn(&mut AccountEnabled) -> &mut Vec<String>,
+    ) -> Result<(), Error> {
+        let (_guard, mut store) = self.load_for_update()?;
+        let record = store.accounts.get_mut(account_id).ok_or_else(Error::no_account)?;
+        if names.iter().any(|name| !record.allowed_tools.contains(name)) {
+            return Err(Error::validation(
+                "Only saved tools that may run without asking can be shared with Chat.",
+            ));
+        }
+        *target(&mut record.enabled) = names.iter().cloned().collect::<BTreeSet<_>>()
+            .into_iter().collect();
+        record.updated = now_utc();
+        self.write_store_atomic(&store)
+    }
+
+    /// Exact saved OMP Chat grants, without contacting servers or the vault.
+    pub fn omp_chat_accounts(&self) -> Result<Vec<AccountRecord>, Error> {
+        self.chat_accounts(|enabled| &enabled.omp_chat_tools)
+    }
+
+    /// Native Pi grants only. Project preferences, OMP and legacy settings never count.
+    pub fn pi_chat_accounts(&self) -> Result<Vec<AccountRecord>, Error> {
+        self.chat_accounts(|enabled| &enabled.pi_chat_tools)
+    }
+
+    fn chat_accounts(
+        &self,
+        target: fn(&AccountEnabled) -> &[String],
+    ) -> Result<Vec<AccountRecord>, Error> {
+        Ok(self.load_accounts()?.into_values().filter(|account| {
+            !target(&account.enabled).is_empty()
+                && self.catalog.get(&account.service).is_some_and(|entry| {
+                    entry.transport != Transport::None && missing_slots(account, entry).is_empty()
+                })
+        }).collect())
+    }
+
     /// Record the result of a live connection/tool-list test on an account.
     pub fn record_tested(
         &self,
@@ -647,7 +745,7 @@ impl<V: Vault> PluginStore<V> {
         ok: bool,
         count: u64,
     ) -> Result<AccountView, Error> {
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let id = find_account_record_any(&store.accounts, account_id)?.id.clone();
         let record = store
             .accounts
@@ -726,21 +824,9 @@ impl<V: Vault> PluginStore<V> {
             }
         }
 
-        if let ServiceReach::Local { command, needs, .. } = entry.reach(record.read_only) {
-            let command = crate::catalog::bundled_command(&command);
-            if needs.is_empty() {
-                if !programs.exists(&command) {
-                    missing_programs.push(command.clone());
-                    issues.push(missing_program_hint(&entry.label, &command));
-                }
-            } else {
-                for req in needs {
-                    if !programs.exists(&req) {
-                        missing_programs.push(req.clone());
-                        issues.push(missing_program_hint(&entry.label, &req));
-                    }
-                }
-            }
+        if let Some(program) = entry.missing_launcher(programs) {
+            missing_programs.push(program.to_string());
+            issues.push(missing_program_hint(&entry.label, program));
         }
 
         if let Err(err) = check_blender_program(record, programs) {
@@ -790,11 +876,15 @@ impl<V: Vault> PluginStore<V> {
 
     /// Set the `read_only` flag on an account.
     pub fn set_read_only(&self, account_id: &str, on: bool) -> Result<AccountView, Error> {
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let record = store
             .accounts
             .get_mut(account_id)
             .ok_or_else(Error::no_account)?;
+        if record.read_only != on {
+            record.enabled.omp_chat_tools.clear();
+            record.enabled.pi_chat_tools.clear();
+        }
         record.read_only = on;
         record.updated = now_utc();
         let record_clone = record.clone();
@@ -821,12 +911,14 @@ impl<V: Vault> PluginStore<V> {
         for &raw in tools {
             unique.insert(validate_tool_name(raw)?);
         }
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let record = store
             .accounts
             .get_mut(account_id)
             .ok_or_else(Error::no_account)?;
         record.allowed_tools = unique.into_iter().collect();
+        record.enabled.omp_chat_tools.retain(|name| record.allowed_tools.contains(name));
+        record.enabled.pi_chat_tools.retain(|name| record.allowed_tools.contains(name));
         record.updated = now_utc();
         let record_clone = record.clone();
         self.write_store_atomic(&store)?;
@@ -836,7 +928,7 @@ impl<V: Vault> PluginStore<V> {
     /// Allow one tool name to run without asking for this account.
     pub fn allow_tool(&self, account_id: &str, tool: &str) -> Result<AccountView, Error> {
         let clean = validate_tool_name(tool)?;
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let record = store
             .accounts
             .get_mut(account_id)
@@ -853,12 +945,14 @@ impl<V: Vault> PluginStore<V> {
     /// Remove one tool name from the account's allowed-without-asking list.
     pub fn disallow_tool(&self, account_id: &str, tool: &str) -> Result<AccountView, Error> {
         let clean = validate_tool_name(tool)?;
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let record = store
             .accounts
             .get_mut(account_id)
             .ok_or_else(Error::no_account)?;
         record.allowed_tools.retain(|t| t != &clean);
+        record.enabled.omp_chat_tools.retain(|t| t != &clean);
+        record.enabled.pi_chat_tools.retain(|t| t != &clean);
         record.updated = now_utc();
         let record_clone = record.clone();
         self.write_store_atomic(&store)?;
@@ -877,7 +971,7 @@ impl<V: Vault> PluginStore<V> {
         if fold_path(&source.to_string_lossy()) == fold_path(&target.to_string_lossy()) {
             return Err(Error::validation("Choose two different project folders."));
         }
-        let mut store = self.load_store()?;
+        let (_guard, mut store) = self.load_for_update()?;
         let chosen_ids: Vec<String> = match ids {
             None => store.accounts.keys().cloned().collect(),
             Some(list) => {
@@ -974,6 +1068,27 @@ impl<V: Vault> PluginStore<V> {
         Ok(self.load_store()?.accounts)
     }
 
+    // Every writer replaces the whole JSON file. Lock a stable sibling before
+    // reading, including for CLI writes and connection-test metadata updates.
+    fn load_for_update(&self) -> Result<(File, StoreFile), Error> {
+        fs::create_dir_all(&self.data_dir).map_err(|_| Error::damaged())?;
+        let path = self.data_dir.join(".integrations.lock");
+        if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+            return Err(Error::damaged());
+        }
+        let mut options = fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options.open(path).map_err(|_| Error::damaged())?;
+        lock.lock()
+            .map_err(|_| Error::conflict("Plugins are busy. Try again."))?;
+        Ok((lock, self.load_store()?))
+    }
+
     fn load_store(&self) -> Result<StoreFile, Error> {
         let path = self.store_path();
         let file = match File::open(&path) {
@@ -1022,6 +1137,9 @@ impl<V: Vault> PluginStore<V> {
         let suffix = random_hex_16()?;
         let tmp_path = self.data_dir.join(format!("{STORE_FILE}.tmp.{suffix}"));
         let serialized = serde_json::to_string_pretty(store).map_err(|_| Error::damaged())?;
+        if serialized.len() > MAX_STORE {
+            return Err(Error::validation("These settings exceed the Plugins storage limit."));
+        }
         {
             let mut f = File::create(&tmp_path).map_err(|_| Error::damaged())?;
             f.write_all(serialized.as_bytes())
@@ -1238,7 +1356,17 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
                 .get("harnesses")
                 .is_none_or(|v| v.as_object().is_some_and(|m| m.is_empty()))
     });
+    let allowed_tools = parse_allowed_tools(obj.get("allowed_tools"));
+    let mut omp_chat_tools = parse_allowed_tools(enabled_obj.and_then(|e| e.get("omp_chat_tools")));
+    omp_chat_tools.retain(|name| allowed_tools.contains(name));
+    let mut pi_chat_tools = parse_allowed_tools(enabled_obj.and_then(|e| e.get("pi_chat_tools")));
+    pi_chat_tools.retain(|name| allowed_tools.contains(name));
+    if !valid_pi_chat_names(&pi_chat_tools) {
+        pi_chat_tools.clear();
+    }
     let enabled = AccountEnabled {
+        omp_chat_tools,
+        pi_chat_tools,
         eva: enabled_obj
             .and_then(|e| e.get("eva"))
             .and_then(Value::as_bool),
@@ -1285,8 +1413,19 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
             .unwrap_or_default(),
         enabled,
         read_only: obj.get("read_only").and_then(Value::as_bool) == Some(true),
-        allowed_tools: parse_allowed_tools(obj.get("allowed_tools")),
+        allowed_tools,
         tested,
+    })
+}
+
+fn valid_pi_chat_names(names: &[String]) -> bool {
+    let mut normalized = BTreeMap::new();
+    names.iter().all(|name| {
+        !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+            && normalized
+                .insert(name.replace(['.', '-'], "_"), name)
+                .is_none_or(|prior| prior == name)
     })
 }
 

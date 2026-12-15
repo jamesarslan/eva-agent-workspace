@@ -8,6 +8,7 @@ pub mod history;
 pub mod report;
 pub mod runner;
 pub mod scripted;
+mod smoke;
 pub mod task;
 
 pub use builtin::{builtin_hard_tasks, builtin_tasks, builtin_tasks_for_level};
@@ -31,6 +32,7 @@ pub use runner::{
     WindowSweepReport, SCORING_VERSION_CHECKS,
 };
 pub use scripted::{ScriptedModel, ScriptedStep};
+pub use smoke::run_smoke;
 pub use task::{
     load_tasks_from_dir, materialize_task, parse_task_toml, validate_task, CheckSpec,
     GeneratedFileSpec, LevelFilter, LineOverride, SkillFile, TaskGroup, TaskLevel, TaskSpec,

@@ -19,6 +19,8 @@ pub enum ChatEngine {
     Freehand,
     /// Oh-My-Pi (OMP) CLI agent (`omp -p --no-session --mode json`).
     Omp,
+    /// Pi CLI on an explicitly selected API connection.
+    Pi,
     /// Claude Code CLI agent (`claude -p --output-format stream-json --verbose`).
     Claude,
     /// OpenAI Codex CLI agent (`codex exec --json -`).
@@ -34,6 +36,7 @@ impl ChatEngine {
             ChatEngine::Harness => "harness",
             ChatEngine::Freehand => "freehand",
             ChatEngine::Omp => "omp",
+            ChatEngine::Pi => "pi",
             ChatEngine::Claude => "claude",
             ChatEngine::Codex => "codex",
             ChatEngine::Agy => "agy",
@@ -46,6 +49,7 @@ impl ChatEngine {
             "harness" => Some(ChatEngine::Harness),
             "freehand" => Some(ChatEngine::Freehand),
             "omp" => Some(ChatEngine::Omp),
+            "pi" => Some(ChatEngine::Pi),
             "claude" => Some(ChatEngine::Claude),
             "codex" => Some(ChatEngine::Codex),
             "agy" => Some(ChatEngine::Agy),
@@ -473,7 +477,9 @@ pub struct EvaConfig {
 /// secret values in `Debug` output.
 #[derive(Clone, Default)]
 pub struct ResolvedLaneSecrets {
-    keys: BTreeMap<String, String>,
+    // Clones share each cached key. Removing an older Models connection
+    // invalidates its matching configuration lane across all active views.
+    keys: BTreeMap<String, Arc<RwLock<Option<String>>>>,
     not_ready: BTreeMap<String, String>,
 }
 
@@ -1084,8 +1090,12 @@ impl EvaConfig {
             self.lanes
                 .iter()
                 .filter_map(|l| {
-                    let key = self.lane_secrets.keys.get(&l.id).map(String::as_str);
-                    l.to_lane_with_key(key)
+                    if let Some(key) = self.lane_secrets.keys.get(&l.id) {
+                        let current = key.read().unwrap_or_else(|e| e.into_inner());
+                        l.to_lane_with_key(Some(current.as_deref()?))
+                    } else {
+                        l.to_lane_with_key(None)
+                    }
                 })
                 .collect()
         } else {
@@ -1123,6 +1133,22 @@ impl EvaConfig {
             .collect()
     }
 
+    pub(crate) fn forget_lane_vault_slot(&self, slot: &str) {
+        if slot.is_empty() {
+            return;
+        }
+        for lane in self.lanes.iter().filter(|l| l.api_key_vault.trim() == slot) {
+            if let Some(key) = self.lane_secrets.keys.get(&lane.id) {
+                *key.write().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+    }
+
+    pub(crate) fn lane_key_forgotten(&self, id: &str) -> bool {
+        self.lane_secrets.keys.get(id)
+            .is_some_and(|k| k.read().unwrap_or_else(|e| e.into_inner()).is_none())
+    }
+
     /// Plain not-ready reasons by lane `id`.
     pub fn lane_not_ready_reasons(&self) -> BTreeMap<String, String> {
         self.lane_secrets.not_ready.clone()
@@ -1158,7 +1184,7 @@ impl EvaConfig {
                     Some(val) if !val.trim().is_empty() => {
                         self.lane_secrets
                             .keys
-                            .insert(lane.id.clone(), val.trim().to_string());
+                            .insert(lane.id.clone(), Arc::new(RwLock::new(Some(val.trim().to_string()))));
                     }
                     _ => {
                         self.lane_secrets.not_ready.insert(
@@ -1172,7 +1198,7 @@ impl EvaConfig {
                     Ok(Some(val)) if !val.trim().is_empty() => {
                         self.lane_secrets
                             .keys
-                            .insert(lane.id.clone(), val.trim().to_string());
+                            .insert(lane.id.clone(), Arc::new(RwLock::new(Some(val.trim().to_string()))));
                     }
                     Ok(Some(_)) | Ok(None) | Err(eva_plugins::VaultError::NotFound) => {
                         self.lane_secrets.not_ready.insert(
@@ -2969,6 +2995,15 @@ api_key_vault = "lane:vault-ok"
         let serialized = toml::to_string(&cfg).unwrap();
         assert!(!serialized.contains(planted_env), "env secret leaked in TOML!");
         assert!(!serialized.contains(planted_vault), "vault secret leaked in TOML!");
+
+        // Deleting a mirrored account retires its cached key immediately in
+        // every clone without changing the environment lane or the file.
+        let other_view = cfg.clone();
+        cfg.forget_lane_vault_slot("lane:vault-ok");
+        assert!(other_view.lane_key_forgotten("vault-ok"));
+        assert!(!other_view.lane_key_forgotten("env-ok"));
+        assert_eq!(other_view.ready_lanes().len(), 1);
+        assert!(other_view.file_lanes().iter().all(|l| l.id != "vault-ok"));
 
         // Settings reload picks up updated vault value in memory.
         vault

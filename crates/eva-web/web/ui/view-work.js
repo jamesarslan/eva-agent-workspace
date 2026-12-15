@@ -4,8 +4,9 @@ import { handoff, relayCard } from "./watch-sources.js";
 import { announce, clear, el, formatDateTime, shortRunTitle } from "./dom.js";
 import { chip, commandBox, customSelect, empty, icon, kv, mark, notice, skeleton, tabBar } from "./components.js";
 import { mountEmbeddedWatch, stopWatch } from "./view-watch.js";
+import { openAddProjectDialog } from "./view-projects.js";
 import { renderMarkdown } from "./markdown.js";
-import { attachPastedSecretGuard } from "./secrets.js";
+import { attachPastedSecretGuard, protectedDraftText } from "./secrets.js";
 import {
   hasModelConnections, hasSignIns, manageAccountsLink, modelConnectionInfo, modelConnectionPicker, signIns, usesSignIns,
 } from "./model-connections.js";
@@ -533,6 +534,20 @@ function mountHubShell(host) {
     class: "work-summary sr-only",
     attrs: { "data-work-summary": "true", "aria-live": "polite" },
   });
+  const addFolder = el("button", {
+    id: "work-add-project", class: "btn", type: "button", text: "Add project",
+    on: { click: () => {
+      const current = state.hubSlots;
+      openAddProjectDialog({
+        projects: orderedProjects(), openerId: "work-add-project",
+        onAdded: (project) => {
+          if (!project?.id || !current || current !== state.hubSlots || state.mode !== "hub") return;
+          current.launch = { projectId: project.id, prompt: "" };
+          loadHubData({ silent: true });
+        },
+      });
+    } },
+  });
   const startBtn = el("button", {
     class: "btn primary",
     type: "button",
@@ -616,7 +631,7 @@ function mountHubShell(host) {
       { class: "work-page-head" },
       el("div", { class: "work-page-head-main" }, backSlot,
         el("div", { class: "work-heading-line" }, heading, overview), lede, summary),
-      el("div", { class: "work-page-actions" }, modeTabs, startBtn),
+      el("div", { class: "work-page-actions" }, modeTabs, addFolder, startBtn),
     ),
     bannerSlot,
     board,
@@ -626,7 +641,7 @@ function mountHubShell(host) {
   host.append(root);
   state.root = root;
   state.hubSlots = {
-    backSlot, heading, lede, summary, startBtn, bannerSlot, needsSlot, groupsSlot,
+    backSlot, heading, lede, summary, startBtn, addFolder, bannerSlot, needsSlot, groupsSlot,
     search, toolbar, filters, compact, status: "all", overview, board, inspection, watchHost,
     getViewMode: () => hubViewMode,
     selected: "", expanded: new Set(), snapshot: "", request: null, refreshPending: false,
@@ -917,7 +932,10 @@ function buildProjectCard(project, sessions, filterId) {
     }, icon("chevron")),
   );
 
-  const normFolder = (s) => String(s || "").replace(/\\/g, "/").replace(/^\/\/\?\//, "").replace(/\/+$/, "").toLowerCase();
+  const normFolder = (s) => {
+    const path = String(s || "").replace(/\\/g, "/").replace(/^\/\/\?\//, "").replace(/\/+$/, "");
+    return /^[a-z]:\//i.test(path) || path.startsWith("//") ? path.toLowerCase() : path;
+  };
   const folderScope = (state.memoryScopes || []).find(
     (sc) => sc && sc.kind === "folder" && normFolder(sc.path) === normFolder(project.folder),
   );
@@ -939,7 +957,7 @@ function buildProjectCard(project, sessions, filterId) {
             path: project.folder,
             label: project.name,
             enabled: nextEnabled,
-            auto_practices: nextEnabled,
+            auto_practices: Boolean(folderScope?.auto_practices),
           });
           memEnabled = nextEnabled;
           memChipBtn.textContent = memEnabled ? "Memory: On" : "Memory: Off";
@@ -1084,6 +1102,8 @@ function renderHubIntoSlots() {
   slots.lede.hidden = !filterId && state.hub?.sessions?.length > 0;
 
   slots.startBtn.disabled = projects.length === 0;
+  slots.startBtn.hidden = !projects.length;
+  slots.addFolder.classList.toggle("primary", !projects.length);
 
   // Banner / error slot
   clear(slots.bannerSlot);
@@ -1237,9 +1257,10 @@ function renderHubProjects() {
   }
   if (!visibleProjects.length && !sessions.length) {
     slots.groupsSlot.append(
-      empty("No projects yet.", {
-        detail: "Add a folder in Chat to start your first session.",
-        actions: [el("a", { class: "btn sm", href: "#/", text: "Open Chat" })],
+      empty("Start with a folder", {
+        detail: "Open an existing project or create a new folder. Choose your agent and permissions before work starts.",
+        actions: [el("button", { class: "btn sm", type: "button", text: "Choose folder",
+          on: { click: () => slots.addFolder.click() } })],
       }),
     );
     return;
@@ -1368,7 +1389,7 @@ async function loadHubData({ silent = false, activity = false } = {}) {
       state.hubSlots.launch = null;
       if (orderedProjects().some((p) => !launch.projectId || p.id === launch.projectId)) {
         openLauncherDialog(launch.projectId, launch.prompt, launch.choice, launch.options);
-      } else if (launch.choice?.fromSession || launch.options) {
+      } else if (launch.choice?.fromSession || launch.choice?.setup || launch.options) {
         state.hubBanner = {
           kind: "warn", title: "Project unavailable",
           text: "The original project is unavailable. No new session was started.",
@@ -1503,6 +1524,14 @@ function connectionConflict(project, { harness, preset, advisor, trust_mode }) {
   return changes.length ? "Please " + changes.join(" and ") + " or use Agent default." : "";
 }
 
+function workDefault(report, selected = "") {
+  const profile = signIns(report).find((row) => row.preferred);
+  const harness = selected || profile?.agent || (report?.preferred_harness === "eva" ? "eva" : "omp");
+  if (profile?.agent === harness) return { harness, model_connection: profile.id, preset: "default" };
+  const shared = report?.default_harnesses?.[harness];
+  return { harness, model_connection: shared?.model_connection || "", preset: shared?.preset || "" };
+}
+
 async function handleQuickStart(project) {
   if (!project || state.startingProjectId) return;
   const slots = state.hubSlots;
@@ -1511,10 +1540,11 @@ async function handleQuickStart(project) {
   renderHubIntoSlots();
   try {
     const payload = { project_id: project.id };
-    const preferred = signIns(state.presets).find(row => row.preferred);
-    const profile = project.last_profile || (preferred && {
-      harness: preferred.agent, model_connection: preferred.id, preset: "default",
-    });
+    const profile = project.last_profile || workDefault(state.presets);
+    if (!project.last_profile && profile.preset) {
+      payload.harness = profile.harness;
+      payload.preset = profile.preset;
+    }
     if (supportsAccounts(state.presets)) payload.model_connection = "";
     if (profile?.model_connection) {
       const report = await fetchModelConnections().catch(() => null);
@@ -1595,16 +1625,20 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         : "";
   const findProject = () => projects.find((p) => p.id === selectedProjectId) || null;
   const initProj = findProject();
+  const setupAgent = choice?.setup ? choice.harness : "";
+  if (choice?.setup) choice = null;
   const initProf = options || choice?.sourceProfile || initProj?.last_profile;
 
-  const preferred = () => signIns(state.presets).find(row => row.preferred);
-  const defaultHarness = () => preferred()?.agent || fallbackHarness();
-  const fallbackHarness = () => state.presets?.preferred_harness === "eva" ? "eva" : "omp";
-  let selectedHarness = String(options?.harness || choice?.harness || initProf?.harness || defaultHarness()).toLowerCase();
-  let modelTouched = Boolean(options || choice);
-  let selectedPreset = initProf?.harness === selectedHarness ? String(initProf.preset || "") : "";
-  let connection = options?.model_connection ?? choice?.model_connection ?? initProf?.model_connection ?? (!initProf && !choice ? preferred()?.id : null) ?? "";
+  const defaults = (agent) => workDefault(state.presets, agent);
+  const defaultHarness = () => defaults().harness;
+  let selectedHarness = String(options?.harness || choice?.harness || initProf?.harness || setupAgent || defaultHarness()).toLowerCase();
+  let modelTouched = Boolean(options || choice || setupAgent);
+  let selectedPreset = initProf?.harness === selectedHarness ? String(initProf.preset || "")
+    : choice ? "" : defaults(selectedHarness).preset;
+  let connection = options?.model_connection ?? choice?.model_connection ?? initProf?.model_connection ??
+    (!initProf?.harness && !choice ? defaults(selectedHarness).model_connection : "");
   let connectionReport = state.presets;
+  let inheritedConnection = initProf?.model_connection || choice ? null : connection;
   let explicitDefault = false;
   let refreshing = true;
   let savedTrust = initProf && initProf.trust_mode ? String(initProf.trust_mode).toLowerCase() : "";
@@ -1635,8 +1669,11 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       const profile = p?.last_profile || {};
       modelTouched = Boolean(choice);
       selectedHarness = String(choice?.harness || profile.harness || defaultHarness()).toLowerCase();
-      selectedPreset = profile.harness === selectedHarness ? String(profile.preset || "") : "";
-      connection = choice?.model_connection ?? profile.model_connection ?? (!profile.harness && !choice ? preferred()?.id : null) ?? "";
+      selectedPreset = profile.harness === selectedHarness ? String(profile.preset || "")
+        : choice ? "" : defaults(selectedHarness).preset;
+      connection = choice?.model_connection ?? profile.model_connection ??
+        (!profile.harness && !choice ? defaults(selectedHarness).model_connection : "");
+      inheritedConnection = profile.model_connection || choice ? null : connection;
       explicitDefault = false;
       savedTrust = String(profile.trust_mode || "").toLowerCase();
       advisorCheck.checked = advisor = Boolean(profile.advisor);
@@ -1669,7 +1706,13 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
           modelTouched = true;
           selectedHarness = h.id;
           const profile = findProject()?.last_profile;
-          selectedPreset = profile?.harness === selectedHarness ? String(profile.preset || "") : "";
+          const preferred = defaults(selectedHarness);
+          const saved = profile?.harness === selectedHarness;
+          if (!choice && !explicitDefault && (!connection || !profile?.model_connection && connection === inheritedConnection)) {
+            connection = saved ? profile.model_connection || "" : preferred.model_connection;
+            inheritedConnection = connection;
+          }
+          selectedPreset = saved ? String(profile.preset || "") : connection ? "default" : preferred.preset;
           syncHarnessButtons();
           syncPresets();
         },
@@ -1741,6 +1784,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       report: connectionReport, harness: selectedHarness, value: connection, trust: selectedTrust, conflict: conflict(),
       onChange: (value) => {
         connection = value;
+        inheritedConnection = null;
         explicitDefault = !value;
         modelTouched = true;
         syncPresets();
@@ -1979,6 +2023,9 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     },
   });
 
+  const promptSecrets = el("div", { id: "work-launch-secret-bar", class: "secret-paste-bar", hidden: true });
+  attachPastedSecretGuard({ inputEl: promptInput, barEl: promptSecrets });
+
   const errorSlot = el("div", {
     class: "work-dialog-error",
     attrs: { role: "alert", "data-launcher-error": "true" },
@@ -2019,7 +2066,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
               advisor: !advisorCheck.disabled && advisor,
               worktree,
             };
-            const promptText = promptInput.value.trim();
+            const promptText = protectedDraftText(promptInput.value.trim());
             if (promptText) payload.prompt = promptText;
             if (connection || explicitDefault || supportsAccounts(connectionReport) || p.last_profile?.model_connection) {
               payload.model_connection = connection;
@@ -2078,6 +2125,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       { class: "field" },
       el("label", { class: "field-label", htmlFor: "work-launch-prompt", text: "What should it do? (optional)" }),
       promptInput,
+      promptSecrets,
     ),
     el(
       "div",
@@ -2179,8 +2227,9 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       state.presets = res;
       if (!modelTouched && !findProject()?.last_profile?.harness) {
         selectedHarness = defaultHarness();
-        connection = preferred()?.id || "";
-        selectedPreset = "";
+        connection = defaults().model_connection;
+        inheritedConnection = connection;
+        selectedPreset = defaults().preset;
         syncHarnessButtons();
       }
       syncPresets();
@@ -3805,7 +3854,8 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
   const isOutsideFolder = Boolean(
     approval.outside_folder ||
       approval.reason === "read_outside" ||
-      approval.session_allow_key === "read_outside",
+      approval.session_allow_key === "read_outside" ||
+      approval.session_allow_key === "write_outside",
   );
   card.append(
     el("p", {
@@ -3886,15 +3936,18 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
       },
     },
   });
-  const allowSessionBtn = !irreversible
+  // Current servers send null when this request can only be decided once.
+  const canRemember = !irreversible && (approval.session_allow_key ||
+    (!isOutsideFolder && !Object.prototype.hasOwnProperty.call(approval, "session_allow_key")));
+  const allowSessionBtn = canRemember
     ? el("button", {
         class: "btn sm",
         type: "button",
         disabled: busy,
         text: isOutsideFolder ? "Allow for this session" : "Approve for this session",
-        title: isOutsideFolder
-          ? "Allow reading files outside this project folder for the rest of this session."
-          : "Approves this kind of step for the rest of this session.",
+        title: isOutsideFolder || approval.session_allow_key === "file"
+          ? "Allow this tool on ordinary files in the same folder for this live session."
+          : "Allow routine calls to this tool for this live session.",
         attrs: { "data-approval-action": "allow_session", "data-approval-id": reqId },
         on: { click: () => handleDecideApproval(reqId, "allow_session") },
       })
@@ -4248,6 +4301,8 @@ function pendingSignature() {
     .map(
       (a) =>
         a.request_id +
+        ":" +
+        a.session_allow_key +
         ":" +
         (state.approvalBusy.get(a.request_id) ? "1" : "0") +
         ":" +
@@ -5017,7 +5072,7 @@ async function handleComposerSubmit(mode) {
   const slots = state.sessionSlots;
   if (!slots || state.composerBusy || state.resumeBusy || !state.session) return;
   const before = state.lastSeq;
-  const text = slots.composerInput.value.trim();
+  const text = protectedDraftText(slots.composerInput.value.trim());
   if (!text) return;
   const s = state.session;
   const resuming = isResumable(s);
@@ -5052,6 +5107,7 @@ async function handleComposerSubmit(mode) {
     state.pendingSubmissionId = "";
     state.composerDraft = "";
     slots.composerInput.value = "";
+    slots.composerInput.dispatchEvent(new Event("input"));
     if (resuming) {
       // The server resumed the session first; load it fresh and follow it live again.
       announce("Session resumed");

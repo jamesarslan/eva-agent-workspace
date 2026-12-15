@@ -728,11 +728,11 @@ function checkNoOverflow(screen) {
     );
     document.getElementById("factory-import-open").click();
 
-    // Look at folder + advance through Step 2 (Purpose & planner) -> Step 3 (Proof options) -> verify loopback check + Prepare
+    // Look at folder + advance through Step 2 (Purpose & checks) -> Step 3 (Proof options) -> verify loopback check + Prepare
     document.getElementById("factory-wizard-look-btn").click();
     await waitForState(() => document.getElementById("factory-look-findings"), "Look findings rendered");
     document.getElementById("factory-wizard-next-purpose").click();
-    await waitForState(() => document.getElementById("factory-wizard-purpose"), "Purpose & planner step rendered");
+    await waitForState(() => document.getElementById("factory-wizard-purpose"), "Purpose & checks step rendered");
     document.getElementById("factory-wizard-next-exec").click();
     await waitForState(() => document.getElementById("factory-wizard-proof-options"), "Proof options rendered");
     const reqArt = document.getElementById("factory-proof-require-artifacts");

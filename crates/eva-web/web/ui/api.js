@@ -379,8 +379,9 @@ export function fetchProjects() {
   return request("/api/local/projects");
 }
 
-export function addProject(folder, name = "") {
+export function addProject(folder, name = "", createChild = "") {
   const body = { folder };
+  if (createChild) body.create_child = createChild;
   if (name) body.name = name;
   return request("/api/local/projects", { method: "POST", body });
 }
@@ -656,6 +657,10 @@ export function fetchLocalHardware({ fresh = false } = {}) {
   return request(withFresh("/api/local/hardware", fresh));
 }
 
+export function runOfflineChecks() {
+  return request("/api/local/offline-checks", { method: "POST", body: {} });
+}
+
 export function fetchLocalDoctor({ fresh = false } = {}) {
   return request(withFresh("/api/local/doctor", fresh));
 }
@@ -781,6 +786,12 @@ export function removeLocalPack(id) {
 
 export function fetchLocalPluginTools(account, { signal } = {}) {
   return request("/api/local/plugins/" + encodeURIComponent(account) + "/tools", { signal });
+}
+
+export function savePluginSharing(account, expected, next, signal) {
+  return request("/api/local/plugins/" + encodeURIComponent(account) + "/sharing", {
+    method: "POST", body: { expected, next }, signal,
+  });
 }
 
 export function saveLocalPluginTools(account, allowed) {
@@ -1528,6 +1539,7 @@ export function setModelRouterDefault(body) {
 export function addModelRouterProvider(body) {
   return request("/api/local/model-router/provider", {
     method: "POST",
+    redirect: "error",
     body,
   });
 }
@@ -1693,6 +1705,7 @@ export function saveSecretsConfig(body) {
 export function obfuscatePastedSecrets(body) {
   return request("/api/local/secrets/obfuscate", {
     method: "POST",
+    redirect: "error",
     body,
   });
 }

@@ -2623,6 +2623,208 @@ fn work_vendor_sign_ins_keep_the_agent_account_and_unsent_draft_across_recovery(
 }
 
 #[test]
+fn pasted_secret_guards_cover_chat_work_launch_followups_and_note_fields() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    const token = ["sk", "or", "v1", "fixture".repeat(4)].join("-");
+    const opaque = ["testBearer", "FakeOnly"].join("");
+    const password = ["mock", "42"].join("");
+    const raws = [token, opaque, password];
+    const safe = (text) => !raws.some((value) => text.includes(value));
+    const previous = window.fetch;
+    const sends = [];
+    let vaults = 0;
+    let releaseClear;
+    window.fetch = async (target, options = {}) => {
+      const url = new URL(target, location.href);
+      const body = String(options.body || "");
+      if (url.pathname === "/api/local/secrets/vault" && options.method === "DELETE") {
+        await new Promise(resolve => { releaseClear = resolve; });
+      }
+      if (url.pathname === "/api/local/secrets/obfuscate") {
+        expect(options.redirect === "error" && !url.search, "secret registration followed redirects or used a query");
+        vaults++;
+      } else {
+        expect(safe(body + url.href), "a secret entered a normal request");
+        if (options.method === "POST") sends.push([url.pathname, body]);
+      }
+      return previous(target, options);
+    };
+    const paste = (field, text) => {
+      const data = new DataTransfer();
+      data.setData("text/plain", text);
+      const event = new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: data });
+      field.dispatchEvent(event);
+      expect(event.defaultPrevented && safe(field.value), "a paste appeared unprotected");
+    };
+    const edit = (field, text) => {
+      field.value = text;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const privatePage = () => expect(safe(document.body.innerText + location.href
+      + JSON.stringify(localStorage) + JSON.stringify(sessionStorage)), "private text outside the draft");
+    location.hash = "#/";
+    const chat = await ready("#chat-input");
+    paste(chat, token);
+    await ready("#chat-secret-paste-bar .secret-paste-chip");
+    expect(chat.value.includes(":L$$"), "chat lock missing");
+    privatePage();
+    edit(chat, "password = ");
+    paste(chat, password);
+    expect(chat.value.startsWith("password = $$"), "typed label plus pasted value");
+    edit(chat, "");
+    paste(chat, JSON.stringify({ password }));
+    expect(chat.value.includes("INLINE_SECRET"), "JSON password left visible");
+    edit(chat, "");
+    paste(chat, "Authorization: Bearer " + opaque);
+    expect(chat.value.includes("BEARER_TOKEN"), "opaque bearer left visible");
+    const previousLock = chat.value;
+    edit(chat, "");
+    paste(chat, token);
+    query("#chat-secret-paste-bar .secret-paste-actions button").click();
+    expect(chat.value === token, "explicit reveal should only change the draft");
+    query("#chat-send-btn").click();
+    await waitForState(() => sends.some(([p,b]) => p.endsWith("/chat/stream") && b.includes(":L$$")), "chat sent only a lock");
+    privatePage();
+
+    location.hash = "#/work";
+    (await ready('[data-work-launcher="p_notes"]')).click();
+    const first = await ready("#work-launch-prompt");
+    paste(first, token);
+    await ready("#work-launch-secret-bar .secret-paste-chip");
+    privatePage();
+    query("[data-launcher-submit]").click();
+    await waitForState(() => creates.length && query("#work-composer-input"), "created protected session");
+    expect(creates[0].prompt.includes(":L$$"), "first Work prompt not protected");
+    const follow = query("#work-composer-input");
+    paste(follow, token);
+    await ready("#work-secret-paste-bar .secret-paste-chip");
+    await waitForState(() => query(".work-status-pill")?.textContent.includes("Ready"), "ready for follow-up");
+    query("[data-composer-send]").click();
+    await waitForState(() => sends.some(([p,b]) => p.endsWith("/input") && b.includes(":L$$")), "sent protected follow-up");
+    await waitForState(() => query("#work-secret-paste-bar")?.hidden, "draft chip cleared");
+    privatePage();
+
+    location.hash = "#/settings";
+    (await ready("#settings-cat-memory")).click();
+    const body = await ready("#settings-memory-panel .memory-add-box textarea");
+    const title = query("#settings-memory-panel [placeholder='Short title']");
+    const count = vaults;
+    paste(title, token);
+    paste(body, token);
+    expect(!title.value && !body.value && query(".memory-add-box [role=alert]")?.innerText.includes("Remove secrets"),
+      "memory allowed a secret paste");
+    edit(title, "Review");
+    edit(body, token);
+    body.closest("form").requestSubmit();
+    expect(!query(".memory-add-box [role=alert]").hidden && vaults === count,
+      "memory saved or registered a secret");
+    edit(body, "");
+    const lookup = query("#settings-memory-panel [type=search]");
+    paste(lookup, token);
+    expect(!lookup.value && vaults === count, "secret became a note query");
+    query("#settings-cat-safety").click();
+    const clear = await ready("#secrets-clear-vault-btn");
+    clear.click();
+    await waitForState(() => releaseClear, "vault clear requested");
+    location.hash = "#/today";
+    await waitForState(() => !query("#settings-secrets-panel"), "old panel removed");
+    location.hash = "#/settings";
+    (await ready("#settings-cat-safety")).click();
+    await ready("#secrets-clear-vault-btn");
+    releaseClear();
+    await waitForState(() => query("#settings-secrets-panel")?.textContent.includes("Cleared"), "vault cleared");
+    location.hash = "#/";
+    const again = await ready("#chat-input");
+    edit(again, previousLock);
+    expect(query("#chat-secret-paste-bar").hidden && !query("#chat-secret-paste-bar button"), "old lock survived clear");
+    edit(again, "");
+    paste(again, "Authorization: Bearer " + opaque);
+    expect(again.value !== previousLock, "new paste reactivated a cleared lock");
+    privatePage();
+    "##
+    );
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-protected-paste.js",
+        driver,
+        "work-protected-paste-result",
+        &[("1280,800", false), ("375,812", true)],
+    );
+}
+
+#[test]
+fn work_session_approval_shows_the_write_scope_and_no_reuse_for_sensitive_files() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    const preview = window.fetch;
+    const decisions = [];
+    const detailPath = workPath + "/ws_demo1";
+    window.fetch = async (target, options = {}) => {
+      const path = new URL(target, location.href).pathname;
+      if (path === detailPath + "/decide") {
+        decisions.push(JSON.parse(options.body));
+        return json({ ok: true });
+      }
+      const result = await preview(target, options);
+      if (path !== detailPath) return result;
+      const detail = await result.json();
+      detail.pending_approvals = [
+        { request_id: "write-1", tool_name: "write", summary: "Write ../docs/notes.md",
+          outside_folder: true, session_allow_key: "write_outside",
+          reason: "A session approval covers only ‘write’ on ordinary files directly in /example/docs." },
+        { request_id: "sensitive", tool_name: "read", summary: "Read ../docs/.env",
+          session_allow_key: null, reason: "This file may contain passwords or keys." },
+        { request_id: "unclear", tool_name: "write", summary: "Write two files",
+          outside_folder: true, session_allow_key: null, reason: "Review both files." },
+      ];
+      detail.pending_questions = [];
+      return json(detail);
+    };
+    location.hash = "#/work/s/ws_demo1";
+    const card = (id) => query('.work-approval-card[data-approval-id="' + id + '"]');
+    const session = '[data-approval-action="allow_session"]';
+    await waitForState(() => card("write-1") && card("sensitive") && card("unclear"), "three requests");
+    const scoped = card("write-1");
+    const button = scoped.querySelector(session);
+    expect(scoped.innerText.includes("/example/docs") && scoped.innerText.includes("Outside project folder"),
+      "outside folder scope missing");
+    expect(button && button.title.includes("same folder") && !button.title.includes("reading"), "write scope unclear");
+    for (const id of ["sensitive", "unclear"]) {
+      expect(!card(id).querySelector(session) && card(id).querySelectorAll("[data-approval-action]").length === 2,
+        "unsafe session option for " + id);
+    }
+    expect(scoped.scrollWidth <= scoped.clientWidth + 1, "write approval overflows the screen");
+    button?.click();
+    await waitForState(() => !card("write-1") && decisions.length === 1, "scoped decision");
+    expect(decisions[0].request_id === "write-1" && decisions[0].decision === "allow_session"
+      && Object.keys(decisions[0]).length === 2, "the server must own the grant scope");
+    "##
+    );
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-work-file-grants.js",
+        driver,
+        "work-file-grants-result",
+        &[("320,640", false), ("1280,800", true)],
+    );
+}
+
+#[test]
 fn work_reviews_keep_decisions_reachable_and_ended_sessions_read_only() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
@@ -2714,5 +2916,125 @@ fn work_reviews_keep_decisions_reachable_and_ended_sessions_read_only() {
         driver,
         "work-decisions-result",
         &[("320,640", false), ("390,844", true), ("1280,800", false)],
+    );
+}
+
+#[test]
+fn model_connections_import_one_device_key_only_on_save_and_keep_model_effort() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    const token = ["sk","or","v1","a".repeat(64)].join("-");
+    const model = "deepseek/deepseek-v4.1-flash-1214";
+    const fileName = "private-test-name.txt";
+    const sent = [];
+    let reads = 0;
+    const fakeFetch = window.fetch;
+    window.fetch = (input, options={}) => {
+      const url = new URL(input, location.href);
+      const path = url.pathname;
+      if (options.method === "POST" && [accountPath,"/api/local/model-router/provider"].includes(path)) {
+        const body = JSON.parse(options.body);
+        expect(url.origin === location.origin && !url.search && options.redirect === "error","local account request only");
+        expect(body.api_key === token && !options.body.includes(fileName), "send one trimmed key without filename");
+        if (path !== accountPath) {
+          expect(body.model === model && body.reasoning_effort === "max","model and reasoning effort preserved");
+        }
+        sent.push(path);
+        if (sent.length === 2) return Promise.resolve(json({error:token},400));
+        return Promise.resolve(json({ ok:true,id:"test-fixture",label:body.label,model }));
+      }
+      return fakeFetch(input,options);
+    };
+    const attach = (input, text, name=fileName) => {
+      const file = new File([text],name,{type:"text/plain"});
+      const transfer = new DataTransfer();
+      transfer.items.add(file);
+      input.files = transfer.files;
+      const item = input.files[0];
+      const read = item.text.bind(item);
+      item.text = () => { reads++; return read(); };
+      input.dispatchEvent(new Event("change",{bubbles:true}));
+    };
+    const privateCheck = () => {
+      const shown = [document.body.innerText,location.href,JSON.stringify(localStorage),JSON.stringify(sessionStorage),
+        ...Array.from(document.querySelectorAll("input:not([type=file])"), e => e.value)].join(" ");
+      expect(!shown.includes(token) && !shown.includes(fileName), "account secret and filename stay private");
+    };
+    location.hash = "#/models";
+    await ready("#model-accounts .model-account-row");
+    const add = () => Array.from(query("#model-accounts").querySelectorAll("button")).find(b=>b.textContent === "Add account").click();
+    add();
+    const dialog = ".model-account-dialog[open]";
+    const form = await ready(dialog+" form");
+    query("#model-account-label").value = "Studio Free";
+    const file = query("#model-account-key-file");
+    const key = query("#model-account-credential");
+    expect(file.type==="file" && file.accept===".txt" && !file.multiple, "single device .txt file");
+    for (const [text,name] of [["x".repeat(8193),fileName],[token,"unsupported.json"],["",fileName]]) {
+      attach(file,text,name);
+      expect(file.files.length===0 && !key.disabled,"reject unsupported file before reading");
+    }
+    expect(sent.length===0 && reads===0,"unsupported files stayed on device");
+    attach(file,token+"\n"+token);
+    privateCheck();
+    expect(key.disabled && !key.value && reads===0,"read only on save");
+    form.requestSubmit();
+    await waitForState(()=>query(dialog+" [role=alert]")?.textContent.includes("one OpenRouter"),"reject multiple keys");
+    expect(sent.length===0 && !key.value && !file.files.length,"invalid import cleared");
+    attach(file,token+"\r\n");
+    form.requestSubmit();
+    await waitForState(()=>!query(dialog),"account saved");
+    expect(sent.length===1 && reads===2 && !file.files.length,"only valid account saved once");
+    privateCheck();
+
+    (await ready("#models-add-provider-btn")).click();
+    const wizard="#models-add-wizard";
+    const step = await ready(wizard+" .choice-card");
+    Array.from(query(wizard).querySelectorAll(".choice-card")).find(b=>b.innerText.includes("OpenRouter")).click();
+    query(wizard+" .wizard-foot .primary").click();
+    const field = await ready("#wizard-provider-model");
+    field.value = model;
+    field.dispatchEvent(new Event("input",{bubbles:true}));
+    choose("#wizard-provider-effort","max");
+    for (const attempt of [2,3]) {
+      const picker = query("#wizard-provider-key-file");
+      attach(picker,token);
+      expect(sent.length === attempt-1 && !query("#wizard-provider-key").value,"wizard import waits for save");
+      privateCheck();
+      query("#wizard-provider-save-btn").click();
+      await waitForState(()=>sent.length===attempt && (attempt===2 ? query("#wizard-provider-save-btn")?.disabled===false
+        : query(wizard)?.innerText.includes("Saved")),"provider save result");
+      expect(!picker.files.length && !query("#wizard-provider-key")?.value,"wizard clears file after submit");
+      expect(attempt===2 ? query("#wizard-provider-model").value===model :
+        !query("#wizard-provider-save-btn") && query(wizard).innerText.includes(model), "model survives validation");
+      expect(!/null|undefined/.test(query(wizard).innerText), "wizard rendered an empty optional field as text");
+      privateCheck();
+    }
+    expect(query(wizard).innerText.includes("Saved"),"wizard confirms account");
+    expect(query(wizard).scrollWidth <= query(wizard).clientWidth + 1,"import fits wizard");
+    query(wizard + " .dialog-head button").click();
+    (await ready("#models-add-provider-btn")).click();
+    (await ready(wizard + ' [data-provider="openrouter"]')).click();
+    query(wizard+" .wizard-foot .primary").click();
+    await ready("#wizard-provider-key");
+    Array.from(query(wizard).querySelectorAll("button")).find(b=>b.textContent === "Sign in for OpenRouter Free").click();
+    await ready("#model-account-label");
+    expect(!query(wizard) && query("#model-account-label").value === "OpenRouter" && !query("#model-account-credential").value,
+      "free sign-in reuses the device account flow without transferring a key");
+    "##
+    );
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-account-import.js",
+        driver,
+        "account-file-import-result",
+        &[("1280,800", false), ("375,812", true)],
     );
 }

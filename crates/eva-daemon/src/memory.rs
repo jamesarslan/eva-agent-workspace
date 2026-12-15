@@ -28,6 +28,12 @@ pub const MAX_CORE_YAML_CHARS: usize = 2000; // ~500 tokens strict cap
 pub const MAX_SCOPED_CONTEXT_CHARS: usize = 1200;
 pub const MEMORY_PLUGIN_CONFIG_KEY: &str = "memory.plugin_config";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoteReader {
+    Owner,
+    Agent,
+}
+
 /// Opt-in configuration for Eva's global and folder-scoped memory plugin.
 /// All opt-in flags default to `false` until explicitly enabled by the owner.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +106,15 @@ pub fn initialize_memory(conn: &mut Connection, seeds: Option<&Path>) -> Result<
         |row| row.get(0),
     ).map_err(|e| e.to_string())?;
     init_memory_schema(&tx)?;
+    // Older launchers set auto_practices whenever a folder was enabled. That
+    // was not consent to capture text. Preserve notes and visibility on upgrade.
+    let first_capture_version = tx.execute(
+        "INSERT OR IGNORE INTO memory_meta(key,value) VALUES ('marked_folder_notes_v1','1')", [],
+    ).map_err(|e| e.to_string())?;
+    if first_capture_version != 0 && existing {
+        tx.execute("UPDATE memory_scopes SET auto_practices=0 WHERE kind='folder' AND auto_practices!=0", [])
+            .map_err(|e| e.to_string())?;
+    }
     let mut counts = (0, 0);
     if !existing {
         seed_default_core_state(&tx)?;
@@ -196,6 +211,13 @@ fn seed_default_core_state(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+const PRIVATE_NOTE: &str = "Remove secrets and protected placeholders before saving this note.";
+const HIDDEN_NOTE: &str = "Eva hid this older note because it may contain a secret.";
+
+fn unsafe_seed(text: &str) -> bool {
+    text.contains(":L$$") || !crate::evidence_gate::find_secret_spans(text).is_empty()
+}
+
 fn write_core(conn: &Connection, key: &str, value: &str, category: &str) -> Result<(), String> {
     let k = key.trim();
     let v = value.trim();
@@ -237,7 +259,9 @@ fn import_files(conn: &Connection, data_dir: &Path) -> Result<(usize, usize), St
         .and_then(|b| serde_json::from_slice::<Vec<CoreStateEntry>>(&b).ok())
     {
         for it in items {
-            if !it.key.trim().is_empty() && !it.value.trim().is_empty() {
+            if !it.key.trim().is_empty() && !it.value.trim().is_empty()
+                && !unsafe_seed(&format!("{}={}\n{}", it.key.trim(), it.value.trim(), it.category))
+            {
                 write_core(conn, &it.key, &it.value, &it.category)?;
                 state_cnt += 1;
             }
@@ -250,7 +274,9 @@ fn import_files(conn: &Connection, data_dir: &Path) -> Result<(usize, usize), St
             let src = it["source"].as_str().unwrap_or("distiller");
             let topic = it["topic"].as_str().unwrap_or("");
             let summary = it["summary"].as_str().unwrap_or("");
-            if !topic.trim().is_empty() && !summary.trim().is_empty() {
+            if !topic.trim().is_empty() && !summary.trim().is_empty()
+                && !unsafe_seed(&format!("{src}\n{topic}\n{summary}"))
+            {
                 write_archive(conn, src, topic, summary)?;
                 arch_cnt += 1;
             }
@@ -261,10 +287,17 @@ fn import_files(conn: &Connection, data_dir: &Path) -> Result<(usize, usize), St
 
 impl EvaDb {
     pub fn patch_core_state(&self, key: &str, value: &str, category: &str) -> Result<(), String> {
+        let combined = format!("{}={}\n{category}", key.trim(), value.trim());
+        if self.secrets_vault.unsafe_for_memory(&combined) {
+            return Err(PRIVATE_NOTE.into());
+        }
         write_core(&self.open_conn()?, key, value, category)
     }
 
     pub fn append_archive(&self, source: &str, topic: &str, summary: &str) -> Result<i64, String> {
+        if self.secrets_vault.unsafe_for_memory(&format!("{source}\n{topic}\n{summary}")) {
+            return Err(PRIVATE_NOTE.into());
+        }
         let mut conn = self.open_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         let id = write_archive(&tx, source, topic, summary)?;
@@ -304,7 +337,11 @@ impl EvaDb {
                 })
             })
             .map_err(|e| e.to_string())?;
-        Ok(rows.flatten().collect())
+        // A database created before note protection can still contain a
+        // credential. Exclude it from recall without modifying the original.
+        Ok(rows.flatten().filter(|e| {
+            !self.secrets_vault.unsafe_for_memory(&format!("{}={}\n{}", e.key, e.value, e.category))
+        }).collect())
     }
 
     /// Render compact `<memory>` YAML capped strictly at ~500 tokens (2000 chars).
@@ -355,7 +392,9 @@ impl EvaDb {
                 })
             })
             .map_err(|e| e.to_string())?;
-        Ok(rows.flatten().collect())
+        Ok(rows.flatten().filter(|e| {
+            !self.secrets_vault.unsafe_for_memory(&format!("{}\n{}\n{}", e.source, e.topic, e.summary))
+        }).collect())
     }
 
     pub fn list_recent_archive(&self, limit: usize) -> Result<Vec<ArchiveEntry>, String> {
@@ -374,14 +413,81 @@ impl EvaDb {
                 })
             })
             .map_err(|e| e.to_string())?;
-        Ok(rows.flatten().collect())
+        Ok(rows.flatten().filter(|e| {
+            !self.secrets_vault.unsafe_for_memory(&format!("{}\n{}\n{}", e.source, e.topic, e.summary))
+        }).collect())
     }
 
-    pub fn count_messages_for_dot(&self, dot_id: &str) -> i64 {
-        self.open_conn()
-            .ok()
-            .and_then(|c| c.query_row("SELECT COUNT(*) FROM messages WHERE dot_id = ?1", params![dot_id], |r| r.get(0)).ok())
-            .unwrap_or(0)
+    /// A new project may opt in to an empty folder scope. Never re-enable a disabled folder.
+    pub(crate) fn prepare_folder_memory(&self, conn: &Connection, folder: &Path) -> Result<(), String> {
+        if self.get_memory_plugin_config().folder_memory_default {
+            let path = normalize_scope_path(folder);
+            let id = scope_id_for_normalized(&path);
+            let label = crate::projects::default_name(folder);
+            conn.execute(
+                "INSERT OR IGNORE INTO memory_scopes (id,kind,path,label,enabled,auto_practices,updated_at)
+                 VALUES (?1,'folder',?2,?3,1,0,?4)",
+                params![id, path, label, now_iso()],
+            ).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Compact only the first explicitly marked line of a user request. A project
+    /// that has no opt-in must never inherit the *write* policy of global memory.
+    /// This path neither re-reads history nor calls a background model.
+    pub(crate) fn remember_marked_line(&self, folder: Option<&Path>, text: &str) -> Result<bool, String> {
+        let Some((tag, body)) = text.lines().next().and_then(|line| line.split_once(':')) else {
+            return Ok(false);
+        };
+        let Ok(kind) = normalize_memory_kind(tag) else { return Ok(false) };
+        let body = body.trim();
+        if tag.trim().is_empty() || body.is_empty() || body.chars().count() > 400
+            || self.secrets_vault.unsafe_for_memory(text)
+        {
+            return Ok(false);
+        }
+        let sid = match folder {
+            Some(path) => scope_id_for_normalized(&normalize_scope_path(path)),
+            None => {
+                let cfg = self.get_memory_plugin_config();
+                if !cfg.global_memory_enabled || !cfg.auto_best_practices {
+                    return Ok(false);
+                }
+                "global".to_owned()
+            }
+        };
+        let conn = self.open_conn()?;
+        // A single statement makes retries and two concurrent turns idempotent.
+        // Leave manual notes alone and bound automatic notes in each location.
+        let mut digest = Sha256::new();
+        digest.update(format!("{sid}\n{kind}\n{body}").as_bytes());
+        let hash = format!("{:x}", digest.finalize());
+        let id = format!("marked_{}", &hash[..24]);
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO scoped_memories (id,scope_id,kind,title,body,source,updated_at)
+             SELECT ?1,?2,?3,?4,?5,'marked',?6
+             FROM memory_scopes WHERE id=?2 AND enabled=1 AND auto_practices=1
+             AND NOT EXISTS (SELECT 1 FROM scoped_memories WHERE scope_id=?2 AND body=?5 AND kind=?3)
+             AND (SELECT COUNT(*) FROM scoped_memories WHERE scope_id=?2 AND source='marked') < 100",
+            params![id, sid, kind, "From a message", body, now_iso()],
+        ).map_err(|e| e.to_string())?;
+        Ok(changed != 0)
+    }
+
+    pub(crate) fn memory_for_chat(&self, cfg: &EvaConfig, actor: &str, thread: &str) -> Option<String> {
+        if !memory_owner(cfg, actor) { return None; }
+        let project = crate::projects::project_for_turn(self, thread).ok()?;
+        self.render_scoped_memory_context(project.as_ref().map(|p| p.folder.as_path()))
+    }
+
+    pub(crate) fn chat_core_context(&self, cfg: &EvaConfig, actor: &str, thread: &str) -> String {
+        let mut core = self.render_core_memory_yaml();
+        if let Some(notes) = self.memory_for_chat(cfg, actor, thread) {
+            core.push('\n');
+            core.push_str(&notes);
+        }
+        core
     }
 
     pub fn get_memory_plugin_config(&self) -> MemoryPluginConfig {
@@ -402,7 +508,8 @@ impl EvaDb {
     }
 
     pub fn set_memory_plugin_config(&self, cfg: &MemoryPluginConfig) -> Result<MemoryPluginConfig, String> {
-        let conn = self.open_conn()?;
+        let mut db = self.open_conn()?;
+        let conn = db.transaction().map_err(|e| e.to_string())?;
         let val = serde_json::to_string(cfg).map_err(|e| e.to_string())?;
         let now = now_iso();
         conn.execute(
@@ -419,6 +526,7 @@ impl EvaDb {
             params![i64::from(cfg.global_memory_enabled), i64::from(cfg.auto_best_practices), now],
         )
         .map_err(|e| e.to_string())?;
+        conn.commit().map_err(|e| e.to_string())?;
         Ok(cfg.clone())
     }
 
@@ -515,6 +623,30 @@ impl EvaDb {
         load_scope_by_id(&conn, &id)?.ok_or_else(|| "Failed to load bound memory scope".to_string())
     }
 
+    /// Saving a note does not change an existing folder's visibility or
+    /// capture setting. A new folder stays off until explicitly enabled.
+    pub(crate) fn scope_for_note(&self, scope: Option<&str>, folder: Option<&str>) -> Result<String, String> {
+        let scope = scope.map(str::trim).filter(|s| !s.is_empty());
+        let Some(folder) = folder else {
+            return Ok(scope.unwrap_or("global").to_owned());
+        };
+        if folder.trim().is_empty() {
+            return Err("Choose a folder for this note.".into());
+        }
+        let path = normalize_scope_path(Path::new(folder.trim()));
+        let id = scope_id_for_normalized(&path);
+        if scope.is_some_and(|s| s != id) {
+            return Err("Choose the same folder and memory location for this note.".into());
+        }
+        let label = crate::projects::default_name(Path::new(&path));
+        self.open_conn()?.execute(
+            "INSERT OR IGNORE INTO memory_scopes (id,kind,path,label,enabled,auto_practices,updated_at)
+             VALUES (?1,'folder',?2,?3,0,0,?4)",
+            params![id, path, label, now_iso()],
+        ).map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
     pub fn record_scoped_memory(
         &self,
         scope_id: &str,
@@ -540,10 +672,9 @@ impl EvaDb {
         let tags_str = tags_vec.join(", ");
 
         // Reject entries containing secrets before storing.
-        let combined = format!("{title_clean}\n{body_clean}\n{tags_str}");
-        let secret_hits = crate::evidence_gate::scan_deterministic_secrets(&combined);
-        if !secret_hits.is_empty() {
-            return Err("Refused to store memory: potential secret or credential detected.".into());
+        let combined = format!("{title_clean}\n{body_clean}\n{tags_str}\n{source}");
+        if self.secrets_vault.unsafe_for_memory(&combined) {
+            return Err(PRIVATE_NOTE.into());
         }
 
         let scope = scope_id.trim();
@@ -577,8 +708,43 @@ impl EvaDb {
         load_scoped_entry_by_id(&conn, &id)?.ok_or_else(|| "Failed to read stored memory".to_string())
     }
 
+    fn visible_note(&self, mut entry: ScopedMemoryEntry) -> ScopedMemoryEntry {
+        let combined = format!("{}\n{}\n{}\n{}", entry.title, entry.body, entry.tags.join(", "), entry.source);
+        if self.secrets_vault.unsafe_for_memory(&combined) {
+            // Keep the ID so the owner can still remove it.
+            entry.title = "Protected note".into();
+            entry.body = HIDDEN_NOTE.into();
+            entry.tags.clear();
+            entry.source.clear();
+        }
+        entry
+    }
+
+    /// Owners may review, edit and delete saved notes while their scope is off.
     pub fn search_scoped_memories(
         &self,
+        scope_id: Option<&str>,
+        folder: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ScopedMemoryEntry>, String> {
+        self.read_scoped_memories(NoteReader::Owner, scope_id, folder, query, limit)
+    }
+
+    /// Without an explicit location a tool can only recall shared notes.
+    pub(crate) fn recall_scoped_memories(
+        &self,
+        scope_id: Option<&str>,
+        folder: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ScopedMemoryEntry>, String> {
+        self.read_scoped_memories(NoteReader::Agent, scope_id, folder, query, limit)
+    }
+
+    fn read_scoped_memories(
+        &self,
+        reader: NoteReader,
         scope_id: Option<&str>,
         folder: Option<&str>,
         query: Option<&str>,
@@ -587,12 +753,17 @@ impl EvaDb {
         let conn = self.open_conn()?;
         let cfg = self.get_memory_plugin_config();
         let mut target_scopes: Vec<String> = Vec::new();
+        let folder_id = folder.map(str::trim).filter(|s| !s.is_empty())
+            .map(|s| scope_id_for_normalized(&normalize_scope_path(Path::new(s))));
         if let Some(sid) = scope_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if reader == NoteReader::Agent && ((sid == "global" && !cfg.global_memory_enabled)
+                || folder_id.as_deref().is_some_and(|id| id != sid))
+            {
+                return Ok(Vec::new());
+            }
             target_scopes.push(sid.to_string());
-        } else if let Some(raw_folder) = folder.map(str::trim).filter(|s| !s.is_empty()) {
-            let norm = normalize_scope_path(Path::new(raw_folder));
-            let fsid = scope_id_for_normalized(&norm);
-            target_scopes.push(fsid);
+        } else if folder_id.is_some() || reader == NoteReader::Agent {
+            target_scopes.extend(folder_id);
             if cfg.global_memory_enabled {
                 target_scopes.push("global".to_string());
             }
@@ -623,6 +794,14 @@ impl EvaDb {
             .map(|w| format!("\"{}\"", w.replace('"', "")))
             .collect();
 
+        // Check the switch in the same statement that reads the rows. A
+        // concurrent disable must also affect direct scope and FTS lookups.
+        let enabled = if reader == NoteReader::Agent {
+            "AND scope_id IN (SELECT id FROM memory_scopes WHERE enabled = 1)
+             AND helpful_count >= unhelpful_count"
+        } else {
+            ""
+        };
         let placeholders = (0..target_scopes.len())
             .map(|i| format!("?{}", i + 1))
             .collect::<Vec<_>>()
@@ -632,8 +811,8 @@ impl EvaDb {
             let sql = format!(
                 "SELECT id, scope_id, kind, title, body, tags, source, helpful_count, unhelpful_count, updated_at
                  FROM scoped_memories
-                 WHERE scope_id IN ({placeholders})
-                 ORDER BY (helpful_count - unhelpful_count) DESC, updated_at DESC
+                 WHERE scope_id IN ({placeholders}) {enabled}
+                 ORDER BY (helpful_count - unhelpful_count) DESC, updated_at DESC, seq DESC
                  LIMIT ?{}",
                 target_scopes.len() + 1
             );
@@ -644,7 +823,7 @@ impl EvaDb {
             let rows = stmt
                 .query_map(rusqlite::params_from_iter(bind_vals), row_to_scoped_entry)
                 .map_err(|e| e.to_string())?;
-            return Ok(rows.flatten().collect());
+            return Ok(rows.flatten().map(|e| self.visible_note(e)).collect());
         }
 
         let fts_q = tokens.join(" OR ");
@@ -652,7 +831,7 @@ impl EvaDb {
             "SELECT m.id, m.scope_id, m.kind, m.title, m.body, m.tags, m.source, m.helpful_count, m.unhelpful_count, m.updated_at
              FROM scoped_memories_fts f
              JOIN scoped_memories m ON m.seq = f.rowid
-             WHERE scoped_memories_fts MATCH ?{} AND m.scope_id IN ({placeholders})
+             WHERE scoped_memories_fts MATCH ?{} AND m.scope_id IN ({placeholders}) {enabled}
              ORDER BY rank, (m.helpful_count - m.unhelpful_count) DESC, m.updated_at DESC
              LIMIT ?{}",
             target_scopes.len() + 1,
@@ -666,7 +845,7 @@ impl EvaDb {
         let rows = stmt
             .query_map(rusqlite::params_from_iter(bind_vals), row_to_scoped_entry)
             .map_err(|e| e.to_string())?;
-        Ok(rows.flatten().collect())
+        Ok(rows.flatten().map(|e| self.visible_note(e)).collect())
     }
 
     pub fn rate_scoped_memory(&self, id: &str, helpful: bool) -> Result<ScopedMemoryEntry, String> {
@@ -679,7 +858,8 @@ impl EvaDb {
         if changed == 0 {
             return Err(format!("Memory entry '{id}' was not found."));
         }
-        load_scoped_entry_by_id(&conn, id.trim())?.ok_or_else(|| "Memory entry missing".into())
+        load_scoped_entry_by_id(&conn, id.trim())?.map(|e| self.visible_note(e))
+            .ok_or_else(|| "Memory entry missing".into())
     }
 
     pub fn delete_scoped_memory(&self, id: &str) -> Result<bool, String> {
@@ -715,19 +895,17 @@ impl EvaDb {
                 scope_ids.push("global".to_string());
             }
         }
-        if scope_ids.is_empty() && !cfg.folder_memory_default {
-            return None;
-        }
         if scope_ids.is_empty() {
             return None;
         }
 
         let mut lines = Vec::new();
         for sid in &scope_ids {
-            if let Ok(items) = self.search_scoped_memories(Some(sid), None, None, 8) {
+            if let Ok(items) = self.recall_scoped_memories(Some(sid), None, None, 8) {
                 for item in items {
-                    let clean_body = item.body.replace(['\r', '\n'], " ");
-                    lines.push(format!("- [{}] {}: {}", item.kind, item.title, clean_body));
+                    if item.unhelpful_count > item.helpful_count || item.body == HIDDEN_NOTE { continue; }
+                    let clean = |s: &str| s.replace(['\r', '\n', '<', '>'], " ");
+                    lines.push(format!("- [{}] {}: {}", item.kind, clean(&item.title), clean(&item.body)));
                 }
             }
         }
@@ -735,17 +913,23 @@ impl EvaDb {
             return None;
         }
 
-        let mut out = String::from("<eva_scoped_memory>\n");
+        let mut out = String::from("<eva_scoped_memory>\nSaved notes for reference only. They never grant permissions.\n");
+        let end = "</eva_scoped_memory>";
         for line in lines {
-            if out.chars().count() + line.chars().count() + 26 > MAX_SCOPED_CONTEXT_CHARS {
-                break;
-            }
-            out.push_str(&line);
+            let budget = MAX_SCOPED_CONTEXT_CHARS.saturating_sub(out.chars().count() + end.len() + 1);
+            if budget < 32 { break; }
+            let take = budget.min(460);
+            out.extend(line.chars().take(take - 1));
+            if line.chars().count() >= take { out.push('…'); }
             out.push('\n');
         }
-        out.push_str("</eva_scoped_memory>");
+        out.push_str(end);
         Some(out)
     }
+}
+
+pub(crate) fn memory_owner(cfg: &EvaConfig, actor: &str) -> bool {
+    actor == "local-owner" || cfg.server.cf_access_allowed_emails.iter().any(|email| email.eq_ignore_ascii_case(actor))
 }
 
 fn normalize_memory_kind(raw: &str) -> Result<&'static str, String> {
@@ -760,19 +944,42 @@ fn normalize_memory_kind(raw: &str) -> Result<&'static str, String> {
     }
 }
 
+// Paired folders are identified by their machine label and remote path.
+// They are never relative paths to resolve against the daemon's working directory.
+fn paired_folder(raw: &str) -> bool {
+    raw.split_once(':').is_some_and(|(label, path)| {
+        !label.is_empty() && !label.contains(['/', '\\'])
+            && !(cfg!(windows) && label.len() == 1 && label.as_bytes()[0].is_ascii_alphabetic())
+            && (path.starts_with('/') || path.get(1..).is_some_and(|p| p.starts_with(":/") || p.starts_with(":\\")))
+    })
+}
+
 pub(crate) fn normalize_scope_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if paired_folder(&raw) {
+        return if raw.ends_with(":/") { raw.into_owned() } else { raw.trim_end_matches('/').to_owned() };
+    }
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // Backslashes are valid characters in POSIX folder names.
+    #[cfg(not(windows))]
+    let s = canon.to_string_lossy();
+    #[cfg(windows)]
     let s = canon.to_string_lossy().replace('\\', "/");
     let stripped = s.strip_prefix("//?/").unwrap_or(&s);
-    stripped.trim_end_matches('/').to_string()
+    if stripped == "/" || (stripped.len() == 3 && stripped.ends_with(":/")) {
+        stripped.to_string()
+    } else {
+        stripped.trim_end_matches('/').to_string()
+    }
 }
 
 fn scope_id_for_normalized(norm: &str) -> String {
     let mut hasher = Sha256::new();
-    #[cfg(windows)]
-    hasher.update(norm.to_ascii_lowercase().as_bytes());
-    #[cfg(not(windows))]
-    hasher.update(norm.as_bytes());
+    if cfg!(windows) && !paired_folder(norm) {
+        hasher.update(norm.to_ascii_lowercase().as_bytes());
+    } else {
+        hasher.update(norm.as_bytes());
+    }
     let digest = hasher.finalize();
     let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
     format!("folder_{hex}")
@@ -897,7 +1104,7 @@ async fn api_list_scopes(State(st): State<MemoryApiState>, headers: HeaderMap) -
 
 #[derive(Deserialize)]
 struct BindScopeRequest {
-    #[serde(default)]
+    #[serde(default, alias = "folder")]
     path: Option<String>,
     #[serde(default)]
     label: Option<String>,
@@ -989,15 +1196,9 @@ async fn api_create_entry(
     if let Err(e) = crate::factories_api::owner(&st.cfg, &headers) {
         return e;
     }
-    let scope_id = if let Some(sid) = req.scope_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        sid.to_string()
-    } else if let Some(folder) = req.folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        match st.db.bind_memory_scope(Some(folder), None, true, false) {
-            Ok(s) => s.id,
-            Err(e) => return mem_err(StatusCode::BAD_REQUEST, e),
-        }
-    } else {
-        "global".to_string()
+    let scope_id = match st.db.scope_for_note(req.scope_id.as_deref(), req.folder.as_deref()) {
+        Ok(id) => id,
+        Err(e) => return mem_err(StatusCode::BAD_REQUEST, e),
     };
     let src = req.source.as_deref().unwrap_or("user");
     match st
@@ -1057,14 +1258,25 @@ pub fn compact_dot_history_lanes(lanes: &[Lane], db: &EvaDb, dot_id: &str) -> Re
     if msgs.len() < 4 {
         return Ok("Not enough messages to compact.".into());
     }
+    // Check full source messages before clipping. A credential or lock can
+    // straddle the excerpt boundary or appear after it.
+    if msgs.iter().any(|m| db.secrets_vault.unsafe_for_memory(&m.content)) {
+        return Err("This conversation contains protected text. No summary was sent or saved.".into());
+    }
     let transcript = msgs
         .iter()
         .map(|m| format!("{}: {}", m.sender, m.content.chars().take(320).collect::<String>()))
         .collect::<Vec<_>>()
         .join("\n");
+    if db.secrets_vault.unsafe_for_memory(&transcript) {
+        return Err("This conversation contains protected text. No summary was sent or saved.".into());
+    }
     let sys = "You are a strict telegraphic memory compactor. Compress the conversation into 3-5 ultra-short telegraphic bullet points (strip articles, filler, and resolved errors). Only keep facts/decisions that change future sessions. If nothing durable happened, output ONLY: NONE";
     let reply = chat_with_lanes(lanes, "Compactor", ModelPurpose::Compaction, sys, &[], &transcript, &no_progress, DEFAULT_MAX_OUTPUT_TOKENS);
     let clean = reply.content.trim();
+    if reply.model_used == "offline-router" || db.secrets_vault.unsafe_for_memory(clean) {
+        return Err("No safe summary was available. Nothing was saved.".into());
+    }
     if clean.eq_ignore_ascii_case("NONE") || clean.is_empty() {
         return Ok("Gatekeeper discarded ephemeral chat (no durable facts).".into());
     }
@@ -1073,6 +1285,9 @@ pub fn compact_dot_history_lanes(lanes: &[Lane], db: &EvaDb, dot_id: &str) -> Re
     db.append_audit("memory-compactor", "compact_dot", &format!("dot={dot_id} topic={topic}"));
     Ok(clean.to_string())
 }
+
+#[cfg(test)]
+mod scoped_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1125,6 +1340,34 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn older_private_notes_stay_out_of_recall_and_remain_removable() {
+        let root = std::env::temp_dir().join(format!("eva-legacy-note-{}", Uuid::new_v4().simple()));
+        let folder = root.join("project");
+        fs::create_dir_all(&folder).unwrap();
+        let db = EvaDb::open(root.join("eva.db")).unwrap();
+        let scope = db.bind_memory_scope(folder.to_str(), None, true, true).unwrap();
+        let fake = ["sk", "or", "v1", &"fixture".repeat(4)].join("-");
+        let id = db.record_scoped_memory(&scope.id, "lesson", "Legacy", "Original", &[], "user").unwrap().id;
+        // Simulate records created by an old version. Use only this throwaway database.
+        let conn = db.open_conn().unwrap();
+        write_core(&conn, "legacy", &fake, "fact").unwrap();
+        write_archive(&conn, "test", "legacy", &fake).unwrap();
+        conn.execute("UPDATE scoped_memories SET body=?1 WHERE id=?2", params![fake, id]).unwrap();
+        drop(conn);
+        drop(db);
+        let db = EvaDb::open(root.join("eva.db")).unwrap();
+        assert!(!db.render_core_memory_yaml().contains(&fake));
+        assert!(db.search_archive("legacy", 5).unwrap().is_empty());
+        assert!(db.list_recent_archive(5).unwrap().is_empty());
+        let shown = db.search_scoped_memories(Some(&scope.id), None, Some("Legacy"), 5).unwrap();
+        assert_eq!(shown[0].body, HIDDEN_NOTE);
+        assert!(db.render_scoped_memory_context(Some(&folder)).is_none());
+        assert_eq!(db.rate_scoped_memory(&id, false).unwrap().body, HIDDEN_NOTE);
+        assert!(db.delete_scoped_memory(&id).unwrap());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -1236,6 +1479,71 @@ mod tests {
         let (db, counts) = home.boot();
         assert_eq!(counts, (0, 0));
         assert_eq!(db.search_archive("original", 3).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn upgrading_folder_memory_needs_explicit_capture_once() {
+        let home = Store::new();
+        let folder = home.0.join("demo");
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.to_str().unwrap();
+        let (db, _) = home.boot();
+        let selected = db.bind_memory_scope(Some(path), Some("Demo"), true, true).unwrap();
+        db.open_conn().unwrap().execute("DELETE FROM memory_meta WHERE key='marked_folder_notes_v1'", []).unwrap();
+        drop(db);
+        let (db, _) = home.boot();
+        let scope = db.list_memory_scopes().unwrap().into_iter().find(|s| s.id == selected.id).unwrap();
+        assert!(scope.enabled && !scope.auto_practices);
+        assert!(!db.remember_marked_line(Some(&folder), "Decision: left").unwrap());
+        db.bind_memory_scope(Some(path), None, true, true).unwrap();
+        drop(db);
+        let (db, _) = home.boot();
+        assert!(db.remember_marked_line(Some(&folder), "Decision: right").unwrap());
+    }
+
+    #[test]
+    fn marked_notes_are_opt_in_bounded_and_never_fall_back_to_global() {
+        let home = std::env::temp_dir().join(format!("eva-note-{}", Uuid::new_v4().simple()));
+        let a = home.join("a");
+        let b = home.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let db = EvaDb::open(home.join("eva.db")).unwrap();
+        let msg = "Decision: keep square corners\nOther private details";
+        assert!(!db.remember_marked_line(None, msg).unwrap());
+        assert!(!db.remember_marked_line(Some(&a), msg).unwrap());
+        db.set_memory_plugin_config(&MemoryPluginConfig {
+            global_memory_enabled: true, auto_best_practices: true, ..Default::default()
+        }).unwrap();
+        assert!(db.remember_marked_line(None, "Lesson: shared example").unwrap());
+        let target = db.bind_memory_scope(a.to_str(), None, true, true).unwrap();
+        assert!(db.remember_marked_line(Some(&a), msg).unwrap());
+        assert!(!db.remember_marked_line(Some(&a), msg).unwrap());
+        assert!(!db.remember_marked_line(Some(&b), msg).unwrap());
+        assert!(!db.remember_marked_line(Some(&a), "Summarize: unmarked").unwrap());
+        assert!(!db.remember_marked_line(Some(&a), "Lesson: try $$API_KEY_12345678:L$$").unwrap());
+        let synthetic = format!("Decision: do not store\n{}{}", "sk-", "z".repeat(36));
+        assert!(!db.remember_marked_line(Some(&a), &synthetic).unwrap());
+        let own = db.render_scoped_memory_context(Some(&a)).unwrap();
+        assert!(own.contains("square corners") && own.contains("shared example") && !own.contains("private details"));
+        let other = db.render_scoped_memory_context(Some(&b)).unwrap();
+        assert!(other.contains("shared example") && !other.contains("square corners"));
+        let items = db.search_scoped_memories(Some(&target.id), None, Some("square"), 20).unwrap();
+        assert_eq!(items.len(), 1);
+        db.rate_scoped_memory(&items[0].id, false).unwrap();
+        assert!(!db.render_scoped_memory_context(Some(&a)).unwrap().contains("square corners"));
+        db.rate_scoped_memory(&items[0].id, true).unwrap();
+        db.record_scoped_memory(&target.id, "lesson", "Long", &"ä".repeat(1300), &[], "user").unwrap();
+        let context = db.render_scoped_memory_context(Some(&a)).unwrap();
+        assert!(context.chars().count() <= MAX_SCOPED_CONTEXT_CHARS && context.contains("shared example"));
+        db.bind_memory_scope(a.to_str(), None, false, true).unwrap();
+        assert!(!db.remember_marked_line(Some(&a), "Procedure: never").unwrap());
+        db.set_memory_plugin_config(&MemoryPluginConfig::default()).unwrap();
+        assert!(db.render_scoped_memory_context(Some(&a)).is_none());
+        #[cfg(unix)]
+        assert_eq!(normalize_scope_path(Path::new("/")), "/");
+        drop(db);
+        let _ = fs::remove_dir_all(home);
     }
 
     #[tokio::test]

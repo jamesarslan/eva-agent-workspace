@@ -1,6 +1,6 @@
 //! Ephemeral in-memory pasted-secret vault & reversible obfuscation (OMP-style).
 //!
-//! Pasted or incoming credentials are replaced at the boundary with deterministic,
+//! Pasted or incoming credentials are replaced at the boundary with opaque,
 //! session-scoped lock placeholders (`$$<KIND>_<HEX8>:L$$`). Raw secret values stay
 //! strictly in process memory (never written to SQLite, transcripts, or memory stores)
 //! and are restored only on local execution tool arguments when `restore_in_tools`
@@ -17,7 +17,6 @@ use axum::{Json, Router};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::db::{now_iso, EvaDb};
 use crate::evidence_gate::find_secret_spans;
@@ -75,14 +74,15 @@ impl VaultInner {
         if let Some((existing, _)) = self.raw_to_placeholder.get(raw) {
             return existing.clone();
         }
-        let mut hasher = Sha256::new();
-        hasher.update(raw.as_bytes());
-        let digest = hasher.finalize();
-        let hex8 = format!(
-            "{:02X}{:02X}{:02X}{:02X}",
-            digest[0], digest[1], digest[2], digest[3]
-        );
-        let placeholder = format!("$${kind}_{hex8}:L$$");
+        // Stable in this vault only. Re-entering the same value after a
+        // clear or restart must not reactivate an archived lock.
+        let placeholder = loop {
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            let candidate = format!("$${kind}_{}:L$$", id[..8].to_ascii_uppercase());
+            if !self.placeholder_to_raw.contains_key(&candidate) {
+                break candidate;
+            }
+        };
         if self.placeholder_to_raw.len() >= MAX_VAULT_ENTRIES {
             if let Some(oldest) = self.insertion_order.first().cloned() {
                 self.insertion_order.remove(0);
@@ -124,7 +124,7 @@ impl SessionSecretVault {
     }
 
     /// Obfuscate all detected secret spans (and, if `scrub_known` is true, any already-vaulted
-    /// raw secret values) into deterministic `$$<KIND>_<HEX8>:L$$` placeholders.
+    /// raw secret values) into session-local `$$<KIND>_<HEX8>:L$$` placeholders.
     pub fn obfuscate_text(&self, text: &str, scrub_known: bool) -> ObfuscateResult {
         if text.is_empty() {
             return ObfuscateResult {
@@ -168,7 +168,7 @@ impl SessionSecretVault {
                 .collect();
             pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
             for (raw, placeholder, kind) in pairs {
-                if raw.len() >= 8 && out.contains(&raw) {
+                if (raw.len() >= 6 || raw == out) && out.contains(&raw) {
                     out = out.replace(&raw, &placeholder);
                     if !detections.iter().any(|d| d.placeholder == placeholder) {
                         detections.push(SecretDetection {
@@ -200,73 +200,95 @@ impl SessionSecretVault {
         }
     }
 
-    /// Restore any registered `$$...$$` lock placeholders inside a string for local execution.
-    pub fn restore_str(&self, text: &str) -> String {
-        if !text.contains("$$") {
-            return text.to_string();
-        }
+    fn current_locks(&self, user_text: &str) -> Vec<String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.placeholder_to_raw.is_empty() {
-            return text.to_string();
-        }
+        guard.placeholder_to_raw.keys()
+            .filter(|lock| user_text.contains(lock.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    fn restore_str(&self, text: &str, locks: &[String]) -> String {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = text.to_string();
-        for (placeholder, raw) in &guard.placeholder_to_raw {
-            if out.contains(placeholder.as_str()) {
-                out = out.replace(placeholder.as_str(), raw);
+        for lock in locks {
+            if let Some(raw) = guard.placeholder_to_raw.get(lock) {
+                out = out.replace(lock, raw);
             }
         }
         out
     }
 
-    /// Deep-walk JSON values and restore placeholders in string leaves.
-    pub fn restore_in_json(&self, val: Value) -> Value {
-        match val {
-            Value::String(s) => Value::String(self.restore_str(&s)),
-            Value::Array(arr) => {
-                Value::Array(arr.into_iter().map(|v| self.restore_in_json(v)).collect())
+    /// Redact output without ever turning an agent's own output into a
+    /// restorable credential. Existing locks stay stable across tool echoes.
+    pub fn scrub_output(&self, text: &str) -> String {
+        let mut safe = text.to_owned();
+        if let Ok(guard) = self.inner.lock() {
+            let mut matching: Vec<_> = guard.raw_to_placeholder.iter()
+                .filter(|(raw, _)| (raw.len() >= 6 || raw.as_str() == text) && text.contains(raw.as_str()))
+                .collect();
+            matching.sort_by_key(|(raw, _)| std::cmp::Reverse(raw.len()));
+            for (raw, (placeholder, _)) in matching {
+                safe = safe.replace(raw, placeholder);
             }
-            Value::Object(map) => {
-                let mut out = serde_json::Map::with_capacity(map.len());
-                for (k, v) in map {
-                    out.insert(k, self.restore_in_json(v));
-                }
-                Value::Object(out)
-            }
-            other => other,
+        }
+        // Replace from the end so earlier byte offsets remain valid.
+        for span in find_secret_spans(&safe).into_iter().rev() {
+            safe.replace_range(span.start..span.end, "[REDACTED]");
+        }
+        safe
+    }
+
+    pub fn scrub_event(&self, value: &mut Value) {
+        match value {
+            Value::String(s) => *s = self.scrub_output(s),
+            Value::Array(values) => values.iter_mut().for_each(|v| self.scrub_event(v)),
+            Value::Object(map) => map.values_mut().for_each(|v| self.scrub_event(v)),
+            _ => {}
         }
     }
 
-    /// Scrub both newly matched secret patterns and any already-vaulted raw secrets in text.
-    pub fn scrub_output(&self, text: &str) -> String {
-        self.obfuscate_text(text, true).text
+    pub fn unsafe_for_memory(&self, text: &str) -> bool {
+        text.contains(":L$$") || self.scrub_output(text) != text
     }
 }
 
 /// Bridges Eva's in-memory [`SessionSecretVault`] into [`eva_harness`] tool execution.
 pub struct DaemonToolSecretHook {
-    pub vault: Arc<SessionSecretVault>,
-    pub db: EvaDb,
+    db: EvaDb,
+    locks: Vec<String>,
+}
+
+impl DaemonToolSecretHook {
+    pub fn new(db: &EvaDb, user_text: &str) -> Self {
+        Self {
+            db: db.clone(),
+            locks: db.secrets_vault.current_locks(user_text),
+        }
+    }
 }
 
 impl eva_harness::ToolSecretHook for DaemonToolSecretHook {
-    fn restore_args(&self, tool_name: &str, args: Value) -> Value {
-        if matches!(
-            tool_name,
-            "remember"
-                | "eva_memory_remember"
-                | "eva_memory_record"
-                | "save_to_space"
-                | "eva_save_to_space"
-                | "queue_draft"
-                | "send_file"
-        ) {
+    fn restore_args(&self, tool_name: &str, mut args: Value) -> Value {
+        // The setting authorizes the built-in local command runner only.
+        // File writes, plugins, memory, and future tools must keep the locks.
+        if tool_name != "run_command" || self.locks.is_empty() {
             return args;
         }
         let cfg = read_secrets_config(&self.db);
         if cfg.mode == SecretsMode::Off || !cfg.restore_in_tools {
             return args;
         }
-        self.vault.restore_in_json(args)
+        // Never change a reviewed executable or working directory. Only
+        // this turn's explicitly submitted locks can appear in arguments.
+        if let Some(arguments) = args.get_mut("args").and_then(Value::as_array_mut) {
+            for argument in arguments {
+                if let Value::String(s) = argument {
+                    *s = self.db.secrets_vault.restore_str(s, &self.locks);
+                }
+            }
+        }
+        args
     }
 
     fn scrub_output(&self, text: &str) -> String {
@@ -274,7 +296,7 @@ impl eva_harness::ToolSecretHook for DaemonToolSecretHook {
         if cfg.mode == SecretsMode::Off {
             return text.to_string();
         }
-        self.vault.scrub_output(text)
+        self.db.secrets_vault.scrub_output(text)
     }
 }
 
@@ -424,11 +446,8 @@ mod tests {
         assert!(second.detections.is_empty());
         assert_eq!(second.text, first.text);
 
-        // Local tool argument JSON restores placeholders cleanly.
-        let restored = vault.restore_in_json(serde_json::json!({
-            "command": format!("curl -H 'x-goog-api-key: {ph}' https://example.com")
-        }));
-        assert!(restored["command"].as_str().unwrap().contains(&fake_key));
+        let locks = vault.current_locks(&first.text);
+        assert!(vault.restore_str(ph, &locks) == fake_key);
 
         // Output echoing the raw key is scrubbed back to the exact same placeholder.
         let scrubbed = vault.scrub_output(&format!("Echoed: {fake_key}"));
@@ -437,7 +456,93 @@ mod tests {
         vault.clear();
         assert_eq!(vault.count(), 0);
         // After clear, restore leaves placeholders untouched.
-        assert_eq!(vault.restore_str(ph), *ph);
+        assert_eq!(vault.restore_str(ph, &locks), *ph);
+        let fresh = vault.obfuscate_text(&input, false);
+        assert_ne!(fresh.text, first.text);
+        assert_eq!(vault.restore_str(ph, &locks), *ph);
+    }
+
+    #[test]
+    fn pasted_values_stay_out_of_chat_logs_and_memory_across_restart() {
+        use crate::db::{MessageNotice, ToolUsageRecord};
+        let root = std::env::temp_dir().join(format!("eva-protected-chat-{}", uuid::Uuid::new_v4().simple()));
+        let project = root.join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        let db = EvaDb::open(root.join("eva.db")).unwrap();
+        crate::activity::init_schema(&db).unwrap();
+        let fake = ["sk", "or", "v1", &"fixture".repeat(4)].join("-");
+        let password = ["mock", "42"].concat();
+        let json = format!(r#"{{"password" : "{password}","api_key" : "{fake}"}}"#);
+        let hidden = db.secrets_vault.obfuscate_if_enabled(&db, &json);
+        assert_eq!(hidden.detections.len(), 2);
+        assert!(!hidden.text.contains(&password) && !hidden.text.contains(&fake));
+        let hook = DaemonToolSecretHook::new(&db, &hidden.text);
+        let args = serde_json::json!({ "program": "demo", "args": [hidden.text], "cwd": hidden.text });
+        for prompt in ["", "Another conversation"] {
+            let other = DaemonToolSecretHook::new(&db, prompt);
+            assert_eq!(other.restore_args("run_command", args.clone()), args);
+        }
+        for tool in ["remember", "eva_memory_record", "write_file", "queue_draft", "plugin_demo", "unknown"] {
+            assert_eq!(hook.restore_args(tool, args.clone()), args);
+        }
+        let restored = hook.restore_args("run_command", args.clone());
+        assert!(restored["args"][0].as_str().unwrap() == json);
+        assert_eq!(restored["cwd"], hidden.text);
+        write_secrets_config(&db, &SecretsConfig { mode: SecretsMode::On, restore_in_tools: false }).unwrap();
+        assert_eq!(hook.restore_args("run_command", args.clone()), args);
+        let opaque = ["testBearer", "FakeOnly"].concat();
+        let unregistered = format!("Authorization: Bearer {opaque}");
+        assert!(!hook.scrub_output(&unregistered).contains(&opaque));
+        assert_eq!(db.secrets_vault.count(), 2, "tool output never adds a restorable value");
+        assert!(!db.secrets_vault.scrub_output(&["$$", &fake, "$$"].concat()).contains(&fake));
+
+        let thread = db.create_thread("eva", &fake).unwrap();
+        let turn = db.for_turn("eva", &thread.id, "protected", &fake, None).unwrap();
+        let echo = format!("Echo {fake} {password} {unregistered}");
+        let msg = turn.append_message_with_meta("eva", &thread.id, "assistant", "fixture", &echo,
+            &[MessageNotice::new("info", &echo)],
+            &[ToolUsageRecord { name: "demo".into(), summary: echo.clone(), duration_ms: 0, failed: false }],
+            0).unwrap();
+        turn.finish_question("done").unwrap();
+        db.append_audit("owner", "demo", &echo);
+        let recorder = crate::activity::TurnRecorder::start(&db, "eva", &thread.id, Box::new(|_| {}));
+        recorder.finish_failed(&echo);
+        let turn_id = recorder.turn_id().to_owned();
+        drop(recorder);
+        let scope = db.bind_memory_scope(project.to_str(), None, true, true).unwrap();
+        db.patch_core_state("theme", "green", "style").unwrap();
+        db.append_archive("test", "plan", "Stay local").unwrap();
+        for value in [&fake, &password, &hidden.text, &unregistered] {
+            assert!(db.patch_core_state("theme", value, "fact").is_err());
+            assert!(db.patch_core_state(value, "ok", "fact").is_err());
+            assert!(db.append_archive("test", "plan", value).is_err());
+            assert!(db.record_scoped_memory(&scope.id, "lesson", "note", value, &[], "user").is_err());
+            assert!(!db.remember_marked_line(Some(&project), &format!("Lesson: {value}")).unwrap());
+        }
+        assert!(db.patch_core_state("password", "example-field-value", "fact").is_err());
+        assert!(db.record_scoped_memory(&scope.id, "lesson", "note", "ok", std::slice::from_ref(&fake), "user").is_err());
+        drop(hook);
+        drop(turn);
+        drop(db);
+        let reopened = EvaDb::open(root.join("eva.db")).unwrap();
+        assert_eq!(reopened.secrets_vault.count(), 0);
+        let fresh = reopened.secrets_vault.obfuscate_if_enabled(&reopened, &json);
+        assert_ne!(fresh.text, hidden.text);
+        assert!(reopened.secrets_vault.current_locks(&hidden.text).is_empty());
+        assert!(!read_secrets_config(&reopened).restore_in_tools);
+        let durable = serde_json::json!([
+            thread, msg, reopened.list_threads("eva", 5).unwrap(),
+            reopened.list_messages_for_thread("eva", &thread.id, 5).unwrap(),
+            reopened.list_audit(20).unwrap(), crate::activity::load_turn(&reopened, &turn_id).unwrap(),
+            reopened.list_core_state().unwrap(), reopened.list_recent_archive(5).unwrap(),
+            reopened.search_scoped_memories(Some(&scope.id), None, None, 10).unwrap(),
+        ]).to_string();
+        for raw in [&fake, &password, &opaque] {
+            assert!(!durable.contains(raw), "protected value appeared in stored records");
+        }
+        assert!(durable.contains("green") && durable.contains("Stay local"));
+        assert!(durable.contains(":L$$") && durable.contains("[REDACTED]"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -449,7 +554,7 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&dir);
         let db = EvaDb::open(dir.join("eva.db")).unwrap();
-        let vault = Arc::new(SessionSecretVault::new());
+        let vault = Arc::clone(&db.secrets_vault);
         assert_eq!(read_secrets_config(&db), SecretsConfig::default());
 
         let fake_sk = format!("{}{}", "sk-", "proj-abcdefghijklmnopqrstuvwxyz99");
@@ -458,10 +563,7 @@ mod tests {
         assert!(!res_auto.text.contains(&fake_sk));
 
         // Verify persistence tools are never given restored raw secrets.
-        let hook = DaemonToolSecretHook {
-            vault: Arc::clone(&vault),
-            db: db.clone(),
-        };
+        let hook = DaemonToolSecretHook::new(&db, &res_auto.text);
         let keep_ph = hook.restore_args("remember", serde_json::json!({ "value": res_auto.text }));
         assert!(!keep_ph["value"].as_str().unwrap().contains(&fake_sk));
 

@@ -604,9 +604,9 @@ fn plugins_enable_disable_test_and_data_dir_unification() {
         "expected plain-word Not ready message mentioning node:\n{test_out}"
     );
 
-    // Once `node` is present on PATH, `eva plugins test` reports Ready and exits 0.
+    // Node alone is insufficient. Verify the actual package launcher is checked.
     let fake_node = if cfg!(windows) {
-        scratch.empty_bin().join("node.cmd")
+        scratch.empty_bin().join("node.exe")
     } else {
         scratch.empty_bin().join("node")
     };
@@ -615,6 +615,30 @@ fn plugins_enable_disable_test_and_data_dir_unification() {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let missing_npx = run_eva(&["plugins", "test", "kubernetes-demo"], &scratch);
+    assert!(!missing_npx.status.success());
+    let missing_out = String::from_utf8_lossy(&missing_npx.stdout);
+    assert!(
+        missing_out.contains("Not ready") && missing_out.contains("npx"),
+        "expected the missing launcher to be named:\n{missing_out}"
+    );
+    #[cfg(windows)]
+    {
+        let npm_bin = scratch.empty_bin().join("node_modules/npm/bin");
+        fs::create_dir_all(&npm_bin).unwrap();
+        fs::write(scratch.empty_bin().join("npx.cmd"), "@exit /b 0\r\n").unwrap();
+        fs::write(npm_bin.join("npx-cli.js"), "").unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        let npx = scratch.empty_bin().join("npx");
+        fs::write(&npx, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&npx, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
     let test_ready = run_eva(&["plugins", "test", "kubernetes-demo", "--json"], &scratch);
     assert!(

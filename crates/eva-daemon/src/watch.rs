@@ -1,4 +1,4 @@
-//! Narrow, owner-only bridge to agents the owner started outside Eva.
+//! Owner-only project monitor for Work processes and agents started outside Eva.
 //! Listings never read terminal text or process arguments. Neither the pane number,
 //! process id nor folder supplied by a client can become a command target.
 use axum::{
@@ -14,15 +14,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
-use crate::{config::EvaConfig, db::EvaDb, projects};
+use crate::{config::EvaConfig, db::EvaDb, projects, work_sessions::WorkSessionManager};
 
 mod machine;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) use machine::sample_test_child;
+pub(crate) use machine::WorkProcess;
 use machine::{Host, Machine, Target};
 
 #[derive(Clone)]
 struct Monitor {
     cfg: Arc<EvaConfig>,
     db: EvaDb,
+    work: Arc<WorkSessionManager>,
     signed_in: bool,
     scans: Arc<Semaphore>,
     writes: Arc<Semaphore>,
@@ -32,6 +36,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
     cfg: Arc<EvaConfig>,
     db: EvaDb,
     bearer_configured: bool,
+    work: Arc<WorkSessionManager>,
 ) -> Router<S> {
     Router::new()
         .route("/api/local/watch", get(list))
@@ -41,6 +46,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
         .with_state(Monitor {
             cfg,
             db,
+            work,
             signed_in: bearer_configured,
             scans: Arc::new(Semaphore::new(4)),
             writes: Arc::new(Semaphore::new(1)),
@@ -51,6 +57,8 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
 #[serde(deny_unknown_fields)]
 struct Scope {
     project: String,
+    #[serde(default)]
+    work_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -193,18 +201,36 @@ async fn list(
 ) -> Result<Response> {
     let _slot = st.scans.try_acquire().map_err(|_| BUSY)?;
     let project = st.project(&headers, &q.project)?;
-    let (tmux, sessions) = Host.discover(&project).await?;
-    Ok(reply(
-        json!({"project":project.id,"folder":project.folder,"supported":machine::SUPPORTED,"tmux":tmux,"sessions":sessions}),
-    ))
+    let work = st
+        .work
+        .watch_processes(&project.id, |cwd| project.owns(cwd));
+    let snapshot = if q.work_only && work.is_empty() {
+        machine::Snapshot::default()
+    } else {
+        Host.discover(&project, !q.work_only).await?
+    };
+    let gpu = if cfg!(target_os = "linux") && (!work.is_empty() || !snapshot.sessions.is_empty()) {
+        Host.gpu_usage().await
+    } else {
+        Default::default()
+    };
+    let resources = snapshot.resources(work, &gpu, std::process::id());
+    Ok(reply(json!({
+        "project":project.id, "folder":project.folder, "supported":machine::OUTSIDE_SUPPORTED || cfg!(windows),
+        "work_process_only":cfg!(windows),
+        "tmux":snapshot.tmux, "sessions":snapshot.sessions, "resources":resources,
+        "sampled_at":snapshot.sampled_at, "outside_unavailable":snapshot.outside_unavailable,
+    })))
 }
 
 async fn selected(machine: &impl Machine, p: &Project, id: &str) -> Result<Target> {
     if id.len() != 16 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(STALE);
     }
-    let (_, sessions) = machine.discover(p).await?;
-    sessions
+    machine
+        .discover(p, true)
+        .await?
+        .sessions
         .into_iter()
         .find(|t| t.id == id && t.can_preview)
         .ok_or(STALE)
@@ -277,6 +303,10 @@ mod tests {
             panic!()
         };
         let mut state = Monitor {
+            work: Arc::new(WorkSessionManager::new(
+                Arc::new(EvaConfig::default()),
+                db.clone(),
+            )),
             db,
             cfg: Arc::new(EvaConfig::default()),
             signed_in: true,

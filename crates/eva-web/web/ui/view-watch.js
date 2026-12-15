@@ -7,8 +7,8 @@ import {
   sendWorkSessionInput, interruptWorkSession, fetchLocalSessions,
   fetchLocalSessionDetail, fetchRuns, fetchRunDetail,
 } from "./api.js";
-import { createFactoryFloor } from "./factory-floor.js";
-import { handoff, relayCard, rehearsal, preference, projectRows, workLines, advance, examples, exampleStages, inside, belongsToProject } from "./watch-sources.js";
+import { createFactoryFloor, metrics, recordSamples, states, updateResources } from "./factory-floor.js";
+import { handoff, relayCard, rehearsal, preference, projectRows, readingText, workLines, advance, examples, exampleStages, inside, belongsToProject } from "./watch-sources.js";
 import { prepareWorkLaunch } from "./view-work.js";
 
 const btn = (text, click, cls = "") => el("button", {
@@ -17,10 +17,7 @@ const btn = (text, click, cls = "") => el("button", {
 const link = (text, href) => el("a", { class: "btn sm", href, text });
 const box = (cls, ...children) => el("div", { class: "wf-" + cls }, ...children);
 const note = text => el("span", { class: "wf-note", text });
-const option = (value, text) => el("option", { value, text });
 const param = encodeURIComponent;
-const states = { active: "Running", waiting: "Needs you", done: "Done", idle: "Idle", failed: "Failed",
-  queued: "Queued", paused: "Paused" };
 let mounted;
 
 export function stopWatch() {
@@ -56,14 +53,15 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
   let beat = 0, replay = null;
   let revision = 0, selectedId = "", historyFolder = "", explicit = false;
   let suspended = null;
+  let stateFilter = "", sortMetric = "", samples = new Map();
   const page = el("div", { class: "view watch-view" + (embedded ? " is-embedded" : "") });
+  page.classList.toggle("wf-demo", demo);
   const title = embedded
     ? el("h2", { class: "wf-embedded-title", text: params.factory ? "Factory monitor · " + params.factory : "Live activity monitor" })
     : el("h1", { class: "title", tabindex: -1, text: "Watch factory" });
   const mode = box("mode", link("Live", "#/watch-factory"), link("Demo", "#/watch-factory?demo=1"));
   mode.children[demo ? 1 : 0].setAttribute("aria-current", "page");
   let projectSelectVal = params.project || "";
-  let scopeSelectVal = "";
   const projectControl = customSelect({
     id: "wf-project-picker",
     ariaLabel: "Project folder",
@@ -91,8 +89,8 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
       { value: "Outside", label: "Outside Eva" },
       { value: "Saved", label: "Saved sessions" },
     ],
-    onChange: (val) => {
-      scopeSelectVal = val;
+    onChange: () => {
+      stateFilter = "";
       explicit = false;
       paint();
     },
@@ -107,12 +105,12 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
   };
   const scope = {
     get value() { return scopeControl.getValue(); },
-    set value(v) { scopeSelectVal = v || ""; scopeControl.setValue(scopeSelectVal); },
+    set value(v) { scopeControl.setValue(v || ""); },
   };
-  const filter = el("input", { type: "search", placeholder: "Filter by task, folder or agent",
+  const filter = el("input", { type: "search", placeholder: "Filter sessions",
     value: params.factory || "",
     attrs: { "aria-label": "Filter by task, folder or agent" },
-    on: { input: () => { explicit = false; paint(); } },
+    on: { input: () => { explicit = false; stateFilter = ""; paint(); } },
   });
   const stamp = note(demo ? "Simulation · No real actions" : "Connecting…");
   const status = box("status");
@@ -120,6 +118,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
   const list = box("list");
   const screen = box("room");
   const count = box("count");
+  const columns = box("columns");
   const inspector = box("inspector");
   const conversation = box("conversation");
   const relay = box("relay-slot");
@@ -136,9 +135,9 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
   forward.setAttribute("aria-label", "Next exchange");
   conversation.hidden = !demo;
   conversation.append(relay, box("arrows", back, counter, forward,
-    demo ? null : btn("All desks", closeExchange)));
+    demo ? null : btn("End replay", closeExchange)));
   function pauseReplay() { auto = false; pause.textContent = "Play demo"; }
-  const showFloor = btn("Hide floor", () => toggleFloor(!floor));
+  const showFloor = btn("Hide overview", () => toggleFloor(!floor));
   const refresh = btn("Refresh", () => load(true));
   const prompt = el("textarea", { rows: 2, placeholder: "Describe a task…",
     attrs: { "aria-label": "New task brief", maxlength: 12000 } });
@@ -153,11 +152,13 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
     auto = !auto;
     pause.textContent = auto ? "Pause demo" : "Play demo";
   });
-  const bar = demo ? box("bar", el("strong", { text: "Demo shop" }), pause,
+  const bar = demo ? box("bar", el("strong", { text: "Date filter · Sample project" }), pause,
     btn("Next step", () => step()), btn("Reset", resetDemo), showFloor)
     : box("bar", projectControl, scopeControl, refresh, showFloor, newTask);
-  const grid = box("grid", box("studio", screen, conversation, inspector), box("roster", count, demo ? null : filter, list));
-  page.append(heading, bar, status, grid);
+  const roster = box("roster", box("toolbar", count, demo ? null : filter), columns, list,
+    demo ? null : box("keynote", note("—  No reading available. Select a session for details.")));
+  const grid = box("grid", roster, box("studio", conversation, inspector));
+  page.append(heading, bar, status, screen, grid);
   host.append(page);
   mounted = { key, page, stop() {
     destroyed = true;
@@ -182,18 +183,20 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
 
   function toggleFloor(show) {
     screen.hidden = !show;
-    showFloor.textContent = show ? "Hide floor" : "Show floor";
+    showFloor.textContent = show ? "Hide overview" : "Show overview";
     showFloor.setAttribute("aria-pressed", String(show));
     if (show) {
-      floor = createFactoryFloor(screen, { onSelect: id => {
-        if (replay) { closeExchange(); return; }
-        choose(id);
-      } });
+      floor = createFactoryFloor(screen, state => {
+        stateFilter = state;
+        explicit = false;
+        paint();
+      });
       if (rows.length) paint();
-      else floor.update(visible, selectedId);
+      else screen.hidden = true;
     } else {
       floor?.destroy();
       floor = null;
+      if (stateFilter) { stateFilter = ""; paint(); }
     }
   }
 
@@ -204,6 +207,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
       listAbort?.abort();
       clearTimeout(timer);
       suspendDetail();
+      samples.clear();
       clear(inspector);
       stamp.textContent = "Paused";
     } else load(true);
@@ -211,6 +215,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
 
   function resetDemo() {
     explicit = false;
+    stateFilter = "";
     selectedId = "";
     beat = 0;
     rows = examples();
@@ -258,6 +263,8 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
         historyFolder = next?.folder || "";
         reloadHistory = true;
         selectedId = "";
+        stateFilter = "";
+        samples.clear();
         explicit = !changed;
         rows = [];
         stopDetail();
@@ -283,23 +290,31 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
         issues.push(label + " unavailable");
         return fallback;
       });
+      const outside = preference("outside");
+      const watch = "/api/local/watch?project=" + param(project.id) + (outside ? "" : "&work_only=true");
       const [runs, processes, files] = await Promise.all([
         safe(fetchRuns("all", 100), "Runs"),
-        preference("outside") ? safe(request("/api/local/watch?project=" + param(project.id), { signal }), "Outside agents", null) : {},
+        safe(request(watch, { signal }), outside ? "Local processes" : "Work readings", null),
         reloadHistory || history.folder !== historyFolder || selected?.source === "Saved" ?
           safe(fetchLocalSessions(historyFolder, 24), "History") : history,
       ]);
       if (stale()) return;
-      external = processes || {};
+      external = processes?.project === project.id && (!processes.folder || processes.folder === project.folder) ?
+        processes : {};
+      const outsideUnavailable = !processes || external.outside_unavailable;
+      if (!outside || outsideUnavailable) external.sessions = [];
       history = files.folder === historyFolder ? files : {};
-      if (!processes && selected?.source === "Outside") suspendDetail();
-      if (external.supported === false) issues.push("Process discovery unsupported here");
-      if (!preference("outside")) issues.push("Outside discovery off in Settings");
+      if (outsideUnavailable && selected?.source === "Outside") suspendDetail();
+      if (external.supported === false) issues.push("Process readings unsupported here");
+      if (external.work_process_only) issues.push("Windows measures only the process Eva started for each Work session");
+      else if (!outside) issues.push("Outside discovery off in Settings");
+      else if (external.outside_unavailable) issues.push("Outside discovery unavailable");
       if (historyFolder !== project.folder) {
         issues.push("History in " + historyFolder);
       }
       rows = projectRows(project, all, hub, runs, external, history);
-      if (suspended && (processes || !suspended.id.startsWith("Outside:"))) {
+      samples = recordSamples(rows, samples);
+      if (suspended && (!outsideUnavailable || !suspended.id.startsWith("Outside:"))) {
         if (rows.some(row => row.id === suspended.id)) selectedId = suspended.id;
         else suspended = null;
       }
@@ -317,6 +332,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
       status.replaceChildren(note(error.message || "Project list unavailable."));
       launch.disabled = true;
       rows = [];
+      samples.clear();
       paint();
     } finally {
       if (!stale()) {
@@ -331,21 +347,12 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
   function closeExchange() {
     replay = null;
     if (!demo) conversation.hidden = true;
-    floor?.update(visible, selectedId);
   }
 
   function showExchange() {
     const { items, index } = replay;
     const item = items[index];
-    const role = (id, name, advisor) => ({
-      id, label: name, harness: advisor ? "Advisor" : "Agent", advisor, state: "idle", stage: "Replay",
-    });
-    const advice = item.kind === "advice";
-    // Replay uses its own two desks. Never infer that a handle belongs to a
-    // different Work session, or that a historical participant is running now.
-    const desks = [role("sender", item.from, advice), role("receiver", item.to, false)];
-    const kind = advice ? "advice" : item.reply ? "answer" : item.kind === "question" ? "question" : "message";
-    floor?.update(desks, "receiver", { from: "sender", to: "receiver", kind });
+    // Recorded participants need not have an active session today.
     relay.replaceChildren(note("Session replay"), relayCard(item));
     counter.textContent = (index + 1) + " / " + items.length;
     back.disabled = index < 1;
@@ -360,66 +367,103 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
     explicit = true;
     selectedId = id;
     paint();
-    if (window.matchMedia("(max-width: 860px)").matches) inspector.scrollIntoView({ block: "nearest" });
+    if (inspector.getBoundingClientRect().top >= roster.getBoundingClientRect().bottom) {
+      inspector.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function drawColumns() {
+    if (demo) {
+      columns.replaceChildren(note("Session"), note("Stage"), note("State"));
+      return;
+    }
+    const focused = columns.contains(document.activeElement) ? document.activeElement.dataset.metric : "";
+    columns.replaceChildren(box("sort-title", note("Session"), note("Sort by")), ...Object.entries(metrics).map(([metric, title]) =>
+      el("button", { type: "button", class: "wf-sort", text: title + (sortMetric === metric ? " ↓" : ""),
+        attrs: { "aria-pressed": sortMetric === metric, "data-metric": metric,
+          title: sortMetric === metric ? "Restore session order" : "Highest " + title + " first" },
+        on: { click: () => { sortMetric = sortMetric === metric ? "" : metric; paint(); } },
+      })));
+    if (focused) Array.from(columns.children).find(n => n.dataset.metric === focused)?.focus({ preventScroll: true });
+  }
+
+  function rowButton(row, i) {
+    const state = states[row.state];
+    const progress = row.progress;
+    const subtitle = [row.harness, !demo && row.source !== row.harness && row.source !== "Saved" && row.source,
+      row.source === "Saved" && row.stage,
+      progress ? progress.done + "/" + progress.total + " tasks" : row.source === "Run" && row.stage !== state && row.stage,
+    ].filter(Boolean).join(" · ");
+    const status = el("span", { class: "wf-state" }, el("span", { class: "wf-dot" }), state);
+    const caption = box("caption", el("strong", { text: row.label, title: row.label }),
+      box("subtitle", note(subtitle), !demo && status),
+      progress?.current ? note(progress.current) : null);
+    const usage = demo ? [
+      el("span", { class: "wf-demo-stage" }, row.stage, el("span", { class: "wf-track", attrs: { "aria-hidden": "true" } },
+        ...exampleStages.map((_, n) => el("i", { class: n <= row.step ? "reached" : "" })))),
+      status,
+    ] : Object.entries(metrics).map(([key, title]) => {
+      const value = readingText(key, row.reading?.[key]);
+      return el("span", { class: "wf-value", attrs: { "data-metric": key, "aria-label": title + " " +
+        (value === "—" ? "unavailable" : value) } }, el("small", { text: title }), value);
+    });
+    return el("button", { class: "wf-row", type: "button",
+      attrs: { "data-row": row.id, "data-state": row.state, "aria-pressed": row.id === selectedId },
+      on: { click: () => choose(row.id) } },
+      box("identity", demo ? el("span", { class: "wf-number", text: String(i + 1).padStart(2, "0") }) : null,
+        caption), ...usage);
   }
 
   function paint() {
     const query = filter.value.trim().toLowerCase();
-    visible = rows.filter(r => (!scope.value || r.source === scope.value) &&
-      (!query || [r.label, r.harness, r.cwd, r.stage].join(" ").toLowerCase().includes(query)));
+    const matches = rows.filter(r => (!scope.value || r.source === scope.value) &&
+      (!query || [r.label, r.harness, r.cwd, r.stage, r.progress?.current].join(" ").toLowerCase().includes(query)));
+    screen.hidden = !floor || !matches.length;
+    floor?.update(matches, stateFilter);
+    visible = matches.filter(r => !stateFilter || r.state === stateFilter);
+    if (sortMetric) visible.sort((a, b) => (b.reading?.[sortMetric] ?? -1) - (a.reading?.[sortMetric] ?? -1));
     let next = visible.find(r => r.id === selectedId);
     // Never open a terminal capture or a saved transcript just because a row appeared.
     if (!next && !explicit) next = visible.find(r => !["Saved", "Outside"].includes(r.source));
     selected = next;
     selectedId = next?.id || "";
-    const running = visible.filter(r => r.state === "active").length;
-    const waiting = visible.filter(r => r.state === "waiting").length;
-    const onHold = ["paused", "queued"].map(name => {
-      const n = visible.filter(r => r.state === name).length;
-      return n ? " · " + n + " " + name : "";
-    }).join("");
-    count.replaceChildren(el("strong", { text: visible.length + (visible.length === 1 ? " session" : " sessions") }),
-      note(running + " active · " + waiting + " waiting" + onHold));
+    count.replaceChildren(el("strong", { text: visible.length + (visible.length === 1 ? " session" : " sessions") }));
+    drawColumns();
     const focus = list.contains(document.activeElement) ? document.activeElement.dataset.row : null;
     const scroll = list.scrollTop;
-    list.replaceChildren(...visible.map((row, i) => {
-      const picked = row.id === selectedId;
-      return el("button", { class: "wf-row", type: "button",
-        attrs: { "data-row": row.id, "data-state": row.state, "aria-pressed": picked },
-        on: { click: () => choose(row.id) } },
-        el("span", { class: "wf-number", text: String(i + 1).padStart(2, "0") }),
-        box("caption", el("strong", { text: row.label }),
-          note([row.harness, row.source, row.stage].filter(Boolean).join(" · "))),
-        el("span", { class: "wf-dot", title: states[row.state], attrs: { "aria-label": states[row.state] } }));
-    }));
-    if (!visible.length) list.append(box("empty", note(rows.length ? "No matching sessions." : "No sessions found here.")));
+    list.replaceChildren(...visible.map((r, i) => rowButton(r, demo ? rows.indexOf(r) : i)));
+    if (!visible.length) list.append(box("empty", note(rows.length ? "No matching sessions." : "No sessions found here."),
+      rows.length ? btn("Clear filters", () => {
+        stateFilter = filter.value = scope.value = "";
+        explicit = false;
+        paint();
+      }) : null));
     list.scrollTop = scroll;
     if (focus) Array.from(list.children).find(n => n.dataset.row === focus)?.focus({ preventScroll: true });
-    let exchange = null;
     if (demo) {
       const [a, b, kind, text] = rehearsal[beat];
       const roles = ["Builder", "Advisor", "Tester", "Design", "Preview", "Writer"];
       const paused = [rows[a], rows[b]].some(r => r.state === "idle");
       const name = i => "0" + (i + 1) + " " + roles[i];
-      relay.replaceChildren(relayCard(paused ? { from: "Paused", kind: "activity", text: "Resume the paused desk to continue." }
+      relay.replaceChildren(relayCard(paused ? { from: "Paused", kind: "activity", text: "Resume the paused task to continue." }
         : { from: name(a), to: name(b), kind, text }));
-      if (!paused) exchange = { from: rows[a].id, to: rows[b].id, kind };
       counter.textContent = (beat + 1) + " / " + rehearsal.length;
       back.disabled = beat === 0;
       forward.disabled = paused;
     }
-    if (!replay) floor?.update(visible, selectedId, exchange);
     if (!selected) {
       stopDetail();
       inspector.replaceChildren(box("empty", el("strong", { text: visible.length ? "Choose a session" : "No activity in view" }),
-        note(visible.length ? "Select a desk or session to inspect it." : "Try the example or start a task in Work."),
-        link("Try demo", "#/watch-factory?demo=1")));
+        note(visible.length ? "Select a session to see recent activity." :
+          rows.length ? "Try another filter." : "Try the example or start a task in Work."),
+        !rows.length && !demo ? link("Try demo", "#/watch-factory?demo=1") : null));
       return;
     }
     const identity = [selected.id, selected.data?.live, selected.data?.status, selected.data?.can_control,
       selected.data?.can_preview, selected.data?.pending_approvals_count, selected.data?.pending_questions_count,
       selected.source === "Saved" ? selected.data.updated : "", project?.sandbox_enabled, selected.cwd].join("|");
     if (detail?.identity !== identity) openDetail(selected, identity);
+    if (!demo) updateResources(detail.resources, selected, samples.get(selectedId));
     if (demo) renderExample(selected);
     else if (selected.source === "Run") readRun(selected, detail);
   }
@@ -451,12 +495,12 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
     suspended = null;
     stopDetail();
     const d = detail = { id: row.id, key, identity, abort: new AbortController(), draft,
-      text: box("lines"), tools: box("actions"), meta: note(""), stages: box("stages"),
+      text: box("lines"), tools: box("actions"), meta: note(""), stages: box("stages"), resources: box("resources"),
       feedback: el("span", { class: "wf-note", attrs: { role: "status" } }) };
     d.text.tabIndex = 0;
     d.text.setAttribute("aria-label", "Recent activity");
     inspector.replaceChildren(box("head", el("strong", { text: row.label }), d.meta),
-      d.stages, d.text, d.tools, d.feedback);
+      demo ? nullNode() : d.resources, d.stages, d.text, d.tools, d.feedback);
     d.meta.textContent = row.harness + " · " + row.stage;
     if (row.source === "Outside") readOutside(row, d);
     if (row.source === "Saved") readSaved(row, d);
@@ -541,7 +585,6 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
       const replayButton = btn("Replay exchange", () => {
         if (detail !== d || !d.exchanges?.length) return;
         replay = { items: d.exchanges.slice(), index: d.exchanges.length - 1 };
-        if (!floor) toggleFloor(true);
         showExchange();
         conversation.scrollIntoView({ block: "nearest" });
       });
@@ -654,6 +697,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
       d.tools.append(btn("Find saved sessions here", () => {
         historyFolder = cwd;
         filter.value = "";
+        stateFilter = "";
         scope.value = "Saved";
         explicit = false;
         load(true);

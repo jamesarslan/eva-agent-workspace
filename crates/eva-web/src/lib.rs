@@ -271,6 +271,13 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "ui/plugin-sharing.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/plugin-sharing.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
         "ui/view-plugins.js",
         Asset {
             bytes: include_bytes!("../web/ui/view-plugins.js"),

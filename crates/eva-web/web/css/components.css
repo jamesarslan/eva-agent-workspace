@@ -198,6 +198,7 @@ svg.icon.lg {
 
 input:not([type]),
 input[type="text"],
+input[type="url"],
 input[type="password"],
 input[type="search"],
 select,
@@ -1783,3 +1784,131 @@ progress::-moz-progress-bar {
   gap: var(--space-1);
   margin-left: auto;
 }
+
+/* Plugin account access, setup and per-tool sharing. */
+#plugin-access .panel-body,
+.plugin-guide,
+.plugin-permission-options,
+.plugin-chat-sharing-options,
+.plugin-access-main {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.plugin-guide,
+.plugin-permission-options,
+.plugin-chat-sharing-options {
+  padding: var(--space-3) 0;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+.plugin-guide-meta,
+.plugin-access-picker,
+.plugin-access-row,
+.plugin-access-names {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  min-width: 0;
+}
+.plugin-guide-meta,
+.plugin-access-picker {
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+.plugin-access-picker select {
+  max-width: 100%;
+  min-width: 0;
+  width: auto;
+}
+.plugin-access-row {
+  justify-content: space-between;
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--border);
+}
+.plugin-access-main {
+  flex: 1 1 14rem;
+  gap: var(--space-1);
+  font-size: var(--text-sm);
+}
+.plugin-chat-sharing summary,
+.plugin-setup-more summary,
+.plugin-access-main summary {
+  cursor: pointer;
+  font-weight: var(--weight-medium);
+  font-size: var(--text-sm);
+}
+.plugin-setup-more .plugin-setup-steps {
+  list-style: decimal;
+  padding-left: var(--space-5);
+}
+@media (pointer: coarse) {
+  .plugin-setup-more summary,
+  .plugin-chat-sharing summary {
+    padding-block: var(--space-3);
+  }
+}
+.plugin-access-names {
+  padding-top: var(--space-2);
+}
+.plugin-access-names code,
+.plugin-chat-sharing-options code {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-size: var(--text-xs);
+}
+.plugin-chat-sharing-options .plugin-check-label {
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.plugin-guide,
+.plugin-account-card,
+[data-plugin-id] {
+  scroll-margin-top: var(--space-5);
+}
+
+/* The tool list scrolls independently of the selection summary and Save. */
+.dialog.sharing-dialog { width: min(94vw, 840px); max-height: min(92dvh, 810px); overflow: auto; }
+.sharing-top, .sharing-actions { padding: 18px 22px; display: flex; gap: 8px; }
+.sharing-top { flex-direction: column; overflow-wrap: anywhere; }
+.sharing-top :is(p,h2) { margin: 0; }
+.sharing-top summary, .sharing-row summary { cursor: pointer; }
+.sharing-controls { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 166px; }
+.sharing-list { flex: 1 1 auto; min-height: 78px; overflow: auto; overscroll-behavior: contain; }
+.sharing-list > p { padding: 12px 22px; }
+.sharing-grid { display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) repeat(3, 104px); gap: 6px; padding: 7px 22px; }
+.sharing-head { flex: none; border-block: 1px solid var(--border); background: var(--surface-sunken); }
+.sharing-head select, .sharing-head input { width: 100%; min-width: 0; height: 36px; font-size: 13px; padding-inline-start: 8px; }
+.sharing-row { border-bottom: 1px solid var(--border); font-size: 14px; padding-block: 2px; overflow-wrap: anywhere; }
+.sharing-row:hover { background: var(--surface-control); }
+.sharing-row > label { display: flex; align-items: center; justify-content: center; gap: 2px; min-height: 44px; cursor: pointer; }
+.sharing-row input { height: 18px; width: 18px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.sharing-row code { white-space: normal; font-size: 12px; }
+.sharing-row summary { display: flex; align-items: center; gap: 8px; list-style: none; padding-block: 6px; }
+.sharing-row summary::before { content: "›"; font-size: 17px; color: var(--text-muted); }
+.sharing-row details[open] > summary::before { transform: rotate(90deg); }
+.sharing-title { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 10px; }
+.sharing-title strong { font-weight: var(--weight-medium, 500); }
+.sharing-title span { white-space: nowrap; font-size: 12px; color: var(--text-muted); }
+.sharing-title .write { color: var(--warn-text); }
+.sharing-actions { flex: none; border-top: 1px solid var(--border); align-items: center; justify-content: flex-end; flex-wrap: wrap; }
+.sharing-actions .hint { margin-right: auto; }
+.sharing-dialog > [role=alert] { padding: 10px 20px; margin: 0; color: var(--warn-text); background: var(--warn-soft); }
+@media (max-width: 660px) {
+  .dialog.sharing-dialog { width: 97vw; max-width: 97vw; max-height: 96dvh; }
+  .sharing-top, .sharing-actions { padding: 12px; }
+  .sharing-grid { grid-template-columns: minmax(0, 1fr) repeat(3, 51px); padding-inline: 8px; gap: 2px; }
+  .sharing-head { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .sharing-head input { grid-column: 1 / -1; }
+  .sharing-head select { padding-inline: 4px; font-size: 12px; }
+  .sharing-row { font-size: 13px; }
+  .sharing-row > label { flex-direction: column; }
+  .sharing-row label::after { font-size: 11px; color: var(--text-muted); }
+  .sharing-row label:nth-of-type(1)::after { content: "Allow"; }
+  .sharing-row label:nth-of-type(2)::after { content: "OMP"; }
+  .sharing-row label:nth-of-type(3)::after { content: "Pi"; }
+}
+.plugin-individual > summary { cursor: pointer; color: var(--text-muted); font-size: 13px; padding-block: 4px; }
+.plugin-individual[open] { display: grid; gap: 12px; }

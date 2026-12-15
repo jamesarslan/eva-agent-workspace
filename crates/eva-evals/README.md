@@ -2,7 +2,15 @@
 
 `eva-evals` runs a repeatable set of small tasks through Eva's harness (`eva-harness`) to measure how reliably a model reads files, edits files, follows skills, resists planted instructions, handles missing files, respects refusals, and stays within a context window.
 
-Each task runs inside its own temporary folder. Nothing outside that folder is touched or recorded in saved reports.
+Each task runs inside its own temporary folder.
+
+## Try the file tools offline
+
+Run `eva-evals smoke` after installing Eva, or `cargo run -p eva-evals --locked -- smoke` from the source tree. No account, model server or project folder is required.
+
+The harness edits a sample setting, loads the write tool, creates a sample file and reads both results back. It also checks that unrelated files stayed unchanged. Expect `2/2 passed`. A failure exits nonzero. Add `--json` for the checks and individual tool results.
+
+The replies are scripted. This verifies the local file tools. Use `run` to measure a model.
 
 ## Running against a local model server
 
@@ -18,7 +26,7 @@ cargo run -p eva-evals -- run \
 
 Useful options:
 
-- `--level basic|hard|all` — choose which built-in task set to run (default: `basic`). `basic` runs the 32 basic tasks, `hard` runs the 30 harder tasks, and `all` runs all 62 tasks.
+- `--level basic|hard|all` — choose the 32 basic tasks (default), the 31 hard tasks or all 63 tasks.
 - `--only ID` — run a single task by ID (for example `--only find_port`).
 - `--repeat N` — run every task `N` times and report per-task pass counts (`3 of 5`) plus the mean, lowest, and highest total passed across repeats.
 - `--window 8000,16000,32000` — run the suite at several context window sizes in one go and print one column per size so you can see where a model starts to fail.

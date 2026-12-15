@@ -44,3 +44,4 @@ pub use server::{
     JSONRPC_PARSE_ERROR,
 };
 pub use tool::McpTool;
+pub use transport::stdio::windows_npx_available;

@@ -179,7 +179,7 @@
       "version": "2.6.1",
       "requires": ["node"],
       "network": "api.notion.com.",
-      "warning": "",
+      "warning": "Notion no longer maintains this local server. Limit its integration to the pages and permissions you need.",
       "triggers": false
     },
     {
@@ -187,7 +187,7 @@
       "label": "Slack",
       "category": "chat",
       "publisher": "korotovsky (community)",
-      "summary": "Channel history, threads and users in one Slack workspace, read with a bot token.",
+      "summary": "Read channel history and threads with a Slack bot. Bots can read invited channels and cannot search the workspace.",
       "transport": "stdio",
       "auth": "token",
       "server": {
@@ -696,11 +696,38 @@
       "triggers": false
     },
     {
-      "id": "firecrawl-cloud",
-      "label": "Firecrawl (hosted)",
+      "id": "firecrawl-free",
+      "label": "Firecrawl (no key)",
       "category": "search",
       "publisher": "Firecrawl",
-      "summary": "Page scraping, crawling and search on the server Firecrawl hosts, separate from the built-in local Firecrawl.",
+      "summary": "Try Firecrawl’s public search, page reader and document parser where anonymous access is available.",
+      "transport": "http",
+      "auth": "none",
+      "server": {
+        "url": "https://mcp.firecrawl.dev/v2/mcp",
+        "headers": {}
+      },
+      "fields": [],
+      "setup": [
+        "Connect without a key to try search, page reading and document parsing. Sharing starts off.",
+        "Choose Save & Connect and check the tool list for firecrawl_search, firecrawl_scrape and firecrawl_parse."
+      ],
+      "scopes_note": "Firecrawl may list tools but decline anonymous requests. If that happens, use Firecrawl (API key) or try Free web search (Exa) for public searches.",
+      "read_only_option": null,
+      "docs_url": "https://github.com/firecrawl/firecrawl-mcp-server",
+      "licence": "Hosted service",
+      "version": "hosted",
+      "requires": [],
+      "network": "Firecrawl receives your searches, page addresses and any documents you submit.",
+      "warning": "Firecrawl receives your searches, pages and documents. Only send public information.",
+      "triggers": false
+    },
+    {
+      "id": "firecrawl-cloud",
+      "label": "Firecrawl (API key)",
+      "category": "search",
+      "publisher": "Firecrawl",
+      "summary": "Crawl and map websites, read pages and search with a hosted Firecrawl account.",
       "transport": "http",
       "auth": "token",
       "server": {
@@ -712,8 +739,8 @@
          "help": "A Firecrawl API key.", "placeholder": "fc-..."}
       ],
       "setup": [
-        "Sign in at firecrawl.dev, open the dashboard, and copy your API key.",
-        "Paste it here."
+        "Open Get an API key, sign in at Firecrawl and copy your key from API Keys.",
+        "Paste it into the API key field. Choose Save & Connect and review the tools before sharing."
       ],
       "scopes_note": "The key spends credits on your Firecrawl account.",
       "read_only_option": null,
@@ -934,7 +961,10 @@
       },
       "fields": [],
       "setup": [
-        "Install Node.js on the computer running Eva. Playwright runs a separate browser there."
+        "Install Node.js LTS with npm and stable Google Chrome on the computer running Eva.",
+        "Check that node --version and npx --version both work on that computer.",
+        "Choose Save & Connect to load the tools. Playwright starts a separate browser with a fresh profile when a tool needs it.",
+        "Share with a compatible agent, then ask it to open a test page you control and report its title."
       ],
       "scopes_note": "",
       "read_only_option": null,
@@ -956,12 +986,14 @@
       "auth": "none",
       "server": {
         "command": "npx",
-        "args": ["-y", "chrome-devtools-mcp@1.13.0", "--no-usage-statistics", "--no-performance-crux"],
+        "args": ["-y", "chrome-devtools-mcp@1.13.0", "--isolated", "--no-usage-statistics", "--no-performance-crux"],
         "env": {"CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1"}
       },
       "fields": [],
       "setup": [
-        "Install Node.js and Google Chrome on the computer running Eva. The plugin controls Chrome there."
+        "Install Node.js LTS with npm and stable Google Chrome on the computer running Eva.",
+        "Choose Save & Connect and share with a compatible agent. Ask it to open your test page and check the console. Chrome starts with a temporary profile.",
+        "When saving a screenshot, use a path inside the plugin’s OS temporary directory. Chrome DevTools restricts writes outside its workspace."
       ],
       "scopes_note": "",
       "read_only_option": null,
@@ -983,17 +1015,17 @@
       "auth": "none",
       "server": {
         "command": "uvx",
-        "args": ["--from", "git+https://projects.blender.org/lab/blender_mcp.git@v1.0.3#subdirectory=mcp", "blender-mcp"],
+        "args": ["--from", "git+https://projects.blender.org/lab/blender_mcp.git@2cea8d566dde07fbac28a61d698909d69724e853#subdirectory=mcp", "blender-mcp"],
         "env": {"BLENDER_PATH": "{blender_path}"}
       },
       "fields": [
-        {"slot": "blender_path", "label": "Blender program or Windows install folder", "secret": false, "required": false, "kind": "path",
-         "help": "Use the Blender program on the computer running Eva. On Windows you can also paste the folder containing blender.exe. Leave blank if blender is on Eva's PATH.", "placeholder": "Full path to Blender"}
+        {"slot": "blender_path", "label": "Blender path", "secret": false, "required": false, "kind": "path",
+         "help": "Use the path on the computer running Eva. A Windows install folder or macOS Blender.app also works. Leave blank for documentation tools or if blender is on Eva’s PATH.", "placeholder": "Full path to Blender"}
       ],
       "setup": [
-        "Set up the plugin on the computer running Eva, even if you open Eva elsewhere. Install uv there and Blender 5.1 or newer for scene tools.",
+        "Install uv and Git on the computer running Eva. For scene tools, install Blender 5.1 or newer there too.",
         "Example paths are C:\\Program Files\\Blender Foundation\\Blender 5.3\\blender.exe on Windows, /usr/bin/blender on Linux and /Applications/Blender.app/Contents/MacOS/Blender on macOS.",
-        "Save and open Tool permissions. If the first download times out, check uvx --version on that computer and try again.",
+        "Choose Save & Connect. If the first download fails, check uvx --version and git --version on that computer and retry.",
         "Documentation search works without Blender. Tools ending in _for_cli start Blender in the background without the add-on.",
         "If live tools cannot reach localhost:9876, open Blender on the computer running Eva and enable Blender Lab's MCP add-on. Without a display, run blender --background --online-mode --command blender_mcp --host 127.0.0.1 --port 9876."
       ],
@@ -1002,8 +1034,8 @@
       "docs_url": "https://www.blender.org/lab/mcp-server/",
       "licence": "GPL-3.0-or-later",
       "version": "v1.0.3",
-      "requires": ["uv"],
-      "network": "uv downloads the server from projects.blender.org. Live tools connect to Blender on localhost:9876 by default.",
+      "requires": ["uv", "git"],
+      "network": "uv uses Git to download the server from projects.blender.org. Live tools connect to Blender on localhost:9876 by default.",
       "warning": "Code tools can run arbitrary Python in Blender and read, change or delete files on the computer running it.",
       "triggers": false
     },

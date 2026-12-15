@@ -39,7 +39,6 @@ use crate::config::{expand_tilde, sanitize_key, EvaConfig, PluginSelection};
 use crate::db::{
     ChatMessage, DotProfile, EvaDb, MessageNotice, ToolUsageRecord, MAX_RECORDED_TOOLS,
 };
-use crate::memory::compact_dot_history_lanes;
 use crate::policy::CapabilityLevel;
 use crate::omp_subagent::{self, ToolLanePolicy, SINGLE_LANE_TIMEOUT_SECS};
 use crate::route::{self, BinEnv};
@@ -3346,8 +3345,13 @@ pub(crate) fn build_available_agents_prompt_block(cfg: &EvaConfig, bin_env: &Bin
     if crate::freehand_chat::resolve_cli_bin(bin_env, "agy").is_some() {
         lines.push("- Antigravity (installed; chat/plan/runs; wb profile: agy-cli)".to_string());
     }
-    if crate::freehand_chat::resolve_cli_bin(bin_env, "pi").is_some() {
-        lines.push("- Pi CLI (installed; Workbench runs; wb profile: pi)".to_string());
+    if let Some(pi) = crate::freehand_chat::resolve_cli_bin(bin_env, "pi") {
+        let detail = if crate::model_connections::pi::checked_bin(bin_env, Some(pi)).is_ok() {
+            "Chat with a selected API connection and Workbench runs"
+        } else {
+            "Workbench runs only"
+        };
+        lines.push(format!("- Pi CLI ({detail}, wb profile pi)"));
     }
 
     let local_models: Vec<String> = cfg
@@ -3601,6 +3605,9 @@ fn fallback_or_fail(
     if cancel.load(Ordering::Relaxed) {
         return Err(STOPPED_ERR.into());
     }
+    if let Some(bridge) = db.chat_bridge() {
+        return Err(bridge.reason().unwrap_or("The selected API connection could not answer. Check it in Models. No other account was tried.").into());
+    }
     if !cfg.chat.fallback_to_classic {
         db.append_audit(
             actor,
@@ -3724,8 +3731,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     // here with a plain sentence instead of working in another folder.
     let project = crate::projects::project_for_turn(db, thread_id)?;
 
-    let mut lanes = crate::local::shared_provider_lanes(db);
-    lanes.extend(cfg.ready_lanes());
+    let lanes = crate::local::native_lanes(cfg, db);
     let purpose = purpose_for_dot(dot_id);
     let has_harness_lane = lanes.iter().any(|l| {
         l.enabled
@@ -3830,7 +3836,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
             );
         }
     };
-    let core_memory_yaml = db.render_core_memory_yaml();
+    let core_memory_yaml = db.chat_core_context(cfg, actor, thread_id);
     let recalled = db.search_archive(user_text, 3).unwrap_or_default();
     let recall_block = if recalled.is_empty() {
         String::new()
@@ -3973,10 +3979,8 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         .map(|d| expand_tilde(d))
         .collect();
 
-    let secret_hook: Arc<dyn eva_harness::ToolSecretHook> = Arc::new(crate::secrets::DaemonToolSecretHook {
-        vault: Arc::clone(&db.secrets_vault),
-        db: db.clone(),
-    });
+    let secret_hook: Arc<dyn eva_harness::ToolSecretHook> =
+        Arc::new(crate::secrets::DaemonToolSecretHook::new(db, user_text));
     let harness_config = HarnessConfig {
         system_prompt: Some(sys_prompt),
         skill_dirs,
@@ -4486,17 +4490,6 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         ),
     );
 
-    // Automatic background post-turn telegraphic compaction every 10 messages.
-    let total_msgs = db.count_messages_for_dot(dot_id);
-    if total_msgs > 0 && total_msgs % 10 == 0 {
-        let m_lanes = cfg.ready_lanes();
-        let m_db = db.clone();
-        let m_dot = dot_id.to_string();
-        std::thread::spawn(move || {
-            let _ = compact_dot_history_lanes(&m_lanes, &m_db, &m_dot);
-        });
-    }
-
     Ok((saved, false))
 }
 
@@ -4755,10 +4748,9 @@ pub(crate) fn run_routine_harness_turn_with_env(
         .map(|d| expand_tilde(d))
         .collect();
 
-    let secret_hook: Arc<dyn eva_harness::ToolSecretHook> = Arc::new(crate::secrets::DaemonToolSecretHook {
-        vault: Arc::clone(&db.secrets_vault),
-        db: db.clone(),
-    });
+    // Background routines never inherit locks from an interactive session.
+    let secret_hook: Arc<dyn eva_harness::ToolSecretHook> =
+        Arc::new(crate::secrets::DaemonToolSecretHook::new(db, ""));
     let harness_config = HarnessConfig {
         system_prompt: Some(sys_prompt),
         max_steps: max_steps.max(1),
@@ -4767,8 +4759,7 @@ pub(crate) fn run_routine_harness_turn_with_env(
         ..HarnessConfig::default()
     };
 
-    let mut lanes = crate::local::shared_provider_lanes(db);
-    lanes.extend(cfg.ready_lanes());
+    let lanes = crate::local::native_lanes(cfg, db);
     let purpose = purpose_for_dot(dot_id);
 
     let mut extra_tools: Vec<Box<dyn Tool>> = if cfg.web.enabled {
@@ -5503,7 +5494,7 @@ mod tests {
         // Verify DB & audit side effects.
         assert!(db.render_core_memory_yaml().contains("tz"));
         let audit = db.list_audit(20).unwrap();
-        assert!(audit.iter().any(|a| a.action == "memory_delta_patch" && a.detail == "tz=UTC"));
+        assert!(audit.iter().any(|a| a.action == "memory_delta_patch" && a.detail == "Saved a core note"));
         assert!(audit.iter().any(|a| a.action == "eva_save_space" && a.detail == "Notes/Plan"));
         assert!(audit.iter().any(|a| a.action == "eva_queue_draft" && a.detail.starts_with("Update ")));
         assert!(audit.iter().any(|a| a.action == "eva_delegate_forge"));

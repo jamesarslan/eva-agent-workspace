@@ -597,6 +597,12 @@ pub struct LocalPluginAccount {
     pub read_only: bool,
     #[serde(default)]
     pub allowed_tools: Vec<String>,
+    /// Explicitly shared subset of the saved approvals for the OMP Chat bridge.
+    #[serde(default)]
+    pub omp_chat_tools: Vec<String>,
+    /// Separate, explicitly shared subset for the native Pi Chat bridge.
+    #[serde(default)]
+    pub pi_chat_tools: Vec<String>,
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
     #[serde(default)]
@@ -609,6 +615,46 @@ pub struct LocalPluginAccount {
     pub eva_allowed_by_config: Option<bool>,
     #[serde(default)]
     pub enabled_projects: Vec<String>,
+}
+
+/// Public setup information only. Never include a resolved command, headers or environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalPluginSetup {
+    pub publisher: String,
+    pub version: String,
+    pub auth: eva_plugins::AuthKind,
+    pub docs_url: String,
+    pub network: String,
+    pub scopes_note: String,
+    pub warning: String,
+    pub launcher: Option<String>,
+    pub missing_launcher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_docs_url: Option<String>,
+    /// Application download or account dashboard. Always a fixed public URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_url: Option<String>,
+    /// The browser viewing Eva may be running on a different device.
+    #[serde(default)]
+    pub host_os: String,
+    pub login: Vec<String>,
+}
+
+/// The daemon applies this account policy before each engine’s own sharing choices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginAgentAccess {
+    pub id: String,
+    pub name: String,
+    pub engine: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub omp_read_only: bool,
+    #[serde(default)]
+    pub pi_read_only: bool,
+    /// Eligibility outside Plan mode and sandboxed projects, before account policy.
+    #[serde(default)]
+    pub freehand_server_access: bool,
+    pub policy_accounts: Vec<String>,
 }
 
 /// One plugin catalogue entry paired with its local account state (`eva-plugins`).
@@ -629,6 +675,8 @@ pub struct LocalPlugin {
     pub fields: Vec<LocalPluginField>,
     #[serde(default)]
     pub setup_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<LocalPluginSetup>,
     #[serde(default)]
     pub read_only_enforced: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -642,6 +690,8 @@ pub struct LocalPlugin {
 pub struct PluginsReport {
     pub checked_at: String,
     pub plugins: Vec<LocalPlugin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<PluginAgentAccess>,
 }
 
 /// One starter kit summary with its skills (`eva-kits`).
@@ -1483,6 +1533,14 @@ pub fn plugins_with_vault<V: eva_plugins::Vault>(
     data_dir: &Path,
     vault: V,
 ) -> Result<PluginsReport, LocalError> {
+    plugins_with_programs(data_dir, vault, &eva_plugins::PathLookup)
+}
+
+fn plugins_with_programs<V: eva_plugins::Vault>(
+    data_dir: &Path,
+    vault: V,
+    programs: &dyn eva_plugins::ProgramLookup,
+) -> Result<PluginsReport, LocalError> {
     let store = eva_plugins::PluginStore::with_default_catalog(data_dir, TrackingVault::new(vault))?;
     let summaries = store.list_plugins()?;
     let unreachable = store.vault().unreachable_keys();
@@ -1572,6 +1630,8 @@ pub fn plugins_with_vault<V: eva_plugins::Vault>(
                 key_state: acct_key_state,
                 read_only: acct.read_only,
                 allowed_tools: acct.allowed_tools,
+                omp_chat_tools: acct.enabled.omp_chat_tools,
+                pi_chat_tools: acct.enabled.pi_chat_tools,
                 fields: acct.fields,
                 enabled_harnesses,
                 freehand_chat_only: acct.enabled.freehand_chat_only,
@@ -1610,6 +1670,37 @@ pub fn plugins_with_vault<V: eva_plugins::Vault>(
             accounts,
             fields: catalog_fields,
             setup_steps,
+            setup: entry.map(|e| {
+                let missing = e.missing_launcher(programs);
+                LocalPluginSetup {
+                    publisher: e.publisher.clone(),
+                    version: e.version.clone(),
+                    auth: e.auth,
+                    docs_url: e.docs_url.clone(),
+                    network: e.network.clone(),
+                    scopes_note: e.scopes_note.clone(),
+                    warning: e.warning.clone(),
+                    launcher: match &e.server {
+                        Some(eva_plugins::ServerTemplate::Stdio { command, .. }) => Some(command.clone()),
+                        _ => None,
+                    },
+                    missing_launcher: missing.map(str::to_string),
+                    launcher_docs_url: match missing {
+                        Some("node" | "npx") => Some("https://nodejs.org/en/download".into()),
+                        Some("uv" | "uvx") => Some("https://docs.astral.sh/uv/getting-started/installation/".into()),
+                        Some("git") => Some("https://git-scm.com/install/".into()),
+                        _ => None,
+                    },
+                    application_url: match e.id.as_str() {
+                        "playwright" | "chrome-devtools" => Some("https://www.google.com/chrome/".into()),
+                        "blender" => Some("https://www.blender.org/download/".into()),
+                        "firecrawl-cloud" => Some("https://www.firecrawl.dev/app/api-keys".into()),
+                        _ => None,
+                    },
+                    host_os: std::env::consts::OS.into(),
+                    login: e.login.clone(),
+                }
+            }),
             read_only_enforced: entry.is_some_and(|e| e.read_only_enforced()),
             read_only_note: entry
                 .and_then(|e| e.read_only_option.as_ref())
@@ -1620,6 +1711,7 @@ pub fn plugins_with_vault<V: eva_plugins::Vault>(
     Ok(PluginsReport {
         checked_at: checked_at_now(),
         plugins,
+        agents: Vec::new(),
     })
 }
 
@@ -2874,6 +2966,33 @@ mod tests {
         assert!(account().enabled_harnesses.is_empty());
         assert!(!account().freehand_chat_only);
         assert_eq!(account().allowed_tools, ["read_page"]);
+    }
+
+    #[test]
+    fn plugin_setup_checks_launchers_without_starting_servers() {
+        let temp = TempDir::new("plugin-launchers");
+        let programs = eva_plugins::FakeProgramLookup::new(&["node", "uv", "uvx"]);
+        let report = plugins_with_programs(temp.path(), eva_plugins::MemoryVault::new(), &programs).unwrap();
+        let setup = |id: &str| report.plugins.iter().find(|p| p.id == id).unwrap().setup.as_ref().unwrap();
+        assert_eq!(setup("playwright").missing_launcher.as_deref(), Some("npx"));
+        assert_eq!(setup("playwright").launcher_docs_url.as_deref(), Some("https://nodejs.org/en/download"));
+        assert_eq!(setup("chrome-devtools").launcher.as_deref(), Some("npx"));
+        assert_eq!(setup("chrome-devtools").application_url.as_deref(), Some("https://www.google.com/chrome/"));
+        assert_eq!(setup("playwright").host_os, std::env::consts::OS);
+        assert_eq!(setup("blender").application_url.as_deref(), Some("https://www.blender.org/download/"));
+        assert_eq!(setup("firecrawl-cloud").application_url.as_deref(), Some("https://www.firecrawl.dev/app/api-keys"));
+        assert_eq!(setup("blender").missing_launcher.as_deref(), Some("git"));
+        assert_eq!(setup("blender").launcher_docs_url.as_deref(), Some("https://git-scm.com/install/"));
+        assert_eq!(setup("blender").launcher.as_deref(), Some("uvx"));
+        let complete = eva_plugins::FakeProgramLookup::new(&["uv", "uvx", "git"]);
+        let installed = plugins_with_programs(temp.path(), eva_plugins::MemoryVault::new(), &complete).unwrap();
+        let blender = installed.plugins.iter().find(|p| p.id == "blender").unwrap().setup.as_ref().unwrap();
+        assert!(blender.missing_launcher.is_none() && blender.launcher_docs_url.is_none());
+        assert_eq!(setup("firecrawl-free").auth, eva_plugins::AuthKind::None);
+        assert_eq!(setup("github").launcher, None);
+        let public = serde_json::to_string(&report).unwrap();
+        assert!(!public.contains("Authorization"));
+        assert!(!public.contains(temp.path().to_str().unwrap()));
     }
 
     #[test]

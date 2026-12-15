@@ -123,6 +123,21 @@
       "older Claude Code sent the user back to sign-in");
     check(card().innerText.includes("OpenRouter") && card().innerText.includes("limits"), "missing plan guidance");
     noOverflow();
+    for (const engine of ["claude", "omp", "codex", "freehand"]) {
+      await wait(() => $("#models-add-provider-btn"), "provider wizard missing");
+      $("#models-add-provider-btn").click();
+      const wizard = $("#models-add-wizard");
+      wizard.querySelector('[data-provider="' + engine + '"]').click();
+      wizard.querySelector(".wizard-foot .primary").click();
+      await wait(() => $("#wizard-open-profile"), "sign-in action missing");
+      const relay = $("#wizard-oauth-relay-url");
+      check(engine === "omp" ? relay?.type === "password" : !relay, "wrong sign-in instructions");
+      $("#wizard-open-profile").click();
+      check(!$("#models-add-wizard") && modal()?.querySelector("select")?.value === engine, "wrong agent after provider selection");
+      noOverflow();
+      click("Cancel");
+      check(!modal() && sent.length === 0, "picker started a sign-in without consent");
+    }
     $("#agent-profile-add").click();
     $("#agent-profile-label").value = "Unsaved";
     click("Cancel");

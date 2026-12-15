@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 use crate::agent::STOPPED_ERR;
 use crate::config::{
     expand_tilde, home_dir, normalize_chat_mode, persist_harness_settings_to_toml, ChatEngine,
-    EvaConfig, FreehandConfig, HarnessRuntimeChoice,
+    EvaConfig, FreehandConfig, HarnessRuntimeChoice, PluginSelection,
 };
 use crate::db::{ChatMessage, DotProfile, EvaDb, MessageNotice, ToolUsageRecord};
 use crate::harness_chat::{
@@ -1240,7 +1240,9 @@ pub fn probe_available_agents(
     let claude_avail = resolve_cli_bin(bin_env, "claude").is_some();
     let codex_avail = resolve_cli_bin(bin_env, "codex").is_some();
     let agy_avail = resolve_cli_bin(bin_env, "agy").is_some();
-    let pi_avail = resolve_cli_bin(bin_env, "pi").is_some();
+    let pi_bin = resolve_cli_bin(bin_env, "pi");
+    let pi_avail = pi_bin.is_some();
+    let pi_chat = crate::model_connections::pi::checked_bin(bin_env, pi_bin).is_ok();
 
     vec![
         AvailableAgentInfo {
@@ -1347,12 +1349,14 @@ pub fn probe_available_agents(
             kind: "cli".to_string(),
             available: pi_avail,
             ready: pi_avail,
-            detail: if pi_avail {
-                "Installed on this server (Workbench runs)".to_string()
+            detail: if pi_chat {
+                "For Chat, choose a saved API connection in Models.".to_string()
+            } else if pi_avail {
+                "This installation supports Workbench runs only.".to_string()
             } else {
                 "Not installed on this server".to_string()
             },
-            supports_chat: false,
+            supports_chat: pi_chat,
             supports_runs: true,
             supports_plan: true,
             login_preset: None,
@@ -2183,10 +2187,27 @@ pub fn read_session_meta(freehand_home: &Path, session_id: &str) -> Option<Freeh
 // MCP server list assembly for ACP (`eva-core` + enabled plugins + enabled custom MCPs)
 // ------------------------------------------------------------------------------------------------
 
+/// FreeHand runs commands without a per-tool approval request. Never send
+/// catalogue or custom servers when the agent or turn needs restricted access.
+pub(crate) fn permits_plugin_servers(
+    cap: crate::policy::CapabilityLevel,
+    level: eva_worklevel::WorkLevel,
+    mode: &str,
+    sandboxed: bool,
+) -> bool {
+    use crate::policy::CapabilityLevel;
+    cfg!(unix)
+        && !sandboxed
+        && mode != "plan"
+        && level != eva_worklevel::WorkLevel::Safe
+        && matches!(cap, CapabilityLevel::WorktreeWrite | CapabilityLevel::Orchestrator)
+}
+
 fn build_acp_mcp_servers(
     data_dir: &Path,
     local_mcp_url: Option<&str>,
     api_bearer: Option<&str>,
+    selection: &PluginSelection,
 ) -> Vec<Value> {
     let mut servers = Vec::new();
     let mut seen_names = BTreeSet::new();
@@ -2203,15 +2224,24 @@ fn build_acp_mcp_servers(
         servers.push(json!({
             "name": "eva-core",
             "type": "http",
-            "url": url,
+            // Federation on the owner endpoint would offer every account a
+            // second time, without the per-agent filters below.
+            "url": format!("{}/chat", url.trim_end_matches('/')),
             "headers": headers,
         }));
+    }
+
+    if matches!(selection, PluginSelection::None) {
+        return servers;
     }
 
     // Add enabled `eva-plugins` accounts using `McpDialect::FreehandAcp` shape.
     if let Ok(store) = PluginStore::open_default(data_dir) {
         if let Ok(accounts) = store.list_accounts(None) {
             for acct in accounts {
+                if matches!(selection, PluginSelection::Accounts(ids) if !ids.contains(&acct.id)) {
+                    continue;
+                }
                 if !acct.enabled.freehand_chat_enabled() || !acct.ready {
                     continue;
                 }
@@ -2233,6 +2263,10 @@ fn build_acp_mcp_servers(
     // Add enabled custom MCP servers (`custom-mcp-servers.json`).
     if let Ok(customs) = CustomMcpStore::new(data_dir).list() {
         for srv in customs {
+            if matches!(selection, PluginSelection::Accounts(ids)
+                if !ids.contains(&srv.id) && !ids.contains(&format!("custom:{}", srv.id))) {
+                continue;
+            }
             if !srv.enabled {
                 continue;
             }
@@ -2483,6 +2517,26 @@ pub(crate) fn prepare_freehand_launch_with_user_home(
         freehand_home: user_home.to_path_buf(),
         use_isolated_home: false,
     })
+}
+
+fn freehand_chat_prompt(
+    db: &EvaDb,
+    cfg: &EvaConfig,
+    actor: &str,
+    thread_id: &str,
+    dot: &DotProfile,
+    mode: &str,
+    user_text: &str,
+) -> String {
+    let request = match db.handoff() {
+        Some(history) => format!("{history}\n\nCurrent request:\n{user_text}"),
+        None => user_text.to_owned(),
+    };
+    let prompt = format_prompt_for_mode(dot, mode, &request);
+    match db.memory_for_chat(cfg, actor, thread_id) {
+        Some(notes) => format!("{notes}\n\n{prompt}"),
+        None => prompt,
+    }
 }
 
 fn format_prompt_for_mode(dot: &DotProfile, mode: &str, user_text: &str) -> String {
@@ -3773,16 +3827,24 @@ pub fn run_freehand_turn(
     db.turn_history(dot_id, thread_id, user_text, 0, false)?;
     let pre_turn_images = crate::artifacts_api::snapshot_artifact_images(&data_dir);
 
-    let mcp_servers = if ctx.selected.is_some() { Vec::new() } else { build_acp_mcp_servers(
-        &data_dir,
-        ctx.local_mcp_url.as_deref(),
-        ctx.api_bearer.as_deref(),
-    ) };
-    let request = match db.handoff() {
-        Some(history) => format!("{history}\n\nCurrent request:\n{user_text}"),
-        None => user_text.to_owned(),
+    let mcp_servers = if ctx.selected.is_some() {
+        Vec::new()
+    } else {
+        let cap = crate::policy::CapabilityLevel::from_str_lossy(&dot.capability);
+        let sandboxed = project.as_ref().is_some_and(|p| p.sandbox_enabled);
+        let selection = if permits_plugin_servers(cap, work_level, &mode, sandboxed) {
+            cfg.plugins_for_agent(dot_id, cap)
+        } else {
+            PluginSelection::None
+        };
+        build_acp_mcp_servers(
+            &data_dir,
+            ctx.local_mcp_url.as_deref(),
+            ctx.api_bearer.as_deref(),
+            &selection,
+        )
     };
-    let effective_prompt = format_prompt_for_mode(dot, &mode, &request);
+    let effective_prompt = freehand_chat_prompt(db, cfg, actor, thread_id, dot, &mode, user_text);
 
     // Never import a default session or try another billing source for an
     // explicit profile. Only the approved text crosses this boundary.
@@ -3954,6 +4016,22 @@ fn check_owner(cfg: &EvaConfig, headers: &HeaderMap) -> Result<String, Response>
     }
 }
 
+fn settings_with_saved_models(st: &HarnessApiState) -> HarnessSettingsResponse {
+    let mut settings = build_harness_settings(&st.cfg);
+    for agent in &mut settings.available_agents {
+        let harness = match agent.id.as_str() {
+            "harness" => "eva",
+            "omp" if agent.available => "omp",
+            _ => continue,
+        };
+        if let Some(rec) = crate::local::provider_default(&st.db, harness) {
+            agent.ready = rec.supported();
+            agent.detail = format!("Saved in Models · {}", rec.label_with_model());
+        }
+    }
+    settings
+}
+
 async fn api_get_harness_settings(
     State(st): State<HarnessApiState>,
     headers: HeaderMap,
@@ -3961,8 +4039,7 @@ async fn api_get_harness_settings(
     if let Err(resp) = check_owner(&st.cfg, &headers) {
         return resp;
     }
-    let cfg = Arc::clone(&st.cfg);
-    match tokio::task::spawn_blocking(move || build_harness_settings(&cfg)).await {
+    match tokio::task::spawn_blocking(move || settings_with_saved_models(&st)).await {
         Ok(body) => Json(body).into_response(),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3996,7 +4073,7 @@ async fn api_put_harness_settings(
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
-                    "error": "chat_engine must be \"harness\", \"freehand\", \"omp\", \"claude\", \"codex\", \"agy\", or \"classic\"."
+                    "error": "chat_engine must be \"harness\", \"freehand\", \"omp\", \"pi\", \"claude\", \"codex\", \"agy\", or \"classic\"."
                 })),
             )
                 .into_response();
@@ -4187,8 +4264,7 @@ async fn api_put_harness_settings(
         &format!("engine={} mode={}", next_engine.as_str(), next_mode),
     );
 
-    let cfg = Arc::clone(&st.cfg);
-    match tokio::task::spawn_blocking(move || build_harness_settings(&cfg)).await {
+    match tokio::task::spawn_blocking(move || settings_with_saved_models(&st)).await {
         Ok(resp) => Json(resp).into_response(),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4547,6 +4623,49 @@ mod tests {
     }
 
     #[test]
+    fn freehand_plugin_servers_require_an_unrestricted_turn() {
+        use crate::policy::CapabilityLevel::*;
+        use eva_worklevel::WorkLevel::*;
+        for cap in [ReadOnly, DraftOnly, WorktreeWrite, Orchestrator] {
+            for level in [Safe, Balanced, Turbo] {
+                assert!(!permits_plugin_servers(cap, level, "plan", false));
+                assert!(!permits_plugin_servers(cap, level, "chat", true));
+                let expected = cfg!(unix) && level != Safe && matches!(cap, WorktreeWrite | Orchestrator);
+                assert_eq!(permits_plugin_servers(cap, level, "chat", false), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn freehand_prompt_only_includes_opted_in_owner_and_folder_memory() {
+        let dir = std::env::temp_dir().join(format!("eva-fh-memory-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(dir.join("data")).unwrap();
+        fs::create_dir_all(dir.join("demo")).unwrap();
+        let db = EvaDb::open(dir.join("data/eva.db")).unwrap();
+        let cfg = EvaConfig::default();
+        let dot = db.list_dots().unwrap().into_iter().find(|dot| dot.id == "eva").unwrap();
+        let folder = dir.join("demo").canonicalize().unwrap();
+        let project = match crate::projects::add_project(&db, &folder, Some("Demo")).unwrap() {
+            crate::projects::AddOutcome::Added(project) => project,
+            _ => panic!("expected new project"),
+        };
+        let scoped = db.create_thread_in_project("eva", "Demo", Some(&project.id)).unwrap();
+        let plain = db.create_thread("eva", "Other").unwrap();
+        let prompt = |actor, thread| freehand_chat_prompt(&db, &cfg, actor, thread, &dot, "chat", "Check the page");
+        assert_eq!(prompt("local-owner", &scoped.id), "Check the page");
+        let scope = db.bind_memory_scope(folder.to_str(), None, true, false).unwrap();
+        db.record_scoped_memory(&scope.id, "lesson", "Layout", "Use square corners", &[], "user").unwrap();
+        let owned = prompt("local-owner", &scoped.id);
+        assert!(owned.contains("Use square corners") && owned.ends_with("Check the page"));
+        assert_eq!(prompt("guest", &scoped.id), "Check the page");
+        assert_eq!(prompt("local-owner", &plain.id), "Check the page");
+        db.bind_memory_scope(folder.to_str(), None, false, false).unwrap();
+        assert_eq!(prompt("local-owner", &scoped.id), "Check the page");
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn build_acp_mcp_servers_wires_eva_core_http_and_custom_servers() {
         let dir = std::env::temp_dir().join(format!("eva-fh-mcp-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&dir).unwrap();
@@ -4564,13 +4683,14 @@ mod tests {
             &dir,
             Some("http://127.0.0.1:4310/api/local/mcp"),
             Some("test-bearer-xyz"),
+            &PluginSelection::All,
         );
         let eva = servers
             .iter()
             .find(|s| s["name"] == "eva-core")
             .expect("eva-core entry");
         assert_eq!(eva["type"], "http");
-        assert_eq!(eva["url"], "http://127.0.0.1:4310/api/local/mcp");
+        assert_eq!(eva["url"], "http://127.0.0.1:4310/api/local/mcp/chat");
         let auth_hdr = eva["headers"]
             .as_array()
             .unwrap()
@@ -4584,6 +4704,23 @@ mod tests {
             .find(|s| s["name"] == "eva-custom-demo-http")
             .expect("custom server entry");
         assert_eq!(custom["url"], "https://mcp.example.com/rpc");
+
+        let catalog = PluginStore::with_default_catalog(&dir, eva_plugins::MemoryVault::new()).unwrap();
+        let save = |label| catalog.save_unassigned_account("free-search", label, &Default::default(), &Default::default()).unwrap();
+        let first = save("First");
+        let second = save("Second");
+        let disabled = save("Off");
+        for id in [&first.id, &second.id] {
+            catalog.set_harness_enabled(id, eva_plugins::Harness::Freehand, true).unwrap();
+        }
+        let inspect = |selection| build_acp_mcp_servers(
+            &dir, Some("http://127.0.0.1:4310/api/local/mcp"), None, &selection,
+        ).into_iter().map(|row| row["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(inspect(PluginSelection::None), ["eva-core"]);
+        let ids = vec![first.id, disabled.id, "custom:demo-http".into()];
+        assert_eq!(inspect(PluginSelection::Accounts(ids)), [
+            "eva-core".to_string(), format!("eva-plugin-{}", first.name), "eva-custom-demo-http".to_string()
+        ]);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4617,6 +4754,9 @@ mod tests {
             home: Some(dir.clone()),
             overrides: HashMap::new(),
         };
+        let missing = build_harness_settings_with_env(&cfg, &BinEnv::default());
+        let pi = missing.available_agents.iter().find(|a| a.id == "pi").unwrap();
+        assert!(!pi.available && !pi.supports_chat);
         let built = build_harness_settings_with_env(&cfg, &bin_env);
         let ids: Vec<&str> = built.available_agents.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(
@@ -4641,7 +4781,7 @@ mod tests {
             ("claude", "claude-cli", true),
             ("codex", "codex-cli", true),
             ("agy", "agy-cli", true),
-            ("pi", "pi", false),
+            ("pi", "pi", !cfg!(windows)),
         ] {
             let a = built.available_agents.iter().find(|x| x.id == id).unwrap();
             assert_eq!(a.kind, "cli");
@@ -4693,7 +4833,7 @@ mod tests {
             assert_eq!(got["wb_options"]["workflows"].as_array().unwrap().len(), 3);
             assert!(!got["wb_options"]["profiles"].as_array().unwrap().is_empty());
 
-            for eng in ["omp", "claude", "codex", "agy", "harness", "freehand", "classic"] {
+            for eng in ["omp", "pi", "claude", "codex", "agy", "harness", "freehand", "classic"] {
                 let updated: Value = ureq::put(&format!("{base}/api/settings/harness"))
                     .send_json(json!({ "chat_engine": eng }))
                     .unwrap()

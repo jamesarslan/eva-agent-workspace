@@ -1,6 +1,6 @@
 // Ephemeral pasted-secret guard & reversible lock-placeholder handling (OMP-style).
-// Raw secrets remain strictly in-memory inside this tab (never persisted to browser storage)
-// and are replaced at paste time with `$$<KIND>_<HEX8>:L$$` placeholders.
+// Keep the draft mapping in memory only. A trusted Eva host may register
+// pasted values in its own volatile vault. The prompt contains `$$<KIND>_<HEX8>:L$$` placeholders.
 
 import { fetchSecretsConfig, obfuscatePastedSecrets } from "./api.js";
 import { clear, el } from "./dom.js";
@@ -13,6 +13,17 @@ let cachedSecretsConfig = {
 };
 
 const sessionSecrets = new Map();
+
+export function clearDraftSecrets() {
+  sessionSecrets.clear();
+  cachedSecretsConfig.vaulted_count = 0;
+  cachedSecretsConfig.loaded = false;
+  cachedSecretsConfig.mode = "auto";
+}
+
+export function protectedDraftText(text) {
+  return getCachedSecretsMode() === "off" ? text : obfuscateDraftSecrets(text).text;
+}
 
 export function getCachedSecretsConfig() {
   return cachedSecretsConfig;
@@ -46,13 +57,17 @@ export async function loadSecretsConfig() {
   return cachedSecretsConfig;
 }
 
-function fnv1aHex8(str) {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < str.length; i += 1) {
-    hash ^= str.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
+function draftLock(kind, raw) {
+  for (const entry of sessionSecrets.values()) {
+    if (entry.raw === raw && entry.kind === kind) return entry.placeholder;
   }
-  return (hash >>> 0).toString(16).toUpperCase().padStart(8, "0");
+  if (!globalThis.crypto?.getRandomValues) return "";
+  let placeholder = "";
+  do {
+    const id = globalThis.crypto.getRandomValues(new Uint32Array(1))[0];
+    placeholder = "$$" + kind + "_" + id.toString(16).toUpperCase().padStart(8, "0") + ":L$$";
+  } while (sessionSecrets.has(placeholder));
+  return placeholder;
 }
 
 function isBoundaryBefore(text, idx) {
@@ -64,7 +79,7 @@ function isPlaceholderVal(val) {
   const s = String(val || "").trim();
   if (!s) return true;
   if (
-    s.startsWith("$$") ||
+    /^\$\$[A-Z0-9_]+_[A-F0-9]{8}:L\$\$/i.test(s) ||
     s.startsWith("${") ||
     s.startsWith("<") ||
     s.startsWith("[REDACTED") ||
@@ -80,7 +95,7 @@ function isPlaceholderVal(val) {
 
 function findLockRanges(text) {
   const ranges = [];
-  const rx = /\$\$[^$\n]{1,92}\$\$/g;
+  const rx = /\$\$[A-Z0-9_]+_[A-F0-9]{8}:L\$\$/gi;
   let m;
   while ((m = rx.exec(text)) !== null) {
     ranges.push([m.index, m.index + m[0].length]);
@@ -89,7 +104,7 @@ function findLockRanges(text) {
 }
 
 function overlapsRange(start, end, ranges) {
-  return ranges.some(([rs, re]) => start < re && end > rs);
+  return ranges.some(([rs, re]) => start >= rs && end <= re);
 }
 
 const PREFIX_PATTERNS = [
@@ -139,6 +154,14 @@ export function detectSecrets(text) {
     }
   }
 
+  const bearer = /\bBearer +([A-Za-z0-9+._/-]{12,})/gi;
+  let match;
+  while ((match = bearer.exec(str)) !== null) {
+    const raw = match[1];
+    if (isPlaceholderVal(raw)) continue;
+    found.push({ start: bearer.lastIndex - raw.length, end: bearer.lastIndex, kind: "BEARER_TOKEN", label: "Bearer token", raw });
+  }
+
   // Embedded URL password: scheme://user:password@host
   const urlRx = /:\/\/[^\s/\\:@]+:([^@\s/\\]+)@/g;
   let um;
@@ -157,12 +180,12 @@ export function detectSecrets(text) {
   }
 
   // Inline key=value credentials
-  const kvRx = /(password|passwd|api_key|secret_key|access_token|auth_token|client_secret)\s*([=:])\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s,;'"\r\n]+))/gi;
+  const kvRx = /(password|passwd|api_key|secret_key|access_token|auth_token|client_secret)["']?[ \t]*([=:])[ \t]*(?:"((?:\\.|[^"\\\r\n])+)"|'((?:\\.|[^'\\\r\n])+)'|([^\s,;'"\r\n]+))/gi;
   let km;
   while ((km = kvRx.exec(str)) !== null) {
     const keyName = (km[1] || "").toLowerCase();
     const rawVal = km[3] ?? km[4] ?? km[5] ?? "";
-    const minLen = keyName.startsWith("pass") ? 6 : 8;
+    const minLen = keyName.startsWith("pass") ? 1 : 8;
     if (rawVal.length >= minLen && !isPlaceholderVal(rawVal)) {
       const valIdx = km.index + km[0].lastIndexOf(rawVal);
       found.push({
@@ -197,7 +220,15 @@ export function obfuscateDraftSecrets(text) {
   const detections = [];
   for (const sp of spans) {
     out += str.slice(cursor, sp.start);
-    const placeholder = `$$${sp.kind}_${fnv1aHex8(sp.raw)}:L$$`;
+    const placeholder = draftLock(sp.kind, sp.raw);
+    if (!placeholder) {
+      out += "[REDACTED]";
+      cursor = sp.end;
+      continue;
+    }
+    if (sessionSecrets.size >= 256 && !sessionSecrets.has(placeholder)) {
+      sessionSecrets.delete(sessionSecrets.keys().next().value);
+    }
     sessionSecrets.set(placeholder, { placeholder, kind: sp.kind, label: sp.label, raw: sp.raw });
     out += placeholder;
     detections.push({ placeholder, kind: sp.kind, label: sp.label, raw: sp.raw });
@@ -208,7 +239,8 @@ export function obfuscateDraftSecrets(text) {
 }
 
 function replacePlaceholderInInput(inputEl, oldPh, newPh, onValueChange) {
-  if (!inputEl || oldPh === newPh) return;
+  if (!inputEl || inputEl.isConnected === false || oldPh === newPh ||
+      !sessionSecrets.has(oldPh) || !/^\$\$[A-Z0-9_]+_[A-F0-9]{8}:L\$\$$/.test(newPh)) return;
   const cur = String(inputEl.value || "");
   if (!cur.includes(oldPh)) return;
   const next = cur.split(oldPh).join(newPh);
@@ -295,7 +327,7 @@ export function attachPastedSecretGuard({
   onWarn = null,
 } = {}) {
   if (!inputEl || typeof inputEl.addEventListener !== "function") return;
-  if (!cachedSecretsConfig.loaded && typeof fetch === "function") {
+  if (!onWarn && !cachedSecretsConfig.loaded && typeof fetch === "function") {
     loadSecretsConfig();
   }
   if (barEl) renderSecretBar(barEl, inputEl, onValueChange);
@@ -313,23 +345,28 @@ export function attachPastedSecretGuard({
         : "") || "";
     if (!rawClip) return;
 
-    const spans = detectSecrets(rawClip);
-    if (!spans.length) return;
-
-    if (onWarn) {
-      ev.preventDefault();
-      onWarn("Secret detected (" + spans[0].label + ") — memory entries never store API keys or credentials.");
-      return;
-    }
-
-    ev.preventDefault();
-    const { text: obfText, detections } = obfuscateDraftSecrets(rawClip);
+    // A user can type the label and paste only its value. Inspect the
+    // prospective field as well as a standalone token in the clipboard.
     const curVal = String(inputEl.value || "");
     const selStart = typeof inputEl.selectionStart === "number" ? inputEl.selectionStart : curVal.length;
     const selEnd = typeof inputEl.selectionEnd === "number" ? inputEl.selectionEnd : curVal.length;
-    const nextVal = curVal.slice(0, selStart) + obfText + curVal.slice(selEnd);
+    const before = curVal.slice(0, selStart);
+    const after = curVal.slice(selEnd);
+    const candidate = before + rawClip + after;
+    const contextual = detectSecrets(candidate).some((sp) => sp.start < selStart + rawClip.length && sp.end > selStart);
+    const scan = contextual ? candidate : rawClip;
+    const standalone = detectSecrets(rawClip).length > 0;
+    if (!contextual && !standalone && !(onWarn && rawClip.includes(":L$$"))) return;
+    ev.preventDefault();
+    if (onWarn) {
+      onWarn("Remove secrets and protected placeholders before saving a note.");
+      return;
+    }
+
+    const { text: obfText, detections } = obfuscateDraftSecrets(scan);
+    const nextVal = contextual ? obfText : before + obfText + after;
     inputEl.value = nextVal;
-    const nextCursor = selStart + obfText.length;
+    const nextCursor = nextVal.endsWith(after) ? nextVal.length - after.length : nextVal.length;
     if (typeof inputEl.setSelectionRange === "function") {
       try {
         inputEl.setSelectionRange(nextCursor, nextCursor);
@@ -340,7 +377,11 @@ export function attachPastedSecretGuard({
     if (onValueChange) onValueChange(nextVal);
     if (barEl) renderSecretBar(barEl, inputEl, onValueChange);
 
-    if (typeof fetch === "function" && detections.length) {
+    const local = ["127.0.0.1", "localhost", "[::1]", "::1"].includes(globalThis.location?.hostname);
+    const trusted = globalThis.location?.protocol === "https:" || (local && globalThis.location?.protocol === "http:");
+    if (trusted && standalone && typeof fetch === "function" && detections.length) {
+      // Send only the pasted text, never the surrounding draft. Inline
+      // values typed after a label remain hidden even without a vault match.
       obfuscatePastedSecrets({ text: rawClip })
         .then((res) => {
           if (!res) return;

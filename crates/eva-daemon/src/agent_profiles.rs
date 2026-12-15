@@ -624,6 +624,9 @@ async fn change(accounts: Arc<Accounts>, owner: String, action: Request) -> Resu
             tx.execute("INSERT INTO agent_choices(id,preferred) SELECT id,?2 FROM agent_profiles WHERE id=?1
                 ON CONFLICT(id) DO UPDATE SET preferred=excluded.preferred", params![id,enabled]).map_err(|_| STORAGE)?;
             tx.commit().map_err(|_| STORAGE)?;
+            if enabled {
+                crate::local::clear_provider_defaults(db, None, &owner).map_err(|_| STORAGE)?;
+            }
             row
         }
         Request::Models { id } => {

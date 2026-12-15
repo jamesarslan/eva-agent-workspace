@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{mpsc, watch, Semaphore};
 
-use super::{omp, Accounts, Result, MODEL, PROVIDER};
+use super::{omp, Accounts, Result, Revision, MODEL, PROVIDER};
 use crate::work_sessions::HarnessKind;
 
 const WRONG: &str = "The agent requested a different model, route or tool. No request was sent.";
@@ -32,6 +32,7 @@ struct Turn {
     allowed: bool,
     closed: bool,
     failed: Option<&'static str>,
+    answered: bool,
     permit: Arc<Semaphore>,
 }
 
@@ -88,7 +89,7 @@ impl Route {
     }
     fn key(&self, epoch: u64) -> Result<String> {
         self.check(epoch)?;
-        let key = self.accounts.key_for(&self.id, self.revision)?;
+        let key = self.accounts.key_for(&self.id, self.revision.clone())?;
         self.check(epoch)?;
         Ok(key)
     }
@@ -102,12 +103,22 @@ pub(crate) struct Bridge {
     pub(crate) home: PathBuf,
     pub(crate) base: String,
     pub(crate) run: Option<omp::RunHome>,
+    temporary: bool,
+    pub(crate) chat_bin: Option<PathBuf>,
     route: Arc<Route>,
     server: tokio::task::JoinHandle<()>,
 }
 impl Drop for Bridge {
     fn drop(&mut self) {
         self.close();
+        if self.temporary {
+            self.run.take();
+            let _ = std::fs::remove_dir(self.home.join("sessions"));
+            let _ = std::fs::remove_dir(&self.home);
+            if let Some(parent) = self.home.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
     }
 }
 
@@ -148,7 +159,25 @@ fn home(accounts: &Accounts, session: &str, harness: HarnessKind) -> Result<Path
 }
 
 impl Bridge {
-    #[cfg(test)]
+    pub(crate) async fn chat(
+        accounts: Arc<Accounts>,
+        id: &str,
+        engine: crate::config::ChatEngine,
+    ) -> Result<Self> {
+        let harness = match engine {
+            crate::config::ChatEngine::Harness => HarnessKind::Eva,
+            // Pi uses the same isolated OpenAI-compatible relay. This selects
+            // the temporary directory only, never a Work runtime.
+            crate::config::ChatEngine::Omp | crate::config::ChatEngine::Pi => HarnessKind::Omp,
+            _ => return Err(super::MISSING),
+        };
+        let session = format!("ws_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let mut bridge = Self::start(accounts, id, &session, harness).await?;
+        bridge.temporary = true;
+        bridge.enable_for(bridge.ticket())?;
+        Ok(bridge)
+    }
+
     pub(crate) async fn start(
         accounts: Arc<Accounts>,
         id: &str,
@@ -182,6 +211,7 @@ impl Bridge {
                 allowed: false,
                 closed: false,
                 failed: None,
+                answered: false,
                 permit: Arc::new(Semaphore::new(1)),
             }),
             cancelled: watch::channel(0).0,
@@ -198,11 +228,22 @@ impl Bridge {
             base,
             home,
             run: None,
+            temporary: false,
+            chat_bin: None,
             route,
             server,
         })
     }
 
+    pub(crate) fn id(&self) -> &str {
+        &self.route.id
+    }
+    pub(crate) fn answered(&self) -> bool {
+        self.route.state().answered
+    }
+    pub(crate) fn model(&self) -> &str {
+        self.route.revision.model()
+    }
     pub(crate) fn ticket(&self) -> u64 {
         self.route.state().epoch
     }
@@ -239,7 +280,7 @@ impl Bridge {
         tokio::select! {
             biased;
             _=r.stopped(epoch)=>return Err(STOPPED),
-            result=r.accounts.verify(&r.id,Some(r.revision))=>{result?;}
+            result=r.accounts.verify(&r.id,Some(r.revision.clone()))=>{result?;}
         }
         r.state().check(epoch)
     }
@@ -249,8 +290,8 @@ impl Bridge {
     }
 }
 
-fn pinned(mut body: Value) -> Result<Value> {
-    if body["model"] != MODEL
+fn pinned(mut body: Value, revision: &Revision) -> Result<Value> {
+    if body["model"] != revision.model()
         || !body["messages"].as_array().is_some_and(|m| !m.is_empty())
         || body["stream"] != true
     {
@@ -304,10 +345,18 @@ fn pinned(mut body: Value) -> Result<Value> {
                 | "response_format"
         )
     });
-    obj.insert(
-        "provider".into(),
-        json!({"max_price":{"prompt":0,"completion":0,"request":0}}),
-    );
+    if revision.openrouter() && (revision.model() == MODEL || revision.model().ends_with(":free")) {
+        obj.insert(
+            "provider".into(),
+            json!({"max_price":{"prompt":0,"completion":0,"request":0}}),
+        );
+    }
+    if let Some(rec) = &revision.shared {
+        obj.remove("reasoning_effort");
+        if !matches!(rec.reasoning_effort.as_str(), "" | "auto") {
+            obj.insert("reasoning_effort".into(), json!(rec.reasoning_effort));
+        }
+    }
     Ok(body)
 }
 
@@ -368,6 +417,7 @@ fn forward(
             if !produced {
                 return Err(RESPONSE);
             }
+            route.state().answered = true;
             normalized.extend_from_slice(b"data: [DONE]\n\n");
         } else {
             let frame: Value = serde_json::from_str(data).map_err(|_| RESPONSE)?;
@@ -433,7 +483,7 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
     };
     let body = match serde_json::from_slice(&raw)
         .map_err(|_| WRONG)
-        .and_then(pinned)
+        .and_then(|body| pinned(body, &route.revision))
     {
         Ok(value) => value,
         Err(e) => return error(route.fail(epoch, e)),
@@ -463,7 +513,11 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
             if begin.is_closed() {
                 return Err(STOPPED);
             }
-            route.accounts.provider.chat(&key, body)
+            match &route.revision.shared {
+                Some(rec) if rec.provider == "openai_compat" =>
+                    route.accounts.provider.compatible_chat(&rec.base_url, &key, body),
+                _ => route.accounts.provider.chat(&key, body),
+            }
         });
         if begin.is_closed() {
             return;

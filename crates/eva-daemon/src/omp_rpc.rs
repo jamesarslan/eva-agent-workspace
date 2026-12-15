@@ -1121,19 +1121,12 @@ pub fn pick_approval_option(options: &[String], decision: &str) -> Option<String
             .find(|opt| pred(&opt.trim().to_ascii_lowercase()))
             .cloned()
     };
-    let is_deny = |s: &str| s == "deny" || s.starts_with("deny") || s == "reject";
-    let is_grant = |s: &str| {
-        s.contains("session")
-            || s.contains("always")
-            || s.starts_with("approve directory")
-            || s.starts_with("approve file")
-    };
+    // Unknown labels may be directory, account, or permanent grants.
+    // Only the agent's recognized one-shot responses are interchangeable.
     match decision {
-        "allow" | "allow_session" => lower_matches(&|s| s == "approve once")
-            .or_else(|| lower_matches(&|s| s == "approve"))
-            .or_else(|| lower_matches(&|s| s.starts_with("approve") && !is_grant(s)))
-            .or_else(|| lower_matches(&|s| !is_deny(s) && !is_grant(s))),
-        "deny" => lower_matches(&|s| is_deny(s)),
+        "allow" | "allow_session" => lower_matches(&|s| matches!(s, "approve once" | "allow once"))
+            .or_else(|| lower_matches(&|s| matches!(s, "approve" | "allow"))),
+        "deny" => lower_matches(&|s| s.starts_with("deny") || s == "reject"),
         _ => None,
     }
 }
@@ -1885,6 +1878,12 @@ fn stderr_summary(tail: &StdMutex<VecDeque<String>>, n: usize) -> String {
 }
 
 impl OmpRpcClient {
+    /// Only the child this client started. Monitoring never waits on the reaper.
+    pub(crate) fn watch_child(&self) -> Option<crate::watch::WorkProcess> {
+        let child = self.child.try_lock().ok()?;
+        crate::watch::WorkProcess::capture(&child)
+    }
+
     /// Spawn OMP from a pre-configured `std::process::Command` (which may already be wrapped in
     /// `eva_local::sandbox::wrap_command_in_sandbox`), perform the v2 handshake, enable delta
     /// message updates and `ask` dialog support, and return `(client, event_rx)`.
@@ -1902,16 +1901,17 @@ impl OmpRpcClient {
     pub(crate) async fn spawn_connected_command(
         std_cmd: std::process::Command,
         base: &str,
+        model: &str,
     ) -> Result<(Self, mpsc::UnboundedReceiver<NormalizedEvent>), String> {
         if crate::model_connections::omp::relay_segment(base).is_none() {
             return Err("Invalid OMP connection address.".into());
         }
-        Self::spawn_inner(std_cmd, Some(base.to_owned())).await
+        Self::spawn_inner(std_cmd, Some((base.to_owned(), model.to_owned()))).await
     }
 
     async fn spawn_inner(
         mut std_cmd: std::process::Command,
-        connection: Option<String>,
+        connection: Option<(String, String)>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<NormalizedEvent>), String> {
         std_cmd
             .stdin(Stdio::piped())
@@ -1991,10 +1991,10 @@ impl OmpRpcClient {
                                 continue;
                             };
                             let decoded = decoder.push(raw).and_then(|mut frame| {
-                                if let (Some(base), Some(value)) =
-                                    (connection.as_deref(), frame.as_mut())
+                                if let (Some((base, model)), Some(value)) =
+                                    (connection.as_ref(), frame.as_mut())
                                 {
-                                    crate::model_connections::omp::guard_frame(value, base)?;
+                                    crate::model_connections::omp::guard_frame(value, base, model)?;
                                 }
                                 Ok(frame)
                             });
@@ -2618,6 +2618,9 @@ done
         // Only grant options: Eva picks none rather than a lasting grant.
         let only_grants: Vec<String> = vec!["Approve bash for this session".into(), "Deny".into()];
         assert_eq!(pick_approval_option(&only_grants, "allow"), None);
+        let unfamiliar = vec!["Approve workspace".into(), "Remember".into(), "Deny".into()];
+        assert_eq!(pick_approval_option(&unfamiliar, "allow"), None);
+        assert_eq!(pick_approval_option(&unfamiliar, "allow_session"), None);
 
         // Non-approval select becomes a question.
         let q = translate_omp_frame(&json!({

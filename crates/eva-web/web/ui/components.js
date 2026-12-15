@@ -30,6 +30,40 @@ export function chip(text, kind = "") {
   return el("span", { class: cls, text });
 }
 
+// Render only the three built-in checks. An incomplete report, unknown check
+// or stale daemon must never look like a pass.
+export function offlineChecks({ running, error, report, onRun }) {
+  const cases = [
+    ["edit_timeout", "Read back an edit"],
+    ["deferred_write", "Load a tool and write a file"],
+    ["folder_memory", "Keep two folders separate after reopening"],
+  ];
+  const results = report?.checks;
+  const complete = report?.offline === true && Array.isArray(results) && results.length === cases.length &&
+    cases.every(([id]) => results.some(r => r?.id === id && typeof r.passed === "boolean")) &&
+    Number.isSafeInteger(report.elapsed_ms) && report.elapsed_ms >= 0;
+  const status = el("div", { class: "offline-result", attrs: { role: "status", "aria-live": "polite" } });
+  if (running) status.append("Testing in temporary folders…");
+  else if (error || (report && !complete)) status.append(notice("warn", error || "Incomplete report. Run the checks again."));
+  else if (complete) {
+    const n = results.filter(r => r.passed).length;
+    status.append(el("strong", { text: (report.preview ? "Preview only · " : "") +
+      n + " of " + cases.length + " passed · " + report.elapsed_ms + " ms" }));
+    for (const [id, label] of cases) {
+      const passed = results.find(r => r.id === id).passed;
+      status.append(el("div", { class: "offline-line" }, chip(passed ? "Pass" : "Failed", passed ? "ok" : "warn"), label));
+    }
+  }
+  return el("section", { class: "offline-checks", attrs: { "aria-label": "Offline checks" } },
+    el("div", { class: "offline-caption" },
+      el("div", { class: "row-main" },
+        el("span", { class: "row-title", text: "Test files and folder memory" }),
+        el("span", { class: "row-meta", text: "Uses temporary folders and scripted replies. No provider, plugins or credits." })),
+      el("button", { class: "btn sm", id: "run-offline-checks", type: "button", disabled: Boolean(running),
+        text: running ? "Checking…" : report || error ? "Run again" : "Run offline checks", on: { click: onRun } })),
+    status);
+}
+
 export function panel(title, { count, actions, id } = {}) {
   const countNode = el("span", {
     class: "panel-count",

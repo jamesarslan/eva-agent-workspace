@@ -31,7 +31,7 @@ export function hasModelConnections(report) {
 
 function choiceName(row, choices) {
   if (!choices.some((other) => other.id !== row.id && other.label === row.label)) return row.label;
-  return row.label + (row.managed ? " (Eva)" : " (CLI)");
+  return row.label + (row.shared ? " (" + row.model + ")" : row.managed ? " (Eva)" : " (CLI)");
 }
 
 export function modelConnectionInfo(report, harness, id) {
@@ -54,7 +54,9 @@ export function modelConnectionInfo(report, harness, id) {
     ? (supported && support.detail || (harness === "omp"
       ? "OMP can only read, write and edit local files. Eva plugins are unavailable."
       : "FreeHand runs shell commands without asking. Eva plugins are unavailable.")) +
-      " For GitHub, use Eva Native in Chat with the GitHub plugin enabled."
+      (harness === "omp"
+        ? " For GitHub, use Chat with Eva Native or share approved tools with OMP Chat."
+        : " For GitHub, use Eva Native in Chat with the GitHub plugin enabled.")
     : "";
   return {
     tools,
@@ -127,4 +129,26 @@ export function modelConnectionPicker({ report, harness, value, chat = false, lo
     manageAccountsLink(link),
   );
   return { ...info, select, hint };
+}
+
+// A server must explicitly advertise direct Chat routing for this agent.
+// Keep ambiguous IDs out even if one of the returned rows looks ready.
+export function directChatAccounts(report, agent) {
+  const rows = Array.isArray(report?.model_connections) ? report.model_connections : [];
+  const found = new Map();
+  for (const row of rows) {
+    if (typeof row?.id !== "string" || !/^(?:shared:|mc_).+/.test(row.id)) continue;
+    found.set(row.id, found.has(row.id) ? null : row);
+  }
+  return [...found.values()].filter((row) =>
+    typeof row?.label === "string" && row.label.trim() &&
+    Array.isArray(row.chat_agents) && row.chat_agents.includes(agent));
+}
+
+export function defaultChatAccount(report, agent) {
+  const defaults = report?.default_harnesses?.[agent === "harness" ? "eva" : agent];
+  const rows = directChatAccounts(report, agent);
+  const id = defaults?.connection_id || defaults?.model_connection;
+  if (defaults) return id ? rows.find((row) => row.id === id) : undefined;
+  return report?.default_harnesses ? undefined : rows.find((row) => row.preferred);
 }

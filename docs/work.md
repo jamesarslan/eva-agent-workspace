@@ -83,7 +83,7 @@ A project's last choice wins over the starting mode; when the level no longer al
 
 When the tool wants to do something its trust mode does not cover, the session shows **Needs you**.
 
-- In the web interface, the request appears at the top of **Work** and inside the session. **Approve** runs it once. **Approve for this session** also allows that tool for the rest of the session. Irreversible steps still ask. **Deny** refuses the request. You can answer a question with a click or the keyboard. Several questions appear together in a short form.
+- In the web interface, the request appears at the top of **Work** and inside the session. **Approve** runs it once. **Approve for this session** covers routine calls to the same tool. For individual file reads, writes and edits, **Allow for this session** covers ordinary files directly in the folder shown. Each tool and folder needs its own approval. Sensitive files, ambiguous requests and irreversible steps still ask. A session approval ends when the live agent stops or another owner contributes to the session. It never changes the computer’s sandbox or the agent’s own permissions. **Deny** refuses the request. You can answer a question with a click or the keyboard. Several questions appear together in a short form.
 - **Command line:**
 
   ```sh

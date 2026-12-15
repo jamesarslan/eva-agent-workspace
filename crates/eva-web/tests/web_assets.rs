@@ -4507,8 +4507,12 @@ fn plugin_account_engines_and_tools_refresh_in_headless_browser() {
     } else if (bulkApproval.checked) {
       issues.push("bulk approval was preselected");
     }
-    byId("plugin-form-calendar-h-eva").click();
-    byId("plugin-form-calendar-h-freehand").click();
+    for (const engine of ["eva", "freehand", "omp", "claude", "codex"]) {
+      const box = byId("plugin-form-calendar-h-" + engine);
+      if (box.checked) issues.push("new account preselected " + engine);
+      box.click();
+      box.click();
+    }
     add.querySelector("button[type=submit]").click();
     const retry = await waitForState(
       () => document.querySelector('[data-plugin-id="calendar"] [data-plugin-retry-tools]'),
@@ -4547,6 +4551,8 @@ fn plugin_account_engines_and_tools_refresh_in_headless_browser() {
       await waitForState(() => saved.length === count && box().textContent.includes("Saved tool permissions."),
         "bulk permission save " + count);
     };
+    const individual = box().closest(".plugin-individual");
+    if (individual && !individual.open) individual.querySelector("summary").click();
     const help = box().querySelector("details.plugin-tool-summary");
     if (!help || help.open || !help.querySelector("summary")?.getAttribute("aria-label") ||
         box().innerText.includes("End of manual.")) {
@@ -7832,6 +7838,92 @@ fn three_levels_chat_work_build_in_headless_browser() {
 }
 
 #[test]
+fn factory_folder_suggestions_ignore_late_reads_and_offer_declared_checks() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("Skipping factory folder suggestion test, no headless browser found");
+        return;
+    };
+    let driver = r##"
+    const field = name => document.getElementById("factory-wizard-" + name);
+    const click = name => field(name).click();
+    function selectFolder(path) {
+      const input = field("folder");
+      input.value = path;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    const originalFetch = window.fetch;
+    const respond = data => new Response(JSON.stringify(data), { headers: { "content-type": "application/json" } });
+    let deferred;
+    let planReady = false;
+    window.fetch = (path, options) => {
+      if (path === "/api/local/factories/plan" && planReady) {
+        return Promise.resolve(respond({
+          suggested_checks: ["npm test"], optional_checks: ["npm run test:browser"],
+          check_evidence: ["package.json", "package-lock.json"], model_called: false,
+        }));
+      }
+      if (String(path).startsWith("/api/local/look?") || path === "/api/local/factories/plan" ||
+          path === "/api/local/factories/prepare") {
+        return new Promise(resolve => { deferred = resolve; });
+      }
+      return originalFetch(path, options);
+    };
+    async function release(data) {
+      deferred(respond(data));
+      deferred = null;
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    await waitForState(() => document.getElementById("factory-empty-create"), "Empty factory list");
+    document.getElementById("factory-empty-create").click();
+    selectFolder("/home/user/old");
+    click("look-btn");
+    selectFolder("/home/user/model");
+    await release({ folder: "/home/user/old", proposed_check: { commands: ["stale"] } });
+    if (field("folder").value !== "/home/user/model" || document.getElementById("factory-look-findings")) {
+      issues.push("Late look replaced the current folder");
+    }
+    click("next-purpose");
+    click("plan-btn");
+    click("back-folder");
+    click("next-purpose");
+    await release({ suggested_checks: ["stale"] });
+    if (document.getElementById("factory-blueprint-card") || field("plan-btn").disabled) {
+      issues.push("Late plan revived after going back");
+    }
+    planReady = true;
+    click("plan-btn");
+    const card = await waitForState(() => document.getElementById("factory-blueprint-card"), "Folder check choices");
+    if (!card.innerText.includes("package.json") || !field("purpose-form").innerText.includes("no model is called")) {
+      issues.push("Folder evidence or local planning explanation missing");
+    }
+    card.querySelector("button").click();
+    click("next-exec");
+    if (field("check").value !== "npm test && npm run test:browser") issues.push("Optional check missing");
+    click("back-purpose");
+    document.querySelector("#factory-blueprint-card button").click();
+    click("next-exec");
+    if (field("check").value !== "npm test") issues.push("Optional check remained after removal");
+    click("prepare-btn");
+    click("back-purpose");
+    await release({ checks_to_run: ["stale"] });
+    if (!field("purpose") || document.getElementById("factory-prepare-review")) {
+      issues.push("Late preparation advanced to review");
+    }
+    window.fetch = originalFetch;
+"##;
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::NothingSetUp,
+        "#/factories",
+        "/factory-folder-suggestions.js",
+        driver,
+        "factory-folder-suggestions-result",
+        &[("1280,800", false), ("320,667", true)],
+        8000,
+    );
+}
+
+#[test]
 fn factories_wizard_node_view_and_levels_in_headless_browser() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!("skipping headless factories test: no chromium/chrome binary in PATH");
@@ -8192,7 +8284,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Chat Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const chatItems = visibleMapItems().join(",");
-    if (chatItems !== "general,models,privacy,phone,templates,system") {
+    if (chatItems !== "general,models,memory,safety,privacy,connection,phone,templates,system,updates") {
       issues.push("Chat Settings Map items mismatch: " + chatItems);
     }
 
@@ -8263,7 +8355,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Work Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const workItems = visibleMapItems().join(",");
-    if (workItems !== "general,models,privacy,phone,templates,system,packs,plugins,routines,factories,machines,model-order,run-route") {
+    if (workItems !== "general,models,memory,safety,privacy,connection,phone,templates,system,updates,packs,plugins,routines,factories,machines,model-order,run-route") {
       issues.push("Work Settings Map items mismatch: " + workItems);
     }
 
@@ -8311,7 +8403,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
     const buildItems = visibleMapItems().join(",");
     if (
       buildItems !==
-      "general,models,privacy,phone,templates,system,packs,plugins,routines,factories,machines,model-order,run-route"
+      "general,models,memory,safety,privacy,connection,phone,templates,system,updates,packs,plugins,routines,factories,machines,model-order,run-route"
     ) {
       issues.push("Build Settings Map items mismatch: " + buildItems);
     }
@@ -13831,7 +13923,7 @@ fn redesign_features_and_preview_endpoints_work_end_to_end() {
     let view_factories_js = std::str::from_utf8(eva_web::asset("ui/view-factories.js").unwrap().bytes).unwrap();
     for expected in [
         "1. Project & folder",
-        "2. Purpose & planner",
+        "2. Purpose & checks",
         "3. Execution & proof",
         "4. Review & confirm",
         "factories-tabs",
@@ -13890,7 +13982,11 @@ fn redesign_features_and_preview_endpoints_work_end_to_end() {
     );
     assert!(status.contains("200 OK"), "factory plan: {status}");
     let plan: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(plan["suggested_level"], "assisted");
+    assert_eq!(plan["suggested_level"], "guarded");
+    assert_eq!(plan["model_called"], false);
+    assert_eq!(plan["planning_method"], "folder_inspection");
+    assert_eq!(plan["check_evidence"], serde_json::json!(["Cargo.toml"]));
+    assert_eq!(plan["suggested_checks"], serde_json::json!(["cargo test"]));
 
     // Memory defaults MUST all start false (strict opt-in).
     let (status, _, body) = http_get(addr, "/api/local/memory/config");
@@ -14044,4 +14140,46 @@ fn redesign_features_and_preview_endpoints_work_end_to_end() {
     assert!(work_js.contains("work-launcher-grid"));
 
     handle.stop();
+}
+
+#[test]
+fn preview_shared_model_persists_chat_and_work_account_identity() {
+    let handle = spawn_preview_ready(PreviewScenario::Default);
+    let addr = handle.addr();
+    let (status, _, _) = http_post(addr, "/api/preview/shared-model", "{}");
+    assert!(status.contains("200 OK"), "{status}");
+    let get = |path| -> Value {
+        let (status, _, body) = http_get(addr, path);
+        assert!(status.contains("200 OK"), "{path}: {status}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let account = "shared:studio-router";
+    for path in ["/api/local/presets", "/api/local/model-connections"] {
+        let report = get(path);
+        assert_eq!(report["model_connections"][0]["id"], account);
+        assert_eq!(report["model_connections"][0]["model"], "demo/coder");
+        assert_eq!(report["default_harnesses"]["eva"]["preset"], "lane:studio-router");
+        assert_eq!(report["default_harnesses"]["omp"]["model_connection"], account);
+        assert!(report["default_harnesses"]["codex"].is_null());
+    }
+    let body = serde_json::json!({
+        "message":"Hello","thread_id":"preview-example","chat_engine":"omp",
+        "route":{"agent":"omp","profile_id":account,"confirm_history":false}
+    });
+    let (status, _, reply) = http_post(addr, "/api/dots/eva/chat/routed", &body.to_string());
+    assert!(status.contains("200 OK"));
+    assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["reply"]["model_used"], "demo/coder");
+    let history = get("/api/dots/eva/messages?thread_id=preview-example");
+    assert_eq!(history["messages"][0]["route_profile"], account);
+    let start = serde_json::json!({
+        "project_id":"p_notes","harness":"omp","model_connection":account,
+        "preset":"default","trust_mode":"strict"
+    });
+    let (status, _, result) = http_post(addr, "/api/local/work-sessions", &start.to_string());
+    assert!(status.contains("201 Created"), "{result}");
+    assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["session"]["model_connection"], account);
+    let (status, _, _) = http_delete(addr, "/api/local/model-router/provider/studio-router");
+    assert!(status.contains("200 OK"));
+    let defaults = get("/api/local/harness-defaults");
+    assert!(defaults["defaults"]["local"]["omp"].is_null());
 }

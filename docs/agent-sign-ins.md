@@ -18,7 +18,7 @@ On a new installation with a checked account and no available native model, Chat
 | OMP | Run the command shown in Models on the host. Pick a provider in OMP. | Use a profile with one signed-in provider account. An existing OMP profile name is optional. Leave it empty to link the default. |
 | FreeHand | Run the command in Models on the host. Sign in with ChatGPT. | Use macOS or Linux. On Windows run both programs in WSL. FreeHand can run commands without asking. Eva requires Turbo for this route. |
 
-Eva runs the agent's own tool. A named profile selects that tool and its account. The provider controls plan eligibility, billing, model availability and limits. OMP uses its own profile settings. A successful check doesn't guarantee a particular model or remaining quota. A connected OpenRouter API key is a [separate Work option](model-connections.md).
+Eva runs the agent's own tool. A named profile selects that tool and its account. The provider controls plan eligibility, billing, model availability and limits. OMP uses its own profile settings. A successful check doesn't guarantee a particular model or remaining quota. Use a [saved API connection](model-connections.md) for Pi Chat. Eva Native and OMP can use these connections in Chat and Work.
 
 ## Choose a model and a default
 
@@ -34,7 +34,7 @@ Choose the agent and account below the draft. The choice applies when you send. 
 - **New chat** starts without the earlier conversation. Use it if the earlier text should stay with the original provider.
 - If another tab changes the conversation, refresh and review it again. Eva refuses an oversized handoff instead of silently omitting messages. A named handoff can include up to 200 prior messages and 64 KiB of formatted text.
 
-The account picker separates chat sign-ins from Work API connections. Choosing a Work connection prepares a draft for review. Starting the Work session sends the draft. Earlier Chat messages stay in Chat. When you return, Chat keeps the sign-in you chose for that agent, even if you changed accounts in Work.
+The account picker shows sign-ins and compatible API connections. Choosing a Work-only connection prepares a draft for review. Starting the Work session sends the draft. Earlier Chat messages stay in Chat. When you return, Chat keeps the sign-in you chose for that agent, even if you changed accounts in Work.
 
 ## Keep a Work session on one account
 

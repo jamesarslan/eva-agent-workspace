@@ -62,7 +62,7 @@ impl Vault for CountingVault {
 #[test]
 fn catalogue_entries_classify_reachability_and_needs() {
     let catalog = Catalog::default_shipped().expect("shipped catalog");
-    assert_eq!(catalog.entries().len(), 36);
+    assert_eq!(catalog.entries().len(), 37);
 
     let mut hosted = 0usize;
     let mut local_node = 0usize;
@@ -115,7 +115,7 @@ fn catalogue_entries_classify_reachability_and_needs() {
         }
     }
 
-    assert_eq!(hosted, 10);
+    assert_eq!(hosted, 11);
     assert_eq!(local_node, 13);
     assert_eq!(local_uv, 7);
     assert_eq!(local_python, 4);
@@ -125,6 +125,75 @@ fn catalogue_entries_classify_reachability_and_needs() {
         hosted + local_node + local_uv + local_python + local_eva + not_tool_server,
         catalog.entries().len()
     );
+}
+
+#[test]
+fn windows_npx_setup_requires_a_complete_installation_in_one_directory() {
+    let tmp = TempDir::new().unwrap();
+    let node = tmp.path().join("Node with spaces");
+    let other = tmp.path().join("different version");
+    fs::create_dir_all(node.join("node_modules/npm/bin")).unwrap();
+    fs::create_dir(&other).unwrap();
+    let present = || eva_mcp::windows_npx_available([node.clone(), other.clone()]);
+    fs::write(node.join("npx.cmd"), "").unwrap();
+    fs::write(other.join("node.exe"), "").unwrap();
+    assert!(!present());
+    fs::write(node.join("node.exe"), "").unwrap();
+    assert!(!present());
+    fs::write(node.join("node_modules/npm/bin/npx-cli.js"), "").unwrap();
+    assert!(present());
+    fs::remove_file(node.join("npx.cmd")).unwrap();
+    assert!(!present());
+    fs::write(other.join("npx.exe"), "").unwrap();
+    assert!(present());
+}
+
+#[test]
+fn browser_plugins_launch_with_isolated_profiles() {
+    let tmp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(tmp.path(), CountingVault::new()).unwrap();
+    for service in ["playwright", "chrome-devtools"] {
+        let account = store
+            .save_unassigned_account(service, "Browser", &map(&[]), &map(&[]))
+            .unwrap();
+        let config = store
+            .mcp_config(&account.id, &FakeProgramLookup::new(&["node", "npx"]))
+            .unwrap();
+        let TransportConfig::Stdio { args, secret_env, .. } = config.transport else {
+            panic!("expected a local browser");
+        };
+        assert!(args.contains(&"--isolated".to_string()));
+        assert_eq!(args.contains(&"--headless".to_string()), cfg!(target_os = "linux"));
+        assert!(secret_env.is_empty());
+        assert!(config.allowed_without_asking.is_empty());
+        if service == "chrome-devtools" {
+            assert!(args.contains(&"--no-usage-statistics".to_string()));
+            assert!(args.contains(&"--no-performance-crux".to_string()));
+        }
+    }
+    assert_eq!(store.vault().get_count(), 0);
+}
+
+#[test]
+fn free_firecrawl_keeps_paid_accounts_separate_and_requires_no_credentials() {
+    let tmp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(tmp.path(), CountingVault::new()).unwrap();
+    let paid = store.catalog().get("firecrawl-cloud").unwrap();
+    assert!(paid.fields.iter().any(|f| f.slot == "api_key" && f.secret && f.required));
+    let free = store.catalog().get("firecrawl-free").unwrap();
+    assert!(free.fields.is_empty() && free.needs().is_empty());
+    assert_eq!(free.auth, eva_plugins::AuthKind::None);
+    let account = store
+        .save_account(&free.id, "Web", &map(&[]), &map(&[]), None, &[])
+        .unwrap();
+    let config = store.mcp_config(&account.id, &FakeProgramLookup::empty()).unwrap();
+    let TransportConfig::Http { url, headers, secret_headers } = config.transport else {
+        panic!("expected hosted Firecrawl");
+    };
+    assert_eq!(url, "https://mcp.firecrawl.dev/v2/mcp");
+    assert!(headers.is_empty() && secret_headers.is_empty());
+    assert!(config.allowed_without_asking.is_empty());
+    assert_eq!(store.vault().get_count(), 0);
 }
 
 #[test]
@@ -312,7 +381,7 @@ fn mcp_config_for_local_stdio_entries_node_uv_and_python() {
         )
         .unwrap();
 
-    let node_only = FakeProgramLookup::new(&["node"]);
+    let node_only = FakeProgramLookup::new(&["node", "npx"]);
     let gl_cfg = store.mcp_config(&gl.id, &node_only).unwrap();
     match &gl_cfg.transport {
         TransportConfig::Stdio {
@@ -353,7 +422,7 @@ fn mcp_config_for_local_stdio_entries_node_uv_and_python() {
         )
         .unwrap();
 
-    let uv_only = FakeProgramLookup::new(&["uv"]);
+    let uv_only = FakeProgramLookup::new(&["uv", "uvx"]);
     let pg_cfg = store.mcp_config(&pg.id, &uv_only).unwrap();
     match &pg_cfg.transport {
         TransportConfig::Stdio {
@@ -409,7 +478,7 @@ fn mcp_config_for_local_stdio_entries_node_uv_and_python() {
 fn mcp_config_for_blender_passes_the_optional_program_path_only_when_set() {
     let tmp = TempDir::new().unwrap();
     let store = PluginStore::with_default_catalog(tmp.path(), MemoryVault::new()).unwrap();
-    let launcher = FakeProgramLookup::new(&["uv", "uvx"]);
+    let launcher = FakeProgramLookup::new(&["uv", "uvx", "git"]);
 
     // Without a path, the server finds `blender` on PATH, so no BLENDER_PATH is set.
     let plain = store
@@ -437,7 +506,7 @@ fn mcp_config_for_blender_passes_the_optional_program_path_only_when_set() {
                 args,
                 &[
                     "--from",
-                    "git+https://projects.blender.org/lab/blender_mcp.git@v1.0.3#subdirectory=mcp",
+                    "git+https://projects.blender.org/lab/blender_mcp.git@2cea8d566dde07fbac28a61d698909d69724e853#subdirectory=mcp",
                     "blender-mcp",
                 ]
             );
@@ -459,7 +528,7 @@ fn mcp_config_for_blender_passes_the_optional_program_path_only_when_set() {
             &[],
         )
         .unwrap();
-    let programs = FakeProgramLookup::new(&["uv", "uvx", mac]);
+    let programs = FakeProgramLookup::new(&["uv", "uvx", "git", mac]);
     let cfg = store.mcp_config(&with_path.id, &programs).unwrap();
     match &cfg.transport {
         TransportConfig::Stdio { env, .. } => {
@@ -488,7 +557,7 @@ fn blender_windows_folders_and_quoted_executables_work_for_eva_and_omp() {
     let store = PluginStore::with_default_catalog(tmp.path(), MemoryVault::new()).unwrap();
     let folder = r"C:\Program Files\Blender Foundation\Blender 5.3";
     let exe = format!(r"{folder}\blender.exe");
-    let programs = FakeProgramLookup::new(&["uv", "uvx", &exe]);
+    let programs = FakeProgramLookup::new(&["uv", "uvx", "git", &exe]);
     for (i, input) in [
         folder.to_string(),
         format!("\"{folder}\\\""),
@@ -555,7 +624,7 @@ fn blender_reloads_saved_windows_folder_and_explains_a_missing_program() {
     old["accounts"][&account.id]["fields"]["blender_path"] = json!(r"D:\Apps\Blender");
     fs::write(&path, old.to_string()).unwrap();
 
-    let missing = FakeProgramLookup::new(&["uv", "uvx"]);
+    let missing = FakeProgramLookup::new(&["uv", "uvx", "git"]);
     let ready = store.test_account_ready(&account.id, &missing).unwrap();
     assert!(!ready.ready && ready.summary.contains("blender.exe"));
     let err = store.mcp_config(&account.id, &missing).unwrap_err();
@@ -563,7 +632,7 @@ fn blender_reloads_saved_windows_folder_and_explains_a_missing_program() {
     assert!(err.to_string().contains("blender.exe"));
 
     let exe = r"D:\Apps\Blender\blender.exe";
-    let programs = FakeProgramLookup::new(&["uv", "uvx", exe]);
+    let programs = FakeProgramLookup::new(&["uv", "uvx", "git", exe]);
     let cfg = store.mcp_config(&account.id, &programs).unwrap();
     let TransportConfig::Stdio { env, .. } = cfg.transport else {
         panic!("expected local Blender server")
@@ -589,7 +658,7 @@ fn mcp_config_fails_with_plain_sentences_for_non_server_missing_key_and_missing_
     let tmp = TempDir::new().unwrap();
     let vault = MemoryVault::new();
     let store = PluginStore::with_default_catalog(tmp.path(), vault).unwrap();
-    let all_programs = FakeProgramLookup::new(&["node", "uv", "python"]);
+    let all_programs = FakeProgramLookup::new(&["node", "npx", "uv", "uvx", "git", "python"]);
 
     // 1. Not a tool server (`imap`).
     let imap = store
@@ -695,7 +764,7 @@ fn secrets_never_appear_in_debug_display_errors_disk_or_catalogue_lines() {
     let tmp = TempDir::new().unwrap();
     let vault = MemoryVault::new();
     let store = PluginStore::with_default_catalog(tmp.path(), vault).unwrap();
-    let all_programs = FakeProgramLookup::new(&["node", "uv", "python"]);
+    let all_programs = FakeProgramLookup::new(&["node", "npx", "uv", "uvx", "git", "python"]);
 
     let http_secret = "demo-secret-http-alpha-7741";
     let stdio_secret = "demo-secret-stdio-beta-8852";
@@ -1005,7 +1074,7 @@ fn local_plugin_setup_identifies_the_host_and_preserves_program_paths() {
                 &[],
             )
             .unwrap();
-        let programs = FakeProgramLookup::new(&["uv", "uvx", path]);
+        let programs = FakeProgramLookup::new(&["uv", "uvx", "git", path]);
         let setup = store.test_account_ready(&saved.id, &programs).unwrap();
         assert!(setup.ready && setup.summary.contains("without starting"));
         let config = store.mcp_config(&saved.id, &programs).unwrap();
@@ -1028,6 +1097,60 @@ fn local_plugin_setup_identifies_the_host_and_preserves_program_paths() {
         .unwrap_err();
     assert_eq!(missing.kind(), ErrorKind::MissingProgram);
     assert!(missing.message().contains("Eva CLI") && !missing.message().contains("PATH"));
+}
+
+#[test]
+fn runtime_without_its_launcher_fails_setup_and_tool_discovery() {
+    let tmp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(tmp.path(), MemoryVault::new()).unwrap();
+    for (service, runtime, launcher) in [
+        ("playwright", "node", "npx"),
+        ("chrome-devtools", "node", "npx"),
+        ("aws", "uv", "uvx"),
+        ("blender", "uv", "uvx"),
+    ] {
+        let account = store
+            .save_account(service, "Demo", &map(&[]), &map(&[]), None, &[])
+            .unwrap();
+        let programs = FakeProgramLookup::new(&[runtime]);
+        let setup = store.test_account_ready(&account.id, &programs).unwrap();
+        assert!(!setup.ready);
+        assert_eq!(setup.missing_programs, [launcher]);
+        let error = store.mcp_config(&account.id, &programs).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MissingProgram);
+        assert_eq!(setup.summary, error.message());
+        let installed = FakeProgramLookup::new(&[runtime, launcher, "git"]);
+        assert!(store.test_account_ready(&account.id, &installed).unwrap().ready);
+    }
+}
+
+#[test]
+fn blender_requires_git_and_accepts_a_mac_application_bundle() {
+    let tmp = TempDir::new().unwrap();
+    let store = PluginStore::with_default_catalog(tmp.path(), MemoryVault::new()).unwrap();
+    let exe = "/Applications/Blender Studio.app/Contents/MacOS/Blender";
+    let account = store
+        .save_account(
+            "blender",
+            "Studio",
+            &map(&[("blender_path", "'/Applications/Blender Studio.app/'")]),
+            &BTreeMap::new(),
+            None,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(account.fields["blender_path"], exe);
+    let missing = FakeProgramLookup::new(&["uv", "uvx", exe]);
+    let check = store.test_account_ready(&account.id, &missing).unwrap();
+    assert!(!check.ready);
+    assert_eq!(check.missing_programs, ["git"]);
+    assert_eq!(store.mcp_config(&account.id, &missing).unwrap_err().message(), check.summary);
+    let installed = FakeProgramLookup::new(&["uv", "uvx", "git", exe]);
+    let cfg = store.mcp_config(&account.id, &installed).unwrap();
+    let TransportConfig::Stdio { env, .. } = cfg.transport else {
+        panic!("expected local Blender server")
+    };
+    assert_eq!(env["BLENDER_PATH"], exe);
 }
 
 #[test]

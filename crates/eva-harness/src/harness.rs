@@ -1895,6 +1895,7 @@ impl Harness {
                 let mut output = tool.run(exec_args, &ctx);
                 if let Some(hook) = &self.config.secret_hook {
                     output.content = hook.scrub_output(&output.content);
+                    output.summary = hook.scrub_output(&output.summary);
                 }
                 if output.is_error {
                     teaching_refusals += 1;

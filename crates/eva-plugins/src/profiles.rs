@@ -81,7 +81,9 @@ pub fn matches_link(id: &str, agent: &str, profile: Option<&str>, existing: bool
 
 fn directory(path: &Path, create: bool) -> Result<(), &'static str> {
     if create {
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let mut builder = builder;
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

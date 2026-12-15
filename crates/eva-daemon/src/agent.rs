@@ -21,7 +21,6 @@ use serde_json::Value;
 use crate::config::{expand_tilde, EvaConfig};
 use crate::config::WorkbenchPluginConfig;
 use crate::db::{ApprovalCard, ChatMessage, DotProfile, EvaDb};
-use crate::memory::compact_dot_history_lanes;
 use crate::omp_subagent::{
     classify_live_request, disabled_servers_note, live_tool_targets, mail_servers, mcp_availability, needs_live_omp_tools,
     run_omp_readonly_subagent_with_policy, run_parallel_mcp_brief_detailed, run_parallel_sources_cancellable, single_source_prompt, skip_reason,
@@ -331,6 +330,7 @@ pub fn run_dot_turn_with_options(
             },
         ),
         crate::config::ChatEngine::Omp
+        | crate::config::ChatEngine::Pi
         | crate::config::ChatEngine::Claude
         | crate::config::ChatEngine::Codex
         | crate::config::ChatEngine::Agy => {
@@ -387,7 +387,7 @@ fn run_classic_turn_inner(
     let history_rows = db.turn_history(dot_id, thread_id, user_text, 6, already_saved)?;
     let history: Vec<(String, String)> = history_rows.into_iter().map(|m| (m.sender, m.content)).collect();
     // Tier 2 Compact Core State YAML (strictly <= 500 tokens)
-    let core_memory_yaml = db.render_core_memory_yaml();
+    let core_memory_yaml = db.chat_core_context(cfg, actor, thread_id);
 
     // Live Tool Lane: explicit `/omp ...` OR queries asking about Slack/Gmail/Gleap/AWS/inbox
     // route cleanly through headless `omp` with all 7 live MCPs!
@@ -535,7 +535,7 @@ fn run_classic_turn_inner(
         dot.name, dot.role, dot.capability, dot.instructions, PLAIN_LANGUAGE_INSTRUCTION, tool_instructions, core_memory_yaml, recall_block, wb_block
     );
 
-    let lanes = cfg.ready_lanes();
+    let lanes = crate::local::native_lanes(cfg, db);
     let turn_started = Instant::now();
     let detailed = chat_with_lanes_detailed(&lanes, &dot.name, purpose, &sys_prompt, &history, user_text, progress, DEFAULT_MAX_OUTPUT_TOKENS);
     if stopped() {
@@ -661,17 +661,6 @@ fn run_classic_turn_inner(
     progress("saving", "Saving reply…", Some(&reply.model_used));
     let saved = db.append_message_with_notices(dot_id, thread_id, "assistant", &reply.model_used, &final_text, &notices)?;
     db.append_audit(actor, "chat_dot", &format!("dot={dot_id} tier={} model={}", reply.tier_used, reply.model_used));
-    // Automatic background post-turn telegraphic compaction every 10 messages (zero latency impact)
-    let total_msgs = db.count_messages_for_dot(dot_id);
-    if total_msgs > 0 && total_msgs % 10 == 0 {
-        let m_lanes = cfg.ready_lanes();
-        let m_db = db.clone();
-        let m_dot = dot_id.to_string();
-        std::thread::spawn(move || {
-            let _ = compact_dot_history_lanes(&m_lanes, &m_db, &m_dot);
-        });
-    }
-
     Ok((saved, reply.adc_needs_reauth))
 }
 

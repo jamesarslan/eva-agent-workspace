@@ -553,6 +553,8 @@
 }
 
 .chat-msg-label {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
   color: var(--text-muted);
@@ -2440,4 +2442,37 @@ ol.md-list {
 @media (max-width: 640px) {
   .chat-handoff-actions .btn { min-height: 44px; }
   .chat-composer-controls:has(#chat-model-connection) #chat-model-connection { flex-basis: 100%; }
+}
+
+.chat-model-start {
+  margin-block: auto;
+  padding: clamp(1.25rem, 6vh, 3.75rem) 0;
+  display: grid;
+  justify-items: center;
+  gap: var(--space-3);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.chat-model-start .chat-welcome-title {
+  font-size: clamp(1.5rem, 2.4vw, 2.15rem);
+  line-height: 1.15;
+  letter-spacing: -.035em;
+}
+.chat-model-start .chat-welcome-lede { font-size: var(--text-sm); max-width: 100%; }
+.chat-start-mark { color: var(--accent); }
+.chat-start-mark .icon { width: 2rem; height: 2rem; }
+.chat-start-more { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.chat-model-start .chat-start-more { justify-content: center; margin-top: var(--space-3); }
+.chat-setup-more summary { padding-block: .4rem; cursor: pointer; color: var(--text-muted); font-size: var(--text-sm); }
+.chat-setup-more[open] summary { margin-bottom: var(--space-3); }
+.chat-composer .chat-composer-select.custom-select {
+  background: none;
+  border: none;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+}
+@media(min-width: 1100px) {
+  .chat-composer-controls:has(#chat-model-connection) .chat-composer-select { flex: 0 1 auto; max-width: 10.5rem; }
+  .chat-composer-controls:has(#chat-model-connection) .chat-composer-select:has(#chat-model-connection) { flex: 1 1 9rem; max-width: 15rem; }
 }

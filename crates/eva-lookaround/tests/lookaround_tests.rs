@@ -73,6 +73,35 @@ fn run_git(repo: &Path, args: &[&str]) {
 }
 
 #[test]
+fn standalone_python_generator_does_not_add_empty_unittest_run() {
+    let dir = TempFolder::new("node-generator");
+    dir.write("package.json", r#"{"scripts":{"test":"node --test"}}"#);
+    dir.write("Orbit.py", "# Blender scene generator\n");
+    dir.write("tests/model.test.mjs", "// Asset checks\n");
+    let inspect = || look_with_options(dir.path(), &LookOptions::default(), &NoGitRunner).unwrap();
+    let report = inspect();
+    assert_eq!(report.proposed_check.commands, vec!["npm test"]);
+    assert!(!report.build_tools.iter().any(|t| t.name == "unittest"));
+
+    dir.write("tests/test_generator.py", "import unittest\n");
+    let report = inspect();
+    let unit = report
+        .build_tools
+        .iter()
+        .find(|t| t.name == "unittest")
+        .unwrap();
+    assert_eq!(unit.evidence, vec!["tests/test_generator.py"]);
+
+    let python = TempFolder::new("python-build");
+    python.write(
+        "pyproject.toml",
+        "[build-system]\nrequires = [\"setuptools\"]\n",
+    );
+    let report = look_with_options(python.path(), &LookOptions::default(), &NoGitRunner).unwrap();
+    assert!(report.build_tools.iter().any(|t| t.build.is_some()));
+}
+
+#[test]
 fn detects_each_build_tool_and_commands() {
     // 1. Rust (cargo)
     {

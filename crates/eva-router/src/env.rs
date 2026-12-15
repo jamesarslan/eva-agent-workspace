@@ -51,7 +51,7 @@ impl HttpClient for UreqHttpClient {
 
     fn post_json(&self, url: &str, headers: &[(&str, &str)], body: &Value, timeout: Duration) -> Result<Value, HttpError> {
         without_panic(|| {
-            let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+            let agent = ureq::AgentBuilder::new().redirects(0).try_proxy_from_env(false).timeout(timeout).build();
             let mut req = agent.post(url);
             for (k, v) in headers {
                 req = req.set(k, v);

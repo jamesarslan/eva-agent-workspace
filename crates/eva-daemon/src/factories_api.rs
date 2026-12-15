@@ -464,7 +464,10 @@ async fn api_look(
         Err(e) => return err(StatusCode::BAD_REQUEST, "invalid_folder", e.to_string()),
     };
     match tokio::task::spawn_blocking(move || eva_lookaround::look(&folder)).await {
-        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Ok(mut report)) => {
+            remove_status_checks(&mut report.proposed_check);
+            Json(report).into_response()
+        }
         Ok(Err(e)) => err(StatusCode::BAD_REQUEST, "look_failed", e.to_string()),
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -493,6 +496,64 @@ fn sanitize_suggested_factory_name(raw: &str) -> String {
     }
 }
 
+// A successful status listing says nothing about whether the project works.
+fn status_only(command: &str) -> bool {
+    command.split("&&").all(|part| {
+        let mut words = part.split_whitespace();
+        words.next() == Some("git")
+            && words.next() == Some("status")
+            && words.all(|arg| !arg.contains([';', '|', '&']))
+    })
+}
+
+fn remove_status_checks(proposal: &mut eva_lookaround::ProposedCheck) {
+    proposal.commands.retain(|cmd| !status_only(cmd));
+    if proposal.commands.is_empty() {
+        proposal.reason =
+            "No project check found. Enter a test, lint or build command before saving.".into();
+        proposal.evidence.clear();
+    }
+}
+
+// Use the bounded walk's manifest prefix. Only fixed script names can enter a
+// command, never the script body, arbitrary keys or the user's purpose text.
+fn optional_node_checks(
+    files: &eva_lookaround::walk::WalkResult,
+    tools: &[eva_lookaround::BuildTool],
+    baseline: &[String],
+) -> Vec<String> {
+    let Some(manager) = tools.iter().find(|t| {
+        matches!(t.name.as_str(), "npm" | "yarn" | "pnpm" | "bun")
+            && t.evidence.iter().any(|e| e == "package.json")
+    }) else {
+        return Vec::new();
+    };
+    let Some(manifest) = files
+        .file_heads
+        .get("package.json")
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+    else {
+        return Vec::new();
+    };
+    [
+        "test:unit",
+        "test:browser",
+        "test:e2e",
+        "test:integration",
+        "typecheck",
+        "lint",
+    ]
+    .into_iter()
+    .filter(|key| {
+        manifest["scripts"][*key]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+    })
+    .map(|key| format!("{} run {key}", manager.name))
+    .filter(|cmd| !baseline.contains(cmd))
+    .collect()
+}
+
 async fn api_plan_factory(
     State(st): State<FactoriesState>,
     headers: HeaderMap,
@@ -519,76 +580,74 @@ async fn api_plan_factory(
         .map(str::to_string);
 
     match tokio::task::spawn_blocking(move || {
-        let look = eva_lookaround::look(&folder)?;
-        let dir_name = folder
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("factory");
-        let suggested_name = sanitize_suggested_factory_name(dir_name);
-
-        let mut suggested_checks = look.proposed_check.commands.clone();
-        if suggested_checks.is_empty() {
-            for bt in &look.build_tools {
-                if let Some(t) = &bt.test {
-                    if !suggested_checks.contains(&t.command) {
-                        suggested_checks.push(t.command.clone());
-                    }
-                }
-                if let Some(l) = &bt.lint {
-                    if !suggested_checks.contains(&l.command) {
-                        suggested_checks.push(l.command.clone());
-                    }
-                }
+        // Reuse the same bounded inspection and check selection as /look,
+        // keeping the manifest prefix only long enough to find optional tests.
+        use eva_lookaround::{git, tools, walk, LookOptions, RealGitRunner};
+        let files = walk::walk_folder(&folder, &LookOptions::default())?;
+        let build_tools =
+            tools::detect_build_tools(&files.all_files, &files.special_dirs, &files.file_heads);
+        let ci = tools::extract_ci_files(&files.all_files, &files.file_heads);
+        let mut proposed = tools::propose_check(&files.all_files, &ci, &build_tools);
+        remove_status_checks(&mut proposed);
+        let optional_checks = optional_node_checks(&files, &build_tools, &proposed.commands);
+        let mut evidence = proposed.evidence;
+        if !optional_checks.is_empty() && !evidence.iter().any(|file| file == "package.json") {
+            evidence.push("package.json".to_string());
+        }
+        let suggested_checks = proposed.commands;
+        let suggested_name = sanitize_suggested_factory_name(
+            folder
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("factory"),
+        );
+        let suggested_rules_file = files.agent_rules.first().map(|r| r.path.clone());
+        let mut suggested_protected_paths =
+            default_protected_paths(&suggested_checks, suggested_rules_file.as_deref());
+        for path in &evidence {
+            if matches!(
+                path.as_str(),
+                "package.json"
+                    | "package-lock.json"
+                    | "yarn.lock"
+                    | "pnpm-lock.yaml"
+                    | "bun.lock"
+                    | "bun.lockb"
+            ) && !suggested_protected_paths.contains(path)
+            {
+                suggested_protected_paths.push(path.clone());
             }
         }
-        if suggested_checks.is_empty() {
-            suggested_checks.push("git status --short".to_string());
-        }
-
-        let suggested_rules_file = look.agent_rules.first().map(|r| r.path.clone());
-        let suggested_protected_paths =
-            default_protected_paths(&suggested_checks, suggested_rules_file.as_deref());
         let suggested_level = FactoryLevel::Guarded;
-        let suggested_worker = "auto".to_string();
-
-        let langs: Vec<String> = look.languages.iter().take(4).map(|l| l.name.clone()).collect();
-        let tools: Vec<String> = look.build_tools.iter().take(4).map(|t| t.name.clone()).collect();
-        let mut summary_parts = Vec::new();
-        if !langs.is_empty() {
-            summary_parts.push(format!("Languages: {}", langs.join(", ")));
+        let suggested_worker = "auto";
+        let mut parts = vec![format!("{} files", files.size.files)];
+        parts.extend(files.languages.iter().take(3).map(|l| l.name.clone()));
+        parts.extend(build_tools.iter().take(3).map(|t| t.name.clone()));
+        if let Some(rules) = &suggested_rules_file {
+            parts.push(rules.clone());
         }
-        if !tools.is_empty() {
-            summary_parts.push(format!("Tools: {}", tools.join(", ")));
+        if let Some(branch) = git::inspect_git(&folder, &RealGitRunner).branch {
+            parts.push(format!("Branch {branch}"));
         }
-        if let Some(rf) = &suggested_rules_file {
-            summary_parts.push(format!("Rules file: {rf}"));
+        let context_summary = parts.join(" · ");
+        let mut rationale = vec![proposed.reason];
+        if !optional_checks.is_empty() {
+            rationale.push("Other checks in package.json can be added before review.".to_string());
         }
-        if look.git.is_repo {
-            let br = look.git.branch.as_deref().unwrap_or("main");
-            summary_parts.push(format!("Git branch: {br}"));
-        }
-        let context_summary = if summary_parts.is_empty() {
-            format!("Folder {} ({} files)", folder.display(), look.size.files)
-        } else {
-            summary_parts.join(" · ")
-        };
-
-        let mut rationale = vec![
-            format!("Starts in {} mode so changes wait for review before landing.", suggested_level.display_name()),
-            format!("Protects {} sensitive or lockfile path(s) by default.", suggested_protected_paths.len()),
-        ];
-        if !look.proposed_check.reason.is_empty() {
-            rationale.push(look.proposed_check.reason.clone());
-        }
-        if let Some(p) = &purpose {
-            rationale.push(format!("Tailored checks and rules around factory purpose: \"{p}\"."));
-        }
+        rationale.push(
+            "Guarded mode pauses before edits. Review each command before allowing it to run."
+                .to_string(),
+        );
 
         Ok::<_, eva_lookaround::LookError>(json!({
             "folder": folder.display().to_string(),
             "purpose": purpose,
             "planner_model": planner_model,
             "suggested_name": suggested_name,
+            "planning_method": "folder_inspection",
+            "model_called": false,
+            "check_evidence": evidence,
+            "optional_checks": optional_checks,
             "suggested_checks": suggested_checks,
             "suggested_rules_file": suggested_rules_file,
             "suggested_level": suggested_level.as_str(),
@@ -929,6 +988,14 @@ async fn api_prepare_factory(
 
     if let Err(e) = validate_factory_name(&req.name) {
         return factory_err_response(e);
+    }
+
+    if !req.checks.is_empty() && req.checks.iter().all(|cmd| status_only(cmd)) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "check_required",
+            "Git status only lists changes. Add a test, lint or build command that fails when something breaks.",
+        );
     }
 
     let level = match req.level.as_deref() {
@@ -2670,6 +2737,113 @@ mod tests {
                 b["error"].as_str().unwrap().contains("no --safety option"),
                 "{b}"
             );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn folder_checks_use_manifest_evidence_without_running_scripts_or_guessing_from_labels() {
+        let home = TempDir::new("context-home");
+        let project = TempDir::new("context-project");
+        fs::write(
+            project.0.join("package.json"),
+            r#"{
+            "scripts": {
+                "test": "echo hidden-body > unexpected-file",
+                "test:browser": "node tests/browser.mjs",
+                "test:unit": "",
+                "test:browser && other": "ignored",
+                "start": "node server.mjs"
+            }
+        }"#,
+        )
+        .unwrap();
+        fs::write(project.0.join("package-lock.json"), "{}").unwrap();
+        fs::write(project.0.join("Orbit.py"), "# scene generator").unwrap();
+
+        let state = FactoriesState::with_test_seams(
+            Arc::new(EvaConfig::default()),
+            home.0.clone(),
+            Arc::new(RealFactoryHost),
+            Arc::new(Instant::now),
+            Duration::from_secs(300),
+        );
+        let base = spawn_app(state).await;
+        tokio::task::spawn_blocking(move || {
+            let folder = project.0.display().to_string();
+            let (st, look) = http_req("GET",&format!("{base}/api/local/look?folder={folder}"),None);
+            assert_eq!(st, 200);
+            assert_eq!(look["proposed_check"]["commands"], json!(["npm test"]));
+            let url = format!("{base}/api/local/factories/plan");
+            let (st, plan) = http_req("POST",&url,Some(json!({
+                "folder": folder, "purpose": "Prefer other tools", "planner_model": "saved-model"
+            })));
+            assert_eq!(st, 200);
+            assert_eq!(plan["planning_method"], "folder_inspection");
+            assert_eq!(plan["model_called"], false);
+            assert_eq!(plan["suggested_checks"], look["proposed_check"]["commands"]);
+            assert_eq!(plan["optional_checks"], json!(["npm run test:browser"]));
+            for path in ["package.json", "package-lock.json"] {
+                for key in ["check_evidence", "suggested_protected_paths"] {
+                    assert!(plan[key].as_array().unwrap().iter().any(|entry| entry == path));
+                }
+            }
+            assert!(!plan.to_string().contains("hidden-body"));
+            let (_, plain) = http_req("POST", &url, Some(json!({"folder":folder})));
+            for key in ["suggested_checks","optional_checks","rationale"] {
+                assert_eq!(plan[key], plain[key]);
+            }
+            assert!(!project.0.join("unexpected-file").exists());
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_fallback_to_git_status_when_a_project_has_no_tests() {
+        let home = TempDir::new("empty-home");
+        let project = TempDir::new("empty-project");
+        let state = FactoriesState::with_test_seams(
+            Arc::new(EvaConfig::default()),
+            home.0.clone(),
+            Arc::new(RealFactoryHost),
+            Arc::new(Instant::now),
+            Duration::from_secs(300),
+        );
+        let base = spawn_app(state).await;
+        tokio::task::spawn_blocking(move || {
+            let folder = project.0.display().to_string();
+            let (st, plan) = http_req(
+                "POST",
+                &format!("{base}/api/local/factories/plan"),
+                Some(json!({"folder":folder})),
+            );
+            assert_eq!(st, 200);
+            assert_eq!(plan["suggested_checks"], json!([]));
+            assert_eq!(plan["optional_checks"], json!([]));
+            let ci = project.0.join(".github/workflows");
+            fs::create_dir_all(&ci).unwrap();
+            fs::write(ci.join("ci.yml"), "steps:\n  - run: git status --short\n").unwrap();
+            let (st, look) = http_req(
+                "GET",
+                &format!("{base}/api/local/look?folder={folder}"),
+                None,
+            );
+            assert_eq!(st, 200);
+            assert_eq!(look["proposed_check"]["commands"], json!([]));
+            for checks in [
+                json!(["git status --short"]),
+                json!(["git status && git status --porcelain"]),
+            ] {
+                let (st, result) = http_req(
+                    "POST",
+                    &format!("{base}/api/local/factories/prepare"),
+                    Some(json!({
+                        "folder":folder, "name":"project", "checks": checks
+                    })),
+                );
+                assert_eq!(st, 400);
+                assert_eq!(result["code"], "check_required");
+            }
         })
         .await
         .unwrap();

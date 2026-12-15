@@ -181,6 +181,8 @@
     await wait(() => location.hash.includes("first-steps") ||
       (account()?.value === primary.id && transcript().includes("Original answer")), "stored profile");
     check(!location.hash.includes("first-steps"), "sent a checked account back to setup");
+    const labelled = (text) => [...document.querySelectorAll(".chat-msg-label")].some((el) => el.textContent.endsWith(text));
+    check(labelled("Codex CLI · Everyday"), "missing saved destination");
     const draft = "Summarize the pending changes.";
     type(draft);
     choose(engine(), "claude");
@@ -189,6 +191,7 @@
       "return to the saved destination proposed a different account");
     choose(account(), other.id);
     check(account().value === other.id && input().value === draft && engine().value === "codex", "same-agent switch");
+    check(labelled("Codex CLI · Everyday") && !labelled("Codex CLI · Workshop"), "draft rewrote history");
     send().click();
     await wait(dialog, "same-agent handoff review");
     check($("#chat-handoff-title").textContent === "Switch accounts?" &&
@@ -202,6 +205,7 @@
     await share();
     await wait(() => transcript().includes("Reply 1") && send(), "first reviewed reply");
     assertPost(main, "codex", other.id, true, 12, draft);
+    check(labelled("Codex CLI · Everyday") && labelled("Codex CLI · Workshop"), "reply lost provenance");
     check(posts.length === 1 && !creates && !input().value, "extra send after approval");
     const another = "Include the tests.";
     type(another);

@@ -597,3 +597,36 @@
     min-height: var(--row-h);
   }
 }
+
+.project-dialog .proj-create-form {
+  display: grid;
+  gap: var(--space-2);
+  background: var(--surface-sunken);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  overflow-wrap: anywhere;
+}
+.project-dialog .proj-inline, .project-dialog .proj-add-row { flex-wrap: wrap; }
+.project-dialog .proj-inline input { min-width: 0; flex-basis: 210px; }
+.project-dialog .proj-folder-list { overscroll-behavior: contain; }
+.folder-picker-dialog .dialog-body { grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
+.folder-picker-dialog .proj-folder-list {
+  min-height: min(220px, 26dvh);
+  max-height: min(36dvh, 360px);
+}
+.folder-picker-dialog .folder-pick-actions {
+  position: sticky;
+  bottom: calc(-1 * var(--space-6));
+  background: var(--surface);
+  padding-block: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+@media (min-width: 800px) {
+  .dialog.project-dialog:has(.proj-add-content),
+  .dialog.project-dialog.folder-picker-dialog { width: min(940px, 92vw); max-height: 92dvh; }
+  .project-dialog .proj-folder-list:has(.proj-folder-item:nth-child(8)) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: var(--space-3);
+  }
+}
+.folder-picker-dialog .proj-folder-list { align-content: start; }

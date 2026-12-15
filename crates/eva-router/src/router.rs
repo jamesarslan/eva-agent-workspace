@@ -611,19 +611,25 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
             "max_tokens": max_tokens,
             "stream": false
         });
+        let effort = lane.limits.thinking_level.trim();
+        if !matches!(effort, "" | "auto") {
+            body["reasoning_effort"] = json!(effort);
+        }
+        if base_url.trim_end_matches('/') == "https://openrouter.ai/api/v1"
+            && (model == "openrouter/free" || model.ends_with(":free"))
+        {
+            body["provider"] = json!({"max_price":{"prompt":0, "completion":0, "request":0}});
+        }
         if !thinking {
             // llama.cpp chat templates (Qwen): answer directly, without a reasoning block.
             body["chat_template_kwargs"] = json!({ "enable_thinking": false });
         }
-        let auth = if api_key.trim().is_empty() {
-            "Bearer eva-local".to_string()
-        } else {
-            format!("Bearer {}", api_key.trim())
-        };
-        let headers = [
-            ("Content-Type", "application/json"),
-            ("Authorization", auth.as_str()),
-        ];
+        let mut headers = vec![("Content-Type", "application/json")];
+        let auth;
+        if !api_key.trim().is_empty() {
+            auth = format!("Bearer {}", api_key.trim());
+            headers.push(("Authorization", auth.as_str()));
+        }
         let val = self
             .http
             .post_json(&url, &headers, &body, timeout)

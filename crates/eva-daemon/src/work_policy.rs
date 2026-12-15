@@ -551,7 +551,7 @@ fn assess_paths(subject: &ApprovalSubject, project_dir: &Path) -> Vec<Finding> {
             push_once(&mut out, Finding::ask(reason::SECRETS_CHANGE));
         }
         if !matches!(ctx.place_text(p, false), Place::Inside(_)) {
-            push_once(&mut out, Finding::ask(reason::CHANGE_OUTSIDE));
+            push_once(&mut out, Finding::ask_sessionable(reason::CHANGE_OUTSIDE, "write_outside"));
         }
     }
     out
@@ -563,12 +563,114 @@ fn push_once(out: &mut Vec<Finding>, f: Finding) {
     }
 }
 
-/// Returns `(outside_folder, session_allow_key)` metadata for a human approval prompt.
+/// A public label such as "read_outside" is never itself a permission.
+/// Keep the scope only in memory and reconstruct it for each request.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub enum SessionGrant {
+    Tool(String),
+    File {
+        tool: String,
+        folder: PathBuf,
+        key: &'static str,
+        #[cfg(unix)]
+        identity: (u64, u64),
+        #[cfg(windows)]
+        created: std::time::SystemTime,
+    },
+}
+
+impl SessionGrant {
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::Tool(_) => "tool",
+            Self::File { key, .. } => key,
+        }
+    }
+
+    pub fn describe(&self, reason: &str) -> String {
+        match self {
+            Self::Tool(_) => reason.into(),
+            Self::File { tool, folder, .. } => format!(
+                "{reason} A session approval covers only ‘{tool}’ on ordinary files directly in {}. Subfolders and sensitive files need separate approval.",
+                folder.display()
+            ),
+        }
+    }
+}
+
+fn session_grant(
+    tool_name: &str,
+    subject: &ApprovalSubject,
+    a: &Assessment,
+    project: &Path,
+) -> Option<SessionGrant> {
+    if tool_name.trim().is_empty()
+        || subject.unclear.is_some()
+        || a.findings.iter().any(|f| f.irreversible || f.session_allow_key.is_none())
+    {
+        return None;
+    }
+    let tool = tool_name.trim().to_ascii_lowercase();
+    if !matches!(tool_kind(&tool), ToolKind::Read | ToolKind::FileChange) {
+        return Some(SessionGrant::Tool(tool));
+    }
+    if !matches!(
+        tool.as_str(),
+        "read" | "read_file" | "view" | "write" | "write_file" | "create_file"
+            | "edit" | "edit_file" | "str_replace"
+    ) {
+        return None;
+    }
+    let [raw] = subject.paths.as_slice() else { return None };
+    if raw.starts_with(['~', '\\']) || raw.starts_with("//") || raw.contains("://")
+        || raw.contains(['*', '?', '[', ']', '{', '}', '$', '\0'])
+        || raw.ends_with(['/', '\\']) || raw.contains(ELIDED_MARK)
+        || raw.chars().count() >= POSSIBLY_CUT_CHARS || is_secret_path(raw)
+    {
+        return None;
+    }
+    let path = project.join(raw);
+    let name = path.file_name()?;
+    let folder = path.parent()?.canonicalize().ok()?;
+    // Re-resolve the parent on reuse. Never follow a link at the file itself.
+    if folder.parent().is_none() || is_secret_path(folder.join(name).to_str()?) {
+        return None;
+    }
+    let metadata = folder.metadata().ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    match std::fs::symlink_metadata(folder.join(name)) {
+        Ok(m) if m.is_file() => {
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&m) != 1 {
+                return None;
+            }
+        }
+        // A write may create the file. The parent still has to exist.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return None,
+    }
+    Some(SessionGrant::File {
+        tool,
+        folder,
+        key: a.findings.first().and_then(|f| f.session_allow_key).unwrap_or("file"),
+        #[cfg(unix)]
+        identity: (
+            std::os::unix::fs::MetadataExt::dev(&metadata),
+            std::os::unix::fs::MetadataExt::ino(&metadata),
+        ),
+        #[cfg(windows)]
+        created: metadata.created().ok()?,
+    })
+}
+
+/// Keep the exact grant for comparison with a fresh assessment at decision time.
 pub fn approval_metadata(
     tool_name: &str,
     detail: &str,
     project_dir: &Path,
-) -> (bool, Option<&'static str>) {
+) -> (bool, Option<SessionGrant>) {
     let subject = parse_approval_detail(tool_name, detail);
     let a = assess(tool_name, &subject, project_dir);
     let outside = a.findings.iter().any(|f| {
@@ -585,25 +687,15 @@ pub fn approval_metadata(
                 | reason::PERMISSIONS_OUTSIDE
         )
     });
-    let session_key = if a.findings.iter().any(|f| f.irreversible) {
-        None
-    } else if let Some(first) = a.findings.first() {
-        first.session_allow_key
-    } else {
-        None
-    };
-    (outside, session_key)
+    (outside, session_grant(tool_name, &subject, &a, project_dir))
 }
 
-/// Eva's Policy Engine for one structured tool approval request.
-///
-/// Order: irreversible steps always ask; then anything risky or unclear asks; read-only tools run;
-/// a human "allow for this session" grant covers the rest of that tool's calls; then the trust
-/// mode (clamped to the computer's current level) decides.
+/// Irreversible steps always ask. A matching session grant may waive only
+/// eligible findings. The trust mode decides the remaining routine cases.
 pub fn evaluate(
     trust: TrustMode,
     work_level: WorkLevel,
-    session_allows: &HashSet<String>,
+    session_allows: &HashSet<SessionGrant>,
     project_dir: &Path,
     tool_name: &str,
     detail: &str,
@@ -618,11 +710,15 @@ pub fn evaluate(
             irreversible: true,
         };
     }
-    if let Some(f) = a
-        .findings
-        .iter()
-        .find(|f| !f.session_allow_key.is_some_and(|k| session_allows.contains(k)))
+    if !session_allows.is_empty()
+        && session_grant(tool_name, &subject, &a, project_dir)
+            .is_some_and(|grant| session_allows.contains(&grant))
     {
+        return PolicyDecision::AutoAllow {
+            reason: format!("Tool '{tool_name}' was allowed for this session."),
+        };
+    }
+    if let Some(f) = a.findings.first() {
         return PolicyDecision::AskHuman {
             reason: f.reason.to_string(),
             irreversible: false,
@@ -631,12 +727,6 @@ pub fn evaluate(
     if kind == ToolKind::Read {
         return PolicyDecision::AutoAllow {
             reason: format!("Read-only tool '{tool_name}' allowed automatically."),
-        };
-    }
-    let tool_key = tool_name.trim().to_ascii_lowercase();
-    if session_allows.contains(&tool_key) {
-        return PolicyDecision::AutoAllow {
-            reason: format!("Tool '{tool_name}' was allowed for this session."),
         };
     }
     match trust.clamped_to(work_level) {
@@ -1483,7 +1573,7 @@ fn is_secret_path(text: &str) -> bool {
         return false;
     }
     let lower = t.to_ascii_lowercase();
-    let comps: Vec<&str> = lower.split('/').collect();
+    let comps: Vec<&str> = lower.split(['/', '\\']).collect();
     if comps.iter().any(|c| matches!(*c, ".ssh" | ".aws" | ".gnupg")) {
         return true;
     }
@@ -3550,7 +3640,7 @@ mod tests {
     #[test]
     fn session_allow_covers_routine_calls_but_not_risky_ones() {
         let mut allows = HashSet::new();
-        allows.insert("bash".to_string());
+        allows.insert(SessionGrant::Tool("bash".into()));
         let proj = Path::new(PROJECT);
         let decide = |cmd: &str| evaluate(TrustMode::Ask, WorkLevel::Balanced, &allows, proj, "bash", &format!("Command: {cmd}"));
         assert!(matches!(decide("python3 scripts/seed.py"), PolicyDecision::AutoAllow { .. }));
@@ -3560,7 +3650,7 @@ mod tests {
 
         // Tools Experienced engineer asks about can be allowed for the session.
         let mut allows = HashSet::new();
-        allows.insert("eval".to_string());
+        allows.insert(SessionGrant::Tool("eval".into()));
         let eval = |trust| evaluate(trust, WorkLevel::Balanced, &allows, proj, "eval", "Arguments:\n{}");
         assert!(matches!(eval(TrustMode::ExperiencedEngineer), PolicyDecision::AutoAllow { .. }));
         let none = HashSet::new();
@@ -3682,7 +3772,12 @@ mod tests {
 
     #[test]
     fn outside_folder_read_asks_unless_allowed_for_session_and_secrets_always_ask() {
-        let proj = Path::new(PROJECT);
+        let root = std::env::temp_dir().join(format!("eva-grant-{}", uuid::Uuid::new_v4().simple()));
+        let proj = &root.join("project");
+        std::fs::create_dir_all(proj).unwrap();
+        std::fs::create_dir_all(root.join("other/sub")).unwrap();
+        std::fs::create_dir_all(root.join("different")).unwrap();
+        std::fs::write(root.join("other/notes.txt"), "hello").unwrap();
         let empty = HashSet::new();
 
         // Inside-project read auto-allows in every trust mode.
@@ -3707,25 +3802,60 @@ mod tests {
             }
             other => panic!("expected AskHuman, got {other:?}"),
         }
-        assert_eq!(
-            approval_metadata("read", "File: ../other/notes.txt", proj),
-            (true, Some("read_outside"))
-        );
-
-        // With read_outside granted for session, non-secret outside reads auto-allow.
-        let mut allows = HashSet::new();
-        allows.insert("read_outside".to_string());
-        assert!(matches!(
-            evaluate(
-                TrustMode::ExperiencedEngineer,
-                WorkLevel::Balanced,
-                &allows,
-                proj,
-                "read",
-                "File: /outside/readme.md"
-            ),
+        let (outside, grant) = approval_metadata("read", "File: ../other/notes.txt", proj);
+        let grant = grant.unwrap();
+        assert!(outside);
+        assert_eq!(grant.key(), "read_outside");
+        let allows = HashSet::from([grant]);
+        let allowed = |tool, detail, grants| matches!(
+            evaluate(TrustMode::Strict, WorkLevel::Safe, grants, proj, tool, detail),
             PolicyDecision::AutoAllow { .. }
-        ));
+        );
+        assert!(allowed("read", "File: ../other/notes.txt", &allows));
+        for (tool, detail) in [
+            ("read", "File: ../different/notes.txt"),
+            ("read", "File: ../other/sub/notes.txt"),
+            ("read_file", "File: ../other/notes.txt"),
+            ("write", "Path: ../other/notes.txt"),
+            ("read", "File: ../other/.env"),
+            ("read", "Paths: ../other/a, ../other/b"),
+            ("read", "File: ../other/*.txt"),
+            ("read", "File: ../other/notes.txt\nProvider safety checks:"),
+        ] {
+            assert!(!allowed(tool, detail, &allows), "{tool} {detail}");
+        }
+        let write_grant = approval_metadata("write", "Path: ../other/a.txt", proj).1.unwrap();
+        assert_eq!(write_grant.key(), "write_outside");
+        let writes = HashSet::from([write_grant]);
+        assert!(allowed("write", "Path: ../other/a.txt", &writes));
+        assert!(allowed("write", "Path: ../other/b.txt\nContent: hello", &writes));
+        for (tool, detail) in [
+            ("write", "Path: ../different/a.txt"),
+            ("write", "Path: ../other/sub/a.txt"),
+            ("write", "Path: ../other/.env"),
+            ("write", "Path: ../other/server.key"),
+            ("write", "Path: ../other/a.txt\nPath: ../other/b.txt"),
+            ("write", "Path: file-in-project.txt"),
+            ("edit", "File: ../other/a.txt"),
+            ("delete_file", "File: ../other/a.txt"),
+            ("read", "File: ../other/a.txt"),
+            ("bash", "Command: echo yes > ../other/a.txt"),
+        ] {
+            assert!(!allowed(tool, detail, &writes), "{tool} {detail}");
+        }
+        #[cfg(unix)]
+        {
+            std::fs::write(root.join("different/.env"), "synthetic").unwrap();
+            std::os::unix::fs::symlink("../different/.env", root.join("other/a.txt")).unwrap();
+            std::fs::hard_link(root.join("different/.env"), root.join("other/b.txt")).unwrap();
+            for name in ["a.txt", "b.txt"] {
+                let detail = format!("Path: ../other/{name}");
+                assert!(approval_metadata("write", &detail, proj).1.is_none());
+            }
+            std::fs::rename(root.join("other"), root.join("old")).unwrap();
+            std::fs::create_dir(root.join("other")).unwrap();
+            assert!(!allowed("write", "Path: ../other/a.txt", &writes));
+        }
 
         // Secret paths still ask even when read_outside is allowed for the session.
         let sec = evaluate(
@@ -3747,5 +3877,6 @@ mod tests {
             approval_metadata("read", "File: /outside/.env", proj),
             (false, None)
         );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

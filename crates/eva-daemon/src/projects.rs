@@ -330,11 +330,14 @@ pub fn add_project_with_sandbox(
         }
         id = new_project_id();
     }
-    conn.execute(
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute(
         "INSERT INTO projects (id, name, folder, shown, sandbox_enabled, created_at) VALUES (?1, ?2, ?3, 1, ?4, ?5)",
         params![id, name, folder_s, i64::from(sandbox_enabled), now_iso()],
     )
     .map_err(|e| e.to_string())?;
+    db.prepare_folder_memory(&tx, folder)?;
+    tx.commit().map_err(|e| e.to_string())?;
     get_project(db, &id)?
         .map(AddOutcome::Added)
         .ok_or_else(|| "The project was not saved.".to_string())
@@ -533,6 +536,32 @@ pub fn resolve_in_home(raw: &str, home: &Home) -> Result<PathBuf, FolderError> {
         return Err(FolderError::NotAFolder);
     }
     Ok(canonical)
+}
+
+/// Create one new, visible child of an already checked home folder. Never
+/// adopt or overwrite an existing folder, even when two requests race.
+pub fn create_project_child(parent: &Path, name: &str, home: &Home, data: &Path) -> Result<PathBuf, FolderError> {
+    let bad = || FolderError::NotAllowed("Enter a new folder name without a path or special characters.".into());
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    if name.is_empty() || name.trim() != name || name.chars().count() > 100
+        || name.starts_with('.') || name.ends_with('.') || name.chars().any(|c| c.is_control() || r#"/\:*?"<>|"#.contains(c))
+        || matches!(stem.as_str(), "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$")
+        || (stem.starts_with("LPT") || stem.starts_with("COM")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit()
+    {
+        return Err(bad());
+    }
+    let base = resolve_in_home(parent.to_str().ok_or_else(bad)?, home)?;
+    let path = base.join(name);
+    check_project_folder(&path, home, data)?;
+    fs::create_dir(&path).map_err(|e| FolderError::NotAllowed(if e.kind() == std::io::ErrorKind::AlreadyExists {
+        "That name is taken. Open the existing folder or choose a new name.".into()
+    } else {
+        "Eva could not create a folder here. Choose a writable location.".into()
+    }))?;
+    let actual = resolve_in_home(path.to_str().ok_or_else(bad)?, home)?;
+    if actual.parent() != Some(base.as_path()) { return Err(FolderError::OutsideHome); }
+    check_project_folder(&actual, home, data)?;
+    Ok(actual)
 }
 
 /// Resolve a folder named on the computer itself (the CLI): any existing folder.

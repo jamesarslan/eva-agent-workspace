@@ -25,6 +25,17 @@ Opening a link from `eva connect` shows the same page with one button, **Connect
 
 ![Sign-in page](images/signin.png)
 
+## First steps
+
+1. **Connect model** opens Models. Add a provider, use an existing agent sign-in or connect a local model. You can keep several named accounts.
+2. **Choose an agent** sets the starting choice. For a shared API account and approved plugins, choose OMP or Pi in Chat. Review which tools you want to share under **Browse plugins**. You can skip this step.
+3. Choose **Chat** for a conversation or **Work** for a longer coding session when the agent supports it. **Choose folder** opens the picker. Select an existing folder or choose **New folder**, give it a name and choose **Create project**. You can also choose **Chat without a folder**.
+4. Check the agent, account and folder before sending. A starter fills a draft. You decide when to send it.
+
+Choose **Run offline checks** in First steps or Settings to exercise a file edit, a tool call and folder memory. Eva uses a temporary folder, reopens its test database and checks that notes stay in their own folder. The checks use no provider credits. To test your actual connection and permissions, ask Chat to read a harmless test page with a plugin you shared. The seeded web preview labels its sample results.
+
+If you only want to explore, [try a temporary instance](setup-and-service.md) first. Use a disposable folder for that instance. A temporary Eva home still allows the tools you approve to change real files.
+
 ## Today
 
 Choose **Today** in the sidebar or bottom bar to see requests and active sessions. **Start here** makes it the first page in this browser. Check **Proofs** to open a result or choose **Play demo** for a sample run without a worker. See [Today](today.md) for a walkthrough.
@@ -52,7 +63,9 @@ For a second account, open **Models → Agent sign-ins → Add profile**. Pick t
 
 ### Projects in Chat
 
-When the daemon supports projects, the chat history is grouped by project: one foldable group per project (its name, folder, and number of chats), **No project** for the rest, and switched-off projects folded under **Switched off (n)** at the bottom. The browser remembers which groups you folded. **Add project** opens a dialog with folders Eva already knows, a folder picker that stays inside your home folder, and a field for pasting a path. The **+** next to a project starts a new chat in it, and the line above a chat names its project and, when chosen, the folder it works in. **Rename or move** renames a chat or moves it to another project; the **⋯** next to a project renames it, switches it off or on, or removes it (the folder and the chats are kept). With more than eight chats, a **Find a chat** field filters the history. See [Projects](projects.md).
+Pin a chat with the star beside its name. **Pinned** shows it once at the top. Regular chats appear below, followed by **Projects**. Collapse a folder to hide its chats or use **Find a chat** to search. **Add project** opens the folder picker. **+** starts a chat in a project. **Rename or move** changes the chat title or project. The project options menu can hide or remove a project while keeping its folder and chats. See [Projects](projects.md).
+
+A reply can show the agent and account used for that turn. A new choice in the composer applies to your next message. Older turns without a recorded destination keep their original assistant label. **Plugins** opens the selected agent's access settings. Check the account and tools there before asking the agent to use a service.
 
 ![Chat view in light mode](images/chat-light.png)
 
@@ -82,18 +95,26 @@ At the Work and Build interface levels, expand **System tools** for Packs, Plugi
 
 Open **Watch factory** from Work, Runs or Plugins, or type `/watch-factory` in Chat. **Demo** walks through a sample bug from the first question to a human checkpoint. It sends nothing to running agents.
 
-In **Live**, choose a project and select a desk or session. **New task** opens the Work launcher with your brief ready to review. Filter by folder, task or agent. The floor shows six desks at a time. Selecting a later row brings it onto the floor.
+In **Live**, choose a project and select a session. The overview shows the number in each state. Select **Needs you** to see outstanding requests, or **All** to remove the state filter. You can also filter by source, folder, task or agent. **New task** opens the Work launcher with your brief ready to review.
 
-- **Work** streams a session. Queue a follow-up, steer the current turn or interrupt it. Open Work to answer questions and review approvals. When OMP supplies displayable advisor notes or peer messages, Eva includes them in local session history. **Replay exchange** shows the recorded sender and recipient on two desks. It never grants approval.
+Work sessions started from a folder appear under the nearest registered project. If an active agent reports a task list, its row shows the completed count and current task. You can search for the current task by name. When the turn ends, the count disappears.
+
+Select **CPU**, **Memory** or **GPU** to sort by the highest reading. Select the same heading again to restore the usual order. The selected session shows the process ID, process count and sample time. While Watch stays open, it keeps up to 20 readings in this tab for each monitored process or process tree. A dash means no reading was available. A measured zero appears as zero.
+
+On macOS and Linux, Watch can measure a local agent started by Work or found in the selected project. It includes local child processes owned by the same user. A nested agent listed separately gets its own readings. CPU comes from `ps` and can exceed 100% across cores. On Linux it is an average over each process’s lifetime. Memory sums resident sizes, so shared pages may count more than once. On supported Linux systems, GPU shows the highest compute utilization that `nvidia-smi pmon` reported for one process on one device. Shared model servers, remote inference, saved sessions and runs without a verified process have no separate readings.
+
+On Windows, **Direct process only** means Watch measures the program Eva started for that Work session. A launcher can start a heavier child whose usage is excluded. CPU is the average across all cores used by the process since attachment or the previous reading. One fully occupied core counts as 100%. Memory is its current working set. Watch uses the original process handle and checks the start time. When the process ends or the counters are unavailable, readings disappear. Outside discovery and GPU readings are unavailable on Windows.
+
+- **Work** streams a session. Queue a follow-up, steer the current turn or interrupt it. Open Work to answer questions and review approvals. When OMP supplies displayable advisor notes or peer messages, Eva includes them in local session history. **Replay exchange** shows the recorded sender, recipient and message. It never grants approval.
 - **Staged runs** show the current step and the stages reported by the run. Open a run for its evidence.
 - **Outside Eva** finds recognized agent processes on the same Mac or Linux host, inside the selected project. A separately registered subproject has its own scope. Discovery requires sign-in and an enabled terminal. Interpreter wrappers, containers and custom tmux sockets can prevent detection.
 - **Saved sessions** shows recent history for that folder. Select a session to read its turns. Review the resume command in Terminal after checking that the original agent has stopped.
 
 For agents you start yourself, use a dedicated pane such as `tmux new-session -s sample-work omp` in the project folder. On a verified dedicated pane, **Send** types the prompt and presses Enter. Check the visible screen first, especially if someone else is using the pane. **Interrupt** asks for confirmation. A shell-launched agent may allow preview only. **Review tmux attach** prepares an editable Terminal command that shares the session when you send it. A process without a verified pane shows metadata only.
 
-Terminal output may contain private information. Eva reads it only when you select a verified agent. You can disable outside discovery or hide the floor in **Settings → Chat engine & FreeHand → Live monitor** at the Work level. These preferences apply to the current browser.
+Terminal output may contain private information. Eva reads it only when you select a verified agent. Process readings require sign-in and an enabled terminal. In **Settings**, use **Live monitor** to hide the overview or disable outside discovery in this browser. You can still see readings for agents started by Work when outside discovery is off.
 
-![A simulated exchange between the builder and tester on the factory floor](images/watch-factory.png)
+![Watch shows six sample tasks, their stages and a question from the builder to the tester](images/watch-factory.png)
 
 ## Runs
 
@@ -181,7 +202,7 @@ The This computer view summarizes local CPU, memory, and GPU hardware along with
 
 Use **Agent sign-ins** to link an existing agent on this computer or create another [named profile](agent-sign-ins.md). Check its status before selecting it in Chat or Work.
 
-Use **Model connections → Add account** to set up OpenRouter Free for OMP or FreeHand. Choose the [named account](model-connections.md) in Work, or select it in Chat to review a draft before starting work. The account and the coding agent are separate choices.
+Choose **Add account or provider** for OpenRouter or an OpenAI-compatible server. Set the model and reasoning effort, then choose **Use by default with compatible agents** to reuse the connection. In Chat, Eva Native, OMP and Pi can use a shared API account. In Work, choose Eva Native, OMP or FreeHand where available. A vendor sign-in stays with the corresponding agent. To connect a second account or use a key file, see [Model connections](model-connections.md).
 
 The Models view shows which local model Eva recommends for this computer's memory and backend, along with the estimated memory usage and context window. Below the recommendation, it lists catalog models and whether each file is already on disk. At Work and Build, **Who answers** has a **Change the order** link that opens the model order in Settings when the server can change it.
 
@@ -216,6 +237,14 @@ The Plugins view displays available service plugins grouped by purpose (such as 
 - **Custom MCP servers**: register and manage your own `stdio` or Streamable HTTP MCP servers. Servers are disabled by default, can be toggled or removed, and support an explicit **Test in sandbox** action that probes available tools in a scrubbed environment.
 
 ![Plugins view](images/plugins.png)
+
+## Folder memory
+
+In **Settings → Memory**, choose **Add folder** and select the computer and folder. Turn on **Use notes for this folder**. Save a short note such as “Use the green finish.” In a new chat for that project, ask “Which finish should I use?” Try the same question in a sibling project to check the boundary. An enabled **All projects** note is shared by design. A paired computer's path has its own entry on the Eva host. This picker does not sync notes between installations.
+
+**Save marked decisions** is a separate opt-in. Start the first line of your own message with `Decision:`, `Constraint:`, `Procedure:` or `Lesson:`. Keep the note to 400 characters or fewer. Eva skips duplicates and suspected secrets, and limits automatically saved notes to 100 per location. It makes no extra model call for this. You can opt into empty folder memory for new projects separately. Existing folder preferences stay in place.
+
+Notes stay in the local database. Relevant notes can be included in the prompt your model receives. Switching off a location stops future lookups there. Already shared conversations keep their earlier contents. Manual compaction of the default conversation is separate and does not summarize named project chats.
 
 ## Settings
 

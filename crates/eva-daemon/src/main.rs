@@ -416,6 +416,7 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("terminal");
     f.push("mcp_server");
     f.push("plugin_crud");
+    f.push("plugin_sharing_batch");
     f.push("session_tool_allows");
     f.push("work_sessions");
     f.push("model_connections");
@@ -424,6 +425,7 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("freehand_connection_switch");
     f.push("freehand_callback_relay");
     f.push("proofs");
+    f.push("offline_checks");
     f
 }
 
@@ -660,7 +662,7 @@ fn parse_chat_turn_overrides(
                 return Err((
                     StatusCode::BAD_REQUEST,
                     Json(json!({
-                        "error": format!("Unknown chat_engine `{raw}` (expected harness|freehand|omp|claude|codex|agy|classic)")
+                        "error": format!("Unknown chat_engine `{raw}` (expected harness|freehand|omp|pi|claude|codex|agy|classic)")
                     })),
                 )
                     .into_response());
@@ -824,6 +826,7 @@ async fn api_chat_dot(
         .secrets_vault
         .obfuscate_if_enabled(&st.db, &user_text)
         .text;
+    let chat_engine = chat_engine.or_else(|| routed.is_none().then(|| st.cfg.chat_engine_for(&dot_id)));
     let route = match chat_route::prepare(&st, &headers, routed.is_some(), body.route, chat_engine, latest_message_id).await {
         Ok(route) => route,
         Err(resp) => return resp,
@@ -977,6 +980,7 @@ async fn api_chat_dot_stream(
         .secrets_vault
         .obfuscate_if_enabled(&st.db, &user_text)
         .text;
+    let chat_engine = chat_engine.or_else(|| routed.is_none().then(|| st.cfg.chat_engine_for(&dot_id)));
     let route = match chat_route::prepare(&st, &headers, routed.is_some(), body.route, chat_engine, latest_message_id).await {
         Ok(route) => route,
         Err(resp) => return resp,
@@ -1270,7 +1274,7 @@ async fn api_patch_memory(
     };
     match st.db.patch_core_state(&body.key, &body.value, &body.category) {
         Ok(()) => {
-            st.db.append_audit(&actor, "patch_memory", &format!("{}={}", body.key, body.value));
+            st.db.append_audit(&actor, "patch_memory", "Saved a core note");
             Json(json!({ "ok": true, "core_yaml": st.db.render_core_memory_yaml() })).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -2163,6 +2167,7 @@ fn build_router(state: AppState) -> Router {
             Arc::clone(&state.cfg),
             state.db.clone(),
             normalize_bearer(state.api_bearer.as_deref()).is_some(),
+            Arc::clone(&ws_manager),
         ))
         .merge(templates_api::routes(Arc::clone(&state.cfg)))
         .merge(mcp_api::routes(Arc::clone(&state.cfg), state.db.data_dir()))
@@ -2665,7 +2670,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    fn offline_state(dir: &std::path::Path) -> AppState {
+    pub(super) fn offline_state(dir: &std::path::Path) -> AppState {
         let mut cfg = EvaConfig::default();
         cfg.models.tier1_vertex_adc.enabled = false;
         cfg.models.tier3_codex_wrapper.enabled = false;

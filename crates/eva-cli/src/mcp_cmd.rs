@@ -34,6 +34,8 @@ use crate::plugins_cmd::CliProgramLookup;
 use crate::settings_cmd::{load_settings, SettingsOverrides};
 use crate::eva_data_dir;
 
+mod plugins_only;
+
 #[derive(Subcommand)]
 pub(crate) enum McpAction {
     /// Serve browser checks for a local web app in an isolated Chromium profile.
@@ -51,6 +53,14 @@ pub(crate) struct McpServeArgs {
     /// Plugin accounts to federate (`all`, `none`, or one or more account IDs/names/services).
     #[arg(long = "plugins", value_name = "all|ID", num_args = 1.., value_delimiter = ',')]
     pub(crate) plugins: Vec<String>,
+
+    /// Serve only the tools explicitly shared with OMP Chat for one exact plugin account ID.
+    #[arg(long, value_name = "ACCOUNT_ID", conflicts_with_all = ["plugins", "workspace"])]
+    pub(crate) plugins_only: Option<String>,
+
+    /// Serve only the tools explicitly shared with native Pi Chat for one exact account ID.
+    #[arg(long, value_name = "ACCOUNT_ID", conflicts_with_all = ["plugins", "workspace", "plugins_only"])]
+    pub(crate) pi_plugins_only: Option<String>,
 
     /// Expose read-only operations only and refuse mutating tools.
     #[arg(long = "read-only")]
@@ -1342,6 +1352,12 @@ pub(crate) fn run_mcp(action: McpAction) -> io::Result<ExitCode> {
 }
 
 fn run_mcp_serve(args: McpServeArgs) -> io::Result<ExitCode> {
+    if let Some(id) = args.plugins_only {
+        return plugins_only::serve(eva_data_dir(), &id, args.read_only, plugins_only::Engine::Omp);
+    }
+    if let Some(id) = args.pi_plugins_only {
+        return plugins_only::serve(eva_data_dir(), &id, args.read_only, plugins_only::Engine::Pi);
+    }
     let workspace = match args.workspace {
         Some(dir) => dir,
         None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),

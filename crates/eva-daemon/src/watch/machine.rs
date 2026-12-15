@@ -12,20 +12,34 @@ use tokio::{
 };
 
 use super::{Project, Result, STALE, UNAVAILABLE};
+mod resources;
+#[cfg(any(test, windows))]
+mod windows;
+pub(crate) use resources::WorkProcess;
 
-pub(super) const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+pub(super) const OUTSIDE_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 const PANE_FIELDS: &str = "#{pid}|#{pane_id}|#{pane_pid}|#{pane_tty}|#{pane_current_command}|#{pane_dead}|#{pane_in_mode}|#{synchronize-panes}|#{pane_input_off}|#{pane_pipe}";
 const READ_ONLY: &str = "Open the original terminal to interact. For direct control, start the agent in a dedicated tmux pane.";
 const SHELL: &str = "Preview only. This pane can return to a shell. Start the agent with exec in a fresh pane for direct control.";
 const PROTECTED: &str = "Preview only. The project requires an isolated workspace.";
 
 pub(super) trait Machine {
-    async fn discover(&self, project: &Project) -> Result<(bool, Vec<Target>)>;
+    async fn discover(&self, project: &Project, outside: bool) -> Result<Snapshot>;
+    async fn gpu_usage(&self) -> HashMap<u32, u8>;
     async fn preview(&self, target: &Target) -> Result<String>;
     async fn input(&self, target: &Target, text: Option<&str>) -> Result<()>;
 }
 
 pub(super) struct Host;
+
+#[derive(Default)]
+pub(super) struct Snapshot {
+    pub tmux: bool,
+    pub outside_unavailable: bool,
+    pub sessions: Vec<Target>,
+    pub sampled_at: Option<String>,
+    table: Table,
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct Target {
@@ -145,6 +159,8 @@ struct Process {
     group: u32,
     foreground: u32,
     tty: String,
+    cpu_percent: Option<f64>,
+    rss_bytes: Option<u64>,
     start: String,
     exe: String,
 }
@@ -160,6 +176,16 @@ impl Process {
         let group = words.next()?.parse().ok()?;
         let foreground = words.next()?.parse().unwrap_or(0);
         let tty = words.next()?.to_owned();
+        let cpu_percent = words
+            .next()?
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && *n >= 0.0);
+        let rss_bytes = words
+            .next()?
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_mul(1024));
         let start = words.by_ref().take(5).collect::<Vec<_>>().join(" ");
         let name = words.collect::<Vec<_>>().join(" ");
         let exe = Path::new(&name).file_name()?.to_str()?.to_owned();
@@ -169,6 +195,8 @@ impl Process {
             group,
             foreground,
             tty,
+            cpu_percent,
+            rss_bytes,
             start,
             exe,
         })
@@ -304,14 +332,18 @@ async fn command(tool: &str, args: &[&str], input: Option<&str>, limit: usize) -
 async fn process_table() -> Result<Table> {
     let uid = command("/usr/bin/id", &["-u"], None, 64).await?;
     let uid = std::str::from_utf8(&uid).map_err(|_| UNAVAILABLE)?.trim();
+    read_processes(uid, ["-U", uid]).await
+}
+
+async fn read_processes(uid: &str, selector: [&str; 2]) -> Result<Table> {
     let data = command(
         "/bin/ps",
         &[
             "-ww",
-            "-U",
-            uid,
+            selector[0],
+            selector[1],
             "-o",
-            "pid=,ppid=,uid=,pgid=,tpgid=,tty=,lstart=,comm=",
+            "pid=,ppid=,uid=,pgid=,tpgid=,tty=,pcpu=,rss=,lstart=,comm=",
         ],
         None,
         4 * 1024 * 1024,
@@ -323,6 +355,24 @@ async fn process_table() -> Result<Table> {
         .filter_map(|line| Process::parse(line, uid))
         .map(|p| (p.pid, p))
         .collect())
+}
+
+// Keep the real process test scoped to its own disposable agent. No discovery,
+// tmux, GPU queries or other local processes participate in this test.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) async fn sample_test_child(
+    work: Vec<(String, std::sync::Weak<WorkProcess>)>,
+) -> serde_json::Value {
+    let uid = command("/usr/bin/id", &["-u"], None, 64).await.unwrap();
+    let pid = work[0].1.upgrade().unwrap().pid.to_string();
+    let table = read_processes(std::str::from_utf8(&uid).unwrap().trim(), ["-p", &pid])
+        .await
+        .unwrap();
+    let snapshot = Snapshot {
+        table,
+        ..Default::default()
+    };
+    serde_json::json!(snapshot.resources(work, &HashMap::new(), std::process::id()))
 }
 
 #[cfg(target_os = "linux")]
@@ -446,11 +496,23 @@ fn scrub(text: &str) -> String {
 }
 
 impl Machine for Host {
-    async fn discover(&self, project: &Project) -> Result<(bool, Vec<Target>)> {
-        if !SUPPORTED {
-            return Ok((false, vec![]));
+    async fn discover(&self, project: &Project, outside: bool) -> Result<Snapshot> {
+        if !OUTSIDE_SUPPORTED {
+            return Ok(Snapshot {
+                sampled_at: cfg!(windows).then(crate::db::now_iso),
+                outside_unavailable: outside,
+                ..Default::default()
+            });
         }
         let table = process_table().await?;
+        let sampled_at = Some(crate::db::now_iso());
+        if !outside {
+            return Ok(Snapshot {
+                table,
+                sampled_at,
+                ..Default::default()
+            });
+        }
         let pids: Vec<_> = table
             .values()
             .filter(|p| harness(&p.exe).is_some())
@@ -468,7 +530,16 @@ impl Machine for Host {
             .await
             .ok()
         });
-        let paths = paths?;
+        // A disappearing external process can make lsof fail on macOS.
+        // The process table still verifies our own live Work children.
+        let Ok(paths) = paths else {
+            return Ok(Snapshot {
+                outside_unavailable: true,
+                table,
+                sampled_at,
+                ..Default::default()
+            });
+        };
         let panes = server
             .as_ref()
             .map(|buf| {
@@ -486,7 +557,29 @@ impl Machine for Host {
                 }
             }
         }
-        Ok((server.is_some(), rows))
+        Ok(Snapshot {
+            tmux: server.is_some(),
+            outside_unavailable: false,
+            sessions: rows,
+            sampled_at,
+            table,
+        })
+    }
+
+    async fn gpu_usage(&self) -> HashMap<u32, u8> {
+        if !cfg!(target_os = "linux") {
+            return HashMap::new();
+        }
+        let Some(tool) = ["/usr/bin/nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+        else {
+            return HashMap::new();
+        };
+        let output = command(tool, &["pmon", "-c", "1", "-s", "u"], None, 256 * 1024)
+            .await
+            .unwrap_or_default();
+        resources::gpu_usage(&String::from_utf8_lossy(&output))
     }
     async fn preview(&self, target: &Target) -> Result<String> {
         let pane = target.binding.as_ref().ok_or(STALE)?;
@@ -546,7 +639,7 @@ mod tests {
     }
     fn process() -> Process {
         Process::parse(
-            "1011 65 600 1011 1011 pts/4 Mon Jan 12 03:04:05 2026 /opt/bin/omp",
+            "1011 65 600 1011 1011 pts/4 15.4 6144 Mon Jan 12 03:04:05 2026 /opt/bin/omp",
             600,
         )
         .unwrap()
@@ -556,7 +649,7 @@ mod tests {
     }
     #[test]
     fn only_owned_harness_processes_below_the_selected_project_are_listed() {
-        let line = "234 1 601 234 -1 ? Tue Jan 13 02:35:10 2026 claude";
+        let line = "234 1 601 234 -1 ? 0.0 1024 Tue Jan 13 02:35:10 2026 claude";
         assert!(Process::parse(line, 600).is_none());
         let p = Process::parse(line, 601).unwrap();
         let db = Table::new();
@@ -574,7 +667,7 @@ mod tests {
         assert!(target(&scope(), &db, &p, PathBuf::from("repo"), &[]).is_none());
         p.exe = "freehand".into();
         let owner = Process::parse(
-            "65 1 600 65 0 ?? Sat Jan 17 20:00:00 2026 /opt/bin/eva-d",
+            "65 1 600 65 0 ?? 1.0 4096 Sat Jan 17 20:00:00 2026 /opt/bin/eva-d",
             600,
         )
         .unwrap();
@@ -591,7 +684,7 @@ mod tests {
     fn attached_agent_under_a_shell_only_allows_preview() {
         let p = process();
         let shell = Process::parse(
-            "65 1 600 65 1011 pts/4 Sat Jan 17 20:00:00 2026 /bin/sh",
+            "65 1 600 65 1011 pts/4 1.0 4096 Sat Jan 17 20:00:00 2026 /bin/sh",
             600,
         )
         .unwrap();

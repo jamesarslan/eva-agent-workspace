@@ -75,7 +75,25 @@ export function applyHistoryFilter(root, rawQuery) {
     const title = String(item.dataset.title || item.textContent || "").toLowerCase();
     const match = !query || title.includes(query);
     item.hidden = !match;
+    const row = item.closest(".chat-thread-row");
+    if (row) row.hidden = !match;
     if (match) visible += 1;
+  }
+  const pinned = root.querySelector(".chat-pinned-box");
+  if (pinned) pinned.hidden = Boolean(query) && !pinned.querySelector(".chat-thread-item:not([hidden])");
+  const folders = root.querySelector(".chat-project-chats-group");
+  if (folders) {
+    if (query) {
+      if (!folders.hasAttribute("data-before-filter")) folders.dataset.beforeFilter = String(folders.open);
+      folders.open = true;
+      folders.hidden = !folders.querySelector(".chat-thread-item:not([hidden])");
+    } else {
+      folders.hidden = false;
+      if (folders.hasAttribute("data-before-filter")) {
+        folders.open = folders.dataset.beforeFilter === "true";
+        delete folders.dataset.beforeFilter;
+      }
+    }
   }
   for (const group of root.querySelectorAll(".proj-group")) {
     const list = group.querySelector(".chat-threads-list");
@@ -301,7 +319,7 @@ export function buildProjectHistory({
       folder: shortFolder(p.folder, 30),
       metaTitle: p.folder,
       items,
-      foldedByDefault: switchedOff,
+      foldedByDefault: switchedOff || items.length === 0,
       renderItem,
       emptyText: "No chats in this project yet",
       actions,
@@ -377,7 +395,6 @@ export function buildProjectHistory({
     root.append(wrap);
   }
 
-  root.append(el("p", { class: "chat-threads-empty chat-history-nomatch", hidden: true, text: "No chat has that in its title." }));
   return root;
 }
 
@@ -561,7 +578,7 @@ export function openAddProjectDialog({ suggestions = [], projects = [], openerId
     body, onAdded,
     suggestions: Array.isArray(suggestions) ? suggestions : [],
     projectFolders: new Set((Array.isArray(projects) ? projects : []).map((p) => p.folder)),
-    error: "", busy: "", paste: "",
+    error: "", busy: "", paste: "", child: "", creating: false,
     browser: createFolderBrowser({
       onChange: () => {
         if (addState.browser.state.loading) addState.error = "";
@@ -574,13 +591,13 @@ export function openAddProjectDialog({ suggestions = [], projects = [], openerId
   addState.browser.load();
 }
 
-async function addFolder(addState, folder, label) {
+async function addFolder(addState, folder, label, createChild = "") {
   if (!folder || addState.busy || !addState.body.closest("dialog[open]")) return;
   addState.busy = folder;
   addState.error = "";
   renderAdd(addState);
   try {
-    const res = await addProject(folder);
+    const res = await addProject(folder, "", createChild);
     if (!addState.body.closest("dialog[open]")) return;
     const project = res && res.project;
     addState.busy = "";
@@ -708,6 +725,35 @@ function renderAdd(addState) {
       on: { click: () => addFolder(addState, listing.path, here) },
     });
     body.append(el("div", { class: "proj-add-row" }, addHere));
+  }
+
+  const create = el("button", {
+    class: "btn", type: "button", id: "proj-create", disabled: off,
+    text: addState.creating ? "Cancel new folder" : "New folder",
+    attrs: { "aria-expanded": String(addState.creating) },
+    on: { click: () => {
+      addState.creating = !addState.creating;
+      addState.error = "";
+      renderAdd(addState);
+      if (addState.creating) document.getElementById("proj-child-name")?.focus();
+    } },
+  });
+  const row = body.querySelector(".proj-add-row");
+  if (row) row.append(create);
+  else body.append(el("div", { class: "proj-add-row" }, create));
+  if (addState.creating) {
+    body.append(el("form", { class: "proj-create-form", on: { submit: (event) => {
+      event.preventDefault();
+      const child = addState.child.trim();
+      if (!off && child) addFolder(addState, listing.path, child, child);
+    } } },
+      el("label", { attrs: { for: "proj-child-name" }, text: "Create a folder in " + listing.path }),
+      el("div", { class: "proj-inline" },
+        el("input", { id: "proj-child-name", placeholder: "Folder name", value: addState.child,
+          disabled: off, required: true, maxLength: 100, attrs: { autocomplete: "off" },
+          on: { input: (event) => { addState.child = event.target.value; } } }),
+        el("button", { class: "btn primary", type: "submit", disabled: off,
+          text: addState.busy ? "Creating…" : "Create project" }))));
   }
 
   const pasteInput = el("input", {

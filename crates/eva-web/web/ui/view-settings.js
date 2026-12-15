@@ -6,6 +6,7 @@ import { clear, el, formatDateTime, prefersReducedMotion } from "./dom.js";
 import {
   chip,
   commandBox,
+  offlineChecks,
   customSelect,
   empty,
   errorWithCommand,
@@ -32,7 +33,7 @@ import {
   saveSecretsConfig,
 } from "./api.js";
 import { openFolderPickerDialog } from "./folder-picker.js";
-import { attachPastedSecretGuard, setCachedSecretsConfig } from "./secrets.js";
+import { attachPastedSecretGuard, clearDraftSecrets, detectSecrets, setCachedSecretsConfig } from "./secrets.js";
 import { isLevelVisible, LEVELS, LEVEL_META, normalizeLevel } from "./router.js";
 import { settingsGuideButton } from "./settings-guide.js";
 const APPEARANCE_OPTIONS = [
@@ -73,9 +74,28 @@ const SETTINGS_MAP_GROUPS = [
         href: "#/models",
       },
       {
+        id: "memory",
+        title: "Folder memory",
+        desc: "Save notes, decisions and project best practices on this device or a paired computer.",
+        anchor: "settings-memory-panel",
+      },
+      {
+        id: "safety",
+        title: "Safety & sandbox",
+        desc: "Review approvals and Safe, Balanced or Turbo mode.",
+        anchor: "settings-work-level-panel",
+        feature: "work_level",
+      },
+      {
         id: "privacy",
-        title: "Privacy & safety",
-        desc: "Where your words go and your sign-in token.",
+        title: "Pasted secrets",
+        desc: "Protect passwords, tokens and API keys in messages.",
+        anchor: "settings-secrets-panel",
+      },
+      {
+        id: "connection",
+        title: "Connection",
+        desc: "Check sign-in status and sign out of this browser.",
         anchor: "settings-connection-panel",
       },
       {
@@ -96,6 +116,12 @@ const SETTINGS_MAP_GROUPS = [
         title: "System",
         desc: "Health, setup guide, and version details.",
         anchor: "settings-about-panel",
+      },
+      {
+        id: "updates",
+        title: "Maintenance",
+        desc: "Check for updates and see installation details.",
+        anchor: "settings-maintenance-panel",
       },
     ],
   },
@@ -164,7 +190,7 @@ function scrollToSettingsAnchor(anchorId, onCategorySelect) {
   }
 }
 
-function buildSettingsMap(level, features, previousFilter) {
+function buildSettingsMap(level, features, previousFilter, onAnchor) {
   const nav = el("nav", {
     class: "settings-map",
     id: "settings-map",
@@ -174,13 +200,27 @@ function buildSettingsMap(level, features, previousFilter) {
     id: "settings-map-filter",
     type: "search",
     value: previousFilter?.value || "",
-    placeholder: "Find a shortcut",
+    placeholder: "Search settings",
     attrs: { "aria-label": "Filter settings shortcuts", "aria-controls": nav.id, autocomplete: "off" },
   });
   if (previousFilter && previousFilter === document.activeElement) {
     filter.setSelectionRange(previousFilter.selectionStart, previousFilter.selectionEnd, previousFilter.selectionDirection);
   }
   const status = el("p", { class: "settings-map-status sr-only", attrs: { role: "status" } });
+  const browse = el("button", {
+    type: "button", class: "btn sm", id: "settings-shortcuts", text: "Shortcuts",
+    attrs: { "aria-controls": nav.id, "aria-expanded": "false" },
+    on: { click: () => {
+      if (!nav.hidden) filter.value = "";
+      setExpanded(nav.hidden);
+      filterLinks();
+    } },
+  });
+  function setExpanded(show) {
+    nav.hidden = !show;
+    browse.setAttribute("aria-expanded", String(show));
+  }
+  setExpanded(Boolean(filter.value || previousFilter?.closest?.(".settings-view")?.querySelector("#settings-shortcuts")?.getAttribute("aria-expanded") === "true"));
   nav.append(status);
 
   for (const group of SETTINGS_MAP_GROUPS) {
@@ -204,7 +244,10 @@ function buildSettingsMap(level, features, previousFilter) {
             ? {
                 click: (ev) => {
                   ev.preventDefault();
-                  scrollToSettingsAnchor(item.anchor);
+                  filter.value = "";
+                  setExpanded(false);
+                  filterLinks();
+                  onAnchor(item.anchor);
                 },
               }
             : undefined,
@@ -257,15 +300,17 @@ function buildSettingsMap(level, features, previousFilter) {
     else if (count) status.textContent = count + (count === 1 ? " shortcut found." : " shortcuts found.");
     else status.textContent = "No matching shortcuts at this level. Try another word or clear the search.";
   }
-  filter.addEventListener("input", filterLinks);
+  filter.addEventListener("input", () => { setExpanded(Boolean(filter.value.trim())); filterLinks(); });
   filter.addEventListener("keydown", (ev) => {
     if (ev.isComposing) return;
-    if (ev.key === "Escape" && filter.value) {
+    if (ev.key === "Escape" && (!nav.hidden || filter.value)) {
       ev.preventDefault();
       ev.stopPropagation();
       filter.value = "";
+      setExpanded(false);
       filterLinks();
     } else if (ev.key === "ArrowDown" || ev.key === "Enter") {
+      if (nav.hidden) { setExpanded(true); ev.preventDefault(); return; }
       const link = nav.querySelector("[data-settings-map-group]:not([hidden]) a:not([hidden])");
       if (!link) return;
       ev.preventDefault();
@@ -275,7 +320,7 @@ function buildSettingsMap(level, features, previousFilter) {
   });
   // The initial list is unfiltered. Only walk it when restoring a saved search.
   if (filter.value) filterLinks();
-  return { nav, filter };
+  return { nav, filter, browse };
 }
 
 function buildLevelPanel(level, onLevelChange) {
@@ -2691,7 +2736,7 @@ function buildHarnessPanel(props) {
   return p.el;
 }
 
-function buildFirstStepsPanel() {
+function buildFirstStepsPanel(checks) {
   const p = panel("Setup guide");
   p.el.dataset.level = "chat";
   p.body.append(
@@ -2714,6 +2759,7 @@ function buildFirstStepsPanel() {
       ),
     ),
   );
+  if (checks) p.body.append(offlineChecks(checks));
   return p.el;
 }
 
@@ -2776,407 +2822,275 @@ function buildMaintenancePanel({ loading, data, unavailable, health }) {
 
 let settingsActiveCategory = "general";
 
-const memoryPanelState = {
-  loaded: false,
-  loading: false,
-  saving: false,
-  error: "",
-  notice: "",
-  config: {
-    global_memory_enabled: false,
-    folder_memory_default: false,
-    auto_best_practices: false,
-    carry_harness_settings: false,
-  },
-  scopes: [],
-  entries: [],
-  query: "",
-  selectedScope: "",
-  newFolderPath: "",
-  newEntryKind: "decision",
-  newEntryTitle: "",
-  newEntryBody: "",
-};
+// Keep drafts in this signed-in tab, one per destination. No implicit global target.
+function newMemoryPanel() {
+  return {
+    mounted: null, loading: false, saving: false, failure: "", notice: "",
+    config: null, scopes: [], selected: "", drafts: new Map(), query: "",
+    entries: [], fetching: false, serial: 0, pending: 0, confirm: "",
+  };
+}
 
-function buildMemoryPanel() {
-  const p = panel("Memory & Best Practices", { id: "settings-memory-panel" });
-  p.el.dataset.level = "chat";
+let memoryPanelState = newMemoryPanel();
+
+export function clearSettingsSession() {
+  clearDraftSecrets();
+  clearTimeout(memoryPanelState.pending);
+  memoryPanelState = newMemoryPanel();
+  settingsActiveCategory = "general";
+  secretsPanelState = newSecretsPanel();
+}
+
+function buildMemoryPanel(returning) {
+  const panelView = panel("Memory & Best Practices", { id: "settings-memory-panel" });
+  panelView.el.dataset.level = "chat";
+  const st = memoryPanelState;
+  st.panel = panelView.el;
   const content = el("div", { class: "memory-panel-content" });
-  p.body.append(content);
+  panelView.body.append(content);
+  const scope = () => st.scopes.find((item) => item.id === st.selected);
+  const active = () => memoryPanelState === st;
+  const action = (text, click, style = "btn sm", disabled = false) =>
+    el("button", { class: style, type: "button", text, disabled: st.saving || disabled, on: { click } });
+  const status = (text) => el("p", { class: "hint", attrs: { role: "status" }, text });
 
-  const renderInner = () => {
-    clear(content);
-    const st = memoryPanelState;
-
-    content.append(
-      el("p", {
-        class: "muted",
-        text: "Opt-in global and folder-scoped memory keeps verified decisions, constraints, procedures, and lessons across coding agents. Disabled until you turn it on.",
-      }),
-    );
-
-    if (st.error) content.append(notice("danger", st.error));
-    else if (st.notice) content.append(notice("ok", st.notice));
-
-    const toggleDefs = [
-      ["global_memory_enabled", "Global memory & settings carry", "Share saved procedures and constraints across projects."],
-      ["folder_memory_default", "Folder-scoped default memory", "Remember and recall learnings per repository folder by default."],
-      ["auto_best_practices", "Auto-suggest best practices", "Allow coding agents to propose new constraints or lessons when verified."],
-      ["carry_harness_settings", "Carry coding agent settings across wrappers", "Reuse safe workspace preferences across supported wrappers."],
-    ];
-
-    const toggles = el("div", { class: "memory-toggle-list" });
-    for (const [key, title, desc] of toggleDefs) {
-      toggles.append(
-        el(
-          "label",
-          { class: "memory-toggle-row" },
-          el("input", {
-            type: "checkbox",
-            checked: Boolean(st.config[key]),
-            disabled: Boolean(st.saving),
-            on: {
-              change: async (ev) => {
-                const prev = Boolean(st.config[key]);
-                st.config = { ...st.config, [key]: Boolean(ev.target.checked) };
-                st.saving = true;
-                st.error = "";
-                st.notice = "";
-                renderInner();
-                try {
-                  st.config = await saveMemoryConfig(st.config);
-                  const scRes = await fetchMemoryScopes().catch(() => null);
-                  if (scRes?.scopes) st.scopes = scRes.scopes;
-                  st.notice = "Memory preferences saved.";
-                } catch (err) {
-                  st.config = { ...st.config, [key]: prev };
-                  st.error = (err && err.message) || "Could not save memory preferences.";
-                } finally {
-                  st.saving = false;
-                  renderInner();
-                }
-              },
-            },
-          }),
-          el(
-            "span",
-            { class: "memory-toggle-copy" },
-            el("span", { class: "memory-toggle-title", text: title }),
-            el("span", { class: "memory-toggle-desc", text: desc }),
-          ),
-        ),
-      );
-    }
-    content.append(toggles);
-
-    // Folder scopes binding
-    const scopeInput = el("input", {
-      type: "text",
-      value: st.newFolderPath,
-      placeholder: "Bind a project folder path…",
-      attrs: { "aria-label": "Folder path for memory scope" },
-      on: { input: (ev) => { st.newFolderPath = ev.target.value; } },
-    });
-    const bindBtn = el("button", {
-      type: "button",
-      class: "btn sm",
-      disabled: Boolean(st.saving),
-      text: "Bind folder",
-      on: {
-        click: async () => {
-          const clean = st.newFolderPath.trim();
-          if (!clean) return;
-          st.saving = true;
-          st.error = "";
-          renderInner();
-          try {
-            await bindMemoryScope({ path: clean, enabled: true, auto_practices: true });
-            st.newFolderPath = "";
-            const res = await fetchMemoryScopes();
-            st.scopes = res?.scopes || [];
-            st.notice = "Folder scope enabled.";
-          } catch (err) {
-            st.error = (err && err.message) || "Could not bind folder.";
-          } finally {
-            st.saving = false;
-            renderInner();
-          }
-        },
-      },
-    });
-    const browseBtn = el("button", {
-      type: "button",
-      class: "btn sm",
-      id: "memory-browse-folder-btn",
-      disabled: Boolean(st.saving),
-      text: "Browse folder…",
-      on: {
-        click: async () => {
-          const projRes = typeof fetch === "function"
-            ? await fetchProjects().catch(() => null)
-            : null;
-          const projList = Array.isArray(projRes?.projects) ? projRes.projects : [];
-          openFolderPickerDialog({
-            title: "Select folder for memory scope",
-            startPath: st.newFolderPath.trim(),
-            confirmLabel: "Bind this folder",
-            allowMachines: true,
-            projects: projList,
-            onPick: async (pickedPath, pickedMachine) => {
-              const formatted = pickedMachine && pickedMachine !== "local"
-                ? pickedMachine + ":" + pickedPath
-                : pickedPath;
-              st.newFolderPath = formatted;
-              st.saving = true;
-              st.error = "";
-              renderInner();
-              try {
-                await bindMemoryScope({ path: formatted, enabled: true, auto_practices: true });
-                st.newFolderPath = "";
-                const res = await fetchMemoryScopes();
-                st.scopes = res?.scopes || [];
-                st.notice = "Folder scope enabled for " + formatted + ".";
-              } catch (err) {
-                st.error = (err && err.message) || "Could not bind folder.";
-              } finally {
-                st.saving = false;
-                renderInner();
-              }
-            },
-          });
-        },
-      },
-    });
-    const scopeRows = el("div", { class: "rows" });
-    for (const sc of st.scopes) {
-      scopeRows.append(
-        el(
-          "div",
-          { class: "row" },
-          mark(sc.enabled ? "ok" : "idle"),
-          el(
-            "div",
-            { class: "row-main" },
-            el("span", { class: "row-title", text: sc.label || sc.id }),
-            el("span", { class: "row-meta", text: [sc.path || "Global scope", `${sc.entry_count || 0} entries`].join(" · ") }),
-          ),
-          el("div", { class: "row-end" }, chip(sc.enabled ? "Enabled" : "Off", sc.enabled ? "ok" : "")),
-        ),
-      );
-    }
-    content.append(
-      el("h3", { class: "models-subhead", text: "Memory scopes" }),
-      el("div", { class: "memory-bind-row" }, scopeInput, browseBtn, bindBtn),
-      scopeRows,
-    );
-
-    // Search + Add + List entries
-    const searchInput = el("input", {
-      type: "search",
-      value: st.query,
-      placeholder: "Search saved decisions, constraints, procedures, lessons…",
-      attrs: { "aria-label": "Search memory entries" },
-      on: {
-        input: async (ev) => {
-          st.query = ev.target.value;
-          if (typeof fetch !== "function") return;
-          const res = await fetchMemoryEntries({ q: st.query, scope: st.selectedScope }).catch(() => null);
-          if (res?.entries) {
-            st.entries = res.entries;
-            renderInner();
-          }
-        },
-      },
-    });
-
-    const kindSelect = customSelect({
-      id: "memory-entry-kind",
-      ariaLabel: "Memory entry type",
-      compact: true,
-      value: st.newEntryKind,
-      options: [
-        { value: "constraint", label: "Constraint" },
-        { value: "decision", label: "Decision" },
-        { value: "procedure", label: "Procedure" },
-        { value: "lesson", label: "Lesson" },
-      ],
-      onChange: (val) => { st.newEntryKind = val; },
-    });
-    const titleInput = el("input", {
-      type: "text",
-      value: st.newEntryTitle,
-      placeholder: "Short title (e.g. Run single test thread)",
-      attrs: { "aria-label": "Memory title" },
-      on: { input: (ev) => { st.newEntryTitle = ev.target.value; } },
-    });
-    const bodyInput = el("textarea", {
-      rows: 2,
-      value: st.newEntryBody,
-      placeholder: "Concise guidance (secrets are automatically rejected)…",
-      attrs: { "aria-label": "Memory guidance" },
-      on: { input: (ev) => { st.newEntryBody = ev.target.value; } },
-    });
-    attachPastedSecretGuard({
-      inputEl: bodyInput,
-      onWarn: (msg) => {
-        st.error = msg;
-        st.notice = "";
-        renderInner();
-      },
-    });
-    const addEntryBtn = el("button", {
-      type: "button",
-      class: "btn sm primary",
-      disabled: Boolean(st.saving),
-      text: "Save memory",
-      on: {
-        click: async () => {
-          if (!st.newEntryTitle.trim() || !st.newEntryBody.trim()) return;
-          st.saving = true;
-          st.error = "";
-          renderInner();
-          try {
-            await recordMemoryEntry({
-              scope_id: st.selectedScope || "global",
-              kind: st.newEntryKind,
-              title: st.newEntryTitle.trim(),
-              body: st.newEntryBody.trim(),
-            });
-            st.newEntryTitle = "";
-            st.newEntryBody = "";
-            const [res, scRes] = await Promise.all([
-              fetchMemoryEntries({ q: st.query, scope: st.selectedScope }),
-              fetchMemoryScopes(),
-            ]);
-            st.entries = res?.entries || [];
-            st.scopes = scRes?.scopes || st.scopes;
-            st.notice = "Saved memory entry.";
-          } catch (err) {
-            st.error = (err && err.message) || "Could not save memory entry.";
-          } finally {
-            st.saving = false;
-            renderInner();
-          }
-        },
-      },
-    });
-
-    const entriesList = el("div", { class: "memory-entries-list" });
-    if (!st.entries.length) {
-      entriesList.append(empty("No scoped memory entries saved yet"));
-    } else {
-      for (const entry of st.entries) {
-        entriesList.append(
-          el(
-            "div",
-            { class: "memory-entry-card" },
-            el(
-              "div",
-              { class: "memory-entry-head" },
-              chip(entry.kind || "lesson", "accent"),
-              el("strong", { text: entry.title }),
-              el(
-                "div",
-                { class: "memory-entry-actions" },
-                el("button", {
-                  type: "button",
-                  class: "btn sm quiet",
-                  text: `Helpful (${entry.helpful_count || 0})`,
-                  on: {
-                    click: async () => {
-                      await rateMemoryEntry(entry.id, true).catch(() => null);
-                      const res = await fetchMemoryEntries({ q: st.query, scope: st.selectedScope }).catch(() => null);
-                      if (res?.entries) st.entries = res.entries;
-                      renderInner();
-                    },
-                  },
-                }),
-                el("button", {
-                  type: "button",
-                  class: "btn sm quiet",
-                  text: `-${entry.unhelpful_count || 0}`,
-                  attrs: { "aria-label": "Mark unhelpful" },
-                  on: {
-                    click: async () => {
-                      await rateMemoryEntry(entry.id, false).catch(() => null);
-                      const res = await fetchMemoryEntries({ q: st.query, scope: st.selectedScope }).catch(() => null);
-                      if (res?.entries) st.entries = res.entries;
-                      renderInner();
-                    },
-                  },
-                }),
-                el("button", {
-                  type: "button",
-                  class: "btn sm danger quiet",
-                  text: "Delete",
-                  on: {
-                    click: async () => {
-                      await deleteMemoryEntry(entry.id).catch(() => null);
-                      const res = await fetchMemoryEntries({ q: st.query, scope: st.selectedScope }).catch(() => null);
-                      if (res?.entries) st.entries = res.entries;
-                      renderInner();
-                    },
-                  },
-                }),
-              ),
-            ),
-            el("p", { class: "memory-entry-body", text: entry.body }),
-          ),
-        );
-      }
-    }
-
-    content.append(
-      el("h3", { class: "models-subhead", text: "Saved memory entries" }),
-      searchInput,
-      el("div", { class: "memory-add-box" },
-        el("div", { class: "memory-add-row" }, kindSelect, titleInput),
-        bodyInput,
-        addEntryBtn,
-      ),
-      entriesList,
-      el(
-        "p",
-        { class: "hint" },
-        "Want optional AWS NeptuneMemory graph sync across teams? Configure ",
-        el("a", { class: "link", href: "#/plugins", text: "NeptuneMemory (AWS) in Plugins" }),
-        ".",
-      ),
-    );
+  // App updates may remount Settings while an earlier request is running.
+  const redraw = () => { if (active()) st.mounted?.(); };
+  const failed = (err) => {
+    st.failure = err?.message || "Could not update memory. Try again.";
+    st.notice = "";
   };
 
-  renderInner();
-  if (!memoryPanelState.loaded && !memoryPanelState.loading && typeof fetch === "function") {
-    memoryPanelState.loading = true;
-    Promise.all([
-      fetchMemoryConfig().catch(() => null),
-      fetchMemoryScopes().catch(() => null),
-      fetchMemoryEntries({ limit: 25 }).catch(() => null),
-    ]).then(([cfg, scopesRes, entriesRes]) => {
-      memoryPanelState.loaded = true;
-      memoryPanelState.loading = false;
-      if (cfg) memoryPanelState.config = cfg;
-      if (scopesRes?.scopes) memoryPanelState.scopes = scopesRes.scopes;
-      if (entriesRes?.entries) memoryPanelState.entries = entriesRes.entries;
-      if (content.isConnected) renderInner();
+  function showEntries() {
+    const rows = content.querySelector(".memory-entries-list");
+    if (!rows) return;
+    clear(rows);
+    if (st.fetching) return rows.append(status("Looking up notes…"));
+    if (!st.entries.length) return rows.append(status(st.query ? "No matching notes here." : "No notes here yet."));
+    for (const note of st.entries) {
+      const rate = (vote) => save(() => rateMemoryEntry(note.id, vote), "Feedback saved.");
+      const controls = st.confirm === note.id
+        ? [action("Cancel", () => { st.confirm = ""; redraw(); }),
+           action("Delete note", () => save(() => deleteMemoryEntry(note.id), "Note deleted."), "btn sm danger")]
+        : [action("Helpful " + (note.helpful_count || 0), () => rate(true), "btn sm quiet"),
+           action("Unhelpful " + (note.unhelpful_count || 0), () => rate(false), "btn sm quiet"),
+           action("Delete", () => { st.confirm = note.id; redraw(); }, "btn sm quiet")];
+      rows.append(el("article", { class: "memory-entry-card" },
+        el("div", { class: "memory-entry-head" },
+          chip(note.kind), el("strong", { text: note.title }),
+          el("div", { class: "memory-entry-actions" }, ...controls)),
+        el("p", { class: "memory-entry-body", text: note.body })));
+    }
+  }
+
+  async function refreshEntries(delay = 0) {
+    clearTimeout(st.pending);
+    const serial = ++st.serial;
+    st.entries = [];
+    st.fetching = Boolean(scope());
+    st.confirm = "";
+    if (!st.fetching) return;
+    // Search updates the list only, preserving focus and the insertion point.
+    if (content.isConnected) showEntries();
+    st.pending = setTimeout(async () => {
+      if (!active() || serial !== st.serial) return;
+      try {
+        const data = await fetchMemoryEntries({ scope: st.selected, q: st.query, limit: 50 });
+        if (serial !== st.serial || !active()) return;
+        st.entries = (data?.entries || []).filter((row) => row.scope_id === st.selected);
+      } catch (err) {
+        if (serial !== st.serial || !active()) return;
+        failed(err);
+      }
+      st.fetching = false;
+      if (content.isConnected && !st.failure) showEntries();
+      else redraw();
+    }, delay);
+  }
+
+  async function refresh() {
+    st.loading = true;
+    try {
+      const result = await fetchMemoryScopes();
+      if (!active()) return;
+      st.config = result.config || await fetchMemoryConfig();
+      st.scopes = result.scopes || [];
+      if (!scope()) {
+        if (st.selected) throw new Error("That memory location is no longer available. Choose another location.");
+        st.selected = st.scopes.find((s) => s.enabled && s.kind === "folder")?.id || "global";
+      }
+      refreshEntries();
+    } catch (err) {
+      failed(err);
+    } finally {
+      st.loading = false;
+      redraw();
+    }
+  }
+
+  async function save(change, success) {
+    if (!active() || st.saving) return;
+    st.saving = true;
+    st.failure = st.notice = "";
+    redraw();
+    try {
+      await change();
+      if (!active()) return;
+      st.notice = success;
+      await refresh();
+    } catch (err) {
+      failed(err);
+    } finally {
+      st.saving = false;
+      redraw();
+    }
+  }
+
+  function browse() {
+    if (!active() || !content.isConnected) return;
+    // Open immediately. A background settings refresh can replace this button
+    // while projects load, but the folder picker belongs to the whole page.
+    openFolderPickerDialog({
+      title: "Add folder memory", confirmLabel: "Use this folder",
+      allowMachines: true, loadProjects: fetchProjects,
+      onPick(path, machine) {
+        if (!active()) return;
+        const full = machine && machine !== "local" ? machine + ":" + path : path;
+        save(async () => {
+          const existing = st.scopes.find((s) => s.path === full);
+          const chosen = existing || (await bindMemoryScope({ path: full, enabled: true, auto_practices: false })).scope;
+          if (!chosen?.id || chosen.kind !== "folder") throw new Error("The folder could not be selected.");
+          st.selected = chosen.id;
+          st.query = "";
+        }, "Folder selected.");
+      },
     });
   }
 
-  return p.el;
+  function render() {
+    clear(content);
+    if (st.failure) content.append(notice("danger", st.failure), action("Reload", () => { st.failure = ""; refresh(); }));
+    else if (st.notice) content.append(status(st.notice));
+    if (!st.config) {
+      if (!st.failure) content.append(status("Loading memory locations…"));
+      return;
+    }
+    const current = scope();
+    const picker = el("select", {
+      id: "memory-location", disabled: st.saving, attrs: { "aria-label": "Memory location" },
+      on: { change: (event) => {
+        st.selected = event.target.value;
+        st.failure = st.notice = st.query = "";
+        refreshEntries();
+        redraw();
+      } },
+    }, st.scopes.map((item) => el("option", {
+      value: item.id, selected: item.id === st.selected,
+      text: (item.id === "global" ? "All projects" : item.path) + (item.enabled ? "" : " · Off"),
+    })));
+    const addFolder = action("Add folder", browse, "btn");
+    addFolder.id = "memory-browse-folder-btn";
+    content.append(el("div", { class: "memory-bind-row" }, picker, addFolder));
+    if (!current) return;
+    const global = current.id === "global";
+    const place = global ? "All projects" : current.path;
+    const remote = !global && /^[^/:\\]+:(?:\/|[a-z]:)/i.test(place) && !/^[a-z]:\//i.test(place);
+    const configure = (patch) => save(() => saveMemoryConfig({ ...st.config, ...patch }), "Preferences saved.");
+    const update = (patch) => save(() => bindMemoryScope({
+      path: current.path, label: current.label, enabled: current.enabled,
+      auto_practices: current.auto_practices, ...patch,
+    }), "Folder preferences saved.");
+    const toggle = (title, desc, value, change) => el("label", { class: "memory-toggle-row" },
+      el("input", { type: "checkbox", checked: value, disabled: st.saving,
+        on: { change: (event) => change(event.target.checked) } }),
+      el("span", { class: "memory-toggle-copy" },
+        el("span", { class: "memory-toggle-title", text: title }),
+        el("span", { class: "memory-toggle-desc", text: desc })));
+    content.append(el("div", { class: "memory-toggle-list" },
+      toggle(global ? "Share notes across projects" : "Use notes for this folder",
+        remote ? "Saved on this Eva host. Remote notes stay separate from local sessions." :
+          "Turning this off keeps saved notes. Only enabled notes can be included in new prompts.",
+        current.enabled, (enabled) => global ? configure({ global_memory_enabled: enabled }) : update({ enabled })),
+      current.enabled && !remote && toggle("Save marked decisions",
+        "Start a message with “Decision:”, “Constraint:”, “Procedure:” or “Lesson:”. Eva saves that line locally. No background model calls.",
+        current.auto_practices, (checked) => global ? configure({ auto_best_practices: checked }) : update({ auto_practices: checked })),
+      global && toggle("Start new projects with folder memory",
+        "Keep notes separate by default. Existing folder preferences stay in place.",
+        st.config.folder_memory_default, (checked) => configure({ folder_memory_default: checked }))));
+    const draft = st.drafts.get(current.id) || { kind: "decision", title: "", body: "" };
+    st.drafts.set(current.id, draft);
+    const kind = el("select", { disabled: st.saving, attrs: { "aria-label": "Note type" },
+      on: { change: (event) => { draft.kind = event.target.value; } } },
+      ["decision", "constraint", "procedure", "lesson"].map((k) =>
+        el("option", { value: k, text: k[0].toUpperCase() + k.slice(1), selected: k === draft.kind })));
+    const warning = el("p", { class: "hint", hidden: true, attrs: { role: "alert" } });
+    const warn = (message) => { warning.textContent = message; warning.hidden = false; };
+    const isPrivate = (value) => value.includes(":L$$") || detectSecrets(value).length > 0;
+    const search = el("input", { type: "search", placeholder: "Find a note here", value: st.query,
+      attrs: { "aria-label": "Search memory entries" },
+      on: { input: (event) => {
+        if (isPrivate(event.target.value)) {
+          clearTimeout(st.pending);
+          warn("Remove secrets before searching notes.");
+          return;
+        }
+        warning.hidden = true;
+        st.query = event.target.value;
+        refreshEntries(160);
+      } },
+    });
+    attachPastedSecretGuard({ inputEl: search, onWarn: () => warn("Remove secrets before searching notes.") });
+    const field = (tag, key, label, max) => {
+      const input = el(tag, {
+        placeholder: label, value: draft[key], disabled: st.saving, required: true,
+        maxLength: max, attrs: { "aria-label": label },
+        on: { input: (event) => { draft[key] = event.target.value; warning.hidden = true; } },
+      });
+      attachPastedSecretGuard({ inputEl: input, onWarn: warn });
+      return input;
+    };
+    const add = (event) => {
+      event.preventDefault();
+      if (!draft.title.trim() || !draft.body.trim() || current.id !== st.selected) return;
+      if ([draft.title, draft.body].some(isPrivate)) {
+        warn("Remove secrets and protected placeholders before saving a note.");
+        return;
+      }
+      save(async () => {
+        await recordMemoryEntry({ ...draft, scope_id: current.id });
+        st.drafts.delete(current.id);
+        st.query = "";
+      }, "Note saved to " + place + ".");
+    };
+    content.append(
+      el("form", { class: "memory-add-box", on: { submit: add } },
+        el("strong", { class: "memory-destination", text: "Save to " + place }),
+        el("div", { class: "memory-add-row" }, kind, field("input", "title", "Short title", 160)),
+        field("textarea", "body", "What should Eva remember?", 1800),
+        warning,
+        el("button", { type: "submit", class: "btn primary", disabled: st.saving, text: "Save note" })),
+      search,
+      el("div", { class: "memory-entries-list" }),
+      el("p", { class: "hint" }, "For an optional external graph, see ",
+        el("a", { class: "link", href: "#/plugins", text: "NeptuneMemory in Plugins" }), "."));
+    if (content.isConnected || typeof document !== "undefined" && typeof content.querySelector === "function") showEntries();
+  }
+
+  st.mounted = render;
+  render();
+  if ((!st.config || returning) && !st.loading && !st.saving && typeof fetch === "function") refresh();
+  return panelView.el;
 }
 
-const secretsPanelState = {
-  loaded: false,
-  loading: false,
-  saving: false,
-  error: "",
-  notice: "",
-  config: {
-    mode: "auto",
-    restore_in_tools: true,
-    vaulted_count: 0,
-  },
-};
+function newSecretsPanel() {
+  return {
+    loading: false, saving: false, revision: 0, mounted: null,
+    error: "", notice: "",
+    config: { mode: "auto", restore_in_tools: true, vaulted_count: 0 },
+  };
+}
+
+let secretsPanelState = newSecretsPanel();
 
 function buildSecretsPanel() {
   const p = panel("Pasted secrets protection", { id: "settings-secrets-panel" });
@@ -3184,13 +3098,13 @@ function buildSecretsPanel() {
   const content = el("div", { class: "memory-panel-content" });
   p.body.append(content);
 
+  const st = secretsPanelState;
   const renderInner = () => {
     clear(content);
-    const st = secretsPanelState;
     content.append(
       el("p", {
         class: "muted",
-        text: "Hide pasted API keys, tokens, and credentials as lock placeholders ($$KIND_HEX:L$$) before sending prompts to models. Raw values stay only in daemon memory during this session.",
+        text: "Eva hides recognized secrets before sending a prompt. Your tab and the Eva host keep the originals in memory until cleared or restarted. Detection can miss secrets.",
       }),
     );
     if (st.error) content.append(notice("danger", st.error));
@@ -3209,15 +3123,17 @@ function buildSecretsPanel() {
       onChange: async (nextMode) => {
         const prev = st.config.mode;
         st.config = { ...st.config, mode: nextMode };
+        st.revision++;
         st.saving = true;
         st.error = "";
         st.notice = "";
-        renderInner();
+        st.mounted?.();
         try {
           const saved = await saveSecretsConfig({
             mode: nextMode,
             restore_in_tools: st.config.restore_in_tools,
           });
+          if (st !== secretsPanelState) return;
           st.config = saved || st.config;
           setCachedSecretsConfig(st.config);
           st.notice = "Updated pasted secrets protection.";
@@ -3226,7 +3142,7 @@ function buildSecretsPanel() {
           st.error = (err && err.message) || "Could not save secrets setting.";
         } finally {
           st.saving = false;
-          renderInner();
+          st.mounted?.();
         }
       },
     });
@@ -3241,15 +3157,17 @@ function buildSecretsPanel() {
           const prev = st.config.restore_in_tools;
           const next = Boolean(ev.target.checked);
           st.config = { ...st.config, restore_in_tools: next };
+          st.revision++;
           st.saving = true;
           st.error = "";
           st.notice = "";
-          renderInner();
+          st.mounted?.();
           try {
             const saved = await saveSecretsConfig({
               mode: st.config.mode,
               restore_in_tools: next,
             });
+            if (st !== secretsPanelState) return;
             st.config = saved || st.config;
             setCachedSecretsConfig(st.config);
             st.notice = "Updated tool restoration preference.";
@@ -3258,7 +3176,7 @@ function buildSecretsPanel() {
             st.error = (err && err.message) || "Could not save tool restoration setting.";
           } finally {
             st.saving = false;
-            renderInner();
+            st.mounted?.();
           }
         },
       },
@@ -3272,12 +3190,15 @@ function buildSecretsPanel() {
       text: "Clear session secret vault (" + Number(st.config.vaulted_count || 0) + ")",
       on: {
         click: async () => {
+          st.revision++;
           st.saving = true;
           st.error = "";
           st.notice = "";
-          renderInner();
+          st.mounted?.();
           try {
             await clearSecretsVault();
+            if (st !== secretsPanelState) return;
+            clearDraftSecrets();
             st.config = { ...st.config, vaulted_count: 0 };
             setCachedSecretsConfig(st.config);
             st.notice = "Cleared in-memory secret vault.";
@@ -3285,7 +3206,7 @@ function buildSecretsPanel() {
             st.error = (err && err.message) || "Could not clear secret vault.";
           } finally {
             st.saving = false;
-            renderInner();
+            st.mounted?.();
           }
         },
       },
@@ -3308,7 +3229,7 @@ function buildSecretsPanel() {
           el("span", { class: "memory-toggle-title", text: "Restore hidden secrets in local tools" }),
           el("span", {
             class: "memory-toggle-desc",
-            text: "Replace lock placeholders with the real value only when running local commands or scripts, then scrub outputs before returning to models.",
+            text: "Only Eva’s local command runner can restore a protected value. Review the command first. It can write files or contact other services.",
           }),
         ),
       ),
@@ -3316,22 +3237,22 @@ function buildSecretsPanel() {
     );
   };
 
+  // Settings can remount while a save is in flight. Refresh the current
+  // panel and never let an earlier read undo a later change or vault clear.
+  st.mounted = renderInner;
   renderInner();
-  if (!secretsPanelState.loading && typeof fetch === "function") {
-    secretsPanelState.loading = true;
+  if (!st.loading && !st.saving && typeof fetch === "function") {
+    const revision = st.revision;
+    st.loading = true;
     fetchSecretsConfig()
       .then((cfg) => {
-        secretsPanelState.loaded = true;
-        if (cfg) {
-          secretsPanelState.config = cfg;
-          setCachedSecretsConfig(cfg);
-        }
-        if (content.isConnected) renderInner();
+        if (!cfg || st !== secretsPanelState || revision !== st.revision) return;
+        st.config = cfg;
+        setCachedSecretsConfig(cfg);
+        st.mounted?.();
       })
       .catch(() => {})
-      .finally(() => {
-        secretsPanelState.loading = false;
-      });
+      .finally(() => { st.loading = false; });
   }
 
   return p.el;
@@ -3368,6 +3289,7 @@ export function renderSettings(
     routePickSaving = "",
     onChangeFirstPick,
     expandedLaneIds = null,
+    checks = null,
     updateStatusLoading = false,
     updateStatusData = null,
     updateStatusUnavailable = false,
@@ -3404,25 +3326,14 @@ export function renderSettings(
     return node;
   };
 
-  const { nav, filter } = buildSettingsMap(
+  const { nav, filter, browse } = buildSettingsMap(
     level,
-    phonePair && phonePair.available ? ["phone_pairing"] : [],
+    [phonePair?.available && "phone_pairing", workLevel?.available && "work_level"],
     typeof root.querySelector === "function" ? root.querySelector("#settings-map-filter") : null,
+    (anchor) => scrollToSettingsAnchor(anchor, applyCategory),
   );
-  // Upgrade settings-map anchor links to also activate the panel's category before scrolling.
-  if (typeof nav.querySelectorAll === "function") {
-    for (const a of nav.querySelectorAll("a[data-settings-map-item]")) {
-      a.addEventListener("click", () => {
-        const item = SETTINGS_MAP_GROUPS.flatMap((g) => g.items).find(
-          (it) => it.id === a.dataset.settingsMapItem,
-        );
-        if (item && item.anchor) {
-          scrollToSettingsAnchor(item.anchor, applyCategory);
-        }
-      });
-    }
-  }
 
+  const returning = memoryPanelState.panel?.isConnected === false;
   clear(root);
 
   const catNav = el(
@@ -3448,7 +3359,7 @@ export function renderSettings(
     { class: "settings-cat-pane" },
     tagPanel(buildLevelPanel(level, onLevelChange), "general"),
     tagPanel(buildAppearancePanel(themeChoice, onThemeChange), "general"),
-    tagPanel(buildFirstStepsPanel(), "general"),
+    tagPanel(buildFirstStepsPanel(checks), "general"),
     tagPanel(buildAboutPanel(health), "general"),
     tagPanel(harnessSettings ? buildHarnessPanel(harnessSettings) : null, "models"),
     tagPanel(
@@ -3478,7 +3389,7 @@ export function renderSettings(
       }),
       "models",
     ),
-    tagPanel(buildMemoryPanel(), "memory"),
+    tagPanel(buildMemoryPanel(returning), "memory"),
     tagPanel(workLevel && workLevel.available ? buildWorkLevelPanel(workLevel) : null, "safety"),
     tagPanel(buildSecretsPanel(), "safety"),
     tagPanel(buildConnectionPanel({ authEnforced, signedIn, onSignOut }), "connections"),
@@ -3509,6 +3420,7 @@ export function renderSettings(
         el("h1", { class: "title", text: "Settings", tabindex: -1 }),
       ),
       settingsGuideButton(onSettingsGuide),
+      browse,
       filter,
     ),
     nav,

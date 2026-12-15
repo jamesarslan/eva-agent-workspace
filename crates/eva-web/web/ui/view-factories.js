@@ -148,6 +148,46 @@ function svgEl(ns, tag, attrs = {}, text = "") {
   return node;
 }
 
+// The daemon sends strings. Older preview hosts wrapped each command in an object.
+export function factoryCheckCommands(rows) {
+  return (Array.isArray(rows) ? rows : [])
+    .map((row) => typeof row === "string" ? row : row?.command)
+    .filter((command) => typeof command === "string" && command.trim() && !/^git\s+status(?:\s+--?[\w-]+)*$/i.test(command.trim()));
+}
+
+function folderPlan(wizard, onField) {
+  const plan = wizard.planResult;
+  const checks = factoryCheckCommands(plan.suggested_checks);
+  const optional = factoryCheckCommands(plan.optional_checks);
+  const evidence = Array.isArray(plan.check_evidence) ? plan.check_evidence : [];
+  const card = el(
+    "div",
+    { class: "factory-blueprint-card", id: "factory-blueprint-card" },
+    el("div", { class: "factory-blueprint-title", text: "Checks from this folder" }),
+    plan.context_summary ? el("p", { class: "factory-blueprint-summary", text: plan.context_summary }) : null,
+    checks.length
+      ? el("code", { class: "factory-folder-code", text: checks.join(" && ") })
+      : notice("warn", "Choose a check or enter a command in the next step that fails when something breaks."),
+    evidence.length ? el("p", { class: "field-hint", text: "From " + evidence.join(", ") }) : null,
+  );
+  if (optional.length) {
+    const chosen = String(wizard.checkCommand || "").split(" && ");
+    card.append(el("p", { class: "field-hint", text: "Optional checks may need additional tools. Review the commands before running them." }));
+    card.append(el("div", { class: "actions" }, optional.map((command) => {
+      const checked = chosen.includes(command);
+      return el("button", {
+        type: "button", class: "btn sm",
+        text: (checked ? "Remove " : "Add ") + command,
+        attrs: { "aria-pressed": String(checked) },
+        on: { click: () => onField("checkCommand", (checked
+          ? chosen.filter((entry) => entry !== command)
+          : [...chosen, command]).filter(Boolean).join(" && ")) },
+      });
+    })));
+  }
+  return card;
+}
+
 function buildLookFindings(look) {
   const grid = el("div", { class: "factory-look-grid", id: "factory-look-findings" });
 
@@ -168,9 +208,11 @@ function buildLookFindings(look) {
   let gitText = "Not a Git repository";
   if (git.is_repo) {
     const branch = git.branch || "detached";
-    const cleanliness = git.dirty ? "uncommitted changes" : "clean working tree";
+    const clean = git.clean ?? (typeof git.dirty === "boolean" ? !git.dirty : null);
+    const cleanliness = clean == null ? "status unknown" : clean ? "clean working tree" : "uncommitted changes";
     gitText = "Branch " + branch + " · " + cleanliness;
-    if (git.remote_host) gitText += " · " + git.remote_host;
+    const remote = git.remote_hosts?.[0] || git.remote_host;
+    if (remote) gitText += " · " + remote;
   }
   grid.append(
     el(
@@ -194,15 +236,8 @@ function buildLookFindings(look) {
     ),
   );
 
-  const checks =
-    look.proposed_check && Array.isArray(look.proposed_check.commands)
-      ? look.proposed_check.commands
-      : [];
-  const checksText = checks.length
-    ? checks
-        .map((c) => c.command + (c.certainty ? " (" + c.certainty + ")" : ""))
-        .join(", ")
-    : "No check command guessed";
+  const checks = factoryCheckCommands(look.proposed_check?.commands);
+  const checksText = checks.length ? checks.join(" && ") : "No project check found";
   grid.append(
     el(
       "div",
@@ -251,7 +286,7 @@ function buildWizard(props) {
     }),
     el("li", {
       class: "factory-wizard-step" + (stepNum === 2 ? " active" : stepNum > 2 ? " done" : ""),
-      text: "2. Purpose & planner",
+      text: "2. Purpose & checks",
     }),
     el("li", {
       class: "factory-wizard-step" + (stepNum === 3 ? " active" : stepNum > 3 ? " done" : ""),
@@ -270,7 +305,7 @@ function buildWizard(props) {
       on: {
         submit: (ev) => {
           ev.preventDefault();
-          props.onLook(wizard.folder);
+          props.onLook(folderInput.value);
         },
       },
     });
@@ -278,7 +313,7 @@ function buildWizard(props) {
       class: "btn primary",
       type: "button",
       id: "factory-wizard-next-purpose",
-      text: "Next: Purpose & planner",
+      text: "Next: Purpose & checks",
       disabled: !String(wizard.folder || "").trim(),
       on: { click: () => props.onWizardStep(2) },
     });
@@ -357,7 +392,7 @@ function buildWizard(props) {
   } else if (stepNum === 2) {
     const plannerRoutes = Array.isArray(props.plannerRoutes) ? props.plannerRoutes : [];
     const plannerOptions = [
-      { value: "", label: "Active default model" },
+      { value: "", label: "No preference" },
       ...plannerRoutes.map((route) => ({
         value: route.id || route.label || "",
         label: route.label || route.id || "Model route",
@@ -366,7 +401,7 @@ function buildWizard(props) {
     ];
     const plannerSelect = customSelect({
       id: "factory-wizard-planner",
-      ariaLabel: "Planner model",
+      ariaLabel: "Saved model preference",
       value: wizard.plannerModel || "",
       options: plannerOptions,
       onChange: (val) => props.onWizardField("plannerModel", val),
@@ -409,33 +444,21 @@ function buildWizard(props) {
         purposeInput,
         el("p", {
           class: "field-hint",
-          text: "Optional but recommended. Guides what blueprint checks, worker defaults, and protected paths Eva suggests.",
+          text: "Optional. Save the goal with this factory so you can recognize it later.",
         }),
       ),
       el(
         "div",
         { class: "field" },
-        el("label", { attrs: { for: "factory-wizard-planner" }, text: "Planner model" }),
+        el("label", { attrs: { for: "factory-wizard-planner" }, text: "Saved model preference" }),
         plannerSelect,
         el("p", {
           class: "field-hint",
-          text: "Select which model designs this factory blueprint using the folder's Eva context.",
+          text: "Optional. Eva saves this preference as a note. Checks come from local files, and no model is called.",
         }),
       ),
       wizard.planError ? notice("danger", wizard.planError) : null,
-      wizard.planResult
-        ? el(
-            "div",
-            { class: "factory-blueprint-card", id: "factory-blueprint-card" },
-            el("div", { class: "factory-blueprint-title", text: "Generated factory blueprint" }),
-            wizard.planResult.context_summary
-              ? el("p", { class: "factory-blueprint-summary", text: wizard.planResult.context_summary })
-              : null,
-            wizard.planResult.rationale
-              ? el("p", { class: "field-hint", text: wizard.planResult.rationale })
-              : null,
-          )
-        : null,
+      wizard.planResult ? folderPlan(wizard, props.onWizardField) : null,
       el(
         "div",
         { class: "actions" },
@@ -450,7 +473,7 @@ function buildWizard(props) {
           class: "btn",
           type: "submit",
           id: "factory-wizard-plan-btn",
-          text: wizard.planLoading ? "Planning blueprint…" : "Generate blueprint",
+          text: wizard.planLoading ? "Reading project files…" : "Suggest checks",
           attrs: { disabled: wizard.planLoading ? "" : null },
         }),
         el("button", {
@@ -458,6 +481,7 @@ function buildWizard(props) {
           type: "button",
           id: "factory-wizard-next-exec",
           text: "Next: Execution & proof",
+          disabled: wizard.planLoading,
           on: { click: () => props.onWizardStep(3) },
         }),
       ),
@@ -538,8 +562,9 @@ function buildWizard(props) {
         el(
           "div",
           { class: "field" },
-          el("label", { attrs: { for: "factory-wizard-check" }, text: "Proposed check command" }),
+          el("label", { attrs: { for: "factory-wizard-check" }, text: "Check command" }),
           checkInput,
+          el("p", { class: "field-hint", text: "Use a command that fails when the project breaks. Eva waits for your approval." }),
         ),
         el(
           "div",
@@ -734,7 +759,7 @@ function buildWizard(props) {
         el(
           "div",
           { class: "factory-look-card" },
-          el("div", { class: "factory-look-label", text: "Planner model" }),
+          el("div", { class: "factory-look-label", text: "Saved model preference" }),
           el("div", { class: "factory-look-value", text: reviewPlanner }),
         ),
       );
@@ -828,6 +853,7 @@ function buildWizard(props) {
           class: "btn",
           type: "button",
           text: "Back",
+          disabled: wizard.confirmLoading,
           on: { click: () => props.onWizardBack() },
         }),
         el("button", {
@@ -1290,7 +1316,7 @@ function buildFactoryCard(factory, props) {
       el("h2", { class: "factory-card-name", text: factory.name }),
       isRemote ? chip(factory.machine, "accent") : null,
       factory.source === "discovered" ? chip("discovered") : null,
-      factory.planner_model ? chip("Planner: " + factory.planner_model) : null,
+      factory.planner_model ? chip("Model preference · " + factory.planner_model) : null,
       chip(levelLabel(factory.level), levelChipKind(factory.level)),
       chip(checksText, factory.checks_proven ? "ok" : "warn"),
     ),

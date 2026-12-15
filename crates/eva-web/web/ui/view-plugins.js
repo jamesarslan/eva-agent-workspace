@@ -1,9 +1,16 @@
 // Plugins and Starter kits view: grouped plugins with search, and starter kits with folded skills.
 
+import { reviewSharing } from "./plugin-sharing.js";
 import { clear, el } from "./dom.js";
 import { chip, commandBox, empty, mark, notice, panel, skeleton } from "./components.js";
 
 function pluginStateInfo(plugin) {
+  if (plugin.setup?.missing_launcher) {
+    return { label: "Needs " + plugin.setup.missing_launcher, chipKind: "warn", markState: "warn" };
+  }
+  if (plugin.added && plugin.key_state === "unknown") {
+    return { label: "Key unverified", chipKind: "warn", markState: "warn" };
+  }
   if (plugin.added && plugin.needs_key) {
     return { label: "Needs a key", chipKind: "warn", markState: "warn" };
   }
@@ -49,9 +56,9 @@ export function pluginAccountId(plugin) {
 export const PLUGIN_HARNESS_OPTIONS = [
   { id: "eva", label: "Eva Native" },
   { id: "freehand", label: "FreeHand" },
-  { id: "omp", label: "OMP" },
-  { id: "claude", label: "Claude" },
-  { id: "codex", label: "Codex" },
+  { id: "omp", label: "OMP project" },
+  { id: "claude", label: "Claude project" },
+  { id: "codex", label: "Codex project" },
 ];
 
 export function pluginAccountsList(plugin) {
@@ -73,7 +80,7 @@ export function pluginAccountsList(plugin) {
           read_only: false,
           allowed_tools: [],
           fields: {},
-          enabled_harnesses: ["eva", "freehand"],
+          enabled_harnesses: [],
           enabled_projects: [],
           _synthetic: true,
         },
@@ -84,6 +91,7 @@ export function pluginAccountsList(plugin) {
 }
 
 export function pluginToolsExpanded(plugin, accountId, overrides) {
+  if (plugin.transport === "none") return false;
   return overrides[accountId] ?? (accountId === pluginAccountId(plugin));
 }
 
@@ -103,7 +111,7 @@ function defaultAccountForm(plugin, existingAccount = null) {
   }
   const harnesses = existingAccount && Array.isArray(existingAccount.enabled_harnesses)
     ? [...existingAccount.enabled_harnesses]
-    : ["eva", "freehand"];
+    : [];
   return {
     label: existingAccount
       ? String(existingAccount.label || existingAccount.name || "")
@@ -199,7 +207,10 @@ function buildPluginAccountForm({
     }),
   );
 
-  if (!isEdit && steps.length) {
+  if (plugin.id === "github") form.append(el("p", {
+    class: "hint", text: "For file questions, give your token read access to Contents on the repositories you choose.",
+  }));
+  if (!isEdit && steps.length && !quickGuide(plugin)) {
     const ol = el("ol", { class: "plugin-setup-steps" });
     for (const step of steps) {
       ol.append(el("li", { text: String(step) }));
@@ -354,15 +365,30 @@ function buildPluginAccountForm({
         )
       : null,
   );
-  if (supportsReadOnly || !isEdit) form.append(checksRow);
-  form.append(el("small", {
+  const hasTools = plugin.transport !== "none";
+  let permissions = form;
+  if (!isEdit && hasTools && !supportsReadOnly && quickGuide(plugin)) {
+    const title = el("summary");
+    const updateTitle = () => {
+      const selected = (state.enabled_harnesses || []).length;
+      title.textContent = "Permissions and sharing · " + (selected ? selected + " selected" : "Off") +
+        (state.allow_read_only_tools ? " · Auto-approval on" : "");
+    };
+    updateTitle();
+    permissions = el("div", { class: "plugin-permission-options" });
+    const disclosure = el("details", { class: "plugin-setup-more", on: { change: updateTitle } }, title, permissions);
+    disclosure.open = Boolean(state.allow_read_only_tools || state.enabled_harnesses?.length);
+    form.append(disclosure);
+  }
+  if (hasTools && (supportsReadOnly || !isEdit)) permissions.append(checksRow);
+  if (hasTools) permissions.append(el("small", {
     class: "hint",
     text: plugin.read_only_note || (supportsReadOnly
       ? "Read-only mode limits the actions the plugin offers. Turning it off can expose tools that make changes."
       : "This plugin has no read-only mode. Its tools may make changes."),
   }));
-  if (!isEdit) {
-    form.append(el("small", {
+  if (hasTools && !isEdit) {
+    permissions.append(el("small", {
       class: "hint",
       text: "The plugin labels its own tools. Leave automatic approval off to review them individually under Tool permissions.",
     }));
@@ -373,7 +399,7 @@ function buildPluginAccountForm({
   const harnessesWrap = el(
     "div",
     { class: "plugin-harnesses-block" },
-    el("span", { class: "field-label", text: "Available in" }),
+    el("span", { class: "field-label", text: "Share this account with" }),
     el(
       "div",
       { class: "plugin-harness-pills" },
@@ -401,7 +427,12 @@ function buildPluginAccountForm({
       }),
     ),
   );
-  form.append(harnessesWrap);
+  if (hasTools) {
+    permissions.append(harnessesWrap, el("small", {
+      class: "hint",
+      text: "Leave everything off to check the connection first. FreeHand can call the whole server without asking. Project preferences are separate from Chat. For OMP or Pi Chat, save tool permissions and choose what to share under each engine.",
+    }));
+  }
 
   if (error) {
     form.append(notice("danger", error));
@@ -461,12 +492,15 @@ function buildConnectedAccountCard({
   onSelectTools,
   onSaveTools,
   onToggleHarness,
+  onShareChatTools, onApplySharing,
   onRequestDeleteAccount,
   onCancelDeleteAccount,
   onConfirmDeleteAccount,
 }) {
   const accId = account.id;
-  const ready = Boolean((testResult?.ready ?? account.ready) && !account.needs_key);
+  const missing = plugin.setup?.missing_launcher;
+  const unverified = account.key_state === "unknown" && !testResult?.ok && !toolsState?.data?.reachable;
+  const ready = Boolean((testResult?.ready ?? account.ready) && !account.needs_key && !missing && !unverified);
   const showTools = Boolean(toolsExpanded);
   const testing = Boolean(testResult?.loading);
   const checking = testing || toolsState?.loading;
@@ -476,7 +510,8 @@ function buildConnectedAccountCard({
   const settingsOnly = plugin.transport === "none" || testResult?.ready === false ||
     (testResult && passed && testResult.tools_count == null);
   const checkLabel = settingsOnly ? "Settings" : "Connection";
-  const setup = ready ? "Configured" : account.needs_key ? "Needs key" : "Needs setup";
+  const setup = missing ? "Needs " + missing : unverified ? "Key unverified" :
+    ready ? "Configured" : account.needs_key ? "Needs key" : "Needs setup";
   const busy = Boolean(testing || deleting || editSaving || togglingHarness);
 
   const card = el(
@@ -535,14 +570,14 @@ function buildConnectedAccountCard({
             },
           },
         }),
-        el("button", {
+        plugin.transport !== "none" ? el("button", {
           class: "btn sm",
           type: "button",
           disabled: busy,
           text: showTools ? "Hide tools" : "Tool permissions",
           attrs: { "data-plugin-tools-toggle": accId },
           on: { click: () => onToggleAccountTools && onToggleAccountTools(accId, !showTools) },
-        }),
+        }) : null,
         el("button", {
           class: "btn sm quiet",
           type: "button",
@@ -558,11 +593,11 @@ function buildConnectedAccountCard({
     const enabledSet = new Set(
       Array.isArray(account.enabled_harnesses) ? account.enabled_harnesses : [],
     );
-    card.append(
+    if (plugin.transport !== "none") card.append(
       el(
         "div",
-        { class: "plugin-harness-pills is-compact", attrs: { "aria-label": "Available in" } },
-        el("span", { class: "plugin-harness-caption", text: "Available in:" }),
+        { class: "plugin-harness-pills is-compact", attrs: { "aria-label": "Account sharing" } },
+        el("span", { class: "plugin-harness-caption", text: "Share with" }),
         PLUGIN_HARNESS_OPTIONS.map((opt) => {
           const id = "acc-h-" + accId + "-" + opt.id;
           return el(
@@ -583,6 +618,10 @@ function buildConnectedAccountCard({
         }),
       ),
     );
+    if (plugin.transport !== "none") card.append(el("small", {
+      class: "hint",
+      text: "FreeHand can call the whole server without asking. Eva omits shared servers in Safe or Plan mode, sandboxed projects and read-only or draft agents. Project switches are separate from Chat. These settings do not connect plugins to Work.",
+    }));
     if (enabledSet.has("eva") && account.eva_allowed_by_config === false) {
       card.append(notice("warn",
         'The main assistant cannot use this account. To grant access, add "' + accId +
@@ -644,6 +683,17 @@ function buildConnectedAccountCard({
       attrs: { role: "status", "data-plugin-check": accId },
       text: summary + (checking ? "" : tools),
     }));
+    if (!checking && passed && Number.isInteger(count)) {
+      const next = {
+        "firecrawl-free": "Firecrawl can still decline anonymous requests. If a public search fails, use the API key or Exa options above.",
+        github: toolsState?.data?.tools?.some((t) => t.name === "get_file_contents")
+          ? "Share get_file_contents to let Chat read repository files." : "",
+        playwright: "This check lists tools without opening Chrome. After sharing, ask the agent to read the title of a test page.",
+        "chrome-devtools": "This check lists tools without opening Chrome. After sharing, ask the agent to inspect a test page’s console.",
+        blender: "This check lists tools without opening Blender. Scene tools need Blender. Live tools also need its MCP add-on.",
+      }[plugin.id];
+      if (next) card.append(el("p", { class: "hint", text: next }));
+    }
     if (testResult && !testing && !passed) {
       card.append(notice("warn", (testResult.detail || "Could not check this plugin.") +
         (listed && showTools ? " The tool list below is from an earlier check." : "")));
@@ -667,8 +717,35 @@ function buildConnectedAccountCard({
     );
   }
 
+  const tools = listed && passed && !checking &&
+    (testResult?.tools_count == null || testResult.tools_count === toolsState.data.tools.length)
+    ? toolsState.data.tools : [];
+  const batch = plugin.transport !== "none" && onApplySharing && !account._synthetic && ready &&
+    tools.length && [account.allowed_tools, account.omp_chat_tools, account.pi_chat_tools].every(Array.isArray);
+  const individual = batch ? el("details", { class: "plugin-individual" },
+    el("summary", { text: "Individual permissions" })) : card;
+  if (batch) {
+    const dirty = draftAllowed instanceof Set && tools.some((t) => draftAllowed.has(t.name) !== !!t.allowed);
+    card.append(el("div", { class: "plugin-guide-meta" },
+      el("button", { class: "btn primary sm", type: "button", text: "Choose Chat tools",
+        attrs: { "data-plugin-sharing": accId },
+        disabled: busy || savingTools || editing || dirty || confirmDelete,
+        on: { click: () => reviewSharing(account, tools, onApplySharing, pluginToolSummary) } }),
+      el("span", { class: "hint", text: dirty ? "Save your tool edits first." :
+        "Allowed " + account.allowed_tools.length + " · OMP " + account.omp_chat_tools.length + " · Pi " + account.pi_chat_tools.length })),
+      individual);
+    individual.open = dirty || Boolean(saveToolsErr || savedToolsMsg);
+  }
+  if (plugin.transport !== "none" && onShareChatTools) {
+    for (const engine of ["omp", "pi"]) {
+      if (Array.isArray(account[engine + "_chat_tools"])) {
+        individual.append(chatSharing(engine, account, tools, busy || editing || savingTools, onShareChatTools));
+      }
+    }
+  }
+
   if (showTools && (!testing || listed)) {
-    card.append(
+    individual.append(
       buildPluginToolsSection({
         accountId: accId,
         savedGrants: account.allowed_tools,
@@ -828,6 +905,9 @@ function buildPluginToolsSection({
   wrap.append(el("p", {
     class: "hint",
     text: "Save replaces this account’s automatic approvals with the selected tools. Select all can include tools that change or delete data. Read-only labels come from the plugin.",
+  }), el("p", {
+    class: "hint",
+    text: "Select all covers only the tools listed here. It grants no engine access and shares no additional tools with OMP or Pi Chat. These checkboxes do not limit FreeHand.",
   }), actions());
   if (saveError) wrap.append(notice("danger", saveError));
   else if (savedMessage) wrap.append(notice("ok", savedMessage));
@@ -887,7 +967,253 @@ function buildPluginToolsSection({
   return wrap;
 }
 
+const COMMON_PLUGINS = [
+  ["playwright", "Playwright"], ["chrome-devtools", "Chrome DevTools"], ["blender", "Blender"],
+  ["free-search", "Web search"], ["firecrawl-free", "Firecrawl"], ["github", "GitHub"],
+  ["slack", "Slack"], ["notion", "Notion"],
+];
+
+function setupLink(href, text) {
+  if (!/^https:\/\//.test(href)) return null;
+  return el("a", { href, text, target: "_blank", rel: "noopener noreferrer" });
+}
+
+function quickGuide(plugin) {
+  return Boolean(plugin.setup) && ["playwright", "chrome-devtools", "blender", "firecrawl-free", "firecrawl-cloud", "free-search"].includes(plugin.id);
+}
+
+function pluginSetupGuide(plugin, onRetry, alternatives, review) {
+  const s = plugin.setup;
+  const guide = el("div", { class: "plugin-guide" });
+  const auth = { none: "No key", token: "Key required", "server-login": "Sign in with provider" };
+  const platform = { macos: "macOS", linux: "Linux", windows: "Windows" }[s.host_os];
+  const host = s.launcher ? (platform || "Eva host") + " · " + s.launcher :
+    plugin.transport === "http" ? "Hosted server" : "Trigger only";
+  const version = ["hosted", "builtin"].includes(s.version) ? "" : s.version;
+  guide.append(el("div", { class: "plugin-guide-meta" },
+    chip(host), chip(auth[s.auth] || "Check sign-in"), [s.publisher, version].filter(Boolean).join(" · "),
+    setupLink(s.docs_url, "Setup guide ↗"),
+    setupLink(s.application_url, plugin.id === "blender" ? "Get Blender ↗" :
+      plugin.id === "firecrawl-cloud" ? "Get an API key ↗" : "Get Chrome ↗"),
+  ));
+  if (s.missing_launcher) {
+    const runtime = s.missing_launcher;
+    const installer = setupLink(s.launcher_docs_url,
+      ["node", "npx"].includes(runtime) ? "Get Node.js ↗" : runtime === "git" ? "Install Git ↗" : "Install uv ↗");
+    const hint = runtime === "eva"
+      ? "Install the Eva CLI beside eva-d on the computer running Eva."
+      : "Eva cannot find " + runtime + ". Install it on the computer running Eva and restart Eva if the PATH has changed.";
+    guide.append(notice("warn", hint, { actions: [
+      installer, el("button", { class: "btn sm", type: "button", text: "Check again", on: { click: () => onRetry?.() } }),
+    ] }));
+  }
+  if (["npx", "uvx"].includes(s.launcher)) {
+    guide.append(el("span", { text: "Connecting can download and run this package on the computer running Eva." }));
+  }
+  const steps = quickGuide(plugin) && Array.isArray(plugin.setup_steps) ? plugin.setup_steps.filter(Boolean) : [];
+  if (steps.length) guide.append(el("span", { text: steps[0] }));
+  const more = quickGuide(plugin) ? el("div", { class: "plugin-permission-options" }) : guide;
+  if (steps.length > 1) {
+    more.append(el("ol", { class: "plugin-setup-steps" }, steps.slice(1).map((text) => el("li", { text }))));
+  }
+  if (quickGuide(plugin) || ["browser", "search"].includes(String(plugin.category).toLowerCase())) {
+    more.append(el("span", { text: "Compatible Chat engines include Eva Native, default FreeHand, OMP and Pi with an API connection. OMP and Pi each require explicit sharing. Agent policy still applies. These settings do not add tools to Work." }));
+    if (["playwright", "chrome-devtools"].includes(plugin.id)) {
+      if (s.host_os === "linux") more.append(el("span", { text: "Linux runs stable Chrome or a supported system Chromium package without a window." }));
+      if (s.host_os === "windows") more.append(el("span", { text: "On Windows, install Node.js with npm so node.exe and npx.cmd share the same folder." }));
+      more.append(el("span", { text: "In Pi and OMP Safe mode, browser navigation needs a read-only label. These servers currently omit that label for navigation." }));
+    }
+  }
+  if (s.network) more.append(el("span", {}, el("strong", { text: "Network  " }), s.network));
+  if (s.scopes_note) guide.append(el("span", { text: s.scopes_note }));
+  if (plugin.id === "firecrawl-free") {
+    const choices = [
+      ["firecrawl-cloud", "Use Firecrawl with an API key"],
+      ["free-search", "Try Exa web search"],
+    ].filter(([id]) => alternatives.some((p) => p.id === id));
+    if (choices.length) guide.append(el("div", { class: "plugin-guide-meta" },
+      choices.map(([id, text]) => el("button", { class: "btn sm", type: "button", text,
+        attrs: { "data-plugin-alternative": id }, on: { click: () => review(id) } }))));
+  }
+  if (s.warning) guide.append(notice("warn", s.warning));
+  if (s.login?.length) guide.append(el("span", { text: "Run the provider sign-in command on the computer running Eva." }), commandBox(s.login.join(" ")));
+  more.append(el("small", { class: "hint", text: plugin.transport === "none"
+    ? "This connection supports triggers. Checking settings does not contact the server."
+    : "A successful connection check lists tools. It does not run them or verify access to a particular page, file or app." }));
+  if (more !== guide) {
+    guide.append(el("details", { class: "plugin-setup-more" },
+      el("summary", { text: "Setup steps and compatible Chat engines" }), more));
+  }
+  return guide;
+}
+
+function chatSharing(engine, account, tools, disabled, save) {
+  const label = CHAT_ENGINES[engine];
+  const shared = new Set(account[engine + "_chat_tools"]);
+  const approved = new Set(account.allowed_tools || []);
+  const available = new Set(tools.filter((t) => t.allowed && approved.has(t.name)).map((t) => t.name));
+  const readOnly = new Set(tools.filter((t) => t.reads_only).map((t) => t.name));
+  const names = new Set([...available, ...shared]);
+  const details = el("details", { class: "plugin-chat-sharing", attrs: { ["data-" + engine + "-sharing"]: account.id } },
+    el("summary", { text: label + " Chat · " + (shared.size ? shared.size + " shared" : "Off") }),
+    engine === "pi" ? el("p", { class: "hint", text: "Native Pi Chat requires an API connection. Its sharing choices are independent of OMP." }) : null,
+    el("p", { class: "hint", text: "Only share tools you trust to run without asking. Their results go to the selected Chat model, including an API connection. Sharing applies to each agent whose policy permits this account." }),
+    el("p", { class: "hint", text: "Safe mode and read-only or draft agents require the server’s read-only label. Plan mode, sandboxed projects and saved CLI profiles receive no Eva tools through this bridge." }),
+  );
+  if (!available.size) {
+    details.append(el("p", { class: "hint", text: "Open Tool permissions, choose tools that may run without asking and save them first." }));
+  }
+  if (!names.size) return details;
+  const form = el("form", { class: "plugin-chat-sharing-options", on: { submit: (ev) => {
+    ev.preventDefault();
+    if (!disabled) save(account, engine, new FormData(form).getAll("shared"));
+  } } });
+  const count = el("span", { class: "hint", attrs: { "aria-live": "polite" } });
+  const updateCount = () => {
+    count.textContent = form.querySelectorAll("input:checked").length + " selected";
+  };
+  form.addEventListener("change", updateCount);
+  if (available.size > 1) {
+    const select = (choice, text) => el("button", {
+      class: "btn sm", type: "button", text, disabled, attrs: { "data-chat-select": choice },
+      on: { click: () => {
+        for (const box of form.querySelectorAll("input:enabled")) {
+          box.checked = available.has(box.value) &&
+            (choice === "all" || (choice === "read" && readOnly.has(box.value)));
+        }
+        updateCount();
+      } },
+    });
+    form.append(el("div", { class: "plugin-guide-meta" },
+      select("all", "Select approved tools"),
+      [...available].some((name) => readOnly.has(name)) ? select("read", "Select read-only tools") : null,
+      select("clear", "Clear selection"),
+    ), el("span", { class: "hint", text: "These buttons replace the selection using only listed, approved tools. Review the choices before saving. New tools stay off." }));
+  }
+  for (const name of names) {
+    const unsupported = engine === "pi" && !/^[a-zA-Z0-9_.-]+$/.test(name);
+    form.append(el("label", { class: "plugin-check-label" },
+      el("input", { type: "checkbox", name: "shared", value: name, checked: shared.has(name), disabled: disabled || unsupported }),
+      el("code", { text: name }), unsupported ? chip("Unsupported in Pi", "warn") : !available.has(name) ? chip("Unverified", "warn") :
+        readOnly.has(name) ? null : chip("Excluded in Safe mode", "warn"),
+    ));
+  }
+  updateCount();
+  form.append(el("div", { class: "actions" },
+    count,
+    el("button", { class: "btn sm primary", type: "submit", disabled, text: "Save " + label + " sharing" }),
+    shared.size ? el("button", { class: "btn sm", type: "button", disabled, text: "Stop sharing", attrs: { "data-chat-stop": engine }, on: { click: () => save(account, engine, []) } }) : null,
+  ));
+  details.append(form);
+  return details;
+}
+
+const CHAT_ENGINES = {
+  harness: "Eva Native", freehand: "FreeHand", omp: "OMP", pi: "Pi",
+  classic: "Classic", claude: "Claude", codex: "Codex", agy: "Antigravity",
+};
+
+function pluginAccess({ plugins, agents, availableAgents, selection, toolsByAccount, tests, onSelect, review }) {
+  const rows = plugins.flatMap((plugin) => pluginAccountsList(plugin).map((account) => ({ plugin, account })));
+  const quick = COMMON_PLUGINS.filter(([id]) => plugins.some((p) => p.id === id && !p.added));
+  if (!rows.length && !quick.length) return null;
+  const section = panel(rows.length ? "Chat access" : "Set up a plugin", { id: "plugin-access" });
+  if (rows.length) {
+    const agent = agents.find((a) => a.id === selection?.agent) || agents.find((a) => a.id === "eva") || agents[0];
+    const engine = selection?.engine || agent?.engine || "harness";
+    const scoped = ["omp", "pi"].includes(engine);
+    const options = Object.keys(CHAT_ENGINES);
+    if (!options.includes(engine)) options.push(engine);
+    const unavailable = availableAgents.find((a) => a.id === engine)?.available === false;
+    const pick = (label, current, choices, change) => el("label", { class: "plugin-access-picker" }, label,
+      el("select", { attrs: { "aria-label": label }, on: { change: (ev) => change(ev.target.value) } },
+        choices.map(([value, text]) => el("option", { value, text, selected: current === value }))));
+    const filters = el("div", { class: "plugin-guide-meta" },
+      agent ? pick("Agent", agent.id, agents.map((a) => [a.id, a.name || a.id]),
+        (id) => onSelect?.({ agent: id })) : null,
+      pick("Chat engine", engine, options.map((id) => [id, (CHAT_ENGINES[id] || id) + (agent?.engine === id ? " · default" : "")]),
+        (id) => onSelect?.({ agent: agent?.id, engine: id })),
+    );
+    section.body.append(filters);
+    const description = engine === "freehand"
+      ? "Default FreeHand Chat can call every tool on a shared server without asking. Eva omits servers in Safe or Plan mode, sandboxed projects, read-only or draft agents, saved CLI profiles and the text fallback. FreeHand requires macOS, Linux or WSL."
+      : scoped
+        ? (engine === "pi" ? "Native Pi Chat requires an API connection and its own shared tools. " :
+          "Default OMP Chat and API connections receive only shared tools. ") +
+          "Safe mode and restricted agents require a read-only label. Work, Plan mode, sandboxed projects and saved CLI profiles are excluded."
+        : engine === "harness"
+          ? "Eva Native can ask before using a tool. Saved approvals let it run individual tools without asking."
+          : "This Chat engine receives no plugin accounts through Eva. Select a different engine here to preview its access.";
+    section.body.append(el("p", { class: "hint", text: description }),
+      el("p", { class: "hint" },
+        unavailable ? (CHAT_ENGINES[engine] || engine) + " is unavailable. " : "This preview shows saved permissions. ",
+        el("a", { href: "#/models?tab=agents", text: "Check engines and sign-in in Models" })));
+    const accounts = el("div", { class: "plugin-access-rows", attrs: { "aria-live": "polite" } });
+    for (const { plugin, account } of rows) {
+      const tools = toolsByAccount[account.id];
+      const test = tests[account.id];
+      const listed = tools?.data?.reachable && Array.isArray(tools.data.tools) ? tools.data.tools : null;
+      const checkFailed = test ? !test.loading && !test.ok : Boolean(tools?.error);
+      const changed = listed && Number.isInteger(test?.tools_count) && listed.length !== test.tools_count;
+      const enabled = account.enabled_harnesses || [];
+      const grants = scoped ? account[engine + "_chat_tools"] || [] : account.allowed_tools || [];
+      let reason = "";
+      if (plugin.transport === "none") reason = "Triggers only";
+      else if (agent?.enabled === false) reason = "Agent disabled";
+      else if (!scoped && !["harness", "freehand"].includes(engine)) reason = "Unavailable in this engine";
+      else if (agent && !agent.policy_accounts?.includes(account.id)) reason = "Agent policy excludes this account";
+      else if (!agent && account.eva_allowed_by_config === false) reason = "Main assistant policy excludes this account";
+      else if (engine === "freehand" && agent?.freehand_server_access === false) reason = "FreeHand sharing blocked by safety level, agent restrictions or platform";
+      else if (engine === "freehand" && !enabled.includes("freehand")) reason = "FreeHand off";
+      else if (scoped && !grants.length) reason = CHAT_ENGINES[engine] + " sharing off";
+      else if (engine === "harness" && !enabled.includes("eva")) reason = "Eva Native off";
+      const missing = plugin.setup?.missing_launcher;
+      const status = missing ? "Needs " + missing : account.needs_key ? "Needs key" :
+        tools?.loading || test?.loading ? "Checking…" : checkFailed ? "Check failed" :
+        changed ? "Tool list changed" : listed ? "Listed " + listed.length + " tools" :
+        test?.ok ? "Check passed" : account.key_state === "unknown" ? "Key unverified" :
+        account.ready ? "Connection unchecked" : "Needs setup";
+      const valid = listed && !missing && !account.needs_key && !checkFailed && !changed && !test?.loading;
+      const toolNames = valid ? listed.filter((t) => !scoped ||
+        (grants.includes(t.name) && (!agent?.[engine + "_read_only"] || t.reads_only))).map((t) => t.name) : [];
+      const sharedNote = grants.length + " shared" + (valid && toolNames.length !== grants.length
+        ? " · " + toolNames.length + " eligible on this list" : "");
+      const note = reason || (engine === "freehand" ? "Server enabled" :
+        scoped ? sharedNote : "Enabled · " + grants.length + " approved");
+      const summary = el("div", { class: "plugin-access-main" },
+        el("strong", { text: plugin.label + " · " + (account.label || account.name || account.id) }),
+        el("span", { class: "hint", text: note + (plugin.transport !== "none" ? " · " + status : "") }));
+      if (agent && reason === "Agent policy excludes this account") {
+        summary.append(el("span", { class: "hint" }, "Review ",
+          el("code", { text: "[agents." + agent.id + "].plugins" }),
+          " in eva.toml for account ", el("code", { text: account.id })));
+      }
+      if (!reason) {
+        const names = valid ? toolNames : engine === "freehand" ? [] : grants;
+        if (names.length) summary.append(el("details", {},
+          el("summary", { text: valid ? "Listed tools (" + names.length + ")" : "Saved permissions (" + names.length + ")" }),
+          el("div", { class: "plugin-access-names" }, names.map((name) =>
+            el("code", { text: name + (valid && engine === "harness" && grants.includes(name) ? " · approved" : "") })))));
+        else if (valid && engine === "omp") summary.append(el("span", { class: "hint", text: "No shared tools match the current list and policy." }));
+      }
+      accounts.append(el("div", { class: "plugin-access-row", attrs: { "data-plugin-access": account.id } },
+        summary, el("button", { class: "btn sm", type: "button", text: "Review", attrs: { "aria-label": "Review " + plugin.label + " " + account.label },
+          on: { click: () => review(plugin.id, account.id) } })));
+    }
+    section.body.append(accounts);
+  }
+  if (quick.length) {
+    section.body.append(el("div", { class: "plugin-guide-meta" },
+      el("span", { class: "hint", text: "Quick setup" }),
+      quick.map(([id, label]) => el("button", {
+        type: "button", class: "btn sm", text: label, attrs: { "data-plugin-setup": id }, on: { click: () => review(id) },
+      }))));
+  }
+  return section.el;
+}
+
 function buildPluginsSection({
+  agents, availableAgents, selection, onSelectAccess, onShareChatTools, onApplySharing, onRetry,
   plugins,
   searchQuery,
   expandedPluginIds,
@@ -931,7 +1257,7 @@ function buildPluginsSection({
     type: "search",
     id: "plugins-search-input",
     class: "plugins-search-input",
-    placeholder: "Search plugins by name or purpose…",
+    placeholder: "Search plugins, accounts and tools…",
     value: searchQuery || "",
     attrs: { "aria-label": "Search plugins by name or purpose" },
     on: {
@@ -961,7 +1287,11 @@ function buildPluginsSection({
   const list = Array.isArray(plugins) ? plugins : [];
   const filtered = query
     ? list.filter((p) => {
-        const hay = [p.label, p.id, p.summary, p.category].filter(Boolean).join(" ").toLowerCase();
+        const words = pluginAccountsList(p).flatMap((a) => [
+          a.label, a.name, a.id, ...(a.allowed_tools || []),
+          ...(pluginToolsByAccount[a.id]?.data?.tools || []).map((tool) => tool.name),
+        ]);
+        const hay = [p.label, p.id, p.summary, p.category, ...words].filter(Boolean).join(" ").toLowerCase();
         return hay.includes(query);
       })
     : list;
@@ -989,6 +1319,25 @@ function buildPluginsSection({
     return wrap;
   }
 
+  const review = (id, accountId) => {
+    if (!filtered.some((plugin) => plugin.id === id)) onSearchChange?.("");
+    onTogglePlugin?.(id, true);
+    if (accountId && list.find((plugin) => plugin.id === id)?.transport !== "none") {
+      onToggleAccountTools?.(accountId, true);
+    }
+    window.requestAnimationFrame(() => {
+      const row = Array.from(document.querySelectorAll("[data-plugin-id]")).find((node) => node.dataset.pluginId === id);
+      const card = Array.from(row?.querySelectorAll("[data-plugin-account-card]") || []).find((node) => node.dataset.pluginAccountCard === accountId);
+      (card || row)?.scrollIntoView({ block: "start" });
+      (card?.querySelector("button:not(:disabled)") || row?.querySelector("summary"))?.focus({ preventScroll: true });
+    });
+  };
+  const access = pluginAccess({
+    plugins: filtered, agents, availableAgents, selection, toolsByAccount: pluginToolsByAccount,
+    tests: pluginTestResults, onSelect: onSelectAccess, review,
+  });
+  if (access) wrap.append(access);
+
   const byCategory = new Map();
   for (const plugin of filtered) {
     const cat = (plugin.category && plugin.category.trim()) || "Other";
@@ -1014,6 +1363,7 @@ function buildPluginsSection({
       const body = el("div", { class: "disclosure-body" });
 
       if (isOpen) {
+        if (plugin.setup) body.append(pluginSetupGuide(plugin, onRetry, list, review));
         // Connected accounts list
         if (accounts.length) {
           const accList = el("div", { class: "plugin-accounts-list" });
@@ -1048,6 +1398,7 @@ function buildPluginsSection({
                 onSelectTools: onSelectPluginTools,
                 onSaveTools: onSavePluginTools,
                 onToggleHarness: onToggleAccountHarness,
+                onShareChatTools, onApplySharing,
                 onRequestDeleteAccount,
                 onCancelDeleteAccount,
                 onConfirmDeleteAccount,
@@ -1297,6 +1648,8 @@ function buildCustomMcpSection({
     );
     return sectionPanel.el;
   }
+
+  sectionPanel.body.append(el("p", { class: "hint", text: "Enabled custom servers follow agent policy in Eva Native and default FreeHand Chat. FreeHand can call the whole server without asking. Eva excludes these servers from FreeHand in Safe or Plan mode, sandboxed projects and read-only or draft agents. OMP and Pi Chat accept only shared catalog tools from Eva." }));
 
   if (mcpError) {
     sectionPanel.body.append(notice("danger", mcpError));
@@ -1634,6 +1987,7 @@ export function renderPlugins(
     pluginDeletingAccountId = "",
     pluginTogglingHarnessId = "",
     pluginAccountActionErrors = {},
+    pluginAccessSelection, availableAgents = [], onSelectAccess, onShareChatTools, onApplySharing,
     onTogglePlugin,
     onTogglePluginTool,
     onSelectPluginTools,
@@ -1767,6 +2121,7 @@ export function renderPlugins(
   } else {
     page.append(
       buildPluginsSection({
+        agents: pluginsData?.agents || [], availableAgents, selection: pluginAccessSelection, onSelectAccess, onShareChatTools, onApplySharing, onRetry,
         plugins,
         searchQuery,
         expandedPluginIds,

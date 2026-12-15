@@ -44,6 +44,8 @@ impl Drop for Fixture {
 fn host(confirm_history: bool) -> Route {
     Route {
         selected: None,
+        api: None,
+        implicit: false,
         confirm_history,
     }
 }
@@ -273,6 +275,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
         let omp = helper(&f, "omp", OMP);
         let codex = helper(&f, "codex", CODEX);
         let initial = Route {
+            api: None,
+            implicit: false,
             selected: Some(
                 agent_profiles::acquire(&cfg, db, first, "omp", Some(omp.clone()))
                     .await
@@ -281,6 +285,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
             confirm_history: false,
         };
         let mut next = Route {
+            api: None,
+            implicit: false,
             selected: Some(
                 agent_profiles::acquire(&cfg, db, second, "codex", Some(codex))
                     .await

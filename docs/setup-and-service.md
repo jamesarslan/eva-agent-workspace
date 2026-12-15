@@ -2,6 +2,20 @@
 
 `eva setup` turns a built or unpacked Eva binary into a ready-to-use local service with owner-only permissions, a generated sign-in token, and an optional per-user start-up unit. Every action is planned first so you can inspect it before anything changes.
 
+## Try Eva without installing it
+
+Keep the programs from the same download together. Use a separate terminal window from any other foreground Eva. From the unpacked folder, run `./bin/eva try` on macOS or Linux, or `.\bin\eva.exe try` in Windows PowerShell. If Eva is already on your path, `eva try` runs the matching installed programs with fresh trial data.
+
+Eva opens the real web interface on a free port at `127.0.0.1`. Leave the terminal open. To sign in, open the trial's `secrets.env` file at the path printed in the terminal. Paste only the value after the equals sign into that trial's sign-in page. Keep the file private.
+
+- **Choose your own browser** with `eva try --no-open`. Open the printed address, for example in a private window.
+- **Copy the token** with `eva try --copy-token` if you are at the computer and want to use the clipboard. Clipboard history and sync can keep a copy. Clear them after pasting. Eva never prints the token.
+- **Stop the trial** with **Ctrl+C** in that terminal. Close the browser tab when done. You can leave any other Eva running.
+
+Each invocation creates a separate folder in the system's temporary storage. On Windows, use a private local temporary folder because the trial inherits its permissions. The terminal prints the folder and the paths to its `data` and `work` subfolders. The trial keeps its own settings, sign-in token, chat history and workbench profile. It starts at Safe with no model selected and registers no startup service. Your normal Eva configuration and PATH stay unchanged.
+
+Stopping the trial leaves its files in place. The operating system can clear temporary storage, so save work you want to keep. This is a separate profile running as your usual computer user. Choose a practice folder if you want to keep changes away from your own projects.
+
 ## What `eva setup` does step by step
 
 Preview the plan without changing anything on disk:

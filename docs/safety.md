@@ -304,6 +304,14 @@ Web reading adds two more boundaries:
 - `read_page` and `search_web` wrap their output in an untrusted-data framing block.
 - Addresses on this computer (loopback) and private networks are refused before fetching and after every redirect. See [Web reading](web-reading.md).
 
+## Pasting into Chat and Work
+
+**Settings → Safety & Sandbox → Pasted secrets protection** controls masking. Auto replaces recognized credentials with placeholders. Always hide also checks values the running host already knows. Off sends the original prompt. Detection can miss a secret, so use **Models** to connect an account.
+
+The browser keeps draft values in memory. On HTTPS or localhost it can also register pasted values with the Eva host. **Clear session secret vault** clears this tab and the host. A restart clears the host vault. Old locks cannot restore newly pasted values.
+
+If local tool restoration is enabled, Eva Native can substitute a value only in local command arguments, and only for a lock in the current message. Review the program and arguments carefully. A program can write files, expose its arguments or send data elsewhere. Plugins, background routines and Work agents receive placeholders. Memory refuses detected secrets and protected placeholders.
+
 ## Where secrets live
 
 - **Plugin accounts and API keys**: stored in your operating system's credential vault (Secret Service on Linux, Keychain on macOS, Credential Manager on Windows) via `eva-plugins`. They are never written to `integrations.json`. On headless servers or containers where no OS credential vault is reachable, Eva falls back to an owner-only (`mode 0600`) `<EVA_HOME>/plugin-secrets.json` file separate from `integrations.json`.

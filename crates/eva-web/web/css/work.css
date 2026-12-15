@@ -492,7 +492,7 @@ a.work-project-name:hover { color: var(--link); text-decoration: underline; }
 }
 
 .dialog.work-dialog[data-work-dialog="launcher"] {
-  width: min(840px, calc(100vw - var(--space-8)));
+  width: min(996px, calc(100vw - var(--space-8)));
   max-height: min(92dvh, 860px);
 }
 
@@ -512,7 +512,7 @@ a.work-project-name:hover { color: var(--link); text-decoration: underline; }
 
 @media (min-width: 780px) {
   .work-launcher-grid {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1.13fr) minmax(0, 1fr);
   }
 }
 

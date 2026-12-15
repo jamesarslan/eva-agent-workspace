@@ -1,8 +1,9 @@
-//! Connected vendor CLI chat adapter for Oh-My-Pi (`omp`), Claude Code (`claude`),
+//! Connected CLI chat adapter for Pi, Oh-My-Pi (`omp`), Claude Code (`claude`),
 //! OpenAI Codex (`codex`), and Google Antigravity (`agy`).
 //!
 //! Security & compliance guarantees:
-//! - Runs each unmodified vendor CLI using the user's existing sign-in on the machine.
+//! - Vendor sign-ins stay with each CLI. Shared API connections use private
+//!   per-turn profiles. Pi Chat always requires one of these connections.
 //! - NEVER reads, copies, proxies, or stores vendor credentials or tokens.
 //! - NEVER passes permission-skip flags (`--yolo`, `--dangerously-skip-permissions`,
 //!   `--approval-mode yolo`, `--dangerously-bypass-approvals-and-sandbox`).
@@ -27,6 +28,9 @@ use crate::harness_chat::{record_tool_usage, DeltaSink};
 use crate::route::BinEnv;
 use crate::router::Progress;
 
+mod omp_plugins;
+mod pi_tools;
+
 /// Grace period after a CLI emits a terminal NDJSON event (`agent_end` / `result` / `turn.completed`)
 /// before tearing down any lingering worker subprocess.
 const TERMINAL_EVENT_GRACE: Duration = Duration::from_secs(3);
@@ -41,6 +45,7 @@ const AGY_PLAN_SUFFIX: &str = "\n\nRead-only planning mode: write the complete p
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CliAgentKind {
     Omp,
+    Pi,
     Claude,
     Codex,
     Agy,
@@ -50,6 +55,7 @@ impl CliAgentKind {
     pub fn from_chat_engine(engine: ChatEngine) -> Option<Self> {
         match engine {
             ChatEngine::Omp => Some(Self::Omp),
+            ChatEngine::Pi => Some(Self::Pi),
             ChatEngine::Claude => Some(Self::Claude),
             ChatEngine::Codex => Some(Self::Codex),
             ChatEngine::Agy => Some(Self::Agy),
@@ -60,6 +66,7 @@ impl CliAgentKind {
     pub fn id(self) -> &'static str {
         match self {
             Self::Omp => "omp",
+            Self::Pi => "pi",
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Agy => "agy",
@@ -69,6 +76,7 @@ impl CliAgentKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Omp => "Oh-My-Pi (OMP)",
+            Self::Pi => "Pi",
             Self::Claude => "Claude Code",
             Self::Codex => "Codex CLI",
             Self::Agy => "Antigravity",
@@ -144,6 +152,16 @@ pub fn build_cli_command_args(
             ],
             Some(prompt.to_string()),
         ),
+        CliAgentKind::Pi => (
+            // --no-approve tells Pi to ignore all project-local configuration.
+            // configure() adds either the approved MCP tools or no tools at all.
+            [
+                "-p", "--mode", "json", "--no-session", "--offline", "--no-extensions",
+                "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-themes",
+                "--no-approve",
+            ].into_iter().map(str::to_owned).collect(),
+            Some(prompt.to_owned()),
+        ),
         CliAgentKind::Claude => {
             let mut argv = vec![
                 "-p".to_string(),
@@ -216,13 +234,17 @@ pub fn build_cli_prompt(
         "build" => "Mode: build. Implement and verify changes cleanly in the workspace and report exact results.",
         _ => "Mode: chat. Be concise, direct, and helpful in plain language.",
     };
-    parts.push(format!(
-        "[Eva Context]\nAssistant: {} ({})\n{}\nWorkspace: {}",
-        dot.name,
-        dot.role,
-        mode_line,
-        ws_path.display()
-    ));
+    if engine == CliAgentKind::Pi {
+        parts.push(format!(
+            "[Eva Context]\nAssistant: {} ({})\n{}\nYou are in a private Pi Chat folder. You have no project file access or shell. Use only explicitly available tools.",
+            dot.name, dot.role, mode_line
+        ));
+    } else {
+        parts.push(format!(
+            "[Eva Context]\nAssistant: {} ({})\n{}\nWorkspace: {}",
+            dot.name, dot.role, mode_line, ws_path.display()
+        ));
+    }
 
     if let Some(url) = local_mcp_url.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(format!(
@@ -291,7 +313,7 @@ fn extract_json_value(raw: &Value) -> Option<Value> {
     }
 }
 
-/// Pure streaming NDJSON parser for OMP, Claude Code, Codex, and Antigravity CLI output.
+/// Pure streaming NDJSON parser for Pi, OMP, Claude Code, Codex, and Antigravity CLI output.
 pub struct CliStreamParser {
     engine: CliAgentKind,
     pub model_used: String,
@@ -531,7 +553,7 @@ impl CliStreamParser {
         };
         self.parsed_json_events += 1;
         match self.engine {
-            CliAgentKind::Omp => self.feed_omp(&v, progress, on_delta),
+            CliAgentKind::Omp | CliAgentKind::Pi => self.feed_omp(&v, progress, on_delta),
             CliAgentKind::Claude => self.feed_claude(&v, progress, on_delta),
             CliAgentKind::Codex => self.feed_codex(&v, progress, on_delta),
             CliAgentKind::Agy => self.feed_agy(&v, progress, on_delta),
@@ -1326,6 +1348,7 @@ fn invoke_cli_once(
     db: &EvaDb,
     engine: CliAgentKind,
     selected: Option<&crate::agent_profiles::Selected>,
+    sharing: Option<&omp_plugins::Access>,
     bin: &Path,
     ws_path: &Path,
     mode: &str,
@@ -1338,32 +1361,42 @@ fn invoke_cli_once(
     let (mut argv, stdin_payload) = build_cli_command_args(engine, bin, mode, work_level, prompt);
     apply_codex_cwd_flags(engine, ws_path, &mut argv);
     let mut cmd = Command::new(bin);
+    cmd.current_dir(ws_path);
     if let Some(selected) = selected {
         selected.bind(&mut cmd)?;
         selected.apply_model(&mut argv)?;
-    } else if engine == CliAgentKind::Omp {
-        if let Some(sp) = crate::local::active_shared_provider(db) {
-            let model_arg = crate::local::shared_provider_preset_id(&sp);
-            if !model_arg.is_empty() {
-                argv.push("--model".to_string());
-                argv.push(model_arg);
-            }
-            if let Some(key) = crate::local::resolve_shared_provider_key(db, &sp.vault_slot) {
-                if sp.provider == "openrouter" {
-                    cmd.env("OPENROUTER_API_KEY", key);
-                } else {
-                    cmd.env("OPENAI_API_KEY", key);
-                }
-            }
-        }
     }
+    let bridge = db.chat_bridge();
+    let mut acp = if let Some(sharing) = sharing.filter(|_| engine == CliAgentKind::Omp) {
+        omp_plugins::Session::prepare(sharing, &db.data_dir(), ws_path, &mut argv)?
+    } else {
+        None
+    };
+    let _private_profile = match (engine, bridge, selected) {
+        (CliAgentKind::Pi, Some(b), None) => {
+            let (run, agent) = crate::model_connections::pi::prepare(&mut cmd, b)?;
+            pi_tools::configure(
+                &db.data_dir(),
+                sharing.map_or(&crate::config::PluginSelection::None, |s| &s.policy),
+                sharing.is_none_or(|s| s.read_only),
+                &agent,
+                &mut cmd,
+            )?;
+            Some(run)
+        }
+        (CliAgentKind::Pi, _, _) => return Err(crate::model_connections::pi::CHOOSE.into()),
+        (CliAgentKind::Omp, Some(b), None) => {
+            Some(crate::model_connections::omp::prepare_chat(&mut cmd, b, ws_path)?)
+        }
+        (_, Some(_), _) => return Err("Choose a compatible API connection for this agent.".into()),
+        _ => None,
+    };
     if cancel.load(Ordering::Relaxed) {
         return Err(STOPPED_ERR.to_string());
     }
     // Coding tools never get Eva's own sign-in token.
     cmd.env_remove("EVA_API_BEARER_TOKEN");
     cmd.args(&argv)
-        .current_dir(ws_path)
         .env(eva_worklevel::STARTED_BY_EVA_ENV, "1")
         .stdin(if stdin_payload.is_some() {
             Stdio::piped()
@@ -1387,7 +1420,16 @@ fn invoke_cli_once(
         .spawn()
         .map_err(|e| format!("Could not start {}: {e}", engine.label()))?;
 
-    if let Some(payload) = stdin_payload {
+    let mut acp_stdin = None;
+    if let Some(session) = &acp {
+        let mut stdin = child.stdin.take().ok_or("OMP did not provide an input pipe.")?;
+        if let Err(reason) = session.start(&mut stdin) {
+            terminate_child(&mut child);
+            let _ = child.wait();
+            return Err(reason);
+        }
+        acp_stdin = Some(stdin);
+    } else if let Some(payload) = stdin_payload {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(payload.as_bytes());
             let _ = stdin.flush();
@@ -1426,6 +1468,39 @@ fn invoke_cli_once(
     });
 
     let mut parser = CliStreamParser::new(engine);
+    let mut feed = |parser: &mut CliStreamParser, line: &str| {
+        if let Some(session) = &mut acp {
+            let Some(stdin) = &mut acp_stdin else { return };
+            let Ok(mut frame) = serde_json::from_str::<Value>(line) else { return };
+            if let Some(b) = bridge {
+                if crate::model_connections::scrub(&mut frame, &b.base).is_err() { return; }
+            }
+            if let Err(reason) = session.feed(&frame, stdin, prompt, parser, progress, on_delta) {
+                parser.error = Some(reason);
+                parser.saw_terminal_event = true;
+            }
+            if parser.saw_terminal_event {
+                acp_stdin = None;
+            }
+        } else if let Some(b) = bridge {
+            let Ok(mut frame) = serde_json::from_str::<Value>(line) else { return };
+            if engine == CliAgentKind::Pi {
+                if parser.error.is_some() {
+                    return;
+                }
+                if !crate::model_connections::pi::matches_model(&frame, b.model()) {
+                    parser.error = Some("Pi did not confirm the selected model.".into());
+                    parser.saw_terminal_event = true;
+                    return;
+                }
+            }
+            if crate::model_connections::scrub(&mut frame, &b.base).is_ok() {
+                parser.feed_line(&frame.to_string(), progress, on_delta);
+            }
+        } else {
+            parser.feed_line(line, progress, on_delta);
+        }
+    };
     let started = Instant::now();
     let mut terminal_seen_at: Option<Instant> = None;
     let mut cancelled = false;
@@ -1450,7 +1525,7 @@ fn invoke_cli_once(
         }
         match line_rx.recv_timeout(Duration::from_millis(40)) {
             Ok(Some(line)) => {
-                parser.feed_line(&line, progress, on_delta);
+                feed(&mut parser, &line);
                 if parser.saw_terminal_event && terminal_seen_at.is_none() {
                     terminal_seen_at = Some(Instant::now());
                 }
@@ -1459,7 +1534,7 @@ fn invoke_cli_once(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(Some(_)) = child.try_wait() {
                     while let Ok(Some(line)) = line_rx.try_recv() {
-                        parser.feed_line(&line, progress, on_delta);
+                        feed(&mut parser, &line);
                     }
                     break;
                 }
@@ -1488,6 +1563,21 @@ fn invoke_cli_once(
         return Err(format!("{} timed out before finishing the reply.", engine.label()));
     }
 
+    if acp.is_some() && !parser.saw_terminal_event {
+        return Err("OMP ended before confirming the plugin session. Check OMP and the accounts shared in Plugins.".into());
+    }
+
+    if let Some(b) = bridge {
+        if let Some(reason) = b.reason() {
+            return Err(reason.into());
+        }
+        if !b.answered() || parser.error.is_some() || !status.is_some_and(|s| s.success())
+            || (engine == CliAgentKind::Pi && !parser.saw_terminal_event)
+        {
+            return Err(format!("{} could not confirm a reply from this model. Check the connection in Models.", engine.label()));
+        }
+        parser.model_used = b.model().into();
+    }
     if selected.is_some() && (parser.error.is_some() || !status.is_some_and(|s| s.success())) {
         return Err(format!("{} stopped on the selected account. Check it in Models. No other account was tried.", engine.label()));
     }
@@ -1518,7 +1608,7 @@ fn invoke_cli_once(
     })
 }
 
-/// Run one Eva chat turn through a connected vendor CLI (`omp`, `claude`, `codex`, `agy`),
+/// Run one Eva chat turn through a connected CLI (`pi`, `omp`, `claude`, `codex`, `agy`),
 /// persisting messages in SQLite and streaming text & tool progress over SSE.
 #[allow(clippy::too_many_arguments)]
 pub fn run_agent_cli_turn(
@@ -1539,7 +1629,16 @@ pub fn run_agent_cli_turn(
         return Err(STOPPED_ERR.to_string());
     }
 
+    if engine == CliAgentKind::Pi && (ctx.selected.is_some() || db.chat_bridge().is_none_or(|b| b.chat_bin.is_none())) {
+        return Err(crate::model_connections::pi::CHOOSE.into());
+    }
     let project = crate::projects::project_for_turn(db, thread_id)?;
+    if db.chat_bridge().is_some() && project.as_ref().is_some_and(|p| p.sandbox_enabled) {
+        if engine == CliAgentKind::Pi {
+            return Err("Pi Chat is unavailable for projects that require a sandbox. Choose another agent.".into());
+        }
+        return Err("This project requires a sandbox. Choose Agent default.".into());
+    }
     let data_dir = db.data_dir();
     let ws_path = match &project {
         Some(p) => p.folder.clone(),
@@ -1548,6 +1647,7 @@ pub fn run_agent_cli_turn(
 
     let bin_env = BinEnv::from_process();
     let bin = ctx.selected.as_ref().map(|s| s.bin().to_path_buf())
+        .or_else(|| db.chat_bridge().and_then(|b| b.chat_bin.clone()))
         .or_else(|| resolve_cli_bin(&bin_env, engine.binary_name())).ok_or_else(|| {
         format!(
             "{} (`{}`) is not installed on this server.",
@@ -1594,13 +1694,27 @@ pub fn run_agent_cli_turn(
         engine,
         &mode,
         &ws_path,
-        ctx.local_mcp_url.as_deref(),
+        ctx.local_mcp_url.as_deref().filter(|_| db.chat_bridge().is_none()),
         &recent_history,
         request,
     );
 
+    let prompt = match db.memory_for_chat(cfg, actor, thread_id) {
+        Some(block) => format!("{block}\n\n{prompt}"),
+        None => prompt,
+    };
+    let sharing = (matches!(engine, CliAgentKind::Omp | CliAgentKind::Pi) && ctx.selected.is_none() && mode != "plan"
+        && !project.as_ref().is_some_and(|p| p.sandbox_enabled)).then(|| {
+        use crate::policy::CapabilityLevel;
+        let cap = CapabilityLevel::from_str_lossy(&dot.capability);
+        omp_plugins::Access {
+            policy: cfg.plugins_for_agent(dot_id, cap),
+            read_only: matches!(cap, CapabilityLevel::ReadOnly | CapabilityLevel::DraftOnly)
+                || work_level == eva_worklevel::WorkLevel::Safe,
+        }
+    });
     let mut outcome = invoke_cli_once(
-        db, engine, ctx.selected.as_deref(), &bin, &ws_path, &mode, work_level, &prompt, progress, on_delta, cancel,
+        db, engine, ctx.selected.as_deref(), sharing.as_ref(), &bin, &ws_path, &mode, work_level, &prompt, progress, on_delta, cancel,
     )?;
 
     if outcome.cancelled {
@@ -1656,6 +1770,7 @@ pub fn run_agent_cli_turn(
                         db,
                         engine,
                         ctx.selected.as_deref(),
+                        sharing.as_ref(),
                         &bin,
                         &ws_path,
                         &mode,
@@ -1666,7 +1781,7 @@ pub fn run_agent_cli_turn(
                         cancel,
                     );
                     if let Err(e) = &follow_up {
-                        if ctx.selected.is_some() { return Err(e.clone()); }
+                        if ctx.selected.is_some() || db.chat_bridge().is_some() { return Err(e.clone()); }
                     }
                     if let Ok(next) = follow_up {
                         if !next.answer.trim().is_empty() {
@@ -1759,6 +1874,7 @@ mod tests {
         let fake_bin = PathBuf::from("/usr/bin/demo-cli");
         for engine in [
             CliAgentKind::Omp,
+            CliAgentKind::Pi,
             CliAgentKind::Claude,
             CliAgentKind::Codex,
             CliAgentKind::Agy,

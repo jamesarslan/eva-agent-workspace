@@ -18,6 +18,7 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["clock", "serde"] }
 eva-catalog = { path = "../eva-catalog" }
 eva-engines = { path = "../eva-engines" }
+eva-evals = { path = "../eva-evals" }
 eva-factory = { path = "../eva-factory" }
 eva-hardware = { path = "../eva-hardware" }
 eva-harness = { path = "../eva-harness" }
@@ -43,6 +44,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 toml = "0.8"
 ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
@@ -52,6 +54,9 @@ uuid = { version = "1.29", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [lints]
 workspace = true

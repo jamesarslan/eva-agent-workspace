@@ -36,6 +36,7 @@ pub(crate) fn prepare(
     _: &mut std::process::Command,
     _: &std::path::Path,
     _: &str,
+    _: &str,
     _: &std::path::Path,
     _: Option<&str>,
 ) -> Result<(), String> {
@@ -46,6 +47,7 @@ pub(crate) fn prepare(
 pub(crate) fn verify(
     _: &std::path::Path,
     _: &str,
+    _: &str,
     _: &std::path::Path,
     _: &str,
 ) -> Result<(), String> {
@@ -54,7 +56,9 @@ pub(crate) fn verify(
 
 #[cfg(unix)]
 mod unix {
-    use super::super::{omp::relay_segment, MODEL};
+    use super::super::omp::relay_segment;
+    #[cfg(test)]
+    use super::super::MODEL;
     use serde_json::{json, Value};
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Read};
@@ -73,9 +77,9 @@ mod unix {
         }
     }
 
-    fn settings(base: &str) -> Value {
+    fn settings(base: &str, model: &str) -> Value {
         json!({
-            "provider": "openai-chat", "model": MODEL, "api_base": base,
+            "provider": "openai-chat", "model": model, "api_base": base,
             "auth": "none", "api_key_env": null, "session_titles": "off", "next_question": false,
             "request_max_retries": 0, "stream_max_retries": 0, "retry_budget_s": 0,
             "unbounded_connection_retries": false
@@ -84,8 +88,8 @@ mod unix {
 
     // Only the known ACP session schema can be re-pinned. In particular no
     // gateway, request extras, project trust or provider overrides can ride along.
-    fn session_settings(base: &str, cwd: &Path) -> Value {
-        let mut cfg = settings(base);
+    fn session_settings(base: &str, model: &str, cwd: &Path) -> Value {
+        let mut cfg = settings(base, model);
         cfg.as_object_mut().unwrap().remove("session_titles");
         cfg["workdir"] = json!(cwd);
         cfg["max_turns"] = Value::Null;
@@ -133,12 +137,13 @@ mod unix {
 
     struct Profile<'a> {
         home: &'a Path,
+        model: &'a str,
         cwd: PathBuf,
         owner: u32,
     }
 
     impl<'a> Profile<'a> {
-        fn open(home: &'a Path, cwd: &Path, base: &str) -> io::Result<Self> {
+        fn open(home: &'a Path, cwd: &Path, base: &str, model: &'a str) -> io::Result<Self> {
             let workspace = home.parent().ok_or(io::ErrorKind::InvalidInput)?;
             let id = workspace
                 .file_name()
@@ -172,6 +177,7 @@ mod unix {
             )?;
             Ok(Self {
                 home,
+                model,
                 cwd,
                 owner: m.uid(),
             })
@@ -258,8 +264,8 @@ mod unix {
 
         fn check(&self, dir: &Path, base: &str) -> io::Result<()> {
             require(
-                self.read(&self.home.join("config.json"))? == settings(base)
-                    && self.read(&dir.join("config.json"))? == session_settings(base, &self.cwd),
+                self.read(&self.home.join("config.json"))? == settings(base, self.model)
+                    && self.read(&dir.join("config.json"))? == session_settings(base, self.model, &self.cwd),
             )
         }
 
@@ -278,15 +284,15 @@ mod unix {
                 self.check(&dir, old)?;
                 // No transcript or trust edit. A partial replacement fails the
                 // matching-config check on the next launch, before any input.
-                store(&dir.join("config.json"), &session_settings(base, &self.cwd))?;
-                store(&config, &settings(base))?;
+                store(&dir.join("config.json"), &session_settings(base, self.model, &self.cwd))?;
+                store(&config, &settings(base, self.model))?;
                 self.check(&dir, base)
             } else {
                 require(fs::read_dir(self.home)?.next().is_none())?;
                 fs::DirBuilder::new()
                     .mode(0o700)
                     .create(self.home.join("tmp"))?;
-                store(&config, &settings(base))
+                store(&config, &settings(base, self.model))
             }
         }
     }
@@ -295,6 +301,7 @@ mod unix {
         cmd: &mut Command,
         home: &Path,
         base: &str,
+        model: &str,
         cwd: &Path,
         resume: Option<&str>,
     ) -> Result<(), String> {
@@ -313,7 +320,7 @@ mod unix {
                     .into(),
             );
         }
-        let profile = Profile::open(home, cwd, base).map_err(|_| HOLD)?;
+        let profile = Profile::open(home, cwd, base, model).map_err(|_| HOLD)?;
         profile.pin(base, resume).map_err(|_| HOLD)?;
         // The local route never enters argv or the environment. Avoid inheriting
         // credentials, proxy settings, user Python packages and shell hooks.
@@ -337,8 +344,8 @@ mod unix {
         Ok(())
     }
 
-    pub(crate) fn verify(home: &Path, base: &str, cwd: &Path, sid: &str) -> Result<(), String> {
-        let profile = Profile::open(home, cwd, base).map_err(|_| HOLD)?;
+    pub(crate) fn verify(home: &Path, base: &str, model: &str, cwd: &Path, sid: &str) -> Result<(), String> {
+        let profile = Profile::open(home, cwd, base, model).map_err(|_| HOLD)?;
         profile
             .session(sid)
             .and_then(|dir| profile.check(&dir, base))
@@ -402,7 +409,7 @@ mod unix {
             }
             fn launch(&self, base: &str, sid: Option<&str>) -> Result<Command, String> {
                 let mut cmd = self.cmd();
-                prepare(&mut cmd, &self.home, base, &self.cwd, sid)?;
+                prepare(&mut cmd, &self.home, base, MODEL, &self.cwd, sid)?;
                 Ok(cmd)
             }
             fn session(&self) {
@@ -414,7 +421,7 @@ mod unix {
                 File::create(self.dir.join(".state/acp.lock")).unwrap();
                 store(
                     &self.dir.join("config.json"),
-                    &session_settings(&base('a'), &self.cwd),
+                    &session_settings(&base('a'), MODEL, &self.cwd),
                 )
                 .unwrap();
                 store(
@@ -449,13 +456,13 @@ mod unix {
                 .values()
                 .any(|v| v.to_string_lossy().contains(&base('a'))));
             x.session();
-            verify(&x.home, &base('a'), &x.cwd, SID).unwrap();
+            verify(&x.home, &base('a'), MODEL, &x.cwd, SID).unwrap();
             assert!(x.launch(&base('a'), Some(SID)).is_err());
             assert!(x.launch(&base('b'), None).is_err());
             let meta = fs::read(x.dir.join("session.json")).unwrap();
             x.launch(&base('b'), Some(SID)).unwrap();
-            assert!(verify(&x.home, &base('a'), &x.cwd, SID).is_err());
-            verify(&x.home, &base('b'), &x.cwd, SID).unwrap();
+            assert!(verify(&x.home, &base('a'), MODEL, &x.cwd, SID).is_err());
+            verify(&x.home, &base('b'), MODEL, &x.cwd, SID).unwrap();
             for dir in [&x.home, &x.dir] {
                 let file = dir.join("config.json");
                 assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
@@ -477,16 +484,17 @@ mod unix {
             let x = Demo::new();
             let mut other = x.cmd();
             other.arg("--model");
-            assert!(prepare(&mut other, &x.home, &base('a'), &x.cwd, None).is_err());
+            assert!(prepare(&mut other, &x.home, &base('a'), MODEL, &x.cwd, None).is_err());
             let mut lower = x.cmd();
             lower.env("EVA_WORK_LEVEL", "safe");
-            assert!(prepare(&mut lower, &x.home, &base('a'), &x.cwd, None).is_err());
+            assert!(prepare(&mut lower, &x.home, &base('a'), MODEL, &x.cwd, None).is_err());
             assert!(x.launch("http://127.0.0.1:8080/v1", None).is_err());
             assert!(x.launch(&base('a'), Some("../bad")).is_err());
             assert!(prepare(
                 x.cmd().current_dir(&x.root),
                 &x.home,
                 &base('a'),
+                MODEL,
                 &x.root,
                 None
             )
@@ -526,7 +534,7 @@ mod unix {
                 changed[key] = value;
                 store(&path, &changed).unwrap();
                 let before = fs::read(&path).unwrap();
-                assert!(verify(&x.home, &base('a'), &x.cwd, SID).is_err());
+                assert!(verify(&x.home, &base('a'), MODEL, &x.cwd, SID).is_err());
                 assert!(x.launch(&base('b'), Some(SID)).is_err());
                 assert_eq!(fs::read(&path).unwrap(), before);
                 assert_eq!(fs::read(&profile).unwrap(), expected);
@@ -559,7 +567,7 @@ mod unix {
             let moved = x.root.join("outside");
             fs::rename(&x.dir, &moved).unwrap();
             symlink(&moved, &x.dir).unwrap();
-            assert!(verify(&x.home, &base('a'), &x.cwd, SID).is_err());
+            assert!(verify(&x.home, &base('a'), MODEL, &x.cwd, SID).is_err());
             assert!(x.launch(&base('b'), Some(SID)).is_err());
         }
     }

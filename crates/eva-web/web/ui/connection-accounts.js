@@ -19,6 +19,71 @@ function button(text, click, className = "btn sm") {
   return el("button", { class: className, type: "button", text, on: { click } });
 }
 
+// The device chooser owns the file until an explicit Save. Never copy a key
+// into an input, a link, a status message or browser storage.
+export function openRouterKeyFile(secret, id) {
+  const local = ["127.0.0.1", "localhost", "[::1]", "::1"].includes(location.hostname);
+  const secure = location.protocol === "https:" || (local && location.protocol === "http:");
+  const chooser = el("input", {
+    id, type: "file", hidden: true, accept: ".txt", disabled: !secure,
+    attrs: { autocomplete: "off", "aria-label": "OpenRouter key file" },
+  });
+  const choose = button("Choose .txt key file", () => chooser.click());
+  const remove = button("Clear file", () => { clear(); choose.focus(); }, "btn sm quiet");
+  const status = el("span", { class: "hint", attrs: { role: "status" } });
+  const guidance = secure
+    ? "Choose one OpenRouter key in a .txt file up to 8 KiB. Saving sends only the key to Eva. Use a trusted device and server. HTTPS cannot protect a key on a compromised device or server."
+    : "Open Eva over HTTPS or on this computer’s localhost to import a key file.";
+  const selected = () => secure && chooser.files?.length === 1;
+  let busy = false;
+  function setBusy(value) {
+    busy = value;
+    choose.disabled = !secure || busy;
+    remove.disabled = busy;
+    secret.disabled = busy || selected();
+  }
+  function clear() {
+    chooser.value = "";
+    remove.hidden = true;
+    status.textContent = "";
+    setBusy(busy);
+  }
+  const eligible = (file) => file && /\.txt$/i.test(file.name)
+    && file.size > 0 && file.size <= 8192;
+  chooser.addEventListener("change", () => {
+    if (!selected() || !eligible(chooser.files[0])) {
+      clear();
+      status.textContent = "Choose one nonempty .txt file up to 8 KiB.";
+      return;
+    }
+    secret.value = "";
+    remove.hidden = false;
+    status.textContent = "File selected. Eva will read it when you save.";
+    setBusy(busy);
+  });
+  async function take() {
+    const file = selected() && chooser.files[0];
+    clear();
+    if (!eligible(file)) return "";
+    let value;
+    try {
+      value = (await file.text()).trim();
+    } catch {
+      return "";
+    }
+    // Same prefix and character set as Eva's OpenRouter paste guard.
+    if (!/^sk-or-v1-[A-Za-z0-9_-]{8,1015}$/.test(value) || value.includes("sk-or-v1-", 1)) return "";
+    return value;
+  }
+  clear();
+  const control = el("div", { class: "field" },
+    el("div", { class: "actions" }, chooser, choose, remove),
+    status, el("small", { class: "hint", text: guidance }));
+  return { control, selected, clear, take, setBusy };
+}
+
+export const invalidKeyFile = "Choose a .txt file containing one OpenRouter API key on its own.";
+
 // Never echo request or server error text from a credential operation.
 function accountProblem(err) {
   if (err?.code === "storage_unavailable") return "Eva could not access account storage. Check the system vault and try again.";
@@ -52,6 +117,19 @@ export function connectionAccounts() {
   return card.el;
 }
 
+export function addOpenRouterAccount(label) {
+  const scope = visit;
+  // Opening a blank form needs no model data. A background refresh can keep
+  // the existing rows inert without blocking this separate dialog.
+  if (!scope || scope.dismiss || !scope.card.el.isConnected || scope.card.el.hidden || scope.add.hidden) return false;
+  editAccount(scope, null, false, label);
+  return true;
+}
+
+export function refreshConnectionAccounts() {
+  if (visit) return refresh(visit);
+}
+
 async function refresh(scope, message = "", problem = false, focusId = "") {
   if (visit !== scope) return;
   const { card, add } = scope;
@@ -68,12 +146,12 @@ async function refresh(scope, message = "", problem = false, focusId = "") {
     add.hidden = false;
     card.body.replaceChildren(el("p", {
       class: "model-account-intro",
-      text: "Use OpenRouter Free in Work or start with a Chat draft. External providers receive prompts and tool results. The model can vary. Agent subscriptions stay separate.",
+      text: "Add account connects OpenRouter Free. To select a model or another provider, choose Add account or provider above. External providers receive prompts and tool results. Agent subscriptions stay separate.",
     }));
     if (accounts.length) {
       card.body.append(el("p", {
         class: "hint",
-        text: "Saved means configured. Choose Check to verify the API key.",
+        text: "Saved means configured. Check verifies an OpenRouter key or checks the saved settings for another server.",
       }));
     }
     if (message) {
@@ -92,8 +170,8 @@ async function refresh(scope, message = "", problem = false, focusId = "") {
         );
       }
       const ready = account.ready === true;
-      const details = [account.billing, account.model, !ready && account.detail,
-        !account.managed && "Manage this connection in the CLI."].filter(Boolean);
+      const details = [account.billing, !account.shared && account.model, !ready && account.detail,
+        !account.managed && !account.shared && "Manage this connection in the CLI."].filter(Boolean);
       rows.append(el("div", { class: "row model-account-row", attrs: { role: "group", "aria-label": account.label } },
         mark(ready ? "ok" : "warn"),
         el("div", { class: "row-main" },
@@ -139,7 +217,11 @@ async function check(scope, account) {
       problem = accountProblem(err);
     }
   }
-  const message = ok ? "OpenRouter accepted this API key." : account.managed
+  const message = ok ? account.keyless
+    ? "A local server is configured without a key. Send a message to test it."
+    : account.provider === "OpenAI-compatible"
+    ? "The saved key is available. The model server is checked when you send a message."
+    : "OpenRouter accepted this API key." : account.managed || account.shared
     ? "Check failed. Reconnect this account or try again."
     : "Check failed. Review this connection in the CLI.";
   await refresh(scope, account.label + " · " + (problem || message), !ok, account.id);
@@ -158,14 +240,14 @@ function providerLink(value) {
   return url.href;
 }
 
-function editAccount(scope, account = null, removing = false) {
+function editAccount(scope, account = null, removing = false, initialLabel = "") {
   if (visit !== scope || scope.dismiss) return;
   const title = removing ? "Remove account" : account ? "Reconnect account" : "Add account";
   const dialog = el("dialog", { class: "dialog model-account-dialog", attrs: { "aria-labelledby": "model-account-title" } });
   const body = el("div", { class: "dialog-body" });
   const label = el("input", {
     id: "model-account-label", type: "text", required: true, placeholder: "e.g. Studio",
-    autocomplete: "off", maxLength: 48, value: account?.label || "",
+    autocomplete: "off", maxLength: 48, value: account?.label || initialLabel,
   });
   const secret = el("input", {
     id: "model-account-credential", type: "password", required: true,
@@ -176,6 +258,7 @@ function editAccount(scope, account = null, removing = false) {
   const cancel = button("Cancel", dismiss);
   const submit = el("button", { class: "btn primary sm", type: "submit" });
   const signIn = button("Sign in with OpenRouter", startSignIn);
+  const keyFile = openRouterKeyFile(secret, "model-account-key-file");
   let pending = "";
   let timer;
   let busy = false;
@@ -191,6 +274,7 @@ function editAccount(scope, account = null, removing = false) {
   function dismiss() {
     if (!active) return;
     active = false;
+    keyFile.clear();
     secret.value = "";
     discardCode();
     scope.dismiss = null;
@@ -201,7 +285,8 @@ function editAccount(scope, account = null, removing = false) {
 
   function setBusy(value) {
     busy = value;
-    signIn.disabled = submit.disabled = label.disabled = secret.disabled = busy;
+    signIn.disabled = submit.disabled = label.disabled = busy;
+    keyFile.setBusy(busy);
     form.setAttribute("aria-busy", String(busy));
   }
 
@@ -209,6 +294,7 @@ function editAccount(scope, account = null, removing = false) {
     status.textContent = "";
     secret.value = "";
     cancel.textContent = "Cancel";
+    keyFile.clear();
     setBusy(false);
     form.replaceChildren();
     if (removing) {
@@ -236,6 +322,7 @@ function editAccount(scope, account = null, removing = false) {
       form.append(el("label", {},
         el("span", { class: "field-label", text: url ? "Authorization code" : "Or paste an OpenRouter API key" }),
         secret));
+      if (!url) form.append(keyFile.control);
       submit.textContent = url ? "Complete sign-in" : account ? "Reconnect" : "Add account";
     }
     form.append(status, el("div", { class: "model-account-actions" }, cancel, submit));
@@ -245,6 +332,7 @@ function editAccount(scope, account = null, removing = false) {
     if (busy || pending || !active) return;
     secret.value = "";
     if (!account && !label.reportValidity()) return;
+    keyFile.clear();
     setBusy(true);
     status.textContent = "";
     try {
@@ -278,7 +366,7 @@ function editAccount(scope, account = null, removing = false) {
     const id = pending;
     pending = "";
     clearTimeout(timer);
-    const value = secret.value.trim();
+    let value = secret.value.trim();
     secret.value = "";
     if (id && (!value || value.length > 2048 || /[:?#&\s]/.test(value))) {
       pending = id;
@@ -288,6 +376,15 @@ function editAccount(scope, account = null, removing = false) {
       return;
     }
     setBusy(true);
+    if (!id && !removing && keyFile.selected()) {
+      value = await keyFile.take();
+      if (!active || !dialog.isConnected) return;
+      if (!value) {
+        setBusy(false);
+        status.textContent = invalidKeyFile;
+        return;
+      }
+    }
     // The request may already have reached the server. Closing the dialog
     // here cannot undo a write.
     cancel.textContent = "Close";

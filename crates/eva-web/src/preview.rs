@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use crate::{asset, CSP};
 
 mod build;
+mod model_connections;
 mod projects;
 mod templates;
 mod work;
@@ -1158,7 +1159,20 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         return Ok(());
     }
     let work_level = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).work_level.clone();
-    if work::handle(&mut stream, method, path, query, &req_body, &ctx.work, &ctx.projects, &work_level)? {
+    if path == "/api/local/offline-checks" && method == "POST" {
+        return write_json(&mut stream, "200 OK", &json!({
+            "offline": true, "preview": true, "elapsed_ms": 42,
+            "checks": [
+                {"id":"edit_timeout","passed":true}, {"id":"deferred_write","passed":true},
+                {"id":"folder_memory","passed":true}
+            ]
+        }), false);
+    }
+    if path == "/api/preview/shared-model" && method == "POST" {
+        let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        return write_json(&mut stream, "200 OK", &model_connections::seed(&mut st), false);
+    }
+    if work::handle(&mut stream, method, path, query, &req_body, &ctx.work, &ctx.projects, &work_level, &ctx.state)? {
         return Ok(());
     }
     if build::handle(&mut stream, method, path, query, &req_body, &ctx.build)? {
@@ -1213,6 +1227,9 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         features.push("freehand_connection_switch");
         features.push("freehand_callback_relay");
         features.push("proofs");
+        features.push("model_connections");
+        features.push("offline_checks");
+        features.push("plugin_sharing_batch");
         return write_json(
             &mut stream,
             "200 OK",
@@ -1676,7 +1693,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                         false,
                     );
                 }
-                ("POST", "chat") => {
+                ("POST", "chat" | "chat/routed") => {
                     let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
                     let user_text = input["message"].as_str().unwrap_or("").trim().to_string();
                     if user_text.is_empty() {
@@ -1689,7 +1706,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     }
                     let thread_id = input["thread_id"].as_str().unwrap_or("th-main").to_string();
                     let separate_notices = input["notices"].as_str() == Some("separate");
-                    let saved = record_canned_turn(ctx, dot_id, &thread_id, &user_text, separate_notices);
+                    let saved = record_canned_turn(ctx, dot_id, &thread_id, &user_text, separate_notices, &input);
                     return write_json(
                         &mut stream,
                         "200 OK",
@@ -1697,7 +1714,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                         false,
                     );
                 }
-                ("POST", "chat/stream") => {
+                ("POST", "chat/stream" | "chat/routed/stream") => {
                     let input: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
                     let user_text = input["message"].as_str().unwrap_or("").trim().to_string();
                     if user_text.is_empty() {
@@ -1710,7 +1727,6 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     }
                     let thread_id = input["thread_id"].as_str().unwrap_or("th-main").to_string();
                     let separate_notices = input["notices"].as_str() == Some("separate");
-                    let chat_mode = input["chat_mode"].as_str().unwrap_or("chat").to_string();
                     return stream_canned_chat(
                         &mut stream,
                         ctx,
@@ -1718,7 +1734,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                         &thread_id,
                         &user_text,
                         separate_notices,
-                        &chat_mode,
+                        &input,
                     );
                 }
                 ("POST", "stop") => {
@@ -2776,12 +2792,12 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             let clean = eng.trim().to_ascii_lowercase();
             if !matches!(
                 clean.as_str(),
-                "harness" | "freehand" | "omp" | "claude" | "codex" | "agy" | "classic"
+                "harness" | "freehand" | "omp" | "pi" | "claude" | "codex" | "agy" | "classic"
             ) {
                 return write_json(
                     &mut stream,
                     "422 Unprocessable Entity",
-                    &json!({ "error": "Choose harness, freehand, omp, claude, codex, agy, or classic.", "code": "invalid_chat_engine" }),
+                    &json!({ "error": "Choose harness, freehand, omp, pi, claude, codex, agy, or classic.", "code": "invalid_chat_engine" }),
                     false,
                 );
             }
@@ -2910,14 +2926,15 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 st.models.off.retain(|m| m != &id);
                 st.models.stored = true;
                 st.models.changed_at = Some("2026-12-03T16:41:00Z".to_string());
-                if parsed["clear_vendor_preferred"].as_bool().unwrap_or(false) {
+                if parsed["clear_vendor_preferred"].as_bool().unwrap_or(true) {
                     st.model_router_preferred_vendor = None;
+                    model_connections::clear_defaults(&mut st, None);
                 }
                 return write_json(&mut stream, "200 OK", &json!({ "ok": true, "kind": "lane", "id": id }), false);
             }
             "vendor_profile" => {
                 st.model_router_preferred_vendor = Some(id.clone());
-                st.default_shared_provider = None;
+                model_connections::clear_defaults(&mut st, None);
                 return write_json(&mut stream, "200 OK", &json!({ "ok": true, "kind": "vendor_profile", "id": id }), false);
             }
             "shared_provider" => {
@@ -2929,8 +2946,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                         false,
                     );
                 }
-                st.default_shared_provider = Some(id.clone());
-                st.model_router_preferred_vendor = None;
+                model_connections::choose(&mut st, &id, true);
                 return write_json(&mut stream, "200 OK", &json!({ "ok": true, "kind": "shared_provider", "id": id }), false);
             }
             other => {
@@ -2953,7 +2969,16 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         let effort = parsed["reasoning_effort"].as_str().unwrap_or("").trim().to_ascii_lowercase();
         let set_default = parsed["set_default"].as_bool().unwrap_or(true);
         let apply_all = parsed["apply_to_all_agents"].as_bool().unwrap_or(true);
-        if label.is_empty() || model.is_empty() || api_key.is_empty() {
+        let keyless = parsed["keyless"].as_bool().unwrap_or(false);
+        let local = parsed["base_url"].as_str().and_then(|base| base.split_once("://"))
+            .is_some_and(|(scheme, rest)| {
+                let authority = rest.split('/').next().unwrap_or_default();
+                let host = authority.rsplit_once(':').filter(|(_, port)| port.parse::<u16>().is_ok())
+                    .map_or(authority, |(host, _)| host);
+                matches!(scheme, "http" | "https") && matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+            });
+        if label.is_empty() || model.is_empty() || keyless != api_key.is_empty()
+            || (keyless && (provider != "openai_compat" || !local)) {
             return write_json(
                 &mut stream,
                 "400 Bad Request",
@@ -2985,25 +3010,15 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             "base_url": if provider == "openrouter" { "https://openrouter.ai/api/v1" } else { parsed["base_url"].as_str().unwrap_or("") },
             "model": model,
             "reasoning_effort": effort,
+            "preset_id": preset_id,
+            "keyless": keyless,
             "enabled": true,
         });
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.shared_providers.retain(|p| p["id"].as_str() != Some(id.as_str()));
         st.shared_providers.insert(0, rec);
         if set_default {
-            st.default_shared_provider = Some(id.clone());
-            st.model_router_preferred_vendor = None;
-        }
-        if apply_all {
-            let entry = st
-                .harness_defaults
-                .entry("local".to_string())
-                .or_insert_with(|| json!({}));
-            if let Some(obj) = entry.as_object_mut() {
-                for h in ["eva", "omp", "freehand", "codex", "claude", "agy", "pi"] {
-                    obj.insert(h.to_string(), json!({ "default_model": preset_id, "default_preset": preset_id }));
-                }
-            }
+            model_connections::choose(&mut st, &id, apply_all);
         }
         return write_json(
             &mut stream,
@@ -3016,9 +3031,11 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 "model": model,
                 "reasoning_effort": effort,
                 "preset_id": preset_id,
-                "has_key": true,
+                "has_key": !keyless,
+                "keyless": keyless,
                 "set_default": set_default,
-                "applied_to_all_agents": apply_all
+                "applied_to_all_agents": false,
+                "applied_to_harnesses": if apply_all && set_default { json!(["eva","omp","freehand"]) } else { json!([]) }
             }),
             false,
         );
@@ -3038,9 +3055,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     false,
                 );
             }
-            if st.default_shared_provider.as_deref() == Some(id.as_str()) {
-                st.default_shared_provider = None;
-            }
+            model_connections::clear_defaults(&mut st, Some(&id));
             return write_json(&mut stream, "200 OK", &json!({ "ok": true, "deleted": id }), false);
         }
     }
@@ -3114,18 +3129,12 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         if harness.is_empty() {
             return write_json(&mut stream, "400 Bad Request", &json!({ "error": "Harness is required." }), false);
         }
-        let key = format!("{machine}:{harness}");
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.harness_defaults.insert(
-            key,
-            json!({
-                "machine": machine,
-                "harness": harness,
-                "default_model": parsed["default_model"].as_str().unwrap_or("").trim(),
-                "default_preset": parsed["default_preset"].as_str().unwrap_or("").trim(),
-                "default_account": parsed["default_account"].as_str().unwrap_or("").trim(),
-            }),
-        );
+        st.harness_defaults.entry(machine).or_insert_with(|| json!({}))[&harness] = json!({
+            "default_model": parsed["default_model"].as_str().unwrap_or("").trim(),
+            "default_preset": parsed["default_preset"].as_str().unwrap_or("").trim(),
+            "default_account_id": parsed["default_account_id"].as_str().unwrap_or("").trim(),
+        });
         return write_json(&mut stream, "200 OK", &json!({ "ok": true, "defaults": st.harness_defaults }), false);
     }
 
@@ -3260,7 +3269,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
 
     if path == "/api/local/memory/scopes/bind" && method == "POST" {
         let parsed: Value = serde_json::from_slice(&req_body).unwrap_or_else(|_| json!({}));
-        let folder = parsed["folder"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let folder = parsed["path"].as_str().or_else(|| parsed["folder"].as_str()).map(str::trim).filter(|s| !s.is_empty());
         let label = parsed["label"].as_str().map(str::trim).filter(|s| !s.is_empty());
         let enabled = parsed["enabled"].as_bool().unwrap_or(false);
         let auto_practices = parsed["auto_practices"].as_bool().unwrap_or(false);
@@ -3772,8 +3781,10 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 if let Some(projects) = input.get("enabled_projects").and_then(Value::as_array) {
                     acc["enabled_projects"] = Value::Array(projects.clone());
                 }
-                if let Some(allowed) = input.get("allowed_tools").and_then(Value::as_array) {
-                    acc["allowed_tools"] = Value::Array(allowed.clone());
+                for field in ["allowed_tools", "omp_chat_tools", "pi_chat_tools"] {
+                    if let Some(allowed) = input.get(field).and_then(Value::as_array) {
+                        acc[field] = Value::Array(allowed.clone());
+                    }
                 }
                 let updated_secret = input
                     .get("secrets")
@@ -3805,6 +3816,30 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
 
     // --- Plugin tools (GET/POST /api/local/plugins/{account}/tools) ---
     if let Some(rest) = path.strip_prefix("/api/local/plugins/") {
+        if let Some(id) = rest.strip_suffix("/sharing").filter(|_| method == "POST") {
+            let input: Value = serde_json::from_slice(&req_body).unwrap_or_default();
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(acc) = st.plugin_accounts.iter_mut().find(|a| a["id"] == id && a["service"] == "github") else {
+                return write_json(&mut stream, "404 Not Found", &json!({"error":"Unknown preview account."}), false);
+            };
+            let current = preview_public_account_json(acc);
+            let fields = ["allowed_tools", "omp_chat_tools", "pi_chat_tools"];
+            for field in fields {
+                let mut old: Vec<String> = serde_json::from_value(current[field].clone()).unwrap_or_default();
+                old.sort();
+                if input["expected"][field] != json!(old) || !input["next"][field].is_array() {
+                    return write_json(&mut stream, "409 Conflict", &json!({"error":"Review tools again."}), false);
+                }
+            }
+            let allowed: Vec<String> = serde_json::from_value(input["next"]["allowed_tools"].clone()).unwrap_or_default();
+            for field in fields {
+                acc[field] = input["next"][field].clone();
+            }
+            let out = preview_public_account_json(acc);
+            st.plugin_tools_allowed.insert(id.to_string(), allowed.clone());
+            st.plugin_tools_allowed.insert("github".to_string(), allowed);
+            return write_json(&mut stream, "200 OK", &json!({"ok":true,"account":out}), false);
+        }
         if let Some(raw_account) = rest.strip_suffix("/tools") {
             if !raw_account.is_empty() && !raw_account.contains('/') {
                 let account = percent_decode(raw_account);
@@ -3869,6 +3904,15 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                             &json!({ "error": "Tool settings are not available for this plugin." }),
                             false,
                         );
+                    }
+                    if let Some(pos) = find_preview_plugin_account_idx(&st.plugin_accounts, &account) {
+                        let acc = &mut st.plugin_accounts[pos];
+                        acc["allowed_tools"] = json!(allowed);
+                        for field in ["omp_chat_tools", "pi_chat_tools"] {
+                            if let Some(grants) = acc[field].as_array_mut() {
+                                grants.retain(|v| allowed.iter().any(|name| v == name));
+                            }
+                        }
                     }
                     st.plugin_tools_allowed.insert(account.clone(), allowed.clone());
                     st.plugin_tools_allowed.insert("github".to_string(), allowed.clone());
@@ -4196,14 +4240,6 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c.to_ascii_lowercase() } else { '-' })
             .collect();
-        let lower_purpose = purpose.to_ascii_lowercase();
-        let suggested_level = if lower_purpose.contains("autonomous") {
-            "assisted"
-        } else if lower_purpose.contains("branch") || lower_purpose.contains("feature") {
-            "assisted"
-        } else {
-            "guarded"
-        };
         return write_json(
             &mut stream,
             "200 OK",
@@ -4212,17 +4248,17 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 "purpose": purpose,
                 "planner_model": planner_model,
                 "suggested_name": suggested_name,
-                "suggested_checks": ["cargo test --locked"],
+                "planning_method": "folder_inspection",
+                "model_called": false,
+                "suggested_checks": ["cargo test"],
+                "check_evidence": ["Cargo.toml"],
+                "optional_checks": [],
                 "suggested_rules_file": "AGENTS.md",
-                "suggested_level": suggested_level,
+                "suggested_level": "guarded",
                 "suggested_worker": "auto",
                 "suggested_protected_paths": ["tests/**", "Cargo.lock"],
-                "context_summary": format!("Detected workspace context in {folder} with Cargo test suite and AGENTS.md."),
-                "rationale": if purpose.is_empty() {
-                    "Configured guarded validation and protected test/lockfile invariants.".to_string()
-                } else {
-                    format!("Aligned factory checks and safety level with purpose: {purpose}")
-                }
+                "context_summary": "18 files · Rust · cargo · AGENTS.md · Branch main",
+                "rationale": ["Runs the standard verification commands for cargo."]
             }),
             false,
         );
@@ -4881,6 +4917,7 @@ fn record_canned_turn(
     thread_id: &str,
     user_text: &str,
     separate_notices: bool,
+    input: &Value,
 ) -> Value {
     let reply_text = canned_reply_markdown(user_text);
     let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -4895,6 +4932,8 @@ fn record_canned_turn(
         "thread_id": thread_id,
         "sender": "user",
         "model_used": "",
+        "route_engine":input["chat_engine"],
+        "route_profile":input["route"]["profile_id"].as_str().filter(|id| *id != "default"),
         "content": user_text,
         "created_at": "2026-12-03T16:40:01Z"
     }));
@@ -4928,7 +4967,11 @@ fn record_canned_turn(
         "tools_used_omitted": 2,
         "created_at": "2026-12-03T16:40:03Z"
     });
-    if separate_notices {
+    let selected = input["route"]["profile_id"].as_str().and_then(|id| id.strip_prefix("shared:"))
+        .and_then(|id| st.shared_providers.iter().find(|row| row["id"] == id));
+    if let Some(row) = selected {
+        saved["model_used"] = row["model"].clone();
+    } else if separate_notices {
         if let Some(obj) = saved.as_object_mut() {
             obj.insert(
                 "notices".into(),
@@ -4967,8 +5010,9 @@ fn stream_canned_chat(
     thread_id: &str,
     user_text: &str,
     separate_notices: bool,
-    chat_mode: &str,
+    input: &Value,
 ) -> io::Result<()> {
+    let chat_mode = input["chat_mode"].as_str().unwrap_or("chat");
     let header = format!(
         "HTTP/1.1 200 OK\r\n\
          Content-Type: text/event-stream; charset=utf-8\r\n\
@@ -5225,7 +5269,7 @@ fn stream_canned_chat(
         }
     }
 
-    let saved = record_canned_turn(ctx, dot_id, thread_id, user_text, separate_notices);
+    let saved = record_canned_turn(ctx, dot_id, thread_id, user_text, separate_notices, input);
     let full_text = saved["content"].as_str().unwrap_or("");
     let chunks: Vec<&str> = full_text.split("\n\n").collect();
     for (idx, part) in chunks.iter().enumerate() {
@@ -5890,6 +5934,7 @@ fn preview_harness_settings_json(st: &PreviewState, scenario: PreviewScenario) -
     let vertex_configured = st.freehand_provider == "vertex";
     let freehand_ready = st.freehand_provider == "openai-chat" || vertex_configured;
     let agy_available = st.route_agy_installed;
+    let pi_available = !st.shared_providers.is_empty();
     let fh_detail = if vertex_configured {
         "Google Vertex AI (gcloud ADC) · google/gemini-4-neon"
     } else {
@@ -5986,10 +6031,10 @@ fn preview_harness_settings_json(st: &PreviewState, scenario: PreviewScenario) -
                 "id": "pi",
                 "label": "Pi CLI",
                 "kind": "cli",
-                "available": false,
-                "ready": false,
-                "detail": "Not installed on this server",
-                "supports_chat": false,
+                "available": pi_available,
+                "ready": pi_available,
+                "detail": if pi_available { "API account in Chat" } else { "Not installed on this server" },
+                "supports_chat": pi_available,
                 "supports_runs": true,
                 "supports_plan": true,
                 "login_preset": null,
@@ -6089,6 +6134,8 @@ fn preview_public_account_json(acc: &Value) -> Value {
         "key_state": acc["key_state"],
         "read_only": acc["read_only"],
         "allowed_tools": acc["allowed_tools"],
+        "omp_chat_tools": acc.get("omp_chat_tools").cloned().unwrap_or(json!([])),
+        "pi_chat_tools": acc.get("pi_chat_tools").cloned().unwrap_or(json!([])),
         "fields": acc["fields"],
         "enabled_harnesses": acc["enabled_harnesses"],
         "enabled_projects": acc["enabled_projects"]
@@ -8074,15 +8121,15 @@ fn local_look_json(folder: &str) -> Value {
         "git": {
             "is_repo": true,
             "branch": "main",
-            "dirty": false,
-            "remote_host": "example.com"
+            "clean": true,
+            "remote_hosts": ["example.com"]
         },
         "risks": [],
         "limits": [],
         "proposed_check": {
-            "commands": [
-                { "command": "cargo test", "source": "Cargo.toml", "certainty": "guessed" }
-            ]
+            "commands": ["cargo test"],
+            "reason": "Runs the standard verification commands for cargo.",
+            "evidence": ["Cargo.toml"]
         }
     })
 }
@@ -8517,13 +8564,15 @@ fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: Pre
             "provider": if provider == "openrouter" { "OpenRouter" } else { "OpenAI-compatible" },
             "model": preset_id,
             "preset_id": preset_id,
-            "detail": "Shared across all coding agents.",
+            "detail": "Eva Native and OMP in Chat and Work. FreeHand in Work where supported.",
+            "connection_id":format!("shared:{id}"),"raw_model":model,"reasoning_effort":effort,
+            "can_set_default":true,
             "ready": true,
             "reachable": true,
             "available": true,
             "active": is_def,
             "is_default": is_def,
-            "compatible_harnesses": ["eva", "omp", "freehand", "codex", "claude", "agy", "pi"],
+            "compatible_harnesses": ["eva", "omp", "freehand"],
         }));
     }
     for l in &lane_list {
@@ -8543,7 +8592,7 @@ fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: Pre
             "reachable": l["reachable"],
             "available": l["enabled"].as_bool().unwrap_or(false) && l["reachable"].as_bool().unwrap_or(false),
             "active": is_def,
-            "compatible_harnesses": ["eva", "omp", "freehand", "codex", "claude", "agy", "pi"],
+            "compatible_harnesses": ["eva"],
         }));
     }
     routes.push(json!({

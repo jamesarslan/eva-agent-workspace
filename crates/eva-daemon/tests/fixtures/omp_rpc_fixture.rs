@@ -14,7 +14,7 @@ fn field<'a>(line: &'a str, name: &str) -> &'a str {
     value.split_once('"').unwrap().0
 }
 
-fn complete(base: &str, messages: &str) {
+fn complete(base: &str, model: &str, messages: &str) {
     let (port, path) = base
         .strip_prefix("http://127.0.0.1:")
         .unwrap()
@@ -25,7 +25,7 @@ fn complete(base: &str, messages: &str) {
     let mut socket = TcpStream::connect_timeout(&addr, timeout).unwrap();
     socket.set_read_timeout(Some(timeout)).unwrap();
     socket.set_write_timeout(Some(timeout)).unwrap();
-    let body = format!(r#"{{"model":"openrouter/free","stream":true,"messages":[{messages}]}}"#);
+    let body = format!(r#"{{"model":"{model}","stream":true,"messages":[{messages}]}}"#);
     write!(
         socket,
         "POST /{path}/chat/completions HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
@@ -44,21 +44,93 @@ fn complete(base: &str, messages: &str) {
 fn main() {
     let args: Vec<_> = env::args().collect();
     let option = |name| args.windows(2).find(|a| a[0] == name).unwrap()[1].as_str();
-    assert_eq!(option("--mode"), "rpc-ui");
-    assert_eq!(option("--approval-mode"), "always-ask");
-    assert_eq!(option("--model"), "eva-connection/openrouter/free");
+    let pi = args.iter().any(|a| a == "--provider");
+    let model_id = if pi {
+        assert_eq!(option("--provider"), "eva-connection");
+        option("--model")
+    } else {
+        option("--model").strip_prefix("eva-connection/").unwrap()
+    };
+    assert!(matches!(
+        model_id,
+        "openrouter/free" | "deepseek/deepseek-v4.1-flash-1214" | "demo/local"
+    ));
+    assert!(env::var_os("OPENROUTER_API_KEY").is_none());
+    assert!(env::var_os("OPENAI_API_KEY").is_none());
     assert!(args.iter().any(|a| a == "--offline"));
 
     let root = env::current_exe().unwrap().canonicalize().unwrap();
     let root = root.parent().unwrap();
     let home = PathBuf::from(env::var_os("HOME").unwrap());
-    let sessions = Path::new(option("--session-dir"));
-    assert!(home.starts_with(root) && sessions.starts_with(root));
-    assert_eq!(home.parent(), sessions.parent());
+    assert!(home.starts_with(root));
     assert_eq!(
         env::var_os("USERPROFILE").as_deref(),
         Some(home.as_os_str())
     );
+    if pi {
+        for flag in [
+            "--no-tools",
+            "--no-mcp",
+            "--no-context-files",
+            "--no-extensions",
+            "--no-session",
+            "--no-skills",
+            "--no-approve",
+            "--no-prompt-templates",
+            "--no-themes",
+        ] {
+            assert!(args.iter().any(|s| s == flag), "{flag}");
+        }
+        assert!(!args
+            .iter()
+            .any(|a| a.contains("ChatQuestion") || a.contains("127.0.0.1")));
+        assert!(env::var_os("EVA_HOME").is_none());
+        assert_eq!(env::var("PI_OFFLINE").unwrap(), "1");
+        assert_eq!(env::current_dir().unwrap(), home.join("workspace"));
+        let agent = home.join("agent");
+        assert_eq!(Path::new(option("--agent-dir")), agent);
+        assert_eq!(
+            env::var_os("PI_CODING_AGENT_DIR").as_deref(),
+            Some(agent.as_os_str())
+        );
+        let models = fs::read_to_string(agent.join("models.json")).unwrap();
+        assert_eq!(field(&models, "id"), model_id);
+        assert_eq!(field(&models, "apiKey"), "local-placeholder");
+        let mut input = String::new();
+        io::stdin().read_to_string(&mut input).unwrap();
+        assert!(input.contains("ChatQuestion"));
+        assert!(!input.contains("Eva MCP endpoint") && !input.contains("Workspace: "));
+        let model = if input.contains("MismatchQuestion") {
+            "wrong-model"
+        } else {
+            model_id
+        };
+        if !input.contains("PretendQuestion") {
+            let text = input
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .replace('\t', "\\t");
+            complete(
+                field(&models, "baseUrl"),
+                model,
+                &format!(r#"{{"role":"user","content":"{text}"}}"#),
+            );
+        }
+        let model = if input.contains("SwitchedQuestion") {
+            "wrong-model"
+        } else {
+            model
+        };
+        println!(
+            r#"{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"Sample answer"}}}}"#
+        );
+        println!(
+            r#"{{"type":"agent_end","messages":[{{"role":"assistant","model":"{model}","provider":"eva-connection"}}]}}"#
+        );
+        return;
+    }
     let profile = home.join(".omp/agent");
     assert_eq!(
         env::var_os("PI_CODING_AGENT_DIR").as_deref(),
@@ -69,10 +141,34 @@ fn main() {
         .lines()
         .find_map(|s| s.trim().strip_prefix("baseUrl: "))
         .unwrap();
+    assert!(models.contains(&format!("id: '{model_id}'")));
     let config = fs::read_to_string(profile.join("config.yml")).unwrap();
+    if option("--mode") == "json" {
+        assert!(args.iter().any(|s| s == "--no-tools"));
+        assert!(args.iter().any(|s| s == "--no-session"));
+        let mut input = String::new();
+        io::stdin().read_to_string(&mut input).unwrap();
+        assert!(input.contains("ChatQuestion"));
+        complete(
+            base,
+            model_id,
+            r#"{"role":"user","content":"ChatQuestion"}"#,
+        );
+        println!(r#"{{"type":"text_delta","delta":"Sample answer"}}"#);
+        println!(r#"{{"type":"agent_end"}}"#);
+        return;
+    }
+    assert_eq!(option("--mode"), "rpc-ui");
+    assert_eq!(option("--approval-mode"), "always-ask");
+    let sessions = Path::new(option("--session-dir"));
+    assert!(sessions.starts_with(root));
+    assert_eq!(home.parent(), sessions.parent());
     let roles = config
         .lines()
-        .filter_map(|s| s.trim().strip_suffix(": eva-connection/openrouter/free"))
+        .filter_map(|s| {
+            s.trim()
+                .strip_suffix(&format!(": eva-connection/{model_id}"))
+        })
         .map(|r| format!(r#"{{"role":"{r}"}}"#))
         .collect::<Vec<_>>()
         .join(",");
@@ -89,7 +185,7 @@ fn main() {
         Vec::new()
     };
     let model = format!(
-        r#"{{"provider":"eva-connection","id":"openrouter/free","api":"openai-completions","baseUrl":"{base}"}}"#
+        r#"{{"provider":"eva-connection","id":"{model_id}","api":"openai-completions","baseUrl":"{base}"}}"#
     );
 
     println!(r#"{{"type":"ready","supportedProtocolVersions":[1,2]}}"#);
@@ -108,11 +204,11 @@ fn main() {
             "abort" => reply("{}"),
             "get_available_models" => reply(&format!(r#"{{"models":[{model}]}}"#)),
             "get_model_picker" => reply(&format!(
-                r#"{{"total":1,"rows":[{{"current":true,"provider":"eva-connection","id":"openrouter/free","roles":[{roles}]}}]}}"#
+                r#"{{"total":1,"rows":[{{"current":true,"provider":"eva-connection","id":"{model_id}","roles":[{roles}]}}]}}"#
             )),
             "get_state" => {
                 let active = if Path::new("different-model").exists() {
-                    model.replace("openrouter/free", "different")
+                    model.replace(model_id, "different")
                 } else {
                     model.clone()
                 };
@@ -125,7 +221,7 @@ fn main() {
                 let text = field(&line, "message");
                 assert!(text.bytes().all(|b| b.is_ascii_alphabetic()));
                 messages.push(format!(r#"{{"role":"user","content":"{text}"}}"#));
-                complete(base, &messages.join(","));
+                complete(base, model_id, &messages.join(","));
                 messages.push(r#"{"role":"assistant","content":"Sample answer"}"#.into());
                 fs::write(&history, messages.join("\n")).unwrap();
                 reply("{}");

@@ -31,12 +31,14 @@ pub(crate) struct Choice {
 #[derive(Clone)]
 pub(crate) struct Route {
     pub(crate) selected: Option<Arc<Selected>>,
+    api: Option<Arc<crate::model_connections::Bridge>>,
+    implicit: bool,
     confirm_history: bool,
 }
 
 impl Route {
     pub(crate) fn profile(&self) -> Option<&str> {
-        self.selected.as_ref().map(|s| s.id())
+        self.selected.as_ref().map(|s| s.id()).or_else(|| self.api.as_ref().map(|b| b.id()))
     }
 }
 
@@ -52,21 +54,67 @@ pub(crate) async fn prepare(
     engine: Option<ChatEngine>,
     latest: Option<i64>,
 ) -> Result<Option<Route>, Response> {
-    if !routed && choice.is_none() {
-        return Ok(None);
-    }
     let invalid = || {
         rejected(
             StatusCode::BAD_REQUEST,
             "Choose the agent and account for this message.",
         )
     };
-    let (Some(choice), Some(engine), Some(_), true) = (choice, engine, latest, routed) else {
-        return Err(invalid());
+    // Older clients omit the guarded route on an ordinary send. Still pin
+    // the configured API identity and require a review before any handoff.
+    let implicit = !routed && choice.is_none();
+    let (choice, engine) = if implicit {
+        let (engine, harness) = match engine {
+            Some(ChatEngine::Harness) => (ChatEngine::Harness, "eva"),
+            Some(ChatEngine::Omp) => (ChatEngine::Omp, "omp"),
+            Some(ChatEngine::Pi) => return Err(rejected(StatusCode::BAD_REQUEST, crate::model_connections::pi::CHOOSE)),
+            _ => return Ok(None),
+        };
+        let Some(rec) = crate::local::provider_default(&st.db, harness) else {
+            return Ok(None);
+        };
+        (Choice {
+            agent: engine.as_str().into(),
+            profile_id: rec.connection_id(),
+            confirm_history: false,
+        }, engine)
+    } else {
+        let (Some(choice), Some(engine), Some(_), true) = (choice, engine, latest, routed) else {
+            return Err(invalid());
+        };
+        (choice, engine)
     };
     crate::work_sessions_api::check_owner(&st.cfg, headers)?;
     if choice.agent != engine.as_str() {
         return Err(invalid());
+    }
+    if (choice.profile_id.starts_with("shared:") || crate::model_connections::managed_id(&choice.profile_id))
+        && matches!(engine, ChatEngine::Harness | ChatEngine::Omp | ChatEngine::Pi)
+    {
+        let manager = st.work_sessions.as_ref().ok_or_else(invalid)?;
+        let chat_bin = match engine {
+            ChatEngine::Omp => Some(manager.omp_connection_bin(&crate::route::BinEnv::from_process())
+                .map_err(|msg| rejected(StatusCode::CONFLICT, msg))?),
+            ChatEngine::Pi => {
+                let env = crate::route::BinEnv::from_process();
+                Some(crate::model_connections::pi::checked_bin(&env, manager.harness_bin(&env, "pi"))
+                    .map_err(|msg| rejected(StatusCode::CONFLICT, msg))?)
+            }
+            _ => None,
+        };
+        let mut bridge = crate::model_connections::Bridge::chat(
+            Arc::clone(&manager.accounts), &choice.profile_id, engine,
+        ).await.map_err(|msg| rejected(StatusCode::CONFLICT, msg))?;
+        bridge.chat_bin = chat_bin;
+        return Ok(Some(Route {
+            selected: None,
+            api: Some(Arc::new(bridge)),
+            implicit,
+            confirm_history: choice.confirm_history,
+        }));
+    }
+    if engine == ChatEngine::Pi {
+        return Err(rejected(StatusCode::BAD_REQUEST, crate::model_connections::pi::CHOOSE));
     }
     let selected = if choice.profile_id == "default" {
         None
@@ -93,6 +141,8 @@ pub(crate) async fn prepare(
     };
     Ok(Some(Route {
         selected,
+        api: None,
+        implicit,
         confirm_history: choice.confirm_history,
     }))
 }
@@ -107,6 +157,8 @@ const MAX_MESSAGES: usize = 200;
 pub(crate) struct History {
     pub(crate) block: Option<Arc<str>>,
     pub(crate) native_epoch: Option<i64>,
+    pub(crate) agent_default: bool,
+    pub(crate) api: Option<Arc<crate::model_connections::Bridge>>,
 }
 
 // Called in the same IMMEDIATE transaction as the user message insert. Consult
@@ -155,14 +207,18 @@ pub(crate) fn history(
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
-        if latest != Some(current) {
+        if (!choice.implicit || latest.is_some()) && latest != Some(current) {
             return Err(CHAT_CHANGED.into());
         }
         if changing && !choice.confirm_history {
             return Err(REVIEW.into());
         }
     }
-    let mut out = History::default();
+    let mut out = History {
+        api: route.and_then(|r| r.api.clone()),
+        agent_default: route.is_some() && profile.is_none(),
+        ..History::default()
+    };
     if engine == ChatEngine::Harness {
         // A previous native session lacks intervening CLI turns. Fork its replay
         // after the last non-native question, keeping the original file intact.
@@ -170,13 +226,13 @@ pub(crate) fn history(
             .query_row(
                 "SELECT MAX(id) FROM messages
              WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2 AND sender='user'
-             AND route_engine IS NOT NULL AND route_engine!='harness'",
-                key,
+             AND route_engine IS NOT NULL AND (route_engine!='harness' OR route_profile IS NOT ?3)",
+                params![dot, thread, profile],
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
     }
-    if route.is_none() || (!changing && profile.is_none()) {
+    if route.is_none() || (!changing && (profile.is_none() || engine == ChatEngine::Harness)) {
         return Ok(out);
     }
     let mut stmt = c

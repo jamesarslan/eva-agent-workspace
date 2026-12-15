@@ -48,6 +48,14 @@ impl WorkSessionsApiState {
     pub fn new(cfg: Arc<EvaConfig>, manager: Arc<WorkSessionManager>) -> Self {
         Self { cfg, manager }
     }
+
+    /// The agent needs its original question/options to match responses.
+    /// Only expose protected copies in the hub and session snapshots.
+    fn protected(&self, value: impl serde::Serialize) -> Value {
+        let mut public = json!(value);
+        self.manager.db().secrets_vault.scrub_event(&mut public);
+        public
+    }
 }
 
 /// Mount all Work Session and Preset endpoints for the bearer-protected router.
@@ -200,42 +208,38 @@ async fn api_presets(State(st): State<WorkSessionsApiState>, headers: HeaderMap)
     }
     match tokio::task::spawn_blocking(eva_local::presets::discover_presets).await {
         Ok(mut report) => {
-            let native = eva_model_presets(&st.cfg);
-            let prefer_eva = !native.is_empty() && st.cfg.effective_chat_engine() == ChatEngine::Harness;
+            let providers = crate::local::shareable_providers(&st.manager.db);
+            let default = crate::local::provider_default(&st.manager.db, "eva");
+            let mut native = eva_model_presets(&st.cfg);
+            native.retain(|p| !providers.iter().any(|sp| p.name == format!("lane:{}", sp.id)));
+            let prefer_eva = (!native.is_empty() || default.is_some())
+                && st.cfg.effective_chat_engine() == ChatEngine::Harness;
             if let Some(auto) = report.presets.iter_mut().find(|p| p.id == "eva:local") {
                 auto.label = "Follow Eva’s model order".into();
-                auto.detail = "Eva can try the next model in Settings if the first one cannot answer.".into();
+                auto.detail = "Use Eva’s default model or the model order in Settings.".into();
             }
             report.presets.extend(native);
-            for (index, sp) in crate::local::list_shared_providers(&st.manager.db)
-                .into_iter()
-                .filter(|p| p.enabled)
-                .enumerate()
-            {
-                let preset_id = crate::local::shared_provider_preset_id(&sp);
-                let effort = sp.reasoning_effort.trim();
-                let label = if effort.is_empty() || effort.eq_ignore_ascii_case("auto") {
-                    format!("{} · {}", sp.label, sp.model)
-                } else {
-                    format!("{} · {} ({})", sp.label, sp.model, effort)
-                };
+            if default.is_some() {
+                for preset in report.presets.iter_mut().filter(|p| p.harness == "eva") {
+                    preset.active = false;
+                }
+            }
+            // OMP and FreeHand bind these by account id in the connection
+            // picker. Only Eva Native addresses a provider as a lane preset.
+            for sp in providers {
                 report.presets.push(eva_local::presets::HarnessPreset {
-                    id: format!("shared:{}", sp.id),
-                    name: preset_id.clone(),
-                    label,
-                    harness: "omp".into(),
+                    id: format!("eva:lane:{}", sp.id),
+                    name: format!("lane:{}", sp.id),
+                    label: sp.label_with_model(),
+                    harness: "eva".into(),
                     source: "shared_provider".into(),
                     provider: Some(sp.provider.clone()),
                     model: Some(sp.model.clone()),
-                    thinking_level: if effort.is_empty() {
-                        None
-                    } else {
-                        Some(effort.to_string())
-                    },
-                    auth_kind: Some("api_key".into()),
-                    ready: true,
-                    active: index == 0,
-                    detail: "Shared model connection available across coding agents.".into(),
+                    thinking_level: (!sp.reasoning_effort.is_empty()).then(|| sp.reasoning_effort.clone()),
+                    auth_kind: (!sp.keyless).then(|| "api_key".into()),
+                    ready: sp.supported(),
+                    active: default.as_ref().is_some_and(|d| d.id == sp.id),
+                    detail: format!("Uses {} for this session. Eva will only use this connection.", sp.model),
                 });
             }
             let mut body = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
@@ -302,10 +306,10 @@ async fn api_list_work_sessions(
     if query.activity {
         return work_list_response(json!({
             "checked_at": now_iso(),
-            "needs_you": needs_you,
+            "needs_you": st.protected(needs_you),
             "sessions": sessions,
             "has_more": has_more,
-            "progress": progress,
+            "progress": st.protected(progress),
         }));
     }
     let sandbox = st.manager.sandbox_status();
@@ -359,11 +363,11 @@ async fn api_list_work_sessions(
 
     work_list_response(json!({
         "checked_at": now_iso(),
-        "needs_you": needs_you,
+        "needs_you": st.protected(needs_you),
         "projects": enriched_projects,
         "sessions": sessions,
         "has_more": has_more,
-        "progress": progress,
+        "progress": st.protected(progress),
         "sandbox": sandbox,
         "work_level": {
             "level": wl.as_str(),
@@ -476,10 +480,10 @@ async fn api_get_work_session(
         "events_first_seq": events.first().map(|e| e.seq).unwrap_or(0),
         "events_last_seq": events.last().map(|e| e.seq).unwrap_or(floor),
         "events": events,
-        "pending_approvals": pending_approvals,
-        "pending_questions": pending_questions,
-        "queue": queue,
-        "todos": todos,
+        "pending_approvals": st.protected(pending_approvals),
+        "pending_questions": st.protected(pending_questions),
+        "queue": st.protected(queue),
+        "todos": st.protected(todos),
     }))
     .into_response()
 }
@@ -708,7 +712,7 @@ async fn api_work_session_input(
             "ok": true,
             "session": session,
             "deduplicated": deduplicated,
-            "queue": queue,
+            "queue": st.protected(queue),
         }))
         .into_response(),
         Err(e) => map_err(e),
@@ -727,8 +731,8 @@ async fn api_work_session_remove_queue(
     match st.manager.remove_queued(&id, index).await {
         Ok((removed, queue)) => Json(json!({
             "ok": true,
-            "removed": removed,
-            "queue": queue,
+            "removed": st.protected(removed),
+            "queue": st.protected(queue),
         }))
         .into_response(),
         Err(e) => map_err(e),
@@ -1031,13 +1035,14 @@ mod tests {
         assert_eq!(qerr["code"], "invalid_queue_index");
 
         // 4. Inject pending approval + question, verify GET /api/local/work-sessions surfaces them in needs_you, then decide & answer.
+        let sensitive = ["sk", "or", "v1", &"fixture".repeat(4)].join("-");
         mgr.inject_test_pending_approval(
             &sid,
             PendingApproval {
                 request_id: "req-appr-1".into(),
                 tool_name: "bash".into(),
                 title: "Allow tool: bash\ngit push --force origin main".into(),
-                detail: "git push --force origin main".into(),
+                detail: format!("git push --force origin main\n{sensitive}"),
                 command: Some("git push --force origin main".into()),
                 path: None,
                 summary: "Run `git push --force origin main`".into(),
@@ -1046,6 +1051,7 @@ mod tests {
                 reason: "Force-pushing git history requires human approval.".into(),
                 outside_folder: false,
                 session_allow_key: None,
+                grant: None,
                 created_at: now_iso(),
             },
         );
@@ -1070,6 +1076,11 @@ mod tests {
         let (code, hub) = req_json("GET", format!("{base}/api/local/work-sessions"), None).await;
         assert_eq!(code, 200, "{hub}");
         assert_eq!(hub["needs_you"].as_array().unwrap().len(), 2);
+        assert!(!hub.to_string().contains(&sensitive));
+        let (code, snapshot) = req_json("GET", format!("{base}/api/local/work-sessions/{sid}"), None).await;
+        assert_eq!(code, 200);
+        assert!(!snapshot.to_string().contains(&sensitive));
+        assert!(snapshot["pending_approvals"][0]["detail"].as_str().unwrap().contains("[REDACTED]"));
         let items = hub["needs_you"].as_array().unwrap();
         let appr = items.iter().find(|i| i["kind"] == "approval").unwrap();
         assert_eq!(appr["summary"], "Run `git push --force origin main`");

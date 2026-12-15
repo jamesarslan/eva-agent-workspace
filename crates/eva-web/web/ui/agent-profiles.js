@@ -246,7 +246,18 @@ function modal(scope, title) {
   return ui;
 }
 
-function edit(scope, removing = null) {
+// Open the same editor from the provider picker. Never guess which button
+// belongs to a profile or fall back to a different agent during a refresh.
+export function addAgentProfile(agent) {
+  const scope = visit;
+  if (!scope || !current(scope) || !Object.hasOwn(agents, agent) ||
+      !Array.isArray(scope.rows) || scope.panel.el.hidden ||
+      scope.panel.el.inert || !scope.panel.el.isConnected || scope.dismiss) return false;
+  edit(scope, null, agent);
+  return true;
+}
+
+function edit(scope, removing = null, selected = "codex") {
   if (!current(scope) || scope.panel.el.inert || scope.dismiss) return;
   const ui = modal(scope, removing ? "Remove profile" : "Add agent profile");
   const form = el("form", { class: "model-account-form", attrs: { autocomplete: "off" } });
@@ -256,7 +267,7 @@ function edit(scope, removing = null) {
   let existing = true;
   const agent = customSelect({
     ariaLabel: "Agent",
-    value: Object.keys(agents)[0] || "codex",
+    value: selected,
     options: Object.entries(agents).map(([value, text]) => ({ value, label: text })),
     onChange: () => select(existing),
   });
