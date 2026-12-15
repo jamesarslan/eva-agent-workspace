@@ -78,6 +78,36 @@
       });
     }
 
+    // Each destination remains an ordinary full-size image link without JavaScript.
+    const showcase = byId("inside-eva");
+    if (showcase) {
+      const links = Array.from(showcase.querySelectorAll(".screen-tabs a"));
+      const full = showcase.querySelector(".full-screen");
+      const image = full.querySelector("img");
+      function show(link) {
+        for (const other of links) other.removeAttribute("aria-current");
+        link.setAttribute("aria-current", "true");
+        full.href = image.src = link.href;
+        image.alt = link.dataset.alt;
+        showcase.querySelector(".screen-caption p").textContent = link.dataset.note;
+      }
+      links.forEach((link, index) => {
+        link.addEventListener("click", event => {
+          if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button) return;
+          event.preventDefault();
+          show(link);
+        });
+        link.addEventListener("keydown", event => {
+          const targets = {ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: links.length - 1};
+          if (!Object.hasOwn(targets, event.key)) return;
+          event.preventDefault();
+          const next = links[(targets[event.key] + links.length) % links.length];
+          next.focus();
+          show(next);
+        });
+      });
+    }
+
     const tabs = Array.from(document.querySelectorAll(".tabs a"));
     if (tabs.length) {
       const panels = tabs.map(tab => byId(tab.hash.slice(1)));
@@ -208,16 +238,26 @@
 
     const player = byId("watch-factory");
     if (!player) return;
-    const film = player.querySelector("video");
     const steps = Array.from(player.querySelectorAll("li"));
     const play = byId("play");
     const label = play.querySelector("span");
     const timeline = player.querySelector(".ticks");
     const quote = byId("quote");
     const route = byId("route");
-    // All nine scenes contain exactly 76 frames at 25 frames per second.
-    const seconds = 76 / 25;
+    // The accessible transcript is the single source for the replay and its timeline.
+    const cues = [
+      ["Reproduce", "Expected Friday", "Got Thursday"],
+      ["Reproduce", "Refresh in Tokyo", "Got Thursday"],
+      ["Investigate", "UTC conversion", "Previous day"],
+      ["Edit", "Preserve the date", "1 line changed"],
+      ["Check mobile", "Date restored", "Check small screens"],
+      ["Check mobile", "Date correct", "Label wraps"],
+      ["Test", "Check leap day", "Running tests"],
+      ["Test", "Including leap day", "6 cases passed"],
+      ["Review", "6 tests passed", "Waiting for you"]
+    ];
     let current = -1;
+    let timer;
     const ticks = steps.map((step, index) => {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -227,13 +267,22 @@
       return btn;
     });
     function render(index) {
-      if (current === index) return;
       current = index;
       const item = steps[index];
       byId("step").textContent = String(index + 1).padStart(2, "0") + " / 09";
       byId("kind").textContent = item.dataset.icon;
       route.textContent = item.querySelector("b").textContent;
       quote.textContent = item.querySelector("span").textContent;
+      const [from, to] = route.textContent.split(" → ");
+      for (const agent of player.querySelectorAll("[data-agent]")) {
+        agent.classList.toggle("sender", agent.dataset.agent === from);
+        agent.classList.toggle("receiver", agent.dataset.agent === to);
+      }
+      const [phase, assertion, observed] = cues[index];
+      byId("phase").textContent = phase;
+      byId("assertion").textContent = assertion;
+      byId("observed").textContent = observed;
+      player.dataset.phase = index < 3 ? "before" : index < 7 ? "edit" : index === 7 ? "pass" : "review";
       byId("prev").disabled = index === 0;
       byId("next").disabled = index === steps.length - 1;
       ticks.forEach((tick, i) => {
@@ -241,40 +290,33 @@
         if (index === i) tick.setAttribute("aria-current", "step");
         else tick.removeAttribute("aria-current");
       });
+      updatePlay();
     }
     function seek(index) {
       if (index < 0 || index >= steps.length) return;
-      film.pause();
+      clearInterval(timer);
+      timer = undefined;
       render(index);
-      // Pause on the handoff so both participants are easy to see.
-      if (film.readyState === 0) { film.preload = "auto"; film.load(); }
-      if (!film.error) film.currentTime = index * seconds + 1.44;
     }
     function updatePlay() {
-      const active = !film.paused && !film.ended;
-      play.classList.toggle("playing", active);
-      label.textContent = active ? "Pause" : film.ended ? "Replay" : "Play demo";
+      play.classList.toggle("playing", Boolean(timer));
+      label.textContent = timer ? "Pause" : current === steps.length - 1 ? "Replay" : "Play demo";
       play.setAttribute("aria-label", label.textContent);
-      player.querySelector(".exchange").setAttribute("aria-live", active ? "off" : "polite");
+      player.querySelector(".exchange").setAttribute("aria-live", timer ? "off" : "polite");
     }
-    const fallback = () => { play.hidden = true; byId("transcript").open = true; };
     play.addEventListener("click", () => {
-      if (!film.paused) { film.pause(); return; }
-      if (film.ended) film.currentTime = 0;
-      film.play().catch(error => { if (error.name !== "AbortError") fallback(); });
+      if (timer) return seek(current);
+      if (current === steps.length - 1) render(0);
+      timer = setInterval(() => {
+        if (current + 1 === steps.length - 1) seek(current + 1);
+        else render(current + 1);
+      }, 4400);
+      updatePlay();
     });
-    film.addEventListener("timeupdate", () => {
-      if (!film.seeking && !film.paused) render(Math.min(steps.length - 1, Math.floor(film.currentTime / seconds)));
-    });
-    for (const event of ["play", "pause", "ended"]) film.addEventListener(event, updatePlay);
-    film.querySelector("source").addEventListener("error", fallback);
     byId("prev").addEventListener("click", () => seek(current - 1));
     byId("next").addEventListener("click", () => seek(current + 1));
-    document.addEventListener("visibilitychange", () => { if (document.hidden) film.pause(); });
+    document.addEventListener("visibilitychange", () => { if (document.hidden) seek(current); });
     render(0);
-    updatePlay();
-    // Only replace the browser's controls once the interactive player is ready.
-    film.controls = false;
     player.querySelector(".exchange").hidden = false;
     player.querySelector(".controls").hidden = false;
   });

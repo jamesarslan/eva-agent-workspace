@@ -204,6 +204,21 @@ fn discovery_links_cover_the_install_guide_and_the_advertised_version() {
     let page = read_repo_file(&root, "site/index.html");
     let version = env!("CARGO_PKG_VERSION");
     assert!(page.contains(&format!(r#"itemprop="softwareVersion" content="{version}""#)));
+    assert!(page.contains(r#"id="inside-eva""#));
+    for name in ["work", "models", "plugins", "watch-factory"] {
+        let asset = format!("assets/screens/{name}.png");
+        assert!(page.contains(&format!(r#"href="{asset}""#)));
+        assert_eq!(
+            fs::read(root.join(format!("site/{asset}"))).unwrap(),
+            fs::read(root.join(format!("docs/images/{name}.png"))).unwrap(),
+            "refresh the {name} screen from the documentation"
+        );
+    }
+    assert_eq!(
+        fs::read(root.join("brand/social-preview.png")).unwrap(),
+        fs::read(root.join("site/assets/eva-workflow.png")).unwrap(),
+        "the repository and website previews must agree"
+    );
     assert!(page.contains(r#"id="watch-factory""#));
     assert_eq!(page.matches("<li data-icon=").count(), 9);
     for file in ["site/llms.txt", "site/index.md", "site/guide/index.html"] {

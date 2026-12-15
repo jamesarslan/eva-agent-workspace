@@ -1,7 +1,8 @@
 (async () => {
   const { renderSettings, clearSettingsSession } = await import("/ui/view-settings.js");
   const { setToken } = await import("/ui/api.js");
-  const $ = sel => document.querySelector(sel);
+  const host = document.createElement("div");
+  const $ = sel => host.querySelector(sel);
   const panel = () => $("#settings-messaging-panel");
   const find = label => [...panel().querySelectorAll("button")].find(b => b.textContent === label && !b.disabled);
   const check = (v, why) => { if (!v) throw new Error(why); };
@@ -12,7 +13,11 @@
     }
     throw new Error(label);
   };
-  const host = $("#main-content");
+  // The read-only preview can redraw Settings as startup requests complete.
+  // Keep the synthetic owner session on its own mount, away from that route.
+  location.hash = "#/today";
+  await wait(() => document.body.dataset.page === "today", "leave preview settings");
+  document.getElementById("main-content").before(host);
   const draw = (service = "fixture") => renderSettings(host, {
     signedIn: true, authEnforced: true, health: { service, features: ["chat_channels"] },
   });
@@ -251,6 +256,7 @@
   } finally {
     release?.();
     clearSettingsSession();
+    host.remove();
     setToken("");
     window.fetch = original;
     window.open = open;

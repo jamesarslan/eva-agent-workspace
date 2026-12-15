@@ -754,11 +754,14 @@ async fn api_work_session_resume(
     State(st): State<WorkSessionsApiState>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    body: axum::body::Body,
 ) -> Response {
     let actor = match check_owner(&st.cfg, &headers) {
         Ok(a) => a,
         Err(r) => return r,
     };
+    // Ignore the JSON value, but consume the bytes before replying (including a live no-op).
+    crate::phone_pair::drain_body(body).await;
     match st.manager.resume_session(&actor, &id).await {
         Ok(session) => Json(json!({ "ok": true, "session": session })).into_response(),
         Err(e) => map_err(e),
@@ -836,11 +839,13 @@ async fn api_work_session_interrupt(
     State(st): State<WorkSessionsApiState>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    body: axum::body::Body,
 ) -> Response {
     let actor = match check_owner(&st.cfg, &headers) {
         Ok(a) => a,
         Err(r) => return r,
     };
+    crate::phone_pair::drain_body(body).await;
     match st.manager.interrupt(&actor, &id).await {
         Ok(session) => Json(json!({ "ok": true, "session": session })).into_response(),
         Err(e) => map_err(e),
@@ -924,11 +929,13 @@ async fn api_work_session_end(
     State(st): State<WorkSessionsApiState>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    body: axum::body::Body,
 ) -> Response {
     let actor = match check_owner(&st.cfg, &headers) {
         Ok(a) => a,
         Err(r) => return r,
     };
+    crate::phone_pair::drain_body(body).await;
     match st.manager.end_session(&actor, &id).await {
         Ok(session) => Json(json!({ "ok": true, "session": session })).into_response(),
         Err(e) => map_err(e),
@@ -1024,11 +1031,15 @@ mod tests {
                 Some(v) => req.send_json(v),
                 None => req.call(),
             };
-            match res {
-                Ok(r) => (r.status(), r.into_json().unwrap_or(Value::Null)),
-                Err(ureq::Error::Status(code, r)) => (code, r.into_json().unwrap_or(Value::Null)),
+            let response = match res {
+                Ok(r) | Err(ureq::Error::Status(_, r)) => r,
                 Err(e) => panic!("{method} {url} failed: {e}"),
-            }
+            };
+            let status = response.status();
+            let body = response
+                .into_json()
+                .unwrap_or_else(|e| panic!("{method} {url} returned {status}, failed to read JSON: {e}"));
+            (status, body)
         })
         .await
         .unwrap()

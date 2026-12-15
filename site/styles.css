@@ -72,9 +72,53 @@ svg { flex: none; width: 20px; height: 20px; fill: none; stroke: currentColor; s
 .stage::before { content: ""; position: absolute; inset: -30px -26px; z-index: -1; background: radial-gradient(var(--outline) .8px,transparent 1px) center / 12px 12px; opacity: .58 }
 figure { border-radius: 16px; overflow: hidden; background: var(--card); border: 1px solid var(--rule); box-shadow: 0 28px 40px -24px #16233447,0 6px 12px -8px #16233440 }
 figcaption { gap: 10px; font-size: .88rem; padding: 12px 21px; color: #fffefa; background: #192534 }
-.bot { fill: #ff8661; stroke: none; width: 22px; height: 22px }
 figcaption span { color: #d5dce1; margin-left: auto; font-size: .75rem }
-video { display: block; width: 100%; height: auto; aspect-ratio: 800/408; background: #eab079; image-rendering: pixelated }
+/* Real screens, with direct links when scripts are disabled. */
+.showcase { padding: 0 clamp(8px,1vw,14px); background: var(--band); border: 1px solid var(--rule); border-radius: 17px; box-shadow: 0 26px 56px -28px #15273c4a }
+.screen-tabs { display: flex; justify-content: space-around; gap: .25rem; padding: 6px 0 }
+.screen-tabs a { display: grid; flex: 1; place-items: center; min-height: 44px; border-radius: 8px; color: var(--muted); font-weight: 600; font-size: .88rem; text-decoration: none }
+.screen-tabs a:hover { color: var(--accent) }
+.screen-tabs a[aria-current] { color: var(--ink); background: var(--card); box-shadow: 0 1px 3px #15273c25 }
+.full-screen { position: relative; display: block; border-radius: 9px; overflow: hidden; border: 1px solid var(--rule) }
+.full-screen img { display: block; width: 100%; height: auto }
+.full-screen>span { position: absolute; right: 7px; bottom: 7px; font-size: .75rem; background: #192534; color: #fff; padding: 4px 9px; border-radius: 6px }
+.full-screen:hover>span { background: #b83413 }
+.screen-caption { display: flex; align-items: center; padding: 12px 6px; gap: 16px; min-height: 70px }
+.screen-caption span { color: var(--muted); white-space: nowrap; padding-right: 16px; border-right: 1px solid var(--outline) }
+.screen-caption p { font-size: .87rem; line-height: 1.5 }
+.handoffs { border-top: 1px solid var(--rule) }
+.handoffs p:not(#quote) { max-width: 46ch; margin: 20px 0 }
+.handoff-icon { color: #ff956f }
+.handoff-map { padding: clamp(14px,2vw,26px); background: radial-gradient(#344657 .7px, transparent .9px) 0 0/14px 14px,#101b26; color: #e0e9f4 }
+.handoff-nodes { position: relative; display: flex; justify-content: space-between; align-items: center; padding-bottom: 20px; font: 600 clamp(.7rem,1vw,.84rem)/1.4 Inter,system-ui,sans-serif }
+.handoff-nodes span { background: #182b3c; border-radius: 6px; color: #bdc9d6; padding: 7px 9px; border: 1px solid #405165 }
+.handoff-nodes::before { content: ""; height: 1px; background: #647689; position: absolute; inset-inline: 8% }
+.handoff-nodes span { position: relative }
+.handoff-nodes .sender { border-color: #71d5bf; color: #8df1cb; background: #163f41 }
+.handoff-nodes .receiver { border-color: #ff986c; color: #ffac87; background: #432b24 }
+.diff-card { background: #152431; border: 1px solid #394858; border-radius: 9px; overflow: hidden; font: .8rem/1.6 var(--mono) }
+.diff-card>div:not(.diff-code) { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px; padding: .65rem 1rem }
+.diff-card b { color: #c1ccda; font-weight: 400 }
+.diff-code { padding: 12px 0; background: #0e1925 }
+.diff-code code { display: block; padding: 3px 1em; font: inherit; overflow-wrap: anywhere; color: inherit; background: transparent; border-radius: 0 }
+.diff-code .minus { background: #3a272d; color: #ffb1a2 }
+.diff-code .plus { background: #123737; color: #92e8ca }
+[data-phase=before] .plus { display: none }
+[data-phase=before] .diff-code { padding-bottom: calc(12px + 1.6em + 6px) }
+#phase,#observed { color: #98e3cf }
+[data-phase=before] #observed { color: #ffb1a2 }
+[data-phase=review] #observed { color: #ffcc87 }
+@media (max-width: 550px) {
+  .screen-caption { display: block; padding: 9px 5px 12px; min-height: 115px }
+  .screen-caption span { border: 0; font-size: .71rem }
+  .screen-tabs a { font-size: clamp(.71rem,3vw,.84rem) }
+  .handoff-nodes { font-size: clamp(.58rem,2.4vw,.77rem); padding-bottom: 14px }
+  .handoff-nodes span { padding: 6px 4px }
+  .handoff-map { padding: 10px }
+  .diff-card { font-size: .73rem }
+  .diff-card>div:not(.diff-code) { padding: .6rem .65rem }
+  .handoffs p:not(#quote) { margin: 12px 0 }
+}
 .exchange { padding: 19px 24px 4px }
 .who { gap: 9px; font-size: .85rem; color: var(--copy) }
 #kind { display: grid; place-items: center; background: var(--soft); color: var(--accent); font-weight: 600; width: 24px; height: 24px; border-radius: 6px }
@@ -244,6 +288,8 @@ pre.copyable { display: flex; align-items: start; gap: 12px }
   .pitch p:not(.meta),.split>div>p { max-width: 52ch }
   h1 { font-size: clamp(2.85rem,8vw,4.35rem) }
   .nav { min-height: 66px }
+  .nav nav { gap: 1.1rem }
+  body:not(.guide) .nav nav a:is([href="#inside-eva"],[href="#docs"]) { display: none }
   .tour-heading { display: block }
   .tour-heading p { max-width: none; margin-top: 15px }
   .tabs { margin-top: 14px }
