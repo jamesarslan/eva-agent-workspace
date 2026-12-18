@@ -585,6 +585,12 @@ pub fn wrap_command_in_sandbox_for(
 
     let mut wrapped = Command::new(wrapper_program);
     wrapped.args(wrapper_args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        wrapped.creation_flags(CREATE_NO_WINDOW);
+    }
     if let Some(dir) = cmd.get_current_dir() {
         wrapped.current_dir(dir);
     }

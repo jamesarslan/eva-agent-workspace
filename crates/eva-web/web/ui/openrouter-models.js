@@ -83,8 +83,12 @@ export function openRouterPicker({ input, browse, select, example = false }) {
     const panel = el("div", { id: "catalog-panel", hidden: true },
       el("div", { class: "catalog-filters" }, search, el("label", {}, tools, " Tool support")), count, list);
     const button = el("button", { id: "catalog-load", class: "btn sm", type: "button", text: "Browse models",
-      attrs: { "aria-expanded": "false", "aria-controls": panel.id } });
+      attrs: { "aria-expanded": "false" } });
     const toggle = open => {
+      if (open && !panel.isConnected) {
+        control.append(panel);
+        button.setAttribute("aria-controls", panel.id);
+      }
       button.textContent = open ? "Close list" : "Browse models";
       button.setAttribute("aria-expanded", String(open));
       panel.hidden = !open;
@@ -139,7 +143,7 @@ export function openRouterPicker({ input, browse, select, example = false }) {
       toggle(true);
     });
     control.append(el("div", { class: "actions" }, button,
-      el("span", { class: "hint", text: example ? "Example models only" : "Public OpenRouter list · no key sent" })), panel);
+      el("span", { class: "hint", text: example ? "Example models only" : "Public OpenRouter list · no key sent" })));
   }
   return { control, parse };
 }

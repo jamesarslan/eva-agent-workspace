@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -393,7 +393,7 @@ pub fn run_simultaneous_prove(
 }
 
 fn proof_git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git").current_dir(dir).args(args)
+    let output = crate::background_command("git").current_dir(dir).args(args)
         .stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
     if !output.status.success() {
         return Err(format!("Proof repository: git {} failed", args[0]));
@@ -453,7 +453,7 @@ fn check_suite(py_bin: &str, root: &Path, case: &SweCase, file: &str, code: &str
         .and_then(|_| fs::write(dir.join(case.src_file), source))
         .and_then(|_| fs::write(dir.join(file), code))
         .map_err(|e| e.to_string())?;
-    let mut cmd = Command::new(py_bin);
+    let mut cmd = crate::background_command(py_bin);
     cmd.args(["-E", "-s", "-B", "-m", "unittest", module, "-v"])
         .env("NO_COLOR", "1")
         .current_dir(dir);

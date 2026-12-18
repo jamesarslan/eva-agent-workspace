@@ -6,8 +6,20 @@ use std::process::Command;
 /// Fixed fallback commit timestamp (2024-01-01T00:00:00Z) used when not in a git checkout.
 pub const FALLBACK_TIMESTAMP: u64 = 1_704_067_200;
 
-/// The four shipped Eva binaries.
+/// The four cross-platform shipped Eva binaries.
 pub const SHIPPED_BINS: [&str; 4] = ["eva", "eva-d", "wb", "eva-evals"];
+
+/// Additional shipped binaries on Windows (native GUI tray service).
+pub const WINDOWS_EXTRA_BINS: [&str; 1] = ["eva-tray"];
+
+/// Return the shipped binary names for the target OS.
+pub fn shipped_bins_for_os(is_windows: bool) -> Vec<&'static str> {
+    let mut bins = SHIPPED_BINS.to_vec();
+    if is_windows {
+        bins.extend_from_slice(&WINDOWS_EXTRA_BINS);
+    }
+    bins
+}
 
 /// Specification of a subprocess invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,12 +143,29 @@ fn push_remap_spellings(
     }
 }
 
-/// Build the `cargo build --release` command specification for the four shipped binaries.
+/// Build the `cargo build --release` command specification for the four cross-platform shipped binaries.
 pub fn build_release_command(
     workspace_root: &Path,
     home_dir: Option<&Path>,
     cargo_home: Option<&Path>,
     existing_encoded_rustflags: Option<&str>,
+) -> CommandSpec {
+    build_release_command_for_os(
+        workspace_root,
+        home_dir,
+        cargo_home,
+        existing_encoded_rustflags,
+        false,
+    )
+}
+
+/// Build the `cargo build --release` command specification for the target OS's shipped binaries.
+pub fn build_release_command_for_os(
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    cargo_home: Option<&Path>,
+    existing_encoded_rustflags: Option<&str>,
+    is_windows: bool,
 ) -> CommandSpec {
     let rustflags = encoded_rustflags_for_remap(
         existing_encoded_rustflags,
@@ -149,7 +178,7 @@ pub fn build_release_command(
         "--release".to_string(),
         "--locked".to_string(),
     ];
-    for bin in SHIPPED_BINS {
+    for bin in shipped_bins_for_os(is_windows) {
         args.push("--bin".to_string());
         args.push(bin.to_string());
     }

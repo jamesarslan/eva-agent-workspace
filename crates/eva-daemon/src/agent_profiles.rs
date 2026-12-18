@@ -128,7 +128,10 @@ pub(crate) fn compatible(
     match agent {
         "codex" | "claude" | "omp" => Ok(()),
         "freehand" if !cfg!(unix) => Err("Run Eva and FreeHand together in Linux or WSL."),
-        "freehand" if trust == TrustMode::ExperiencedEngineer && level == WorkLevel::Turbo => {
+        "freehand"
+            if matches!(trust, TrustMode::ExperiencedEngineer | TrustMode::Turbo)
+                && level == WorkLevel::Turbo =>
+        {
             Ok(())
         }
         "freehand" => Err(
@@ -306,6 +309,7 @@ impl Row {
     }
     fn command(&self, db: &EvaDb, bin: &Path) -> Result<Command> {
         let mut cmd = Command::new(bin);
+        crate::hide_console_window(&mut cmd);
         let path = self.bind(db, &mut cmd)?;
         cmd.current_dir(path);
         Ok(cmd)

@@ -126,6 +126,7 @@ pub(super) async fn probe(db: &EvaDb, row: &Row, bin: &Path) -> Result<Identity>
 }
 
 pub(super) async fn output(mut cmd: Command) -> Result<Vec<u8>> {
+    crate::hide_console_window(&mut cmd);
     cmd.stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped());

@@ -117,7 +117,7 @@ fn legacy_omp_connection(db: &EvaDb, preset: &str) -> Result<Option<String>, Str
     let mut matched = providers.iter().filter(|p| crate::local::shared_provider_preset_id(p) == clean);
     match matched.next() {
         None => Ok(None),
-        Some(_) if crate::local::omp_work::listed(clean)
+        Some(_) if crate::local::omp_work::listed_preset(clean)
             || crate::local::omp_work::saved(db).is_ok_and(|s| s == clean) =>
         {
             Err("The OMP preset and an API model have the same name. Choose a distinct OMP preset.".into())
@@ -211,6 +211,7 @@ pub enum TrustMode {
     Strict,
     Ask,
     ExperiencedEngineer,
+    Turbo,
 }
 
 impl TrustMode {
@@ -219,6 +220,7 @@ impl TrustMode {
             Self::Strict => "strict",
             Self::Ask => "ask",
             Self::ExperiencedEngineer => "experienced_engineer",
+            Self::Turbo => "turbo",
         }
     }
 
@@ -226,9 +228,10 @@ impl TrustMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "strict" => Ok(Self::Strict),
             "ask" | "ask_on_writes" | "balanced" => Ok(Self::Ask),
-            "experienced_engineer" | "auto" | "turbo" => Ok(Self::ExperiencedEngineer),
+            "experienced_engineer" | "auto" => Ok(Self::ExperiencedEngineer),
+            "turbo" | "bypass" | "bypass_all" | "full_auto" => Ok(Self::Turbo),
             other => Err(format!(
-                "Unknown trust_mode '{other}'. Choose strict, ask, or experienced_engineer."
+                "Unknown trust_mode '{other}'. Choose strict, ask, experienced_engineer, or turbo."
             )),
         }
     }
@@ -246,6 +249,7 @@ impl TrustMode {
         match self {
             Self::Strict => WorkLevel::Safe,
             Self::Ask | Self::ExperiencedEngineer => WorkLevel::Balanced,
+            Self::Turbo => WorkLevel::Turbo,
         }
     }
 
@@ -254,6 +258,7 @@ impl TrustMode {
             Self::Strict => "The Ask for everything trust mode",
             Self::Ask => "The Ask for changes trust mode",
             Self::ExperiencedEngineer => "The Experienced engineer trust mode",
+            Self::Turbo => "The Bypass all permissions (Turbo) trust mode",
         }
     }
 
@@ -261,6 +266,8 @@ impl TrustMode {
     pub fn clamped_to(self, work_level: WorkLevel) -> Self {
         if self.required_work_level() <= work_level {
             self
+        } else if self == Self::Turbo && work_level == WorkLevel::Balanced {
+            Self::ExperiencedEngineer
         } else {
             Self::Strict
         }
@@ -1729,6 +1736,7 @@ pub fn build_sandboxed_command(
     work_level: WorkLevel,
 ) -> Result<std::process::Command, String> {
     let mut cmd = std::process::Command::new(program);
+    crate::hide_console_window(&mut cmd);
     // Coding tools never get Eva's own sign-in token.
     cmd.env_remove("EVA_API_BEARER_TOKEN");
     cmd.args(args)
@@ -1882,7 +1890,9 @@ fn create_git_worktree(repo_dir: &Path, data_dir: &Path, session_id: &str) -> Re
     std::fs::create_dir_all(&wt_root)
         .map_err(|e| format!("Failed creating worktrees folder: {e}"))?;
     let wt_path = wt_root.join(session_id);
-    let out = std::process::Command::new("git")
+    let mut wt_cmd = std::process::Command::new("git");
+    crate::hide_console_window(&mut wt_cmd);
+    let out = wt_cmd
         .args(["-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(repo_dir)
@@ -1904,7 +1914,9 @@ pub fn inspect_git_status(folder: &Path) -> (Option<String>, Option<bool>) {
     if !folder.join(".git").exists() {
         return (None, None);
     }
-    let branch = std::process::Command::new("git")
+    let mut branch_cmd = std::process::Command::new("git");
+    crate::hide_console_window(&mut branch_cmd);
+    let branch = branch_cmd
         .args(["-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(folder)
@@ -1915,7 +1927,9 @@ pub fn inspect_git_status(folder: &Path) -> (Option<String>, Option<bool>) {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty());
-    let dirty = std::process::Command::new("git")
+    let mut dirty_cmd = std::process::Command::new("git");
+    crate::hide_console_window(&mut dirty_cmd);
+    let dirty = dirty_cmd
         .args(["-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(folder)
@@ -5575,6 +5589,12 @@ mod tests {
         assert!(check_trust_ceiling(TrustMode::ExperiencedEngineer, WorkLevel::Safe).is_err());
         assert!(check_trust_ceiling(TrustMode::ExperiencedEngineer, WorkLevel::Balanced).is_ok());
         assert!(check_trust_ceiling(TrustMode::ExperiencedEngineer, WorkLevel::Turbo).is_ok());
+        assert!(check_trust_ceiling(TrustMode::Turbo, WorkLevel::Safe).is_err());
+        assert!(check_trust_ceiling(TrustMode::Turbo, WorkLevel::Balanced).is_err());
+        assert!(check_trust_ceiling(TrustMode::Turbo, WorkLevel::Turbo).is_ok());
+        let turbo_refusal = check_trust_ceiling(TrustMode::Turbo, WorkLevel::Balanced).unwrap_err();
+        assert_eq!(turbo_refusal.needs, WorkLevel::Turbo);
+        assert_eq!(turbo_refusal.command(), "eva level turbo");
         let refusal = check_trust_ceiling(TrustMode::ExperiencedEngineer, WorkLevel::Safe).unwrap_err();
         assert_eq!(refusal.needs, WorkLevel::Balanced);
         assert_eq!(refusal.command(), "eva level balanced");
@@ -5583,10 +5603,31 @@ mod tests {
         assert_eq!(TrustMode::default_for_level(WorkLevel::Safe), TrustMode::Strict);
         assert_eq!(TrustMode::default_for_level(WorkLevel::Balanced), TrustMode::ExperiencedEngineer);
         assert_eq!(TrustMode::default_for_level(WorkLevel::Turbo), TrustMode::ExperiencedEngineer);
-        // A mode the level no longer allows falls back to strict for every call.
+        // A mode the level no longer allows falls back safely when lowered.
         assert_eq!(TrustMode::ExperiencedEngineer.clamped_to(WorkLevel::Safe), TrustMode::Strict);
         assert_eq!(TrustMode::Ask.clamped_to(WorkLevel::Safe), TrustMode::Strict);
         assert_eq!(TrustMode::ExperiencedEngineer.clamped_to(WorkLevel::Balanced), TrustMode::ExperiencedEngineer);
+        assert_eq!(TrustMode::Turbo.clamped_to(WorkLevel::Turbo), TrustMode::Turbo);
+        assert_eq!(TrustMode::Turbo.clamped_to(WorkLevel::Balanced), TrustMode::ExperiencedEngineer);
+        assert_eq!(TrustMode::Turbo.clamped_to(WorkLevel::Safe), TrustMode::Strict);
+
+        // Turbo bypass mode: allows every action at Turbo, re-engages guards immediately if lowered.
+        assert!(matches!(
+            evaluate_policy(TrustMode::Turbo, WorkLevel::Turbo, &empty, proj, "bash", "git push --force origin main"),
+            PolicyDecision::AutoAllow { .. }
+        ));
+        assert!(matches!(
+            evaluate_policy(TrustMode::Turbo, WorkLevel::Turbo, &empty, proj, "mcp__demo__run", "{}"),
+            PolicyDecision::AutoAllow { .. }
+        ));
+        assert!(matches!(
+            evaluate_policy(TrustMode::Turbo, WorkLevel::Balanced, &empty, proj, "bash", "git push --force origin main"),
+            PolicyDecision::AskHuman { irreversible: true, .. }
+        ));
+        assert!(matches!(
+            evaluate_policy(TrustMode::Turbo, WorkLevel::Safe, &empty, proj, "bash", "cargo test"),
+            PolicyDecision::AskHuman { irreversible: false, .. }
+        ));
 
         // Strict: reads auto-allowed, writes and safe dev commands ask.
         assert!(matches!(

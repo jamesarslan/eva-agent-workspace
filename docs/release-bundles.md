@@ -49,6 +49,7 @@ Every archive unpacks into one top-level folder named like the archive (`eva-<ve
 |---|---|
 | `bin/eva` (or `bin/eva.exe`) | The `eva` command-line tool (mode `0755`). |
 | `bin/eva-d` (or `bin/eva-d.exe`) | The background daemon `eva-d` with the embedded web interface (mode `0755`). |
+| `bin/eva-tray.exe` *(Windows bundles)* | The native Windows system-tray launcher and `eva-d` supervisor (`WINDOWS_GUI`, no console window). |
 | `bin/wb` (or `bin/wb.exe`) | The `wb` worktree runner and security scanner (mode `0755`). |
 | `bin/eva-evals` (or `bin/eva-evals.exe`) | The `eva-evals` measuring tool (mode `0755`). |
 | `install.sh` (in `.tar.gz`) or `install.ps1` (in `.zip`) | Per-user install script that verifies `SHA256SUMS` and copies the binaries into your personal bin folder. |

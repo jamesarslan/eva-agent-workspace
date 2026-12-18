@@ -164,7 +164,8 @@ impl GcloudTokenSource {
     }
 
     fn fetch_fresh(&self) -> Result<AccessToken, TokenError> {
-        let mut child = Command::new(&self.program)
+        let mut cmd = build_gcloud_command(&self.program);
+        let mut child = cmd
             .args(["auth", "application-default", "print-access-token"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -295,6 +296,51 @@ pub(crate) fn looks_like_reauth_error(stderr: &str) -> bool {
         || low.contains("could not automatically determine credentials")
         || low.contains("unauthenticated")
         || low.contains("login")
+}
+
+/// Build a `Command` for `gcloud` (or a custom test binary), resolving `.exe`/`.com`/`.cmd`/`.bat`
+/// on Windows via `PATH` and hiding the console window.
+fn build_gcloud_command(program: &str) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let resolved = resolve_windows_program(program);
+        let mut cmd = Command::new(resolved);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new(program)
+    }
+}
+
+#[cfg(windows)]
+fn resolve_windows_program(program: &str) -> std::path::PathBuf {
+    use std::path::{Path, PathBuf};
+
+    let p = Path::new(program);
+    if p.components().count() > 1 || p.extension().is_some() {
+        return p.to_path_buf();
+    }
+
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+
+    // Prefer native executables first, then batch wrappers (.cmd/.bat) which Windows Cloud SDK installs.
+    let exts = [".exe", ".com", ".cmd", ".bat"];
+    for dir in &dirs {
+        for ext in exts {
+            let candidate = dir.join(format!("{program}{ext}"));
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    p.to_path_buf()
 }
 
 #[cfg(test)]

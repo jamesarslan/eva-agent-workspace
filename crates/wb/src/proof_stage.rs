@@ -19,7 +19,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -983,7 +983,7 @@ fn build_human_summary(
 // ------------------------------------------------------------------------------------------------
 
 fn git_rev_parse_head(exec_dir: &Path) -> Option<String> {
-    let out = Command::new("git")
+    let out = crate::background_command("git")
         .args(["-C", &exec_dir.to_string_lossy(), "rev-parse", "HEAD"])
         .stdin(Stdio::null())
         .output()
@@ -1000,7 +1000,7 @@ fn git_rev_parse_head(exec_dir: &Path) -> Option<String> {
 }
 
 fn git_is_dirty(exec_dir: &Path) -> bool {
-    let Ok(out) = Command::new("git")
+    let Ok(out) = crate::background_command("git")
         .args([
             "-C",
             &exec_dir.to_string_lossy(),
@@ -1041,7 +1041,7 @@ fn collect_changed_files(exec_dir: &Path, base_commit: &str) -> Vec<ChangedFileE
         diff_args.push("HEAD".to_string());
     }
 
-    if let Ok(o) = Command::new("git")
+    if let Ok(o) = crate::background_command("git")
         .args(&diff_args)
         .stdin(Stdio::null())
         .output()
@@ -1079,7 +1079,7 @@ fn collect_changed_files(exec_dir: &Path, base_commit: &str) -> Vec<ChangedFileE
         }
     }
 
-    if let Ok(o) = Command::new("git")
+    if let Ok(o) = crate::background_command("git")
         .args([
             "-C",
             &exec_dir.to_string_lossy(),
@@ -1126,7 +1126,7 @@ fn collect_unified_diff(exec_dir: &Path, base_commit: &str) -> String {
     } else {
         args.push("HEAD".to_string());
     }
-    match Command::new("git").args(&args).stdin(Stdio::null()).output() {
+    match crate::background_command("git").args(&args).stdin(Stdio::null()).output() {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
         _ => String::new(),
     }
@@ -2147,7 +2147,7 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let out = crate::background_command("git")
             .args(["-C", &dir.to_string_lossy()])
             .args(args)
             .stdin(Stdio::null())

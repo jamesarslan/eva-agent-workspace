@@ -139,7 +139,7 @@ impl CommandRunner for StdCommandRunner {
         stdin: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<CommandOutput, String> {
-        let mut cmd = Command::new(program);
+        let mut cmd = build_command(program);
         cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         if stdin.is_some() {
             cmd.stdin(Stdio::piped());
@@ -216,6 +216,48 @@ impl CommandRunner for StdCommandRunner {
             }
         }
     }
+}
+
+fn build_command(program: &str) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let resolved = resolve_windows_program(program);
+        let mut cmd = Command::new(resolved);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new(program)
+    }
+}
+
+#[cfg(windows)]
+fn resolve_windows_program(program: &str) -> std::path::PathBuf {
+    use std::path::{Path, PathBuf};
+
+    let p = Path::new(program);
+    if p.components().count() > 1 || p.extension().is_some() {
+        return p.to_path_buf();
+    }
+
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+
+    let exts = [".exe", ".com", ".cmd", ".bat"];
+    for dir in &dirs {
+        for ext in exts {
+            let candidate = dir.join(format!("{program}{ext}"));
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    p.to_path_buf()
 }
 
 /// Clock abstraction so tests can control time without sleeping.

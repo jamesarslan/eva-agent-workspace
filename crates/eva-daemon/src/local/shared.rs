@@ -164,7 +164,8 @@ pub(crate) fn shareable_providers(db: &EvaDb) -> Vec<SharedProviderRecord> {
 }
 
 mod models;
-pub(super) use models::{add_model, all, remove_model, MODELS_ATTACHED};
+pub(crate) use models::is_free_model;
+pub(super) use models::{add_model, all, remove_model, update_provider, MODELS_ATTACHED};
 mod storage;
 pub(crate) use storage::{clear_shared_default, unique_connection_name, new_openrouter_sign_in, save_reviewed_provider, DefaultsRevision};
 pub(super) use storage::{begin_edit, check_preferred, conflict, prefer_lane, read_setting, remove_default, set_provider_default, write_setting};
@@ -335,4 +336,166 @@ pub(crate) fn native_agent_lanes(cfg: &EvaConfig, db: &EvaDb) -> Vec<eva_router:
         lanes.retain(|l| l.enabled && l.id == id && !matches!(l.kind, eva_router::LaneKind::Cli { .. }));
     }
     lanes
+}
+
+fn normalize_native_thinking(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "default" | "auto" => Some(""),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
+/// Resolve Eva Native lanes for an interactive Chat turn, honoring an optional
+/// per-turn `chat_model` override (`lane:<id>`, `lane:<id>:<thinking>`, or
+/// `thinking:<level>`) strictly when no pinned API account bridge or API default
+/// is active. Never unlocks disabled, unconfigured, or unselected API routes.
+pub(crate) fn native_lanes_for_chat(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    chat_model: Option<&str>,
+) -> Result<Vec<eva_router::Lane>, String> {
+    let base = native_lanes(cfg, db);
+    if db.chat_bridge().is_some() {
+        return Ok(base);
+    }
+    if !db.chat_agent_default() && checked_provider_default(db, "eva").ok().flatten().is_some() {
+        return Ok(base);
+    }
+    let Some(raw) = chat_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+    else {
+        return Ok(base);
+    };
+
+    if let Some(level) = raw.strip_prefix("thinking:") {
+        let Some(norm) = normalize_native_thinking(level) else {
+            return Err(
+                "Invalid thinking level. Choose default, low, medium, high, xhigh, or max.".into(),
+            );
+        };
+        let mut lanes = base;
+        for lane in &mut lanes {
+            if !matches!(lane.kind, eva_router::LaneKind::Cli { .. }) {
+                lane.limits.thinking_level = norm.to_string();
+            }
+        }
+        return Ok(lanes);
+    }
+
+    if let Some(rest) = raw.strip_prefix("lane:") {
+        let mut candidates = cfg.ready_lanes();
+        let saved = db
+            .open_conn()
+            .ok()
+            .and_then(|conn| all(&conn).ok())
+            .unwrap_or_default();
+        candidates.retain(|l| {
+            l.enabled
+                && !matches!(l.kind, eva_router::LaneKind::Cli { .. })
+                && !saved.iter().any(|p| p.id == l.id)
+        });
+        if let Some(chosen) = candidates.iter().find(|l| l.id == rest).cloned() {
+            return Ok(vec![chosen]);
+        }
+        if let Some((lane_id, level)) = rest.rsplit_once(':') {
+            let Some(norm) = normalize_native_thinking(level) else {
+                return Err(
+                    "Invalid thinking level. Choose default, low, medium, high, xhigh, or max."
+                        .into(),
+                );
+            };
+            if let Some(mut chosen) = candidates.into_iter().find(|l| l.id == lane_id) {
+                chosen.limits.thinking_level = norm.to_string();
+                return Ok(vec![chosen]);
+            }
+        }
+        return Err(
+            "The selected model lane is unavailable. Choose another model in Chat.".into(),
+        );
+    }
+
+    Ok(base)
+}
+
+#[cfg(test)]
+mod native_chat_override_tests {
+    use super::*;
+
+    #[test]
+    fn native_lanes_for_chat_selects_lane_and_thinking_and_respects_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
+        let cfg: EvaConfig = toml::from_str(
+            r#"
+[[lanes]]
+id = "vertex-main"
+label = "Vertex Main"
+kind = "vertex"
+enabled = true
+project_id = "example-project"
+location = "global"
+model = "gemini-4-neon"
+
+[[lanes]]
+id = "local-llm"
+label = "Local LLM"
+kind = "openai"
+enabled = true
+base_url = "http://127.0.0.1:8080/v1"
+model = "local-demo-7b"
+
+[[lanes]]
+id = "disabled-lane"
+label = "Disabled"
+kind = "openai"
+enabled = false
+base_url = "http://127.0.0.1:8081/v1"
+model = "disabled-demo"
+"#,
+        )
+        .unwrap();
+
+        // Explicit lane + xhigh thinking selects only that lane with thinking applied.
+        let pinned = native_lanes_for_chat(&cfg, &db, Some("lane:vertex-main:xhigh")).unwrap();
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].id, "vertex-main");
+        assert_eq!(pinned[0].limits.thinking_level, "xhigh");
+
+        // Explicit lane + max thinking also works.
+        let maxed = native_lanes_for_chat(&cfg, &db, Some("lane:vertex-main:max")).unwrap();
+        assert_eq!(maxed.len(), 1);
+        assert_eq!(maxed[0].limits.thinking_level, "max");
+
+        // thinking:<level> updates all ready non-CLI lanes while keeping fallback order.
+        let thought = native_lanes_for_chat(&cfg, &db, Some("thinking:high")).unwrap();
+        let enabled_thought: Vec<_> = thought.iter().filter(|l| l.enabled).collect();
+        assert_eq!(enabled_thought.len(), 2);
+        assert_eq!(enabled_thought[0].id, "vertex-main");
+        assert_eq!(enabled_thought[0].limits.thinking_level, "high");
+        assert_eq!(enabled_thought[1].id, "local-llm");
+        assert_eq!(enabled_thought[1].limits.thinking_level, "high");
+
+        // Disabled or missing lanes and invalid thinking levels are rejected cleanly.
+        assert!(native_lanes_for_chat(&cfg, &db, Some("lane:disabled-lane")).is_err());
+        assert!(native_lanes_for_chat(&cfg, &db, Some("lane:missing")).is_err());
+        assert!(native_lanes_for_chat(&cfg, &db, Some("lane:vertex-main:bogus")).is_err());
+        assert!(native_lanes_for_chat(&cfg, &db, Some("thinking:bogus")).is_err());
+
+        // Non-lane/non-thinking selector (e.g. from another engine) safely falls back to base lanes.
+        let passthrough = native_lanes_for_chat(&cfg, &db, Some("openai-codex/gpt-5.3-codex")).unwrap();
+        assert_eq!(passthrough.iter().filter(|l| l.enabled).count(), 2);
+
+        // When a shared provider default is pinned, chat_model does not bypass it.
+        let rec = new_openrouter_sign_in("Router".into(), "openrouter/auto".into(), "low".into());
+        save_shared_provider(&db, "owner", &rec, "fake-key-value", true, true).unwrap();
+        let guarded = native_lanes_for_chat(&cfg, &db, Some("lane:vertex-main:max")).unwrap();
+        assert_eq!(guarded.len(), 1);
+        assert_eq!(guarded[0].id, rec.id);
+    }
 }

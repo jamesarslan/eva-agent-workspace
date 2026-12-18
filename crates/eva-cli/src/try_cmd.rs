@@ -169,7 +169,12 @@ impl Trial {
             }
         }
         #[cfg(windows)]
-        windows_program_dirs(&mut cmd, |key| env::var_os(key));
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            windows_program_dirs(&mut cmd, |key| env::var_os(key));
+        }
         if program_lookup::fixed_paths_disabled() {
             cmd.env(program_lookup::NO_FIXED_PATHS_ENV, "1");
         }

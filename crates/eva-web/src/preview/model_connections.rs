@@ -79,6 +79,191 @@ pub(super) fn can_add_model(row: &Value) -> bool {
     row["enabled"] == true && row["service"].is_string() && row["account_id"].is_null()
 }
 
+pub(super) fn is_free_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    trimmed == "openrouter/free" || trimmed.ends_with(":free")
+}
+
+pub(super) fn category_meta(row: &Value) -> (&'static str, &'static str, &'static str) {
+    if row["keyless"] == true {
+        ("local", "Local", "local_server")
+    } else if row["provider"] == "openrouter" {
+        ("federated_api", "OpenRouter", "federated_oauth")
+    } else {
+        ("federated_api", provider_name(row), "api_account")
+    }
+}
+
+pub(super) fn thinking_levels_for(row: &Value) -> Vec<&'static str> {
+    let service = row["service"].as_str().unwrap_or_default();
+    if service == "deepseek" {
+        vec!["low", "high", "max"]
+    } else if service == "xai" {
+        vec!["low", "medium", "high", "xhigh"]
+    } else if row["provider"] == "openrouter" || service == "openai_compat" {
+        vec!["low", "medium", "high", "xhigh", "max"]
+    } else {
+        Vec::new()
+    }
+}
+
+pub(super) fn update_model(
+    st: &mut PreviewState,
+    id: &str,
+    input: &Value,
+) -> (&'static str, Value) {
+    let invalid = (
+        "400 Bad Request",
+        json!({"code":"bad_request","error":"Use a valid model ID and reasoning effort."}),
+    );
+    let Some(idx) = st.shared_providers.iter().position(|p| p["id"] == id) else {
+        return (
+            "404 Not Found",
+            json!({"code":"not_found","error":"Account not found."}),
+        );
+    };
+    let Value::Object(fields) = input else {
+        return invalid;
+    };
+    let current = st.shared_providers[idx].clone();
+    if current["managed"] == true {
+        return (
+            "409 Conflict",
+            json!({"code":"managed_free_only","error":"Managed free accounts stay on free models."}),
+        );
+    }
+    let kind = current["service"].as_str().unwrap_or("openrouter");
+    let model = fields
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| current["model"].as_str().unwrap_or_default())
+        .trim()
+        .to_owned();
+    let effort = fields
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| current["reasoning_effort"].as_str().unwrap_or("auto"))
+        .trim()
+        .to_ascii_lowercase();
+    let label = fields
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| current["label"].as_str().unwrap_or_default())
+        .to_owned();
+
+    if model.is_empty()
+        || super::agent_profiles::looks_private(&model)
+        || !super::agent_profiles::name(&label)
+        || model.len() > 192
+        || !model.split('/').all(|segment| {
+            segment.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c))
+        })
+        || !matches!(effort.as_str(), "auto" | "low" | "medium" | "high" | "xhigh" | "max")
+    {
+        return invalid;
+    }
+    match kind {
+        "openrouter" | "openai_compat" => {}
+        "xai" if effort != "max" => {}
+        "deepseek"
+            if matches!(model.as_str(), "deepseek-flash" | "deepseek-v4-pro")
+                && matches!(effort.as_str(), "auto" | "low" | "high" | "max") => {}
+        _ => {
+            if !HOSTED_APIS.iter().any(|(hid, _, _)| *hid == kind) || effort != "auto" {
+                return invalid;
+            }
+        }
+    }
+
+    let folded = label.to_lowercase();
+    if st.shared_providers.iter().enumerate().any(|(i, p)| {
+        i != idx
+            && p["label"]
+                .as_str()
+                .is_some_and(|s| s.to_lowercase() == folded)
+    }) {
+        return (
+            "409 Conflict",
+            json!({"code":"duplicate_label","error":"Choose another account name."}),
+        );
+    }
+
+    let parent_id = current["account_id"].as_str().unwrap_or(id);
+    if st.shared_providers.iter().enumerate().any(|(i, p)| {
+        i != idx
+            && (p["id"] == parent_id || p["account_id"] == parent_id)
+            && p["model"] == model
+            && p["reasoning_effort"] == effort
+    }) {
+        return (
+            "409 Conflict",
+            json!({"code":"duplicate_model","error":"This model and effort are already saved on this account."}),
+        );
+    }
+
+    if current["account_id"].is_null()
+        && current["provider"] == "openrouter"
+        && is_free_model(&model)
+        && st.shared_providers.iter().any(|child| {
+            child["account_id"] == id
+                && !is_free_model(child["model"].as_str().unwrap_or_default())
+        })
+    {
+        return (
+            "409 Conflict",
+            json!({"code":"paid_models_attached","error":"Remove attached paid models before switching this account to a free model."}),
+        );
+    }
+
+    let bare = model.strip_prefix("openrouter/").unwrap_or(&model);
+    let preset_id = if kind != "openrouter" {
+        model.clone()
+    } else if effort == "auto" {
+        format!("openrouter/{bare}")
+    } else {
+        format!("openrouter/{bare}:{effort}")
+    };
+
+    st.shared_providers[idx]["label"] = json!(label);
+    st.shared_providers[idx]["model"] = json!(model);
+    st.shared_providers[idx]["reasoning_effort"] = json!(effort);
+    st.shared_providers[idx]["preset_id"] = json!(preset_id);
+
+    let connection_id = format!("shared:{id}");
+    if let Some(local) = st
+        .harness_defaults
+        .get_mut("local")
+        .and_then(Value::as_object_mut)
+    {
+        for (_, entry) in local.iter_mut() {
+            if entry["default_account_id"] == connection_id {
+                entry["default_model"] = json!(preset_id);
+            }
+        }
+    }
+
+    let free_only = current["provider"] == "openrouter" && is_free_model(&model);
+    (
+        "200 OK",
+        json!({
+            "ok": true,
+            "id": id,
+            "connection_id": connection_id,
+            "label": label,
+            "provider": provider_name(&st.shared_providers[idx]),
+            "model": model,
+            "reasoning_effort": effort,
+            "preset_id": preset_id,
+            "free_only": free_only,
+        }),
+    )
+}
+
 fn save_example(
     st: &mut PreviewState,
     input: &Value,
@@ -245,6 +430,20 @@ pub(super) fn clear_defaults(st: &mut PreviewState, removed: Option<&str>) {
 
 pub(super) fn report(st: &PreviewState, out: &mut Value) {
     super::agent_profiles::report(st, out);
+    let omp_ready = st
+        .pack_states
+        .get("cloud-assistant")
+        .and_then(|v| v["state"].as_str())
+        == Some("ready");
+    if omp_ready {
+        out["omp_default_model"] = json!("anthropic/claude-sonnet-4");
+        out["omp_default_thinking"] = json!("medium");
+        out["omp_models"] = json!([
+            { "provider": "anthropic", "id": "claude-sonnet-4", "model": "claude-sonnet-4", "selector": "anthropic/claude-sonnet-4", "name": "Claude Sonnet 4", "reasoning": true, "thinking": ["low", "medium", "high", "xhigh", "max"] },
+            { "provider": "google", "id": "gemini-2.5-flash", "model": "gemini-2.5-flash", "selector": "google/gemini-2.5-flash", "name": "Gemini 2.5 Flash", "reasoning": true, "thinking": ["low", "medium", "high"] },
+            { "provider": "openai", "id": "gpt-5", "model": "gpt-5", "selector": "openai/gpt-5", "name": "GPT-5", "reasoning": true, "thinking": ["low", "medium", "high", "xhigh", "max"] },
+        ]);
+    }
     // Preserve the original no-account scenario until the fixture is selected.
     if st.shared_providers.is_empty() {
         return;
@@ -257,11 +456,19 @@ pub(super) fn report(st: &PreviewState, out: &mut Value) {
         let preferred = st.default_shared_provider.as_deref() == Some(id);
         let provider = provider_name(row);
         let model = row["model"].as_str().unwrap_or_default();
+        let (category, category_label, auth_source) = category_meta(row);
+        let free_only = row["provider"] == "openrouter" && is_free_model(model);
+        let levels = thinking_levels_for(row);
         let mut entry = json!({
             "id":account,"provider":provider,"model":model,"label":row["label"],
             "billing":format!("{provider} · {model}"), "ready":true, "managed":false,
             "reasoning_effort":row["reasoning_effort"], "shared":true, "preferred":preferred,
             "example":row["example"] == true,
+            "category":category, "category_label":category_label, "auth_source":auth_source,
+            "can_change_model": row["account_id"].is_null(),
+            "free_only": free_only,
+            "thinking_levels": levels,
+            "default_thinking": row["reasoning_effort"],
             "chat_agents":["harness","omp","pi"],"keyless":row["keyless"]
         });
         if row["account_id"].is_string() {

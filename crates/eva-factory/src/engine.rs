@@ -56,9 +56,20 @@ pub trait FactoryHost {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealFactoryHost;
 
+fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 impl FactoryHost for RealFactoryHost {
     fn probe_wb_run_help(&self, wb_bin: &Path) -> Result<String, FactoryError> {
-        let output = Command::new(wb_bin)
+        let output = hidden_command(wb_bin)
             .args(["run", "--help"])
             .output()
             .map_err(|err| {
@@ -85,13 +96,13 @@ impl FactoryHost for RealFactoryHost {
         #[cfg(windows)]
         let mut cmd = {
             use std::os::windows::process::CommandExt;
-            let mut c = Command::new("cmd");
+            let mut c = hidden_command("cmd");
             c.arg("/D").arg("/S").arg("/C").raw_arg(format!("\"{command}\""));
             c
         };
         #[cfg(not(windows))]
         let mut cmd = {
-            let mut c = Command::new("sh");
+            let mut c = hidden_command("sh");
             c.args(["-c", command]);
             c
         };
@@ -107,7 +118,7 @@ impl FactoryHost for RealFactoryHost {
     }
 
     fn run_wb(&self, wb_bin: &Path, args: &[String]) -> Result<CommandOutput, FactoryError> {
-        let output = Command::new(wb_bin).args(args).output().map_err(|err| {
+        let output = hidden_command(wb_bin).args(args).output().map_err(|err| {
             FactoryError::new(format!(
                 "Could not start wb at '{}': {err}.",
                 wb_bin.display()
@@ -123,7 +134,7 @@ impl FactoryHost for RealFactoryHost {
 
     fn detect_main_branch(&self, folder: &Path) -> Option<String> {
         // 1. Check origin/HEAD symbolic-ref if present.
-        if let Ok(out) = Command::new("git")
+        if let Ok(out) = hidden_command("git")
             .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
             .current_dir(folder)
             .output()
@@ -139,7 +150,7 @@ impl FactoryHost for RealFactoryHost {
         }
         // 2. Check local refs for main or master.
         for candidate in ["main", "master"] {
-            if let Ok(out) = Command::new("git")
+            if let Ok(out) = hidden_command("git")
                 .args([
                     "show-ref",
                     "--verify",
@@ -155,7 +166,7 @@ impl FactoryHost for RealFactoryHost {
             }
         }
         // 3. Fallback to current HEAD branch name if it is a git repo.
-        if let Ok(out) = Command::new("git")
+        if let Ok(out) = hidden_command("git")
             .args(["symbolic-ref", "--short", "HEAD"])
             .current_dir(folder)
             .output()

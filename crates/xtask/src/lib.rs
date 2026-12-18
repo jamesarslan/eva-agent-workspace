@@ -17,7 +17,7 @@ use crate::archive::{
 use crate::check::LICENCE_FILENAMES;
 use crate::notices::{generate_notices, NOTICES_FILENAME};
 use crate::runner::{
-    build_release_command, git_commit_timestamp, CommandRunner, SHIPPED_BINS,
+    build_release_command_for_os, git_commit_timestamp, shipped_bins_for_os, CommandRunner,
 };
 use crate::scan::{scan_binary_entries, scan_text_entries, HostPrivacyInfo};
 use crate::sizes::{collect_binary_sizes, format_sizes_report};
@@ -165,10 +165,19 @@ pub fn find_licence_file(workspace_root: &Path) -> Result<Option<(String, String
     Ok(None)
 }
 
-/// Build the three shipped release binaries with path-prefix remapping enabled.
+/// Build the shipped release binaries with path-prefix remapping enabled.
 pub fn build_release_binaries(
     workspace_root: &Path,
     runner: &dyn CommandRunner,
+) -> Result<(), String> {
+    build_release_binaries_for_os(workspace_root, runner, cfg!(windows))
+}
+
+/// Build the target OS's shipped release binaries with path-prefix remapping enabled.
+pub fn build_release_binaries_for_os(
+    workspace_root: &Path,
+    runner: &dyn CommandRunner,
+    is_windows: bool,
 ) -> Result<(), String> {
     let home_dir = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -176,11 +185,12 @@ pub fn build_release_binaries(
     let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
     let existing_flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
 
-    let spec = build_release_command(
+    let spec = build_release_command_for_os(
         workspace_root,
         home_dir.as_deref(),
         cargo_home.as_deref(),
         existing_flags.as_deref(),
+        is_windows,
     );
     let out = runner.run(&spec)?;
     if !out.success() {
@@ -238,13 +248,14 @@ pub fn run_dist(
     }
     scan_text_entries(texts_to_scan, privacy_info)?;
 
-    build_release_binaries(workspace_root, runner)?;
+    build_release_binaries_for_os(workspace_root, runner, is_windows)?;
 
     let exe_suffix = if is_windows { ".exe" } else { "" };
     let release_dir = workspace_root.join("target/release");
 
-    let mut entries = Vec::with_capacity(8);
-    for bin in SHIPPED_BINS {
+    let bins = shipped_bins_for_os(is_windows);
+    let mut entries = Vec::with_capacity(bins.len() + 6);
+    for bin in bins {
         let bin_name = format!("{bin}{exe_suffix}");
         let bin_path = release_dir.join(&bin_name);
         let data = fs::read(&bin_path)
@@ -337,12 +348,13 @@ pub fn run_sizes(
     exe_suffix: &str,
 ) -> Result<String, String> {
     let release_dir = workspace_root.join("target/release");
-    let all_present = SHIPPED_BINS
+    let is_windows = exe_suffix.eq_ignore_ascii_case(".exe");
+    let all_present = shipped_bins_for_os(is_windows)
         .iter()
         .all(|bin| release_dir.join(format!("{bin}{exe_suffix}")).is_file());
 
     if !all_present {
-        build_release_binaries(workspace_root, runner)?;
+        build_release_binaries_for_os(workspace_root, runner, is_windows)?;
     }
 
     let sizes = collect_binary_sizes(&release_dir, exe_suffix)?;

@@ -6,6 +6,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-18
+
+Native Windows system-tray launcher with zero console popups, categorized model and subscription routing, inline model and thinking-effort controls across Chat and Work, full Turbo bypass controls, and non-free OpenRouter model switching.
+
+### Added
+
+- **Native Windows system-tray launcher (`eva-tray.exe`).** Pure-Rust `WINDOWS_GUI` single-instance launcher shipped in Windows release bundles and wired by `eva shortcut`. Supervises `eva-d.exe` silently in the background with a system-tray icon and menu (**Open Eva**, **Models & Accounts**, **Work Sessions**, live status, **Restart Eva service**, and **Quit Eva**), reusing the running instance on repeat launches without flashing terminal windows.
+- **Categorized model and subscription catalog.** `/api/local/model-connections`, `/api/local/model-router`, and `/api/local/presets` now return an additive `active_summary` (Active Chat, Active Work, and fallback order) and categorized `catalog` (**Default**, **Subscription**, **OpenRouter**, **Vertex AI**, **Local**) built from sanctioned CLI probes (`omp models --json` and secret-free OMP role defaults) without touching vendor credential files.
+- **In-place model switching for saved API accounts.** Added owner-only `PATCH /api/local/model-router/provider/{id}` and a **Change model** dialog with live OpenRouter model browsing and reasoning-effort selection so saved accounts can switch from `openrouter/free` to `openrouter/auto` or any paid model without re-signing in.
+- **Inline Model + Thinking Effort controls.** Added searchable categorized **Model** and **Thinking effort** (`Low`, `Medium`, `High`, `XHigh`, `Max`) controls directly inside the Chat composer for OMP and Eva Native, paired Model/Preset + Thinking effort controls in the Work launcher, and Hermes-style provider/group search filtering in custom dropdowns.
+- **Bypass all permissions (Turbo) session access.** Added a fourth Work session access mode and explicit armed danger toggle for Turbo hosts (auto-approving all Eva tool prompts inside the session while preserving vendor CLI permission boundaries).
+- **Models Hub overview and PC subscriptions panel.** Added the top **Active right now** banner with one-click fallback-order promotion and a **Subscriptions & providers on this PC** panel with one-click **Use in Chat**, **Work default**, and **Link existing sign-in** actions.
+
+### Changed
+
+- **Calm ready-state Chat hero.** Replaced the first-run account card with a minimal centered hero showing the active engine, model, effort, and category pill whenever a ready model or agent is configured.
+- **OpenRouter federated login default.** New federated OpenRouter connections default to `openrouter/auto` instead of trapping users in `openrouter/free`, while managed `OpenRouter Free` accounts preserve their free-only safeguard.
+- **OMP-first Work launcher and Vertex `xhigh`/`max` support.** Work prioritizes installed OMP presets and live discovered models, clears conflicting pinned API connections automatically when choosing a direct subscription model, and supports `xhigh` and `max` thinking levels on Google Vertex AI lanes.
+
+### Fixed
+
+- **Windows background terminal popups.** Replaced mutually exclusive Win32 creation flags (`CREATE_NO_WINDOW | DETACHED_PROCESS`) with `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` and applied `CREATE_NO_WINDOW` across daemon, CLI, MCP stdio, engine, hardware, machine, setup, plugin, sandbox, and Workbench subprocess spawns.
+- **Windows `gcloud.cmd` lookup.** Resolved `.exe`/`.com`/`.cmd`/`.bat` shims on `PATH` for Google Vertex AI authentication and doctor checks on Windows.
+
+**Updating a bundle?** [Back up your data and update all shipped tools together](docs/maintenance.md). Restart the daemon (or `eva-tray.exe` on Windows) and run `eva service status`.
+
 ## [0.21.1] - 2026-12-15
 
 ### Added

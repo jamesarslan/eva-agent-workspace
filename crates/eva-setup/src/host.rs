@@ -205,7 +205,15 @@ impl SetupHost for RealHost {
     }
 
     fn run_command(&self, program: &str, args: &[&str]) -> io::Result<CommandOutput> {
-        let out = Command::new(program).args(args).output()?;
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = cmd.output()?;
         Ok(CommandOutput {
             success: out.status.success(),
             status_code: out.status.code(),
@@ -232,8 +240,15 @@ impl SetupHost for RealHost {
 
     fn detect_freehand(&self) -> Option<FreehandDetection> {
         let bin = find_freehand_binary(&self.home_dir())?;
-        let version = Command::new(&bin)
-            .arg("--version")
+        let mut ver_cmd = Command::new(&bin);
+        ver_cmd.arg("--version");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            ver_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let version = ver_cmd
             .output()
             .ok()
             .filter(|o| o.status.success())
@@ -245,8 +260,15 @@ impl SetupHost for RealHost {
                     .find(|l| !l.trim().is_empty())
                     .map(|l| l.trim().to_string())
             });
-        let acp_supported = Command::new(&bin)
-            .args(["acp", "--help"])
+        let mut acp_cmd = Command::new(&bin);
+        acp_cmd.args(["acp", "--help"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            acp_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let acp_supported = acp_cmd
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false);

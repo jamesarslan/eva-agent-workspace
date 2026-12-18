@@ -337,6 +337,7 @@ fn run_probe_command(
     timeout: Duration,
 ) -> Option<(bool, String)> {
     let mut cmd = Command::new(bin);
+    crate::hide_console_window(&mut cmd);
     // Coding tools never get Eva's own sign-in token.
     cmd.env_remove("EVA_API_BEARER_TOKEN");
     cmd.args(args)
@@ -2655,6 +2656,7 @@ fn run_acp_turn(
     cancel: &AtomicBool,
 ) -> Result<TransportOutcome, AcpAttemptError> {
     let mut cmd = Command::new(bin);
+    crate::hide_console_window(&mut cmd);
     if let Some(selected) = selected {
         selected.bind(&mut cmd).map_err(|e| AcpAttemptError::Failed(e.into()))?;
         if !cmd.get_envs().any(|(k, v)| k == "FREEHAND_HOME" && v == Some(launch.freehand_home.as_os_str())) {
@@ -3238,6 +3240,7 @@ fn run_ndjson_fallback_turn(
     cancel: &AtomicBool,
 ) -> Result<TransportOutcome, AttemptError> {
     let mut cmd = Command::new(bin);
+    crate::hide_console_window(&mut cmd);
     // Coding tools never get Eva's own sign-in token.
     cmd.env_remove("EVA_API_BEARER_TOKEN");
     cmd.args(build_ndjson_cli_args(launch, existing_session_id));

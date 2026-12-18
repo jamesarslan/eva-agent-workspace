@@ -105,7 +105,12 @@ pub fn compatible(
             if ok {Ok(())}else{Err(reason)}
         }
         HarnessKind::Freehand if !cfg!(unix)=>Err("Run Eva and FreeHand together in Linux or WSL."),
-        HarnessKind::Freehand if trust==TrustMode::ExperiencedEngineer && level==WorkLevel::Turbo=>Ok(()),
+        HarnessKind::Freehand
+            if matches!(trust, TrustMode::ExperiencedEngineer | TrustMode::Turbo)
+                && level == WorkLevel::Turbo =>
+        {
+            Ok(())
+        }
         HarnessKind::Freehand=>Err("FreeHand cannot ask before running commands. Use an agent with approval support at this safety level."),
         _=>Err("Choose OMP or FreeHand to use a model connection.")
     }
@@ -412,6 +417,9 @@ fn configured(cfg: &EvaConfig, name: &str) -> bool {
 }
 fn metadata(id: &str, label: &str, managed: bool, ready: bool) -> Value {
     json!({"id":id,"label":label,"model":MODEL,"provider":"OpenRouter","billing":"OpenRouter Free · API",
+    "category":crate::model_catalog::CATEGORY_FEDERATED,"category_label":"OpenRouter",
+    "auth_source":crate::model_catalog::AUTH_FEDERATED_OAUTH,"can_change_model":false,"free_only":true,
+    "thinking_levels":[],
     "ready":ready,"managed":managed,"detail":if ready {
         "Account saved. Choose Check to verify it with OpenRouter."
     } else if managed {
@@ -649,6 +657,7 @@ impl Accounts {
             .prepare("SELECT id,label FROM model_connections ORDER BY label COLLATE NOCASE")
             .map_err(|_| STORAGE)?;
         let mut entries = Vec::new();
+        let mut managed_rows = Vec::new();
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .map_err(|_| STORAGE)?;
@@ -656,6 +665,7 @@ impl Accounts {
             let (id, label) = row.map_err(|_| STORAGE)?;
             if managed_id(&id) {
                 let ready = !unavailable.contains(&id);
+                managed_rows.push((id.clone(), label.clone(), ready));
                 entries.push(metadata(&id, &label, true, ready));
             }
         }
@@ -668,6 +678,10 @@ impl Accounts {
         for rec in &providers {
             let id = rec.connection_id();
             let ready = rec.supported() && !unavailable.contains(&id);
+            let (category, category_label, auth_source) =
+                crate::model_catalog::classify_shared_provider(rec);
+            let thinking_levels = crate::model_catalog::shared_provider_thinking_levels(rec);
+            let free_only = rec.provider == "openrouter" && crate::local::is_free_model(&rec.model);
             let billing = if rec.keyless {
                 format!("Local · {}", rec.model)
             } else if rec.provider == "openrouter" && rec.model == MODEL {
@@ -678,6 +692,9 @@ impl Accounts {
             entries.push(json!({
                 "id": id, "label": rec.label, "model": rec.model, "provider": rec.provider_name(),
                 "account_id": rec.account_id, "account_label": rec.account_label(&providers),
+                "category": category, "category_label": category_label, "auth_source": auth_source,
+                "can_change_model": rec.account_id.is_none(), "free_only": free_only,
+                "thinking_levels": thinking_levels,
                 "billing": billing, "keyless":rec.keyless, "reasoning_effort": rec.reasoning_effort, "chat_agents": ["harness", "omp", "pi"],
                 "ready": ready, "managed": false, "shared": true, "preferred": preferred.as_ref() == Some(&rec.id),
                 "detail": if ready { "Saved in Models." } else { "Check this connection in Models." }
@@ -699,10 +716,21 @@ impl Accounts {
                 && !unavailable.contains(&id);
             entries.push(metadata(&id, name, false, ready));
         }
-        let (omp, omp_reason) = match omp::resolve_bin(&crate::route::BinEnv::from_process(), None)
-        {
+        let omp_bin = omp::resolve_bin(&crate::route::BinEnv::from_process(), None);
+        let (omp, omp_reason) = match &omp_bin {
             Ok(_) => omp::support(),
-            Err(reason) => (false, reason),
+            Err(reason) => (false, *reason),
+        };
+        let omp_caps = match &omp_bin {
+            Ok(bin) => {
+                let cfg_path = eva_local::presets::default_omp_config_path();
+                eva_local::presets::probe_omp_capabilities_cached(
+                    Some(bin.as_path()),
+                    cfg_path.as_deref(),
+                    false,
+                )
+            }
+            Err(_) => eva_local::presets::OmpCapabilities::default(),
         };
         let available = crate::freehand_chat::resolve_freehand_bin(&self.cfg.freehand).is_some();
         let turbo =
@@ -718,6 +746,7 @@ impl Accounts {
             "FreeHand runs shell commands without asking. Eva plugins, including GitHub, are unavailable here."
         };
         let vendor_profiles = crate::agent_profiles::list(&self.cfg, &self.db, &conn)?;
+        let sign_in_options = crate::agent_profiles::sign_in_options(&self.cfg);
         // A saved API account only participates when chosen. In particular,
         // Chat's explicit Agent default must never silently pick a paid account.
         // Use configuration, not reachability, so a stopped server can be retried.
@@ -736,13 +765,45 @@ impl Accounts {
             Some(id) => entries.iter().any(|entry| entry["id"] == id && entry["ready"] == true),
             None => routes.any(|lane| lane.matches_purpose(ModelPurpose::Reasoning)),
         };
-        Ok(json!({"model_connections":entries,"vendor_profiles":vendor_profiles,
-        "agent_sign_in":crate::agent_profiles::sign_in_options(&self.cfg),
+        let omp_work_preset = crate::local::omp_work::saved(&self.db).unwrap_or_default();
+        let bundle = crate::model_catalog::build(crate::model_catalog::CatalogInput {
+            cfg: &self.cfg,
+            db: Some(&self.db),
+            shared_providers: &providers,
+            managed_connections: &managed_rows,
+            vendor_profiles: &vendor_profiles,
+            default_harnesses: &defaults,
+            sign_in_options: &sign_in_options,
+            omp_caps: &omp_caps,
+            omp_work_preset: &omp_work_preset,
+            unavailable_ids: &unavailable,
+            lane_reachability: None,
+            freehand_turbo: turbo,
+        });
+        let mut out = json!({"model_connections":entries,"vendor_profiles":vendor_profiles,
+        "agent_sign_in":sign_in_options,
         "native_default_configured":native_default_configured, "native_work_configured":native_work_configured,
         "default_harnesses":defaults,"connection_support":{
             "omp":{"supported":omp,"detail":omp_reason},
             "freehand":{"supported":fh,"detail":freehand_reason}
-        }}))
+        },
+        "active_summary": bundle.active_summary,
+        "catalog": bundle.catalog});
+        if let Some(obj) = out.as_object_mut() {
+            if !bundle.omp_models.is_empty() {
+                obj.insert("omp_models".into(), json!(bundle.omp_models));
+            }
+            if !bundle.omp_presets.is_empty() {
+                obj.insert("omp_presets".into(), json!(bundle.omp_presets));
+            }
+            if let Some(default_model) = bundle.omp_default_model {
+                obj.insert("omp_default_model".into(), json!(default_model));
+            }
+            if let Some(default_thinking) = bundle.omp_default_thinking {
+                obj.insert("omp_default_thinking".into(), json!(default_thinking));
+            }
+        }
+        Ok(out)
     }
     pub async fn describe(self: &Arc<Self>) -> Result<Value> {
         let me = self.clone();
@@ -827,8 +888,16 @@ impl Accounts {
                 let name = account_name(&label)?;
                 let conn = self.db.open_conn().map_err(|_| STORAGE)?;
                 unique_name(&conn, &name)?;
+                let chosen_model = {
+                    let trimmed = model.trim();
+                    if trimmed.is_empty() {
+                        "openrouter/auto".to_owned()
+                    } else {
+                        trimmed.to_owned()
+                    }
+                };
                 let connection = crate::local::new_openrouter_sign_in(
-                    name, model.trim().into(), reasoning_effort.trim().to_ascii_lowercase(),
+                    name, chosen_model, reasoning_effort.trim().to_ascii_lowercase(),
                 );
                 if !connection.supported() {
                     return Err(BAD_INPUT);

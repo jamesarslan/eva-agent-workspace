@@ -465,6 +465,8 @@ fn thinking_level_display(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::Low => "low",
         ThinkingLevel::Medium => "medium",
         ThinkingLevel::High => "high",
+        ThinkingLevel::XHigh => "xhigh",
+        ThinkingLevel::Max => "max",
     }
 }
 
@@ -778,7 +780,7 @@ fn validate_setting_value(name: &str, raw: &str) -> Result<SettingValue, String>
             }
             let level = ThinkingLevel::parse(trimmed).map_err(|_| {
                 format!(
-                    "Invalid thinking level '{trimmed}'; expected \"low\", \"medium\", \"high\", or \"default\"."
+                    "Invalid thinking level '{trimmed}'; expected \"low\", \"medium\", \"high\", \"xhigh\", \"max\", or \"default\"."
                 )
             })?;
             Ok(SettingValue::Str(thinking_level_display(level).to_string()))

@@ -379,9 +379,9 @@ pub(crate) fn detached_command(args: &[String]) -> Result<Command, String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x00000008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     #[cfg(unix)]
     {
@@ -455,7 +455,7 @@ pub fn preflight_policy(policy: &str, profile: &str) -> Result<String, String> {
 /// (handles both normal repositories and linked worktrees). Never modifies `.gitignore`
 /// and fails quietly if the exclude file cannot be written.
 pub(crate) fn ensure_workbench_dir_excluded(repo: &Path) {
-    let out = match Command::new("git")
+    let out = match crate::background_command("git")
         .args(["-C", &repo.to_string_lossy(), "rev-parse", "--git-common-dir"])
         .stdin(Stdio::null())
         .output()
@@ -492,7 +492,7 @@ pub(crate) fn ensure_workbench_dir_excluded(repo: &Path) {
 }
 
 fn git_rev_parse(repo: &Path, rev: &str) -> Option<String> {
-    let out = Command::new("git")
+    let out = crate::background_command("git")
         .args(["-C", &repo.to_string_lossy(), "rev-parse", "--verify", rev])
         .stdin(Stdio::null())
         .output()
@@ -518,7 +518,7 @@ const FALLBACK_COMMIT_EMAIL: &str = "wb@workbench-cli.local";
 /// `user.useConfigOnly` makes Git answer from its settings and the `GIT_AUTHOR_*` / `GIT_COMMITTER_*`
 /// environment only, without guessing a name from the login and the host name.
 fn git_identity_probe(dir: &Path, ident: &str) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::background_command("git");
     cmd.args(["-C", &dir.to_string_lossy(), "-c", "user.useConfigOnly=true", "var", ident])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -555,7 +555,7 @@ pub(crate) fn commit_identity_args(dir: &Path) -> Vec<String> {
 }
 
 fn git_symbolic_ref(repo: &Path) -> Option<String> {
-    let out = Command::new("git")
+    let out = crate::background_command("git")
         .args(["-C", &repo.to_string_lossy(), "symbolic-ref", "-q", "HEAD"])
         .stdin(Stdio::null())
         .output()
@@ -816,7 +816,7 @@ fn fire_notify_hook(notify_cmd: Option<&str>, run_id: &str, status: &str, messag
     }
     let shell = if cfg!(target_os = "windows") { "pwsh" } else { "sh" };
     let flag = if cfg!(target_os = "windows") { "-Command" } else { "-c" };
-    let _ = Command::new(shell)
+    let _ = crate::background_command(shell)
         .args([flag, cmd_str])
         .env("WB_RUN_ID", run_id)
         .env("WB_STATUS", status)
@@ -1054,7 +1054,7 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
         if let Some(p) = worktree_dir.parent() {
             let _ = fs::create_dir_all(p);
         }
-        let wt = Command::new("git")
+        let wt = crate::background_command("git")
             .args([
                 "-C",
                 &repo.to_string_lossy(),
@@ -1424,7 +1424,7 @@ pub fn terminate_pid(pid: u32) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("taskkill")
+        let _ = crate::background_command("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .stdin(Stdio::null())
             .output();
@@ -1960,7 +1960,7 @@ fn ensure_resume_worktree(repo: &Path, worktree: &Path, branch: &str, base_commi
     let repo_s = normalize_path(repo).to_string_lossy().to_string();
     let wt_s = worktree.to_string_lossy().to_string();
     if !branch.trim().is_empty() {
-        let attach = Command::new("git")
+        let attach = crate::background_command("git")
             .args(["-C", &repo_s, "worktree", "add", &wt_s, branch])
             .stdin(Stdio::null())
             .output();
@@ -1970,7 +1970,7 @@ fn ensure_resume_worktree(repo: &Path, worktree: &Path, branch: &str, base_commi
             }
         }
         let base = if base_commit.trim().is_empty() { "HEAD" } else { base_commit };
-        let create = Command::new("git")
+        let create = crate::background_command("git")
             .args(["-C", &repo_s, "worktree", "add", "-b", branch, &wt_s, base])
             .stdin(Stdio::null())
             .output()
@@ -2029,6 +2029,7 @@ pub(crate) fn run_command_with_timeout(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::hide_console_window(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -2127,7 +2128,7 @@ pub fn run_verification_gate(
 ) -> VerificationReport {
     if let Some(vcmd) = verify_cmd.map(str::trim).filter(|s| !s.is_empty()) {
         let mut cmd = if cfg!(target_os = "windows") {
-            let mut c = Command::new("cmd");
+            let mut c = crate::background_command("cmd");
             c.args(["/C", vcmd]);
             c
         } else {
@@ -2140,7 +2141,7 @@ pub fn run_verification_gate(
     }
     if let Some(detected) = crate::detect::detect_verify_command(cwd) {
         let mut cmd = if cfg!(target_os = "windows") {
-            let mut c = Command::new("cmd");
+            let mut c = crate::background_command("cmd");
             c.args(["/C", &detected]);
             c
         } else {
@@ -2175,7 +2176,7 @@ fn git_commits_ahead(exec_dir: &Path, base_commit: &str) -> usize {
     if base_commit.is_empty() {
         return 0;
     }
-    Command::new("git")
+    crate::background_command("git")
         .args([
             "-C",
             &exec_dir.to_string_lossy(),
@@ -2193,7 +2194,7 @@ fn git_commits_ahead(exec_dir: &Path, base_commit: &str) -> usize {
 }
 
 fn git_worktree_is_dirty(exec_dir: &Path) -> Result<bool, String> {
-    let out = Command::new("git")
+    let out = crate::background_command("git")
         .args([
             "-C",
             &exec_dir.to_string_lossy(),
@@ -2244,7 +2245,7 @@ fn extract_added_diff_lines(diff: &str) -> String {
 
 pub fn collect_whole_patch_for_guardrails(exec_dir: &Path, base_commit: &str) -> PatchSnapshot {
     let tracked_diff = if !base_commit.is_empty() {
-        Command::new("git")
+        crate::background_command("git")
             .args(["-C", &exec_dir.to_string_lossy(), "--no-optional-locks", "diff", base_commit])
             .stdin(Stdio::null())
             .output()
@@ -2257,7 +2258,7 @@ pub fn collect_whole_patch_for_guardrails(exec_dir: &Path, base_commit: &str) ->
 
     let ahead_commits = git_commits_ahead(exec_dir, base_commit);
     let commit_patches = if ahead_commits > 0 && !base_commit.is_empty() {
-        Command::new("git")
+        crate::background_command("git")
             .args([
                 "-C",
                 &exec_dir.to_string_lossy(),
@@ -2278,7 +2279,7 @@ pub fn collect_whole_patch_for_guardrails(exec_dir: &Path, base_commit: &str) ->
     };
 
     let uncommitted_diff = if ahead_commits > 0 {
-        Command::new("git")
+        crate::background_command("git")
             .args(["-C", &exec_dir.to_string_lossy(), "--no-optional-locks", "diff", "HEAD"])
             .stdin(Stdio::null())
             .output()
@@ -2290,7 +2291,7 @@ pub fn collect_whole_patch_for_guardrails(exec_dir: &Path, base_commit: &str) ->
         String::new()
     };
 
-    let untracked_files: Vec<String> = Command::new("git")
+    let untracked_files: Vec<String> = crate::background_command("git")
         .args([
             "-C",
             &exec_dir.to_string_lossy(),
@@ -2387,7 +2388,7 @@ fn normalize_git_path(path: &str) -> String {
 }
 
 fn git_rev_list(repo: &Path, range: &str) -> HashSet<String> {
-    let out = Command::new("git")
+    let out = crate::background_command("git")
         .args(["-C", &repo.to_string_lossy(), "rev-list", range])
         .stdin(Stdio::null())
         .output();
@@ -2403,7 +2404,7 @@ fn git_rev_list(repo: &Path, range: &str) -> HashSet<String> {
 }
 
 fn git_rev_list_no_merges(repo: &Path, range: &str) -> Vec<String> {
-    let out = Command::new("git")
+    let out = crate::background_command("git")
         .args(["-C", &repo.to_string_lossy(), "rev-list", "--no-merges", range])
         .stdin(Stdio::null())
         .output();
@@ -2419,7 +2420,7 @@ fn git_rev_list_no_merges(repo: &Path, range: &str) -> Vec<String> {
 }
 
 fn git_reflog_entries(repo: &Path, target_ref: &str) -> Vec<(String, String)> {
-    let out = Command::new("git")
+    let out = crate::background_command("git")
         .args([
             "-C",
             &repo.to_string_lossy(),
@@ -2453,7 +2454,7 @@ fn git_patch_id_for_diff(diff: &[u8]) -> Option<String> {
     if diff.iter().all(|b| b.is_ascii_whitespace()) {
         return None;
     }
-    let mut child = Command::new("git")
+    let mut child = crate::background_command("git")
         .args(["patch-id", "--stable"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2474,7 +2475,7 @@ fn git_patch_id_for_diff(diff: &[u8]) -> Option<String> {
 }
 
 fn git_commit_patch_id(repo: &Path, commit: &str) -> Option<String> {
-    let out = Command::new("git")
+    let out = crate::background_command("git")
         .args([
             "-C",
             &repo.to_string_lossy(),
@@ -2494,7 +2495,7 @@ fn git_commit_patch_id(repo: &Path, commit: &str) -> Option<String> {
 }
 
 fn git_diff_patch_id(repo: &Path, base_commit: &str) -> Option<String> {
-    let out = Command::new("git")
+    let out = crate::background_command("git")
         .args(["-C", &repo.to_string_lossy(), "diff", base_commit])
         .stdin(Stdio::null())
         .output()
@@ -2522,7 +2523,7 @@ fn reflog_message_mentions_run(msg: &str, ctx: &MainRefContext, repo: &Path, exe
 }
 
 fn git_name_lines(repo: &Path, args: &[&str]) -> HashSet<String> {
-    let out = Command::new("git")
+    let out = crate::background_command("git")
         .args(["-C", &repo.to_string_lossy(), "-c", "core.quotepath=false"])
         .args(args)
         .stdin(Stdio::null())
@@ -2798,7 +2799,7 @@ pub fn normalize_branch_name(raw: &str) -> String {
 /// Finds the repository's main branch using the same ref signals as the main-ref guard:
 /// `origin/HEAD` -> `refs/heads/main` / `refs/heads/master` -> current `HEAD` symbolic ref.
 pub fn resolve_repo_main_branch(repo: &Path) -> Option<String> {
-    let out = Command::new("git")
+    let out = crate::background_command("git")
         .args(["-C", &repo.to_string_lossy(), "symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
         .stdin(Stdio::null())
         .output()
@@ -2889,7 +2890,7 @@ const UNTRACKED_BUILD_ARTIFACT_DIRS: &[&str] = &[
 fn has_tracked_files_under_dir_name(exec_dir: &Path, dir_name: &str) -> bool {
     let top = format!(":(glob){dir_name}/**");
     let nested = format!(":(glob)**/{dir_name}/**");
-    Command::new("git")
+    crate::background_command("git")
         .args([
             "-C",
             &exec_dir.to_string_lossy(),
@@ -2919,7 +2920,7 @@ pub(crate) fn stage_worktree_changes(exec_dir: &Path) -> Result<bool, String> {
         }
     }
 
-    let add_out = Command::new("git")
+    let add_out = crate::background_command("git")
         .args(["-C", &exec_dir.to_string_lossy(), "add", "-A", "--"])
         .args(&pathspecs)
         .stdin(Stdio::null())
@@ -2936,7 +2937,7 @@ pub(crate) fn stage_worktree_changes(exec_dir: &Path) -> Result<bool, String> {
         }
     }
 
-    let staged_out = Command::new("git")
+    let staged_out = crate::background_command("git")
         .args([
             "-C",
             &exec_dir.to_string_lossy(),
@@ -3026,7 +3027,7 @@ pub fn finalize_git_delivery_with_opts(
         };
 
         if staged_new_changes {
-            let commit_out = Command::new("git")
+            let commit_out = crate::background_command("git")
                 .args([
                     "-C",
                     &exec_dir.to_string_lossy(),
@@ -3147,7 +3148,7 @@ pub fn finalize_git_delivery_with_opts(
                 preserve_worktree: true,
             };
         }
-        let merge_out = Command::new("git")
+        let merge_out = crate::background_command("git")
             .args([
                 "-C",
                 &repo.to_string_lossy(),
@@ -3180,7 +3181,7 @@ pub fn finalize_git_delivery_with_opts(
                 };
             }
             Ok(m) => {
-                let _ = Command::new("git")
+                let _ = crate::background_command("git")
                     .args(["-C", &repo.to_string_lossy(), "merge", "--abort"])
                     .stdin(Stdio::null())
                     .output();
@@ -3268,7 +3269,7 @@ fn merge_into_branch_via_temp_worktree(
                 preserve_worktree: true,
             };
         }
-        let merge_out = Command::new("git")
+        let merge_out = crate::background_command("git")
             .args([
                 "-C",
                 &repo.to_string_lossy(),
@@ -3301,7 +3302,7 @@ fn merge_into_branch_via_temp_worktree(
                 }
             }
             Ok(m) => {
-                let _ = Command::new("git")
+                let _ = crate::background_command("git")
                     .args(["-C", &repo.to_string_lossy(), "merge", "--abort"])
                     .stdin(Stdio::null())
                     .output();
@@ -3338,7 +3339,7 @@ fn merge_into_branch_via_temp_worktree(
         if let Some(parent) = tmp_wt.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        Command::new("git")
+        crate::background_command("git")
             .args([
                 "-C",
                 &repo.to_string_lossy(),
@@ -3376,7 +3377,7 @@ fn merge_into_branch_via_temp_worktree(
         repo: repo.to_path_buf(),
         path: tmp_wt.clone(),
     };
-    let merge_out = Command::new("git")
+    let merge_out = crate::background_command("git")
         .args([
             "-C",
             &tmp_wt.to_string_lossy(),
@@ -3409,7 +3410,7 @@ fn merge_into_branch_via_temp_worktree(
             }
         }
         Ok(m) => {
-            let _ = Command::new("git")
+            let _ = crate::background_command("git")
                 .args(["-C", &tmp_wt.to_string_lossy(), "merge", "--abort"])
                 .stdin(Stdio::null())
                 .output();
@@ -3448,7 +3449,7 @@ fn git_changed_paths_with_renames(exec_dir: &Path, base_commit: &str) -> Vec<Dif
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     if !base_commit.is_empty() {
-        if let Ok(o) = Command::new("git")
+        if let Ok(o) = crate::background_command("git")
             .args([
                 "-C",
                 &exec_dir.to_string_lossy(),
@@ -3491,7 +3492,7 @@ fn git_changed_paths_with_renames(exec_dir: &Path, base_commit: &str) -> Vec<Dif
             }
         }
     }
-    if let Ok(o) = Command::new("git")
+    if let Ok(o) = crate::background_command("git")
         .args([
             "-C",
             &exec_dir.to_string_lossy(),
@@ -3525,7 +3526,7 @@ fn git_diff_size_stats(exec_dir: &Path, base_commit: &str) -> (usize, usize) {
     let mut files = HashSet::new();
     let mut lines: usize = 0;
     if !base_commit.is_empty() {
-        if let Ok(o) = Command::new("git")
+        if let Ok(o) = crate::background_command("git")
             .args([
                 "-C",
                 &exec_dir.to_string_lossy(),
@@ -3554,7 +3555,7 @@ fn git_diff_size_stats(exec_dir: &Path, base_commit: &str) -> (usize, usize) {
             }
         }
     }
-    if let Ok(o) = Command::new("git")
+    if let Ok(o) = crate::background_command("git")
         .args([
             "-C",
             &exec_dir.to_string_lossy(),
@@ -4022,7 +4023,7 @@ fn run_verification_gate_with_protected_base(
         if let Some(parent) = tmp_wt.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        Command::new("git")
+        crate::background_command("git")
             .args([
                 "-C",
                 &repo.to_string_lossy(),
@@ -5548,7 +5549,7 @@ pub(crate) fn read_base_commit_rules(repo: &Path, base_commit: &str, arch_file: 
     let mut parts = Vec::new();
     for rel in candidates {
         let spec = format!("{base_commit}:{rel}");
-        let out = Command::new("git")
+        let out = crate::background_command("git")
             .args(["-C", &repo.to_string_lossy(), "show", &spec])
             .stdin(Stdio::null())
             .output();
@@ -5567,7 +5568,7 @@ pub(crate) fn read_base_commit_rules(repo: &Path, base_commit: &str, arch_file: 
 
 fn collect_review_payload(exec_dir: &Path, base_commit: &str) -> (String, String) {
     let diff_text = if !base_commit.is_empty() {
-        Command::new("git")
+        crate::background_command("git")
             .args(["-C", &exec_dir.to_string_lossy(), "diff", base_commit])
             .stdin(Stdio::null())
             .output()
@@ -5580,7 +5581,7 @@ fn collect_review_payload(exec_dir: &Path, base_commit: &str) -> (String, String
     };
 
     let mut new_files = Vec::new();
-    if let Ok(o) = Command::new("git")
+    if let Ok(o) = crate::background_command("git")
         .args(["-C", &exec_dir.to_string_lossy(), "ls-files", "--others", "--exclude-standard"])
         .stdin(Stdio::null())
         .output()
@@ -5966,11 +5967,11 @@ pub fn is_test_file_path(rel_path: &str, extra_patterns: &[String]) -> bool {
 
 fn remove_temp_worktree(repo: &Path, path: &Path) {
     let _wt_guard = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = Command::new("git")
+    let _ = crate::background_command("git")
         .args(["-C", &repo.to_string_lossy(), "worktree", "remove", "--force", &path.to_string_lossy()])
         .stdin(Stdio::null())
         .output();
-    let _ = Command::new("git")
+    let _ = crate::background_command("git")
         .args(["-C", &repo.to_string_lossy(), "worktree", "prune"])
         .stdin(Stdio::null())
         .output();
@@ -6049,7 +6050,7 @@ fn run_negative_test(
         };
     }
 
-    let untracked = Command::new("git")
+    let untracked = crate::background_command("git")
         .args(["-C", &exec_dir.to_string_lossy(), "ls-files", "--others", "--exclude-standard"])
         .stdin(Stdio::null())
         .output()
@@ -6107,7 +6108,7 @@ fn run_negative_test(
         if let Some(p) = tmp_wt.parent() {
             let _ = fs::create_dir_all(p);
         }
-        Command::new("git")
+        crate::background_command("git")
             .args([
                 "-C",
                 &repo.to_string_lossy(),
@@ -6526,7 +6527,7 @@ fn cleanup_worktree(repo: &Path, worktree: &Path, is_wt: bool, keep: bool) {
         return;
     }
     let _wt_guard = GIT_WORKTREE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = Command::new("git")
+    let _ = crate::background_command("git")
         .args(["-C", &repo.to_string_lossy(), "worktree", "remove", "--force", &worktree.to_string_lossy()])
         .stdin(Stdio::null())
         .output();
@@ -6546,7 +6547,7 @@ mod tests {
     use super::*;
 
     fn git_run(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
+        let out = crate::background_command("git")
             .args(["-C", &dir.to_string_lossy()])
             .args(args)
             .stdin(Stdio::null())
@@ -6567,7 +6568,7 @@ mod tests {
         ));
         let repo = root.join("main repo");
         fs::create_dir_all(&repo).unwrap();
-        let out = Command::new("git")
+        let out = crate::background_command("git")
             .args(["init", "-b", "main", &repo.to_string_lossy()])
             .stdin(Stdio::null())
             .output()
@@ -6695,7 +6696,7 @@ mod tests {
         let (root, repo, base) = init_unicode_space_repo();
         let wt = add_test_worktree(&repo, &base, "wb/commit-fail");
         fs::write(wt.join("README.md"), "# Modified\n").unwrap();
-        let gitdir_out = Command::new("git")
+        let gitdir_out = crate::background_command("git")
             .args(["-C", &wt.to_string_lossy(), "rev-parse", "--git-dir"])
             .output()
             .unwrap();
@@ -6961,7 +6962,7 @@ mod tests {
     }
 
     fn git_run_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) {
-        let mut cmd = Command::new("git");
+        let mut cmd = crate::background_command("git");
         cmd.args(["-C", &dir.to_string_lossy()]).args(args).stdin(Stdio::null());
         for (k, v) in envs {
             cmd.env(k, v);
@@ -6998,7 +6999,7 @@ mod tests {
 
         fs::write(repo.join("owner.txt"), "made by a run\n").unwrap();
         git_run(&repo, &["add", "-A"]);
-        let out = Command::new("git")
+        let out = crate::background_command("git")
             .args(["-C", &repo.to_string_lossy()])
             .args(commit_identity_args(&repo))
             .args(["commit", "-m", "wb(test): owner identity"])
@@ -7006,7 +7007,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let who = Command::new("git")
+        let who = crate::background_command("git")
             .args(["-C", &repo.to_string_lossy(), "log", "-1", "--format=%an <%ae> / %cn <%ce>"])
             .output()
             .unwrap();
@@ -7040,14 +7041,14 @@ mod tests {
         // With nothing known, the stand-in arguments are enough for Git to commit.
         fs::write(repo.join("standin.txt"), "no owner known\n").unwrap();
         git_run(&repo, &["add", "-A"]);
-        let mut cmd = Command::new("git");
+        let mut cmd = crate::background_command("git");
         cmd.args(["-C", &repo.to_string_lossy(), "-c", "user.useConfigOnly=true"])
             .args(fallback_identity_args())
             .args(["commit", "-m", "wb(test): stand-in identity"])
             .stdin(Stdio::null());
         let out = without_outside_identity(cmd, &empty_config).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let who = Command::new("git")
+        let who = crate::background_command("git")
             .args(["-C", &repo.to_string_lossy(), "log", "-1", "--format=%an <%ae>"])
             .output()
             .unwrap();
@@ -7583,7 +7584,7 @@ mod tests {
         assert!(!res.commit_sha.is_empty());
         assert!(!wt.join(".gitignore").exists(), "must not create .gitignore");
 
-        let show = Command::new("git")
+        let show = crate::background_command("git")
             .args([
                 "-C",
                 &wt.to_string_lossy(),
@@ -7649,7 +7650,7 @@ mod tests {
         );
         assert_eq!(res_tracked.status, "completed", "unexpected failure: {}", res_tracked.detail);
         assert_eq!(res_tracked.delivery_state, "committed");
-        let show_tracked = Command::new("git")
+        let show_tracked = crate::background_command("git")
             .args([
                 "-C",
                 &wt_tracked.to_string_lossy(),

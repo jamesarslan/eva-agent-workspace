@@ -67,13 +67,19 @@ impl Drop for ScratchDir {
 fn eva_command(args: &[&str], scratch: &ScratchDir) -> Command {
     let home = scratch.home();
     let eva_home = scratch.eva_home();
+    let appdata = home.join("AppData").join("Roaming");
+    let local_appdata = home.join("AppData").join("Local");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eva"));
     cmd.args(args)
         .env("USERPROFILE", &home)
         .env("HOME", &home)
+        .env("APPDATA", &appdata)
+        .env("LOCALAPPDATA", &local_appdata)
         .env("EVA_HOME", &eva_home)
         .env("EVA_NO_FIXED_PATHS", "1")
         .env("NO_COLOR", "1")
+        .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
+        .env_remove("CLOUDSDK_CONFIG")
         .env_remove("EVA_ENDPOINT_KEY")
         .env_remove("EVA_HUB_TOKEN")
         .env_remove("EVA_VERTEX_BASE_URL");

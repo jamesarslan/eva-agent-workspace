@@ -289,3 +289,11 @@ fn send_and_work_wait_for_the_selected_chat_project_to_finish_saving() {
 fn task_lists_pin_review_recover_progress_and_stop_only_the_shown_list() {
     check_viewports(include_str!("fixtures/factory-batch.js"), "factory task lists");
 }
+
+#[test]
+fn routing_ux_polish_models_chat_and_work_launcher() {
+    check_viewports(
+        include_str!("fixtures/routing-ux-polish.js"),
+        "routing ux polish across models chat and work",
+    );
+}

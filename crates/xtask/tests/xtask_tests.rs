@@ -93,8 +93,13 @@ fn sample_entries(top_dir: &str, exe_suffix: &str, include_licence: bool) -> Vec
     ];
     if is_windows {
         entries.push(ArchiveEntry {
+            path: format!("bin/eva-tray{exe_suffix}"),
+            data: b"MZ fake eva-tray\n".to_vec(),
+            executable: true,
+        });
+        entries.push(ArchiveEntry {
             path: "install.ps1".to_string(),
-            data: b"# sample\n$Programs = @('eva.exe', 'eva-d.exe', 'wb.exe', 'eva-evals.exe')\n"
+            data: b"# sample\n$Programs = @('eva.exe', 'eva-d.exe', 'eva-tray.exe', 'wb.exe', 'eva-evals.exe')\n"
                 .to_vec(),
             executable: false,
         });
@@ -244,6 +249,7 @@ fn zip_is_byte_identical_and_deterministic() {
             format!("{top}/VERSION"),
             format!("{top}/bin/eva-d.exe"),
             format!("{top}/bin/eva-evals.exe"),
+            format!("{top}/bin/eva-tray.exe"),
             format!("{top}/bin/eva.exe"),
             format!("{top}/bin/wb.exe"),
             format!("{top}/install.ps1"),
@@ -1044,6 +1050,7 @@ fn run_dist_windows_zip_includes_ps1_and_passes_check() {
             fs::create_dir_all(&rel).unwrap();
             fs::write(rel.join("eva.exe"), b"MZ fake eva").unwrap();
             fs::write(rel.join("eva-d.exe"), b"MZ fake eva-d").unwrap();
+            fs::write(rel.join("eva-tray.exe"), b"MZ fake eva-tray").unwrap();
             fs::write(rel.join("wb.exe"), b"MZ fake wb").unwrap();
             fs::write(rel.join("eva-evals.exe"), b"MZ fake eva-evals").unwrap();
         }
@@ -1342,6 +1349,7 @@ fn install_ps1_static_checks() {
     for required in [
         "eva.exe",
         "eva-d.exe",
+        "eva-tray.exe",
         "wb.exe",
         "eva-evals.exe",
         "LOCALAPPDATA",
@@ -1420,6 +1428,7 @@ fn run_dist_entries_all_start_with_top_folder_for_both_archive_kinds() {
                 fs::write(rel.join(bin), format!("#!/bin/sh\necho {bin}\n")).unwrap();
                 fs::write(rel.join(format!("{bin}.exe")), format!("MZ {bin}")).unwrap();
             }
+            fs::write(rel.join("eva-tray.exe"), "MZ eva-tray").unwrap();
         }
         Ok(CommandOutput {
             status_code: 0,

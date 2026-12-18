@@ -120,7 +120,9 @@ impl Transport for Ssh {
                 "USERPROFILE",
                 "SSH_AUTH_SOCK",
             ];
-            let mut child = tokio::process::Command::new(&argv[0])
+            let mut cmd = tokio::process::Command::new(&argv[0]);
+            crate::hide_console_window_tokio(&mut cmd);
+            let mut child = cmd
                 .env_clear()
                 .envs(env.into_iter().filter_map(|k| std::env::var_os(k).map(|v| (k, v))))
                 .args(&argv[1..])

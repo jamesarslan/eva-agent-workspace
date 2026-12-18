@@ -184,8 +184,13 @@ impl OpenHost for SystemOpenHost {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            // CREATE_NO_WINDOW (0x08000000) | DETACHED_PROCESS (0x00000008)
-            cmd.creation_flags(0x0800_0008);
+            // CREATE_NO_WINDOW (0x08000000) | CREATE_NEW_PROCESS_GROUP (0x00000200).
+            // Never combine CREATE_NO_WINDOW with DETACHED_PROCESS: Win32 treats them
+            // as mutually exclusive and detached daemons pop open Windows Terminal for
+            // child console processes.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         }
         cmd.spawn().map(|_| ()).map_err(|e| {
             format!(
@@ -204,11 +209,18 @@ impl OpenHost for SystemOpenHost {
         let exe = program_lookup::find_program(program).ok_or_else(|| {
             format!("Could not find browser launcher '{program}' on PATH. Open {url} manually.")
         })?;
-        let status = Command::new(&exe)
-            .args(&args)
+        let mut cmd = Command::new(&exe);
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let status = cmd
             .status()
             .map_err(|e| format!("Could not launch default browser via '{program}': {e}"))?;
         if status.success() {
@@ -227,12 +239,18 @@ impl OpenHost for SystemOpenHost {
             url,
             program_lookup::find_program,
             |exe, app_arg| {
-            Command::new(exe)
-                .arg(app_arg)
+            let mut cmd = Command::new(exe);
+            cmd.arg(app_arg)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            cmd.spawn()
                 .map(|_| ())
                 .map_err(|e| {
                     format!(

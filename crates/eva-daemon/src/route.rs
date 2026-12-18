@@ -301,7 +301,9 @@ impl Installed {
 
 /// Runs `bin args` with a hard limit; `Some(stdout + stderr)` when it exited in time.
 fn run_bounded(bin: &Path, args: &[&str], limit: Duration) -> Option<(bool, String)> {
-    let mut child = Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    let mut cmd = Command::new(bin);
+    crate::hide_console_window(&mut cmd);
+    let mut child = cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
     let (tx, rx) = mpsc::channel();
     for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)] {
         let tx = tx.clone();

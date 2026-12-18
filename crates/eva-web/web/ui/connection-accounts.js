@@ -2,7 +2,7 @@
 import {
   addModelConnection, addOpenRouterExample, authorizeModelConnection, cancelModelConnection, checkModelConnection,
   completeModelConnection, fetchModelConnections, reconnectModelConnection, removeModelConnection,
-  addAccountModel, setModelRouterDefault, deleteModelRouterProvider,
+  addAccountModel, setModelRouterDefault, deleteModelRouterProvider, updateModelRouterProvider,
 } from "./api.js";
 import { announce, el } from "./dom.js";
 import { chip, customSelect, mark, notice, panel, stepWizardDialog } from "./components.js";
@@ -209,6 +209,20 @@ async function refresh(scope, message = "", problem = false, focusId = "") {
   }
 }
 
+function accountCategoryChip(account, route, parent) {
+  if (parent) return null;
+  if (account.managed === true) return chip("Free only");
+  const cat = String(account.category || route?.category || "").toLowerCase();
+  const prov = String(account.provider || route?.provider || "");
+  if (cat === "local" || account.keyless) return chip("Local");
+  if (cat === "federated_api" || prov === "OpenRouter") {
+    return chip(prov === "OpenRouter" ? "OpenRouter" : "Federated", "accent");
+  }
+  if (cat === "cloud") return chip(account.category_label || route?.category_label || "Cloud", "ok");
+  if (cat === "subscription") return chip("Subscription", "ok");
+  return account.shared ? chip(prov || "API") : null;
+}
+
 function showRoutes(scope) {
   const { card, add, router, report, message, problem, focusId } = scope;
   const accounts = report.model_connections;
@@ -250,8 +264,14 @@ function showRoutes(scope) {
     probe.setAttribute("aria-description", probe.title);
     const actions = el("div", { class: "model-account-actions" }, account.example || parent ? null : probe);
     const ready = account.ready === true;
-    if (ready && !parent && !account.managed && account.shared && route?.kind === "shared_provider" &&
-        route.can_add_model === true && account.id === "shared:" + route.id) {
+    const isTopShared = ready && !parent && !account.managed && account.shared &&
+      route?.kind === "shared_provider" && account.id === "shared:" + route.id;
+    if (isTopShared && route.can_change_model !== false) {
+      const edit = button("Change model", () => changeModel(scope, route, account));
+      edit.setAttribute("data-change-model", account.id);
+      actions.append(edit);
+    }
+    if (isTopShared && route.can_add_model === true) {
       const create = button("Add model", () => addModel(scope, route, account));
       create.setAttribute("data-add-model", account.id);
       actions.append(create);
@@ -266,17 +286,24 @@ function showRoutes(scope) {
     }
     const names = { harness: "Eva Native", omp: "OMP", pi: "Pi" };
     const chats = (account.chat_agents || []).map(k => names[k]).filter(Boolean);
+    const effectiveModel = account.model || route?.raw_model || "";
+    const isFreeShared = isTopShared && route.provider === "OpenRouter" &&
+      (typeof account.free_only === "boolean" ? account.free_only : freeRouterModel(effectiveModel));
     const details = [parent && source && "Via " + source, account.billing, !account.shared && account.model,
       account.reasoning_effort && account.reasoning_effort !== "auto" && account.reasoning_effort + " effort",
+      isFreeShared && "Free model selected · Use Change model to pick any OpenRouter model",
       !ready && account.detail, !account.managed && !account.shared && "Manage this connection in the CLI."].filter(Boolean);
+    const catChip = accountCategoryChip(account, route, parent);
     const row = el("div", { class: "row model-account-row" + (selected ? " is-default" : ""), tabIndex: -1,
       attrs: { role: "group", "aria-label": account.label } },
       mark(ready ? selected ? "ok" : "idle" : "warn"),
       el("div", { class: "row-main" },
         el("div", { class: "model-account-name" },
           el("span", { class: "row-title", text: account.label }),
-          !parent && account.example ? chip("Example") : null, selected ? chip("Default", "accent") : null,
-          !ready ? chip("Needs attention", "warn") : !selected && !parent && !account.example ? chip("Saved") : null),
+          !parent && account.example ? chip("Example") : null,
+          selected ? chip("Default", "accent") : null,
+          catChip,
+          !ready ? chip("Needs attention", "warn") : !selected && !parent && !account.example ? chip("Ready", "ok") : null),
         el("span", { class: "row-meta", text: details.join(" · ") }),
         !parent && chats.length ? el("span", { class: "row-meta account-agents", text: "Chat with " + chats.join(", ") }) : null),
       actions);
@@ -288,13 +315,135 @@ function showRoutes(scope) {
   return focus;
 }
 
+// Switch a saved shared account's primary model & reasoning effort without
+// re-authenticating or touching the stored vault key.
+function changeModel(scope, route, account) {
+  if (visit !== scope || scope.dismiss || scope.card.el.inert) return;
+  const deepSeek = route.provider === "DeepSeek";
+  const router = route.provider === "OpenRouter";
+  const grok = route.provider === "xAI";
+  const currentModel = String(route.raw_model || account.model || "").trim();
+  const currentEffort = String(route.reasoning_effort || account.reasoning_effort || "auto").trim().toLowerCase() || "auto";
+  const wasFree = router && freeRouterModel(currentModel);
+  const effort = router || grok || deepSeek || route.provider === "OpenAI-compatible"
+    ? customSelect({
+      id: "account-change-effort", ariaLabel: "Reasoning effort", value: currentEffort,
+      options: effortOptions(deepSeek, grok), dropUp: true,
+    }) : null;
+  const model = deepSeek ? customSelect({
+    id: "account-change-id", ariaLabel: "Model", options: deepSeekModels,
+    value: deepSeekModels.some(item => item.value === currentModel) ? currentModel : deepSeekModels[0].value,
+  }) : el("input", {
+    id: "account-change-id", type: "text", required: true, value: currentModel,
+    placeholder: router ? "openrouter/auto or provider/model" : "Exact model ID",
+    attrs: { spellcheck: "false", autocapitalize: "none", autocorrect: "off" },
+  });
+  const guard = deepSeek ? null : guardSavedText(model);
+  const catalog = router ? openRouterPicker({
+    input: model, browse: true, example: scope.preview,
+    select: (_, value) => { if (value && effort) effort.setValue(value); },
+  }) : null;
+  const quickAutoBtn = wasFree ? button("Switch to openrouter/auto", () => {
+    model.value = "openrouter/auto";
+    model.setCustomValidity("");
+    model.focus();
+  }, "btn sm") : null;
+  const status = el("p", { class: "field-error", attrs: { role: "alert" } });
+  const cancel = button("Cancel", dismiss, "btn quiet");
+  const save = el("button", {
+    id: "account-change-save", type: "submit", class: "btn primary", text: "Save changes",
+    attrs: { form: "account-change-form" },
+  });
+  const field = (name, id, control) => el("div", { class: "field" },
+    el("label", { text: name, attrs: { for: id } }), control);
+  const form = el("form", { id: "account-change-form", class: "model-account-form", attrs: { autocomplete: "off" } },
+    el("p", {}, el("strong", { text: account.label }), " · " + route.provider,
+      el("br"), scope.preview ? "Preview only. No sign-in, provider request or charge."
+        : wasFree ? "Currently set to a free model. Pick openrouter/auto or browse any OpenRouter model below."
+        : account.keyless ? "Updates the model used on this local server. Your saved connection stays intact."
+        : "Updates this account’s default model without re-signing in. Paid models may use credits."),
+    quickAutoBtn ? el("div", { class: "actions" }, quickAutoBtn) : null,
+    field(router ? "Model ID or page link" : deepSeek ? "Model" : "Model ID", "account-change-id", model),
+    catalog?.control,
+    effort ? field("Reasoning effort", "account-change-effort", effort) : null,
+    guard?.warning, status);
+  const dialog = el("dialog", { id: "account-change-model-dialog", class: "dialog model-account-dialog",
+    attrs: { "aria-labelledby": "account-change-title" } },
+    el("div", { class: "dialog-head" }, el("h2", { id: "account-change-title", class: "dialog-title", text: "Change model" })),
+    el("div", { class: "dialog-body" }, form),
+    el("div", { class: "wizard-foot" }, cancel, save));
+  function dismiss() {
+    if (scope.dismiss !== dismiss) return;
+    scope.dismiss = null;
+    window.removeEventListener("pagehide", dismiss);
+    dialog.close();
+    dialog.remove();
+  }
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (save.disabled || visit !== scope || scope.dismiss !== dismiss || (guard && !guard.valid())) return;
+    if (catalog && !catalog.parse()) return model.reportValidity();
+    const nextModel = deepSeek ? model.getValue() : model.value.trim();
+    const nextEffort = effort?.getValue() || "auto";
+    if (!nextModel) {
+      status.textContent = "Enter a model ID.";
+      return model.focus();
+    }
+    status.textContent = "";
+    save.disabled = form.inert = true;
+    cancel.textContent = "Close";
+    save.textContent = "Saving…";
+    try {
+      const result = await updateModelRouterProvider(route.id, {
+        model: nextModel,
+        reasoning_effort: nextEffort,
+      });
+      if (!result?.ok) throw new Error("Unconfirmed model update");
+      route.raw_model = result.model || nextModel;
+      route.model = result.preset_id || result.model || nextModel;
+      route.reasoning_effort = result.reasoning_effort || nextEffort;
+      route.free_only = result.free_only === true;
+      dismiss();
+      await refresh(scope, "Updated “" + account.label + "” to " + (result.model || nextModel) + ".", false, account.id);
+      window.dispatchEvent(new CustomEvent("eva:models-changed"));
+    } catch (err) {
+      if (visit !== scope || scope.dismiss !== dismiss) return;
+      if (err?.status === 404 || err?.code === "account_unavailable") {
+        dismiss();
+        await refresh(scope, "This account is no longer available. Choose a saved account.", true);
+        window.dispatchEvent(new CustomEvent("eva:models-changed"));
+        return;
+      }
+      save.disabled = form.inert = false;
+      cancel.textContent = "Cancel";
+      save.textContent = "Save changes";
+      status.textContent = err?.code === "paid_models_attached"
+        ? "Remove paid models saved under this account before switching to a free-only model."
+        : err?.code === "duplicate_model"
+          ? "This model and effort are already saved on this account."
+          : err?.code === "managed_free_only"
+            ? "OpenRouter Free accounts are capped to free models. Add an OpenRouter API account to choose any model."
+            : "Could not update this model. Check the model ID and try again.";
+      (deepSeek ? model.querySelector("button") : model).focus();
+    }
+  });
+  scope.dismiss = dismiss;
+  window.addEventListener("pagehide", dismiss);
+  dialog.addEventListener("close", dismiss);
+  document.body.append(dialog);
+  dialog.showModal();
+  (deepSeek ? model.querySelector("button") : model).focus();
+}
+
 // A model is just another choice on a saved account. This form cannot change
 // the connection, request a key or select a default.
 function addModel(scope, route, account) {
   if (visit !== scope || scope.dismiss || scope.card.el.inert) return;
   const deepSeek = route.provider === "DeepSeek";
   const router = route.provider === "OpenRouter";
-  const free = router && (freeRouterModel(route.raw_model) || freeRouterModel(account.model));
+  const free = router && (typeof account.free_only === "boolean"
+    ? account.free_only
+    : freeRouterModel(account.model || route.raw_model));
   const freeHint = "Use openrouter/free or a model ID ending in :free.";
   const grok = route.provider === "xAI";
   const effort = router || grok || deepSeek || route.provider === "OpenAI-compatible"
@@ -315,7 +464,7 @@ function addModel(scope, route, account) {
   });
   const guard = guardSavedText(label, ...(deepSeek ? [] : [model]));
   const catalog = router ? openRouterPicker({
-    input: model, browse: false, select: (_, value) => { if (value) effort.setValue(value); },
+    input: model, browse: !free, example: scope.preview, select: (_, value) => { if (value) effort.setValue(value); },
   }) : null;
   const status = el("p", { class: "field-error", attrs: { role: "alert" } });
   const cancel = button("Cancel", dismiss, "btn quiet");

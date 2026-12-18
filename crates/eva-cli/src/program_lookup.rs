@@ -142,18 +142,20 @@ fn find_clipboard_program_in_path(
 }
 
 fn find_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if Path::new(program).extension().is_none() {
+            for ext in ["exe", "com", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{program}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
     let candidate = dir.join(program);
     if candidate.is_file() {
         return Some(candidate);
-    }
-    #[cfg(windows)]
-    {
-        for ext in ["exe", "cmd", "bat"] {
-            let with_ext = dir.join(format!("{program}.{ext}"));
-            if with_ext.is_file() {
-                return Some(with_ext);
-            }
-        }
     }
     None
 }

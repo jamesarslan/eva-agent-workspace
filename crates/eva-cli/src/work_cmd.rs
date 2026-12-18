@@ -59,6 +59,8 @@ pub(crate) enum TrustArg {
     Ask,
     #[value(name = "experienced_engineer", alias = "auto")]
     ExperiencedEngineer,
+    #[value(name = "turbo", alias = "bypass")]
+    Turbo,
 }
 
 impl TrustArg {
@@ -67,6 +69,7 @@ impl TrustArg {
             Self::Strict => "strict",
             Self::Ask => "ask",
             Self::ExperiencedEngineer => "experienced_engineer",
+            Self::Turbo => "turbo",
         }
     }
 }
@@ -92,8 +95,10 @@ pub(crate) struct WorkStartArgs {
     pub(crate) connection: Option<String>,
 
     /// Approval mode: strict asks for everything, ask asks for changes, experienced_engineer
-    /// (alias: auto) works on its own inside the project and asks only for risky steps. Left out:
-    /// the project's saved mode, else experienced_engineer at Balanced and Turbo, strict at Safe.
+    /// (alias: auto) works on its own inside the project and asks only for risky steps, and
+    /// turbo (alias: bypass) bypasses all Eva permission prompts when the computer is in Turbo.
+    /// Left out: the project's saved mode, else experienced_engineer at Balanced and Turbo,
+    /// strict at Safe.
     #[arg(long, value_enum)]
     pub(crate) trust: Option<TrustArg>,
 

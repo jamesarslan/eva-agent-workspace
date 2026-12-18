@@ -2,6 +2,7 @@
 
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -205,8 +206,9 @@ fn read_os_ram_gb() -> (f64, f64) {
 }
 
 fn detect_gpu() -> (String, f64, f64, f64) {
-    if let Ok(out) = Command::new("nvidia-smi")
+    if let Ok(out) = crate::background_command("nvidia-smi")
         .args(["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"])
+        .stdin(std::process::Stdio::null())
         .output()
     {
         if out.status.success() {

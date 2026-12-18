@@ -2231,8 +2231,8 @@ const HARNESS_DEFAULTS_KEY: &str = "harness.defaults";
 const MODEL_ROUTER_PROVIDERS_KEY: &str = "model_router.providers";
 const MODEL_ROUTER_DEFAULT_PROVIDER_KEY: &str = "model_router.default_provider";
 mod shared;
-pub(crate) use shared::{checked_provider_default, clear_shared_default};
-pub(crate) use shared::{unique_connection_name, new_openrouter_sign_in, save_reviewed_provider, DefaultsRevision, clear_provider_defaults, default_harnesses, native_agent_lanes, native_lanes, provider_default, shareable_providers};
+pub(crate) use shared::{checked_provider_default, clear_shared_default, is_free_model};
+pub(crate) use shared::{unique_connection_name, new_openrouter_sign_in, save_reviewed_provider, DefaultsRevision, clear_provider_defaults, default_harnesses, native_agent_lanes, native_lanes, native_lanes_for_chat, provider_default, shareable_providers};
 use shared::{provider_vault, set_provider_default, SHARED_HARNESSES};
 
 #[cfg(test)]
@@ -2734,6 +2734,10 @@ async fn api_model_router(
             let preset_id = shared_provider_preset_id(sp);
             let is_default = preferred_vendor.is_none()
                 && active_shared.as_ref().is_some_and(|a| a.id == sp.id);
+            let (category, category_label, auth_source) =
+                crate::model_catalog::classify_shared_provider(sp);
+            let thinking_levels = crate::model_catalog::shared_provider_thinking_levels(sp);
+            let free_only = sp.provider == "openrouter" && is_free_model(&sp.model);
             let effort_note = if sp.reasoning_effort.trim().is_empty()
                 || sp.reasoning_effort.eq_ignore_ascii_case("auto")
             {
@@ -2748,6 +2752,13 @@ async fn api_model_router(
                 "account_id": sp.account_id,
                 "account_label": sp.account_label(&shared_providers),
                 "can_add_model": sp.can_add_model(),
+                "can_change_model": sp.account_id.is_none(),
+                "free_only": free_only,
+                "category": category,
+                "category_label": category_label,
+                "auth_source": auth_source,
+                "thinking_levels": thinking_levels,
+                "default_thinking": if sp.reasoning_effort.eq_ignore_ascii_case("auto") { "" } else { sp.reasoning_effort.as_str() },
                 "provider": sp.provider_name(),
                 "provider_id": sp.provider,
                 "keyless": sp.keyless,
@@ -2781,6 +2792,13 @@ async fn api_model_router(
                 "kind": "vendor_profile",
                 "label": label,
                 "agent": agent,
+                "category": crate::model_catalog::CATEGORY_SUBSCRIPTION,
+                "category_label": "Subscription",
+                "auth_source": crate::model_catalog::AUTH_LINKED_PROFILE,
+                "can_change_model": matches!(agent, "codex" | "pi"),
+                "free_only": false,
+                "thinking_levels": [],
+                "default_thinking": "",
                 "provider": vp.get("billing").and_then(Value::as_str).unwrap_or(agent),
                 "model": model,
                 "model_display": if !model.is_empty() { model } else if agent == "pi" { "Choose a model" } else { "Agent default" },
@@ -2805,10 +2823,35 @@ async fn api_model_router(
             let is_default = preferred_vendor.is_none()
                 && active_shared.is_none() && active_api.is_none()
                 && active_lane.as_ref().is_some_and(|a| a.id == lane.id);
+            let cfg_lane = cfg_lanes.iter().find(|l| l.id == lane.id);
+            let (category, category_label, auth_source, thinking_levels, default_thinking, free_only) =
+                if let Some(l) = cfg_lane {
+                    let (cat, cat_label, auth, _, m) = crate::model_catalog::classify_lane(l);
+                    let lvls = crate::model_catalog::lane_thinking_levels(l);
+                    let dt = l.limits.thinking_level.clone();
+                    let fo = cat == crate::model_catalog::CATEGORY_FEDERATED && is_free_model(&m);
+                    (cat, cat_label, auth, lvls, dt, fo)
+                } else {
+                    (
+                        crate::model_catalog::CATEGORY_CLOUD,
+                        "Cloud",
+                        crate::model_catalog::AUTH_API_ACCOUNT,
+                        Vec::new(),
+                        String::new(),
+                        false,
+                    )
+                };
             routes.push(json!({
                 "id": lane.id,
                 "kind": "lane",
                 "label": lane.label,
+                "category": category,
+                "category_label": category_label,
+                "auth_source": auth_source,
+                "can_change_model": false,
+                "free_only": free_only,
+                "thinking_levels": thinking_levels,
+                "default_thinking": default_thinking,
                 "provider": lane.kind,
                 "model": lane_model(&lane.id),
                 "host": lane.host,
@@ -2832,6 +2875,13 @@ async fn api_model_router(
                 "id": conn.get("id").and_then(Value::as_str).unwrap_or(""),
                 "kind": "api_connection",
                 "label": conn.get("label").and_then(Value::as_str).unwrap_or("API connection"),
+                "category": crate::model_catalog::CATEGORY_FEDERATED,
+                "category_label": "OpenRouter",
+                "auth_source": crate::model_catalog::AUTH_FEDERATED_OAUTH,
+                "can_change_model": false,
+                "free_only": true,
+                "thinking_levels": [],
+                "default_thinking": "",
                 "provider": "OpenRouter",
                 "model": "openrouter/free",
                 "connection_id": conn["id"],
@@ -2884,8 +2934,74 @@ async fn api_model_router(
             Value::Null
         };
 
+        let managed_rows: Vec<(String, String, bool)> = api_connections
+            .iter()
+            .filter_map(|c| {
+                Some((
+                    c.get("id")?.as_str()?.to_string(),
+                    c.get("label")?.as_str()?.to_string(),
+                    c.get("ready").and_then(Value::as_bool).unwrap_or(true),
+                ))
+            })
+            .collect();
+        let default_harnesses_val = db
+            .as_ref()
+            .map(default_harnesses)
+            .unwrap_or_else(|| json!({}));
+        let sign_in_options = crate::agent_profiles::sign_in_options(&cfg);
+        let omp_bin = crate::model_connections::omp::resolve_bin(
+            &crate::route::BinEnv::from_process(),
+            None,
+        );
+        let omp_caps = match &omp_bin {
+            Ok(bin) => {
+                let cfg_path = eva_local::presets::default_omp_config_path();
+                eva_local::presets::probe_omp_capabilities_cached(
+                    Some(bin.as_path()),
+                    cfg_path.as_deref(),
+                    fresh,
+                )
+            }
+            Err(_) => eva_local::presets::OmpCapabilities::default(),
+        };
+        let omp_work_preset = db
+            .as_ref()
+            .and_then(|d| omp_work::saved(d).ok())
+            .unwrap_or_default();
+        let lane_reachability: HashMap<String, bool> = lanes_report
+            .lanes
+            .iter()
+            .map(|l| (l.id.clone(), l.enabled && l.reachable))
+            .collect();
+        let freehand_turbo = db
+            .as_ref()
+            .is_some_and(|d| {
+                eva_worklevel::current_level(&d.data_dir()) == eva_worklevel::WorkLevel::Turbo
+            });
+        let unavailable_empty = std::collections::HashSet::new();
+        let bundle = crate::model_catalog::build(crate::model_catalog::CatalogInput {
+            cfg: &cfg,
+            db: db.as_ref(),
+            shared_providers: &shared_providers,
+            managed_connections: &managed_rows,
+            vendor_profiles: &vendor_profiles,
+            default_harnesses: &default_harnesses_val,
+            sign_in_options: &sign_in_options,
+            omp_caps: &omp_caps,
+            omp_work_preset: &omp_work_preset,
+            unavailable_ids: &unavailable_empty,
+            lane_reachability: Some(&lane_reachability),
+            freehand_turbo,
+        });
+
         json!({
             "active_default": active_default,
+            "active_summary": bundle.active_summary,
+            "catalog": bundle.catalog,
+            "omp_models": bundle.omp_models,
+            "omp_presets": bundle.omp_presets,
+            "omp_default_model": bundle.omp_default_model,
+            "omp_default_thinking": bundle.omp_default_thinking,
             "defaults_revision": defaults_revision,
             "has_agent_defaults": has_agent_defaults,
             "provider_presets": provider_presets(),
@@ -3475,7 +3591,7 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
         )
         .route(
             "/api/local/model-router/provider/{id}",
-            delete(api_model_router_provider_delete),
+            delete(api_model_router_provider_delete).patch(shared::update_provider),
         )
         .route(
             "/api/local/harness-defaults",

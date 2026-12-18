@@ -261,6 +261,7 @@ async function load(scope, message = "", warning = false, focusId = "", report =
             el("div", { class: "model-account-name" },
               el("span", { class: "row-title", text: row.label }),
               row.preferred ? chip("Default", "accent") : null,
+              chip("Subscription"),
               row.preferred && state === "Checked" ? null : chip(state, ready(row) ? "ok" : "warn")),
             el("span", { class: "row-meta", text: meta.filter(Boolean).join(" · ") }),
             detail ? el("span", { class: "row-meta", text: detail }) : null),
@@ -268,6 +269,17 @@ async function load(scope, message = "", warning = false, focusId = "", report =
       }
     }
     card.body.append(rows);
+    if (!scope.preview && scope.agents && typeof scope.agents === "object") {
+      const detected = ["omp", "claude", "codex"].filter((id) =>
+        scope.agents?.[id]?.installed === true &&
+        !profiles.some((p) => p.agent === id && p.existing === true));
+      if (detected.length) {
+        const quickLinks = detected.map((id) =>
+          button("Link " + agents[id], () => edit(scope, null, id, true), "btn sm"));
+        card.body.append(el("div", { class: "profile-links", id: "agent-profile-detected" },
+          hint("Use an existing sign-in on this computer"), ...quickLinks));
+      }
+    }
     if (profiles.some(p => p.agent === "codex" && ready(p))) {
       const links = [];
       if (!profiles.some(p => p.agent === "omp" && ready(p) && p.billing === "ChatGPT via OMP")) {

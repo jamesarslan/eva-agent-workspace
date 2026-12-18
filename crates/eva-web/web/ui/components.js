@@ -836,11 +836,13 @@ function normalizeSelectOptions(options) {
         shortLabel: opt.shortLabel ? String(opt.shortLabel) : "",
         subtitle: opt.subtitle ? String(opt.subtitle) : "",
         group: opt.group ? String(opt.group) : "",
+        badge: opt.badge ? String(opt.badge) : "",
+        badgeKind: opt.badgeKind ? String(opt.badgeKind) : "",
         disabled: Boolean(opt.disabled),
       };
     }
     const text = String(opt ?? "");
-    return { value: text, label: text, subtitle: "", group: "", disabled: false };
+    return { value: text, label: text, shortLabel: "", subtitle: "", group: "", badge: "", badgeKind: "", disabled: false };
   });
 }
 
@@ -854,6 +856,9 @@ export function customSelect({
   align = "left",
   dropUp = false,
   compact = false,
+  searchable = false,
+  searchThreshold = 16,
+  wideMenu = false,
   disabled = false,
   ariaLabel = "",
   ariaBusy = false,
@@ -869,6 +874,7 @@ export function customSelect({
   const baseRootClass =
     "custom-select" +
     (compact ? " is-compact" : "") +
+    (wideMenu ? " is-wide-menu" : "") +
     (align === "right" ? " is-align-right" : "") +
     (dropUp ? " is-drop-up" : "");
   const root = el("div", { class: baseRootClass });
@@ -914,6 +920,46 @@ export function customSelect({
     attrs: { role: "listbox", "aria-label": ariaLabel || label || "Options" },
     hidden: true,
   });
+  let filterText = "";
+  let visibleOpts = opts;
+  const searchInput = searchable ? el("input", {
+    type: "search",
+    class: "select-search-input",
+    placeholder: "Filter options…",
+    attrs: { autocomplete: "off", spellcheck: "false", "aria-label": "Filter " + (ariaLabel || label || "options") },
+    on: {
+      click: (ev) => ev.stopPropagation(),
+      input: () => {
+        filterText = searchInput.value;
+        activeIndex = -1;
+        renderList();
+      },
+      keydown: (ev) => {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          moveActive(1);
+        } else if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          moveActive(-1);
+        } else if (ev.key === "Enter") {
+          ev.preventDefault();
+          const target = visibleOpts[activeIndex] && !visibleOpts[activeIndex].disabled
+            ? visibleOpts[activeIndex]
+            : visibleOpts.find((o) => !o.disabled);
+          if (target) choose(target.value);
+        } else if (ev.key === "Escape") {
+          ev.stopPropagation();
+          ev.preventDefault();
+          setOpen(false);
+          if (typeof trigger.focus === "function") trigger.focus({ preventScroll: true });
+        }
+      },
+    },
+  }) : null;
+  const searchWrap = searchInput ? el("div", { class: "select-search-wrap" }, searchInput) : null;
+  const optionsHost = el("div", { class: "select-options-list" });
+  const threshold = Number.isInteger(searchThreshold) && searchThreshold >= 1 ? searchThreshold : 16;
+  const showSearch = () => Boolean(searchWrap && opts.length >= threshold);
 
   let activeIndex = -1;
   let open = false;
@@ -958,13 +1004,33 @@ export function customSelect({
   };
 
   const renderList = () => {
-    if (typeof listbox.replaceChildren === "function") listbox.replaceChildren();
-    else listbox.textContent = "";
+    const useSearch = showSearch();
+    const terms = useSearch ? filterText.trim().toLowerCase().split(/\s+/).filter(Boolean) : [];
+    visibleOpts = terms.length
+      ? opts.filter((o) => {
+          const hay = [o.label, o.shortLabel, o.value, o.group, o.subtitle, o.badge].join(" ").toLowerCase();
+          return terms.every((t) => hay.includes(t));
+        })
+      : opts;
+    if (activeIndex >= visibleOpts.length) activeIndex = visibleOpts.findIndex((o) => !o.disabled);
+    const targetHost = useSearch ? optionsHost : listbox;
+    if (useSearch) {
+      if (!searchWrap.isConnected) listbox.replaceChildren(searchWrap, optionsHost);
+      searchInput.placeholder = "Filter " + opts.length + " options…";
+    } else if (searchWrap && searchWrap.isConnected) {
+      listbox.replaceChildren();
+    }
+    if (typeof targetHost.replaceChildren === "function") targetHost.replaceChildren();
+    else targetHost.textContent = "";
+    if (!visibleOpts.length) {
+      targetHost.append(el("div", { class: "select-empty", text: "No matching options." }));
+      return;
+    }
     let lastGroup = "";
-    opts.forEach((opt, idx) => {
+    visibleOpts.forEach((opt, idx) => {
       if (opt.group && opt.group !== lastGroup) {
         lastGroup = opt.group;
-        listbox.append(
+        targetHost.append(
           el("div", {
             class: "select-group-label",
             text: opt.group,
@@ -1001,9 +1067,16 @@ export function customSelect({
           el("span", { class: "select-option-title", text: opt.label }),
           opt.subtitle ? el("span", { class: "select-option-sub", text: opt.subtitle }) : null,
         ),
-        selected ? el("span", { class: "select-option-check", text: "✓" }) : null,
+        opt.badge || selected
+          ? el(
+              "span",
+              { class: "select-option-end" },
+              opt.badge ? chip(opt.badge, opt.badgeKind) : null,
+              selected ? el("span", { class: "select-option-check", text: "✓" }) : null,
+            )
+          : null,
       );
-      listbox.append(btn);
+      targetHost.append(btn);
     });
   };
 
@@ -1064,15 +1137,21 @@ export function customSelect({
     trigger.setAttribute("aria-expanded", open ? "true" : "false");
     listbox.hidden = !open;
     if (open) {
+      filterText = "";
+      if (searchInput) searchInput.value = "";
       activeIndex = opts.findIndex(o => !o.disabled && o.value === current);
       if (activeIndex < 0) activeIndex = opts.findIndex(o => !o.disabled);
       renderList();
       placeMenu();
-      const firstActive =
-        (typeof listbox.querySelector === "function" &&
-          (listbox.querySelector(".select-option.is-active") || listbox.querySelector(".select-option"))) ||
-        null;
-      focusOption(firstActive);
+      if (showSearch() && searchInput) {
+        searchInput.focus({ preventScroll: true });
+      } else {
+        const firstActive =
+          (typeof listbox.querySelector === "function" &&
+            (listbox.querySelector(".select-option.is-active") || listbox.querySelector(".select-option"))) ||
+          null;
+        focusOption(firstActive);
+      }
     } else if (root.classList) {
       root.classList.toggle("is-drop-up", dropUp);
       root.classList.toggle("is-align-right", align === "right");
@@ -1093,11 +1172,11 @@ export function customSelect({
   };
 
   const moveActive = (delta) => {
-    if (!opts.length) return;
+    if (!visibleOpts.length) return;
     let idx = activeIndex;
-    for (let step = 0; step < opts.length; step += 1) {
-      idx = (idx + delta + opts.length) % opts.length;
-      if (!opts[idx].disabled) {
+    for (let step = 0; step < visibleOpts.length; step += 1) {
+      idx = (idx + delta + visibleOpts.length) % visibleOpts.length;
+      if (!visibleOpts[idx].disabled) {
         activeIndex = idx;
         renderList();
         const nodes = typeof listbox.querySelectorAll === "function" ? listbox.querySelectorAll(".select-option") : [];
@@ -1120,6 +1199,7 @@ export function customSelect({
   });
 
   listbox.addEventListener("keydown", (ev) => {
+    if (searchInput && ev.target === searchInput) return;
     if (ev.key === "Tab") {
       // Return to the trigger so the browser tabs to the adjacent control.
       setOpen(false);

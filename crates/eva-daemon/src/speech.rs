@@ -130,7 +130,9 @@ fn short_err(bytes: &[u8]) -> String {
 
 /// Any ffmpeg-readable input (m4a/aac, wav, mp3, caf, ...) -> 16 kHz mono 16-bit wav.
 pub fn normalise(src: &Path, dst: &Path) -> Result<(), SpeechError> {
-    let out = Command::new("ffmpeg")
+    let mut cmd = Command::new("ffmpeg");
+    crate::hide_console_window(&mut cmd);
+    let out = cmd
         .args(["-nostdin", "-loglevel", "error", "-y", "-i"])
         .arg(src)
         .args(["-vn", "-ac", "1", "-ar", &SR.to_string(), "-c:a", "pcm_s16le"])
@@ -199,7 +201,9 @@ pub fn find_pauses(wav_path: &Path) -> Result<Vec<(f64, f64)>, SpeechError> {
         "asetnsamples=n={},astats=metadata=1:reset=1:measure_overall=RMS_level:measure_perchannel=none,ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file=-",
         (SR as f64 * FRAME_S) as u32
     );
-    let out = Command::new("ffmpeg")
+    let mut cmd = Command::new("ffmpeg");
+    crate::hide_console_window(&mut cmd);
+    let out = cmd
         .args(["-nostdin", "-loglevel", "error", "-i"])
         .arg(wav_path)
         .args(["-af", &af, "-f", "null", "-"])

@@ -860,6 +860,12 @@ fn probe_remote_factories_ssh(machine: &MachineSummary) -> Result<Vec<FactoryLis
     eva_machines::identity::target(&machine.target)
         .map_err(|e| format!("Invalid saved SSH target for '{}': {e}", machine.label))?;
     let mut cmd = std::process::Command::new("ssh");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.args([
         "-o",
         "BatchMode=yes",

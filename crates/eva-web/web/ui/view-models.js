@@ -40,6 +40,7 @@ import {
   setModelRouterDefault,
   startLocalServer,
   stopLocalServer,
+  updateModelOrder,
 } from "./api.js";
 import { plainLaneKind } from "./view-settings.js";
 import { addAgentProfile, agentProfiles, piSignInTitle, preferRemoteSignIn } from "./agent-profiles.js";
@@ -473,7 +474,10 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
               return name;
             };
             let labelVal = unusedLabel(labelBase + (sampleService ? " example" : ""));
-            let modelVal = grok ? grokPreset.model : deepSeek ? deepSeekPreset.model : compatible ? "" : "openrouter/free";
+            let modelVal = grok ? grokPreset.model : deepSeek ? deepSeekPreset.model : compatible ? ""
+              : openRouterModels || example ? "openrouter/auto" : "openrouter/free";
+            let nonFreeModelVal = modelVal && modelVal !== "openrouter/free" && !modelVal.endsWith(":free")
+              ? modelVal : "openrouter/auto";
             let effortVal = "auto";
             let baseUrlVal = "";
             let previousUrl = "";
@@ -491,6 +495,7 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
             if (returning && picked.id === "openrouter") {
               labelVal = returning.label;
               modelVal = returning.model;
+              if (modelVal && modelVal !== "openrouter/free" && !modelVal.endsWith(":free")) nonFreeModelVal = modelVal;
               effortVal = returning.reasoning_effort;
               setDefVal = canReview && returning.set_default;
               returning = null;
@@ -633,6 +638,16 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
                 onChange: (v) => { effortVal = v; },
               });
 
+              const isFreeModel = (id) => {
+                const trimmed = String(id || "").trim();
+                return trimmed === "openrouter/free" || trimmed.endsWith(":free");
+              };
+              let freeOnlyInput = null;
+              const syncFreeOnly = (val) => {
+                const trimmed = String(val || "").trim();
+                if (trimmed && !isFreeModel(trimmed)) nonFreeModelVal = trimmed;
+                if (freeOnlyInput) freeOnlyInput.checked = isFreeModel(trimmed);
+              };
               const modelInput = deepSeek ? customSelect({
                 id: "wizard-provider-model", ariaLabel: "DeepSeek model", value: modelVal,
                 options: deepSeekModels,
@@ -642,16 +657,36 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
                 attrs: { spellcheck: "false", autocapitalize: "none", autocorrect: "off" },
                 placeholder: picked.id === "openrouter" ? "provider/model or OpenRouter link"
                   : service ? "Exact " + service.name + " model ID" : "Server model ID",
-                on: { input: ev => { modelVal = ev.target.value; } },
+                on: { input: ev => { modelVal = ev.target.value; syncFreeOnly(modelVal); } },
               });
               const catalog = picked.id === "openrouter" ? openRouterPicker({
                 example,
                 input: modelInput, browse: openRouterModels,
                 select: (model, effort) => {
                   modelVal = model;
+                  syncFreeOnly(model);
                   if (effort) { effortSel.setValue(effort); effortVal = effort; }
                 },
               }) : null;
+              if (catalog && openRouterModels) {
+                freeOnlyInput = el("input", {
+                  type: "checkbox",
+                  id: "wizard-provider-openrouter-free",
+                  checked: isFreeModel(modelVal),
+                  on: {
+                    change: (ev) => {
+                      if (ev.target.checked) {
+                        if (modelVal && !isFreeModel(modelVal)) nonFreeModelVal = modelVal;
+                        modelVal = "openrouter/free";
+                      } else {
+                        modelVal = nonFreeModelVal || "openrouter/auto";
+                      }
+                      modelInput.value = modelVal;
+                      modelInput.setCustomValidity("");
+                    },
+                  },
+                });
+              }
               // Keep Save in reach on a phone. OpenRouter has two methods,
               // so its key action belongs inside the optional key fields.
               const submit = el("button", {
@@ -750,6 +785,10 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
                   el("label", { attrs: { for: "wizard-provider-effort" }, text: "Reasoning effort" }),
                   effortSel,
                 ),
+                freeOnlyInput ? el("label", { class: "wizard-inline-check" },
+                  freeOnlyInput,
+                  el("span", { text: "Free models only (openrouter/free)" }),
+                ) : null,
                 catalog?.control,
               ));
               if (!file && !keyless && !sampleService) form.append(credentials);
@@ -833,6 +872,428 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
   if (returning) wizardHandle.goTo(1);
 }
 
+function shortModelDisplay(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  const noAt = text.split("@")[0];
+  const parts = noAt.split("/");
+  return parts[parts.length - 1] || noAt;
+}
+
+function formatEffortLabel(level) {
+  const key = String(level || "").trim().toLowerCase();
+  if (!key || key === "auto") return "";
+  if (key === "xhigh") return "XHigh";
+  return key.charAt(0).toUpperCase() + key.slice(1);
+}
+
+function categoryChip(category, label = "", provider = "") {
+  const cat = String(category || "").trim().toLowerCase();
+  const prov = String(provider || "").toLowerCase();
+  if (cat === "subscription") return chip(label || "Subscription", "ok");
+  if (cat === "federated_api") {
+    return chip(label || (prov.includes("openrouter") ? "OpenRouter" : "Federated"), "accent");
+  }
+  if (cat === "cloud") {
+    return chip(label || (prov.includes("vertex") ? "Vertex AI" : "Cloud"), "ok");
+  }
+  if (cat === "local") return chip(label || "Local");
+  if (cat === "default") return chip(label || "Default", "accent");
+  return label ? chip(label) : null;
+}
+
+function inferRouteCategory(r) {
+  if (!r) return { category: "", label: "" };
+  if (r.category) {
+    const prov = String(r.provider || "").toLowerCase();
+    const fallbackLabel = r.category === "subscription" ? "Subscription"
+      : r.category === "federated_api" ? (prov.includes("openrouter") ? "OpenRouter" : "Federated")
+      : r.category === "cloud" ? (prov.includes("vertex") ? "Vertex AI" : "Cloud")
+      : r.category === "local" ? "Local" : "";
+    return { category: r.category, label: r.category_label || fallbackLabel };
+  }
+  const prov = String(r.provider || "").toLowerCase();
+  const lbl = String(r.label || "").toLowerCase();
+  if (r.kind === "vendor_profile") return { category: "subscription", label: "Subscription" };
+  if (prov.includes("vertex") || lbl.includes("vertex")) return { category: "cloud", label: "Vertex AI" };
+  if (prov.includes("openrouter") || lbl.includes("openrouter")) return { category: "federated_api", label: "OpenRouter" };
+  if (r.keyless || prov === "local" || lbl.includes("local")) return { category: "local", label: "Local" };
+  if (r.kind === "shared_provider" || r.kind === "api_connection") return { category: "cloud", label: "API" };
+  return { category: "local", label: "Local" };
+}
+
+function deriveActiveSummary(lanesData) {
+  const router = modelsHubState.router;
+  if (router?.active_summary && (router.active_summary.chat || router.active_summary.work)) {
+    return router.active_summary;
+  }
+  const routes = Array.isArray(router?.routes) ? router.routes : [];
+  const activeDef = router?.active_default || routes.find((r) => r && (r.active || r.is_default)) || null;
+  const presets = modelsHubState.presetsData;
+  const lanes = Array.isArray(lanesData?.lanes)
+    ? lanesData.lanes
+    : Array.isArray(router?.lanes)
+      ? router.lanes
+      : [];
+  const firstReadyLane = lanes.find((l) => l && l.enabled !== false && l.reachable === true) || null;
+  if (!activeDef && !firstReadyLane && !presets) return null;
+
+  const defCat = inferRouteCategory(activeDef || firstReadyLane);
+  const chatModel = activeDef?.raw_model || activeDef?.model_display || activeDef?.model || firstReadyLane?.model || firstReadyLane?.label || "";
+  const chatEngine = activeDef?.agent || (activeDef?.kind === "vendor_profile" ? activeDef.agent : "eva");
+  const engineNames = { eva: "Eva Native", harness: "Eva Native", omp: "OMP", codex: "Codex", claude: "Claude Code", pi: "Pi", freehand: "FreeHand" };
+  const chat = {
+    engine: chatEngine || "eva",
+    engine_label: engineNames[chatEngine] || "Eva Native",
+    category: defCat.category,
+    category_label: defCat.label,
+    provider: activeDef?.provider || firstReadyLane?.kind || "",
+    provider_label: activeDef?.provider || (firstReadyLane ? plainLaneKind(firstReadyLane.kind) : ""),
+    model: chatModel,
+    model_label: activeDef?.label || shortModelDisplay(chatModel) || "Not configured",
+    thinking_level: activeDef?.reasoning_effort && activeDef.reasoning_effort !== "auto" ? activeDef.reasoning_effort : "",
+    ready: Boolean(activeDef ? activeDef.ready !== false : firstReadyLane),
+  };
+
+  const ompPreset = presets?.omp_work_preset || "";
+  const workHarness = presets?.preferred_harness || (activeDef?.kind === "vendor_profile" ? activeDef.agent : "omp");
+  const workPresetObj = Array.isArray(presets?.presets)
+    ? presets.presets.find((p) => p.harness === workHarness && p.name === (ompPreset || "default")) ||
+      presets.presets.find((p) => p.harness === workHarness && p.active)
+    : null;
+  const workModel = activeDef?.kind === "shared_provider"
+    ? (activeDef.raw_model || activeDef.model || "")
+    : (ompPreset && ompPreset.includes("/") ? ompPreset : workPresetObj?.model || chatModel);
+  const workCat = activeDef?.kind === "shared_provider"
+    ? defCat
+    : workModel.startsWith("google-vertex/")
+      ? { category: "cloud", label: "Vertex AI" }
+      : workHarness === "omp" || workHarness === "claude" || workHarness === "codex"
+        ? { category: "subscription", label: "Subscription" }
+        : defCat;
+  const work = {
+    harness: workHarness,
+    harness_label: engineNames[workHarness] || workHarness,
+    category: workCat.category,
+    category_label: workCat.label,
+    provider: workPresetObj?.provider || activeDef?.provider || "",
+    provider_label: workPresetObj?.provider ? formatOmpProviderLabel(workPresetObj.provider) : (activeDef?.provider || ""),
+    model: workModel,
+    model_label: activeDef?.kind === "shared_provider"
+      ? activeDef.label
+      : shortModelDisplay(workModel) || workPresetObj?.label || "Default",
+    thinking_level: workPresetObj?.thinking_level || (activeDef?.reasoning_effort && activeDef.reasoning_effort !== "auto" ? activeDef.reasoning_effort : ""),
+    preset: ompPreset || workPresetObj?.name || "default",
+    ready: Boolean(activeDef?.ready !== false || workPresetObj?.ready !== false || firstReadyLane),
+  };
+
+  const fallback_order = lanes
+    .filter((l) => l && l.id)
+    .map((l, idx) => {
+      const cat = inferRouteCategory({ provider: l.kind, label: l.label });
+      return {
+        id: l.id,
+        label: l.label || l.id,
+        category: cat.category,
+        provider: plainLaneKind(l.kind),
+        model: l.model || "",
+        on: l.enabled !== false,
+        ready: l.enabled !== false && l.reachable === true,
+        is_first: idx === 0,
+      };
+    });
+
+  return { chat, work, fallback_order };
+}
+
+function buildActiveSummaryBanner(lanesData, { canChangeOrder = false, onOpenModelOrder = null, onRefresh = null } = {}) {
+  const summary = deriveActiveSummary(lanesData);
+  if (!summary) return null;
+  const router = modelsHubState.router;
+  const routes = Array.isArray(router?.routes) ? router.routes : [];
+  const switchable = routes.filter((r) =>
+    r && r.ready !== false && r.enabled !== false && r.can_set_default !== false &&
+    ["shared_provider", "lane", "vendor_profile"].includes(r.kind) &&
+    !(r.kind === "lane" && r.connection_id));
+
+  let quickSwitcher = null;
+  if (switchable.length > 1) {
+    const activeDef = router?.active_default;
+    const activeKey = activeDef ? activeDef.kind + ":" + activeDef.id : "";
+    const opts = switchable.map((r) => {
+      const cat = inferRouteCategory(r);
+      const isCur = activeDef ? activeDef.kind === r.kind && activeDef.id === r.id : Boolean(r.active || r.is_default);
+      return {
+        value: r.kind + ":" + r.id,
+        label: r.label || r.id,
+        shortLabel: r.label || r.id,
+        subtitle: [r.provider, r.raw_model || r.model_display || r.model].filter(Boolean).join(" · "),
+        group: isCur ? "Current default" : (cat.label || "Available"),
+        badge: isCur ? "Default" : cat.label,
+        badgeKind: isCur ? "accent" : (cat.category === "local" ? "" : "ok"),
+      };
+    });
+    quickSwitcher = customSelect({
+      id: "models-quick-default-select",
+      ariaLabel: "Quick switch default route",
+      compact: true,
+      align: "right",
+      searchable: true,
+      searchThreshold: 6,
+      wideMenu: true,
+      disabled: Boolean(modelsHubState.busyAction),
+      value: opts.some((o) => o.value === activeKey) ? activeKey : opts[0].value,
+      options: opts,
+      onChange: (nextKey) => {
+        const picked = switchable.find((r) => r.kind + ":" + r.id === nextKey);
+        if (!picked) return;
+        const apply = async () => {
+          modelsHubState.busyAction = "default:" + picked.id;
+          modelsHubState.actionError = "";
+          if (onRefresh) onRefresh(false);
+          try {
+            await setModelRouterDefault({ kind: picked.kind, id: picked.id });
+            await refreshConnectionAccounts();
+            modelsHubState.actionNotice = "Default updated to " + (picked.label || picked.id) + ".";
+          } catch (err) {
+            modelsHubState.actionError = (err && err.message) || "Could not update default.";
+          } finally {
+            modelsHubState.busyAction = "";
+            if (onRefresh) onRefresh(true);
+          }
+        };
+        if (picked.kind === "lane" && picked.provider === "Google Vertex") {
+          confirmVertexDefault(picked, apply);
+        } else {
+          apply();
+        }
+      },
+    });
+    quickSwitcher.classList.add("models-quick-default");
+  }
+
+  const slotCard = (title, slot, kind) => {
+    if (!slot) return null;
+    const engineLabel = kind === "chat" ? slot.engine_label || slot.engine : slot.harness_label || slot.harness;
+    const modelLabel = slot.model_label || shortModelDisplay(slot.model) || slot.preset || "Not set";
+    const effortText = formatEffortLabel(slot.thinking_level);
+    const metaParts = [
+      slot.provider_label && slot.provider_label !== modelLabel ? slot.provider_label : "",
+      slot.model && slot.model !== modelLabel && shortModelDisplay(slot.model) !== modelLabel ? slot.model : "",
+    ].filter(Boolean);
+    return el(
+      "div",
+      { class: "models-active-card", attrs: { "data-active-slot": kind } },
+      el(
+        "div",
+        { class: "models-active-card-head" },
+        el("span", { class: "models-active-slot-label" }, mark(slot.ready ? "ok" : "warn"), el("span", { text: title })),
+        el(
+          "span",
+          { class: "models-active-badges" },
+          categoryChip(slot.category, slot.category_label, slot.provider),
+          effortText ? chip(effortText, "accent") : null,
+        ),
+      ),
+      el(
+        "div",
+        { class: "models-active-card-main" },
+        engineLabel ? el("span", { class: "models-active-engine", text: engineLabel }) : null,
+        el("strong", { class: "models-active-model", text: modelLabel }),
+      ),
+      metaParts.length ? el("span", { class: "models-active-meta", text: metaParts.join(" · ") }) : null,
+    );
+  };
+
+  const fallbackList = Array.isArray(summary.fallback_order) ? summary.fallback_order.filter((f) => f && f.id) : [];
+  let fallbackStrip = null;
+  if (fallbackList.length > 0) {
+    const pills = fallbackList.slice(0, 5).map((item, idx) => {
+      const canPromote = canChangeOrder && idx > 0 && item.on !== false && !modelsHubState.busyAction;
+      return el(
+        "span",
+        { class: "models-fallback-pill" + (idx === 0 ? " is-first" : "") + (item.on === false ? " is-off" : "") },
+        el("span", { class: "models-fallback-rank", text: "#" + String(idx + 1) }),
+        mark(item.on === false ? "idle" : item.ready ? "ok" : "warn"),
+        el("span", { class: "models-fallback-name", text: item.label || item.id }),
+        canPromote
+          ? el("button", {
+              type: "button",
+              class: "models-fallback-promote",
+              text: "Make #1",
+              attrs: { "aria-label": "Make " + (item.label || item.id) + " first in fallback order" },
+              on: {
+                click: async () => {
+                  modelsHubState.busyAction = "order:" + item.id;
+                  modelsHubState.actionError = "";
+                  if (onRefresh) onRefresh(false);
+                  try {
+                    await updateModelOrder({ first: item.id });
+                    modelsHubState.actionNotice = (item.label || item.id) + " is now #1 in fallback order.";
+                  } catch (err) {
+                    modelsHubState.actionError = (err && err.message) || "Could not update fallback order.";
+                  } finally {
+                    modelsHubState.busyAction = "";
+                    if (onRefresh) onRefresh(true);
+                  }
+                },
+              },
+            })
+          : null,
+      );
+    });
+    fallbackStrip = el(
+      "div",
+      { class: "models-fallback-strip" },
+      el("span", { class: "models-fallback-label", text: "Fallback order" }),
+      el("div", { class: "models-fallback-pills" }, pills),
+      canChangeOrder && onOpenModelOrder
+        ? el("button", {
+            type: "button",
+            class: "btn sm quiet models-fallback-edit",
+            text: "Reorder",
+            on: { click: () => onOpenModelOrder() },
+          })
+        : null,
+    );
+  }
+
+  return el(
+    "section",
+    { class: "models-active-summary", id: "models-active-summary", attrs: { "aria-label": "Active models right now" } },
+    el(
+      "div",
+      { class: "models-active-head" },
+      el("h2", { class: "models-active-heading", text: "Active right now" }),
+      quickSwitcher ? el("div", { class: "models-active-actions" }, quickSwitcher) : null,
+    ),
+    el("div", { class: "models-active-grid" }, slotCard("Active Chat", summary.chat, "chat"), slotCard("Active Work", summary.work, "work")),
+    fallbackStrip,
+  );
+}
+
+function buildDetectedSubscriptionsPanel() {
+  const catalog = Array.isArray(modelsHubState.router?.catalog) ? modelsHubState.router.catalog : [];
+  const ompEntries = catalog.filter((c) => c && c.kind === "omp_model");
+  const cliEntries = catalog.filter((c) => c && c.kind === "detected_cli");
+  if (!ompEntries.length && !cliEntries.length) return null;
+
+  const p = panel("Subscriptions & providers on this PC", { id: "models-detected-subscriptions" });
+  p.body.append(
+    el("p", {
+      class: "model-account-intro",
+      text: "Detected subscriptions and local CLIs ready for Chat and Work.",
+    }),
+  );
+
+  const rows = el("div", { class: "rows" });
+  const grouped = new Map();
+  for (const item of ompEntries) {
+    const key = String(item.provider || "omp").toLowerCase();
+    if (!grouped.has(key)) {
+      grouped.set(key, {
+        provider: item.provider || "omp",
+        title: item.group_label || (formatOmpProviderLabel(item.provider) + " · OMP"),
+        category: item.category || "subscription",
+        category_label: item.category_label || "",
+        items: [],
+      });
+    }
+    grouped.get(key).items.push(item);
+  }
+
+  for (const grp of grouped.values()) {
+    const isDef = grp.items.some((i) => i.is_default || i.is_chat_default || i.is_work_default);
+    const readyCount = grp.items.filter((i) => i.ready !== false).length;
+    const sampleModels = grp.items.slice(0, 3).map((i) => shortModelDisplay(i.model_label || i.model || i.selector)).filter(Boolean);
+    const hasReasoning = grp.items.some((i) => i.reasoning || (Array.isArray(i.thinking_levels) && i.thinking_levels.length > 0));
+    const firstItem = grp.items.find((i) => i.is_default) || grp.items[0];
+    const meta = [
+      grp.items.length + (grp.items.length === 1 ? " model" : " models"),
+      sampleModels.length ? sampleModels.join(", ") + (grp.items.length > 3 ? "…" : "") : "",
+      hasReasoning ? "Thinking effort supported" : "",
+    ].filter(Boolean);
+
+    const actions = el(
+      "div",
+      { class: "model-account-actions" },
+      firstItem?.selector
+        ? el("button", {
+            type: "button",
+            class: "btn sm",
+            text: "Use in Chat",
+            on: {
+              click: () => {
+                try {
+                  localStorage.setItem("eva.chat.ompModel", firstItem.selector);
+                } catch (_err) {
+                  // Ignore storage errors in restricted environments.
+                }
+                window.location.hash = "#/chat";
+              },
+            },
+          })
+        : null,
+      el("a", { class: "btn sm quiet", href: "#/models?tab=agents", text: "Work default" }),
+    );
+
+    rows.append(
+      el(
+        "div",
+        { class: "row models-catalog-row" + (isDef ? " is-default" : "") },
+        mark(readyCount > 0 ? "ok" : "idle"),
+        el(
+          "div",
+          { class: "row-main" },
+          el(
+            "div",
+            { class: "model-account-name" },
+            el("span", { class: "row-title", text: grp.title }),
+            isDef ? chip("Default", "accent") : null,
+            categoryChip(grp.category, grp.category_label, grp.provider),
+            readyCount > 0 ? chip("Ready", "ok") : null,
+          ),
+          el("span", { class: "row-meta", text: meta.join(" · ") }),
+        ),
+        actions,
+      ),
+    );
+  }
+
+  for (const cli of cliEntries) {
+    const isDef = Boolean(cli.is_default || cli.is_chat_default || cli.is_work_default);
+    rows.append(
+      el(
+        "div",
+        { class: "row models-catalog-row" + (isDef ? " is-default" : "") },
+        mark(cli.ready ? "ok" : "idle"),
+        el(
+          "div",
+          { class: "row-main" },
+          el(
+            "div",
+            { class: "model-account-name" },
+            el("span", { class: "row-title", text: cli.provider_label || cli.model_label || cli.engine || "CLI" }),
+            isDef ? chip("Default", "accent") : null,
+            categoryChip(cli.category || "subscription", cli.category_label || "Subscription", cli.provider),
+            cli.ready ? chip("Ready", "ok") : chip("Detected"),
+          ),
+          el("span", { class: "row-meta", text: cli.detail || "Installed CLI on this computer" }),
+        ),
+        el(
+          "div",
+          { class: "model-account-actions" },
+          el("a", { class: "btn sm quiet", href: "#/chat", text: "Open Chat" }),
+        ),
+      ),
+    );
+  }
+
+  p.countNode.textContent = String(grouped.size + cliEntries.length);
+  p.body.append(rows);
+  return p.el;
+}
+
 function buildDefaultRouterPanel(lanesData, lanesUnavailable, onRefresh) {
   const p = panel("Eva Native");
   p.el.dataset.level = "chat";
@@ -888,6 +1349,7 @@ function buildDefaultRouterPanel(lanesData, lanesUnavailable, onRefresh) {
       const detail = vertex ? off ? "Disabled." : signedIn
         ? "Google sign-in available. Model access has not been tested."
         : "Check Google Cloud sign-in and project settings on the Eva host." : r.detail;
+      const routeCat = inferRouteCategory(r);
       list.append(
         el(
           "div",
@@ -900,6 +1362,7 @@ function buildDefaultRouterPanel(lanesData, lanesUnavailable, onRefresh) {
               "div",
               { class: "rec-pick-head" },
               el("span", { class: "row-title", text: r.label || r.id }),
+              categoryChip(routeCat.category, routeCat.label, r.provider),
             ),
             el("span", {
               class: "row-meta",
@@ -1062,41 +1525,152 @@ function buildRecommendationPanel(recReport, { onDownloadAndServe } = {}) {
   return p.el;
 }
 
-function ompWorkPreference(current, presets, onRefresh) {
+const OMP_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+function formatOmpProviderLabel(raw) {
+  const key = String(raw || "").trim().toLowerCase();
+  const known = {
+    "google-vertex": "Google Vertex",
+    google: "Google",
+    anthropic: "Anthropic",
+    "openai-codex": "OpenAI Codex",
+    openai: "OpenAI",
+    openrouter: "OpenRouter",
+    deepseek: "DeepSeek",
+    xai: "xAI",
+    "github-copilot": "GitHub Copilot",
+  };
+  if (known[key]) return known[key];
+  return key
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ") || "OMP";
+}
+
+function splitOmpModelSelector(raw, models) {
+  const value = String(raw || "").trim();
+  if (!value || !value.includes("/")) return { base: value, thinking: "" };
+  if (models.some((m) => m.selector === value)) return { base: value, thinking: "" };
+  const idx = value.lastIndexOf(":");
+  if (idx > 0) {
+    const base = value.slice(0, idx);
+    const level = value.slice(idx + 1).toLowerCase();
+    if (base.includes("/") && OMP_THINKING_LEVELS.has(level)) {
+      return { base, thinking: level };
+    }
+  }
+  return { base: value, thinking: "" };
+}
+
+function ompWorkPreference(current, presets, ompModels, onRefresh) {
   const named = presets.filter(p => p.harness === "omp" && p.source === "omp_config" && p.name &&
     p.name.toLowerCase() !== "default");
-  if (!named.length && !current) return null;
-  const options = [{ value: "", label: "Follow OMP account default" }];
+  const liveModels = (Array.isArray(ompModels) ? ompModels : [])
+    .filter(m => m && typeof m.selector === "string" && m.selector.includes("/") && typeof m.provider === "string" && (typeof m.model === "string" || typeof m.id === "string"))
+    .map(m => ({ ...m, model: String(m.model || m.id) }));
+  if (!named.length && !liveModels.length && !current) return null;
+  const parsedCurrent = splitOmpModelSelector(current, liveModels);
+  const options = [{ value: "", label: "Follow OMP account default", badge: "Default", badgeKind: "accent" }];
+  const presetGroup = liveModels.length ? "Saved Presets" : "";
   for (const p of named) {
     if (options.some(o => o.value === p.name)) continue;
     const disabled = !p.ready || named.filter(other => other.name === p.name).length !== 1 ||
       !/^[\p{L}\p{N}][\p{L}\p{N}._ -]*$/u.test(p.name) || p.name !== p.name.trim() || p.name.length > 96;
     const label = [p.name, p.model].filter(Boolean).join(" · ");
-    options.push({ value: p.name, label: label + (disabled ? " (unavailable)" : ""), disabled });
+    options.push({ value: p.name, label: label + (disabled ? " (unavailable)" : ""), group: presetGroup, badge: "Preset", disabled });
   }
-  if (!options.some(o => o.value === current)) {
-    options.push({ value: current, label: current + " (unavailable)", disabled: true });
+  for (const m of liveModels) {
+    if (options.some(o => o.value === m.selector)) continue;
+    const thinking = Array.isArray(m.thinking) ? m.thinking : [];
+    const provKey = String(m.provider || "").toLowerCase();
+    const badge = provKey === "google-vertex" ? "Vertex AI"
+      : provKey === "openrouter" ? "OpenRouter"
+      : ["local", "ollama", "lm-studio", "llama.cpp"].includes(provKey) ? "Local" : "Subscription";
+    const badgeKind = badge === "OpenRouter" ? "accent" : badge === "Local" ? "" : "ok";
+    options.push({
+      value: m.selector,
+      label: m.model,
+      shortLabel: shortModelDisplay(m.model),
+      subtitle: thinking.length ? "Thinking: " + thinking.map(formatEffortLabel).join(", ") : formatOmpProviderLabel(m.provider),
+      group: formatOmpProviderLabel(m.provider) + (badge === "Local" || badge === "OpenRouter" ? "" : " · " + badge),
+      badge,
+      badgeKind,
+    });
   }
-  const picker = customSelect({
-    id: "agent-default-omp-work", ariaLabel: "OMP preset for new Work projects", compact: true,
-    value: current, options,
+  if (parsedCurrent.base && !options.some(o => o.value === parsedCurrent.base)) {
+    const keepDirect = parsedCurrent.base.includes("/");
+    options.push({
+      value: parsedCurrent.base,
+      label: parsedCurrent.base + (keepDirect ? "" : " (unavailable)"),
+      disabled: !keepDirect,
+    });
+  }
+  let selectedBase = parsedCurrent.base;
+  let selectedThinking = parsedCurrent.thinking;
+  const composed = () => selectedBase && selectedThinking && selectedBase.includes("/")
+    ? selectedBase + ":" + selectedThinking : selectedBase;
+  const thinkingPicker = customSelect({
+    id: "agent-default-omp-work-thinking",
+    ariaLabel: "OMP thinking level for new Work projects",
+    compact: true,
+    value: selectedThinking,
+    options: [{ value: "", label: "Default thinking" }],
     onChange: value => {
-      save.disabled = value === current || !options.some(o => o.value === value && !o.disabled);
-      cancel.hidden = value === current;
+      selectedThinking = value;
+      syncButtons();
+    },
+  });
+  thinkingPicker.classList.add("omp-thinking-select");
+  const syncThinking = () => {
+    const live = liveModels.find(m => m.selector === selectedBase);
+    const levels = Array.isArray(live?.thinking) ? live.thinking : [];
+    if (levels.length) {
+      if (selectedThinking && !levels.includes(selectedThinking)) selectedThinking = "";
+      thinkingPicker.hidden = false;
+      thinkingPicker.setOptions([
+        { value: "", label: "Default thinking" },
+        ...levels.map(lvl => ({ value: lvl, label: lvl === "xhigh" ? "XHigh" : lvl.charAt(0).toUpperCase() + lvl.slice(1) })),
+      ], selectedThinking);
+    } else {
+      thinkingPicker.hidden = true;
+      if (!selectedBase.includes("/")) selectedThinking = "";
+    }
+  };
+  const syncButtons = () => {
+    const nextVal = composed();
+    const valid = options.some(o => o.value === selectedBase && !o.disabled);
+    save.disabled = nextVal === current || !valid;
+    cancel.hidden = nextVal === current;
+  };
+  const picker = customSelect({
+    id: "agent-default-omp-work", ariaLabel: "OMP model or preset for new Work projects", compact: true, searchable: true, searchThreshold: 6, wideMenu: true,
+    value: selectedBase, options,
+    onChange: value => {
+      selectedBase = value;
+      if (!value.includes("/")) selectedThinking = "";
+      syncThinking();
+      syncButtons();
     },
   });
   const cancel = el("button", { type: "button", class: "btn sm", text: "Cancel", hidden: true,
-    on: { click: () => { picker.setValue(current); save.disabled = true; cancel.hidden = true; } },
+    on: { click: () => {
+      selectedBase = parsedCurrent.base;
+      selectedThinking = parsedCurrent.thinking;
+      picker.setValue(selectedBase);
+      syncThinking();
+      syncButtons();
+    } },
   });
   const save = el("button", { type: "button", class: "btn sm", text: "Save", disabled: true,
     on: { click: async () => {
-      const preset = picker.getValue();
+      const preset = composed();
       save.disabled = true;
       cancel.hidden = true;
       modelsHubState.actionError = "";
       try {
         await saveOmpWorkPreset(current, preset);
-        modelsHubState.actionNotice = preset ? "Saved an OMP preset for new Work projects." : "Work now follows the OMP account default.";
+        modelsHubState.actionNotice = preset ? "Saved an OMP model or preset for new Work projects." : "Work now follows the OMP account default.";
       } catch (err) {
         modelsHubState.actionError = err?.message || "Could not save the OMP Work preset.";
       } finally {
@@ -1104,11 +1678,15 @@ function ompWorkPreference(current, presets, onRefresh) {
       }
     } },
   });
+  syncThinking();
+  syncButtons();
   return el("div", { class: "row models-agent-row", id: "omp-work-preference" },
     el("div", { class: "row-main" },
-      el("span", { class: "row-title", text: "OMP preset for Work" }),
-      el("span", { class: "row-meta", text: "A preset overrides the OMP account default for new Work projects and uses OMP’s own sign-in. Chat and saved projects stay unchanged." })),
-    el("div", { class: "row-end models-agent-controls" }, picker, cancel, save));
+      el("span", { class: "row-title", text: liveModels.length ? "OMP model or preset for Work" : "OMP preset for Work" }),
+      el("span", { class: "row-meta", text: liveModels.length
+        ? "Pick any model from OMP’s signed-in providers or a saved preset for new Work projects. Chat and saved projects stay unchanged."
+        : "A preset overrides the OMP account default for new Work projects and uses OMP’s own sign-in. Chat and saved projects stay unchanged." })),
+    el("div", { class: "row-end models-agent-controls" }, picker, thinkingPicker, cancel, save));
 }
 
 function confirmApiDefault(agent, current, api, apply, cancel) {
@@ -1338,7 +1916,10 @@ function buildAgentsDefaultsTab(onRefresh) {
     );
     if (agent.id === "omp" &&
         typeof modelsHubState.presetsData?.omp_work_preset === "string") {
-      const row = ompWorkPreference(modelsHubState.presetsData.omp_work_preset, discoveredPresets, onRefresh);
+      const ompModels = Array.isArray(modelsHubState.presetsData?.omp?.models)
+        ? modelsHubState.presetsData.omp.models
+        : [];
+      const row = ompWorkPreference(modelsHubState.presetsData.omp_work_preset, discoveredPresets, ompModels, onRefresh);
       if (row) rows.append(row);
     }
   }
@@ -1821,8 +2402,16 @@ export function renderModels(
     }
 
     if (routing) {
+      const summaryBanner = buildActiveSummaryBanner(lanesData, {
+        canChangeOrder,
+        onOpenModelOrder,
+        onRefresh: refreshHub,
+      });
+      if (summaryBanner) page.append(summaryBanner);
+      const detectedPanel = buildDetectedSubscriptionsPanel();
       page.append(el("div", { class: "models-accounts" },
         connectionAccounts(modelsHubState.router), agentProfiles(piSignIn),
+        detectedPanel,
         buildDefaultRouterPanel(lanesData, lanesUnavailable, refreshHub)));
       if (recommendation) page.append(buildCompactLocalSummaryCard(recommendation));
     } else if (currentTab === "agents") {

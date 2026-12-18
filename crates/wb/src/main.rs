@@ -26,6 +26,24 @@ mod ui;
 mod vault;
 mod watcher;
 
+/// Suppress spawning a console or Windows Terminal window for background subprocesses on Windows.
+pub(crate) fn hide_console_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Build a subprocess `Command` with console-window creation suppressed on Windows.
+pub(crate) fn background_command<S: AsRef<std::ffi::OsStr>>(program: S) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    hide_console_window(&mut cmd);
+    cmd
+}
+
 use std::env;
 use std::fs;
 use std::io;
@@ -1748,8 +1766,9 @@ fn resolve_task_input(raw: &str, repo: &std::path::Path) -> Result<(String, Opti
 }
 
 fn detect_git_branch(repo: &std::path::Path) -> Option<String> {
-    let out = std::process::Command::new("git")
+    let out = background_command("git")
         .args(["-C", &repo.to_string_lossy(), "rev-parse", "--abbrev-ref", "HEAD"])
+        .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
     if !out.status.success() {

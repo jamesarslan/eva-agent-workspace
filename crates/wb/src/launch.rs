@@ -353,16 +353,26 @@ pub fn execute_launch(plan: &LaunchPlan, capture_output: bool) -> Result<LaunchR
 fn build_worker_command(binary: &str, args: &[String]) -> Command {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let lower = binary.to_ascii_lowercase();
         if lower.ends_with(".cmd") || lower.ends_with(".bat") {
             let mut cmd = Command::new("cmd");
             cmd.arg("/C").arg(binary).args(args);
+            cmd.creation_flags(CREATE_NO_WINDOW);
             return cmd;
         }
+        let mut cmd = Command::new(binary);
+        cmd.args(args);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        return cmd;
     }
-    let mut cmd = Command::new(binary);
-    cmd.args(args);
-    cmd
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(binary);
+        cmd.args(args);
+        cmd
+    }
 }
 
 #[cfg(test)]

@@ -1019,6 +1019,7 @@ fn level_title(level: &str) -> &'static str {
 fn trust_allowed(trust: &str, level: &str) -> bool {
     match trust {
         "strict" => true,
+        "turbo" => level == "turbo",
         _ => matches!(level, "balanced" | "turbo"),
     }
 }
@@ -1033,24 +1034,44 @@ fn default_trust(level: &str) -> &'static str {
 
 fn trust_modes_json(level: &str) -> Value {
     let modes = [
-        ("strict", "Ask for everything", "Asks before every change and command."),
-        ("ask", "Ask for changes", "Runs tests and reads on its own. Asks before edits and other commands."),
+        ("strict", "Ask for everything", "Asks before every change and command.", false),
+        ("ask", "Ask for changes", "Runs tests and reads on its own. Asks before edits and other commands.", false),
         (
             "experienced_engineer",
             "Experienced engineer",
             "Works on its own inside the project. Asks before pushing, deleting, installing, network writes, secrets, or anything outside the project.",
+            false,
+        ),
+        (
+            "turbo",
+            "Bypass all permissions (Turbo)",
+            "Bypasses all Eva permission prompts, including pushes, deletes, installs, network writes, secrets, and paths outside the project. External CLIs keep their own settings.",
+            true,
         ),
     ];
     let list: Vec<Value> = modes
         .iter()
-        .map(|(id, label, description)| {
+        .map(|(id, label, description, dangerous)| {
             let allowed = trust_allowed(id, level);
-            let mut out = json!({ "id": id, "label": label, "description": description, "allowed": allowed });
+            let mut out = json!({
+                "id": id,
+                "label": label,
+                "description": description,
+                "allowed": allowed,
+                "dangerous": dangerous,
+            });
             if !allowed {
-                out["reason"] = json!(format!(
-                    "Needs the Balanced level. This computer is at the {} level. Raise it at the computer with: eva level balanced",
-                    level_title(level)
-                ));
+                out["reason"] = if *id == "turbo" {
+                    json!(format!(
+                        "Needs the Turbo level. This computer is at the {} level. Raise it at the computer with: eva level turbo --confirm turbo",
+                        level_title(level)
+                    ))
+                } else {
+                    json!(format!(
+                        "Needs the Balanced level. This computer is at the {} level. Raise it at the computer with: eva level balanced",
+                        level_title(level)
+                    ))
+                };
             }
             out
         })
@@ -1187,6 +1208,13 @@ fn presets_json(sandbox: Value, level: &str) -> Value {
             "supports_approval_mode": true,
             "supports_session_id": true,
             "config_found": true,
+            "default_model": "anthropic/claude-sonnet-4",
+            "default_thinking_level": "medium",
+            "models": [
+                { "provider": "anthropic", "id": "claude-sonnet-4", "model": "claude-sonnet-4", "selector": "anthropic/claude-sonnet-4", "name": "Claude Sonnet 4", "reasoning": true, "thinking": ["low", "medium", "high", "xhigh", "max"] },
+                { "provider": "google", "id": "gemini-2.5-flash", "model": "gemini-2.5-flash", "selector": "google/gemini-2.5-flash", "name": "Gemini 2.5 Flash", "reasoning": true, "thinking": ["low", "medium", "high"] },
+                { "provider": "openai", "id": "gpt-5", "model": "gpt-5", "selector": "openai/gpt-5", "name": "GPT-5", "reasoning": true, "thinking": ["low", "medium", "high", "xhigh", "max"] },
+            ],
             "presets": [
                 { "name": "default", "default_model": "anthropic/claude-sonnet-4", "thinking_level": "medium", "model_roles": {} },
                 { "name": "fast", "default_model": "google/gemini-2.5-flash", "thinking_level": "low", "model_roles": {} },
@@ -1245,7 +1273,8 @@ fn normalize_trust(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "strict" => Some("strict"),
         "ask" | "ask_on_writes" | "balanced" => Some("ask"),
-        "experienced_engineer" | "auto" | "turbo" => Some("experienced_engineer"),
+        "experienced_engineer" | "auto" => Some("experienced_engineer"),
+        "turbo" | "bypass" | "bypass_all" | "full_auto" => Some("turbo"),
         _ => None,
     }
 }
@@ -1408,20 +1437,29 @@ fn create_session(
             stream,
             "400 Bad Request",
             "invalid_trust_mode",
-            &format!("Unknown trust_mode '{trust_raw}'. Choose strict, ask, or experienced_engineer."),
+            &format!("Unknown trust_mode '{trust_raw}'. Choose strict, ask, experienced_engineer, or turbo."),
         );
     };
     if !trust_allowed(trust, level) {
-        let label = if trust == "ask" { "Ask for changes" } else { "Experienced engineer" };
+        let (label, needs_title, needs_key, command) = match trust {
+            "turbo" => (
+                "Bypass all permissions (Turbo)",
+                "Turbo",
+                "turbo",
+                "eva level turbo --confirm turbo",
+            ),
+            "ask" => ("Ask for changes", "Balanced", "balanced", "eva level balanced"),
+            _ => ("Experienced engineer", "Balanced", "balanced", "eva level balanced"),
+        };
         write_json(
             stream,
             "403 Forbidden",
             &json!({
-                "error": format!("{label} needs the Balanced level. This computer is at the {} level. Raise it at the computer with: eva level balanced", level_title(level)),
+                "error": format!("{label} needs the {needs_title} level. This computer is at the {} level. Raise it at the computer with: {command}", level_title(level)),
                 "code": "above_work_level",
                 "work_level": level,
-                "needs": "balanced",
-                "command": "eva level balanced",
+                "needs": needs_key,
+                "command": command,
             }),
             false,
         )?;

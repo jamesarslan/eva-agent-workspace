@@ -76,7 +76,7 @@ pub struct HarnessCommonArgs {
     #[arg(long)]
     pub model: Option<String>,
 
-    /// Thinking level for Vertex AI models: low, medium, high, or default (overrides settings.toml).
+    /// Thinking level for Vertex AI models: low, medium, high, xhigh, max, or default (overrides settings.toml).
     #[arg(long)]
     pub thinking: Option<String>,
 

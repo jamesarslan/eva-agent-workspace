@@ -3064,6 +3064,140 @@ function accountWelcome(choices, selected, choose, dismiss, busy) {
     el("a", { class: "link", href: "#/models", text: "Manage accounts" })));
 }
 
+const OMP_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const VERTEX_THINKING_LEVELS = ["low", "medium", "high", "xhigh", "max"];
+
+function formatOmpProviderLabel(raw) {
+  const key = String(raw || "").trim().toLowerCase();
+  const known = {
+    "google-vertex": "Google Vertex",
+    google: "Google",
+    anthropic: "Anthropic",
+    "openai-codex": "OpenAI Codex",
+    openai: "OpenAI",
+    openrouter: "OpenRouter",
+    deepseek: "DeepSeek",
+    xai: "xAI",
+    "github-copilot": "GitHub Copilot",
+    local: "Local",
+    ollama: "Local",
+  };
+  if (known[key]) return known[key];
+  return key
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ") || "OMP";
+}
+
+function ompProviderCategory(provider) {
+  const key = String(provider || "").trim().toLowerCase();
+  if (key === "google-vertex") {
+    return { group: "Google Vertex · Vertex AI", badge: "Vertex AI", badgeKind: "ok" };
+  }
+  if (key === "openai-codex") {
+    return { group: "OpenAI Codex · Subscription", badge: "Subscription", badgeKind: "ok" };
+  }
+  if (key === "anthropic") {
+    return { group: "Anthropic · Subscription", badge: "Subscription", badgeKind: "ok" };
+  }
+  if (key === "github-copilot") {
+    return { group: "GitHub Copilot · Subscription", badge: "Subscription", badgeKind: "ok" };
+  }
+  if (key === "openrouter") {
+    return { group: "OpenRouter", badge: "OpenRouter", badgeKind: "accent" };
+  }
+  if (["local", "ollama", "lm-studio", "llama.cpp", "llamacpp"].includes(key) || key.startsWith("local")) {
+    return { group: "Local", badge: "Local", badgeKind: "" };
+  }
+  return {
+    group: formatOmpProviderLabel(key) + " · Cloud",
+    badge: "Cloud",
+    badgeKind: "ok",
+  };
+}
+
+function laneCategory(lane) {
+  if (!lane) return { group: "Local", badge: "Local", badgeKind: "" };
+  const cat = String(lane.category || "").toLowerCase();
+  const kind = String(lane.kind || "").toLowerCase();
+  const prov = String(lane.provider || "").toLowerCase();
+  const lbl = String(lane.label || "").toLowerCase();
+  if (cat === "cloud" || kind === "vertex" || prov.includes("vertex") || lbl.includes("vertex")) {
+    return { group: "Vertex AI", badge: "Vertex AI", badgeKind: "ok" };
+  }
+  if (cat === "federated_api" || prov.includes("openrouter") || lbl.includes("openrouter")) {
+    return { group: "OpenRouter", badge: "OpenRouter", badgeKind: "accent" };
+  }
+  if (cat === "subscription") {
+    return { group: "Subscriptions", badge: "Subscription", badgeKind: "ok" };
+  }
+  if (cat === "local" || kind === "local" || lane.host === "127.0.0.1" || lane.host === "localhost") {
+    return { group: "Local", badge: "Local", badgeKind: "" };
+  }
+  return { group: "Cloud & API", badge: "Cloud", badgeKind: "accent" };
+}
+
+function splitNativeChatModel(raw) {
+  const value = String(raw || "").trim();
+  if (!value) return { laneId: "", thinking: "" };
+  if (value.startsWith("thinking:")) {
+    const level = value.slice("thinking:".length).trim().toLowerCase();
+    return { laneId: "", thinking: OMP_THINKING_LEVELS.has(level) ? level : "" };
+  }
+  if (value.startsWith("lane:")) {
+    const rest = value.slice("lane:".length);
+    const idx = rest.lastIndexOf(":");
+    if (idx > 0) {
+      const lvl = rest.slice(idx + 1).trim().toLowerCase();
+      if (OMP_THINKING_LEVELS.has(lvl)) {
+        return { laneId: rest.slice(0, idx), thinking: lvl };
+      }
+    }
+    return { laneId: rest, thinking: "" };
+  }
+  return { laneId: "", thinking: "" };
+}
+
+function composeNativeChatModel(laneId, thinking) {
+  const id = String(laneId || "").trim();
+  const lvl = String(thinking || "").trim().toLowerCase();
+  if (id && lvl) return "lane:" + id + ":" + lvl;
+  if (id) return "lane:" + id;
+  if (lvl) return "thinking:" + lvl;
+  return "";
+}
+
+function formatEffortLabel(level) {
+  const key = String(level || "").trim().toLowerCase();
+  if (!key) return "Default";
+  if (key === "xhigh") return "XHigh";
+  return key.charAt(0).toUpperCase() + key.slice(1);
+}
+
+function shortModelDisplay(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  const noAt = text.split("@")[0];
+  const parts = noAt.split("/");
+  return parts[parts.length - 1] || noAt;
+}
+
+function splitOmpModelSelector(raw, models = []) {
+  const value = String(raw || "").trim();
+  if (!value || !value.includes("/")) return { base: value, thinking: "" };
+  if (models.some((m) => m.selector === value)) return { base: value, thinking: "" };
+  const idx = value.lastIndexOf(":");
+  if (idx > 0) {
+    const base = value.slice(0, idx);
+    const level = value.slice(idx + 1).toLowerCase();
+    if (base.includes("/") && OMP_THINKING_LEVELS.has(level)) {
+      return { base, thinking: level };
+    }
+  }
+  return { base: value, thinking: "" };
+}
+
 function buildFirstRunWelcome({
   lanesData,
   lanesUnavailable,
@@ -3071,6 +3205,10 @@ function buildFirstRunWelcome({
   machinesData,
   packsData,
   serversData,
+  activeReadyLabel = "",
+  activeReadyBadge = "",
+  activeReadyBadgeKind = "",
+  activeProjectName = "",
   onDismiss,
 }) {
   const steps = [];
@@ -3203,6 +3341,64 @@ function buildFirstRunWelcome({
     );
   }
 
+  const readyLane = findReadyLane(lanesData);
+  const readyLabel = activeReadyLabel || (readyLane ? readyLane.label || readyLane.model || readyLane.id : "");
+  if (readyLabel) {
+    const setupDetails = el(
+      "details",
+      { class: "chat-setup-more" },
+      el("summary", { text: "Setup & accounts" }),
+      steps.length ? stepList : null,
+      el(
+        "div",
+        { class: "chat-start-more" },
+        el("a", { class: "btn sm quiet", href: "#/models", text: "Manage accounts" }),
+        el("a", { class: "btn sm quiet", href: "#/first-steps", text: "Guided setup" }),
+      ),
+    );
+    return el(
+      "section",
+      {
+        class: "chat-welcome is-ready",
+        id: "chat-welcome",
+        attrs: { "aria-labelledby": "chat-welcome-title" },
+      },
+      el(
+        "div",
+        { class: "chat-ready-hero" },
+        el("h2", {
+          class: "chat-ready-title",
+          id: "chat-welcome-title",
+          text: activeProjectName ? "What should we work on in " + activeProjectName + "?" : "What can I help you build?",
+        }),
+        el(
+          "div",
+          { class: "chat-ready-bar" },
+          el(
+            "span",
+            { class: "chat-ready-pill" },
+            mark("ok"),
+            el("span", { text: readyLabel }),
+            activeReadyBadge ? chip(activeReadyBadge, activeReadyBadgeKind) : null,
+          ),
+          onDismiss
+            ? el(
+                "button",
+                {
+                  class: "btn icon sm quiet chat-welcome-close",
+                  type: "button",
+                  attrs: { "aria-label": "Close welcome" },
+                  on: { click: () => onDismiss() },
+                },
+                icon("close"),
+              )
+            : null,
+        ),
+        setupDetails,
+      ),
+    );
+  }
+
   const card = el(
     "section",
     {
@@ -3236,7 +3432,7 @@ function buildFirstRunWelcome({
         : null,
     ),
     el("div", { class: "chat-start-more" },
-      el("a", { class: "btn primary", href: "#/models", text: findReadyLane(lanesData) ? "Manage accounts" : "Connect a model" }),
+      el("a", { class: "btn primary", href: "#/models", text: "Connect a model" }),
       el("a", { class: "btn quiet", href: "#/first-steps", text: "Guided setup" })),
     steps.length ? el("details", { class: "chat-setup-more" },
       el("summary", { text: "Local models and other setup options" }), stepList) : null,
@@ -3342,6 +3538,10 @@ export function renderChat(
     chatEngine = "",
     chatAccounts = null,
     chatConnection = "",
+    chatOmpModel = "",
+    onChangeChatOmpModel = null,
+    chatNativeModel = "",
+    onChangeChatNativeModel = null,
     chatProfile = "",
     chatNeedsReview = false,
     chatProfileIssue = "",
@@ -3610,6 +3810,52 @@ export function renderChat(
         thread.append(accountWelcome(choices, chatProfile,
           (id) => onChangeChatConnection(id, projectSelectControl.getValue()), onDismissWelcome, creatingThread));
       } else if (showFirstRunWelcome) {
+        const readyLane = findReadyLane(lanesData);
+        const ompPresets = Array.isArray(chatAccounts?.omp_presets) ? chatAccounts.omp_presets : [];
+        const ompDef = ompPresets.find((p) => p && String(p.name || "").toLowerCase() === "default");
+        const chatSum = chatAccounts?.active_summary?.chat || null;
+        const parsedOmp = splitOmpModelSelector(
+          chatOmpModel,
+          (Array.isArray(chatAccounts?.omp_models) ? chatAccounts.omp_models : []).map((m) => ({
+            ...m,
+            model: String(m?.model || m?.id || ""),
+          })),
+        );
+        const ompModelId = parsedOmp.base || ompDef?.model || chatAccounts?.omp_default_model || (chatSum?.engine === "omp" ? chatSum.model : "");
+        const ompThink = parsedOmp.base ? parsedOmp.thinking : (ompDef?.thinking_level || chatAccounts?.omp_default_thinking || (chatSum?.engine === "omp" ? chatSum.thinking_level : ""));
+        const activeOmpLabel = activeEngine === "omp" && !chatProfile && !chatConnection
+          ? (ompModelId
+            ? "OMP · " + shortModelDisplay(ompModelId) + (ompThink ? " (" + formatEffortLabel(ompThink) + ")" : "")
+            : selectedAgent.ready ? "OMP" : "")
+          : "";
+        const parsedNat = splitNativeChatModel(chatNativeModel);
+        const nativeReadyLanes = (Array.isArray(lanesData?.lanes) ? lanesData.lanes : [])
+          .filter((l) => l && l.enabled !== false && l.reachable === true);
+        const activeNative = (parsedNat.laneId && nativeReadyLanes.find((l) => l.id === parsedNat.laneId)) || readyLane;
+        const activeNativeLabel = activeEngine === "harness" && !chatProfile && !chatConnection && activeNative
+          ? (activeNative.label || activeNative.model || activeNative.id) +
+            (parsedNat.thinking ? " (" + formatEffortLabel(parsedNat.thinking) + ")" : "")
+          : "";
+        const activeReadyLabel =
+          activeOmpLabel ||
+          activeNativeLabel ||
+          (selectedAgent.kind === "cli" && selectedAgent.ready ? selectedAgent.label : "") ||
+          (readyLane ? readyLane.label || readyLane.model || readyLane.id : "");
+        let activeReadyBadge = "";
+        let activeReadyBadgeKind = "";
+        if (activeOmpLabel && ompModelId.includes("/")) {
+          const cat = ompProviderCategory(ompModelId.split("/")[0]);
+          activeReadyBadge = cat.badge;
+          activeReadyBadgeKind = cat.badgeKind;
+        } else if (activeNativeLabel && activeNative) {
+          const cat = laneCategory(activeNative);
+          activeReadyBadge = cat.badge;
+          activeReadyBadgeKind = cat.badgeKind;
+        } else if (selectedAgent.kind === "cli" && selectedAgent.ready) {
+          activeReadyBadge = "Subscription";
+          activeReadyBadgeKind = "ok";
+        }
+        const activeProjName = (projects || []).find((p) => p.id === activeProjectId)?.name || "";
         thread.append(
           buildFirstRunWelcome({
             lanesData,
@@ -3618,6 +3864,10 @@ export function renderChat(
             machinesData,
             packsData,
             serversData,
+            activeReadyLabel,
+            activeReadyBadge,
+            activeReadyBadgeKind,
+            activeProjectName: activeProjName,
             onDismiss: onDismissWelcome,
           }),
         );
@@ -3818,17 +4068,85 @@ export function renderChat(
     },
   };
 
+  const ompCatalogModels = Array.isArray(chatAccounts?.catalog)
+    ? chatAccounts.catalog.filter((c) => c && c.kind === "omp_model" && typeof c.selector === "string" && c.selector.includes("/"))
+    : [];
+  const ompModels = ompCatalogModels.length
+    ? ompCatalogModels.map((c) => ({
+        selector: c.selector,
+        provider: c.provider || c.selector.split("/")[0],
+        model: c.model_label || c.model || c.selector,
+        thinking: Array.isArray(c.thinking_levels) ? c.thinking_levels : [],
+        category: c.category || "",
+        category_label: c.category_label || "",
+        group_label: c.group_label || "",
+        is_default: Boolean(c.is_default || c.is_chat_default),
+      }))
+    : Array.isArray(chatAccounts?.omp_models)
+      ? chatAccounts.omp_models
+          .filter((m) => m && typeof m.selector === "string" && m.selector.includes("/") && typeof m.provider === "string" && (typeof m.model === "string" || typeof m.id === "string"))
+          .map((m) => ({ ...m, model: String(m.model || m.id) }))
+      : [];
+  const ompPresets = Array.isArray(chatAccounts?.omp_presets)
+    ? chatAccounts.omp_presets.filter((p) => p && typeof p.name === "string" && p.name.trim())
+    : [];
+  const ompDefaultPreset = ompPresets.find((p) => p.name.toLowerCase() === "default") || null;
+  const chatSummary = chatAccounts?.active_summary?.chat || null;
+  const readyNativeLane = findReadyLane(lanesData);
+  const ompDefaultModelId = String(
+    ompDefaultPreset?.model || chatAccounts?.omp_default_model || (chatSummary?.engine === "omp" ? chatSummary.model : "") || "",
+  ).trim();
+  const ompDefaultThink = String(
+    ompDefaultPreset?.thinking_level || chatAccounts?.omp_default_thinking || (chatSummary?.engine === "omp" ? chatSummary.thinking_level : "") || "",
+  ).trim().toLowerCase();
+
+  const engineMeta = (eng) => {
+    if (!eng.available) return { subtitle: "", badge: "", badgeKind: "" };
+    if (eng.id === "omp") {
+      return {
+        subtitle: ompDefaultModelId ? shortModelDisplay(ompDefaultModelId) + (ompDefaultThink ? " · " + formatEffortLabel(ompDefaultThink) : "") : "Subscriptions & providers",
+        badge: ompDefaultModelId || eng.ready ? "Subscription" : "",
+        badgeKind: "ok",
+      };
+    }
+    if (eng.id === "harness") {
+      const laneCat = readyNativeLane ? laneCategory(readyNativeLane) : null;
+      return {
+        subtitle: readyNativeLane ? (readyNativeLane.label || readyNativeLane.model || readyNativeLane.id) : "Eva’s built-in router",
+        badge: laneCat ? laneCat.badge : "",
+        badgeKind: laneCat ? laneCat.badgeKind : "",
+      };
+    }
+    if (eng.id === "claude" || eng.id === "codex") {
+      return {
+        subtitle: eng.ready ? "Signed in on this PC" : "Subscription CLI",
+        badge: eng.ready ? "Subscription" : "",
+        badgeKind: "ok",
+      };
+    }
+    if (eng.id === "pi") {
+      return { subtitle: "Chat only · subscriptions & API", badge: "", badgeKind: "" };
+    }
+    return { subtitle: "", badge: "", badgeKind: "" };
+  };
+
   const engineSelectOpts = [
-    ...agents.map((eng) => ({
-      value: eng.id,
-      shortLabel: eng.available && eng.id === "omp" ? "OMP" : "",
-      disabled: !eng.available,
-      label: !eng.available ? eng.label + " (unavailable)" :
-        eng.kind === "cli" && !eng.ready && !chatConnection &&
-          !directChatAccounts(chatAccounts, eng.id).some((item) => item.ready) && !checked.some((p) => p.agent === eng.id)
-          ? eng.label + (eng.id === "pi" ? " (choose account)" : " (sign-in)")
-          : eng.label,
-    })),
+    ...agents.map((eng) => {
+      const meta = engineMeta(eng);
+      return {
+        value: eng.id,
+        shortLabel: eng.available && eng.id === "omp" ? "OMP" : eng.available && eng.id === "claude" ? "Claude" : "",
+        disabled: !eng.available,
+        subtitle: meta.subtitle,
+        badge: meta.badge,
+        badgeKind: meta.badgeKind,
+        label: !eng.available ? eng.label + " (unavailable)" :
+          eng.kind === "cli" && !eng.ready && !chatConnection &&
+            !directChatAccounts(chatAccounts, eng.id).some((item) => item.ready) && !checked.some((p) => p.agent === eng.id)
+            ? eng.label + (eng.id === "pi" ? " (choose account)" : " (sign-in)")
+            : eng.label,
+      };
+    }),
     ...["omp", "freehand"]
       .filter(
         (id) =>
@@ -3849,6 +4167,7 @@ export function renderChat(
     ariaLabel: "Model or assistant",
     compact: true,
     dropUp: true,
+    wideMenu: true,
     disabled: Boolean(streaming || creatingThread),
     value: activeEngine,
     options: engineSelectOpts,
@@ -3868,14 +4187,60 @@ export function renderChat(
   // When the native model is offline, offer a checked agent and account in
   // one choice. Never automatically redirect a message to another provider.
   const offerAgent = !vendorCapable && native && !configured && usableAccounts;
+  const willShowOmpRail = Boolean(
+    activeEngine === "omp" &&
+    !chatProfile &&
+    !chatConnection &&
+    onChangeChatOmpModel &&
+    (ompModels.length > 0 || ompPresets.length > 0),
+  );
   if (activeEngine === "pi" || chatProfile || directAccounts.length || offerAgent || (vendorCapable && hasSignIns(chatAccounts))) {
     const id = "chat-model-connection";
     const choices = offerAgent ? checked : profiles.filter(p => p.agent === activeEngine);
     const selection = directAccount || choices.find(p => p.id === chatProfile);
     const previous = picker.select;
-    const connOpts = [
-      { value: "", label: activeEngine === "pi" || offerAgent ? "Choose an account…" : "Agent default", disabled: activeEngine === "pi" },
-    ];
+    let defaultOpt = {
+      value: "",
+      label: activeEngine === "pi" || offerAgent ? "Choose an account…" : "Agent default",
+      disabled: activeEngine === "pi",
+    };
+    if (!offerAgent && activeEngine !== "pi") {
+      if (activeEngine === "omp" && ompDefaultModelId) {
+        const shortM = shortModelDisplay(ompDefaultModelId);
+        defaultOpt = {
+          value: "",
+          label: "OMP default · " + shortM + (ompDefaultThink ? " (" + formatEffortLabel(ompDefaultThink) + ")" : ""),
+          shortLabel: willShowOmpRail ? "OMP sign-in" : "OMP · " + shortM,
+          subtitle: ompDefaultModelId,
+          badge: "Default",
+          badgeKind: "accent",
+          disabled: false,
+        };
+      } else if (activeEngine === "harness" && readyNativeLane) {
+        const shortM = shortModelDisplay(readyNativeLane.model || readyNativeLane.label || readyNativeLane.id);
+        const cat = laneCategory(readyNativeLane);
+        defaultOpt = {
+          value: "",
+          label: "Eva default · " + (readyNativeLane.label || shortM),
+          shortLabel: shortM,
+          subtitle: readyNativeLane.model || "",
+          badge: cat.badge || "Default",
+          badgeKind: cat.badgeKind || "accent",
+          disabled: false,
+        };
+      } else if ((activeEngine === "claude" || activeEngine === "codex") && selectedAgent.ready) {
+        defaultOpt = {
+          value: "",
+          label: selectedAgent.label + " subscription",
+          shortLabel: "Subscription",
+          subtitle: "Signed in on this PC",
+          badge: "Subscription",
+          badgeKind: "ok",
+          disabled: false,
+        };
+      }
+    }
+    const connOpts = [defaultOpt];
     if (chatProfile && !selection) {
       connOpts.push({
         value: chatProfile,
@@ -3886,7 +4251,7 @@ export function renderChat(
     for (const p of choices) {
       connOpts.push({
         value: p.id,
-        group: "Chat · Signed-in accounts",
+        group: "Chat · Subscriptions",
         label:
           (offerAgent ? ENGINE_FALLBACK_LABELS[p.agent] + " · " : "") +
           p.label +
@@ -3900,18 +4265,27 @@ export function renderChat(
                 : !chatSignIn(p)
                   ? " (unavailable in Chat)"
                   : ""),
-        subtitle: "Signed-in account",
+        shortLabel: p.model ? p.label + " · " + shortModelDisplay(p.model) : p.label,
+        subtitle: p.existing ? "Subscription on this PC" : "Signed-in profile",
+        badge: "Subscription",
+        badgeKind: chatSignIn(p) ? "ok" : "warn",
         disabled: !chatSignIn(p),
       });
     }
     const source = account => account.shared && account.account_id && account.account_label
       ? "via " + account.account_label : "";
     for (const account of directAccounts) {
+      const isOr = String(account.provider || "").toLowerCase().includes("openrouter");
+      const isLocal = Boolean(account.keyless);
+      const eff = account.reasoning_effort && account.reasoning_effort !== "auto"
+        ? " · " + formatEffortLabel(account.reasoning_effort) : "";
       connOpts.push({
-        value: account.id, group: "Chat · API connections",
+        value: account.id, group: "Chat · OpenRouter & API",
         shortLabel: account.ready ? account.label : "",
         label: [account.label, source(account), account.model].filter(Boolean).join(" · ") + (account.ready ? "" : " (check account)"),
-        subtitle: "API · " + (account.provider || account.billing || activeEngine),
+        subtitle: [account.provider || account.billing || activeEngine, account.model ? shortModelDisplay(account.model) : ""].filter(Boolean).join(" · ") + eff,
+        badge: isOr ? "OpenRouter" : isLocal ? "Local" : "API",
+        badgeKind: account.ready ? (isLocal ? "" : "accent") : "warn",
         disabled: !account.ready,
       });
     }
@@ -3923,6 +4297,7 @@ export function renderChat(
           group: "Work · API connections",
           label: o.textContent,
           subtitle: "Work connection",
+          badge: "Work",
           disabled: o.disabled,
         });
       }
@@ -3944,6 +4319,9 @@ export function renderChat(
       ariaInvalid: Boolean(!chatProfileChecking && (chatProfileIssue || picker.blocked)),
       compact: true,
       dropUp: true,
+      searchable: true,
+      searchThreshold: 8,
+      wideMenu: true,
       disabled: Boolean(streaming || creatingThread),
       value: chatProfile || chatConnection || "",
       options: connOpts,
@@ -4121,6 +4499,248 @@ export function renderChat(
   }, icon("work"), el("span", { text: "Work" }));
   syncLocalCommand();
 
+  let modelPillControl = null;
+  let thinkingPillControl = null;
+  if (willShowOmpRail) {
+    const parsed = splitOmpModelSelector(chatOmpModel, ompModels);
+    const defaultShort = ompDefaultModelId ? shortModelDisplay(ompDefaultModelId) : "OMP default";
+    const modelOpts = [
+      {
+        value: "",
+        label: ompDefaultModelId
+          ? "Default · " + shortModelDisplay(ompDefaultModelId) + (ompDefaultThink ? " (" + formatEffortLabel(ompDefaultThink) + ")" : "")
+          : "OMP default",
+        shortLabel: defaultShort,
+        subtitle: ompDefaultModelId || "OMP default",
+        group: "Default",
+        badge: "Default",
+        badgeKind: "accent",
+      },
+    ];
+    const seenModels = new Set([""]);
+    for (const p of ompPresets) {
+      if (p.name.toLowerCase() === "default" || seenModels.has(p.name)) continue;
+      seenModels.add(p.name);
+      modelOpts.push({
+        value: p.name,
+        label: p.name,
+        shortLabel: p.name,
+        subtitle: [p.model, p.thinking_level ? formatEffortLabel(p.thinking_level) : ""].filter(Boolean).join(" · "),
+        group: "Saved Presets",
+        badge: "Preset",
+      });
+    }
+    for (const m of ompModels) {
+      if (seenModels.has(m.selector)) continue;
+      seenModels.add(m.selector);
+      const levels = Array.isArray(m.thinking) ? m.thinking : [];
+      const cat = ompProviderCategory(m.provider);
+      modelOpts.push({
+        value: m.selector,
+        label: m.model,
+        shortLabel: shortModelDisplay(m.model),
+        subtitle: levels.length ? "Thinking: " + levels.map(formatEffortLabel).join(", ") : formatOmpProviderLabel(m.provider),
+        group: m.group_label || cat.group,
+        badge: m.category_label || cat.badge,
+        badgeKind: cat.badgeKind,
+      });
+    }
+    if (parsed.base && !seenModels.has(parsed.base)) {
+      modelOpts.push({
+        value: parsed.base,
+        label: parsed.base,
+        shortLabel: shortModelDisplay(parsed.base),
+        group: "Selected model",
+      });
+    }
+    modelPillControl = customSelect({
+      id: "chat-omp-model",
+      ariaLabel: "OMP model",
+      compact: true,
+      dropUp: true,
+      align: "right",
+      searchable: true,
+      searchThreshold: 6,
+      wideMenu: true,
+      disabled: Boolean(streaming || creatingThread),
+      value: parsed.base,
+      options: modelOpts,
+      onChange: (nextBase) => {
+        if (!nextBase) {
+          onChangeChatOmpModel("");
+          return;
+        }
+        const live = ompModels.find((m) => m.selector === nextBase);
+        const keepThink = parsed.thinking && Array.isArray(live?.thinking) && live.thinking.includes(parsed.thinking)
+          ? parsed.thinking
+          : "";
+        onChangeChatOmpModel(keepThink && nextBase.includes("/") ? nextBase + ":" + keepThink : nextBase);
+      },
+    });
+    modelPillControl.className += " chat-composer-select chat-model-pill";
+
+    const activeSelector = parsed.base || ompDefaultModelId;
+    const matchedLive = activeSelector ? ompModels.find((m) => m.selector === activeSelector) : null;
+    const levels = Array.isArray(matchedLive?.thinking) ? matchedLive.thinking : [];
+    if (levels.length) {
+      const effortOpts = [
+        {
+          value: "",
+          label: ompDefaultThink && !parsed.base ? "Default (" + formatEffortLabel(ompDefaultThink) + ")" : "Default effort",
+          shortLabel: ompDefaultThink && !parsed.base ? formatEffortLabel(ompDefaultThink) : "Effort",
+        },
+        ...levels.map((lvl) => ({
+          value: lvl,
+          label: formatEffortLabel(lvl),
+          shortLabel: formatEffortLabel(lvl),
+        })),
+      ];
+      thinkingPillControl = customSelect({
+        id: "chat-omp-thinking",
+        ariaLabel: "Thinking effort",
+        compact: true,
+        dropUp: true,
+        align: "right",
+        disabled: Boolean(streaming || creatingThread),
+        value: parsed.base ? parsed.thinking : "",
+        options: effortOpts,
+        onChange: (nextThink) => {
+          const targetBase = parsed.base || ompDefaultModelId;
+          if (!targetBase || !targetBase.includes("/")) return;
+          onChangeChatOmpModel(nextThink ? targetBase + ":" + nextThink : (parsed.base ? targetBase : ""));
+        },
+      });
+      thinkingPillControl.className += " chat-composer-select chat-effort-pill";
+    }
+  } else if (activeEngine === "harness" && !chatProfile && !chatConnection && onChangeChatNativeModel) {
+    const catalogLanes = Array.isArray(chatAccounts?.catalog)
+      ? chatAccounts.catalog.filter((c) => c && c.kind === "lane" && c.ready)
+      : [];
+    const rawLanes = (Array.isArray(lanesData?.lanes) ? lanesData.lanes : [])
+      .filter((l) => l && l.enabled !== false && l.reachable === true);
+    const nativeLanes = catalogLanes.length
+      ? catalogLanes.map((c) => ({
+          id: String(c.selector || c.id || "").replace(/^lane:/, ""),
+          label: c.model_label || c.provider_label || c.id,
+          model: c.model || "",
+          provider: c.provider || "",
+          kind: c.category === "cloud" && String(c.provider || "").toLowerCase().includes("vertex") ? "vertex" : c.category,
+          category: c.category || "",
+          category_label: c.category_label || "",
+          thinking_levels: Array.isArray(c.thinking_levels) ? c.thinking_levels : [],
+          default_thinking: c.default_thinking || "",
+        }))
+      : rawLanes.map((l) => ({
+          id: l.id,
+          label: l.label || l.model || l.id,
+          model: l.model || "",
+          provider: l.kind || "",
+          kind: l.kind || "",
+          host: l.host || "",
+          category: "",
+          category_label: "",
+          thinking_levels: String(l.kind || "").toLowerCase() === "vertex" ? VERTEX_THINKING_LEVELS : [],
+          default_thinking: "",
+        }));
+    const parsedNat = splitNativeChatModel(chatNativeModel);
+    const activeLane = (parsedNat.laneId && nativeLanes.find((l) => l.id === parsedNat.laneId)) || nativeLanes[0] || null;
+    const canPickNativeModel = nativeLanes.length > 1 || Boolean(parsedNat.laneId);
+    const nativeLevels = Array.isArray(activeLane?.thinking_levels) ? activeLane.thinking_levels : [];
+    if (activeLane && (canPickNativeModel || nativeLevels.length > 0)) {
+      const first = nativeLanes[0];
+      const natOpts = [
+        {
+          value: "",
+          label: "Default · " + (first.label || shortModelDisplay(first.model) || first.id),
+          shortLabel: shortModelDisplay(first.model || first.label || first.id),
+          subtitle: first.model && first.model !== first.label ? first.model : "Eva default order",
+          group: "Default",
+          badge: "Default",
+          badgeKind: "accent",
+        },
+      ];
+      const seenLane = new Set([""]);
+      for (const l of nativeLanes) {
+        if (!l.id || seenLane.has(l.id)) continue;
+        seenLane.add(l.id);
+        const cat = laneCategory(l);
+        natOpts.push({
+          value: l.id,
+          label: l.label || l.model || l.id,
+          shortLabel: shortModelDisplay(l.model || l.label || l.id),
+          subtitle: l.model && l.model !== l.label ? l.model : cat.group,
+          group: cat.group,
+          badge: l.category_label || cat.badge,
+          badgeKind: cat.badgeKind,
+        });
+      }
+      modelPillControl = customSelect({
+        id: "chat-native-model",
+        ariaLabel: "Eva Native model",
+        compact: true,
+        dropUp: true,
+        align: "right",
+        searchable: true,
+        searchThreshold: 6,
+        wideMenu: true,
+        disabled: Boolean(streaming || creatingThread),
+        value: parsedNat.laneId && seenLane.has(parsedNat.laneId) ? parsedNat.laneId : "",
+        options: natOpts,
+        onChange: (nextLaneId) => {
+          const picked = (nextLaneId && nativeLanes.find((l) => l.id === nextLaneId)) || nativeLanes[0];
+          const keepThink = parsedNat.thinking && Array.isArray(picked?.thinking_levels) && picked.thinking_levels.includes(parsedNat.thinking)
+            ? parsedNat.thinking
+            : "";
+          onChangeChatNativeModel(composeNativeChatModel(nextLaneId, keepThink));
+        },
+      });
+      modelPillControl.className += " chat-composer-select chat-model-pill";
+
+      if (nativeLevels.length) {
+        const defThink = String(activeLane.default_thinking || "").toLowerCase();
+        const effortOpts = [
+          {
+            value: "",
+            label: defThink ? "Default (" + formatEffortLabel(defThink) + ")" : "Default effort",
+            shortLabel: defThink ? formatEffortLabel(defThink) : "Effort",
+          },
+          ...nativeLevels.map((lvl) => ({
+            value: lvl,
+            label: formatEffortLabel(lvl),
+            shortLabel: formatEffortLabel(lvl),
+          })),
+        ];
+        thinkingPillControl = customSelect({
+          id: "chat-native-thinking",
+          ariaLabel: "Thinking effort",
+          compact: true,
+          dropUp: true,
+          align: "right",
+          disabled: Boolean(streaming || creatingThread),
+          value: parsedNat.thinking && nativeLevels.includes(parsedNat.thinking) ? parsedNat.thinking : "",
+          options: effortOpts,
+          onChange: (nextThink) => {
+            onChangeChatNativeModel(composeNativeChatModel(parsedNat.laneId, nextThink));
+          },
+        });
+        thinkingPillControl.className += " chat-composer-select chat-effort-pill";
+      }
+    }
+  }
+  const activeNativeLane = activeEngine === "harness" && !chatProfile && !chatConnection ? readyNativeLane : null;
+  const activeModelBadge = !modelPillControl && activeNativeLane
+    ? el("a", {
+        class: "chat-model-badge",
+        id: "chat-active-model-pill",
+        href: "#/models",
+        attrs: { title: "Active model: " + (activeNativeLane.label || activeNativeLane.model || activeNativeLane.id) },
+        text: shortModelDisplay(activeNativeLane.model || activeNativeLane.label || activeNativeLane.id),
+      })
+    : null;
+  const modelRail = modelPillControl || thinkingPillControl
+    ? el("div", { class: "chat-model-rail", id: "chat-model-rail" }, modelPillControl, thinkingPillControl)
+    : null;
+
   const footer = el(
     "div",
     { class: "chat-composer-footer" + (chatConnection ? " is-review" : ""), id: "chat-composer-footer" },
@@ -4134,7 +4754,14 @@ export function renderChat(
       pluginsPill,
       chatConnection || chatProfile || !selectedAgent.available ? null : signInNote,
     ),
-    el("div", { class: "chat-composer-actions" }, chatConnection ? null : openWorkLink, actionBtn),
+    modelRail,
+    el(
+      "div",
+      { class: "chat-composer-actions" },
+      activeModelBadge,
+      chatConnection ? null : openWorkLink,
+      actionBtn,
+    ),
   );
 
   const form = el(

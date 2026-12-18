@@ -14346,3 +14346,94 @@ fn preview_shared_model_persists_chat_and_work_account_identity() {
     let defaults = get("/api/local/harness-defaults");
     assert!(defaults["defaults"]["local"]["omp"].is_null());
 }
+
+#[test]
+fn preview_patch_provider_and_categorized_catalog() {
+    let handle = spawn_preview_ready(PreviewScenario::Default);
+    let addr = handle.addr();
+
+    // Create an OpenRouter account initially set to openrouter/free.
+    let (status, _, body) = http_post(
+        addr,
+        "/api/preview/openrouter-account",
+        r#"{"label":"Federated Free","model":"openrouter/free","reasoning_effort":"auto","set_default":true}"#,
+    );
+    assert!(status.contains("201 Created"), "seed free openrouter: {status} {body}");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    let full_id = created["id"].as_str().unwrap().to_string();
+    let bare_id = full_id.strip_prefix("shared:").unwrap();
+
+    // Check additive active_summary & catalog fields on /api/local/model-router.
+    let (status, _, body) = http_get(addr, "/api/local/model-router");
+    assert!(status.contains("200 OK"));
+    let router: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(router["active_summary"]["chat"]["model"], "openrouter/free");
+    assert_eq!(router["active_summary"]["chat"]["category"], "federated_api");
+    assert!(router["active_summary"]["fallback_order"].as_array().is_some_and(|a| !a.is_empty()));
+    assert!(router["catalog"].as_array().is_some_and(|items| {
+        items.iter().any(|c| c["kind"] == "omp_model" && c["category"] == "subscription")
+            && items.iter().any(|c| c["kind"] == "detected_cli" && c["auth_source"] == "existing_subscription")
+            && items.iter().any(|c| c["kind"] == "shared_provider" && c["free_only"] == true)
+    }));
+
+    // Paid child model is rejected while parent is openrouter/free.
+    let (status, _, _) = http_post(
+        addr,
+        &format!("/api/local/model-router/provider/{bare_id}/models"),
+        r#"{"label":"Paid Child","model":"demo/pro","reasoning_effort":"high"}"#,
+    );
+    assert!(status.contains("400 Bad Request"));
+
+    // PATCH upgrades parent to openrouter/auto (xhigh) and unlocks paid child models.
+    let (status, _, body) = http_request(
+        addr,
+        "PATCH",
+        &format!("/api/local/model-router/provider/{bare_id}"),
+        Some(r#"{"model":"openrouter/auto","reasoning_effort":"xhigh"}"#),
+    );
+    assert!(status.contains("200 OK"), "patch provider: {status} {body}");
+    let patched: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(patched["ok"], true);
+    assert_eq!(patched["model"], "openrouter/auto");
+    assert_eq!(patched["reasoning_effort"], "xhigh");
+    assert_eq!(patched["preset_id"], "openrouter/auto:xhigh");
+    assert_eq!(patched["free_only"], false);
+
+    // Now attaching a non-free child model succeeds.
+    let (status, _, _) = http_post(
+        addr,
+        &format!("/api/local/model-router/provider/{bare_id}/models"),
+        r#"{"label":"Paid Child","model":"demo/pro","reasoning_effort":"high"}"#,
+    );
+    assert!(status.contains("201 Created"), "child after unlock: {status}");
+
+    // Downgrading parent back to :free while a paid child is attached returns 409 paid_models_attached.
+    let (status, _, body) = http_request(
+        addr,
+        "PATCH",
+        &format!("/api/local/model-router/provider/{bare_id}"),
+        Some(r#"{"model":"openrouter/free","reasoning_effort":"auto"}"#),
+    );
+    assert!(status.contains("409 Conflict"), "downgrade with paid child: {status} {body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["code"], "paid_models_attached");
+
+    // Duplicate model against attached child returns 409 duplicate_model.
+    let (status, _, body) = http_request(
+        addr,
+        "PATCH",
+        &format!("/api/local/model-router/provider/{bare_id}"),
+        Some(r#"{"model":"demo/pro","reasoning_effort":"high"}"#),
+    );
+    assert!(status.contains("409 Conflict"), "duplicate model: {status} {body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["code"], "duplicate_model");
+
+    // Unknown id returns 404.
+    let (status, _, _) = http_request(
+        addr,
+        "PATCH",
+        "/api/local/model-router/provider/nonexistent",
+        Some(r#"{"model":"openrouter/auto","reasoning_effort":"auto"}"#),
+    );
+    assert!(status.contains("404 Not Found"));
+    handle.stop();
+}

@@ -441,7 +441,14 @@ pub fn host_name() -> Option<String> {
             return Some(n);
         }
     }
-    let out = Command::new("hostname").output().ok()?;
+    let mut cmd = Command::new("hostname");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }

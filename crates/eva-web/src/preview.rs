@@ -3070,6 +3070,12 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             let (status, body) = model_connections::add_model(&mut st, &percent_decode(parent), &input);
             return write_json(&mut stream, status, &body, false);
         }
+        if method == "PATCH" && !raw_id.is_empty() && !raw_id.contains('/') {
+            let input: Value = serde_json::from_slice(&req_body).unwrap_or(Value::Null);
+            let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (status, body) = model_connections::update_model(&mut st, &percent_decode(raw_id), &input);
+            return write_json(&mut stream, status, &body, false);
+        }
         if method == "DELETE" && !raw_id.is_empty() && !raw_id.contains('/') {
             let id = percent_decode(raw_id);
             let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -8611,11 +8617,21 @@ fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: Pre
             model.to_string()
         };
         let is_def = preferred_vp.is_none() && default_sp == Some(id);
+        let (cat, cat_label, auth_source) = model_connections::category_meta(sp);
+        let free_only = provider == "openrouter" && model_connections::is_free_model(model);
+        let levels = model_connections::thinking_levels_for(sp);
         let mut route = json!({
             "kind": "shared_provider",
             "id": id,
             "label": sp["label"],
             "can_add_model": model_connections::can_add_model(sp),
+            "can_change_model": sp["account_id"].is_null(),
+            "free_only": free_only,
+            "category": cat,
+            "category_label": cat_label,
+            "auth_source": auth_source,
+            "thinking_levels": levels,
+            "default_thinking": effort,
             "provider": model_connections::provider_name(sp),
             "model": preset_id,
             "preset_id": preset_id,
@@ -8638,6 +8654,17 @@ fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: Pre
     let first_ready = lane_list.iter().position(|lane| lane["enabled"] == true && lane["reachable"] == true);
     for (index, l) in lane_list.iter().enumerate() {
         let is_def = preferred_vp.is_none() && default_sp.is_none() && first_ready == Some(index);
+        let lane_kind = l["kind"].as_str().unwrap_or("").to_ascii_lowercase();
+        let (cat, cat_label, auth_source, levels): (&str, &str, &str, Vec<&str>) =
+            if lane_kind.contains("local") || lane_kind.contains("ollama") || lane_kind.contains("llama") {
+                ("local", "Local", "local_server", Vec::new())
+            } else if lane_kind.contains("vertex") {
+                ("cloud", "Vertex AI", "google_adc", vec!["low", "medium", "high"])
+            } else if lane_kind.contains("openrouter") {
+                ("federated_api", "OpenRouter", "api_account", Vec::new())
+            } else {
+                ("cloud", "Cloud", "api_account", Vec::new())
+            };
         routes.push(json!({
             "kind": "lane",
             "id": l["id"],
@@ -8645,6 +8672,11 @@ fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: Pre
             "provider": l["kind"],
             "model": l["label"],
             "detail": l["detail"],
+            "category": cat,
+            "category_label": cat_label,
+            "auth_source": auth_source,
+            "thinking_levels": levels,
+            "default_thinking": "",
             "enabled": l["enabled"],
             "ready": l["enabled"] == true && l["reachable"] == true,
             "can_set_default": l["enabled"] == true,
@@ -8663,6 +8695,11 @@ fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: Pre
         "model": "gpt-5.3-codex",
         "model_display": "gpt-5.3-codex",
         "detail": "Sign-in profile",
+        "category": "subscription",
+        "category_label": "Subscription",
+        "auth_source": "linked_profile",
+        "thinking_levels": [],
+        "default_thinking": "",
         "ready": true,
         "reachable": true,
         "available": true,
@@ -8675,6 +8712,8 @@ fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: Pre
         routes.push(json!({
             "kind":"vendor_profile", "id":profile["id"], "agent":profile["agent"],
             "label":profile["label"], "model":profile["model"], "provider":"Preview only",
+            "category": "subscription", "category_label": "Subscription", "auth_source": "linked_profile",
+            "thinking_levels": [], "default_thinking": "",
             "ready":profile["ready"], "active":profile["preferred"],
             "can_set_default":profile["chat_allowed"],
         }));
@@ -8684,8 +8723,229 @@ fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: Pre
         .find(|r| r["active"].as_bool() == Some(true))
         .cloned()
         .unwrap_or(Value::Null);
+    let mut catalog: Vec<Value> = Vec::new();
+    if matches!(scenario, PreviewScenario::Default | PreviewScenario::AllDone) {
+        let omp_entries = [
+            ("anthropic/claude-sonnet-4", "anthropic", "Anthropic", "Claude Sonnet 4", "medium", true),
+            ("google/gemini-2.5-flash", "google", "Google Vertex", "Gemini 2.5 Flash", "low", false),
+            ("openai/gpt-5", "openai", "OpenAI Codex", "GPT-5", "high", false),
+        ];
+        for (selector, prov, prov_label, model_label, def_think, is_def_omp) in omp_entries {
+            catalog.push(json!({
+                "id": format!("omp_model:{selector}"),
+                "kind": "omp_model",
+                "category": "subscription",
+                "category_label": "Subscription",
+                "group_label": format!("{prov_label} · Subscription"),
+                "auth_source": "existing_subscription",
+                "is_default": is_def_omp,
+                "is_chat_default": is_def_omp && st.chat_engine == "omp",
+                "is_work_default": is_def_omp && default_sp.is_none(),
+                "engine": "omp",
+                "provider": prov,
+                "provider_label": prov_label,
+                "model": selector,
+                "model_label": model_label,
+                "selector": selector,
+                "connection_id": "",
+                "account_id": "",
+                "thinking_levels": ["low", "medium", "high", "xhigh", "max"],
+                "default_thinking": def_think,
+                "reasoning": true,
+                "ready": true,
+                "can_use_in_chat": true,
+                "can_use_in_work": true,
+                "can_change_model": false,
+                "free_only": false,
+                "detail": "Ready via OMP local sign-in"
+            }));
+        }
+        for (cli_id, cli_label, prov, prov_label) in [
+            ("claude", "Claude Code", "anthropic", "Anthropic"),
+            ("codex", "Codex CLI", "openai", "OpenAI Codex"),
+        ] {
+            catalog.push(json!({
+                "id": format!("detected_cli:{cli_id}"),
+                "kind": "detected_cli",
+                "category": "subscription",
+                "category_label": "Subscription",
+                "group_label": "Subscriptions on this PC",
+                "auth_source": "existing_subscription",
+                "is_default": false,
+                "is_chat_default": false,
+                "is_work_default": false,
+                "engine": cli_id,
+                "provider": prov,
+                "provider_label": prov_label,
+                "model": "",
+                "model_label": cli_label,
+                "selector": cli_id,
+                "connection_id": "",
+                "account_id": "",
+                "thinking_levels": [],
+                "default_thinking": "",
+                "reasoning": false,
+                "ready": true,
+                "can_use_in_chat": true,
+                "can_use_in_work": true,
+                "can_change_model": false,
+                "free_only": false,
+                "detail": format!("Ready via local {cli_label} sign-in")
+            }));
+        }
+    }
+    for r in &routes {
+        let rkind = r["kind"].as_str().unwrap_or("");
+        let rid = r["id"].as_str().unwrap_or("");
+        catalog.push(json!({
+            "id": format!("{rkind}:{rid}"),
+            "kind": rkind,
+            "category": r["category"],
+            "category_label": r["category_label"],
+            "group_label": r["category_label"],
+            "auth_source": r["auth_source"],
+            "is_default": r["active"] == true,
+            "is_chat_default": r["active"] == true,
+            "is_work_default": rkind == "shared_provider" && r["active"] == true,
+            "engine": if rkind == "vendor_profile" { r["agent"].clone() } else { json!("harness") },
+            "provider": r["provider"],
+            "provider_label": r["provider"],
+            "model": r["raw_model"].as_str().or_else(|| r["model"].as_str()).unwrap_or(""),
+            "model_label": r["label"],
+            "selector": r["preset_id"].as_str().or_else(|| r["model"].as_str()).unwrap_or(rid),
+            "connection_id": r["connection_id"].as_str().unwrap_or(""),
+            "account_id": r["account_id"].as_str().unwrap_or(""),
+            "thinking_levels": r["thinking_levels"],
+            "default_thinking": r["default_thinking"],
+            "reasoning": r["thinking_levels"].as_array().is_some_and(|a| !a.is_empty()),
+            "ready": r["ready"] == true,
+            "can_use_in_chat": r["ready"] == true,
+            "can_use_in_work": r["ready"] == true,
+            "can_change_model": r["can_change_model"] == true,
+            "free_only": r["free_only"] == true,
+            "detail": r["detail"]
+        }));
+    }
+    let engine_label = match st.chat_engine.as_str() {
+        "omp" => "OMP",
+        "freehand" => "FreeHand",
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "pi" => "Pi",
+        _ => "Eva Native",
+    };
+    let active_chat = if active_default.is_object() {
+        json!({
+            "engine": st.chat_engine,
+            "engine_label": engine_label,
+            "category": active_default["category"],
+            "category_label": active_default["category_label"],
+            "provider": active_default["provider"],
+            "provider_label": active_default["provider"],
+            "model": active_default["raw_model"].as_str().or_else(|| active_default["model"].as_str()).unwrap_or(""),
+            "model_label": active_default["label"],
+            "thinking_level": active_default["reasoning_effort"].as_str().unwrap_or(""),
+            "account_id": active_default["connection_id"].as_str().unwrap_or(""),
+            "preset": active_default["preset_id"].as_str().unwrap_or(""),
+            "ready": active_default["ready"] == true
+        })
+    } else {
+        json!({
+            "engine": st.chat_engine,
+            "engine_label": engine_label,
+            "category": "",
+            "category_label": "",
+            "provider": "",
+            "provider_label": "",
+            "model": "",
+            "model_label": "",
+            "thinking_level": "",
+            "account_id": "",
+            "preset": "",
+            "ready": false
+        })
+    };
+    let active_work = if active_default["kind"] == "shared_provider" {
+        json!({
+            "harness": "omp",
+            "harness_label": "OMP",
+            "category": active_default["category"],
+            "category_label": active_default["category_label"],
+            "provider": active_default["provider"],
+            "provider_label": active_default["provider"],
+            "model": active_default["raw_model"].as_str().or_else(|| active_default["model"].as_str()).unwrap_or(""),
+            "model_label": active_default["label"],
+            "thinking_level": active_default["reasoning_effort"].as_str().unwrap_or(""),
+            "account_id": active_default["connection_id"].as_str().unwrap_or(""),
+            "preset": active_default["preset_id"].as_str().unwrap_or(""),
+            "ready": true
+        })
+    } else if matches!(scenario, PreviewScenario::Default | PreviewScenario::AllDone) {
+        json!({
+            "harness": "omp",
+            "harness_label": "OMP",
+            "category": "subscription",
+            "category_label": "Subscription",
+            "provider": "anthropic",
+            "provider_label": "Anthropic",
+            "model": "anthropic/claude-sonnet-4",
+            "model_label": "anthropic/claude-sonnet-4",
+            "thinking_level": "medium",
+            "account_id": "",
+            "preset": "default",
+            "ready": true
+        })
+    } else {
+        json!({
+            "harness": "eva",
+            "harness_label": "Eva Native",
+            "category": "",
+            "category_label": "",
+            "provider": "",
+            "provider_label": "",
+            "model": "",
+            "model_label": "",
+            "thinking_level": "",
+            "account_id": "",
+            "preset": "",
+            "ready": false
+        })
+    };
+    let fallback_order: Vec<Value> = lane_list
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let lane_kind = l["kind"].as_str().unwrap_or("").to_ascii_lowercase();
+            let cat = if lane_kind.contains("local") || lane_kind.contains("ollama") || lane_kind.contains("llama") {
+                "local"
+            } else if lane_kind.contains("openrouter") {
+                "federated_api"
+            } else {
+                "cloud"
+            };
+            json!({
+                "id": l["id"],
+                "label": l["label"],
+                "category": cat,
+                "provider": l["kind"],
+                "model": l["label"],
+                "thinking_level": "",
+                "on": l["enabled"] == true,
+                "ready": l["enabled"] == true && l["reachable"] == true,
+                "is_first": i == 0
+            })
+        })
+        .collect();
     json!({
         "active_default": active_default,
+        "active_summary": {
+            "chat": active_chat,
+            "work": active_work,
+            "fallback_order": fallback_order
+        },
+        "catalog": catalog,
+        "omp_default_model": if matches!(scenario, PreviewScenario::Default | PreviewScenario::AllDone) { json!("anthropic/claude-sonnet-4") } else { Value::Null },
+        "omp_default_thinking": if matches!(scenario, PreviewScenario::Default | PreviewScenario::AllDone) { json!("medium") } else { Value::Null },
         "provider_presets": preview_provider_presets(),
         "routes": routes,
         "shared_providers": st.shared_providers,

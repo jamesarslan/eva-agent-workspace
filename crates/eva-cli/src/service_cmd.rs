@@ -194,11 +194,17 @@ impl ServiceRuntime for RealServiceRuntime {
         {
             let exe = program_lookup::find_program("taskkill")
                 .ok_or_else(|| "Could not find 'taskkill' on PATH.".to_string())?;
-            let status = Command::new(&exe)
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
+            let mut cmd = Command::new(&exe);
+            cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::null());
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let status = cmd
                 .status()
                 .map_err(|e| format!("Could not stop process {pid}: {e}"))?;
             if status.success() {
@@ -226,12 +232,18 @@ impl ServiceRuntime for RealServiceRuntime {
                 1,
             );
         };
-        let mut child = match Command::new(&exe)
-            .args(&args)
+        let mut cmd = Command::new(&exe);
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
+            .stderr(Stdio::inherit());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = match cmd.spawn()
         {
             Ok(c) => c,
             Err(err) => {
@@ -1317,10 +1329,15 @@ fn inspect_pid(pid: u32) -> ProcessIdentity {
         let Some(exe) = program_lookup::find_program("tasklist") else {
             return ProcessIdentity::NotRunning;
         };
-        let Ok(out) = Command::new(&exe)
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .output()
-        else {
+        let mut cmd = Command::new(&exe);
+        cmd.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null());
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let Ok(out) = cmd.output() else {
             return ProcessIdentity::NotRunning;
         };
         if !out.status.success() {

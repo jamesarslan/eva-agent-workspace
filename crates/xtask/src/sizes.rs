@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::runner::SHIPPED_BINS;
+use crate::runner::shipped_bins_for_os;
 
 /// Size record for one built release binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,10 +12,11 @@ pub struct BinarySize {
     pub bytes: u64,
 }
 
-/// Read the sizes of the four release binaries in `release_dir`.
+/// Read the sizes of the release binaries in `release_dir`.
 pub fn collect_binary_sizes(release_dir: &Path, exe_suffix: &str) -> Result<Vec<BinarySize>, String> {
-    let mut results = Vec::with_capacity(SHIPPED_BINS.len());
-    for bin in SHIPPED_BINS {
+    let bins = shipped_bins_for_os(exe_suffix.eq_ignore_ascii_case(".exe"));
+    let mut results = Vec::with_capacity(bins.len());
+    for bin in bins {
         let file_name = format!("{bin}{exe_suffix}");
         let path = release_dir.join(&file_name);
         let meta = fs::metadata(&path)

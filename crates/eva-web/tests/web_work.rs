@@ -496,11 +496,21 @@ fn preview_work_api_follows_the_work_contract() {
     assert!(presets["presets"].as_array().unwrap().iter().any(|p| p["harness"] == "claude"));
     let modes = presets["trust_modes"].as_array().expect("trust_modes");
     let ids: Vec<&str> = modes.iter().filter_map(|m| m["id"].as_str()).collect();
-    assert_eq!(ids, ["strict", "ask", "experienced_engineer"]);
-    assert!(modes.iter().all(|m| m["allowed"] == true), "Balanced allows every trust mode: {modes:?}");
+    assert_eq!(ids, ["strict", "ask", "experienced_engineer", "turbo"]);
+    assert!(
+        modes.iter().filter(|m| m["id"] != "turbo").all(|m| m["allowed"] == true),
+        "Balanced allows strict, ask, and experienced_engineer: {modes:?}"
+    );
+    let turbo_mode = modes.iter().find(|m| m["id"] == "turbo").expect("turbo mode");
+    assert_eq!(turbo_mode["allowed"], false);
+    assert_eq!(turbo_mode["dangerous"], true);
+    assert!(turbo_mode["reason"].as_str().unwrap_or("").contains("eva level turbo --confirm turbo"));
     assert!(modes.iter().all(|m| m["label"].is_string() && m["description"].is_string()));
     let labels: Vec<&str> = modes.iter().filter_map(|m| m["label"].as_str()).collect();
-    assert_eq!(labels, ["Ask for everything", "Ask for changes", "Experienced engineer"]);
+    assert_eq!(
+        labels,
+        ["Ask for everything", "Ask for changes", "Experienced engineer", "Bypass all permissions (Turbo)"]
+    );
 
     // Hub: every status, newest first, needs-you items from the live session only.
     let (status, _, body) = http_get(addr, "/api/local/work-sessions");
@@ -622,6 +632,24 @@ fn preview_work_api_follows_the_work_contract() {
     );
     assert_eq!(status, "HTTP/1.1 201 Created", "{body}");
     assert_eq!(json_of(&body, "EE create")["session"]["trust_mode"], "experienced_engineer");
+    let (status, _, body) = http_post(
+        addr,
+        "/api/local/work-sessions",
+        r#"{"project_id":"p_notes","harness":"omp","trust_mode":"turbo"}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 403 Forbidden", "{body}");
+    let turbo403 = json_of(&body, "turbo 403 at balanced");
+    assert_eq!(turbo403["code"], "above_work_level");
+    assert_eq!(turbo403["command"], "eva level turbo --confirm turbo");
+    let (status, _, _) = http_post(addr, "/api/preview/work-level", r#"{"level":"turbo"}"#);
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let (status, _, body) = http_post(
+        addr,
+        "/api/local/work-sessions",
+        r#"{"project_id":"p_notes","harness":"omp","trust_mode":"turbo"}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 201 Created", "{body}");
+    assert_eq!(json_of(&body, "turbo create")["session"]["trust_mode"], "turbo");
     let (status, _, body) = http_request(addr, "PUT", "/api/local/work-level", Some(r#"{"level":"safe"}"#));
     assert_eq!(status, "HTTP/1.1 200 OK", "{body}");
     let (_, _, body) = http_get(addr, "/api/local/presets");
@@ -1167,10 +1195,18 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
     );
     const trustInputs = () => Array.from(launchDlg.querySelectorAll('input[name="work-launch-trust"]'));
     if (textOf("#work-launch-level") !== "Level: Balanced") issues.push("launcher misreported the Balanced level");
-    if (trustInputs().map((i) => i.value).join(",") !== "strict,ask,experienced_engineer") {
+    if (trustInputs().map((i) => i.value).join(",") !== "strict,ask,experienced_engineer,turbo") {
       issues.push("trust options: " + trustInputs().map((i) => i.value).join(","));
     }
-    if (!trustInputs().every((i) => !i.disabled)) issues.push("every trust mode is allowed at Balanced");
+    if (!trustInputs().filter((i) => i.value !== "turbo").every((i) => !i.disabled)) {
+      issues.push("strict, ask, and experienced_engineer must be allowed at Balanced");
+    }
+    if (!launchDlg.querySelector('input[data-trust="turbo"]')?.disabled) {
+      issues.push("turbo bypass must be disabled at Balanced");
+    }
+    if (!launchDlg.querySelector("#work-turbo-bypass")?.hidden) {
+      issues.push("turbo bypass bar must stay hidden at Balanced");
+    }
     const checkedTrust = trustInputs().find((i) => i.checked)?.value;
     if (checkedTrust !== "experienced_engineer") issues.push("default trust should be the saved one, got " + checkedTrust);
     if (!textOf("#work-launch-preset-uses").includes("anthropic/claude-sonnet-4")) {
@@ -1260,6 +1296,25 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       "launcher shows the new Turbo level",
     );
     if (turboDlg.querySelector('input[data-trust]:disabled')) issues.push("Turbo unexpectedly locked trust modes");
+    const bypassBar = turboDlg.querySelector("#work-turbo-bypass");
+    const bypassBtn = turboDlg.querySelector("#work-turbo-bypass-btn");
+    if (!bypassBar || bypassBar.hidden || !bypassBtn) {
+      issues.push("Turbo must show the Bypass all permissions toggle");
+    } else {
+      bypassBtn.click();
+      if (turboDlg.querySelector('input[name="work-launch-trust"]:checked')?.value !== "turbo" ||
+          bypassBtn.getAttribute("aria-pressed") !== "true" ||
+          !turboDlg.querySelector('[data-launcher-submit="true"]')?.classList.contains("danger") ||
+          !turboDlg.querySelector(".work-launcher-warnings")?.textContent.includes("Bypass all permissions active")) {
+        issues.push("Bypass all permissions button did not arm Turbo danger mode");
+      }
+      bypassBtn.click();
+      if (turboDlg.querySelector('input[name="work-launch-trust"]:checked')?.value !== "experienced_engineer" ||
+          bypassBtn.getAttribute("aria-pressed") !== "false" ||
+          turboDlg.querySelector('[data-launcher-submit="true"]')?.classList.contains("danger")) {
+        issues.push("Bypass all permissions button did not disarm cleanly");
+      }
+    }
     const levelBanner = document.querySelector("#work-level-banner");
     if (!levelBanner?.innerText.includes("This computer is in Turbo") || levelBanner.hidden) {
       issues.push("the Work launcher and the Turbo warning disagree");

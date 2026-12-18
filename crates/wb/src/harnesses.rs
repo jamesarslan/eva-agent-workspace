@@ -367,7 +367,7 @@ pub fn parse_omp_capabilities_from_output(
 }
 
 pub fn probe_cli_version(bin: &Path) -> String {
-    Command::new(bin)
+    crate::background_command(bin)
         .arg("--version")
         .stdin(Stdio::null())
         .output()
@@ -386,7 +386,7 @@ pub fn probe_cli_version(bin: &Path) -> String {
 
 pub fn probe_omp_capabilities(bin: &Path, config_override: Option<&Path>) -> OmpCapabilities {
     let ver = probe_cli_version(bin);
-    let help = Command::new(bin)
+    let help = crate::background_command(bin)
         .arg("--help")
         .stdin(Stdio::null())
         .output()
@@ -2610,6 +2610,7 @@ fn run_cli_capture(
     if let Some(rid) = run_id.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.env("GIT_REFLOG_ACTION", format!("wb-run:{rid}"));
     }
+    crate::hide_console_window(&mut cmd);
     // ETXTBSY ("Text file busy"): another thread's fork briefly held a just-written executable
     // open (seen with test fakes); a short retry clears it.
     let mut attempts = 0;

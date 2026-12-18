@@ -291,16 +291,22 @@ fn verify_entries(
         }
     }
 
-    // Determine expected binary paths: .tar.gz uses Unix names; .zip accepts Windows .exe or plain names (consistent across all four).
+    // Determine expected binary paths: .tar.gz uses Unix names; .zip accepts Windows .exe (including eva-tray.exe) or plain names.
     let use_exe = format == ArchiveFormat::Zip
         && entries.contains_key("bin/eva.exe");
-    let expected_bins: [&str; 4] = if use_exe {
-        ["bin/eva.exe", "bin/eva-d.exe", "bin/wb.exe", "bin/eva-evals.exe"]
+    let expected_bins: Vec<&str> = if use_exe {
+        vec![
+            "bin/eva.exe",
+            "bin/eva-d.exe",
+            "bin/eva-tray.exe",
+            "bin/wb.exe",
+            "bin/eva-evals.exe",
+        ]
     } else {
-        ["bin/eva", "bin/eva-d", "bin/wb", "bin/eva-evals"]
+        vec!["bin/eva", "bin/eva-d", "bin/wb", "bin/eva-evals"]
     };
 
-    for bin in expected_bins {
+    for &bin in &expected_bins {
         let entry = entries
             .get(bin)
             .ok_or_else(|| format!("Bundle is missing required binary `{bin}`."))?;

@@ -530,8 +530,9 @@ fn which_in_path(name: &str) -> Option<String> {
     if name.is_empty() {
         return None;
     }
-    let path_var = env::var_os("PATH")?;
-    let dirs: Vec<PathBuf> = env::split_paths(&path_var).collect();
+    let dirs: Vec<PathBuf> = env::var_os("PATH")
+        .map(|v| env::split_paths(&v).collect())
+        .unwrap_or_default();
 
     #[cfg(windows)]
     {
@@ -539,7 +540,7 @@ fn which_in_path(name: &str) -> Option<String> {
             .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
             .split(';')
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
+            .map(|s| s.to_ascii_lowercase())
             .collect();
         find_executable_in_dirs(name, &dirs, &exts)
     }

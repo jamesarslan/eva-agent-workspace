@@ -19,8 +19,8 @@ pub struct RealGitRunner;
 
 impl GitRunner for RealGitRunner {
     fn run(&self, repo: &Path, args: &[&str]) -> Option<String> {
-        let output = Command::new("git")
-            .env("GIT_TERMINAL_PROMPT", "0")
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
             .args([
                 "--no-optional-locks",
                 "-c",
@@ -32,9 +32,14 @@ impl GitRunner for RealGitRunner {
                 "-C",
             ])
             .arg(repo)
-            .args(args)
-            .output()
-            .ok()?;
+            .args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = cmd.output().ok()?;
 
         if !output.status.success() {
             return None;

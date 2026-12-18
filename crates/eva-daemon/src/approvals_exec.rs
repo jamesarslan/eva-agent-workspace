@@ -504,6 +504,7 @@ pub fn run_bounded(argv: &[String], limit: Duration) -> (ProcEnd, String, String
 pub fn run_bounded_capped(argv: &[String], limit: Duration, pipe_cap: usize) -> (ProcEnd, String, String) {
     let Some((prog, args)) = argv.split_first() else { return (ProcEnd::NotStarted("empty command".into()), String::new(), String::new()) };
     let mut cmd = Command::new(prog);
+    crate::hide_console_window(&mut cmd);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     {

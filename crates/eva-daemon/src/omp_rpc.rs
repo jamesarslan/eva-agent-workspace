@@ -1926,6 +1926,7 @@ impl OmpRpcClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::hide_console_window(&mut std_cmd);
 
         let mut tokio_cmd = TokioCommand::from(std_cmd);
         // Dropping the client without `kill` must not leave OMP running.
@@ -3082,5 +3083,21 @@ done
         };
         assert_eq!(err, "OMP RPC exited before ready: error: unknown flag --mode");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_omp_rpc_args_uses_model_flag_for_provider_selectors_and_keeps_rule3_approval() {
+        let args = build_omp_rpc_args(&OmpLaunchOptions {
+            cwd: std::path::PathBuf::from("/home/user/demo-repo"),
+            preset: Some("google-vertex/gemini-4-neon:xhigh".to_string()),
+            advisor: false,
+            approval_mode: "yolo".to_string(),
+            session_id: None,
+            resume_session_id: None,
+        });
+        assert!(args.windows(2).any(|w| w == ["--model", "google-vertex/gemini-4-neon:xhigh"]));
+        assert!(!args.iter().any(|a| a == "--preset"));
+        assert!(args.windows(2).any(|w| w == ["--approval-mode", "always-ask"]));
+        assert!(!args.iter().any(|a| a.contains("yolo") || a.contains("dangerously")));
     }
 }

@@ -87,6 +87,12 @@ impl SystemShortcutHost {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         cmd
     }
 }
@@ -230,12 +236,37 @@ fn windows_shortcut_args(data_dir: &Path) -> String {
     format!("open --app --start --home \"{home}\"")
 }
 
+fn windows_tray_shortcut_args(data_dir: &Path) -> String {
+    let home = sanitize_windows_quoted_arg(data_dir);
+    format!("--home \"{home}\"")
+}
+
+fn resolve_windows_shortcut_target(eva_bin: &Path, data_dir: &Path) -> (PathBuf, String) {
+    if let Some(dir) = eva_bin.parent() {
+        let tray_bin = dir.join("eva-tray.exe");
+        if tray_bin.is_file() {
+            return (tray_bin, windows_tray_shortcut_args(data_dir));
+        }
+    }
+    (eva_bin.to_path_buf(), windows_shortcut_args(data_dir))
+}
+
+#[cfg(test)]
 fn windows_shortcut_path(
     host: &dyn ShortcutHost,
     primary: &Path,
     data_dir: &Path,
     target: &Path,
     arguments: &str,
+) -> Result<PathBuf, String> {
+    windows_shortcut_path_matching(host, primary, data_dir, &[(target, arguments)])
+}
+
+fn windows_shortcut_path_matching(
+    host: &dyn ShortcutHost,
+    primary: &Path,
+    data_dir: &Path,
+    owned_targets: &[(&Path, &str)],
 ) -> Result<PathBuf, String> {
     // Keep the link discoverable for updates and removal after a port or path change.
     let profile = data_dir
@@ -251,8 +282,12 @@ fn windows_shortcut_path(
             .map_err(|e| format!("Could not check '{}': {e}", path.display()))?
         {
             available.get_or_insert_with(|| path.to_path_buf());
-        } else if host.windows_lnk_matches(path, target, arguments)? {
-            return Ok(path.to_path_buf());
+        } else {
+            for &(target, arguments) in owned_targets {
+                if host.windows_lnk_matches(path, target, arguments)? {
+                    return Ok(path.to_path_buf());
+                }
+            }
         }
     }
     available.ok_or_else(|| {
@@ -315,14 +350,28 @@ pub(crate) fn run_shortcut_with_host(
         Err(msg) => return emit_error(&msg, json, 1),
     };
 
-    let win_args = windows_shortcut_args(&data_dir);
+    let legacy_win_args = windows_shortcut_args(&data_dir);
+    let (win_target, win_args) = if platform == Platform::Windows {
+        resolve_windows_shortcut_target(&eva_bin, &data_dir)
+    } else {
+        (eva_bin.clone(), legacy_win_args.clone())
+    };
     let mut shortcut_path = shortcut_path_for(platform, &home);
     if platform == Platform::Windows {
-        shortcut_path =
-            match windows_shortcut_path(host, &shortcut_path, &data_dir, &eva_bin, &win_args) {
-                Ok(path) => path,
-                Err(msg) => return emit_error(&msg, json, 1),
-            };
+        let mut owned_targets: Vec<(&Path, &str)> = vec![(win_target.as_path(), win_args.as_str())];
+        if win_target != eva_bin {
+            // Recognize and upgrade an earlier Eva.lnk created before eva-tray.exe existed.
+            owned_targets.push((eva_bin.as_path(), legacy_win_args.as_str()));
+        }
+        shortcut_path = match windows_shortcut_path_matching(
+            host,
+            &shortcut_path,
+            &data_dir,
+            &owned_targets,
+        ) {
+            Ok(path) => path,
+            Err(msg) => return emit_error(&msg, json, 1),
+        };
     }
     let legacy_vbs = (platform == Platform::Windows).then(|| legacy_windows_launcher_path(&data_dir));
 
@@ -408,7 +457,7 @@ pub(crate) fn run_shortcut_with_host(
     let content = match platform {
         Platform::Linux => linux_desktop_entry(&eva_bin),
         Platform::MacOs => macos_command_script(&eva_bin),
-        Platform::Windows => format!("\"{}\" {win_args}", eva_bin.display()),
+        Platform::Windows => format!("\"{}\" {win_args}", win_target.display()),
     };
 
     if !args.dry_run {
@@ -464,7 +513,7 @@ pub(crate) fn run_shortcut_with_host(
             Platform::Windows => {
                 if let Err(msg) = host.create_windows_lnk(
                     &shortcut_path,
-                    &eva_bin,
+                    &win_target,
                     &win_args,
                     &data_dir,
                     "Open Eva in its own window",
@@ -839,6 +888,113 @@ mod tests {
         fs::write(&primary, "other launcher").unwrap();
         fs::write(&fallback, "another launcher").unwrap();
         assert!(windows_shortcut_path(&host, &primary, &abs_dir, &abs_eva, &expected_args).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_shortcut_targets_sibling_eva_tray_when_present() {
+        let root = temp_root("windows-tray");
+        let bundle = root.join("bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        fs::write(bundle.join("eva.exe"), b"").unwrap();
+        fs::write(bundle.join("eva-tray.exe"), b"").unwrap();
+
+        let data_dir = root.join("data");
+        let expected_dir = std::path::absolute(&data_dir).unwrap();
+        let expected_tray = std::path::absolute(&bundle).unwrap().join("eva-tray.exe");
+        let host = FakeShortcutHost {
+            platform: Platform::Windows,
+            home: root.join("home"),
+            eva_bin: bundle.join("eva.exe"),
+            data_dir,
+        };
+        let lnk_file = host.home.join("Desktop").join("Eva.lnk");
+
+        let created = run_shortcut_with_host(
+            &ShortcutArgs {
+                dry_run: false,
+                remove: false,
+            },
+            &host,
+            false,
+            &Style::plain(),
+        )
+        .unwrap();
+        assert_eq!(created, ExitCode::SUCCESS);
+        let lnk = fs::read_to_string(&lnk_file).unwrap();
+        assert!(lnk.contains(&format!("target={}", expected_tray.display())));
+        assert!(lnk.contains(&format!("args=--home \"{}\"", expected_dir.display())));
+        assert!(lnk.contains(&format!("wd={}", expected_dir.display())));
+
+        let removed = run_shortcut_with_host(
+            &ShortcutArgs {
+                dry_run: false,
+                remove: true,
+            },
+            &host,
+            false,
+            &Style::plain(),
+        )
+        .unwrap();
+        assert_eq!(removed, ExitCode::SUCCESS);
+        assert!(!lnk_file.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_shortcut_upgrades_existing_eva_cli_lnk_to_eva_tray_in_place() {
+        let root = temp_root("windows-tray-upgrade");
+        let bundle = root.join("bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        fs::write(bundle.join("eva.exe"), b"").unwrap();
+
+        let data_dir = root.join("data");
+        let expected_dir = std::path::absolute(&data_dir).unwrap();
+        let expected_eva = std::path::absolute(&bundle).unwrap().join("eva.exe");
+        let expected_tray = std::path::absolute(&bundle).unwrap().join("eva-tray.exe");
+        let host = FakeShortcutHost {
+            platform: Platform::Windows,
+            home: root.join("home"),
+            eva_bin: bundle.join("eva.exe"),
+            data_dir,
+        };
+        let lnk_file = host.home.join("Desktop").join("Eva.lnk");
+
+        // 1. Create shortcut before eva-tray.exe exists -> points to eva.exe.
+        let initial = run_shortcut_with_host(
+            &ShortcutArgs {
+                dry_run: false,
+                remove: false,
+            },
+            &host,
+            false,
+            &Style::plain(),
+        )
+        .unwrap();
+        assert_eq!(initial, ExitCode::SUCCESS);
+        assert!(fs::read_to_string(&lnk_file)
+            .unwrap()
+            .contains(&format!("target={}", expected_eva.display())));
+
+        // 2. Now install sibling eva-tray.exe and re-run shortcut -> upgrades Eva.lnk in place.
+        fs::write(bundle.join("eva-tray.exe"), b"").unwrap();
+        let upgraded = run_shortcut_with_host(
+            &ShortcutArgs {
+                dry_run: false,
+                remove: false,
+            },
+            &host,
+            false,
+            &Style::plain(),
+        )
+        .unwrap();
+        assert_eq!(upgraded, ExitCode::SUCCESS);
+        assert_eq!(fs::read_dir(lnk_file.parent().unwrap()).unwrap().count(), 1);
+        let lnk = fs::read_to_string(&lnk_file).unwrap();
+        assert!(lnk.contains(&format!("target={}", expected_tray.display())));
+        assert!(lnk.contains(&format!("args=--home \"{}\"", expected_dir.display())));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -100,17 +100,25 @@ pub struct TrustModeOption {
     pub label: &'static str,
     pub description: &'static str,
     pub allowed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dangerous: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
-/// The three trust modes, with whether this computer's level allows each one.
+/// The four trust modes, with whether this computer's level allows each one.
 pub fn trust_mode_options(level: WorkLevel) -> Vec<TrustModeOption> {
-    [TrustMode::Strict, TrustMode::Ask, TrustMode::ExperiencedEngineer]
+    [
+        TrustMode::Strict,
+        TrustMode::Ask,
+        TrustMode::ExperiencedEngineer,
+        TrustMode::Turbo,
+    ]
         .into_iter()
         .map(|mode| {
             let needs = mode.required_work_level();
             let allowed = needs <= level;
+            let dangerous = mode == TrustMode::Turbo;
             let (label, description) = match mode {
                 TrustMode::Strict => ("Ask for everything", "Asks before every change and command."),
                 TrustMode::Ask => (
@@ -121,12 +129,17 @@ pub fn trust_mode_options(level: WorkLevel) -> Vec<TrustModeOption> {
                     "Experienced engineer",
                     "Works on its own inside the project. Asks before pushing, deleting, installing, network writes, secrets, or anything outside the project.",
                 ),
+                TrustMode::Turbo => (
+                    "Bypass all permissions (Turbo)",
+                    "Runs every edit, command, push, delete, install, and tool without asking. Dangerous: only available when this computer is at Turbo level. External CLI agents keep their own permission settings.",
+                ),
             };
             TrustModeOption {
                 id: mode.as_str(),
                 label,
                 description,
                 allowed,
+                dangerous,
                 reason: (!allowed).then(|| {
                     format!(
                         "Needs the {needs} level. This computer is at the {level} level. Raise it at the computer with: {}",
@@ -700,6 +713,15 @@ pub fn evaluate(
     tool_name: &str,
     detail: &str,
 ) -> PolicyDecision {
+    let effective = trust.clamped_to(work_level);
+    if effective == TrustMode::Turbo {
+        return PolicyDecision::AutoAllow {
+            reason: format!(
+                "Turbo bypass-all-permissions mode allowed '{tool_name}' without asking."
+            ),
+        };
+    }
+
     let kind = tool_kind(tool_name);
     let subject = parse_approval_detail(tool_name, detail);
     let a = assess(tool_name, &subject, project_dir);
@@ -729,7 +751,8 @@ pub fn evaluate(
             reason: format!("Read-only tool '{tool_name}' allowed automatically."),
         };
     }
-    match trust.clamped_to(work_level) {
+    match effective {
+        TrustMode::Turbo => unreachable!("handled above"),
         TrustMode::Strict => PolicyDecision::AskHuman {
             reason: format!("Strict trust mode asks before running '{tool_name}'."),
             irreversible: false,
@@ -3756,18 +3779,35 @@ mod tests {
     #[test]
     fn trust_mode_options_follow_the_level() {
         let safe = trust_mode_options(WorkLevel::Safe);
-        assert_eq!(safe.iter().map(|o| o.id).collect::<Vec<_>>(), vec!["strict", "ask", "experienced_engineer"]);
-        assert_eq!(safe.iter().map(|o| o.allowed).collect::<Vec<_>>(), vec![true, false, false]);
+        assert_eq!(
+            safe.iter().map(|o| o.id).collect::<Vec<_>>(),
+            vec!["strict", "ask", "experienced_engineer", "turbo"]
+        );
+        assert_eq!(safe.iter().map(|o| o.allowed).collect::<Vec<_>>(), vec![true, false, false, false]);
+        assert_eq!(safe.iter().map(|o| o.dangerous).collect::<Vec<_>>(), vec![false, false, false, true]);
         assert_eq!(safe[0].label, "Ask for everything");
         assert_eq!(safe[1].label, "Ask for changes");
         assert_eq!(safe[2].label, "Experienced engineer");
+        assert_eq!(safe[3].label, "Bypass all permissions (Turbo)");
         assert!(safe[0].reason.is_none());
         assert!(safe[2].reason.as_deref().unwrap().contains("eva level balanced"));
-        for level in [WorkLevel::Balanced, WorkLevel::Turbo] {
-            assert!(trust_mode_options(level).iter().all(|o| o.allowed && o.reason.is_none()));
-        }
+        assert!(safe[3].reason.as_deref().unwrap().contains("eva level turbo"));
+
+        let balanced = trust_mode_options(WorkLevel::Balanced);
+        assert_eq!(
+            balanced.iter().map(|o| o.allowed).collect::<Vec<_>>(),
+            vec![true, true, true, false]
+        );
+        assert!(balanced[0..3].iter().all(|o| o.reason.is_none()));
+        assert!(balanced[3].reason.as_deref().unwrap().contains("eva level turbo"));
+
+        let turbo = trust_mode_options(WorkLevel::Turbo);
+        assert!(turbo.iter().all(|o| o.allowed && o.reason.is_none()));
+
         let v = serde_json::to_value(&safe[0]).unwrap();
         assert_eq!(v, json!({"id": "strict", "label": "Ask for everything", "description": "Asks before every change and command.", "allowed": true}));
+        let turbo_v = serde_json::to_value(&turbo[3]).unwrap();
+        assert_eq!(turbo_v["dangerous"], json!(true));
     }
 
     #[test]

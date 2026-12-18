@@ -33,6 +33,22 @@ pub struct OmpPreset {
     pub model_roles: BTreeMap<String, String>,
 }
 
+/// One chat model discovered from `omp models --json` (strictly non-secret metadata).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmpAvailableModel {
+    pub provider: String,
+    pub id: String,
+    /// Model identifier matching `id` (preserved alongside `id` for web UI compatibility).
+    #[serde(default)]
+    pub model: String,
+    pub selector: String,
+    pub name: String,
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thinking: Vec<String>,
+}
+
 /// Capabilities probed from the local `omp` binary plus presets discovered from its config.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OmpCapabilities {
@@ -45,8 +61,14 @@ pub struct OmpCapabilities {
     pub supports_approval_mode: bool,
     pub supports_session_id: bool,
     pub config_found: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thinking_level: Option<String>,
     #[serde(default)]
     pub presets: Vec<OmpPreset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<OmpAvailableModel>,
 }
 
 /// One FreeHand connection discovered from `~/.freehand/config.json` (metadata only; zero secrets).
@@ -289,6 +311,65 @@ pub fn parse_omp_presets(yaml_text: &str) -> Vec<OmpPreset> {
     presets
 }
 
+/// Secret-free parser for top-level `modelRoles.default` and `defaultThinkingLevel` in an OMP
+/// `config.yml`. Never extracts API keys, URLs, credentials, or nested preset blocks.
+pub fn parse_omp_default_role(yaml_text: &str) -> (Option<String>, Option<String>) {
+    let mut in_model_roles = false;
+    let mut role_default: Option<String> = None;
+    let mut role_thinking: Option<String> = None;
+    let mut top_thinking: Option<String> = None;
+
+    for raw in yaml_text.lines() {
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent == 0 {
+            in_model_roles = false;
+            let Some((raw_key, raw_val)) = trimmed.split_once(':') else {
+                continue;
+            };
+            let key = strip_yaml_scalar(raw_key);
+            let val = strip_yaml_scalar(raw_val);
+            match key.as_str() {
+                "modelRoles" | "roles" => {
+                    in_model_roles = true;
+                }
+                "defaultThinkingLevel" | "thinkingLevel" | "thinking" => {
+                    let lower = val.to_ascii_lowercase();
+                    if is_safe_thinking_level(&lower) {
+                        top_thinking = Some(lower);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if in_model_roles {
+            let Some((raw_key, raw_val)) = trimmed.split_once(':') else {
+                continue;
+            };
+            let key = strip_yaml_scalar(raw_key);
+            let val = strip_yaml_scalar(raw_val);
+            if key == "default" && !is_sensitive_key(&key) && is_safe_model_value(&val) {
+                if let Some((base, suffix)) = val.rsplit_once(':') {
+                    let lower = suffix.trim().to_ascii_lowercase();
+                    if base.contains('/') && is_safe_model_value(base) && is_safe_thinking_level(&lower) {
+                        role_default = Some(base.trim().to_string());
+                        role_thinking = Some(lower);
+                        continue;
+                    }
+                }
+                role_default = Some(val);
+            }
+        }
+    }
+
+    (role_default, role_thinking.or(top_thinking))
+}
+
 /// Convenience helper returning only the discovered OMP preset names.
 pub fn parse_omp_preset_names(yaml_text: &str) -> Vec<String> {
     parse_omp_presets(yaml_text)
@@ -320,9 +401,12 @@ pub fn parse_omp_capabilities(
         || (help_out.contains("--mode") && help_out.contains("rpc"));
     let supports_approval_mode = help_out.contains("--approval-mode");
     let supports_session_id = help_out.contains("--session-id");
-    let (config_found, presets) = match config_text {
-        Some(text) => (true, parse_omp_presets(text)),
-        None => (false, Vec::new()),
+    let (config_found, presets, default_model, default_thinking_level) = match config_text {
+        Some(text) => {
+            let (dm, dt) = parse_omp_default_role(text);
+            (true, parse_omp_presets(text), dm, dt)
+        }
+        None => (false, Vec::new(), None, None),
     };
     OmpCapabilities {
         installed,
@@ -334,7 +418,10 @@ pub fn parse_omp_capabilities(
         supports_approval_mode,
         supports_session_id,
         config_found,
+        default_model,
+        default_thinking_level,
         presets,
+        models: Vec::new(),
     }
 }
 
@@ -677,22 +764,154 @@ pub fn resolve_binary(name: &str, home: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+fn is_safe_thinking_level(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "auto"
+    )
+}
+
+/// Parse non-secret chat model metadata from `omp models --json`.
+///
+/// Drops any entry containing URLs, API-key-like prefixes, control characters, or non-chat kinds.
+pub fn parse_omp_models_json(raw: &str) -> Vec<OmpAvailableModel> {
+    const MAX_MODELS: usize = 1024;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let val: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(_) => {
+            // Combined stdout+stderr probes can carry non-JSON warning lines before/after the JSON payload.
+            let Some(start) = trimmed.find('{') else {
+                return Vec::new();
+            };
+            let Some(end) = trimmed.rfind('}') else {
+                return Vec::new();
+            };
+            if end <= start {
+                return Vec::new();
+            }
+            let Ok(v) = serde_json::from_str(&trimmed[start..=end]) else {
+                return Vec::new();
+            };
+            v
+        }
+    };
+    let Some(items) = val
+        .get("models")
+        .and_then(Value::as_array)
+        .or_else(|| val.as_array())
+    else {
+        return Vec::new();
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        if out.len() >= MAX_MODELS {
+            break;
+        }
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if let Some(kind) = obj.get("kind").and_then(Value::as_str) {
+            if !kind.eq_ignore_ascii_case("chat") {
+                continue;
+            }
+        }
+        let Some(provider) = obj.get("provider").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let Some(id) = obj.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if !is_safe_model_value(provider) || !is_safe_model_value(id) {
+            continue;
+        }
+        if provider.chars().any(char::is_control) || id.chars().any(char::is_control) {
+            continue;
+        }
+        let selector = obj
+            .get("selector")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_safe_model_value(s) && s.contains('/'))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{provider}/{id}"));
+        if !is_safe_model_value(&selector) || selector.chars().any(char::is_control) {
+            continue;
+        }
+        let key = selector.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 160 && !s.chars().any(char::is_control) && is_safe_model_value(s))
+            .unwrap_or(id)
+            .to_string();
+        let reasoning = obj
+            .get("reasoning")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let thinking = obj
+            .get("thinking")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| is_safe_thinking_level(s))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        out.push(OmpAvailableModel {
+            provider: provider.to_string(),
+            id: id.to_string(),
+            model: id.to_string(),
+            selector,
+            name,
+            reasoning,
+            thinking,
+        });
+    }
+    out
+}
+
 fn omp_flags(bin: &Path) -> OmpCapabilities {
     use eva_doctor::{HostEnv, RealEnv};
-    // Both checks can take seconds on a cold Windows launch. Reuse Doctor's
+    // Checks can take seconds on a cold Windows launch. Reuse Doctor's
     // timeout, output limit and hidden console for each short-lived process.
-    let read = |arg| {
+    let read = |args: &[&str], timeout: Duration| {
         let Some(path) = bin.to_str() else { return String::new() };
-        match RealEnv.run(&[path, arg], Duration::from_secs(5)) {
+        let mut argv = Vec::with_capacity(args.len() + 1);
+        argv.push(path);
+        argv.extend_from_slice(args);
+        match RealEnv.run(&argv, timeout) {
             (Some(0), text) => text,
             _ => String::new(),
         }
     };
     std::thread::scope(|s| {
-        let version = s.spawn(|| read("--version"));
-        let help = read("--help");
-        parse_omp_capabilities(true, &version.join().unwrap_or_default(), &help, None)
+        let version = s.spawn(|| read(&["--version"], Duration::from_secs(5)));
+        let models = s.spawn(|| read(&["models", "--json"], Duration::from_secs(8)));
+        let help = read(&["--help"], Duration::from_secs(5));
+        let mut caps = parse_omp_capabilities(true, &version.join().unwrap_or_default(), &help, None);
+        caps.models = parse_omp_models_json(&models.join().unwrap_or_default());
+        caps
     })
+}
+
+/// Return cached non-secret chat models from `omp models --json` for the resolved binary.
+pub fn probe_omp_models(omp_bin: Option<&Path>, fresh: bool) -> Vec<OmpAvailableModel> {
+    crate::default_cache()
+        .omp_flags(omp_bin, fresh, omp_flags)
+        .models
 }
 
 #[derive(Debug)]
@@ -748,6 +967,9 @@ fn with_omp_config(mut flags: OmpCapabilities, path: Option<&Path>) -> OmpCapabi
     if let Some(text) = path.and_then(|p| fs::read_to_string(p).ok()) {
         flags.config_found = true;
         flags.presets = parse_omp_presets(&text);
+        let (dm, dt) = parse_omp_default_role(&text);
+        flags.default_model = dm;
+        flags.default_thinking_level = dt;
     }
     flags
 }
@@ -758,6 +980,17 @@ pub fn probe_omp_capabilities(
     config_path: Option<&Path>,
 ) -> OmpCapabilities {
     with_omp_config(omp_bin.map(omp_flags).unwrap_or_default(), config_path)
+}
+
+/// Cached variant of [`probe_omp_capabilities`] sharing binary flags/models across requests while
+/// always reading fresh non-secret preset and default role definitions from `config_path`.
+pub fn probe_omp_capabilities_cached(
+    omp_bin: Option<&Path>,
+    config_path: Option<&Path>,
+    fresh: bool,
+) -> OmpCapabilities {
+    let flags = crate::default_cache().omp_flags(omp_bin, fresh, omp_flags);
+    with_omp_config(flags, config_path)
 }
 
 /// Build the unified [`PresetsReport`] from pre-probed components (pure and fully testable).
@@ -806,9 +1039,12 @@ pub fn build_presets_report(
             label: "OMP Default".to_string(),
             harness: "omp".to_string(),
             source: "builtin".to_string(),
-            provider: None,
-            model: None,
-            thinking_level: None,
+            provider: omp
+                .default_model
+                .as_deref()
+                .and_then(|m| m.split_once('/').map(|(prov, _)| prov.to_string())),
+            model: omp.default_model.clone(),
+            thinking_level: omp.default_thinking_level.clone(),
             auth_kind: None,
             ready: omp.installed,
             active: false,
@@ -1044,6 +1280,53 @@ otherSection:
     }
 
     #[test]
+    fn parse_omp_models_json_filters_chat_models_thinking_and_strips_unsafe_values() {
+        let raw = r#"{
+          "models": [
+            {
+              "provider": "google-vertex",
+              "kind": "chat",
+              "id": "gemini-4-neon",
+              "selector": "google-vertex/gemini-4-neon",
+              "name": "Gemini 4 Neon",
+              "reasoning": true,
+              "thinking": ["low", "medium", "high", "xhigh", "invalid"]
+            },
+            {
+              "provider": "anthropic",
+              "kind": "chat",
+              "id": "claude-opus-4-6",
+              "selector": "anthropic/claude-opus-4-6",
+              "name": "Claude Opus",
+              "reasoning": true,
+              "thinking": ["high", "max"]
+            },
+            {
+              "provider": "openai",
+              "kind": "embedding",
+              "id": "text-embedding-3-small",
+              "selector": "openai/text-embedding-3-small",
+              "name": "Embed"
+            },
+            {
+              "provider": "bad",
+              "kind": "chat",
+              "id": "sk-secret-value",
+              "selector": "https://secret.example.com/v1",
+              "name": "Secret"
+            }
+          ]
+        }"#;
+        let models = parse_omp_models_json(raw);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].provider, "google-vertex");
+        assert_eq!(models[0].selector, "google-vertex/gemini-4-neon");
+        assert_eq!(models[0].thinking, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(models[1].selector, "anthropic/claude-opus-4-6");
+        assert_eq!(models[1].thinking, vec!["high", "max"]);
+    }
+
+    #[test]
     fn omp_cache_shares_binary_checks_but_always_reads_current_presets() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let root = env::temp_dir().join(format!("eva-probe-{}", std::process::id()));
@@ -1208,5 +1491,42 @@ otherSection:
         assert!(report.presets.iter().any(|p| p.id == "claude:default" && p.ready));
         assert!(report.presets.iter().any(|p| p.id == "codex:default" && !p.ready));
         assert!(report.presets.iter().any(|p| p.id == "eva:local" && p.ready));
+    }
+
+    #[test]
+    fn parse_omp_default_role_reads_top_level_model_and_thinking_without_secrets() {
+        let yaml = r#"
+defaultThinkingLevel: high
+modelRoles:
+  default: google-vertex/gemini-2.5-pro
+  smol: google-vertex/gemini-2.5-flash
+modelPresets:
+  other:
+    defaultThinkingLevel: low
+    modelRoles:
+      default: openai-codex/gpt-5.3-codex
+"#;
+        let (model, thinking) = parse_omp_default_role(yaml);
+        assert_eq!(model.as_deref(), Some("google-vertex/gemini-2.5-pro"));
+        assert_eq!(thinking.as_deref(), Some("high"));
+
+        let suffixed = "modelRoles:\n  default: google-vertex/gemini-4-neon:xhigh\ndefaultThinkingLevel: low\n";
+        let (model2, thinking2) = parse_omp_default_role(suffixed);
+        assert_eq!(model2.as_deref(), Some("google-vertex/gemini-4-neon"));
+        assert_eq!(thinking2.as_deref(), Some("xhigh"));
+
+        let secret_yaml = "modelRoles:\n  default: sk-secret-token\ndefaultThinkingLevel: invalid_level\n";
+        assert_eq!(parse_omp_default_role(secret_yaml), (None, None));
+    }
+
+    #[test]
+    fn parse_omp_models_json_sets_model_field_and_handles_stderr_prefix() {
+        let noisy = "warning: checking cache\n{\"models\":[{\"provider\":\"openai-codex\",\"kind\":\"chat\",\"id\":\"gpt-5.3-codex\",\"selector\":\"openai-codex/gpt-5.3-codex\",\"name\":\"GPT-5.3 Codex\",\"reasoning\":true,\"thinking\":[\"low\",\"high\",\"xhigh\"]}]}\n";
+        let models = parse_omp_models_json(noisy);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "gpt-5.3-codex");
+        assert_eq!(models[0].model, "gpt-5.3-codex");
+        assert_eq!(models[0].selector, "openai-codex/gpt-5.3-codex");
+        assert_eq!(models[0].thinking, vec!["low", "high", "xhigh"]);
     }
 }

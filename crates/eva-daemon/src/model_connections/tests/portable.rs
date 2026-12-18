@@ -1209,3 +1209,183 @@ async fn a_removed_model_stops_existing_sessions_without_changing_the_account() 
     .unwrap();
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn patch_provider_updates_openrouter_model_and_unlocks_full_catalog_without_breaking_free_limits() {
+    let scratch = Scratch::new();
+    let mut state = crate::tests::offline_state(&scratch.0.join("data"));
+    let fixture = Arc::new(super::Fixture::default());
+    let manager = Arc::get_mut(state.work_sessions.as_mut().unwrap()).unwrap();
+    Arc::get_mut(&mut manager.accounts).unwrap().provider = fixture.clone();
+    let accounts = manager.accounts.clone();
+    let db = state.db.clone();
+    let (server, send) = serve_api(state).await;
+    tokio::task::spawn_blocking(move || {
+        let base = "/api/local/model-router/provider";
+        // 1. Federated login with blank model defaults to openrouter/auto (never openrouter/free).
+        let auth = send(
+            "POST",
+            "/api/local/model-connections/authorize",
+            Some(json!({
+                "label": "Federated Auto",
+                "model": "",
+                "reasoning_effort": "high",
+                "set_default": false
+            })),
+            200,
+        );
+        let completed = send(
+            "POST",
+            "/api/local/model-connections/complete",
+            Some(json!({
+                "request_id": auth["request_id"],
+                "code": "approved"
+            })),
+            200,
+        );
+        let fed_conn_id = completed["id"].as_str().unwrap();
+        let (_, fed_rev) = accounts.current(fed_conn_id).unwrap();
+        assert_eq!(fed_rev.model(), "openrouter/auto");
+
+        // 2. An OpenRouter account initially saved with openrouter/free can be upgraded via PATCH.
+        let free_parent = send(
+            "POST",
+            base,
+            Some(json!({
+                "provider": "openrouter",
+                "label": "Starter Router",
+                "model": MODEL,
+                "api_key": A,
+                "reasoning_effort": "auto",
+                "set_default": true
+            })),
+            201,
+        );
+        let id = free_parent["id"].as_str().unwrap();
+        let conn_id = format!("shared:{id}");
+        let (_, before_rev) = accounts.current(&conn_id).unwrap();
+        assert_eq!(before_rev.model(), MODEL);
+
+        // Before upgrade, paid child models are rejected (existing free limit intact).
+        send(
+            "POST",
+            &format!("{base}/{id}/models"),
+            Some(json!({"label": "Paid Child", "model": "demo/pro", "reasoning_effort": "high"})),
+            400,
+        );
+
+        // Reject unknown/sensitive fields on PATCH.
+        for (field, val) in [
+            ("api_key", json!(super::B)),
+            ("base_url", json!("https://example.invalid/v1")),
+            ("provider", json!("openai_compat")),
+            ("vault_slot", json!("lane:other")),
+        ] {
+            let mut bad = json!({"model": "openrouter/auto", "reasoning_effort": "high"});
+            bad[field] = val;
+            send("PATCH", &format!("{base}/{id}"), Some(bad), 400);
+        }
+
+        // Upgrade parent from openrouter/free -> openrouter/auto (high) via PATCH.
+        let patched = send(
+            "PATCH",
+            &format!("{base}/{id}"),
+            Some(json!({"model": "openrouter/auto", "reasoning_effort": "high"})),
+            200,
+        );
+        assert_eq!(patched["ok"], true);
+        assert_eq!(patched["model"], "openrouter/auto");
+        assert_eq!(patched["reasoning_effort"], "high");
+        assert_eq!(patched["preset_id"], "openrouter/auto:high");
+        assert_eq!(patched["free_only"], false);
+
+        // Vault key untouched, active default refreshed, stale session revision invalidated.
+        assert_eq!(
+            crate::local::resolve_shared_provider_key(&db, &format!("lane:{id}")).as_deref(),
+            Some(A)
+        );
+        assert!(accounts.key_for(&conn_id, before_rev).is_err());
+        let (_, after_rev) = accounts.current(&conn_id).unwrap();
+        assert_eq!(after_rev.model(), "openrouter/auto");
+        assert_eq!(
+            crate::local::default_harnesses(&db)["omp"]["model"],
+            "openrouter/auto"
+        );
+
+        // Paid child models are now unlocked on this upgraded OpenRouter account!
+        let child = send(
+            "POST",
+            &format!("{base}/{id}/models"),
+            Some(json!({"label": "Paid Child", "model": "demo/pro", "reasoning_effort": "high"})),
+            201,
+        );
+        let child_id = child["id"].as_str().unwrap();
+
+        // Downgrading parent back to openrouter/free while paid child is attached is refused cleanly.
+        let downgrade = send(
+            "PATCH",
+            &format!("{base}/{id}"),
+            Some(json!({"model": MODEL, "reasoning_effort": "auto"})),
+            409,
+        );
+        assert_eq!(downgrade["code"], "paid_models_attached");
+
+        // Duplicate model+effort with attached child is refused.
+        let dup = send(
+            "PATCH",
+            &format!("{base}/{id}"),
+            Some(json!({"model": "demo/pro", "reasoning_effort": "high"})),
+            409,
+        );
+        assert_eq!(dup["code"], "duplicate_model");
+
+        // Patching a child model ID directly is refused cleanly.
+        let patch_child = send(
+            "PATCH",
+            &format!("{base}/{child_id}"),
+            Some(json!({"model": "demo/other", "reasoning_effort": "low"})),
+            409,
+        );
+        assert_eq!(patch_child["code"], "account_unavailable");
+
+        // Managed mc_* OpenRouter Free accounts cannot be patched.
+        let managed = send(
+            "POST",
+            "/api/local/model-connections",
+            Some(json!({"label": "Managed Free", "api_key": A})),
+            200,
+        );
+        let mc_id = managed["id"].as_str().unwrap();
+        let patch_mc = send(
+            "PATCH",
+            &format!("{base}/{mc_id}"),
+            Some(json!({"model": "openrouter/auto", "reasoning_effort": "auto"})),
+            409,
+        );
+        assert_eq!(patch_mc["code"], "managed_free_only");
+
+        // Catalog & active_summary are present and consistent across all three endpoints.
+        for endpoint in [
+            "/api/local/model-connections",
+            "/api/local/model-router",
+            "/api/local/presets",
+        ] {
+            let body = send("GET", endpoint, None, 200);
+            assert!(body["active_summary"]["chat"].is_object(), "{endpoint}");
+            assert!(body["active_summary"]["work"].is_object(), "{endpoint}");
+            assert!(body["active_summary"]["fallback_order"].is_array(), "{endpoint}");
+            let catalog = body["catalog"].as_array().unwrap();
+            let entry = catalog.iter().find(|c| c["id"] == conn_id).unwrap();
+            assert_eq!(entry["category"], "federated_api");
+            assert_eq!(entry["can_change_model"], true);
+            assert_eq!(entry["free_only"], false);
+            let mc_entry = catalog.iter().find(|c| c["id"] == mc_id).unwrap();
+            assert_eq!(mc_entry["can_change_model"], false);
+            assert_eq!(mc_entry["free_only"], true);
+        }
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert_eq!(fixture.calls(), 0);
+}

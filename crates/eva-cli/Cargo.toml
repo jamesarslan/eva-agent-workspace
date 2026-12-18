@@ -1,6 +1,6 @@
 [package]
 name = "eva-cli"
-version = "0.21.1"
+version = "0.22.0"
 edition = "2021"
 license.workspace = true
 repository.workspace = true
@@ -12,6 +12,10 @@ publish = false
 [[bin]]
 name = "eva"
 path = "src/main.rs"
+
+[[bin]]
+name = "eva-tray"
+path = "src/bin/eva_tray.rs"
 
 [dependencies]
 chrono = { version = "0.4", features = ["clock"] }

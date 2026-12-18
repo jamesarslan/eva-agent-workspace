@@ -28,21 +28,85 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_alphanumeric() || "._- ".contains(c))
 }
 
+/// A direct OMP model selector (`provider/model` or `provider/model:thinking`),
+/// validated against models reported by `omp models --json`.
+fn valid_model_selector(selector: &str) -> bool {
+    let trimmed = selector.trim();
+    if trimmed.is_empty()
+        || trimmed != selector
+        || trimmed.len() > 160
+        || !trimmed.contains('/')
+        || trimmed.starts_with('-')
+        || trimmed.contains("://")
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    trimmed.starts_with(char::is_alphanumeric)
+        && trimmed
+            .chars()
+            .all(|c| c.is_alphanumeric() || "/._-:~@".contains(c))
+}
+
+fn selector_matches_discovered_model(
+    selector: &str,
+    models: &[eva_local::presets::OmpAvailableModel],
+) -> bool {
+    if !valid_model_selector(selector) || models.is_empty() {
+        return false;
+    }
+    if models.iter().any(|m| m.selector == selector) {
+        return true;
+    }
+    if let Some((base, level)) = selector.rsplit_once(':') {
+        let allowed_level = matches!(
+            level.to_ascii_lowercase().as_str(),
+            "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "auto"
+        );
+        if allowed_level {
+            return models.iter().any(|m| m.selector == base);
+        }
+    }
+    false
+}
+
 fn discovered() -> Vec<eva_local::presets::OmpPreset> {
     let path = eva_local::presets::default_omp_config_path();
     // Reuse the metadata-only parser. Never start an agent from a settings write.
     eva_local::presets::probe_omp_capabilities(None, path.as_deref()).presets
 }
 
-pub(crate) fn listed(name: &str) -> bool {
+fn discovered_models() -> Vec<eva_local::presets::OmpAvailableModel> {
+    let env = crate::route::BinEnv::from_process();
+    let bin = crate::freehand_chat::resolve_cli_bin(&env, "omp");
+    eva_local::presets::probe_omp_models(bin.as_deref(), false)
+}
+
+/// Returns `true` when `name` matches a unique named preset in OMP's `config.yml`.
+pub(crate) fn listed_preset(name: &str) -> bool {
     valid_name(name) && discovered().iter().filter(|p| p.name == name).count() == 1
 }
 
+pub(crate) fn listed(name: &str) -> bool {
+    listed_preset(name) || selector_matches_discovered_model(name, &discovered_models())
+}
+
+#[cfg(test)]
 fn store(
     db: &EvaDb,
     actor: &str,
     change: Change,
     presets: &[eva_local::presets::OmpPreset],
+) -> Result<Value, LocalError> {
+    store_with_models(db, actor, change, presets, &[])
+}
+
+fn store_with_models(
+    db: &EvaDb,
+    actor: &str,
+    change: Change,
+    presets: &[eva_local::presets::OmpPreset],
+    models: &[eva_local::presets::OmpAvailableModel],
 ) -> Result<Value, LocalError> {
     let name = &change.preset;
     let mut conn = db.open_conn().map_err(LocalError::Conflict)?;
@@ -52,9 +116,11 @@ fn store(
             "The Work preset changed. Refresh Models.".into(),
         ));
     }
+    let valid_preset =
+        valid_name(name) && presets.iter().filter(|p| p.name == *name).count() == 1;
+    let valid_model = selector_matches_discovered_model(name, models);
     if !name.is_empty()
-        && (!valid_name(name)
-            || presets.iter().filter(|p| p.name == *name).count() != 1
+        && ((!valid_preset && !valid_model)
             || shared::all(&tx)?
                 .iter()
                 .any(|p| shared_provider_preset_id(p) == *name))
@@ -91,22 +157,29 @@ pub(super) async fn save(
         .ok()
         .filter(|change| {
             body.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'{')
-                && (change.preset.is_empty() || valid_name(&change.preset))
+                && (change.preset.is_empty()
+                    || valid_name(&change.preset)
+                    || valid_model_selector(&change.preset))
         })
     else {
         return err(
             StatusCode::BAD_REQUEST,
             "bad_request",
-            "Select an OMP Work preset.",
+            "Select an OMP Work preset or model.",
         );
     };
     match tokio::task::spawn_blocking(move || {
-        let presets = if change.preset.is_empty() {
+        let presets = if change.preset.is_empty() || change.preset.contains('/') {
             Vec::new()
         } else {
             discovered()
         };
-        store(&db, &actor, change, &presets)
+        let models = if change.preset.contains('/') {
+            discovered_models()
+        } else {
+            Vec::new()
+        };
+        store_with_models(&db, &actor, change, &presets, &models)
     })
     .await
     {
@@ -159,6 +232,43 @@ mod tests {
         assert!(read_default_provider_id(&db).is_none());
         store(&reopened, "test", change("vertex-demo", ""), &[]).unwrap();
         assert!(saved(&db).unwrap().is_empty());
+
+        // Direct model selectors (with optional :thinking suffix) are accepted when listed by omp models.
+        let discovered_models = vec![eva_local::presets::OmpAvailableModel {
+            provider: "google-vertex".into(),
+            id: "gemini-4-neon".into(),
+            model: "gemini-4-neon".into(),
+            selector: "google-vertex/gemini-4-neon".into(),
+            name: "Gemini 4 Neon".into(),
+            reasoning: true,
+            thinking: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+        }];
+        store_with_models(
+            &reopened,
+            "test",
+            change("", "google-vertex/gemini-4-neon:xhigh"),
+            &presets,
+            &discovered_models,
+        )
+        .unwrap();
+        assert_eq!(saved(&reopened).unwrap(), "google-vertex/gemini-4-neon:xhigh");
+        assert!(store_with_models(
+            &reopened,
+            "test",
+            change("google-vertex/gemini-4-neon:xhigh", "google-vertex/unknown"),
+            &presets,
+            &discovered_models,
+        )
+        .is_err());
+        store_with_models(
+            &reopened,
+            "test",
+            change("google-vertex/gemini-4-neon:xhigh", ""),
+            &presets,
+            &discovered_models,
+        )
+        .unwrap();
+        assert!(saved(&reopened).unwrap().is_empty());
 
         let mut record =
             new_openrouter_sign_in("Example".into(), "vertex-demo".into(), String::new());

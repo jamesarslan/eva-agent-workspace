@@ -1101,10 +1101,11 @@ impl<V: Vault + Send + Sync> PluginLoader for StorePluginLoader<V> {
     }
 }
 
-/// Optional per-turn settings passed into harness chat (mode + interactive questions broker).
+/// Optional per-turn settings passed into harness chat (mode, model override, interactive questions broker).
 #[derive(Clone, Default)]
 pub struct HarnessTurnExtras {
     pub chat_mode: Option<String>,
+    pub chat_model: Option<String>,
     pub questions: Option<Arc<crate::questions_api::QuestionBroker>>,
     pub(crate) desktop: Option<crate::local::plugin_desktop::chat::Turn>,
 }
@@ -3772,7 +3773,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         return Err("Choose Eva Native in Chat and review the desktop request again.".into());
     }
 
-    let lanes = crate::local::native_lanes(cfg, db);
+    let lanes = crate::local::native_lanes_for_chat(cfg, db, extras.chat_model.as_deref())?;
     let purpose = purpose_for_dot(dot_id);
     let has_harness_lane = lanes.iter().any(|l| {
         l.enabled
@@ -7870,6 +7871,7 @@ mod tests {
             &bin_env,
             HarnessTurnExtras {
                 chat_mode: None, // default "chat" mode
+                chat_model: None,
                 questions: Some(broker),
                 desktop: None,
             },
@@ -7987,6 +7989,7 @@ mod tests {
             &bin_env,
             HarnessTurnExtras {
                 chat_mode: Some("freeform".to_string()),
+                chat_model: None,
                 questions: Some(broker),
                 desktop: None,
             },

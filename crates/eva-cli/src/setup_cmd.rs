@@ -338,11 +338,18 @@ impl ClipboardTool for SystemClipboard {
             let Some(executable) = program_lookup::find_clipboard_program(program) else {
                 continue;
             };
-            let mut child = Command::new(&executable)
-                .args(*args)
+            let mut cmd = Command::new(&executable);
+            cmd.args(*args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
-                .stderr(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let mut child = cmd
                 .spawn()
                 .map_err(|e| format!("Could not start clipboard tool '{program}': {e}"))?;
             if let Some(mut stdin) = child.stdin.take() {

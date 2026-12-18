@@ -281,6 +281,7 @@ fn invoke_omp_readonly_preset(
     cancel: &AtomicBool,
 ) -> Result<String, String> {
     let mut cmd = Command::new(omp_bin);
+    crate::hide_console_window(&mut cmd);
     // Coding tools never get Eva's own sign-in token.
     cmd.env_remove("EVA_API_BEARER_TOKEN");
     cmd.args(lookup_args(preset, model_override));

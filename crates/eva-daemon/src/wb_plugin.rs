@@ -13,7 +13,9 @@ use crate::config::WorkbenchPluginConfig;
 use crate::db::EvaDb;
 
 fn run_wb_json(wb_bin: &str, args: &[&str]) -> Result<Value, String> {
-    let out = Command::new(wb_bin)
+    let mut cmd = Command::new(wb_bin);
+    crate::hide_console_window(&mut cmd);
+    let out = cmd
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -629,7 +631,9 @@ pub fn launch_wb_task_with(
     args.extend(extra);
     args.push("--bg".into());
     args.push(task.to_string());
-    let out = Command::new(&cfg.wb_bin)
+    let mut cmd = Command::new(&cfg.wb_bin);
+    crate::hide_console_window(&mut cmd);
+    let out = cmd
         .args(&args)
         .stdin(Stdio::null())
         .output()
@@ -661,7 +665,9 @@ pub fn launch_wb_swarm(
     let repo = folder.to_string_lossy();
     let tmp = std::env::temp_dir().join(format!("eva-swarm-{}.json", uuid::Uuid::new_v4().simple()));
     std::fs::write(&tmp, manifest_json).map_err(|e| format!("Failed writing swarm manifest: {e}"))?;
-    let out = Command::new(&cfg.wb_bin)
+    let mut cmd = Command::new(&cfg.wb_bin);
+    crate::hide_console_window(&mut cmd);
+    let out = cmd
         .args(["swarm", "run", &tmp.to_string_lossy(), "--repo", &repo, "--json"])
         .stdin(Stdio::null())
         .output()

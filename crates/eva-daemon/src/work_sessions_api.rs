@@ -225,7 +225,10 @@ async fn api_presets(
             let default = crate::local::provider_default(&st.manager.db, "eva");
             let mut native = eva_model_presets(&st.cfg);
             native.retain(|p| !providers.iter().any(|sp| p.name == format!("lane:{}", sp.id)));
-            let prefer_eva = (!native.is_empty() || default.is_some())
+            // Prefer OMP (or other installed coding harnesses) over Eva Native for Work sessions;
+            // only fall back to Eva Native when OMP is not installed on this computer.
+            let prefer_eva = !report.omp.installed
+                && (!native.is_empty() || default.is_some())
                 && st.cfg.effective_chat_engine() == ChatEngine::Harness;
             let connections = st.manager.accounts.describe().await.ok();
             if let Some(auto) = report.presets.iter_mut().find(|p| p.id == "eva:local") {
@@ -1269,12 +1272,15 @@ mod tests {
         // Trust modes come with the presets; at Safe only "Ask for everything" is allowed.
         let modes = presets_body["trust_modes"].as_array().expect("trust_modes array");
         let ids: Vec<&str> = modes.iter().filter_map(|m| m["id"].as_str()).collect();
-        assert_eq!(ids, ["strict", "ask", "experienced_engineer"]);
+        assert_eq!(ids, ["strict", "ask", "experienced_engineer", "turbo"]);
         assert_eq!(modes[0]["label"], "Ask for everything");
         assert_eq!(modes[0]["allowed"], true);
         assert!(modes[0].get("reason").is_none(), "{presets_body}");
         assert_eq!(modes[2]["allowed"], false);
         assert!(modes[2]["reason"].as_str().unwrap_or("").contains("eva level balanced"));
+        assert_eq!(modes[3]["allowed"], false);
+        assert_eq!(modes[3]["dangerous"], true);
+        assert!(modes[3]["reason"].as_str().unwrap_or("").contains("eva level turbo"));
     }
 
     #[tokio::test]

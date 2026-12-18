@@ -11,7 +11,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$Programs = @('eva.exe', 'eva-d.exe', 'wb.exe', 'eva-evals.exe')
+$Programs = @('eva.exe', 'eva-d.exe', 'eva-tray.exe', 'wb.exe', 'eva-evals.exe')
 $ManifestName = '.eva-installed-files'
 $ScriptDir = $PSScriptRoot
 $BinDir = $BinDir.TrimEnd('\', '/')

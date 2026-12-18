@@ -29,18 +29,24 @@ pub enum ThinkingLevel {
     Medium,
     /// High thinking effort.
     High,
+    /// Extra-high thinking effort (for models such as Gemini 4 Neon).
+    XHigh,
+    /// Maximum thinking effort.
+    Max,
 }
 
 impl ThinkingLevel {
-    /// Parse a user-facing thinking level (`""`, `"default"`, `"low"`, `"medium"`, or `"high"`).
+    /// Parse a user-facing thinking level (`""`, `"default"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, or `"max"`).
     pub fn parse(raw: &str) -> Result<Self, VertexError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "default" => Ok(ThinkingLevel::Default),
             "low" => Ok(ThinkingLevel::Low),
             "medium" => Ok(ThinkingLevel::Medium),
             "high" => Ok(ThinkingLevel::High),
+            "xhigh" => Ok(ThinkingLevel::XHigh),
+            "max" => Ok(ThinkingLevel::Max),
             other => Err(VertexError::Config(format!(
-                "Invalid thinking level `{other}`; expected low, medium, high, or empty for the model default."
+                "Invalid thinking level `{other}`; expected low, medium, high, xhigh, max, or empty for the model default."
             ))),
         }
     }
@@ -53,6 +59,8 @@ impl ThinkingLevel {
             ThinkingLevel::Low => Some("low"),
             ThinkingLevel::Medium => Some("medium"),
             ThinkingLevel::High => Some("high"),
+            ThinkingLevel::XHigh => Some("xhigh"),
+            ThinkingLevel::Max => Some("max"),
         }
     }
 }
@@ -321,6 +329,12 @@ mod tests {
         assert_eq!(cfg.thinking_level.as_api_str(), None);
         assert_eq!(cfg.thinking_room_tokens, 8192);
         assert_eq!(cfg.max_output_tokens(), 4096 + 8192);
+
+        assert_eq!(ThinkingLevel::parse("xhigh").unwrap(), ThinkingLevel::XHigh);
+        assert_eq!(ThinkingLevel::XHigh.as_api_str(), Some("xhigh"));
+        assert_eq!(ThinkingLevel::parse("max").unwrap(), ThinkingLevel::Max);
+        assert_eq!(ThinkingLevel::Max.as_api_str(), Some("max"));
+        assert!(ThinkingLevel::parse("ultra").is_err());
     }
 
     #[test]

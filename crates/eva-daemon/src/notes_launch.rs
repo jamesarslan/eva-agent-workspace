@@ -62,7 +62,9 @@ pub const WORKFLOWS: [(&str, &str, &str); 3] = [
 
 /// Run a command with a hard timeout; stdout on success.
 fn run_bounded(bin: &str, args: &[&str], limit: Duration) -> Result<String, String> {
-    let mut child = Command::new(bin)
+    let mut cmd = Command::new(bin);
+    crate::hide_console_window(&mut cmd);
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -814,7 +816,9 @@ fn launch_wb_template(cfg: &EvaConfig, wb: &crate::config::WorkbenchPluginConfig
     args.extend(extra);
     args.push("--bg".into());
     args.push(task.to_string());
-    let out = Command::new(&cfg.workbench.wb_bin)
+    let mut cmd = Command::new(&cfg.workbench.wb_bin);
+    crate::hide_console_window(&mut cmd);
+    let out = cmd
         .args(&args)
         .stdin(Stdio::null())
         .output()

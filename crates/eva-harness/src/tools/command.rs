@@ -141,14 +141,19 @@ impl Tool for RunCommandTool {
             return ToolOutput::err("Command cancelled before starting.");
         }
 
-        let mut child = match Command::new(program)
-            .args(&arg_list)
+        let mut cmd = Command::new(program);
+        cmd.args(&arg_list)
             .current_dir(&work_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 let mut msg = format!("failed to start '{program}': {e}");

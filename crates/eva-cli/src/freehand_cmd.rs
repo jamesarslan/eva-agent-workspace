@@ -679,16 +679,26 @@ fn run_freehand_status(
 
     let (installed, version, acp_supported, acp_warning, status_output) = match &bin {
         Some(path) => {
-            let version = Command::new(path)
-                .arg("--version")
-                .output()
+            let run_hidden = |args: &[&str], with_home: bool| {
+                let mut cmd = Command::new(path);
+                cmd.args(args);
+                if with_home {
+                    cmd.env("FREEHAND_HOME", &freehand_home);
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                cmd.output()
+            };
+            let version = run_hidden(&["--version"], false)
                 .ok()
                 .filter(|o| o.status.success())
                 .and_then(|o| first_non_empty_line(&o.stdout, &o.stderr));
 
-            let acp_supported = Command::new(path)
-                .args(["acp", "--help"])
-                .output()
+            let acp_supported = run_hidden(&["acp", "--help"], false)
                 .map(|o| o.status.success())
                 .unwrap_or(false);
 
@@ -700,10 +710,7 @@ fn run_freehand_status(
                 None
             };
 
-            let status_output = Command::new(path)
-                .arg("status")
-                .env("FREEHAND_HOME", &freehand_home)
-                .output()
+            let status_output = run_hidden(&["status"], true)
                 .ok()
                 .and_then(|o| {
                     let s = String::from_utf8_lossy(&o.stdout).trim().to_string();

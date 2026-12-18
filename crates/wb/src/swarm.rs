@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::Instant;
 
@@ -190,7 +190,7 @@ pub fn sample_manifest() -> SwarmManifest {
 }
 
 fn git_out(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
+    let out = crate::background_command("git")
         .args(["-C", &dir.to_string_lossy()])
         .args(args)
         .stdin(Stdio::null())
@@ -561,7 +561,7 @@ mod tests {
         fs::create_dir_all(&repo).unwrap();
         let db = RegistryDb::open(db_path).unwrap();
 
-        let init = Command::new("git").args(["init", "-b", "main", &repo.to_string_lossy()]).output().unwrap();
+        let init = crate::background_command("git").args(["init", "-b", "main", &repo.to_string_lossy()]).output().unwrap();
         assert!(init.status.success());
         git_ok(&repo, &["config", "user.name", "wb-test"]);
         git_ok(&repo, &["config", "user.email", "wb@test.local"]);

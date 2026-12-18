@@ -1418,9 +1418,12 @@ mod tests {
             // setting the length reserves every byte and a small disk fills up.
             #[cfg(windows)]
             {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let _ = std::process::Command::new("fsutil")
                     .args(["sparse", "setflag"])
                     .arg(&target)
+                    .creation_flags(CREATE_NO_WINDOW)
                     .output();
             }
             f.set_len(file.bytes).expect("set sparse file length");

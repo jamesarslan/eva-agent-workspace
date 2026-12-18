@@ -34,6 +34,7 @@ mod makers_api;
 mod mcp_api;
 mod mcp_server_api;
 mod memory;
+mod model_catalog;
 mod model_connections;
 mod model_order;
 mod notes;
@@ -48,6 +49,32 @@ mod projects;
 mod projects_api;
 mod proof_api;
 mod questions_api;
+
+/// Hide console windows for background subprocesses on Windows (`CREATE_NO_WINDOW`)
+/// so a detached daemon never pops open Windows Terminal windows on Windows 11.
+#[inline]
+pub(crate) fn hide_console_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+/// Hide console windows for background `tokio::process::Command` subprocesses on Windows.
+#[inline]
+pub(crate) fn hide_console_window_tokio(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
 mod remote_machines;
 mod route;
 mod router;
@@ -658,6 +685,8 @@ struct ChatInput {
     #[serde(default)]
     chat_mode: Option<String>,
     #[serde(default)]
+    chat_model: Option<String>,
+    #[serde(default)]
     route: Option<chat_route::Choice>,
 }
 
@@ -677,9 +706,27 @@ fn latest_chat_message_id(headers: &HeaderMap) -> Result<Option<i64>, Response> 
     Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid latest message ID." }))).into_response())
 }
 
+fn validate_chat_model(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 192 || trimmed.contains("..") {
+        return None;
+    }
+    let first = trimmed.as_bytes()[0];
+    if !first.is_ascii_alphanumeric() {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':' | b'@'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 fn parse_chat_turn_overrides(
     body: &ChatInput,
-) -> Result<(Option<config::ChatEngine>, Option<String>), Response> {
+) -> Result<(Option<config::ChatEngine>, Option<String>, Option<String>), Response> {
     let chat_engine = match body.chat_engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
         Some(raw) => match config::ChatEngine::parse(raw) {
@@ -710,7 +757,22 @@ fn parse_chat_turn_overrides(
             }
         },
     };
-    Ok((chat_engine, chat_mode))
+    let chat_model = match body.chat_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => match validate_chat_model(raw) {
+            Some(model) => Some(model),
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "Invalid chat_model selector."
+                    })),
+                )
+                    .into_response());
+            }
+        },
+    };
+    Ok((chat_engine, chat_mode, chat_model))
 }
 
 #[derive(Deserialize)]
@@ -841,8 +903,8 @@ async fn api_chat_dot(
     if user_text.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Empty message"}))).into_response();
     }
-    let (chat_engine, chat_mode) = match parse_chat_turn_overrides(&body) {
-        Ok(pair) => pair,
+    let (chat_engine, chat_mode, chat_model) = match parse_chat_turn_overrides(&body) {
+        Ok(triple) => triple,
         Err(resp) => return resp,
     };
     let separate = is_separate_notices(body.notices.as_deref());
@@ -869,6 +931,7 @@ async fn api_chat_dot(
         route,
         chat_engine,
         chat_mode,
+        chat_model,
         questions: Some(Arc::clone(&st.questions)),
         local_mcp_url: Some(freehand_chat::local_mcp_url_for_bind(&st.cfg.server.bind)),
         api_bearer: st.api_bearer.clone(),
@@ -998,8 +1061,8 @@ async fn api_chat_dot_stream(
     if user_text.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Empty message"}))).into_response();
     }
-    let (chat_engine, chat_mode) = match parse_chat_turn_overrides(&body) {
-        Ok(pair) => pair,
+    let (chat_engine, chat_mode, chat_model) = match parse_chat_turn_overrides(&body) {
+        Ok(triple) => triple,
         Err(resp) => return resp,
     };
     let separate = is_separate_notices(body.notices.as_deref());
@@ -1040,6 +1103,7 @@ async fn api_chat_dot_stream(
         route,
         chat_engine,
         chat_mode,
+        chat_model,
         questions: Some(Arc::clone(&questions)),
         local_mcp_url: Some(freehand_chat::local_mcp_url_for_bind(&st.cfg.server.bind)),
         api_bearer: st.api_bearer.clone(),

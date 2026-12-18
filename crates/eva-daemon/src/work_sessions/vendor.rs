@@ -110,6 +110,7 @@ pub(super) fn command(
             level,
         )?;
         let mut cmd = std::process::Command::new(selected.bin());
+        crate::hide_console_window(&mut cmd);
         selected.bind(&mut cmd)?;
         if live.harness == HarnessKind::Omp {
             cmd.arg("--no-extensions");

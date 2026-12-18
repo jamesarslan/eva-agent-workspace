@@ -531,6 +531,8 @@ const state = {
   chatMode: "chat",
   chatModeOverride: "",
   chatEngine: "",
+  chatOmpModel: readStorage("eva.chat.ompModel") || "",
+  chatNativeModel: readStorage("eva.chat.nativeModel") || "",
   chatQuickRun: chatQuickRunDefaults(),
   chatPendingQuestions: [],
   chatQuestionDrafts: {},
@@ -2755,6 +2757,20 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       chatPluginOptIn: isVendorEngine(destination.agent) && healthHasFeature("vendor_chat_plugins"),
       onChoosePlugins: healthHasFeature("chat_plugin_scope") ? openChatPlugins : null,
       chatConnection: state.chatConnection,
+      chatOmpModel: state.chatOmpModel,
+      onChangeChatOmpModel: (value) => {
+        if (state.chatCreatingThread || state.chatStreaming) return;
+        state.chatOmpModel = String(value || "").trim();
+        writeStorage("eva.chat.ompModel", state.chatOmpModel);
+        renderKeepingFocus();
+      },
+      chatNativeModel: state.chatNativeModel,
+      onChangeChatNativeModel: (value) => {
+        if (state.chatCreatingThread || state.chatStreaming) return;
+        state.chatNativeModel = String(value || "").trim();
+        writeStorage("eva.chat.nativeModel", state.chatNativeModel);
+        renderKeepingFocus();
+      },
       chatReviewProject: state.chatReviewProject,
       piSignIn: healthHasFeature("pi_chat_signin"),
       onAddChatSignIn: (agent) => {
@@ -4963,8 +4979,12 @@ async function openChatTask(rawText, project, rendered) {
     }
     const text = protectedDraftText(draft.trim());
     state.chatSendIssue = "";
+    const ompPresetOverride =
+      match.harness === "omp" && !match.model_connection && state.chatOmpModel
+        ? { preset: state.chatOmpModel }
+        : {};
     prepareWorkLaunch(folder.id, text, {
-      ...match, fromChat: true, chatPlugins: Boolean(refreshed.plugins?.length),
+      ...match, ...ompPresetOverride, fromChat: true, chatPlugins: Boolean(refreshed.plugins?.length),
       onStarted: sent => {
         if (sent === text && draft.trim() === text && current()) state.chatDraft = "";
       },
@@ -5272,6 +5292,12 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
   let reconcile = false;
   try {
     const activeEngine = destination.agent;
+    const chatModel =
+      activeEngine === "omp" && !destination.profile && !state.chatConnection && state.chatOmpModel
+        ? state.chatOmpModel
+        : activeEngine === "harness" && !destination.profile && !state.chatConnection && state.chatNativeModel
+          ? state.chatNativeModel
+          : "";
     const result = await streamChat(
       state.chatDotId,
       {
@@ -5281,6 +5307,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
         route,
         chat_mode: activeChatMode(),
         chat_engine: activeEngine,
+        chat_model: chatModel,
       },
       {
         signal: controller.signal,

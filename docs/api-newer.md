@@ -23,7 +23,7 @@ Response (`200 OK`):
 ```json
 {
   "service": "eva-d",
-  "version": "0.21.1",
+  "version": "0.22.0",
   "status": "ok",
   "features": [
     "chat_stream",

@@ -238,6 +238,7 @@ pub struct TurnRunOptions {
     pub(crate) route: Option<crate::chat_route::Route>,
     pub chat_engine: Option<crate::config::ChatEngine>,
     pub chat_mode: Option<String>,
+    pub chat_model: Option<String>,
     pub questions: Option<std::sync::Arc<crate::questions_api::QuestionBroker>>,
     pub local_mcp_url: Option<String>,
     pub api_bearer: Option<std::sync::Arc<str>>,
@@ -312,6 +313,7 @@ pub fn run_dot_turn_with_options(
             cancel,
             crate::harness_chat::HarnessTurnExtras {
                 chat_mode: opts.chat_mode,
+                chat_model: opts.chat_model,
                 questions: opts.questions,
                 desktop: opts.desktop,
             },
@@ -359,6 +361,7 @@ pub fn run_dot_turn_with_options(
                     turn_id: turn_id.to_string(),
                     selected: opts.route.and_then(|route| route.selected),
                     chat_mode: opts.chat_mode,
+                    chat_model: opts.chat_model,
                     local_mcp_url: opts.local_mcp_url,
                     questions: opts.questions,
                 },
@@ -1257,7 +1260,9 @@ const WB_STATUS_TIMEOUT: Duration = Duration::from_secs(8);
 /// (`{"error": ..., "instances": []}` on failure).
 fn fetch_wb_status_bounded(cfg: &WorkbenchPluginConfig, limit: Duration) -> Value {
     let fail = |e: String| serde_json::json!({ "error": e, "instances": [] });
-    let mut child = match Command::new(&cfg.wb_bin)
+    let mut wb_cmd = Command::new(&cfg.wb_bin);
+    crate::hide_console_window(&mut wb_cmd);
+    let mut child = match wb_cmd
         .args(WB_SNAPSHOT_ARGS)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

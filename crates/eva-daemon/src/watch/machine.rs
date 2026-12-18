@@ -291,6 +291,7 @@ fn tmux() -> Option<&'static str> {
 async fn command(tool: &str, args: &[&str], input: Option<&str>, limit: usize) -> Result<Vec<u8>> {
     let run = async {
         let mut cmd = Command::new(tool);
+        crate::hide_console_window_tokio(&mut cmd);
         cmd.args(args)
             .env("LC_ALL", "C")
             .env_remove("TMUX")

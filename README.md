@@ -13,12 +13,12 @@ Bring Codex, Claude Code or another [supported agent](docs/agent-sign-ins.md). T
   <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">Download</a> &nbsp; · &nbsp;
   <a href="#quick-start">Quick start</a> &nbsp; · &nbsp;
   <a href="docs/README.md">Docs</a> &nbsp; · &nbsp;
-  <a href="CHANGELOG.md">What’s new in 0.21</a>
+  <a href="CHANGELOG.md">What’s new in 0.22</a>
 </p>
 
 [![Work shows an agent fixing a failing test, two review requests and a session preview](docs/images/work.png)](https://jamesarslan.github.io/eva-agent-workspace/#inside-eva)
 
-*Eva 0.21 with sample data. A test fix is in progress in one project while a release in another waits for approval.*
+*Eva 0.22 with sample data. A test fix is in progress in one project while a release in another waits for approval.*
 
 ## Why Eva
 
@@ -75,7 +75,7 @@ In **Windows PowerShell**, use the setup command printed by the installer. The d
 
 Follow the start and open commands printed by setup. To sign in, run `eva setup token --copy` and paste the token into your local browser. On Windows, use the same full path to `eva.exe` as above.
 
-The installer checks `SHA256SUMS` and copies all four programs to your personal bin folder without administrator access or downloads. `eva setup --dry-run` previews service setup.
+The installer checks `SHA256SUMS` and copies the shipped programs (including `eva-tray.exe` on Windows) to your personal bin folder without administrator access or downloads. `eva setup --dry-run` previews service setup, and `eva shortcut` creates a single-icon Windows system-tray launcher with no console popups.
 
 <details>
 <summary>Docker or Docker Compose</summary>

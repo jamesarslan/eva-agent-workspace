@@ -491,7 +491,7 @@ function dispatchSseBlock(block, handlers) {
 
 export async function streamChat(
   dotId = "eva",
-  { message, thread_id = "", chat_mode = "", chat_engine = "", latest_message_id = null, route = null },
+  { message, thread_id = "", chat_mode = "", chat_engine = "", chat_model = "", latest_message_id = null, route = null },
   { onActivity, onStatus, onChunk, onQuestions, onTodo, onDesktopRequest, signal } = {},
 ) {
   const base = "/api/dots/" + encodeURIComponent(dotId);
@@ -508,6 +508,7 @@ export async function streamChat(
   if (route) reqBody.route = route;
   if (chat_mode && typeof chat_mode === "string") reqBody.chat_mode = chat_mode;
   if (chat_engine && typeof chat_engine === "string") reqBody.chat_engine = chat_engine;
+  if (chat_model && typeof chat_model === "string") reqBody.chat_model = chat_model;
 
   let response;
   try {
@@ -1656,6 +1657,14 @@ export function addAccountModel(id, { label, model, reasoning_effort }) {
     method: "POST",
     redirect: "error",
     body: { label, model, reasoning_effort },
+  });
+}
+
+export function updateModelRouterProvider(id, { model, reasoning_effort }) {
+  return request("/api/local/model-router/provider/" + encodeURIComponent(id), {
+    method: "PATCH",
+    redirect: "error",
+    body: { model, reasoning_effort },
   });
 }
 

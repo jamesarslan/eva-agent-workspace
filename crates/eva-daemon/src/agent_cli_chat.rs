@@ -95,6 +95,7 @@ pub struct AgentCliTurnContext {
     pub(crate) turn_id: String,
     pub(crate) selected: Option<Arc<crate::agent_profiles::Selected>>,
     pub chat_mode: Option<String>,
+    pub chat_model: Option<String>,
     pub local_mcp_url: Option<String>,
     pub questions: Option<Arc<crate::questions_api::QuestionBroker>>,
 }
@@ -1370,7 +1371,7 @@ pub(crate) fn reply_to_paired_chat(
     let dir = tempfile::Builder::new().prefix("eva-text-").tempdir()
         .map_err(|_| "Could not open a temporary chat folder.")?;
     let out = invoke_cli_once(
-        db, kind, route.selected.as_deref(), None, None, &bin, dir.path(), "plan",
+        db, kind, route.selected.as_deref(), None, None, None, &bin, dir.path(), "plan",
         eva_worklevel::WorkLevel::Safe, prompt, progress,
         &crate::harness_chat::no_delta, cancel,
         Some("You are Eva, a text-only planning assistant. Answer the message from the supplied conversation. You cannot use tools, access files or run commands."),
@@ -1382,6 +1383,29 @@ pub(crate) fn reply_to_paired_chat(
     Ok((out.model_used, out.answer))
 }
 
+fn apply_omp_chat_model(
+    engine: CliAgentKind,
+    chat_model: Option<&str>,
+    has_selected_profile: bool,
+    has_api_bridge: bool,
+    argv: &mut Vec<String>,
+) {
+    if engine != CliAgentKind::Omp || has_selected_profile || has_api_bridge {
+        return;
+    }
+    if let Some(model) = chat_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+    {
+        if model.contains('/') {
+            argv.push("--model".to_string());
+        } else {
+            argv.push("--preset".to_string());
+        }
+        argv.push(model.to_string());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn invoke_cli_once(
     db: &EvaDb,
@@ -1389,6 +1413,7 @@ fn invoke_cli_once(
     selected: Option<&crate::agent_profiles::Selected>,
     sharing: Option<&omp_plugins::Access>,
     vendor: Option<&vendor_tools::Turn<'_>>,
+    chat_model: Option<&str>,
     bin: &Path,
     ws_path: &Path,
     mode: &str,
@@ -1405,7 +1430,10 @@ fn invoke_cli_once(
         argv.extend(["--system-prompt".into(), system.into()]);
     }
     apply_codex_cwd_flags(engine, ws_path, &mut argv);
+    let bridge = db.chat_bridge();
+    apply_omp_chat_model(engine, chat_model, selected.is_some(), bridge.is_some(), &mut argv);
     let mut cmd = Command::new(bin);
+    crate::hide_console_window(&mut cmd);
     cmd.current_dir(ws_path);
     if let Some(selected) = selected {
         selected.bind(&mut cmd)?;
@@ -1419,7 +1447,6 @@ fn invoke_cli_once(
     } else {
         None
     };
-    let bridge = db.chat_bridge();
     let pi_route = selected.and_then(|s| s.pi_route());
     let mut acp = if let Some(sharing) = sharing.filter(|_| engine == CliAgentKind::Omp) {
         omp_plugins::Session::prepare(sharing, &db.data_dir(), ws_path, &mut argv)?
@@ -1834,7 +1861,7 @@ pub fn run_agent_cli_turn(
         }
     });
     let mut outcome = invoke_cli_once(
-        db, engine, ctx.selected.as_deref(), sharing.as_ref(), vendor.as_ref(), &bin, &ws_path, &mode, work_level, &prompt, progress, on_delta, cancel, None,
+        db, engine, ctx.selected.as_deref(), sharing.as_ref(), vendor.as_ref(), ctx.chat_model.as_deref(), &bin, &ws_path, &mode, work_level, &prompt, progress, on_delta, cancel, None,
     )?;
 
     if outcome.cancelled {
@@ -1892,6 +1919,7 @@ pub fn run_agent_cli_turn(
                         ctx.selected.as_deref(),
                         sharing.as_ref(),
                         vendor.as_ref(),
+                        ctx.chat_model.as_deref(),
                         &bin,
                         &ws_path,
                         &mode,
@@ -2250,5 +2278,40 @@ mod tests {
         assert_eq!(argv_repo, vec!["exec", "--json", "--sandbox", "read-only", "-"]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn omp_chat_model_override_selects_model_or_preset_without_overriding_accounts() {
+        let mut argv = vec!["-p".to_string(), "--mode".to_string(), "json".to_string()];
+        apply_omp_chat_model(
+            CliAgentKind::Omp,
+            Some("google-vertex/gemini-4-neon:xhigh"),
+            false,
+            false,
+            &mut argv,
+        );
+        assert!(argv.windows(2).any(|w| w == ["--model", "google-vertex/gemini-4-neon:xhigh"]));
+
+        let mut preset_argv = vec!["-p".to_string()];
+        apply_omp_chat_model(CliAgentKind::Omp, Some("fast"), false, false, &mut preset_argv);
+        assert!(preset_argv.windows(2).any(|w| w == ["--preset", "fast"]));
+
+        // Must never override an isolated vendor profile or API connection bridge.
+        let mut pinned = vec!["-p".to_string()];
+        apply_omp_chat_model(
+            CliAgentKind::Omp,
+            Some("google-vertex/gemini-4-neon:xhigh"),
+            true,
+            false,
+            &mut pinned,
+        );
+        apply_omp_chat_model(
+            CliAgentKind::Omp,
+            Some("google-vertex/gemini-4-neon:xhigh"),
+            false,
+            true,
+            &mut pinned,
+        );
+        assert_eq!(pinned, vec!["-p"]);
     }
 }

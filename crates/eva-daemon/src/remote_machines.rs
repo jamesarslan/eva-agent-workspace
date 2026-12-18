@@ -229,6 +229,7 @@ fn run_ssh_probe_at(
     let argv = ssh_probe_argv(eva_home, machine, remote_cmd)?;
 
     let mut cmd = Command::new(&argv[0]);
+    crate::hide_console_window(&mut cmd);
     cmd.args(&argv[1..]);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
