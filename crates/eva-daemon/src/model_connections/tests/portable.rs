@@ -869,7 +869,11 @@ async fn pending_model_sign_in_keeps_a_new_per_agent_choice() {
     let mut state = crate::tests::offline_state(&scratch.0.join("data"));
     let fixture = Arc::new(super::Fixture::default());
     let manager = Arc::get_mut(state.work_sessions.as_mut().unwrap()).unwrap();
-    Arc::get_mut(&mut manager.accounts).unwrap().provider = fixture.clone();
+    {
+        let accounts_mut = Arc::get_mut(&mut manager.accounts).unwrap();
+        accounts_mut.vault = Arc::new(super::MemoryVault::default());
+        accounts_mut.provider = fixture.clone();
+    }
     let db = state.db.clone();
     let (server, send) = serve_api(state).await;
     tokio::task::spawn_blocking(move || {
@@ -901,7 +905,11 @@ async fn provider_forms_keep_defaults_changed_before_submission() {
     let mut state = crate::tests::offline_state(&scratch.0.join("data"));
     let fixture = Arc::new(super::Fixture::default());
     let manager = Arc::get_mut(state.work_sessions.as_mut().unwrap()).unwrap();
-    Arc::get_mut(&mut manager.accounts).unwrap().provider = fixture.clone();
+    {
+        let accounts_mut = Arc::get_mut(&mut manager.accounts).unwrap();
+        accounts_mut.vault = Arc::new(super::MemoryVault::default());
+        accounts_mut.provider = fixture.clone();
+    }
     let db = state.db.clone();
     let (server, send) = serve_api(state).await;
     tokio::task::spawn_blocking(move || {
@@ -1216,7 +1224,11 @@ async fn patch_provider_updates_openrouter_model_and_unlocks_full_catalog_withou
     let mut state = crate::tests::offline_state(&scratch.0.join("data"));
     let fixture = Arc::new(super::Fixture::default());
     let manager = Arc::get_mut(state.work_sessions.as_mut().unwrap()).unwrap();
-    Arc::get_mut(&mut manager.accounts).unwrap().provider = fixture.clone();
+    {
+        let accounts_mut = Arc::get_mut(&mut manager.accounts).unwrap();
+        accounts_mut.vault = Arc::new(super::MemoryVault::default());
+        accounts_mut.provider = fixture.clone();
+    }
     let accounts = manager.accounts.clone();
     let db = state.db.clone();
     let (server, send) = serve_api(state).await;
