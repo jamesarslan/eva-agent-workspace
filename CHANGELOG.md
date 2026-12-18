@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.22.0] - 2026-12-18
+## [0.22.1] - 2026-12-18
 
 Native Windows system-tray launcher with zero console popups, categorized model and subscription routing, inline model and thinking-effort controls across Chat and Work, full Turbo bypass controls, and non-free OpenRouter model switching.
 
@@ -31,6 +31,10 @@ Native Windows system-tray launcher with zero console popups, categorized model 
 - **Windows `gcloud.cmd` lookup.** Resolved `.exe`/`.com`/`.cmd`/`.bat` shims on `PATH` for Google Vertex AI authentication and doctor checks on Windows.
 
 **Updating a bundle?** [Back up your data and update all shipped tools together](docs/maintenance.md). Restart the daemon (or `eva-tray.exe` on Windows) and run `eva service status`.
+
+## [0.22.0] - 2026-12-18
+
+The release checks caught a Linux test-vault isolation issue and a composer pill label clip before publication. Use 0.22.1 for the changes above.
 
 ## [0.21.1] - 2026-12-15
 

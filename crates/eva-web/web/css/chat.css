@@ -1430,7 +1430,7 @@ body:not(.keyboard-open) .chat-view:has(.chat-prompts) .chat-composer-wrap {
 }
 
 .chat-model-rail .chat-model-pill {
-  max-width: 11.5rem;
+  max-width: 14rem;
 }
 
 .chat-model-rail .chat-model-pill .custom-select-trigger {

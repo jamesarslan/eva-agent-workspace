@@ -3183,6 +3183,12 @@ function shortModelDisplay(raw) {
   return parts[parts.length - 1] || noAt;
 }
 
+function compactPillModelLabel(raw, maxChars = 18) {
+  const short = shortModelDisplay(raw);
+  if (!short || short.length <= maxChars) return short;
+  return short.slice(0, maxChars - 1).trimEnd() + "…";
+}
+
 function splitOmpModelSelector(raw, models = []) {
   const value = String(raw || "").trim();
   if (!value || !value.includes("/")) return { base: value, thinking: "" };
@@ -4503,7 +4509,7 @@ export function renderChat(
   let thinkingPillControl = null;
   if (willShowOmpRail) {
     const parsed = splitOmpModelSelector(chatOmpModel, ompModels);
-    const defaultShort = ompDefaultModelId ? shortModelDisplay(ompDefaultModelId) : "OMP default";
+    const defaultShort = ompDefaultModelId ? compactPillModelLabel(ompDefaultModelId) : "OMP default";
     const modelOpts = [
       {
         value: "",
@@ -4524,7 +4530,7 @@ export function renderChat(
       modelOpts.push({
         value: p.name,
         label: p.name,
-        shortLabel: p.name,
+        shortLabel: compactPillModelLabel(p.name),
         subtitle: [p.model, p.thinking_level ? formatEffortLabel(p.thinking_level) : ""].filter(Boolean).join(" · "),
         group: "Saved Presets",
         badge: "Preset",
@@ -4538,7 +4544,7 @@ export function renderChat(
       modelOpts.push({
         value: m.selector,
         label: m.model,
-        shortLabel: shortModelDisplay(m.model),
+        shortLabel: compactPillModelLabel(m.model),
         subtitle: levels.length ? "Thinking: " + levels.map(formatEffortLabel).join(", ") : formatOmpProviderLabel(m.provider),
         group: m.group_label || cat.group,
         badge: m.category_label || cat.badge,
@@ -4549,7 +4555,7 @@ export function renderChat(
       modelOpts.push({
         value: parsed.base,
         label: parsed.base,
-        shortLabel: shortModelDisplay(parsed.base),
+        shortLabel: compactPillModelLabel(parsed.base),
         group: "Selected model",
       });
     }
@@ -4652,7 +4658,7 @@ export function renderChat(
         {
           value: "",
           label: "Default · " + (first.label || shortModelDisplay(first.model) || first.id),
-          shortLabel: shortModelDisplay(first.model || first.label || first.id),
+          shortLabel: compactPillModelLabel(first.model || first.label || first.id),
           subtitle: first.model && first.model !== first.label ? first.model : "Eva default order",
           group: "Default",
           badge: "Default",
@@ -4667,7 +4673,7 @@ export function renderChat(
         natOpts.push({
           value: l.id,
           label: l.label || l.model || l.id,
-          shortLabel: shortModelDisplay(l.model || l.label || l.id),
+          shortLabel: compactPillModelLabel(l.model || l.label || l.id),
           subtitle: l.model && l.model !== l.label ? l.model : cat.group,
           group: cat.group,
           badge: l.category_label || cat.badge,
