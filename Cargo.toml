@@ -36,7 +36,7 @@ members = [
 ]
 
 [workspace.package]
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://github.com/jamesarslan/eva-agent-workspace"
 homepage = "https://jamesarslan.github.io/eva-agent-workspace/"
 authors = ["James Arslan and Eva contributors"]

@@ -1,7 +1,7 @@
 ---
 name: 3d-export
 description: "Export 3D models from a .blend file to glTF, FBX, USD or STL with checked scale and axes. Use when asked to export, convert or hand off a model for a game engine, the web or printing."
-license: MIT
+license: LicenseRef-MITNC-1.0
 compatibility: Blender. Scripts and commands checked with Blender 5.3.
 metadata:
   source: eva

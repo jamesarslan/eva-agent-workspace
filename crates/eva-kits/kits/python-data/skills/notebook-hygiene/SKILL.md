@@ -1,7 +1,7 @@
 ---
 name: notebook-hygiene
 description: "Jupyter notebook checks. Use when creating, editing, running or committing a .ipynb file: it runs top to bottom, large outputs are cleared, shared code is in modules, no secrets in cells."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.4.0"

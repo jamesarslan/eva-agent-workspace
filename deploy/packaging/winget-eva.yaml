@@ -9,7 +9,7 @@ Publisher: Example
 PublisherUrl: https://jamesarslan.github.io/eva-agent-workspace/
 PackageName: Eva
 PackageUrl: https://jamesarslan.github.io/eva-agent-workspace/
-License: MIT
+License: LicenseRef-MITNC-1.0
 ShortDescription: Eva daemon, CLI, and workbench tools
 Installers:
   - Architecture: x64

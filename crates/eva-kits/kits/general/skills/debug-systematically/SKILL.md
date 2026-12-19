@@ -1,7 +1,7 @@
 ---
 name: debug-systematically
 description: "Debug a failing test, error or wrong result. Use when the cause is not known yet: reproduce it first, test one hypothesis and make one change at a time, stop and report after two failed fixes."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.4.0"

@@ -1,7 +1,7 @@
 ---
 name: eva-context-hygiene
 description: "Keep long FreeHand sessions fast and focused by safely pruning oversized stale outputs in $FREEHAND_SESSION/transcript.json."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.1.0"

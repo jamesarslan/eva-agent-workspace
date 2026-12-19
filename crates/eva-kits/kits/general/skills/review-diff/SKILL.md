@@ -1,7 +1,7 @@
 ---
 name: review-diff
 description: "Review your own diff before calling the work done. Use after the checks pass and before a commit or final report: find wrong logic, missing tests, leftover debug code and secrets."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.4.0"

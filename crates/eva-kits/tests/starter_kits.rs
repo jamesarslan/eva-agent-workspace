@@ -184,7 +184,7 @@ fn minimal_kit() -> Value {
 
 fn skill_text(name: &str, description: &str, extra: &str) -> String {
     format!(
-        "---\nname: {name}\ndescription: {description}\nlicense: MIT\n{extra}\
+        "---\nname: {name}\ndescription: {description}\nlicense: LicenseRef-MITNC-1.0\n{extra}\
          metadata:\n  source: agent-workbench\n  version: \"0.4.0\"\n---\n\n\
          ## Steps\n1. Do the thing.\n"
     )
@@ -754,10 +754,10 @@ fn test_skill_file_rules() {
             &skill_text("workbench-demo", &"x".repeat(201), ""),
         );
     });
-    check_broken("licence", "workbench-demo/SKILL.md must say license: MIT", &|s| {
+    check_broken("licence", "workbench-demo/SKILL.md must say license: LicenseRef-MITNC-1.0", &|s| {
         write_file(
             &s.join("SKILL.md"),
-            &default_skill_text("workbench-demo").replace("MIT", "Apache-2.0"),
+            &default_skill_text("workbench-demo").replace("LicenseRef-MITNC-1.0", "Apache-2.0"),
         );
     });
     check_broken(

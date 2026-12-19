@@ -1,7 +1,7 @@
 ---
 name: game-project-for-godot
 description: "Work in a Godot project. Use in a folder with project.godot before changing scripts, scenes or assets: where files go, what not to edit by hand, how to check scripts and run tests with no window."
-license: MIT
+license: LicenseRef-MITNC-1.0
 compatibility: Godot 4.3 or later. The import, check, test and run steps need the Godot editor executable on this computer. Import, check and run commands checked with Godot 4.7.
 metadata:
   source: eva

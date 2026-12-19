@@ -1,7 +1,7 @@
 ---
 name: scene-inspect
 description: "Inspect a 3D scene before changing it: list objects, collections, materials, modifiers, units and scale. Use first on any .blend file, or when asked what a scene contains."
-license: MIT
+license: LicenseRef-MITNC-1.0
 compatibility: Blender. Script and commands checked with Blender 5.3.
 metadata:
   source: eva

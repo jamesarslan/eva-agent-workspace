@@ -1,7 +1,7 @@
 ---
 name: headless-render
 description: "Render images or animation frames from the command line with no window. Use when asked to render a .blend file, make a preview image or batch-render frames."
-license: MIT
+license: LicenseRef-MITNC-1.0
 compatibility: Blender. Commands checked with Blender 5.3 on macOS.
 metadata:
   source: eva

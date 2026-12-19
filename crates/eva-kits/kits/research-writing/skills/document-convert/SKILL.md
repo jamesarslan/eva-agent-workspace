@@ -1,7 +1,7 @@
 ---
 name: document-convert
 description: "Convert a document between Markdown, DOCX, PDF, LaTeX and HTML. Use when asked to export, import or change a file's format: use the tools installed, then check headings, tables and links survived."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.4.0"

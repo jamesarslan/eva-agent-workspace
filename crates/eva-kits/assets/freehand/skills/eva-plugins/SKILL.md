@@ -1,7 +1,7 @@
 ---
 name: eva-plugins
 description: "Discover and call connected Eva plugins lazily via FreeHand MCP while honoring read-only policies and materialized attachments."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.1.0"

@@ -332,9 +332,9 @@ pub fn skill_description(name: &str, text: &str, where_path: &str) -> Result<Str
     };
 
     match meta.get("license") {
-        Some(YamlValue::Str(s)) if s == "MIT" => {}
+        Some(YamlValue::Str(s)) if s == "LicenseRef-MITNC-1.0" => {}
         _ => {
-            return Err(format!("{where_path}/SKILL.md must say license: MIT"));
+            return Err(format!("{where_path}/SKILL.md must say license: LicenseRef-MITNC-1.0"));
         }
     }
 

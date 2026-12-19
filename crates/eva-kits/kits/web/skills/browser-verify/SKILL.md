@@ -1,7 +1,7 @@
 ---
 name: browser-verify
 description: "Check a UI change in a real browser. Use after editing a page, component or style: start the dev server, open the changed page, read the console, try the changed state, report what you saw."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.4.0"

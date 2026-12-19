@@ -1,7 +1,7 @@
 ---
 name: component-add
 description: "Add a UI component the way this project already does it. Use before creating or extending a component: find where components live, reuse an existing one, copy the naming, props and styling pattern."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.4.0"

@@ -2,7 +2,7 @@
 name = "workbench-cli"
 version = "1.15.0"
 edition = "2021"
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 authors.workspace = true
 readme.workspace = true

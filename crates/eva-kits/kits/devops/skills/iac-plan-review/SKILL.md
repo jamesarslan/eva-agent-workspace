@@ -1,7 +1,7 @@
 ---
 name: iac-plan-review
 description: "Review a Terraform or OpenTofu plan before anything is applied. Use when .tf or .tofu files change: run plan, never apply, list destroys, replacements and drift, state the risk, then ask."
-license: MIT
+license: LicenseRef-MITNC-1.0
 compatibility: Terraform, OpenTofu. Plan commands checked with Terraform 1.17 and OpenTofu 1.13.
 metadata:
   source: eva

@@ -1,6 +1,6 @@
 # Eva
 
-> Eva is an MIT-licensed, self-hosted workspace for coding agents. It runs on one owner's computer. A browser connects to the Eva daemon. An agent's model provider can receive prompts and code.
+> Eva is an MITNC-1.0-licensed, self-hosted workspace for coding agents. It runs on one owner's computer. A browser connects to the Eva daemon. An agent's model provider can receive prompts and code.
 
 ## Start here
 

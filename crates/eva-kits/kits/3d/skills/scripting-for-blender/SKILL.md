@@ -1,7 +1,7 @@
 ---
 name: scripting-for-blender
 description: "Change a Blender scene with small, repeatable Python (bpy) scripts. Use when asked to add, move, rename, delete or modify objects, collections or modifiers in a .blend file."
-license: MIT
+license: LicenseRef-MITNC-1.0
 compatibility: Blender. Script and commands checked with Blender 5.3.
 metadata:
   source: eva

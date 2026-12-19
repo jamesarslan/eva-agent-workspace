@@ -1,7 +1,7 @@
 ---
 name: game-assets
 description: "Add, replace, move or delete game assets such as models, textures and audio. Use to record the licence, follow naming and the engine's import step, check size budgets and keep caches out of Git."
-license: MIT
+license: LicenseRef-MITNC-1.0
 compatibility: Examples cover Godot 4, Unity and Unreal Engine 5. Uses git, python3 and the file command.
 metadata:
   source: eva

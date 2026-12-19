@@ -123,7 +123,7 @@ Each skill is a folder that holds `SKILL.md` and, optionally, a few files it ref
 ---
 name: verify-change
 description: "Verify a code change before reporting done. Use after any edit."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.4.0"
@@ -139,7 +139,7 @@ Rules the loader enforces:
 
 - The folder name equals `name`, and `name` uses lowercase letters, digits and single dashes, at most 64 characters.
 - `description` has 1 to 200 characters. Put the words that should trigger the skill first. Quote the value when it contains a colon followed by a space, or YAML will not read it.
-- The only front-matter keys are `name`, `description`, `license`, `compatibility` and `metadata`. `license` is `MIT`.
+- The only front-matter keys are `name`, `description`, `license`, `compatibility` and `metadata`. `license` is `LicenseRef-MITNC-1.0`.
 - The text after the front matter has at most 500 lines.
 - A skill has at most 8 files, each UTF-8 text of at most 32 KiB, beside `SKILL.md` or one folder below it. File names use letters, digits, dots, dashes and underscores. Files whose name starts with a dot are ignored.
 - Every folder under `skills/` is listed in `kit.json`.
@@ -179,4 +179,4 @@ A kit folder that has no `AGENTS.md` or is missing a listed skill still loads; t
 2. Pin every launch command to an exact version and set `checked` honestly.
 3. Run `cargo test -p eva-kits` from the repository root.
 
-All kit text is written for this project under the MIT licence. Nothing is copied from other skill or prompt collections. Product names are trademarks of their owners; Eva is not affiliated with or endorsed by them.
+All kit text is written for this project under the MITNC-1.0 licence. Nothing is copied from other skill or prompt collections. Product names are trademarks of their owners; Eva is not affiliated with or endorsed by them.

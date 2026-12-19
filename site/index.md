@@ -2,7 +2,7 @@
 
 Eva lets one owner run AI coding tools from a browser. The background service, `eva-d`, keeps sessions on the host when you close the tab (with a native single-icon `eva-tray.exe` system-tray launcher on Windows). The `eva` command line manages the workspace. The `wb` workbench runs repeatable jobs.
 
-- Eva is [MIT licensed](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.22.1/LICENSE). Model providers may charge separately.
+- Eva is [MITNC-1.0 licensed](https://github.com/jamesarslan/eva-agent-workspace/blob/main/LICENSE). Model providers may charge separately.
 - [Release v0.22.1](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.22.1) provides Linux, macOS and Windows bundles. A Linux container is also available.
 - [Install Eva](https://jamesarslan.github.io/eva-agent-workspace/guide/) explains how to verify the download, start the service and try a project.
 

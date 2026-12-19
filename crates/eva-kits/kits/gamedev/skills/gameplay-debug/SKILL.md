@@ -1,7 +1,7 @@
 ---
 name: gameplay-debug
 description: "Debug gameplay that runs but behaves wrong: movement, physics, timers, input or state. Use to reproduce in a minimal scene, log state at the failing frame, check frame-rate and input timing."
-license: MIT
+license: LicenseRef-MITNC-1.0
 compatibility: Engine examples are given for Godot 4, Unity and Unreal Engine 5.
 metadata:
   source: eva

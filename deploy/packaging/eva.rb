@@ -5,7 +5,7 @@ class Eva < Formula
   desc "Eva daemon, CLI, and workbench tools"
   homepage "https://jamesarslan.github.io/eva-agent-workspace/"
   version "0.11.0"
-  license "MIT"
+  license "LicenseRef-MITNC-1.0"
 
   on_macos do
     if Hardware::CPU.arm?

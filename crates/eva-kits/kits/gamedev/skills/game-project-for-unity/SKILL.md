@@ -1,7 +1,7 @@
 ---
 name: game-project-for-unity
 description: "Work in a Unity project. Use in a folder with Assets and ProjectSettings/ProjectVersion.txt before changing scripts or assets: folder layout, .meta file rules, batch-mode compile check, tests, build."
-license: MIT
+license: LicenseRef-MITNC-1.0
 compatibility: Unity Editor installed through Unity Hub. The test step needs the Unity Test Framework package in the project. Commands follow the Unity manual; they were not run when this skill was written.
 metadata:
   source: eva

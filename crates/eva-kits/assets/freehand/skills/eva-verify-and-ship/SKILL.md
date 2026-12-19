@@ -1,7 +1,7 @@
 ---
 name: eva-verify-and-ship
 description: "Track milestones with eva_todo_update, verify changes with real test and diff checks, scan for secrets, and ship clean commits."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.1.0"

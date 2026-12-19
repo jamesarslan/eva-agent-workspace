@@ -1,7 +1,7 @@
 ---
 name: ci-failure-triage
 description: "Find out why a CI run failed. Use when a pipeline, workflow or check is red: read the log from the first error, reproduce it locally, tell flaky from real, fix the cause."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.4.0"

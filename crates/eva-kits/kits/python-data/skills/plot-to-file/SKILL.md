@@ -1,7 +1,7 @@
 ---
 name: plot-to-file
 description: "Charts and plots saved to files. Use for any figure or chart: render without a display, label axes with units, save to the results folder, check the file exists and report its path."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.4.0"

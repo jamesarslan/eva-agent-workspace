@@ -1,7 +1,7 @@
 ---
 name: container-build
 description: "Build or change a container image. Use when you edit a Dockerfile, Containerfile or .dockerignore: pin the base, use build stages, run as non-root, then build it and run a smoke check."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.4.0"

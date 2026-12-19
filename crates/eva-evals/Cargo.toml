@@ -2,7 +2,7 @@
 name = "eva-evals"
 version = "0.22.1"
 edition = "2021"
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 authors.workspace = true
 readme.workspace = true

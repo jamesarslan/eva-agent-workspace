@@ -1,7 +1,7 @@
 ---
 name: web-performance
 description: "Measure and fix web performance. Use when a page loads slowly, a bundle is too large or a component re-renders too often: measure first, change one thing, measure again, keep only what helps."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.4.0"

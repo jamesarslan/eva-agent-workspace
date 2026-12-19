@@ -10,7 +10,7 @@ Thank you for your interest in contributing to Eva.
 - **Larger changes:** open an issue first so the approach can be agreed before you spend time on it.
 - **Code and documentation changes:** fork the repository, work on a branch, and open a pull request against `main`. The maintainer reviews every pull request before it is merged.
 
-Contributor rules for people and coding agents are in [AGENTS.md](AGENTS.md). By contributing you agree that your contribution is licensed under the [MIT License](LICENSE), and you agree to the [Code of Conduct](CODE_OF_CONDUCT.md).
+Contributor rules for people and coding agents are in [AGENTS.md](AGENTS.md). By contributing you agree that your contribution is licensed under the [MITNC-1.0 License](LICENSE), and you agree to the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Principles
 

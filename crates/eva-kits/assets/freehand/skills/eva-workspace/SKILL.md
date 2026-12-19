@@ -1,7 +1,7 @@
 ---
 name: eva-workspace
 description: "Use Eva MCP workspace batteries, project AGENTS.md conventions, and git worktree isolation from Microsoft FreeHand."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.1.0"

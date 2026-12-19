@@ -5,7 +5,7 @@
 
 **Run coding agents on your computer and review their work in a browser.** Start a fix, close the tab while tests run and come back to answer questions or inspect the result.
 
-Bring Codex, Claude Code or another [supported agent](docs/agent-sign-ins.md). The built-in Eva Native agent works with an API or a [local model](docs/local-models.md). Eva is written in Rust for **macOS, Linux and Windows** and released under the [MIT license](LICENSE).
+Bring Codex, Claude Code or another [supported agent](docs/agent-sign-ins.md). The built-in Eva Native agent works with an API or a [local model](docs/local-models.md). Eva is written in Rust for **macOS, Linux and Windows** and released under the [MITNC-1.0 license](LICENSE).
 
 <p align="center">
   <a href="https://jamesarslan.github.io/eva-agent-workspace/#inside-eva"><strong>Explore Eva</strong></a> &nbsp; · &nbsp;
@@ -285,4 +285,4 @@ See [AGENTS.md](AGENTS.md) for the working rules and [test coverage by feature](
 
 - [Contribute a pull request](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md)
 - [Report a vulnerability privately](SECURITY.md)
-- [MIT license](LICENSE)
+- [MITNC-1.0 license](LICENSE)

@@ -1,7 +1,7 @@
 ---
 name: outline-draft-revise
 description: "Write or rewrite a document in passes. Use for a report, paper, article or long section: outline first, draft one section at a time, then revise separately for structure, clarity and style."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.4.0"

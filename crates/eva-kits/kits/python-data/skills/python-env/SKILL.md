@@ -1,7 +1,7 @@
 ---
 name: python-env
 description: "Python environment for a project. Use before running Python, tests or tools, on ModuleNotFoundError, or to add a package: find the project's tool, run inside it, never install globally."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.4.0"

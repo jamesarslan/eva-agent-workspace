@@ -1,7 +1,7 @@
 ---
 name: verify-change
 description: "Verify a code change before reporting done. Use after any edit to run the project's test, lint and build commands, read the real output and report what passed, failed or was not run."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.4.0"

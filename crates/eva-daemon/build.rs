@@ -97,7 +97,7 @@ BEGIN
             VALUE "FileDescription", "{desc}\0"
             VALUE "FileVersion", "{ver}\0"
             VALUE "InternalName", "{internal}\0"
-            VALUE "LegalCopyright", "MIT License\0"
+            VALUE "LegalCopyright", "MITNC-1.0 License\0"
             VALUE "OriginalFilename", "{orig}\0"
             VALUE "ProductName", "Eva Agent Workspace\0"
             VALUE "ProductVersion", "{ver}\0"

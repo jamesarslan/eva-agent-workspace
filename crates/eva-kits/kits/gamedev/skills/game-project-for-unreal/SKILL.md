@@ -1,7 +1,7 @@
 ---
 name: game-project-for-unreal
 description: "Work in an Unreal Engine project. Use in a folder with a .uproject file before changing C++, config or content: Source, Config and Content layout, binary assets, build and test with engine tools."
-license: MIT
+license: LicenseRef-MITNC-1.0
 compatibility: Unreal Engine 5. The build and test steps need the engine and its C++ build tools on this computer. Commands follow the engine documentation; they were not run when this skill was written.
 metadata:
   source: eva

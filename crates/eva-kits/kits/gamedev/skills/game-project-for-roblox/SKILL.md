@@ -1,7 +1,7 @@
 ---
 name: game-project-for-roblox
 description: "Work on a Roblox experience through Roblox Studio's MCP server or a Rojo project. Use before reading or changing Luau scripts, instances or a place file, and before a playtest."
-license: MIT
+license: LicenseRef-MITNC-1.0
 compatibility: Roblox Studio on Windows or macOS with "Enable Studio as MCP server" switched on. Rojo, Wally, Selene and StyLua are needed only when the project uses them.
 metadata:
   source: eva

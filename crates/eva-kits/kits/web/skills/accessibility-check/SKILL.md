@@ -1,7 +1,7 @@
 ---
 name: accessibility-check
 description: "Accessibility check for changed UI. Use after adding or editing buttons, links, forms, dialogs or images: check names, roles, keyboard order, visible focus and contrast, and report per element."
-license: MIT
+license: LicenseRef-MITNC-1.0
 metadata:
   source: eva
   version: "0.4.0"
