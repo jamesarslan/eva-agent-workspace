@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-20
+
+This patch builds on the [new model picker, editable Work sessions and local model setup in 0.23.0](CHANGELOG.md#0230---2026-12-20).
+
+- On Windows, right-click Eva in the tray and choose **Add project folder…** to select a folder on another drive. The local `eva project add` command now supports the same folders. Browser and phone access stays inside the home folder. See [Windows projects](docs/projects.md#adding-a-folder-on-windows).
+- `eva-d --help` shows how to use the service and exits. A mistyped command now reports an error before opening settings, creating a database or listening on a port.
+- The service and Windows tray reject a missing or repeated `--home` path. For a folder named `-demo`, use `--home=./-demo`.
+- `eva-evals --version` reports the package version. Each release now runs the packaged programs and offline file checks on all five target platforms.
+
+Live Vertex AI sign-in remains unverified for this release.
+
 ## [0.23.0] - 2026-12-20
 
 ### Models and workspaces

@@ -185,11 +185,12 @@ fn wait_script_for_shot(shot: &DocShot) -> String {
             }));
             const original = window.fetch;
             window.fetch = (input, init) => new URL(input.url || input, location.href).pathname === "/api/local/folders"
-              ? Promise.resolve(Response.json({ path: home, parent: null, folders, truncated: false }))
+              ? Promise.resolve(Response.json({ path: home, parent: null, folders, truncated: false, windows_project_add: true }))
               : original.call(window, input, init);
             try {
               openAddProjectDialog({});
               await waitForState(() => document.getElementById("proj-paste-tip"), "Explorer copy guidance");
+              document.querySelector(".proj-other-drive").open = true;
             } finally {
               window.fetch = original;
             }

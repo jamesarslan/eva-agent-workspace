@@ -87,6 +87,18 @@ impl ProjectsApi for RealApi {
             }
         }
         let client = DaemonClient::connect_local()?;
+        #[cfg(windows)]
+        if let ("POST", "/api/local/projects", Some(project)) = (method, path, body) {
+            let host = eva_setup::RealHost::new();
+            let dir = crate::setup_cmd::daemon_data_dir(&eva_setup::SetupHost::home_dir(&host));
+            match eva_local::windows_projects::add(&dir, project) {
+                Ok(Some((status, text))) => return decode(status, &text),
+                Ok(None) => {}
+                Err(e) => return Err(DaemonError::Transport(format!(
+                    "Could not confirm the project with this Windows service ({e}). Check eva project list before trying again."
+                ))),
+            }
+        }
         match method {
             "GET" => client.get_json(path),
             "POST" => client.post_json(path, body.unwrap_or(&Value::Null)),

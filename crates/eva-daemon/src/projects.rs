@@ -69,6 +69,9 @@ pub struct FolderListing {
     pub parent: Option<String>,
     pub folders: Vec<FolderEntry>,
     pub truncated: bool,
+    #[cfg(windows)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub windows_project_add: bool,
 }
 
 /// Why a folder cannot be opened or added.
@@ -729,6 +732,8 @@ pub fn list_folders(
         parent,
         folders,
         truncated,
+        #[cfg(windows)]
+        windows_project_add: false,
     })
 }
 

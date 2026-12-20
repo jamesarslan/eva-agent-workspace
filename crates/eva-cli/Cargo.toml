@@ -1,6 +1,6 @@
 [package]
 name = "eva-cli"
-version = "0.23.0"
+version = "0.23.1"
 edition = "2021"
 license-file.workspace = true
 repository.workspace = true
@@ -52,6 +52,10 @@ toml_edit = "0.22"
 url = "2"
 ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+eva-local = { path = "../eva-local" }
+windows = { version = "0.57", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 
 [lints]
 workspace = true

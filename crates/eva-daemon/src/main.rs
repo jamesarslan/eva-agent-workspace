@@ -1931,12 +1931,15 @@ fn parse_home_arg(args: &[String]) -> Result<(Option<std::path::PathBuf>, Vec<St
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
+        if (arg == "--home" || arg.starts_with("--home=")) && home_override.is_some() {
+            return Err("eva-d: specify --home only once".to_string());
+        }
         if arg == "--home" {
             let Some(val) = args.get(i + 1) else {
                 return Err("eva-d: --home requires a non-empty directory path".to_string());
             };
             let trimmed = val.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || trimmed.starts_with('-') {
                 return Err("eva-d: --home requires a non-empty directory path".to_string());
             }
             home_override = Some(std::path::PathBuf::from(trimmed));
@@ -1996,18 +1999,34 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    // A package version check must not open settings, create a database,
-    // bind a port or start background work.
-    if matches!(args.as_slice(), [flag] if matches!(flag.as_str(), "--version" | "-V")) {
-        println!("eva-d {VERSION}");
-        return;
-    }
     if let Some(dir) = home_override {
         config::set_home_override(dir);
     }
-    // v0.9.2: `eva-d evidence-check ...` is a client of the local socket, not a daemon.
-    if args.first().map(String::as_str) == Some("evidence-check") {
-        std::process::exit(local_socket::evidence_check_cli(&args[1..]));
+    // Help, version checks and typos must never start a second service.
+    match args.as_slice() {
+        [] => {}
+        [flag] if matches!(flag.as_str(), "--version" | "-V") => {
+            println!("eva-d {VERSION}");
+            return;
+        }
+        [flag] if matches!(flag.as_str(), "--help" | "-h" | "help") => {
+            println!(
+                "Eva background service\n\n\
+                 Usage: eva-d [--home <DIR>]\n       eva-d [--home <DIR>] evidence-check --help\n\n\
+                 Run without a command to start Eva. Use --home to select the data folder.\n\
+                 Use eva service status to check a running service.\n\n\
+                 -h, --help       Show this help\n\
+                 -V, --version    Show the version"
+            );
+            return;
+        }
+        [command, rest @ ..] if command == "evidence-check" => {
+            std::process::exit(local_socket::evidence_check_cli(rest));
+        }
+        _ => {
+            eprintln!("eva-d: unexpected arguments. Run eva-d --help for usage.");
+            std::process::exit(2);
+        }
     }
     let loaded = match load_config_checked() {
         Ok(loaded) => loaded,
@@ -2174,6 +2193,13 @@ async fn main() {
         work_sessions: Some(work_sessions),
     };
     let bearer_enforced = state.api_bearer.is_some();
+    #[cfg(windows)]
+    if projects_api::windows_pipe::enabled(&cfg) {
+        let projects = projects_api::ProjectsState::new(cfg.clone(), state.db.clone(), true);
+        if let Err(e) = projects_api::windows_pipe::start(projects) {
+            eprintln!("Windows project channel unavailable ({e}). Projects inside home still work over HTTP.");
+        }
+    }
     if let Some(ul) = unix_listener {
         let local_app = build_local_router(state.clone());
         local_socket::remove_on_shutdown(sock_path.clone());
@@ -11710,5 +11736,8 @@ for raw in sys.stdin:
 
         assert!(parse_home_arg(&["--home".to_string()]).is_err());
         assert!(parse_home_arg(&["--home=".to_string()]).is_err());
+        assert!(parse_home_arg(&["--home".to_string(), "--help".to_string()]).is_err());
+        assert!(parse_home_arg(&["--home".to_string(), "-V".to_string()]).is_err());
+        assert!(parse_home_arg(&["--home=one".to_string(), "--home=two".to_string()]).is_err());
     }
 }

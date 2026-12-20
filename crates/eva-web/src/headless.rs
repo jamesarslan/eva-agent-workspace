@@ -64,6 +64,11 @@ impl BrowserLimiter {
         *guard += 1;
         BrowserPermit { limiter: self }
     }
+
+    fn test_slot(&self) -> (BrowserPermit<'_>, Instant) {
+        let permit = self.acquire();
+        (permit, Instant::now() + HEADLESS_TEST_TIMEOUT)
+    }
 }
 
 impl Drop for BrowserPermit<'_> {
@@ -288,7 +293,15 @@ pub struct HeadlessBrowserGuard {
 
 impl HeadlessBrowserGuard {
     pub fn spawn(program: &str, args: &[&str], profile_dir: PathBuf) -> io::Result<Self> {
-        let permit = global_browser_limiter().acquire();
+        Self::spawn_with_permit(program, args, profile_dir, global_browser_limiter().acquire())
+    }
+
+    fn spawn_with_permit(
+        program: &str,
+        args: &[&str],
+        profile_dir: PathBuf,
+        permit: BrowserPermit<'static>,
+    ) -> io::Result<Self> {
         std::fs::create_dir_all(&profile_dir)?;
         let child = Command::new(program)
             .args(args)
@@ -449,15 +462,28 @@ pub struct CdpSession {
 impl CdpSession {
     /// Launch headless Chromium with `--remote-debugging-port=0` and attach to its page target.
     pub fn launch(browser_bin: &str, deadline: Instant) -> Result<Self, String> {
-        Self::launch_profile(browser_bin, deadline, false)
+        Self::launch_profile(browser_bin, deadline, false, global_browser_limiter().acquire())
+    }
+
+    /// Share a single timeout across browser startup and the test's viewports.
+    /// Other tests holding the two browser slots have their own time budgets.
+    pub fn launch_for_test(browser_bin: &str) -> Result<(Self, Instant), String> {
+        let (permit, deadline) = global_browser_limiter().test_slot();
+        let session = Self::launch_profile(browser_bin, deadline, false, permit)?;
+        Ok((session, deadline))
     }
 
     /// Start a disposable browser with Chromium's sandbox intact for the local test tool.
     pub fn launch_isolated(browser_bin: &str, deadline: Instant) -> Result<Self, String> {
-        Self::launch_profile(browser_bin, deadline, true)
+        Self::launch_profile(browser_bin, deadline, true, global_browser_limiter().acquire())
     }
 
-    fn launch_profile(browser_bin: &str, deadline: Instant, isolated: bool) -> Result<Self, String> {
+    fn launch_profile(
+        browser_bin: &str,
+        deadline: Instant,
+        isolated: bool,
+        permit: BrowserPermit<'static>,
+    ) -> Result<Self, String> {
         let profile_dir = unique_browser_profile_dir(if isolated { "browser" } else { "cdp" });
         if isolated {
             // Never reopen an old profile after a crash or a reused process id.
@@ -479,7 +505,7 @@ impl CdpSession {
             args.push("--no-sandbox");
         }
         args.push("about:blank");
-        let mut guard = HeadlessBrowserGuard::spawn(browser_bin, &args, profile_dir)
+        let mut guard = HeadlessBrowserGuard::spawn_with_permit(browser_bin, &args, profile_dir, permit)
             .map_err(|err| format!("failed to spawn headless browser: {err}"))?;
 
         let port = wait_for_devtools_port(&mut guard, deadline)?;
@@ -1214,6 +1240,29 @@ mod tests {
             "max concurrent holders {} exceeded limit {limit}",
             max_seen.load(Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn queued_tests_get_their_browser_budget_when_the_slot_is_free() {
+        let limiter = BrowserLimiter::new(1);
+        let busy = limiter.acquire();
+        thread::scope(|scope| {
+            let (started, ready) = std::sync::mpsc::sync_channel(0);
+            let limiter = &limiter;
+            let queued = scope.spawn(move || {
+                started.send(()).unwrap();
+                let (_permit, deadline) = limiter.test_slot();
+                deadline
+            });
+            ready.recv().unwrap();
+            thread::sleep(Duration::from_millis(20));
+            let released = Instant::now();
+            drop(busy);
+            let deadline = queued.join().unwrap();
+            assert!(deadline >= released + HEADLESS_TEST_TIMEOUT);
+            assert!(deadline <= Instant::now() + HEADLESS_TEST_TIMEOUT);
+        });
+        assert_eq!(limiter.active(), 0);
     }
 
     #[test]

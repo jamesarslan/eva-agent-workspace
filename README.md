@@ -131,7 +131,9 @@ For the sample workspace alone, run `cargo run -p eva-web --locked --example pre
 
 ## Projects
 
-A project is a folder on Eva’s computer. Add it in **Work → Add project** or run `eva project add <folder>`. Chat also works without a project.
+A project is a folder on Eva’s computer. Choose **Work → Add project** or run `eva project add <folder>`. For [another drive on Windows](docs/projects.md#adding-a-folder-on-windows), right-click Eva in the tray and choose **Add project folder…**.
+
+Choose **Start** beside a project to change the model, preset or access before you send a task. Clear **Remember settings for Quick start** to try a model once. Chat also works without a project.
 
 ### Try a one-file fix
 

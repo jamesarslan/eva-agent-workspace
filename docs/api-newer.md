@@ -23,7 +23,7 @@ Response (`200 OK`):
 ```json
 {
   "service": "eva-d",
-  "version": "0.23.0",
+  "version": "0.23.1",
   "status": "ok",
   "features": [
     "chat_stream",
@@ -1020,7 +1020,9 @@ Response (`200 OK`):
 
 A project is a folder that chats belong to; see [Projects](projects.md). Present when `features` contains `projects`. Errors are `{"error": "<plain sentence>", "code": "<code>"}`.
 
-Over HTTP (the web interface and the phone app) a project folder must be inside the home folder of the account `eva-d` runs as. The same project routes on the local socket (`<data_dir>/run/eva.sock`, used by `eva project`) accept any folder. On both, a project can never be the home folder itself, the top of a disk, or Eva's data folder (or a folder inside it or containing it).
+Over HTTP (the web interface and the phone app) a project folder must be inside the home folder of the account `eva-d` runs as. This includes loopback HTTP. The local Unix socket and the owner-only Windows project pipe can register an existing folder outside home. A project can never be the home folder itself, the top of a disk, or Eva's data folder (or a folder inside it or containing it).
+
+On Windows, a local folder listing can include `windows_project_add: true`. This tells the UI to show instructions for the tray and local CLI. It grants no additional HTTP access. The named pipe rejects remote clients and is unavailable when `[server].local_socket` is false or the Cloudflare Access email allowlist is enabled.
 
 ### `GET /api/local/projects`
 

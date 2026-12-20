@@ -1,6 +1,6 @@
 [package]
 name = "eva-local"
-version = "0.23.0"
+version = "0.23.1"
 edition = "2021"
 license-file.workspace = true
 repository.workspace = true
@@ -24,6 +24,9 @@ eva-router = { path = "../eva-router" }
 eva-sessions = { path = "../eva-sessions" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+tokio = { version = "1", features = ["rt", "net", "io-util", "time"] }
 
 [dev-dependencies]
 eva-engines = { path = "../eva-engines" }

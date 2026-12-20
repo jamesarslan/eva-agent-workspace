@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use eva_web::headless::{
     find_headless_browser, wait_for_http_ready, CdpSession, DEFAULT_SERVER_READY_TIMEOUT,
-    DEFAULT_STATE_WAIT_TIMEOUT, HEADLESS_TEST_TIMEOUT,
+    DEFAULT_STATE_WAIT_TIMEOUT,
 };
 use eva_web::preview::{PreviewScenario, PreviewServer};
 use serde_json::Value;
@@ -21,8 +21,7 @@ fn parse_viewport(viewport: &str) -> (u32, u32) {
 }
 
 fn launch_cdp_session(browser_bin: &str) -> CdpSession {
-    let deadline = Instant::now() + HEADLESS_TEST_TIMEOUT;
-    CdpSession::launch(browser_bin, deadline).expect("launch headless CDP session")
+    CdpSession::launch_for_test(browser_bin).expect("launch headless CDP session").0
 }
 
 fn spawn_preview_ready(scenario: PreviewScenario) -> eva_web::preview::PreviewHandle {
