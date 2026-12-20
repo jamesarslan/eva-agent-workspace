@@ -102,6 +102,10 @@
 .library-dialog :is(.library-feedback, .actions):empty { display: none; }
 .library-changes ul { padding-inline-start: var(--space-7); margin: var(--space-3) 0 0; }
 .library-changes li + li { margin-top: var(--space-2); }
+.library-changes ul:has(.library-plugin-change) { list-style: none; padding: 0; }
+.library-plugin-change { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
+.library-plugin-change span { min-width: 0; overflow-wrap: anywhere; }
+.library-plugin-change button { flex: none; }
 .library-changes ul:has(.library-preset-change) { list-style: none; padding: 0; }
 .library-preset-change summary { cursor: pointer; padding-block: var(--space-3); }
 .library-role-list { color: var(--text-muted); padding-inline-start: var(--space-6); font-size: var(--text-md); }

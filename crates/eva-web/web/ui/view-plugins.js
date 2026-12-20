@@ -1383,6 +1383,7 @@ function buildPluginsSection({
   category, showCatalog, agents, availableAgents, selection, onSelectAccess, onShareChatTools, onApplySharing, onRetry,
   projectSharing, onProjectsChanged,
   plugins,
+  transferredPlugins,
   searchQuery,
   expandedPluginIds,
   pluginToolsByAccount = {},
@@ -1427,6 +1428,7 @@ function buildPluginsSection({
     id: "plugins-filter", attrs: { "aria-label": "Filter plugins" },
     on: { change: () => onSearchChange(searchQuery) },
   }, el("option", { value: "", text: "All plugins" }),
+    transferredPlugins ? el("option", { value: "transfer", text: "From transfer" }) : null,
     el("option", { value: "saved", text: examples ? "Saved examples" : "Connected" }),
     el("option", { value: "new", text: "Available" }),
     el("optgroup", { attrs: { label: "Categories" } }, categories.map(name =>
@@ -1445,6 +1447,7 @@ function buildPluginsSection({
       .filter(Boolean).join(" ").toLowerCase().includes(query);
   });
   const filtered = !scope ? results : results.filter(p => {
+    if (scope === "transfer") return transferredPlugins?.ids.includes(p.id);
     const saved = p.added || p.accounts?.length;
     return scope === "saved" ? saved : scope === "new" ? !saved : scope === "category:" + pluginCategory(p);
   });
@@ -2138,6 +2141,7 @@ export function renderPlugins(
     kitsData,
     activeTab = "plugins",
     desktopReview = false,
+    transferredPlugins = null,
     searchQuery = "",
     expandedPluginIds = null,
     expandedKitIds = null,
@@ -2207,7 +2211,8 @@ export function renderPlugins(
 ) {
   const previous = root.querySelector(".plugins-hub");
   const priorPage = previous?.dataset.pluginPanel;
-  let category = previous?.querySelector("#plugins-filter")?.value || previous?.dataset.category || "";
+  let category = previous?.querySelector("#plugins-filter")?.value ?? previous?.dataset.category ??
+    (transferredPlugins ? "transfer" : "");
   // A new connection leaves the Available filter. Reveal the saved account
   // only after it succeeds so failed installations keep their context.
   if (category === "new" && pluginFormSavingKey?.startsWith("add:") && pluginAccountNotice) category = "";
@@ -2326,6 +2331,7 @@ export function renderPlugins(
         selection: fromSetup || !pluginAccessSelection?.reviewNative ? pluginAccessSelection : null,
         projectSharing, onProjectsChanged, category, showCatalog: () => showPage("catalog"),
         plugins: desktopReview ? [...plugins, desktopEntry] : plugins,
+        transferredPlugins,
         searchQuery,
         expandedPluginIds,
         pluginToolsByAccount,
@@ -2403,7 +2409,11 @@ export function renderPlugins(
   }
   root.append(page);
 
-  if (focusedTab) nav.querySelector('[aria-selected="true"]')?.focus({ preventScroll: true });
+  if (transferredPlugins && category === "transfer" && !previous?.querySelector("#plugins-filter")) {
+    const row = [...page.querySelectorAll("[data-plugin-id]")].find(node => node.dataset.pluginId === transferredPlugins.selected);
+    row?.querySelector("summary")?.focus({ preventScroll: true });
+    row?.scrollIntoView({ block: "start" });
+  } else if (focusedTab) nav.querySelector('[aria-selected="true"]')?.focus({ preventScroll: true });
   else if (focused?.dataset.mcpKind) page.querySelector('[data-mcp-kind][aria-pressed="true"]')?.focus({ preventScroll: true });
   else if (focused?.matches(".plugin-tool-switch-input")) document.getElementById(focused.id)?.focus({ preventScroll: true });
   else if (focusedPlugin) {

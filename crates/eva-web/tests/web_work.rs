@@ -1784,8 +1784,17 @@ fn work_chat_routes_preserve_account_model_and_explicit_access() {
     expect(preset() === "lane:studio-router" && q('[data-trust="strict"]').checked &&
       !q("#work-launch-worktree").checked, "wrong account, permissions or checkout on handoff");
     q('[data-harness="omp"]').click();
+    const connection = () => q("#work-launch-connection")?.value;
+    expect(connection() === shared && preset() === "default" && !submit().disabled,
+      "switching from Native to OMP lost the shared Chat account");
+    q('[data-harness="codex"]').click();
+    expect(connection() === shared && submit().disabled, "unsupported agent fell back to its own account");
+    q('[data-harness="omp"]').click();
+    expect(connection() === shared && !submit().disabled && q("#work-launch-prompt").value === "Draft only",
+      "lost the pinned model or draft on return to OMP");
     q('[data-harness="eva"]').click();
-    expect(preset() === "lane:studio-router", "agent round trip lost the Chat model");
+    expect(preset() === "lane:studio-router" && !connection() && !submit().disabled,
+      "agent round trip lost the Chat model");
     shadow = true;
     submit().click();
     await waitForState(() => q("[data-launcher-error]")?.innerText.includes("Could not verify"), "model recheck");

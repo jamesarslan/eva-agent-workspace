@@ -1841,6 +1841,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   if (choice?.setup) choice = null;
   const initProf = options || choice?.sourceProfile || initProj?.last_profile;
   const reviewedProfile = choice?.fromChat ? choice.sourceProfile : null;
+  let reviewedNative = options?.reviewedNative || (reviewedProfile?.harness === "eva" ? reviewedProfile.preset : "");
 
   const defaults = (agent) => workDefault(state.presets, agent);
   const defaultHarness = () => defaults().harness;
@@ -1997,6 +1998,23 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   const harnessHint = el("span", { class: "hint", id: "work-harness-hint" });
   const agentGuide = el("div", { class: "work-agent-guide" });
   const accessGuide = el("div", { class: "work-agent-guide" });
+  // A Chat account is a provider preset in Native and an account ID in OMP.
+  // Carry the ID through unsupported agents too, so the picker blocks launch
+  // until the user picks a compatible agent or explicitly changes accounts.
+  function carryChatAccount(next) {
+    if (!reviewedProfile) return;
+    if (selectedHarness === "eva" && !connection && selectedPreset.startsWith("lane:") &&
+        (reviewingNativePreset() || nativeChatPresetAvailable(state.presets, selectedPreset))) {
+      reviewedNative = selectedPreset;
+      connection = nativeChatAccount(selectedPreset.slice("lane:".length));
+    } else if (next === "eva" && connection && !isSignIn(connection)) {
+      const native = routeFromChat("harness", connection, connectionReport);
+      if (native) {
+        reviewedNative = native.sourceProfile.preset;
+        connection = "";
+      }
+    }
+  }
   harnessGroup.setAttribute("aria-describedby", harnessHint.id);
   const harnessBtns = HARNESS_CHOICES.map((h) => {
     const short = h.id === "eva" ? "Eva" : h.id === "claude" ? "Claude" : h.label;
@@ -2014,6 +2032,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
           const current = connection && workConnectionInfo(connectionReport, selectedHarness, connection);
           const savedPin = profile?.harness === selectedHarness && profile.model_connection === connection;
           const inherited = connection === inheritedConnection && !current?.blocked && (!savedPin || current?.row?.shared === true);
+          carryChatAccount(h.id);
           selectedHarness = h.id;
           const preferred = defaults(selectedHarness);
           const saved = profile?.harness === selectedHarness;
@@ -2021,7 +2040,9 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
             connection = saved ? profile.model_connection || "" : preferred.model_connection;
             inheritedConnection = connection;
           }
-          loadPresetValue(reviewedProfile?.harness === selectedHarness ? reviewedProfile.preset
+          loadPresetValue(reviewedProfile && connection ? "default"
+            : selectedHarness === "eva" && reviewedNative ? reviewedNative
+            : reviewedProfile?.harness === selectedHarness ? reviewedProfile.preset
             : saved ? String(profile.preset || "") : connection ? "default" : preferred.preset);
           syncHarnessButtons();
           syncPresets();
@@ -2321,6 +2342,15 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   const optionsPanel = el("details", { class: "work-advanced" });
   const pluginPicker = workPluginPicker();
   dialog.addEventListener("close", pluginPicker.dispose, { once: true });
+  if (choice?.fromChat) {
+    // Closing a review with Escape, the backdrop or the close button should
+    // return to the same draft. A successful launch or navigation owns its route.
+    dialog.addEventListener("close", () => {
+      if (!submitting && state.openDialog === dialog && window.location.hash === "#/work?launch=review") {
+        navigateTo("#/");
+      }
+    }, { once: true });
+  }
 
   async function refreshConnections() {
     if (refreshing) return;
@@ -2343,7 +2373,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   }
 
   function reviewingNativePreset() {
-    return selectedHarness === "eva" && reviewedProfile?.harness === "eva" && selectedPreset === reviewedProfile.preset;
+    return selectedHarness === "eva" && Boolean(reviewedNative) && selectedPreset === reviewedNative;
   }
 
   function presetUnavailable() {
@@ -2364,7 +2394,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       prompt: promptInput.value, choice,
       options: {
         harness: selectedHarness, preset: effectiveWorkPreset(), omp_primary: sessionPrimary(), model_connection: connection,
-        trust_mode: once?.previous ?? selectedTrust, advisor, worktree, rememberLaunch,
+        trust_mode: once?.previous ?? selectedTrust, advisor, worktree, rememberLaunch, reviewedNative,
       },
     };
   }

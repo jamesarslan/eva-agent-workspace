@@ -621,6 +621,7 @@ const state = {
   kitsData: null,
   pluginsTab: "plugins",
   pluginsSearch: "",
+  transferredPlugins: null,
   pluginAccessSelection: null,
   expandedPluginIds: new Set(),
   expandedKitIds: new Set(),
@@ -3416,6 +3417,14 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       fromSetup: params.from === "setup",
       back: state.modelsReturn,
       onUseModel: useModelInChat,
+      onPluginSetup: (ids, selected) => {
+        state.pluginsTab = "plugins";
+        state.pluginsSearch = "";
+        state.pluginAccessSelection = null;
+        state.transferredPlugins = { ids, selected };
+        state.expandedPluginIds.add(selected);
+        window.location.hash = "#/plugins";
+      },
       onLibraryChange: (models) => { state.models = models; },
       loading: state.modelsLoading,
       error: state.modelsError,
@@ -3499,6 +3508,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       kitsData: state.kitsData,
       activeTab: state.pluginsTab,
       searchQuery: state.pluginsSearch,
+      transferredPlugins: state.transferredPlugins,
       pluginAccessSelection: state.pluginAccessSelection,
       availableAgents: state.harnessData?.available_agents || [],
       onSelectAccess: (selection) => {
@@ -10353,6 +10363,7 @@ function handleRouteChange({ moveFocus = true } = {}) {
   state.chatAccountsRequest = null;
   state.chatAccounts = null;
   if (state.route.name !== "plugins" || state.route.params.tab === "kits") {
+    state.transferredPlugins = null;
     // Keep ordinary unsaved edits, never a secret from a form the user left.
     for (const draft of Object.values(state.pluginFormDrafts)) draft.secrets = {};
   }
@@ -10930,6 +10941,7 @@ function performSignOut({ expired = false } = {}) {
   state.pluginsData = null;
   state.kitsData = null;
   state.pluginsSearch = "";
+  state.transferredPlugins = null;
   state.pluginAccessSelection = null;
   state.expandedPluginIds.clear();
   state.expandedKitIds.clear();

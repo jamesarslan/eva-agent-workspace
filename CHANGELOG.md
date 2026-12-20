@@ -31,6 +31,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixes
 
 - OMP and Pi keep progress updates separate from the answer after a tool call.
+- When reviewing a Chat draft in Work, switching between Eva Native and OMP keeps the shared account. Closing the review returns to the original draft.
+- **Transfer setup** opens the connection form for missing plugins. The **From transfer** filter keeps the other apps together.
 - Retry a failed plugin installation immediately, even while another process is starting.
 - The desktop layout uses the window width and remembers the width of the Chat sidebar. The model picker searches large catalogs without creating every result row up front.
 - Chat batches streaming updates and keeps your place when you scroll up. Select **Latest** to follow the reply again.

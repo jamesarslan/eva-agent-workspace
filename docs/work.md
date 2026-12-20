@@ -10,7 +10,9 @@ Eva has three spaces. They do different jobs.
 - **Work** (`#/work`, `eva work`) is a coding tool that keeps running in a project folder. You talk to it, it reads and changes files and runs commands, and it asks you when it needs you. One project can have several sessions.
 - **Build** (`#/factories`) runs repeatable factory runs: a task goes through fixed steps, and checks prove the result before anything is kept.
 
-When you bring a draft from Chat, Work keeps the project fixed. Check the agent, model and account before you start. For Eva Native, a shared Chat account appears as a model preset. If that model becomes unavailable, choose a replacement or refresh the form. **Back to Chat** returns to the original draft and discards edits made in the Work form.
+When you bring a draft from Chat, Work keeps the project fixed. Switching between Eva Native and OMP keeps the same shared account. Eva Native shows it as a model preset and OMP shows it under **Account**. If the agent cannot use it, choose a compatible agent or another account.
+
+Check the model and access before starting. **Back to Chat**, Escape and the close button return to your original draft and discard edits made in Work.
 
 Work starts the review at **Ask for everything**. If your server lacks that option, choose access explicitly. Chat history, tool selections and approvals stay in Chat. Check the agent’s own limits below before starting.
 

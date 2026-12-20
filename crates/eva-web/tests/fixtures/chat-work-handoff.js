@@ -112,6 +112,17 @@ q('dialog[open] a[href="#/"]').click();
 await back(text);
 expect(!creates.length && q(".chat-plugins-pill").innerText.includes("1"), "cancel started a session or changed Chat");
 
+await review();
+q('[data-harness="eva"]').click();
+expect(q("#work-launch-preset")?.value === "lane:" + account.replace(/^shared:/, "") &&
+  !q("#work-launch-connection")?.value && q(start), "Native lost the API account from OMP Chat");
+q('[data-harness="omp"]').click();
+expect(q("#work-launch-connection")?.value === account && q(start), "returning to OMP changed the account");
+edit(task, "Discard this change");
+q('dialog[open] [aria-label="Close"]').click();
+await back(text);
+expect(!creates.length && !writes.length, "closing the review submitted work or changed permissions");
+
 for (const prompt of ["A different Work task", text]) {
   await review();
   edit(task, prompt);

@@ -24,6 +24,8 @@ If someone changes defaults while the form or sign-in is open, Eva saves the new
 
 In **Models → Transfer setup**, export a file, then open it in Eva on the other computer. Review the proposed additions, conflicts and accounts that need attention before applying the changes. Check the names and model IDs before sharing this file.
 
+Choose **Set up** next to a missing app to open its connection form. If the file also adds presets, apply those first. The **From transfer** filter keeps the other apps together in Plugins. Sign in and choose permissions on this computer.
+
 ```sh
 eva preset export setup.json
 eva preset import setup.json

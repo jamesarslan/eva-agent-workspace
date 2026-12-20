@@ -1,5 +1,5 @@
 // Browse OMP's actual selectors. Names are for display only, including for presets.
-import { currentSessionRevision, request, saveOmpWorkPreset } from "./api.js";
+import { currentSessionRevision, fetchLocalPlugins, request, saveOmpWorkPreset } from "./api.js";
 import { el } from "./dom.js";
 import { icon } from "./components.js";
 
@@ -82,7 +82,34 @@ function changeRow(text) {
       el("div", { class: "library-role-list" }, assignments.map(line => el("div", { text: line })))));
 }
 
-function review(ui, data, onSaved, preset = false) {
+// A package names services, never their installers or credentials. Only the
+// local catalog can supply a setup action. Keep the review usable while it loads.
+function showPluginSetup(ui, section, services, onSetup, canLeave) {
+  if (!section || !onSetup || !Array.isArray(services) || !services.length) return;
+  const rows = new Map([...section.querySelectorAll("li")].map(row => [row.textContent, row]));
+  const missing = new Set(services.filter(id => rows.has("Plugin · " + id)));
+  if (!missing.size) return;
+  fetchLocalPlugins().then(report => {
+    if (!ui.live() || !section.isConnected || !Array.isArray(report?.plugins)) return;
+    const plugins = report.plugins.filter(p => missing.has(p.id) && !p.added && !p.accounts?.length);
+    const ids = plugins.map(p => p.id);
+    for (const plugin of plugins) {
+      const row = rows.get("Plugin · " + plugin.id);
+      const label = plugin.label || plugin.id;
+      const setup = button("Set up", () => {
+        if (!ui.live() || !canLeave()) return;
+        ui.close();
+        onSetup(ids, plugin.id);
+      });
+      setup.setAttribute("aria-label", "Set up " + label);
+      setup.hidden = !canLeave();
+      row.classList.add("library-plugin-change");
+      row.replaceChildren(el("span", { text: label }), setup);
+    }
+  }).catch(() => { /* The original review still lists each missing service. */ });
+}
+
+function review(ui, data, onSaved, preset = false, onPluginSetup) {
   const post = (apply, review) => request(packagePath, {
     method: "POST", redirect: "error", body: { package: data, apply, review },
   });
@@ -103,7 +130,9 @@ function review(ui, data, onSaved, preset = false) {
     ui.body.replaceChildren(...[
       list("Add", plan.add), list("Keep unchanged", plan.keep), reconnect,
     ].filter(Boolean));
-    ui.status.textContent = plan.add.length ? "" : "No changes to apply.";
+    let canLeave = !plan.add.length;
+    showPluginSetup(ui, reconnect, data.plugins, onPluginSetup, () => canLeave);
+    ui.status.textContent = plan.add.length || reconnect ? "" : "No changes to apply.";
     ui.actions.replaceChildren(back);
     if (!plan.add.length) return;
     ui.actions.append(button(preset ? "Save preset" : "Apply changes", () => ui.run(async () => {
@@ -113,13 +142,15 @@ function review(ui, data, onSaved, preset = false) {
       ui.actions.replaceChildren();
       ui.status.textContent = preset ? "Preset saved." : "Setup imported.";
       ui.body.replaceChildren(...[list("Added", result.add), reconnect].filter(Boolean));
+      canLeave = true;
+      for (const action of reconnect?.querySelectorAll(".library-plugin-change button") || []) action.hidden = false;
       onSaved(true);
       if (preset) ui.close();
     }), "primary"));
   });
 }
 
-export function transferSetup(onSaved) {
+export function transferSetup(onSaved, onPluginSetup) {
   const ui = modal("Transfer setup");
   const input = el("input", { type: "file", accept: "application/json,.json", hidden: true });
   input.addEventListener("change", async () => {
@@ -130,7 +161,7 @@ export function transferSetup(onSaved) {
       if (file.size > 2 * 1024 * 1024) throw new Error();
       const data = JSON.parse(await file.text());
       if (data?.format !== "eva-setup-v1") throw new Error();
-      if (ui.live()) await review(ui, data, onSaved);
+      if (ui.live()) await review(ui, data, onSaved, false, onPluginSetup);
     } catch {
       ui.status.textContent = "Choose an Eva setup JSON file up to 2 MB.";
     }

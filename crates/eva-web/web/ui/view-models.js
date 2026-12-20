@@ -1402,6 +1402,7 @@ export function renderModels(
     back = null,
     onUseModel,
     onLibraryChange,
+    onPluginSetup,
     onOpenModelOrder,
     onRetry,
   },
@@ -1509,7 +1510,7 @@ export function renderModels(
           fromSetup ? el("a", { class: "btn sm", href: "#/first-steps", text: "Back to setup" })
             : back ? el("a", { class: "btn sm", id: "models-back", href: back.href, text: back.text }) : null,
           !local ? el("button", { class: "btn", type: "button", text: "Transfer setup", id: "models-transfer",
-            on: { click: () => transferSetup(async () => { await refreshConnectionAccounts(); refreshHub(true); }) } }) : null,
+        on: { click: () => transferSetup(async () => { await refreshConnectionAccounts(); refreshHub(true); }, onPluginSetup) } }) : null,
           local ? el("button", { type: "button", class: "btn primary", id: "local-add",
             on: { click: () => localView?.add() } }, icon("plus"), "Add local model") : routing ? addProvider : null),
       ),

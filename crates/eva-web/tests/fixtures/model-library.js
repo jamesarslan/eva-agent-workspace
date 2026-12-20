@@ -13,14 +13,21 @@
     .find(b => b.textContent === label);
   const prior = window.fetch;
   const posts = [];
+  let pluginWrites = 0;
   let work = "";
   const json = data => new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json" } });
   window.fetch = async (path, opts = {}) => {
     // OMP can be configured while the first-run Native setup is still empty.
     if (path === "/api/local/lanes") return json({ lanes: [] });
+    if (String(path).startsWith("/api/local/plugins") && (opts.method || "GET") !== "GET") pluginWrites++;
     if (path === "/api/local/setup-package") {
       const body = JSON.parse(opts.body);
       posts.push(body);
+      if (body.package.plugins) return json({
+        add: body.package.omp_presets ? ["OMP config.yml · Evening · default = vendor/large"] : [],
+        keep: [], reconnect: ["Plugin · gmail", "Plugin · calendar", "Plugin · missing-app"],
+        applied: body.apply, review: "transfer",
+      });
       return json({ add: ["OMP config.yml · Evening · default = vendor/large, task = vendor/fast · high"],
         keep: [], reconnect: ["Connect account"], applied: body.apply, review: "preview" });
     }
@@ -93,5 +100,39 @@
   expect(q("#chat-omp-thinking")?.value === "xhigh", "lost thinking level");
   expect(q("#chat-composer-engine")?.value === "omp", "wrong agent");
   expect(!q("#chat-model-connection")?.value, "pinned connection overrode the selected OMP model");
+  location.hash = "#/models";
+  await wait(() => q("#models-transfer"), "transfer action");
+  const review = async presets => {
+    q("#models-transfer").click();
+    const data = { format: "eva-setup-v1", plugins: ["gmail", "calendar", "missing-app"], omp_presets: presets };
+    const file = new File([JSON.stringify(data)], "example.json", { type: "application/json" });
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    const input = q("dialog[open] input[type=file]");
+    input.files = transfer.files;
+    input.dispatchEvent(new Event("change"));
+    const dialog = input.closest("dialog");
+    await wait(() => dialog.open && dialog.querySelector('.library-plugin-change [aria-label="Set up Gmail"]'), "missing catalog actions");
+    const labels = [...dialog.querySelectorAll(".library-plugin-change button")].map(b => b.getAttribute("aria-label"));
+    expect(labels.sort().join(",") === "Set up Calendar,Set up Gmail" &&
+      dialog.innerText.includes("missing-app"), "wrong setup actions " + labels.join(","));
+  };
+  await review([{ name: "Evening", model_roles: { default: "vendor/large" } }]);
+  expect(q(".library-plugin-change button").hidden && action("Apply changes"), "setup would discard pending changes");
+  action("Apply changes").click();
+  await wait(() => q(".library-plugin-change button:not([hidden])"), "setup hidden after apply");
+  const firstReview = q("dialog[open]");
+  action("Close").click();
+  await wait(() => !firstReview.isConnected, "old transfer dialog retained");
+  await review();
+  expect(!action("Apply changes") && !q(".library-plugin-change button").hidden, "service list needs no writes");
+  q('.library-plugin-change [aria-label="Set up Gmail"]').click();
+  await wait(() => q('[data-plugin-id="gmail"][open]'), "Gmail not open");
+  expect(q("#plugins-filter")?.value === "transfer" &&
+    document.querySelectorAll("#plugin-catalog [data-plugin-id]").length === 2, "wrong plugin filter");
+  expect(!posts.at(-1).apply && !pluginWrites, "preview connected a service or applied an import");
+  q("#plugins-filter").value = "";
+  q("#plugins-filter").dispatchEvent(new Event("change"));
+  await wait(() => q('#plugin-catalog [data-plugin-id="github"]'), "could not return to all plugins");
   return "ok";
 })()
