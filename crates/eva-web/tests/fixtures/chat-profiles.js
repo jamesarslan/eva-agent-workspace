@@ -52,7 +52,7 @@
     billing: agent === "claude" ? "Claude account" : "ChatGPT account",
   });
   const primary = profile(1, "codex", "Everyday");
-  const other = profile(2, "codex", "Workshop");
+  const other = profile(2, "codex", "Workshop subscription");
   const writer = profile(3, "claude", "Writing");
   const freehand = profile(4, "freehand", "Drafts");
   const signed = [primary, other, writer, freehand];
@@ -213,7 +213,12 @@
     choose(account(), other.id);
     check(account().value === other.id && input().value === draft && engine().value === "codex", "same-agent switch");
     check($(".chat-plugins-pill").textContent === "Plugins off", "same-agent switch inherited tool consent");
-    check(labelled("Codex CLI · Everyday") && !labelled("Codex CLI · Workshop"), "draft rewrote history");
+    check(labelled("Codex CLI · Everyday") && !labelled("Codex CLI · " + other.label), "draft rewrote history");
+    if (innerWidth >= 1280) {
+      const label = account().closest(".custom-select").querySelector(".custom-select-label");
+      check(label.textContent === other.label && label.scrollWidth <= label.clientWidth + 1,
+        "desktop account name is clipped");
+    }
     send().click();
     await wait(dialog, "same-agent handoff review");
     check($("#chat-handoff-title").textContent === "Switch accounts?" &&
@@ -228,7 +233,7 @@
     await wait(() => transcript().includes("Reply 1") && send(), "first reviewed reply");
     assertPost(main, "codex", other.id, true, 12, draft);
     check(posts[0].body.route.plugins?.accounts?.length === 0, "a different account received a tool selection");
-    check(labelled("Codex CLI · Everyday") && labelled("Codex CLI · Workshop"), "reply lost provenance");
+    check(labelled("Codex CLI · Everyday") && labelled("Codex CLI · " + other.label), "reply lost provenance");
     check(posts.length === 1 && !creates && !input().value, "extra send after approval");
     const another = "Include the tests.";
     type(another);
