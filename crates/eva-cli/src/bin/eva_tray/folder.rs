@@ -107,6 +107,11 @@ fn picker_keeps_spaces_and_unicode_in_windows_folder_paths() {
             folder_path(item)
         }
     });
+    // The Shell expands 8.3 aliases in the parent (e.g. a CI runner's TEMP).
+    // Compare the exact Unicode leaf and resolve both paths while they exist.
+    let expected = path.canonicalize();
+    let actual = selected.as_ref().map(|p| p.canonicalize());
     std::fs::remove_dir(&path).unwrap();
-    assert_eq!(selected.unwrap(), path);
+    assert_eq!(selected.as_ref().unwrap().file_name(), path.file_name());
+    assert_eq!(actual.unwrap().unwrap(), expected.unwrap());
 }
