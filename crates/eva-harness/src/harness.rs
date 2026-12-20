@@ -3060,6 +3060,7 @@ fn format_listed_tools_within_budget(tools: &[&dyn Tool], max_tokens: usize) -> 
 fn retry_message(err: &HarnessError, attempt: usize) -> String {
     let reason = match err {
         HarnessError::ModelHttp { status: 429, .. } => "The provider is rate limiting requests",
+        HarnessError::ModelHttp { status: 502, .. } => "The connection to the model failed",
         HarnessError::ModelHttp { status: 504, .. } => "The provider timed out",
         HarnessError::ModelHttp { .. } => "The model service is temporarily unavailable",
         HarnessError::ModelTransient { message } if message.to_ascii_lowercase().contains("timed out")
@@ -3075,6 +3076,7 @@ fn retry_status_is_specific_and_never_renders_the_provider_payload() {
     let http = |status| HarnessError::ModelHttp { status, body: sample.into() };
     for (error, description) in [
         (http(429), "rate limiting"),
+        (http(502), "connection"),
         (http(503), "temporarily unavailable"),
         (http(504), "timed out"),
         (HarnessError::ModelTransient { message: format!("timeout at {sample}") }, "timed out"),

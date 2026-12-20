@@ -165,7 +165,13 @@ pub(crate) async fn prepare(
         (choice, engine)
     };
     crate::work_sessions_api::check_owner(&st.cfg, headers)?;
-    resolve(st, choice, engine, implicit).await
+    let route = resolve(st, choice, engine, implicit).await?;
+    if engine == ChatEngine::Harness {
+        if let Some(bridge) = route.as_ref().and_then(|r| r.api.as_ref()) {
+            bridge.pin_native_chat().map_err(|_| invalid())?;
+        }
+    }
+    Ok(route)
 }
 
 /// Already authenticated via the desktop-paired messaging connection. No account

@@ -10,6 +10,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 This patch builds on the [new model picker, editable Work sessions and local model setup in 0.23.0](CHANGELOG.md#0230---2026-12-20).
 
+- Eva Native Chat retries brief outages on the selected account up to twice before a reply starts. It respects provider wait requests and leaves failed prompts ready for review with a short explanation. Stop checks the saved result right away.
+- The OpenAI-compatible client now rejects interrupted streams and incomplete tool calls, including errors inside an HTTP 200 response.
+- On Windows, Eva retries temporary profile cleanup while OMP releases its native library. Work history stays in the session folder.
 - On Windows, right-click Eva in the tray and choose **Add project folder…** to select a folder on another drive. The local `eva project add` command now supports the same folders. Browser and phone access stays inside the home folder. See [Windows projects](docs/projects.md#adding-a-folder-on-windows).
 - `eva-d --help` shows how to use the service and exits. A mistyped command now reports an error before opening settings, creating a database or listening on a port.
 - The service and Windows tray reject a missing or repeated `--home` path. For a folder named `-demo`, use `--home=./-demo`.
