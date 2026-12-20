@@ -58,6 +58,7 @@
     check(links.length === 2 && links[0].href === info.omp.url && links[1].href === info.pi.url, "incorrect release");
     check(links.every(a => a.target === "_blank" && a.rel.includes("noreferrer")), "release navigation");
     check(win.textContent.includes("%USERPROFILE%") && win.textContent.includes("standalone pi.exe") &&
+      win.textContent.includes("official Pi installer with Node.js") &&
       win.textContent.includes("Windows x64") && win.textContent.includes("Git Bash"), "Windows prerequisites");
     check(win.scrollWidth <= win.clientWidth + 1 && win.getBoundingClientRect().right <= innerWidth + 1, "overflow");
     if (innerWidth <= 390) {

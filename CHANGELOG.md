@@ -23,12 +23,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Tools and access
 
+- Windows recognizes the [official Pi installation](https://pi.dev/) with Node.js as well as standalone `pi.exe`. Pi Chat uses a private folder, a saved model and only the tools shared with Pi.
 - Eva Native can edit a selected local project in **Build** or **Autonomous**. Review changes and commands in Chat. Use **Workers** for up to four read-only assignments and **Think deeply** for a more careful review.
 - Choose tools from the prompt, inspect installed skills and MCP servers and save a tool list per folder. In Work, use a ready OMP preset or a shared account. The selected tools stay tied to that model for the session.
 - `--yolo` selects Turbo for a project on a computer that already allows Turbo. Vendor permission checks still apply.
 
 ### Fixes
 
+- OMP and Pi keep progress updates separate from the answer after a tool call.
 - Retry a failed plugin installation immediately, even while another process is starting.
 - The desktop layout uses the window width and remembers the width of the Chat sidebar. The model picker searches large catalogs without creating every result row up front.
 - Chat batches streaming updates and keeps your place when you scroll up. Select **Latest** to follow the reply again.

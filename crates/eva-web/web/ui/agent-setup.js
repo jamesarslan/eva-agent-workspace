@@ -39,7 +39,9 @@ function guide(id, info, found) {
     details.append(hint("Eva uses WB_" + id.toUpperCase() + "_BIN. Check that full path and restart Eva if you change it."));
   }
   if (found?.available && shared === false && windows) {
-    details.append(hint("Shared models need a standalone " + id + ".exe file. A command shortcut alone is insufficient."));
+    details.append(hint(id === "pi"
+      ? "Use the official Pi installer with Node.js or a standalone pi.exe. Other command shortcuts cannot use shared models."
+      : "Shared models need a standalone omp.exe. A command shortcut alone is insufficient."));
   }
   if (!url) {
     details.append(hint(info ? "No pinned download for this platform. Use the agent’s official installation guide." :

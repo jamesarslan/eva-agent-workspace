@@ -1864,6 +1864,9 @@ fn work_chat_review_pins_the_folder_and_rejects_missing_destinations() {
         !project.parentElement.querySelector(".custom-select-trigger").disabled ||
         !note.innerText.includes("From Pi Chat") || !note.innerText.includes("Work will use OMP") ||
         !note.innerText.includes("Chat tools stay in Chat")) issues.push("missing pinned handoff context");
+    if (!q("[data-launcher-submit]").disabled) issues.push("account review briefly allowed an unchecked launch");
+    await waitForState(() => q('[data-launcher-submit][aria-busy="false"]'), "account verification");
+    if (!task.isConnected || task.value !== text) issues.push("account review replaced the draft");
     if (!q("[data-launcher-submit]").disabled || q("#work-launch-connection")?.value !== "deleted-connection") {
       issues.push("an unavailable account must remain visible and block Start");
     }
@@ -1926,7 +1929,9 @@ fn work_zero_horizontal_overflow_across_viewports_and_themes() {
       checkOverflow("phone preview");
       button?.click();
       if (!preview?.hidden || button?.getAttribute("aria-pressed") !== "false") issues.push("phone preview did not close");
-      const rect = document.querySelector('[data-work-start="p_api"]')?.getBoundingClientRect();
+      const quick = await waitForState(() => document.querySelector('[data-work-start="p_api"]'),
+        "quick start after loading the saved profile");
+      const rect = quick?.getBoundingClientRect();
       if (!rect || rect.height < 43) issues.push("mobile touch target too small: " + (rect ? rect.height : 0));
     }
 
@@ -1937,6 +1942,12 @@ fn work_zero_horizontal_overflow_across_viewports_and_themes() {
     const task = document.querySelector("#work-launch-prompt");
     if (!task || task.clientHeight < 100 || launchBody.scrollWidth > launchBody.clientWidth + 1) {
       issues.push("launcher needs room to edit without sideways scrolling");
+    }
+    await waitForState(() => document.querySelector('dialog[open] [data-launcher-submit][aria-busy="false"]'),
+      "launcher finished checking models and access");
+    checkOverflow("launcher with models and access");
+    if (!task?.isConnected || launchBody.scrollWidth > launchBody.clientWidth + 1) {
+      issues.push("loaded model controls replaced the editor or overflowed");
     }
     if (document.querySelector(".work-access")?.open || document.querySelector(".work-advanced")?.open) {
       issues.push("extra session settings should start collapsed");

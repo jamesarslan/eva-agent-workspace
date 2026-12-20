@@ -96,6 +96,8 @@
     await goBack("#work-launch-preset-uses a", "#/work/p/" + project.id, "#work-launch-prompt");
     check($("#work-launch-project").value === project.id && $("#work-launch-prompt").value === text &&
       $(submit).disabled, "lost Work draft");
+    await wait(() => $(submit)?.getAttribute("aria-busy") === "false", "restoring Work access");
+    check($("#work-launch-prompt").value === text && $(submit).disabled, "draft changed after access loaded");
     for (const agent of ["omp", "claude", "codex", "freehand"]) {
       $('[data-harness="' + agent + '"]').click();
       check($(submit).disabled && !$("#work-launch-connection") && $("#work-launch-preset-uses").textContent.includes("not installed") &&

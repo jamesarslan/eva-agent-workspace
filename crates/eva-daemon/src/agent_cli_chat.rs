@@ -340,6 +340,7 @@ pub struct CliStreamParser {
     active_tools: HashMap<String, (String, String, Instant)>,
     streamed_item_ids: BTreeSet<String>,
     agy_text_step: Option<i64>,
+    omp_message_offset: usize,
 }
 
 /// Snapshot returned by [`CliStreamParser::parse_stream`] for testing and inspection.
@@ -377,6 +378,7 @@ impl CliStreamParser {
             active_tools: HashMap::new(),
             streamed_item_ids: BTreeSet::new(),
             agy_text_step: None,
+            omp_message_offset: 0,
         }
     }
 
@@ -598,16 +600,33 @@ impl CliStreamParser {
         }
     }
 
+    // OMP and Pi stream multiple assistant messages per turn. Keep token boundaries
+    // invisible, but separate progress before a tool call from the answer after it.
+    fn emit_omp_delta(&mut self, chunk: &str, on_delta: DeltaSink<'_>) {
+        if !chunk.is_empty()
+            && self.omp_message_offset == self.answer.len()
+            && !self.answer.is_empty()
+            && !self.answer.ends_with('\n')
+            && !chunk.starts_with('\n')
+        {
+            self.emit_delta("\n\n", on_delta);
+        }
+        self.emit_delta(chunk, on_delta);
+    }
+
     fn feed_omp(&mut self, v: &Value, progress: Progress, on_delta: DeltaSink<'_>) {
         let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
+            "message_start" if v["message"]["role"] == "assistant" => {
+                self.omp_message_offset = self.answer.len();
+            }
             "message_update" => {
                 if let Some(ev) = v.get("assistantMessageEvent") {
                     let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
                     match ev_type {
                         "text_delta" => {
                             if let Some(d) = ev.get("delta").and_then(Value::as_str) {
-                                self.emit_delta(d, on_delta);
+                                self.emit_omp_delta(d, on_delta);
                             }
                         }
                         "thinking_delta" => self.emit_thinking(progress),
@@ -621,11 +640,12 @@ impl CliStreamParser {
                     .or_else(|| v.get("text"))
                     .and_then(Value::as_str)
                 {
-                    self.emit_delta(d, on_delta);
+                    self.emit_omp_delta(d, on_delta);
                 }
             }
             "thinking" | "thinking_delta" => self.emit_thinking(progress),
             "tool_execution_start" | "tool_start" => {
+                self.omp_message_offset = self.answer.len();
                 let name = v
                     .get("toolName")
                     .or_else(|| v.get("name"))
@@ -675,14 +695,18 @@ impl CliStreamParser {
             }
             "message_end" => {
                 if let Some(msg) = v.get("message") {
-                    self.inspect_omp_message(msg, on_delta);
+                    let needs_text = self.omp_message_offset == self.answer.len();
+                    self.inspect_omp_message(msg, needs_text, on_delta);
+                    self.omp_message_offset = self.answer.len();
                 }
             }
             "agent_end" => {
                 self.saw_terminal_event = true;
                 if let Some(arr) = v.get("messages").and_then(Value::as_array) {
+                    // This is a replay of the entire turn, including completed tool calls.
+                    let needs_text = self.answer.trim().is_empty();
                     for msg in arr {
-                        self.inspect_omp_message(msg, on_delta);
+                        self.inspect_omp_message(msg, needs_text, on_delta);
                     }
                 }
             }
@@ -701,7 +725,7 @@ impl CliStreamParser {
         }
     }
 
-    fn inspect_omp_message(&mut self, msg: &Value, on_delta: DeltaSink<'_>) {
+    fn inspect_omp_message(&mut self, msg: &Value, needs_text: bool, on_delta: DeltaSink<'_>) {
         if msg.get("role").and_then(Value::as_str) != Some("assistant") {
             return;
         }
@@ -749,10 +773,8 @@ impl CliStreamParser {
             });
             return;
         }
-        if !self.streamed_any_delta && !msg_text.trim().is_empty() {
-            if self.answer.trim().is_empty() {
-                self.emit_block_text(&msg_text, on_delta);
-            }
+        if needs_text {
+            self.emit_block_text(&msg_text, on_delta);
         }
     }
 
@@ -1436,7 +1458,11 @@ fn invoke_cli_once(
     }
     apply_codex_cwd_flags(engine, ws_path, &mut argv);
     let bridge = db.chat_bridge();
-    let mut cmd = Command::new(bin);
+    let mut cmd = if engine == CliAgentKind::Pi {
+        crate::model_connections::pi::command(bin)?
+    } else {
+        Command::new(bin)
+    };
     crate::hide_console_window(&mut cmd);
     cmd.current_dir(ws_path);
     if let Some(selected) = selected {
@@ -2130,6 +2156,28 @@ mod tests {
             assert!(request.contains("no built-in file or shell tools"));
             assert!(request.contains("opening Work"));
             assert_eq!(request.contains("Plan only"), mode == "plan");
+        }
+    }
+
+    #[test]
+    fn pi_and_omp_separate_messages_without_splitting_tokens_or_replaying_text() {
+        let ndjson = r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Check"}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"ing."}}
+{"type":"message_end","message":{"role":"assistant","content":"Checking."}}
+{"type":"tool_execution_start","toolCallId":"a","toolName":"read"}
+{"type":"tool_execution_end","toolCallId":"a","toolName":"read"}
+{"type":"message_start","message":{"role":"assistant"}}
+{"type":"text_delta","delta":""}
+{"type":"text_delta","delta":"Rea"}
+{"type":"text_delta","delta":"dy."}
+{"type":"message_end","message":{"role":"assistant","content":"Ready."}}
+{"type":"message_end","message":{"role":"assistant","content":"Done."}}
+{"type":"agent_end","messages":[{"role":"assistant","content":"Checking."},{"role":"assistant","content":"Ready."},{"role":"assistant","content":"Done."}]}"#;
+        for engine in [CliAgentKind::Pi, CliAgentKind::Omp] {
+            let parsed = CliStreamParser::parse_stream(engine, ndjson);
+            assert_eq!(parsed.answer, "Checking.\n\nReady.\n\nDone.");
+            assert_eq!(parsed.deltas.concat(), parsed.answer);
+            assert!(parsed.saw_terminal_event);
         }
     }
 
