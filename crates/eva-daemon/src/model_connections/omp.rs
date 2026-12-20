@@ -8,6 +8,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(windows)]
+mod cleanup;
+
 const PROVIDER: &str = "eva-connection";
 #[cfg(test)]
 use super::MODEL;
@@ -107,6 +110,9 @@ pub(crate) struct RunHome(pub(super) PathBuf);
 
 impl Drop for RunHome {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        cleanup::remove_run(&self.0);
+        #[cfg(not(windows))]
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -502,7 +508,7 @@ mod tests {
         json!({"provider":PROVIDER,"id":MODEL,"api":"openai-completions","baseUrl":base})
     }
 
-    fn fixture_dir() -> RunHome {
+    pub(super) fn fixture_dir() -> RunHome {
         let dir = std::env::temp_dir().join(format!("omp fixture {}", uuid::Uuid::new_v4()));
         private_dir(&dir).unwrap();
         RunHome(dir)
