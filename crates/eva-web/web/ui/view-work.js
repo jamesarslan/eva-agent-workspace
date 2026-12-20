@@ -1845,7 +1845,9 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   const defaults = (agent) => workDefault(state.presets, agent);
   const defaultHarness = () => defaults().harness;
   let selectedHarness = String(options?.harness || choice?.harness || initProf?.harness || setupAgent || defaultHarness()).toLowerCase();
-  let modelTouched = Boolean(options || choice || setupAgent);
+  // Setup pins an agent, but its default account may still be loading.
+  // An explicit choice in this dialog always wins over a late response.
+  let modelTouched = Boolean(options || choice);
   let selectedPreset = "";
   let selectedThinking = "";
   let selectedPrimary = "";
@@ -1968,7 +1970,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       const p = findProject();
       const profile = p?.last_profile || {};
       modelTouched = Boolean(choice);
-      selectedHarness = String(choice?.harness || profile.harness || defaultHarness()).toLowerCase();
+      selectedHarness = String(choice?.harness || profile.harness || setupAgent || defaultHarness()).toLowerCase();
       loadPresetValue(profile.harness === selectedHarness ? String(profile.preset || "")
         : choice ? "" : defaults(selectedHarness).preset);
       connection = choice?.model_connection ?? profile.model_connection ??
@@ -3115,10 +3117,11 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       canUseOnce = Boolean(liveLevel) && res.omp_session_trust === "experienced_engineer_once" && res.omp?.installed === true &&
         res.omp.supports_rpc_ui === true && res.omp.supports_approval_mode === true;
       if (!modelTouched && !findProject()?.last_profile?.harness) {
-        selectedHarness = defaultHarness();
-        connection = defaults().model_connection;
+        const resolved = defaults(setupAgent);
+        selectedHarness = resolved.harness;
+        connection = resolved.model_connection;
         inheritedConnection = connection;
-        loadPresetValue(defaults().preset);
+        loadPresetValue(resolved.preset);
         syncHarnessButtons();
       }
       syncPresets();

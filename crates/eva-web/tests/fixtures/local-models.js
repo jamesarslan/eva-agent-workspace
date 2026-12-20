@@ -13,8 +13,20 @@
   const action = name => button("dialog[open]", name);
   const prior = window.fetch;
   const posts = [];
+  let delayStatus = false;
+  let releaseStatus;
+  const delayed = new Promise(resolve => { releaseStatus = resolve; });
   window.fetch = async (path, opts = {}) => {
     if (opts.method === "POST") posts.push({ path, data: JSON.parse(opts.body) });
+    // A provider can be saved before the next background status read
+    // completes. The controls must already refer to the verified process.
+    if (path.endsWith("/model-router/provider") && posts.at(-1)?.data.label === "Second download") delayStatus = true;
+    if (delayStatus && path.endsWith("/engine")) {
+      delayStatus = false;
+      const response = await prior(path, opts);
+      await delayed;
+      return response;
+    }
     return prior(path, opts);
   };
   location.hash = "#/models?tab=local";
@@ -97,8 +109,12 @@
   search.value = "32B";
   search.dispatchEvent(new Event("input"));
   button("#local-servers", "Stop").click();
+  expect(q("dialog[open]").textContent.includes(change.model_id), "stop review shows old model");
   action("Stop server").click();
   await wait(() => !button("#local-servers", "Stop") && button("#local-library", "Start"), "server did not stop");
+  releaseStatus();
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  expect(!button("#local-servers", "Stop"), "an older status revived the stopped model");
   const stop = posts.findLast(p => p.path.endsWith("/stop")).data.expected;
   expect(stop.model_id === change.model_id && stop.pid === 42 && stop.started_at === 1, "wrong target for stop");
   button("#local-library", "Remove").click();

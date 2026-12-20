@@ -17,11 +17,13 @@
   const set = (n, v) => { n.value = v; n.dispatchEvent(new Event("input", { bubbles: true })); };
   const choose = (n, v) => { n.value = v; n.dispatchEvent(new Event("change", { bubbles: true })); };
   const posts = [];
+  let pendingInventory = null;
   const original = window.fetch;
   window.fetch = async (url, opts = {}) => {
     const u = new URL(url, location.href);
     if (u.origin !== location.origin) throw new Error("external request during first setup");
     if (opts.method === "POST") posts.push(u.pathname);
+    if (u.pathname === "/api/local/presets" && pendingInventory) await pendingInventory;
     if (u.pathname.endsWith("/offline-checks")) {
       check(opts.method === "POST" && opts.body === "{}", "unexpected offline payload");
       const count = posts.filter(path => path.endsWith("/offline-checks")).length;
@@ -107,8 +109,21 @@
     check(saved && $("#setup-open-project").disabled, "wrong folder or implicit selection");
     choose($("#setup-saved"), saved.value);
     fit($(".setup-start"), $(".setup-buttons"));
+    // The folder can arrive first. Keep typing available until the agent's
+    // preferred account is known, but never start against an inferred default.
+    let release;
+    pendingInventory = new Promise(resolve => { release = resolve; });
     $("#setup-open-project").click();
+    await wait(() => $("#work-launch-prompt"), "waiting for models blocked the draft");
+    const draft = "Keep this task while accounts load";
+    set($("#work-launch-prompt"), draft);
+    check($("[data-launcher-submit]").disabled, "launch before account review");
+    release();
+    pendingInventory = null;
     await wait(() => $("#work-launch-connection")?.value === id, "saved folder lost default");
+    await wait(() => $("[data-launcher-submit]")?.getAttribute("aria-busy") === "false", "account check pending");
+    check($("#work-launch-prompt").value === draft && $("#work-launch-connection").value === id,
+      "loading models changed the draft or account");
     check($("#work-launch-project").value === saved.value && registrations() === beforeReopen, "wrong or duplicated project");
     $('[data-work-dialog="launcher"][open]').close();
     location.hash = "#/settings";

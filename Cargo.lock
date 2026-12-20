@@ -1115,6 +1115,8 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "which",
+ "winsafe",
 ]
 
 [[package]]

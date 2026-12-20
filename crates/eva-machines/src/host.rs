@@ -3,11 +3,17 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(not(windows))]
+use std::process::Child;
+use std::process::{Command, Stdio};
+#[cfg(windows)]
+mod windows_forward;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(windows)]
+use windows_forward::Child;
 
 /// Result of running a subprocess to completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +70,12 @@ pub trait MachineHost {
     fn inspect_process(&self, pid: u32) -> Option<ProcessInfo>;
 
     fn end_pid(&self, pid: u32, grace: Duration);
+
+    /// Keep the record if a verified forward cannot be stopped.
+    fn stop_forward(&self, expected: &ProcessInfo, grace: Duration) -> io::Result<()> {
+        self.end_pid(expected.pid, grace);
+        Ok(())
+    }
 
     fn bind_free_port(&self, preferred: Option<u16>) -> Result<u16, String>;
 
@@ -220,36 +232,41 @@ impl MachineHost for SystemHost {
         argv: &[String],
         stderr_log: &Path,
     ) -> Result<ChildHandle, CommandError> {
-        let Some((program, args)) = argv.split_first() else {
-            return Err(CommandError::Io("empty command".to_string()));
-        };
         if let Some(parent) = stderr_log.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent).map_err(|e| CommandError::Io(e.to_string()))?;
         }
         let log_file = File::create(stderr_log).map_err(|e| CommandError::Io(e.to_string()))?;
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log_file));
         #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let child = cmd
-            .spawn()
-            .map_err(|err| {
+        let (child, pid) = {
+            drop(log_file);
+            let child = windows_forward::spawn(argv, stderr_log)?;
+            let pid = child.dwProcessId;
+            (child, pid)
+        };
+        #[cfg(not(windows))]
+        let (child, pid) = {
+            let Some((program, args)) = argv.split_first() else {
+                return Err(CommandError::Io("empty command".to_string()));
+            };
+            let mut cmd = Command::new(program);
+            cmd.args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(log_file));
+            let child = cmd.spawn().map_err(|err| {
                 if err.kind() == io::ErrorKind::NotFound {
                     CommandError::NotFound
                 } else {
                     CommandError::Io(err.to_string())
                 }
             })?;
-        let pid = child.id();
+            let pid = child.id();
+            (child, pid)
+        };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut guard) = self.children.lock() {
+            #[cfg(windows)]
+            guard.retain(|_, previous| windows_forward::poll(previous).is_none());
             guard.insert(id, child);
         }
         Ok(ChildHandle { id, pid })
@@ -258,6 +275,9 @@ impl MachineHost for SystemHost {
     fn poll_child(&self, child: &ChildHandle) -> Option<i32> {
         let mut guard = self.children.lock().ok()?;
         let proc = guard.get_mut(&child.id)?;
+        #[cfg(windows)]
+        return windows_forward::poll(proc);
+        #[cfg(not(windows))]
         match proc.try_wait() {
             Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
             Ok(None) | Err(_) => None,
@@ -270,6 +290,11 @@ impl MachineHost for SystemHost {
             .lock()
             .ok()
             .and_then(|mut g| g.remove(&child.id));
+        #[cfg(windows)]
+        if let Some(proc) = maybe_proc {
+            let _ = windows_forward::terminate(&proc.hProcess, grace);
+        }
+        #[cfg(not(windows))]
         if let Some(mut proc) = maybe_proc {
             send_terminate(proc.id());
             let deadline = Instant::now() + grace;
@@ -291,6 +316,27 @@ impl MachineHost for SystemHost {
         inspect_os_process(pid)
     }
 
+    #[cfg(windows)]
+    fn stop_forward(&self, expected: &ProcessInfo, grace: Duration) -> io::Result<()> {
+        windows_forward::stop(expected, grace)?;
+        if let Ok(mut children) = self.children.lock() {
+            children.retain(|_, child| child.dwProcessId != expected.pid);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn end_pid(&self, pid: u32, grace: Duration) {
+        // Without a saved creation time only a child we still hold is safe.
+        if let Ok(mut children) = self.children.lock() {
+            children.retain(|_, child| {
+                child.dwProcessId != pid
+                    || windows_forward::terminate(&child.hProcess, grace).is_err()
+            });
+        }
+    }
+
+    #[cfg(not(windows))]
     fn end_pid(&self, pid: u32, grace: Duration) {
         send_terminate(pid);
         let deadline = Instant::now() + grace;
@@ -319,10 +365,7 @@ impl MachineHost for SystemHost {
                 }
             }
         }
-        Err(
-            "This computer has no free loopback port; close some programs, then retry."
-                .to_string(),
-        )
+        Err("This computer has no free loopback port; close some programs, then retry.".to_string())
     }
 
     fn pid_listening_on_port(&self, pid: u32, port: u16) -> Option<bool> {
@@ -439,6 +482,7 @@ impl MachineHost for SystemHost {
     }
 }
 
+#[cfg(not(windows))]
 fn send_terminate(pid: u32) {
     #[cfg(unix)]
     {
@@ -449,20 +493,9 @@ fn send_terminate(pid: u32) {
             .stderr(Stdio::null())
             .status();
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
 }
 
+#[cfg(not(windows))]
 fn send_kill(pid: u32) {
     #[cfg(unix)]
     {
@@ -471,18 +504,6 @@ fn send_kill(pid: u32) {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("taskkill")
-            .args(["/F", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
             .status();
     }
 }
@@ -618,7 +639,10 @@ fn parse_utc_lstart_secs(
     Some(days as u64 * 86_400 + hour * 3_600 + minute * 60 + second)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+use windows_forward::inspect as inspect_os_process;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn inspect_os_process(_pid: u32) -> Option<ProcessInfo> {
     None
 }

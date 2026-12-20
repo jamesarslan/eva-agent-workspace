@@ -19,6 +19,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Enter a local server port to see the model IDs it offers. Add one to Chat and Work without changing your defaults.
 - Search the download library, see memory estimates, check license terms and follow download progress. Start and stop llama.cpp from the same screen. Eva uses its own server’s current key without asking you to paste it.
+- After switching a local model, Stop shows the model Eva verified, even if a background status check is still loading.
 
 ### Tools and access
 
@@ -34,6 +35,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Windows keeps a single Eva tray icon per desktop session. A second service cannot open the same data folder while Eva is running.
 - Unavailable presets show why they cannot run. Eva checks the exact provider and model before sending a prompt so OMP cannot silently substitute another model.
 - Windows finds native Codex and Claude executables alongside package-manager launchers and can stop a hidden local server.
+- SSH forwards on Windows release the calling terminal, reuse a live connection and close the verified SSH process on disconnect.
+- Opening a saved folder during setup keeps its agent and preferred account while the model list loads.
 - Local and hosted accounts can share the same CLI connection list. Import preserves role maps and handles YAML lists with no extra indentation.
 
 ## [0.22.1] - 2026-12-18

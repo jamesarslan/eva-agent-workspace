@@ -477,7 +477,7 @@ impl<H: MachineHost> Machines<H> {
             for path in paths {
                 let rec = self.load_tunnel(&path);
                 if let Some(proc) = self.owned_tunnel(&rec) {
-                    self.host.end_pid(proc.pid, Duration::from_secs(3));
+                    self.stop_ssh(&proc)?;
                     forwards_stopped += 1;
                 } else if rec.pid.is_some() || rec.port.is_some() {
                     stale_forwards_removed += 1;

@@ -106,6 +106,8 @@
     const preset = $("#work-launch-preset");
     preset.value = "lane:Green";
     preset.dispatchEvent(new Event("change", { bubbles: true }));
+    await wait(() => $(submit)?.getAttribute("aria-busy") === "false", "launcher access still pending");
+    check($("#work-launch-preset").value === "lane:Green", "access refresh replaced the explicit preset");
     check(!$(submit).disabled, "explicit preset unavailable");
     $("dialog[open]").close();
     const sessionPath = "#/work/s/" + session.id;

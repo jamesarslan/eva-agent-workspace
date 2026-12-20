@@ -168,7 +168,7 @@ export function localModels({ hardware, recommendation, models, loading, onChat,
     });
     if (live()) {
       show(name + " added.");
-      reloadAccounts();
+      if (busy !== "start") reloadAccounts();
     }
     return "shared:" + res.id;
   }
@@ -311,23 +311,29 @@ export function localModels({ hardware, recommendation, models, loading, onChat,
       if (!port.reportValidity() || !context.reportValidity() || !name.value.trim()) throw new Error("Check the name, port and context.");
       ui.status.textContent = "Starting model…";
       busy = "start";
-      paintLibrary();
+      paint();
       try {
         await startLocalServer({ model_id: model.id, port: Number(port.value), context: Number(context.value),
           replace: current ? reviewed(current) : undefined });
-        const server = (await fetchLocalEngineStatus()).server;
+        const verified = await fetchLocalEngineStatus();
+        const server = verified?.server;
         if (live()) {
           if (!server?.running || server.model_id !== model.id || !loopback(server.address) ||
               Number(new URL(server.address).port || 80) !== port.valueAsNumber) {
             throw new Error("Could not verify the server on this port. Check Running models before connecting.");
           }
+          // Publish the verified process before the account list can show
+          // its new label. An earlier status read must not restore old controls.
+          version++;
+          engine = verified;
+          engineError = "";
           const base = new URL("/v1", server.address).href;
           await connect(base, model.id, name.value, true);
           show(name.value + " is running.");
         }
       } finally {
         busy = "";
-        if (live()) refresh();
+        if (live()) { paint(); refresh(); }
       }
     });
     const update = () => {
@@ -357,12 +363,19 @@ export function localModels({ hardware, recommendation, models, loading, onChat,
       hint("Active requests to " + server.model_id + " will end. The download stays on disk."),
     ], "Stop server", async () => {
       busy = "stop";
+      paint();
       try {
         await stopLocalServer(reviewed(server));
+        if (!live()) return;
+        version++;
+        const current = engine?.server;
+        if (current && current.model_id === server.model_id && current.pid === server.pid && current.started_at === server.started_at) {
+          engine = { ...engine, server: null };
+        }
         show("Local server stopped.");
       } finally {
         busy = "";
-        if (live()) refresh();
+        if (live()) { paint(); refresh(); }
       }
     });
   }
