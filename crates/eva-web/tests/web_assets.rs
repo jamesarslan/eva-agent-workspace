@@ -31,8 +31,7 @@ fn parse_viewport(viewport: &str) -> (u32, u32) {
 }
 
 fn launch_cdp_session(browser_bin: &str) -> CdpSession {
-    let deadline = Instant::now() + HEADLESS_TEST_TIMEOUT;
-    CdpSession::launch(browser_bin, deadline).expect("launch headless CDP session")
+    CdpSession::launch_for_test(browser_bin).expect("launch headless CDP session").0
 }
 
 fn spawn_preview_ready(scenario: PreviewScenario) -> eva_web::preview::PreviewHandle {
@@ -937,6 +936,7 @@ fn add_project_rechecks_host_folders_and_recovers_in_headless_browser() {
         const names = path === folder ? [] : path === docs ? [name] :
           restored ? ["Desktop", "Documents"] : ["AppData", "Desktop"];
         return Response.json({ path: path || home, parent: path === folder ? docs : path === docs ? home : null,
+          windows_project_add: restored,
           folders: names.map(name => ({ name, path: (path || home) + "\\" + name })), truncated: false });
       }
       if (url.pathname === "/api/local/projects" && init.method === "POST") {
@@ -973,6 +973,8 @@ fn add_project_rechecks_host_folders_and_recovers_in_headless_browser() {
       $("#proj-folder-0").click();
       await waitForState(() => $("#proj-folder-1") && $("[role=alert]")?.textContent.includes("moved"), "recovered home");
       check(!$(".proj-documents-hint") && $("#proj-paste").value === paste.value, "stale hint or draft loss");
+      check($(".proj-other-drive")?.textContent.includes("Add project folder…")
+        && $(".proj-other-drive")?.textContent.includes("eva project add"), "missing desktop folder options");
       const key = value => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {
         key: value, bubbles: true, cancelable: true,
       }));

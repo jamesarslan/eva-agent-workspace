@@ -533,6 +533,17 @@
   font-size: var(--text-md);
 }
 
+.proj-other-drive summary {
+  color: var(--text);
+  cursor: pointer;
+  width: fit-content;
+}
+
+.proj-other-drive p {
+  margin: var(--space-2) 0 0;
+  line-height: 1.5;
+}
+
 .proj-documents-hint {
   padding: var(--space-4) var(--space-5);
   background: var(--surface-sunken);

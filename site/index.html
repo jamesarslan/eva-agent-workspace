@@ -31,12 +31,12 @@
 </head>
 <body itemscope itemtype="https://schema.org/SoftwareApplication">
   <meta itemprop="name" content="Eva">
-  <meta itemprop="softwareVersion" content="0.23.0">
+  <meta itemprop="softwareVersion" content="0.23.1">
   <meta itemprop="operatingSystem" content="Linux, macOS, Windows">
   <meta itemprop="applicationCategory" content="DeveloperApplication">
   <link itemprop="url" href="https://jamesarslan.github.io/eva-agent-workspace/">
-  <link itemprop="license" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/LICENSE">
-  <link itemprop="downloadUrl" href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.23.0">
+  <link itemprop="license" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/LICENSE">
+  <link itemprop="downloadUrl" href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.23.1">
   <a class="skip" href="#main">Skip to content</a>
   <header class="wrap nav">
     <a class="brand" href="#top"><img width="36" height="36" alt="" src="assets/eva-app-dark.svg">Eva</a>
@@ -249,7 +249,7 @@
     <section id="install" class="band">
       <div class="wrap split">
         <div>
-          <div class="eyebrow"><i></i> Install Eva v0.23.0</div>
+          <div class="eyebrow"><i></i> Install Eva v0.23.1</div>
           <h2>Start where your code lives.</h2>
           <p>Choose your platform and verify the download. The guide takes you from an empty folder to your first session.</p>
           <a class="more" href="guide/">Installation and first run →</a>
@@ -263,7 +263,7 @@
             <a href="guide/#docker">Docker <span>Container image</span></a>
             <a href="guide/#source">From source <span>Git and stable Rust</span></a>
           </div>
-          <div class="panel-foot"><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.23.0">All downloads ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.23.0/SHA256SUMS">Checksums ↗</a></div>
+          <div class="panel-foot"><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.23.1">All downloads ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.23.1/SHA256SUMS">Checksums ↗</a></div>
         </div>
       </div>
     </section>
@@ -272,7 +272,7 @@
         <div class="eyebrow"><i></i> Watch factory</div>
         <h2 id="handoff-title">Follow one fix<br>from test to review.</h2>
         <p>Someone picks Friday. After a refresh, the app shows Thursday. Watch the builder, tester and reviewer narrow it down to one line of code.</p>
-        <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/README.md#try-a-one-file-fix">Run the example yourself →</a>
+        <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/README.md#try-a-one-file-fix">Run the example yourself →</a>
       </div>
       <div class="stage">
         <figure id="watch-factory" aria-labelledby="demo-title">
@@ -329,21 +329,21 @@
     <section class="wrap section split" id="docs">
       <div><div class="eyebrow"><i></i> Field guide</div><h2>Before you run it.</h2><p>Eva is free under the MITNC-1.0 license. Your model provider may charge for use.</p>
         <span itemprop="offers" itemscope itemtype="https://schema.org/Offer"><meta itemprop="price" content="0"><meta itemprop="priceCurrency" content="USD"></span>
-        <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/tree/v0.23.0/docs">All documentation ↗</a>
+        <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/tree/v0.23.1/docs">All documentation ↗</a>
       </div>
       <div class="questions">
         <details id="models" open><summary>Which agents and providers can I use?</summary>
           <p>Sign in separately with Codex, Claude Code, OMP, Pi or FreeHand. Pi is Chat only. For a shared API model, use Eva Native or OMP in Chat and Work, Pi in Chat or supported FreeHand installations in Work. API billing is separate from subscriptions. <a href="guide/#sign-ins">Choose an account</a></p></details>
         <details id="live"><summary>How do I follow my own agents?</summary>
-          <p>Enter <code>/watch-factory</code> in Chat or open <strong>Watch</strong> from Work, Runs or Plugins. Choose <strong>Sessions</strong> for project agents or <strong>Automation</strong> for runs and plans. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/web.md#watch-factory">Watch factory</a></p></details>
+          <p>Enter <code>/watch-factory</code> in Chat or open <strong>Watch</strong> from Work, Runs or Plugins. Choose <strong>Sessions</strong> for project agents or <strong>Automation</strong> for runs and plans. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/web.md#watch-factory">Watch factory</a></p></details>
         <details id="local-model"><summary>Can I keep a project and memory local?</summary>
-          <p>Eva stores chats and optional <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/memory.md">folder notes</a> on the host. A cloud model can receive prompts, recalled notes and tool results. For local work, choose a <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/local-models.md">local model</a> and check which tools can use the network.</p></details>
+          <p>Eva stores chats and optional <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/memory.md">folder notes</a> on the host. A cloud model can receive prompts, recalled notes and tool results. For local work, choose a <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/local-models.md">local model</a> and check which tools can use the network.</p></details>
         <details id="safety"><summary>When does Eva ask for approval?</summary>
-          <p id="approvals">New installations start at Safe. Work requests depend on the session’s access and the agent’s own permissions. The optional project sandbox is off by default on Linux and macOS. Without it, an agent can act as your user. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/safety.md">Safety levels</a></p></details>
+          <p id="approvals">New installations start at Safe. Work requests depend on the session’s access and the agent’s own permissions. The optional project sandbox is off by default on Linux and macOS. Without it, an agent can act as your user. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/safety.md">Safety levels</a></p></details>
         <details id="phone"><summary>Can I check a run from my phone?</summary>
-          <p id="from-phone">Yes. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/server.md#step-by-step">Connect your phone browser</a> to review requests. For progress counts only, opt in to <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/messaging.md#check-progress-from-your-phone">/watch in Telegram or WhatsApp Business</a>. Paired chats can’t approve actions.</p></details>
+          <p id="from-phone">Yes. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/server.md#step-by-step">Connect your phone browser</a> to review requests. For progress counts only, opt in to <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/messaging.md#check-progress-from-your-phone">/watch in Telegram or WhatsApp Business</a>. Paired chats can’t approve actions.</p></details>
         <details id="machines"><summary>Can I use a second computer?</summary>
-          <p>Connect a machine you control over SSH. Eva is designed for one owner. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/machines.md">Machine setup</a></p></details>
+          <p>Connect a machine you control over SSH. Eva is designed for one owner. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/machines.md">Machine setup</a></p></details>
       </div>
     </section>
   </main>

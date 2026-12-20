@@ -152,6 +152,64 @@ jobs:
           cargo run -p xtask --locked -- dist --check $bundles[0].FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Exercise packaged programs (Linux, macOS)
+        if: runner.os != 'Windows'
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=$(mktemp -d "$RUNNER_TEMP/eva-install.XXXXXXXX")
+          export HOME="$root/home" USERPROFILE="$root/home" EVA_HOME="$root/data"
+          export WB_OMP_CONFIG="$HOME/.omp/agent/config.yml"
+          mkdir -p "$HOME" "$EVA_HOME"
+          tar -xzf target/dist/eva-*.tar.gz -C "$root"
+          package=("$root"/eva-*)
+          version=$(cat "${package[0]}/VERSION")
+          bin="$root/Eva programs"
+          bash "${package[0]}/install.sh" --bin-dir "$bin" --yes
+          for tool in eva eva-d eva-evals; do
+            test "$("$bin/$tool" --version)" = "$tool $version"
+          done
+          "$bin/wb" --version
+          "$bin/eva-d" --help | grep -F 'Usage: eva-d'
+          test ! -e "$EVA_HOME/eva.db"
+          "$bin/eva-evals" smoke
+          "$bin/eva" setup --yes --no-autostart --json > "$root/setup.json"
+          test -s "$EVA_HOME/eva.toml"
+          bash "${package[0]}/install.sh" --bin-dir "$bin" --uninstall --yes
+          test ! -e "$bin/eva"
+          test -s "$EVA_HOME/eva.toml"
+
+      - name: Exercise packaged programs (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          # Hosted Windows runners are elevated. The per-user installer refuses
+          # elevation, so launch the programs directly from the verified ZIP.
+          $root = Join-Path $env:RUNNER_TEMP "Eva programs"
+          $env:HOME = $env:USERPROFILE = Join-Path $root 'home'
+          $env:EVA_HOME = Join-Path $root 'data'
+          $env:WB_OMP_CONFIG = Join-Path $env:HOME '.omp/agent/config.yml'
+          New-Item -ItemType Directory -Path $env:HOME, $env:EVA_HOME | Out-Null
+          $zip = Get-Item -Path 'target/dist/eva-*.zip'
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $root
+          $package = Join-Path $root $zip.BaseName
+          $bin = Join-Path $package 'bin'
+          $version = (Get-Content -Raw -LiteralPath "$package/VERSION").Trim()
+          foreach ($tool in 'eva', 'eva-d', 'eva-evals') {
+            $actual = & "$bin/$tool.exe" --version
+            if ($LASTEXITCODE -ne 0 -or $actual -ne "$tool $version") { throw "Check $tool version" }
+          }
+          & "$bin/wb.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'Workbench failed to start' }
+          $tray = Start-Process -FilePath "$bin/eva-tray.exe" -ArgumentList '--version' -WindowStyle Hidden -Wait -PassThru
+          if ($tray.ExitCode -ne 0) { throw 'Tray version check failed' }
+          $usage = & "$bin/eva-d.exe" --help
+          if ($LASTEXITCODE -ne 0 -or !($usage -match 'Usage: eva-d') -or (Test-Path "$env:EVA_HOME/eva.db")) { throw 'Service help must exit without starting Eva' }
+          & "$bin/eva-evals.exe" smoke
+          if ($LASTEXITCODE -ne 0) { throw 'Offline file checks failed' }
+
       - name: Upload the bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

@@ -18,6 +18,7 @@ use eva_harness::{OpenAiClient, OpenAiConfig, DEFAULT_WINDOW_TOKENS};
 #[derive(Debug, Parser)]
 #[command(
     name = "eva-evals",
+    version,
     about = "Run and compare repeatable evaluation tasks against Eva's harness."
 )]
 struct Cli {

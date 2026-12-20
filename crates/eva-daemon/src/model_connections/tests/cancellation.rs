@@ -88,10 +88,10 @@ impl Provider for Delayed {
         self.fixture.check(key)
     }
 
-    fn chat(&self, key: &str, body: Value) -> Result<ureq::Response> {
+    fn chat(&self, key: &str, body: Value) -> ChatResult {
         let result = self.fixture.chat(key, body);
         if self.chat_gate.block_once() {
-            return Err(PROVIDER);
+            return Err(PROVIDER.into());
         }
         result
     }

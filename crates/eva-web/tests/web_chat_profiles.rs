@@ -2,18 +2,16 @@
 
 use eva_web::headless::{
     find_headless_browser, wait_for_http_ready, CdpSession, DEFAULT_SERVER_READY_TIMEOUT,
-    DEFAULT_STATE_WAIT_TIMEOUT, HEADLESS_TEST_TIMEOUT,
+    DEFAULT_STATE_WAIT_TIMEOUT,
 };
 use eva_web::preview::PreviewServer;
-use std::time::Instant;
 
 fn check_viewports(script: &str, task: &str) {
     let Some(browser) = find_headless_browser() else {
         eprintln!("Skipping {task}. No headless browser installed.");
         return;
     };
-    let deadline = Instant::now() + HEADLESS_TEST_TIMEOUT;
-    let mut session = CdpSession::launch(browser, deadline).expect("launch isolated browser");
+    let (mut session, deadline) = CdpSession::launch_for_test(browser).expect("launch isolated browser");
     for (width, height, dark) in [(1280, 800, false), (390, 844, true), (320, 640, false)] {
         let handle = PreviewServer::bind("127.0.0.1:0").unwrap().spawn();
         let addr = handle.addr();

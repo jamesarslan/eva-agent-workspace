@@ -175,7 +175,7 @@ impl Revision {
         self.shared.as_ref().is_none_or(|p| p.provider == "openrouter")
     }
 
-    fn send(&self, provider: &dyn Provider, key: &str, body: Value) -> Result<ureq::Response> {
+    fn send(&self, provider: &dyn Provider, key: &str, body: Value) -> ChatResult {
         // Never treat a new connection kind as an OpenRouter account.
         match &self.shared {
             None => provider.chat(key, body),
@@ -183,7 +183,7 @@ impl Revision {
             Some(rec) if rec.supported() && (rec.provider == "openai_compat" || rec.eva_local()) => {
                 provider.compatible_chat(&rec.base_url, key, body)
             }
-            _ => Err(MISSING),
+            _ => Err(MISSING.into()),
         }
     }
 }
@@ -253,11 +253,26 @@ pub fn init(conn: &rusqlite::Connection) -> Result<()> {
     crate::agent_profiles::init(conn)
 }
 
+// A provider reply is never forwarded verbatim. Keep only a safe explanation
+// and, for failures before the first frame, a possible Native Chat retry.
+struct ChatFailure {
+    message: &'static str,
+    retry: Option<StatusCode>,
+}
+
+impl From<&'static str> for ChatFailure {
+    fn from(message: &'static str) -> Self {
+        Self { message, retry: None }
+    }
+}
+
+type ChatResult = std::result::Result<ureq::Response, ChatFailure>;
+
 trait Provider: Send + Sync {
     fn check(&self, key: &str) -> Result<()>;
     fn exchange(&self, code: &str, verifier: &str) -> Result<String>;
-    fn chat(&self, key: &str, body: Value) -> Result<ureq::Response>;
-    fn compatible_chat(&self, base: &str, key: &str, body: Value) -> Result<ureq::Response> {
+    fn chat(&self, key: &str, body: Value) -> ChatResult;
+    fn compatible_chat(&self, base: &str, key: &str, body: Value) -> ChatResult {
         // This URL comes exclusively from the validated saved connection.
         let endpoint = if base.ends_with("/chat/completions") { base.to_owned() }
             else if base.ends_with("/v1") { format!("{base}/chat/completions") }
@@ -271,9 +286,7 @@ trait Provider: Send + Sync {
         if !key.is_empty() {
             request = request.set("Authorization", &format!("Bearer {key}"));
         }
-        request.send_json(body)
-            .ok().filter(|r| r.status() == 200)
-            .ok_or("The selected model server did not answer. Check its address, model and API key.")
+        accept_chat(request.send_json(body), ChatEndpoint::Compatible)
     }
 }
 struct OpenRouter;
@@ -304,6 +317,57 @@ fn provider_error(status: u16) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ChatEndpoint {
+    OpenRouter,
+    Compatible,
+}
+
+const SERVER_TIMEOUT: &str =
+    "The model server timed out. Check the last completed step before retrying.";
+
+fn server_error(status: u16) -> &'static str {
+    match status {
+        401 | 403 => "The model server rejected access. Check this connection in Models.",
+        402 => "The model server requires payment. Check the account balance and spending limits.",
+        408 | 504 => SERVER_TIMEOUT,
+        429 => "The model server is rate limiting requests. Wait before retrying.",
+        500..=599 => "The model server is unavailable. Check the server and try again later.",
+        _ => "The model server rejected the request. Check the address and model in Models.",
+    }
+}
+
+fn accept_chat(reply: std::result::Result<ureq::Response, ureq::Error>, endpoint: ChatEndpoint) -> ChatResult {
+    // Let the harness own the only retry budget. Never shorten a provider's
+    // requested wait, or replay a request whose delivery is uncertain.
+    let retry = match &reply {
+        Err(ureq::Error::Status(code @ (429 | 502..=504), r))
+            if !r.has("Retry-After") => StatusCode::from_u16(*code).ok(),
+        Err(ureq::Error::Transport(t)) if t.kind() == ureq::ErrorKind::ConnectionFailed
+            && transport_io(t) == Some(std::io::ErrorKind::ConnectionRefused) =>
+        {
+            Some(StatusCode::BAD_GATEWAY)
+        }
+        _ => None,
+    };
+    let result = match endpoint {
+        ChatEndpoint::OpenRouter => accept(reply),
+        ChatEndpoint::Compatible => match reply {
+            Ok(r) if r.status() == 200 => Ok(r),
+            Err(ureq::Error::Status(code, _)) => Err(server_error(code)),
+            Err(ureq::Error::Transport(t)) if transport_io(&t).is_some_and(timed_out) => {
+                Err(SERVER_TIMEOUT)
+            }
+            _ => Err("The selected model server did not answer. Check its address and the last completed step before retrying."),
+        },
+    };
+    result.map_err(|message| ChatFailure { message, retry })
+}
+
+fn transport_io(error: &ureq::Transport) -> Option<std::io::ErrorKind> {
+    std::error::Error::source(error)?.downcast_ref::<std::io::Error>().map(|e| e.kind())
+}
+
 fn timed_out(kind: std::io::ErrorKind) -> bool {
     matches!(
         kind,
@@ -319,10 +383,7 @@ fn accept(res: std::result::Result<ureq::Response, ureq::Error>) -> Result<ureq:
             _ => LIMITED,
         }),
         Err(ureq::Error::Status(code, _)) => Err(provider_error(code).unwrap_or(PROVIDER)),
-        Err(ureq::Error::Transport(t))
-            if std::error::Error::source(&t)
-                .and_then(|e| e.downcast_ref::<std::io::Error>())
-                .is_some_and(|e| timed_out(e.kind())) =>
+        Err(ureq::Error::Transport(t)) if transport_io(&t).is_some_and(timed_out) =>
         {
             Err(TIMEOUT)
         }
@@ -376,12 +437,13 @@ impl Provider for OpenRouter {
             .map(str::to_owned)
             .ok_or(AUTH)
     }
-    fn chat(&self, key: &str, body: Value) -> Result<ureq::Response> {
-        accept(
+    fn chat(&self, key: &str, body: Value) -> ChatResult {
+        accept_chat(
             client(120)
                 .post(&format!("{ENDPOINT}/chat/completions"))
                 .set("Authorization", &format!("Bearer {key}"))
                 .send_json(body),
+            ChatEndpoint::OpenRouter,
         )
     }
 }

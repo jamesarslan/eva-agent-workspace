@@ -8,10 +8,11 @@ Projects are optional. Chats without a project appear above **Projects** in the 
 
 To start from an empty folder in the web interface, choose **First steps → Choose folder**. Browse to the parent folder, select **New folder** and enter one name. **Create project** creates that child folder on the Eva host. Choose an existing folder directly to add it instead. Creating a folder never replaces an existing item. [Folder memory](web.md#folder-memory) can be enabled separately.
 
-You can add a project in three places.
+Choose where to add the project.
 
 - **Web interface:** in Chat, choose **Add project** above the chat history. The dialog lists folders Eva already knows first (folders used by a code factory, folders with coding sessions, and agents' own folders), one tap each. Below that, a folder picker starts in your home folder: open folders one by one, follow the path at the top to go back, and choose **Add "…" as a project**. Folders that hold a Git repository are marked "code"; folders that are already projects are marked "project". The last field takes a pasted path.
 - **Phone app:** the same steps, from the chat list, in versions that support projects.
+- **Windows tray** — right-click Eva and choose **Add project folder…**. Select an existing folder in File Explorer. Work opens with the new project.
 - **Command line, on the computer Eva runs on:**
 
   ```sh
@@ -28,16 +29,19 @@ You can browse from there or right-click a folder in File Explorer, choose **Cop
 and paste it into the dialog. For example, `"C:\Users\demo\dev\My project"` works with or
 without the quotes when Eva's home is `C:\Users\demo`.
 
-The folder picker browses the computer running Eva. If you connect from another computer,
-choose a folder on Eva's computer. On Windows, both the web page and the command line
-require a folder inside that home folder.
+For another drive, use **Add project folder…** in the Windows tray or run
+`eva project add "D:\code\My project"` on the computer running Eva.
+Both use a Windows named pipe restricted to the owner. The pipe accepts one existing
+folder at a time. Adding a project leaves the files and permission settings alone.
+If the service has local communication disabled or requires a Cloudflare Access email,
+the Windows tray option is unavailable. The browser stays inside the home folder.
 
 ![Add project with a Windows home folder and File Explorer instructions](images/add-project-windows.png)
 
 ### Which folders can be projects
 
 - From the web interface and the phone app, only folders **inside your home folder**. Links are followed first, so a link inside your home folder that points somewhere else is refused. Hidden folders (names starting with a dot) are not listed and cannot be added from there.
-- On systems with Eva's local Unix socket, `eva project add` can also add folders outside your home when it connects through that socket. Only your account can open the socket.
+- On the computer running Eva, `eva project add` can use the local Unix socket or Windows project pipe to add an existing folder outside your home.
 - Never your home folder itself, the top of a disk, Eva's own data folder, a folder inside it, or a folder that contains it. This keeps Eva's sign-in token and other private files out of reach of a chat's file tools.
 
 The folder picker lists folder names only, never files, and shows at most 500 folders per level.

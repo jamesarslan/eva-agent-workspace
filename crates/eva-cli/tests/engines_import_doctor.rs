@@ -78,6 +78,8 @@ fn eva_command(args: &[&str], scratch: &ScratchDir) -> Command {
         .env("EVA_HOME", &eva_home)
         .env("EVA_NO_FIXED_PATHS", "1")
         .env("NO_COLOR", "1")
+        // History must look under this fixture's home, even with Pi configured.
+        .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
         .env_remove("CLOUDSDK_CONFIG")
         .env_remove("EVA_ENDPOINT_KEY")

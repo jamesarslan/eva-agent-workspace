@@ -778,7 +778,7 @@ eva project show <NAME-OR-ID>     # switch on again
 eva project remove <NAME-OR-ID>   # the folder and the chats are kept
 ```
 
-`eva project` talks to Eva over its local socket when it can, so on the computer Eva runs on you can add any folder. Over the network (no local socket) the same rule as the web interface applies: only folders inside your home folder. Your home folder itself, the top of a disk, and Eva's data folder are never allowed. A project can be named by its name (any letter case) or its id.
+On the computer running Eva, `eva project add` can add an existing folder outside your home through the local Unix socket or Windows project pipe. On Windows you can also right-click the Eva tray icon and choose **Add project folder…**. See [Windows projects](projects.md#adding-a-folder-on-windows) for availability. Over HTTP, choose a folder inside your home. Eva always excludes the home folder itself, the root of a drive, and Eva's data folder and its parents and children. Identify a project by name (any letter case) or id.
 
 Example output:
 
@@ -1055,5 +1055,5 @@ eva version
 Example output:
 
 ```text
-eva 0.23.0
+eva 0.23.1
 ```

@@ -4887,7 +4887,7 @@ function savedQuestion(rows, source) {
 }
 
 let replyCheck = 0;
-async function refreshChatReply(question) {
+async function refreshChatReply(question, stopping = false) {
   if (state.chatStreaming || state.needsSignIn || state.route.name !== "chat" ||
       !state.chatMessages.includes(question)) return;
   const key = composerKey();
@@ -4895,14 +4895,24 @@ async function refreshChatReply(question) {
   const current = () => seq === replyCheck && key === composerKey() && !state.needsSignIn &&
     !state.chatStreaming && state.route.name === "chat" && state.chatMessages.includes(question);
   try {
-    const rows = await savedChatMessages(state.chatDotId, activeApiThreadId());
-    if (!current()) return;
-    const found = savedQuestion(rows, question);
+    // Aborting the stream can beat the daemon's Stop handler. Check the
+    // saved question again briefly before falling back to normal polling.
+    // Only read history. Never repeat a Stop or send the question again.
+    let rows, found, newQuestions, appended;
+    for (const delay of stopping ? [0, 120, 350, 800] : [0]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      if (!current()) return;
+      rows = await savedChatMessages(state.chatDotId, activeApiThreadId());
+      if (!current()) return;
+      found = savedQuestion(rows, question);
+      newQuestions = rows.filter(m => m.sender === "user" && m.id > question.after);
+      appended = !question.turn_id && question.local && newQuestions.length === 1 &&
+        newQuestions[0].content === question.content;
+      const saved = found || (appended && newQuestions[0]);
+      if (saved ? saved.turn_outcome !== "running" : newQuestions.length) break;
+    }
     // Without even a first activity frame, only an unambiguous new row
     // can replace the provisional question. Never pick an older duplicate.
-    const newQuestions = rows.filter(m => m.sender === "user" && m.id > question.after);
-    const appended = !question.turn_id && question.local && newQuestions.length === 1 &&
-      newQuestions[0].content === question.content;
     if (!found && !appended) {
       question.turn_outcome = question.local && !newQuestions.length ? "unsaved" : "unverified";
     } else {
@@ -5618,7 +5628,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     updateChatBadge();
     if (!state.needsSignIn && state.route.name === "chat") {
       paintReply(true);
-      if (reconcile) refreshChatReply(userMsg);
+      if (reconcile) refreshChatReply(userMsg, controller.signal.aborted);
       const historyRead = historyVersion;
       fetchThreads(state.chatDotId, { limit: THREADS_LIMIT })
         .then((res) => {

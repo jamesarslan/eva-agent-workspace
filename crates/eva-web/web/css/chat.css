@@ -3030,6 +3030,18 @@ body:not(.keyboard-open) .chat-view:has(.trial-chat) .chat-composer-wrap { posit
   .chat-composer-footer .chat-composer-actions { flex-wrap: nowrap; flex-shrink: 0; gap: var(--space-4); }
   .chat-composer-footer .chat-composer-actions .btn { min-height: 40px; padding-inline: 16px; font-size: var(--text-base); }
 }
+/* Give the selected folder and account room before truncating them. When
+   the model has its own controls, keep them free to wrap as a group. */
+@container composer (min-width: 50rem) {
+  .chat-composer-footer:not(:has(.chat-model-rail)) .chat-composer-controls { flex-basis: 0; flex-wrap: nowrap; }
+  .chat-composer-footer:not(:has(.chat-model-rail)) .chat-composer-end { flex: 0 0 auto; }
+  .chat-composer-controls .chat-composer-select:has(#chat-composer-project) { max-width: min(28cqw, 26rem); }
+  .chat-composer-controls .chat-composer-select:has(#chat-model-connection) { max-width: min(32cqw, 28rem); }
+}
+@container composer (min-width: 50rem) and (max-width: 60rem) {
+  .chat-composer-footer .chat-composer-controls { gap: var(--space-2); }
+  .chat-composer .chat-composer-footer .custom-select.is-compact .custom-select-trigger { padding-inline: var(--space-3); }
+}
 @container composer (min-width: 64rem) {
   .chat-composer-footer { column-gap: var(--space-5); }
   .chat-composer-footer .chat-model-rail .chat-model-pill { max-width: 22cqw; }

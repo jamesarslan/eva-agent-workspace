@@ -668,7 +668,9 @@ async function addFolder(addState, folder, label, createChild = "") {
       return;
     }
     addState.error = err?.code === "outside_home"
-      ? "Choose a folder inside the home shown here. A shortcut may point outside it."
+      ? addState.browser.state.listing?.windows_project_add
+        ? "For folders outside your home, right-click Eva in the Windows tray and choose Add project folder…"
+        : "Choose a folder inside the home shown here. A shortcut may point outside it."
       : errorText(err, "Could not add that folder.");
     renderAdd(addState);
     const alert = addState.body.querySelector(".proj-add-error");
@@ -703,7 +705,7 @@ function renderAdd(addState) {
   body.append(
     el("p", {
       class: "muted proj-intro",
-      text: "Projects use folders on the computer running Eva, even when you connect from another device.",
+      text: "Choose a folder on the computer running Eva.",
     }),
   );
 
@@ -755,8 +757,16 @@ function renderAdd(addState) {
   ));
   if (!listing) return;
   body.append(el("p", { class: "proj-folder-line" },
-    "Projects must be inside ", el("code", { text: home }), ".",
+    "Browsing ", el("code", { text: home }),
   ), ...addBrowser.render({ disabled: off, visible }));
+  if (windows && listing.windows_project_add) {
+    body.append(el("details", { class: "proj-folder-line proj-other-drive" },
+      el("summary", { text: "On another drive?" }),
+      el("p", {}, "On the Windows host, right-click Eva in the tray and choose ",
+        el("strong", { text: "Add project folder…" }), " or run ",
+        el("code", { text: "eva project add <folder>" }), " in a terminal."),
+    ));
+  }
   if (atHome && windows && !listing.truncated && Array.isArray(listing.folders) &&
       !listing.folders.some(f => f.name.toLowerCase() === "documents")) {
     body.append(el("p", { class: "proj-folder-line proj-documents-hint" },

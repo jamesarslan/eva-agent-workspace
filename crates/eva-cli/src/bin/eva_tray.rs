@@ -104,6 +104,9 @@ where
     let mut it = iter.into_iter();
     while let Some(raw) = it.next() {
         let arg = raw.as_ref();
+        if (arg == "--home" || arg.starts_with("--home=")) && args.home.is_some() {
+            return Err("Specify `--home` only once.".to_string());
+        }
         match arg {
             "--no-open" => args.no_open = true,
             "-h" | "--help" => args.show_help = true,
@@ -113,8 +116,8 @@ where
                     .next()
                     .ok_or_else(|| "Missing path after `--home`.".to_string())?;
                 let trimmed = value.as_ref().trim();
-                if trimmed.is_empty() {
-                    return Err("`--home` path cannot be empty.".to_string());
+                if trimmed.is_empty() || trimmed.starts_with('-') {
+                    return Err("Missing path after `--home`.".to_string());
                 }
                 args.home = Some(PathBuf::from(trimmed));
             }
@@ -554,6 +557,10 @@ fn main() -> ExitCode {
 }
 
 #[cfg(windows)]
+#[path = "eva_tray/folder.rs"]
+mod folder;
+
+#[cfg(windows)]
 mod win_tray {
     use super::*;
     use std::ffi::c_void;
@@ -636,6 +643,7 @@ mod win_tray {
     const ID_STATUS_LINE: usize = 1004;
     const ID_RESTART_SERVICE: usize = 1005;
     const ID_QUIT_EVA: usize = 1006;
+    const ID_ADD_PROJECT: usize = 1007;
 
     const WAKE_MESSAGE_NAME: &str = "EvaTrayWakeOpen";
     const WINDOW_CLASS_NAME: &str = "EvaTrayHiddenWindowClass";
@@ -1480,6 +1488,36 @@ mod win_tray {
             }
         }
 
+        fn add_project(self: &Arc<Self>, hwnd: HWND) {
+            let folder = match folder::choose(hwnd as isize) {
+                Ok(Some(folder)) => folder,
+                Ok(None) => return,
+                Err(_) => {
+                    self.project_error("Windows could not open the folder picker. Use eva project add from a terminal.");
+                    return;
+                }
+            };
+            if self.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+            let app = Arc::clone(self);
+            thread::spawn(move || {
+                let result = folder::register(&app.home, &folder);
+                if !app.shutting_down.load(Ordering::Acquire) {
+                    match result {
+                        Ok(()) => app.trigger_open(Some("#/work"), false),
+                        Err(message) => app.project_error(&message),
+                    }
+                }
+            });
+        }
+
+        fn project_error(&self, message: &str) {
+            unsafe {
+                MessageBoxW(self.hwnd(), to_wide(message).as_ptr(), to_wide("Add project").as_ptr(), 0x30);
+            }
+        }
+
         fn show_context_menu(self: &Arc<Self>, hwnd: HWND) {
             if self.menu_open.swap(true, Ordering::SeqCst) {
                 return;
@@ -1512,6 +1550,9 @@ mod win_tray {
                 SetMenuDefaultItem(menu, ID_OPEN_EVA as u32, 0);
                 AppendMenuW(menu, MF_STRING, ID_MODELS_ACCOUNTS, models_lbl.as_ptr());
                 AppendMenuW(menu, MF_STRING, ID_WORK_SESSIONS, work_lbl.as_ptr());
+                if status == DaemonState::Running && self.home.join(eva_local::windows_projects::LOCATOR).is_file() {
+                    AppendMenuW(menu, MF_STRING, ID_ADD_PROJECT, to_wide("Add project folder…").as_ptr());
+                }
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
                 AppendMenuW(
                     menu,
@@ -1543,18 +1584,18 @@ mod win_tray {
                 ) as usize;
                 PostMessageW(hwnd, WM_NULL, 0, 0);
                 DestroyMenu(menu);
-                self.menu_open.store(false, Ordering::SeqCst);
-
                 match chosen {
                     ID_OPEN_EVA => self.trigger_open(None, false),
                     ID_MODELS_ACCOUNTS => self.trigger_open(Some("#/models"), false),
                     ID_WORK_SESSIONS => self.trigger_open(Some("#/work"), false),
+                    ID_ADD_PROJECT => self.add_project(hwnd),
                     ID_RESTART_SERVICE => self.trigger_restart(),
                     ID_QUIT_EVA => {
                         DestroyWindow(hwnd);
                     }
                     _ => {}
                 }
+                self.menu_open.store(false, Ordering::SeqCst);
             }
         }
     }
@@ -1908,6 +1949,9 @@ mod tests {
         assert!(!eq.no_open);
 
         assert!(parse_tray_args(["--home"]).is_err());
+        assert!(parse_tray_args(["--home", "--help"]).is_err());
+        assert!(parse_tray_args(["--home", "--no-open"]).is_err());
+        assert!(parse_tray_args(["--home=one", "--home", "two"]).is_err());
         assert!(parse_tray_args(["--unknown"]).is_err());
     }
 

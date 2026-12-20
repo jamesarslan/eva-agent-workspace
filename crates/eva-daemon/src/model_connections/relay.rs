@@ -33,6 +33,7 @@ struct Turn {
     allowed: bool,
     closed: bool,
     failed: Option<&'static str>,
+    last_transient: Option<&'static str>,
     answered: bool,
     permit: Arc<Semaphore>,
 }
@@ -51,6 +52,7 @@ impl Turn {
 
 // One bridge cannot change purpose or gain tools partway through a turn.
 enum Scope {
+    NativeChat,
     OmpWork(Option<Arc<Host>>),
     PairedText(Value),
 }
@@ -74,6 +76,7 @@ impl Route {
         let mut state = self.state();
         state.allowed = false;
         state.closed |= close;
+        state.last_transient = None;
         state.epoch = state.epoch.wrapping_add(1);
         state.permit = Arc::new(Semaphore::new(1));
         self.cancelled.send_replace(state.epoch);
@@ -89,6 +92,27 @@ impl Route {
         state.allowed = false;
         state.failed = Some(msg);
         msg
+    }
+    fn reject(&self, epoch: u64, failure: super::ChatFailure) -> (StatusCode, &'static str) {
+        // Only the desktop Native harness owns a bounded, cancellable retry loop.
+        // CLI SDKs, Work and paired messages keep the first failure latched.
+        if let (Some(Scope::NativeChat), Some(status)) = (self.scope.get(), failure.retry) {
+            let mut state = self.state();
+            if state.check(epoch).is_ok() && state.allowed {
+                state.last_transient = Some(failure.message);
+                return (status, failure.message);
+            }
+        }
+        (StatusCode::BAD_REQUEST, self.fail(epoch, failure.message))
+    }
+    fn accepted(&self, epoch: u64) -> Result<()> {
+        let mut state = self.state();
+        state.check(epoch)?;
+        if !state.allowed {
+            return Err(STOPPED);
+        }
+        state.last_transient = None;
+        Ok(())
     }
     fn check(&self, epoch: u64) -> Result<()> {
         let state = self.state();
@@ -232,6 +256,7 @@ impl Bridge {
                 allowed: false,
                 closed: false,
                 failed: None,
+                last_transient: None,
                 answered: false,
                 permit: Arc::new(Semaphore::new(1)),
             }),
@@ -257,6 +282,9 @@ impl Bridge {
         })
     }
 
+    pub(crate) fn pin_native_chat(&self) -> Result<()> {
+        self.route.scope.set(Scope::NativeChat).map_err(|_| WRONG)
+    }
     pub(crate) fn pin_omp_work(&self, tools: Option<Arc<Host>>) -> Result<()> {
         self.route.scope.set(Scope::OmpWork(tools)).map_err(|_| WRONG)
     }
@@ -267,7 +295,7 @@ impl Bridge {
     pub(crate) fn plugins(&self) -> Option<&Arc<Host>> {
         match self.route.scope.get()? {
             Scope::OmpWork(host) => host.as_ref(),
-            Scope::PairedText(_) => None,
+            Scope::PairedText(_) | Scope::NativeChat => None,
         }
     }
     pub(crate) fn active(&self, epoch: u64) -> bool {
@@ -325,7 +353,16 @@ impl Bridge {
         self.server.abort()
     }
     pub(crate) fn reason(&self) -> Option<&'static str> {
-        self.route.state().failed
+        let state = self.route.state();
+        state.failed.or(state.last_transient)
+    }
+    /// Only relay-defined messages can reach the saved question. The native
+    /// client may include a URL, provider output or a tool error in its own error.
+    pub(crate) fn native_failure(&self) -> Option<&'static str> {
+        match self.route.scope.get()? {
+            Scope::NativeChat => self.reason(),
+            _ => None,
+        }
     }
     pub(crate) async fn check_for(&self, epoch: u64) -> Result<()> {
         self.route.state().check(epoch)?;
@@ -480,13 +517,11 @@ fn pinned(mut body: Value, revision: &Revision) -> Result<Value> {
 }
 
 fn error(message: &'static str) -> Response {
-    // Do not surface retryable responses to a provider SDK. The first reason
-    // stays latched even if the agent tries another call within this turn.
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({"error":{"message":message}})),
-    )
-        .into_response()
+    failure_response(StatusCode::BAD_REQUEST, message)
+}
+
+fn failure_response(status: StatusCode, message: &'static str) -> Response {
+    (status, Json(json!({"error":{"message":message}}))).into_response()
 }
 
 fn forward(
@@ -513,9 +548,7 @@ fn forward(
             .read_line(&mut line)
             .map_err(|e| {
                 if super::timed_out(e.kind()) {
-                    if route.revision.shared.as_ref().is_some_and(|s| s.provider != "openrouter") {
-                        "The model server timed out. Check the last completed step before retrying."
-                    } else { super::TIMEOUT }
+                    if route.revision.openrouter() { super::TIMEOUT } else { super::SERVER_TIMEOUT }
                 } else {
                     RESPONSE
                 }
@@ -546,7 +579,13 @@ fn forward(
                 return Err(frame["error"]["code"]
                     .as_u64()
                     .and_then(|code| u16::try_from(code).ok())
-                    .and_then(super::provider_error)
+                    .and_then(|code| {
+                        if route.revision.openrouter() {
+                            super::provider_error(code)
+                        } else {
+                            Some(super::server_error(code))
+                        }
+                    })
                     .unwrap_or(RESPONSE));
             }
             let Some(choices) = frame["choices"].as_array() else {
@@ -611,7 +650,7 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
                     work_tools(&body, plugins.as_ref().map_or(&[], |h| h.names()))?;
                 }
                 Some(Scope::PairedText(messages)) => return paired_text(body, messages),
-                None => {}
+                Some(Scope::NativeChat) | None => {}
             }
             Ok(body)
         })
@@ -640,9 +679,9 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
         if begin.is_closed() {
             return;
         }
-        let response = route.key(epoch).and_then(|key| {
+        let response = route.key(epoch).map_err(super::ChatFailure::from).and_then(|key| {
             if begin.is_closed() {
-                return Err(STOPPED);
+                return Err(STOPPED.into());
             }
             route.revision.send(route.accounts.provider.as_ref(), &key, body)
         });
@@ -651,8 +690,8 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
         }
         match response {
             Ok(r) => {
-                if let Err(e) = route.check(epoch) {
-                    let _ = begin.send(Err(e));
+                if let Err(e) = route.accepted(epoch) {
+                    let _ = begin.send(Err((StatusCode::BAD_REQUEST, e)));
                     return;
                 }
                 if begin.send(Ok(())).is_err() {
@@ -669,7 +708,7 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
                 }
             }
             Err(e) => {
-                let _ = begin.send(Err(route.fail(epoch, e)));
+                let _ = begin.send(Err(route.reject(epoch, e)));
             }
         }
     });
@@ -697,7 +736,7 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
             )
                 .into_response()
         }
-        Ok(Err(e)) => error(e),
+        Ok(Err((status, message))) => failure_response(status, message),
         Err(_) => error(PROVIDER),
     }
 }

@@ -3,26 +3,26 @@
 Eva lets one owner run AI coding tools from a browser. The background service, `eva-d`, keeps sessions on the host when you close the tab (with a native single-icon `eva-tray.exe` system-tray launcher on Windows). The `eva` command line manages the workspace. The `wb` workbench runs repeatable jobs.
 
 - Eva is [MITNC-1.0 licensed](https://github.com/jamesarslan/eva-agent-workspace/blob/main/LICENSE). Model providers may charge separately.
-- [Release v0.23.0](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.23.0) provides Linux, macOS and Windows bundles. A Linux container is also available.
+- [Release v0.23.1](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.23.1) provides Linux, macOS and Windows bundles. A Linux container is also available.
 - [Install Eva](https://jamesarslan.github.io/eva-agent-workspace/guide/) explains how to verify the download, start the service and try a project.
 
 ## Pick a model for a folder
 
-[Search saved models and presets](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/model-connections.md), use a subscription through its agent, or [connect a local server](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/local-models.md) by port. Switch the primary model in an idle OMP Work session without reopening the folder.
+[Search saved models and presets](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/model-connections.md), use a subscription through its agent, or [connect a local server](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/local-models.md) by port. Switch the primary model in an idle OMP Work session without reopening the folder.
 
 Choose tools for each project. To move your setup, preview the exported file on the destination computer and reconnect missing accounts there.
 
 ## Try it in a browser
 
-After unpacking a verified release, [try Eva without installing a service](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/setup-and-service.md#try-eva-without-installing-it). In **First steps**, choose **Run offline checks** to test file edits and folder memory without a model account.
+After unpacking a verified release, [try Eva without installing a service](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/setup-and-service.md#try-eva-without-installing-it). In **First steps**, choose **Run offline checks** to test file edits and folder memory without a model account.
 
-Keep **Agent default** or [sign in separately](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/agent-sign-ins.md) for each agent. For one API model across compatible agents, add a [model connection](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/model-connections.md) in **Models**. API usage is billed separately. When switching accounts in Chat, review who will receive earlier messages before choosing **Share and send**.
+Keep **Agent default** or [sign in separately](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/agent-sign-ins.md) for each agent. For one API model across compatible agents, add a [model connection](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/model-connections.md) in **Models**. API usage is billed separately. When switching accounts in Chat, review who will receive earlier messages before choosing **Share and send**.
 
-Eva includes a [settings guide](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/guide.md) in English and Swedish. [Try the example](https://jamesarslan.github.io/eva-agent-workspace/#settings) with `/settings Open Today first` or `/inställningar Öppna Idag först`. The guide previews browser preferences without a model. [Four starter templates](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/templates.md#a-first-run-in-english-or-swedish) help you find a first check, compare evidence, review cleanup candidates or draft a skill.
+Eva includes a [settings guide](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/guide.md) in English and Swedish. [Try the example](https://jamesarslan.github.io/eva-agent-workspace/#settings) with `/settings Open Today first` or `/inställningar Öppna Idag först`. The guide previews browser preferences without a model. [Four starter templates](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/templates.md#a-first-run-in-english-or-swedish) help you find a first check, compare evidence, review cleanup candidates or draft a skill.
 
-[Explore the interface](https://jamesarslan.github.io/eva-agent-workspace/#inside-eva) with sample project, account, plugin and session screens. [Watch the fix](https://jamesarslan.github.io/eva-agent-workspace/#watch-factory) or [reproduce it locally](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/README.md#try-a-one-file-fix). A tester reproduces a date bug. The Advisor suggests storing only the date. The tester checks leap day and the change waits for a person to decide. The [interactive walkthrough](https://jamesarslan.github.io/eva-agent-workspace/#workflow) uses sample data. It runs no project commands.
+[Explore the interface](https://jamesarslan.github.io/eva-agent-workspace/#inside-eva) with sample project, account, plugin and session screens. [Watch the fix](https://jamesarslan.github.io/eva-agent-workspace/#watch-factory) or [reproduce it locally](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/README.md#try-a-one-file-fix). A tester reproduces a date bug. The Advisor suggests storing only the date. The tester checks leap day and the change waits for a person to decide. The [interactive walkthrough](https://jamesarslan.github.io/eva-agent-workspace/#workflow) uses sample data. It runs no project commands.
 
-In Eva, enter `/watch-factory` in Chat. Choose Play example for a rehearsal, Sessions to follow agents in a project, or Automation to see a staged run or a factory plan. OMP can share explicit replies and Advisor notes. Some processes show only metadata. Direct input to an outside agent requires a verified dedicated tmux pane. [Watch factory details](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/web.md#watch-factory).
+In Eva, enter `/watch-factory` in Chat. Choose Play example for a rehearsal, Sessions to follow agents in a project, or Automation to see a staged run or a factory plan. OMP can share explicit replies and Advisor notes. Some processes show only metadata. Direct input to an outside agent requires a verified dedicated tmux pane. [Watch factory details](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/web.md#watch-factory).
 
 ## From bug report to review
 
@@ -34,10 +34,10 @@ In Eva, enter `/watch-factory` in Chat. Choose Play example for a rehearsal, Ses
 
 ## Permissions and data
 
-Eva listens on loopback by default. Connect your phone browser to review a session. Optional [Telegram and WhatsApp Business chats](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/messaging.md) can show progress counts for selected projects but cannot approve actions.
+Eva listens on loopback by default. Connect your phone browser to review a session. Optional [Telegram and WhatsApp Business chats](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/messaging.md) can show progress counts for selected projects but cannot approve actions.
 
-Enable [folder memory](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/memory.md) for decisions that should follow a project. Notes stay on the project computer and can enter that project’s model context. Keep credentials out of prompts. Automatic masking can miss a secret.
+Enable [folder memory](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/memory.md) for decisions that should follow a project. Notes stay on the project computer and can enter that project’s model context. Keep credentials out of prompts. Automatic masking can miss a secret.
 
-The owner chooses Safe, Balanced or Turbo. A Git worktree separates files. OS sandboxing is a separate project option on Linux and macOS. Without a sandbox the agent can act as your user. Cloud providers may receive prompts and project context. Check the [safety guide](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/safety.md) and [privacy guide](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.0/docs/privacy-and-security.md).
+The owner chooses Safe, Balanced or Turbo. A Git worktree separates files. OS sandboxing is a separate project option on Linux and macOS. Without a sandbox the agent can act as your user. Cloud providers may receive prompts and project context. Check the [safety guide](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/safety.md) and [privacy guide](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.23.1/docs/privacy-and-security.md).
 
 [Documentation index for agents](https://jamesarslan.github.io/eva-agent-workspace/llms.txt)

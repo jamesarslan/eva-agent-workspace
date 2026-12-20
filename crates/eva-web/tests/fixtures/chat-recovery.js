@@ -10,6 +10,7 @@
   const send = () => $("#chat-send-btn");
   const buttons = () => [...document.querySelectorAll(".chat-review-retry")];
   const transcript = () => $(".chat-thread")?.textContent || "";
+  const failureText = routed ? "The model server rejected access." : "couldn’t finish";
   const type = text => {
     input().value = text;
     input().dispatchEvent(new Event("input", { bubbles: true }));
@@ -39,13 +40,19 @@
   const invalidRoutes = [];
   let release, gate, busy = false, wrongThread = false, collision = false;
   let accountGate, releaseAccounts;
+  let stopping, stopReads = 0;
   window.fetch = async (url, opts = {}) => {
     const u = new URL(url, location.href);
     const thread = u.searchParams.get("thread_id");
     if (u.pathname === "/api/dots/eva/messages" && thread === "th-main") {
       if (gate) await gate;
+      if (stopping && ++stopReads === 2) {
+        stopping.turn_outcome = "stopped";
+        stopping = null;
+      }
       return json({ dot_id: "eva", thread_id: wrongThread ? "other" : thread, messages: rows });
     }
+    if (u.pathname === "/api/dots/eva/stop") return json({ ok: true });
     if (u.pathname === "/api/dots/eva/activity") return json({ running: busy });
     if (u.pathname === "/api/local/model-connections") {
       const connections = await (await original.call(window, url, opts)).json();
@@ -81,7 +88,16 @@
       }
       if (content === "Fail") {
         question.turn_outcome = "failed";
+        if (routed) question.notices = [{ kind: "model_error", text: failureText }];
         return stream(out + frame("error", { error: "Synthetic diagnostic" }));
+      }
+      if (content === "Stop during retry") {
+        return new Promise((_, reject) => {
+          opts.signal.addEventListener("abort", () => {
+            stopping = question;
+            reject(new DOMException("Stopped", "AbortError"));
+          }, { once: true });
+        });
       }
       question.turn_outcome = "done";
       const reply = { id: rows.length + 1, sender: "assistant", content: "Retry received", turn_id };
@@ -141,7 +157,7 @@
       Boolean(posts[1].route) === routed, "recovery replayed the question or used the wrong guard");
     type("Fail");
     send().click();
-    await wait(() => transcript().includes("couldn’t finish"), "no provider failure outcome");
+    await wait(() => transcript().includes(failureText), "no provider failure outcome");
     check(!transcript().includes("Synthetic diagnostic"), "stored a provider diagnostic");
     location.hash = "#/settings";
     await wait(() => $("#settings-guide-open"), "leave chat");
@@ -149,7 +165,7 @@
     // must wait for that separate check, even when the thread is cached.
     accountGate = new Promise(resolve => { releaseAccounts = resolve; });
     location.hash = "#/";
-    await wait(() => transcript().includes("couldn’t finish") && buttons().at(-1)?.disabled === false, "reload lost failure");
+    await wait(() => transcript().includes(failureText) && buttons().at(-1)?.disabled === false, "reload lost failure");
     buttons().at(-1).click();
     check(input().value === "Fail", "wrong failed question");
     check(send().disabled && posts.length === 3, "retry available before account verification");
@@ -174,12 +190,19 @@
     await wait(() => posts.length === 5 && send() && !$("#chat-retry-note"), "unsaved retry failed");
     check(guards[3] === (routed ? String(rows.length - 2) : null) &&
       guards[4] === String(rows.length - 2), "wrong guard before or after early disconnect");
+    type("Stop during retry");
+    send().click();
+    await wait(() => posts.length === 6 && $("#chat-stop-btn"), "stop control");
+    $("#chat-stop-btn").click();
+    await wait(() => stopReads === 2 && buttons().at(-1)?.parentElement.textContent.includes("Stopped"),
+      "did not recheck an in-flight stop");
+    check(posts.length === 6, "Stop sent another message");
     buttons()[0].click();
     collision = true;
     send().click();
     await wait(() => transcript().includes("From another tab") && $("#chat-retry-note")?.textContent.includes("arrived"),
       "did not handle concurrent send");
-    check(posts.length === 6 && send().disabled && input().value === first, "lost review after conflict");
+    check(posts.length === 7 && send().disabled && input().value === first, "lost review after conflict");
     check([...document.querySelectorAll(".chat-msg.is-user .chat-bubble")].filter(b => b.textContent === first).length === 2,
       "rejected retry appeared as another saved question");
     // A repeated stream ID must not move the newest card above an older

@@ -1,6 +1,6 @@
 [package]
 name = "eva-machines"
-version = "0.23.0"
+version = "0.23.1"
 edition = "2021"
 license-file.workspace = true
 repository.workspace = true

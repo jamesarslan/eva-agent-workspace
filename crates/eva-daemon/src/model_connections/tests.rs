@@ -15,8 +15,8 @@ fn managed_local_and_unknown_providers_never_use_the_openrouter_transport() {
     impl Provider for LocalOnly {
         fn check(&self, _: &str) -> Result<()> { panic!("unexpected account check") }
         fn exchange(&self, _: &str, _: &str) -> Result<String> { panic!("unexpected exchange") }
-        fn chat(&self, _: &str, _: Value) -> Result<ureq::Response> { panic!("unexpected OpenRouter request") }
-        fn compatible_chat(&self, base: &str, _: &str, body: Value) -> Result<ureq::Response> {
+        fn chat(&self, _: &str, _: Value) -> ChatResult { panic!("unexpected OpenRouter request") }
+        fn compatible_chat(&self, base: &str, _: &str, body: Value) -> ChatResult {
             assert_eq!(base, "http://127.0.0.1:10532/v1");
             assert_eq!(body["model"], "on-device");
             Ok(frames(vec![], "stop"))
@@ -88,27 +88,27 @@ impl Provider for Fixture {
             Err(AUTH)
         }
     }
-    fn chat(&self, key: &str, body: Value) -> Result<ureq::Response> {
+    fn chat(&self, key: &str, body: Value) -> ChatResult {
         let mut calls = self.calls.lock().unwrap();
         let mode = self.mode.load(Ordering::Acquire);
         calls.push((key.into(), body));
         if mode == 1 {
-            return Err(LIMITED);
+            return Err(LIMITED.into());
         }
         if mode == 2 {
-            return Err(AUTH);
+            return Err(AUTH.into());
         }
         if mode == 3 {
             return Ok(frames(vec![], "stop"));
         }
         if mode == 4 {
-            return Err(PROVIDER);
+            return Err(PROVIDER.into());
         }
         if mode == 8 {
-            return accept(Err(upstream_failure(402, "")));
+            return accept_chat(Err(upstream_failure(402, "")), ChatEndpoint::OpenRouter);
         }
         if mode == 9 {
-            return accept(Err(upstream_failure(429, "Retry-After: 61\r\n")));
+            return accept_chat(Err(upstream_failure(429, "Retry-After: 61\r\n")), ChatEndpoint::OpenRouter);
         }
         if mode == 10 {
             let frame = json!({"error":{"code":429,"message":MARKER}});
@@ -127,6 +127,9 @@ impl Provider for Fixture {
                     json!({"tool_calls":[{"index":0,"function":{"arguments":json!({"namespace":"default"}).to_string()}}]}),
                 ], "tool_calls"));
             }
+        }
+        if matches!(mode, 429 | 502..=504) && calls.len() == 1 {
+            return accept_chat(Err(upstream_failure(mode as u16, "")), ChatEndpoint::OpenRouter);
         }
         if calls.len() == 1 && matches!(mode, 5..=7) {
             let (name, args) = if mode == 5 {
@@ -506,6 +509,77 @@ async fn rate_hints_round_up_valid_delays_and_discard_ambiguous_values() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_native_chat_can_retry_pre_stream_errors_on_the_same_account() {
+    let scratch = Scratch::new();
+    for status in [429, 502, 503, 504] {
+        let (a, fixture) = scratch.accounts(status);
+        let id = a.save(a.target(&format!("Demo{status}"), "").unwrap(), A).unwrap();
+        let b = Bridge::chat(a, &id, crate::config::ChatEngine::Harness).await.unwrap();
+        b.pin_native_chat().unwrap();
+        let url = format!("{}/chat/completions", b.base);
+        let first = post_model(&url, message()).await;
+        assert_eq!(first.0, status as u16);
+        assert!(!first.1.contains(MARKER));
+        assert!(b.reason().is_some());
+        assert_eq!(post_model(&url, message()).await.0, 200);
+        assert_eq!(b.reason(), None);
+        let calls = fixture.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, A);
+        assert_eq!(calls[0], calls[1]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnecting_during_native_retry_never_sends_to_the_new_account() {
+    let scratch = Scratch::new();
+    let (a, fixture) = scratch.accounts(503);
+    let id = a.save(a.target("Original", "").unwrap(), A).unwrap();
+    let b = Bridge::chat(a.clone(), &id, crate::config::ChatEngine::Harness).await.unwrap();
+    b.pin_native_chat().unwrap();
+    let url = format!("{}/chat/completions", b.base);
+    assert_eq!(post_model(&url, message()).await.0, 503);
+    a.save(a.target("", &id).unwrap(), B).unwrap();
+    assert_eq!(post_model(&url, message()).await.0, 400);
+    assert_eq!(b.reason(), Some(BUSY));
+    assert_eq!(fixture.calls(), 1);
+}
+
+#[test]
+fn chat_limits_retries_to_transient_statuses_without_a_server_wait() {
+    for endpoint in [ChatEndpoint::Compatible, ChatEndpoint::OpenRouter] {
+        for code in [400, 401, 402, 403, 404, 408, 429, 500, 502, 503, 504] {
+            for headers in ["", "Retry-After: 80\r\n", "Retry-After: bad\r\n"] {
+                let e = accept_chat(Err(upstream_failure(code, headers)), endpoint).unwrap_err();
+                let retry = matches!(code, 429 | 502..=504) && headers.is_empty();
+                assert_eq!(e.retry.map(|s| s.as_u16()), retry.then_some(code));
+                assert!(!e.message.contains(MARKER));
+                if matches!(endpoint, ChatEndpoint::Compatible) {
+                    assert!(!e.message.contains("OpenRouter"));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_chat_latches_denials_waits_and_errors_inside_a_stream() {
+    let scratch = Scratch::new();
+    for (mode, reason) in [(2, AUTH), (8, PAYMENT), (9, rate_limit!("2 minutes")), (10, LIMITED)] {
+        let (a, fixture) = scratch.accounts(mode);
+        let id = a.save(a.target(&format!("Demo{mode}"), "").unwrap(), A).unwrap();
+        let b = Bridge::chat(a, &id, crate::config::ChatEngine::Harness).await.unwrap();
+        b.pin_native_chat().unwrap();
+        let url = format!("{}/chat/completions", b.base);
+        let (_, text) = post_model(&url, message()).await;
+        assert!(text.contains(reason) && !text.contains(MARKER));
+        assert_eq!(post_model(&url, message()).await.0, 400);
+        assert_eq!(b.reason(), Some(reason));
+        assert_eq!(fixture.calls(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_errors_latch_through_agent_retries_and_never_switch_routes() {
     let scratch = Scratch::new();
     for (i, reason) in [
@@ -516,6 +590,8 @@ async fn provider_errors_latch_through_agent_retries_and_never_switch_routes() {
         (8, PAYMENT),
         (9, rate_limit!("2 minutes")),
         (10, LIMITED),
+        (429, LIMITED),
+        (503, PROVIDER),
     ] {
         let (a, fixture) = scratch.accounts(i);
         let id = a

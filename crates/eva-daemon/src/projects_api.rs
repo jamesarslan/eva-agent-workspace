@@ -29,6 +29,9 @@ use crate::config::{expand_tilde, EvaConfig};
 use crate::db::EvaDb;
 use crate::projects::{self, AddOutcome, FolderError, Home, KnownFolders};
 
+#[cfg(windows)]
+pub(crate) mod windows_pipe;
+
 /// Shared state for the project routes, with seams for isolated tests.
 #[derive(Clone)]
 pub struct ProjectsState {
@@ -80,6 +83,21 @@ impl ProjectsState {
             None => Home::current(),
         }
     }
+
+    #[cfg(windows)]
+    fn windows_project_add(&self) -> bool {
+        windows_pipe::enabled(&self.cfg)
+            && self.db.data_dir().join(eva_local::windows_projects::LOCATOR).is_file()
+    }
+
+    fn folder_err(&self, e: &FolderError) -> Response {
+        #[cfg(windows)]
+        if matches!(e, FolderError::OutsideHome) && !self.windows_project_add() {
+            return err(StatusCode::BAD_REQUEST, e.code(),
+                "Choose a folder inside your Windows home. Local access for eva project add is unavailable on this computer.");
+        }
+        err(StatusCode::BAD_REQUEST, e.code(), e.message())
+    }
 }
 
 /// Mount the project, folder-picker and chat-edit routes for the bearer-protected router.
@@ -114,10 +132,6 @@ fn project_routes<S: Clone + Send + Sync + 'static>(state: ProjectsState) -> Rou
 
 fn err(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into(), "code": code }))).into_response()
-}
-
-fn folder_err(e: &FolderError) -> Response {
-    err(StatusCode::BAD_REQUEST, e.code(), e.message())
 }
 
 fn internal(e: impl Into<String>) -> Response {
@@ -250,18 +264,18 @@ async fn api_add_project(State(st): State<ProjectsState>, headers: HeaderMap, bo
     };
     let folder = match resolved {
         Ok(f) => f,
-        Err(e) => return folder_err(&e),
+        Err(e) => return st.folder_err(&e),
     };
     let folder = match obj.get("create_child") {
         None => folder,
         Some(Value::String(name)) => match projects::create_project_child(&folder, name, &home, &st.db.data_dir()) {
             Ok(child) => child,
-            Err(e) => return folder_err(&e),
+            Err(e) => return st.folder_err(&e),
         },
         Some(_) => return err(StatusCode::BAD_REQUEST, "bad_request", "Enter a new folder name."),
     };
     if let Err(e) = projects::check_project_folder(&folder, &home, &st.db.data_dir()) {
-        return folder_err(&e);
+        return st.folder_err(&e);
     }
     match projects::add_project_with_sandbox(&st.db, &folder, name, sandbox_enabled) {
         Ok(AddOutcome::Added(p)) => {
@@ -416,8 +430,15 @@ async fn api_folders(
     let home = st.home();
     let res = tokio::task::spawn_blocking(move || projects::list_folders(q.path.as_deref(), &home, &existing)).await;
     match res {
-        Ok(Ok(listing)) => Json(listing).into_response(),
-        Ok(Err(e)) => folder_err(&e),
+        Ok(Ok(listing)) => {
+            #[cfg(windows)]
+            let listing = projects::FolderListing {
+                windows_project_add: st.windows_project_add(),
+                ..listing
+            };
+            Json(listing).into_response()
+        }
+        Ok(Err(e)) => st.folder_err(&e),
         Err(e) => internal(e.to_string()),
     }
 }
@@ -744,6 +765,59 @@ mod tests {
         // The socket serves projects only, not the folder picker.
         let (code, _) = call("GET", format!("{computer}/api/local/folders"), None).await;
         assert_eq!(code, 404);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_local_add_uses_the_owner_pipe_and_keeps_http_inside_home() {
+        use eva_local::windows_projects::{add, LOCATOR};
+
+        let f = fixture("project-pipe");
+        let data = f.db.data_dir();
+        let outside = f.tmp.0.join("outside").join("local demo");
+        fs::create_dir(&outside).unwrap();
+        let request = json!({"folder": outside, "name": "Local demo"});
+        assert!(add(&data, &request).unwrap().is_none());
+        assert!(windows_pipe::start(state(&f, false)).is_err());
+        let mut disabled = state(&f, true);
+        Arc::make_mut(&mut disabled.cfg).server.local_socket = false;
+        assert!(windows_pipe::start(disabled).is_err());
+        let mut gated = state(&f, true);
+        Arc::make_mut(&mut gated.cfg).server.cf_access_allowed_emails = vec!["owner@example.com".into()];
+        assert!(windows_pipe::start(gated).is_err());
+        assert!(!data.join(LOCATOR).exists());
+
+        let web = spawn(state(&f, false), false).await;
+        let (_, folders) = call("GET", format!("{web}/api/local/folders"), None).await;
+        assert_ne!(folders["windows_project_add"], true);
+        let (status, error) = call("POST", format!("{web}/api/local/projects"), Some(request.clone())).await;
+        assert_eq!((status, error["code"].as_str()), (400, Some("outside_home")));
+        assert!(error["error"].as_str().unwrap().contains("unavailable"));
+
+        let service = windows_pipe::start(state(&f, true)).unwrap();
+        let (_, folders) = call("GET", format!("{web}/api/local/folders"), None).await;
+        assert_eq!(folders["windows_project_add"], true);
+        let (status, error) = call("POST", format!("{web}/api/local/projects"), Some(request.clone())).await;
+        assert_eq!((status, error["code"].as_str()), (400, Some("outside_home")));
+        assert!(error["error"].as_str().unwrap().contains("eva project add <folder>"));
+
+        let dir = data.clone();
+        let home = f.home.clone();
+        tokio::task::spawn_blocking(move || {
+            let send = |body: &Value| add(&dir, body).unwrap().unwrap().0;
+            assert_eq!(send(&request), 201);
+            assert_eq!(send(&request), 409);
+            assert_eq!(send(&json!({"folder": home})), 400);
+            assert_eq!(send(&json!({"folder": dir})), 400);
+            assert_eq!(send(&json!({"folder": "paired-box:/demo"})), 400);
+            assert!(add(&dir, &json!({"folder": home, "create_child": "other"})).is_err());
+            assert!(!home.join("other").exists());
+            assert_eq!(send(&request), 409);
+        }).await.unwrap();
+        assert_eq!(projects::list_projects(&f.db).unwrap().len(), 1);
+        service.abort();
+        let _ = service.await;
+        assert!(!data.join(LOCATOR).exists());
     }
 
     #[tokio::test]

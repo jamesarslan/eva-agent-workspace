@@ -330,6 +330,8 @@ pub mod packs;
 pub mod presets;
 pub mod sandbox;
 pub mod server_models;
+#[cfg(windows)]
+pub mod windows_projects;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;

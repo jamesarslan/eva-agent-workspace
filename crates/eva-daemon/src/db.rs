@@ -120,11 +120,11 @@ pub struct ChatMessage {
 
 impl ChatMessage {
     /// Return a display copy of this message. When `separate` is `false` and `notices` is
-    /// non-empty, appends the notice texts to `content` (preserving legacy inline output);
-    /// when `separate` is `true`, leaves `content` untouched. Always keeps `notices`.
+    /// non-empty, preserves legacy inline notices on replies. A question
+    /// must keep the original prompt when copied, reviewed or retried.
     pub fn for_notices_mode(&self, separate: bool) -> Self {
         let mut copy = self.clone();
-        if !separate && !copy.notices.is_empty() {
+        if !separate && copy.sender != "user" && !copy.notices.is_empty() {
             let joined = copy
                 .notices
                 .iter()
@@ -808,9 +808,18 @@ impl EvaDb {
 
     pub(crate) fn finish_question(&self, outcome: &str) -> Result<(), String> {
         let Some(turn) = &self.turn else { return Ok(()) };
+        // Never save a raw error in a message. The relay supplies a fixed
+        // user-facing explanation, separate from the prompt and model history.
+        let notices = if outcome == "failed" {
+            self.chat_bridge().and_then(|b| b.native_failure())
+                .map(|reason| serde_json::json!([MessageNotice::new("model_error", reason)]).to_string())
+        } else {
+            None
+        };
         let changed = self.conn()?.execute(
-            "UPDATE messages SET turn_outcome=?1 WHERE id=?2 AND turn_id=?3 AND sender='user'",
-            params![outcome, turn.question, turn.id],
+            "UPDATE messages SET turn_outcome=?1, notices=COALESCE(?4,notices)
+             WHERE id=?2 AND turn_id=?3 AND sender='user'",
+            params![outcome, turn.question, turn.id, notices],
         ).map_err(|e| e.to_string())?;
         if changed != 1 {
             return Err("The original question could not be updated.".into());
@@ -1445,6 +1454,16 @@ mod tests {
             "Clean answer\n\nSaved a note to memory (`project.x`)."
         );
         assert_eq!(msgs[1].for_notices_mode(false).notices, vec![notice]);
+
+        let failed = MessageNotice::new("model_error", "The model server rejected access.");
+        let question = db.append_message_with_notices(
+            "eva", "", "user", "", "Review this change", &[failed.clone()]
+        ).unwrap();
+        for separate in [false, true] {
+            let view = question.for_notices_mode(separate);
+            assert_eq!(view.content, "Review this change");
+            assert_eq!(view.notices, vec![failed.clone()]);
+        }
 
         let _ = std::fs::remove_file(tmp);
     }

@@ -3989,7 +3989,7 @@ export function renderChat(
           const label = {
             legacy: "No answer was written",
             interrupted: "Eva restarted before the answer was saved.",
-            failed: "Eva couldn’t finish this answer.",
+            failed: msg.notices?.find(n => n.kind === "model_error")?.text || "Eva couldn’t finish this answer.",
             stopped: "Stopped. Any saved text may be incomplete.",
             empty: "The model returned no answer.",
             running: "Eva is still working on this answer.",

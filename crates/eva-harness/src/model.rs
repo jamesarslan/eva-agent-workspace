@@ -922,6 +922,10 @@ struct PartialToolCall {
 
 #[derive(Deserialize)]
 struct StreamChunk {
+    // Providers can fail inside a successful HTTP response. Never retain
+    // provider diagnostics, which may contain a prompt, key or private URL.
+    #[serde(default)]
+    error: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     choices: Vec<StreamChoice>,
     #[serde(default)]
@@ -972,6 +976,7 @@ fn stream_sse_reader<R: std::io::Read>(
     let mut buf_reader = BufReader::new(reader);
     let mut line = String::new();
     let mut any_output = false;
+    let mut finished = false;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -1003,6 +1008,12 @@ fn stream_sse_reader<R: std::io::Read>(
             }
         };
         if bytes == 0 {
+            if any_output && !finished {
+                let _ = tx.send(StreamItem::Err(HarnessError::Model(
+                    "The model stream ended before the reply was complete.".into(),
+                )));
+                return;
+            }
             break;
         }
 
@@ -1032,6 +1043,12 @@ fn stream_sse_reader<R: std::io::Read>(
             }
         };
 
+        if chunk.error.is_some() || chunk.choices.iter().any(|c| c.finish_reason.as_deref() == Some("error")) {
+            let _ = tx.send(StreamItem::Err(HarnessError::Model(
+                "The provider stopped the reply before it was complete.".into(),
+            )));
+            return;
+        }
         if let Some(u) = chunk.usage {
             if tx.send(StreamItem::Usage(u)).is_err() {
                 return;
@@ -1040,12 +1057,11 @@ fn stream_sse_reader<R: std::io::Read>(
 
         if let Some(choice) = chunk.choices.into_iter().next() {
             if let Some(reason) = choice.finish_reason {
-                if !reason.is_empty()
-                    && tx
-                        .send(StreamItem::Finish(FinishReason::from_api(&reason)))
-                        .is_err()
-                {
-                    return;
+                if !reason.is_empty() {
+                    finished = true;
+                    if tx.send(StreamItem::Finish(FinishReason::from_api(&reason))).is_err() {
+                        return;
+                    }
                 }
             }
 
@@ -1096,6 +1112,8 @@ fn stream_sse_reader<R: std::io::Read>(
 #[derive(Deserialize)]
 struct NonStreamingResponse {
     #[serde(default)]
+    error: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
     choices: Vec<NonStreamingChoice>,
     #[serde(default)]
     usage: Option<Usage>,
@@ -1144,6 +1162,12 @@ fn send_non_streaming_response(raw: &str, tx: &mpsc::Sender<StreamItem>) {
         }
     };
 
+    if parsed.error.is_some() || parsed.choices.iter().any(|c| c.finish_reason.as_deref() == Some("error")) {
+        let _ = tx.send(StreamItem::Err(HarnessError::Model(
+            "The provider could not complete the reply.".into(),
+        )));
+        return;
+    }
     let Some(choice) = parsed.choices.into_iter().next() else {
         let _ = tx.send(StreamItem::Err(HarnessError::Model(
             "model response contained no choices".to_string(),
@@ -1271,6 +1295,54 @@ fn normalize_boolean_subschemas(schema: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_streams_never_commit_partial_text_or_tools() {
+        for delta in [
+            r#"{"content":"unfinished"}"#,
+            r#"{"tool_calls":[{"index":0,"function":{"name":"write","arguments":"{}"}}]}"#,
+        ] {
+            for ending in [
+                "",
+                "data: {\"error\":{\"message\":\"private diagnostic\"}}\n\ndata: [DONE]\n\n",
+                "data: {\"choices\":[{\"finish_reason\":\"error\"}]}\n\n",
+            ] {
+                let stream = format!("data: {{\"choices\":[{{\"delta\":{delta}}}]}}\n\n{ending}");
+                let (tx, rx) = mpsc::channel();
+                stream_sse_reader(stream.as_bytes(), &AtomicBool::new(false), &tx);
+                let items: Vec<_> = rx.try_iter().collect();
+                assert!(matches!(items.first(), Some(StreamItem::Text(_) | StreamItem::ToolDelta { .. })));
+                let Some(StreamItem::Err(err)) = items.last() else { panic!("incomplete response accepted") };
+                assert!(!err.is_retryable());
+                assert!(!err.to_string().contains("private diagnostic"));
+                assert!(!items.iter().any(|e| matches!(e, StreamItem::Done)));
+            }
+        }
+    }
+
+    #[test]
+    fn stream_accepts_done_or_an_explicit_finish_and_ignores_null_errors() {
+        for ending in ["data: [DONE]\n\n", "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n"] {
+            let stream = format!("data: {{\"error\":null,\"choices\":[{{\"delta\":{{\"content\":\"ok\"}}}}]}}\n\n{ending}");
+            let (tx, rx) = mpsc::channel();
+            stream_sse_reader(stream.as_bytes(), &AtomicBool::new(false), &tx);
+            assert!(matches!(rx.try_iter().last(), Some(StreamItem::Done)));
+        }
+    }
+
+    #[test]
+    fn provider_error_overrides_non_streaming_content_without_echoing_details() {
+        for body in [
+            r#"{"error":{"message":"private diagnostic"},"choices":[{"message":{"content":"partial"}}]}"#,
+            r#"{"choices":[{"finish_reason":"error","message":{"content":"partial"}}]}"#,
+        ] {
+            let (tx, rx) = mpsc::channel();
+            send_non_streaming_response(body, &tx);
+            let StreamItem::Err(err) = rx.try_recv().unwrap() else { panic!("partial response accepted") };
+            assert!(!err.to_string().contains("private diagnostic"));
+            assert!(rx.try_recv().is_err());
+        }
+    }
 
     #[test]
     fn half_written_tool_arguments_go_back_as_an_empty_object() {
