@@ -210,7 +210,7 @@ async function refresh(scope, message = "", problem = false, focusId = "") {
 }
 
 function accountCategoryChip(account, route, parent) {
-  if (parent) return null;
+  if (parent || account.label === account.provider) return null;
   if (account.managed === true) return chip("Free only");
   const cat = String(account.category || route?.category || "").toLowerCase();
   const prov = String(account.provider || route?.provider || "");
@@ -230,7 +230,7 @@ function showRoutes(scope) {
   card.countNode.textContent = accounts.length || "";
   add.hidden = scope.preview;
   card.body.replaceChildren(el("p", { class: "model-account-intro", text: accounts.length
-    ? "Defaults apply to new chats. Existing chats keep their account."
+    ? ""
     : "Add an API account or local server to use with Eva Native, OMP or Pi." }));
   if (message) {
     card.body.append(notice(problem ? "danger" : "info", message));
@@ -284,32 +284,40 @@ function showRoutes(scope) {
       actions.append(button(parent ? "Remove model" : "Remove",
         () => editAccount(scope, account, true, "", route), "btn sm quiet"));
     }
+    if (actions.childElementCount > 2) {
+      const addModelButton = actions.querySelector("[data-add-model]");
+      const manage = el("summary", { class: "btn sm quiet", text: "Manage",
+        attrs: { "aria-label": "Manage " + account.label } });
+      const secondary = el("div", { class: "model-account-more" }, [...actions.children]);
+      actions.append(el("details", { class: "model-account-manage" }, manage, secondary));
+      if (addModelButton) actions.prepend(addModelButton);
+    }
     const names = { harness: "Eva Native", omp: "OMP", pi: "Pi" };
     const chats = (account.chat_agents || []).map(k => names[k]).filter(Boolean);
     const effectiveModel = account.model || route?.raw_model || "";
     const isFreeShared = isTopShared && route.provider === "OpenRouter" &&
       (typeof account.free_only === "boolean" ? account.free_only : freeRouterModel(effectiveModel));
-    const details = [parent && source && "Via " + source, account.billing, !account.shared && account.model,
+    const details = [parent && source && "Via " + source, account.billing, effectiveModel && !account.billing?.includes(effectiveModel) && effectiveModel,
       account.reasoning_effort && account.reasoning_effort !== "auto" && account.reasoning_effort + " effort",
       isFreeShared && "Free model selected · Use Change model to pick any OpenRouter model",
       !ready && account.detail, !account.managed && !account.shared && "Manage this connection in the CLI."].filter(Boolean);
     const catChip = accountCategoryChip(account, route, parent);
     const row = el("div", { class: "row model-account-row" + (selected ? " is-default" : ""), tabIndex: -1,
       attrs: { role: "group", "aria-label": account.label } },
-      mark(ready ? selected ? "ok" : "idle" : "warn"),
+      mark(ready ? "ok" : "warn"),
       el("div", { class: "row-main" },
         el("div", { class: "model-account-name" },
           el("span", { class: "row-title", text: account.label }),
           !parent && account.example ? chip("Example") : null,
           selected ? chip("Default", "accent") : null,
           catChip,
-          !ready ? chip("Needs attention", "warn") : !selected && !parent && !account.example ? chip("Ready", "ok") : null),
+          !ready ? chip("Needs attention", "warn") : null),
         el("span", { class: "row-meta", text: details.join(" · ") }),
         !parent && chats.length ? el("span", { class: "row-meta account-agents", text: "Chat with " + chats.join(", ") }) : null),
       actions);
     if (parent) row.setAttribute("data-model-account", parent);
     rows.append(row);
-    if (account.id === focusId) focus = actions.firstElementChild || row;
+    if (account.id === focusId) focus = actions.querySelector("summary, button") || row;
   }
   card.body.append(rows);
   return focus;

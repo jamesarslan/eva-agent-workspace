@@ -103,6 +103,12 @@ impl Peer {
     ) -> bool {
         if command == "set_host_tools" {
             assert!(config.contains(&format!("    {NAME}: prompt\n")));
+        }
+        self.dispatch(command, line, reply)
+    }
+
+    fn dispatch(&mut self, command: &str, line: &str, reply: impl Fn(&str)) -> bool {
+        if command == "set_host_tools" {
             assert!(line.contains(NAME));
             assert!(!line.contains("delete_pod") && !line.contains("report_issue"));
             let extra = if Path::new("extra-tool").exists() {
@@ -162,5 +168,43 @@ impl Peer {
             _ => return false,
         }
         true
+    }
+}
+
+pub(super) fn preset_peer(args: &[String]) {
+    let option = |key| args.windows(2).find(|p| p[0] == key).unwrap()[1].as_str();
+    assert_eq!(option("--model"), "openai-codex/basic:high");
+    assert_eq!(option("--approval-mode"), "always-ask");
+    assert_eq!(option("--tools"), "read,write,edit");
+    for flag in ["--offline", "--no-extensions", "--no-tools", "--no-skills", "--no-rules"] {
+        assert!(args.iter().any(|a| a == flag));
+    }
+    let mut peer = Peer::default();
+    println!(r#"{{"type":"ready","supportedProtocolVersions":[1,2]}}"#);
+    for line in std::io::stdin().lock().lines() {
+        let line = line.unwrap();
+        let id = super::field(&line, "id");
+        let command = if line.contains(r#""type":"set_host_tools""#) {
+            "set_host_tools"
+        } else if line.contains(r#""type":"host_tool_result""#) {
+            "host_tool_result"
+        } else {
+            super::field(&line, "type")
+        };
+        let reply = |data: &str| println!(
+            r#"{{"type":"response","command":"{command}","id":"{id}","success":true,"data":{data}}}"#
+        );
+        if peer.dispatch(command, &line, reply) { continue; }
+        match command {
+            "negotiate_protocol" => reply(r#"{"protocolVersion":2}"#),
+            "get_subagents" => reply(r#"{"subagents":[]}"#),
+            "get_state" => {
+                let model = if Path::new("different-model").exists() { "different" } else { "basic" };
+                reply(&format!(r#"{{"sessionId":"fixture","model":{{"provider":"openai-codex","id":"{model}"}},"thinkingLevel":"high"}}"#));
+            }
+            "get_available_models" => reply(r#"{"models":[{"provider":"openai-codex","id":"basic"},{"provider":"openrouter","id":"demo/new:free"}]}"#),
+            "set_event_filter" | "set_ask_dialog" | "set_subagent_subscription" => reply("{}"),
+            _ => panic!("unexpected preset command: {command}"),
+        }
     }
 }

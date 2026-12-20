@@ -71,7 +71,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             "/api/local/work-sessions",
             get(api_list_work_sessions).post(api_create_work_session),
         )
-        .route("/api/local/work-sessions/omp-plugins", get(api_omp_plugins))
+        .route("/api/local/work-sessions/omp-plugins", get(api_omp_plugins).post(save_omp_plugins))
         .route("/api/local/work-sessions/{id}", get(api_get_work_session))
         .route(
             "/api/local/work-sessions/{id}/history",
@@ -84,6 +84,10 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
         .route(
             "/api/local/work-sessions/{id}/resume",
             post(api_work_session_resume),
+        )
+        .route(
+            "/api/local/work-sessions/{id}/model",
+            get(api_work_models).post(api_work_model_change),
         )
         .route(
             "/api/local/work-sessions/{id}/input",
@@ -199,6 +203,16 @@ fn eva_model_presets(cfg: &EvaConfig) -> Vec<eva_local::presets::HarnessPreset> 
         .collect()
 }
 
+fn launch_access(manager: &WorkSessionManager) -> Value {
+    json!({
+        "trust_modes": crate::work_policy::trust_mode_options(manager.current_work_level()),
+        "omp_session_trust": crate::work_sessions::OMP_SESSION_TRUST,
+        "omp_primary": true,
+        "session_only_launch": true,
+        "omp_preset_tools": true,
+    })
+}
+
 /// `GET /api/local/presets`
 ///
 /// The harness report plus `trust_modes`: each trust mode with its label, a one-line
@@ -210,6 +224,11 @@ async fn api_presets(
 ) -> Response {
     if let Err(r) = check_owner(&st.cfg, &headers) {
         return r;
+    }
+    // A cached model list never authorizes a launch. Let the client recheck
+    // permissions and supported options without probing every installed CLI.
+    if headers.get("x-eva-model-view").is_some_and(|v| v == "launch-access") {
+        return work_list_response(json!({ "launch_access": launch_access(&st.manager) }));
     }
     let fresh = q.is_fresh();
     let cfg = Arc::clone(&st.cfg);
@@ -285,11 +304,9 @@ async fn api_presets(
                 if prefer_eva {
                     obj.insert("preferred_harness".to_string(), json!("eva"));
                 }
-                obj.insert(
-                    "trust_modes".to_string(),
-                    json!(crate::work_policy::trust_mode_options(st.manager.current_work_level())),
-                );
-                obj.insert("omp_session_trust".into(), json!(crate::work_sessions::OMP_SESSION_TRUST));
+                if let Value::Object(access) = launch_access(&st.manager) {
+                    obj.extend(access);
+                }
             }
             work_list_response(body)
         }
@@ -430,6 +447,23 @@ async fn api_omp_plugins(
     Json(st.protected(st.manager.omp_plugin_choices(&q.project_id))).into_response()
 }
 
+async fn save_omp_plugins(
+    State(st): State<WorkSessionsApiState>,
+    headers: HeaderMap,
+    Json(body): Json<crate::work_sessions::omp_plugins::FolderChoice>,
+) -> Response {
+    let actor = match check_owner(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tokio::task::spawn_blocking(move || st.manager.save_omp_choices(&actor, body)).await {
+        Ok(Ok(response)) => Json(response).into_response(),
+        Ok(Err(message)) => (StatusCode::CONFLICT, Json(json!({"error":message}))).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":"Could not save this folder’s tool list."}))).into_response(),
+    }
+}
+
 /// `POST /api/local/work-sessions`
 async fn api_create_work_session(
     State(st): State<WorkSessionsApiState>,
@@ -491,10 +525,7 @@ fn omp_plugin_launch(
     session: &crate::work_sessions::WorkSession,
     page: &[WorkSessionEvent],
 ) -> Option<Value> {
-    if session.harness != "omp"
-        || session.model_connection.is_empty()
-        || crate::agent_profiles::is_vendor(&session.model_connection)
-    {
+    if session.harness != "omp" || crate::agent_profiles::is_vendor(&session.model_connection) {
         return None;
     }
     // A tail or reconnect can omit startup. Only read the indexed prefix:
@@ -768,6 +799,65 @@ async fn api_work_session_resume(
     match st.manager.resume_session(&actor, &id).await {
         Ok(session) => Json(json!({ "ok": true, "session": session })).into_response(),
         Err(e) => map_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelChange {
+    expected: String,
+    selector: String,
+    #[serde(default)]
+    expected_effort: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ModelView {
+    #[serde(default)]
+    details: bool,
+}
+
+async fn api_work_models(
+    State(st): State<WorkSessionsApiState>, headers: HeaderMap, AxumPath(id): AxumPath<String>,
+    Query(view): Query<ModelView>,
+) -> Response {
+    let actor = match check_owner(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let result = if view.details {
+        st.manager.session_primary(&actor, &id, None, None).await
+    } else {
+        st.manager.session_model(&actor, &id, None).await
+    };
+    match result {
+        Ok(data) => Json(data).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+async fn api_work_model_change(
+    State(st): State<WorkSessionsApiState>, headers: HeaderMap, AxumPath(id): AxumPath<String>,
+    Json(change): Json<ModelChange>,
+) -> Response {
+    let actor = match check_owner(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    // Finish verification even if the caller closes the tab during the RPC.
+    match tokio::spawn(async move {
+        let target = Some((change.expected.as_str(), change.selector.as_str()));
+        match (change.expected_effort.as_deref(), change.effort.as_deref()) {
+            (None, None) => st.manager.session_model(&actor, &id, target).await,
+            (Some(before), Some(next)) => st.manager.session_primary(&actor, &id, target, Some((before, next))).await,
+            _ => Err(WorkSessionError::conflict("model_unavailable", "Check the current thinking level before changing it.")),
+        }
+    }).await {
+        Ok(Ok(data)) => Json(data).into_response(),
+        Ok(Err(e)) => map_err(e),
+        Err(_) => map_err(WorkSessionError::Internal("Could not change the model.".into())),
     }
 }
 
@@ -1259,6 +1349,19 @@ mod tests {
         assert_eq!(code, 200, "{presets_body}");
         assert!(presets_body["presets"].is_array());
         assert!(presets_body["sandbox"]["backend"].is_string());
+        let access = tokio::task::spawn_blocking({
+            let url = format!("{base}/api/local/presets");
+            move || {
+                let response = ureq::get(&url).set("X-Eva-Model-View", "launch-access").call().unwrap();
+                assert_eq!(response.header("Cache-Control"), Some("no-store"));
+                response.into_json::<Value>().unwrap()
+            }
+        }).await.unwrap();
+        assert_eq!(access.as_object().unwrap().len(), 1);
+        for key in ["trust_modes", "omp_session_trust", "omp_primary", "session_only_launch", "omp_preset_tools"] {
+            assert!(!presets_body[key].is_null());
+            assert_eq!(access["launch_access"][key], presets_body[key], "{key}");
+        }
         // The legacy API accepts the offline session above, but a browser
         // must not offer to send a new question without a configured route.
         let native = presets_body["presets"].as_array().unwrap().iter()
@@ -1414,6 +1517,11 @@ mod tests {
             assert_eq!(record["tools"], launch["tools"]);
             assert_eq!(record["labels"], launch["labels"]);
         }
+        // An OMP preset uses the harness login, without a shared model account.
+        c.execute("UPDATE work_sessions SET model_connection='' WHERE id=?1", [&sid]).unwrap();
+        let (_, body) = req_json("GET", format!("{url}?after={last}"), None).await;
+        assert_eq!(body["session"]["omp_plugin_launch"]["tools"], launch["tools"]);
+        assert_eq!(body["session"]["omp_plugin_launch"]["labels"], launch["labels"]);
         // A later tool event cannot invent a selection for a plugin-free launch.
         set_status(3, json!({"state":"connected"}));
         set_status(4, launch);

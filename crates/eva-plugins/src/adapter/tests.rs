@@ -3,6 +3,31 @@ use crate::{FakeProgramLookup, Harness, MemoryVault};
 use eva_mcp::TransportConfig;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[test]
+fn adapter_install_lock_allows_immediate_retry_with_an_inherited_descriptor() {
+    let home = tempfile::tempdir().unwrap();
+    let open = || {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(home.path().join("install.lock"))
+            .unwrap()
+    };
+    let file = open();
+    // Model a concurrent fork whose child has not yet reached exec.
+    let duplicate = file.try_clone().unwrap();
+    let lease = install::lock_adapter(file).unwrap();
+    assert!(matches!(
+        install::lock_adapter(open()),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(lease);
+    let _again = install::lock_adapter(open()).expect("retry while the child is still alive");
+    drop(duplicate);
+}
+
 struct FakeInstaller(bool);
 
 impl install::Installer for FakeInstaller {

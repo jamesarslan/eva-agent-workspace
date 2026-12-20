@@ -1434,6 +1434,15 @@ impl EvaConfig {
     /// Uses `[agents.<id>].workspace` when configured, or `<data_dir>/workspaces/<sanitized_id>`
     /// otherwise. Never allows `data_dir` itself or the user's home folder.
     pub fn agent_workspace(&self, dot_id: &str, data_dir: &Path) -> Result<PathBuf, String> {
+        let path = self.agent_workspace_path(dot_id, data_dir)?;
+        fs::create_dir_all(&path)
+            .map_err(|e| format!("Could not prepare agent workspace {}: {e}", path.display()))?;
+        // Check again after creation so symlinks or '..' cannot alias forbidden dirs.
+        self.agent_workspace_path(dot_id, data_dir)
+    }
+
+    /// Resolve for inspection without creating directories.
+    pub(crate) fn agent_workspace_path(&self, dot_id: &str, data_dir: &Path) -> Result<PathBuf, String> {
         let configured = self
             .agents
             .get(dot_id)
@@ -1447,17 +1456,6 @@ impl EvaConfig {
         };
 
         let home = home_dir();
-        if paths_match(&path, data_dir) {
-            return Err("An agent workspace cannot be the Eva data folder itself.".into());
-        }
-        if paths_match(&path, &home) {
-            return Err("An agent workspace cannot be your home folder.".into());
-        }
-
-        fs::create_dir_all(&path)
-            .map_err(|e| format!("Could not prepare agent workspace {}: {e}", path.display()))?;
-
-        // Re-check after creation/canonicalization so symlinks or `..` cannot alias forbidden dirs.
         if paths_match(&path, data_dir) {
             return Err("An agent workspace cannot be the Eva data folder itself.".into());
         }

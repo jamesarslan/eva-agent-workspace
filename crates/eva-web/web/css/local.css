@@ -1814,3 +1814,12 @@ button.pick-row.is-selected .choice-radio {
   .router-approval .seg-btn { min-height: 44px; padding-inline: var(--space-1); }
   .model-account-form .account-review { padding: var(--space-2); }
 }
+
+.machine-add {
+  display: flex;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+  align-items: end;
+}
+.machine-add .field { flex: 1 1 14rem; min-width: 0; margin-bottom: 0; }
+.machine-add input { min-width: 0; width: 100%; }

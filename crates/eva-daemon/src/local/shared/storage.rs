@@ -301,7 +301,7 @@ pub(crate) fn save_reviewed_provider(
     if rec.account_id.is_some()
         || !rec.supported()
         || !rec.stored_slot_valid()
-        || rec.keyless != key.is_empty()
+        || (rec.keyless || rec.eva_local()) != key.is_empty()
         || crate::model_connections::account_name(&rec.label).is_err()
         || (!key.is_empty()
             && [&rec.label, &rec.model, &rec.base_url, &rec.reasoning_effort]
@@ -312,9 +312,16 @@ pub(crate) fn save_reviewed_provider(
             "Check the model and account details.".into(),
         ));
     }
+    if rec.eva_local() && rec.resolve_key(db).is_none() {
+        return Err(LocalError::Conflict("Start this model in Local before adding it.".into()));
+    }
     let mut conn = db.open_conn().map_err(LocalError::Conflict)?;
     let tx = begin_edit(&mut conn)?;
     let mut providers: Vec<SharedProviderRecord> = read_setting(&tx, MODEL_ROUTER_PROVIDERS_KEY)?;
+    if rec.eva_local() && providers.iter().any(|p| p.eva_local()
+        && p.base_url == rec.base_url && p.model == rec.model) {
+        return Err(LocalError::Conflict("This local model is already connected.".into()));
+    }
     if providers.iter().any(|p| p.id == rec.id) || !unique_connection_name(&tx, &rec.label)? {
         return Err(LocalError::Conflict(
             "Choose a different name for this connection.".into(),
@@ -333,7 +340,7 @@ pub(crate) fn save_reviewed_provider(
     }
     // Never hold the write lock during a request to an external provider.
     // The slot includes a fresh UUID. On commit failure erase that slot only.
-    let vault = (!rec.keyless).then(|| provider_vault(db, false));
+    let vault = (!rec.keyless && !rec.eva_local()).then(|| provider_vault(db, false));
     if let Some(v) = &vault {
         v.put(eva_plugins::VAULT_SERVICE, &rec.vault_slot, key)
             .map_err(|_| LocalError::Conflict("Could not save this key to the vault.".into()))?;

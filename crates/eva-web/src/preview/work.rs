@@ -40,6 +40,8 @@ struct MockSession {
     harness: String,
     preset: String,
     model_connection: String,
+    model_override: String,
+    model_effort: String,
     trust_mode: String,
     advisor: bool,
     worktree: bool,
@@ -117,6 +119,8 @@ impl MockSession {
             harness: harness.to_string(),
             preset: preset.to_string(),
             model_connection: String::new(),
+            model_override: String::new(),
+            model_effort: String::new(),
             trust_mode: trust_mode.to_string(),
             advisor: false,
             worktree: false,
@@ -398,6 +402,8 @@ impl MockSession {
             "harness": self.harness,
             "preset": self.preset,
             "model_connection":self.model_connection,
+            "model_override":self.model_override,
+            "model_effort":self.model_effort,
             "trust_mode": self.trust_mode,
             "advisor": self.advisor,
             "worktree": self.worktree,
@@ -1198,6 +1204,9 @@ fn presets_json(sandbox: Value, level: &str) -> Value {
         "sandbox": sandbox,
         "trust_modes": trust_modes_json(level),
         "omp_session_trust": "experienced_engineer_once",
+        "omp_primary":true,
+        "session_only_launch":true,
+        "omp_preset_tools":true,
         "omp": {
             "installed": true,
             "version": "13.2.0",
@@ -1423,8 +1432,9 @@ fn create_session(
                 .filter(|t| normalize_trust(t).is_some_and(|n| trust_allowed(n, level)))
         })
         .unwrap_or_else(|| default_trust(level).to_string());
-    let session_only = trust_raw == "experienced_engineer_once";
-    if session_only && (input["harness"] != "omp" || !input["cwd"].is_null()
+    let hands_free = trust_raw == "experienced_engineer_once";
+    let session_only = hands_free || input["session_only"] == true;
+    if hands_free && (input["harness"] != "omp" || !input["cwd"].is_null()
         || !input["resume_session_id"].is_null()
         || !input["machine"].is_null() && input["machine"] != "local"
         || !project.as_ref().is_some_and(|p| input["project_id"] == p.id))
@@ -1432,7 +1442,7 @@ fn create_session(
         return error(stream, "400 Bad Request", "invalid_trust_mode",
             "Choose OMP and a saved local project for hands-free work.");
     }
-    let Some(trust) = normalize_trust(if session_only { "experienced_engineer" } else { &trust_raw }) else {
+    let Some(trust) = normalize_trust(if hands_free { "experienced_engineer" } else { &trust_raw }) else {
         return error(
             stream,
             "400 Bad Request",
@@ -1517,6 +1527,13 @@ fn create_session(
     );
     s.model_connection = input["model_connection"].as_str().map(str::to_owned)
         .or_else(|| pick("model_connection")).unwrap_or_default();
+    if let Some(model) = input["omp_primary"]["selector"].as_str() {
+        if harness != "omp" || !s.model_connection.is_empty() || !model.contains('/') {
+            return error(stream, "400 Bad Request", "model_incompatible", "Choose an OMP model.");
+        }
+        s.model_override = model.to_owned();
+        s.model_effort = input["omp_primary"]["effort"].as_str().unwrap_or_default().to_owned();
+    }
     s.advisor = advisor;
     s.worktree = worktree;
     s.push(
@@ -1943,6 +1960,44 @@ pub(super) fn handle(
             let out = s.history_json(before, limit);
             drop(st);
             write_json(stream, "200 OK", &out, head_only)?;
+            Ok(true)
+        }
+        ("GET" | "POST", 2, Some("model")) => {
+            if s.harness != "omp" || !s.model_connection.is_empty() || s.status != "idle" || !s.queue.is_empty() {
+                return error(stream, "409 Conflict", "model_unavailable", "Choose an idle OMP session.");
+            }
+            let models = ["anthropic/claude-sonnet-4", "google/gemini-2.5-flash", "openai/gpt-5", "openrouter/demo/new:free"];
+            let current = if !s.model_override.is_empty() {
+                &s.model_override
+            } else {
+                match s.preset.as_str() {
+                    "fast" => models[1],
+                    "deep" => models[2],
+                    direct if direct.contains('/') => direct,
+                    _ => models[0],
+                }
+            };
+            let effort = if s.model_effort.is_empty() {
+                match current { "google/gemini-2.5-flash" => "low", "openai/gpt-5" => "high", _ => "medium" }
+            } else {
+                s.model_effort.as_str()
+            };
+            if is_get {
+                write_json(stream, "200 OK", &json!({"current":current,"models":models,"effort":effort}), false)?;
+            } else {
+                let change = body_json(body);
+                let target = change["selector"].as_str().unwrap_or("");
+                let next = change["effort"].as_str().unwrap_or("");
+                if change["expected"] != current || !models.contains(&target) ||
+                    change["expected_effort"].as_str().is_some_and(|e| e != effort) ||
+                    !matches!(next, "" | "low" | "medium" | "high" | "xhigh" | "max") {
+                    return error(stream, "409 Conflict", "model_unavailable", "Check the selected model.");
+                }
+                s.model_override = target.to_owned();
+                s.model_effort = next.to_owned();
+                s.push("status", json!({"state":"model_selected","model":target,"effort":next}));
+                write_json(stream, "200 OK", &json!({"current":target,"effort":next}), false)?;
+            }
             Ok(true)
         }
         ("POST", 2, Some("input")) => handle_input(stream, s, body),

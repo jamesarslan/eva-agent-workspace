@@ -1707,7 +1707,12 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
         }
 
         "thinking_level_changed" => {
-            let level = frame.get("level").and_then(Value::as_str).unwrap_or("");
+            // Current RPC uses thinkingLevel. Older OMP builds sent level.
+            let level = ["thinkingLevel", "level", "resolved", "configured"].iter()
+                .find_map(|key| frame.get(*key)?.as_str().filter(|value| matches!(*value,
+                    "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "auto" | "persistent"
+                )));
+            let Some(level) = level else { return out };
             out.push(NormalizedEvent::new(
                 "status",
                 json!({
@@ -2601,6 +2606,17 @@ done
             .windows(2)
             .any(|w| w == ["--session-id", "11111111-2222-3333-4444-555555555555"]));
         assert!(!args.iter().any(|a| a.contains("yolo") || a.contains("auto-approve") || a.contains("dangerously")));
+    }
+
+    #[test]
+    fn thinking_level_events_support_current_and_legacy_frames_without_blank_notices() {
+        for key in ["thinkingLevel", "level", "resolved", "configured"] {
+            let events = translate_omp_frame(&json!({"type":"thinking_level_changed", (key):"high"}));
+            assert_eq!(events[0].payload["thinking_level"], "high");
+        }
+        for level in [json!(null), json!(""), json!("private")] {
+            assert!(translate_omp_frame(&json!({"type":"thinking_level_changed","level":level})).is_empty());
+        }
     }
 
     #[test]

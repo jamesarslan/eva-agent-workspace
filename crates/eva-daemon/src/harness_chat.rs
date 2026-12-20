@@ -27,6 +27,10 @@ use eva_turns::{
 };
 use serde_json::{json, Value};
 
+mod directives;
+pub(crate) mod sources;
+mod tasks;
+
 use crate::agent::eva_actions::{
     self, DelegateForgeParams, BACKUP_MODEL_HANDOFF_BLOCKED_NOTE,
 };
@@ -1106,6 +1110,7 @@ impl<V: Vault + Send + Sync> PluginLoader for StorePluginLoader<V> {
 pub struct HarnessTurnExtras {
     pub chat_mode: Option<String>,
     pub chat_model: Option<String>,
+    pub(crate) editing_project: Option<String>,
     pub questions: Option<Arc<crate::questions_api::QuestionBroker>>,
     pub(crate) desktop: Option<crate::local::plugin_desktop::chat::Turn>,
 }
@@ -3773,8 +3778,19 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         return Err("Choose Eva Native in Chat and review the desktop request again.".into());
     }
 
-    let lanes = crate::local::native_lanes_for_chat(cfg, db, extras.chat_model.as_deref())?;
+    let mut lanes = crate::local::native_lanes_for_chat(cfg, db, extras.chat_model.as_deref())?;
+    let directives = if desktop { directives::Directives::default() } else { directives::Directives::parse(user_text) };
+    directives.apply(&mut lanes, extras.chat_model.as_deref());
     let purpose = purpose_for_dot(dot_id);
+    // An editable turn or a delegated task must never be replayed via a CLI
+    // whose tools, history and permissions differ from the reviewed ones.
+    let native_only = extras.editing_project.is_some() || directives.workers;
+    let native_config = (native_only && cfg.chat.fallback_to_classic).then(|| {
+        let mut native = cfg.clone();
+        native.chat.fallback_to_classic = false;
+        native
+    });
+    let cfg = native_config.as_ref().unwrap_or(cfg);
     let has_harness_lane = lanes.iter().any(|l| {
         l.enabled
             && l.matches_purpose(purpose)
@@ -3787,6 +3803,9 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     });
     let classic_has_usable_lane = has_harness_lane || has_cli_lane;
 
+    if native_only && !has_harness_lane {
+        return Err("Choose a model with Eva Native tools, or start a Work session with a command-line agent.".into());
+    }
     // Command-line lanes are whole agents that cannot be driven by the harness tool loop.
     // When only command-line lanes are ready, hand the turn directly to the classic engine
     // without counting it as a failure.
@@ -3833,13 +3852,25 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     );
     let cap = CapabilityLevel::from_str_lossy(&dot.capability);
     let work = eva_worklevel::current_level(&db.data_dir());
-    let (mut role, approval_policy) = harness_policy_at_work_level(cap, work);
+    let (mut role, mut approval_policy) = harness_policy_at_work_level(cap, work);
     let eva_tool_policy = eva_tool_policy_at_work_level(cap, work);
     let active_mode = extras
         .chat_mode
         .as_deref()
         .and_then(crate::config::normalize_chat_mode)
         .unwrap_or("chat");
+    if let Some(expected) = &extras.editing_project {
+        if desktop || dot_id != "eva" || cap != CapabilityLevel::Orchestrator
+            || !matches!(active_mode, "build" | "freeform")
+            || !project.as_ref().is_some_and(|p| p.id == *expected && !p.sandbox_enabled)
+        {
+            return Err("The project or its access changed. Review the folder and mode before sending.".into());
+        }
+        // A coordinator can request each edit and command via the existing
+        // approval gate. The agent's saved capability never changes.
+        role = ToolRole::FullAccess;
+        approval_policy = ApprovalPolicy::AskAllChanges;
+    }
     if active_mode == "plan" || desktop {
         role = ToolRole::ReadOnly;
     }
@@ -3848,8 +3879,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     let earlier_messages = db.turn_history(dot_id, thread_id, user_text, 200, false)?;
 
     let data_dir = db.data_dir();
-    // Only the folder changes for a chat in a project: the agent's tools and approval policy
-    // (from its capability above) stay exactly as they are.
+    // The folder is resolved by Eva, never supplied as a path by the client.
     let agent_ws = match &project {
         Some(p) => Ok(p.folder.clone()),
         None => cfg.agent_workspace(dot_id, &data_dir),
@@ -3929,9 +3959,15 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         #[cfg(test)]
         tg_override: None,
     };
-    let plugin_selection = cfg.plugins_for_agent(dot_id, cap).within(db.chat_plugins());
+    let policy = cfg.plugins_for_agent(dot_id, cap);
+    let scope = db.native_scope();
     let plugin_session: Option<Arc<PluginSession>> = plugin_loader.filter(|_| !desktop).and_then(|loader| {
-        let candidates = loader.chat_candidates(&plugin_selection);
+        let candidates = if let Some(scope) = scope {
+            loader.chat_candidates(&policy).into_iter()
+                .filter(|c| scope.allows(&c.account_id)).collect()
+        } else {
+            loader.chat_candidates(&policy.within(db.chat_plugins()))
+        };
         if candidates.is_empty() {
             None
         } else {
@@ -3965,7 +4001,9 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     } else {
         interactive_mode_prompt_block(active_mode)
     };
-    let sys_prompt = format!(
+    let team_enabled = directives.workers && !desktop
+        && matches!(cap, CapabilityLevel::Orchestrator | CapabilityLevel::WorktreeWrite);
+    let mut sys_prompt = format!(
         "You are {} ({}). Capability: {}.\n{}\n{}\n{}{}\n\n{}{}{}{}{}{}{}{}",
         dot.name,
         dot.role,
@@ -3983,6 +4021,15 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         specialist_block,
         mode_block
     );
+    if !desktop {
+        sys_prompt.push_str(&directives.instruction(extras.editing_project.is_some(), team_enabled));
+        if role == ToolRole::ReadOnly {
+            sys_prompt.push_str("\nYou cannot directly edit project files or run commands in this mode. Do not report changes. If edits are needed, explain the access requirement promptly.");
+            if cap == CapabilityLevel::Orchestrator && dot_id == "eva" {
+                sys_prompt.push_str(" Choose Build or Autonomous in a local project to request edits with approval.");
+            }
+        }
+    }
 
     let sessions_dir = data_dir.join("harness-sessions");
     let mut session_id = session_id_for_thread(dot_id, thread_id);
@@ -4018,19 +4065,13 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         approval_ctx_cb.ask(prompt)
     });
 
-    let skill_dirs: Vec<PathBuf> = cfg
-        .connectors
-        .skills_dirs
-        .iter()
-        .map(|d| expand_tilde(d))
-        .collect();
-
     let secret_hook: Arc<dyn eva_harness::ToolSecretHook> =
         Arc::new(crate::secrets::DaemonToolSecretHook::new(db, user_text));
+    let project_work = extras.editing_project.is_some() || team_enabled;
     let harness_config = HarnessConfig {
+        max_steps: if project_work { 48 } else { HarnessConfig::default().max_steps },
         system_prompt: Some(sys_prompt),
-        skill_dirs,
-        secret_hook: Some(secret_hook),
+        secret_hook: Some(Arc::clone(&secret_hook)),
         ..HarnessConfig::default()
     };
 
@@ -4081,8 +4122,19 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     if let Some(turn) = extras.desktop {
         extra_tools = vec![turn.tool(db, user_text, cancel_arc.clone(), lane_read_only.clone())?];
     }
-    let extra_skills = kit_skills_for_agent(cfg, dot_id, cap, &ws_path);
+    let extra_skills = sources::chat_skills(cfg, dot_id, cap, &ws_path, scope.map(|s| s.skills.as_slice()));
 
+    // Leave explicit per-provider limits intact. A multi-file edit often
+    // requires more room than a short conversational answer.
+    let mut lane_options = LaneModelOptions::default();
+    if project_work || directives.deep { lane_options.default_answer_budget = 8192; }
+    let worker_lane = tasks::CurrentLane::default();
+    if team_enabled {
+        extra_tools.push(Box::new(tasks::TaskTool::new(
+            Arc::clone(&worker_lane), purpose, lane_options.clone(), secret_hook, ui_tx.clone(),
+        )));
+    }
+    let active_lanes = &lanes;
     let request = TurnRequest {
         lanes: &lanes,
         purpose,
@@ -4090,7 +4142,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         role,
         harness_config,
         user_input: user_text.to_string(),
-        lane_options: LaneModelOptions::default(),
+        lane_options,
         extra_tools,
         extra_skills,
     };
@@ -4114,11 +4166,16 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         let worker = scope.spawn(move || {
             let mut on_event = |ev: &TurnEvent| match ev {
                 TurnEvent::Lane(LaneEvent::LaneStarted {
+                    lane_id,
                     label,
                     model,
                     read_only,
-                    ..
                 }) => {
+                    if team_enabled {
+                        if let Ok(mut selected) = worker_lane.lock() {
+                            *selected = active_lanes.iter().find(|l| l.id == *lane_id).cloned();
+                        }
+                    }
                     current_model = Some(model.clone());
                     lane_ro_worker.store(*read_only, Ordering::Relaxed);
                     in_thinking = false;
@@ -4216,7 +4273,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
                 TurnEvent::Harness(HarnessEvent::ModelRetrying { message, .. }) => {
                     in_thinking = false;
                     let _ = ui_tx_worker.send(UiMsg::Progress(
-                        "rethink".to_string(),
+                        "model_retry".to_string(),
                         one_line(message),
                         current_model.clone(),
                     ));
@@ -6816,6 +6873,108 @@ mod tests {
         db.create_thread_in_project(dot_id, "Project chat", Some(&p.id)).unwrap().id
     }
 
+    #[test]
+    fn native_project_workers_are_bounded_read_only_and_the_coordinator_requests_edits() {
+        let f = project_fixture("native-team");
+        crate::approvals_exec::init_schema(&f.db).unwrap();
+        let (url, requests) = spawn_scripted_openai(vec![
+            sse_tool_call("a", "task", r#"{"tasks":["Outline the interface","Identify edge cases"]}"#),
+            sse_text("Report A"),
+            sse_text("Report B"),
+            sse_tool_call("b", "task", r#"{"tasks":["Part C","Part D","Part E"]}"#),
+            sse_tool_call("c", "write_file", r#"{"path":"approved.txt","content":"project result"}"#),
+            sse_tool_call("d", "write_file", r#"{"path":"denied.txt","content":"must not run"}"#),
+            sse_text("Wrote the approved file."),
+        ]);
+        let cfg = make_test_cfg(&url, &f.ws, &f.dir.join("no-workbench"), &f.repo);
+        eva_worklevel::set(&f.db.data_dir(), eva_worklevel::WorkLevel::Turbo, eva_worklevel::SetFrom::Computer).unwrap();
+        let dot = dot_with_cap("eva", "orchestrator");
+        let thread = chat_in_project(&f.db, "eva", &f.project);
+        let id = crate::projects::project_for_turn(&f.db, &thread).unwrap().unwrap().id;
+        let extras = HarnessTurnExtras {
+            editing_project: Some(id),
+            chat_mode: Some("freeform".into()),
+            ..Default::default()
+        };
+        let approved = std::cell::Cell::new(0);
+        let workers = std::cell::RefCell::new(Vec::new());
+        let progress = |stage: &str, text: &str, data: Option<&str>| {
+            if stage == "worker" {
+                workers.borrow_mut().push(text.to_owned());
+            }
+            if stage == "approval" {
+                let who = crate::approvals_exec::Decider { actor: "owner".into(), via: "test".into() };
+                let send = approved.get() == 0;
+                crate::approvals_exec::decide(&cfg, &f.db, data.unwrap(), send, None, &who, None).unwrap();
+                approved.set(approved.get() + 1);
+            }
+        };
+        let (answer, _) = run_harness_turn_with_env_and_extras(
+            &cfg, &f.db, &dot, "eva", &thread, "t-edit", "owner", "swarm ultrathink and write files",
+            &progress, &no_delta, &AtomicBool::new(false), None, &BinEnv::default(), extras,
+        ).unwrap();
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 7, "{:?}", workers.borrow());
+        assert_eq!(workers.into_inner(), ["Worker 1 started", "Worker 1 finished", "Worker 2 started", "Worker 2 finished"]);
+        for name in ["task", "read_file", "write_file", "run_command"] {
+            assert!(tool_names_in_request(&reqs[0]).contains(name), "{name}");
+        }
+        let system = system_prompt_in_request(&reqs[0]);
+        assert!(system.contains("task tool") && system.contains("Check assumptions"));
+        for child in &reqs[1..3] {
+            let tools = tool_names_in_request(child);
+            assert!(tools.contains("read_file"), "{tools:?}");
+            for name in ["task", "write_file", "edit_file", "run_command", "use_plugin_tool", "start_workbench_run"] {
+                assert!(!tools.contains(name), "{name}");
+            }
+            assert_eq!(child["model"], reqs[0]["model"]);
+            assert!(system_prompt_in_request(child).contains("read-only worker"));
+        }
+        let reports = last_tool_result_in_request(&reqs[3]);
+        assert!(reports.contains("Report A") && reports.contains("Report B"), "{reports}");
+        assert!(reports.find("Worker 1 report") < reports.find("Worker 2 report"));
+        let refusal = last_tool_result_in_request(&reqs[4]);
+        assert!(refusal.contains("Four workers"), "{refusal}");
+        assert_eq!(approved.get(), 2);
+        assert!(answer.content.contains("approved file"), "{}", answer.content);
+        assert_eq!(std::fs::read_to_string(f.project.join("approved.txt")).unwrap(), "project result");
+        assert!(!f.project.join("denied.txt").exists());
+        assert!(!f.ws.join("approved.txt").exists());
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn native_project_mode_and_folder_must_match_and_read_only_lanes_stay_read_only() {
+        let f = project_fixture("native-scope");
+        let (url, requests) = spawn_scripted_openai(vec![sse_text("Read"), sse_text("Read")]);
+        let mut cfg = make_test_cfg(&url, &f.ws, &f.dir.join("no-workbench"), &f.repo);
+        let dot = dot_with_cap("eva", "orchestrator");
+        let thread = chat_in_project(&f.db, "eva", &f.project);
+        let id = crate::projects::project_for_turn(&f.db, &thread).unwrap().unwrap().id;
+        let run = |cfg: &EvaConfig, mode: &str, editing_project: Option<String>| {
+            run_harness_turn_with_env_and_extras(
+                cfg, &f.db, &dot, "eva", &thread, "t-scope", "owner", "Inspect this folder",
+                &crate::router::no_progress, &no_delta, &AtomicBool::new(false), None, &BinEnv::default(),
+                HarnessTurnExtras { editing_project, chat_mode: Some(mode.into()), ..Default::default() },
+            )
+        };
+        assert!(run(&cfg, "plan", Some(id.clone())).is_err());
+        assert!(run(&cfg, "chat", Some(id.clone())).is_err());
+        assert!(run(&cfg, "build", Some("changed".into())).is_err());
+        assert!(requests.lock().unwrap().is_empty());
+        run(&cfg, "freeform", None).unwrap();
+        cfg.lanes[0].read_only = true;
+        run(&cfg, "build", Some(id)).unwrap();
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        for request in reqs.iter() {
+            let tools = tool_names_in_request(request);
+            assert!(tools.contains("read_file"));
+            assert!(!tools.contains("task") && !tools.contains("write_file") && !tools.contains("run_command"));
+        }
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn chat_in_a_project_runs_file_tools_in_the_project_folder() {
@@ -7834,7 +7993,7 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::create_dir_all(&fake_bin_dir).unwrap();
         for cli in ["claude", "codex", "agy"] {
-            let p = fake_bin_dir.join(cli);
+            let p = fake_bin_dir.join(format!("{cli}{}", std::env::consts::EXE_SUFFIX));
             std::fs::write(&p, "#!/bin/sh\necho ok\n").unwrap();
             #[cfg(unix)]
             {
@@ -7872,6 +8031,7 @@ mod tests {
             HarnessTurnExtras {
                 chat_mode: None, // default "chat" mode
                 chat_model: None,
+                editing_project: None,
                 questions: Some(broker),
                 desktop: None,
             },
@@ -7990,6 +8150,7 @@ mod tests {
             HarnessTurnExtras {
                 chat_mode: Some("freeform".to_string()),
                 chat_model: None,
+                editing_project: None,
                 questions: Some(broker),
                 desktop: None,
             },

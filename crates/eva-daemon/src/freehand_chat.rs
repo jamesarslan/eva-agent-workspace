@@ -283,7 +283,7 @@ pub fn default_user_freehand_home() -> PathBuf {
 
 /// Resolve a CLI binary name from [`BinEnv`] (handling `.exe`/`.cmd`/`.bat` on Windows).
 pub fn resolve_cli_bin(env: &BinEnv, name: &str) -> Option<PathBuf> {
-    if matches!(name, "omp" | "pi") {
+    if eva_local::presets::AgentSearch::handles(name, cfg!(windows)) {
         return env.resolve(name);
     }
     if let Some(found) = env.resolve(name) {
@@ -4821,7 +4821,9 @@ mod tests {
         let fake_bin_dir = dir.join("bin");
         fs::create_dir_all(&fake_bin_dir).unwrap();
         for name in ["omp", "claude", "codex", "agy", "pi"] {
-            let file_path = fake_bin_dir.join(name);
+            // Pi's Windows wrapper can run in Work but is not a native Chat binary.
+            let ext = if cfg!(windows) && name == "pi" { ".cmd" } else { std::env::consts::EXE_SUFFIX };
+            let file_path = fake_bin_dir.join(format!("{name}{ext}"));
             fs::write(&file_path, "#!/bin/sh\necho ok\n").unwrap();
             #[cfg(unix)]
             {

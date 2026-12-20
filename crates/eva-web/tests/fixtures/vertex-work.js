@@ -123,6 +123,7 @@ await leave();
 profile = null;
 available = false;
 await launch("start");
+await ready('[data-launcher-submit][aria-busy="false"]');
 expect(query(preset).value === named.name && query(submit).disabled && creates.length === 1,
   "missing preset silently changed to a different provider");
 choose(preset, "default");

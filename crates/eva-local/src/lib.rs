@@ -329,6 +329,7 @@
 pub mod packs;
 pub mod presets;
 pub mod sandbox;
+pub mod server_models;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -518,6 +519,9 @@ pub struct RecommendationReport {
     pub checked_at: String,
     pub hardware: eva_recommend::Hardware,
     pub recommendation: eva_recommend::Recommendation,
+    /// Per-variant estimates for the library, including entries outside the shortlist.
+    #[serde(default)]
+    pub fits: std::collections::BTreeMap<String, eva_recommend::Fit>,
 }
 
 /// Last known connection-check result for an attached machine.
@@ -1355,10 +1359,25 @@ fn recommend_for_hardware_info(
         .collect();
     let hardware = hardware_for_recommend(info);
     let recommendation = eva_recommend::recommend(&hardware, &entries, None);
+    let cpu = eva_recommend::Hardware {
+        backend: eva_recommend::Backend::Cpu,
+        ..hardware.clone()
+    };
+    let fits = entries.iter().filter_map(|entry| {
+        let host = if entry.backends.contains(&eva_recommend::sizing_backend(&hardware)) {
+            &hardware
+        } else if entry.backends.contains(&eva_recommend::Backend::Cpu) {
+            &cpu
+        } else {
+            return None;
+        };
+        Some((entry.id.clone(), eva_recommend::rate(entry, host).sizing.fit))
+    }).collect();
     Ok(RecommendationReport {
         checked_at: checked_at_now(),
         hardware,
         recommendation,
+        fits,
     })
 }
 

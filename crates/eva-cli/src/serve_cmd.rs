@@ -345,7 +345,10 @@ fn run_start(
     let context = args
         .context
         .unwrap_or_else(|| capped_context(&cat_entry, &hardware));
-    let extra_args = cat_entry.settings.engine_args.clone().unwrap_or_default();
+    let extra_args = match eva_catalog::llama_args(&cat_entry, &library) {
+        Ok(args) => args,
+        Err(msg) => return emit_error(&msg, json, 1),
+    };
 
     let req = ServeStartRequest {
         model_id: cat_entry.id.clone(),
@@ -1174,6 +1177,7 @@ fn resolve_recommended_downloaded_model(
 ) -> Result<(CatalogEntry, PathBuf), String> {
     let mut downloaded: Vec<(CatalogEntry, PathBuf)> = Vec::new();
     for entry in &catalog.entries {
+        if !entry.engine.eq_ignore_ascii_case("llama.cpp") { continue; }
         if let Ok(status) = eva_catalog::installed(entry, library) {
             if status.installed {
                 downloaded.push((entry.clone(), PathBuf::from(status.model)));
@@ -1187,7 +1191,7 @@ fn resolve_recommended_downloaded_model(
             .iter()
             .map(CatalogEntry::to_recommend_entry)
             .collect();
-        let rec = eva_recommend::recommend(hardware, &all_rec, None);
+        let rec = eva_recommend::recommend(hardware, &all_rec, Some(&["llama.cpp"]));
         if let Some(pick) = rec.pick {
             return Err(format!(
                 "No models are downloaded yet. Run `eva models get {}` (or `eva models` to list options).",

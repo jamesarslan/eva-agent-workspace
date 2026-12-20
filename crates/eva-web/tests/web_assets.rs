@@ -44,6 +44,22 @@ fn spawn_preview_ready(scenario: PreviewScenario) -> eva_web::preview::PreviewHa
     handle
 }
 
+// Only request-counting tests need the recording proxy. Other scenarios
+// should load the real embedded modules and test driver on a single origin,
+// with the same keep-alive connections as the ordinary preview.
+fn preview_with_driver(
+    scenario: PreviewScenario,
+    path: &str,
+    script: String,
+) -> eva_web::preview::PreviewHandle {
+    let handle = PreviewServer::bind_with_scenario("127.0.0.1:0", scenario)
+        .expect("bind loopback preview")
+        .spawn_with_driver(path, script);
+    wait_for_http_ready(handle.addr(), "/", DEFAULT_SERVER_READY_TIMEOUT)
+        .expect("preview server ready");
+    handle
+}
+
 fn http_request(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (String, String, String) {
     let mut stream = TcpStream::connect(addr).expect("connect to loopback preview");
     let payload = body.unwrap_or("");
@@ -417,7 +433,7 @@ fn markdown_formatter_safety_in_headless_browser() {
     let harness_js: &'static [u8] = r##"import { renderMarkdown } from "/ui/markdown.js";
 
 const payload = [
-  "# Heading",
+  "# Heading in C# ###",
   "",
   "Raw <script>window.__xss = true;</script> and <img src=x onerror=alert(1)> text.",
   "",
@@ -439,6 +455,7 @@ const out = document.getElementById("out");
 out.append(renderMarkdown(payload));
 
 const checks = [];
+if (out.querySelector(".md-heading")?.textContent !== "Heading in C#") checks.push("heading markers");
 if (window.__xss) checks.push("script executed");
 if (out.querySelector("script")) checks.push("script element present");
 if (out.querySelector("img")) checks.push("img element present");
@@ -4027,13 +4044,8 @@ function waitForState(fn, label, maxMs = 30000) {
     let result_expr = format!(r#"document.getElementById({result_id:?})?.textContent || """#);
     for &(viewport, dark) in viewports {
         let (w, h) = parse_viewport(viewport);
-        let handle = spawn_preview_ready(scenario);
-        let proxy = RecordingProxy::start(
-            handle.addr(),
-            Some(driver_name),
-            Some(full_driver.clone()),
-        );
-        let url = format!("http://{}/{initial_hash}", proxy.addr);
+        let handle = preview_with_driver(scenario, driver_name, full_driver.clone());
+        let url = format!("http://{}/{initial_hash}", handle.addr());
         let wait_res = session.open_and_wait(
             &url,
             w,
@@ -4043,7 +4055,6 @@ function waitForState(fn, label, maxMs = 30000) {
             result_id,
             DEFAULT_STATE_WAIT_TIMEOUT,
         );
-        proxy.stop();
         handle.stop();
         let result_val = wait_res
             .unwrap_or_else(|err| panic!("{result_id} failed for {viewport} dark={dark}: {err}"));
@@ -4752,6 +4763,13 @@ fn chat_inline_approval_what_eva_did_and_lists_in_headless_browser() {
       }
     }
 
+    // The approval outcome appears while the provider is still streaming.
+    // Assert the persisted answer, never the transient progress summary.
+    await waitForState(
+      () => !document.getElementById("chat-streaming-msg") &&
+        document.querySelector(".chat-msg.is-assistant details.chat-steps"),
+      "final assistant message after the approval",
+    );
     // Verify "What Eva did" under the assistant answer
     const whatDid = await waitForState(
       () => document.querySelector(".chat-msg.is-assistant details.chat-steps"),
@@ -5114,13 +5132,8 @@ window.fetch = async (url, init) => {
         ("390,844", true),
     ] {
         let (w, h) = parse_viewport(viewport);
-        let handle = spawn_preview_ready(PreviewScenario::Default);
-        let proxy = RecordingProxy::start(
-            handle.addr(),
-            Some("/fixes-e2e-driver.js"),
-            Some(driver_js.to_string()),
-        );
-        let url = format!("http://{}/#/models", proxy.addr);
+        let handle = preview_with_driver(PreviewScenario::Default, "/fixes-e2e-driver.js", driver_js.to_string());
+        let url = format!("http://{}/#/models", handle.addr());
         let wait_res = session.open_and_wait(
             &url,
             w,
@@ -5130,7 +5143,6 @@ window.fetch = async (url, init) => {
             "fixes-e2e-result",
             DEFAULT_STATE_WAIT_TIMEOUT,
         );
-        proxy.stop();
         handle.stop();
         let result_val = wait_res
             .unwrap_or_else(|err| panic!("fixes E2E failed for {viewport} dark={dark}: {err}"));
@@ -5589,13 +5601,8 @@ fn routines_and_chat_declined_e2e_in_headless_browser() {
         ("390,844", true),
     ] {
         let (w, h) = parse_viewport(viewport);
-        let handle = spawn_preview_ready(PreviewScenario::Default);
-        let proxy = RecordingProxy::start(
-            handle.addr(),
-            Some("/routines-e2e-driver.js"),
-            Some(driver_js.to_string()),
-        );
-        let url = format!("http://{}/#/routines", proxy.addr);
+        let handle = preview_with_driver(PreviewScenario::Default, "/routines-e2e-driver.js", driver_js.to_string());
+        let url = format!("http://{}/#/routines", handle.addr());
         let wait_res = session.open_and_wait(
             &url,
             w,
@@ -5605,7 +5612,6 @@ fn routines_and_chat_declined_e2e_in_headless_browser() {
             "routines-e2e-result",
             DEFAULT_STATE_WAIT_TIMEOUT,
         );
-        proxy.stop();
         handle.stop();
         let result_val = wait_res
             .unwrap_or_else(|err| panic!("routines E2E failed for {viewport} dark={dark}: {err}"));
@@ -7629,8 +7635,8 @@ fn three_levels_chat_work_build_in_headless_browser() {
         document.querySelector("#rail-system summary")?.getBoundingClientRect().height > 0) {
       issues.push("Essentials should expose Models and Plugins directly");
     }
-    if (chatRoutes.join(",") !== "today,chat,work,factories,first-steps,watch-factory,templates,plugins,models,settings") {
-      issues.push("NothingSetUp sidebar routes expected today,chat,work,factories,first-steps,watch-factory,templates,plugins,models,settings, got " + chatRoutes.join(","));
+    if (chatRoutes.join(",") !== "today,chat,work,models,plugins,machines,first-steps,factories,watch-factory,templates,settings") {
+      issues.push("NothingSetUp sidebar routes expected today,chat,work,models,plugins,machines,first-steps,factories,watch-factory,templates,settings, got " + chatRoutes.join(","));
     }
     const headingsAtChat = visibleHeadings();
     if (headingsAtChat.join(",") !== "Tools & System") {
@@ -7680,7 +7686,7 @@ fn three_levels_chat_work_build_in_headless_browser() {
     const routes = Array.from(document.querySelectorAll("#rail-nav a[data-route]"))
       .filter((el) => !el.hidden)
       .map((el) => el.dataset.route);
-    const expected = "today,chat,work,factories,watch-factory,runs,sessions,routines,templates,packs,plugins,models,machines,computer,terminal,settings";
+    const expected = "today,chat,work,models,plugins,machines,runs,sessions,routines,factories,watch-factory,templates,packs,computer,terminal,settings";
     if (routes.join(",") !== expected) {
       issues.push("AllDone sidebar routes expected " + expected + ", got " + routes.join(","));
     }
@@ -7696,7 +7702,11 @@ fn three_levels_chat_work_build_in_headless_browser() {
     }
     window.location.hash = "#/models";
     await waitForState(() => document.getElementById("nav-models")?.getAttribute("aria-current") === "page", "models route");
-    if (!system?.open) issues.push("a direct route should reveal its system tool");
+    if (system.open || system.contains(document.getElementById("nav-models"))) issues.push("Models should be a primary destination");
+    window.location.hash = "#/computer";
+    await waitForState(() => system.open, "a direct route reveals its system tool");
+    window.location.hash = "#/factories";
+    await waitForState(() => document.getElementById("rail-automation")?.open, "automation deep link");
 "##;
 
     run_headless_driver_for_scenario(
@@ -7895,6 +7905,9 @@ fn three_levels_chat_work_build_in_headless_browser() {
       issues.push("Phone Chat bottom bar has > 5 items: " + chatBar.length);
     }
     const chatBarRoutes = chatBar.map((el) => el.dataset.route || el.id);
+    if (!chatBarRoutes.includes("models") || !visibleMoreRoutes().includes("factories")) {
+      issues.push("Phone should put Models in the bar and Build in More");
+    }
     if (chatBarRoutes.includes("runs") || chatBarRoutes.includes("computer")) {
       issues.push("Phone Chat bottom bar leaked Work items: " + chatBarRoutes.join(","));
     }
@@ -8031,12 +8044,12 @@ fn factories_wizard_node_view_and_levels_in_headless_browser() {
 
     await waitForState(() => document.getElementById("settings-level-panel"), "Settings loaded");
 
-    // 1. Build (Factories) is one of the 3 always-visible primary spaces at every tool level.
+    // Automation remains reachable at every level, including the compact rail.
     document.querySelector('button[data-level-choice="chat"]').click();
     await waitForState(() => document.documentElement.dataset.level === "chat", "switched to chat");
     const navFactories = document.getElementById("nav-factories");
-    if (!navFactories || navFactories.hidden) {
-      issues.push("Build (Factories) primary space nav item must always be visible");
+    if (!navFactories?.closest("#rail-automation") || navFactories.hidden || !document.querySelector("#more-build:not([hidden])")) {
+      issues.push("Build must be available in Automation and More");
     }
 
     document.querySelector('button[data-level-choice="work"]').click();
@@ -9090,9 +9103,9 @@ fn ux_upgrade_mode_switcher_command_palette_and_maintenance_in_headless_browser(
       }
     }
 
-    // 1. Primary 3 spaces (Chat, Work, Build) are always visible in the rail on desktop & tablet
+    // 1. Primary workspace and setup controls are always available on desktop and tablet
     if (window.innerWidth >= 720) {
-      for (const spaceId of ["nav-chat", "nav-work", "nav-factories"]) {
+      for (const spaceId of ["nav-chat", "nav-work", "nav-models", "nav-plugins", "nav-machines"]) {
         const node = document.getElementById(spaceId);
         if (!node || node.hidden) {
           issues.push("primary space nav item missing or hidden: " + spaceId);
@@ -14062,9 +14075,11 @@ fn redesign_features_and_preview_endpoints_work_end_to_end() {
     let view_models_js = std::str::from_utf8(eva_web::asset("ui/view-models.js").unwrap().bytes).unwrap();
     for expected in [
         "models-tabs",
-        "Routing & Accounts",
-        "Agents & Defaults",
-        "Local Models & Engines",
+        "Overview",
+        "Agents & defaults",
+        "Local models",
+        "models-transfer",
+        "modelLibrary",
         "openAddProviderWizard",
     ] {
         assert!(view_models_js.contains(expected), "view-models.js missing {expected}");

@@ -234,6 +234,7 @@ pub fn map_progress(prev: &[TurnEvent], stage: &str, text: &str, model: Option<&
         "looked_at" => {
             out.push(Draft::new("tool_done", text).model(model));
         }
+        "worker" => out.push(Draft::new("step", text).model(model)),
         "thinking" => {
             out.push(Draft::new("model", "Thinking").model(model));
         }
@@ -297,8 +298,8 @@ pub fn map_progress(prev: &[TurnEvent], stage: &str, text: &str, model: Option<&
                 out.push(Draft::new("failover", label).model(model));
             }
         }
-        // v0.9.6: the model's thinking left no room for the answer; same model, asked again.
-        "rethink" => out.push(Draft::new("retry", "Ran out of room to answer — trying again").model(model)),
+        "model_retry" => out.push(Draft::new("retry", text).model(model)),
+        "rethink" => out.push(Draft::new("retry", "The model reached its response limit. Retrying with shorter thinking.").model(model)),
         "offline" => out.push(Draft::new("failover", crate::router::OFFLINE_PROGRESS_TEXT)),
         "routing" => out.push(Draft::new("model", "Writing the answer").model(model)),
         "saving" => {
@@ -1020,6 +1021,17 @@ mod tests {
             }
         }
         evs
+    }
+
+    #[test]
+    fn model_retries_keep_the_actual_reason_separate_from_output_limits() {
+        let reason = "The connection to the model failed. Retrying 1 of 2.";
+        let events = replay(&[(1, "model_retry", reason, Some("local"))]);
+        assert_eq!(derive_snapshot(&events, true).unwrap().step, reason);
+        let events = replay(&[(1, "rethink", "", Some("local"))]);
+        assert!(derive_snapshot(&events, true).unwrap().step.contains("response limit"));
+        let events = replay(&[(1, "worker", "Worker 2 finished", Some("local"))]);
+        assert_eq!(derive_snapshot(&events, true).unwrap().step, "Worker 2 finished");
     }
 
     #[test]

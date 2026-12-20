@@ -50,13 +50,25 @@ Choose **Today** in the sidebar or bottom bar to see requests and active session
 
 ## Chat
 
-Choose a conversation or start a new one. Use the controls under the message to pick a project and agent, send a message or stop a reply. **Open in Work** takes you to the workspace for a longer coding session. Choose **Settings** to change the default agent or mode.
+Choose a conversation or start a new one. Pick a project, agent and model under the message. **Work** opens the current draft for review in a longer coding session. On a desktop, drag the divider beside the project list to resize it. You can also focus the divider and use the arrow keys. Double-click or press Enter to reset.
+
+Scroll up while Eva replies to keep your place. Select **Latest** to follow the new text again.
+
+### Eva Native in a project
+
+With the Eva assistant, choose **Build** or **Autonomous** to let Eva propose edits and commands in the selected local project. Check the access line above the controls. **Chat** and **Plan** keep project files read-only. For a sandboxed project, open **Work**.
+
+**Workers** adds `orchestrate` to the draft. The model can ask up to four read-only workers to investigate separate questions. They use the same model, can incur extra calls and may run one at a time. Eva collects their findings and requests approval for changes. You can also type `swarm`.
+
+**Think deeply** adds `ultrathink` to request extra checks. Eva keeps an explicit thinking level. Selecting either shortcut again removes it before sending.
+
+Autonomous still observes tool approvals and model limits. A retry notice explains whether the connection failed, the service is busy or the model reached its response limit. Use **Stop** to interrupt the turn.
 
 Pending run approvals appear inline at the top with a summary and **Approve** / **Deny** buttons. When a harness chat turn asks to run a command or use an unapproved plugin tool, an inline approval card appears inside the chat (see [Safety](safety.md)). Repeatable tools (plugin calls, concrete non-shell commands such as `cargo`, file writes/edits, and sending files) also show **Allow for this chat**, which applies only to the current thread. A plugin approval is tied to the reviewed tool and connection. Changing the account requires fresh approval. For eligible files outside your project, **Allow for this session** shows the directory and file operation it covers. Other directories and sensitive files can still require review. Use the permission chip to review and reset grants. When a card asks to start a Workbench run, it also has a **Folder** and an **Agent** choice, set to what Eva picked: change either before **Approve**, and the run starts there with that agent. The server checks both and refuses a folder runs may not start in or an agent that is not installed, in plain words, without deciding anything. Under **Antigravity only** the agent cannot be changed and the card says so (see [Who does the work](who-does-the-work.md#changing-the-folder-or-the-agent-before-you-approve)). When an answer comes from a read-only backup model or another lane, a plain-language note appears under the answer explaining what happened. It follows your system appearance by default and supports light and dark themes.
 
 For a second account, open **Models → Agent sign-ins → Add sign-in**. Pick the agent and account below a draft. If you change either in an existing chat, review who will receive its history before choosing **Share and send**. **Cancel** keeps the draft. [Set up a profile](agent-sign-ins.md) or start a new chat for a separate conversation.
 
-Choose **Plugins** beside the message to see what the selected agent can use. For Codex and Claude, select an account here after sharing its tools in Plugins. OMP and Pi can use approved catalogue tools with compatible connections. Check the [account and project rules](plugins.md#limit-tools-for-a-conversation) before changing folders.
+Choose **Tools** in Eva Native or **Plugins** in another agent to see what the selected agent can use. For Codex and Claude, select an account here after sharing its tools in Plugins. OMP and Pi can use approved catalogue tools with compatible connections. Check the [account and project rules](plugins.md#limit-tools-for-a-conversation) before changing folders.
 
 ### Interactive questions and inline images
 
@@ -232,11 +244,11 @@ The This computer view summarizes local CPU, memory, and GPU hardware along with
 
 ## Models
 
-Use **Agent sign-ins** to link an existing agent on this computer or create another [named profile](agent-sign-ins.md). Check its status before selecting it in Chat or Work.
+Search **Models** for a provider, model ID or OMP preset. Choose **Use in Chat** for the current draft. To reuse that choice, select **Set for new OMP projects**.
 
-Choose **Add account or provider** for OpenRouter or an OpenAI-compatible server. Set the model and reasoning effort, then choose **Use by default with compatible agents** to reuse the connection. In Chat, Eva Native, OMP and Pi can use a shared API account. In Work, choose Eva Native, OMP or FreeHand where available. A vendor sign-in stays with the corresponding agent. To connect a second account or use a key file, see [Model connections](model-connections.md).
+Choose **Add provider** for a [sign-in](agent-sign-ins.md), OpenRouter or another compatible API. See [Model connections](model-connections.md) for shared accounts and **Transfer setup**.
 
-Each saved connection has one row. **Make default** selects the account for new conversations. Check the choice for each agent under **Agents & Defaults**. **Local Models & Engines** includes the hardware recommendation, estimated memory use and local downloads.
+Set a default for each agent in **Agents & defaults**. Use **[Local models](local-models.md)** to connect a port, download a model or run the built-in server.
 
 ![Models view](images/models.png)
 

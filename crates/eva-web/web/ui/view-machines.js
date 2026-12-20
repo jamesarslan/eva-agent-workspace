@@ -1,5 +1,6 @@
 // Machines view: attached computers, reachability, post-quantum key exchange, and terminal attach/pair commands.
 
+import { request, currentSessionRevision } from "./api.js";
 import { clear, el, formatClockTime, formatDateTime } from "./dom.js";
 import { chip, commandBox, empty, kv, mark, notice, panel, skeleton } from "./components.js";
 
@@ -131,7 +132,7 @@ function buildMachineCard(machine, { isChecking, checkError, onCheckMachine }) {
   if (checkError) {
     card.append(notice("danger", checkError));
   }
-  if (machine.pair_command) {
+  if (machine.pair_command && machine.last_check?.reachable !== true) {
     card.append(
       el(
         "div",
@@ -146,9 +147,37 @@ function buildMachineCard(machine, { isChecking, checkError, onCheckMachine }) {
   return card;
 }
 
+function addComputer(onRefresh) {
+  const panelEl = panel("Add computer");
+  const name = el("input", { type: "text", required: true, maxLength: 80, placeholder: "build-box", id: "machine-name" });
+  const target = el("input", { type: "text", required: true, maxLength: 255, placeholder: "user@host", id: "machine-target" });
+  const save = el("button", { type: "submit", class: "btn primary", text: "Save computer" });
+  const status = el("p", { class: "hint", attrs: { role: "status" } });
+  const form = el("form", { class: "machine-add", attrs: { autocomplete: "off" } },
+    el("label", { class: "field" }, "Name", name),
+    el("label", { class: "field" }, "SSH alias or user@host", target), save);
+  const revision = currentSessionRevision();
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (save.disabled || revision !== currentSessionRevision()) return;
+    save.disabled = true;
+    status.textContent = "Saving…";
+    try {
+      await request("/api/local/machines", { method: "POST", redirect: "error",
+        body: { name: name.value.trim(), target: target.value.trim() } });
+      if (form.isConnected && revision === currentSessionRevision()) onRefresh();
+    } catch (error) {
+      status.textContent = error.message || "Could not save the computer.";
+      save.disabled = false;
+    }
+  });
+  panelEl.body.append(form, el("p", { class: "hint", text: "Uses SSH on Eva’s computer. Save first, then choose Check now to connect." }), status);
+  return panelEl.el;
+}
+
 export function renderMachines(
   root,
-  { loading, error, data, checkingNames, checkErrors, onCheckMachine, onRetry },
+  { loading, error, data, checkingNames, checkErrors, canAdd, onCheckMachine, onRetry },
 ) {
   clear(root);
 
@@ -166,7 +195,7 @@ export function renderMachines(
         el("h1", { class: "title", text: "Machines", tabindex: -1 }),
         el("p", {
           class: "lede",
-          text: "Other computers attached to Eva over SSH, their connection status, and key exchange protection.",
+          text: "Connect over SSH. Each computer keeps its own sign-ins and tools.",
         }),
         checkedAt
           ? el("p", { class: "checked-stamp", text: "Last updated " + formatDateTime(checkedAt) })
@@ -198,7 +227,8 @@ export function renderMachines(
   const machines = Array.isArray(data && data.machines) ? data.machines : [];
   const addCommand = (data && data.add_command) || "eva machines add <name> <user@host>";
 
-  if (!machines.length) {
+  if (canAdd) page.append(addComputer(onRetry));
+  if (!machines.length && !canAdd) {
     const emptyPanel = panel("Attached machines", { count: 0 });
     emptyPanel.body.append(
       empty("No machines attached yet", {
@@ -227,6 +257,11 @@ export function renderMachines(
     );
   }
   page.append(grid);
+
+  if (canAdd) {
+    root.append(page);
+    return;
+  }
 
   const attachPanel = panel("Attach another machine");
   attachPanel.body.append(

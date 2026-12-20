@@ -1,6 +1,28 @@
 # Local models
 
-This page shows the steps to go from nothing to a chat on a model that runs on this computer.
+Open **Models → Local models** on the computer running Eva. A phone or a second browser controls the same host.
+
+## Connect a running server
+
+1. Choose **Add local model**. Enter a port or a loopback address, or pick **Ollama**, **LM Studio** or **llama.cpp** to try its usual port.
+2. Select **Check server**. Choose an exact model ID from the list and give it a display name.
+3. Select **Add model** and **Use in Chat**. The account is also available in Work. Your other defaults stay the same.
+
+For a server that requires a key, use **Models → Add provider → OpenAI & compatible APIs** and choose the manual server option. Eva handles the current key for its own managed server.
+
+## Download your first model
+
+1. Search the **Local model library** or filter by **Fits this computer**. Check the download size and license terms. The memory estimate depends on the selected model and context length.
+2. Choose **Download**. You can cancel, resume or retry. Wait for verification to finish.
+3. Choose **Install engine** if needed. Automatic selects the suggested llama.cpp backend. Models marked as requiring a separate engine need their own server.
+4. Choose **Start**. Review the name, port and context length. The default port is 10532.
+5. In **Your servers**, choose **Use in Chat**. To change downloads, choose **Switch** in the library and review which server will stop. This ends requests still running on that server.
+
+**Stop** ends active requests and keeps the model files. **Remove** asks before deleting the download. The saved connection becomes available again when the same model runs on its saved port.
+
+![Local model library and engine controls](images/local-models.png)
+
+## Terminal setup
 
 The steps below use models from Eva's built-in catalog. For a computer with a 16 GB graphics card or more (or an Apple silicon Mac with 24 GB or more), see also [Recommended local model](recommended-local-model.md): a fine-tune for agent work that you run with your own `llama-server` and add to Eva as a lane.
 

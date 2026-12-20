@@ -49,6 +49,44 @@ pub struct OmpAvailableModel {
     pub thinking: Vec<String>,
 }
 
+/// Match the complete provider and model ID. A colon may be part of the ID
+/// (for example a model variant), so an exact match always wins.
+pub fn omp_model<'a>(
+    selector: &str,
+    models: &'a [OmpAvailableModel],
+) -> Option<&'a OmpAvailableModel> {
+    if let Some(model) = models.iter().find(|m| m.selector == selector) {
+        return Some(model);
+    }
+    let (base, level) = selector.rsplit_once(':')?;
+    if !matches!(
+        level.to_ascii_lowercase().as_str(),
+        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | "auto"
+    ) {
+        return None;
+    }
+    models.iter().find(|m| m.selector == base)
+}
+
+impl OmpPreset {
+    /// OMP can silently use another provider when a preset's primary model
+    /// isn't installed here. Never infer the primary from an auxiliary role.
+    pub fn checked_model<'a>(
+        &self,
+        models: &'a [OmpAvailableModel],
+    ) -> Result<&'a OmpAvailableModel, &'static str> {
+        let raw = self.default_model.as_deref().ok_or("Choose a primary model in OMP.")?;
+        if models.is_empty() {
+            return Err("Refresh the OMP model list.");
+        }
+        let provider = raw.split_once('/').map(|(provider, _)| provider);
+        if !models.iter().any(|m| Some(m.provider.as_str()) == provider) {
+            return Err("Connect this provider in OMP.");
+        }
+        omp_model(raw, models).ok_or("This model ID is missing in OMP.")
+    }
+}
+
 /// Capabilities probed from the local `omp` binary plus presets discovered from its config.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OmpCapabilities {
@@ -69,6 +107,18 @@ pub struct OmpCapabilities {
     pub presets: Vec<OmpPreset>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<OmpAvailableModel>,
+}
+
+impl OmpCapabilities {
+    pub fn preset_model(&self, preset: &OmpPreset) -> Result<&OmpAvailableModel, &'static str> {
+        if !self.installed {
+            return Err("Install OMP on this computer.");
+        }
+        if !self.supports_preset {
+            return Err("Update OMP to use presets.");
+        }
+        preset.checked_model(&self.models)
+    }
 }
 
 /// One FreeHand connection discovered from `~/.freehand/config.json` (metadata only; zero secrets).
@@ -165,6 +215,15 @@ fn strip_yaml_scalar(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
+    // A trailing comment can follow a quoted selector. A hash inside the
+    // selector remains part of its value and still goes through validation.
+    if let Some(quote @ ('\'' | '"')) = trimmed.chars().next() {
+        if let Some((value, tail)) = trimmed[1..].split_once(quote) {
+            if tail.starts_with(char::is_whitespace) && tail.trim_start().starts_with('#') {
+                return value.trim().to_owned();
+            }
+        }
+    }
     if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
         || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
     {
@@ -191,14 +250,7 @@ pub fn parse_omp_presets(yaml_text: &str) -> Vec<OmpPreset> {
     let mut roles_header_indent: usize = 0;
 
     let finish_current = |cur: &mut Option<OmpPreset>, out: &mut Vec<OmpPreset>| {
-        if let Some(mut p) = cur.take() {
-            if p.default_model.is_none() {
-                p.default_model = p
-                    .model_roles
-                    .get("default")
-                    .cloned()
-                    .or_else(|| p.model_roles.values().next().cloned());
-            }
+        if let Some(p) = cur.take() {
             if !p.name.is_empty() && !out.iter().any(|existing| existing.name == p.name) {
                 out.push(p);
             }
@@ -717,7 +769,7 @@ fn gcloud_adc_exists(home: Option<&Path>) -> bool {
 
 /// Find a CLI binary in PATH or standard user bin directories (`~/.local/bin`, `~/.cargo/bin`, `~/.bun/bin`).
 pub fn resolve_binary(name: &str, home: Option<&Path>) -> Option<PathBuf> {
-    if matches!(name, "omp" | "pi") {
+    if AgentSearch::handles(name, cfg!(windows)) {
         return AgentSearch {
             windows: cfg!(windows),
             requested: env::var(format!("WB_{}_BIN", name.to_ascii_uppercase())).ok().as_deref(),
@@ -1005,14 +1057,8 @@ pub fn build_presets_report(
     let mut presets: Vec<HarnessPreset> = Vec::new();
 
     // 1. OMP presets discovered from `~/.omp/agent/config.yml`.
-    let omp_detail = if !omp.installed {
-        "OMP CLI is not installed.".to_string()
-    } else if omp.supports_preset {
-        format!("Ready (omp {})", omp.version)
-    } else {
-        format!("omp {} does not advertise --preset.", omp.version)
-    };
     for p in &omp.presets {
+        let problem = omp.preset_model(p).err();
         presets.push(HarnessPreset {
             id: format!("omp:{}", p.name),
             name: p.name.clone(),
@@ -1026,9 +1072,9 @@ pub fn build_presets_report(
             model: p.default_model.clone(),
             thinking_level: p.thinking_level.clone(),
             auth_kind: None,
-            ready: omp.installed && omp.supports_preset,
+            ready: problem.is_none(),
             active: false,
-            detail: omp_detail.clone(),
+            detail: problem.map(str::to_owned).unwrap_or_else(|| format!("Ready (omp {})", omp.version)),
         });
     }
     // Always include a default OMP entry when OMP is installed and no presets were configured.
@@ -1210,6 +1256,14 @@ pub fn discover_presets_with_resolver(
 mod tests {
     use super::*;
     use crate::sandbox::detect_sandbox_backend_for;
+
+    #[test]
+    fn quoted_omp_values_keep_internal_hashes_and_drop_trailing_comments() {
+        assert_eq!(strip_yaml_scalar(r#""vendor/model" # preferred"#), "vendor/model");
+        assert_eq!(strip_yaml_scalar("'vendor/model'\t# preferred"), "vendor/model");
+        assert_eq!(strip_yaml_scalar("'before # after' # comment"), "before # after");
+        assert_eq!(strip_yaml_scalar("'before # after'"), "before # after");
+    }
 
     #[test]
     fn parse_omp_presets_extracts_names_roles_and_thinking_without_secrets() {
@@ -1464,12 +1518,40 @@ otherSection:
     }
 
     #[test]
+    fn portable_presets_require_the_same_provider_and_complete_model_id() {
+        let models = parse_omp_models_json(
+            r#"[{"provider":"one","id":"demo/full-2"},{"provider":"one","id":"demo/item:free"},{"provider":"one","id":"demo/item:high"},{"provider":"one","id":"demo/item"}]"#,
+        );
+        assert_eq!(omp_model("one/demo/item:free:high", &models).unwrap().id, "demo/item:free");
+        assert_eq!(omp_model("one/demo/item:high", &models).unwrap().id, "demo/item:high");
+        assert!(omp_model("one/demo/item:128k", &models).is_none());
+        let mut caps = parse_omp_capabilities(
+            true, "fixture", "--preset",
+            Some("modelPresets:\n  exact:\n    model: one/demo/full-2:high\n  short:\n    model: one/demo/full\n  moved:\n    model: two/demo/full-2\n  helper:\n    modelRoles:\n      smol: one/demo/full-2\n"),
+        );
+        caps.models = models;
+        assert_eq!(caps.presets[3].default_model, None);
+        let report = build_presets_report(
+            String::new(), detect_sandbox_backend_for("unknown", false, false), caps,
+            parse_freehand_config_metadata(None, false, false, false), false, false,
+        );
+        let named = |name| report.presets.iter().find(|p| p.name == name).unwrap();
+        assert!(named("exact").ready);
+        assert!(!named("short").ready && named("short").detail.contains("model ID"));
+        assert!(!named("moved").ready && named("moved").detail.contains("provider"));
+        assert!(!named("helper").ready && named("helper").detail.contains("primary"));
+    }
+
+    #[test]
     fn build_presets_report_includes_omp_freehand_claude_codex_and_eva() {
-        let omp = parse_omp_capabilities(
+        let mut omp = parse_omp_capabilities(
             true,
             "19.4.9",
             "--preset --advisor --mode rpc-ui --approval-mode",
             Some("modelPresets:\n  demo-preset:\n    defaultThinkingLevel: high\n    modelRoles:\n      default: anthropic/claude-sonnet-4-6\n"),
+        );
+        omp.models = parse_omp_models_json(
+            r#"[{"provider":"anthropic","id":"claude-sonnet-4-6"}]"#,
         );
         let fh = parse_freehand_config_metadata(
             Some(r#"{"active_connection":"c1","connections":{"c1":{"name":"Demo","config":{"provider":"openai-responses","model":"gpt-5","auth":"chatgpt"}}}}"#),

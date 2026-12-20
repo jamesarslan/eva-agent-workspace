@@ -95,7 +95,9 @@ If `require-pq` is `on` for that machine, `eva machines forward` adds `-o KexAlg
 ssh -o ConnectTimeout=7 -o ServerAliveInterval=20 -o BatchMode=yes -o StrictHostKeyChecking=yes -o KexAlgorithms=mlkem768x25519-sha256,sntrup761x25519-sha512 -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:40053:127.0.0.1:8081 user@192.0.2.10
 ```
 
-List port forwards started by Eva:
+Eva reuses a live forward when you repeat the same request. In **Models → Local models**, enter the local port to find the models served by the other computer. Leave the tunnel open while using the model.
+
+To see which forwards are running, use
 
 ```sh
 eva machines forwards
@@ -105,7 +107,7 @@ eva machines forwards
 No forwards started by Eva. Start one with: eva machines forward <name> <remote-port>
 ```
 
-End a port forward started by Eva:
+To close a forward, give Eva the computer name and **remote** port. Eva checks the process name and start time before stopping SSH.
 
 ```sh
 eva machines unforward workstation 8081

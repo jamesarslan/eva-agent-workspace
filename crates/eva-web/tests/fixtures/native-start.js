@@ -96,6 +96,8 @@
     await goBack("#work-launch-preset-uses a", "#/work/p/" + project.id, "#work-launch-prompt");
     check($("#work-launch-project").value === project.id && $("#work-launch-prompt").value === text &&
       $(submit).disabled, "lost Work draft");
+    await wait(() => $(submit)?.getAttribute("aria-busy") === "false", "restoring Work access");
+    check($("#work-launch-prompt").value === text && $(submit).disabled, "draft changed after access loaded");
     for (const agent of ["omp", "claude", "codex", "freehand"]) {
       $('[data-harness="' + agent + '"]').click();
       check($(submit).disabled && !$("#work-launch-connection") && $("#work-launch-preset-uses").textContent.includes("not installed") &&
@@ -106,6 +108,8 @@
     const preset = $("#work-launch-preset");
     preset.value = "lane:Green";
     preset.dispatchEvent(new Event("change", { bubbles: true }));
+    await wait(() => $(submit)?.getAttribute("aria-busy") === "false", "launcher access still pending");
+    check($("#work-launch-preset").value === "lane:Green", "access refresh replaced the explicit preset");
     check(!$(submit).disabled, "explicit preset unavailable");
     $("dialog[open]").close();
     const sessionPath = "#/work/s/" + session.id;

@@ -292,6 +292,24 @@
   --info-border: #60432f;
 }
 
+/* Desktop density follows the window. Keep small secondary labels legible. */
+@media (min-width: 1200px) {
+  :root {
+    --workspace-max: clamp(1290px, 85vw, 1880px);
+    --content-max: clamp(1100px, 76vw, 1510px);
+    --side-w: clamp(320px, 23vw, 408px);
+    --page-pad: clamp(26px, 2.2vw, 44px);
+    --text-xs: 13px;
+    --text-sm: 14px;
+    --text-md: 14px;
+    --text-base: 15px;
+    --text-lg: 17px;
+    --control-h: 40px;
+    --control-h-sm: 35px;
+    --row-h: 48px;
+  }
+}
+
 @media (max-width: 1030px) {
   :root,
   :root[data-theme] {

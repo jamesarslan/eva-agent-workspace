@@ -6,6 +6,9 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(any(windows, test))]
+mod managed;
+
 pub(crate) const CHOOSE: &str = if cfg!(unix) {
     "Open Models to choose an API connection or a Pi sign-in and model."
 } else {
@@ -44,9 +47,25 @@ pub(crate) fn checked_bin(env: &BinEnv, found: Option<PathBuf>) -> Result<PathBu
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
     {
-        return Err("Pi Chat requires the standalone pi.exe on Windows.");
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        return managed::resolve(env, &path, local.as_deref())
+            .map(|install| install.entry)
+            .ok_or(managed::MISSING);
     }
     Ok(path)
+}
+
+pub(crate) fn command(bin: &Path) -> Result<Command, &'static str> {
+    #[cfg(windows)]
+    if !bin.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+        let env = BinEnv::from_process();
+        let shim = env.resolve("pi").ok_or(MISSING)?;
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        return managed::resolve(&env, &shim, local.as_deref())
+            .ok_or(managed::MISSING)?
+            .command(bin);
+    }
+    Ok(Command::new(bin))
 }
 
 // Pi reports the provider and model on assistant records. Reject a switched
@@ -108,9 +127,14 @@ pub(crate) fn prepare(
     if !Path::new(cmd.get_program()).is_absolute() || omp::relay_segment(&bridge.base).is_none() {
         return Err(FAILED.into());
     }
-    let dir = bridge
-        .home
-        .join(format!("run-{}", uuid::Uuid::new_v4().simple()));
+    // Node's realpath can reject the Windows verbatim prefix on HOME and
+    // --agent-dir. Only use the ordinary path if it resolves to the same
+    // private relay directory the server already verified.
+    #[cfg(windows)]
+    let home = managed::profile_path(&bridge.home, bridge.chat_bin.as_deref()).ok_or(FAILED)?;
+    #[cfg(not(windows))]
+    let home = &bridge.home;
+    let dir = home.join(format!("run-{}", uuid::Uuid::new_v4().simple()));
     omp::private_dir(&dir).map_err(|_| FAILED)?;
     let run = omp::RunHome(dir);
     let agent = run.0.join("agent");

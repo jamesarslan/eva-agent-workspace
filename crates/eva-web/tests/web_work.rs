@@ -1,9 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::net::{SocketAddr, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -76,213 +74,6 @@ fn http_delete(addr: SocketAddr, path: &str) -> (String, String, String) {
     http_request(addr, "DELETE", path, None)
 }
 
-// ---------------------------------------------------------------------------
-// Streaming RecordingProxy (streams SSE chunks live without buffering to EOF)
-// ---------------------------------------------------------------------------
-
-struct RecordingProxy {
-    addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
-}
-
-impl RecordingProxy {
-    fn start(
-        upstream: SocketAddr,
-        injected_script_path: Option<&str>,
-        script_body: Option<String>,
-    ) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind recording proxy");
-        let addr = listener.local_addr().expect("proxy addr");
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = stop.clone();
-        let sp_owned = injected_script_path.map(str::to_string);
-        let sb_owned = script_body;
-
-        let join = thread::spawn(move || {
-            while !stop_bg.load(Ordering::SeqCst) {
-                let Ok((mut client, _)) = listener.accept() else {
-                    break;
-                };
-                if stop_bg.load(Ordering::SeqCst) {
-                    break;
-                }
-                let sp = sp_owned.clone();
-                let sb = sb_owned.clone();
-                thread::spawn(move || {
-                    let _ = handle_proxy_conn(&mut client, upstream, sp.as_deref(), sb.as_deref());
-                });
-            }
-        });
-
-        let proxy = Self {
-            addr,
-            stop,
-            join: Some(join),
-        };
-        wait_for_http_ready(proxy.addr, "/index.html", DEFAULT_SERVER_READY_TIMEOUT)
-            .expect("recording proxy ready");
-        proxy
-    }
-
-    fn stop(mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(self.addr);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
-    }
-}
-
-fn handle_proxy_conn(
-    client: &mut TcpStream,
-    upstream: SocketAddr,
-    injected_script_path: Option<&str>,
-    script_body: Option<&str>,
-) -> std::io::Result<()> {
-    let mut reader = BufReader::new(client.try_clone()?);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
-        return Ok(());
-    }
-    let parts: Vec<&str> = req_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return Ok(());
-    }
-    let method = parts[0].to_string();
-    let target = parts[1].to_string();
-
-    let mut headers = Vec::new();
-    let mut content_len: usize = 0;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        let lower = line.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("content-length:") {
-            content_len = rest.trim().parse().unwrap_or(0);
-        }
-        if !lower.starts_with("connection:") && !lower.starts_with("accept-encoding:") {
-            headers.push(line);
-        }
-    }
-    let mut req_body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut req_body)?;
-    }
-
-    if let (Some(sp), Some(sb)) = (injected_script_path, script_body) {
-        if target == sp {
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\nContent-Length: {}\r\nContent-Security-Policy: {}\r\nConnection: close\r\n\r\n",
-                sb.len(),
-                eva_web::CSP
-            );
-            client.write_all(resp.as_bytes())?;
-            client.write_all(sb.as_bytes())?;
-            client.flush()?;
-            return Ok(());
-        }
-    }
-
-    let mut up = TcpStream::connect(upstream)?;
-    up.write_all(format!("{method} {target} HTTP/1.1\r\n").as_bytes())?;
-    for h in &headers {
-        up.write_all(h.as_bytes())?;
-    }
-    up.write_all(b"Connection: close\r\n\r\n")?;
-    if !req_body.is_empty() {
-        up.write_all(&req_body)?;
-    }
-    up.flush()?;
-
-    // Read response header first so SSE streams can be forwarded live without buffering.
-    let mut up_reader = BufReader::new(up);
-    let mut head_lines = Vec::new();
-    let mut is_sse = false;
-    let mut status_code: u16 = 0;
-    loop {
-        let mut line = String::new();
-        if up_reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        if head_lines.is_empty() {
-            status_code = line
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-        }
-        if line.to_ascii_lowercase().starts_with("content-type:")
-            && line.to_ascii_lowercase().contains("text/event-stream")
-        {
-            is_sse = true;
-        }
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-        head_lines.push(line);
-    }
-
-    if is_sse {
-        for l in &head_lines {
-            client.write_all(l.as_bytes())?;
-        }
-        client.write_all(b"\r\n")?;
-        client.flush()?;
-        let mut buf = [0u8; 1024];
-        loop {
-            match up_reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if client.write_all(&buf[..n]).is_err() || client.flush().is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        return Ok(());
-    }
-
-    let mut body = Vec::new();
-    let _ = up_reader.read_to_end(&mut body);
-
-    if let Some(sp) = injected_script_path {
-        if (target == "/" || target == "/index.html") && status_code == 200 {
-            let html = String::from_utf8_lossy(&body);
-            let tag = format!("    <script type=\"module\" src=\"{sp}\"></script>\n  </body>");
-            let modified = html.replacen("  </body>", &tag, 1);
-            body = modified.into_bytes();
-            let mut out_head = String::new();
-            for (idx, line) in head_lines.iter().enumerate() {
-                if idx == 0 {
-                    out_head.push_str(line);
-                    continue;
-                }
-                if line.to_ascii_lowercase().starts_with("content-length:") {
-                    continue;
-                }
-                out_head.push_str(line);
-            }
-            out_head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
-            client.write_all(out_head.as_bytes())?;
-            client.write_all(&body)?;
-            client.flush()?;
-            return Ok(());
-        }
-    }
-
-    for l in &head_lines {
-        client.write_all(l.as_bytes())?;
-    }
-    client.write_all(b"\r\n")?;
-    client.write_all(&body)?;
-    client.flush()?;
-    Ok(())
-}
-
 fn run_headless_driver_for_scenario(
     browser_bin: &str,
     scenario: PreviewScenario,
@@ -350,9 +141,12 @@ function waitForState(fn, label, maxMs = 15000) {
     let result_expr = format!(r#"document.getElementById({result_id:?})?.textContent || """#);
     for &(viewport, dark) in viewports {
         let (w, h) = parse_viewport(viewport);
-        let handle = spawn_preview_ready(scenario);
-        let proxy = RecordingProxy::start(handle.addr(), Some(driver_name), Some(full_driver.clone()));
-        let url = format!("http://{}/{initial_hash}", proxy.addr);
+        let handle = PreviewServer::bind_with_scenario("127.0.0.1:0", scenario)
+            .expect("bind loopback preview")
+            .spawn_with_driver(driver_name, full_driver.clone());
+        wait_for_http_ready(handle.addr(), "/", DEFAULT_SERVER_READY_TIMEOUT)
+            .expect("preview ready with browser driver");
+        let url = format!("http://{}/{initial_hash}", handle.addr());
         let wait_res = session.open_and_wait(
             &url,
             w,
@@ -362,7 +156,6 @@ function waitForState(fn, label, maxMs = 15000) {
             result_id,
             DEFAULT_STATE_WAIT_TIMEOUT,
         );
-        proxy.stop();
         handle.stop();
         let result_val = wait_res
             .unwrap_or_else(|err| panic!("{result_id} failed for {viewport} dark={dark}: {err}"));
@@ -1193,6 +986,8 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       () => document.querySelector('dialog[data-work-dialog="launcher"][open]'),
       "launcher dialog",
     );
+    await waitForState(() => launchDlg.querySelector('[data-launcher-submit][aria-busy="false"]'),
+      "launcher checked the model and permissions");
     const trustInputs = () => Array.from(launchDlg.querySelectorAll('input[name="work-launch-trust"]'));
     if (textOf("#work-launch-level") !== "Level: Balanced") issues.push("launcher misreported the Balanced level");
     if (trustInputs().map((i) => i.value).join(",") !== "strict,ask,experienced_engineer,turbo") {
@@ -1989,8 +1784,17 @@ fn work_chat_routes_preserve_account_model_and_explicit_access() {
     expect(preset() === "lane:studio-router" && q('[data-trust="strict"]').checked &&
       !q("#work-launch-worktree").checked, "wrong account, permissions or checkout on handoff");
     q('[data-harness="omp"]').click();
+    const connection = () => q("#work-launch-connection")?.value;
+    expect(connection() === shared && preset() === "default" && !submit().disabled,
+      "switching from Native to OMP lost the shared Chat account");
+    q('[data-harness="codex"]').click();
+    expect(connection() === shared && submit().disabled, "unsupported agent fell back to its own account");
+    q('[data-harness="omp"]').click();
+    expect(connection() === shared && !submit().disabled && q("#work-launch-prompt").value === "Draft only",
+      "lost the pinned model or draft on return to OMP");
     q('[data-harness="eva"]').click();
-    expect(preset() === "lane:studio-router", "agent round trip lost the Chat model");
+    expect(preset() === "lane:studio-router" && !connection() && !submit().disabled,
+      "agent round trip lost the Chat model");
     shadow = true;
     submit().click();
     await waitForState(() => q("[data-launcher-error]")?.innerText.includes("Could not verify"), "model recheck");
@@ -2069,6 +1873,9 @@ fn work_chat_review_pins_the_folder_and_rejects_missing_destinations() {
         !project.parentElement.querySelector(".custom-select-trigger").disabled ||
         !note.innerText.includes("From Pi Chat") || !note.innerText.includes("Work will use OMP") ||
         !note.innerText.includes("Chat tools stay in Chat")) issues.push("missing pinned handoff context");
+    if (!q("[data-launcher-submit]").disabled) issues.push("account review briefly allowed an unchecked launch");
+    await waitForState(() => q('[data-launcher-submit][aria-busy="false"]'), "account verification");
+    if (!task.isConnected || task.value !== text) issues.push("account review replaced the draft");
     if (!q("[data-launcher-submit]").disabled || q("#work-launch-connection")?.value !== "deleted-connection") {
       issues.push("an unavailable account must remain visible and block Start");
     }
@@ -2131,7 +1938,9 @@ fn work_zero_horizontal_overflow_across_viewports_and_themes() {
       checkOverflow("phone preview");
       button?.click();
       if (!preview?.hidden || button?.getAttribute("aria-pressed") !== "false") issues.push("phone preview did not close");
-      const rect = document.querySelector('[data-work-start="p_api"]')?.getBoundingClientRect();
+      const quick = await waitForState(() => document.querySelector('[data-work-start="p_api"]'),
+        "quick start after loading the saved profile");
+      const rect = quick?.getBoundingClientRect();
       if (!rect || rect.height < 43) issues.push("mobile touch target too small: " + (rect ? rect.height : 0));
     }
 
@@ -2142,6 +1951,12 @@ fn work_zero_horizontal_overflow_across_viewports_and_themes() {
     const task = document.querySelector("#work-launch-prompt");
     if (!task || task.clientHeight < 100 || launchBody.scrollWidth > launchBody.clientWidth + 1) {
       issues.push("launcher needs room to edit without sideways scrolling");
+    }
+    await waitForState(() => document.querySelector('dialog[open] [data-launcher-submit][aria-busy="false"]'),
+      "launcher finished checking models and access");
+    checkOverflow("launcher with models and access");
+    if (!task?.isConnected || launchBody.scrollWidth > launchBody.clientWidth + 1) {
+      issues.push("loaded model controls replaced the editor or overflowed");
     }
     if (document.querySelector(".work-access")?.open || document.querySelector(".work-advanced")?.open) {
       issues.push("extra session settings should start collapsed");
@@ -2564,6 +2379,23 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
 }
 
 #[test]
+fn live_omp_picker_filters_by_provider_and_preserves_draft_across_switches() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-live-model.js",
+        concat!(include_str!("fixtures/model-connections.js"), include_str!("fixtures/live-model.js")),
+        "live-model-result",
+        &[("1280,800", false), ("375,812", true)],
+    );
+}
+
+#[test]
 fn vertex_guide_and_omp_work_default_keep_existing_routes_separate() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
@@ -2774,6 +2606,7 @@ fn work_switches_inherited_shared_accounts_per_agent_and_preserves_explicit_choi
     report.model_connections = [budget];
     profile = {harness:"eva",preset:"lane:removed",model_connection:""};
     await open("start");
+    await ready('[data-launcher-submit][aria-busy="false"]');
     expect(query(preset).value === "lane:removed" && query(submit).disabled &&
       query(preset).selectedOptions[0].textContent === "Saved model (unavailable)", "unavailable model silently replaced");
     choose(preset, native(budget).name);
@@ -3320,7 +3153,7 @@ fn pasted_secret_guards_cover_chat_work_launch_followups_and_note_fields() {
     paste(first, token);
     await ready("#work-launch-secret-bar .secret-paste-chip");
     privatePage();
-    query("[data-launcher-submit]").click();
+    (await ready("[data-launcher-submit]:enabled")).click();
     await waitForState(() => creates.length && query("#work-composer-input"), "created protected session");
     expect(creates[0].prompt.includes(":L$$"), "first Work prompt not protected");
     const follow = query("#work-composer-input");

@@ -74,7 +74,7 @@ pub fn remove(home: &Path) -> Result<(), Error> {
         .write(true)
         .open(root.join("install.lock"))
         .map_err(|_| blocked())?;
-    lock.try_lock().map_err(|_| blocked())?;
+    let _lease = install::lock_adapter(lock).map_err(|_| blocked())?;
     let active = Package::active_id(&root).ok_or_else(blocked)?;
     let dir = root.join(active);
     install::prune(&root, "", None);

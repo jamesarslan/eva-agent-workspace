@@ -216,7 +216,7 @@ pub(crate) fn classify_shared_provider(
 ) -> (&'static str, &'static str, &'static str) {
     if rec.provider == "openrouter" {
         (CATEGORY_FEDERATED, "OpenRouter", AUTH_FEDERATED_OAUTH)
-    } else if rec.keyless {
+    } else if rec.local_server() {
         (CATEGORY_LOCAL, "Local", AUTH_LOCAL_SERVER)
     } else {
         (CATEGORY_CLOUD, rec.provider_name(), AUTH_API_ACCOUNT)
@@ -791,7 +791,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
                 thinking_level: think,
                 account_id: String::new(),
                 preset: p.name.clone(),
-                ready: omp_installed,
+                ready: omp_installed && input.omp_caps.preset_model(p).is_ok(),
             }
         } else if saved.contains('/') {
             let (base, think) = split_selector_thinking(saved);
@@ -995,11 +995,9 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
             .map(normalize_thinking)
             .filter(|s| !s.is_empty())
             .unwrap_or(suffixed_think);
-        let matched_model = input
-            .omp_caps
-            .models
-            .iter()
-            .find(|m| m.selector == base_model);
+        let selection = input.omp_caps.preset_model(p);
+        let matched_model = selection.ok();
+        let ready = omp_installed && matched_model.is_some();
         let is_chat_default = active_chat.engine == "omp"
             && active_chat.account_id.is_empty()
             && active_chat.preset == p.name;
@@ -1031,12 +1029,12 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
             thinking_levels: matched_model.map(|m| m.thinking.clone()).unwrap_or_default(),
             default_thinking: think,
             reasoning: matched_model.is_some_and(|m| m.reasoning),
-            ready: omp_installed && input.omp_caps.supports_preset,
-            can_use_in_chat: true,
-            can_use_in_work: true,
+            ready,
+            can_use_in_chat: ready,
+            can_use_in_work: ready,
             can_change_model: false,
             free_only: false,
-            detail: "OMP saved preset".into(),
+            detail: selection.err().unwrap_or("OMP saved preset").into(),
         });
     }
 
@@ -1205,7 +1203,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
         let parent_label = sp.account_label(input.shared_providers);
         let group_label = if let Some(parent) = parent_label {
             format!("{} · {parent}", sp.provider_name())
-        } else if sp.keyless {
+        } else if sp.local_server() {
             "Local servers".into()
         } else {
             format!("{} accounts", sp.provider_name())
@@ -1373,10 +1371,13 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
         .presets
         .iter()
         .map(|p| {
+            let problem = input.omp_caps.preset_model(p).err();
             json!({
                 "name": p.name,
                 "model": p.default_model,
                 "thinking_level": p.thinking_level,
+                "ready": omp_installed && problem.is_none(),
+                "detail": problem,
             })
         })
         .collect();
@@ -1435,12 +1436,20 @@ model = "local-demo-7b"
             supports_preset: true,
             default_model: Some("google-vertex/gemini-4-neon".into()),
             default_thinking_level: Some("xhigh".into()),
-            presets: vec![OmpPreset {
-                name: "fast".into(),
-                default_model: Some("openai-codex/gpt-5.3-codex".into()),
-                thinking_level: Some("medium".into()),
-                model_roles: Default::default(),
-            }],
+            presets: vec![
+                OmpPreset {
+                    name: "fast".into(),
+                    default_model: Some("openai-codex/gpt-5.3-codex".into()),
+                    thinking_level: Some("medium".into()),
+                    model_roles: Default::default(),
+                },
+                OmpPreset {
+                    name: "moved".into(),
+                    default_model: Some("other/gpt-5.3-codex:medium".into()),
+                    thinking_level: None,
+                    model_roles: Default::default(),
+                },
+            ],
             models: vec![
                 OmpAvailableModel {
                     provider: "google-vertex".into(),
@@ -1524,6 +1533,12 @@ model = "local-demo-7b"
         assert!(bundle.catalog[0].is_work_default);
 
         // Categories and flags match the contract.
+        let moved = bundle.catalog.iter().find(|i| i.id == "omp_preset:moved").unwrap();
+        assert!(!moved.ready && !moved.can_use_in_chat && !moved.can_use_in_work);
+        assert!(moved.detail.contains("provider"));
+        assert_eq!(bundle.omp_presets[0]["ready"], true);
+        assert_eq!(bundle.omp_presets[1]["ready"], false);
+        assert_eq!(bundle.omp_presets[1]["model"], "other/gpt-5.3-codex:medium");
         let codex = bundle.catalog.iter().find(|i| i.id == "omp:openai-codex/gpt-5.3-codex").unwrap();
         assert_eq!(codex.category, CATEGORY_SUBSCRIPTION);
         assert_eq!(codex.auth_source, AUTH_EXISTING_SUBSCRIPTION);

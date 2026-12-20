@@ -1,9 +1,10 @@
 //! A named preset belongs to OMP Work. It cannot change a Chat account,
 //! replace a project profile, or supply credentials to a different agent.
 use super::*;
+use eva_local::presets::{omp_model, OmpCapabilities};
 use eva_local::LocalError;
 
-const KEY: &str = "work.omp_preset";
+pub(super) const KEY: &str = "work.omp_preset";
 const UNAVAILABLE: &str = "Choose an available OMP preset in Models, or clear the Work preference.";
 
 #[derive(Deserialize)]
@@ -18,7 +19,7 @@ pub(crate) fn saved(db: &EvaDb) -> Result<String, LocalError> {
     shared::read_setting(&conn, KEY)
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     name.len() <= 96
         && name.trim() == name
         && !name.eq_ignore_ascii_case("default")
@@ -30,7 +31,7 @@ fn valid_name(name: &str) -> bool {
 
 /// A direct OMP model selector (`provider/model` or `provider/model:thinking`),
 /// validated against models reported by `omp models --json`.
-fn valid_model_selector(selector: &str) -> bool {
+pub(crate) fn valid_model_selector(selector: &str) -> bool {
     let trimmed = selector.trim();
     if trimmed.is_empty()
         || trimmed != selector
@@ -52,22 +53,31 @@ fn selector_matches_discovered_model(
     selector: &str,
     models: &[eva_local::presets::OmpAvailableModel],
 ) -> bool {
-    if !valid_model_selector(selector) || models.is_empty() {
-        return false;
+    valid_model_selector(selector) && omp_model(selector, models).is_some()
+}
+
+pub(crate) fn catalog(bin: &std::path::Path) -> OmpCapabilities {
+    let path = eva_local::presets::default_omp_config_path();
+    eva_local::presets::probe_omp_capabilities_cached(Some(bin), path.as_deref(), false)
+}
+
+/// Return the requested CLI argument (including effort) and the exact ID that
+/// OMP must report over RPC. A saved name alone does not guarantee a route.
+pub(crate) fn checked_selection<'a>(
+    name: &'a str,
+    caps: &'a OmpCapabilities,
+) -> Result<(&'a str, &'a str), &'static str> {
+    if valid_model_selector(name) {
+        let model = omp_model(name, &caps.models).ok_or("Choose a model listed in OMP.")?;
+        return Ok((name, &model.selector));
     }
-    if models.iter().any(|m| m.selector == selector) {
-        return true;
-    }
-    if let Some((base, level)) = selector.rsplit_once(':') {
-        let allowed_level = matches!(
-            level.to_ascii_lowercase().as_str(),
-            "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "auto"
-        );
-        if allowed_level {
-            return models.iter().any(|m| m.selector == base);
-        }
-    }
-    false
+    let mut matching = caps.presets.iter().filter(|p| p.name == name);
+    let preset = matching.next().filter(|_| valid_name(name) && matching.next().is_none())
+        .ok_or("Choose a saved OMP preset on this computer.")?;
+    let model = caps.preset_model(preset)?;
+    let argument = preset.default_model.as_deref().filter(|s| valid_model_selector(s))
+        .ok_or("Choose a primary model in OMP.")?;
+    Ok((argument, &model.selector))
 }
 
 fn discovered() -> Vec<eva_local::presets::OmpPreset> {
@@ -98,7 +108,10 @@ fn store(
     change: Change,
     presets: &[eva_local::presets::OmpPreset],
 ) -> Result<Value, LocalError> {
-    store_with_models(db, actor, change, presets, &[])
+    let models = eva_local::presets::parse_omp_models_json(
+        r#"[{"provider":"google-vertex","id":"gemini-4-neon"}]"#,
+    );
+    store_with_models(db, actor, change, presets, &models)
 }
 
 fn store_with_models(
@@ -116,8 +129,10 @@ fn store_with_models(
             "The Work preset changed. Refresh Models.".into(),
         ));
     }
-    let valid_preset =
-        valid_name(name) && presets.iter().filter(|p| p.name == *name).count() == 1;
+    let mut matching = presets.iter().filter(|p| p.name == *name);
+    let valid_preset = valid_name(name)
+        && matching.next().is_some_and(|p| p.checked_model(models).is_ok())
+        && matching.next().is_none();
     let valid_model = selector_matches_discovered_model(name, models);
     if !name.is_empty()
         && ((!valid_preset && !valid_model)
@@ -174,7 +189,7 @@ pub(super) async fn save(
         } else {
             discovered()
         };
-        let models = if change.preset.contains('/') {
+        let models = if !change.preset.is_empty() {
             discovered_models()
         } else {
             Vec::new()

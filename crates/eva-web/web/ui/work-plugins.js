@@ -2,7 +2,7 @@
 // launch dialog and to one combination of project, model and trust settings.
 import { el, clear } from "./dom.js";
 import { icon } from "./components.js";
-import { fetchWorkPlugins } from "./api.js";
+import { fetchWorkPlugins, saveWorkPlugins, currentSessionRevision } from "./api.js";
 
 const MAX_ACCOUNTS = 4;
 const MAX_TOOLS = 24;
@@ -49,6 +49,8 @@ export function workPluginPicker() {
   const accounts = () => [...selected].map(([account_id, tools]) => ({ account_id, tools: [...tools] }));
   const count = () => accounts().reduce((n, r) => n + r.tools.length, 0);
   let scope = "", blocked = "", loaded = false, seq = 0;
+  let saved = [], revision = "", saving = false;
+  const session = currentSessionRevision();
   let controller;
 
   const manage = el("a", { class: "link", text: "Manage plugins", href: "#/plugins", target: "_blank",
@@ -57,9 +59,54 @@ export function workPluginPicker() {
     on: { click: () => { selected.clear(); update(); } } });
   const refresh = el("button", { class: "btn sm", type: "button", text: "Refresh",
     on: { click: () => load() } });
-  panel.append(hint("For this session only. Results go to this model. Eva asks before the first call and checks permissions on every call."),
-    status, groups, el("div", { class: "actions" }, refresh, reset, manage));
+  const search = el("input", { type: "search", placeholder: "Find a tool", attrs: { "aria-label": "Find a project tool" },
+    on: { input: () => update() } });
+  const all = el("button", { class: "btn sm", type: "button", text: "Select shown", on: { click: () => {
+    for (const input of visible()) {
+      if (!selected.has(input.dataset.account)) selected.set(input.dataset.account, new Set());
+      selected.get(input.dataset.account).add(input.value);
+    }
+    update();
+  } } });
+  const use = el("button", { class: "btn sm", type: "button", text: "Use saved list",
+    on: { click: () => {
+      if (session !== currentSessionRevision()) return;
+      selected.clear();
+      for (const row of saved) selected.set(row.account_id, new Set(row.tools));
+      search.value = "";
+      update();
+    } } });
+  const save = el("button", { class: "btn sm", type: "button", text: "Save for folder",
+    on: { click: () => store(accounts()) } });
+  const forget = el("button", { class: "btn sm quiet", type: "button", text: "Forget list",
+    on: { click: () => store([]) } });
+  const notice = hint("");
+  notice.setAttribute("role", "status");
+  const destination = hint("");
+  panel.append(destination,
+    status, el("div", { class: "actions" }, search, all, reset), groups,
+    el("div", { class: "actions" }, use, save, forget, refresh, manage), notice);
   box.append(title, panel);
+
+  const visible = () => [...groups.querySelectorAll("label:not([hidden]) input")];
+  async function store(choices) {
+    if (saving || !loaded || !scope || session !== currentSessionRevision()) return;
+    const ticket = seq;
+    saving = true;
+    update();
+    try {
+      const result = await saveWorkPlugins(JSON.parse(scope)[0], choices, revision);
+      if (ticket !== seq || session !== currentSessionRevision()) return;
+      if (typeof result?.revision !== "string" || Boolean(result.revision) !== Boolean(choices.length)) throw new Error();
+      revision = result.revision;
+      saved = choices;
+      notice.textContent = saved.length ? "Saved. Choose Use saved list next time." : "Saved list removed.";
+    } catch {
+      if (ticket === seq) notice.textContent = "Couldn’t save. Refresh and check project access.";
+    } finally {
+      if (ticket === seq) { saving = false; update(); }
+    }
+  }
 
   function update() {
     const n = count();
@@ -74,11 +121,24 @@ export function workPluginPicker() {
           " Choose up to " + MAX_TOOLS + " tools across " + MAX_ACCOUNTS + " accounts." : "");
     }
     reset.hidden = !n;
+    search.hidden = total < 5;
+    save.hidden = !n;
+    forget.hidden = !revision;
+    use.hidden = !saved.length;
+    save.disabled = forget.disabled = saving;
+    const filter = search.value.trim().toLowerCase();
     for (const input of inputs) {
+      const match = input.value + " " + input.closest("fieldset").querySelector("legend").textContent;
+      input.closest("label").hidden = !match.toLowerCase().includes(filter);
       const account = selected.get(input.dataset.account);
       input.checked = Boolean(account?.has(input.value));
       input.disabled = !input.checked && (n >= MAX_TOOLS || (!account && selected.size >= MAX_ACCOUNTS));
     }
+    for (const group of groups.children) group.hidden = !group.querySelector("label:not([hidden])");
+    const next = visible().filter(i => !i.checked);
+    all.hidden = !next.length || n + next.length > MAX_TOOLS ||
+      new Set([...selected.keys(), ...next.map(i => i.dataset.account)]).size > MAX_ACCOUNTS;
+    if (filter && !visible().length) status.textContent = "No matching tools.";
   }
 
   function accountTools(account) {
@@ -106,6 +166,9 @@ export function workPluginPicker() {
     controller?.abort();
     controller = null;
     loaded = false;
+    saved = [];
+    revision = search.value = notice.textContent = "";
+    saving = false;
     selected.clear();
     clear(groups);
     update();
@@ -124,7 +187,7 @@ export function workPluginPicker() {
     status.textContent = "Checking project access…";
     try {
       const data = await fetchWorkPlugins(JSON.parse(scope)[0], { signal: controller.signal });
-      if (ticket !== seq || !box.isConnected) return;
+      if (ticket !== seq || !box.isConnected || session !== currentSessionRevision()) return;
       if (!Array.isArray(data?.accounts)) throw new Error();
       const seen = new Set();
       for (const account of data.accounts) {
@@ -134,6 +197,17 @@ export function workPluginPicker() {
       }
       if (!groups.childElementCount) {
         status.textContent = data.reason || "Connect a project in Plugins, then share individual tools with OMP.";
+      }
+      revision = data.revision || "";
+      if (revision) {
+        const inputs = [...groups.querySelectorAll("input")];
+        if (Array.isArray(data.saved) && data.saved.length && data.saved.length <= MAX_ACCOUNTS &&
+            data.saved.flatMap(row => row.tools).length <= MAX_TOOLS &&
+            data.saved.every(row => row.tools.every(name =>
+              inputs.some(i => i.dataset.account === row.account_id && i.value === name)))) {
+          saved = data.saved;
+          use.textContent = "Use saved list · " + saved.flatMap(row => row.tools).length;
+        } else notice.textContent = "The saved list is unavailable. Check project access or save a new list.";
       }
       loaded = true;
       update();
@@ -152,17 +226,21 @@ export function workPluginPicker() {
   box.addEventListener("toggle", () => {
     if (box.open && !box.hidden && !loaded && !controller) load();
   });
-  function sync({ project, agent, account, preset, trust, worktree, advisor, enabled, unavailable }) {
+  function sync({ project, agent, account, preset, target, effort, trust, worktree, advisor, enabled, unavailable }) {
     const show = enabled && agent === "omp" && Boolean(project);
-    const reason = !show ? "" : !account || account.startsWith("vp_")
-      ? "Choose a shared API or local model account to use project tools."
+    const reason = !show ? "" : (!account && !target) || account?.startsWith("vp_")
+      ? "Choose a shared API or local model account, or an available OMP model."
       : project.sandbox_enabled ? "Plugins aren’t available for sandboxed projects."
-      : worktree || advisor || (preset && preset !== "default")
-        ? "Project tools require the Default preset with Advisor and separate worktree off."
+        : worktree || advisor || (account && preset && preset !== "default")
+          ? target ? "Turn off Advisor and the separate worktree." : "Project tools require the Default preset with Advisor and separate worktree off."
         : unavailable ? "Check the selected account first." : "";
-    const key = show ? JSON.stringify([project.id, agent, account, preset, trust, worktree, advisor, reason]) : "";
+    const key = show ? JSON.stringify([project.id, agent, account, preset, trust, worktree, advisor, reason, target, effort]) : "";
     if (scope === key) return;
     scope = key;
+    destination.hidden = Boolean(reason);
+    destination.textContent = target
+      ? "Selecting tools pins " + target + " for this session. OMP keeps read, write and edit alongside your selection."
+      : "Results go to this model. Eva checks each call. A saved list never grants access.";
     blocked = reason;
     box.hidden = !show;
     box.open = false;

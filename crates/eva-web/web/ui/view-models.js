@@ -3,15 +3,18 @@
 // - Tab 2: Coding agents and defaults on the computer running Eva.
 // - Tab 3: Local models & inference engine manager (install/update engine, start/stop server, download/remove models).
 
+import { modelLibrary, stopModelLibrary, transferSetup } from "./model-library.js";
 import { agentSetup, freeHandTools } from "./agent-setup.js";
 import { openRouterPicker } from "./openrouter-models.js";
-import { clear, el, formatSize } from "./dom.js";
+import { localModels } from "./local-models.js";
+import { shortModelDisplay } from "./model-connections.js";
+import { clear, el } from "./dom.js";
 import {
   chip,
+  icon,
   commandBox,
   customSelect,
   empty,
-  kv,
   mark,
   notice,
   panel,
@@ -21,247 +24,53 @@ import {
 } from "./components.js";
 import {
   addModelRouterProvider,
-  cancelLocalModelDownload,
-  deleteLocalModel,
-  downloadLocalModel,
   fetchHarnessDefaults,
-  fetchLocalEngineJob,
-  fetchLocalEngineStatus,
   fetchLocalMachines,
-  fetchLocalModelDownloads,
   fetchLocalPresets,
-  fetchLocalServers,
   fetchModelRouter,
   installHarnessBatteries,
   currentSessionRevision,
-  installLocalEngine,
   saveHarnessDefault,
   saveOmpWorkPreset,
   setModelRouterDefault,
-  startLocalServer,
-  stopLocalServer,
-  updateModelOrder,
 } from "./api.js";
 import { plainLaneKind } from "./view-settings.js";
 import { addAgentProfile, agentProfiles, piSignInTitle, preferRemoteSignIn } from "./agent-profiles.js";
 import { accountSetupPreview, addOpenRouterAccount, connectionAccounts, deepSeekModels, effortOptions, invalidKeyFile, openRouterKeyFile, refreshConnectionAccounts } from "./connection-accounts.js";
 import { guardSavedText } from "./secrets.js";
 
-function fitLabel(fit) {
-  switch (String(fit || "").toLowerCase()) {
-    case "comfortable":
-      return "Fits comfortably";
-    case "tight":
-      return "Tight fit";
-    case "listed":
-      return "Supported";
-    case "no":
-      return "Needs more memory";
-    case "try":
-      return "May run slowly";
-    default:
-      return "";
-  }
-}
-
-function fitChipKind(fit) {
-  switch (String(fit || "").toLowerCase()) {
-    case "comfortable":
-      return "ok";
-    case "tight":
-    case "try":
-      return "warn";
-    case "no":
-      return "danger";
-    default:
-      return "";
-  }
-}
-
-const BACKEND_ORDER = ["cuda", "vulkan", "metal", "cpu"];
-
-function formatBackends(backends) {
-  if (!Array.isArray(backends) || !backends.length) return "";
-  const map = { cuda: "CUDA", vulkan: "Vulkan", metal: "Metal", cpu: "CPU" };
-  return backends.map((b) => map[String(b).toLowerCase()] || b).join(", ");
-}
-
-function getContextWindow(entry) {
-  if (!entry || !entry.settings) return null;
-  const val = entry.settings.context ?? entry.settings.ctx;
-  return typeof val === "number" && Number.isFinite(val) && val > 0 ? val : null;
-}
-
-function hardwareCapabilities(hwReport, recReport) {
-  const hw = (hwReport && hwReport.hardware) || (recReport && recReport.hardware) || null;
-  const os = String((hw && hw.os) || "").toLowerCase();
-  const backend = String((hw && hw.backend) || "").toLowerCase();
-  const gpuVendor = String((hw && hw.gpu_vendor) || "").toLowerCase();
-  const gpus = Array.isArray(hw && hw.gpus) ? hw.gpus : [];
-  const hasNvidia =
-    gpuVendor === "nvidia" ||
-    backend === "cuda" ||
-    gpus.some((g) => String((g && g.vendor) || "").toLowerCase() === "nvidia");
-  const isMac = os === "darwin" || os === "macos" || backend === "metal";
-  return { hasInfo: Boolean(hw), isMac, hasNvidia, os };
-}
-
-function isBackendCompatible(backend, caps) {
-  if (!caps.hasInfo) return true;
-  const b = String(backend || "").toLowerCase();
-  if (b === "metal") return caps.isMac;
-  if (b === "cuda") return caps.hasNvidia;
-  return true;
-}
-
-function sortBackends(set) {
-  return Array.from(set).sort((a, b) => {
-    const ia = BACKEND_ORDER.indexOf(a);
-    const ib = BACKEND_ORDER.indexOf(b);
-    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-  });
-}
-
-function resolveFitForModel(group, recReport) {
-  const rec = recReport && recReport.recommendation;
-  if (!rec) return "";
-
-  const candidates = [];
-  if (rec.pick) candidates.push(rec.pick);
-  if (Array.isArray(rec.alternatives)) candidates.push(...rec.alternatives);
-
-  for (const item of candidates) {
-    const matchById = item && item.id && group.ids.has(item.id);
-    const matchByModel =
-      item &&
-      item.model &&
-      group.model &&
-      String(item.model).toLowerCase() === String(group.model).toLowerCase();
-    if ((matchById || matchByModel) && item.sizing && item.sizing.fit) {
-      return String(item.sizing.fit).toLowerCase();
-    }
-  }
-
-  const usable = rec.budget && typeof rec.budget.usable_gib === "number" ? rec.budget.usable_gib : null;
-  if (usable !== null && typeof group.min_memory_gib === "number" && group.min_memory_gib > 0) {
-    if (group.min_memory_gib > usable) return "no";
-    if (usable - group.min_memory_gib >= 2.0 || group.min_memory_gib <= usable * 0.85) {
-      return "comfortable";
-    }
-    return "tight";
-  }
-  return "";
-}
-
-function groupAndFilterModels(rawModels, hwReport, recReport) {
-  const caps = hardwareCapabilities(hwReport, recReport);
-  const rec = recReport && recReport.recommendation;
-  const recommendedId = rec && rec.pick && rec.pick.id ? rec.pick.id : "";
-  const recommendedModel = rec && rec.pick && rec.pick.model ? String(rec.pick.model).toLowerCase() : "";
-
-  const groups = new Map();
-
-  for (const m of rawModels) {
-    const rawBackends = Array.isArray(m.backends) ? m.backends.map((b) => String(b).toLowerCase()) : [];
-    const compatible = rawBackends.length
-      ? rawBackends.filter((b) => isBackendCompatible(b, caps))
-      : [];
-    if (rawBackends.length && !compatible.length) {
-      continue;
-    }
-
-    const modelKey = String(m.model || m.label || m.id || "").trim().toLowerCase();
-    const sizeKey = typeof m.total_bytes === "number" && m.total_bytes > 0 ? String(m.total_bytes) : "";
-    const key = modelKey + "::" + sizeKey;
-
-    let group = groups.get(key);
-    if (!group) {
-      group = {
-        id: m.id,
-        ids: new Set(),
-        model: m.model || "",
-        label: m.label || m.model || m.id || "Model",
-        why: m.why || "",
-        total_bytes: typeof m.total_bytes === "number" ? m.total_bytes : 0,
-        min_memory_gib: typeof m.min_memory_gib === "number" ? m.min_memory_gib : 0,
-        rank: typeof m.rank === "number" ? m.rank : 999,
-        context: getContextWindow(m),
-        backends: new Set(),
-        installed: false,
-        isPick: false,
-      };
-      groups.set(key, group);
-    }
-
-    if (m.id) group.ids.add(m.id);
-    for (const b of compatible) group.backends.add(b);
-    if (m.installed) group.installed = true;
-    if (typeof m.rank === "number" && m.rank < group.rank) group.rank = m.rank;
-    if (!group.why && m.why) group.why = m.why;
-    if (!group.context) group.context = getContextWindow(m);
-    if (
-      (recommendedId && m.id === recommendedId) ||
-      (recommendedModel && m.model && String(m.model).toLowerCase() === recommendedModel)
-    ) {
-      group.isPick = true;
-    }
-  }
-
-  const list = Array.from(groups.values()).map((g) => ({
-    ...g,
-    backends: sortBackends(g.backends),
-    fit: resolveFitForModel(g, recReport),
-  }));
-
-  list.sort((a, b) => {
-    if (a.installed !== b.installed) return a.installed ? -1 : 1;
-    if (a.isPick !== b.isPick) return a.isPick ? -1 : 1;
-    if (a.rank !== b.rank) return a.rank - b.rank;
-    return String(a.label).localeCompare(String(b.label));
-  });
-
-  return list;
-}
-
-// --- Live hub state & cleanup ---
-
-let activePollTimer = 0;
-let activeEngineJobId = "";
+let localView = null;
 let modelsChangedHandler = null;
 let modelsVisitToken = 0;
+const newFilters = () => ({ source: "", query: "", limit: 8 });
 let modelsHubState = {
+  filters: newFilters(),
   router: null,
   routerError: "",
   defaultsData: null,
   presetsData: null,
   machinesData: null,
   selectedMachine: "local",
-  engineStatus: null,
-  serversData: null,
-  downloads: {},
-  localFilter: "all",
   busyAction: "",
   actionNotice: "",
   actionError: "",
   batteriesResult: null,
   batteriesError: "",
-  lastEngineJob: null,
 };
 
 let activeProviderWizard = null;
 
 export function stopModels() {
+  stopModelLibrary();
+  modelsHubState.filters = newFilters();
   activeProviderWizard?.close();
   modelsVisitToken += 1;
-  if (activePollTimer) {
-    clearTimeout(activePollTimer);
-    activePollTimer = 0;
-  }
+  localView?.stop();
+  localView = null;
   if (modelsChangedHandler && typeof window !== "undefined") {
     window.removeEventListener("eva:models-changed", modelsChangedHandler);
   }
   modelsChangedHandler = null;
-  activeEngineJobId = "";
   modelsHubState.router = null;
   modelsHubState.defaultsData = null;
   modelsHubState.presetsData = null;
@@ -288,7 +97,7 @@ function changeOrderLink(onOpenModelOrder) {
       class: "link",
       href: "#/settings",
       id: "models-change-order",
-      text: "Change Eva’s fallback order",
+      text: "Fallback order",
       on: {
         click: (ev) => {
           if (!onOpenModelOrder) return;
@@ -367,7 +176,7 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
       sub: services.length ? "Groq, Mistral, Together or your server" : "Local server or HTTPS provider", kind: "api" },
     ...(grokPreset ? [{ id: "xai", title: "Grok API", sub: sample ? "Try an xAI example" : "Use an xAI API key", kind: "api" }] : []),
     { id: "vertex", title: "Google Vertex AI", sub: "Gemini setup guide", kind: "guide" },
-    { id: "local_gguf", title: "Local model", sub: "Choose a download for this computer", kind: "local" },
+    { id: "local_gguf", title: "Local model", sub: "Connect a server or download a model", kind: "local" },
   ];
   let wizardHandle = null;
   const chooserTitle = "Choose a provider";
@@ -872,14 +681,6 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
   if (returning) wizardHandle.goTo(1);
 }
 
-function shortModelDisplay(raw) {
-  const text = String(raw || "").trim();
-  if (!text) return "";
-  const noAt = text.split("@")[0];
-  const parts = noAt.split("/");
-  return parts[parts.length - 1] || noAt;
-}
-
 function formatEffortLabel(level) {
   const key = String(level || "").trim().toLowerCase();
   if (!key || key === "auto") return "";
@@ -887,411 +688,116 @@ function formatEffortLabel(level) {
   return key.charAt(0).toUpperCase() + key.slice(1);
 }
 
-function categoryChip(category, label = "", provider = "") {
-  const cat = String(category || "").trim().toLowerCase();
-  const prov = String(provider || "").toLowerCase();
-  if (cat === "subscription") return chip(label || "Subscription", "ok");
-  if (cat === "federated_api") {
-    return chip(label || (prov.includes("openrouter") ? "OpenRouter" : "Federated"), "accent");
-  }
-  if (cat === "cloud") {
-    return chip(label || (prov.includes("vertex") ? "Vertex AI" : "Cloud"), "ok");
-  }
-  if (cat === "local") return chip(label || "Local");
-  if (cat === "default") return chip(label || "Default", "accent");
-  return label ? chip(label) : null;
-}
-
-function inferRouteCategory(r) {
-  if (!r) return { category: "", label: "" };
-  if (r.category) {
-    const prov = String(r.provider || "").toLowerCase();
-    const fallbackLabel = r.category === "subscription" ? "Subscription"
-      : r.category === "federated_api" ? (prov.includes("openrouter") ? "OpenRouter" : "Federated")
-      : r.category === "cloud" ? (prov.includes("vertex") ? "Vertex AI" : "Cloud")
-      : r.category === "local" ? "Local" : "";
-    return { category: r.category, label: r.category_label || fallbackLabel };
-  }
-  const prov = String(r.provider || "").toLowerCase();
-  const lbl = String(r.label || "").toLowerCase();
-  if (r.kind === "vendor_profile") return { category: "subscription", label: "Subscription" };
-  if (prov.includes("vertex") || lbl.includes("vertex")) return { category: "cloud", label: "Vertex AI" };
-  if (prov.includes("openrouter") || lbl.includes("openrouter")) return { category: "federated_api", label: "OpenRouter" };
-  if (r.keyless || prov === "local" || lbl.includes("local")) return { category: "local", label: "Local" };
-  if (r.kind === "shared_provider" || r.kind === "api_connection") return { category: "cloud", label: "API" };
-  return { category: "local", label: "Local" };
-}
-
 function deriveActiveSummary(lanesData) {
-  const router = modelsHubState.router;
-  if (router?.active_summary && (router.active_summary.chat || router.active_summary.work)) {
-    return router.active_summary;
-  }
-  const routes = Array.isArray(router?.routes) ? router.routes : [];
-  const activeDef = router?.active_default || routes.find((r) => r && (r.active || r.is_default)) || null;
-  const presets = modelsHubState.presetsData;
-  const lanes = Array.isArray(lanesData?.lanes)
-    ? lanesData.lanes
-    : Array.isArray(router?.lanes)
-      ? router.lanes
-      : [];
-  const firstReadyLane = lanes.find((l) => l && l.enabled !== false && l.reachable === true) || null;
-  if (!activeDef && !firstReadyLane && !presets) return null;
-
-  const defCat = inferRouteCategory(activeDef || firstReadyLane);
-  const chatModel = activeDef?.raw_model || activeDef?.model_display || activeDef?.model || firstReadyLane?.model || firstReadyLane?.label || "";
-  const chatEngine = activeDef?.agent || (activeDef?.kind === "vendor_profile" ? activeDef.agent : "eva");
-  const engineNames = { eva: "Eva Native", harness: "Eva Native", omp: "OMP", codex: "Codex", claude: "Claude Code", pi: "Pi", freehand: "FreeHand" };
-  const chat = {
-    engine: chatEngine || "eva",
-    engine_label: engineNames[chatEngine] || "Eva Native",
-    category: defCat.category,
-    category_label: defCat.label,
-    provider: activeDef?.provider || firstReadyLane?.kind || "",
-    provider_label: activeDef?.provider || (firstReadyLane ? plainLaneKind(firstReadyLane.kind) : ""),
-    model: chatModel,
-    model_label: activeDef?.label || shortModelDisplay(chatModel) || "Not configured",
-    thinking_level: activeDef?.reasoning_effort && activeDef.reasoning_effort !== "auto" ? activeDef.reasoning_effort : "",
-    ready: Boolean(activeDef ? activeDef.ready !== false : firstReadyLane),
+  const { router, presetsData } = modelsHubState;
+  const summary = router?.active_summary || presetsData?.active_summary;
+  if (summary) return summary;
+  // Older hosts do not report an effective Work model. Never imply that the
+  // Chat choice or the first available provider is a saved project choice.
+  const route = router?.active_default || router?.routes?.find(r => r.active || r.is_default);
+  const lane = lanesData?.lanes?.find(l => l.enabled !== false && l.reachable);
+  const active = route || lane;
+  const preset = presetsData?.omp_work_preset;
+  return {
+    chat: active && {
+      engine_label: active.agent || "Eva Native",
+      provider_label: active.provider || (active.kind && !route ? plainLaneKind(active.kind) : ""),
+      model: active.raw_model || active.model,
+      model_label: active.label,
+      thinking_level: active.reasoning_effort,
+      ready: active.ready ?? active.reachable,
+    },
+    work: preset ? { harness_label: "OMP", preset } : { model_label: "Check agent defaults" },
   };
-
-  const ompPreset = presets?.omp_work_preset || "";
-  const workHarness = presets?.preferred_harness || (activeDef?.kind === "vendor_profile" ? activeDef.agent : "omp");
-  const workPresetObj = Array.isArray(presets?.presets)
-    ? presets.presets.find((p) => p.harness === workHarness && p.name === (ompPreset || "default")) ||
-      presets.presets.find((p) => p.harness === workHarness && p.active)
-    : null;
-  const workModel = activeDef?.kind === "shared_provider"
-    ? (activeDef.raw_model || activeDef.model || "")
-    : (ompPreset && ompPreset.includes("/") ? ompPreset : workPresetObj?.model || chatModel);
-  const workCat = activeDef?.kind === "shared_provider"
-    ? defCat
-    : workModel.startsWith("google-vertex/")
-      ? { category: "cloud", label: "Vertex AI" }
-      : workHarness === "omp" || workHarness === "claude" || workHarness === "codex"
-        ? { category: "subscription", label: "Subscription" }
-        : defCat;
-  const work = {
-    harness: workHarness,
-    harness_label: engineNames[workHarness] || workHarness,
-    category: workCat.category,
-    category_label: workCat.label,
-    provider: workPresetObj?.provider || activeDef?.provider || "",
-    provider_label: workPresetObj?.provider ? formatOmpProviderLabel(workPresetObj.provider) : (activeDef?.provider || ""),
-    model: workModel,
-    model_label: activeDef?.kind === "shared_provider"
-      ? activeDef.label
-      : shortModelDisplay(workModel) || workPresetObj?.label || "Default",
-    thinking_level: workPresetObj?.thinking_level || (activeDef?.reasoning_effort && activeDef.reasoning_effort !== "auto" ? activeDef.reasoning_effort : ""),
-    preset: ompPreset || workPresetObj?.name || "default",
-    ready: Boolean(activeDef?.ready !== false || workPresetObj?.ready !== false || firstReadyLane),
-  };
-
-  const fallback_order = lanes
-    .filter((l) => l && l.id)
-    .map((l, idx) => {
-      const cat = inferRouteCategory({ provider: l.kind, label: l.label });
-      return {
-        id: l.id,
-        label: l.label || l.id,
-        category: cat.category,
-        provider: plainLaneKind(l.kind),
-        model: l.model || "",
-        on: l.enabled !== false,
-        ready: l.enabled !== false && l.reachable === true,
-        is_first: idx === 0,
-      };
-    });
-
-  return { chat, work, fallback_order };
 }
 
-function buildActiveSummaryBanner(lanesData, { canChangeOrder = false, onOpenModelOrder = null, onRefresh = null } = {}) {
-  const summary = deriveActiveSummary(lanesData);
-  if (!summary) return null;
-  const router = modelsHubState.router;
-  const routes = Array.isArray(router?.routes) ? router.routes : [];
-  const switchable = routes.filter((r) =>
-    r && r.ready !== false && r.enabled !== false && r.can_set_default !== false &&
-    ["shared_provider", "lane", "vendor_profile"].includes(r.kind) &&
+function defaultPicker(router, onRefresh) {
+  const routes = (router?.routes || []).filter(r => r && r.ready !== false && r.enabled !== false &&
+    r.can_set_default !== false && ["shared_provider", "api_connection", "lane", "vendor_profile"].includes(r.kind) &&
     !(r.kind === "lane" && r.connection_id));
-
-  let quickSwitcher = null;
-  if (switchable.length > 1) {
-    const activeDef = router?.active_default;
-    const activeKey = activeDef ? activeDef.kind + ":" + activeDef.id : "";
-    const opts = switchable.map((r) => {
-      const cat = inferRouteCategory(r);
-      const isCur = activeDef ? activeDef.kind === r.kind && activeDef.id === r.id : Boolean(r.active || r.is_default);
-      return {
-        value: r.kind + ":" + r.id,
-        label: r.label || r.id,
-        shortLabel: r.label || r.id,
-        subtitle: [r.provider, r.raw_model || r.model_display || r.model].filter(Boolean).join(" · "),
-        group: isCur ? "Current default" : (cat.label || "Available"),
-        badge: isCur ? "Default" : cat.label,
-        badgeKind: isCur ? "accent" : (cat.category === "local" ? "" : "ok"),
-      };
-    });
-    quickSwitcher = customSelect({
-      id: "models-quick-default-select",
-      ariaLabel: "Quick switch default route",
-      compact: true,
-      align: "right",
-      searchable: true,
-      searchThreshold: 6,
-      wideMenu: true,
-      disabled: Boolean(modelsHubState.busyAction),
-      value: opts.some((o) => o.value === activeKey) ? activeKey : opts[0].value,
-      options: opts,
-      onChange: (nextKey) => {
-        const picked = switchable.find((r) => r.kind + ":" + r.id === nextKey);
-        if (!picked) return;
-        const apply = async () => {
-          modelsHubState.busyAction = "default:" + picked.id;
-          modelsHubState.actionError = "";
-          if (onRefresh) onRefresh(false);
-          try {
-            await setModelRouterDefault({ kind: picked.kind, id: picked.id });
-            await refreshConnectionAccounts();
-            modelsHubState.actionNotice = "Default updated to " + (picked.label || picked.id) + ".";
-          } catch (err) {
-            modelsHubState.actionError = (err && err.message) || "Could not update default.";
-          } finally {
-            modelsHubState.busyAction = "";
-            if (onRefresh) onRefresh(true);
+  if (!routes.length) return null;
+  const active = router.active_default;
+  const key = r => r.kind + ":" + r.id;
+  const picker = customSelect({
+    id: "models-quick-default-select", ariaLabel: "Change default for new sessions",
+    compact: true, align: "right", searchable: true, searchThreshold: 6, wideMenu: true,
+    disabled: Boolean(modelsHubState.busyAction), value: "",
+    options: [{ value: "", label: "Change default", disabled: true }, ...routes.map(r => ({
+      value: key(r), label: r.label || r.id,
+      subtitle: [r.provider, r.raw_model || r.model_display || r.model].filter(Boolean).join(" · "),
+      group: r.kind === "vendor_profile" ? "Agent sign-ins" : r.kind === "lane" ? "Eva Native" : "Accounts",
+      badge: (active ? key(active) === key(r) : r.active || r.is_default) ? "Current" : "",
+    }))],
+    onChange: value => {
+      picker.setValue("");
+      const route = routes.find(r => key(r) === value);
+      if (!route || (active && key(active) === value)) return;
+      const apply = async () => {
+        modelsHubState.busyAction = "default:" + route.id;
+        modelsHubState.actionError = "";
+        onRefresh(false);
+        try {
+          const change = { kind: route.kind, id: route.id };
+          if (route.kind === "shared_provider" || route.kind === "api_connection") {
+            change.expected_preferred = active?.kind === "vendor_profile" ? active.id : "";
           }
-        };
-        if (picked.kind === "lane" && picked.provider === "Google Vertex") {
-          confirmVertexDefault(picked, apply);
-        } else {
-          apply();
+          await setModelRouterDefault(change);
+          await refreshConnectionAccounts();
+          modelsHubState.actionNotice = "Default updated to " + (route.label || route.id) + ".";
+        } catch (err) {
+          modelsHubState.actionError = err?.message || "Could not update default.";
+        } finally {
+          modelsHubState.busyAction = "";
+          onRefresh(true);
         }
-      },
-    });
-    quickSwitcher.classList.add("models-quick-default");
-  }
-
-  const slotCard = (title, slot, kind) => {
-    if (!slot) return null;
-    const engineLabel = kind === "chat" ? slot.engine_label || slot.engine : slot.harness_label || slot.harness;
-    const modelLabel = slot.model_label || shortModelDisplay(slot.model) || slot.preset || "Not set";
-    const effortText = formatEffortLabel(slot.thinking_level);
-    const metaParts = [
-      slot.provider_label && slot.provider_label !== modelLabel ? slot.provider_label : "",
-      slot.model && slot.model !== modelLabel && shortModelDisplay(slot.model) !== modelLabel ? slot.model : "",
-    ].filter(Boolean);
-    return el(
-      "div",
-      { class: "models-active-card", attrs: { "data-active-slot": kind } },
-      el(
-        "div",
-        { class: "models-active-card-head" },
-        el("span", { class: "models-active-slot-label" }, mark(slot.ready ? "ok" : "warn"), el("span", { text: title })),
-        el(
-          "span",
-          { class: "models-active-badges" },
-          categoryChip(slot.category, slot.category_label, slot.provider),
-          effortText ? chip(effortText, "accent") : null,
-        ),
-      ),
-      el(
-        "div",
-        { class: "models-active-card-main" },
-        engineLabel ? el("span", { class: "models-active-engine", text: engineLabel }) : null,
-        el("strong", { class: "models-active-model", text: modelLabel }),
-      ),
-      metaParts.length ? el("span", { class: "models-active-meta", text: metaParts.join(" · ") }) : null,
-    );
-  };
-
-  const fallbackList = Array.isArray(summary.fallback_order) ? summary.fallback_order.filter((f) => f && f.id) : [];
-  let fallbackStrip = null;
-  if (fallbackList.length > 0) {
-    const pills = fallbackList.slice(0, 5).map((item, idx) => {
-      const canPromote = canChangeOrder && idx > 0 && item.on !== false && !modelsHubState.busyAction;
-      return el(
-        "span",
-        { class: "models-fallback-pill" + (idx === 0 ? " is-first" : "") + (item.on === false ? " is-off" : "") },
-        el("span", { class: "models-fallback-rank", text: "#" + String(idx + 1) }),
-        mark(item.on === false ? "idle" : item.ready ? "ok" : "warn"),
-        el("span", { class: "models-fallback-name", text: item.label || item.id }),
-        canPromote
-          ? el("button", {
-              type: "button",
-              class: "models-fallback-promote",
-              text: "Make #1",
-              attrs: { "aria-label": "Make " + (item.label || item.id) + " first in fallback order" },
-              on: {
-                click: async () => {
-                  modelsHubState.busyAction = "order:" + item.id;
-                  modelsHubState.actionError = "";
-                  if (onRefresh) onRefresh(false);
-                  try {
-                    await updateModelOrder({ first: item.id });
-                    modelsHubState.actionNotice = (item.label || item.id) + " is now #1 in fallback order.";
-                  } catch (err) {
-                    modelsHubState.actionError = (err && err.message) || "Could not update fallback order.";
-                  } finally {
-                    modelsHubState.busyAction = "";
-                    if (onRefresh) onRefresh(true);
-                  }
-                },
-              },
-            })
-          : null,
-      );
-    });
-    fallbackStrip = el(
-      "div",
-      { class: "models-fallback-strip" },
-      el("span", { class: "models-fallback-label", text: "Fallback order" }),
-      el("div", { class: "models-fallback-pills" }, pills),
-      canChangeOrder && onOpenModelOrder
-        ? el("button", {
-            type: "button",
-            class: "btn sm quiet models-fallback-edit",
-            text: "Reorder",
-            on: { click: () => onOpenModelOrder() },
-          })
-        : null,
-    );
-  }
-
-  return el(
-    "section",
-    { class: "models-active-summary", id: "models-active-summary", attrs: { "aria-label": "Active models right now" } },
-    el(
-      "div",
-      { class: "models-active-head" },
-      el("h2", { class: "models-active-heading", text: "Active right now" }),
-      quickSwitcher ? el("div", { class: "models-active-actions" }, quickSwitcher) : null,
-    ),
-    el("div", { class: "models-active-grid" }, slotCard("Active Chat", summary.chat, "chat"), slotCard("Active Work", summary.work, "work")),
-    fallbackStrip,
-  );
+      };
+      if (route.kind === "lane" && route.provider === "Google Vertex") return confirmVertexDefault(route, apply);
+      const scope = route.kind === "lane" ? "Eva Native will try this model first. This clears the shared default, agent defaults using that account and the preferred sign-in."
+        : route.kind === "vendor_profile" ? "New chats will use this sign-in. Compatible projects without a saved choice can also use it."
+        : "This replaces the preferred sign-in and shared default for compatible agents. API usage may cost money.";
+      const handle = stepWizardDialog({
+        id: "models-change-default", title: "Use " + (route.label || route.id) + " by default?",
+        onClose: () => { if (activeProviderWizard === handle) activeProviderWizard = null; },
+        steps: [{ title: "Review change", nextLabel: "Change default",
+          render: () => el("div", { class: "wizard-step-body" }, el("p", { text: scope }),
+            el("p", { text: "Existing chats and saved project choices stay in place." })),
+          onNext: ({ close }) => { close(); apply(); return false; } }],
+      });
+      activeProviderWizard = handle;
+    },
+  });
+  picker.classList.add("models-quick-default");
+  return picker;
 }
 
-function buildDetectedSubscriptionsPanel() {
-  const catalog = Array.isArray(modelsHubState.router?.catalog) ? modelsHubState.router.catalog : [];
-  const ompEntries = catalog.filter((c) => c && c.kind === "omp_model");
-  const cliEntries = catalog.filter((c) => c && c.kind === "detected_cli");
-  if (!ompEntries.length && !cliEntries.length) return null;
-
-  const p = panel("Subscriptions & providers on this PC", { id: "models-detected-subscriptions" });
-  p.body.append(
-    el("p", {
-      class: "model-account-intro",
-      text: "Detected subscriptions and local CLIs ready for Chat and Work.",
-    }),
-  );
-
-  const rows = el("div", { class: "rows" });
-  const grouped = new Map();
-  for (const item of ompEntries) {
-    const key = String(item.provider || "omp").toLowerCase();
-    if (!grouped.has(key)) {
-      grouped.set(key, {
-        provider: item.provider || "omp",
-        title: item.group_label || (formatOmpProviderLabel(item.provider) + " · OMP"),
-        category: item.category || "subscription",
-        category_label: item.category_label || "",
-        items: [],
-      });
+function sessionDefaults(lanesData, onRefresh, onAdd) {
+  const summary = deriveActiveSummary(lanesData);
+  const picker = defaultPicker(modelsHubState.router, onRefresh);
+  const slot = (kind, title, item) => {
+    if (kind === "chat" && item?.category === "local" && !item.model && !item.preset && !item.account_id &&
+        modelsHubState.presetsData?.model_connections?.some(row => row.ready)) {
+      return el("div", { class: "models-slot", attrs: { "data-active-slot": kind } },
+        el("div", { class: "models-slot-label" }, icon(kind), title),
+        el("strong", { text: "Choose in Chat" }), el("span", { class: "models-slot-detail", text: "No default selected" }));
     }
-    grouped.get(key).items.push(item);
-  }
-
-  for (const grp of grouped.values()) {
-    const isDef = grp.items.some((i) => i.is_default || i.is_chat_default || i.is_work_default);
-    const readyCount = grp.items.filter((i) => i.ready !== false).length;
-    const sampleModels = grp.items.slice(0, 3).map((i) => shortModelDisplay(i.model_label || i.model || i.selector)).filter(Boolean);
-    const hasReasoning = grp.items.some((i) => i.reasoning || (Array.isArray(i.thinking_levels) && i.thinking_levels.length > 0));
-    const firstItem = grp.items.find((i) => i.is_default) || grp.items[0];
-    const meta = [
-      grp.items.length + (grp.items.length === 1 ? " model" : " models"),
-      sampleModels.length ? sampleModels.join(", ") + (grp.items.length > 3 ? "…" : "") : "",
-      hasReasoning ? "Thinking effort supported" : "",
-    ].filter(Boolean);
-
-    const actions = el(
-      "div",
-      { class: "model-account-actions" },
-      firstItem?.selector
-        ? el("button", {
-            type: "button",
-            class: "btn sm",
-            text: "Use in Chat",
-            on: {
-              click: () => {
-                try {
-                  localStorage.setItem("eva.chat.ompModel", firstItem.selector);
-                } catch (_err) {
-                  // Ignore storage errors in restricted environments.
-                }
-                window.location.hash = "#/chat";
-              },
-            },
-          })
-        : null,
-      el("a", { class: "btn sm quiet", href: "#/models?tab=agents", text: "Work default" }),
-    );
-
-    rows.append(
-      el(
-        "div",
-        { class: "row models-catalog-row" + (isDef ? " is-default" : "") },
-        mark(readyCount > 0 ? "ok" : "idle"),
-        el(
-          "div",
-          { class: "row-main" },
-          el(
-            "div",
-            { class: "model-account-name" },
-            el("span", { class: "row-title", text: grp.title }),
-            isDef ? chip("Default", "accent") : null,
-            categoryChip(grp.category, grp.category_label, grp.provider),
-            readyCount > 0 ? chip("Ready", "ok") : null,
-          ),
-          el("span", { class: "row-meta", text: meta.join(" · ") }),
-        ),
-        actions,
-      ),
-    );
-  }
-
-  for (const cli of cliEntries) {
-    const isDef = Boolean(cli.is_default || cli.is_chat_default || cli.is_work_default);
-    rows.append(
-      el(
-        "div",
-        { class: "row models-catalog-row" + (isDef ? " is-default" : "") },
-        mark(cli.ready ? "ok" : "idle"),
-        el(
-          "div",
-          { class: "row-main" },
-          el(
-            "div",
-            { class: "model-account-name" },
-            el("span", { class: "row-title", text: cli.provider_label || cli.model_label || cli.engine || "CLI" }),
-            isDef ? chip("Default", "accent") : null,
-            categoryChip(cli.category || "subscription", cli.category_label || "Subscription", cli.provider),
-            cli.ready ? chip("Ready", "ok") : chip("Detected"),
-          ),
-          el("span", { class: "row-meta", text: cli.detail || "Installed CLI on this computer" }),
-        ),
-        el(
-          "div",
-          { class: "model-account-actions" },
-          el("a", { class: "btn sm quiet", href: "#/chat", text: "Open Chat" }),
-        ),
-      ),
-    );
-  }
-
-  p.countNode.textContent = String(grouped.size + cliEntries.length);
-  p.body.append(rows);
-  return p.el;
+    const named = item?.preset && item.preset !== "default" && !item.preset.includes("/") &&
+      item.harness === "omp" && !item.account_id;
+    const model = named ? item.preset : item?.model_label || item?.model || item?.preset;
+    const engine = item?.engine_label || item?.harness_label;
+    const labels = [engine, named ? item.model : item?.provider_label, formatEffortLabel(item?.thinking_level)];
+    const detail = [...new Set(labels.filter(v => v && v !== model))];
+    if (item?.ready === false && model) detail.push("Check connection");
+    return el("div", { class: "models-slot", attrs: { "data-active-slot": kind } },
+      el("div", { class: "models-slot-label" }, icon(kind), title),
+      el("strong", { text: model || "No model selected", title: item?.model || model || "" }),
+      detail.length ? el("span", { class: "models-slot-detail" }, item?.ready === false ? mark("warn") : null, detail.join(" · ")) : null);
+  };
+  return el("section", { id: "models-active-summary", attrs: { "aria-label": "Defaults for new sessions" } },
+    el("div", { class: "models-active-grid" },
+      slot("chat", "New chats", summary?.chat), slot("work", "New projects", summary?.work)),
+    el("div", { class: "models-default-controls" }, picker ||
+      el("button", { class: "btn sm", type: "button", text: "Add account", on: { click: onAdd } }),
+      el("a", { class: "btn quiet sm", href: "#/models?tab=agents", text: "Agent defaults" })));
 }
 
 function buildDefaultRouterPanel(lanesData, lanesUnavailable, onRefresh) {
@@ -1316,7 +822,7 @@ function buildDefaultRouterPanel(lanesData, lanesUnavailable, onRefresh) {
         : Boolean(r.active || r.preferred);
       const off = r.enabled === false;
       const signedIn = r.ready || r.reachable;
-      const statusChip = off ? chip("Off") : signedIn ? chip(vertex ? "ADC available" : "Ready", "ok") : chip("Needs check", "warn");
+      const statusChip = off ? chip("Off") : signedIn ? (vertex ? chip("ADC available", "ok") : null) : chip("Needs check", "warn");
       const first = vertex && r.is_first && (!router.active_default || router.active_default.kind === "lane");
       const applyDefault = async () => {
         modelsHubState.busyAction = "default:" + r.id;
@@ -1349,7 +855,6 @@ function buildDefaultRouterPanel(lanesData, lanesUnavailable, onRefresh) {
       const detail = vertex ? off ? "Disabled." : signedIn
         ? "Google sign-in available. Model access has not been tested."
         : "Check Google Cloud sign-in and project settings on the Eva host." : r.detail;
-      const routeCat = inferRouteCategory(r);
       list.append(
         el(
           "div",
@@ -1362,11 +867,10 @@ function buildDefaultRouterPanel(lanesData, lanesUnavailable, onRefresh) {
               "div",
               { class: "rec-pick-head" },
               el("span", { class: "row-title", text: r.label || r.id }),
-              categoryChip(routeCat.category, routeCat.label, r.provider),
             ),
             el("span", {
               class: "row-meta",
-              text: [shownModel && shownModel !== r.label ? "Model: " + shownModel : "", r.agent ? "Agent: " + r.agent : "", detail || ""]
+              text: [shownModel && shownModel !== r.label ? shownModel : "", r.agent || "", detail || ""]
                 .filter(Boolean)
                 .join(" · "),
             }),
@@ -1452,79 +956,6 @@ function buildCompactLocalSummaryCard(recReport) {
     el("strong", {}, name || "", el("span", { attrs: { "aria-hidden": "true" }, text: " →" })));
 }
 
-function buildRecommendationPanel(recReport, { onDownloadAndServe } = {}) {
-  const p = panel("Suggested for this computer");
-  p.el.dataset.level = "chat";
-  const rec = recReport && recReport.recommendation;
-  if (!rec) {
-    p.body.append(empty("No recommendation available yet"));
-    return p.el;
-  }
-
-  const pick = rec.pick;
-  const wrap = el("div", { class: "rec-card" });
-
-  if (pick) {
-    const fit = pick.sizing && pick.sizing.fit ? fitLabel(pick.sizing.fit) : "";
-    wrap.append(
-      el(
-        "div",
-        { class: "rec-pick-head" },
-        el("span", { class: "rec-pick-name", text: pick.label || pick.model || pick.id }),
-        fit ? chip(fit, fitChipKind(pick.sizing.fit)) : null,
-      ),
-    );
-  } else {
-    wrap.append(el("p", { class: "rec-pick-name", text: "No local model fits automatically" }));
-  }
-
-  if (rec.reason) {
-    wrap.append(el("p", { class: "rec-reason", text: rec.reason }));
-  }
-
-  const budget = rec.budget;
-  const pairs = [];
-  if (pick && pick.sizing && typeof pick.sizing.need_gib === "number") {
-    pairs.push(["Estimated memory", pick.sizing.need_gib.toFixed(1) + " GiB"]);
-  }
-  if (budget && typeof budget.usable_gib === "number") {
-    const total = typeof budget.total_gib === "number" ? " of " + budget.total_gib.toFixed(1) + " GiB" : "";
-    pairs.push(["Usable memory", budget.usable_gib.toFixed(1) + " GiB" + total]);
-  }
-  const pickCtx = getContextWindow(pick);
-  if (pickCtx) {
-    pairs.push(["Context window", pickCtx.toLocaleString() + " tokens"]);
-  }
-  if (pairs.length) {
-    wrap.append(kv(pairs));
-  }
-
-  if (Array.isArray(rec.warnings) && rec.warnings.length) {
-    for (const w of rec.warnings) {
-      wrap.append(notice("warn", w));
-    }
-  }
-
-  if (pick && pick.id && onDownloadAndServe) {
-    wrap.append(
-      el(
-        "div",
-        { class: "actions" },
-        el("button", {
-          type: "button",
-          class: "btn sm primary",
-          disabled: Boolean(modelsHubState.busyAction),
-          text: "Download & start server",
-          on: { click: () => onDownloadAndServe(pick.id) },
-        }),
-      ),
-    );
-  }
-
-  p.body.append(wrap);
-  return p.el;
-}
-
 const OMP_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
 function formatOmpProviderLabel(raw) {
@@ -1582,20 +1013,12 @@ function ompWorkPreference(current, presets, ompModels, onRefresh) {
   }
   for (const m of liveModels) {
     if (options.some(o => o.value === m.selector)) continue;
-    const thinking = Array.isArray(m.thinking) ? m.thinking : [];
-    const provKey = String(m.provider || "").toLowerCase();
-    const badge = provKey === "google-vertex" ? "Vertex AI"
-      : provKey === "openrouter" ? "OpenRouter"
-      : ["local", "ollama", "lm-studio", "llama.cpp"].includes(provKey) ? "Local" : "Subscription";
-    const badgeKind = badge === "OpenRouter" ? "accent" : badge === "Local" ? "" : "ok";
     options.push({
       value: m.selector,
       label: m.model,
       shortLabel: shortModelDisplay(m.model),
-      subtitle: thinking.length ? "Thinking: " + thinking.map(formatEffortLabel).join(", ") : formatOmpProviderLabel(m.provider),
-      group: formatOmpProviderLabel(m.provider) + (badge === "Local" || badge === "OpenRouter" ? "" : " · " + badge),
-      badge,
-      badgeKind,
+      subtitle: m.selector,
+      group: formatOmpProviderLabel(m.provider),
     });
   }
   if (parsedCurrent.base && !options.some(o => o.value === parsedCurrent.base)) {
@@ -1644,7 +1067,7 @@ function ompWorkPreference(current, presets, ompModels, onRefresh) {
     cancel.hidden = nextVal === current;
   };
   const picker = customSelect({
-    id: "agent-default-omp-work", ariaLabel: "OMP model or preset for new Work projects", compact: true, searchable: true, searchThreshold: 6, wideMenu: true,
+    id: "agent-default-omp-work", filterGroups: true, ariaLabel: "OMP model or preset for new Work projects", compact: true, searchable: true, searchThreshold: 6, wideMenu: true,
     value: selectedBase, options,
     onChange: value => {
       selectedBase = value;
@@ -1960,296 +1383,6 @@ function buildAgentsDefaultsTab(onRefresh) {
   return frag;
 }
 
-function buildLocalTab({ hardware, recommendation, models, onRefresh }) {
-  const frag = document.createDocumentFragment();
-  const eng = modelsHubState.engineStatus;
-  const serverRunning = Boolean(eng?.server?.running);
-  const engineReady = Boolean(eng?.info?.engine_ready || eng?.binary_found);
-  const job = modelsHubState.lastEngineJob;
-
-  const enginePanel = panel("Local inference engine & servers", {
-    actions: [
-      el("button", {
-        type: "button",
-        class: "btn sm primary",
-        id: "local-engine-install-btn",
-        disabled: modelsHubState.busyAction === "engine-install",
-        text: engineReady ? "Update engine" : "Install engine",
-        on: {
-          click: async () => {
-            modelsHubState.busyAction = "engine-install";
-            modelsHubState.actionError = "";
-            onRefresh(false);
-            try {
-              const res = await installLocalEngine({});
-              activeEngineJobId = res?.job_id || res?.job?.job_id || "";
-              modelsHubState.lastEngineJob = res?.job || res;
-              modelsHubState.actionNotice = "Installing local inference engine…";
-            } catch (err) {
-              modelsHubState.actionError = (err && err.message) || "Could not start engine install.";
-            } finally {
-              modelsHubState.busyAction = "";
-              onRefresh(true);
-            }
-          },
-        },
-      }),
-      serverRunning
-        ? el("button", {
-            type: "button",
-            class: "btn sm",
-            id: "local-server-stop-btn",
-            disabled: modelsHubState.busyAction === "server-stop",
-            text: "Stop server",
-            on: {
-              click: async () => {
-                modelsHubState.busyAction = "server-stop";
-                onRefresh(false);
-                try {
-                  await stopLocalServer();
-                  modelsHubState.engineStatus = await fetchLocalEngineStatus();
-                  modelsHubState.actionNotice = "Stopped local model server.";
-                } catch (err) {
-                  modelsHubState.actionError = (err && err.message) || "Could not stop server.";
-                } finally {
-                  modelsHubState.busyAction = "";
-                  onRefresh(false);
-                }
-              },
-            },
-          })
-        : null,
-    ].filter(Boolean),
-  });
-
-  const hw = hardware?.hardware || recommendation?.hardware || {};
-  const pairs = [];
-  if (eng?.info?.backend || hw.backend) pairs.push(["Compute backend", String(eng?.info?.backend || hw.backend).toUpperCase()]);
-  if (hw.ram_gib) pairs.push(["System RAM", Number(hw.ram_gib).toFixed(1) + " GiB"]);
-  pairs.push(["Engine binary", engineReady ? "Installed" : "Not installed"]);
-  pairs.push(["Server state", serverRunning ? "Running" : "Stopped"]);
-  if (pairs.length) enginePanel.body.append(kv(pairs));
-
-  if (job && job.status && job.status !== "done") {
-    enginePanel.body.append(
-      notice("info", `Engine setup: ${job.status}${job.percent != null ? ` (${job.percent}%)` : ""}`),
-    );
-  }
-
-  const endpoints = Array.isArray(modelsHubState.serversData?.endpoints)
-    ? modelsHubState.serversData.endpoints
-    : [];
-  if (endpoints.length) {
-    const epList = el("div", { class: "rows" });
-    for (const ep of endpoints) {
-      epList.append(
-        el(
-          "div",
-          { class: "row" },
-          mark(ep.reachable ? "ok" : "idle"),
-          el(
-            "div",
-            { class: "row-main" },
-            el("span", { class: "row-title", text: ep.label || ep.url || ep.kind || "Server" }),
-            el("span", { class: "row-meta", text: [ep.kind, ep.url].filter(Boolean).join(" · ") }),
-          ),
-          el("div", { class: "row-end" }, chip(ep.reachable ? "Reachable" : "Offline", ep.reachable ? "ok" : "")),
-        ),
-      );
-    }
-    enginePanel.body.append(el("h3", { class: "models-subhead", text: "Detected local & network servers" }), epList);
-  }
-  frag.append(enginePanel.el);
-
-  if (recommendation) {
-    frag.append(
-      buildRecommendationPanel(recommendation, {
-        onDownloadAndServe: async (modelId) => {
-          modelsHubState.busyAction = "dl:" + modelId;
-          try {
-            await downloadLocalModel(modelId);
-            await startLocalServer({ model_id: modelId }).catch(() => null);
-            modelsHubState.actionNotice = "Download / server start requested for " + modelId + ".";
-          } catch (err) {
-            modelsHubState.actionError = (err && err.message) || "Could not start download.";
-          } finally {
-            modelsHubState.busyAction = "";
-            onRefresh(true);
-          }
-        },
-      }),
-    );
-  }
-
-  // Filterable Local Model Library
-  const rawModels = Array.isArray(models?.models) ? models.models : [];
-  const allGrouped = groupAndFilterModels(rawModels, hardware, recommendation);
-  const filtered = allGrouped.filter((m) => {
-    if (modelsHubState.localFilter === "installed") return m.installed;
-    if (modelsHubState.localFilter === "fit") return m.fit === "comfortable" || m.fit === "tight";
-    return true;
-  });
-
-  const libPanel = panel("Local model library", { count: filtered.length });
-  const filterBar = el(
-    "div",
-    { class: "models-filter-bar" },
-    ["all", "installed", "fit"].map((f) => {
-      const labels = { all: "All", installed: "On disk", fit: "Fits computer" };
-      return el("button", {
-        type: "button",
-        class: "focus-filter",
-        text: labels[f],
-        attrs: { "aria-pressed": modelsHubState.localFilter === f ? "true" : "false" },
-        on: {
-          click: () => {
-            modelsHubState.localFilter = f;
-            onRefresh(false);
-          },
-        },
-      });
-    }),
-  );
-  libPanel.body.append(filterBar);
-
-  if (!filtered.length) {
-    libPanel.body.append(empty("No matching models found for this filter"));
-  } else {
-    const list = el("div", { class: "rows" });
-    const dlJobs = modelsHubState.downloads || {};
-    for (const m of filtered) {
-      const sizeText = m.total_bytes > 0 ? formatSize(m.total_bytes) : "";
-      const needsParts = [];
-      if (typeof m.min_memory_gib === "number" && m.min_memory_gib > 0) {
-        needsParts.push("Needs " + m.min_memory_gib + " GiB memory");
-      }
-      const backendsText = formatBackends(m.backends);
-      if (backendsText) needsParts.push("Runs on " + backendsText);
-      if (m.context) needsParts.push(Math.round(m.context / 1024) + "k context");
-
-      const jobState = dlJobs[m.id];
-      const downloading = Boolean(jobState && ["downloading", "verifying", "queued"].includes(jobState.phase));
-
-      const actions = [];
-      if (downloading) {
-        const pct = jobState.total ? Math.round((Number(jobState.done || 0) / Number(jobState.total)) * 100) : 0;
-        actions.push(chip(`Downloading ${pct}%`, "warn"));
-        actions.push(
-          el("button", {
-            type: "button",
-            class: "btn sm",
-            text: "Cancel",
-            on: {
-              click: async () => {
-                await cancelLocalModelDownload(m.id).catch(() => null);
-                onRefresh(true);
-              },
-            },
-          }),
-        );
-      } else if (m.installed) {
-        actions.push(chip("On disk", "ok"));
-        actions.push(
-          el("button", {
-            type: "button",
-            class: "btn sm primary",
-            text: "Start server",
-            on: {
-              click: async () => {
-                modelsHubState.actionError = "";
-                try {
-                  await startLocalServer({ model_id: m.id });
-                  modelsHubState.engineStatus = await fetchLocalEngineStatus();
-                  modelsHubState.actionNotice = "Started server with " + (m.label || m.id) + ".";
-                } catch (err) {
-                  modelsHubState.actionError = (err && err.message) || "Could not start local server.";
-                }
-                onRefresh(false);
-              },
-            },
-          }),
-        );
-        actions.push(
-          el("button", {
-            type: "button",
-            class: "btn sm danger",
-            text: "Remove",
-            on: {
-              click: async () => {
-                modelsHubState.actionError = "";
-                try {
-                  await deleteLocalModel(m.id);
-                  modelsHubState.actionNotice = "Removed " + (m.label || m.id) + ".";
-                } catch (err) {
-                  modelsHubState.actionError = (err && err.message) || "Could not remove model.";
-                }
-                onRefresh(true);
-              },
-            },
-          }),
-        );
-      } else {
-        actions.push(
-          el("button", {
-            type: "button",
-            class: "btn sm",
-            text: "Download",
-            on: {
-              click: async () => {
-                modelsHubState.actionError = "";
-                try {
-                  await downloadLocalModel(m.id);
-                  modelsHubState.actionNotice = "Started download for " + (m.label || m.id) + ".";
-                } catch (err) {
-                  modelsHubState.actionError = (err && err.message) || "Could not start download.";
-                }
-                onRefresh(true);
-              },
-            },
-          }),
-        );
-      }
-
-      const fitText = fitLabel(m.fit);
-      list.append(
-        el(
-          "div",
-          { class: "row" },
-          mark(m.installed ? "ok" : "idle"),
-          el(
-            "div",
-            { class: "row-main" },
-            el(
-              "div",
-              { class: "rec-pick-head" },
-              el("span", { class: "row-title", text: m.label || m.model || m.id }),
-              m.isPick ? chip("Suggested", "accent") : null,
-              fitText ? chip(fitText, fitChipKind(m.fit)) : null,
-            ),
-            m.why ? el("span", { class: "row-meta", text: m.why }) : null,
-            el("div", { class: "model-meta-row" },
-              sizeText ? el("span", { text: "Size: " + sizeText }) : null,
-              needsParts.length ? el("span", { text: needsParts.join(" · ") }) : null,
-            ),
-          ),
-          el("div", { class: "row-end" }, actions),
-        ),
-      );
-    }
-    libPanel.body.append(list);
-  }
-  if (models && models.library) {
-    const libHint = el("p", {
-      class: "hint models-library-hint",
-      text: "Local models folder: " + models.library,
-    });
-    libHint.dataset.level = "build";
-    libPanel.body.append(libHint);
-  }
-  frag.append(libPanel.el);
-  return frag;
-}
-
 export function renderModels(
   root,
   {
@@ -2267,83 +1400,94 @@ export function renderModels(
     activeTab = "routing",
     fromSetup = false,
     back = null,
+    onUseModel,
+    onLibraryChange,
+    onPluginSetup,
     onOpenModelOrder,
     onRetry,
   },
 ) {
+  localView?.stop();
+  localView = null;
   const visitToken = ++modelsVisitToken;
-  clear(root);
+  let loadToken = 0;
   const currentTab = normalizeModelsTab(activeTab);
 
-  let hydrated = false;
-  const refreshHub = async (reloadAsync = false) => {
+  const local = currentTab === "local";
+  const agents = currentTab === "agents";
+  const refreshHub = async (reloadAsync = false, message = "") => {
     if (visitToken !== modelsVisitToken || !root.isConnected) return;
+    if (local) return localView?.refresh();
+    if (message) {
+      modelsHubState.actionError = "";
+      modelsHubState.actionNotice = message;
+    }
     if (reloadAsync && typeof fetch === "function") {
+      const requestId = ++loadToken;
+      const current = () => visitToken === modelsVisitToken && root.isConnected && requestId === loadToken;
+      let preview;
       try {
-        const [router, defaults, presets, machines, eng, srv, dls] = await Promise.all([
-          fetchModelRouter().catch(() => null),
-          fetchHarnessDefaults().catch(() => null),
-          fetchLocalPresets().catch(() => null),
-          fetchLocalMachines().catch(() => null),
-          fetchLocalEngineStatus().catch(() => null),
-          fetchLocalServers().catch(() => null),
-          fetchLocalModelDownloads().catch(() => null),
-        ]);
-        if (visitToken !== modelsVisitToken || !root.isConnected) return;
-        if (router) modelsHubState.router = router;
-        if (defaults) modelsHubState.defaultsData = defaults;
-        if (presets) modelsHubState.presetsData = presets;
-        if (machines) modelsHubState.machinesData = machines;
-        if (eng) modelsHubState.engineStatus = eng;
-        if (srv) modelsHubState.serversData = srv;
-        if (dls && dls.jobs) modelsHubState.downloads = dls.jobs;
-        if (activeEngineJobId) {
-          const jobRes = await fetchLocalEngineJob(activeEngineJobId).catch(() => null);
-          if (visitToken !== modelsVisitToken || !root.isConnected) return;
-          if (jobRes?.job) modelsHubState.lastEngineJob = jobRes.job;
+        const presetsRequest = fetchLocalPresets().catch(() => null);
+        // A slow connection check must not hold up the local catalog. A short
+        // delay avoids painting twice for fast responses.
+        if (!agents && !modelsHubState.router && !modelsHubState.presetsData) {
+          preview = setTimeout(async () => {
+            const presets = await presetsRequest;
+            if (!current() || !presets?.catalog?.length || modelsHubState.router || modelsHubState.presetsData) return;
+            modelsHubState.presetsData = presets;
+            paint();
+          }, 150);
         }
+        const [router, defaults, presets, machines] = await Promise.all([
+          fetchModelRouter().catch(() => null),
+          agents ? fetchHarnessDefaults().catch(() => null) : null,
+          presetsRequest,
+          agents ? fetchLocalMachines().catch(() => null) : null,
+        ]);
+        if (!current()) return;
+        modelsHubState.router = router;
+        modelsHubState.presetsData = presets;
+        modelsHubState.routerError = !router && !presets ? "Could not load the model library." : "";
+        if (defaults) modelsHubState.defaultsData = defaults;
+        if (machines) modelsHubState.machinesData = machines;
       } catch (_err) {
         // Non-fatal in preview or restricted mode.
+      } finally {
+        clearTimeout(preview);
       }
-      if (visitToken !== modelsVisitToken || !root.isConnected) return;
-      const hasActiveDl = Object.values(modelsHubState.downloads || {}).some((j) =>
-        j && ["downloading", "verifying", "queued"].includes(j.phase),
-      );
-      const jobRunning = modelsHubState.lastEngineJob && modelsHubState.lastEngineJob.status && modelsHubState.lastEngineJob.status !== "done" && modelsHubState.lastEngineJob.status !== "error";
-      if ((hasActiveDl || jobRunning) && !activePollTimer && root.isConnected) {
-        activePollTimer = setTimeout(() => {
-          activePollTimer = 0;
-          if (visitToken === modelsVisitToken && root.isConnected) refreshHub(true);
-        }, 2000);
-      }
+      if (!current()) return;
     }
     paint();
   };
 
   const paint = () => {
     if (visitToken !== modelsVisitToken || !root.isConnected) return;
+    const active = document.activeElement;
+    const restore = active && root.contains(active) && active.closest(".model-library");
+    const caret = restore && active.id === "models-search" ? [active.selectionStart, active.selectionEnd] : null;
     clear(root);
     const routing = currentTab === "routing";
+    const onAdd = () => openAddProviderWizard(refreshHub, { piSignIn, openRouterModels, providerPresets });
     const addProvider = el("button", {
       type: "button", class: "btn primary", id: "models-add-provider-btn",
       attrs: { "aria-label": "Add account or provider" },
-      on: { click: () => openAddProviderWizard(refreshHub, { piSignIn, openRouterModels, providerPresets }) },
-    }, el("span", {}, "Add account", el("span", { class: "models-wide", text: " or provider" })));
+      on: { click: onAdd },
+    }, icon("plus"), "Add provider");
     const tabs = tabBar({
       id: "models-tabs",
       ariaLabel: "Models sections",
       active: currentTab,
       items: [
-        { id: "routing", label: "Routing & Accounts" },
-        { id: "agents", label: "Agents & Defaults" },
-        { id: "local", label: "Local Models & Engines" },
+        { id: "routing", label: "Overview" },
+        { id: "agents", label: "Agents & defaults" },
+        { id: "local", label: "Local models" },
       ],
       onSelect: (tab) => {
         const route = tab === "routing" ? "#/models" : "#/models?tab=" + tab;
         window.location.hash = route + (fromSetup ? (tab === "routing" ? "?" : "&") + "from=setup" : "");
       },
     });
-    const short = { routing: "Accounts", agents: "Agents", local: "Local" };
+    const short = { routing: "Overview", agents: "Agents", local: "Local" };
     for (const tab of tabs.querySelectorAll("[data-tab]")) {
       const label = tab.textContent;
       tab.setAttribute("aria-label", label);
@@ -2365,7 +1509,10 @@ export function renderModels(
         el("div", { class: "page-head-actions" },
           fromSetup ? el("a", { class: "btn sm", href: "#/first-steps", text: "Back to setup" })
             : back ? el("a", { class: "btn sm", id: "models-back", href: back.href, text: back.text }) : null,
-          routing ? addProvider : null),
+          !local ? el("button", { class: "btn", type: "button", text: "Transfer setup", id: "models-transfer",
+        on: { click: () => transferSetup(async () => { await refreshConnectionAccounts(); refreshHub(true); }, onPluginSetup) } }) : null,
+          local ? el("button", { type: "button", class: "btn primary", id: "local-add",
+            on: { click: () => localView?.add() } }, icon("plus"), "Add local model") : routing ? addProvider : null),
       ),
       el("div", { class: "models-nav" }, tabs,
         routing && canChangeOrder ? changeOrderLink(onOpenModelOrder) : null),
@@ -2377,15 +1524,7 @@ export function renderModels(
       page.append(notice("ok", modelsHubState.actionNotice));
     }
 
-    if (!routing && loading && !recommendation && !models && !modelsHubState.router) {
-      const loadPanel = panel("Loading models");
-      loadPanel.body.append(skeleton(4, "models"));
-      page.append(loadPanel.el);
-      root.append(page);
-      return;
-    }
-
-    if (error) {
+    if (error && local) {
       page.append(
         notice("danger", error, {
           title: "Could not load models",
@@ -2402,25 +1541,35 @@ export function renderModels(
     }
 
     if (routing) {
-      const summaryBanner = buildActiveSummaryBanner(lanesData, {
-        canChangeOrder,
-        onOpenModelOrder,
-        onRefresh: refreshHub,
-      });
-      if (summaryBanner) page.append(summaryBanner);
-      const detectedPanel = buildDetectedSubscriptionsPanel();
-      page.append(el("div", { class: "models-accounts" },
-        connectionAccounts(modelsHubState.router), agentProfiles(piSignIn),
-        detectedPanel,
-        buildDefaultRouterPanel(lanesData, lanesUnavailable, refreshHub)));
-      if (recommendation) page.append(buildCompactLocalSummaryCard(recommendation));
+      const { router, presetsData, filters, routerError } = modelsHubState;
+      if (routerError) page.append(notice("warn", routerError, {
+        actions: [el("button", { class: "btn sm", text: "Retry", on: { click: () => refreshHub(true) } })],
+      }));
+      if (router || presetsData) page.append(sessionDefaults(lanesData, refreshHub, onAdd));
+      const library = router || presetsData ? modelLibrary({
+        catalog: router?.catalog || presetsData?.catalog, connections: presetsData?.model_connections,
+        filters, onChat: onUseModel,
+        onRefresh: refreshHub, current: presetsData?.omp_work_preset, onAdd,
+      }) : !routerError ? skeleton(4, "model library") : null;
+      const accounts = el("div", { class: "models-accounts" },
+        connectionAccounts(router), agentProfiles(piSignIn),
+        buildDefaultRouterPanel(lanesData, lanesUnavailable, refreshHub),
+        buildCompactLocalSummaryCard(recommendation));
+      page.append(el("div", { class: "models-columns" }, library, accounts));
     } else if (currentTab === "agents") {
       page.append(buildAgentsDefaultsTab(refreshHub));
     } else if (currentTab === "local") {
-      page.append(buildLocalTab({ hardware, recommendation, models, onRefresh: refreshHub }));
+      localView = localModels({ hardware, recommendation, models, loading, onChat: onUseModel, onLibraryChange, onAdd });
+      page.append(localView.node);
     }
 
     root.append(page);
+    if (restore) {
+      const next = active.dataset.choice ? [...page.querySelectorAll(".library-item")].find(row =>
+        row.dataset.choice === active.dataset.choice) : page.querySelector(".model-library #" + (active.id || "models-search"));
+      next?.focus({ preventScroll: true });
+      if (next && caret) next.setSelectionRange(...caret);
+    }
   };
 
   paint();
@@ -2433,8 +1582,7 @@ export function renderModels(
     };
     window.addEventListener("eva:models-changed", modelsChangedHandler);
   }
-  if (!hydrated && typeof fetch === "function") {
-    hydrated = true;
+  if (!local && typeof fetch === "function") {
     refreshHub(true);
   }
 }

@@ -1,9 +1,8 @@
-//! `eva preset`: list discovered model presets, FreeHand connections, tool readiness, and OS sandbox status.
-//!
-//! `eva preset [list | ls] [--json]`
+//! Discover models, add OMP presets and move a setup between installs.
 
 use std::collections::HashSet;
 use std::io;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Subcommand;
@@ -12,24 +11,46 @@ use serde_json::Value;
 use crate::daemon_client::{DaemonClient, DaemonError};
 use crate::{emit_error, out_line, print_json, Style};
 
+mod package;
+
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum PresetAction {
     /// List discovered OMP presets, FreeHand connections, Claude/Codex/Local presets, and OS sandbox status.
     #[command(alias = "ls")]
     List,
+    /// Add a named OMP preset to config.yml without changing the current model.
+    Add {
+        name: String,
+        /// A provider/model selector, such as openrouter/vendor/model.
+        model: String,
+        #[arg(long, value_parser = ["off","minimal","low","medium","high","xhigh","max","auto"])]
+        thinking: Option<String>,
+    },
+    /// Save a new JSON file with model choices and setup names. Credentials stay here.
+    Export { file: PathBuf },
+    /// Preview a setup package. Existing presets and accounts are preserved.
+    Import {
+        file: PathBuf,
+        /// Add missing presets and fill unset defaults after validating the package.
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 /// Minimal API seam for `eva preset` so tests can inject canned responses without a daemon.
 pub(crate) trait PresetApi {
-    fn get_presets(&self) -> Result<Value, DaemonError>;
+    fn get(&self, path: &str) -> Result<Value, DaemonError>;
+    fn post(&self, path: &str, body: &Value) -> Result<Value, DaemonError>;
 }
 
 struct RealPresetApi;
 
 impl PresetApi for RealPresetApi {
-    fn get_presets(&self) -> Result<Value, DaemonError> {
-        let client = DaemonClient::connect_local()?;
-        client.get_json("/api/local/presets")
+    fn get(&self, path: &str) -> Result<Value, DaemonError> {
+        DaemonClient::connect_local()?.get_json(path)
+    }
+    fn post(&self, path: &str, body: &Value) -> Result<Value, DaemonError> {
+        DaemonClient::connect_local()?.post_json(path, body)
     }
 }
 
@@ -50,6 +71,9 @@ pub(crate) fn run_preset_with(
 ) -> io::Result<ExitCode> {
     match action {
         PresetAction::List => cmd_list(api, json, style),
+        PresetAction::Add { name, model, thinking } => package::add(api, name, model, thinking, json),
+        PresetAction::Export { file } => package::export(api, &file, json),
+        PresetAction::Import { file, apply } => package::import(api, &file, apply, json),
     }
 }
 
@@ -348,7 +372,7 @@ fn render_preset_list(body: &Value, style: &Style) -> Vec<String> {
 }
 
 fn cmd_list(api: &dyn PresetApi, json: bool, style: &Style) -> io::Result<ExitCode> {
-    let body = match api.get_presets() {
+    let body = match api.get("/api/local/presets") {
         Ok(b) => b,
         Err(DaemonError::NotFound { .. }) => {
             return emit_error(
@@ -380,8 +404,12 @@ mod tests {
     }
 
     impl PresetApi for StubPresetApi {
-        fn get_presets(&self) -> Result<Value, DaemonError> {
+        fn get(&self, path: &str) -> Result<Value, DaemonError> {
+            assert_eq!(path, "/api/local/presets");
             self.response.clone()
+        }
+        fn post(&self, _: &str, _: &Value) -> Result<Value, DaemonError> {
+            panic!("listing presets must never write")
         }
     }
 

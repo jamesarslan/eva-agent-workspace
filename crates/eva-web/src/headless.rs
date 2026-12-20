@@ -725,8 +725,20 @@ impl CdpSession {
 
             let now = Instant::now();
             if now >= deadline {
+                let state = self.eval_promise(
+                    r#"({
+                      ready: document.readyState,
+                      title: document.title.slice(0, 60),
+                      main: !!document.querySelector('#main-content > *'),
+                      missing: performance.getEntriesByType('resource')
+                        .filter(r => ['script','link'].includes(r.initiatorType) &&
+                          (r.responseStatus >= 400 || !r.decodedBodySize))
+                        .map(r => new URL(r.name).pathname.split('/').pop()).slice(0, 5)
+                    })"#,
+                    Instant::now() + Duration::from_secs(1), "page diagnostics",
+                ).unwrap_or(Value::Null);
                 return Err(format!(
-                    "timed out after {:.1}s waiting for {context}",
+                    "timed out after {:.1}s waiting for {context} ({state})",
                     timeout.as_secs_f32()
                 ));
             }

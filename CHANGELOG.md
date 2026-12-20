@@ -6,6 +6,44 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-20
+
+### Models and workspaces
+
+- Search presets, subscriptions, local models and API providers in **Models**. Open a choice in Chat with your draft intact or set it as a default for new OMP projects.
+- In **Work**, **Start** opens an editable review. Pick a preset, change the main model or thinking level for this session and keep the other roles. Clear **Remember settings for Quick start** or use `--once` to try a different setup without changing project defaults.
+- Switch the primary model in an idle OMP Work session with **Switch model** or `eva session model`. The folder, history and other preset roles stay in place. Eva asks before sharing history with a different provider. Pinned accounts stay pinned.
+- Create presets and move them between installations with **Transfer setup** or `eva preset export` and `eva preset import`. Review changes before applying them. Existing presets, vendor sign-ins, keys and permissions stay under your control.
+
+### Local models
+
+- Enter a local server port to see the model IDs it offers. Add one to Chat and Work without changing your defaults.
+- Search the download library, see memory estimates, check license terms and follow download progress. Start and stop llama.cpp from the same screen. Eva uses its own server’s current key without asking you to paste it.
+- After switching a local model, Stop shows the model Eva verified, even if a background status check is still loading.
+
+### Tools and access
+
+- Windows recognizes the [official Pi installation](https://pi.dev/) with Node.js as well as standalone `pi.exe`. Pi Chat uses a private folder, a saved model and only the tools shared with Pi.
+- Eva Native can edit a selected local project in **Build** or **Autonomous**. Review changes and commands in Chat. Use **Workers** for up to four read-only assignments and **Think deeply** for a more careful review.
+- Choose tools from the prompt, inspect installed skills and MCP servers and save a tool list per folder. In Work, use a ready OMP preset or a shared account. The selected tools stay tied to that model for the session.
+- `--yolo` selects Turbo for a project on a computer that already allows Turbo. Vendor permission checks still apply.
+
+### Fixes
+
+- OMP and Pi keep progress updates separate from the answer after a tool call.
+- When reviewing a Chat draft in Work, switching between Eva Native and OMP keeps the shared account. Closing the review returns to the original draft.
+- **Transfer setup** opens the connection form for missing plugins. The **From transfer** filter keeps the other apps together.
+- Retry a failed plugin installation immediately, even while another process is starting.
+- The desktop layout uses the window width and remembers the width of the Chat sidebar. The model picker searches large catalogs without creating every result row up front.
+- Chat batches streaming updates and keeps your place when you scroll up. Select **Latest** to follow the reply again.
+- Chat distinguishes network retries, rate limits and response limits. Live Vertex AI verification remains pending for this release.
+- Windows keeps a single Eva tray icon per desktop session. A second service cannot open the same data folder while Eva is running.
+- Unavailable presets show why they cannot run. Eva checks the exact provider and model before sending a prompt so OMP cannot silently substitute another model.
+- Windows finds native Codex and Claude executables alongside package-manager launchers and can stop a hidden local server.
+- SSH forwards on Windows release the calling terminal, reuse a live connection and close the verified SSH process on disconnect.
+- Type a task as soon as Work opens. Eva shows the model and account together once the list loads and keeps the selected agent and account when opening a saved folder.
+- Local and hosted accounts can share the same CLI connection list. Import preserves role maps and handles YAML lists with no extra indentation.
+
 ## [0.22.1] - 2026-12-18
 
 Native Windows system-tray launcher with zero console popups, categorized model and subscription routing, inline model and thinking-effort controls across Chat and Work, full Turbo bypass controls, and non-free OpenRouter model switching.

@@ -847,16 +847,19 @@ function normalizeSelectOptions(options) {
 }
 
 let closeActiveSelect = null;
+let selectMenuId = 0;
 export function customSelect({
   id = "",
   label = "",
   value = "",
   options = [],
   onChange = null,
+  onOpen = null,
   align = "left",
   dropUp = false,
   compact = false,
   searchable = false,
+  filterGroups = false,
   searchThreshold = 16,
   wideMenu = false,
   disabled = false,
@@ -915,26 +918,42 @@ export function customSelect({
     chevron,
   );
 
+  const menuId = "select-menu-" + (++selectMenuId);
   const listbox = el("div", {
+    id: menuId,
     class: "select-popover",
     attrs: { role: "listbox", "aria-label": ariaLabel || label || "Options" },
     hidden: true,
   });
   let filterText = "";
   let visibleOpts = opts;
+  const refilter = () => {
+    activeIndex = -1;
+    renderList();
+    listbox.scrollTop = 0;
+  };
+  const groupFilter = searchable && filterGroups ? el("select", {
+    class: "select-group-filter",
+    attrs: { "aria-label": "Filter by source" },
+    on: {
+      change: () => { refilter(); searchInput.focus({ preventScroll: true }); },
+      keydown: (ev) => { if (ev.key !== "Tab") ev.stopPropagation(); },
+    },
+  }) : null;
   const searchInput = searchable ? el("input", {
     type: "search",
     class: "select-search-input",
     placeholder: "Filter options…",
-    attrs: { autocomplete: "off", spellcheck: "false", "aria-label": "Filter " + (ariaLabel || label || "options") },
+    attrs: { autocomplete: "off", spellcheck: "false", "aria-label": "Filter " + (ariaLabel || label || "options"),
+      role: "combobox", "aria-expanded": "true", "aria-controls": menuId },
     on: {
       click: (ev) => ev.stopPropagation(),
       input: () => {
         filterText = searchInput.value;
-        activeIndex = -1;
-        renderList();
+        refilter();
       },
       keydown: (ev) => {
+        if (ev.isComposing || ev.keyCode === 229) return;
         if (ev.key === "ArrowDown") {
           ev.preventDefault();
           moveActive(1);
@@ -956,21 +975,39 @@ export function customSelect({
       },
     },
   }) : null;
-  const searchWrap = searchInput ? el("div", { class: "select-search-wrap" }, searchInput) : null;
+  const searchWrap = searchInput ? el("div", { class: "select-search-wrap" }, searchInput, groupFilter) : null;
   const optionsHost = el("div", { class: "select-options-list" });
   const threshold = Number.isInteger(searchThreshold) && searchThreshold >= 1 ? searchThreshold : 16;
   const showSearch = () => Boolean(searchWrap && opts.length >= threshold);
 
   let activeIndex = -1;
   let open = false;
+  let builtOptions = null;
+  let searchIndex;
+  let rendered = 0;
+  const pageSize = 48;
 
   const syncDisplay = () => {
+    if (groupFilter) {
+      const groups = [...new Set(opts.map(o => o.group).filter(Boolean))];
+      const selectedGroup = groupFilter.value;
+      groupFilter.hidden = groups.length < 2;
+      groupFilter.replaceChildren(el("option", { value: "", text: "All sources" }),
+        ...groups.map(group => el("option", { value: group, text: group })));
+      groupFilter.value = groups.length > 1 && groups.includes(selectedGroup) ? selectedGroup : "";
+    }
     const picked = opts.find((o) => o.value === current) || opts[0];
     labelNode.textContent = picked ? (picked.shortLabel || picked.label) : "Select…";
     if (picked) {
       trigger.title = [picked.label, picked.subtitle].filter(Boolean).join(" · ");
       trigger.setAttribute("aria-description", trigger.title);
     }
+    if (builtOptions === opts) {
+      nativeSelect.value = current;
+      return;
+    }
+    builtOptions = opts;
+    searchIndex = null;
     const builtNodes = [];
     let currentGroup = "";
     let groupEl = null;
@@ -1006,28 +1043,54 @@ export function customSelect({
   const renderList = () => {
     const useSearch = showSearch();
     const terms = useSearch ? filterText.trim().toLowerCase().split(/\s+/).filter(Boolean) : [];
-    visibleOpts = terms.length
-      ? opts.filter((o) => {
-          const hay = [o.label, o.shortLabel, o.value, o.group, o.subtitle, o.badge].join(" ").toLowerCase();
-          return terms.every((t) => hay.includes(t));
+    const source = useSearch && groupFilter?.value;
+    if (terms.length && !searchIndex) {
+      searchIndex = opts.map(o => [o.label, o.shortLabel, o.value, o.group, o.subtitle, o.badge].join(" ").toLowerCase());
+    }
+    visibleOpts = terms.length || source
+      ? opts.filter((o, i) => {
+          if (source && o.group !== source) return false;
+          return terms.every(t => searchIndex[i].includes(t));
         })
       : opts;
-    if (activeIndex >= visibleOpts.length) activeIndex = visibleOpts.findIndex((o) => !o.disabled);
+    // Keep the selected item visible on open even in very large catalogs.
+    if (useSearch && !terms.length && !source && activeIndex >= pageSize) {
+      const currentOption = visibleOpts[activeIndex];
+      if (currentOption) {
+        visibleOpts = [{ ...currentOption, group: "Current" }, ...visibleOpts.filter(o => o !== currentOption)];
+        activeIndex = 0;
+      }
+    }
+    if (activeIndex >= visibleOpts.length || (activeIndex < 0 && (terms.length || source))) {
+      activeIndex = visibleOpts.findIndex((o) => !o.disabled);
+    }
+    if (useSearch && activeIndex >= 0) searchInput.setAttribute("aria-activedescendant", menuId + "-" + activeIndex);
+    else searchInput?.removeAttribute("aria-activedescendant");
     const targetHost = useSearch ? optionsHost : listbox;
     if (useSearch) {
       if (!searchWrap.isConnected) listbox.replaceChildren(searchWrap, optionsHost);
-      searchInput.placeholder = "Filter " + opts.length + " options…";
+      searchInput.placeholder = filterGroups ? "Search models…" : "Filter " + opts.length + " options…";
     } else if (searchWrap && searchWrap.isConnected) {
       listbox.replaceChildren();
     }
     if (typeof targetHost.replaceChildren === "function") targetHost.replaceChildren();
     else targetHost.textContent = "";
+    rendered = 0;
     if (!visibleOpts.length) {
-      targetHost.append(el("div", { class: "select-empty", text: "No matching options." }));
+      targetHost.append(el("div", { class: "select-empty", text: filterGroups ? "No matching models." : "No matching options." }));
       return;
     }
-    let lastGroup = "";
-    visibleOpts.forEach((opt, idx) => {
+    appendOptions(useSearch ? Math.max(pageSize, activeIndex + 1) : visibleOpts.length);
+  };
+
+  // Keep the native select and keyboard navigation complete. Build the much
+  // heavier rows with icons and descriptions only as the user approaches them.
+  function appendOptions(until) {
+    const targetHost = showSearch() ? optionsHost : listbox;
+    let lastGroup = visibleOpts[rendered - 1]?.group || "";
+    for (; rendered < Math.min(until, visibleOpts.length); rendered++) {
+      const idx = rendered;
+      const opt = visibleOpts[idx];
       if (opt.group && opt.group !== lastGroup) {
         lastGroup = opt.group;
         targetHost.append(
@@ -1045,12 +1108,15 @@ export function customSelect({
         "button",
         {
           type: "button",
+          id: menuId + "-" + idx,
           class: "select-option" + (idx === activeIndex ? " is-active" : ""),
           disabled: opt.disabled,
           attrs: {
             role: "option",
             tabindex: "-1",
             "aria-selected": selected ? "true" : "false",
+            "aria-posinset": String(idx + 1),
+            "aria-setsize": String(visibleOpts.length),
             "data-value": opt.value,
           },
           on: {
@@ -1077,19 +1143,26 @@ export function customSelect({
           : null,
       );
       targetHost.append(btn);
-    });
-  };
+    }
+  }
+  listbox.addEventListener("scroll", () => {
+    if (open && rendered < visibleOpts.length &&
+        listbox.scrollTop + listbox.clientHeight >= listbox.scrollHeight - 240) {
+      appendOptions(rendered + pageSize);
+    }
+  });
 
   // At most one menu is active. Repainting an account list must not retain
   // a document listener (and the detached page) per select for the whole visit.
   const closeMenu = () => setOpen(false);
   const focusOption = (node) => {
     if (!node?.focus) return;
-    node.focus({ preventScroll: true });
+    if (!showSearch()) node.focus({ preventScroll: true });
     if (!node.getBoundingClientRect) return;
     const rect = node.getBoundingClientRect();
     const box = listbox.getBoundingClientRect();
-    if (rect.top < box.top) listbox.scrollTop += rect.top - box.top;
+    const top = showSearch() ? searchWrap.getBoundingClientRect().bottom : box.top;
+    if (rect.top < top) listbox.scrollTop += rect.top - top;
     if (rect.bottom > box.bottom) listbox.scrollTop += rect.bottom - box.bottom;
   };
   // Only measure open menus. Keep the list inside the viewport, including
@@ -1138,12 +1211,15 @@ export function customSelect({
     listbox.hidden = !open;
     if (open) {
       filterText = "";
+      if (groupFilter) groupFilter.value = "";
       if (searchInput) searchInput.value = "";
+      if (onOpen) onOpen();
       activeIndex = opts.findIndex(o => !o.disabled && o.value === current);
       if (activeIndex < 0) activeIndex = opts.findIndex(o => !o.disabled);
       renderList();
       placeMenu();
       if (showSearch() && searchInput) {
+        listbox.scrollTop = 0;
         searchInput.focus({ preventScroll: true });
       } else {
         const firstActive =
@@ -1177,9 +1253,12 @@ export function customSelect({
     for (let step = 0; step < visibleOpts.length; step += 1) {
       idx = (idx + delta + visibleOpts.length) % visibleOpts.length;
       if (!visibleOpts[idx].disabled) {
-        activeIndex = idx;
-        renderList();
+        if (idx >= rendered) appendOptions(idx + pageSize);
         const nodes = typeof listbox.querySelectorAll === "function" ? listbox.querySelectorAll(".select-option") : [];
+        nodes[activeIndex]?.classList?.remove("is-active");
+        activeIndex = idx;
+        nodes[idx]?.classList?.add("is-active");
+        if (showSearch()) searchInput.setAttribute("aria-activedescendant", menuId + "-" + idx);
         focusOption(nodes[activeIndex]);
         return;
       }
@@ -1199,7 +1278,9 @@ export function customSelect({
   });
 
   listbox.addEventListener("keydown", (ev) => {
-    if (searchInput && ev.target === searchInput) return;
+    if (searchInput && ev.target === searchInput && ev.key !== "Tab") return;
+    if (ev.key === "Tab" && groupFilter && showSearch() && !groupFilter.hidden &&
+        ((ev.target === searchInput && !ev.shiftKey) || (ev.target === groupFilter && ev.shiftKey))) return;
     if (ev.key === "Tab") {
       // Return to the trigger so the browser tabs to the adjacent control.
       setOpen(false);
@@ -1258,7 +1339,11 @@ export function customSelect({
     if (nextVal !== undefined) current = String(nextVal);
     else if (!opts.some((o) => o.value === current) && opts.length) current = opts[0].value;
     syncDisplay();
-    if (open) renderList();
+    if (open) {
+      activeIndex = filterText || groupFilter?.value ? -1 : opts.findIndex(o => !o.disabled && o.value === current);
+      renderList();
+      placeMenu();
+    }
   };
   return root;
 }

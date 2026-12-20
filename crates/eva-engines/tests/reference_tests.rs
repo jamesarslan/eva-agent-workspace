@@ -2946,6 +2946,32 @@ fn test_markers_from_an_earlier_version_are_recognised() {
 }
 
 #[test]
+fn info_shares_a_hardware_snapshot_across_plans_and_rechecks_on_rescan() {
+    let tmp = TempDir::new().unwrap();
+    let mut host = FakeHost::new(System::Windows, "x86_64", tmp.path().join("drm"));
+    let calls = Arc::new(Mutex::new(0));
+    let probes = Arc::clone(&calls);
+    host.which_map.insert("nvidia-smi".into(), PathBuf::from("nvidia-smi.exe"));
+    host.cmd_handler = Some(Box::new(move |_, args, _, _| {
+        let stdout = if args.first().copied() == Some("--query-gpu=name") {
+            let mut n = probes.lock().unwrap();
+            *n += 1;
+            format!("GPU {n}")
+        } else {
+            String::new()
+        };
+        Ok(CommandOutput { status: 0, stdout, stderr: String::new() })
+    }));
+    let catalog = AssetCatalog::pinned();
+    for pass in 1..=2 {
+        let snapshot = info(&host, &catalog, tmp.path(), None).unwrap();
+        assert_eq!(snapshot.plan.gpu, format!("GPU {pass}"));
+        assert_eq!(snapshot.plan.backend, "cuda");
+        assert_eq!(*calls.lock().unwrap(), pass);
+    }
+}
+
+#[test]
 fn test_info_adds_the_engine_list() {
     let tmp = TempDir::new().unwrap();
     let host = FakeHost::new(System::Macos, "arm64", tmp.path().join("drm"));

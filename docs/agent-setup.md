@@ -51,8 +51,11 @@ the link. Eva does not copy files to another computer.
 - **Linux**, including Fedora, lets you enable execute permission from the
   file’s properties. The Linux releases target glibc. A musl build of Eva
   offers the separate OMP musl file and omits the Pi download.
-- **Windows** needs a standalone `.exe` for shared model connections.
-  npm command shortcuts alone do not provide this. [Pi’s Bash commands](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/windows.md)
+- **Windows** supports a standalone `omp.exe` or `pi.exe` for shared models.
+  With the [official Pi installer](https://pi.dev/), keep the managed files in
+  `%USERPROFILE%\.pi\agent`. Eva checks the active release and starts its CLI
+  with Node.js directly. Other command shortcuts cannot use shared models.
+  [Pi’s Bash commands](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/windows.md)
   normally use Git Bash. Pi Chat on Windows uses a saved API connection.
 
 An existing executable on PATH can take priority over a home folder.

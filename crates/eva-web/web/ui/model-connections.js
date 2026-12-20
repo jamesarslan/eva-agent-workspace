@@ -1,6 +1,58 @@
 // Named API accounts are independent of the agent's usual model and permissions.
 import { el } from "./dom.js";
 
+export function formatOmpProviderLabel(raw) {
+  const key = String(raw || "").trim().toLowerCase();
+  const known = {
+    "google-vertex": "Google Vertex",
+    google: "Google",
+    anthropic: "Anthropic",
+    "openai-codex": "OpenAI Codex",
+    openai: "OpenAI",
+    openrouter: "OpenRouter",
+    deepseek: "DeepSeek",
+    xai: "xAI",
+    "github-copilot": "GitHub Copilot",
+    local: "Local",
+    ollama: "Ollama",
+    "lm-studio": "LM Studio",
+  };
+  if (known[key]) return known[key];
+  return key
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ") || "OMP";
+}
+
+// A model ID can contain a vendor path. Display names can contain ratios or
+// units such as "tok/s". Only split a path when the value actually looks like one.
+export function shortModelDisplay(raw) {
+  const text = String(raw || "").trim();
+  if (/\s/.test(text)) return text.replace(/\s+\([^()]{18,}\)$/, "");
+  const id = text.replace(/@default$/, "");
+  return id.slice(id.lastIndexOf("/") + 1) || id;
+}
+
+// Keep provider paths in the searchable value even when the control has room
+// for only the model's short name. The OMP catalog determines availability.
+export function ompModelOptions(models, shortLabel, seen = new Set()) {
+  const options = [];
+  for (const model of models) {
+    const value = model.selector;
+    if (seen.has(value)) continue;
+    seen.add(value);
+    const id = value.slice(value.indexOf("/") + 1);
+    const label = model.name || model.model || id;
+    options.push({
+      value, label, shortLabel: shortLabel(label),
+      group: formatOmpProviderLabel(value.split("/")[0]),
+      subtitle: label === id ? "" : id,
+    });
+  }
+  return options.sort((a, b) => a.group.localeCompare(b.group) || a.label.localeCompare(b.label));
+}
+
 // A sign-in names the installed agent. Never treat a duplicate identifier as
 // a usable account, even if the labels or agents disagree.
 export const hasSignIns = (report) => Array.isArray(report?.vendor_profiles);

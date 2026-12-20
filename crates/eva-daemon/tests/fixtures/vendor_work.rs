@@ -28,6 +28,7 @@ fn main() {
         "exec" | "app-server" => "CODEX_HOME",
         "-p" | "auth" => "CLAUDE_CONFIG_DIR",
         "acp" | "status" => "FREEHAND_HOME",
+        "--mode" => "EVA_WORK_LEVEL",
         "--profile" => "OMP_PROFILE",
         _ => panic!(),
     };
@@ -35,7 +36,7 @@ fn main() {
     if name == "OMP_PROFILE" {
         assert_eq!(home, format!("eva-{}", &ID[3..]));
         assert_eq!(a[1], home);
-    } else {
+    } else if first != "--mode" {
         assert!(Path::new(&home).ends_with(Path::new("agent-profiles").join(ID)));
     }
     let identity = if Path::new("changed").exists() {
@@ -197,9 +198,25 @@ fn main() {
                 println!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#);
             }
         }
-        "--profile" => {
-            assert_eq!(a[2..5], ["--offline", "--provider", "openai-codex"]);
-            assert!(a.iter().any(|s| s == "--no-extensions"));
+        "--profile" | "--mode" => {
+            if first == "--profile" {
+                assert_eq!(a[2..5], ["--offline", "--provider", "openai-codex"]);
+                assert!(a.iter().any(|s| s == "--no-extensions"));
+            } else {
+                assert_eq!(option("--preset"), "review");
+            }
+            let mut active = "basic";
+            let mut effort = "high";
+            if first == "--mode" && a.iter().any(|s| s == "--model") {
+                match option("--model") {
+                    "openai-codex/basic:high" => {}
+                    "openrouter/demo/new:free:low" => {
+                        active = "demo/new:free";
+                        effort = "low";
+                    }
+                    unexpected => panic!("unexpected primary {unexpected}"),
+                }
+            }
             assert_eq!(option("--mode"), "rpc-ui");
             assert_eq!(option("--approval-mode"), "always-ask");
             let sid = option("--session-id");
@@ -219,15 +236,31 @@ fn main() {
                 match command {
                     "negotiate_protocol" => reply(r#"{"protocolVersion":2}"#),
                     "get_subagents" => reply(r#"{"subagents":[]}"#),
+                    "get_available_models" if first == "--mode" => {
+                        reply(r#"{"models":[{"provider":"openai-codex","id":"basic"},{"provider":"openrouter","id":"demo/new:free","baseUrl":"omit"},{"provider":"invalid/path","id":"omit"}]}"#)
+                    }
+                    "set_model" if first == "--mode" => {
+                        assert_eq!(field(&line, "provider"), "openrouter");
+                        assert_eq!(field(&line, "modelId"), "demo/new:free");
+                        if !Path::new("refuse").exists() {
+                            active = "demo/new:free";
+                            if line.contains("\"thinkingLevel\":\"low\"") { effort = "low"; }
+                            println!(r#"{{"type":"model_changed","model":{{"provider":"openrouter","id":"{active}","headers":{{"private":"omit"}}}}}}"#);
+                        }
+                        reply("{}");
+                    }
                     "get_state" => {
                         let provider = if Path::new("changed-provider").exists() {
                             "different"
+                        } else if active != "basic" {
+                            "openrouter"
                         } else {
                             "openai-codex"
                         };
                         let count = usize::from(Path::new("seen").exists());
+                        let level = if Path::new("changed-effort").exists() { "medium" } else { effort };
                         reply(&format!(
-                            r#"{{"sessionId":"{sid}","messageCount":{count},"model":{{"provider":"{provider}"}}}}"#
+                            r#"{{"sessionId":"{sid}","messageCount":{count},"thinkingLevel":"{level}","model":{{"provider":"{provider}","id":"{active}"}}}}"#
                         ));
                     }
                     "prompt" => {

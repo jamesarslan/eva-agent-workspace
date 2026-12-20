@@ -222,7 +222,11 @@ impl<H: MachineHost> Machines<H> {
         let born = rec.born.filter(|b| b.is_finite())?;
         let proc = self.host.inspect_process(pid)?;
         let name_lower = proc.name.to_ascii_lowercase();
-        if (proc.create_time_secs - born).abs() < 0.02
+        // Windows exposes 100 ns ticks. Only allow for JSON round-off
+        // there, even when two SSH processes start within the same tick
+        // of a lower-resolution platform clock.
+        let tolerance = if name_lower == "ssh.exe" { 0.000002 } else { 0.02 };
+        if (proc.create_time_secs - born).abs() < tolerance
             && (name_lower == "ssh" || name_lower == "ssh.exe")
             && !proc.is_zombie
         {
@@ -230,6 +234,12 @@ impl<H: MachineHost> Machines<H> {
         } else {
             None
         }
+    }
+
+    pub(crate) fn stop_ssh(&self, process: &ProcessInfo) -> Result<(), MachineError> {
+        self.host.stop_forward(process, Duration::from_secs(3)).map_err(|error| {
+            MachineError::Message(format!("Could not stop the SSH forward. {error}"))
+        })
     }
 
     /// Pick a free loopback port, preferring `preferred` when it is in
@@ -317,7 +327,7 @@ impl<H: MachineHost> Machines<H> {
         };
 
         if let Some(proc) = live {
-            self.host.end_pid(proc.pid, Duration::from_secs(3));
+            self.stop_ssh(&proc)?;
         }
 
         let started_port = self.spawn_and_wait_forward(clean, remote_port, port, &path)?;
@@ -380,7 +390,7 @@ impl<H: MachineHost> Machines<H> {
             (now > 0).then_some(now)
         };
 
-        self.write_tunnel(
+        if let Err(error) = self.write_tunnel(
             path,
             &TunnelRecord {
                 port: Some(port),
@@ -389,7 +399,10 @@ impl<H: MachineHost> Machines<H> {
                 born: Some(born),
                 started_at,
             },
-        )?;
+        ) {
+            self.host.end_child(&child, Duration::from_secs(3));
+            return Err(error);
+        }
 
         for _ in 0..50 {
             if self.host.poll_child(&child).is_some() {
@@ -452,7 +465,7 @@ impl<H: MachineHost> Machines<H> {
             }
         }
         if let Some(proc) = live {
-            self.host.end_pid(proc.pid, Duration::from_secs(3));
+            self.stop_ssh(&proc)?;
         }
 
         let port = self.free_port(rec.port)?;
@@ -557,7 +570,7 @@ impl<H: MachineHost> Machines<H> {
 
         let rec = self.load_tunnel(&path);
         let outcome = if let Some(proc) = self.owned_tunnel(&rec) {
-            self.host.end_pid(proc.pid, Duration::from_secs(3));
+            self.stop_ssh(&proc)?;
             UnforwardOutcome::Stopped {
                 local_port: rec.port.unwrap_or(0),
                 pid: proc.pid,
@@ -594,7 +607,7 @@ impl<H: MachineHost> Machines<H> {
         for path in paths {
             let rec = self.load_tunnel(&path);
             if let Some(proc) = self.owned_tunnel(&rec) {
-                self.host.end_pid(proc.pid, Duration::from_secs(3));
+                self.stop_ssh(&proc)?;
             }
             if let Some(port) = rec.port.filter(|&p| p > 0) {
                 self.write_tunnel(

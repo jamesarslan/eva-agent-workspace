@@ -384,11 +384,8 @@ impl Host {
                 return Ok(true);
             }
             "host_tool_call" => {
-                let Some(bridge) = live.bridge.get() else {
-                    return Err(REFUSED);
-                };
-                let epoch = bridge.ticket();
-                if !bridge.active(epoch) {
+                let epoch = live.plugin_ticket().ok_or(REFUSED)?;
+                if !live.plugin_active(epoch) {
                     return Ok(true);
                 }
                 let (id, pending, stop) = self.take(&ev.payload)?;
@@ -397,23 +394,18 @@ impl Host {
                 let host = self.clone();
                 // Keep the reader free to process abort and host_tool_cancel.
                 tokio::spawn(async move {
-                    let Some(bridge) = live.bridge.get() else {
+                    if !live.check_host_call(&client, epoch, &stop).await {
                         return;
-                    };
+                    }
                     let worker = host.clone();
                     let cancel = stop.clone();
                     let session = live.clone();
                     let result = tokio::task::spawn_blocking(move || {
-                        worker.invoke(pending, &cancel, || {
-                            session
-                                .bridge
-                                .get()
-                                .is_some_and(|b| b.plugin_call_allowed(epoch))
-                        })
+                        worker.invoke(pending, &cancel, || session.plugin_allowed(epoch))
                     })
                     .await
                     .unwrap_or(Err(FAILED));
-                    if !bridge.active(epoch) || stop.load(Ordering::Acquire) {
+                    if !live.check_host_call(&client, epoch, &stop).await {
                         return;
                     }
                     let active = host
@@ -422,7 +414,7 @@ impl Host {
                         .ok()
                         .and_then(|mut c| c.active.remove(&id));
                     if !active.is_some_and(|flag| Arc::ptr_eq(&flag, &stop))
-                        || !bridge.active(epoch)
+                        || !live.plugin_active(epoch)
                         || stop.load(Ordering::Acquire)
                     {
                         return;

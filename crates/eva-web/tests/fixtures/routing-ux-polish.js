@@ -45,8 +45,8 @@
   location.hash = "#/models";
   await wait(() => document.querySelector("#models-active-summary") && action(row("Federated Router"), "Change model"), "Models hub banner and Change model");
   const banner = document.querySelector("#models-active-summary");
-  expect(/active right now/i.test(banner.innerText), "Active right now heading: " + banner.innerText);
-  expect(banner.innerText.includes("Chat") && banner.innerText.includes("Work"), "Chat and Work summary cards");
+  expect(/New chats/.test(banner.innerText) && /New projects/.test(banner.innerText), "scope of model defaults: " + banner.innerText);
+  expect(banner.querySelectorAll("[data-active-slot]").length === 2, "Chat and Work defaults");
   expect(banner.querySelector("#models-quick-default-select"), "quick default switcher");
   expect(document.querySelector("#models-detected-subscriptions"), "detected subscriptions panel");
   expect(document.querySelector("#models-detected-subscriptions").innerText.includes("Claude Code"), "detected CLI entry");
@@ -54,6 +54,10 @@
   noOverflow("models hub");
 
   // Open Change model dialog and unlock from openrouter/free -> openrouter/auto (xhigh) via PATCH.
+  const manage = row("Federated Router").querySelector(".model-account-manage");
+  expect(manage && !manage.open, "secondary actions should start closed");
+  manage.querySelector("summary").click();
+  expect(manage.open, "account actions unavailable");
   action(row("Federated Router"), "Change model").click();
   await wait(() => document.querySelector("#account-change-model-dialog[open]"), "change model dialog");
   const changeDlg = document.querySelector("#account-change-model-dialog[open]");

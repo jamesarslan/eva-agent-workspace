@@ -2237,3 +2237,22 @@ fn remove_machine_revokes_tagged_ssh_key_and_reports_offline_warning() {
     assert!(!m.host().file_exists(&offline_key.with_extension("pub")));
     assert!(m.labels().is_empty());
 }
+
+#[test]
+fn add_computer_never_replaces_existing_or_unreadable_entries() {
+    let m = Machines::new(PathBuf::from("/fake-data"), FakeHost::new());
+    m.add_new("build", "user@example.com").unwrap();
+    m.add_new("portable", "travel").unwrap();
+    let before = m.labels();
+    assert_eq!(before.len(), 2);
+    for (name, host) in [
+        ("other", "travel"), ("other", "BUILD"), ("build", "alias"),
+        ("-name", "alias"), ("local", "alias"), ("other", "-o option"),
+    ] {
+        assert!(m.add_new(name, host).is_err());
+    }
+    assert_eq!(m.labels(), before);
+    m.host.write_file_atomic(&m.hosts_path(), b"broken").unwrap();
+    assert!(m.add_new("new", "alias").is_err());
+    assert_eq!(m.host.read_file(&m.hosts_path()).unwrap(), b"broken");
+}

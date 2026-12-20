@@ -3,7 +3,7 @@
 [![CI](https://github.com/jamesarslan/eva-agent-workspace/actions/workflows/ci.yml/badge.svg)](https://github.com/jamesarslan/eva-agent-workspace/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/jamesarslan/eva-agent-workspace?sort=semver&label=release)](https://github.com/jamesarslan/eva-agent-workspace/releases/latest)
 
-**Run coding agents on your computer and review their work in a browser.** Start a fix, close the tab while tests run and come back to answer questions or inspect the result.
+**One workspace for your folders, models and coding agents.** Pick a project, choose a model and give the agent the tools it needs. Keep working from the browser or terminal.
 
 Bring Codex, Claude Code or another [supported agent](docs/agent-sign-ins.md). The built-in Eva Native agent works with an API or a [local model](docs/local-models.md). Eva is written in Rust for **macOS, Linux and Windows** and released under the [MITNC-1.0 license](LICENSE).
 
@@ -13,12 +13,21 @@ Bring Codex, Claude Code or another [supported agent](docs/agent-sign-ins.md). T
   <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">Download</a> &nbsp; · &nbsp;
   <a href="#quick-start">Quick start</a> &nbsp; · &nbsp;
   <a href="docs/README.md">Docs</a> &nbsp; · &nbsp;
-  <a href="CHANGELOG.md">What’s new in 0.22</a>
+  <a href="CHANGELOG.md">What’s new in 0.23</a>
 </p>
 
-[![Work shows an agent fixing a failing test, two review requests and a session preview](docs/images/work.png)](https://jamesarslan.github.io/eva-agent-workspace/#inside-eva)
+[![Eva’s Models screen with a searchable library and separate account controls](docs/images/models.png)](docs/model-connections.md)
 
-*Eva 0.22 with sample data. A test fix is in progress in one project while a release in another waits for approval.*
+*Eva 0.23 with sample data. Pick a model for one chat or save a default for new projects.*
+
+## Bring your setup
+
+- **[Models](docs/model-connections.md)** searches presets, provider names and exact model IDs. In an idle OMP session, switch the main model without reopening the folder.
+- **[Chat](docs/web.md#eva-native-in-a-project)** can ask read-only workers to investigate a project. Review edits and commands in the same conversation.
+- **[Work](docs/work.md#starting-a-session)** lets you change the main model and thinking level for a single session while keeping your preset’s other roles.
+- **[Local models](docs/local-models.md)** connects to a server by port. You can also download a model and run it with llama.cpp.
+- **[Tools](docs/plugins.md)** lets you choose which connected services an agent can use in a folder.
+- **[Transfer setup](docs/model-connections.md#move-your-setup)** previews presets and account choices before import. Sign in on the destination computer to reconnect providers.
 
 ## Why Eva
 
@@ -168,7 +177,7 @@ Choose **Today → Play demo**, select a running session and try **Steer** or **
 | Feature | How to use it |
 | --- | --- |
 | [Agents and models](docs/model-connections.md) | Choose an account for each agent. Pi supports Chat only. A named FreeHand account requires Turbo. Review any switch that shares chat history. |
-| [Plugins](docs/plugins.md) | Connect Playwright or Blender through MCP. Choose tools per agent and select them separately for each OMP Work session. |
+| [Plugins](docs/plugins.md) | Connect tools through MCP. Choose access per agent and save an OMP tool selection for a project. |
 | [Templates](docs/templates.md) | Pick from 30 starters or save your own in **Settings → General → Templates**. Type `/template` to preview one and insert it as a draft. |
 | [Folder memory](docs/memory.md) | Opt in to keep a decision with one project. Preview which notes a future chat can use. |
 | [Task lists](docs/factory-batches.md) | Queue 2–10 tasks on a local Autonomous factory in Turbo. A question, failed check or missing result stops the list. **Stop after current** skips the rest. |

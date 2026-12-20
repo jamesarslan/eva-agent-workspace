@@ -209,7 +209,7 @@ pub fn probe_all_clis() -> Vec<CliProbe> {
 }
 
 pub fn resolve_bin(bin: &str) -> Option<PathBuf> {
-    let agent = matches!(bin, "omp" | "pi");
+    let agent = matches!(bin, "omp" | "pi") || cfg!(windows) && matches!(bin, "codex" | "claude");
     let env_key = format!("WB_{}_BIN", bin.to_ascii_uppercase().replace('-', "_"));
     if let Ok(custom) = std::env::var(&env_key) {
         let trimmed = custom.trim();

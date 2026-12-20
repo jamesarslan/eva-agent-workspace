@@ -1,0 +1,376 @@
+// Browse OMP's actual selectors. Names are for display only, including for presets.
+import { currentSessionRevision, fetchLocalPlugins, request, saveOmpWorkPreset } from "./api.js";
+import { el } from "./dom.js";
+import { icon } from "./components.js";
+
+const packagePath = "/api/local/setup-package";
+let dialog = null;
+
+export function stopModelLibrary() {
+  dialog?.close();
+}
+
+function button(label, click, style = "") {
+  return el("button", { type: "button", class: "btn sm " + style, text: label, on: { click } });
+}
+
+function field(label, input) {
+  return el("label", { class: "field" }, el("span", { text: label }), input);
+}
+
+export { modal as libraryDialog, field as libraryField };
+
+function modal(title) {
+  stopModelLibrary();
+  const revision = currentSessionRevision();
+  const body = el("div", { class: "dialog-body" });
+  const status = el("p", { class: "library-feedback", attrs: { role: "status" } });
+  const actions = el("div", { class: "actions" });
+  const close = button("Close", () => root.close(), "quiet");
+  const root = el("dialog", { class: "dialog library-dialog", attrs: { "aria-labelledby": "library-title" } },
+    el("div", { class: "dialog-head" }, el("h2", { id: "library-title", class: "dialog-title", text: title }), close),
+    body, status, actions);
+  dialog = root;
+  root.addEventListener("close", () => {
+    if (dialog === root) dialog = null;
+    root.remove();
+  }, { once: true });
+  const live = () => root.open && dialog === root && revision === currentSessionRevision();
+  let busy = false;
+  const run = async (fn) => {
+    if (!live() || busy) return;
+    busy = true;
+    body.inert = actions.inert = true;
+    status.textContent = "Working…";
+    try {
+      await fn();
+    } catch (error) {
+      if (live()) status.textContent = error?.status === 404 && title === "Transfer setup"
+        ? "Setup transfer needs a newer Eva service." : error?.message || "Could not finish. Please try again.";
+    } finally {
+      busy = false;
+      actions.inert = body.inert = false;
+    }
+  };
+  document.body.append(root);
+  return { body, status, actions, live, run, close: () => root.close(), show: () => root.showModal() };
+}
+
+function choice(values, initial, label) {
+  const select = el("select", { attrs: { "aria-label": label } },
+    values.map(([value, name]) => el("option", { value, text: name })));
+  select.value = initial;
+  return select;
+}
+
+function effort(levels, current) {
+  return choice([["", "Model default"], ...levels.map(level =>
+    [level, level === "xhigh" ? "Extra high" : level.charAt(0).toUpperCase() + level.slice(1)])],
+    levels.includes(current) ? current : "", "Thinking effort");
+}
+
+function changeRow(text) {
+  // Keep the full server review visible on demand, even for a many-role preset.
+  const parts = text.split(" · ");
+  if (parts[0] !== "OMP config.yml" || parts.length < 3) return el("li", { text });
+  const [, name, roles, thinking] = parts;
+  const assignments = roles.split(", ");
+  return el("li", { class: "library-preset-change" },
+    el("details", { open: assignments.length === 1 },
+      el("summary", {}, el("strong", { text: name }), el("span", { class: "muted",
+        text: " · " + assignments.length + (assignments.length === 1 ? " role" : " roles") + (thinking ? " · " + thinking : "") })),
+      el("div", { class: "library-role-list" }, assignments.map(line => el("div", { text: line })))));
+}
+
+// A package names services, never their installers or credentials. Only the
+// local catalog can supply a setup action. Keep the review usable while it loads.
+function showPluginSetup(ui, section, services, onSetup, canLeave) {
+  if (!section || !onSetup || !Array.isArray(services) || !services.length) return;
+  const rows = new Map([...section.querySelectorAll("li")].map(row => [row.textContent, row]));
+  const missing = new Set(services.filter(id => rows.has("Plugin · " + id)));
+  if (!missing.size) return;
+  fetchLocalPlugins().then(report => {
+    if (!ui.live() || !section.isConnected || !Array.isArray(report?.plugins)) return;
+    const plugins = report.plugins.filter(p => missing.has(p.id) && !p.added && !p.accounts?.length);
+    const ids = plugins.map(p => p.id);
+    for (const plugin of plugins) {
+      const row = rows.get("Plugin · " + plugin.id);
+      const label = plugin.label || plugin.id;
+      const setup = button("Set up", () => {
+        if (!ui.live() || !canLeave()) return;
+        ui.close();
+        onSetup(ids, plugin.id);
+      });
+      setup.setAttribute("aria-label", "Set up " + label);
+      setup.hidden = !canLeave();
+      row.classList.add("library-plugin-change");
+      row.replaceChildren(el("span", { text: label }), setup);
+    }
+  }).catch(() => { /* The original review still lists each missing service. */ });
+}
+
+function review(ui, data, onSaved, preset = false, onPluginSetup) {
+  const post = (apply, review) => request(packagePath, {
+    method: "POST", redirect: "error", body: { package: data, apply, review },
+  });
+  return ui.run(async () => {
+    const plan = await post(false);
+    if (!ui.live()) return;
+    const list = (title, items) => items?.length ? el("div", { class: "library-changes" },
+      el("strong", { text: title + " (" + items.length + ")" }), el("ul", {}, items.map(changeRow))) : null;
+    const reconnect = list("Review on this computer", plan.reconnect);
+    const fields = [...ui.body.childNodes];
+    const controls = [...ui.actions.childNodes];
+    const back = button(preset ? "Edit preset" : "Back", () => {
+      ui.body.replaceChildren(...fields);
+      ui.actions.replaceChildren(...controls);
+      ui.status.textContent = "";
+      (ui.body.querySelector("input:not([hidden])") || controls[0])?.focus();
+    });
+    ui.body.replaceChildren(...[
+      list("Add", plan.add), list("Keep unchanged", plan.keep), reconnect,
+    ].filter(Boolean));
+    let canLeave = !plan.add.length;
+    showPluginSetup(ui, reconnect, data.plugins, onPluginSetup, () => canLeave);
+    ui.status.textContent = plan.add.length || reconnect ? "" : "No changes to apply.";
+    ui.actions.replaceChildren(back);
+    if (!plan.add.length) return;
+    ui.actions.append(button(preset ? "Save preset" : "Apply changes", () => ui.run(async () => {
+      const result = await post(true, plan.review);
+      if (!ui.live()) return;
+      if (!result.applied) throw new Error("Review this setup again before applying.");
+      ui.actions.replaceChildren();
+      ui.status.textContent = preset ? "Preset saved." : "Setup imported.";
+      ui.body.replaceChildren(...[list("Added", result.add), reconnect].filter(Boolean));
+      canLeave = true;
+      for (const action of reconnect?.querySelectorAll(".library-plugin-change button") || []) action.hidden = false;
+      onSaved(true);
+      if (preset) ui.close();
+    }), "primary"));
+  });
+}
+
+export function transferSetup(onSaved, onPluginSetup) {
+  const ui = modal("Transfer setup");
+  const input = el("input", { type: "file", accept: "application/json,.json", hidden: true });
+  input.addEventListener("change", async () => {
+    const file = input.files[0];
+    if (!file) return;
+    input.value = "";
+    try {
+      if (file.size > 2 * 1024 * 1024) throw new Error();
+      const data = JSON.parse(await file.text());
+      if (data?.format !== "eva-setup-v1") throw new Error();
+      if (ui.live()) await review(ui, data, onSaved, false, onPluginSetup);
+    } catch {
+      ui.status.textContent = "Choose an Eva setup JSON file up to 2 MB.";
+    }
+  });
+  ui.body.append(el("p", { text: "Move presets and a list of connections to another Eva installation. Sign in again there. Keys and permissions stay here." }),
+    el("p", { class: "hint", text: "Import shows what will change before you apply it." }), input);
+  ui.actions.append(
+    button("Import file", () => input.click()),
+    button("Export setup", () => ui.run(async () => {
+      const data = await request(packagePath, { redirect: "error" });
+      if (!ui.live()) return;
+      const file = new Blob([JSON.stringify(data, null, 2) + "\n"], { type: "application/json" });
+      if (file.size > 2 * 1024 * 1024) throw new Error("This setup exceeds the 2 MB import limit.");
+      const url = URL.createObjectURL(file);
+      const download = el("a", { href: url, download: "eva-setup.json" });
+      ui.body.append(download);
+      download.click();
+      download.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      ui.status.textContent = data.skipped
+        ? "Exported eva-setup.json. Skipped " + data.skipped + " unsupported or private entries."
+        : "Exported eva-setup.json.";
+    }), "primary"));
+  ui.show();
+}
+
+function createPreset(onSaved, selector = "", level = "") {
+  const ui = modal("New OMP preset");
+  const name = el("input", { type: "text", maxLength: 96, placeholder: "Daily coding", required: true });
+  const model = el("input", { type: "text", value: selector, placeholder: "openrouter/provider/model", required: true });
+  const thinking = effort(["off", "minimal", "low", "medium", "high", "xhigh", "max"], level);
+  ui.body.append(field("Preset name", name), field("Model ID with provider", model), field("Thinking effort", thinking),
+    el("p", { class: "hint", text: "Uses OMP’s sign-in. For a new model ID, check that your provider supports it." }));
+  ui.actions.append(button("Review preset", () => {
+    if (!name.reportValidity() || !model.reportValidity()) return;
+    const entry = { name: name.value.trim(), model_roles: { default: model.value.trim() } };
+    if (thinking.value) entry.thinking_level = thinking.value;
+    review(ui, { format: "eva-setup-v1", omp_presets: [entry] }, onSaved, true);
+  }, "primary"));
+  ui.show();
+  name.focus();
+}
+
+function modelName(item) {
+  return item.kind === "omp_preset" ? item.selector : item.model_label || item.selector || item.engine;
+}
+
+function sourceKey(item) {
+  switch (item.kind) {
+    case "omp_preset": return "preset";
+    case "detected_cli": return "cli";
+    case "vendor_profile": return "profile";
+    case "shared_provider":
+    case "api_connection": return "account";
+    case "lane": return "native";
+    default: return "provider:" + item.provider;
+  }
+}
+
+function subtitle(item) {
+  const agent = { harness: "Eva Native", omp: "OMP", claude: "Claude Code", codex: "Codex", pi: "Pi", freehand: "FreeHand" };
+  switch (sourceKey(item)) {
+    case "preset": return item.ready === false && item.detail
+      ? [item.detail, item.model].filter(Boolean).join(" · ") : item.model || "OMP preset";
+    case "cli": return "Installed agent";
+    case "profile": return (agent[item.engine] || item.engine) + " · Linked sign-in";
+    case "account": return item.group_label || item.provider_label || "Saved account";
+    case "native": return "Eva Native";
+    default: return [item.provider_label || item.provider, "OMP"].filter(Boolean).join(" · ");
+  }
+}
+
+function choose(item, { onChat, onRefresh, current }) {
+  const ui = modal(modelName(item));
+  const live = item.kind === "omp_model";
+  const cli = item.kind === "detected_cli";
+  const native = item.kind === "lane";
+  const omp = live || item.kind === "omp_preset";
+  const account = sourceKey(item) === "account";
+  const levels = live || native ? item.thinking_levels || [] : [];
+  const thinking = effort(levels, item.default_thinking);
+  const selector = () => item.selector + (thinking.value ? ":" + thinking.value : "");
+  ui.body.append(el("p", { class: "library-model-id", text: cli
+    ? item.detail || "Uses the existing sign-in on this computer."
+    : [subtitle(item), live ? item.selector : native ? item.model : null].filter(Boolean).join(" · ") }));
+  const engine = account ? choice([["harness", "Eva Native"], ["omp", "OMP"], ["pi", "Pi"]]
+    .filter(([id]) => !item.agents || item.agents.includes(id)), "harness", "Chat agent") : null;
+  if (engine) {
+    if (!engine.value) engine.selectedIndex = 0;
+    ui.body.append(field("Chat agent", engine));
+  }
+  if (levels.length) ui.body.append(field("Thinking effort", thinking));
+  if (live) ui.body.append(button("Save as preset", () => createPreset(onRefresh, item.selector, thinking.value)));
+  if (omp && item.can_use_in_work && typeof current === "string") {
+    const work = button("Set for new OMP projects", () => ui.run(async () => {
+      await saveOmpWorkPreset(current, selector());
+      if (!ui.live()) return;
+      ui.close();
+      onRefresh(true, "Saved " + modelName(item) + " for new OMP projects.");
+    }));
+    const sync = () => { work.disabled = selector() === current; };
+    thinking.addEventListener("change", sync);
+    sync();
+    ui.body.append(el("p", { class: "hint", text: "Work defaults apply to new OMP projects. Saved projects keep their choices." }));
+    ui.actions.append(work);
+  }
+  if (item.can_use_in_chat && onChat) {
+    ui.actions.append(button("Use in Chat", () => {
+      const issue = onChat(engine?.value || item.engine, omp || native ? selector() : "", item.connection_id || "");
+      if (issue) ui.status.textContent = issue;
+      else ui.close();
+    }, "primary"));
+  }
+  ui.show();
+}
+
+export function modelLibrary({ catalog, connections, filters, onChat, onRefresh, current, onAdd }) {
+  const items = (catalog || []).filter(r => {
+    if (!r?.engine) return false;
+    if (r.kind === "lane") return r.selector?.startsWith("lane:") && !r.connection_id;
+    if (r.kind === "vendor_profile") return r.connection_id?.startsWith("vp_");
+    if (["api_connection", "shared_provider"].includes(r.kind)) return /^(shared:|mc_)/.test(r.connection_id);
+    return r.kind === "detected_cli" || (r.selector && ["omp_model", "omp_preset"].includes(r.kind));
+  }).map(item => {
+    if (sourceKey(item) !== "account") return item;
+    const account = connections?.find(row => row.id === item.connection_id);
+    return { ...item, agents: account?.chat_agents, raw: account?.model, ready: item.ready && account?.ready !== false };
+  });
+  const providers = new Map(items.filter(r => r.kind === "omp_model").map(r => [r.provider, r.provider_label || r.provider]));
+  const sources = [["preset", "Saved presets"], ["account", "API accounts"], ["native", "Eva Native"],
+    ["profile", "Linked sign-ins"], ["cli", "Installed agents"]].filter(([key]) => items.some(item => sourceKey(item) === key));
+  const source = choice([["", "All sources"], ...sources,
+    ...[...providers].sort((a,b) => a[1].localeCompare(b[1])).map(([k,v]) => ["provider:" + k, v + " · OMP"])],
+    filters.source, "Filter by source");
+  source.id = "models-source";
+  const index = items.map(item => {
+    const key = sourceKey(item);
+    const detail = subtitle(item);
+    const rank = item.is_chat_default || item.is_work_default ? 0 : key === "account" ? 1 :
+      key === "preset" ? 2 : key.startsWith("provider:") ? 4 : 3;
+    const text = [item.selector, item.model_label, item.model, item.raw, detail, item.provider, item.provider_label, item.engine, key]
+      .join(" ").toLowerCase();
+    return { item, key, detail, rank, text };
+  }).sort((a,b) => a.rank - b.rank || Number(!a.item.ready) - Number(!b.item.ready));
+  if (source.selectedIndex < 0) filters.source = source.value = "";
+  const search = el("input", { id: "models-search", type: "search", placeholder: "Search models",
+    value: filters.query, attrs: { "aria-label": "Search models, presets and providers" } });
+  const count = el("span", { class: "library-count", attrs: { role: "status" } });
+  const results = el("div", { class: "library-results" });
+  const root = el("section", { class: "model-library", id: "models-detected-subscriptions", attrs: { "aria-label": "Model library" } },
+    el("div", { class: "library-heading" }, el("h2", { text: "Model library" }), count,
+      button("New preset", () => createPreset(onRefresh))),
+    el("div", { class: "library-tools" }, el("div", { class: "library-search" }, icon("search"), search), source),
+    results);
+  function paint() {
+    const terms = filters.query.trim().toLowerCase().split(/\s+/);
+    const matches = index.filter(({key, text}) =>
+      (!filters.source || filters.source === key) && terms.every(t => text.includes(t)));
+    count.textContent = String(matches.length);
+    results.replaceChildren();
+    if (!matches.length) {
+      const filtered = filters.source || filters.query;
+      results.append(el("div", { class: "library-empty" },
+        el("p", { text: filtered ? "No matching models." : "No models found on this computer." }),
+        filtered ? button("Clear filters", () => {
+          search.value = source.value = "";
+          reset();
+          search.focus();
+        }) : button("Connect a provider", onAdd)));
+      return;
+    }
+    const limit = filters.limit;
+    for (const { item, detail } of matches.slice(0, limit)) {
+      const cli = item.kind === "detected_cli";
+      const preset = item.kind === "omp_preset";
+      const work = item.can_use_in_work && (preset || item.kind === "omp_model") && typeof current === "string";
+      const unavailable = !item.ready || !(item.can_use_in_chat || work) || item.agents?.length === 0;
+      const active = item.is_chat_default && item.is_work_default ? "Chat & Work" :
+        item.is_chat_default ? "Chat" : item.is_work_default ? "Work" : "";
+      const row = el("button", { type: "button", class: "library-item", disabled: unavailable,
+        title: unavailable && preset ? detail : item.raw || (item.connection_id ? item.model_label : item.selector),
+        attrs: { "data-kind": item.kind, "data-choice": [item.kind, item.engine, item.connection_id, item.selector].join("|") },
+        on: { click: () => choose(item, { onChat, onRefresh, current }) } },
+        icon(cli ? "computer" : preset ? "pin" : "models"),
+        el("span", { class: "library-name" }, el("strong", { text: modelName(item) }), el("span", { text: detail })),
+        unavailable || active ? el("small", { text: unavailable ? "Unavailable" : active }) : null,
+        icon("chevron"));
+      results.append(row);
+    }
+    if (matches.length > limit) results.append(button("Show more", () => {
+      filters.limit += 25;
+      paint();
+      results.children[limit]?.focus();
+    }, "quiet"));
+  }
+  function reset() {
+    filters.query = search.value;
+    filters.source = source.value;
+    filters.limit = 8;
+    paint();
+  }
+  search.addEventListener("input", reset);
+  search.addEventListener("keydown", event => {
+    if (["ArrowDown", "Enter"].includes(event.key)) {
+      event.preventDefault();
+      results.querySelector(".library-item:enabled")?.focus();
+    }
+  });
+  source.addEventListener("change", reset);
+  paint();
+  return root;
+}

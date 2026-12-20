@@ -9,8 +9,10 @@ use std::thread;
 use std::time::Duration;
 
 use eva_harness::{FinishReason, Message, Model, Session, ToolCall, ToolSpec, Usage};
+#[cfg(unix)]
+use eva_model_vertex::GcloudTokenSource;
 use eva_model_vertex::{
-    is_auth_error, is_gcloud_missing_error, is_reauth_error, AccessToken, GcloudTokenSource,
+    is_auth_error, is_gcloud_missing_error, is_reauth_error, AccessToken,
     ThinkingLevel, TokenError, TokenSource, VertexClient, VertexConfig, VertexError,
     DEFAULT_THINKING_ROOM_TOKENS, EMPTY_REPLY_MESSAGE, GCLOUD_MISSING_MESSAGE, REAUTH_MESSAGE,
 };
@@ -217,6 +219,37 @@ fn test_config(base_url: &str) -> VertexConfig {
     VertexConfig::new("demo-project", "demo-gemini")
         .with_location("global")
         .with_base_url(base_url)
+}
+
+#[test]
+fn stop_releases_the_turn_before_stalled_headers_or_sse_data_arrive() {
+    for headers_sent in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let server_cancel = Arc::clone(&cancel);
+        let (release, stalled) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_http_request(&mut stream);
+            if headers_sent {
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+            }
+            // Hold the response open. Stop must work without the provider
+            // sending the next byte or closing the connection.
+            thread::sleep(Duration::from_millis(100));
+            server_cancel.store(true, Ordering::SeqCst);
+            stalled.recv_timeout(Duration::from_secs(2)).is_ok()
+        });
+        let client = VertexClient::new(test_config(&url), FakeTokenSource::ok("tok-stop")).unwrap();
+        let reply = client.complete_stream(
+            &[Message::user("Wait")], &[], &cancel,
+            &mut |_| panic!("unexpected text"), &mut |_| panic!("unexpected thinking"),
+        );
+        let _ = release.send(());
+        assert!(server.join().unwrap(), "Stop waited for the provider, headers sent = {headers_sent}");
+        assert_eq!(reply.unwrap().finish_reason, FinishReason::Cancelled);
+    }
 }
 
 #[test]

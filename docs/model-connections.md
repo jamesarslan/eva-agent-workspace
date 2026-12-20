@@ -4,7 +4,13 @@ Save a model once in **Models** and use it with **Eva Native** or **OMP** in Cha
 
 ## Choose a model
 
-1. Open **Models → Routing & Accounts → Add account or provider**. On a phone, use **Accounts → Add account**.
+Open **Models** and search by model ID, provider or preset name. Choose **Use in Chat** to keep your draft, or set a default for new OMP projects. For a live OMP session, see [Change models during a session](work.md#change-models-during-a-session).
+
+An unavailable preset keeps its original IDs. Connect the missing provider or add the exact model to OMP on this computer. Eva checks the actual selection again before sending a prompt.
+
+## Add a provider
+
+1. Open **Models → Overview → Add provider**. For a service on this computer, see [Local models](local-models.md).
 2. Choose **OpenRouter API** or **OpenAI & compatible APIs**. For the latter, select a **Service**. Name the connection and enter a model ID your account can use.
 3. For OpenRouter, choose **Sign in with OpenRouter**, paste a key or choose its text file. For a hosted service, enter its own API key. For **Local or custom server**, enter the API base URL and key. **Auto** leaves reasoning effort to the model.
 4. Choose **Use as default** before starting sign-in, or before **Save & connect** when using a key. To give one agent a different default, use **Models → Agents & Defaults**.
@@ -14,9 +20,23 @@ The model ID determines which model the provider receives. The same model can ap
 
 If someone changes defaults while the form or sign-in is open, Eva saves the new connection and keeps the newer choices. Review them in **Models**. You can still select the new account for one chat or choose **Make default**.
 
+## Move your setup
+
+In **Models → Transfer setup**, export a file, then open it in Eva on the other computer. Review the proposed additions, conflicts and accounts that need attention before applying the changes. Check the names and model IDs before sharing this file.
+
+Choose **Set up** next to a missing app to open its connection form. If the file also adds presets, apply those first. The **From transfer** filter keeps the other apps together in Plugins. Sign in and choose permissions on this computer.
+
+```sh
+eva preset export setup.json
+eva preset import setup.json
+eva preset import setup.json --apply
+```
+
+Eva keeps existing presets and matches compatible API models to accounts by provider and name. A preset can refer to a model that the destination computer has not installed. Sign in through the agent on that computer and reconnect any missing tools. The file contains no subscription tokens, API keys or permission grants.
+
 ### Use another model on the same account
 
-1. In **Models → Accounts**, find the saved API account or local server and choose **Add model**.
+1. In **Models → Overview**, find your account under **Model connections** and choose **Add model**.
 2. Enter a model ID or choose one of the available models. OpenRouter also accepts a model page link. Give the choice a distinct name for Chat and Work. Set the reasoning effort if offered.
 3. Choose **Save model**. It appears under the original account. Pick it for one session or choose **Make default** separately.
 
@@ -80,7 +100,7 @@ In **Chat**, you can send directly with Eva Native, OMP or Pi. For a Work-only c
 | FreeHand with a named connection | A separate FreeHand profile. Its commands can run **without asking**. Available only on macOS, Linux or inside WSL when Eva runs there too, the computer is already on Turbo and the session uses Experienced engineer. |
 | Eva Native | Select a saved connection in Chat or a named model in Work. See [model order and tool behavior](work.md#presets). |
 
-Install Pi on the computer running Eva. Eva looks for the `pi` executable on PATH or at the full path in `WB_PI_BIN`. Windows requires a standalone `pi.exe`. On supported macOS and Linux hosts, **Add sign-in** also offers [ChatGPT with Pi](agent-sign-ins.md) for Chat. This separate sign-in needs an explicit model and does not receive Eva plugin tools. Choose a different agent for projects that require a sandbox.
+Install Pi on the computer running Eva. Eva looks for the `pi` executable on PATH or at the full path in `WB_PI_BIN`. On Windows use the standalone `pi.exe` or the [official Pi installer](https://pi.dev/) with Node.js in its default layout. Choose **Recheck** in Models after installation. On supported macOS and Linux hosts, **Add sign-in** also offers [ChatGPT with Pi](agent-sign-ins.md) for Chat. This separate sign-in needs an explicit model and does not receive Eva plugin tools. Choose a different agent for projects that require a sandbox.
 
 Named OMP and FreeHand sessions in Work require the default preset and Advisor off. A project that requires a sandbox keeps that requirement. Use **Agent default** if your settings are incompatible. OMP also checks for local environment and agent configuration files. Use a clean project for the example. Keep your original project's settings intact.
 

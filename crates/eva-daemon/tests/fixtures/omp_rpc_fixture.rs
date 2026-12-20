@@ -57,6 +57,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("mcp") {
         return work_tools::serve(&args);
     }
+    if args.windows(2).any(|p| p == ["--preset", "review"]) {
+        return work_tools::preset_peer(&args);
+    }
     let option = |name| args.windows(2).find(|a| a[0] == name).unwrap()[1].as_str();
     let pi = args.iter().any(|a| a == "--provider");
     let model_id = if pi {

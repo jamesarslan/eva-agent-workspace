@@ -343,6 +343,10 @@ fn resolve_target(api: &dyn ProjectsApi, target: &str) -> Result<Value, String> 
     let body = api
         .call("GET", "/api/local/projects", None)
         .map_err(|e| e.user_message())?;
+    find_project(&body, target)
+}
+
+pub(crate) fn find_project(body: &Value, target: &str) -> Result<Value, String> {
     let projects = body.get("projects").and_then(Value::as_array).cloned().unwrap_or_default();
     let key = target.trim();
     if let Some(p) = projects.iter().find(|p| str_of(p, "id") == key) {

@@ -244,6 +244,34 @@ async fn pinned_omp_host_uses_only_the_selected_tool_and_revokes_it_live() {
 }
 
 #[tokio::test]
+async fn saved_work_tools_still_require_current_folder_and_tool_grants() {
+    let lab = Lab::new();
+    let save = |expected: &str, choices: Value| {
+        lab.mgr.save_omp_choices("owner", serde_json::from_value(json!({
+            "project_id":lab.project,"choices":choices,"expected":expected
+        })).unwrap())
+    };
+    let choices = lab.body()["omp_plugins"].clone();
+    assert!(save("", choices.clone()).is_err());
+    lab.share();
+    assert!(save("", json!([{"account_id":lab.account,"tools":["delete_pod"]}])).is_err());
+    let result = save("", choices.clone()).unwrap();
+    let revision = result["revision"].as_str().unwrap();
+    assert!(!revision.is_empty());
+    let view = lab.mgr.omp_plugin_choices(&lab.project);
+    assert_eq!(view["saved"], choices);
+    assert_eq!(view["revision"], revision);
+    assert!(save("", json!([])).is_err());
+    lab.store.set_omp_chat_tools(&lab.account, &[]).unwrap();
+    assert!(lab.mgr.omp_plugin_choices(&lab.project)["saved"].is_null());
+    assert!(save(revision, choices).is_err());
+    assert_eq!(save(revision, json!([])).unwrap()["revision"], "");
+    assert!(lab.mgr.omp_plugin_choices(&lab.project)["revision"].is_null());
+    assert_eq!(lab.calls(), 0);
+    assert_eq!(lab.model.calls(), 0);
+}
+
+#[tokio::test]
 async fn plugin_picker_and_launch_require_every_permission_and_an_explicit_profile() {
     let lab = Lab::new();
     let mgr = &lab.mgr;
@@ -576,6 +604,52 @@ async fn omp_work_relay_refuses_unselected_tools_and_tool_choice_before_provider
         );
     }
     assert_eq!(lab.model.calls(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preset_tools_require_the_reviewed_model_and_recheck_it_during_approval() {
+    let lab = Lab::new();
+    lab.share();
+    lab.drivers(false);
+    let mgr = &lab.mgr;
+    let mut launch = lab.body();
+    launch["model_connection"] = json!("");
+    launch["preset"] = json!("review");
+    let request = |payload: &Value| serde_json::from_value(payload.clone()).unwrap();
+    for wrong in [Value::Null, json!(""), json!("other/basic"), json!("openai-codex/wrong")] {
+        launch["omp_tool_model"] = wrong;
+        assert!(mgr.create_session("owner", request(&launch)).await.is_err());
+    }
+    assert!(mgr.list_sessions(10).unwrap().is_empty());
+    let pin = "openai-codex/basic";
+    launch["omp_tool_model"] = json!(pin);
+    let id = mgr.create_session("owner", request(&launch)).await.unwrap().id;
+    let choices = mgr.session_model("owner", &id, None).await.unwrap();
+    assert_eq!(choices["tools_pinned"], true);
+    assert_eq!(choices["models"], json!([pin]));
+    assert!(mgr.session_model("owner", &id, Some((pin, "openrouter/demo/new:free"))).await.is_err());
+    assert!(mgr.send_input("owner", &id, "send", "/model other/basic", None).await.is_err());
+    for (n, decision, calls) in [(1, "deny", 0), (2, "allow", 1)] {
+        mgr.send_input("owner", &id, "send", "Inspect", None).await.unwrap();
+        let dialog = lab.pending(&id).await;
+        assert_eq!(dialog.tool_name, NAME);
+        mgr.decide_approval("owner", &id, &dialog.request_id, decision).await.unwrap();
+        portable::wait_for_replies(mgr, &id, n).await;
+        assert_eq!(lab.calls(), calls);
+    }
+    mgr.send_input("owner", &id, "send", "Again", None).await.unwrap();
+    let item = lab.pending(&id).await;
+    fs::write(lab.folder.join("different-model"), "").unwrap();
+    assert!(matches!(
+        mgr.decide_approval("owner", &id, &item.request_id, "allow").await,
+        Err(work_sessions::WorkSessionError::Conflict { code: "omp_plugins_unavailable", .. })
+    ));
+    portable::wait_for_replies(mgr, &id, 3).await;
+    assert_eq!(lab.calls(), 1);
+    assert_eq!(lab.model.calls(), 0);
+    assert!(mgr.send_input("owner", &id, "send", "WrongModel", None).await.is_err());
+    assert!(mgr.list_events(&id, 0, 100).unwrap().iter().all(|e| e.payload["message"] != "WrongModel"));
+    mgr.end_session("owner", &id).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

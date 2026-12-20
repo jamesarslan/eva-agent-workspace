@@ -20,7 +20,7 @@ const WRONG: &str = "The agent requested a different model, route or tool. No re
 const STOPPED: &str =
     "This model connection is paused. Reconnect in Models and resume the session.";
 pub(super) const RESPONSE: &str =
-    "OpenRouter returned an incomplete response. Resume or choose another account.";
+    "The model stopped responding. Check the server and the last completed step before retrying.";
 const SETUP: &str = "Eva could not prepare a private model session.";
 const MAX_LINE: u64 = 1024 * 1024;
 const MAX_REPLY: u64 = 16 * 1024 * 1024;
@@ -513,7 +513,9 @@ fn forward(
             .read_line(&mut line)
             .map_err(|e| {
                 if super::timed_out(e.kind()) {
-                    super::TIMEOUT
+                    if route.revision.shared.as_ref().is_some_and(|s| s.provider != "openrouter") {
+                        "The model server timed out. Check the last completed step before retrying."
+                    } else { super::TIMEOUT }
                 } else {
                     RESPONSE
                 }
@@ -642,11 +644,7 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
             if begin.is_closed() {
                 return Err(STOPPED);
             }
-            match &route.revision.shared {
-                Some(rec) if rec.provider == "openai_compat" =>
-                    route.accounts.provider.compatible_chat(&rec.base_url, &key, body),
-                _ => route.accounts.provider.chat(&key, body),
-            }
+            route.revision.send(route.accounts.provider.as_ref(), &key, body)
         });
         if begin.is_closed() {
             return;

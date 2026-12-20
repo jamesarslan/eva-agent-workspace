@@ -438,7 +438,7 @@ export function renderMarkdown(rawText) {
       const level = Math.min(4, headingMatch[1].length + 1);
       const heading = document.createElement("h" + level);
       heading.className = "md-heading md-h" + level;
-      appendInline(heading, headingMatch[2]);
+      appendInline(heading, headingMatch[2].replace(/(?:^|\s+)#+\s*$/, ""));
       frag.append(heading);
       i += 1;
       continue;

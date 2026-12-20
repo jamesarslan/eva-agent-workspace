@@ -414,17 +414,21 @@ pub fn detect(host: &dyn EngineHost) -> DetectResult {
     }
 
     let mut gpu = nvidia_gpu(host);
-    let rows = if system == System::Windows {
+    // A working CUDA driver already wins backend selection. Avoid launching a
+    // process for every Windows display adapter when none can change the result.
+    let rows = if gpu.is_empty() && system == System::Windows {
         host.windows_display_adapters()
     } else {
         Vec::new()
     };
-    let vendors = if system == System::Windows {
+    let vendors = if !gpu.is_empty() {
+        BTreeSet::new()
+    } else if system == System::Windows {
         vendors_from(&rows)
     } else {
         linux_adapters_in(&host.linux_drm_root())
     };
-    let vulkan = vulkan_loader(host, system);
+    let vulkan = gpu.is_empty() && vulkan_loader(host, system);
     let (backend, vendor, reason) = choose_backend(system, !gpu.is_empty(), &vendors, vulkan);
 
     if gpu.is_empty() {
@@ -460,16 +464,22 @@ pub fn resolve_backend(
     host: &dyn EngineHost,
     requested: Option<&str>,
 ) -> Result<(Backend, String), EngineError> {
-    let found = detect(host);
+    resolve_detected(&detect(host), requested)
+}
+
+pub(crate) fn resolve_detected(
+    found: &DetectResult,
+    requested: Option<&str>,
+) -> Result<(Backend, String), EngineError> {
     if !found.supported {
-        return Err(EngineError::Unsupported(found.reason));
+        return Err(EngineError::Unsupported(found.reason.clone()));
     }
     match requested {
         None | Some("") | Some("auto") => {
             let backend = found.parsed_backend().ok_or_else(|| {
                 EngineError::Unsupported(found.reason.clone())
             })?;
-            Ok((backend, found.reason))
+            Ok((backend, found.reason.clone()))
         }
         Some(raw) => {
             let mac = found.system == System::Macos;

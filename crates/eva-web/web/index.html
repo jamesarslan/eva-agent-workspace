@@ -297,21 +297,22 @@
           </span>
           <span class="nav-count nav-count-attention" id="nav-work-badge" hidden></span>
         </a>
-        <a class="nav nav-space" id="nav-factories" href="#/factories" data-route="factories" data-space="build" aria-keyshortcuts="g b" aria-describedby="nav-factories-desc">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-factories"></use></svg>
-          <span class="nav-space-text">
-            <span class="nav-label">Build</span>
-            <span class="nav-space-desc" id="nav-factories-desc">Larger builds, planned and proved</span>
-          </span>
-        </a>
         <div class="nav-group-label" id="rail-tools-label" data-level-heading="tools">Tools &amp; System</div>
+        <a class="nav" id="nav-models" href="#/models" data-route="models" data-level="chat">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
+          <span class="nav-label">Models</span>
+        </a>
+        <a class="nav" id="nav-plugins" href="#/plugins" data-route="plugins" data-level="chat">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plugins"></use></svg>
+          <span class="nav-label">Plugins</span>
+        </a>
+        <a class="nav" id="nav-machines" href="#/machines" data-route="machines" data-level="chat">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-machines"></use></svg>
+          <span class="nav-label">Machines</span>
+        </a>
         <a class="nav" id="nav-first-steps" data-short="Setup" aria-label="First steps" href="#/first-steps" data-route="first-steps" data-level="chat">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-first-steps"></use></svg>
           <span class="nav-label">First steps</span>
-        </a>
-        <a class="nav" id="nav-watch-factory" data-short="Watch" aria-label="Watch factory" href="#/watch-factory" data-route="watch-factory" data-level="chat">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-watch"></use></svg>
-          <span class="nav-label">Watch factory</span>
         </a>
         <a class="nav" id="nav-runs" href="#/runs" data-route="runs" data-level="work">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-runs"></use></svg>
@@ -326,12 +327,30 @@
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-routines"></use></svg>
           <span class="nav-label">Routines</span>
         </a>
-        <a class="nav" id="nav-templates" href="#/templates" data-route="templates" data-level="chat">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-templates"></use></svg>
-          <span class="nav-label">Templates</span>
-        </a>
-        <details id="rail-system" class="rail-system">
-          <summary class="nav" title="Tools for models, plugins and computers">
+        <details class="rail-system" id="rail-automation">
+          <summary class="nav" title="Build, monitor and manage templates">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-factories"></use></svg>
+            <span class="nav-label">Automation</span>
+            <svg class="icon rail-chevron" aria-hidden="true" focusable="false"><use href="#i-chevron"></use></svg>
+          </summary>
+          <a class="nav nav-space" id="nav-factories" href="#/factories" data-route="factories" data-space="build" aria-keyshortcuts="g b" aria-describedby="nav-factories-desc">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-factories"></use></svg>
+            <span class="nav-space-text">
+              <span class="nav-label">Build</span>
+              <span class="nav-space-desc" id="nav-factories-desc">Larger builds, planned and proved</span>
+            </span>
+          </a>
+          <a class="nav" id="nav-watch-factory" data-short="Watch" aria-label="Watch factory" href="#/watch-factory" data-route="watch-factory" data-level="chat">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-watch"></use></svg>
+            <span class="nav-label">Watch factory</span>
+          </a>
+          <a class="nav" id="nav-templates" href="#/templates" data-route="templates" data-level="chat">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-templates"></use></svg>
+            <span class="nav-label">Templates</span>
+          </a>
+        </details>
+        <details id="rail-system" class="rail-system" data-level="work">
+          <summary class="nav" title="Packs and this computer">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-machines"></use></svg>
             <span class="nav-label">System tools</span>
             <svg class="icon rail-chevron" aria-hidden="true" focusable="false"><use href="#i-chevron"></use></svg>
@@ -339,18 +358,6 @@
           <a class="nav" id="nav-packs" href="#/packs" data-route="packs" data-level="work">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-packs"></use></svg>
             <span class="nav-label">Packs</span>
-          </a>
-          <a class="nav" id="nav-plugins" href="#/plugins" data-route="plugins" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plugins"></use></svg>
-            <span class="nav-label">Plugins</span>
-          </a>
-          <a class="nav" id="nav-models" href="#/models" data-route="models" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
-            <span class="nav-label">Models</span>
-          </a>
-          <a class="nav" id="nav-machines" href="#/machines" data-route="machines" data-level="work">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-machines"></use></svg>
-            <span class="nav-label">Machines</span>
           </a>
           <a class="nav" id="nav-computer" href="#/computer" data-route="computer" data-level="work">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-computer"></use></svg>
@@ -377,16 +384,6 @@
         </button>
       </nav>
 
-      <div id="rail-shortcuts">
-          <a class="nav" data-route="plugins" href="#/plugins">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plugins"></use></svg>
-            <span class="nav-label">Plugins</span>
-          </a>
-          <a class="nav" data-route="models" href="#/models">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
-            <span class="nav-label">Models</span>
-          </a>
-        </div>
       <div class="rail-foot">
         <button type="button" class="nav" id="rail-tools-menu" data-short="More" aria-label="More tools" aria-haspopup="dialog" aria-controls="more-sheet">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-more"></use></svg>
@@ -551,9 +548,9 @@
         <span>Work</span>
         <span class="bar-count" id="bar-work-badge" hidden></span>
       </a>
-      <a class="bar-item" id="bar-build" href="#/factories" data-route="factories" data-space="build">
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-factories"></use></svg>
-        <span>Build</span>
+      <a class="bar-item" id="bar-models" href="#/models" data-route="models">
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
+        <span>Models</span>
       </a>
       <button class="bar-item" id="bar-more" type="button" aria-haspopup="dialog" aria-controls="more-sheet">
         <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-more"></use></svg>
@@ -573,6 +570,10 @@
           <a class="nav" id="more-first-steps" href="#/first-steps" data-route="first-steps" data-level="chat">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-first-steps"></use></svg>
             <span class="nav-label">First steps</span>
+          </a>
+          <a class="nav" id="more-build" href="#/factories" data-route="factories" data-level="chat">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-factories"></use></svg>
+            <span class="nav-label">Build</span>
           </a>
           <a class="nav" id="more-watch-factory" href="#/watch-factory" data-route="watch-factory" data-level="chat">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-watch"></use></svg>
@@ -606,7 +607,7 @@
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
             <span class="nav-label">Models</span>
           </a>
-          <a class="nav" id="more-machines" href="#/machines" data-route="machines" data-level="work">
+          <a class="nav" id="more-machines" href="#/machines" data-route="machines" data-level="chat">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-machines"></use></svg>
             <span class="nav-label">Machines</span>
           </a>

@@ -30,6 +30,9 @@
     const u = new URL(url, location.href);
     check(u.origin === location.origin, "unexpected external request");
     if (accountRefresh && u.pathname === "/api/local/model-connections") await accountRefresh;
+    if (u.pathname === "/api/local/plugins/native-sources" && (opts.method || "GET") === "GET") {
+      return Response.json({servers:[{id:"docs",name:"Docs"}],skills:[{name:"review",description:"Review changes"}]});
+    }
     if (u.pathname.startsWith("/api/local/plugins")) {
       if (u.pathname !== "/api/local/plugins" || (opts.method || "GET") !== "GET") pluginWrites.push(u.pathname);
       return Response.json(connections);
@@ -58,6 +61,7 @@
     input.value = text;
     input.dispatchEvent(new Event("input", { bubbles: true }));
     $("#chat-send-btn").click();
+    if ($("#chat-handoff-send")) $("#chat-handoff-send").click();
     await wait(() => turns.length > before && !pill()?.disabled && !$("#chat-input").value, "missing answer to " + text);
     check(turns.length === before + 1 && JSON.stringify(turns.at(-1).route?.plugins) === JSON.stringify(expected),
       "wrong account filter on " + text);
@@ -114,6 +118,25 @@
     await send("Use the saved permissions", "restore_defaults");
     await send("Still using the saved permissions", undefined);
     check(pill().textContent === "Plugins", "default state not restored");
+    const engine = $("#chat-composer-engine");
+    engine.value = "harness";
+    engine.dispatchEvent(new Event("change", { bubbles:true }));
+    await wait(() => $("#chat-composer-engine")?.value === "harness", "switch to native");
+    check(pill().textContent === "Tools", "native tools hidden behind Plugins");
+    await open();
+    await click("Turn all off");
+    $('[data-chat-plugin="server:docs"]').click();
+    $('[data-chat-plugin="skill:review"]').click();
+    await click("Use in chat");
+    check(pill().textContent === "Tools · 2", "native tool count");
+    const native = { native: { accounts: [], servers: ["docs"], skills: ["review"] } };
+    await send("Review with docs", native);
+    check(turns.at(-1).route.expected_project_id, "missing project check");
+    location.hash = "#/settings";
+    await wait(() => $("#settings-guide-open"), "open settings");
+    location.hash = "#/";
+    await wait(() => pill()?.textContent === "Tools · 2" && !$("#chat-send-btn")?.disabled, "lost native choices");
+    await send("Keep using those choices", native);
     return "ok";
   } finally { window.fetch = original; }
 })()

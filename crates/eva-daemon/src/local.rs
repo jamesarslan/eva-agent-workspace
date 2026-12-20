@@ -41,7 +41,10 @@ use crate::db::{now_iso, EvaDb};
 mod offline;
 pub(crate) mod omp_work;
 mod openrouter_catalog;
+mod setup_package;
 mod plugin_sharing;
+mod plugin_sources;
+mod downloads;
 mod plugin_browser;
 pub(crate) mod plugin_desktop;
 
@@ -628,6 +631,8 @@ fn test_plugin_account_with_store<V: eva_plugins::Vault>(
 /// Injectable backend for `/api/local/*` handlers so tests can supply deterministic fakes
 /// without touching real host tools, files, or sockets.
 pub trait LocalProvider: Send + Sync + 'static {
+    /// Only the host chooses which OMP config to read or extend.
+    fn omp_config_path(&self) -> Option<PathBuf> { None }
     fn doctor(&self, fresh: bool) -> Result<eva_local::DoctorReport, eva_local::LocalError>;
     fn hardware(&self, fresh: bool) -> eva_local::HardwareReport;
     fn servers(&self, fresh: bool) -> eva_local::ServersReport;
@@ -637,6 +642,9 @@ pub trait LocalProvider: Send + Sync + 'static {
         fresh: bool,
     ) -> Result<eva_local::RecommendationReport, eva_local::LocalError>;
     fn machines(&self, fresh: bool) -> eva_local::MachinesReport;
+    fn add_machine(&self, _name: &str, _target: &str) -> Result<(), eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest("Adding computers is unavailable.".into()))
+    }
     fn check_machine(
         &self,
         name: &str,
@@ -764,12 +772,13 @@ pub trait LocalProvider: Send + Sync + 'static {
         _model_id: &str,
         _ctx: Option<u64>,
         _port: Option<u16>,
+        _replace: Option<&eva_engines::serve::ReviewedServer>,
     ) -> Result<Value, eva_local::LocalError> {
         Err(eva_local::LocalError::BadRequest(
             "Starting a local model server is not supported by this provider.".into(),
         ))
     }
-    fn stop_local_server(&self) -> Result<Value, eva_local::LocalError> {
+    fn stop_local_server(&self, _expected: Option<&eva_engines::serve::ReviewedServer>) -> Result<Value, eva_local::LocalError> {
         Err(eva_local::LocalError::BadRequest(
             "Stopping a local model server is not supported by this provider.".into(),
         ))
@@ -907,8 +916,11 @@ struct EngineInstallJob {
 pub struct RealLocalProvider {
     cfg: Arc<EvaConfig>,
     data_dir: PathBuf,
+    omp_config: Option<PathBuf>,
     models_dir: Option<PathBuf>,
-    cache: eva_local::LocalCache,
+    cache: Arc<eva_local::LocalCache>,
+    downloads: Arc<downloads::Downloads>,
+    server_edit: Mutex<()>,
     packs: Arc<eva_local::PackJobManager>,
     engine_jobs: Arc<Mutex<HashMap<String, EngineInstallJob>>>,
     #[cfg(test)]
@@ -933,8 +945,11 @@ impl RealLocalProvider {
         Self {
             cfg,
             data_dir,
+            omp_config: eva_local::presets::default_omp_config_path(),
             models_dir: None,
-            cache: eva_local::LocalCache::new(),
+            cache: Arc::new(eva_local::LocalCache::new()),
+            downloads: Arc::default(),
+            server_edit: Mutex::default(),
             packs,
             engine_jobs: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
@@ -960,8 +975,11 @@ impl RealLocalProvider {
         Self {
             cfg,
             data_dir,
+            omp_config: None,
             models_dir: Some(models_dir),
-            cache: eva_local::LocalCache::new(),
+            cache: Arc::new(eva_local::LocalCache::new()),
+            downloads: Arc::default(),
+            server_edit: Mutex::default(),
             packs,
             engine_jobs: Arc::new(Mutex::new(HashMap::new())),
             hardware_override: Some(hardware),
@@ -1011,6 +1029,7 @@ impl RealLocalProvider {
 }
 
 impl LocalProvider for RealLocalProvider {
+    fn omp_config_path(&self) -> Option<PathBuf> { self.omp_config.clone() }
     fn doctor(&self, fresh: bool) -> Result<eva_local::DoctorReport, eva_local::LocalError> {
         eva_local::doctor(fresh)
     }
@@ -1041,6 +1060,15 @@ impl LocalProvider for RealLocalProvider {
     fn machines(&self, fresh: bool) -> eva_local::MachinesReport {
         let mgr = eva_machines::Machines::new(self.data_dir.clone(), eva_machines::SystemHost::new());
         self.cache.machines_with(&mgr, fresh)
+    }
+
+    fn add_machine(&self, name: &str, target: &str) -> Result<(), eva_local::LocalError> {
+        let mgr = eva_machines::Machines::new(self.data_dir.clone(), eva_machines::SystemHost::new());
+        mgr.add_new(name, target)
+            .map_err(|e| eva_local::LocalError::BadRequest(e.to_string()))?;
+        eva_local::invalidate_machines_cache();
+        self.cache.machines_with(&mgr, true);
+        Ok(())
     }
 
     fn check_machine(
@@ -1330,13 +1358,20 @@ impl LocalProvider for RealLocalProvider {
         model_id: &str,
         ctx: Option<u64>,
         port: Option<u16>,
+        replace: Option<&eva_engines::serve::ReviewedServer>,
     ) -> Result<Value, eva_local::LocalError> {
+        let _edit = self.server_edit.try_lock().map_err(|_| eva_local::LocalError::Conflict("Another model change is in progress.".into()))?;
         let host = eva_engines::RealHost::new();
         let models_dir = self.effective_models_dir();
         let catalog = eva_catalog::load_catalog(None, eva_catalog::EngineArgsPolicy::AcceptAll)
             .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
         let item = eva_catalog::entry(&catalog, model_id)
             .map_err(|e| eva_local::LocalError::NotFound(e.to_string()))?;
+        let extra_args = eva_catalog::llama_args(&item, &models_dir)
+            .map_err(eva_local::LocalError::BadRequest)?;
+        if port == Some(0) || ctx == Some(0) {
+            return Err(eva_local::LocalError::BadRequest("Check the port and context length.".into()));
+        }
         let inst = eva_catalog::installed(&item, &models_dir)
             .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
         if !inst.installed {
@@ -1359,11 +1394,24 @@ impl LocalProvider for RealLocalProvider {
             model_path,
             context: ctx.unwrap_or(item.settings.context),
             port: port.unwrap_or(eva_engines::DEFAULT_SERVE_PORT),
-            extra_args: item.settings.engine_args.clone().unwrap_or_default(),
+            extra_args,
             dry_run: false,
             ready_timeout_secs: eva_engines::DEFAULT_READY_TIMEOUT_SECS,
             no_key: false,
         };
+        if let Some(reviewed) = replace {
+            let current = eva_engines::serve::read_record(&self.data_dir)
+                .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
+            if !current.is_some_and(|r| r.port == req.port) && eva_engines::EngineHost::port_listening(&host, req.port) {
+                return Err(eva_local::LocalError::Conflict("That port is already in use.".into()));
+            }
+            if eva_engines::serve::find_llama_server(&host, &self.data_dir).is_none() {
+                return Err(eva_local::LocalError::Conflict("Install the local engine before switching.".into()));
+            }
+            eva_engines::serve::stop_reviewed_server(&host, &self.data_dir, Some(reviewed))
+                .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
+            self.cache.invalidate_cache();
+        }
         let outcome = eva_engines::serve::start_server(&host, &self.data_dir, &req, &mut |_, _| {})
             .map_err(|e| match e {
                 eva_engines::ServeError::EngineMissing => eva_local::LocalError::Conflict(
@@ -1375,9 +1423,10 @@ impl LocalProvider for RealLocalProvider {
         Ok(json!({ "ok": true, "outcome": outcome }))
     }
 
-    fn stop_local_server(&self) -> Result<Value, eva_local::LocalError> {
+    fn stop_local_server(&self, expected: Option<&eva_engines::serve::ReviewedServer>) -> Result<Value, eva_local::LocalError> {
+        let _edit = self.server_edit.try_lock().map_err(|_| eva_local::LocalError::Conflict("Another model change is in progress.".into()))?;
         let host = eva_engines::RealHost::new();
-        let outcome = eva_engines::serve::stop_server(&host, &self.data_dir)
+        let outcome = eva_engines::serve::stop_reviewed_server(&host, &self.data_dir, expected)
             .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
         self.cache.invalidate_cache();
         Ok(json!({ "ok": true, "outcome": outcome }))
@@ -1390,43 +1439,40 @@ impl LocalProvider for RealLocalProvider {
         let item = eva_catalog::entry(&catalog, model_id)
             .map_err(|e| eva_local::LocalError::NotFound(e.to_string()))?;
         let id = item.id.clone();
+        let downloads = Arc::clone(&self.downloads);
+        let cache = Arc::clone(&self.cache);
+        let cancel = downloads.begin(&id)?;
         std::thread::spawn(move || {
-            let _ = eva_catalog::download_entry(&item, &models_dir, None, None, |_| {});
+            let result = eva_catalog::download_entry(&item, &models_dir, None, Some(cancel), |_| {});
+            cache.invalidate_cache();
+            downloads.finish(&item.id, result.err());
         });
         Ok(json!({ "ok": true, "model_id": id, "message": "Download started." }))
     }
 
     fn download_jobs(&self) -> Result<Value, eva_local::LocalError> {
-        let jobs = eva_catalog::jobs();
-        Ok(json!({ "jobs": jobs }))
+        Ok(self.downloads.report())
     }
 
     fn cancel_model_download(&self, model_id: &str) -> Result<Value, eva_local::LocalError> {
-        let ok = eva_catalog::cancel_download(model_id);
+        let ok = self.downloads.cancel(model_id);
         Ok(json!({ "ok": ok, "model_id": model_id }))
     }
 
     fn delete_model(&self, model_id: &str) -> Result<Value, eva_local::LocalError> {
+        let _edit = self.server_edit.try_lock().map_err(|_| eva_local::LocalError::Conflict("Another model change is in progress.".into()))?;
         let host = eva_engines::RealHost::new();
-        if let Ok(st) = eva_engines::serve::server_status(&host, &self.data_dir) {
-            if st.running && st.model_id.as_deref() == Some(model_id) {
-                return Err(eva_local::LocalError::Conflict(
-                    "Stop the local model server before removing this model.".into(),
-                ));
-            }
-        }
+        let server = eva_engines::serve::server_status(&host, &self.data_dir)
+            .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
         let models_dir = self.effective_models_dir();
         let catalog = eva_catalog::load_catalog(None, eva_catalog::EngineArgsPolicy::AcceptAll)
             .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
         let item = eva_catalog::entry(&catalog, model_id)
             .map_err(|e| eva_local::LocalError::NotFound(e.to_string()))?;
-        let folder = eva_catalog::destination(&item, &models_dir)
-            .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
-        if folder.is_dir() {
-            std::fs::remove_dir_all(&folder).map_err(|e| {
-                eva_local::LocalError::Conflict(format!("Could not remove model folder: {e}"))
-            })?;
-        }
+        self.downloads.remove(model_id)?;
+        let running = if server.running { server.model_id.as_deref() } else { None };
+        eva_catalog::remove_download(&catalog, &item, &models_dir, running)
+            .map_err(eva_local::LocalError::Conflict)?;
         self.cache.invalidate_cache();
         Ok(json!({ "ok": true, "removed": model_id }))
     }
@@ -1627,6 +1673,45 @@ async fn api_servers(
     }
 }
 
+async fn api_server_models(State(s): State<LocalState>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(e) = owner(&s.cfg, &headers) {
+        return e;
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        address: String,
+    }
+    let Some(input) = serde_json::from_slice::<Input>(&body).ok().filter(|v| v.address.len() <= 256) else {
+        return err(StatusCode::BAD_REQUEST, "bad_request", "Enter a local model server address.");
+    };
+    match tokio::task::spawn_blocking(move || {
+        let base = eva_local::server_models::loopback_base(&input.address)?;
+        if let Some(db) = s.db {
+            let dir = &db.data_dir();
+            if let Ok(Some(record)) = eva_engines::serve::read_record(dir) {
+                let expected = format!("{}/v1", record.address());
+                if record.key_required && (base == expected || base == format!("http://localhost:{}/v1", record.port)) {
+                    let status = eva_engines::serve::server_status(&eva_engines::RealHost::new(), dir)
+                        .map_err(|e| eva_local::LocalError::Conflict(e.to_string()))?;
+                    if status.running && status.healthy && status.port == Some(record.port)
+                        && status.model_id.as_deref() == Some(&record.model_id)
+                    {
+                        return Ok(json!({"base": expected, "managed": true,
+                            "models": [{"id": record.model_id, "context": record.context}]}));
+                    }
+                    return Err(eva_local::LocalError::Conflict("The Eva server is not ready yet.".into()));
+                }
+            }
+        }
+        eva_local::server_models::check(&input.address).map(|report| json!(report))
+    }).await {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal", "Could not check the model server."),
+    }
+}
+
 async fn api_models(
     State(s): State<LocalState>,
     headers: HeaderMap,
@@ -1685,6 +1770,39 @@ async fn api_machines(
             "internal",
             "Listing attached machines failed.",
         ),
+    }
+}
+
+// Save a reference only. Pairing keys and running SSH checks are separate actions.
+async fn api_machine_add(
+    State(s): State<LocalState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Machine {
+        name: String,
+        target: String,
+    }
+
+    let actor = match owner(&s.cfg, &headers) {
+        Ok(actor) => actor,
+        Err(e) => return e,
+    };
+    let Ok(input) = serde_json::from_slice::<Machine>(&body) else {
+        return err(StatusCode::BAD_REQUEST, "bad_request", "Enter a name and SSH address.");
+    };
+    let provider = Arc::clone(&s.provider);
+    match tokio::task::spawn_blocking(move || provider.add_machine(&input.name, &input.target)).await {
+        Ok(Ok(())) => {
+            if let Some(db) = s.db {
+                db.append_audit(&actor, "machine_added", "Saved SSH address");
+            }
+            (StatusCode::CREATED, Json(json!({"added": true}))).into_response()
+        }
+        Ok(Err(e)) => local_err(e),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal", "Could not save this computer."),
     }
 }
 
@@ -2170,6 +2288,8 @@ struct InstallEngineInput {
 struct StartLocalServerInput {
     model_id: String,
     #[serde(default)]
+    replace: Option<eva_engines::serve::ReviewedServer>,
+    #[serde(default)]
     context: Option<u64>,
     #[serde(default)]
     port: Option<u16>,
@@ -2324,7 +2444,20 @@ pub(crate) fn list_shared_providers(db: &EvaDb) -> Vec<SharedProviderRecord> {
     let Ok(conn) = db.open_conn() else {
         return Vec::new();
     };
-    shared::all(&conn).unwrap_or_default()
+    let mut providers = shared::all(&conn).unwrap_or_default();
+    // Only the matching model at the same port may become available again.
+    // Never open a key file or the vault while listing accounts.
+    if providers.iter().any(SharedProviderRecord::eva_local) {
+        let record = eva_engines::serve::read_record(&db.data_dir()).ok().flatten();
+        for rec in providers.iter_mut().filter(|r| r.eva_local()) {
+            rec.enabled &= record.as_ref().is_some_and(|r| {
+                r.key_required && rec.base_url == format!("{}/v1", r.address())
+                    && rec.model == r.model_id
+                    && eva_engines::EngineHost::port_listening(&eva_engines::RealHost::new(), r.port)
+            });
+        }
+    }
+    providers
 }
 
 pub(crate) fn read_default_provider_id(db: &EvaDb) -> Option<String> {
@@ -2355,11 +2488,7 @@ pub(crate) fn shared_provider_to_lane(
     if !rec.supported() {
         return None;
     }
-    let key = if rec.keyless {
-        String::new()
-    } else {
-        resolve_shared_provider_key(db, &rec.vault_slot)?
-    };
+    let key = rec.resolve_key(db)?;
     let effort = rec.reasoning_effort.trim();
     Some(eva_router::Lane {
         id: rec.id.clone(),
@@ -2511,7 +2640,7 @@ async fn api_engine_start(
     };
     let provider = Arc::clone(&s.provider);
     match tokio::task::spawn_blocking(move || {
-        provider.start_local_server(input.model_id.trim(), input.context, input.port)
+        provider.start_local_server(input.model_id.trim(), input.context, input.port, input.replace.as_ref())
     })
     .await
     {
@@ -2525,12 +2654,23 @@ async fn api_engine_start(
     }
 }
 
-async fn api_engine_stop(State(s): State<LocalState>, headers: HeaderMap) -> Response {
+async fn api_engine_stop(State(s): State<LocalState>, headers: HeaderMap, body: Bytes) -> Response {
     if let Err(e) = owner(&s.cfg, &headers) {
         return e;
     }
     let provider = Arc::clone(&s.provider);
-    match tokio::task::spawn_blocking(move || provider.stop_local_server()).await {
+    #[derive(Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
+    struct StopInput {
+        expected: Option<eva_engines::serve::ReviewedServer>,
+    }
+    let input = if body.is_empty() { StopInput::default() } else {
+        let Ok(input) = serde_json::from_slice::<StopInput>(&body) else {
+            return err(StatusCode::BAD_REQUEST, "bad_request", "Check the running model again.");
+        };
+        input
+    };
+    match tokio::task::spawn_blocking(move || provider.stop_local_server(input.expected.as_ref())).await {
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(e)) => local_err(e),
         Err(_) => err(
@@ -2654,10 +2794,12 @@ async fn api_model_router(
     let cfg = Arc::clone(&s.cfg);
     let provider = Arc::clone(&s.provider);
     let db = s.db.clone();
+    // The model library needs configured routes, never a sweep of local
+    // ports. Local models requests discovery separately when it is visible.
+    let include_servers = !headers.get("x-eva-model-view").is_some_and(|v| v == "library");
     match tokio::task::spawn_blocking(move || {
         let lanes_report = provider.lanes(fresh);
         let order = crate::model_order::order_json(&cfg);
-        let servers = provider.servers(fresh);
         let (defaults_revision, has_agent_defaults) = db.as_ref().and_then(|db| {
             DefaultsRevision::read(&db.open_conn().ok()?).ok()
         }).unzip();
@@ -2752,7 +2894,7 @@ async fn api_model_router(
                 "account_id": sp.account_id,
                 "account_label": sp.account_label(&shared_providers),
                 "can_add_model": sp.can_add_model(),
-                "can_change_model": sp.account_id.is_none(),
+                "can_change_model": sp.account_id.is_none() && !sp.eva_local(),
                 "free_only": free_only,
                 "category": category,
                 "category_label": category_label,
@@ -2994,7 +3136,7 @@ async fn api_model_router(
             freehand_turbo,
         });
 
-        json!({
+        let mut report = json!({
             "active_default": active_default,
             "active_summary": bundle.active_summary,
             "catalog": bundle.catalog,
@@ -3011,8 +3153,11 @@ async fn api_model_router(
             "order": order,
             "vendor_profiles": vendor_profiles,
             "api_connections": api_connections,
-            "servers": servers.endpoints,
-        })
+        });
+        if include_servers {
+            report["servers"] = json!(provider.servers(fresh).endpoints);
+        }
+        report
     })
     .await
     {
@@ -3144,6 +3289,8 @@ async fn api_model_router_provider_add(
         "xai" | "deepseek" => "openai_compat".to_string(),
         _ if hosted.is_some() => "openai_compat".to_string(),
         "openai_compat" | "openai-compatible" | "openai" => "openai_compat".to_string(),
+        "eva_local" if !input.keyless && api_key.is_empty()
+            && matches!(input.reasoning_effort.trim(), "" | "auto") => kind.clone(),
         other => {
             return err(
                 StatusCode::BAD_REQUEST,
@@ -3193,7 +3340,7 @@ async fn api_model_router_provider_add(
     if input.keyless && (provider != "openai_compat" || !api_key.is_empty()) {
         return err(StatusCode::BAD_REQUEST, "bad_request", "Only a server on this computer can be saved without a key. Leave its key field empty.");
     }
-    if label.is_empty() || model.is_empty() || (!input.keyless && api_key.is_empty()) {
+    if label.is_empty() || model.is_empty() || (provider != "eva_local" && !input.keyless && api_key.is_empty()) {
         return err(
             StatusCode::BAD_REQUEST,
             "bad_request",
@@ -3208,7 +3355,7 @@ async fn api_model_router_provider_add(
     }
     // A replacement with the same label must never inherit an old session.
     let id = format!("{}-{}", sanitize_provider_slug(&label), Uuid::new_v4().simple());
-    let vault_slot = if input.keyless { String::new() } else { format!("lane:{id}") };
+    let vault_slot = if input.keyless || provider == "eva_local" { String::new() } else { format!("lane:{id}") };
     let rec = SharedProviderRecord {
         account_id: None,
         id: id.clone(),
@@ -3296,7 +3443,7 @@ async fn api_model_router_provider_delete(
         let removed = providers.remove(pos);
         shared::write_setting(&tx, MODEL_ROUTER_PROVIDERS_KEY, &providers, &actor)?;
         shared::remove_default(&tx, Some(&removed), &actor)?;
-        if !removed.keyless && removed.stored_slot_valid() {
+        if !removed.keyless && !removed.eva_local() && removed.stored_slot_valid() {
             let vault = provider_vault(&db, false);
             match vault.delete(eva_plugins::VAULT_SERVICE, &removed.vault_slot) {
                 Ok(()) | Err(eva_plugins::VaultError::NotFound) => {
@@ -3569,6 +3716,7 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
         )
         .route("/api/local/hardware", get(api_hardware))
         .route("/api/local/servers", get(api_servers))
+        .route("/api/local/servers/models", post(api_server_models))
         .route("/api/local/models", get(api_models))
         .route("/api/local/models/downloads", get(api_models_downloads))
         .route("/api/local/models/{id}/download", post(api_model_download))
@@ -3580,6 +3728,11 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
         .route("/api/local/engine/start", post(api_engine_start))
         .route("/api/local/engine/stop", post(api_engine_stop))
         .route("/api/local/model-router", get(api_model_router))
+        .route(
+            "/api/local/setup-package",
+            get(setup_package::export).post(setup_package::import)
+                .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024 + 256)),
+        )
         .route("/api/local/model-router/default", put(api_model_router_default))
         .route(
             "/api/local/model-router/provider",
@@ -3603,9 +3756,10 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
             post(api_harnesses_install_batteries),
         )
         .route("/api/local/recommendation", get(api_recommendation))
-        .route("/api/local/machines", get(api_machines))
+        .route("/api/local/machines", get(api_machines).post(api_machine_add))
         .route("/api/local/machines/{name}/check", post(api_machine_check))
         .route("/api/local/plugins", get(api_plugins))
+        .route("/api/local/plugins/native-sources", get(plugin_sources::list))
         .route(
             "/api/local/plugins/desktop",
             post(plugin_desktop::handle).layer(axum::extract::DefaultBodyLimit::max(512)),
@@ -4214,6 +4368,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adding_a_computer_requires_an_owner_and_saves_without_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = EvaConfig::default();
+        cfg.server.cf_access_allowed_emails = vec!["owner@example.com".into()];
+        let cfg = Arc::new(cfg);
+        let provider = Arc::new(RealLocalProvider::with_data_dir(cfg.clone(), dir.path().into()));
+        let state = LocalState { cfg, provider, db: None };
+        let save = |headers, body: Value| {
+            api_machine_add(State(state.clone()), headers, Bytes::from(body.to_string()))
+        };
+        let mut headers = HeaderMap::new();
+        let input = json!({"name":"build", "target":"build-box"});
+        assert_eq!(save(headers.clone(), input.clone()).await.status(), StatusCode::FORBIDDEN);
+        headers.insert("cf-access-authenticated-user-email", "owner@example.com".parse().unwrap());
+        let extra = json!({"name":"build", "target":"build-box", "pair":true});
+        assert_eq!(save(headers.clone(), extra).await.status(), StatusCode::BAD_REQUEST);
+        assert!(state.provider.machines(false).machines.is_empty());
+        assert_eq!(save(headers.clone(), input.clone()).await.status(), StatusCode::CREATED);
+        assert_eq!(save(headers, input).await.status(), StatusCode::BAD_REQUEST);
+        let list = state.provider.machines(false);
+        assert_eq!(list.machines.len(), 1);
+        assert_eq!(list.machines[0].target, "build-box");
+        assert!(list.machines[0].last_check.is_none());
+    }
+
+    #[tokio::test]
     async fn omp_work_preset_is_owner_only_and_accepts_no_account_fields() {
         let dir = tempfile::tempdir().unwrap();
         let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
@@ -4282,6 +4462,26 @@ mod tests {
             ]
         }));
         assert_eq!(std::fs::read(data.join("eva.db")).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn model_library_skips_server_discovery_without_changing_full_reports() {
+        let provider = Arc::new(FakeProvider::new());
+        let app: Router = routes_with_provider(Arc::new(EvaConfig::default()), provider.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/local/model-router?fresh=1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let library: Value = ureq::get(&url).set("X-Eva-Model-View", "library")
+                .call().unwrap().into_json().unwrap();
+            assert!(library["catalog"].is_array());
+            assert!(library.get("servers").is_none());
+            assert_eq!(provider.servers_fresh_calls.load(Ordering::SeqCst), 0);
+            let full: Value = ureq::get(&url).call().unwrap().into_json().unwrap();
+            assert!(full["servers"].is_array());
+            assert_eq!(provider.servers_fresh_calls.load(Ordering::SeqCst), 1);
+        }).await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]
@@ -6598,10 +6798,10 @@ api_key_vault = "lane:present"
         fn engine_job(&self, job_id: &str) -> Result<Value, eva_local::LocalError> {
             Ok(json!({ "job": { "job_id": job_id, "status": "done", "percent": 100 } }))
         }
-        fn start_local_server(&self, model_id: &str, _ctx: Option<u64>, _port: Option<u16>) -> Result<Value, eva_local::LocalError> {
+        fn start_local_server(&self, model_id: &str, _ctx: Option<u64>, _port: Option<u16>, _replace: Option<&eva_engines::serve::ReviewedServer>) -> Result<Value, eva_local::LocalError> {
             Ok(json!({ "ok": true, "outcome": { "outcome": "started", "model_id": model_id } }))
         }
-        fn stop_local_server(&self) -> Result<Value, eva_local::LocalError> {
+        fn stop_local_server(&self, _expected: Option<&eva_engines::serve::ReviewedServer>) -> Result<Value, eva_local::LocalError> {
             Ok(json!({ "ok": true, "outcome": "stopped" }))
         }
         fn download_model(&self, model_id: &str) -> Result<Value, eva_local::LocalError> {

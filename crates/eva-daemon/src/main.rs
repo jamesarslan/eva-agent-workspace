@@ -460,6 +460,11 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("plugin_sharing_batch");
     f.push("first_plugin_setup");
     f.push("chat_plugin_scope");
+    f.push("native_tool_scope");
+    f.push("native_project_tools");
+    f.push("native_task_keywords");
+    f.push("machine_add");
+    f.push("setup_package");
     f.push("chat_channels");
     f.push("vendor_chat_plugins");
     f.push("memory_consolidation");
@@ -759,6 +764,9 @@ fn parse_chat_turn_overrides(
     };
     let chat_model = match body.chat_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
+        Some(raw) if chat_engine == Some(config::ChatEngine::Omp)
+            && (local::omp_work::valid_name(raw) || local::omp_work::valid_model_selector(raw))
+            && !raw.contains("..") => Some(raw.to_owned()),
         Some(raw) => match validate_chat_model(raw) {
             Some(model) => Some(model),
             None => {
@@ -772,6 +780,14 @@ fn parse_chat_turn_overrides(
             }
         },
     };
+    if body.route.as_ref().is_some_and(|r| r.project_tools)
+        && (chat_engine != Some(config::ChatEngine::Harness)
+            || !matches!(chat_mode.as_deref(), Some("freeform" | "build")))
+    {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({
+            "error":"Choose a project and Build or Autonomous in Eva Native to request changes."
+        }))).into_response());
+    }
     Ok((chat_engine, chat_mode, chat_model))
 }
 
@@ -1940,6 +1956,33 @@ fn parse_home_arg(args: &[String]) -> Result<(Option<std::path::PathBuf>, Vec<St
     Ok((home_override, remaining))
 }
 
+/// Hold an OS lock for the life of this daemon. Opening the same database a
+/// second time would otherwise run recovery against the first daemon's live
+/// chats. The file stays in place. The OS releases its lock even on a crash.
+fn lock_daemon_home(data_dir: &std::path::Path) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("Cannot create the Eva folder ({e})."))?;
+    let file = std::fs::File::options().read(true).write(true).create(true).truncate(false)
+        .open(data_dir.join("eva-d.lock")).map_err(|e| format!("Cannot open the Eva service lock ({e})."))?;
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => "Eva is already running for this data folder. Open the running app or use 'eva service status'.".to_owned(),
+        std::fs::TryLockError::Error(e) => format!("Cannot lock the Eva data folder ({e})."),
+    })?;
+    Ok(file)
+}
+
+#[test]
+fn daemon_home_lock_excludes_duplicate_recovery_and_releases_on_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("first");
+    let first = lock_daemon_home(&home).unwrap();
+    assert!(lock_daemon_home(&home.join(".")).unwrap_err().contains("already running"));
+    let other = lock_daemon_home(&dir.path().join("second")).unwrap();
+    assert!(!home.join("eva.db").exists());
+    drop(first);
+    let _next = lock_daemon_home(&home).unwrap();
+    drop(other);
+}
+
 #[tokio::main]
 async fn main() {
     // Everything the daemon starts (chat commands, workers, lookups) carries this mark, so none of
@@ -1979,6 +2022,16 @@ async fn main() {
         eprintln!("Both [[lanes]] and [models] are set in eva.toml; using [[lanes]].");
     }
     let data_dir = default_data_dir();
+    let _home_lock = lock_daemon_home(&data_dir).unwrap_or_else(|message| {
+        eprintln!("{message}");
+        std::process::exit(1)
+    });
+    // Reserve the address before any database migration, recovery or jobs.
+    // This also protects upgrades from a running version without the lock.
+    let listener = tokio::net::TcpListener::bind(&cfg.server.bind).await.unwrap_or_else(|error| {
+        eprintln!("Eva cannot listen on {} ({error}). Check 'eva service status' before starting another service.", cfg.server.bind);
+        std::process::exit(1)
+    });
     let (db, (sc, ac)) = EvaDb::open_daemon(&data_dir).expect("failed initializing Eva SQLite DB");
     // The owner's model order (if any) is laid over the file before anything asks for the lanes.
     model_order::load_into(&cfg, &db);
@@ -2137,9 +2190,6 @@ async fn main() {
     telegram::spawn_telegram_and_routines(Arc::clone(&cfg), state.db.clone(), hub.clone());
     let app = build_router_with_channels(state, hub);
 
-    let listener = tokio::net::TcpListener::bind(&cfg.server.bind)
-        .await
-        .expect("failed binding eva-d address");
     println!(
         "{}",
         startup_line(
@@ -2466,6 +2516,7 @@ mod tests {
             route_engine: None,
             route_profile: None,
             route_plugins: None,
+            route_native: None,
             route_plugins_reset: false,
             sender: "assistant".into(),
             model_used: "vertex/gemini-4-hydrogen".into(),
