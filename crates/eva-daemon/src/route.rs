@@ -216,7 +216,7 @@ impl BinEnv {
     }
 
     pub fn resolve(&self, bin: &str) -> Option<PathBuf> {
-        if matches!(bin, "omp" | "pi") {
+        if eva_local::presets::AgentSearch::handles(bin, cfg!(windows)) {
             return self.agent_binary(bin, cfg!(windows));
         }
         let key = format!("WB_{}_BIN", bin.to_ascii_uppercase().replace('-', "_"));
@@ -1382,7 +1382,10 @@ pub(crate) mod tests {
             }
             path
         };
-        for (name, dir) in [("pi", ".pi/agent/bin"), ("omp", ".local/bin")] {
+        for (name, dir) in [
+            ("pi", ".pi/agent/bin"), ("omp", ".local/bin"),
+            ("codex", ".cargo/bin"), ("claude", ".local/bin"),
+        ] {
             let mut env = BinEnv {
                 path: Some(npm.clone().into_os_string()),
                 home: Some(home.clone()),
@@ -1390,11 +1393,14 @@ pub(crate) mod tests {
             };
             assert!(env.agent_binary(name, true).is_none());
             let bare = stub(npm.join(name));
+            assert!(env.agent_binary(name, true).is_none());
             let shim = stub(npm.join(format!("{name}.cmd")));
             assert_eq!(env.agent_binary(name, true), Some(shim));
             let exe = stub(home.join(dir).join(format!("{name}.exe")));
             assert_eq!(env.agent_binary(name, true), Some(exe));
-            assert_eq!(env.agent_binary(name, false), Some(bare));
+            if matches!(name, "omp" | "pi") {
+                assert_eq!(env.agent_binary(name, false), Some(bare));
+            }
             let key = format!("WB_{}_BIN", name.to_ascii_uppercase());
             let custom = stub(home.join(format!("custom {name}.exe")));
             env.overrides.insert(key.clone(), custom.display().to_string());
@@ -1402,7 +1408,9 @@ pub(crate) mod tests {
             for other in [home.join("missing.exe"), PathBuf::from("relative.exe")] {
                 env.overrides.insert(key.clone(), other.display().to_string());
                 assert!(env.agent_binary(name, true).is_none());
-                assert!(crate::freehand_chat::resolve_cli_bin(&env, name).is_none());
+                if cfg!(windows) || matches!(name, "omp" | "pi") {
+                    assert!(crate::freehand_chat::resolve_cli_bin(&env, name).is_none());
+                }
             }
         }
     }
@@ -1586,7 +1594,7 @@ pub(crate) mod tests {
         let bin = dir.join(".local").join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         for b in bins {
-            std::fs::write(bin.join(b), "x").unwrap();
+            std::fs::write(bin.join(format!("{b}{}", std::env::consts::EXE_SUFFIX)), "x").unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;

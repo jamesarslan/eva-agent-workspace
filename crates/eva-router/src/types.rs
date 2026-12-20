@@ -16,7 +16,7 @@ pub const DEFAULT_MESSAGES_ANTHROPIC_VERSION: &str = "2023-06-01";
 pub const OFFLINE_PROGRESS_TEXT: &str = "No model is reachable right now";
 
 /// Progress text when a model is asked again because its thinking left no room for the answer.
-pub const RETHINK_PROGRESS_TEXT: &str = "Ran out of room to answer — trying again with shorter thinking";
+pub const RETHINK_PROGRESS_TEXT: &str = "The model reached its response limit. Retrying with shorter thinking.";
 
 /// Plain reply when no configured model can be reached.
 pub fn offline_reply_text(dot_name: &str, adc_needs_reauth: bool) -> String {

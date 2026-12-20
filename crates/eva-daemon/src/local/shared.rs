@@ -47,6 +47,26 @@ fn valid_endpoint(base: &str, keyless: bool) -> bool {
 }
 
 impl SharedProviderRecord {
+    pub(crate) fn eva_local(&self) -> bool {
+        self.provider == "eva_local"
+    }
+
+    pub(crate) fn local_server(&self) -> bool {
+        self.eva_local() || (self.provider == "openai_compat" && valid_endpoint(&self.base_url, true))
+    }
+
+    pub(crate) fn resolve_key(&self, db: &EvaDb) -> Option<String> {
+        if self.eva_local() {
+            eva_engines::serve::managed_model_key(
+                &eva_engines::RealHost::new(), &db.data_dir(), &self.base_url, &self.model,
+            )
+        } else if self.keyless {
+            Some(String::new())
+        } else {
+            resolve_shared_provider_key(db, &self.vault_slot)
+        }
+    }
+
     pub(crate) fn connection_id(&self) -> String {
         if self.vault_slot.starts_with("model-connection:") {
             self.id.clone()
@@ -56,7 +76,9 @@ impl SharedProviderRecord {
     }
 
     pub(crate) fn stored_slot_valid(&self) -> bool {
-        if self.keyless {
+        if self.eva_local() {
+            !self.keyless && self.vault_slot.is_empty() && self.account_id.is_none()
+        } else if self.keyless {
             self.vault_slot.is_empty()
         } else {
             self.vault_slot == format!("lane:{}", self.account_id.as_ref().unwrap_or(&self.id))
@@ -86,12 +108,19 @@ impl SharedProviderRecord {
                     !self.keyless && self.base_url == crate::model_connections::ENDPOINT
                 }
                 "openai_compat" => valid_endpoint(&self.base_url, self.keyless),
+                "eva_local" => self.stored_slot_valid()
+                    && self.base_url.strip_prefix("http://127.0.0.1:")
+                        .and_then(|s| s.strip_suffix("/v1"))
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .is_some_and(|p| p > 0 && self.base_url == format!("http://127.0.0.1:{p}/v1")),
                 _ => false,
             }
     }
 
     pub(crate) fn provider_name(&self) -> &'static str {
-        if self.provider == "openrouter" {
+        if self.eva_local() {
+            "Eva local"
+        } else if self.provider == "openrouter" {
             "OpenRouter"
         } else if self.base_url == super::DEEPSEEK_API_BASE {
             "DeepSeek"
@@ -166,6 +195,7 @@ pub(crate) fn shareable_providers(db: &EvaDb) -> Vec<SharedProviderRecord> {
 mod models;
 pub(crate) use models::is_free_model;
 pub(super) use models::{add_model, all, remove_model, update_provider, MODELS_ATTACHED};
+pub(super) use models::{prepare_model, append_models, AddError, ModelInput};
 mod storage;
 pub(crate) use storage::{clear_shared_default, unique_connection_name, new_openrouter_sign_in, save_reviewed_provider, DefaultsRevision};
 pub(super) use storage::{begin_edit, check_preferred, conflict, prefer_lane, read_setting, remove_default, set_provider_default, write_setting};

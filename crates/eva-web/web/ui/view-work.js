@@ -10,7 +10,8 @@ import { renderMarkdown } from "./markdown.js";
 import { attachPastedSecretGuard, protectedDraftText } from "./secrets.js";
 import { handleTemplateCommand, withTemplates } from "./template-picker.js";
 import {
-  directChatAccounts, hasModelConnections, hasSignIns, manageAccountsLink, modelConnectionInfo, modelConnectionPicker, signIns, usesSignIns,
+  directChatAccounts, formatOmpProviderLabel, hasModelConnections, hasSignIns, manageAccountsLink, modelConnectionInfo,
+  modelConnectionPicker, ompModelOptions, shortModelDisplay, signIns, usesSignIns,
 } from "./model-connections.js";
 import {
   answerWorkSessionQuestion,
@@ -24,12 +25,14 @@ import {
   fetchWorkLevel,
   fetchWorkSession,
   fetchWorkSessionHistory,
+  fetchWorkSessionModels,
   fetchWorkSessions,
   interruptWorkSession,
   patchProject,
   removeWorkSessionQueueItem,
   resumeWorkSession,
   sendWorkSessionInput,
+  switchWorkSessionModel,
   streamWorkSessionEvents,
   trialPage,
 } from "./api.js";
@@ -106,61 +109,6 @@ function formatEffortLabel(level) {
   if (!key) return "Default";
   if (key === "xhigh") return "XHigh";
   return key.charAt(0).toUpperCase() + key.slice(1);
-}
-
-function shortModelDisplay(raw) {
-  const text = String(raw || "").trim();
-  if (!text) return "";
-  const noAt = text.split("@")[0];
-  const parts = noAt.split("/");
-  return parts[parts.length - 1] || noAt;
-}
-
-function formatOmpProviderLabel(raw) {
-  const key = String(raw || "").trim().toLowerCase();
-  const known = {
-    "google-vertex": "Google Vertex",
-    google: "Google",
-    anthropic: "Anthropic",
-    "openai-codex": "OpenAI Codex",
-    openai: "OpenAI",
-    openrouter: "OpenRouter",
-    deepseek: "DeepSeek",
-    xai: "xAI",
-    "github-copilot": "GitHub Copilot",
-    local: "Local",
-    ollama: "Local",
-  };
-  if (known[key]) return known[key];
-  return key
-    .split(/[-_]+/)
-    .filter(Boolean)
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(" ") || "OMP";
-}
-
-function ompProviderCategory(provider) {
-  const key = String(provider || "").trim().toLowerCase();
-  if (key === "google-vertex") {
-    return { group: "Google Vertex · Subscription", badge: "Vertex AI", badgeKind: "ok" };
-  }
-  if (key === "openai-codex") {
-    return { group: "OpenAI Codex · Subscription", badge: "Subscription", badgeKind: "ok" };
-  }
-  if (key === "anthropic") {
-    return { group: "Anthropic · Subscription", badge: "Subscription", badgeKind: "ok" };
-  }
-  if (key === "openrouter") {
-    return { group: "OpenRouter", badge: "OpenRouter", badgeKind: "accent" };
-  }
-  if (["local", "ollama", "llama.cpp", "llamacpp", "lmstudio"].includes(key)) {
-    return { group: "Local", badge: "Local", badgeKind: "" };
-  }
-  return {
-    group: formatOmpProviderLabel(key) + " · Subscription",
-    badge: "Subscription",
-    badgeKind: "ok",
-  };
 }
 
 function evaPresetCategory(p) {
@@ -521,8 +469,9 @@ function presetUsesLine(p) {
   if (p.ready === false) return p.detail || "Not ready yet.";
   const harness = String(p.harness || "").toLowerCase();
   if (harness === "omp") {
-    const think = p.thinking_level ? ", " + p.thinking_level + " thinking" : "";
-    return p.model ? "Uses " + p.model + think + "." : p.detail || "";
+    const parsed = splitOmpModelSelector(p.model, state.presets?.omp?.models || []);
+    const effort = p.thinking_level || parsed.thinking;
+    return parsed.base ? "Uses " + parsed.base + (effort ? ", " + effort + " thinking" : "") + "." : p.detail || "";
   }
   if (harness === "freehand") {
     return p.model ? "Uses " + p.model + " through " + (p.label || p.name) + "." : p.detail || "";
@@ -745,7 +694,7 @@ function watchLink(session, preview = false) {
   return el("a", {
     class: preview ? "work-peek-watch" : "btn quiet sm",
     href: "#/watch-factory?" + project + "session=" + encodeURIComponent(session.id),
-    text: preview ? "Live stats" : "Watch factory",
+    text: preview ? "Live stats" : "Session activity",
     title: "Open this session’s activity and available resource readings",
   });
 }
@@ -1086,7 +1035,7 @@ function buildSessionRow(s) {
   return line;
 }
 
-function buildProjectCard(project, sessions, filterId) {
+function buildProjectRow(project, sessions, filterId) {
   const isStarting = state.startingProjectId === project.id;
   const titleNode = filterId
     ? el("span", { class: "work-project-name", text: project.name })
@@ -1121,8 +1070,9 @@ function buildProjectCard(project, sessions, filterId) {
   const lastProfile = profileSummary(profile);
   const needsModel = needsNativeModel(profile?.harness, profile?.preset);
   const needsAgent = missingAgent(profile?.harness, profile?.model_connection);
-  const choose = needsModel ? "Choose model" : needsAgent ? "Choose agent" : "";
-  // Start reuses the saved preset or the new-project default without opening the picker.
+  const unavailable = missingWorkPreset(profile?.harness, profile?.preset, profile?.model_connection);
+  const choose = needsAgent ? "Choose agent" : needsModel || unavailable ? "Choose model" : "";
+  // Start always opens the editor. Quick start explicitly reuses the saved choices.
   let access = "";
   if (needsAgent) {
     metaBits.push(el("span", { text: harnessLabel(profile.harness) + " is not installed." }));
@@ -1147,40 +1097,34 @@ function buildProjectCard(project, sessions, filterId) {
       class: "btn sm work-split-main",
       type: "button",
       disabled: isStarting,
-      text: isStarting ? "Starting…" : choose || "Start",
-      title: choose || (lastProfile ? "Start with " + lastProfile : "Start a session"),
-      attrs: {
-        "data-work-start": project.id,
-        "aria-label": choose ? choose + " for " + project.name :
-          "Start a session in " + project.name + (lastProfile ? " with " + lastProfile : "") +
-          (access ? ". " + access : ""),
-      },
-      on: { click: () => handleQuickStart(project) },
-    }),
-    el("button", {
-      class: "btn sm work-split-caret",
-      type: "button",
-      disabled: isStarting,
-      title: "Choose session options",
+      text: choose || "Start",
+      title: "Choose model, access and task",
       attrs: {
         "data-work-launcher": project.id,
+        "data-work-start": choose && state.presets ? project.id : null,
         "aria-label": "Choose how to start a session in " + project.name,
         "aria-haspopup": "dialog",
       },
       on: { click: () => openLauncherDialog(project.id) },
-    }, icon("chevron")),
+    }),
+    !choose && state.presets ? el("button", {
+      class: "btn sm work-split-caret",
+      type: "button",
+      disabled: isStarting,
+      title: lastProfile ? "Quick start with " + lastProfile : "Quick start",
+      attrs: {
+        "data-work-start": project.id,
+        "aria-label": "Quick start a session in " + project.name + (lastProfile ? " with " + lastProfile : "") +
+          (access ? ". " + access : ""),
+      },
+      on: { click: () => handleQuickStart(project) },
+    }, el("span", { class: "work-quick-label", text: isStarting ? "Starting…" : "Quick start" }), icon("forward")) : null,
   );
 
   const memoryOn = Boolean(folderMemoryScope(project)?.enabled);
   if (memoryOn) metaBits.push(el("span", { class: "work-memory-enabled", text: "Memory on" }));
 
-  const card = el(
-    "section",
-    {
-      class: "work-project-card",
-      attrs: { "aria-label": project.name, "data-project-card": project.id },
-    },
-    el(
+  return el(
       "div",
       {
         class: "work-project-row" + (choose ? " needs-setup" : ""),
@@ -1215,8 +1159,25 @@ function buildProjectCard(project, sessions, filterId) {
         }, icon("settings")),
         split,
       ),
-    ),
   );
+}
+
+function buildProjectCard(project, sessions, filterId) {
+  const card = el("section", {
+    class: "work-project-card",
+    attrs: { "aria-label": project.name, "data-project-card": project.id },
+  }, buildProjectRow(project, sessions, filterId));
+  // Secondary inventory only affects the heading. Never detach session rows
+  // or an open history disclosure because a model or memory lookup finished.
+  state.hubSlots.updateHeaders.push(() => {
+    const active = document.activeElement;
+    const row = card.firstElementChild;
+    const key = row.contains(active) && ["data-work-launcher", "data-work-start", "data-project-options", "href"]
+      .find(name => active.hasAttribute(name));
+    const next = buildProjectRow(project, sessions, filterId);
+    row.replaceWith(next);
+    if (key) (next.querySelector("[" + key + "]") || next.querySelector("[data-work-launcher]"))?.focus({ preventScroll: true });
+  });
 
   if (!sessions.length) return card;
   const slots = state.hubSlots;
@@ -1413,6 +1374,7 @@ function renderHubProjects() {
   const keep = focused && ["data-preview-session", "data-session-id", "data-work-start", "data-work-launcher",
     "data-project-options", "data-history-for", "href"].find((k) => focused.hasAttribute(k));
   slots.visible = [];
+  slots.updateHeaders = [];
   slots.history = [];
   slots.available = [];
   slots.board.append(slots.inspection);
@@ -1526,6 +1488,33 @@ export function refreshWorkActivity() {
   loadHubData({ silent: true, activity: true });
 }
 
+// A visit owns its inventory. Share in-flight requests and a short display
+// cache, never credentials or approvals. The server verifies again on start.
+function workInventory(slots, { signal, fresh = false, launching = false } = {}) {
+  if (!slots) return fetchLocalPresets({ signal });
+  if (slots.inventory) return slots.inventory;
+  if (!fresh && state.presets && Date.now() - slots.inventoryAt < 10000) {
+    const cached = state.presets;
+    if (!launching) return Promise.resolve(cached);
+    return fetchLocalPresets({ signal, accessOnly: true }).then(report => {
+      // Older versions return a complete report. Never inherit a capability
+      // missing from the new response, even within the same visit.
+      if (!report?.launch_access) return report;
+      const { trust_modes, omp_session_trust, omp_primary, session_only_launch, omp_preset_tools } = report.launch_access;
+      return { ...cached, trust_modes, omp_session_trust, omp_primary, session_only_launch, omp_preset_tools };
+    });
+  }
+  const request = fetchLocalPresets({ signal }).then(report => {
+    if (state.hubSlots === slots && !signal?.aborted) {
+      state.presets = report;
+      slots.inventoryAt = Date.now();
+    }
+    return report;
+  }).finally(() => { if (slots.inventory === request) slots.inventory = null; });
+  slots.inventory = request;
+  return request;
+}
+
 async function loadHubData({ silent = false, activity = false } = {}) {
   const slots = state.hubSlots;
   if (!slots) return;
@@ -1542,11 +1531,9 @@ async function loadHubData({ silent = false, activity = false } = {}) {
     renderHubIntoSlots();
   }
   try {
-    const [data, presetsRes, memScopesRes] = await Promise.all([
-      fetchWorkSessions({ signal, activity: compact }),
-      compact ? null : fetchLocalPresets({ signal }).catch(() => null),
-      compact ? null : fetchMemoryScopes().catch(() => null),
-    ]);
+    const inventory = compact ? null : workInventory(slots, { signal }).catch(() => null);
+    const memory = compact ? null : fetchMemoryScopes().catch(() => null);
+    const data = await fetchWorkSessions({ signal, activity: compact });
     if (state.hubSlots !== slots || signal.aborted) return;
     if (!Array.isArray(data?.sessions) || !Array.isArray(data?.needs_you) ||
         (!compact && !Array.isArray(data?.projects))) throw new Error("Work is unavailable. Try again.");
@@ -1556,18 +1543,31 @@ async function loadHubData({ silent = false, activity = false } = {}) {
     const nextHubJson = JSON.stringify({ ...hubRes, checked_at: undefined });
     const changed =
       nextHubJson !== slots.snapshot ||
-      Boolean(state.hubError) ||
-      Boolean(presetsRes && !state.presets) ||
-      Boolean(memScopesRes && Array.isArray(memScopesRes.scopes));
+      Boolean(state.hubError);
     state.hub = hubRes;
     if (data.work_level && currentWorkLevel(data.work_level)) state.ctx.onWorkLevel?.(data.work_level);
     slots.snapshot = nextHubJson;
-    if (presetsRes) state.presets = presetsRes;
-    if (memScopesRes && Array.isArray(memScopesRes.scopes)) state.memoryScopes = memScopesRes.scopes;
     state.hubError = "";
     state.hubLoading = false;
     reportNeedsYou(Array.isArray(hubRes && hubRes.needs_you) ? hubRes.needs_you.length : 0);
     if (!silent || changed) renderHubIntoSlots();
+    if (!compact) {
+      const displayed = state.presets;
+      // Memory and models can arrive in either order. A background session
+      // tick shouldn't discard a catalog that belongs to this visit.
+      inventory.then(report => {
+        if (state.hubSlots === slots && !signal.aborted && report && displayed !== state.presets) {
+          slots.updateHeaders.forEach(update => update());
+        }
+      });
+      memory.then(response => {
+        if (state.hubSlots !== slots || signal.aborted) return;
+        const scopes = response?.scopes;
+        const memoryChanged = Array.isArray(scopes) && JSON.stringify(scopes) !== JSON.stringify(state.memoryScopes || []);
+        if (Array.isArray(scopes)) state.memoryScopes = scopes;
+        if (memoryChanged) slots.updateHeaders.forEach(update => update());
+      });
+    }
     const launch = state.hubSlots.launch;
     if (launch && !state.openDialog) {
       state.hubSlots.launch = null;
@@ -1848,7 +1848,9 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   let modelTouched = Boolean(options || choice || setupAgent);
   let selectedPreset = "";
   let selectedThinking = "";
+  let selectedPrimary = "";
   function loadPresetValue(raw) {
+    selectedPrimary = "";
     if (selectedHarness === "omp") {
       const parsed = splitOmpModelSelector(raw, ompAvailableModels());
       selectedPreset = parsed.base;
@@ -1860,6 +1862,10 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   }
   loadPresetValue(initProf?.harness === selectedHarness ? String(initProf.preset || "")
     : choice ? "" : defaults(selectedHarness).preset);
+  if (initProf?.omp_primary && selectedHarness === "omp") {
+    selectedPrimary = initProf.omp_primary.selector;
+    selectedThinking = initProf.omp_primary.effort || "";
+  }
   let connection = options?.model_connection ?? choice?.model_connection ?? initProf?.model_connection ??
     (!initProf?.harness && !choice ? defaults(selectedHarness).model_connection : "");
   function ompDefaultPresetMeta() {
@@ -1891,7 +1897,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       if (selectedPreset.includes("/")) {
         return selectedPreset + ":" + selectedThinking;
       }
-      if (selectedPreset === "default") {
+      if (selectedPreset === "default" && !supportsPrimary()) {
         const def = ompDefaultPresetMeta();
         if (def.model && def.model.includes("/")) {
           return def.model + ":" + selectedThinking;
@@ -1904,6 +1910,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   let inheritedConnection = options || choice ? null : connection;
   let explicitDefault = false;
   let refreshing = true;
+  let launchCheckFailed = false;
   let savedTrust = initProf && initProf.trust_mode ? String(initProf.trust_mode).toLowerCase() : "";
   function initialTrust() {
     if (!choice?.fromChat) return defaultTrust(savedTrust);
@@ -1916,6 +1923,18 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   let selectedTrust = initialTrust();
   let trustTouched = false;
   let canUseOnce = false;
+  // Keeping a project profile is independent of permission levels. A handoff
+  // from Chat starts as a one-off unless the user chooses to keep it.
+  let canKeepProfile = false;
+  let rememberLaunch = options?.rememberLaunch ?? !choice?.fromChat;
+  const rememberInput = el("input", {
+    type: "checkbox", id: "work-launch-remember",
+    on: { change: event => { rememberLaunch = event.target.checked; } },
+  });
+  const rememberRow = el("label", {
+    class: "work-check-row work-launch-remember", htmlFor: rememberInput.id, hidden: true,
+    attrs: { title: "Keep the agent, account, preset and access for this project. Main model overrides and tool selections stay in this session." },
+  }, rememberInput, el("span", { text: "Remember settings for Quick start" }));
   let once = null;
   let advisor = Boolean(initProf && initProf.advisor);
   const savedTree = initProf?.worktree ?? (reviewedProfile ? initProj?.last_profile?.worktree : undefined);
@@ -2052,6 +2071,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     id: "work-launch-preset",
     ariaLabel: "Model or preset",
     searchable: true,
+    filterGroups: true,
     searchThreshold: 6,
     wideMenu: true,
     value: selectedPreset || "",
@@ -2059,16 +2079,16 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     onChange: (nextVal) => {
       modelTouched = true;
       selectedPreset = nextVal;
+      selectedPrimary = "";
+      selectedThinking = "";
       if (selectedHarness === "omp" && connection && nextVal.includes("/")) {
         connection = "";
         inheritedConnection = null;
         explicitDefault = true;
         syncPresets();
-        announce("Switched to OMP subscription model.");
+        announce("Using OMP’s own model and sign-in.");
         return;
       }
-      if (!selectedPreset.includes("/") && selectedPreset !== "default") selectedThinking = "";
-      if (selectedPreset === "default") selectedThinking = "";
       if (selectedHarness === "eva") syncHarnessButtons();
       if (reviewedProfile) return syncPresets();
       syncThinkingField();
@@ -2077,6 +2097,82 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     },
   });
   const presetSelect = presetSelectControl;
+  const presetLabel = el("label", { class: "field-label", htmlFor: "work-launch-preset", text: "Model / preset" });
+  // This overrides only OMP's primary. A preset can still route its planner,
+  // reviewer and other roles independently.
+  function supportsPrimary() {
+    return selectedHarness === "omp" && !connection && state.presets?.omp_primary === true;
+  }
+  function basePrimary() {
+    if (selectedPreset.includes("/")) return { model: selectedPreset, thinking: "" };
+    if (selectedPreset === "default") return ompDefaultPresetMeta();
+    const row = presetsForHarness("omp").find(p => p.name === selectedPreset);
+    const parsed = splitOmpModelSelector(row?.model || "", ompAvailableModels());
+    return { model: parsed.base, thinking: row?.thinking_level || parsed.thinking };
+  }
+  function sessionPrimary() {
+    if (!supportsPrimary() || selectedPreset.includes("/") || (!selectedPrimary && !selectedThinking)) return null;
+    return { selector: selectedPrimary || basePrimary().model, effort: selectedThinking };
+  }
+  function presetToolTarget() {
+    if (!supportsPrimary() || !state.presets?.omp_preset_tools || presetUnavailable() || primaryUnavailable()) return "";
+    const target = sessionPrimary()?.selector || basePrimary().model;
+    return target && ompAvailableModels().some(row => row.selector === target) ? target : "";
+  }
+  function primaryUnavailable() {
+    if (!supportsPrimary()) return Boolean(selectedPrimary);
+    const selected = sessionPrimary();
+    if (!selected && !selectedPreset.includes("/")) return false;
+    const target = selected?.selector || selectedPreset;
+    const model = ompAvailableModels().find(m => m.selector === target);
+    return !model || Boolean(selectedThinking && !model.thinking?.includes(selectedThinking));
+  }
+  const mainSelect = customSelect({
+    id: "work-launch-model", ariaLabel: "Main model", searchable: true, searchThreshold: 1,
+    filterGroups: true, wideMenu: true,
+    onChange: value => {
+      modelTouched = true;
+      if (selectedPreset.includes("/")) selectedPreset = value;
+      else selectedPrimary = value;
+      selectedThinking = "";
+      syncPresets();
+    },
+  });
+  const primaryReset = el("button", {
+    class: "link", type: "button", text: "Reset", title: "Use the preset’s model and thinking level",
+    on: { click: () => { selectedThinking = ""; selectedPrimary = ""; syncPresets(); } },
+  });
+  const mainModelField = el("div", { class: "field work-primary-field", hidden: true },
+    el("div", { class: "work-field-head" },
+      el("label", { class: "field-label", htmlFor: "work-launch-model", text: "Main model" }), primaryReset),
+    mainSelect);
+  let primaryReport;
+  let primaryOptions;
+  function syncPrimary() {
+    const direct = selectedPreset.includes("/");
+    const available = supportsPrimary() && !missingAgent("omp", "") && (selectedPrimary ||
+      (state.presets.omp?.models?.length && (direct || !missingWorkPreset("omp", selectedPreset, ""))));
+    mainModelField.hidden = !available;
+    presetLabel.textContent = available ? "Preset" : "Model / preset";
+    if (!available) return;
+    if (primaryReport !== state.presets) {
+      primaryReport = state.presets;
+      primaryOptions = ompModelOptions(ompAvailableModels(), shortModelDisplay);
+    }
+    const base = basePrimary();
+    const value = direct ? selectedPreset : selectedPrimary;
+    const inherited = base.model && primaryOptions.find(row => row.value === base.model);
+    const rows = direct ? [] : [{
+      value: "", label: inherited?.label || shortModelDisplay(base.model) || "OMP default",
+      subtitle: base.model || "Use OMP settings", group: selectedPreset === "default" ? "Default" : "From preset",
+    }];
+    if (value && !primaryOptions.some(row => row.value === value)) {
+      rows.push({ value, label: value + " (unavailable)", disabled: true });
+    }
+    mainSelect.setOptions(rows.concat(primaryOptions), value);
+    primaryReset.hidden = direct || !sessionPrimary();
+  }
+
   const thinkingSelectControl = customSelect({
     id: "work-launch-thinking",
     ariaLabel: "Thinking effort",
@@ -2086,6 +2182,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     onChange: (nextVal) => {
       modelTouched = true;
       selectedThinking = nextVal;
+      primaryReset.hidden = !sessionPrimary();
       syncPresetDetail();
       syncConnection();
     },
@@ -2100,12 +2197,11 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   const connectionHint = el("div", { class: "work-connection-summary" });
   const quickSwitchBar = el("div", { class: "work-quick-switch", hidden: true });
   const accessValue = el("span", { class: "work-setting-value" });
+  const fullAccess = el("span", {
+    class: "work-setting-value", id: "work-turbo-status-pill", text: "Full access", hidden: true,
+  });
   let previousNonTurboTrust = selectedTrust === "turbo" ? "experienced_engineer" : selectedTrust;
   const turboBypassTitle = el("strong", { class: "work-turbo-bypass-title" });
-  const turboBypassBadge = chip("Dangerous", "danger");
-  const turboStatusPill = chip("Bypass all armed", "danger");
-  turboStatusPill.id = "work-turbo-status-pill";
-  turboStatusPill.hidden = true;
   const turboBypassHint = el("span", { id: "work-turbo-bypass-hint", class: "hint" });
   const turboBypassBtn = el("button", {
     class: "btn sm danger",
@@ -2137,7 +2233,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   });
   const turboBypassBox = el("div", { class: "work-turbo-bypass", id: "work-turbo-bypass", hidden: true },
     el("div", { class: "work-turbo-bypass-copy" },
-      el("div", { class: "work-turbo-bypass-head" }, turboBypassTitle, turboBypassBadge),
+      turboBypassTitle,
       turboBypassHint),
     turboBypassBtn);
   const onceTitle = el("strong");
@@ -2162,22 +2258,23 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   });
   const onceBox = el("div", { class: "work-once", hidden: true },
     el("div", {}, onceTitle, onceHint), onceButton);
-  const launchScope = () => JSON.stringify([selectedProjectId, selectedHarness, effectiveWorkPreset(), connection, worktree, advisor]);
+  const launchScope = () => JSON.stringify([selectedProjectId, selectedHarness, effectiveWorkPreset(), sessionPrimary(), connection, worktree, advisor]);
 
   function syncTurboBypass() {
     const turboAllowed = currentWorkLevel() === "turbo" &&
       trustModes().some((m) => m.id === "turbo" && m.allowed);
     const armed = turboAllowed && selectedTrust === "turbo";
+    fullAccess.hidden = !armed;
+    accessValue.hidden = armed;
     turboBypassBox.hidden = !turboAllowed;
-    turboStatusPill.hidden = !armed;
     accessDetails?.classList.toggle("is-turbo-armed", armed);
     if (!turboAllowed) return;
     turboBypassBox.classList.toggle("is-armed", armed);
-    turboBypassBadge.textContent = armed ? "Armed · Bypass all" : "Dangerous";
-    turboBypassTitle.textContent = armed ? "Bypassing all Eva permissions" : "Bypass all permissions (Turbo)";
+    turboBypassTitle.hidden = armed;
+    turboBypassTitle.textContent = "Full access available";
     turboBypassHint.textContent = armed
-      ? "Every Eva tool prompt is auto-approved for this session, including pushes, deletes, installs, secrets, and paths outside the project. External CLIs keep their own settings."
-      : "Auto-approve every Eva tool prompt in this session without asking. External CLIs keep their own settings.";
+      ? "Eva won’t ask. External agents keep their own rules."
+      : "Skip all Eva approvals, including risky actions outside this project.";
     turboBypassBtn.textContent = armed ? "Disable bypass" : "Bypass all permissions";
     turboBypassBtn.setAttribute("aria-pressed", armed ? "true" : "false");
     turboBypassBtn.disabled = submitting;
@@ -2196,18 +2293,27 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       paintTrust();
       syncProjectWarnings();
     }
+    rememberRow.hidden = !canKeepProfile || !findProject();
+    rememberInput.checked = !once && rememberLaunch;
+    rememberInput.disabled = Boolean(once) || refreshing;
     onceBox.hidden = !show;
     if (!show) return;
     onceBox.classList.toggle("is-selected", Boolean(once));
-    onceTitle.textContent = once ? "Hands-free this session" : "Hands-free edits and tests";
+    const active = !once && selectedTrust === "experienced_engineer";
+    onceButton.hidden = active && canKeepProfile;
+    onceTitle.textContent = once ? "Hands-free this session"
+      : selectedTrust === "turbo" ? "Limit access for one session"
+      : active && !canKeepProfile ? "Keep project defaults" : "Hands-free edits and tests";
     onceHint.textContent = !allowed ? "Requires at least Balanced on the computer running Eva."
       : once ? "OMP still asks before pushes, installs and secrets. Project settings stay unchanged."
-      : selectedTrust === "turbo" ? "Bypass all permissions is active. Use once to drop back to Experienced engineer for this session."
-      : selectedTrust === "experienced_engineer" ? "Already allowed. Use once to keep your saved project settings unchanged."
+      : selectedTrust === "turbo" ? "Ask before pushes, installs and secrets."
+      : active && canKeepProfile ? "Pushes, installs and secrets still need approval."
+      : active ? "Try these settings without changing Quick start."
       : "Let OMP make routine changes here without asking. Pushes, installs and secrets still need approval.";
     onceButton.disabled = !allowed || refreshing;
     onceButton.textContent = once ? "Undo" : "Use once";
-    onceButton.setAttribute("aria-label", once ? "Undo hands-free access for this session" : "Use once for hands-free work in this session");
+    onceButton.setAttribute("aria-label", once ? "Undo hands-free access for this session"
+      : active ? "Use these settings once" : "Use once for hands-free work in this session");
   }
   const optionsValue = el("span", { class: "work-setting-value" });
   const optionsPanel = el("details", { class: "work-advanced" });
@@ -2255,8 +2361,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       routeKey: state.routeKey, launch: state.launch, projectId: selectedProjectId,
       prompt: promptInput.value, choice,
       options: {
-        harness: selectedHarness, preset: effectiveWorkPreset(), model_connection: connection,
-        trust_mode: once?.previous ?? selectedTrust, advisor, worktree,
+        harness: selectedHarness, preset: effectiveWorkPreset(), omp_primary: sessionPrimary(), model_connection: connection,
+        trust_mode: once?.previous ?? selectedTrust, advisor, worktree, rememberLaunch,
       },
     };
   }
@@ -2267,6 +2373,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       report: connectionReport, harness: selectedHarness, value: connection, trust: selectedTrust, conflict: conflict(),
       onChange: (value) => {
         connection = value;
+        selectedPrimary = "";
+        selectedThinking = "";
         inheritedConnection = null;
         explicitDefault = !value;
         modelTouched = true;
@@ -2319,7 +2427,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
           btns.push(el("button", {
             type: "button",
             class: "btn sm quiet",
-            text: "Switch to OMP subscription models",
+            text: "Use OMP’s models",
             on: {
               click: () => {
                 connection = "";
@@ -2360,12 +2468,15 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     }
     pluginPicker.sync({
       enabled: state.ctx.ompWorkPlugins && !absent, project: findProject(), agent: selectedHarness, account: connection,
-      preset: selectedPreset, trust: selectedTrust, worktree, advisor, unavailable: refreshing || picker.blocked,
+      preset: effectiveWorkPreset(), target: presetToolTarget(), effort: selectedThinking,
+      trust: selectedTrust, worktree, advisor, unavailable: refreshing || picker.blocked,
     });
-    submitBtn.disabled = submitting || picker.blocked || absent || !selectedTrust ||
-      presetUnavailable() || Boolean(choice?.fromChat && refreshing) ||
-      needsNativeModel(selectedHarness, selectedPreset) || (followsNativeOrder(selectedHarness, selectedPreset) && refreshing) ||
-      Boolean(connection && (refreshing || conflict()));
+    // Let people type as soon as the dialog opens. Wait for the model and
+    // access checks before a click or Enter can submit an older selection.
+    submitBtn.disabled = submitting || refreshing || launchCheckFailed || !state.presets || picker.blocked || absent ||
+      !selectedTrust || primaryUnavailable() || presetUnavailable() ||
+      needsNativeModel(selectedHarness, selectedPreset) || Boolean(conflict());
+    syncLaunchLabel();
   }
 
   function syncPresetDetail() {
@@ -2384,6 +2495,17 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       presetHint.replaceChildren(options ? "Choose a saved preset above or " : "",
         el("a", { class: "link", href: "#/models", text: options ? "connect a model" : "Connect a model",
           on: { click: rememberDraft } }), " to start. Your draft stays here.");
+      return;
+    }
+    if (primaryUnavailable()) {
+      presetHint.hidden = false;
+      presetHint.textContent = "The selected model or thinking level is unavailable. Choose another or reset the preset.";
+      return;
+    }
+    if (sessionPrimary()) {
+      const { selector, effort } = sessionPrimary();
+      presetHint.hidden = false;
+      presetHint.textContent = [selector, effort && formatEffortLabel(effort), "This session only"].filter(Boolean).join(" · ");
       return;
     }
     if (!connection && selectedHarness === "omp" && (selectedPreset.includes("/") || (selectedPreset === "default" && selectedThinking))) {
@@ -2407,19 +2529,20 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   }
 
   function syncThinkingField() {
+    syncPrimary();
     const ompModels = selectedHarness === "omp" && !connection ? ompAvailableModels() : [];
-    const defMeta = selectedHarness === "omp" && !connection ? ompDefaultPresetMeta() : null;
+    const defMeta = selectedHarness === "omp" && !connection ? basePrimary() : null;
     const targetSelector = selectedHarness === "omp" && !connection
-      ? (selectedPreset === "default" ? defMeta.model : selectedPreset)
+      ? (supportsPrimary() ? selectedPrimary || defMeta.model : selectedPreset === "default" ? defMeta.model : selectedPreset)
       : "";
     const liveModel = targetSelector
       ? ompModels.find((m) => m.selector === targetSelector)
       : null;
     const levels = Array.isArray(liveModel?.thinking) ? liveModel.thinking : [];
     if (levels.length) {
-      if (selectedThinking && !levels.includes(selectedThinking)) selectedThinking = "";
+      if (selectedThinking && !levels.includes(selectedThinking) && !supportsPrimary()) selectedThinking = "";
       thinkingField.hidden = false;
-      const defThink = selectedPreset === "default" ? defMeta?.thinking : "";
+      const defThink = !selectedPrimary ? defMeta?.thinking : "";
       thinkingSelectControl.setOptions([
         {
           value: "",
@@ -2434,11 +2557,21 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       ], selectedThinking);
     } else {
       thinkingField.hidden = true;
-      if (!selectedPreset.includes("/")) selectedThinking = "";
+      if (!supportsPrimary() && !selectedPreset.includes("/")) selectedThinking = "";
     }
   }
 
   function syncPresets() {
+    // The launcher can open as soon as the project list appears. Preserve a
+    // named preset or Chat handoff until there is a real catalog to check.
+    if (!state.presets) {
+      presetSelectControl.setOptions([{
+        value: selectedPreset, label: refreshing ? "Loading presets…" : "Presets unavailable", disabled: true,
+      }], selectedPreset);
+      presetHint.hidden = true;
+      syncConnection();
+      return;
+    }
     const ompModels = selectedHarness === "omp" ? ompAvailableModels() : [];
     if (selectedHarness === "omp" && selectedPreset.includes("/") && !selectedThinking) {
       const parsed = splitOmpModelSelector(selectedPreset, ompModels);
@@ -2467,8 +2600,15 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       // Never silently switch a saved or explicitly chosen model to another provider.
       const unavailableOpts = [
         { value: selectedPreset, disabled: true, label: workPresetLabel({ harness: selectedHarness, preset: selectedPreset }) + " (unavailable)" },
-        ...list.filter(p => p.name !== selectedPreset).map((p) => ({ value: p.name, label: p.label || p.name })),
+        ...list.filter(p => p.name !== selectedPreset).map((p) => ({
+          value: p.name, label: p.label || p.name,
+          disabled: selectedHarness === "omp" && !connection && p.ready === false,
+          subtitle: p.ready === false ? p.detail : "",
+        })),
       ];
+      if (selectedHarness === "omp" && !connection) {
+        unavailableOpts.push(...ompModelOptions(ompModels, shortModelDisplay, new Set(unavailableOpts.map(p => p.value))));
+      }
       presetSelectControl.setOptions(unavailableOpts, selectedPreset);
       syncThinkingField();
       presetHint.textContent = selectedHarness === "omp" ? "Choose an available OMP preset or OMP default."
@@ -2517,14 +2657,12 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         name = shortM
           ? "OMP default · " + shortM + (thinkStr ? " (" + formatEffortLabel(thinkStr) + ")" : "")
           : "OMP default";
-        shortLabel = shortM ? "OMP default · " + shortM : "OMP default";
+        shortLabel = "OMP default";
         subtitle = modelStr || "";
-        badge = "Default";
-        badgeKind = "accent";
       } else if (selectedHarness === "omp" && !connection && !isDefault) {
-        subtitle = [p.model, p.thinking_level ? formatEffortLabel(p.thinking_level) : ""].filter(Boolean).join(" · ");
-        group = useOmpLiveModels ? "Saved Presets" : "";
-        badge = "Preset";
+        subtitle = p.ready === false ? p.detail || p.model :
+          [p.model, p.thinking_level ? formatEffortLabel(p.thinking_level) : ""].filter(Boolean).join(" · ");
+        group = useOmpLiveModels ? "Presets" : "";
       } else if (selectedHarness === "eva" && !connection) {
         const cat = evaPresetCategory(p);
         group = list.length > 1 ? cat.group : "";
@@ -2535,6 +2673,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       opts.push({
         value: p.name,
         label: p.ready === false && !(connection && isDefault) ? name + " (not ready)" : name,
+        disabled: selectedHarness === "omp" && !connection && !isDefault && p.ready === false,
         shortLabel,
         subtitle,
         group,
@@ -2542,28 +2681,14 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         badgeKind,
       });
     }
-    if (useOmpLiveModels) {
-      for (const m of ompModels) {
-        if (seen.has(m.selector)) continue;
-        seen.add(m.selector);
-        const thinking = Array.isArray(m.thinking) ? m.thinking : [];
-        const cat = ompProviderCategory(m.provider);
-        opts.push({
-          value: m.selector,
-          label: m.model,
-          shortLabel: shortModelDisplay(m.model),
-          subtitle: thinking.length ? "Thinking: " + thinking.map(formatEffortLabel).join(", ") : formatOmpProviderLabel(m.provider),
-          group: cat.group,
-          badge: cat.badge,
-          badgeKind: cat.badgeKind,
-        });
-      }
+    if (useOmpLiveModels && !supportsPrimary()) {
+      opts.push(...ompModelOptions(ompModels, shortModelDisplay, seen));
     }
     if (hasDirectChoice && !seen.has(selectedPreset)) {
       opts.push({
         value: selectedPreset,
-        label: selectedPreset,
-        shortLabel: shortModelDisplay(selectedPreset),
+        label: supportsPrimary() ? "Direct model" : selectedPreset,
+        shortLabel: supportsPrimary() ? "Direct model" : shortModelDisplay(selectedPreset),
         group: useOmpLiveModels ? "Selected model" : "",
       });
     }
@@ -2673,12 +2798,21 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   const warningsSlot = el("div", { class: "work-launcher-warnings" });
   const worktreeHint = el("span", { class: "work-check-desc" });
 
+  function syncLaunchLabel() {
+    const direct = selectedHarness === "eva" && selectedPreset.startsWith("lane:");
+    const turbo = selectedTrust === "turbo" && !direct;
+    submitBtn.setAttribute("aria-busy", String(submitting || refreshing));
+    submitBtn.textContent = submitting ? "Starting…" : refreshing ? "Checking setup…"
+      : turbo ? "Start with full access" : "Start session";
+  }
+
   function syncProjectWarnings() {
     clear(projectBadgeSlot);
     clear(warningsSlot);
     const p = findProject();
     if (!p) return;
-    projectPath.hidden = !p.folder || !projects.some(other => other.id !== p.id && other.name === p.name);
+    projectPath.hidden = !p.folder;
+    projectPath.title = p.folder || "";
     projectPath.textContent = projectPath.hidden ? "" : p.folder;
     projectBadgeSlot.textContent = p.sandbox_enabled ? "Sandboxed" : "Host";
     projectBadgeSlot.classList.toggle("is-sandboxed", Boolean(p.sandbox_enabled));
@@ -2690,14 +2824,12 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     const turboArmed = selectedTrust === "turbo" && !direct;
     submitBtn.classList.toggle("danger", turboArmed);
     submitBtn.classList.toggle("primary", !turboArmed);
-    if (!submitting) {
-      submitBtn.textContent = turboArmed ? "Start session (Bypass all)" : "Start session";
-    }
+    syncLaunchLabel();
     if (turboArmed) {
       warningsSlot.append(
         notice(
           "danger",
-          "All Eva permission prompts are bypassed, including pushes, deletes, installs, secrets, and paths outside this project.",
+          "Pushes, deletes, installs, secrets and files outside the project are allowed without asking.",
           { title: "Bypass all permissions active" },
         ),
       );
@@ -2773,7 +2905,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
 
   const accessDetails = el("details", { class: "work-access" },
     el("summary", {},
-      el("span", { id: "work-launch-trust-label", text: "Access" }), accessValue, icon("chevron")),
+      el("span", { id: "work-launch-trust-label", text: "Access" }), accessValue, fullAccess, icon("chevron")),
     trustList, trustHint, accessGuide);
 
   const form = el(
@@ -2784,7 +2916,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         submit: async (ev) => {
           ev.preventDefault();
           if (!submitting && handleTemplateCommand(promptInput, "Work")) return;
-          if (submitting || submitBtn.disabled || !selectedTrust || presetUnavailable() || conflict() ||
+          if (submitting || submitBtn.disabled || !selectedTrust || presetUnavailable() || primaryUnavailable() || conflict() ||
               workConnectionInfo(connectionReport, selectedHarness, connection).blocked) return;
           const p = findProject();
           if (!p || (pinnedProject && p.id !== initialProjectId)) {
@@ -2795,7 +2927,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
           submitting = true;
           form.inert = true;
           submitBtn.disabled = true;
-          submitBtn.textContent = "Starting…";
+          syncLaunchLabel();
           clear(errorSlot);
           try {
             const payload = {
@@ -2807,7 +2939,20 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
               worktree,
             };
             const tools = pluginPicker.accounts();
-            if (tools.length) payload.omp_plugins = tools;
+            if (canKeepProfile && !rememberLaunch && !once) payload.session_only = true;
+            if (sessionPrimary()) payload.omp_primary = sessionPrimary();
+            if (tools.length) {
+              payload.omp_plugins = tools;
+              if (!connection) {
+                const target = presetToolTarget();
+                if (!target) throw new Error("Review the model and tools again.");
+                payload.omp_tool_model = target;
+                payload.model_connection = "";
+                if (selectedPreset === "default" && !payload.omp_primary) {
+                  payload.omp_primary = { selector: target, effort: basePrimary().thinking || "" };
+                }
+              }
+            }
             const promptText = protectedDraftText(promptInput.value.trim());
             if (promptText) payload.prompt = promptText;
             if (connection || explicitDefault || reviewedProfile || supportsAccounts(connectionReport) || p.last_profile?.model_connection) {
@@ -2857,38 +3002,42 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     },
     el("div", { class: "dialog-body work-launcher-grid" },
       chatReview,
-      el("div", { class: "field work-dialog-project-bar" },
-        el("label", { class: "field-label", htmlFor: "work-launch-project" }, icon("folder"), "Project"),
-        projectSelect,
-        el("div", { class: "work-launch-scope" }, levelBadge, turboStatusPill, projectBadgeSlot),
-        projectPath,
-      ),
-      el("div", { class: "field work-launch-task" },
-        el("label", { class: "field-label", htmlFor: "work-launch-prompt" },
-          "Task", el("span", { class: "work-task-optional", text: "Optional" })),
-        withTemplates(promptInput, "Work"),
-        promptSecrets,
-      ),
-      el("div", { class: "field work-launch-agent" },
-        el("span", { class: "field-label", text: "Agent" }), harnessGroup, agentGuide),
-      el("div", { class: "work-model-fields" },
-        el("div", { class: "work-model-pair" },
-          el("div", { class: "field work-preset-field" },
-            el("label", { class: "field-label", htmlFor: "work-launch-preset", text: "Model / preset" }),
-            presetSelect),
-          thinkingField,
+      el("div", { class: "work-launch-main" },
+        el("div", { class: "field work-dialog-project-bar" },
+          el("label", { class: "field-label", htmlFor: "work-launch-project" }, icon("folder"), "Project"),
+          projectSelect,
+          el("div", { class: "work-launch-scope" }, levelBadge, projectBadgeSlot),
+          projectPath,
         ),
-        connectionField,
-        presetHint,
-        connectionHint,
-        quickSwitchBar,
+        el("div", { class: "field work-launch-task" },
+          el("label", { class: "field-label", htmlFor: "work-launch-prompt" },
+            "Task", el("span", { class: "work-task-optional", text: "Optional" })),
+          withTemplates(promptInput, "Work"),
+          promptSecrets,
+        ),
+        el("div", { class: "work-launch-settings" }, optionsPanel, pluginPicker.box, rememberRow),
       ),
-      el("div", { class: "work-launch-settings" },
-        turboBypassBox,
-        onceBox,
-        accessDetails,
-        optionsPanel,
-        pluginPicker.box,
+      el("div", { class: "work-launch-config" },
+        el("div", { class: "field work-launch-agent" },
+          el("span", { class: "field-label", text: "Agent" }), harnessGroup, agentGuide),
+        el("div", { class: "work-model-fields" },
+          el("div", { class: "work-model-pair" },
+            el("div", { class: "field work-preset-field" },
+              presetLabel,
+              presetSelect),
+            mainModelField,
+          ),
+          connectionField,
+          thinkingField,
+          presetHint,
+          connectionHint,
+          quickSwitchBar,
+        ),
+        el("div", { class: "work-launch-settings" },
+          accessDetails,
+          turboBypassBox,
+          onceBox,
+        ),
       ),
     ),
     el("div", { class: "work-launch-footer" },
@@ -2935,13 +3084,24 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   promptInput.focus({ preventScroll: true });
 
   // Ask again each time: the safety level may have changed at the computer since the page loaded.
-  Promise.all([
-    fetchLocalPresets(),
-    currentWorkLevel() ? fetchWorkLevel().catch(() => null) : null,
-  ])
+  async function checkLaunchOptions(fresh = false) {
+    const previousLevel = currentWorkLevel();
+    const [report, level] = await Promise.all([
+      workInventory(state.hubSlots, { launching: true, fresh: fresh || Boolean(choice || connection) }),
+      previousLevel ? fetchWorkLevel().catch(() => null) : null,
+    ]);
+    const liveLevel = currentWorkLevel(level);
+    const changed = liveLevel && previousLevel && liveLevel !== previousLevel;
+    return [changed ? await workInventory(state.hubSlots, { fresh: true }) : report, level];
+  }
+  function loadLaunchOptions(fresh = false) {
+    refreshing = true;
+    launchCheckFailed = false;
+    checkLaunchOptions(fresh)
     .then(([res, level]) => {
       if (state.openDialog !== dialog || !dialog.open || submitting) return;
       refreshing = false;
+      clear(errorSlot);
       const liveLevel = currentWorkLevel(level);
       if (liveLevel && state.hub) {
         state.hub.work_level = level;
@@ -2951,6 +3111,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       connectionReport = res;
       if (!res) return reviewingNativePreset() ? syncPresets() : syncConnection();
       state.presets = res;
+      canKeepProfile = res.session_only_launch === true;
       canUseOnce = Boolean(liveLevel) && res.omp_session_trust === "experienced_engineer_once" && res.omp?.installed === true &&
         res.omp.supports_rpc_ui === true && res.omp.supports_approval_mode === true;
       if (!modelTouched && !findProject()?.last_profile?.harness) {
@@ -2969,10 +3130,17 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     .catch(() => {
       if (state.openDialog !== dialog || submitting) return;
       refreshing = false;
+      launchCheckFailed = true;
       connectionReport = null;
-      if (reviewingNativePreset()) return syncPresets();
-      syncConnection();
+      syncPresets();
+      clear(errorSlot);
+      errorSlot.append(notice("warn", state.presets ? "Could not check access." : "Could not load models."), el("button", {
+        type: "button", class: "btn sm", text: "Try again",
+        on: { click: () => { if (!refreshing) { loadLaunchOptions(true); syncPresets(); } } },
+      }));
     });
+  }
+  loadLaunchOptions();
 }
 
 function folderMemoryScope(project) {
@@ -3282,6 +3450,7 @@ function mountSessionShell(host) {
     },
   });
   const composerHint = el("div", { class: "work-composer-hint" });
+  const modelSlot = el("div", { class: "work-session-model" });
   const stopBtn = el("button", {
     class: "btn sm work-stop-turn",
     type: "button",
@@ -3339,6 +3508,7 @@ function mountSessionShell(host) {
   const composerActions = el(
     "div",
     { class: "work-composer-actions" },
+    modelSlot,
     composerHint,
     el("div", { class: "work-composer-btns" }, stopBtn, steerBtn, sendBtn),
   );
@@ -3461,6 +3631,7 @@ function mountSessionShell(host) {
     queueBar,
     composerInput,
     composerActions,
+    modelSlot,
     composerHint,
     stopBtn,
     steerBtn,
@@ -4087,12 +4258,22 @@ function buildTimelineBlocks(events, session) {
         });
       } else if (st === "interrupt_requested") {
         push({ type: "milestone", key: "m-" + seq, text: "Stop requested" });
-      } else if (st === "model_changed") {
+      } else if (st === "model_selected" || st === "model_changed" || st === "thinking_level_changed") {
         const name = typeof p.model === "string" ? p.model : p.model?.id || p.model?.name;
-        push({ type: "milestone", key: "m-" + seq, text: name ? "Model · " + name : "Model updated" });
-      } else if (["thinking_level_changed", "info", "warn", "warning", "error"].includes(st) && p.text) {
+        const level = p.effort || p.thinking_level;
+        if (!name && !level) continue;
+        // A single selection may emit a model event and a thinking event in
+        // addition to Eva's verified readback. Keep just the latest selection.
+        if (prev?.note === "selection") blocks.pop();
+        const text = [name, level && formatEffortLabel(level) + " thinking"].filter(Boolean).join(" · ");
+        push({ type: "milestone", key: "m-" + seq, note: "selection", text });
+      } else if (["info", "warn", "warning", "error"].includes(st) && p.text) {
         const tone = st === "error" ? "danger" : st.startsWith("warn") ? "warn" : "";
-        push({ type: "milestone", key: "m-" + seq, text: p.text, tone });
+        const fixed = String(p.text).startsWith("Compaction cannot create headroom");
+        const text = fixed
+          ? "OMP paused automatic summaries. For longer tasks, choose a larger context window or load fewer tools."
+          : p.text;
+        push({ type: "milestone", key: "m-" + seq, text, tone, detail: fixed ? p.text : "" });
       } else if (st === "command_output") {
         const out = String(p.text || "").replace(/\s+$/, "");
         if (out.trim()) push({ type: "output", key: "out-" + seq, text: out });
@@ -4259,10 +4440,10 @@ function renderTimeline() {
   const visible = blocks.filter((b) => b.type !== "activity" || b.items.length || b.autos.length);
   if (!visible.length) {
     slots.timelineRows.clear();
-    slots.timelineSlot.replaceChildren(
-      sessionConnection().blocked ? empty("No messages yet.") :
-        empty("The session is ready.", { detail: "Tell the agent what to do in the box below." }),
-    );
+    slots.timelineSlot.replaceChildren();
+    if (!isLiveSession(state.session) || sessionConnection().blocked) {
+      slots.timelineSlot.append(empty("No messages yet."));
+    }
     return;
   }
 
@@ -4319,7 +4500,10 @@ function renderBlock(block) {
   } else if (block.type === "relay") {
     fragment.append(relayCard(block.relay));
   } else if (block.type === "milestone") {
-    fragment.append(
+    if (block.detail) {
+      fragment.append(el("details", { class: "work-milestone", attrs: { "data-tone": block.tone } },
+        el("summary", { text: block.text }), el("p", { class: "hint", text: block.detail })));
+    } else fragment.append(
       el("p", {
         class: "work-milestone",
         attrs: { "data-tone": block.tone || "", "data-note": block.note || null },
@@ -4336,6 +4520,11 @@ function renderBlock(block) {
 // ---------------------------------------------------------------------------
 // Header, banners, cards
 // ---------------------------------------------------------------------------
+
+function sessionPrimaryLabel(s) {
+  if (!s?.model_override) return "";
+  return [s.model_override, s.model_effort && formatEffortLabel(s.model_effort)].filter(Boolean).join(" · ");
+}
 
 function renderSessionHeader() {
   const slots = state.sessionSlots;
@@ -4376,7 +4565,7 @@ function renderSessionHeader() {
     const account = s.model_connection ? sessionConnection().label : "";
     const preset = s.preset && !(account && s.preset === "default") ? workPresetLabel(s) : "";
     const scope = [trustLabel(s.trust_mode), s.sandbox_enabled ? "Sandboxed" : "Host"].join(" · ");
-    const target = [agent, account || (s.preset !== "default" && preset), s.project_name].filter(Boolean).join(" · ");
+    const target = [agent, account || sessionPrimaryLabel(s) || (s.preset !== "default" && preset), s.project_name].filter(Boolean).join(" · ");
     // The composer may remain visible after the session heading scrolls away.
     slots.destination.textContent = target;
     slots.destination.title = [target, scope].filter(Boolean).join(" · ");
@@ -4384,6 +4573,7 @@ function renderSessionHeader() {
       el("span", { class: "work-session-agent" },
         el("strong", { text: agent }),
         preset ? " " + preset : "",
+        s.model_override ? " · " + sessionPrimaryLabel(s) : "",
         account ? [" · ", manageAccountsLink(account)] : null),
       el("span", { class: "work-session-scope", text: scope }),
       watchLink(s),
@@ -4453,6 +4643,185 @@ async function refreshRejectedSignIn(slots, err) {
   return await refreshSessionConnection(slots) && sessionConnection().blocked;
 }
 
+function reviewNewSession(slots) {
+  const s = state.session;
+  if (state.sessionSlots !== slots || !s?.project_id || state.composerBusy || state.resumeBusy || slots.switching) return;
+  prepareWorkLaunch(s.project_id, slots.composerInput.value, {
+    fromSession: true,
+    sourceProfile: {
+      harness: s.harness, preset: s.preset, model_connection: s.model_connection,
+      trust_mode: s.trust_mode, advisor: s.advisor, worktree: s.worktree,
+    },
+  });
+  navigateTo("#/work?launch=review");
+}
+
+function reviewModelSwitch(slots, expected, target, thinking = null) {
+  const id = state.sessionId;
+  const provider = formatOmpProviderLabel(target.split("/")[0]);
+  const effortOnly = expected === target && Boolean(thinking?.effort);
+  const dialog = el("dialog", {
+    class: "dialog work-dialog", attrs: { "aria-labelledby": "work-switch-title", "data-work-dialog": "switch" },
+  });
+  const apply = async () => {
+    if (state.sessionSlots !== slots || slots.switching) return;
+    slots.switching = true;
+    state.composerError = "";
+    dialog.close();
+    syncComposerButtons();
+    try {
+      const result = await switchWorkSessionModel(id, expected, target, thinking);
+      if (state.sessionSlots !== slots) return;
+      if (result?.current !== target) throw new Error("Could not confirm the selected model.");
+      if (thinking?.effort && result.effort !== thinking.effort) throw new Error("Could not confirm the thinking level.");
+      state.session.model_override = target;
+      state.session.model_effort = thinking?.effort || "";
+      renderSessionHeader();
+      renderSidePane();
+      announce(effortOnly ? "Thinking level changed to " + formatEffortLabel(result.effort) : "Model changed to " + target);
+    } catch (error) {
+      if (state.sessionSlots !== slots) return;
+      state.composerError = error?.message || "Could not switch models. Check the current model before sending.";
+      refreshTailQuietly();
+    } finally {
+      if (state.sessionSlots === slots) {
+        slots.switching = false;
+        syncComposerButtons();
+        slots.composerInput.focus({ preventScroll: true });
+      }
+    }
+  };
+  dialog.append(
+    el("div", { class: "dialog-head" }, el("h2", { id: "work-switch-title", class: "dialog-title",
+      text: effortOnly ? "Change thinking level?" : "Switch model?" })),
+    el("div", { class: "dialog-body" },
+      el("strong", { text: target }),
+      el("p", { text: effortOnly
+        ? formatEffortLabel(thinking.expected_effort) + " → " + formatEffortLabel(thinking.effort) + " for this session. Session approvals reset."
+        : "Your next turn shares this conversation with " + provider + ". Only the main model changes. Session approvals reset." }),
+      el("div", { class: "work-dialog-actions" },
+        el("button", { class: "btn quiet", type: "button", text: "Cancel", on: { click: () => dialog.close() } }),
+        el("button", { class: "btn primary", type: "button", text: effortOnly ? "Change level" : "Switch model", on: { click: apply } }))));
+  mountDialog(dialog);
+}
+
+// Fetch the live process's catalog on demand. A saved API or vendor account
+// stays pinned, and changing the whole agent always starts a separate thread.
+function syncSessionModel(slots, s) {
+  const eligible = s?.harness === "omp" && !s.model_connection && s.status === "idle" &&
+    isLiveSession(s) && !state.queue.length && !state.pendingQuestions.length && !state.pendingApprovals.length;
+  const canStart = Boolean(s?.project_id);
+  const disabled = Boolean(state.composerBusy || state.resumeBusy || slots.switching);
+  const supportsThinking = state.presets?.omp_primary === true;
+  const key = JSON.stringify([s?.id, eligible, canStart, disabled, s?.model_override, s?.model_effort, slots.switching, supportsThinking]);
+  if (slots.modelKey === key) return;
+  slots.modelKey = key;
+  const slot = slots.modelSlot;
+  clear(slot);
+  if (!eligible) {
+    if (canStart && isLiveSession(s)) slot.append(el("button", {
+      class: "btn sm quiet", type: "button", text: "New session…", disabled,
+      title: "Choose an agent or preset in this project. Only your draft carries over.",
+      on: { click: () => reviewNewSession(slots) },
+    }));
+    return;
+  }
+  const label = slots.switching ? "Switching…" : shortModelDisplay(s.model_override) || "Switch model";
+  const launch = canStart ? [{ value: "new", label: "New session…", subtitle: "Change agent or preset. Only your draft carries over." }] : [];
+  let current = "";
+  let observed = null;
+  let request = 0;
+  const control = customSelect({
+    id: "work-session-model", ariaLabel: "Switch session model", disabled, compact: true, dropUp: true,
+    searchable: true, filterGroups: true, searchThreshold: 1, wideMenu: true,
+    options: [{ value: "", label }],
+    onOpen: async () => {
+      const token = ++request;
+      current = "";
+      control.setOptions([{ value: "", label: "Loading models…", shortLabel: label, disabled: true }, ...launch], "");
+      try {
+        const data = await fetchWorkSessionModels(s.id, supportsThinking);
+        if (!control.isConnected || token !== request) return;
+        if (!data?.current || !Array.isArray(data.models)) throw new Error();
+        current = data.current;
+        if (data.tools_pinned) {
+          control.setOptions([{ value: current, label: current, shortLabel: shortModelDisplay(current),
+            subtitle: "Project tools are pinned to this model. Start a new session to change it." }, ...launch], current);
+          return;
+        }
+        observed = typeof data.effort === "string" ? { expected_effort: data.effort, effort: "" } : null;
+        const catalog = data.models.map(selector => ({ selector }));
+        const rows = ompModelOptions(catalog, shortModelDisplay, new Set([current]));
+        // A preset can change multiple roles. Offer its main model here and
+        // leave application of the complete preset to the launcher.
+        const aliases = new Map();
+        for (const preset of presetsForHarness("omp")) {
+          if (!preset.model || !preset.name || preset.name === "default" || preset.ready === false) continue;
+          const model = splitOmpModelSelector(preset.model, catalog).base;
+          if (!aliases.has(model)) aliases.set(model, []);
+          aliases.get(model).push(preset.name);
+        }
+        for (const row of rows) {
+          if (aliases.has(row.value)) row.subtitle = "Main model for " + aliases.get(row.value).join(", ");
+        }
+        control.setOptions([
+          { value: current, label: current, shortLabel: shortModelDisplay(current) },
+          ...launch, ...rows,
+        ], current);
+      } catch (error) {
+        if (!control.isConnected || token !== request) return;
+        control.setOptions([{ value: "", label: "Models unavailable", shortLabel: label, disabled: true,
+          subtitle: error?.message || "Open the picker again to retry." }, ...launch], "");
+      }
+    },
+    onChange: value => {
+      control.setValue(current);
+      if (value === "new") reviewNewSession(slots);
+      else if (current && value && value !== current && control.isConnected) reviewModelSwitch(slots, current, value, observed);
+    },
+  });
+  slot.append(control);
+  if (supportsThinking) slot.append(sessionThinkingControl(slots, s, disabled));
+}
+
+// Query OMP when the menu opens. A preset can change on disk while this
+// conversation is still using the previous model or thinking level.
+function sessionThinkingControl(slots, s, disabled) {
+  const label = s.model_effort ? formatEffortLabel(s.model_effort) : "Thinking";
+  let request = 0;
+  let selection = null;
+  const control = customSelect({
+    id: "work-session-thinking", ariaLabel: "Thinking level for this session", compact: true, dropUp: true, disabled,
+    options: [{ value: "", label }],
+    onOpen: async () => {
+      selection = null;
+      const token = ++request;
+      control.setOptions([{ value: "", label: "Checking OMP…", shortLabel: label, disabled: true }], "");
+      try {
+        const data = await fetchWorkSessionModels(s.id, true);
+        if (!control.isConnected || token !== request) return;
+        if (!data?.current || typeof data.effort !== "string") throw new Error("Could not check the current level.");
+        const levels = ompAvailableModels().find(m => m.selector === data.current)?.thinking;
+        if (!levels?.length) throw new Error("No levels listed for this model.");
+        selection = data;
+        control.setOptions([...new Set([data.effort, ...levels])].map(value => ({
+          value, label: formatEffortLabel(value), subtitle: value === data.effort ? "Current" : "",
+        })), data.effort);
+      } catch (error) {
+        if (!control.isConnected || token !== request) return;
+        control.setOptions([{ value: "", label: "Thinking unavailable", shortLabel: label, disabled: true,
+          subtitle: error?.message || "Open the picker again to retry." }], "");
+      }
+    },
+    onChange: effort => {
+      if (!selection || !control.isConnected || !effort || effort === selection.effort) return;
+      control.setValue(selection.effort);
+      reviewModelSwitch(slots, selection.current, selection.current, { expected_effort: selection.effort, effort });
+    },
+  });
+  return control;
+}
+
 function renderSessionBanner() {
   const slots = state.sessionSlots;
   if (!slots) return;
@@ -4467,17 +4836,7 @@ function renderSessionBanner() {
     return el("button", {
       class: "btn sm", type: "button", text: "Review new session",
       attrs: { "data-connection-review": "true" },
-      on: { click: () => {
-        if (state.sessionSlots !== slots || state.composerBusy || state.resumeBusy) return;
-        prepareWorkLaunch(s.project_id, slots.composerInput.value, {
-          fromSession: true,
-          sourceProfile: {
-            harness: s.harness, preset: s.preset, model_connection: s.model_connection,
-            trust_mode: s.trust_mode, advisor: s.advisor, worktree: s.worktree,
-          },
-        });
-        navigateTo("#/work?launch=review");
-      } },
+      on: { click: () => reviewNewSession(slots) },
     });
   }
   if (key === "ended") {
@@ -5277,6 +5636,7 @@ function syncComposerButtons() {
   const busy = Boolean(s && live && isSessionBusyStatus(s.status));
   const canSteer = Boolean(s && live && s.capabilities && s.capabilities.steer);
   syncMonitor();
+  syncSessionModel(slots, s);
   const freehand = s?.harness === "freehand";
   const canQueue = s?.capabilities?.queue !== false;
   const canInterrupt = s?.capabilities?.interrupt !== false;
@@ -5295,12 +5655,14 @@ function syncComposerButtons() {
         ? "Message the agent to resume where it left off…"
         : busy
           ? (canQueue ? "Queue a follow-up…" : "Draft your next message…")
-          : "Message the agent…";
+          : slots.timelineRows.size
+            ? "Message the agent…"
+            : "What should the agent do in this project?";
 
   slots.sendBtn.textContent = state.composerBusy ? (resumable ? "Resuming…" : "Sending…") : busy ? "Queue" : "Send";
   slots.sendBtn.className = "btn sm" + (pendingHoldsPrimary ? "" : " primary");
   const blocked = sessionConnection().blocked;
-  slots.sendBtn.disabled = blocked || closed || state.composerBusy || state.resumeBusy || !hasText || (busy && !canQueue);
+  slots.sendBtn.disabled = blocked || closed || state.composerBusy || state.resumeBusy || slots.switching || !hasText || (busy && !canQueue);
   slots.steerBtn.textContent = freehand ? "Interrupt & send" : "Steer";
 
   slots.steerBtn.hidden = !busy;
@@ -5472,6 +5834,8 @@ function renderSidePane() {
         ["Folder", el("span", { class: "mono", text: s.cwd || "—" })],
         ["Agent", harnessLabel(s.harness)],
         ["Preset", workPresetLabel(s) || "Default"],
+        ...(s.model_override ? [["Main model", s.model_override]] : []),
+        ...(s.model_effort ? [["Thinking", formatEffortLabel(s.model_effort)]] : []),
         ...(connection ? [["Model connection", connection.label],
           ["Tools", launch ? connection.detail : connection.tools]] : []),
         ["Trust", trustLabel(s.trust_mode)],
@@ -5600,7 +5964,11 @@ function applyIncomingEvent(ev) {
     }
   } else if (kind === "status") {
     const st = String(p.state || "").toLowerCase();
-    if (st === "ui_cancelled" && p.target_id) {
+    if (st === "model_selected" && state.session && typeof p.model === "string") {
+      state.session.model_override = p.model;
+      state.session.model_effort = typeof p.effort === "string" ? p.effort : "";
+      parts.push("header", "side", "composer");
+    } else if (st === "ui_cancelled" && p.target_id) {
       state.pendingQuestions = state.pendingQuestions.filter((q) => q.request_id !== p.target_id);
       state.pendingApprovals = state.pendingApprovals.filter((a) => a.request_id !== p.target_id);
       state.questionDrafts.delete(p.target_id);
@@ -5859,6 +6227,7 @@ function loadTrustNamesQuietly() {
       if (state.mode === "session" && state.sessionSlots) {
         renderSessionHeader();
         renderSidePane();
+        syncComposerButtons();
       }
     })
     .catch(() => {
@@ -5942,7 +6311,7 @@ async function loadEarlier() {
 
 async function handleComposerSubmit(mode) {
   const slots = state.sessionSlots;
-  if (!slots || state.composerBusy || state.resumeBusy || !state.session) return;
+  if (!slots || slots.switching || state.composerBusy || state.resumeBusy || !state.session) return;
   if (handleTemplateCommand(slots.composerInput, "Work")) return;
   const before = state.lastSeq;
   const text = protectedDraftText(slots.composerInput.value.trim());

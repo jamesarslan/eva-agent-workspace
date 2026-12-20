@@ -86,6 +86,7 @@ impl Access {
 }
 
 pub(super) struct Session {
+    pub(super) expected_model: Option<String>,
     directory: PathBuf,
     servers: Vec<Value>,
     cwd: String,
@@ -134,6 +135,7 @@ impl Session {
         }
         builder.create(&directory).map_err(|_| FAILED)?;
         let session = Self {
+            expected_model: None,
             directory,
             servers,
             cwd,
@@ -212,6 +214,16 @@ impl Session {
                 )
             }
             2 => {
+                if let Some(expected) = &self.expected_model {
+                    let options = result["configOptions"].as_array();
+                    let reported = options.and_then(|items| items.iter().find(|item|
+                        item["id"] == "model" || item["category"] == "model"
+                    )).and_then(|item| item["currentValue"].as_str())
+                        .or_else(|| result["models"]["currentModelId"].as_str());
+                    if reported != Some(expected.as_str()) {
+                        return Err("OMP could not confirm the selected model. No prompt was sent.".into());
+                    }
+                }
                 self.id = result["sessionId"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -273,6 +285,31 @@ fn update(
 mod tests {
     use super::*;
     use crate::agent_cli_chat::CliAgentKind;
+
+    #[test]
+    fn plugin_chat_verifies_the_provider_before_sending_the_prompt() {
+        for (report, matches) in [
+            (json!({}), false),
+            (json!({"configOptions":[{"id":"model","currentValue":"other/basic"}]}), false),
+            (json!({"configOptions":[{"id":"model","currentValue":"sample/basic"}]}), true),
+            (json!({"models":{"currentModelId":"sample/basic"}}), true),
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            let mut session = Session::with_servers(vec![], data.path(), &mut vec![]).unwrap();
+            session.phase = 2;
+            session.expected_model = Some("sample/basic".into());
+            let mut out = Vec::new();
+            let mut result = report;
+            result["sessionId"] = json!("one");
+            let mut parser = CliStreamParser::new(CliAgentKind::Omp);
+            let sent = session.feed(
+                &json!({"id":2,"result":result}), &mut out, "Draft", &mut parser,
+                &|_, _, _| {}, &|_| {},
+            );
+            assert_eq!(sent.is_ok(), matches);
+            assert_eq!(!out.is_empty(), matches);
+        }
+    }
 
     #[test]
     fn omp_plugins_select_exact_ids_and_decline_unrelated_prompts() {

@@ -803,10 +803,9 @@ impl Harness {
                         let factor = 1u32 << (transient_retries - 1);
                         let delay = self.config.retry_base_delay.saturating_mul(factor);
                         let delay_ms = delay.as_millis() as u64;
-                        let reason = short_retry_reason(&err);
-                        let message = format!(
-                            "Model call failed ({reason}); trying again ({transient_retries}/{MAX_TRANSIENT_RETRIES}) in {delay_ms}ms."
-                        );
+                        // Keep provider URLs, project IDs and response bodies out of the
+                        // durable event and the user-visible retry message.
+                        let message = retry_message(&err, transient_retries);
                         emit_and_record(
                             session,
                             on_event,
@@ -3058,11 +3057,32 @@ fn format_listed_tools_within_budget(tools: &[&dyn Tool], max_tokens: usize) -> 
     }
 }
 
-fn short_retry_reason(err: &HarnessError) -> String {
-    match err {
-        HarnessError::ModelHttp { status, .. } => format!("HTTP {status}"),
-        HarnessError::ModelTransient { message } => first_line_truncated(message, 80),
-        other => first_line_truncated(&other.to_string(), 80),
+fn retry_message(err: &HarnessError, attempt: usize) -> String {
+    let reason = match err {
+        HarnessError::ModelHttp { status: 429, .. } => "The provider is rate limiting requests",
+        HarnessError::ModelHttp { status: 504, .. } => "The provider timed out",
+        HarnessError::ModelHttp { .. } => "The model service is temporarily unavailable",
+        HarnessError::ModelTransient { message } if message.to_ascii_lowercase().contains("timed out")
+            || message.to_ascii_lowercase().contains("timeout") => "The model request timed out",
+        _ => "The connection to the model failed",
+    };
+    format!("{reason}. Retrying {attempt} of {MAX_TRANSIENT_RETRIES}.")
+}
+
+#[test]
+fn retry_status_is_specific_and_never_renders_the_provider_payload() {
+    let sample = "https://private.endpoint/project/secret";
+    let http = |status| HarnessError::ModelHttp { status, body: sample.into() };
+    for (error, description) in [
+        (http(429), "rate limiting"),
+        (http(503), "temporarily unavailable"),
+        (http(504), "timed out"),
+        (HarnessError::ModelTransient { message: format!("timeout at {sample}") }, "timed out"),
+        (HarnessError::ModelTransient { message: format!("failed to reach {sample}") }, "connection"),
+    ] {
+        let status = retry_message(&error, 1);
+        assert!(status.contains(description) && status.contains("1 of 2"), "{status}");
+        assert!(!status.contains(sample) && !status.contains("response limit"), "{status}");
     }
 }
 

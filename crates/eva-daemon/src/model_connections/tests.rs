@@ -8,6 +8,35 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod api;
 mod cancellation;
 mod portable;
+
+#[test]
+fn managed_local_and_unknown_providers_never_use_the_openrouter_transport() {
+    struct LocalOnly;
+    impl Provider for LocalOnly {
+        fn check(&self, _: &str) -> Result<()> { panic!("unexpected account check") }
+        fn exchange(&self, _: &str, _: &str) -> Result<String> { panic!("unexpected exchange") }
+        fn chat(&self, _: &str, _: Value) -> Result<ureq::Response> { panic!("unexpected OpenRouter request") }
+        fn compatible_chat(&self, base: &str, _: &str, body: Value) -> Result<ureq::Response> {
+            assert_eq!(base, "http://127.0.0.1:10532/v1");
+            assert_eq!(body["model"], "on-device");
+            Ok(frames(vec![], "stop"))
+        }
+    }
+    let mut revision = Revision {
+        generation: 0, digest: [0; 32],
+        shared: Some(crate::local::SharedProviderRecord {
+            provider: "eva_local".into(), base_url: "http://127.0.0.1:10532/v1".into(),
+            label: "Local".into(), id: "local".into(), model: "on-device".into(),
+            enabled: true, keyless: false, vault_slot: String::new(), account_id: None,
+            created_at: String::new(), reasoning_effort: "auto".into(),
+        }),
+    };
+    assert!(revision.send(&LocalOnly, A, json!({"model":"on-device"})).is_ok());
+    revision.shared.as_mut().unwrap().base_url = "https://example.com/v1".into();
+    assert!(revision.send(&LocalOnly, A, json!({})).is_err());
+    revision.shared.as_mut().unwrap().provider = "unknown".into();
+    assert!(revision.send(&LocalOnly, A, json!({})).is_err());
+}
 mod work_plugins;
 
 const A: &str = "first-fixture-value";

@@ -381,6 +381,42 @@ impl<H: MachineHost> Machines<H> {
         serde_json::from_slice(&bytes).unwrap_or_default()
     }
 
+    /// Add an SSH alias or user@host from the setup form. Never overwrite a
+    /// prior label or silently replace an unreadable machine list.
+    pub fn add_new(&self, label: &str, host: &str) -> Result<(), MachineError> {
+        static EDIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = EDIT.lock().unwrap_or_else(|e| e.into_inner());
+        let host = target(host.trim())?;
+        let label = label.trim();
+        if label.is_empty()
+            || label.len() > 80
+            || !label.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !label.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+            || host.len() > 255
+            || [host, label].iter().any(|v| v.eq_ignore_ascii_case("local"))
+        {
+            return Err(MachineError::Message(
+                "Choose a short name using letters, numbers, dots, dashes or underscores. Local is reserved.".into(),
+            ));
+        }
+        let path = self.hosts_path();
+        let unreadable = || MachineError::Message("Could not read the saved computers.".into());
+        let mut rows: BTreeMap<String, String> = match self.host.read_file(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| unreadable())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(_) => return Err(unreadable()),
+        };
+        if rows.keys().chain(rows.values()).any(|s| {
+            s.eq_ignore_ascii_case(label) || s.eq_ignore_ascii_case(host)
+        }) {
+            return Err(MachineError::Message("That name or SSH address is already saved.".into()));
+        }
+        rows.insert(host.into(), label.into());
+        let bytes = serde_json::to_vec_pretty(&rows).map_err(|_| unreadable())?;
+        self.host.write_file_atomic(&path, &bytes)
+            .map_err(|_| MachineError::Message("Could not save this computer.".into()))
+    }
+
     /// Save a machine label for `host` (trimmed, validated; label truncated to
     /// 80 characters, falling back to `host` if blank).
     pub fn save(&self, label: &str, host: &str) -> Result<String, MachineError> {

@@ -1602,9 +1602,24 @@ progress::-moz-progress-bar {
 }
 
 .select-search-input {
+  min-width: 0;
   min-height: var(--control-h-sm);
   padding: var(--space-2) var(--space-3);
   font-size: var(--text-sm);
+}
+
+.select-search-wrap:has(.select-group-filter:not([hidden])) {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 40%);
+  gap: var(--space-2);
+}
+.select-group-filter {
+  width: 100%;
+  min-width: 0;
+  min-height: var(--control-h-sm);
+  font-size: var(--text-sm);
+  text-overflow: ellipsis;
 }
 
 .select-options-list {

@@ -3,7 +3,8 @@
 use std::error::Error as _;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use eva_harness::{FinishReason, HarnessError, Message, Model, ModelReply, ToolSpec};
 use serde_json::Value;
@@ -16,6 +17,7 @@ use crate::protocol::{build_request_body, parse_json_response, parse_sse_stream}
 type NoticeCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Streaming client for Google Vertex AI Gemini (`:streamGenerateContent?alt=sse`).
+#[derive(Clone)]
 pub struct VertexClient {
     config: VertexConfig,
     endpoint_url: String,
@@ -65,7 +67,7 @@ impl VertexClient {
         Self::new(config, Arc::new(GcloudTokenSource::new()))
     }
 
-    /// Attach a shared cancellation flag checked while reading the SSE stream.
+    /// Cancel a turn even when the provider has yet to send a response.
     pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
         self.cancel = Some(cancel);
         self
@@ -185,6 +187,67 @@ impl VertexClient {
             return Err(VertexError::Cancelled);
         }
 
+        let body = build_request_body(cfg, messages, tools, true);
+        let Some(cancel) = cancel else {
+            return self.send_body(cfg, body, None, on_text, on_thinking);
+        };
+        // Reading HTTP headers and SSE lines can block until the full provider
+        // timeout. As in the OpenAI client, isolate the blocking transport from
+        // the turn. Only this caller can deliver deltas or accept tool calls.
+        enum Update {
+            Text(String),
+            Thinking(String),
+            Done(Result<ModelReply, VertexError>),
+        }
+        let worker_cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&worker_cancel);
+        let (tx, rx) = mpsc::sync_channel(16);
+        let client = self.clone();
+        let config = cfg.clone();
+        std::thread::Builder::new()
+            .name("vertex-stream".into())
+            .spawn(move || {
+                let result = client.send_body(
+                    &config,
+                    body,
+                    Some(&flag),
+                    &mut |text| { let _ = tx.send(Update::Text(text.to_owned())); },
+                    &mut |text| { let _ = tx.send(Update::Thinking(text.to_owned())); },
+                );
+                let _ = tx.send(Update::Done(result));
+            })
+            .map_err(|_| VertexError::Transport("could not start the Vertex stream".into()))?;
+
+        while !cancel.load(Ordering::Relaxed) {
+            let update = rx.recv_timeout(Duration::from_millis(50));
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            match update {
+                Ok(Update::Text(piece)) => on_text(&piece),
+                Ok(Update::Thinking(piece)) => on_thinking(&piece),
+                Ok(Update::Done(result)) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(VertexError::Transport("the Vertex stream ended unexpectedly".into()));
+                }
+            }
+        }
+        worker_cancel.store(true, Ordering::Relaxed);
+        Err(VertexError::Cancelled)
+    }
+
+    fn send_body(
+        &self,
+        cfg: &VertexConfig,
+        mut body: Value,
+        cancel: Option<&AtomicBool>,
+        on_text: &mut dyn FnMut(&str),
+        on_thinking: &mut dyn FnMut(&str),
+    ) -> Result<ModelReply, VertexError> {
+        if is_cancelled(cancel) {
+            return Err(VertexError::Cancelled);
+        }
         let token = self.token_source.access_token()?;
         let secret = token.as_str();
 
@@ -202,8 +265,13 @@ impl VertexClient {
             req.send_json(body.clone())
         };
 
-        let mut body = build_request_body(cfg, messages, tools, true);
+        if is_cancelled(cancel) {
+            return Err(VertexError::Cancelled);
+        }
         let attempt = send(&body);
+        if is_cancelled(cancel) {
+            return Err(VertexError::Cancelled);
+        }
 
         // If a model rejects `thinkingConfig` with HTTP 400, retry once without it.
         let attempt = match attempt {
@@ -212,6 +280,9 @@ impl VertexClient {
                 if is_thinking_config_rejection(&raw) {
                     if let Some(gen) = body["generationConfig"].as_object_mut() {
                         gen.remove("thinkingConfig");
+                    }
+                    if is_cancelled(cancel) {
+                        return Err(VertexError::Cancelled);
                     }
                     send(&body)
                 } else {
@@ -223,6 +294,9 @@ impl VertexClient {
             }
             other => other,
         };
+        if is_cancelled(cancel) {
+            return Err(VertexError::Cancelled);
+        }
         let resp = match attempt {
             Ok(resp) => resp,
             Err(ureq::Error::Status(401, _)) => {

@@ -80,7 +80,8 @@ pub(super) fn read(api: &dyn WorkApi) -> Result<Report, &'static str> {
     }
     for account in &mut report.model_connections {
         let valid_route = if account.id.starts_with("shared:") {
-            matches!(account.provider.as_str(), "OpenRouter" | "OpenAI-compatible")
+            matches!(account.provider.as_str(), "OpenRouter" | "OpenAI-compatible" | "Eva local"
+                | "DeepSeek" | "xAI" | "OpenAI" | "Groq" | "Mistral" | "Together")
                 && (1..=192).contains(&account.model.len())
                 && account.model.as_bytes()[0].is_ascii_alphanumeric()
                 && !account.model.to_ascii_lowercase().starts_with("sk-")

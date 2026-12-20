@@ -23,6 +23,16 @@ const recommended = new Map([
   ["firecrawl-free", "Read public pages · Optional"],
 ]);
 
+// Keep everyday accounts together. Each still appears under its own
+// category when filtering, with exactly one setup form in the catalog.
+const apps = new Map([
+  ["slack", "Channel history and threads · Slack bot"],
+  ["google-workspace", "Gmail, Drive and Calendar · Google OAuth"],
+  ["microsoft-365", "Outlook and OneDrive · Microsoft sign-in"],
+  ["notion", "Pages and databases · Integration token"],
+  ["github", "Repositories and issues · Access token"],
+]);
+
 const categoryNames = new Map(Object.entries({
   "3d": "3D design", automation: "Automation", browser: "Browsers", business: "Business",
   chat: "Chat", cloud: "Cloud services", code: "Development", data: "Databases",
@@ -40,14 +50,17 @@ export function pluginGroups(plugins, grouped) {
   for (const p of plugins) (p.added || p.accounts?.length ? saved : available).push(p);
   const quick = grouped ? [...recommended.keys()].map(id =>
     available.find(p => p.id === id && p.setup?.missing_launcher !== "unsupported")).filter(Boolean) : [];
+  const connections = grouped ? [...apps.keys()].map(id =>
+    available.find(p => p.id === id && p.setup && !p.preview)).filter(Boolean) : [];
   const categories = new Map();
-  for (const plugin of available.filter(p => !quick.includes(p)).sort(byName)) {
+  for (const plugin of available.filter(p => !quick.includes(p) && !connections.includes(p)).sort(byName)) {
     const title = grouped ? pluginCategory(plugin) : "Available";
     if (!categories.has(title)) categories.set(title, []);
     categories.get(title).push(plugin);
   }
   return [
     [saved.every(p => p.preview === true) ? "Saved examples" : "Connected", saved.sort(byName)],
+    ["Everyday apps", connections, apps],
     ["Quick picks", quick, recommended],
     ...[...categories].sort(([a], [b]) => a.localeCompare(b)),
   ].filter(([, rows]) => rows.length);
@@ -88,7 +101,8 @@ export function offerAdapter(plugin) {
 }
 
 function quickGuide(plugin) {
-  return Boolean(plugin.setup) && ["playwright", "chrome-devtools", "blender", "firecrawl-local", "firecrawl-free", "firecrawl-cloud", "free-search", "github-cli", "notion-cli", "neptune-memory"].includes(plugin.id);
+  return Boolean(plugin.setup) && (apps.has(plugin.id) ||
+    ["playwright", "chrome-devtools", "blender", "firecrawl-local", "firecrawl-free", "firecrawl-cloud", "free-search", "github-cli", "notion-cli", "neptune-memory"].includes(plugin.id));
 }
 
 export function pluginSetupGuide(plugin, onRetry, alternatives, review) {

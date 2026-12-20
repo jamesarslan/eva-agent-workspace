@@ -9,7 +9,7 @@ pub(in crate::local) const MODELS_ATTACHED: &str =
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SavedModel {
+pub(in crate::local) struct SavedModel {
     id: String,
     account_id: String,
     label: String,
@@ -20,10 +20,10 @@ struct SavedModel {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ModelInput {
-    label: String,
-    model: String,
-    reasoning_effort: String,
+pub(in crate::local) struct ModelInput {
+    pub(in crate::local) label: String,
+    pub(in crate::local) model: String,
+    pub(in crate::local) reasoning_effort: String,
 }
 
 #[derive(Deserialize)]
@@ -38,7 +38,7 @@ struct UpdateProviderInput {
 
 impl SharedProviderRecord {
     pub(in crate::local) fn can_add_model(&self) -> bool {
-        self.account_id.is_none() && self.supported() && self.stored_slot_valid()
+        self.account_id.is_none() && !self.eva_local() && self.supported() && self.stored_slot_valid()
     }
 
     pub(crate) fn account_label<'a>(&self, providers: &'a [Self]) -> Option<&'a str> {
@@ -136,7 +136,7 @@ pub(in crate::local) fn all(conn: &Connection) -> Result<Vec<SharedProviderRecor
     Ok(records)
 }
 
-enum AddError {
+pub(in crate::local) enum AddError {
     Local(LocalError),
     Conflict(&'static str, &'static str),
 }
@@ -146,7 +146,14 @@ impl From<LocalError> for AddError {
     }
 }
 
-fn save(db: &EvaDb, actor: &str, account_id: String, input: ModelInput) -> Result<Value, AddError> {
+/// Use the same account, model, duplicate and billing rules for individual and imported choices.
+pub(in crate::local) fn prepare_model(
+    db: &EvaDb,
+    tx: &Transaction<'_>,
+    records: &[SharedProviderRecord],
+    account_id: String,
+    input: ModelInput,
+) -> Result<(SavedModel, SharedProviderRecord), AddError> {
     let bad_model = || {
         LocalError::BadRequest(
             "Check the saved model name, model ID and effort for this account.".into(),
@@ -169,9 +176,6 @@ fn save(db: &EvaDb, actor: &str, account_id: String, input: ModelInput) -> Resul
         reasoning_effort: effort(&reason).into(),
         created_at: now_iso(),
     };
-    let mut conn = db.open_conn().map_err(LocalError::Conflict)?;
-    let tx = begin_edit(&mut conn)?;
-    let records = all(&tx)?;
     let mut sources = records.iter().filter(|r| r.id == choice.account_id);
     let account = sources
         .next()
@@ -183,7 +187,7 @@ fn save(db: &EvaDb, actor: &str, account_id: String, input: ModelInput) -> Resul
         ));
     }
     let model = choice.resolve(account).ok_or_else(bad_model)?;
-    if !storage::unique_label(&tx, &choice.label, &records)? {
+    if !storage::unique_label(tx, &choice.label, records)? {
         return Err(AddError::Conflict(
             "duplicate_label",
             "Choose a name that isn’t already in use.",
@@ -199,9 +203,22 @@ fn save(db: &EvaDb, actor: &str, account_id: String, input: ModelInput) -> Resul
             "This account already has that model and effort.",
         ));
     }
-    let mut choices: Vec<SavedModel> = read_setting(&tx, MODELS)?;
-    choices.push(choice);
-    write_setting(&tx, MODELS, &choices, actor)?;
+    Ok((choice, model))
+}
+
+pub(in crate::local) fn append_models(
+    tx: &Transaction<'_>, actor: &str, additions: Vec<SavedModel>,
+) -> Result<(), LocalError> {
+    let mut choices: Vec<SavedModel> = read_setting(tx, MODELS)?;
+    choices.extend(additions);
+    write_setting(tx, MODELS, &choices, actor)
+}
+
+fn save(db: &EvaDb, actor: &str, account_id: String, input: ModelInput) -> Result<Value, AddError> {
+    let mut conn = db.open_conn().map_err(LocalError::Conflict)?;
+    let tx = begin_edit(&mut conn)?;
+    let (choice, model) = prepare_model(db, &tx, &all(&tx)?, account_id, input)?;
+    append_models(&tx, actor, vec![choice])?;
     tx.commit().map_err(conflict)?;
     db.append_audit(actor, "model_preset_added", &model.id);
     Ok(
@@ -322,7 +339,7 @@ fn patch_provider(
         return Err(LocalError::NotFound("Shared provider not found.".into()).into());
     };
 
-    if !providers[pos].supported() || !providers[pos].stored_slot_valid() {
+    if !providers[pos].can_add_model() {
         return Err(AddError::Conflict(
             "account_unavailable",
             "Choose an active API account.",

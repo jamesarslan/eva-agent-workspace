@@ -54,6 +54,23 @@ fn connections_lists_only_public_account_and_support_fields() {
 }
 
 #[test]
+fn local_and_hosted_connections_can_share_one_inventory() {
+    let api = Arc::new(FakeWorkApi::new());
+    let mut report = inventory();
+    for (i, provider) in ["Eva local", "OpenAI-compatible", "OpenAI", "DeepSeek", "xAI", "Groq", "Mistral", "Together"].iter().enumerate() {
+        report["model_connections"].as_array_mut().unwrap().push(json!({
+            "id":format!("shared:account-{i}"), "label":provider, "provider":provider,
+            "model":"demo:small", "managed":false, "ready":i != 0,
+        }));
+    }
+    api.get_answers.lock().unwrap().push(Ok(report.clone()));
+    assert!(connections::read(api.as_ref()).is_ok());
+    report["model_connections"][2]["provider"] = json!("unknown");
+    api.get_answers.lock().unwrap().push(Ok(report));
+    assert!(connections::read(api.as_ref()).is_err());
+}
+
+#[test]
 fn shared_provider_does_not_hide_existing_cli_or_managed_accounts() {
     let api = Arc::new(FakeWorkApi::new());
     let mut report = inventory();

@@ -829,15 +829,8 @@ function syncNavigationForLevel() {
     for (const heading of railNav.querySelectorAll("[data-level-heading]")) {
       heading.hidden = !railNav.querySelector("a[data-route][data-level]:not([hidden])");
     }
-    // Open the essentials directly. The advanced view groups additional system tools.
     const system = $("rail-system");
-    if (system) {
-      const single = current === "chat";
-      if (single !== system.classList.contains("single")) {
-        system.classList.toggle("single", single);
-        system.open = single || Boolean(system.querySelector('[aria-current="page"]:not([hidden])'));
-      }
-    }
+    if (system) system.hidden = current === "chat";
     const railShowMore = $("rail-show-more");
     if (railShowMore) {
       railShowMore.hidden = !nextLevelFor(current);
@@ -1411,7 +1404,28 @@ function scrollViewToBottom() {
   const viewHost = $("view-host");
   if (viewHost) {
     viewHost.scrollTop = viewHost.scrollHeight;
+    syncLatestReply();
   }
+}
+
+function followingReply() {
+  const view = $("view-host");
+  return !view || view.scrollHeight - view.clientHeight - view.scrollTop < 52;
+}
+
+function syncLatestReply() {
+  const button = $("chat-jump-latest");
+  if (button) button.hidden = followingReply();
+}
+
+// Measure before the new content grows. A reader who scrolled back should
+// stay at that position, including when a partial reply becomes final.
+function paintReply(full = false) {
+  if (state.needsSignIn || state.route.name !== "chat") return;
+  const follow = followingReply();
+  if (full || !patchChatStreaming(state.chatStreaming)) renderCurrentRoute();
+  if (follow) scrollViewToBottom();
+  else syncLatestReply();
 }
 
 const dialogReturnFocus = new WeakMap();
@@ -2754,12 +2768,17 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       chatAccounts: state.chatAccounts,
       onReviewPlugins: selectPluginAccess,
       chatPluginLimit: destination.plugins,
+      chatNativeTools: destination.agent === "harness" && healthHasFeature("native_tool_scope"),
+      chatProjectTools: destination.projectTools,
+      chatProjectAccess: destination.nativeAccess,
+      chatKeywords: destination.agent === "harness" && !state.chatConnection && healthHasFeature("native_task_keywords"),
       chatPluginOptIn: isVendorEngine(destination.agent) && healthHasFeature("vendor_chat_plugins"),
       onChoosePlugins: healthHasFeature("chat_plugin_scope") ? openChatPlugins : null,
       chatConnection: state.chatConnection,
       chatOmpModel: state.chatOmpModel,
       onChangeChatOmpModel: (value) => {
         if (state.chatCreatingThread || state.chatStreaming) return;
+        state.chatSendIssue = "";
         state.chatOmpModel = String(value || "").trim();
         writeStorage("eva.chat.ompModel", state.chatOmpModel);
         renderKeepingFocus();
@@ -3396,6 +3415,8 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
     renderModels(host, {
       fromSetup: params.from === "setup",
       back: state.modelsReturn,
+      onUseModel: useModelInChat,
+      onLibraryChange: (models) => { state.models = models; },
       loading: state.modelsLoading,
       error: state.modelsError,
       hardware: state.hardware,
@@ -3463,6 +3484,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       data: state.machinesData,
       checkingNames: state.checkingMachines,
       checkErrors: state.machineCheckErrors,
+      canAdd: healthHasFeature("machine_add"),
       onCheckMachine: (machineName) => handleCheckMachine(machineName),
       onRetry: () => loadMachines({ fresh: true }),
     });
@@ -3688,6 +3710,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
     const nextSidebar = host.querySelector(".chat-sidebar");
     if (nextSidebar) nextSidebar.scrollTop = prevSidebarScroll;
   }
+  if (name === "chat") syncLatestReply();
   // Follow a Today link once, when its panel exists. Never steal focus again on refresh.
   if (name === "factories" && params.focus === "proofs" && !state.proofsLoading && !state.factoriesLoading) {
     const ledger = $("factory-proof-ledger");
@@ -4245,7 +4268,8 @@ function switchComposer(dot, thread = "", isNew = false, project = "") {
       dot: state.chatDotId, thread: state.chatThreadId, isNew: state.chatNewDraft,
       mode: state.chatModeOverride || (state.chatDraft ? activeChatMode() : ""),
       draft: state.chatDraft, connection: state.chatConnection, project: state.chatReviewProject,
-      retry: state.chatRetry, target: state.chatTarget, pluginDraft: state.chatPluginDraft,
+      retry: state.chatRetry, target: state.chatTarget, ompModel: state.chatOmpModel,
+      nativeModel: state.chatNativeModel, pluginDraft: state.chatPluginDraft,
       newProject: state.chatNewProjectId,
     });
   }
@@ -4254,6 +4278,8 @@ function switchComposer(dot, thread = "", isNew = false, project = "") {
   state.chatDraft = saved?.draft || "";
   state.chatConnection = saved?.connection || "";
   state.chatTarget = saved?.target ?? null;
+  state.chatOmpModel = saved?.ompModel ?? (readStorage("eva.chat.ompModel") || "");
+  state.chatNativeModel = saved?.nativeModel ?? (readStorage("eva.chat.nativeModel") || "");
   state.chatPluginDraft = saved?.pluginDraft;
   state.chatModeOverride = saved?.mode || "";
   state.chatNewProjectId = isNew ? project : "";
@@ -4292,6 +4318,9 @@ async function selectChatThread(threadId) {
   state.chatSessionAllowsResetting = false;
   persistChatSelection();
   await loadChatData({ silent: false });
+  if (state.route.name === "chat" && state.chatThreadId === threadId && !state.chatNewDraft) {
+    scrollViewToBottom();
+  }
 }
 
 // The project a new chat starts in: the group last opened, or else the current chat's project.
@@ -4342,6 +4371,7 @@ function openChatPlugins() {
     sandboxed: state.projects?.find(p => p.id === project)?.sandbox_enabled,
     project: state.projects?.find(p => p.id === project),
     vendorTools: healthHasFeature("vendor_chat_plugins"),
+    nativeTools: target.agent === "harness" && healthHasFeature("native_tool_scope"),
     limit: target.plugins,
     current: () => {
       const now = chatDestination();
@@ -4379,6 +4409,28 @@ function openSetupProject(project, chat, engine) {
   // list again before enabling a start.
   prepareWorkLaunch(project.id, "", { setup: true, harness });
   window.location.hash = "#/work";
+}
+
+// Use the current composer, including its folder and unsent prompt. Never send
+// on selection or silently keep a pinned API account over a direct OMP choice.
+function useModelInChat(agent, model, profile) {
+  if (state.needsSignIn || state.route.name !== "models") return "Open Models again.";
+  if (state.chatCreatingThread || state.chatStreaming || state.chatRetry) {
+    return "Finish or cancel the pending chat first.";
+  }
+  if (!isAllowedChatEngine(agent)) return "This agent is unavailable in Chat. Check Agents.";
+  selectChatTarget(agent, profile);
+  // An explicit choice from Models can use OMP without an Eva Native default.
+  // Skip the automatic first-visit redirect. The composer still checks access.
+  state.firstStepsChecked = true;
+  state.chatConnection = "";
+  state.chatReviewProject = null;
+  state.chatSendIssue = "";
+  if (!profile && agent === "omp") state.chatOmpModel = model;
+  if (!profile && agent === "harness") state.chatNativeModel = model;
+  state.setupChatFocus = composerKey();
+  window.location.hash = "#/";
+  return "";
 }
 
 function startSetupChat(projectId, engine) {
@@ -4981,7 +5033,7 @@ async function openChatTask(rawText, project, rendered) {
     state.chatSendIssue = "";
     const ompPresetOverride =
       match.harness === "omp" && !match.model_connection && state.chatOmpModel
-        ? { preset: state.chatOmpModel }
+        ? { sourceProfile: { ...match.sourceProfile, preset: state.chatOmpModel } }
         : {};
     prepareWorkLaunch(folder.id, text, {
       ...match, ...ompPresetOverride, fromChat: true, chatPlugins: Boolean(refreshed.plugins?.length),
@@ -5080,16 +5132,29 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
 
   const destination = chatDestination();
   if (state.chatCreatingThread || state.chatStreaming || state.needsSignIn || movingChat() || destination.issue) return;
+  if (destination.agent === "omp" && !destination.profile && !state.chatConnection && state.chatOmpModel) {
+    const preset = state.chatAccounts?.omp_presets?.find(p => p.name === state.chatOmpModel);
+    if (preset?.ready === false) {
+      state.chatSendIssue = (preset.detail || "This preset is unavailable.") + " Choose another model to send.";
+      announce(state.chatSendIssue);
+      renderKeepingFocus();
+      return;
+    }
+  }
   state.chatSendIssue = "";
   const position = latestSavedMessage();
   const targetKey = composerKey();
   const revision = currentSessionRevision();
+  const modeAtSend = activeChatMode();
+  const modelAtSend = destination.agent === "harness" ? state.chatNativeModel : state.chatOmpModel;
+  const routeChanged = after => after.projectTools !== destination.projectTools || modeAtSend !== activeChatMode()
+    || modelAtSend !== (after.agent === "harness" ? state.chatNativeModel : state.chatOmpModel);
   if (destination.review) {
     if (!(await confirmChatHandoff(destination))) return;
     const after = chatDestination();
     if (state.needsSignIn || state.route.name !== "chat" || targetKey !== composerKey() ||
         revision !== currentSessionRevision() || state.chatStreaming || state.chatCreatingThread ||
-        after.issue || movingChat() || state.chatConnection || after.agent !== destination.agent ||
+        after.issue || routeChanged(after) || movingChat() || state.chatConnection || after.agent !== destination.agent ||
         after.project !== destination.project || after.profile !== destination.profile ||
         after.plugins !== destination.plugins || position !== latestSavedMessage() ||
         (!continuing && state.chatDraft.trim() !== original) || retry !== state.chatRetry) return;
@@ -5097,7 +5162,9 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
   const guarded = destination.guarded;
   const route = guarded ? {
     ...(destination.limitChange ? { plugins: destination.limitChange } : {}),
-    ...(destination.plugins?.length && isVendorEngine(destination.agent) ? { expected_project_id: destination.project } : {}),
+    ...(destination.projectTools ? { project_tools: true } : {}),
+    ...(destination.projectTools || (destination.plugins?.length && isVendorEngine(destination.agent)) || destination.limitChange?.native
+      ? { expected_project_id: destination.project } : {}),
     agent: destination.agent, profile_id: destination.profile || "default", confirm_history: destination.review,
   } : null;
 
@@ -5129,7 +5196,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
       const after = chatDestination();
       if (draft !== state.chatDraft || selectedProject !== activeChatProjectId() ||
           after.agent !== destination.agent || after.profile !== destination.profile || after.plugins !== destination.plugins ||
-          after.issue || state.chatConnection || state.chatStreaming || retry !== state.chatRetry) {
+          after.issue || routeChanged(after) || state.chatConnection || state.chatStreaming || retry !== state.chatRetry) {
         throw new Error("The draft or destination changed. Review it before sending.");
       }
       if (!created?.id || (created.project_id || "") !== selectedProject) {
@@ -5162,7 +5229,8 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     content: text,
     local: true,
     route_engine: destination.agent, route_profile: destination.profile || null,
-    route_plugins: destination.plugins,
+    route_plugins: destination.limitChange?.native?.accounts ?? destination.plugins,
+    route_native: destination.limitChange?.native,
     after: Math.max(0, ...state.chatMessages.map(m => Number(m.id) || 0)),
   };
   // Remember this choice on the scoped question, even when a reply fails.
@@ -5254,10 +5322,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
           upsertStreamingApproval(card);
           if (state.chatStreaming) {
             updateChatBadge();
-            if (state.route.name === "chat") {
-              renderCurrentRoute();
-              scrollViewToBottom();
-            }
+            paintReply(true);
           }
         }
       })
@@ -5290,6 +5355,15 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
 
   let lastOutcome = "";
   let reconcile = false;
+  let replyFrame = null;
+  const stream = state.chatStreaming;
+  const queuePaint = () => {
+    if (replyFrame !== null || state.route.name !== "chat") return;
+    replyFrame = window.requestAnimationFrame(() => {
+      replyFrame = null;
+      if (state.chatStreaming === stream) paintReply();
+    });
+  };
   try {
     const activeEngine = destination.agent;
     const chatModel =
@@ -5305,7 +5379,7 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
         thread_id: apiThreadId,
         latest_message_id: retry?.latestId ?? (guarded ? position : null),
         route,
-        chat_mode: activeChatMode(),
+        chat_mode: modeAtSend,
         chat_engine: activeEngine,
         chat_model: chatModel,
       },
@@ -5342,30 +5416,20 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
           ) {
             loadInlineApproval(snap.approval_id.trim());
           }
-          if (state.route.name === "chat") {
-            if (!patchChatStreaming(state.chatStreaming)) {
-              renderCurrentRoute();
-            }
-          }
+          if (snap.pending_questions?.length) paintReply();
+          else queuePaint();
         },
         onStatus: (st) => {
           if (!state.chatStreaming || !st) return;
           if (st.text) {
             state.chatStreaming.activityText = st.text;
           }
-          if (state.route.name === "chat") {
-            if (!patchChatStreaming(state.chatStreaming)) {
-              renderCurrentRoute();
-            }
-          }
+          queuePaint();
         },
         onQuestions: (payload) => {
           if (!state.chatStreaming || !payload) return;
           upsertStreamingQuestion(payload);
-          if (state.route.name === "chat") {
-            renderCurrentRoute();
-            scrollViewToBottom();
-          }
+          paintReply(true);
         },
         onTodo: (payload) => {
           if (!state.chatStreaming || !payload) return;
@@ -5375,21 +5439,12 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
               ? payload.items
               : [];
           state.chatStreaming.todos = items;
-          if (state.route.name === "chat") {
-            if (!patchChatStreaming(state.chatStreaming)) {
-              renderCurrentRoute();
-            }
-          }
+          queuePaint();
         },
         onChunk: (piece) => {
           if (!state.chatStreaming) return;
           state.chatStreaming.text += piece;
-          if (state.route.name === "chat") {
-            if (!patchChatStreaming(state.chatStreaming)) {
-              renderCurrentRoute();
-            }
-            scrollViewToBottom();
-          }
+          queuePaint();
         },
       },
     );
@@ -5546,13 +5601,13 @@ async function sendChatMessage(rawText, project = state.chatReviewProject ?? act
     }
   } finally {
     review?.finish();
+    if (replyFrame !== null) window.cancelAnimationFrame(replyFrame);
     state.chatStreaming = null;
     state.chatAbort = null;
     if (reconcile) userMsg.turn_outcome = "checking";
     updateChatBadge();
     if (!state.needsSignIn && state.route.name === "chat") {
-      renderCurrentRoute();
-      scrollViewToBottom();
+      paintReply(true);
       if (reconcile) refreshChatReply(userMsg);
       const historyRead = historyVersion;
       fetchThreads(state.chatDotId, { limit: THREADS_LIMIT })
@@ -7622,12 +7677,21 @@ function chatDestination() {
   const profile = state.chatTarget?.profile ?? prev?.route_profile ?? preferred?.id ?? model?.id ?? "";
   const project = activeChatProjectId();
   const previousLimit = prev?.route_plugins_reset ? NO_CHAT_PLUGINS :
+    agent === "harness" && prev?.route_native ? prev.route_native :
     Array.isArray(prev?.route_plugins) ? prev.route_plugins : null;
   const draft = state.chatPluginDraft;
-  const plugins = !draft ? previousLimit : isVendorEngine(agent) && draft.project !== project
+  const choice = !draft ? previousLimit : isVendorEngine(agent) && draft.project !== project
     ? NO_CHAT_PLUGINS : draft.ids;
-  const limitChange = plugins ? { accounts: plugins } : previousLimit ? "restore_defaults" : null;
-  const guarded = Boolean(limitChange || profile || prev?.route_profile || (connected && (state.chatTarget || prev?.route_engine)));
+  const plugins = agent !== "harness" && choice?.accounts ? choice.accounts : choice;
+  const limitChange = plugins?.accounts ? { native: plugins }
+    : plugins ? { accounts: plugins } : previousLimit ? "restore_defaults" : null;
+  const nativeAccess = agent === "harness" && !state.chatConnection && state.chatDotId === "eva"
+    && state.dots.some(d => d.id === "eva" && d.capability === "orchestrator")
+    && healthHasFeature("native_project_tools");
+  const projectTools = nativeAccess && Boolean(project) && ["build", "freeform"].includes(activeChatMode())
+    && Boolean(state.projects?.some(p => p.id === project && p.shown !== false && !p.sandbox_enabled));
+  const guarded = Boolean(projectTools || limitChange || profile || prev?.route_profile ||
+    (connected && (state.chatTarget || prev?.route_engine)));
   const review = Boolean(guarded && rows.length &&
     (prev?.route_engine !== agent || (prev?.route_profile || "") !== profile));
   const api = profile && !isChatProfile(profile);
@@ -7639,7 +7703,8 @@ function chatDestination() {
     ((profile || ["pi", "harness", "classic"].includes(agent)) && !state.chatAccounts && state.chatAccountsRequest));
   let issue = "";
   let pluginIssue = false;
-  if (limitChange && !healthHasFeature("chat_plugin_scope")) {
+  if ((limitChange && !healthHasFeature("chat_plugin_scope")) ||
+      (limitChange?.native && !healthHasFeature("native_tool_scope"))) {
     issue = "Update Eva on this computer to keep the plugin limit for this chat.";
   } else if (plugins?.length && isVendorEngine(agent) && (!healthHasFeature("vendor_chat_plugins") ||
       activeChatMode() === "plan" || state.projects?.find(p => p.id === activeChatProjectId())?.sandbox_enabled)) {
@@ -7672,7 +7737,7 @@ function chatDestination() {
       signIns(state.chatAccounts).some(chatSignIn)
       ? "Choose an account to send." : "Connect a model before sending.";
   }
-  return { agent, profile, project, plugins, limitChange, review, guarded, issue, pluginIssue, checking, label: row?.label || "Agent default",
+  return { agent, profile, project, projectTools, nativeAccess, plugins, limitChange, review, guarded, issue, pluginIssue, checking, label: row?.label || "Agent default",
     sameAgent: prev?.route_engine === agent };
 }
 
@@ -10364,7 +10429,9 @@ function handleRouteChange({ moveFocus = true } = {}) {
       loadComputer({ fresh: false });
     }
   } else if (state.route.name === "models") {
-    if (!state.recommendation || !state.models) {
+    // The catalog already carries the active routes. Only the Local tab needs
+    // a hardware recommendation, installed weights and a live lane scan.
+    if (state.route.params.tab === "local" && (!state.recommendation || !state.models)) {
       loadModels({ fresh: false });
     }
     // Only the explicit first-run action opens the chooser. A bookmark or
@@ -10418,6 +10485,7 @@ function wireShellControls() {
   });
 
   $("theme-toggle").addEventListener("click", cycleTheme);
+  $("view-host").addEventListener("scroll", syncLatestReply, { passive: true });
   $("more-theme-toggle").addEventListener("click", cycleTheme);
   wireModeSwitcherAndRail();
 

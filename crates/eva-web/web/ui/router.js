@@ -3,7 +3,7 @@
 
 import { $, announce } from "./dom.js";
 
-// The three spaces are always shown. Each has one plain sentence that says what it is for.
+// Build stays available from the switcher and the Automation group.
 export const SPACES = [
   {
     id: "chat",
@@ -43,11 +43,11 @@ export const LEVEL_META = {
   chat: {
     id: "chat",
     label: "Essentials",
-    description: "Today, the three spaces, Watch factory, Templates, Models, Plugins and Settings.",
+    description: "Chat, Work, Models, Plugins, Machines and Settings. Build and Watch are in Automation.",
     next: "work",
     nextTitle: "Show more tools?",
     nextExplanation:
-      "This adds Runs, Session history, Routines, Packs, Machines, This computer, and Terminal to Tools & System, plus the full list of available models, the order Eva tries her models in, and who does the work for new runs.",
+      "This adds Runs, Session history, Routines, Packs, This computer, and Terminal to Tools & System, plus the full list of available models, the order Eva tries her models in, and who does the work for new runs.",
   },
   work: {
     id: "work",
@@ -84,7 +84,7 @@ export const ROUTE_MIN_LEVEL = {
   routines: "work",
   packs: "work",
   plugins: "chat",
-  machines: "work",
+  machines: "chat",
   computer: "work",
   terminal: "work",
 };

@@ -200,9 +200,9 @@ eva plugins disable work freehand
 
 If you see **Preview only**, use an **Example name** and choose **Add example**. You can try sharing and permissions without signing in or contacting any service. The examples stay in the preview server’s memory. Use the installed app to connect a real account.
 
-Open **Plugins**. Choose a service under **Quick setup** or search the catalogue. When connecting from a phone, install dependencies on the computer running Eva. Follow the links beside the missing program and choose **Check again**. If the program still isn’t detected after a change to `PATH`, restart Eva.
+Open **Plugins**. **Everyday apps** groups Slack, Google Workspace (Gmail), Microsoft 365, Notion and GitHub. Choose **Connect** for setup, or search for another service. Install any dependencies on the computer running Eva. Follow the links beside a missing program and choose **Check again**. If the program still isn’t detected after a change to `PATH`, restart Eva.
 
-Enter an account name and any required settings. Web accounts start with sharing off. For browser, search and Blender plugins, expand **Permissions and sharing** to change the defaults. You can connect and inspect the tools before enabling an engine. Earlier accounts keep their existing switches. Routines and terminal commands select their accounts separately.
+Enter an account name and any required settings. Web accounts start with sharing off. Expand **Sharing** to change the defaults. You can connect and inspect the tools before enabling an engine. Earlier accounts keep their existing switches. Routines and terminal commands select their accounts separately.
 
 Under **Chat access**, choose an agent and engine to preview which saved accounts its policy allows. Changing this preview leaves permissions alone. **Review** opens one account and requests its current tool list. Search by service, account or tool name. Saved permissions and the latest connection check appear separately. Check engine installation and sign-in under **Models → Agents**.
 
@@ -236,7 +236,11 @@ To read a repository file in OMP, use the separate hosted **GitHub** plugin with
 
 ### Limit tools for a conversation
 
-Choose **Plugins** beside your message. Choosing fewer accounts here only changes this conversation. It cannot grant a tool that is off for the account or agent. After changing an agent, an account or a folder, check the selection again.
+Choose **Tools** in Eva Native or **Plugins** in another agent beside your message. Choosing fewer accounts here only changes this conversation. It cannot grant a tool that is off for the account or agent. After changing an agent, an account or a folder, check the selection again.
+
+In **Eva Native**, search for plugins, enabled MCP servers and skills. Select the items to keep, then choose **Use in chat**. The **Tools** button shows the number selected. **Turn all off** clears these optional items. Choose **Use saved permissions** to include newly available items again. Built-in tools and earlier messages stay available.
+
+Skills come from the agent’s starter kits and the folders in `[connectors].skills_dirs`. Each folder can contain a `SKILL.md` itself or one skill per immediate subfolder. The model sees names and short descriptions and can read each selected skill on demand.
 
 **Eva Native, OMP and Pi** use their saved Chat permissions by default. Linking an account to a project for Work does not limit those Chat permissions to that folder. If an account should stay out of other chats, turn sharing off for that engine. OMP and Pi can use catalogue accounts only.
 
@@ -278,12 +282,16 @@ Eva starts a separate `eva mcp serve --plugins-only <ACCOUNT_ID>` process for ea
 
 ### Using selected tools in OMP Work
 
-Each new [Work session](work.md) starts with no plugin tools selected. Install matching `eva` and `eva-d` binaries together on the host. You need a saved project and a shared API or local model account. An agent sign-in by itself cannot use this picker.
+Each new [Work session](work.md) starts with no plugin tools selected. Install matching `eva` and `eva-d` binaries together on the host. Choose a saved project and either a ready OMP model or a shared API or local model account.
 
 1. In **Plugins**, open the account. Choose **Projects → Connect…** next to the saved folder. Check the path and choose **Connect project**. Project engines already enabled for this account can now use it there. Connecting a folder leaves the engine switches and Chat tools unchanged.
 2. Turn on **OMP project**. In **Choose Chat tools**, select the tools in the **OMP** column and choose **Save changes**. This also shares them with OMP Chat, where they can run without asking.
-3. In **Work → Start session**, choose that project, **OMP** and the shared model account. Use the **Default** preset with **Advisor** and the separate worktree off. Open **Choose plugin tools** and select up to 24 tools across four accounts. Changing the launch settings can clear the selection.
+3. In **Work → Start session**, choose that project and **OMP**. With **Agent default**, choose a preset or a specific model. With a shared account, use the **Default** preset. Leave **Advisor** and the separate worktree off. Open **Choose plugin tools** and select up to 24 tools across four accounts. Changing launch settings can clear the selection.
 4. Review the first request for each tool in Work. Results go to the selected model. A session approval for an eligible repeated read still requires the account, project and tool permissions to match on every call.
+
+Choosing tools pins the primary model for the session. With OMP’s own sign-in, its built-in tools are limited to read, write and edit. To change the model, start a new session and review access again.
+
+To reuse the selection, choose **Save for folder**. Next time, open **Choose plugin tools** and choose **Use saved list**. Eva rechecks access and leaves the list unavailable if a tool has been revoked. **Forget list** clears the saved choices without changing project permissions.
 
 For example, select Playwright’s `browser_navigate` and `browser_snapshot` to read a test page. Safe mode requires a read-only label and blocks navigation. Plan mode and sandboxed projects do not support these tools. If a folder is missing, restore the folder before connecting. For a disabled project, switch it back on in Projects first.
 

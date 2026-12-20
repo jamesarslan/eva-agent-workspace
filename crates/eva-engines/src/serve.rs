@@ -368,6 +368,30 @@ pub fn read_record(data_dir: &Path) -> Result<Option<ServeRecord>, ServeError> {
     Ok(Some(rec))
 }
 
+/// Resolve the current key only for the exact model and loopback endpoint Eva
+/// started. A connection can outlive a process, but its key must never do so.
+pub fn managed_model_key(
+    host: &dyn EngineHost,
+    data_dir: &Path,
+    base: &str,
+    model: &str,
+) -> Option<String> {
+    let record = read_record(data_dir).ok()??;
+    let file = key_file_path(data_dir);
+    if !record.key_required
+        || record.model_id != model
+        || base != format!("{}/v1", record.address())
+        || record.key_file.as_deref().map(Path::new) != Some(file.as_path())
+        || !fs::symlink_metadata(&file).ok()?.is_file()
+        || !is_same_process(&record, &host.process_identity(record.pid)?)
+    {
+        return None;
+    }
+    let key = fs::read_to_string(file).ok()?;
+    (key.len() == SERVE_KEY_BYTES * 2 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(key)
+}
+
 fn write_record(data_dir: &Path, record: &ServeRecord) -> Result<(), ServeError> {
     let path = record_path(data_dir);
     if let Some(parent) = path.parent() {
@@ -763,10 +787,15 @@ pub fn server_status_with_keys(
 }
 
 fn stop_verified_pid(host: &dyn EngineHost, record: &ServeRecord) -> Result<(), ServeError> {
-    host.terminate_process(record.pid)
-        .map_err(|e| ServeError::StopFailed(e.to_string()))?;
-
-    for _ in 0..STOP_GRACE_POLLS {
+    // On Windows a headless llama-server has no window to receive WM_CLOSE.
+    // If taskkill refuses the graceful request, recheck the full process
+    // identity below before using the same fallback as a hung server.
+    let polls = match host.terminate_process(record.pid) {
+        Ok(()) => STOP_GRACE_POLLS,
+        Err(_) if host.system() == crate::System::Windows => 0,
+        Err(e) => return Err(ServeError::StopFailed(e.to_string())),
+    };
+    for _ in 0..polls {
         match host.process_identity(record.pid) {
             Some(id) if is_same_process(record, &id) => {
                 host.sleep(Duration::from_millis(STOP_POLL_INTERVAL_MS), None);
@@ -784,8 +813,11 @@ fn stop_verified_pid(host: &dyn EngineHost, record: &ServeRecord) -> Result<(), 
                     Some(cur) if is_same_process(record, &cur) => {
                         host.sleep(Duration::from_millis(STOP_POLL_INTERVAL_MS), None);
                     }
-                    _ => break,
+                    _ => return Ok(()),
                 }
+            }
+            if host.process_identity(record.pid).is_some_and(|cur| is_same_process(record, &cur)) {
+                return Err(ServeError::StopFailed("The local server is still running.".into()));
             }
         }
     }
@@ -795,9 +827,32 @@ fn stop_verified_pid(host: &dyn EngineHost, record: &ServeRecord) -> Result<(), 
 /// Stop only the server named by `<data_dir>/run/serve.json` after verifying its PID,
 /// start time, and program match. Removes stale records without signalling any other process.
 pub fn stop_server(host: &dyn EngineHost, data_dir: &Path) -> Result<StopOutcome, ServeError> {
+    stop_reviewed_server(host, data_dir, None)
+}
+
+/// Identify the server the owner saw when confirming a switch or stop.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedServer {
+    pub pid: u32,
+    pub started_at: u64,
+    pub model_id: String,
+}
+
+pub fn stop_reviewed_server(
+    host: &dyn EngineHost,
+    data_dir: &Path,
+    reviewed: Option<&ReviewedServer>,
+) -> Result<StopOutcome, ServeError> {
+    let changed = || ServeError::StopFailed("The server changed. Check the running model again.".into());
     let Some(record) = read_record(data_dir)? else {
+        if reviewed.is_some() { return Err(changed()); }
         return Ok(StopOutcome::NotRunning);
     };
+    if reviewed.is_some_and(|seen| seen.pid != record.pid || seen.started_at != record.started_at
+        || seen.model_id != record.model_id) {
+        return Err(changed());
+    }
 
     match host.process_identity(record.pid) {
         Some(id) if is_same_process(&record, &id) => {

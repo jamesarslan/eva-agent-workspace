@@ -6,21 +6,30 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::env;
-use std::fs;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
 
+#[cfg(any(windows, test))]
 use serde::Deserialize;
+#[cfg(any(windows, test))]
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
+    path::Path,
+    time::Duration,
+};
 
+#[cfg(any(windows, test))]
 const DEFAULT_BIND: &str = "127.0.0.1:4310";
+#[cfg(any(windows, test))]
 const CONFIG_FILE_NAME: &str = "eva.toml";
+#[cfg(windows)]
 const PID_FILE_NAME: &str = "eva-d.pid";
 #[cfg(not(windows))]
 const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[cfg(any(windows, test))]
 const ICON_SIZE: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,17 +40,20 @@ struct TrayArgs {
     show_version: bool,
 }
 
+#[cfg(any(windows, test))]
 #[derive(Default, Deserialize)]
 struct PartialEvaConfig {
     #[serde(default)]
     server: PartialServerConfig,
 }
 
+#[cfg(any(windows, test))]
 #[derive(Default, Deserialize)]
 struct PartialServerConfig {
     bind: Option<String>,
 }
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedAddress {
     connect_host: String,
@@ -50,6 +62,7 @@ struct ResolvedAddress {
     base_app_url: String,
 }
 
+#[cfg(any(windows, test))]
 impl ResolvedAddress {
     fn app_url(&self, fragment: Option<&str>) -> String {
         match fragment {
@@ -59,6 +72,7 @@ impl ResolvedAddress {
     }
 }
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DaemonState {
     Starting,
@@ -67,6 +81,7 @@ enum DaemonState {
     Stopped,
 }
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HealthProbe {
     Healthy {
@@ -119,35 +134,27 @@ where
     Ok(args)
 }
 
+#[cfg(windows)]
 fn default_data_dir() -> PathBuf {
-    if let Some(dir) = env::var_os("EVA_HOME").filter(|v| !v.is_empty()) {
+    if let Some(dir) = env::var_os("EVA_HOME").filter(|v| !v.to_string_lossy().trim().is_empty()) {
         return PathBuf::from(dir);
     }
-    let home = {
-        #[cfg(windows)]
-        {
-            env::var_os("USERPROFILE")
-                .filter(|v| !v.is_empty())
-                .or_else(|| env::var_os("HOME").filter(|v| !v.is_empty()))
-        }
-        #[cfg(not(windows))]
-        {
-            env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        }
-    };
+    let home = env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("HOME").filter(|v| !v.is_empty()));
     match home {
         Some(h) => PathBuf::from(h).join(".eva-runtime"),
         None => PathBuf::from(".eva-runtime"),
     }
 }
 
+#[cfg(windows)]
 fn resolve_home_dir(arg_home: Option<PathBuf>) -> PathBuf {
     let raw = arg_home.unwrap_or_else(default_data_dir);
     std::path::absolute(&raw).unwrap_or(raw)
 }
 
+#[cfg(any(windows, test))]
 fn read_configured_bind(data_dir: &Path) -> String {
     let config_path = data_dir.join(CONFIG_FILE_NAME);
     let Ok(raw) = fs::read_to_string(&config_path) else {
@@ -164,6 +171,7 @@ fn read_configured_bind(data_dir: &Path) -> String {
         .unwrap_or_else(|| DEFAULT_BIND.to_string())
 }
 
+#[cfg(any(windows, test))]
 fn resolve_app_address(bind: &str) -> Result<ResolvedAddress, String> {
     let trimmed = bind.trim();
     if trimmed.is_empty() {
@@ -208,6 +216,7 @@ fn resolve_app_address(bind: &str) -> Result<ResolvedAddress, String> {
     })
 }
 
+#[cfg(any(windows, test))]
 fn current_address(data_dir: &Path) -> ResolvedAddress {
     let bind = read_configured_bind(data_dir);
     resolve_app_address(&bind)
@@ -215,6 +224,7 @@ fn current_address(data_dir: &Path) -> ResolvedAddress {
         .expect("default bind address is valid")
 }
 
+#[cfg(any(windows, test))]
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -226,6 +236,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+#[cfg(any(windows, test))]
 fn normalize_home_key(home: &Path) -> String {
     let mut s = home.to_string_lossy().replace('/', "\\");
     while s.len() > 3 && s.ends_with('\\') {
@@ -234,24 +245,29 @@ fn normalize_home_key(home: &Path) -> String {
     s.to_ascii_lowercase()
 }
 
+#[cfg(any(windows, test))]
 fn home_instance_hash(home: &Path) -> u64 {
     fnv1a_64(normalize_home_key(home).as_bytes())
 }
 
+#[cfg(any(windows, test))]
 fn mutex_name_for_home(home: &Path) -> String {
     format!("Local\\EvaTray_{:016x}", home_instance_hash(home))
 }
 
+#[cfg(any(windows, test))]
 fn window_title_for_home(home: &Path) -> String {
     format!("EvaTrayWindow_{:016x}", home_instance_hash(home))
 }
 
+#[cfg(any(windows, test))]
 fn split_hash_wparam_lparam(hash: u64) -> (usize, isize) {
     let lo = (hash & 0xFFFF_FFFF) as usize;
     let hi = ((hash >> 32) & 0xFFFF_FFFF) as isize;
     (lo, hi)
 }
 
+#[cfg(any(windows, test))]
 fn format_status_label(state: DaemonState, addr: &str) -> String {
     match state {
         DaemonState::Running => format!("Status: Running ({addr})"),
@@ -261,6 +277,7 @@ fn format_status_label(state: DaemonState, addr: &str) -> String {
     }
 }
 
+#[cfg(any(windows, test))]
 fn format_tooltip(state: DaemonState, addr: &str) -> String {
     match state {
         DaemonState::Running => format!("Eva - Running ({addr})"),
@@ -270,10 +287,12 @@ fn format_tooltip(state: DaemonState, addr: &str) -> String {
     }
 }
 
+#[cfg(any(windows, test))]
 fn resolve_socket_addr(host: &str, port: u16) -> Option<SocketAddr> {
     (host, port).to_socket_addrs().ok()?.next()
 }
 
+#[cfg(any(windows, test))]
 fn parse_health_data_dir(body: &str) -> Option<String> {
     let doc: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
     doc.get("data_dir")
@@ -284,6 +303,7 @@ fn parse_health_data_dir(body: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+#[cfg(any(windows, test))]
 fn probe_daemon_health(host: &str, port: u16, timeout: Duration) -> HealthProbe {
     let Some(addr) = resolve_socket_addr(host, port) else {
         return HealthProbe::Unhealthy;
@@ -347,6 +367,7 @@ fn probe_daemon_health(host: &str, port: u16, timeout: Duration) -> HealthProbe 
     }
 }
 
+#[cfg(windows)]
 fn paths_match(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| {
         let abs = fs::canonicalize(p)
@@ -363,7 +384,7 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-#[allow(dead_code)]
+#[cfg(any(windows, test))]
 fn parse_netstat_listening_pids(stdout: &str, port: u16) -> Vec<u32> {
     let suffix = format!(":{port}");
     let mut pids = Vec::new();
@@ -393,6 +414,7 @@ fn parse_netstat_listening_pids(stdout: &str, port: u16) -> Vec<u32> {
 /// Render Eva's 32x32 BGRA icon buffer programmatically with 4x4 supersampled anti-aliasing:
 /// a dark rounded tile (`#141b1e`) with a subtle rim (`#24333a`), Eva's signature teal
 /// (`#4fd1c5`) geometric lowercase "e" mark, and a bright teal spark accent (`#81e6d9`).
+#[cfg(any(windows, test))]
 fn render_eva_icon_bgra() -> [u8; ICON_SIZE * ICON_SIZE * 4] {
     const BG: (f32, f32, f32) = (0x14 as f32, 0x1b as f32, 0x1e as f32);
     const RIM: (f32, f32, f32) = (0x24 as f32, 0x33 as f32, 0x3a as f32);
@@ -758,6 +780,7 @@ mod win_tray {
         fn PostMessageW(h_wnd: HWND, msg: u32, w_param: WPARAM, l_param: LPARAM) -> BOOL;
         fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
         fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> HWND;
+        fn MessageBoxW(hwnd: HWND, text: *const u16, caption: *const u16, kind: u32) -> i32;
         fn CreatePopupMenu() -> HMENU;
         fn AppendMenuW(
             h_menu: HMENU,
@@ -1627,6 +1650,25 @@ mod win_tray {
         }
     }
 
+    // Keep the per-home wake protocol compatible with previous releases, but
+    // permit just one tray per Windows logon. A distinct home must never
+    // silently open or take over the other home's dashboard.
+    struct TraySlot(HANDLE);
+    impl Drop for TraySlot {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0); }
+        }
+    }
+
+    fn claim_tray_slot(name: &str) -> Result<Option<TraySlot>, ()> {
+        let name = to_wide(name);
+        let handle = unsafe { CreateMutexW(null_mut(), 0, name.as_ptr()) };
+        if handle.is_null() { return Err(()); }
+        let occupied = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        let slot = TraySlot(handle);
+        Ok((!occupied).then_some(slot))
+    }
+
     pub(super) fn run(args: TrayArgs) -> ExitCode {
         let home = resolve_home_dir(args.home);
         let home_hash = home_instance_hash(&home);
@@ -1648,6 +1690,27 @@ mod win_tray {
             return ExitCode::SUCCESS;
         }
 
+        let slot = claim_tray_slot("Local\\EvaWorkspaceInteractiveTray");
+        let existing_window = unsafe {
+            !FindWindowW(to_wide(WINDOW_CLASS_NAME).as_ptr(), std::ptr::null()).is_null()
+        };
+        let _slot = match slot {
+            Ok(Some(guard)) if !existing_window => guard,
+            other => {
+                unsafe { CloseHandle(mutex_handle); }
+                if !args.no_open {
+                    let message = if other.is_err() {
+                        "Windows could not verify the running Eva tray. Check Eva service status."
+                    } else {
+                        "Eva is already running with another data folder. Use the existing tray, or quit it before switching folders."
+                    };
+                    unsafe {
+                        MessageBoxW(null_mut(), to_wide(message).as_ptr(), to_wide("Eva").as_ptr(), 0x40);
+                    }
+                }
+                return ExitCode::from(2);
+            }
+        };
         let taskbar_created_msg =
             unsafe { RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr()) };
         let hicon = create_eva_icon().unwrap_or(null_mut());
@@ -1795,6 +1858,11 @@ mod win_tray {
             CloseHandle(h2);
             CloseHandle(h1);
         }
+        let test_name = format!("{}-tray-slot", mutex_name_for_home(home));
+        let slot = claim_tray_slot(&test_name).unwrap().unwrap();
+        assert!(claim_tray_slot(&test_name).unwrap().is_none());
+        drop(slot);
+        assert!(claim_tray_slot(&test_name).unwrap().is_some());
     }
 }
 
@@ -1913,6 +1981,8 @@ mod tests {
 
     #[test]
     fn status_labels_and_tooltips_match_states() {
+        assert_eq!(format_status_label(DaemonState::Restarting, ""), "Status: Restarting...");
+        assert_eq!(format_tooltip(DaemonState::Stopped, "localhost"), "Eva - Stopped (localhost)");
         assert_eq!(
             format_status_label(DaemonState::Running, "127.0.0.1:4310"),
             "Status: Running (127.0.0.1:4310)"

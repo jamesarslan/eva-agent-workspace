@@ -222,6 +222,9 @@ impl EngineHost for FakeServeHost {
     fn terminate_process(&self, pid: u32) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         state.terminated.push(pid);
+        if self.system == System::Windows && !state.kill_on_term {
+            return Err(io::Error::other("no window"));
+        }
         if state.kill_on_term {
             state.processes.remove(&pid);
         }
@@ -500,6 +503,26 @@ impl ServeKeyStore for FakeKeyStore {
 }
 
 #[test]
+fn stop_handles_a_windows_server_without_a_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = FakeServeHost::new(Some(PathBuf::from("/fake/bin/llama-server")));
+    host.system = System::Windows;
+    host.state.lock().unwrap().kill_on_term = false;
+    let started = start_server(&host, dir.path(), &sample_request(false), &mut |_, _| {}).unwrap();
+    let ServeStartOutcome::Started { record, .. } = started else { panic!("did not start") };
+    let stale = eva_engines::serve::ReviewedServer {
+        pid: record.pid, model_id: record.model_id.clone(), started_at: record.started_at + 1,
+    };
+    assert!(eva_engines::serve::stop_reviewed_server(&host, dir.path(), Some(&stale)).is_err());
+    assert!(host.state.lock().unwrap().terminated.is_empty());
+    assert!(matches!(stop_server(&host, dir.path()), Ok(StopOutcome::Stopped { .. })));
+    let state = host.state.lock().unwrap();
+    assert_eq!(state.terminated, [record.pid]);
+    assert_eq!(state.killed, [record.pid]);
+    assert!(state.processes.is_empty());
+}
+
+#[test]
 fn start_generates_key_stores_in_vault_writes_owner_only_file_and_cleans_on_stop() {
     let dir = tempfile::tempdir().unwrap();
     let host = FakeServeHost::new(Some(PathBuf::from("/fake/bin/llama-server")));
@@ -523,6 +546,14 @@ fn start_generates_key_stores_in_vault_writes_owner_only_file_and_cleans_on_stop
         .expect("key stored in vault");
     assert_eq!(stored_key.len(), 64, "32 random bytes -> 64 hex chars");
     assert_eq!(fs::read_to_string(&kf).unwrap(), stored_key);
+    let resolve = |base: &str, model: &str| {
+        eva_engines::serve::managed_model_key(&host, dir.path(), base, model)
+    };
+    let base = format!("{}/v1", record.address());
+    assert_eq!(resolve(&base, &record.model_id), Some(stored_key.clone()));
+    assert!(resolve(&base, "different-model").is_none());
+    assert!(resolve("https://example.com/v1", &record.model_id).is_none());
+    assert!(resolve(&format!("{base}/other"), &record.model_id).is_none());
 
     // Key must NEVER appear in command argv; only --api-key-file <path>.
     assert!(record
@@ -549,6 +580,7 @@ fn start_generates_key_stores_in_vault_writes_owner_only_file_and_cleans_on_stop
 
     stop_server(&host, dir.path()).unwrap();
     assert!(!kf.exists(), "key file must be removed after stop");
+    assert!(resolve(&base, &record.model_id).is_none());
 }
 
 #[test]

@@ -314,6 +314,7 @@ pub fn run_dot_turn_with_options(
             crate::harness_chat::HarnessTurnExtras {
                 chat_mode: opts.chat_mode,
                 chat_model: opts.chat_model,
+                editing_project: opts.route.as_ref().and_then(crate::chat_route::Route::editing_project).map(str::to_owned),
                 questions: opts.questions,
                 desktop: opts.desktop,
             },

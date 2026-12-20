@@ -101,6 +101,8 @@ pub struct ChatMessage {
     /// None uses the existing grants, an empty list mutes all Eva plugins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_plugins: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) route_native: Option<crate::chat_route::NativeScope>,
     /// Keep the recorded choice, but never reuse it after changing projects.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub route_plugins_reset: bool,
@@ -677,6 +679,9 @@ impl EvaDb {
                 let tools_used: Vec<ToolUsageRecord> =
                     serde_json::from_str(&raw_tools).unwrap_or_default();
                 let omitted: i64 = r.get(8)?;
+                let raw: Option<String> = r.get(14)?;
+                let route_native = raw.as_deref().filter(|s| s.starts_with('{'))
+                    .and_then(|s| serde_json::from_str::<crate::chat_route::NativeScope>(s).ok());
                 Ok(ChatMessage {
                     id: r.get(0)?,
                     dot_id: r.get(1)?,
@@ -692,8 +697,11 @@ impl EvaDb {
                     turn_outcome: r.get(11)?,
                     route_engine: r.get(12)?,
                     route_profile: r.get(13)?,
-                    route_plugins: r.get::<_, Option<String>>(14)?
-                        .map(|s| serde_json::from_str(&s).unwrap_or_default()),
+                    route_plugins: raw.map(|s| match &route_native {
+                        Some(scope) => scope.accounts.clone(),
+                        None => serde_json::from_str(&s).unwrap_or_default(),
+                    }),
+                    route_native,
                     route_plugins_reset: r.get(15)?,
                 })
             })
@@ -719,6 +727,10 @@ impl EvaDb {
 
     pub(crate) fn chat_plugins(&self) -> Option<&[String]> {
         self.turn.as_ref().and_then(|turn| turn.history.plugins.as_deref())
+    }
+
+    pub(crate) fn native_scope(&self) -> Option<&crate::chat_route::NativeScope> {
+        self.turn.as_ref().and_then(|turn| turn.history.native.as_ref())
     }
 
     pub(crate) fn chat_agent_default(&self) -> bool {
@@ -757,7 +769,7 @@ impl EvaDb {
                 AND NOT EXISTS (SELECT 1 FROM messages WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2 AND turn_outcome='running')
              )",
             params![dot, thread, text, now_iso(), id, latest_message_id, engine.as_str(),
-                route.and_then(crate::chat_route::Route::profile), crate::chat_route::encoded_plugins(history.plugins.as_deref())?],
+                route.and_then(crate::chat_route::Route::profile), history.encoded_plugins()?],
         ).map_err(|e| e.to_string())?;
         if inserted == 0 {
             return Err(CHAT_CHANGED.into());
@@ -883,6 +895,7 @@ impl EvaDb {
             route_engine: None,
             route_profile: None,
             route_plugins: None,
+            route_native: None,
             route_plugins_reset: false,
             sender: sender.into(),
             model_used: model_used.into(),

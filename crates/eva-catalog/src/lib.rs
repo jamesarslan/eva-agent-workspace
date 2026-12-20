@@ -13,7 +13,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 pub use download::{
-    cancel_download, download_entry, download_entry_with, fetch, jobs, CancelToken, DiskSpace,
+    cancel_download, download_entry, download_entry_with, fetch, jobs, remove_download, CancelToken, DiskSpace,
     DownloadError, DownloadOptions, DownloadPhase, DownloadRegistry, DownloadResult, DownloadState,
     FetchOptions, SystemDiskSpace, ATTEMPTS, CHUNK_BYTES, DEFAULT_HUB, FETCH_READ_TIMEOUT,
     RETRY_WAIT, SPACE_HEADROOM_BYTES,
@@ -211,6 +211,28 @@ pub fn destination(item: &CatalogEntry, library: impl AsRef<Path>) -> Result<Pat
     }
     let folder_name = item.repo.replace('/', "--");
     safe_join(library.as_ref(), &folder_name, &format!("pick {} destination", item.id))
+}
+
+/// Keep the CLI and the local library on exactly the same launch arguments.
+/// A model with an adapter must not silently run the underlying base model.
+pub fn llama_args(item: &CatalogEntry, library: &Path) -> Result<Vec<String>, String> {
+    if !item.engine.eq_ignore_ascii_case("llama.cpp") {
+        return Err(format!("Start this model with {} and connect its server by port.", item.engine));
+    }
+    let mut args = item.settings.engine_args.clone().unwrap_or_default();
+    let folder = destination(item, library).map_err(|e| e.to_string())?;
+    for (enabled, role, flag) in [
+        (item.settings.lora, FileRole::Lora, "--lora"),
+        (item.settings.vision, FileRole::Vision, "--mmproj"),
+    ] {
+        if enabled {
+            let file = item.files.iter().find(|f| f.role == role)
+                .ok_or_else(|| format!("Missing {flag} file for {}.", item.label))?;
+            let path = safe_join(&folder, &file.name, "model companion").map_err(|e| e.to_string())?;
+            args.extend([flag.to_owned(), path.to_string_lossy().into_owned()]);
+        }
+    }
+    Ok(args)
 }
 
 pub(crate) fn weights_file(item: &CatalogEntry) -> Option<&CatalogFile> {

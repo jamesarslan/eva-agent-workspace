@@ -609,6 +609,56 @@ fn canonical_claim_key(target: &Path) -> PathBuf {
     target.to_path_buf()
 }
 
+/// Several downloads may share the same repository folder. Remove only
+/// this entry's files and retain anything another installed model needs.
+pub fn remove_download(
+    catalog: &crate::Catalog,
+    item: &CatalogEntry,
+    library: &Path,
+    running_id: Option<&str>,
+) -> Result<(), String> {
+    let registry = global_registry().inner.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = destination(item, library).map_err(|e| e.to_string())?;
+    let names = |row: &CatalogEntry| row.files.iter().map(|f| f.name.clone()).collect::<HashSet<_>>();
+    let all = names(item);
+    let mut remove = all.clone();
+    for other in catalog.entries.iter().filter(|e| e.repo == item.repo) {
+        let files = names(other);
+        if all.is_disjoint(&files) { continue; }
+        if running_id == Some(other.id.as_str()) {
+            return Err("Stop the local server before removing these files.".into());
+        }
+        if registry.jobs.contains_key(&other.model) {
+            return Err("Cancel the download before removing these files.".into());
+        }
+        // Different backends and context lengths can refer to one download.
+        if files != all && crate::installed(other, library).map_err(|e| e.to_string())?.installed {
+            remove.retain(|file| !files.contains(file));
+        }
+    }
+    if remove.is_empty() {
+        return Err("Another installed model needs this download. Remove that model first.".into());
+    }
+    let root = library.canonicalize().map_err(|e| e.to_string())?;
+    let mut paths = Vec::new();
+    for file in item.files.iter().filter(|f| remove.contains(&f.name)) {
+        let target = safe_join(&folder, &file.name, "model file").map_err(|e| e.to_string())?;
+        if !target.try_exists().map_err(|e| e.to_string())? { continue; }
+        let meta = target.symlink_metadata().map_err(|e| e.to_string())?;
+        let expected = root.join(target.strip_prefix(library).map_err(|e| e.to_string())?);
+        if !meta.is_file() || meta.len() != file.bytes
+            || target.canonicalize().map_err(|e| e.to_string())? != expected
+            || registry.writing.contains(&canonical_claim_key(&target)) {
+            return Err(format!("Check {} in the model folder before removing it.", file.name));
+        }
+        paths.push(target);
+    }
+    for path in paths {
+        std::fs::remove_file(path).map_err(|e| format!("Could not remove the model file. {e}"))?;
+    }
+    Ok(())
+}
+
 /// Snapshot of all active download jobs in the process-wide registry.
 pub fn jobs() -> HashMap<String, DownloadState> {
     global_registry().jobs()

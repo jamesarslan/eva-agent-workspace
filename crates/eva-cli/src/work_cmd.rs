@@ -3,7 +3,7 @@
 //! - `eva work [--json]`
 //! - `eva work connections [--json]`
 //! - `eva work start [PROJECT] [--harness ...] [--preset ...] [--connection ID|default] [--trust ...] [--advisor] [--worktree] [--attach] [--json] [PROMPT...]`
-//! - `eva session ls|show|send|queue|steer|stop|resume|answer|allow|deny|end|attach ...`
+//! - `eva session ls|show|model|send|queue|steer|stop|resume|answer|allow|deny|end|attach ...`
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::ExitCode;
@@ -83,9 +83,17 @@ pub(crate) struct WorkStartArgs {
     #[arg(long, value_enum)]
     pub(crate) harness: Option<HarnessArg>,
 
-    /// Model preset or FreeHand connection name.
+    /// Saved preset or OMP provider/model (including OpenRouter vendor/model paths).
     #[arg(long, value_name = "NAME")]
     pub(crate) preset: Option<String>,
+
+    /// OMP primary for this session. Keep the preset's other model roles.
+    #[arg(long, value_name = "PROVIDER/MODEL")]
+    pub(crate) model: Option<String>,
+
+    /// Thinking level for the selected OMP primary.
+    #[arg(long, requires = "model", value_name = "LEVEL")]
+    pub(crate) effort: Option<String>,
 
     /// Exact ID from `eva work connections`, or "default" for Agent default.
     /// Pair a vp_ ID with its matching --harness and --preset default.
@@ -94,6 +102,15 @@ pub(crate) struct WorkStartArgs {
     #[arg(long, value_name = "ID|default")]
     pub(crate) connection: Option<String>,
 
+    /// Use saved OMP tools with a shared account or --connection default and a verified --preset or --model.
+    /// Pins the model for this session and leaves only read, write, edit and the selected tools.
+    #[arg(long, requires_all = ["project", "connection"], conflicts_with_all = ["advisor", "worktree"])]
+    pub(crate) saved_tools: bool,
+
+    /// Try these settings without changing Quick start for the project.
+    #[arg(long, requires = "project")]
+    pub(crate) once: bool,
+
     /// Approval mode: strict asks for everything, ask asks for changes, experienced_engineer
     /// (alias: auto) works on its own inside the project and asks only for risky steps, and
     /// turbo (alias: bypass) bypasses all Eva permission prompts when the computer is in Turbo.
@@ -101,6 +118,11 @@ pub(crate) struct WorkStartArgs {
     /// strict at Safe.
     #[arg(long, value_enum)]
     pub(crate) trust: Option<TrustArg>,
+
+    /// Alias for --trust turbo. Requires Turbo on this computer. Use --once to keep
+    /// the project's saved access level. The agent can still ask for permission.
+    #[arg(long, conflicts_with = "trust")]
+    pub(crate) yolo: bool,
 
     /// Enable advisor mode (second-opinion review).
     #[arg(long)]
@@ -128,6 +150,19 @@ pub(crate) enum SessionAction {
     Show {
         /// Work session id.
         id: String,
+    },
+
+    /// List or switch the primary model in an idle, unpinned OMP conversation.
+    Model {
+        id: String,
+        /// Exact provider/model. The new provider receives the conversation on the next turn.
+        selector: Option<String>,
+        /// Filter the available models without switching.
+        #[arg(long, conflicts_with = "selector")]
+        find: Option<String>,
+        /// Change the thinking level for this session only, keeping the model if omitted.
+        #[arg(long, value_name = "LEVEL", conflicts_with = "find")]
+        effort: Option<String>,
     },
 
     /// Send a message to a work session.
@@ -295,6 +330,21 @@ pub(crate) fn run_session_with(
     match action {
         SessionAction::Ls => cmd_session_ls(api.as_ref(), json, style),
         SessionAction::Show { id } => cmd_session_show(api.as_ref(), &id, json, style),
+        SessionAction::Model { id, selector, find, effort } => {
+            let result = if let Some(level) = effort {
+                session_effort(api.as_ref(), &id, selector.as_deref(), &level)
+            } else {
+                session_model(api.as_ref(), &id, selector.as_deref(), find.as_deref())
+            };
+            match result {
+                Ok(data) if json => print_json(&data),
+                Ok(data) => {
+                    out_line(&model_summary(&data))?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(reason) => emit_error(&reason, json, 1),
+            }
+        }
         SessionAction::Send { id, message } => {
             cmd_session_input(api.as_ref(), &id, "send", &message.join(" "), json)
         }
@@ -658,7 +708,13 @@ fn build_start_payload(args: &WorkStartArgs) -> Value {
     if let Some(id) = connections::requested(args) {
         payload["model_connection"] = json!(id);
     }
-    if let Some(t) = args.trust {
+    if let Some(model) = args.model.as_deref() {
+        payload["omp_primary"] = json!({"selector":model, "effort":args.effort.as_deref().unwrap_or("")});
+    }
+    if args.once {
+        payload["session_only"] = json!(true);
+    }
+    if let Some(t) = args.trust.or(args.yolo.then_some(TrustArg::Turbo)) {
         payload["trust_mode"] = json!(t.as_str());
     }
     if args.advisor {
@@ -678,16 +734,93 @@ fn extract_session_obj<'a>(res: &'a Value) -> &'a Value {
     res.get("session").filter(|v| v.is_object()).unwrap_or(res)
 }
 
+// Resolve project names before reading a selection. The same canonical ID
+// must reach the launcher, even when a project is renamed between requests.
+fn attach_saved_tools(api: &dyn WorkApi, payload: &mut Value) -> Result<(), String> {
+    let target = str_of(payload, &["project_id"]);
+    let projects = api.get_json("/api/local/projects").map_err(map_work_error)?;
+    let project = crate::project_cmd::find_project(&projects, target)?;
+    let id = str_of(&project, &["id"]);
+    if id.is_empty() {
+        return Err("Choose a saved project in Eva Work.".into());
+    }
+    let path = format!("/api/local/work-sessions/omp-plugins?project_id={}", encode_segment(id));
+    let list = api.get_json(&path).map_err(map_work_error)?;
+    let saved = list["saved"].as_array().filter(|rows| !rows.is_empty())
+        .ok_or("No usable tool list for this project. Check permissions and save a list in Work.")?;
+    payload["project_id"] = json!(id);
+    payload["project"] = json!(id);
+    if payload["omp_tool_model"].is_null() {
+        payload["preset"] = json!("default");
+    }
+    payload["advisor"] = json!(false);
+    payload["worktree"] = json!(false);
+    payload["omp_plugins"] = json!(saved);
+    Ok(())
+}
+
 fn cmd_work_start(
     api: Arc<dyn WorkApi>,
-    args: WorkStartArgs,
+    mut args: WorkStartArgs,
     json: bool,
     style: &Style,
 ) -> io::Result<ExitCode> {
+    if args.model.is_some() {
+        if !matches!(args.harness, None | Some(HarnessArg::Omp))
+            || connections::requested(&args).is_some_and(|id| !id.is_empty())
+        {
+            return emit_error("--model requires OMP without a pinned account.", json, 1);
+        }
+        args.harness = Some(HarnessArg::Omp);
+    }
+    if args.saved_tools {
+        if !matches!(args.harness, None | Some(HarnessArg::Omp))
+            || connections::requested(&args).is_none_or(eva_plugins::profiles::valid_id)
+        {
+            return emit_error("Use --saved-tools with OMP and --connection default for a preset or --connection ID for a shared account.", json, 1);
+        }
+        args.harness = Some(HarnessArg::Omp);
+    }
+    let preset_tools = args.saved_tools && connections::requested(&args) == Some("");
+    let mut tool_model = None;
+    if args.once || preset_tools || args.model.is_some() {
+        let report = api.get_json("/api/local/presets").unwrap_or(Value::Null);
+        if args.once && report["session_only_launch"] != true {
+            return emit_error("This Eva server cannot keep project settings unchanged. Update the server to use --once.", json, 1);
+        }
+        if (preset_tools || args.model.is_some()) && report["omp_primary"] != true {
+            return emit_error("This Eva server cannot verify a session model. Check the connection and server version.", json, 1);
+        }
+        if preset_tools {
+            if report["omp_preset_tools"] != true {
+                return emit_error("Update the Eva server to use saved tools with an OMP preset.", json, 1);
+            }
+            let preset = args.preset.as_deref().map(str::trim).unwrap_or_default();
+            let primary = args.model.as_deref().or_else(|| {
+                let entry = report["catalog"].as_array()?.iter().find(|row| {
+                    row["ready"] == true && row["selector"] == preset &&
+                        matches!(row["kind"].as_str(), Some("omp_preset" | "omp_model"))
+                })?;
+                if entry["kind"] == "omp_model" { entry["selector"].as_str() } else { entry["model"].as_str() }
+            });
+            let Some(selector) = primary.filter(|s| !s.is_empty()) else {
+                return emit_error("Choose a ready --preset or an exact --model for these tools.", json, 1);
+            };
+            tool_model = Some(selector.to_owned());
+        }
+    }
     if let Err(message) = connections::check_start(api.as_ref(), &args) {
         return emit_error(message, json, 1);
     }
-    let payload = build_start_payload(&args);
+    let mut payload = build_start_payload(&args);
+    if let Some(selector) = tool_model {
+        payload["omp_tool_model"] = json!(selector);
+    }
+    if args.saved_tools {
+        if let Err(message) = attach_saved_tools(api.as_ref(), &mut payload) {
+            return emit_error(&message, json, 1);
+        }
+    }
     let res = match api.post_json("/api/local/work-sessions", &payload) {
         Ok(r) => r,
         Err(err) => return emit_error(&map_work_error(err), json, 1),
@@ -737,6 +870,12 @@ fn cmd_work_start(
         }
         if !preset.is_empty() {
             meta.push(format!("preset: {preset}"));
+        }
+        if let Some(model) = sess["model_override"].as_str() {
+            meta.push(format!("model: {model}"));
+        }
+        if let Some(effort) = sess["model_effort"].as_str() {
+            meta.push(format!("effort: {effort}"));
         }
         if let Some(account) = connections::selected(sess) {
             meta.push(format!("connection: {account}"));
@@ -839,6 +978,12 @@ fn render_session_show(body: &Value, base_url: &str, style: &Style) -> Vec<Strin
     }
     if !preset.is_empty() {
         lines.push(format!("Preset:    {preset}"));
+    }
+    if let Some(model) = sess["model_override"].as_str() {
+        lines.push(format!("Model:     {model}"));
+    }
+    if let Some(effort) = sess["model_effort"].as_str() {
+        lines.push(format!("Effort:    {effort}"));
     }
     if let Some(account) = connections::selected(sess) {
         lines.push(format!("Connection: {account}"));
@@ -984,6 +1129,65 @@ fn cmd_session_show(
         out_line(&line)?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn session_model(
+    api: &dyn WorkApi,
+    id: &str,
+    selector: Option<&str>,
+    find: Option<&str>,
+) -> Result<Value, String> {
+    let path = format!("/api/local/work-sessions/{}/model", encode_segment(id));
+    let mut menu = api.get_json(&path).map_err(map_work_error)?;
+    if let Some(target) = selector {
+        let before = menu["current"].as_str().ok_or("Could not check the current model.")?;
+        return api.post_json(&path, &json!({"expected":before,"selector":target}))
+            .map_err(map_work_error);
+    }
+    if let (Some(filter), Some(models)) = (find, menu["models"].as_array_mut()) {
+        let filter = filter.to_lowercase();
+        models.retain(|m| m.as_str().is_some_and(|s| filter.split_whitespace()
+            .all(|word| s.to_lowercase().contains(word))));
+    }
+    Ok(menu)
+}
+
+fn session_effort(
+    api: &dyn WorkApi,
+    id: &str,
+    selector: Option<&str>,
+    level: &str,
+) -> Result<Value, String> {
+    let path = format!("/api/local/work-sessions/{}/model", encode_segment(id));
+    let menu = api.get_json(&format!("{path}?details=true")).map_err(map_work_error)?;
+    let before = menu["current"].as_str().ok_or("Could not check the current model.")?;
+    let effort = menu["effort"].as_str()
+        .ok_or("This server cannot verify thinking levels. Update Eva on the host first.")?;
+    if level.is_empty() {
+        return Ok(json!({"current":before, "effort":effort}));
+    }
+    let model = selector.unwrap_or(before);
+    let changed = api.post_json(&path, &json!({
+        "expected":before, "selector":model, "expected_effort":effort, "effort":level,
+    })).map_err(map_work_error)?;
+    if changed["current"] != model || changed["effort"] != level {
+        return Err("Could not confirm the requested model and thinking level.".into());
+    }
+    Ok(changed)
+}
+
+fn model_summary(data: &Value) -> String {
+    let mut lines = vec![format!("Current model: {}", str_of(data, &["current"]))];
+    if let Some(level) = data["effort"].as_str().filter(|s| !s.is_empty()) {
+        lines.push(format!("Thinking level: {level}"));
+    }
+    if let Some(models) = data["models"].as_array() {
+        if models.is_empty() {
+            lines.push("No matching models.".into());
+        }
+        lines.extend(models.iter().filter_map(Value::as_str).map(|s| format!("  {s}")));
+    }
+    lines.join("\n")
 }
 
 fn cmd_session_input(
@@ -1555,6 +1759,9 @@ pub(crate) enum AttachCommand {
     SendOrQueue(String),
     Queue(String),
     Steer(String),
+    Model(Option<String>),
+    Models(String),
+    Effort(String),
     Stop,
     Allow { request_id: String, session: bool },
     Deny { request_id: String },
@@ -1578,6 +1785,9 @@ pub(crate) fn parse_attach_command(line: &str) -> AttachCommand {
     match cmd {
         "/detach" | "/quit" | "/exit" => AttachCommand::Detach,
         "/help" | "/?" => AttachCommand::Help,
+        "/models" => AttachCommand::Models(rest.to_owned()),
+        "/model" => AttachCommand::Model((!rest.is_empty()).then(|| rest.to_owned())),
+        "/effort" => AttachCommand::Effort(rest.to_owned()),
         "/stop" | "/interrupt" => AttachCommand::Stop,
         "/send" => {
             if rest.is_empty() {
@@ -1648,7 +1858,7 @@ pub(crate) fn parse_attach_command(line: &str) -> AttachCommand {
             }
         }
         other => AttachCommand::Invalid(format!(
-            "Unknown command `{other}`. Try /queue, /steer, /stop, /allow, /deny, /answer, /detach, or /help."
+            "Unknown command `{other}`. Type /help to see commands."
         )),
     }
 }
@@ -2117,6 +2327,9 @@ const ATTACH_HELP_TEXT: &str = "\
 Commands while attached:
   <text>                        Send a message (queues if a turn is running)
   /queue <msg>                  Queue a follow-up message for after this turn
+  /models [filter]             List models in this OMP session
+  /model [provider/model]      Switch the main model for this conversation
+  /effort [level]              Check or change the thinking level
   /steer <msg>                  Steer the currently running turn
   /stop                         Interrupt the running turn
   /allow <req_id> [--session]   Approve a pending request (optionally for this session)
@@ -2373,6 +2586,19 @@ pub(crate) fn cmd_session_attach_with(
                                 &msg,
                                 &stdin_out,
                             );
+                        }
+                        command @ (AttachCommand::Model(_) | AttachCommand::Models(_) | AttachCommand::Effort(_)) => {
+                            let api = stdin_api.as_ref();
+                            let result = match &command {
+                                AttachCommand::Model(target) => session_model(api, &session_id, target.as_deref(), None),
+                                AttachCommand::Models(query) => session_model(api, &session_id, None, Some(query)),
+                                AttachCommand::Effort(level) => session_effort(api, &session_id, None, level),
+                                _ => unreachable!(),
+                            };
+                            write_attach_line(&stdin_out, &match result {
+                                Ok(data) => model_summary(&data),
+                                Err(reason) => format!("[error] {reason}"),
+                            });
                         }
                         AttachCommand::Stop => {
                             let path = format!(
@@ -2793,11 +3019,16 @@ mod tests {
     #[test]
     fn start_payload_includes_all_flags_and_omits_unset_defaults() {
         let minimal = WorkStartArgs {
+            model: None,
+            effort: None,
             project: None,
             harness: None,
             preset: None,
             connection: None,
+            saved_tools: false,
+            once: false,
             trust: None,
+            yolo: false,
             advisor: false,
             worktree: false,
             attach: false,
@@ -2806,11 +3037,16 @@ mod tests {
         assert_eq!(build_start_payload(&minimal), json!({}));
 
         let full = WorkStartArgs {
+            model: None,
+            effort: None,
             project: Some("demo-repo".into()),
             harness: Some(HarnessArg::Omp),
             preset: Some("vertex-fast".into()),
             connection: None,
+            saved_tools: false,
+            once: false,
             trust: Some(TrustArg::ExperiencedEngineer),
+            yolo: false,
             advisor: true,
             worktree: true,
             attach: false,
@@ -2824,6 +3060,38 @@ mod tests {
         assert_eq!(p["advisor"], true);
         assert_eq!(p["worktree"], true);
         assert_eq!(p["prompt"], "Fix tests");
+    }
+
+    #[test]
+    fn effort_uses_the_reviewed_model_and_rejects_an_unverified_readback() {
+        let api = FakeWorkApi::new();
+        let menu = json!({"current":"demo/local","effort":"high"});
+        api.get_answers.lock().unwrap().extend([Ok(menu.clone()), Ok(menu.clone())]);
+        api.post_answers.lock().unwrap().push(Ok(menu));
+        assert_eq!(parse_attach_command("/effort low"), AttachCommand::Effort("low".into()));
+        assert_eq!(session_effort(&api, "ws_2", None, "").unwrap()["effort"], "high");
+        assert!(session_effort(&api, "ws_2", None, "low").is_err());
+        let calls = api.calls.lock().unwrap();
+        assert_eq!(calls[2].2, Some(json!({
+            "expected":"demo/local", "selector":"demo/local", "expected_effort":"high", "effort":"low",
+        })));
+    }
+
+    #[test]
+    fn session_model_filters_locally_and_sends_only_exact_choices_to_model_endpoint() {
+        let api = FakeWorkApi::new();
+        let target = "openrouter/demo/new:free";
+        let menu = json!({"current":"demo/basic","models":["demo/basic",target]});
+        api.get_answers.lock().unwrap().extend([Ok(menu.clone()), Ok(menu)]);
+        assert_eq!(parse_attach_command("/models Demo free"), AttachCommand::Models("Demo free".into()));
+        assert_eq!(parse_attach_command(&format!("/model {target}")), AttachCommand::Model(Some(target.into())));
+        let matches = session_model(&api, "ws_2", None, Some("Demo free")).unwrap();
+        assert_eq!(matches["models"], json!([target]));
+        session_model(&api, "ws_2", Some(target), None).unwrap();
+        let calls = api.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2], ("POST".into(), "/api/local/work-sessions/ws_2/model".into(),
+            Some(json!({"expected":"demo/basic","selector":target}))));
     }
 
     #[test]
@@ -3236,6 +3504,124 @@ mod tests {
     }
 
     #[test]
+    fn one_time_launch_requires_host_support_and_keeps_requested_access() {
+        use clap::Parser;
+        let cmd = ["eva", "work", "start", "Demo", "--trust", "strict", "--once"];
+        let crate::Command::Work { action: Some(WorkAction::Start(args)) } =
+            crate::Cli::try_parse_from(cmd).unwrap().command else { panic!() };
+        for supported in [false, true] {
+            let api = Arc::new(FakeWorkApi::new());
+            api.get_answers.lock().unwrap().push(Ok(json!({"session_only_launch":supported})));
+            api.post_answers.lock().unwrap().push(Ok(json!({
+                "session":{"id":"ws_demo","harness":"eva","trust_mode":"strict"}
+            })));
+            let status = cmd_work_start(api.clone(), args.clone(), true, &Style::plain()).unwrap();
+            assert_eq!(status == ExitCode::SUCCESS, supported);
+            let calls = posts(&api);
+            assert_eq!(calls.len(), usize::from(supported));
+            if supported {
+                let payload = calls[0].1.as_ref().unwrap();
+                assert_eq!(payload["session_only"], true);
+                assert_eq!(payload["trust_mode"], "strict");
+            }
+        }
+    }
+
+    #[test]
+    fn saved_tools_bind_the_exact_preset_target_and_refuse_older_hosts() {
+        use clap::Parser;
+        let cmd = ["eva", "work", "start", "Demo", "--saved-tools", "--connection", "default", "--preset", "review"];
+        let crate::Command::Work { action: Some(WorkAction::Start(args)) } =
+            crate::Cli::try_parse_from(cmd).unwrap().command else { panic!() };
+        let catalog = json!({"omp_primary":true, "omp_preset_tools":true, "catalog":[{
+            "kind":"omp_preset", "selector":"review", "model":"demo/vendor/large", "ready":true
+        }]});
+        for report in [json!({"omp_primary":true}), json!({"omp_primary":true,"omp_preset_tools":true}), catalog] {
+            let ok = report["catalog"].is_array();
+            let api = Arc::new(FakeWorkApi::new());
+            api.get_answers.lock().unwrap().extend([
+                Ok(report),
+                Ok(json!({"model_connections":[], "connection_support":{"omp":{"supported":true},"freehand":{"supported":false}}})),
+                Ok(json!({"projects":[{"id":"p_demo","name":"demo"}]})),
+                Ok(json!({"saved":[{"account_id":"demo","tools":["read_notes"]}]})),
+            ]);
+            api.post_answers.lock().unwrap().push(Ok(json!({
+                "session":{"id":"ws_demo","model_connection":"","harness":"omp","preset":"review"}
+            })));
+            let status = cmd_work_start(api.clone(), args.clone(), true, &Style::plain()).unwrap();
+            assert_eq!(status == ExitCode::SUCCESS, ok);
+            let requests = posts(&api);
+            if ok {
+                let payload = requests[0].1.as_ref().unwrap();
+                assert_eq!(payload["omp_tool_model"], "demo/vendor/large");
+                assert_eq!(payload["model_connection"], "");
+                assert_eq!(payload["preset"], "review");
+            } else {
+                assert!(requests.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn saved_work_tools_use_the_same_project_and_fail_closed_when_revoked() {
+        use clap::Parser;
+        let command = ["eva", "work", "start", "Demo", "--saved-tools", "--connection", "lane:demo", "Review"];
+        let crate::Command::Work { action: Some(WorkAction::Start(args)) } =
+            crate::Cli::try_parse_from(command).unwrap().command else { panic!() };
+        assert!(args.saved_tools);
+        assert!(crate::Cli::try_parse_from(command.into_iter().chain(["--worktree"])).is_err());
+        let choices = json!([{"account_id":"demo", "tools":["read_notes"]}]);
+        for list in [json!({"saved":choices}), json!({"revision":"revoked"}), json!({"saved":[]})] {
+            let ok = list["saved"] == choices;
+            let api = Arc::new(FakeWorkApi::new());
+            api.get_answers.lock().unwrap().extend([
+                Ok(json!({
+                    "model_connections":[{"id":"lane:demo","label":"Demo","provider":"OpenRouter",
+                        "model":"openrouter/free","managed":false,"ready":true}],
+                    "connection_support":{"omp":{"supported":true},"freehand":{"supported":false}}
+                })),
+                Ok(json!({"projects":[{"id":"p_demo","name":"demo"}]})),
+                Ok(list),
+            ]);
+            api.post_answers.lock().unwrap().push(Ok(json!({
+                "session":{"id":"ws_demo","model_connection":"lane:demo","harness":"omp"}
+            })));
+            let result = cmd_work_start(api.clone(), args.clone(), true, &Style::plain()).unwrap();
+            assert_eq!(result == ExitCode::SUCCESS, ok);
+            assert_eq!(api.calls.lock().unwrap()[2].1, "/api/local/work-sessions/omp-plugins?project_id=p_demo");
+            let posts = posts(&api);
+            if ok {
+                let payload = posts[0].1.as_ref().unwrap();
+                assert_eq!(payload["omp_plugins"], choices);
+                assert_eq!(payload["project_id"], "p_demo");
+                assert_eq!(payload["harness"], "omp");
+                assert_eq!(payload["worktree"], false);
+                assert_eq!(payload["prompt"], "Review");
+            } else {
+                assert!(posts.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn work_yolo_only_requests_evas_turbo_mode_and_rejects_conflicting_trust() {
+        use clap::Parser;
+        let payload = |flags: &[&str]| {
+            let args = ["eva", "work", "start", "demo-repo"].into_iter().chain(flags.iter().copied());
+            let crate::Command::Work { action: Some(WorkAction::Start(start)) } =
+                crate::Cli::try_parse_from(args).ok()?.command else { return None };
+            Some(build_start_payload(&start))
+        };
+        let alias = payload(&["--yolo"]).unwrap();
+        assert_eq!(alias["trust_mode"], "turbo");
+        assert_eq!(alias, payload(&["--trust", "turbo"]).unwrap());
+        let once = payload(&["--yolo", "--once"]).unwrap();
+        assert_eq!(once["trust_mode"], "turbo");
+        assert_eq!(once["session_only"], true);
+        assert!(payload(&["--yolo", "--trust", "strict"]).is_none());
+    }
+
+    #[test]
     fn clap_parses_all_new_work_session_preset_project_freehand_flags() {
         use clap::Parser;
 
@@ -3280,6 +3666,8 @@ mod tests {
             vec!["eva", "project", "sandbox", "demo-repo", "on", "--json"],
             vec!["eva", "preset", "ls", "--json"],
             vec!["eva", "session", "list", "--json"],
+            vec!["eva", "session", "model", "ws_1", "--find", "demo"],
+            vec!["eva", "session", "model", "ws_1", "demo/local"],
             vec!["eva", "session", "allow", "ws_1", "req_1", "--session"],
             vec!["eva", "session", "allow"],
             vec!["eva", "session", "deny", "ws_1"],

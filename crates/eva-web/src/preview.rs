@@ -200,6 +200,8 @@ struct PreviewState {
     engine_ready: bool,
     engine_server_running: bool,
     engine_server_model: Option<String>,
+    engine_port: u16,
+    engine_context: u64,
     engine_job_seq: u64,
     model_downloads: std::collections::HashMap<String, Value>,
     downloaded_local_models: std::collections::HashSet<String>,
@@ -994,6 +996,8 @@ impl PreviewState {
             engine_ready: false,
             engine_server_running: false,
             engine_server_model: None,
+            engine_port: 10532,
+            engine_context: 8192,
             engine_job_seq: 0,
             model_downloads: std::collections::HashMap::new(),
             downloaded_local_models: std::collections::HashSet::new(),
@@ -1041,6 +1045,7 @@ pub enum PreviewScenario {
 
 struct ServerContext {
     fixture: FixtureData,
+    driver: Option<BrowserFixture>,
     scenario: PreviewScenario,
     state: Mutex<PreviewState>,
     projects: Mutex<projects::ProjectsPreview>,
@@ -1049,9 +1054,22 @@ struct ServerContext {
 }
 
 impl ServerContext {
+    fn web_asset(&self, path: &str) -> Option<(&'static str, &[u8])> {
+        if let Some(driver) = &self.driver {
+            if matches!(path, "/" | "/index.html") {
+                return Some(("text/html; charset=utf-8", driver.html.as_bytes()));
+            }
+            if path == driver.path {
+                return Some(("application/javascript; charset=utf-8", driver.script.as_bytes()));
+            }
+        }
+        asset(path).map(|item| (item.content_type, item.bytes))
+    }
+
     fn new(scenario: PreviewScenario) -> Self {
         Self {
             fixture: FixtureData::load(),
+            driver: None,
             scenario,
             state: Mutex::new(PreviewState::initial(scenario)),
             projects: Mutex::new(projects::ProjectsPreview::new(scenario)),
@@ -1059,6 +1077,12 @@ impl ServerContext {
             build: Mutex::new(build::BuildPreview::new(scenario)),
         }
     }
+}
+
+struct BrowserFixture {
+    path: String,
+    script: String,
+    html: String,
 }
 
 /// Loopback preview server for `eva-web`.
@@ -1140,10 +1164,28 @@ impl PreviewServer {
 
     /// Start serving on a background thread (useful for automated tests).
     pub fn spawn(self) -> PreviewHandle {
+        self.spawn_inner(None)
+    }
+
+    /// Load a browser test as a same-origin module after the real app.
+    /// No proxy, inline script, HTTP configuration or change to the app CSP.
+    pub fn spawn_with_driver(self, path: &str, script: String) -> PreviewHandle {
+        assert!(self.addr.ip().is_loopback());
+        let name = path.strip_prefix('/').and_then(|s| s.strip_suffix(".js")).expect("driver path");
+        assert!(!name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
+        assert!(asset(path).is_none());
+        let index = std::str::from_utf8(asset("/").unwrap().bytes).unwrap();
+        let tag = format!("    <script type=\"module\" src=\"{path}\"></script>\n  </body>");
+        let html = index.replacen("  </body>", &tag, 1);
+        assert_ne!(html, index, "missing preview fixture insertion point");
+        self.spawn_inner(Some(BrowserFixture { path: path.into(), script, html }))
+    }
+
+    fn spawn_inner(self, driver: Option<BrowserFixture>) -> PreviewHandle {
         let addr = self.addr;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
-        let ctx = Arc::new(ServerContext::new(self.scenario));
+        let ctx = Arc::new(ServerContext { driver, ..ServerContext::new(self.scenario) });
         let join = thread::spawn(move || {
             for stream in self.listener.incoming() {
                 if stop_flag.load(Ordering::SeqCst) {
@@ -1166,17 +1208,14 @@ impl PreviewServer {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-
-    let mut reader = BufReader::new(stream.try_clone()?);
+fn read_request(reader: &mut BufReader<TcpStream>) -> io::Result<Option<(String, Vec<u8>, bool)>> {
     let mut request_line = String::new();
     if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
+        return Ok(None);
     }
 
     let mut content_length: usize = 0;
+    let mut keep_alive = false;
     let mut header_line = String::new();
     loop {
         header_line.clear();
@@ -1185,7 +1224,9 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             break;
         }
         if let Some((name, val)) = header_line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
+            if name.trim().eq_ignore_ascii_case("connection") {
+                keep_alive = val.trim().eq_ignore_ascii_case("keep-alive");
+            } else if name.trim().eq_ignore_ascii_case("content-length") {
                 if let Ok(len) = val.trim().parse::<usize>() {
                     content_length = len.min(256 * 1024);
                 }
@@ -1197,7 +1238,33 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
     if content_length > 0 {
         reader.read_exact(&mut req_body)?;
     }
+    Ok(Some((request_line, req_body, keep_alive)))
+}
 
+fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_nodelay(true);
+    let mut reader = BufReader::new(stream.try_clone()?);
+    // A cold page imports many modules. Reuse the browser's sockets for those
+    // reads so a run of fresh previews doesn't exhaust Windows loopback ports.
+    // API handlers and clients requesting close still get one response.
+    let (request_line, req_body) = loop {
+        let Some((line, body, reuse)) = read_request(&mut reader)? else {
+            return Ok(());
+        };
+        if reuse && line.starts_with("GET ") && body.is_empty() {
+            let target = line.split_whitespace().nth(1).unwrap_or("/");
+            let path = target.split('?').next().unwrap_or(target);
+            if !path.starts_with("/api/") {
+                if let Some((kind, bytes)) = ctx.web_asset(path) {
+                    response_bytes(&mut stream, "200 OK", kind, bytes, false, true)?;
+                    continue;
+                }
+            }
+        }
+        break (line, body);
+    };
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
@@ -1350,6 +1417,9 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         features.push("offline_checks");
         features.push("plugin_sharing_batch");
         features.push("chat_plugin_scope");
+        features.push("native_tool_scope");
+        features.push("native_project_tools");
+        features.push("native_task_keywords");
         features.push("vendor_chat_plugins");
         features.push("memory_consolidation");
         features.push("paired_project_memory");
@@ -3160,6 +3230,27 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         return write_json(&mut stream, "200 OK", &json!({ "ok": true, "defaults": st.harness_defaults }), false);
     }
 
+    if path == "/api/local/servers/models" && method == "POST" {
+        let input: Value = serde_json::from_slice(&req_body).unwrap_or_default();
+        let address = input["address"].as_str().unwrap_or("").trim();
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let managed = format!("http://127.0.0.1:{}", st.engine_port);
+        if st.engine_server_running && (address == managed || address == st.engine_port.to_string()) {
+            return write_json(&mut stream, "200 OK", &json!({
+                "base":format!("{managed}/v1"),"managed":true,
+                "models":[{"id":st.engine_server_model,"context":st.engine_context}]
+            }), false);
+        }
+        if matches!(address, "11434" | "http://127.0.0.1:11434" | "http://127.0.0.1:11434/v1" | "localhost:11434") {
+            let example = local_servers_json("", ctx.scenario);
+            if let Some(models) = example["endpoints"][0]["models"].as_array() {
+                return write_json(&mut stream, "200 OK",
+                    &json!({"base":"http://127.0.0.1:11434/v1","models":models}), false);
+            }
+        }
+        return write_json(&mut stream, "409 Conflict", &json!({"error":"Choose a server from this preview."}), false);
+    }
+
     if path == "/api/local/engine" && is_get {
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         return write_json(
@@ -3173,8 +3264,11 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 "binary_found": st.engine_ready,
                 "server": {
                     "running": st.engine_server_running,
+                    "healthy": st.engine_server_running,
+                    "pid": 42, "started_at": 1,
                     "model_id": st.engine_server_model,
-                    "url": if st.engine_server_running { Some("http://127.0.0.1:8081") } else { None::<&str> }
+                    "port": st.engine_port, "context":st.engine_context,
+                    "address": if st.engine_server_running { Some(format!("http://127.0.0.1:{}", st.engine_port)) } else { None }
                 }
             }),
             head_only,
@@ -3214,6 +3308,8 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.engine_ready = true;
         st.engine_server_running = true;
+        st.engine_port = parsed["port"].as_u64().and_then(|n| u16::try_from(n).ok()).unwrap_or(10532);
+        st.engine_context = parsed["context"].as_u64().unwrap_or(8192);
         st.engine_server_model = Some(model_id.clone());
         return write_json(&mut stream, "200 OK", &json!({ "ok": true, "running": true, "model_id": model_id }), false);
     }
@@ -3235,7 +3331,7 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                 let model_id = percent_decode(id);
                 let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.downloaded_local_models.insert(model_id.clone());
-                st.model_downloads.remove(&model_id);
+                st.model_downloads.insert(model_id.clone(), json!({"id":model_id, "phase":"done"}));
                 return write_json(&mut stream, "200 OK", &json!({ "ok": true, "id": model_id, "phase": "done" }), false);
             }
         } else if let Some(id) = rest.strip_suffix("/cancel") {
@@ -4799,6 +4895,12 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
                     head_only,
                 );
             }
+            "/api/local/plugins/native-sources" => {
+                let kits = local_kits_json(&checked_at);
+                return write_json(&mut stream, "200 OK", &json!({
+                    "servers": [], "skills": kits["kits"][0]["skills"]
+                }), head_only);
+            }
             "/api/local/plugins" => {
                 let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
                 return write_json(
@@ -4948,8 +5050,8 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         if path == "/favicon.ico" {
             return write_response(&mut stream, "204 No Content", "image/x-icon", b"", true);
         }
-        if let Some(item) = asset(path) {
-            return write_response(&mut stream, "200 OK", item.content_type, item.bytes, head_only);
+        if let Some((kind, bytes)) = ctx.web_asset(path) {
+            return write_response(&mut stream, "200 OK", kind, bytes, head_only);
         }
     }
 
@@ -5049,7 +5151,9 @@ fn record_canned_turn(
         "sender": "user",
         "model_used": "",
         "route_engine":input["chat_engine"],
-        "route_plugins":input["route"]["plugins"]["accounts"].as_array(),
+        "route_plugins":input["route"]["plugins"]["accounts"].as_array()
+            .or_else(|| input["route"]["plugins"]["native"]["accounts"].as_array()),
+        "route_native":input["route"]["plugins"]["native"].as_object(),
         "route_profile":input["route"]["profile_id"].as_str().filter(|id| *id != "default"),
         "content": user_text,
         "created_at": "2026-12-03T16:40:01Z"
@@ -8625,7 +8729,8 @@ fn build_preview_model_router(st: &PreviewState, checked_at: &str, scenario: Pre
             "id": id,
             "label": sp["label"],
             "can_add_model": model_connections::can_add_model(sp),
-            "can_change_model": sp["account_id"].is_null(),
+            "can_change_model": sp["account_id"].is_null() && sp["provider"] != "eva_local",
+            "host": sp["base_url"], "provider_id": provider,
             "free_only": free_only,
             "category": cat,
             "category_label": cat_label,
@@ -8980,6 +9085,18 @@ fn write_response(
     body: &[u8],
     head_only: bool,
 ) -> io::Result<()> {
+    response_bytes(stream, status, content_type, body, head_only, false)
+}
+
+fn response_bytes(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+    keep_alive: bool,
+) -> io::Result<()> {
+    let connection = if keep_alive { "keep-alive" } else { "close" };
     let header = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
@@ -8987,7 +9104,7 @@ fn write_response(
          Content-Security-Policy: {CSP}\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Cache-Control: no-store\r\n\
-         Connection: close\r\n\r\n",
+         Connection: {connection}\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -8995,7 +9112,9 @@ fn write_response(
         stream.write_all(body)?;
     }
     stream.flush()?;
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+    if !keep_alive {
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+    }
     Ok(())
 }
 
@@ -9264,6 +9383,33 @@ mod tests {
             "broken relative links/images found:\n{}",
             broken.join("\n")
         );
+    }
+
+    #[test]
+    fn preview_reuses_asset_connections_and_closes_after_api_response() {
+        let server = PreviewServer::bind("127.0.0.1:0").unwrap().spawn();
+        let mut stream = TcpStream::connect(server.addr()).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        for path in ["/", "/ui/markdown.js", "/api/local/update-status"] {
+            write!(stream, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n").unwrap();
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut headers).unwrap() > 0);
+            }
+            assert!(headers.starts_with("HTTP/1.1 200 OK"), "{path}: {headers}");
+            let size: usize = headers.lines().find_map(|h| h.strip_prefix("Content-Length: ")).unwrap().parse().unwrap();
+            let mut body = vec![0; size];
+            reader.read_exact(&mut body).unwrap();
+            if let Some(item) = asset(path) {
+                assert_eq!(body, item.bytes);
+                assert!(headers.contains("Connection: keep-alive"));
+            } else {
+                assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["current_version"], env!("CARGO_PKG_VERSION"));
+                assert!(headers.contains("Connection: close"));
+            }
+        }
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]

@@ -14,7 +14,10 @@ import {
   runPaused,
   runWantsReply,
 } from "./dom.js";
-import { chatSignIn, checkedSignIn, connectionSummary, directChatAccounts, hasSignIns, modelConnectionPicker, signIns, usesSignIns } from "./model-connections.js";
+import {
+  chatSignIn, checkedSignIn, connectionSummary, directChatAccounts, formatOmpProviderLabel, hasSignIns,
+  modelConnectionPicker, ompModelOptions, shortModelDisplay, signIns, usesSignIns,
+} from "./model-connections.js";
 import { isSettingsCommand } from "./settings-guide.js";
 import { templateQuery, withTemplates } from "./template-picker.js";
 import { desktopChatPanel, isDesktopCommand } from "./plugin-desktop.js";
@@ -494,6 +497,69 @@ export function handleArtifactClick(ev) {
   }
 }
 
+// The thread list belongs to this window. Persist a user's preferred width
+// but clamp it again whenever the available space changes.
+function chatDivider(layout) {
+  const key = "eva.chat.sidebarWidth";
+  const min = 224;
+  const max = 480;
+  const fluid = globalThis.CSS?.supports?.("width", "attr(data-pane px, 280px)");
+  let dragging = false;
+  const separator = el("div", {
+    class: "chat-divider",
+    attrs: { role: "separator", tabindex: "0", "aria-label": "Chat sidebar width",
+      "aria-orientation": "vertical", "aria-valuemin": String(min), "aria-valuemax": String(max),
+      title: "Drag to resize. Double-click to reset. Arrow keys adjust width." },
+  });
+  const sidebar = () => layout.querySelector(".chat-sidebar");
+  const width = () => Math.round(sidebar()?.getBoundingClientRect().width || 280);
+  const clamp = value => Math.max(min, Math.min(max, Math.round(value)));
+  const set = (value, save) => {
+    const next = clamp(fluid ? value : Math.round(value / 32) * 32);
+    if (value) layout.setAttribute("data-pane", String(next));
+    else layout.removeAttribute("data-pane");
+    const limit = Math.min(max, Math.round((layout.clientWidth || 1500) * .32));
+    separator.setAttribute("aria-valuemax", String(limit));
+    separator.setAttribute("aria-valuenow", String(value ? Math.min(next, limit) : width()));
+    if (save) {
+      try {
+        if (value) localStorage.setItem(key, String(next));
+        else localStorage.removeItem(key);
+      } catch { /* storage disabled */ }
+    }
+  };
+  let saved = 0;
+  try { saved = Number(globalThis.localStorage?.getItem(key)); } catch { /* storage disabled */ }
+  if (Number.isFinite(saved) && saved > 0) set(saved, false);
+  else separator.setAttribute("aria-valuenow", String(clamp((globalThis.innerWidth || 1440) * .17)));
+  separator.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || !event.isPrimary) return;
+    dragging = true;
+    separator.setPointerCapture(event.pointerId);
+    separator.classList.add("is-dragging");
+    event.preventDefault();
+  });
+  separator.addEventListener("pointermove", event => {
+    if (dragging && separator.hasPointerCapture(event.pointerId)) {
+      set(event.clientX - layout.getBoundingClientRect().left, false);
+    }
+  });
+  separator.addEventListener("lostpointercapture", () => {
+    if (dragging) set(width(), true);
+    dragging = false;
+    separator.classList.remove("is-dragging");
+  });
+  separator.addEventListener("dblclick", () => set(0, true));
+  separator.addEventListener("keydown", event => {
+    const change = event.shiftKey ? 64 : fluid ? 12 : 32;
+    const target = { ArrowLeft: width() - change, ArrowRight: width() + change, Home: min, End: max, Enter: 0 }[event.key];
+    if (target === undefined) return;
+    event.preventDefault();
+    set(target, true);
+  });
+  return separator;
+}
+
 function isOrchestratorDot(dot) {
   if (!dot) return true;
   return String(dot.capability || "").toLowerCase() === "orchestrator" || dot.id === "eva";
@@ -787,9 +853,9 @@ function attentionSummaryText(runs) {
   return parts.join(" · ");
 }
 
-function buildAttentionStrip(runsData) {
+function buildAttentionStrip(runsData, projectId) {
   const runs = Array.isArray(runsData && runsData.runs) ? runsData.runs : [];
-  const attentionRuns = runs.filter(needsAttention);
+  const attentionRuns = runs.filter(run => (!projectId || run.project_id === projectId) && needsAttention(run));
   if (!attentionRuns.length) return null;
 
   const summary =
@@ -2827,6 +2893,15 @@ function buildMessageItem(
   );
 }
 
+// Keep DOM and collapse state intact when an unrelated stream field changes.
+// The server supplies a new array for each task or activity snapshot.
+const streamValues = new WeakMap();
+function streamFieldChanged(node, next) {
+  if (streamValues.get(node) === next) return false;
+  streamValues.set(node, next);
+  return true;
+}
+
 function buildStreamingItem(
   streaming,
   agentName = "Eva",
@@ -2853,6 +2928,9 @@ function buildStreamingItem(
   const liveStepsHost = el("div", { id: "chat-streaming-steps" });
   const liveSteps = buildWhatEvaDid(null, 0, streaming.finishedSteps);
   if (liveSteps) liveStepsHost.append(liveSteps);
+  streamValues.set(liveTodosHost, streaming.todos);
+  streamValues.set(liveStepsHost, streaming.finishedSteps);
+  streamValues.set(body, streaming.text);
 
   const approvals = streamingApprovalsList(streaming);
   const inlineApprovals = approvalProps
@@ -2943,7 +3021,7 @@ export function patchChatStreaming(streaming) {
   }
 
   const todosHost = document.getElementById("chat-streaming-todos");
-  if (todosHost) {
+  if (todosHost && streamFieldChanged(todosHost, streaming.todos)) {
     const prevToggle = todosHost.querySelector(".chat-todo-toggle");
     const wasCollapsed = prevToggle ? prevToggle.getAttribute("aria-expanded") === "false" : false;
     clear(todosHost);
@@ -2952,7 +3030,7 @@ export function patchChatStreaming(streaming) {
   }
 
   const body = document.getElementById("chat-streaming-body");
-  if (body) {
+  if (body && streamFieldChanged(body, streaming.text)) {
     if (streaming.text) {
       body.hidden = false;
       clear(body);
@@ -2963,7 +3041,7 @@ export function patchChatStreaming(streaming) {
     }
   }
   const stepsHost = document.getElementById("chat-streaming-steps");
-  if (stepsHost) {
+  if (stepsHost && streamFieldChanged(stepsHost, streaming.finishedSteps)) {
     const wasOpen = Boolean(stepsHost.querySelector("details[open]"));
     clear(stepsHost);
     const liveSteps = buildWhatEvaDid(null, 0, streaming.finishedSteps);
@@ -3067,29 +3145,6 @@ function accountWelcome(choices, selected, choose, dismiss, busy) {
 const OMP_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const VERTEX_THINKING_LEVELS = ["low", "medium", "high", "xhigh", "max"];
 
-function formatOmpProviderLabel(raw) {
-  const key = String(raw || "").trim().toLowerCase();
-  const known = {
-    "google-vertex": "Google Vertex",
-    google: "Google",
-    anthropic: "Anthropic",
-    "openai-codex": "OpenAI Codex",
-    openai: "OpenAI",
-    openrouter: "OpenRouter",
-    deepseek: "DeepSeek",
-    xai: "xAI",
-    "github-copilot": "GitHub Copilot",
-    local: "Local",
-    ollama: "Local",
-  };
-  if (known[key]) return known[key];
-  return key
-    .split(/[-_]+/)
-    .filter(Boolean)
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(" ") || "OMP";
-}
-
 function ompProviderCategory(provider) {
   const key = String(provider || "").trim().toLowerCase();
   if (key === "google-vertex") {
@@ -3123,7 +3178,7 @@ function laneCategory(lane) {
   const kind = String(lane.kind || "").toLowerCase();
   const prov = String(lane.provider || "").toLowerCase();
   const lbl = String(lane.label || "").toLowerCase();
-  if (cat === "cloud" || kind === "vertex" || prov.includes("vertex") || lbl.includes("vertex")) {
+  if (kind === "vertex" || prov.includes("vertex") || lbl.includes("vertex")) {
     return { group: "Vertex AI", badge: "Vertex AI", badgeKind: "ok" };
   }
   if (cat === "federated_api" || prov.includes("openrouter") || lbl.includes("openrouter")) {
@@ -3136,6 +3191,39 @@ function laneCategory(lane) {
     return { group: "Local", badge: "Local", badgeKind: "" };
   }
   return { group: "Cloud & API", badge: "Cloud", badgeKind: "accent" };
+}
+
+function nativeChoices(chatAccounts, lanesData) {
+  const catalogLanes = Array.isArray(chatAccounts?.catalog)
+    ? chatAccounts.catalog.filter((c) => c && c.kind === "lane" && c.ready)
+    : [];
+  const rawLanes = (Array.isArray(lanesData?.lanes) ? lanesData.lanes : [])
+    .filter((l) => l && l.enabled !== false && l.reachable === true);
+  return catalogLanes.length
+    ? catalogLanes.map((c) => ({
+        id: String(c.selector || c.id || "").replace(/^lane:/, ""),
+        label: c.model_label || c.provider_label || c.id,
+        model: c.model || "",
+        provider: c.provider || "",
+        provider_label: c.provider_label || "",
+        kind: c.category,
+        category: c.category || "",
+        category_label: c.category_label || "",
+        thinking_levels: Array.isArray(c.thinking_levels) ? c.thinking_levels : [],
+        default_thinking: c.default_thinking || "",
+      }))
+    : rawLanes.map((l) => ({
+        id: l.id,
+        label: l.label || l.model || l.id,
+        model: l.model || "",
+        provider: l.kind || "",
+        kind: l.kind || "",
+        host: l.host || "",
+        category: "",
+        category_label: "",
+        thinking_levels: String(l.kind || "").toLowerCase() === "vertex" ? VERTEX_THINKING_LEVELS : [],
+        default_thinking: "",
+      }));
 }
 
 function splitNativeChatModel(raw) {
@@ -3175,19 +3263,7 @@ function formatEffortLabel(level) {
   return key.charAt(0).toUpperCase() + key.slice(1);
 }
 
-function shortModelDisplay(raw) {
-  const text = String(raw || "").trim();
-  if (!text) return "";
-  const noAt = text.split("@")[0];
-  const parts = noAt.split("/");
-  return parts[parts.length - 1] || noAt;
-}
-
-function compactPillModelLabel(raw, maxChars = 18) {
-  const short = shortModelDisplay(raw);
-  if (!short || short.length <= maxChars) return short;
-  return short.slice(0, maxChars - 1).trimEnd() + "…";
-}
+const compactPillModelLabel = shortModelDisplay;
 
 function splitOmpModelSelector(raw, models = []) {
   const value = String(raw || "").trim();
@@ -3562,6 +3638,10 @@ export function renderChat(
     harnessSettings = null,
     onReviewPlugins = null,
     chatPluginLimit = null,
+    chatNativeTools = false,
+    chatProjectTools = false,
+    chatProjectAccess = false,
+    chatKeywords = false,
     chatPluginOptIn = false,
     onChoosePlugins = null,
     onChangeChatMode = null,
@@ -3659,7 +3739,7 @@ export function renderChat(
     if (bar) view.append(bar);
   }
 
-  const strip = buildAttentionStrip(runsData);
+  const strip = buildAttentionStrip(runsData, activeProjectId);
   if (strip) view.append(strip);
 
   const sessionAllowsBar = buildSessionAllowsBar(sessionAllows, {
@@ -4098,7 +4178,10 @@ export function renderChat(
     : [];
   const ompDefaultPreset = ompPresets.find((p) => p.name.toLowerCase() === "default") || null;
   const chatSummary = chatAccounts?.active_summary?.chat || null;
-  const readyNativeLane = findReadyLane(lanesData);
+  const nativeLanes = nativeChoices(chatAccounts, lanesData);
+  const parsedNat = splitNativeChatModel(chatNativeModel);
+  const readyNativeLane = nativeLanes[0] || null;
+  const activeLane = (parsedNat.laneId && nativeLanes.find(l => l.id === parsedNat.laneId)) || readyNativeLane;
   const ompDefaultModelId = String(
     ompDefaultPreset?.model || chatAccounts?.omp_default_model || (chatSummary?.engine === "omp" ? chatSummary.model : "") || "",
   ).trim();
@@ -4111,7 +4194,7 @@ export function renderChat(
     if (eng.id === "omp") {
       return {
         subtitle: ompDefaultModelId ? shortModelDisplay(ompDefaultModelId) + (ompDefaultThink ? " · " + formatEffortLabel(ompDefaultThink) : "") : "Subscriptions & providers",
-        badge: ompDefaultModelId || eng.ready ? "Subscription" : "",
+        badge: "",
         badgeKind: "ok",
       };
     }
@@ -4222,15 +4305,16 @@ export function renderChat(
           badgeKind: "accent",
           disabled: false,
         };
-      } else if (activeEngine === "harness" && readyNativeLane) {
-        const shortM = shortModelDisplay(readyNativeLane.model || readyNativeLane.label || readyNativeLane.id);
-        const cat = laneCategory(readyNativeLane);
+      } else if (activeEngine === "harness" && activeLane) {
+        const cat = laneCategory(activeLane);
+        const automatic = !parsedNat.laneId && nativeLanes.length > 1;
+        const source = automatic ? "Auto routing" : activeLane.provider_label || cat.badge;
         defaultOpt = {
           value: "",
-          label: "Eva default · " + (readyNativeLane.label || shortM),
-          shortLabel: shortM,
-          subtitle: readyNativeLane.model || "",
-          badge: cat.badge || "Default",
+          label: automatic ? "Use Eva’s fallback order" : source,
+          shortLabel: source,
+          subtitle: activeLane.model || activeLane.label || activeLane.id,
+          badge: automatic ? "Default" : "",
           badgeKind: cat.badgeKind || "accent",
           disabled: false,
         };
@@ -4392,16 +4476,16 @@ export function renderChat(
   const modeSelectControl = onChangeChatMode
     ? customSelect({
         id: "chat-composer-mode",
-        ariaLabel: "Mode for this conversation",
+        ariaLabel: "Mode for this conversation in this tab",
         compact: true,
         dropUp: true,
         disabled: Boolean(streaming || creatingThread),
         value: chatMode || "chat",
         options: [
-          { value: "chat", label: "Chat", subtitle: "Questions and answers" },
+          { value: "chat", label: "Chat", subtitle: chatProjectAccess ? "Read files and answer questions" : "Questions and answers" },
           { value: "plan", label: "Plan", subtitle: "Review before making changes" },
-          { value: "build", label: "Build", subtitle: "Edits and tools" },
-          { value: "freeform", label: "Autonomous", subtitle: "Work through a task independently" },
+          { value: "build", label: "Build", subtitle: chatProjectAccess ? "Edit the project with your approval" : "Edits and tools" },
+          { value: "freeform", label: "Autonomous", subtitle: chatProjectAccess ? "Work through the task. Approval rules still apply." : "Work through a task independently" },
         ],
         onChange: (nextMode) => onChangeChatMode(nextMode),
       })
@@ -4418,11 +4502,16 @@ export function renderChat(
     picker.hint = el("span", { class: "hint model-connection-hint" }, "OMP sign-in and billing · ",
       el("a", { class: "link", text: "Set up OMP", href: "#/models?tab=agents" }));
   }
-  const review = "Review plugin access for " + agentName + " in " + selectedAgent.label;
+  const review = (chatNativeTools ? "Choose plugins, MCP servers and skills for " : "Review plugin access for ") +
+    agentName + " in " + selectedAgent.label;
+  const toolCount = chatPluginLimit?.accounts
+    ? chatPluginLimit.accounts.length + chatPluginLimit.servers.length + chatPluginLimit.skills.length
+    : chatPluginLimit?.length;
+  const toolLabel = chatNativeTools ? "Tools" : "Plugins";
   const pluginsPill = onChoosePlugins && !chatConnection ? el("button", {
     class: "btn sm quiet chat-plugins-pill" + (chatPluginLimit ? " limited" : ""),
     type: "button", disabled: Boolean(streaming || creatingThread),
-    text: chatPluginLimit?.length ? "Plugins · " + chatPluginLimit.length : chatPluginLimit || chatPluginOptIn ? "Plugins off" : "Plugins",
+    text: toolCount ? toolLabel + " · " + toolCount : chatPluginLimit || chatPluginOptIn ? toolLabel + " off" : toolLabel,
     attrs: { title: review, "aria-label": review, "aria-haspopup": "dialog" },
     on: { click: onChoosePlugins },
   }) : el("a", {
@@ -4517,10 +4606,7 @@ export function renderChat(
           ? "Default · " + shortModelDisplay(ompDefaultModelId) + (ompDefaultThink ? " (" + formatEffortLabel(ompDefaultThink) + ")" : "")
           : "OMP default",
         shortLabel: defaultShort,
-        subtitle: ompDefaultModelId || "OMP default",
-        group: "Default",
-        badge: "Default",
-        badgeKind: "accent",
+        subtitle: ompDefaultModelId,
       },
     ];
     const seenModels = new Set([""]);
@@ -4531,26 +4617,15 @@ export function renderChat(
         value: p.name,
         label: p.name,
         shortLabel: compactPillModelLabel(p.name),
-        subtitle: [p.model, p.thinking_level ? formatEffortLabel(p.thinking_level) : ""].filter(Boolean).join(" · "),
-        group: "Saved Presets",
-        badge: "Preset",
+        subtitle: p.ready === false ? p.detail || p.model :
+          [p.model, p.thinking_level ? formatEffortLabel(p.thinking_level) : ""].filter(Boolean).join(" · "),
+        disabled: p.ready === false,
+        badge: p.ready === false ? "Unavailable" : "",
+        badgeKind: p.ready === false ? "warn" : "",
+        group: "Presets",
       });
     }
-    for (const m of ompModels) {
-      if (seenModels.has(m.selector)) continue;
-      seenModels.add(m.selector);
-      const levels = Array.isArray(m.thinking) ? m.thinking : [];
-      const cat = ompProviderCategory(m.provider);
-      modelOpts.push({
-        value: m.selector,
-        label: m.model,
-        shortLabel: compactPillModelLabel(m.model),
-        subtitle: levels.length ? "Thinking: " + levels.map(formatEffortLabel).join(", ") : formatOmpProviderLabel(m.provider),
-        group: m.group_label || cat.group,
-        badge: m.category_label || cat.badge,
-        badgeKind: cat.badgeKind,
-      });
-    }
+    modelOpts.push(...ompModelOptions(ompModels, compactPillModelLabel, seenModels));
     if (parsed.base && !seenModels.has(parsed.base)) {
       modelOpts.push({
         value: parsed.base,
@@ -4562,6 +4637,7 @@ export function renderChat(
     modelPillControl = customSelect({
       id: "chat-omp-model",
       ariaLabel: "OMP model",
+      filterGroups: true,
       compact: true,
       dropUp: true,
       align: "right",
@@ -4619,37 +4695,6 @@ export function renderChat(
       thinkingPillControl.className += " chat-composer-select chat-effort-pill";
     }
   } else if (activeEngine === "harness" && !chatProfile && !chatConnection && onChangeChatNativeModel) {
-    const catalogLanes = Array.isArray(chatAccounts?.catalog)
-      ? chatAccounts.catalog.filter((c) => c && c.kind === "lane" && c.ready)
-      : [];
-    const rawLanes = (Array.isArray(lanesData?.lanes) ? lanesData.lanes : [])
-      .filter((l) => l && l.enabled !== false && l.reachable === true);
-    const nativeLanes = catalogLanes.length
-      ? catalogLanes.map((c) => ({
-          id: String(c.selector || c.id || "").replace(/^lane:/, ""),
-          label: c.model_label || c.provider_label || c.id,
-          model: c.model || "",
-          provider: c.provider || "",
-          kind: c.category === "cloud" && String(c.provider || "").toLowerCase().includes("vertex") ? "vertex" : c.category,
-          category: c.category || "",
-          category_label: c.category_label || "",
-          thinking_levels: Array.isArray(c.thinking_levels) ? c.thinking_levels : [],
-          default_thinking: c.default_thinking || "",
-        }))
-      : rawLanes.map((l) => ({
-          id: l.id,
-          label: l.label || l.model || l.id,
-          model: l.model || "",
-          provider: l.kind || "",
-          kind: l.kind || "",
-          host: l.host || "",
-          category: "",
-          category_label: "",
-          thinking_levels: String(l.kind || "").toLowerCase() === "vertex" ? VERTEX_THINKING_LEVELS : [],
-          default_thinking: "",
-        }));
-    const parsedNat = splitNativeChatModel(chatNativeModel);
-    const activeLane = (parsedNat.laneId && nativeLanes.find((l) => l.id === parsedNat.laneId)) || nativeLanes[0] || null;
     const canPickNativeModel = nativeLanes.length > 1 || Boolean(parsedNat.laneId);
     const nativeLevels = Array.isArray(activeLane?.thinking_levels) ? activeLane.thinking_levels : [];
     if (activeLane && (canPickNativeModel || nativeLevels.length > 0)) {
@@ -4733,7 +4778,7 @@ export function renderChat(
       }
     }
   }
-  const activeNativeLane = activeEngine === "harness" && !chatProfile && !chatConnection ? readyNativeLane : null;
+  const activeNativeLane = activeEngine === "harness" && !chatProfile && !chatConnection ? activeLane : null;
   const activeModelBadge = !modelPillControl && activeNativeLane
     ? el("a", {
         class: "chat-model-badge",
@@ -4746,6 +4791,47 @@ export function renderChat(
   const modelRail = modelPillControl || thinkingPillControl
     ? el("div", { class: "chat-model-rail", id: "chat-model-rail" }, modelPillControl, thinkingPillControl)
     : null;
+
+  // Keywords stay visible in the draft and travel with it. Clicking a shortcut
+  // edits the draft only, never sends a message or changes the account.
+  const nativeOptions = chatKeywords && !chatConnection && !retryReview && !streaming && !creatingThread && !movingProject;
+  const showWorkers = nativeOptions && ["orchestrator", "worktree_write"].includes(activeDot.capability);
+  function promptShortcut(keyword, label, title) {
+    const pattern = keyword === "orchestrate" ? /^(orchestrate|swarm)(?:\s+|$)/ : /^ultrathink(?:\s+|$)/;
+    const prefix = () => input.value.match(/^(?:(?:orchestrate|swarm|ultrathink)(?:\s+|$))*/)?.[0] || "";
+    const selected = () => prefix().split(/\s+/).some(word => pattern.test(word));
+    const sync = () => button.setAttribute("aria-pressed", String(selected()));
+    const button = el("button", {
+      type: "button", class: "btn sm quiet chat-keyword", text: label,
+      attrs: { title, "data-chat-keyword": keyword, "aria-description": title },
+      on: { click: () => {
+        const original = prefix();
+        const next = selected()
+          ? original.split(/(\s+)/).filter((word, i, parts) => !pattern.test(word) && !(i && pattern.test(parts[i - 1]))).join("")
+          : keyword + " " + original;
+        input.setRangeText(next, 0, original.length, "preserve");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.focus({ preventScroll: true });
+        if (input.selectionEnd < next.length) input.setSelectionRange(next.length, next.length);
+      } },
+    });
+    input.addEventListener("input", sync);
+    sync();
+    return button;
+  }
+  const accessLabel = !chatProjectAccess ? "" : chatProjectTools
+    ? "Edits and commands need approval"
+    : selectedProject ? (allProjects.some(p => p.id === selectedProject && p.sandbox_enabled)
+      ? "Read-only here · Open in Work for sandboxed edits"
+      : ["build", "freeform"].includes(chatMode) ? "Project edits unavailable" : "Read-only · Build or Autonomous for edits")
+      : ["build", "freeform"].includes(chatMode) ? "Choose a project to edit files" : "";
+  const nativeBar = nativeOptions || accessLabel ? el("div", { class: "chat-native-bar" },
+    accessLabel ? el("span", { class: "chat-project-access", text: accessLabel, attrs: { role: "status" } }) : null,
+    showWorkers ? promptShortcut("orchestrate", "Workers",
+      "Add orchestrate to request up to four read-only workers on this model. Uses additional model calls. You can also type swarm.") : null,
+    nativeOptions ? promptShortcut("ultrathink", "Think deeply",
+      "Add ultrathink to check assumptions and edge cases. Keeps any explicit thinking level.") : null,
+  ) : null;
 
   const footer = el(
     "div",
@@ -4760,13 +4846,13 @@ export function renderChat(
       pluginsPill,
       chatConnection || chatProfile || !selectedAgent.available ? null : signInNote,
     ),
-    modelRail,
-    el(
-      "div",
-      { class: "chat-composer-actions" },
-      activeModelBadge,
-      chatConnection ? null : openWorkLink,
-      actionBtn,
+    el("div", { class: "chat-composer-end" },
+      modelRail,
+      el("div", { class: "chat-composer-actions" },
+        activeModelBadge,
+        chatConnection ? null : openWorkLink,
+        actionBtn,
+      ),
     ),
   );
 
@@ -4792,11 +4878,20 @@ export function renderChat(
       }),
       el("button", { class: "btn sm quiet", type: "button", text: "Cancel retry", on: { click: onCancelRetry } }),
     ) : null,
+    streaming || msgList.length ? el("button", {
+      type: "button", id: "chat-jump-latest", class: "btn sm chat-jump-latest", hidden: true,
+      attrs: { "aria-label": "Jump to latest reply" }, text: "Latest ↓",
+      on: { click: () => {
+        const host = document.getElementById("view-host");
+        if (host) host.scrollTop = host.scrollHeight;
+      } },
+    }) : null,
     desktopChatPanel(input, templateScope, {
       agent: activeEngine, project: selectedProject, unavailable: !!(retryReview || creatingThread || movingProject || streaming),
     }),
     retryReview || creatingThread || movingProject || streaming ? input : withTemplates(input, "Chat", templateScope),
     el("div", { id: "chat-secret-paste-bar", class: "secret-paste-bar", hidden: true }),
+    nativeBar,
     footer,
     movingProject ? el("span", { id: "chat-move-progress", class: "hint", attrs: { role: "status" }, text: movingProject }) : null,
     chatSendIssue ? el("div", { class: "chat-send-issue", attrs: { role: "alert" }, text: chatSendIssue }) : null,
@@ -4837,7 +4932,7 @@ export function renderChat(
     const switcher = sidebar.querySelector("details.chat-agent-box");
     if (switcher) switcher.open = true;
   }
-  layout.append(sidebar, view);
+  layout.append(sidebar, chatDivider(layout), view);
   root.append(layout);
   const chatSecretBar = form.querySelector ? form.querySelector("#chat-secret-paste-bar") : null;
   attachPastedSecretGuard({

@@ -9,19 +9,22 @@ use crate::config::PluginSelection;
 use crate::model_connections::Bridge;
 use crate::policy::CapabilityLevel;
 use eva_plugins::{AccountRecord, Harness, PluginStore, RowStatus, UnavailableVault};
-use serde::Deserialize;
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod host;
+mod preset;
 pub(crate) use host::Host;
+pub(super) use preset::{limit_preset_tools, Pinned};
 
 const PROJECT: &str = "Select a saved, available project without a sandbox to use OMP Work tools.";
 const SHARING: &str = "In Plugins, enable the account for this project and OMP, then share individual tools with OMP Chat.";
 const RESTRICTED: &str = "This agent or Plan mode does not allow plugin tools.";
-const LAUNCH: &str = "Select OMP, a shared model account and a saved project. Use a new default session with Advisor and worktree off.";
+const LAUNCH: &str = "Choose OMP, a saved project and a shared account or a verified preset model. Turn off Advisor and the separate worktree.";
 pub(crate) const CHANGED: &str =
     "Access to the selected OMP tools changed. Review Plugins and start a new Work session.";
 const UNAVAILABLE: &str = "A selected plugin tool is unavailable or not permitted. Check the account and its read-only tools in Plugins.";
@@ -32,11 +35,28 @@ const MAX_ACCOUNTS: usize = 4;
 const MAX_TOOLS: usize = 24;
 type Result<T> = std::result::Result<T, &'static str>;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Choice {
     account_id: String,
     tools: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FolderChoice {
+    project_id: String,
+    choices: Vec<Choice>,
+    expected: String,
+}
+
+// A convenience for filling the launcher, never an authorization. The model
+// and its permissions are reviewed anew when the selected tools are launched.
+fn saved(conn: &rusqlite::Connection, project: &str) -> Result<Option<(String, Vec<Choice>)>> {
+    let value = conn.query_row("SELECT value FROM settings WHERE key=?1",
+        [format!("work.tools.{project}")], |row| row.get::<_, String>(0))
+        .optional().map_err(|_| UNAVAILABLE)?;
+    value.map(|s| serde_json::from_str(&s).map_err(|_| UNAVAILABLE)).transpose()
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -133,12 +153,46 @@ impl WorkSessionManager {
             .ok()
             .flatten()
             .ok_or(PROJECT)
-            .and_then(|p| available(&self.db, &self.cfg, &p))
-            .map(|a| a.iter().filter_map(Account::view).collect::<Vec<_>>());
-        match accounts {
-            Ok(items) if !items.is_empty() => json!({"accounts":items}),
-            other => json!({"accounts":[], "reason":other.err().unwrap_or(SHARING)}),
+            .and_then(|p| available(&self.db, &self.cfg, &p));
+        let rows = match accounts {
+            Ok(rows) => rows,
+            Err(reason) => return json!({"accounts":[], "reason":reason}),
+        };
+        let items: Vec<_> = rows.iter().filter_map(Account::view).collect();
+        let mut view = json!({"accounts": items});
+        if items.is_empty() { view["reason"] = json!(SHARING); }
+        if let Some((rev, choices)) = self.db.open_conn().ok().and_then(|c| saved(&c, id).ok().flatten()) {
+            view["revision"] = json!(rev);
+            if Selection::check(&rows, &choices).is_ok() {
+                view["saved"] = json!(choices);
+            }
         }
+        view
+    }
+
+    pub(crate) fn save_omp_choices(&self, actor: &str, body: FolderChoice) -> Result<Value> {
+        let id = &body.project_id;
+        let project = projects::get_project(&self.db, id).ok().flatten().ok_or(PROJECT)?;
+        if !body.choices.is_empty() {
+            Selection::check(&available(&self.db, &self.cfg, &project)?, &body.choices)?;
+        }
+        let mut conn = self.db.open_conn().map_err(|_| UNAVAILABLE)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| UNAVAILABLE)?;
+        let old = saved(&tx, id)?.map(|(rev, _)| rev).unwrap_or_default();
+        if old != body.expected { return Err("The saved tool list changed. Refresh and try again."); }
+        let key = format!("work.tools.{id}");
+        let mut revision = String::new();
+        if body.choices.is_empty() {
+            tx.execute("DELETE FROM settings WHERE key=?1", [&key]).map_err(|_| UNAVAILABLE)?;
+        } else {
+            revision = uuid::Uuid::new_v4().simple().to_string();
+            let value = json!([revision, body.choices]).to_string();
+            tx.execute("INSERT OR REPLACE INTO settings(key,value,updated_at,updated_by) VALUES(?1,?2,?3,?4)",
+                rusqlite::params![key, value, crate::db::now_iso(), actor]).map_err(|_| UNAVAILABLE)?;
+        }
+        tx.commit().map_err(|_| UNAVAILABLE)?;
+        Ok(json!({"revision":revision}))
     }
 }
 
@@ -169,15 +223,19 @@ impl Selection {
         worktree: bool,
     ) -> Result<Option<Self>> {
         if req.omp_plugins.is_empty() {
-            return Ok(None);
+            return if req.omp_tool_model.is_none() { Ok(None) } else { Err(LAUNCH) };
         }
         let project = project.ok_or(PROJECT)?;
+        let valid_model = if model.is_empty() {
+            req.omp_tool_model.as_deref().is_some_and(crate::local::omp_work::valid_model_selector)
+                && !req.prompt.as_deref().is_some_and(|s| s.trim_start().starts_with('/'))
+        } else {
+            req.omp_tool_model.is_none() && !agent_profiles::is_vendor(model) && matches!(preset, "" | "default")
+        };
         if req.project_id.as_deref() != Some(&project.id)
             || req.harness.as_deref() != Some("omp")
-            || model.is_empty()
+            || !valid_model
             || req.model_connection.as_deref() != Some(model)
-            || agent_profiles::is_vendor(model)
-            || !matches!(preset, "" | "default")
             || advisor
             || worktree
             || req.resume_session_id.is_some()
@@ -185,11 +243,36 @@ impl Selection {
             return Err(LAUNCH);
         }
         let rows = available(&manager.db, &manager.cfg, project)?;
+        let (accounts, names) = Self::check(&rows, &req.omp_plugins)?;
+        let cli = std::env::current_exe()
+            .map_err(|_| CLI)?
+            .with_file_name(format!("eva{}", std::env::consts::EXE_SUFFIX));
+        #[cfg(test)]
+        let cli = manager
+            .bin_overrides
+            .lock()
+            .unwrap()
+            .get("eva")
+            .cloned()
+            .unwrap_or(cli);
+        Ok(Some(Self {
+            db: manager.db.clone(),
+            cfg: manager.cfg.clone(),
+            level: manager.current_work_level(),
+            project_id: project.id.clone(),
+            folder: std::fs::canonicalize(&project.folder).map_err(|_| PROJECT)?,
+            accounts,
+            names,
+            cli,
+        }))
+    }
+
+    fn check(rows: &[Account], choices: &[Choice]) -> Result<(Vec<Selected>, Vec<String>)> {
         let mut accounts = Vec::new();
         let mut names = Vec::new();
         let mut ids = HashSet::new();
         let mut distinct = HashSet::new();
-        for (index, choice) in req.omp_plugins.iter().enumerate() {
+        for (index, choice) in choices.iter().enumerate() {
             if index >= MAX_ACCOUNTS
                 || choice.tools.is_empty()
                 || !ids.insert(&choice.account_id)
@@ -217,27 +300,7 @@ impl Selection {
                 tools: choice.tools.clone(),
             });
         }
-        let cli = std::env::current_exe()
-            .map_err(|_| CLI)?
-            .with_file_name(format!("eva{}", std::env::consts::EXE_SUFFIX));
-        #[cfg(test)]
-        let cli = manager
-            .bin_overrides
-            .lock()
-            .unwrap()
-            .get("eva")
-            .cloned()
-            .unwrap_or(cli);
-        Ok(Some(Self {
-            db: manager.db.clone(),
-            cfg: manager.cfg.clone(),
-            level: manager.current_work_level(),
-            project_id: project.id.clone(),
-            folder: std::fs::canonicalize(&project.folder).map_err(|_| PROJECT)?,
-            accounts,
-            names,
-            cli,
-        }))
+        Ok((accounts, names))
     }
 
     fn current(&self) -> bool {
@@ -255,10 +318,10 @@ pub(super) async fn install(
     selected: Option<Selection>,
     client: &OmpRpcClient,
     live: &LiveWorkSession,
-    bridge: &Bridge,
+    bridge: Option<&Bridge>,
 ) -> Result<()> {
     let Some(selection) = selected else {
-        return bridge.pin_omp_work(None);
+        return bridge.ok_or(LAUNCH)?.pin_omp_work(None);
     };
     if client.protocol_version() != 2 || !live.is_live() {
         return Err(UNSUPPORTED);
@@ -270,7 +333,11 @@ pub(super) async fn install(
         .iter()
         .map(|a| a.account.record.label.clone())
         .collect();
-    bridge.check_plugin_revision().await?;
+    if let Some(bridge) = bridge {
+        bridge.check_plugin_revision().await?;
+    } else {
+        preset::verify(live, client).await?;
+    }
     let host = tokio::task::spawn_blocking(move || Host::connect(selection))
         .await
         .map_err(|_| UNAVAILABLE)??;
@@ -281,8 +348,14 @@ pub(super) async fn install(
         .set_host_tools(&host.tools)
         .await
         .map_err(|_| UNSUPPORTED)?;
-    bridge.pin_omp_work(Some(host.clone()))?;
-    bridge.check_plugin_revision().await?;
+    if let Some(bridge) = bridge {
+        bridge.pin_omp_work(Some(host.clone()))?;
+        bridge.check_plugin_revision().await?;
+    } else {
+        preset::verify(live, client).await?;
+        if !live.is_live() || !host.current() { return Err(CHANGED); }
+        live.preset_tools.set(Pinned::new(host.clone())).map_err(|_| CHANGED)?;
+    }
     live.append_event("status", json!({
         "state":"omp_plugins", "tools":host.names(), "labels":labels,
         "text":format!("{} selected plugin tools enabled for this session only.",host.tools.len())

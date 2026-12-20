@@ -493,6 +493,50 @@ fn test_draft_files_follow_the_draft_setting() {
 }
 
 #[test]
+fn removing_a_download_preserves_shared_weights_and_unrelated_files() {
+    let tmp = TempDir::new("remove-variant");
+    let mut catalog = eva_catalog::load_catalog(None, EngineArgsPolicy::AcceptAll).unwrap();
+    let mut base = catalog.entries[0].clone();
+    base.id = "base".into();
+    base.files.truncate(1);
+    base.files[0].name = "weights.gguf".into();
+    base.files[0].bytes = 3;
+    let mut tuned = base.clone();
+    tuned.id = "adapted".into();
+    tuned.settings.lora = true;
+    let mut adapter = base.files[0].clone();
+    adapter.name = "extras/adapter.gguf".into();
+    adapter.role = eva_catalog::FileRole::Lora;
+    tuned.files.push(adapter);
+    catalog.entries = vec![base.clone(), tuned.clone()];
+    let dir = eva_catalog::destination(&base, tmp.path()).unwrap();
+    fs::create_dir_all(dir.join("extras")).unwrap();
+    let adapter = dir.join("extras/adapter.gguf");
+    let weights = dir.join("weights.gguf");
+    fs::write(&weights, "abc").unwrap();
+    fs::write(&adapter, "def").unwrap();
+    fs::write(dir.join("notes"), "keep").unwrap();
+    let args = eva_catalog::llama_args(&tuned, tmp.path()).unwrap();
+    assert!(args.windows(2).any(|a| a[0] == "--lora" && Path::new(&a[1]) == adapter));
+    let remove = |model: &eva_catalog::CatalogEntry, running: Option<&str>| {
+        eva_catalog::remove_download(&catalog, model, tmp.path(), running)
+    };
+    assert!(remove(&base, None).is_err());
+    assert!(remove(&tuned, Some("base")).is_err());
+    assert!(adapter.exists());
+    remove(&tuned, None).unwrap();
+    assert!(!adapter.exists());
+    assert!(weights.exists());
+    fs::write(&weights, "changed size").unwrap();
+    assert!(remove(&base, None).is_err());
+    assert!(weights.exists());
+    fs::write(&weights, "abc").unwrap();
+    remove(&base, None).unwrap();
+    assert!(!weights.exists());
+    assert_eq!(fs::read_to_string(dir.join("notes")).unwrap(), "keep");
+}
+
+#[test]
 fn test_parse_catalog_rejects_bad_values() {
     let tmp = TempDir::new("reject-bad");
     let root = evidence_root(tmp.path());

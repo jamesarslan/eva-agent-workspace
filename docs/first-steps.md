@@ -80,7 +80,7 @@ To see where the token file is stored, run `eva setup token`.
 3. **Browse plugins** is optional. Connect only the services you want, then choose the accounts and tools to share. For a first check, see [Plugins](plugins.md).
 4. Choose **Chat** for a conversation or **Work** for a longer coding session. Open a saved project or choose a folder. You can create one inside the picker. Choose **Chat without a folder** to start a general conversation.
 
-For offline models, check **Models → Local Models & Engines**. From the terminal you can also use `eva serve` or preview a pack with `eva packs plan <id>`. See the [settings guide](guide.md) before changing any defaults.
+For offline models, open [Models → Local models](local-models.md). From the terminal you can also use `eva serve` or preview a pack with `eva packs plan <id>`. See the [settings guide](guide.md) before changing any defaults.
 
 ![First steps guide on desktop](images/first-steps.png)
 

@@ -828,13 +828,19 @@ Start and control persistent daemon-owned interactive Work Sessions from your te
 
 ```sh
 eva preset list                                     # list OMP presets, FreeHand connections, and OS sandbox status
+eva preset add daily openrouter/vendor/model --thinking high
+eva preset export setup.json                         # create a new file
+eva preset import setup.json                         # preview without writing
+eva preset import setup.json --apply                 # add reviewed choices
 eva work                                            # show the Work hub (Needs you, projects, active sessions)
 eva work connections [--json]                       # list saved accounts and host support
 eva work start [PROJECT] [--harness omp|freehand|claude|codex|eva] \
-  [--connection <ID|default>] [--preset <NAME>] [--trust strict|ask|experienced_engineer] \
-  [--advisor] [--worktree] [--attach] [PROMPT...]
+  [--connection <ID|default>] [--preset <NAME|provider/model>] [--trust strict|ask|experienced_engineer|turbo] \
+  [--once] [--saved-tools] [--advisor] [--worktree] [--attach] [PROMPT...]
 eva session ls
 eva session show <SESSION_ID>
+eva session model <SESSION_ID> [--find <TEXT>]      # search the running OMP session's models
+eva session model <SESSION_ID> <PROVIDER/MODEL>     # change its main model without sending a message
 eva session attach <SESSION_ID>                     # stream live SSE events and type send/queue/steer/answer/allow/deny
 eva session send <SESSION_ID> <TEXT>
 eva session queue <SESSION_ID> <TEXT>
@@ -846,6 +852,24 @@ eva session allow <SESSION_ID> <REQUEST_ID> [--session]
 eva session deny <SESSION_ID> <REQUEST_ID>
 eva session end <SESSION_ID>
 ```
+
+In **Models**, search by preset, provider or model ID. Pick **Use in Chat** for a
+draft or set a default for new OMP projects. **Transfer setup** uses the same
+file as the CLI. Imports preserve existing presets. API model choices need a
+matching provider and account name. Reconnect sign-ins and tools on the new
+computer. Keys, permissions and installed software stay on the original machine.
+
+Use `eva work start PROJECT --connection default --preset NAME --saved-tools` for
+the project's [OMP plugin list](work.md#choose-plugin-tools-for-omp-work).
+Use `--connection ID` instead of `--connection default --preset NAME` for a shared
+API or local model account. Eva rechecks access and pins the model for this session.
+
+Add `--once` to try a different preset, account or access level without changing
+the project's Quick start settings. The session keeps its history.
+
+`eva work start PROJECT --yolo` is shorthand for `--trust turbo`. This requires Turbo
+on the computer and saves Turbo for the project unless you add `--once`. Agent
+permission checks still apply.
 
 Use `eva work connections` to list [agent sign-ins](#eva-accounts) and OpenRouter Free accounts.
 Agent sign-ins use the `vp_` prefix. For OpenRouter Free, copy the exact ID including
@@ -1031,5 +1055,5 @@ eva version
 Example output:
 
 ```text
-eva 0.22.1
+eva 0.23.0
 ```

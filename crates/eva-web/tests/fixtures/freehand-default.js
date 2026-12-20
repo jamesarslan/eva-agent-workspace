@@ -88,6 +88,7 @@ profile = {harness:"freehand", preset:host.name, model_connection:""};
 location.hash = "#/work";
 (await ready('[data-work-start="p_notes"]')).click();
 const preset = await ready("#work-launch-preset");
+await ready('[data-launcher-submit][aria-busy="false"]');
 expect(preset.value === host.name && preset.selectedOptions[0].disabled &&
   query("[data-launcher-submit]").disabled && !query("#work-launch-connection").value,
   "old FreeHand preset silently replaced");

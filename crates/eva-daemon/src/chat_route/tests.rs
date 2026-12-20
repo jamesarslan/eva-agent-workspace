@@ -46,9 +46,35 @@ fn host(confirm_history: bool) -> Route {
         selected: None,
         api: None,
         messenger: false, implicit: false, plugins: None,
-        expected_project_id: None,
+        expected_project_id: None, project_tools: false,
         confirm_history,
     }
+}
+
+#[test]
+fn editable_project_turn_is_pinned_before_saving_and_locks_moves_until_finished() {
+    let f = Fixture::new();
+    let dir = f.root.join("workspace");
+    std::fs::create_dir_all(&dir).unwrap();
+    let crate::projects::AddOutcome::Added(p) = crate::projects::add_project(&f.db, &dir, Some("Demo")).unwrap()
+        else { panic!("no project") };
+    let thread = f.db.create_thread_in_project("eva", "Project task", Some(&p.id)).unwrap();
+    let mut route = host(false);
+    route.project_tools = true;
+    route.expected_project_id = Some("old".into());
+    let claim = |r: &Route| f.db.claim_turn("eva", &thread.id, "t", "Build", Some(0), ChatEngine::Harness, Some(r));
+    assert_eq!(claim(&route).err().as_deref(), Some(CHAT_CHANGED));
+    route.expected_project_id = Some(p.id.clone());
+    crate::projects::update_project_with_sandbox(&f.db, &p.id, None, None, Some(true)).unwrap();
+    assert_eq!(claim(&route).err().as_deref(), Some(CHAT_CHANGED));
+    crate::projects::update_project_with_sandbox(&f.db, &p.id, None, Some(false), Some(false)).unwrap();
+    assert_eq!(claim(&route).err().as_deref(), Some(CHAT_CHANGED));
+    crate::projects::update_project_with_sandbox(&f.db, &p.id, None, Some(true), None).unwrap();
+    assert!(f.db.list_messages_for_thread("eva", &thread.id, 10).unwrap().is_empty());
+    let saved = claim(&route).unwrap();
+    assert!(crate::projects::set_thread_project(&f.db, &thread.id, None).is_err());
+    saved.finish_question("done").unwrap();
+    crate::projects::set_thread_project(&f.db, &thread.id, None).unwrap();
 }
 
 #[test]
@@ -360,7 +386,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
         let select = |id: &'static str| {
             let result = agent_profiles::acquire(&cfg, db, id, "pi", Some(bin.clone()));
             async move {
-                Route { expected_project_id: None, api: None, messenger: false, implicit: false, plugins: None, selected: Some(result.await.unwrap()), confirm_history: false }
+                Route { expected_project_id: None, project_tools: false, api: None, messenger: false, implicit: false, plugins: None, selected: Some(result.await.unwrap()), confirm_history: false }
             }
         };
         let initial = select(first).await;
@@ -415,7 +441,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
                 };
                 let selected = agent_profiles::acquire(&cfg, db, id, "pi", Some(helper(&f,"pi",&cli))).await.unwrap();
                 let route = Route {
-                    expected_project_id: None, api: None, messenger: false, implicit: false,
+                    expected_project_id: None, project_tools: false, api: None, messenger: false, implicit: false,
                     plugins: None, selected: Some(selected), confirm_history: false,
                 };
                 let result = turn(&f, ChatEngine::Pi, route, "Test prompt").await;
@@ -439,7 +465,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
             &EvaConfig::default(), db, profile, "omp", Some(helper(&f, "omp", OMP)),
         ).await.unwrap();
         let route = Route {
-            expected_project_id: None,
+            expected_project_id: None, project_tools: false,
             api: None, messenger: false, implicit: false, plugins: None, selected: Some(selected), confirm_history: false,
         };
         let conn = db.open_conn().unwrap();
@@ -505,7 +531,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
         let omp = helper(&f, "omp", OMP);
         let codex = helper(&f, "codex", CODEX);
         let initial = Route {
-            expected_project_id: None,
+            expected_project_id: None, project_tools: false,
             api: None,
             messenger: false, implicit: false, plugins: None,
             selected: Some(
@@ -516,7 +542,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
             confirm_history: false,
         };
         let mut next = Route {
-            expected_project_id: None,
+            expected_project_id: None, project_tools: false,
             api: None,
             messenger: false, implicit: false, plugins: None,
             selected: Some(
@@ -653,6 +679,38 @@ fn chat_plugin_scope_rejects_wildcards_duplicates_and_unknown_keys() {
     assert!(choice(json!("restore_defaults")));
     assert!(choice(json!({"accounts":[]})));
     assert!(choice(json!({"accounts":[id]})));
+}
+
+#[test]
+fn native_scope_round_trips_and_never_treats_an_account_id_as_a_server() {
+    let f = Fixture::new();
+    let mut route = host(false);
+    let scope = |servers: &[&str]| serde_json::from_value::<ChatPlugins>(json!({"native":{
+        "accounts":["a000000000000001"], "servers":servers, "skills":["review"]
+    }})).unwrap();
+    assert!(!scope(&["*"]).valid());
+    assert!(!scope(&["docs","docs"]).valid());
+    assert!(!scope(&["../docs"]).valid());
+    assert!(scope(&["docs"]).valid());
+    route.plugins = Some(scope(&["docs"]));
+    let first = f.claim(ChatEngine::Harness, Some(&route), 0).unwrap();
+    let filter = first.native_scope().unwrap();
+    assert!(filter.allows("a000000000000001"));
+    assert!(!filter.allows("custom:a000000000000001"));
+    assert!(filter.allows("custom:docs"));
+    assert!(!filter.allows("custom:other"));
+    first.finish_question("done").unwrap();
+    let prev = f.latest();
+    let reloaded = EvaDb::open(f.root.join("eva.db")).unwrap();
+    let row = reloaded.list_messages("eva", 1).unwrap().pop().unwrap();
+    assert_eq!(row.route_native.unwrap().skills, ["review"]);
+    assert_eq!(row.route_plugins.unwrap(), ["a000000000000001"]);
+    assert!(f.claim(ChatEngine::Harness, None, prev).is_err());
+    assert!(f.claim(ChatEngine::Omp, Some(&route), prev).is_err());
+    route.plugins = Some(scope(&[]));
+    let second = f.claim(ChatEngine::Harness, Some(&route), prev).unwrap();
+    assert_eq!(second.native_epoch(), Some(prev));
+    assert!(!second.native_scope().unwrap().allows("custom:docs"));
 }
 
 #[test]

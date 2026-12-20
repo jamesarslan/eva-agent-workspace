@@ -40,6 +40,31 @@ fn check_viewports(script: &str, task: &str) {
 }
 
 #[test]
+fn native_chat_shows_access_preserves_shortcuts_and_reviews_the_chosen_omp_model() {
+    check_viewports(include_str!("fixtures/chat-native-work.js"), "Native modes and Work review");
+}
+
+#[test]
+fn work_launcher_keeps_a_draft_while_loading_and_sends_a_session_only_override() {
+    check_viewports(include_str!("fixtures/work-session-primary.js"), "Work session override");
+}
+
+#[test]
+fn local_models_connect_download_start_and_stop_in_place() {
+    check_viewports(include_str!("fixtures/local-models.js"), "local models");
+}
+
+#[test]
+fn model_search_does_not_wait_for_slow_route_checks_or_lose_the_selection() {
+    check_viewports(include_str!("fixtures/model-library-slow.js"), "Progressive model search");
+}
+
+#[test]
+fn library_hands_off_exact_models_and_reviews_portable_presets() {
+    check_viewports(include_str!("fixtures/model-library.js"), "model library");
+}
+
+#[test]
 fn agent_setup_is_host_specific_and_rechecks_without_running_an_installer() {
     check_viewports(include_str!("fixtures/agent-setup.js"), "optional agent guides");
 }
@@ -110,6 +135,11 @@ fn hands_free_omp_work_is_one_launch_with_a_visible_stop_and_no_machine_change()
         include_str!("fixtures/work-once.js"),
         "hands-free Work",
     );
+}
+
+#[test]
+fn native_skills_servers_and_work_folder_tool_lists_are_explicit() {
+    check_viewports(include_str!("fixtures/tool-selection.js"), "chat and folder tools");
 }
 
 #[test]
@@ -268,6 +298,11 @@ fn first_plugin_connections_require_review_and_preserve_unselected_accounts() {
 #[test]
 fn chat_composer_keeps_every_menu_visible_and_the_draft_intact() {
     check_viewports(include_str!("fixtures/chat-compact.js"), "chat menus");
+}
+
+#[test]
+fn chat_batches_streamed_text_and_preserves_the_reading_position() {
+    check_viewports(include_str!("fixtures/chat-stream-burst.js"), "streamed reply and jump to latest");
 }
 
 #[test]

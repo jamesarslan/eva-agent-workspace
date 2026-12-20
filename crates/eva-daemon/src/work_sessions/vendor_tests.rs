@@ -111,6 +111,142 @@ async fn released(m: &WorkSessionManager) {
 }
 
 #[tokio::test]
+async fn unavailable_presets_and_provider_substitution_never_receive_a_prompt() {
+    let scratch = Scratch::new();
+    let (m, cwd, mut req) = scratch.setup("omp");
+    req.model_connection = Some(String::new());
+    for preset in ["missing", "unknown", "other/basic"] {
+        req.preset = Some(preset.to_owned());
+        assert!(matches!(m.create_session("owner", req.clone()).await,
+            Err(WorkSessionError::Conflict { code: "preset_unavailable", .. })));
+    }
+    assert!(m.list_sessions(10).unwrap().is_empty());
+    req.preset = Some("review".into());
+    fs::write(cwd.join("changed-provider"), b"").unwrap();
+    assert!(matches!(m.create_session("owner", req.clone()).await,
+        Err(WorkSessionError::Conflict { code: "driver_start_failed", .. })));
+    assert!(!cwd.join("seen").exists());
+    fs::remove_file(cwd.join("changed-provider")).unwrap();
+    req.prompt = None;
+    let row = m.create_session("owner", req).await.unwrap();
+    fs::write(cwd.join("changed-provider"), b"").unwrap();
+    assert!(matches!(m.send_input("owner", &row.id, "send", "Draft", None).await,
+        Err(WorkSessionError::Conflict { code: "model_unavailable", .. })));
+    assert!(!cwd.join("seen").exists());
+}
+
+#[tokio::test]
+async fn omp_primary_keeps_preset_roles_and_checks_model_and_effort_before_the_first_prompt() {
+    let scratch = Scratch::new();
+    let (m, cwd, mut req) = scratch.setup("omp");
+    req.preset = Some("review".into());
+    let target = "openrouter/demo/new:free";
+    let primary = |selector: &str, effort: &str| Some(live_model::Primary {
+        selector: selector.into(), effort: effort.into(),
+    });
+    req.omp_primary = primary(target, "low");
+    assert!(m.create_session("owner", req.clone()).await.is_err(), "pinned connection");
+    req.model_connection = Some(String::new());
+    for (model, effort) in [("other/demo/new:free", "high"), (target, "max"), ("", "low")] {
+        req.omp_primary = primary(model, effort);
+        assert!(m.create_session("owner", req.clone()).await.is_err());
+    }
+    assert!(m.list_sessions(10).unwrap().is_empty());
+    req.omp_primary = primary(target, "low");
+    fs::write(cwd.join("changed-effort"), b"").unwrap();
+    assert!(m.create_session("owner", req.clone()).await.is_err());
+    assert!(!cwd.join("seen").exists());
+    fs::remove_file(cwd.join("changed-effort")).unwrap();
+    let first = m.create_session("owner", req).await.unwrap();
+    replies(&m, &first.id, 1).await;
+    assert_eq!(first.preset, "review");
+    assert_eq!(first.model_override, target);
+    assert_eq!(first.model_effort, "low");
+    m.simulate_daemon_stop().await;
+    recover_interrupted(&m.db).unwrap();
+    let restored = m.resume_session("owner", &first.id).await.unwrap();
+    assert_eq!(restored.model_override, target);
+    assert_eq!(restored.model_effort, "low");
+    m.end_session("owner", &first.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn live_effort_requires_an_exact_idle_selection_and_survives_resume() {
+    let scratch = Scratch::new();
+    let (m, cwd, mut req) = scratch.setup("omp");
+    req.model_connection = Some(String::new());
+    req.preset = Some("review".into());
+    let first = m.create_session("owner", req).await.unwrap();
+    let id = &first.id;
+    replies(&m, id, 1).await;
+    let original = "openai-codex/basic";
+    let target = "openrouter/demo/new:free";
+    let menu = m.session_primary("owner", id, None, None).await.unwrap();
+    assert_eq!(menu["effort"], "high");
+    let change = Some((original, target));
+    for pair in [("low", "low"), ("high", "max"), ("high", "unsafe")] {
+        assert!(m.session_primary("owner", id, change, Some(pair)).await.is_err());
+    }
+    assert!(m.get_session(id).unwrap().model_override.is_empty());
+    m.session_model("owner", id, change).await.unwrap();
+    fs::write(cwd.join("refuse"), b"").unwrap();
+    let same = Some((target, target));
+    let low = Some(("high", "low"));
+    assert!(m.session_primary("owner", id, same, low).await.is_err());
+    assert!(m.get_session(id).unwrap().model_effort.is_empty());
+    fs::remove_file(cwd.join("refuse")).unwrap();
+    let result = m.session_primary("owner", id, same, low).await.unwrap();
+    assert_eq!(result, json!({"current":target,"effort":"low"}));
+    assert!(m.session_primary("owner", id, same, low).await.is_err());
+    m.simulate_daemon_stop().await;
+    recover_interrupted(&m.db).unwrap();
+    let resumed = m.resume_session("owner", id).await.unwrap();
+    assert_eq!(resumed.model_effort, "low");
+    assert_eq!(resumed.preset, "review");
+    assert_eq!(resumed.harness_session_id, first.harness_session_id);
+    m.end_session("owner", id).await.unwrap();
+}
+
+#[tokio::test]
+async fn live_omp_model_changes_preserve_conversation_and_preset_roles_on_resume() {
+    let scratch = Scratch::new();
+    let (m, cwd, mut req) = scratch.setup("omp");
+    req.model_connection = Some(String::new());
+    req.preset = Some("review".into());
+    let first = m.create_session("owner", req).await.unwrap();
+    let id = &first.id;
+    replies(&m, id, 1).await;
+    let original = "openai-codex/basic";
+    let target = "openrouter/demo/new:free";
+    let menu = m.session_model("owner", id, None).await.unwrap();
+    assert_eq!(menu, json!({"current":original,"models":[original,target]}));
+    for pair in [(target, target), (original, "unlisted/item")] {
+        assert!(m.session_model("owner", id, Some(pair)).await.is_err());
+    }
+    let change = Some((original, target));
+    fs::write(cwd.join("refuse"), b"").unwrap();
+    assert!(m.session_model("owner", id, change).await.is_err());
+    assert!(m.get_session(id).unwrap().model_override.is_empty());
+    fs::remove_file(cwd.join("refuse")).unwrap();
+    let live = m.get_live(id).unwrap();
+    live.set_status("running", None);
+    assert!(m.session_model("owner", id, change).await.is_err());
+    live.set_status("idle", None);
+    assert_eq!(m.session_model("owner", id, change).await.unwrap()["current"], target);
+    assert!(!json!(m.list_events(id, 0, 100).unwrap()).to_string().contains("omit"));
+    m.send_input("owner", id, "send", "Next", None).await.unwrap();
+    replies(&m, id, 2).await;
+    m.simulate_daemon_stop().await;
+    recover_interrupted(&m.db).unwrap();
+    let resumed = m.resume_session("owner", id).await.unwrap();
+    assert_eq!(resumed.harness_session_id, first.harness_session_id);
+    assert_eq!(resumed.preset, "review");
+    assert_eq!(resumed.model_override, target);
+    assert_eq!(m.session_model("owner", id, None).await.unwrap()["current"], target);
+    m.end_session("owner", id).await.unwrap();
+}
+
+#[tokio::test]
 async fn named_work_binds_every_turn_resumes_same_session_and_releases_leases() {
     let scratch = Scratch::new();
     for agent in ["codex", "claude", "omp", "freehand"] {
@@ -121,6 +257,7 @@ async fn named_work_binds_every_turn_resumes_same_session_and_releases_leases() 
         let first = m.create_session("owner", req).await.unwrap();
         let id = &first.id;
         let retained = m.get_live(id).unwrap();
+        assert!(m.session_model("owner", id, None).await.is_err());
         assert!(retained.bridge.get().is_none());
         assert!(agent_profiles::in_use(&m.db, ID));
         replies(&m, id, 1).await;

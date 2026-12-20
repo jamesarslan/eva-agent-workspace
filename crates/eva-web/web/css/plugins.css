@@ -67,6 +67,13 @@
   gap: var(--space-4);
 }
 .plugin-group .row-title { font-size: var(--text-base); }
+.plugin-group .plugin-row-action {
+  font-size: var(--text-sm);
+  color: var(--link);
+  font-weight: var(--weight-medium);
+}
+.plugin-native-switch { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-3); }
+.plugin-native-switch .hint { flex: 1 1 12rem; }
 #plugin-kits .disclosure-summary { padding-block: var(--space-4); gap: var(--space-3); }
 #plugin-kits .disclosure-row:not([open]) .row-meta {
   display: -webkit-box;
@@ -160,6 +167,12 @@
 }
 #plugin-sharing .sharing-row:has(details[open]) { background: var(--surface-control); }
 #plugin-sharing .sharing-head input { background: var(--surface); }
+#plugin-sharing .sharing-tabs button,
+#plugin-sharing .sharing-controls [data-sharing-first] {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 #plugin-first-setup .plugin-start-grid {
   gap: 0;
   border-block: 1px solid var(--border);

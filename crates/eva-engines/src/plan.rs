@@ -10,7 +10,7 @@ use crate::assets::{
     unsloth_cuda_builds, Asset, AssetCatalog, ENGINES, LLAMA_TAG, LLAMA_TARGET, UNSLOTH_TAG,
     UNSLOTH_TARGET,
 };
-use crate::detect::{detect, resolve_backend, strata_choice, unsloth_build};
+use crate::detect::{detect, resolve_detected, strata_choice, unsloth_build, DetectResult};
 use crate::error::EngineError;
 use crate::host::{Backend, EngineHost, ReleaseChannel, System};
 
@@ -157,7 +157,16 @@ pub fn plan(
     data_dir: &Path,
     backend: Option<&str>,
 ) -> Result<InstallPlan, EngineError> {
-    let found = detect(host);
+    install_for(host, catalog, data_dir, backend, detect(host))
+}
+
+fn install_for(
+    host: &dyn EngineHost,
+    catalog: &AssetCatalog,
+    data_dir: &Path,
+    backend: Option<&str>,
+    found: DetectResult,
+) -> Result<InstallPlan, EngineError> {
     if !found.supported {
         return Ok(InstallPlan {
             system: found.system,
@@ -177,7 +186,7 @@ pub fn plan(
         });
     }
 
-    let (chosen, reason) = resolve_backend(host, backend)?;
+    let (chosen, reason) = resolve_detected(&found, backend)?;
     let (strata, notes) = strata_choice(host, chosen, found.system, None);
     let assets: Vec<AssetStatus> = wanted(catalog, chosen, found.system, strata)
         .into_iter()
@@ -223,7 +232,16 @@ pub fn unsloth_plan(
     data_dir: &Path,
     backend: Option<&str>,
 ) -> Result<UnslothPlan, EngineError> {
-    let found = detect(host);
+    unsloth_for(host, catalog, data_dir, backend, detect(host))
+}
+
+fn unsloth_for(
+    host: &dyn EngineHost,
+    catalog: &AssetCatalog,
+    data_dir: &Path,
+    backend: Option<&str>,
+    found: DetectResult,
+) -> Result<UnslothPlan, EngineError> {
     if !found.supported {
         return Ok(UnslothPlan {
             tag: UNSLOTH_TAG.to_string(),
@@ -236,7 +254,7 @@ pub fn unsloth_plan(
         });
     }
 
-    let (chosen, reason) = resolve_backend(host, backend)?;
+    let (chosen, reason) = resolve_detected(&found, backend)?;
     let (assets, used, note) = unsloth_build(host, catalog, chosen, found.system);
     let rows: Vec<AssetStatus> = assets
         .into_iter()
@@ -274,7 +292,15 @@ pub fn engine_support(
     catalog: &AssetCatalog,
     data_dir: &Path,
 ) -> BTreeMap<String, String> {
-    let info = detect(host);
+    support_for(host, catalog, data_dir, &detect(host))
+}
+
+fn support_for(
+    host: &dyn EngineHost,
+    catalog: &AssetCatalog,
+    data_dir: &Path,
+    info: &DetectResult,
+) -> BTreeMap<String, String> {
     let system = host.system();
     let installed = installed_backend(host, catalog, data_dir);
     let cuda = system != System::Macos
@@ -340,14 +366,17 @@ pub fn info(
     data_dir: &Path,
     backend: Option<&str>,
 ) -> Result<EngineInfo, EngineError> {
-    let plan = plan(host, catalog, data_dir, backend)?;
-    let support = engine_support(host, catalog, data_dir);
+    // Hardware is a snapshot for this request. A rescan takes a new snapshot,
+    // while the install, support and alternative builds all see the same GPU.
+    let found = detect(host);
+    let plan = install_for(host, catalog, data_dir, backend, found.clone())?;
+    let support = support_for(host, catalog, data_dir, &found);
     let engines = ENGINES
         .iter()
         .filter(|engine| support.get(**engine).is_some_and(String::is_empty))
         .map(|engine| (*engine).to_string())
         .collect();
-    let unsloth = unsloth_plan(host, catalog, data_dir, backend)?;
+    let unsloth = unsloth_for(host, catalog, data_dir, backend, found)?;
     Ok(EngineInfo {
         plan,
         engines,

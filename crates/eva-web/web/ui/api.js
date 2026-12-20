@@ -716,6 +716,10 @@ export function fetchLocalServers({ fresh = false } = {}) {
   return request(withFresh("/api/local/servers", fresh));
 }
 
+export function checkLocalServer(address) {
+  return request("/api/local/servers/models", { method: "POST", redirect: "error", body: { address } });
+}
+
 export function fetchLocalRecommendation({ fresh = false } = {}) {
   return request(withFresh("/api/local/recommendation", fresh));
 }
@@ -737,6 +741,11 @@ export function checkLocalMachine(name) {
 
 export function fetchLocalPlugins({ fresh = false, signal } = {}) {
   return request(withFresh("/api/local/plugins", fresh), { signal });
+}
+
+export function fetchNativeSources(agent, project, signal) {
+  const query = new URLSearchParams({ agent, project_id: project?.id || "" });
+  return request("/api/local/plugins/native-sources?" + query, { signal });
 }
 
 export function fetchLocalKits({ fresh = false } = {}) {
@@ -1356,8 +1365,9 @@ export async function triggerArtifactDownload(artifactUrl, filename = "download"
 
 // --- Work sessions ---
 
-export function fetchLocalPresets({ signal } = {}) {
-  return request("/api/local/presets", { signal });
+export function fetchLocalPresets({ signal, accessOnly = false } = {}) {
+  const headers = accessOnly ? { "X-Eva-Model-View": "launch-access" } : {};
+  return request("/api/local/presets", { signal, headers });
 }
 
 export function saveOmpWorkPreset(expected, preset) {
@@ -1410,6 +1420,12 @@ export function fetchWorkPlugins(projectId, { signal } = {}) {
   return request("/api/local/work-sessions/omp-plugins?project_id=" + encodeURIComponent(projectId), { signal });
 }
 
+export function saveWorkPlugins(project_id, choices, expected) {
+  return request("/api/local/work-sessions/omp-plugins", {
+    method: "POST", redirect: "error", body: { project_id, choices, expected },
+  });
+}
+
 export function createWorkSession(payload = {}) {
   return request("/api/local/work-sessions", {
     method: "POST",
@@ -1443,6 +1459,16 @@ export function resumeWorkSession(id) {
   return request("/api/local/work-sessions/" + encodeURIComponent(id) + "/resume", {
     method: "POST",
     body: {},
+  });
+}
+
+export function fetchWorkSessionModels(id, details = false) {
+  return request("/api/local/work-sessions/" + encodeURIComponent(id) + "/model" + (details ? "?details=true" : ""));
+}
+
+export function switchWorkSessionModel(id, expected, selector, thinking = null) {
+  return request("/api/local/work-sessions/" + encodeURIComponent(id) + "/model", {
+    method: "POST", redirect: "error", body: { expected, selector, ...thinking },
   });
 }
 
@@ -1633,7 +1659,7 @@ export function relayFreehandCallback(url) {
 // --- Unified Model Router, Coding Agent Defaults, Local Engines & Models ---
 
 export function fetchModelRouter() {
-  return request("/api/local/model-router");
+  return request("/api/local/model-router", { headers: { "X-Eva-Model-View": "library" } });
 }
 
 export function setModelRouterDefault(body) {
@@ -1721,10 +1747,10 @@ export function startLocalServer(body) {
   });
 }
 
-export function stopLocalServer() {
+export function stopLocalServer(expected) {
   return request("/api/local/engine/stop", {
     method: "POST",
-    body: {},
+    body: { expected },
   });
 }
 

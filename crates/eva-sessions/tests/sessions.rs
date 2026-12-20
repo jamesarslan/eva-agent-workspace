@@ -4,12 +4,15 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use eva_sessions::same_folder;
 use eva_sessions::{
     claude_folders, find_with_env, harnesses, harnesses_from, head, posix_line, project_dir,
-    read_session_turns, recent_with_env, resume_args, same_folder, stamp, stores,
+    read_session_turns, recent_with_env, resume_args, stamp, stores,
     strip_verbatim_path, strip_verbatim_prefix, windows_line, Env, SessionError, SessionSummary,
     StoreKind, StoreLocation, Turn, TurnSpeaker, HEAD,
 };
@@ -33,6 +36,7 @@ struct Scratch {
     root: PathBuf,
     home: PathBuf,
     data: PathBuf,
+    #[cfg(unix)]
     proj: PathBuf,
     other: PathBuf,
     project: String,
@@ -66,6 +70,7 @@ impl Scratch {
             root,
             home,
             data,
+            #[cfg(unix)]
             proj,
             other,
             project,

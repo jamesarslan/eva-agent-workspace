@@ -138,7 +138,7 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
             },
             HelpCommandEntry {
                 name: "preset",
-                summary: "List ready model presets and coding tool setups",
+                summary: "List or add model presets, export or import your setup",
             },
             HelpCommandEntry {
                 name: "packs",
@@ -282,7 +282,7 @@ More (work and automation):
   work        See active work sessions and start a new one in a project
   accounts    Manage local agent sign-ins for Chat and Work
   session     Inspect, attach to, steer, or answer a live work session
-  preset      List ready model presets and coding tool setups
+  preset      List or add model presets, export or import your setup
   packs       List, inspect, plan, set up, or remove use-case packs
   plugins     List plugin services and manage saved accounts
   freehand    Set up or check Microsoft FreeHand skills, safety hooks, and Eva tools
@@ -579,7 +579,7 @@ enum Command {
         action: Option<work_cmd::SessionAction>,
     },
 
-    /// List ready model presets and coding tool setups.
+    /// List or add model presets, export or import your setup.
     Preset {
         #[command(subcommand)]
         action: Option<preset_cmd::PresetAction>,

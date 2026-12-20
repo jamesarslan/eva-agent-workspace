@@ -872,7 +872,7 @@ fn default_probe_vault<E: HostEnv + ?Sized>(env: &E) -> VaultInfo {
     }
 }
 
-/// OMP and Pi must resolve consistently in Doctor, Models, Chat and Work.
+/// Resolve the same agent in Doctor, Models, Chat and Work.
 /// The caller supplies the launch environment. Never inspect a project folder
 /// through a relative or empty PATH entry, or silently replace a pinned choice.
 pub struct AgentSearch<'a> {
@@ -883,13 +883,19 @@ pub struct AgentSearch<'a> {
 }
 
 impl AgentSearch<'_> {
+    /// npm can put extensionless Unix launcher scripts ahead of native
+    /// programs on Windows. The same choice must reach each launch path.
+    pub fn handles(name: &str, windows: bool) -> bool {
+        matches!(name, "omp" | "pi") || windows && matches!(name, "codex" | "claude")
+    }
+
     /// Resolve an executable by metadata only, without invoking it.
     pub fn resolve(&self, name: &str) -> Option<PathBuf> {
         self.find(name, &RealEnv)
     }
 
     fn find<E: HostEnv + ?Sized>(&self, name: &str, host: &E) -> Option<PathBuf> {
-        if !matches!(name, "omp" | "pi") {
+        if !Self::handles(name, self.windows) {
             return None;
         }
         let runnable = |p: &Path| {
@@ -911,7 +917,7 @@ impl AgentSearch<'_> {
         }
         // Prefer a standalone program to a Windows npm script, including
         // when only the script is on PATH. Shared models check .exe again.
-        let extensions: &[&str] = if self.windows { &[".exe", ".cmd", ".bat", ""] } else { &[""] };
+        let extensions: &[&str] = if self.windows { &[".exe", ".cmd", ".bat"] } else { &[""] };
         for ext in extensions {
             let file = format!("{name}{ext}");
             if let Some(path) = dirs.iter().map(|dir| dir.join(&file)).find(|p| runnable(p)) {
@@ -927,7 +933,7 @@ fn default_agent_inventory<E: HostEnv + ?Sized>(env: &E) -> Vec<AgentEntry> {
         .iter()
         .map(|&(name, bin)| {
             let shell = env.which(bin);
-            let found = if matches!(bin, "omp" | "pi") {
+            let found = if AgentSearch::handles(bin, env.os() == Os::Windows) {
                 AgentSearch {
                     windows: env.os() == Os::Windows,
                     requested: env.env_var(&format!("WB_{}_BIN", bin.to_ascii_uppercase())).as_deref(),
@@ -1102,6 +1108,32 @@ mod tests {
         holder.join().unwrap();
         assert!(result.is_none());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn windows_agents_skip_unix_wrappers_and_prefer_native_programs() {
+        let dir = env::temp_dir().join(format!(
+            "eva-doctor-launcher-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let shims = dir.join("npm");
+        let native = dir.join(".local/bin");
+        fs::create_dir_all(&shims).unwrap();
+        fs::create_dir_all(&native).unwrap();
+        let search = AgentSearch {
+            windows: true, home: Some(&dir), path: Some(shims.as_os_str()), requested: None,
+        };
+        for name in ["claude", "codex", "omp", "pi"] {
+            fs::write(shims.join(name), "#!/bin/sh\n").unwrap();
+            assert_eq!(search.resolve(name), None);
+            let script = shims.join(format!("{name}.cmd"));
+            fs::write(&script, "@exit /b").unwrap();
+            assert_eq!(search.resolve(name), Some(script));
+            let exe = native.join(format!("{name}.exe"));
+            fs::write(&exe, "fixture").unwrap();
+            assert_eq!(search.resolve(name), Some(exe));
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

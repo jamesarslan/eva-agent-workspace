@@ -174,6 +174,18 @@ impl Revision {
     fn openrouter(&self) -> bool {
         self.shared.as_ref().is_none_or(|p| p.provider == "openrouter")
     }
+
+    fn send(&self, provider: &dyn Provider, key: &str, body: Value) -> Result<ureq::Response> {
+        // Never treat a new connection kind as an OpenRouter account.
+        match &self.shared {
+            None => provider.chat(key, body),
+            Some(rec) if rec.supported() && rec.provider == "openrouter" => provider.chat(key, body),
+            Some(rec) if rec.supported() && (rec.provider == "openai_compat" || rec.eva_local()) => {
+                provider.compatible_chat(&rec.base_url, key, body)
+            }
+            _ => Err(MISSING),
+        }
+    }
 }
 
 // The per-process loopback address is never part of a user-facing event.
@@ -513,10 +525,8 @@ impl Accounts {
             (slot(id), self.generation(id)?)
         };
         let keyless = shared.as_ref().is_some_and(|p| p.keyless);
-        let result = if keyless {
-            Ok(Some(String::new()))
-        } else if shared.is_some() {
-            Ok(crate::local::resolve_shared_provider_key(&self.db, &slot))
+        let result = if let Some(rec) = shared.as_ref() {
+            Ok(rec.resolve_key(&self.db))
         } else {
             self.vault.get(VAULT_SERVICE, &slot)
         };
@@ -526,7 +536,9 @@ impl Accounts {
                 key
             }
             result => {
-                unavailable.insert(id.to_owned());
+                if !shared.as_ref().is_some_and(|r| r.eva_local()) {
+                    unavailable.insert(id.to_owned());
+                }
                 return Err(if result.is_err() { VAULT } else { MISSING });
             }
         };
@@ -682,7 +694,7 @@ impl Accounts {
                 crate::model_catalog::classify_shared_provider(rec);
             let thinking_levels = crate::model_catalog::shared_provider_thinking_levels(rec);
             let free_only = rec.provider == "openrouter" && crate::local::is_free_model(&rec.model);
-            let billing = if rec.keyless {
+            let billing = if rec.local_server() {
                 format!("Local · {}", rec.model)
             } else if rec.provider == "openrouter" && rec.model == MODEL {
                 "OpenRouter Free · API".into()
@@ -693,7 +705,7 @@ impl Accounts {
                 "id": id, "label": rec.label, "model": rec.model, "provider": rec.provider_name(),
                 "account_id": rec.account_id, "account_label": rec.account_label(&providers),
                 "category": category, "category_label": category_label, "auth_source": auth_source,
-                "can_change_model": rec.account_id.is_none(), "free_only": free_only,
+                "can_change_model": rec.account_id.is_none() && !rec.eva_local(), "free_only": free_only,
                 "thinking_levels": thinking_levels,
                 "billing": billing, "keyless":rec.keyless, "reasoning_effort": rec.reasoning_effort, "chat_agents": ["harness", "omp", "pi"],
                 "ready": ready, "managed": false, "shared": true, "preferred": preferred.as_ref() == Some(&rec.id),

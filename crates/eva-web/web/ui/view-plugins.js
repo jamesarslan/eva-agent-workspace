@@ -847,7 +847,12 @@ function buildConnectedAccountCard({
             }),
             el("span", { text: opt.label }),
           );
-          if (!reviewNative || opt.id !== "eva") return toggle;
+          if (opt.id !== "eva") return toggle;
+          if (!reviewNative) {
+            card.append(el("div", { class: "plugin-native-switch" }, toggle,
+              el("small", { class: "hint", text: "Across projects. Unapproved tools ask first." })));
+            return null;
+          }
           card.querySelector(".plugin-account-actions").before(
             el("p", { class: "hint", text: "Eva Native can request this account’s tools across projects. Each tool needs approval unless already allowed." }),
             el("div", { class: "actions plugin-native-review" }, toggle,
@@ -986,8 +991,7 @@ function buildConnectedAccountCard({
   if (!account._synthetic) {
     const enabled = PLUGIN_HARNESS_OPTIONS.filter(opt => account.enabled_harnesses?.includes(opt.id));
     const label = plugin.transport === "none" ? "Account details"
-      : (reviewNative ? "FreeHand & projects · " : "Native, FreeHand & projects · ") +
-        (enabled.filter(opt => !reviewNative || opt.id !== "eva").length || "Off");
+      : "FreeHand & projects · " + (enabled.filter(opt => opt.id !== "eva").length || "Off");
     switches.append(el("div", { class: "hint" }, "Account ID ", el("code", { class: "plugin-account-id", text: accId })));
     card.append(el("details", { class: "plugin-setup-more plugin-agent-sharing" },
       el("summary", { text: label }), switches));
@@ -1321,10 +1325,12 @@ function pluginAccess({ plugins, agents, availableAgents, selection, toolsByAcco
       : engine === "harness"
         ? "Eva Native can request tools across projects. Saved approvals let it run individual tools without asking."
         : "This Chat engine receives no plugin accounts through Eva. Select a different engine here to preview its access.";
-  section.body.append(el("p", { class: "hint", text: description }),
+  section.body.append(el("details", { class: "hint" },
+      el("summary", { text: "How " + (CHAT_ENGINES[engine] || engine) + " uses these tools" }),
+      el("p", { text: description })),
     el("p", { class: "hint" },
-      unavailable ? (CHAT_ENGINES[engine] || engine) + " is unavailable. " : "This preview shows saved permissions. ",
-      el("a", { href: "#/models?tab=agents", text: "Check engines and sign-in in Models" })));
+      unavailable ? (CHAT_ENGINES[engine] || engine) + " is unavailable. " : "",
+      el("a", { href: "#/models?tab=agents", text: "Manage agents" })));
   const accounts = el("div", { class: "plugin-access-rows", attrs: { "aria-live": "polite" } });
   for (const { plugin, account } of rows) {
     const tools = toolsByAccount[account.id];
@@ -1488,7 +1494,7 @@ function buildPluginsSection({
     ? "No plugins match “" + searchQuery.trim() + "”" : "No plugins in this view."));
 
   for (const [category, items, quick] of pluginGroups(filtered, !query && !scope)) {
-    const rows = el("div", { class: quick ? "rows plugin-quick-tasks" : "rows" });
+    const rows = el("div", { class: category === "Quick picks" ? "rows plugin-quick-tasks" : "rows" });
     catalog.append(el("section", { class: "plugin-group" },
       el("h2", { class: "plugin-list-heading" }, category, el("span", { text: String(items.length) })), rows));
     for (const plugin of items) {
@@ -1644,7 +1650,8 @@ function buildPluginsSection({
         el("span", { class: "row-title", text: plugin.label || plugin.id || "Plugin" }),
         summary ? el("span", { class: "row-meta", text: summary }) : null),
       el("span", { class: "plugin-row-state" },
-        needsSetup ? chip(st.label, "warn") : accounts.length > 1 ? chip(accounts.length + " accounts") : null)), body);
+        needsSetup ? chip(st.label, "warn") : accounts.length > 1 ? chip(accounts.length + " accounts") :
+          plugin.preview || isOpen ? null : el("span", { class: "plugin-row-action", text: accounts.length ? "Manage" : "Connect" }))), body);
       if (onTogglePlugin) {
         // Native toggle runs in a later task. A pending tools refresh can
         // replace this row first, losing the user's click or key press.
@@ -2389,7 +2396,6 @@ export function renderPlugins(
     );
   }
 
-  page.append(el("a", { class: "watch-entry", href: "#/watch-factory", text: "Watch agents by project →" }));
   showPage(selected);
   for (const selector of openControls) {
     const control = page.querySelector(selector);

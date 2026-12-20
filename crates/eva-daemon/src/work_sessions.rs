@@ -44,6 +44,7 @@ use crate::router::{Lane, LaneKind, ModelPurpose};
 use crate::work_policy::SessionGrant;
 
 mod vendor;
+mod live_model;
 mod process;
 pub(crate) mod omp_plugins;
 pub(crate) use vendor::verify_freehand_route;
@@ -384,6 +385,11 @@ pub struct WorkSession {
     pub cwd: String,
     pub harness: String,
     pub preset: String,
+    /// OMP's primary model for this session. Keep the launch preset for the other roles.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_override: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_effort: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model_connection: String,
     pub trust_mode: String,
@@ -559,6 +565,12 @@ pub(crate) const OMP_SESSION_TRUST: &str = "experienced_engineer_once";
 /// Request parameters for creating a Work Session.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CreateWorkSessionRequest {
+    /// Optional per-session primary. The named preset still controls the other roles.
+    #[serde(default)]
+    pub(super) omp_primary: Option<live_model::Primary>,
+    /// Keep the saved launch profile intact without changing the requested trust level.
+    #[serde(default)]
+    pub session_only: bool,
     #[serde(default)]
     pub machine: Option<String>,
     #[serde(default)]
@@ -575,6 +587,10 @@ pub struct CreateWorkSessionRequest {
     /// Intent for this launch only. Never copied to a profile or to a resumed agent.
     #[serde(default)]
     pub omp_plugins: Vec<omp_plugins::Choice>,
+    /// An exact provider/model reviewed with the tool list for OMP's own login.
+    /// Omission keeps the existing shared-account-only contract.
+    #[serde(default)]
+    pub omp_tool_model: Option<String>,
     #[serde(default, alias = "trust")]
     pub trust_mode: Option<String>,
     #[serde(default)]
@@ -730,6 +746,19 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             )
             .map_err(|e| format!("Could not add project model connection: {e}"))?;
         }
+    }
+    if conn.prepare("SELECT model_override FROM work_sessions LIMIT 0").is_err() {
+        conn.execute(
+            "ALTER TABLE work_sessions ADD COLUMN model_override TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(|e| format!("Could not add the session model: {e}"))?;
+    }
+    if conn.prepare("SELECT model_effort FROM work_sessions LIMIT 0").is_err() {
+        conn.execute(
+            "ALTER TABLE work_sessions ADD COLUMN model_effort TEXT NOT NULL DEFAULT ''",
+            [],
+        ).map_err(|e| format!("Could not add the session effort: {e}"))?;
     }
     model_connections::init(conn)?;
     Ok(())
@@ -1051,6 +1080,8 @@ fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkSession> {
         updated_at: r.get(16)?,
         ended_at: r.get(17)?,
         model_connection: r.get(18)?,
+        model_override: r.get(19)?,
+        model_effort: r.get(20)?,
         capabilities: caps,
         live: false,
         resumable: false,
@@ -1113,7 +1144,7 @@ fn not_resumable_reason(s: &WorkSession) -> String {
 
 const SESSION_SELECT: &str = "SELECT id, project_id, project_name, cwd, harness, preset, trust_mode,
         advisor, worktree, sandbox_enabled, sandbox_backend, status, harness_session_id,
-        title, last_error, created_at, updated_at, ended_at, model_connection
+        title, last_error, created_at, updated_at, ended_at, model_connection, model_override, model_effort
     FROM work_sessions";
 
 pub fn db_list_sessions(db: &EvaDb, limit: usize) -> Result<Vec<WorkSession>, String> {
@@ -1344,6 +1375,7 @@ enum DriverControl {
 struct LiveInner {
     status: String,
     harness_session_id: Option<String>,
+    expected_omp_model: Option<live_model::Primary>,
     last_error: Option<String>,
     pending_approvals: Vec<PendingApproval>,
     pending_questions: Vec<PendingQuestion>,
@@ -1380,6 +1412,7 @@ pub struct LiveWorkSession {
     pub preset: String,
     pub model_connection: String,
     bridge: std::sync::OnceLock<Bridge>,
+    preset_tools: std::sync::OnceLock<omp_plugins::Pinned>,
     vendor: vendor::Binding,
     pub trust_mode: TrustMode,
     pub advisor: bool,
@@ -1956,6 +1989,8 @@ pub struct WorkSessionManager {
     resume_lock: Mutex<()>,
     /// Harness binaries chosen by tests (`omp` -> a fake script) instead of PATH lookup.
     bin_overrides: StdMutex<HashMap<String, PathBuf>>,
+    #[cfg(test)]
+    test_omp_catalog: std::sync::OnceLock<eva_local::presets::OmpCapabilities>,
 }
 
 impl WorkSessionManager {
@@ -1967,12 +2002,26 @@ impl WorkSessionManager {
             live: StdMutex::new(HashMap::new()),
             resume_lock: Mutex::new(()),
             bin_overrides: StdMutex::new(HashMap::new()),
+            #[cfg(test)]
+            test_omp_catalog: std::sync::OnceLock::new(),
         }
     }
 
     /// Test seam: launch `path` whenever the `harness` binary is needed.
     #[cfg(test)]
     pub(crate) fn set_test_bin(&self, harness: &str, path: PathBuf) {
+        if harness == "omp" {
+            self.test_omp_catalog.get_or_init(|| {
+                let mut caps = eva_local::presets::parse_omp_capabilities(
+                    true, "fixture", "--preset",
+                    Some("modelPresets:\n  example-preset:\n    model: openai-codex/basic\n  review:\n    model: openai-codex/basic:high\n  missing:\n    model: other/basic\n"),
+                );
+                caps.models = eva_local::presets::parse_omp_models_json(
+                    r#"[{"provider":"openai-codex","id":"basic","thinking":["low","high"]},{"provider":"openrouter","id":"demo/new:free","thinking":["low","high"]}]"#,
+                );
+                caps
+            });
+        }
         if let Ok(mut m) = self.bin_overrides.lock() {
             m.insert(harness.to_string(), path);
         }
@@ -2017,6 +2066,7 @@ impl WorkSessionManager {
 
     /// Forget `live` unless a newer (resumed) session already took its place.
     fn remove_live(&self, live: &Arc<LiveWorkSession>) {
+        live.stop_preset_tools();
         if let Ok(mut map) = self.live.lock() {
             if map.get(&live.id).is_some_and(|cur| Arc::ptr_eq(cur, live)) {
                 map.remove(&live.id);
@@ -2032,6 +2082,7 @@ impl WorkSessionManager {
         exit_code: Option<i32>,
         stderr: &[String],
     ) {
+        live.stop_preset_tools();
         if let Some(b) = live.bridge.get() {
             b.close();
         }
@@ -2047,7 +2098,7 @@ impl WorkSessionManager {
 
     /// Build the in-memory handle for a session row (new or resumed). Its status starts as the
     /// row's status; the caller moves it to `starting`.
-    fn build_live(&self, row: &WorkSession, actor: &str) -> Result<Arc<LiveWorkSession>, WorkSessionError> {
+    fn build_live(&self, row: &WorkSession, actor: &str, expected_omp_model: Option<live_model::Primary>) -> Result<Arc<LiveWorkSession>, WorkSessionError> {
         let harness = HarnessKind::parse(&row.harness)
             .map_err(|m| WorkSessionError::bad_request("invalid_harness", m))?;
         let trust_mode = TrustMode::parse(&row.trust_mode).unwrap_or(TrustMode::Strict);
@@ -2062,6 +2113,7 @@ impl WorkSessionManager {
             preset: row.preset.clone(),
             model_connection: row.model_connection.clone(),
             bridge: std::sync::OnceLock::new(),
+            preset_tools: std::sync::OnceLock::new(),
             vendor: vendor::Binding::default(),
             trust_mode,
             advisor: row.advisor,
@@ -2077,6 +2129,7 @@ impl WorkSessionManager {
             memory_injected: std::sync::atomic::AtomicBool::new(false),
             process: process::ChildSlot::default(),
             inner: StdMutex::new(LiveInner {
+                expected_omp_model,
                 status: row.status.clone(),
                 harness_session_id: row.harness_session_id.clone(),
                 last_error: None,
@@ -2422,7 +2475,7 @@ impl WorkSessionManager {
         }
 
         let requested = req.trust_mode.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let session_only = requested == Some(OMP_SESSION_TRUST);
+        let session_only = req.session_only || requested == Some(OMP_SESSION_TRUST);
         let trust_mode = match requested {
             Some(OMP_SESSION_TRUST) => {
                 if req.harness.as_deref() != Some("omp")
@@ -2479,6 +2532,11 @@ impl WorkSessionManager {
                 preset = "default".into();
             }
         }
+        if req.omp_primary.is_some() && (harness != HarnessKind::Omp || !model_connection.is_empty()
+            || req.resume_session_id.is_some() || preset.contains('/')) {
+            return Err(WorkSessionError::bad_request("model_incompatible",
+                "Choose OMP, an unpinned account and a saved preset to customize its main model."));
+        }
         let mut selected = None;
         // Check the explicit opt-in before acquiring accounts or launching anything.
         let plugins = omp_plugins::Selection::requested(
@@ -2529,6 +2587,14 @@ impl WorkSessionManager {
         } else {
             None
         };
+        let expected = self.omp_target(harness.as_str(), &model_connection, &preset, req.omp_primary.as_ref()).await?;
+        if let Some(reviewed) = req.omp_tool_model.as_deref() {
+            if expected.as_ref().map(|p| p.selector.as_str()) != Some(reviewed) {
+                return Err(WorkSessionError::conflict("omp_plugins_unavailable",
+                    "The model for these tools changed. Check the preset and review the tools again."));
+            }
+        }
+        let primary = req.omp_primary.unwrap_or_default();
         let id = format!("ws_{}", &Uuid::new_v4().simple().to_string()[..10]);
         let effective_cwd = if worktree {
             create_git_worktree(&base_cwd, &self.db.data_dir(), &id)
@@ -2586,8 +2652,8 @@ impl WorkSessionManager {
                 "INSERT INTO work_sessions
                     (id, project_id, project_name, cwd, harness, preset, trust_mode, advisor, worktree,
                      sandbox_enabled, sandbox_backend, status, harness_session_id, title, last_error,
-                     created_at, updated_at, ended_at,model_connection)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'starting', ?12, ?13, NULL, ?14, ?14, NULL, ?15)",
+                     created_at, updated_at, ended_at, model_connection, model_override, model_effort)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'starting', ?12, ?13, NULL, ?14, ?14, NULL, ?15, ?16, ?17)",
                 params![
                     id,
                     project_id,
@@ -2604,6 +2670,8 @@ impl WorkSessionManager {
                     title,
                     now,
                     model_connection,
+                    primary.selector,
+                    primary.effort,
                 ],
             )
             .map_err(|e| WorkSessionError::Internal(format!("Failed saving work session: {e}")))?;
@@ -2614,7 +2682,7 @@ impl WorkSessionManager {
             .ok_or_else(|| WorkSessionError::Internal("The new work session was not saved.".to_string()))?;
         // A brand-new session has no status yet, so `starting` below counts as a change.
         row.status = String::new();
-        let live = self.build_live(&row, actor)?;
+        let live = self.build_live(&row, actor, expected)?;
         live.set_status_text(
             "starting",
             Some(&format!("Starting {} session in {}", harness.as_str(), project_name)),
@@ -2638,7 +2706,7 @@ impl WorkSessionManager {
         // Start harness driver.
         self.insert_live(&live);
         if let Err(err) = self
-            .start_driver(&live, req.resume_session_id.as_deref(), false, revision, selected, plugins)
+            .start_driver(&live, req.resume_session_id.as_deref(), None, revision, selected, plugins)
             .await
         {
             live.mark_failed(&err, None, &[]);
@@ -2740,6 +2808,12 @@ impl WorkSessionManager {
             }
         }
 
+        let expected = if row.harness == "omp" && row.model_connection.is_empty() && !row.model_override.is_empty() {
+            // The live RPC catalog is authoritative for a previously switched session.
+            Some(live_model::Primary::saved(&row)?)
+        } else {
+            self.omp_target(&row.harness, &row.model_connection, &row.preset, None).await?
+        };
         // The old failure reason no longer applies once the harness is relaunched.
         if let Ok(conn) = self.db.open_conn() {
             let _ = conn.execute(
@@ -2747,10 +2821,10 @@ impl WorkSessionManager {
                 params![id],
             );
         }
-        let live = self.build_live(&row, actor)?;
+        let live = self.build_live(&row, actor, expected)?;
         live.set_status_text("starting", Some("Resuming the session"), None);
         self.insert_live(&live);
-        if let Err(err) = self.start_driver(&live, None, true, None, None, None).await {
+        if let Err(err) = self.start_driver(&live, None, Some(&row), None, None, None).await {
             live.mark_failed(&err, None, &[]);
             self.remove_live(&live);
             return Err(WorkSessionError::conflict("driver_start_failed", err));
@@ -2764,13 +2838,13 @@ impl WorkSessionManager {
         self.get_session(id)
     }
 
-    /// Start the harness driver for `live`. `resuming` reopens the harness's own session
+    /// Start the harness driver for `live`. A saved row reopens the harness's own session
     /// (`harness_session_id`) instead of starting a new one.
     async fn start_driver(
         self: &Arc<Self>,
         live: &Arc<LiveWorkSession>,
         resume_session_id: Option<&str>,
-        resuming: bool,
+        saved: Option<&WorkSession>,
         verified: Option<model_connections::Revision>,
         selected: Option<vendor::Lease>,
         plugins: Option<omp_plugins::Selection>,
@@ -2782,6 +2856,7 @@ impl WorkSessionManager {
             .lock()
             .ok()
             .and_then(|g| g.harness_session_id.clone());
+        let resuming = saved.is_some();
         let prior_turns = resuming && db_has_prior_turns(&self.db, &live.id);
         let selected = if agent_profiles::is_vendor(&live.model_connection) {
             agent_profiles::compatible(
@@ -2869,8 +2944,19 @@ impl WorkSessionManager {
                     },
                     resume_session_id: resume_session_id.map(str::to_string),
                 };
-                let args = build_omp_rpc_args(&opts);
+                let mut args = build_omp_rpc_args(&opts);
+                let restore_override = saved.filter(|row| !row.model_override.is_empty());
+                if restore_override.is_none() && selected.is_none() && bridge.is_none() && !live.preset.contains('/') {
+                    if let Some(primary) = live.inner.lock().ok().and_then(|inner| inner.expected_omp_model.clone()) {
+                        // Pin named presets on launch and resume. A later model switch is
+                        // restored over RPC from that session's own catalog instead.
+                        args.extend(["--model".into(), primary.argument()]);
+                    }
+                }
                 let mut cmd = vendor::command(live, &bin, &args, work_level, selected.as_ref())?;
+                if bridge.is_none() && plugins.is_some() {
+                    omp_plugins::limit_preset_tools(&mut cmd);
+                }
                 if selected.is_none() && bridge.is_none()
                     && legacy_omp_connection(&self.db, &live.preset)?.is_some()
                 {
@@ -2909,7 +2995,7 @@ impl WorkSessionManager {
                         client.kill().await;
                         return Err("The original OMP conversation could not be verified. No prompt was sent.".into());
                     }
-                    if let Err(error) = omp_plugins::install(plugins, &client, &live, &b).await {
+                    if let Err(error) = omp_plugins::install(plugins, &client, &live, Some(&b)).await {
                         client.kill().await;
                         return Err(error.into());
                     }
@@ -2926,7 +3012,24 @@ impl WorkSessionManager {
                         }
                     }
                 } else {
-                    client.get_state().await.ok()
+                    if let Some(row) = restore_override {
+                        if let Err(reason) = Self::restore_live_model(live, &client, row).await {
+                            client.kill().await;
+                            return Err(reason.into());
+                        }
+                    }
+                    let state = client.get_state().await.ok();
+                    if let Err(reason) = live_model::verify(live, state.as_ref()) {
+                        client.kill().await;
+                        return Err(reason.into());
+                    }
+                    if plugins.is_some() {
+                        if let Err(reason) = omp_plugins::install(plugins, &client, &live, None).await {
+                            client.kill().await;
+                            return Err(reason.into());
+                        }
+                    }
+                    state
                 };
                 live.append_event(
                     "status",
@@ -3056,6 +3159,10 @@ impl WorkSessionManager {
                         return;
                     }
                 }
+                if ev.kind == "status" && ev.payload["state"] == "model_changed" {
+                    // Raw OMP model frames can include private headers and endpoints.
+                    ev.payload["model"] = json!(live_model::selector(&ev.payload["model"]));
+                }
                 if let Some(reason) = live.bridge.get().and_then(Bridge::reason) {
                     if live.status() != "ended" {
                         client.kill().await;
@@ -3063,7 +3170,7 @@ impl WorkSessionManager {
                     }
                     return;
                 }
-                let host = live.bridge.get().and_then(Bridge::plugins);
+                let host = live.plugin_host();
                 if let Some(host) = host {
                     match host.intercept(&mut ev, &client, &live) {
                         Ok(true) => continue,
@@ -3401,6 +3508,7 @@ impl WorkSessionManager {
                         // The turn_end row compacts this step's streamed text first.
                         live.append_event("turn_end", ev.payload);
                         if terminal {
+                            live.stop_preset_tools();
                             if let Some(bridge) = live.bridge.get() {
                                 bridge.disable();
                             }
@@ -4236,7 +4344,7 @@ impl WorkSessionManager {
             Some(l) => l,
             None => self.resume_for_input(actor, id).await?,
         };
-        if !live.model_connection.is_empty() && msg.starts_with('/') {
+        if (!live.model_connection.is_empty() || live.preset_tools.get().is_some()) && msg.starts_with('/') {
             return Err(WorkSessionError::bad_request("model_command", "Use a plain message for a pinned connection. Run slash commands with Agent default."));
         }
         let sub_id = submission_id
@@ -4266,6 +4374,7 @@ impl WorkSessionManager {
         }
 
         let admission = live.bridge.get().map(|b| (b, b.ticket()));
+        let preset_tools = live.preset_tools.get().map(|tools| (tools, tools.ticket()));
         let named = agent_profiles::is_vendor(&live.model_connection);
         let epoch = live.vendor.ticket();
         if named && driver_guard.is_none() {
@@ -4308,10 +4417,18 @@ impl WorkSessionManager {
                 Ok::<(), String>(())
             }
             .await
+        } else if let Some((tools, ticket)) = preset_tools {
+            let Some(DriverControl::Omp(client)) = driver_guard.as_ref() else {
+                return Err(WorkSessionError::conflict("session_not_live", "Wait for OMP to start."));
+            };
+            tools.admit(&live, client, ticket).await.map_err(str::to_string)
+        } else if let Some(DriverControl::Omp(client)) = driver_guard.as_ref() {
+            live_model::before_prompt(&live, client).await.map_err(str::to_string)
         } else {
             Ok(())
         };
         let cancelled = || admission.is_some_and(|(b, t)| !b.current(t))
+            || preset_tools.is_some_and(|(tools, t)| !tools.current(t))
             || named && epoch != live.vendor.ticket();
         if let Err(reason) = checked {
             if cancelled() || !live.is_live() {
@@ -4538,6 +4655,7 @@ impl WorkSessionManager {
         let running = live.running_turn();
         // Invalidate a pending preflight without waiting behind the sender.
         live.vendor.cancel();
+        live.stop_preset_tools();
         if let Some(b) = live.bridge.get() {
             b.disable();
         }
@@ -4699,13 +4817,19 @@ impl WorkSessionManager {
             (g.pending_approvals.remove(pos), pos)
         };
 
-        let host = live.bridge.get()
-            .filter(|_| pending.tool_name.starts_with("mcp__"))
-            .and_then(|bridge| bridge.plugins().map(|host| (bridge, host)));
-        let refused = if let Some((bridge, host)) = host {
+        let host = live.plugin_host().filter(|_| pending.tool_name.starts_with("mcp__"));
+        let refused = if let Some(host) = host {
             let allow = norm_dec != "deny";
-            (allow && bridge.check_plugin_revision().await.is_err())
-                || host.decide(request_id, allow).is_err()
+            let valid = if !allow {
+                true
+            } else if let Some(bridge) = live.bridge.get() {
+                bridge.check_plugin_revision().await.is_ok()
+            } else if let Some(DriverControl::Omp(client)) = driver.as_ref() {
+                live.preset_tool_access(client).await
+            } else {
+                false
+            };
+            !valid || host.decide(request_id, allow).is_err()
         } else {
             false
         };
@@ -4718,7 +4842,7 @@ impl WorkSessionManager {
         if let Some(DriverControl::Omp(client)) = driver.as_ref() {
             if let Err(e) = client.send_extension_ui_response(request_id, &ui_resp).await {
                 // Not delivered: the approval is still waiting.
-                if let Some((_, host)) = host {
+                if let Some(host) = host {
                     let _ = host.decide(request_id, false);
                 }
                 if let Ok(mut g) = live.inner.lock() {
@@ -4771,6 +4895,7 @@ impl WorkSessionManager {
             // Mark it ended before stopping the harness, so the harness exit is never mistaken
             // for a failure.
             live.set_status_text("ended", Some("Session ended"), None);
+            live.stop_preset_tools();
             if let Some(b) = live.bridge.get() {
                 b.close();
             }
@@ -4867,6 +4992,7 @@ impl WorkSessionManager {
             .unwrap_or_default();
         for s in sessions {
             s.vendor.cancel();
+            s.stop_preset_tools();
             if let Some(b) = s.bridge.get() {
                 b.close();
             }
@@ -4906,6 +5032,7 @@ async fn deliver_omp(
             // OMP answers `{ "agentInvoked": false }` for a command it handled itself; it sends no
             // prompt_result then. A normal prompt returns no data.
             if data.get("agentInvoked").and_then(Value::as_bool) == Some(false) {
+                live.stop_preset_tools();
                 if let Some(b) = live.bridge.get() {
                     b.disable();
                 }
@@ -4924,6 +5051,7 @@ async fn deliver_omp(
             Ok(())
         }
         Err(e) => {
+            live.stop_preset_tools();
             if let Some(b) = live.bridge.get() {
                 b.disable();
             }
@@ -5832,6 +5960,31 @@ mod tests {
         (mgr, db, proj.id)
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_time_launch_preserves_quick_start_and_keeps_requested_access() {
+        let home = TestHome::new("one-time-launch");
+        let (mgr, db, project) = test_manager(&home);
+        let request = |once, trust| serde_json::from_value(json!({
+            "project_id":project, "harness":"eva", "trust_mode":trust, "session_only":once,
+        })).unwrap();
+        let trial = mgr.create_session("owner", request(true, "strict")).await.unwrap();
+        assert_eq!(trial.trust_mode, "strict");
+        mgr.end_session("owner", &trial.id).await.unwrap();
+        assert!(db_get_profile(&db, &project).unwrap().is_none());
+        let normal = mgr.create_session("owner", request(false, "strict")).await.unwrap();
+        mgr.end_session("owner", &normal.id).await.unwrap();
+        let before = db_get_profile(&db, &project).unwrap().unwrap();
+        assert!(matches!(
+            mgr.create_session("owner", request(true, "turbo")).await,
+            Err(WorkSessionError::Forbidden(_))
+        ));
+        eva_worklevel::set(&db.data_dir(), WorkLevel::Balanced, eva_worklevel::SetFrom::Computer).unwrap();
+        let trial = mgr.create_session("owner", request(true, "ask")).await.unwrap();
+        assert_eq!(trial.trust_mode, "ask");
+        mgr.end_session("owner", &trial.id).await.unwrap();
+        assert_eq!(db_get_profile(&db, &project).unwrap().unwrap(), before);
+    }
+
     /// Like eva-d starting again on the same database: boot recovery, then a new manager.
     #[cfg(unix)]
     fn restart_manager(db: &EvaDb, fake: &Path) -> Arc<WorkSessionManager> {
@@ -5887,7 +6040,7 @@ while IFS= read -r line; do
   case "$type" in
     get_state)
       n=$(cat "$DIR/state/$SID" 2>/dev/null || echo 0)
-      ok "$id" "{\"sessionId\":\"$SID\",\"messageCount\":$n}" ;;
+      ok "$id" "{\"sessionId\":\"$SID\",\"messageCount\":$n,\"model\":{\"provider\":\"openai-codex\",\"id\":\"basic\"}}" ;;
     prompt)
       msg=$(printf '%s' "$line" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p')
       case "$msg" in

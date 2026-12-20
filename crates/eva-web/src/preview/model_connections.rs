@@ -12,7 +12,9 @@ pub(super) const HOSTED_APIS: [(&str, &str, &str); 4] = [
 ];
 
 pub(super) fn provider_name(row: &Value) -> &'static str {
-    if row["provider"] == "openrouter" {
+    if row["provider"] == "eva_local" {
+        "Eva local"
+    } else if row["provider"] == "openrouter" {
         "OpenRouter"
     } else if row["base_url"] == "https://api.deepseek.com/v1" {
         "DeepSeek"
@@ -77,6 +79,7 @@ pub(super) fn add_model(
 
 pub(super) fn can_add_model(row: &Value) -> bool {
     row["enabled"] == true && row["service"].is_string() && row["account_id"].is_null()
+        && row["provider"] != "eva_local"
 }
 
 pub(super) fn is_free_model(model: &str) -> bool {
@@ -85,7 +88,7 @@ pub(super) fn is_free_model(model: &str) -> bool {
 }
 
 pub(super) fn category_meta(row: &Value) -> (&'static str, &'static str, &'static str) {
-    if row["keyless"] == true {
+    if row["keyless"] == true || row["provider"] == "eva_local" {
         ("local", "Local", "local_server")
     } else if row["provider"] == "openrouter" {
         ("federated_api", "OpenRouter", "federated_oauth")
@@ -289,7 +292,17 @@ fn save_example(
     let model = model.trim();
     let effort = effort.trim().to_ascii_lowercase();
     let effort = effort.as_str();
-    let default = if account.is_some() && fields.len() == 3 {
+    let local_example = !router_example && account.is_none() && fields.len() == 8
+        && input["set_default"] == false && input["apply_to_all_agents"] == false
+        && effort == "auto" && match kind {
+            "openai_compat" => input["keyless"] == true && input["base_url"] == "http://127.0.0.1:11434/v1"
+                && matches!(model, "qwen2.5-coder:14b" | "llama3.2:3b"),
+            "eva_local" => st.engine_server_running && input["keyless"] == false
+                && input["base_url"] == format!("http://127.0.0.1:{}/v1", st.engine_port)
+                && st.engine_server_model.as_deref() == Some(model),
+            _ => false,
+        };
+    let default = if local_example || (account.is_some() && fields.len() == 3) {
         false
     } else if account.is_none() && fields.len() == 4 + usize::from(!router_example) {
         let Some(default) = input["set_default"].as_bool() else {
@@ -300,6 +313,7 @@ fn save_example(
         return invalid;
     };
     let base = match kind {
+        _ if local_example => input["base_url"].as_str(),
         "openrouter" | "openai_compat" => None,
         "xai" if effort != "max" => Some("https://api.x.ai/v1"),
         "deepseek"
@@ -361,7 +375,7 @@ fn save_example(
     };
     let mut row = json!({
         "id":id, "label":label, "model":model, "preset_id":preset, "service":kind,
-        "provider":if kind == "openrouter" {"openrouter"} else {"openai_compat"}, "base_url":base,
+        "provider":if kind == "openrouter" || local_example {kind} else {"openai_compat"}, "base_url":base,
         "reasoning_effort":effort, "enabled":true, "keyless":kind == "openai_compat", "example":true
     });
     if let Some((account_id, account_label)) = account {

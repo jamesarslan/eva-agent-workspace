@@ -327,6 +327,20 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "ui/model-library.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/model-library.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/local-models.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/local-models.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
         "ui/view-models.js",
         Asset {
             bytes: include_bytes!("../web/ui/view-models.js"),

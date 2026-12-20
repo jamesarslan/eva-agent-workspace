@@ -1389,21 +1389,26 @@ fn apply_omp_chat_model(
     has_selected_profile: bool,
     has_api_bridge: bool,
     argv: &mut Vec<String>,
-) {
+    catalog: impl FnOnce() -> eva_local::presets::OmpCapabilities,
+) -> Result<Option<String>, String> {
     if engine != CliAgentKind::Omp || has_selected_profile || has_api_bridge {
-        return;
+        return Ok(None);
     }
     if let Some(model) = chat_model
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
     {
-        if model.contains('/') {
-            argv.push("--model".to_string());
-        } else {
-            argv.push("--preset".to_string());
+        let caps = catalog();
+        let (argument, selector) = crate::local::omp_work::checked_selection(model, &caps)?;
+        if !model.contains('/') {
+            argv.extend(["--preset".into(), model.to_owned()]);
         }
-        argv.push(model.to_string());
+        // Keep the preset's auxiliary roles but pin the primary explicitly.
+        // OMP print mode otherwise silently substitutes a missing model.
+        argv.extend(["--model".into(), argument.to_owned()]);
+        return Ok(Some(selector.to_owned()));
     }
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1431,7 +1436,6 @@ fn invoke_cli_once(
     }
     apply_codex_cwd_flags(engine, ws_path, &mut argv);
     let bridge = db.chat_bridge();
-    apply_omp_chat_model(engine, chat_model, selected.is_some(), bridge.is_some(), &mut argv);
     let mut cmd = Command::new(bin);
     crate::hide_console_window(&mut cmd);
     cmd.current_dir(ws_path);
@@ -1453,6 +1457,14 @@ fn invoke_cli_once(
     } else {
         None
     };
+    // ACP replaces the print-mode arguments when plugins are attached.
+    let expected = apply_omp_chat_model(
+        engine, chat_model, selected.is_some(), bridge.is_some(), &mut argv,
+        || crate::local::omp_work::catalog(bin),
+    )?;
+    if let Some(session) = acp.as_mut() {
+        session.expected_model = expected;
+    }
     let _private_profile = match (engine, bridge, selected) {
         (CliAgentKind::Pi, Some(b), None) => {
             let (run, agent) = crate::model_connections::pi::prepare(&mut cmd, b)?;
@@ -1686,6 +1698,11 @@ fn invoke_cli_once(
         return Err(format!("{} timed out before finishing the reply.", engine.label()));
     }
 
+    if engine == CliAgentKind::Omp && parser.error.as_deref().is_some_and(|err|
+        err.contains("invalid_rapt") || (err.contains("Google OAuth") && err.contains("invalid_grant"))
+    ) {
+        return Err("Google needs you to sign in again on this computer. Check Vertex AI in Models.".into());
+    }
     if acp.is_some() && !parser.saw_terminal_event {
         return Err("OMP ended before confirming the plugin session. Check OMP and the accounts shared in Plugins.".into());
     }
@@ -2282,6 +2299,16 @@ mod tests {
 
     #[test]
     fn omp_chat_model_override_selects_model_or_preset_without_overriding_accounts() {
+        let catalog = || {
+            let mut caps = eva_local::presets::parse_omp_capabilities(
+                true, "test", "--preset",
+                Some("modelPresets:\n  fast:\n    modelRoles:\n      default: sample/mini:high\n  stale:\n    modelRoles:\n      default: other/mini\n"),
+            );
+            caps.models = eva_local::presets::parse_omp_models_json(
+                r#"[{"provider":"sample","id":"mini"},{"provider":"google-vertex","id":"gemini-4-neon"}]"#,
+            );
+            caps
+        };
         let mut argv = vec!["-p".to_string(), "--mode".to_string(), "json".to_string()];
         apply_omp_chat_model(
             CliAgentKind::Omp,
@@ -2289,12 +2316,20 @@ mod tests {
             false,
             false,
             &mut argv,
-        );
+            catalog,
+        ).unwrap();
         assert!(argv.windows(2).any(|w| w == ["--model", "google-vertex/gemini-4-neon:xhigh"]));
 
         let mut preset_argv = vec!["-p".to_string()];
-        apply_omp_chat_model(CliAgentKind::Omp, Some("fast"), false, false, &mut preset_argv);
+        let model = apply_omp_chat_model(CliAgentKind::Omp, Some("fast"), false, false, &mut preset_argv, catalog).unwrap();
+        assert_eq!(model.as_deref(), Some("sample/mini"));
         assert!(preset_argv.windows(2).any(|w| w == ["--preset", "fast"]));
+        assert!(preset_argv.windows(2).any(|w| w == ["--model", "sample/mini:high"]));
+        for stale in ["stale", "missing", "other/mini", "sample/unknown"] {
+            let mut args = vec![];
+            assert!(apply_omp_chat_model(CliAgentKind::Omp, Some(stale), false, false, &mut args, catalog).is_err());
+            assert!(args.is_empty());
+        }
 
         // Must never override an isolated vendor profile or API connection bridge.
         let mut pinned = vec!["-p".to_string()];
@@ -2304,14 +2339,16 @@ mod tests {
             true,
             false,
             &mut pinned,
-        );
+            || panic!("must not inspect host presets"),
+        ).unwrap();
         apply_omp_chat_model(
             CliAgentKind::Omp,
             Some("google-vertex/gemini-4-neon:xhigh"),
             false,
             true,
             &mut pinned,
-        );
+            || panic!("must not inspect host presets"),
+        ).unwrap();
         assert_eq!(pinned, vec!["-p"]);
     }
 }

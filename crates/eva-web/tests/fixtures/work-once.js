@@ -14,9 +14,20 @@
   const saved = async () => (await (await original(url)).json()).projects.find(p => p.id === "p_notes").last_profile;
   const writes = [];
   let older = false, missingLevel = false, stale = false;
+  let outage = false;
+  let accessChecks = 0;
   window.fetch = async (input, opts = {}) => {
     const target = new URL(input, location.href);
     if (target.origin !== location.origin) throw new Error("external request");
+    if (target.pathname === "/api/local/presets" && new Headers(opts.headers).get("X-Eva-Model-View") === "launch-access") {
+      accessChecks++;
+      if (outage) return Response.json({ error: "Offline" }, { status: 503 });
+      if (!older && !stale) {
+        const { trust_modes, omp_session_trust, omp_primary, session_only_launch, omp_preset_tools } =
+          await (await original(input, opts)).json();
+        return Response.json({ launch_access: { trust_modes, omp_session_trust, omp_primary, session_only_launch, omp_preset_tools } });
+      }
+    }
     if ((opts.method || "GET") !== "GET") writes.push([target.pathname, JSON.parse(opts.body || "{}")]);
     if (missingLevel && target.pathname === "/api/local/work-level") return new Response("", { status: 503 });
     const response = await original(input, opts);
@@ -95,6 +106,21 @@
     await launch();
     await wait(() => !$('[data-launcher-submit="true"]').disabled, "older daemon launcher");
     check(!shown(once()) && writes.length === 2, "advertised unsupported access");
+    cancel();
+    check(accessChecks > 0, "reused cached permissions without a check");
+    outage = true;
+    await launch();
+    const submit = $("[data-launcher-submit]");
+    await wait(() => $("[data-launcher-error]")?.textContent.includes("Could not check access"), "access failure not shown");
+    check(submit.disabled && !shown(once()), "used cached permissions during outage");
+    const draft = $("#work-launch-prompt");
+    draft.value = "Keep this task while retrying";
+    draft.dispatchEvent(new Event("input", { bubbles: true }));
+    outage = older = false;
+    $("[data-launcher-error] button").click();
+    await wait(() => !submit.disabled, "could not retry after an access failure");
+    check(draft.isConnected && draft.value.startsWith("Keep") && trust() === "strict" && writes.length === 2,
+      "retry changed the draft or access");
     cancel();
     return "ok";
   } finally { window.fetch = original; }
