@@ -51,6 +51,8 @@
   const draft = await wait(() => q("#work-launch-prompt"), "Start must open a review");
   const submit = q("[data-launcher-submit]");
   expect(submit.disabled && !creates.length, "can submit before checking the catalog");
+  expect(!q("#work-launch-preset") && !q("#work-launch-connection"),
+    "offered a guessed model or an incomplete account list before the catalog arrived");
   expect(submit.getAttribute("aria-busy") === "true" && submit.textContent === "Checking setup…", "no progress while checking");
   submit.click();
   expect(!creates.length, "started without checking the catalog");

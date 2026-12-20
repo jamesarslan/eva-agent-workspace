@@ -9,6 +9,12 @@ use std::time::{Duration, Instant};
 mod firecrawl;
 mod shell;
 
+pub(super) fn lock_adapter(
+    file: fs::File,
+) -> Result<crate::profiles::ProfileGuard, fs::TryLockError> {
+    crate::profiles::ProfileGuard::try_lock(file, true)
+}
+
 fn storage(_: std::io::Error) -> Error {
     Error::validation("Eva could not write the plugin adapter. Check free space and access to Eva’s data folder, then retry.")
 }
@@ -50,7 +56,7 @@ pub(super) fn publish(
         .write(true)
         .open(root.join("install.lock"))
         .map_err(storage)?;
-    lock.try_lock().map_err(|_| {
+    let _lease = lock_adapter(lock).map_err(|_| {
         Error::conflict("Eva is already installing this adapter. Try again shortly.")
     })?;
     if !repair && package.installed(&home).is_some() {

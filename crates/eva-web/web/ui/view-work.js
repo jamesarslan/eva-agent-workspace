@@ -2784,7 +2784,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     if (!modes.some((m) => m.id === selectedTrust && m.allowed)) {
       selectedTrust = initialTrust();
     }
-    if (!selectedTrust) form.querySelector(".work-access").open = true;
+    if (!selectedTrust) accessDetails.open = true;
     for (const input of trustInputs) {
       input.checked = input.value === selectedTrust;
       const row = input.closest(".work-trust-option");
@@ -3062,6 +3062,13 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       if (dialog.open && section?.open) section.scrollIntoView({ block: "nearest", behavior: "instant" });
     }));
   }
+  // The folder can arrive before the first catalog. Keep the editor usable,
+  // but don't offer an inferred agent or an incomplete account list. A
+  // disabled select with a missing option can turn a choice into "".
+  const config = form.querySelector(".work-launch-config");
+  const pendingConfig = el("div", { class: "work-launch-config", attrs: { role: "status" } });
+  if (!state.presets) config.replaceWith(pendingConfig);
+
   dialog.append(
     el("div", { class: "dialog-head" },
       el("h2", {
@@ -3099,6 +3106,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   function loadLaunchOptions(fresh = false) {
     refreshing = true;
     launchCheckFailed = false;
+    if (pendingConfig.parentNode) pendingConfig.replaceChildren(skeleton(4, "models and accounts"));
     checkLaunchOptions(fresh)
     .then(([res, level]) => {
       if (state.openDialog !== dialog || !dialog.open || submitting) return;
@@ -3111,7 +3119,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       }
       showLevel(liveLevel);
       connectionReport = res;
-      if (!res) return reviewingNativePreset() ? syncPresets() : syncConnection();
+      if (!res || typeof res !== "object" || Array.isArray(res)) throw new Error("Missing model catalog");
       state.presets = res;
       canKeepProfile = res.session_only_launch === true;
       canUseOnce = Boolean(liveLevel) && res.omp_session_trust === "experienced_engineer_once" && res.omp?.installed === true &&
@@ -3129,9 +3137,11 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       buildTrustOptions();
       syncTrust();
       syncProjectWarnings();
+      pendingConfig.replaceWith(config);
     })
     .catch(() => {
       if (state.openDialog !== dialog || submitting) return;
+      pendingConfig.textContent = "Models unavailable.";
       refreshing = false;
       launchCheckFailed = true;
       connectionReport = null;

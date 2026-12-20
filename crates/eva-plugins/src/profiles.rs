@@ -133,6 +133,17 @@ pub fn profile_dir(root: &Path, id: &str, create: bool) -> Result<PathBuf, &'sta
 #[must_use]
 pub struct ProfileGuard(fs::File);
 
+impl ProfileGuard {
+    pub(crate) fn try_lock(file: fs::File, exclusive: bool) -> Result<Self, fs::TryLockError> {
+        if exclusive {
+            file.try_lock()?;
+        } else {
+            file.try_lock_shared()?;
+        }
+        Ok(Self(file))
+    }
+}
+
 impl Drop for ProfileGuard {
     fn drop(&mut self) {
         // A concurrent fork may keep a duplicate descriptor until exec. Closing
@@ -190,13 +201,8 @@ pub fn profile_guard(root: &Path, id: &str, exclusive: bool) -> Result<ProfileGu
             return Err(DIR_ERROR);
         }
     }
-    let lock = if exclusive {
-        file.try_lock()
-    } else {
-        file.try_lock_shared()
-    };
-    lock.map_err(|_| "This account is in use. Finish the running session or sign-in first.")?;
-    Ok(ProfileGuard(file))
+    ProfileGuard::try_lock(file, exclusive)
+        .map_err(|_| "This account is in use. Finish the running session or sign-in first.")
 }
 
 /// Compare installations without exposing an executable path to a web client.

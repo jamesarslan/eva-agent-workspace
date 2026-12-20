@@ -29,6 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixes
 
+- Retry a failed plugin installation immediately, even while another process is starting.
 - The desktop layout uses the window width and remembers the width of the Chat sidebar. The model picker searches large catalogs without creating every result row up front.
 - Chat batches streaming updates and keeps your place when you scroll up. Select **Latest** to follow the reply again.
 - Chat distinguishes network retries, rate limits and response limits. Live Vertex AI verification remains pending for this release.
@@ -36,7 +37,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Unavailable presets show why they cannot run. Eva checks the exact provider and model before sending a prompt so OMP cannot silently substitute another model.
 - Windows finds native Codex and Claude executables alongside package-manager launchers and can stop a hidden local server.
 - SSH forwards on Windows release the calling terminal, reuse a live connection and close the verified SSH process on disconnect.
-- Opening a saved folder during setup keeps its agent and preferred account while the model list loads.
+- Type a task as soon as Work opens. Eva shows the model and account together once the list loads and keeps the selected agent and account when opening a saved folder.
 - Local and hosted accounts can share the same CLI connection list. Import preserves role maps and handles YAML lists with no extra indentation.
 
 ## [0.22.1] - 2026-12-18
