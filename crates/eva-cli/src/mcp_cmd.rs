@@ -34,10 +34,17 @@ use crate::plugins_cmd::CliProgramLookup;
 use crate::settings_cmd::{load_settings, SettingsOverrides};
 use crate::eva_data_dir;
 
+mod planner;
 mod plugins_only;
 
 #[derive(Subcommand)]
 pub(crate) enum McpAction {
+    /// Prepare Work plans for review without accessing projects or accounts.
+    Planner {
+        /// Print the companion SKILL.md and exit instead of opening stdio.
+        #[arg(long)]
+        skill: bool,
+    },
     /// Serve browser checks for a local web app in an isolated Chromium profile.
     Browser,
     /// Serve read-only GitHub CLI checks for one saved login and repository.
@@ -197,6 +204,7 @@ impl EvaMcpServer {
 
     fn tool_defs(&self) -> Vec<McpToolDef> {
         let mut tools = vec![
+            planner::definition(),
             tool_def(
                 "eva_projects_list",
                 "List registered Eva projects and workspace folders.",
@@ -1151,6 +1159,7 @@ impl EvaMcpServer {
         }
 
         match name {
+            "eva_work_plan" => Ok(planner::plan(args)),
             "eva_projects_list" => Ok(self.call_daemon("GET", "/api/local/projects", None)),
             "eva_runs_list" => {
                 let mut params = Vec::new();
@@ -1375,6 +1384,11 @@ impl EvaMcpServer {
 
 pub(crate) fn run_mcp(action: McpAction) -> io::Result<ExitCode> {
     match action {
+        McpAction::Planner { skill: false } => planner::serve(),
+        McpAction::Planner { skill: true } => {
+            io::stdout().lock().write_all(eva_kits::brief::GUIDE.as_bytes())?;
+            Ok(ExitCode::SUCCESS)
+        }
         McpAction::Serve(args) => run_mcp_serve(args),
         McpAction::Browser => crate::browser_mcp::serve(),
         McpAction::Github => crate::vendor_mcp::github(),
@@ -1632,6 +1646,7 @@ mod tests {
             .filter_map(|t| t["name"].as_str())
             .collect();
         for expected in [
+            "eva_work_plan",
             "eva_projects_list",
             "eva_runs_list",
             "eva_runs_start",

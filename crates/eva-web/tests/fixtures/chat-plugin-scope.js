@@ -25,10 +25,13 @@
   const turns = [];
   const pluginWrites = [];
   let accountRefresh;
+  let holdProject;
+  const projectReady = new Promise(resolve => { holdProject = resolve; });
   const original = window.fetch;
   window.fetch = async (url, opts = {}) => {
     const u = new URL(url, location.href);
     check(u.origin === location.origin, "unexpected external request");
+    if (location.hash === "#/" && u.pathname === "/api/local/projects") await projectReady;
     if (accountRefresh && u.pathname === "/api/local/model-connections") await accountRefresh;
     if (u.pathname === "/api/local/plugins/native-sources" && (opts.method || "GET") === "GET") {
       return Response.json({servers:[{id:"docs",name:"Docs"}],skills:[{name:"review",description:"Review changes"}]});
@@ -43,8 +46,8 @@
   const pill = () => $(".chat-plugins-pill");
   const box = (n) => $('[data-chat-plugin="' + ids[n] + '"]');
   const dialog = () => $("#chat-plugins[open]");
-  const open = async () => {
-    pill().click();
+  const open = async (pending = false) => {
+    if (!pending) pill().click();
     await wait(() => dialog() && box(2), "missing plugin choices");
     fit(dialog(), dialog().querySelector(".dialog-body"), dialog().querySelector(".chat-plugins-actions"));
     check(box(2).disabled && !box(2).checked, "policy excluded account selectable");
@@ -83,7 +86,14 @@
     $("#proj-child-name").dispatchEvent(new Event("input", { bubbles: true }));
     $("#proj-child-name").closest("form").requestSubmit();
     await wait(() => pill() && $("#chat-model-connection")?.value === "shared:studio-router", "chat setup");
-    await open();
+    check($("#chat-composer-project")?.selectedOptions[0]?.textContent.includes("browser-lab"),
+      "project not shown while Chat checks it");
+    pill().click();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    check(dialog()?.innerText.includes("Checking this chat") && !box(0) && $("#chat-send-btn").disabled &&
+      !turns.length && !pluginWrites.length, "tools or send allowed before checking the folder");
+    holdProject();
+    await open(true);
     check(box(0).checked && box(1).checked, "not inheriting grants");
     box(1).click();
     await click("Cancel");

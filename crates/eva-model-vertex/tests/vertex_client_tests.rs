@@ -222,6 +222,25 @@ fn test_config(base_url: &str) -> VertexConfig {
 }
 
 #[test]
+fn request_timeout_has_an_actionable_reason_without_connection_details() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (release, stalled) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_http_request(&mut stream);
+        stalled.recv_timeout(Duration::from_secs(3)).is_ok()
+    });
+    let config = test_config(&url).with_timeout(Duration::from_millis(300));
+    let client = VertexClient::new(config, FakeTokenSource::ok("demo-value")).unwrap();
+    let err = client.complete(&[Message::user("Wait")], &[], &mut |_| {}).unwrap_err();
+    let _ = release.send(());
+    assert!(server.join().unwrap());
+    assert!(matches!(err, eva_harness::HarnessError::ModelTransient {ref message} if
+        message.contains("timed out") && !message.contains("demo-value") && !message.contains(&url)), "{err}");
+}
+
+#[test]
 fn stop_releases_the_turn_before_stalled_headers_or_sse_data_arrive() {
     for headers_sent in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

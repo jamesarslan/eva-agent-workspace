@@ -2,6 +2,10 @@
 
 Eva serves one web interface. Opening `/` takes you to `/app/`. Bookmarks such as `/#/work` open the same view at `/app/#/work`. Older chat links select the requested assistant and thread when available. The old Inbox opens Chat and the connection page opens Settings. If you last used the retired dashboard, you may need to sign in once.
 
+Open **Agents** to create a specialist and **Connections** to review sign-ins and tools. **Market** lists skills and plugins. **Library** reopens saved conversations. In Chat, **Overview** opens a second pane with the selected agent's screen, project files, terminal and a review of recorded actions. See [Agent workspaces](agent-workspaces.md) for permissions and limitations.
+
+![Sample agent workspace in Chat](images/chat-dark.png)
+
 Eva builds the interface into the binary from HTML, CSS and JavaScript files in `crates/eva-web`. The interface serves a strict Content Security Policy (`default-src 'none'`). The HTML, scripts and styles use `Cache-Control: no-store`. Changes to the embedded files give the scripts, their imports and styles a fresh URL, even if the version number stays the same. Reload an open tab after an upgrade to pick up the new build.
 
 When `eva-d` is running, run `eva open` or open `http://127.0.0.1:4310/app/`. To explore the interface with neutral sample data without starting a model server, run:

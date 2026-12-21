@@ -1,53 +1,13 @@
 //! OMP's helper can keep a native library mapped briefly after the RPC
 //! process exits. Retry only this private profile, never a sessions folder.
-use std::fs::{self, File};
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use crate::directory::Directory;
+use std::fs;
 use std::path::Path;
 use std::time::Duration;
-use windows_sys::Win32::Storage::FileSystem::{
-    FileIdInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
-};
-
-struct Directory {
-    // Keep the handle alive so the filesystem cannot reuse this ID.
-    _handle: File,
-    id: (u64, [u8; 16]),
-}
 
 impl Directory {
-    fn open(path: &Path) -> Option<Self> {
-        let file = File::options()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return None;
-        }
-        let mut info = FILE_ID_INFO::default();
-        // SAFETY: the live directory handle and output buffer match FileIdInfo.
-        let ok = unsafe {
-            GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                FileIdInfo,
-                (&mut info as *mut FILE_ID_INFO).cast(),
-                std::mem::size_of::<FILE_ID_INFO>() as u32,
-            )
-        };
-        (ok != 0 && info.FileId.Identifier != [0; 16]).then_some(Self {
-            _handle: file,
-            id: (info.VolumeSerialNumber, info.FileId.Identifier),
-        })
-    }
-
     fn retry(&self, path: &Path) -> bool {
-        let Some(current) = Self::open(path) else {
-            return false;
-        };
-        self.id == current.id && fs::remove_dir_all(path).is_err()
+        self.matches(path) && fs::remove_dir_all(path).is_err()
     }
 }
 
@@ -82,6 +42,8 @@ pub(super) fn remove_run(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
+    use std::os::windows::fs::OpenOptionsExt;
     use crate::model_connections::omp::{create_run, tests::fixture_dir, MODEL};
 
     #[test]

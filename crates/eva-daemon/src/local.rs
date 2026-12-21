@@ -1833,10 +1833,11 @@ fn plugin_agent_access(
     report: &eva_local::PluginsReport,
     agents: Vec<crate::db::DotProfile>,
     level: eva_worklevel::WorkLevel,
+    settings: &std::collections::BTreeMap<String, crate::agent_spaces::Preferences>,
 ) -> Vec<eva_local::PluginAgentAccess> {
     agents.into_iter().map(|agent| {
         let cap = crate::policy::CapabilityLevel::from_str_lossy(&agent.capability);
-        let policy = cfg.plugins_for_agent(&agent.id, cap);
+        let policy = crate::agent_spaces::plugin_policy(cfg, &agent.id, cap, settings.get(&agent.id));
         let policy_accounts = report.plugins.iter()
             .filter(|plugin| plugin.transport != "none")
             .flat_map(|plugin| &plugin.accounts)
@@ -1875,8 +1876,8 @@ async fn api_plugins(
     match tokio::task::spawn_blocking(move || {
         let mut report = provider.plugins(fresh)?;
         if let Some(db) = db {
-            if let Ok(agents) = db.list_dots() {
-                report.agents = plugin_agent_access(&cfg, &report, agents, eva_worklevel::current_level(&db.data_dir()));
+            if let (Ok(agents),Ok(settings)) = (db.list_dots(), crate::agent_spaces::overview(&db)) {
+                report.agents = plugin_agent_access(&cfg, &report, agents, eva_worklevel::current_level(&db.data_dir()), &settings);
             }
         }
         Ok(report)
@@ -2352,7 +2353,7 @@ const MODEL_ROUTER_PROVIDERS_KEY: &str = "model_router.providers";
 const MODEL_ROUTER_DEFAULT_PROVIDER_KEY: &str = "model_router.default_provider";
 mod shared;
 pub(crate) use shared::{checked_provider_default, clear_shared_default, is_free_model};
-pub(crate) use shared::{unique_connection_name, new_openrouter_sign_in, save_reviewed_provider, DefaultsRevision, clear_provider_defaults, default_harnesses, native_agent_lanes, native_lanes, native_lanes_for_chat, provider_default, shareable_providers};
+pub(crate) use shared::{unique_connection_name, new_openrouter_sign_in, save_reviewed_provider, DefaultsRevision, clear_provider_defaults, default_harnesses, native_agent_lanes, native_lanes, native_lanes_for_chat, named_native_lane, bridge_lane, provider_default, shareable_providers};
 use shared::{provider_vault, set_provider_default, SHARED_HARNESSES};
 
 #[cfg(test)]
@@ -3592,7 +3593,9 @@ async fn api_harness_defaults_put(
             let preset = entry.default_preset.as_str();
             let model = entry.default_model.as_str();
             let native = harness == "eva" && preset.strip_prefix("lane:").is_some_and(|lane| {
-                s.cfg.effective_lanes().iter().any(|l| l.id == lane && l.enabled
+                s.cfg.effective_lanes().into_iter()
+                    .chain(crate::vertex_accounts::choices(&s.cfg, &db))
+                    .any(|l| l.id == lane && l.enabled
                     && !matches!(l.kind, eva_router::LaneKind::Cli { .. }))
             });
             if (!native && !matches!(preset, "" | "default")) || (!model.is_empty() && model != preset) {
@@ -4626,7 +4629,7 @@ mod tests {
         });
         let report = eva_local::plugins_with_vault(temp.path(), eva_plugins::MemoryVault::new()).unwrap();
         for level in [eva_worklevel::WorkLevel::Safe, eva_worklevel::WorkLevel::Balanced] {
-            let rows = plugin_agent_access(&cfg, &report, db.list_dots().unwrap(), level);
+            let rows = plugin_agent_access(&cfg, &report, db.list_dots().unwrap(), level, &Default::default());
             let main = rows.iter().find(|row| row.id == "eva").unwrap();
             assert_eq!(main.engine, "omp");
             assert_eq!(main.policy_accounts.as_slice(), [first.clone()]);

@@ -63,7 +63,7 @@ function engineNote({ engine, profile, mode, sandboxed, vendor }) {
 
 // undefined means inherit from the latest question. null explicitly restores
 // saved permissions. [] is an intentional request to use no plugin accounts.
-export async function chooseChatPlugins({ agentId, engine, profile, mode, sandboxed, project, vendorTools, nativeTools, limit, current, onChoose, onManage }) {
+export async function chooseChatPlugins({ agentId, engine, profile, mode, sandboxed, project, vendorTools, nativeTools, limit, resolveScope, current, onChoose, onManage }) {
   if (document.getElementById("chat-plugins")) return;
   const revision = currentSessionRevision();
   const controller = new AbortController();
@@ -86,7 +86,7 @@ export async function chooseChatPlugins({ agentId, engine, profile, mode, sandbo
   const active = () => dialog.open && revision === currentSessionRevision() && current();
   function close() { dialog.close(); }
   window.addEventListener("hashchange", close);
-  const timeout = setTimeout(() => controller.abort(), 9000);
+  let timeout;
   dialog.addEventListener("close", () => {
     controller.abort();
     clearTimeout(timeout);
@@ -94,6 +94,19 @@ export async function chooseChatPlugins({ agentId, engine, profile, mode, sandbo
     dialog.remove();
     document.querySelector(".chat-plugins-pill")?.focus({ preventScroll: true });
   }, { once: true });
+  if (resolveScope) {
+    result.textContent = "Checking this chat’s folder and saved tools…";
+    const scope = await resolveScope();
+    if (!dialog.open) return;
+    if (!scope || !active()) {
+      result.textContent = "This chat changed or couldn’t load. Check the folder and open tools again.";
+      return;
+    }
+    ({ project, limit } = scope);
+    sandboxed = project?.sandbox_enabled;
+    result.textContent = "Loading tools…";
+  }
+  timeout = setTimeout(() => controller.abort(), 9000);
   const native = nativeTools && engine === "harness";
   let report, inventory;
   try {

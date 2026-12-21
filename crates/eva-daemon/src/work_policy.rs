@@ -7,7 +7,7 @@
 //! - **strict** ("Ask for everything") asks before every change and command.
 //! - **ask** ("Ask for changes") runs recognised tests, builds, linters and reads inside the project
 //!   on its own, and asks before edits and every other command.
-//! - **experienced_engineer** ("Experienced engineer") works on its own inside the project and asks
+//! - **experienced_engineer** ("Smart") works on its own inside the project and asks
 //!   before risky steps: pushing, deleting folders or anything outside the project, installing
 //!   software, network writes, reading secrets, admin rights, deploys and writes outside the project.
 //!
@@ -126,7 +126,7 @@ pub fn trust_mode_options(level: WorkLevel) -> Vec<TrustModeOption> {
                     "Runs tests and reads on its own. Asks before edits and other commands.",
                 ),
                 TrustMode::ExperiencedEngineer => (
-                    "Experienced engineer",
+                    "Smart",
                     "Works on its own inside the project. Asks before pushing, deleting, installing, network writes, secrets, or anything outside the project.",
                 ),
                 TrustMode::Turbo => (
@@ -184,7 +184,7 @@ pub fn tool_kind(tool_name: &str) -> ToolKind {
     }
 }
 
-/// Why Experienced engineer asks before a tool that is neither a shell, a file change nor a read.
+/// Why Smart asks before a tool that is neither a shell, a file change nor a read.
 /// These are omp tools that run code Eva cannot read, act on GitHub or GitLab, start other coding
 /// agents, or change the coding tool's own skills and memory. omp asks about them only for their
 /// changing actions. "Allow for this session" covers them.
@@ -784,7 +784,7 @@ pub fn evaluate(
                 irreversible: false,
             },
             _ => PolicyDecision::AutoAllow {
-                reason: "Experienced engineer allows routine work inside the project.".to_string(),
+                reason: "Smart allows routine work inside the project.".to_string(),
             },
         },
     }
@@ -1590,7 +1590,7 @@ fn normalize(p: &Path) -> PathBuf {
 }
 
 /// Files that commonly hold passwords, tokens or keys.
-fn is_secret_path(text: &str) -> bool {
+pub(crate) fn is_secret_path(text: &str) -> bool {
     let t = text.trim().trim_end_matches('/');
     if t.is_empty() || t.contains("://") {
         return false;
@@ -3671,7 +3671,7 @@ mod tests {
         assert!(matches!(decide("cat .env"), PolicyDecision::AskHuman { irreversible: false, .. }));
         assert!(matches!(decide("git push --force"), PolicyDecision::AskHuman { irreversible: true, .. }));
 
-        // Tools Experienced engineer asks about can be allowed for the session.
+        // Tools Smart asks about can be allowed for the session.
         let mut allows = HashSet::new();
         allows.insert(SessionGrant::Tool("eval".into()));
         let eval = |trust| evaluate(trust, WorkLevel::Balanced, &allows, proj, "eval", "Arguments:\n{}");
@@ -3787,7 +3787,7 @@ mod tests {
         assert_eq!(safe.iter().map(|o| o.dangerous).collect::<Vec<_>>(), vec![false, false, false, true]);
         assert_eq!(safe[0].label, "Ask for everything");
         assert_eq!(safe[1].label, "Ask for changes");
-        assert_eq!(safe[2].label, "Experienced engineer");
+        assert_eq!(safe[2].label, "Smart");
         assert_eq!(safe[3].label, "Bypass all permissions (Turbo)");
         assert!(safe[0].reason.is_none());
         assert!(safe[2].reason.as_deref().unwrap().contains("eva level balanced"));

@@ -268,6 +268,7 @@ impl VertexClient {
         if is_cancelled(cancel) {
             return Err(VertexError::Cancelled);
         }
+        let sent_at = std::time::Instant::now();
         let attempt = send(&body);
         if is_cancelled(cancel) {
             return Err(VertexError::Cancelled);
@@ -311,6 +312,13 @@ impl VertexClient {
                 });
             }
             Err(ureq::Error::Transport(err)) => {
+                // The platform may report a generic I/O error for a
+                // deadline. Preserve that distinction without the URL,
+                // response body, localized OS message or bearer token.
+                if (!cfg.timeout.is_zero() && sent_at.elapsed() >= cfg.timeout)
+                    || io_timeout(&err) {
+                    return Err(VertexError::TransportTransient("the request timed out".into()));
+                }
                 let msg = scrub_secret(&err.to_string(), secret);
                 if is_transient_transport(&err) {
                     return Err(VertexError::TransportTransient(msg));
@@ -396,6 +404,19 @@ fn is_thinking_config_rejection(body: &str) -> bool {
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn io_timeout(err: &ureq::Transport) -> bool {
+    let mut source = err.source();
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if matches!(io.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
+                return true;
+            }
+        }
+        source = cause.source();
+    }
+    false
 }
 
 fn is_transient_transport(err: &ureq::Transport) -> bool {

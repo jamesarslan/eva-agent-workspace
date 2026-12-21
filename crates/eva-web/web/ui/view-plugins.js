@@ -2206,6 +2206,7 @@ export function renderPlugins(
     onMcpConfirmValidate,
     onMcpDelete,
     fromSetup = false,
+    openServers = false,
     onRetry,
   },
 ) {
@@ -2272,7 +2273,7 @@ export function renderPlugins(
   if (hasAccounts) tabs.push(["access", "Chat access", "Access"]);
   tabs.push(["servers", "Custom servers", "Servers"], ["kits", "Starter kits"]);
   const selected = activeTab === "kits" ? "kits"
-    : priorPage === "servers" ? "servers"
+    : priorPage === "servers" || (!priorPage && openServers) ? "servers"
     : hasAccounts && (priorPage === "access" || (!priorPage && pluginAccessSelection?.engine)) ? "access"
     : "catalog";
   const nav = el("div", { class: "tab-bar plugin-pages", attrs: { role: "tablist", "aria-label": "Plugins" } });

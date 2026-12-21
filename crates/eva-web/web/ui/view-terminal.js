@@ -774,6 +774,7 @@ export function detachTerminalObservers() {
 export function renderTerminal(
   root,
   {
+    projectPanel = "",
     loading = false,
     enabled = true,
     error = "",
@@ -803,10 +804,12 @@ export function renderTerminal(
       el(
         "div",
         { class: "page-head-main" },
-        el("h1", { class: "title", text: "Terminal", tabindex: -1 }),
+        el(projectPanel ? "h2" : "h1", { class: "title", text: projectPanel ? "Your terminal" : "Terminal", tabindex: -1 }),
         el("p", {
           class: "lede",
-          text: "Interactive shell and one-click sign-in presets on this computer.",
+          text: projectPanel
+            ? "New shells open in " + projectPanel + " on this computer. Only you type here. Shells stay open in Terminal when you switch panels."
+            : "Interactive shell and one-click sign-in presets on this computer.",
         }),
       ),
     ),
@@ -901,9 +904,14 @@ export function renderTerminal(
     }),
   );
 
-  page.append(el("div", { class: "terminal-toolbar" }, presetsRow));
-
   const sessionList = Array.isArray(sessions) ? sessions : [];
+  if (!projectPanel) page.append(el("div", { class: "terminal-toolbar" }, presetsRow));
+  else if (sessionList.length) {
+    page.append(el("div",{class:"studio-row"},
+      el("button",{class:"btn sm",type:"button",text:launchingPreset?"Starting…":"New shell",
+        disabled:Boolean(launchingPreset),on:{click:()=>onLaunchPreset?.("shell")}}),
+      el("a",{class:"btn sm ghost",href:"#/terminal",text:"All terminals"})));
+  }
   const activeSession =
     sessionList.find((s) => s && s.id === activeSessionId) || sessionList[0] || null;
 
@@ -1015,7 +1023,7 @@ export function renderTerminal(
         "div",
         { class: "terminal-empty-box" },
         el("p", {
-          text: "Start a shell or choose a quick command above to sign in to tools and run diagnostics.",
+          text: projectPanel ? "Run commands using your local account." : "Start a shell or choose a quick command above to sign in to tools and run diagnostics.",
         }),
         el("button", {
           class: "btn sm primary",

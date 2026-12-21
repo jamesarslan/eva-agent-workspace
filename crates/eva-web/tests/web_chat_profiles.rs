@@ -330,3 +330,18 @@ fn routing_ux_polish_models_chat_and_work_launcher() {
         "routing ux polish across models chat and work",
     );
 }
+
+#[test]
+fn agent_workspace_preserves_permissions_skills_and_model_order() {
+    check_viewports(include_str!("fixtures/agent-workspaces.js"), "Agent project and model settings");
+}
+
+#[test]
+fn work_plans_match_only_local_choices_and_reuse_launch_tickets() {
+    check_viewports(include_str!("fixtures/work-planner.js"), "Review and retry portable Work plans");
+}
+
+#[test]
+fn agent_studio_browses_local_pages_without_starting_external_actions() {
+    check_viewports(include_str!("fixtures/agent-studio.js"), "Local agent workspace pages");
+}

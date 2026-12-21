@@ -56,10 +56,17 @@
     await wait(() => q("#chat-approvals summary") && q('.chat-new-btn'), "initial chat");
     const review = q("#chat-approvals");
     check(!review.open, "workspace approval covers conversation");
+    const welcome = q(".chat-thread > .chat-empty:only-child");
     review.querySelector("summary").click();
     await frame();
     check(review.open && box(review.querySelector(".approval-card")).height > 0, "approval unavailable");
+    if (innerWidth >= 1200 && innerHeight >= 768) {
+      check(welcome && !box(welcome).height, "approval competing with empty greeting");
+      check(box(q("#chat-send-btn")).bottom <= innerHeight && hit(q("#chat-input")),
+        "approval displaced the composer");
+    }
     review.querySelector("summary").click();
+    if (welcome) check(box(welcome).height > 0, "greeting did not return after review");
     q(".chat-new-btn").click();
     await wait(() => q('#chat-composer-project option[value="p_notes"]') &&
       q('#chat-composer-engine option[value="omp"]'), "new chat choices");

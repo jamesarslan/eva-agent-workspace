@@ -32,6 +32,10 @@
   let writes = 0;
   window.fetch = async (target, options = {}) => {
     const url = new URL(target, location.href);
+    if (url.origin === location.origin && url.pathname === "/api/agents/readiness" &&
+      options.method === "POST" && JSON.parse(options.body).op === "status") {
+      return Response.json({ projects: [project], platform:"windows", version:"test", data:true });
+    }
     if (url.origin !== location.origin || (options.method || "GET") !== "GET") {
       writes++;
       return Response.json({}, { status: 409 });
@@ -53,7 +57,7 @@
     if (path === work + "/" + session.id + "/events") {
       return new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } });
     }
-    if (path === "/api/local/presets") return Response.json({ ...report, omp: { installed: false },
+    if (path === "/api/local/presets") return Response.json({ ...report, device_readiness:true, omp: { installed: false },
       freehand: { installed: false },
       presets: [{ harness: "eva", name: "local", label: "Automatic", ready: report.native_work_configured },
         ...["claude", "codex"].map(harness => ({ harness, name: "default", source: "builtin", ready: false })),
@@ -91,6 +95,14 @@
     const submit = "[data-launcher-submit]";
     await wait(() => $("#work-launch-preset-uses a"), "launcher link");
     field("#work-launch-prompt", text);
+    await wait(() => $(".work-launch-path .check-folder"), "permission check");
+    $(".work-launch-path .check-folder").click();
+    const sheet = 'dialog[aria-label="Device permissions"]';
+    await wait(() => $(sheet + " details[open] select"), "project permissions");
+    check($(sheet + " select").value === project.id, "checked a different project");
+    $(sheet + " footer button.primary").click();
+    await wait(() => !$(sheet), "close permission checks");
+    check($("#work-launch-prompt").value === text && !writes, "permission check modified the draft or workspace");
     check($(submit).disabled, "empty order enabled Start");
     $(submit).form.requestSubmit();
     await goBack("#work-launch-preset-uses a", "#/work/p/" + project.id, "#work-launch-prompt");

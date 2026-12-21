@@ -13,6 +13,9 @@ pub const NOTICE_KIND_BACKUP_MODEL: &str = "backup_model";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolRole {
+    /// A single supplied reference. Only the web reader and enabled
+    /// reading instructions. No local files or action tools.
+    Reference,
     /// Only read-only tools (reading files, listing, searching, reading skills).
     ReadOnly,
     /// Read-only tools plus writing and editing files inside the workspace.
@@ -25,7 +28,7 @@ impl ToolRole {
     /// Returns `true` if this role permits advertising a tool of `kind`.
     pub fn allows(self, kind: ToolKind) -> bool {
         match self {
-            ToolRole::ReadOnly => matches!(kind, ToolKind::ReadOnly),
+            ToolRole::Reference | ToolRole::ReadOnly => matches!(kind, ToolKind::ReadOnly),
             ToolRole::WorkspaceWrite => matches!(kind, ToolKind::ReadOnly | ToolKind::FileWrite),
             ToolRole::FullAccess => true,
         }
@@ -34,9 +37,9 @@ impl ToolRole {
 
 /// Effective role after applying a lane's `read_only` restriction.
 ///
-/// When `lane_read_only` is `true`, the role is always narrowed to [`ToolRole::ReadOnly`].
+/// A read-only lane cannot expand a reference request into local file access.
 pub fn effective_role(requested: ToolRole, lane_read_only: bool) -> ToolRole {
-    if lane_read_only {
+    if lane_read_only && requested != ToolRole::Reference {
         ToolRole::ReadOnly
     } else {
         requested
@@ -45,12 +48,21 @@ pub fn effective_role(requested: ToolRole, lane_read_only: bool) -> ToolRole {
 
 /// Filter an explicit list of tools to only those permitted by `role`.
 pub fn filter_tools_for_role(tools: Vec<Box<dyn Tool>>, role: ToolRole) -> Vec<Box<dyn Tool>> {
-    tools.into_iter().filter(|t| role.allows(t.kind())).collect()
+    tools.into_iter().filter(|t| role.allows(t.kind())
+        && (role != ToolRole::Reference || matches!(t.name(),"read_page"|"read_skill"))).collect()
 }
 
 /// Build the default harness tool set filtered to `role`.
 pub fn tools_for_role(role: ToolRole) -> Vec<Box<dyn Tool>> {
     filter_tools_for_role(default_tools(), role)
+}
+
+#[test]
+fn read_only_lane_never_expands_a_reference() {
+    for restricted in [false,true] {
+        let role=effective_role(ToolRole::Reference,restricted);
+        assert!(tools_for_role(role).is_empty());
+    }
 }
 
 /// A plain-language notice attached to a completed turn.

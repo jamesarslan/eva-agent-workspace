@@ -61,6 +61,9 @@ pub struct LaneFailure {
     pub lane_id: String,
     pub label: String,
     pub message: String,
+    /// Fixed local text, separate from the provider diagnostic.
+    #[serde(skip)]
+    pub notice: Option<&'static str>,
 }
 
 /// Outcome of a completed harness turn.
@@ -272,6 +275,7 @@ pub fn run_turn(
                     lane_id: lane.id.clone(),
                     label: label.clone(),
                     message,
+                    notice: None,
                 });
                 previous_failed = Some((lane.id.clone(), label));
                 continue;
@@ -288,9 +292,11 @@ pub fn run_turn(
         // Disk and caller-supplied skills are merged below into one `read_skill` tool so
         // `Harness` does not register a duplicate or emit duplicate warnings.
         lane_config.skill_dirs.clear();
-        if let Some(learned_window) = context_store.get(&lane.id) {
-            lane_config.context_budget = lane_config.context_budget.with_window(learned_window);
-        }
+        lane_config.context_budget = request.lane_options.context_for(
+            lane,
+            &lane_config.context_budget,
+            context_store.get(&lane.id),
+        );
 
         // Narrow tools by caller role and lane read-only flag.
         let role_for_lane = effective_role(request.role, lane.read_only);
@@ -442,6 +448,7 @@ pub fn run_turn(
                     lane_id: lane.id.clone(),
                     label: label.clone(),
                     message,
+                    notice: crate::failure::notice(&err),
                 });
                 previous_failed = Some((lane.id.clone(), label));
             }

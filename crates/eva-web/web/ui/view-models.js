@@ -7,6 +7,7 @@ import { modelLibrary, stopModelLibrary, transferSetup } from "./model-library.j
 import { agentSetup, freeHandTools } from "./agent-setup.js";
 import { openRouterPicker } from "./openrouter-models.js";
 import { localModels } from "./local-models.js";
+import { openVertex } from "./vertex-accounts.js";
 import { shortModelDisplay } from "./model-connections.js";
 import { clear, el } from "./dom.js";
 import {
@@ -175,7 +176,7 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
     { id: "openai_compat", title: services.length ? "OpenAI & compatible APIs" : "OpenAI-compatible server",
       sub: services.length ? "Groq, Mistral, Together or your server" : "Local server or HTTPS provider", kind: "api" },
     ...(grokPreset ? [{ id: "xai", title: "Grok API", sub: sample ? "Try an xAI example" : "Use an xAI API key", kind: "api" }] : []),
-    { id: "vertex", title: "Google Vertex AI", sub: "Gemini setup guide", kind: "guide" },
+    { id: "vertex", title: "Google Vertex AI", sub: "Gemini · Google Cloud sign-in", kind: "guide" },
     { id: "local_gguf", title: "Local model", sub: "Connect a server or download a model", kind: "local" },
   ];
   let wizardHandle = null;
@@ -243,12 +244,17 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
           }
           if (picked?.kind === "cli") {
             const opened = await addAgentProfile(picked.id, wizardHandle, () =>
-              openAddProviderWizard(refreshHost, { piSignIn, openRouterModels, providerPresets }));
+              openAddProviderWizard(refreshHost, options));
             const error = wizardHandle?.dialog.querySelector("#provider-selection-error");
             if (!opened && error) {
               error.textContent = "Agent sign-ins aren’t available right now. Refresh Agent sign-ins in Models and try again.";
               error.scrollIntoView({ block: "nearest" });
             }
+            return false;
+          }
+          if (picked?.id === "vertex" && options.onUseModel && !sample) {
+            wizardHandle?.close();
+            openVertex({ useModel:options.onUseModel, refresh:()=>refreshHost(true) });
             return false;
           }
           if (picked && picked.kind === "local") {
@@ -1467,7 +1473,7 @@ export function renderModels(
     const caret = restore && active.id === "models-search" ? [active.selectionStart, active.selectionEnd] : null;
     clear(root);
     const routing = currentTab === "routing";
-    const onAdd = () => openAddProviderWizard(refreshHub, { piSignIn, openRouterModels, providerPresets });
+    const onAdd = () => openAddProviderWizard(refreshHub, { piSignIn, openRouterModels, providerPresets, onUseModel });
     const addProvider = el("button", {
       type: "button", class: "btn primary", id: "models-add-provider-btn",
       attrs: { "aria-label": "Add account or provider" },

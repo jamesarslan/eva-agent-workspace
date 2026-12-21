@@ -1,8 +1,10 @@
 //! Runs one chat turn through the harness over the configured model lanes.
 #![forbid(unsafe_code)]
 
+mod budget;
 pub mod context_store;
 pub mod event;
+mod failure;
 pub mod lane_model;
 pub mod phrases;
 pub mod roles;

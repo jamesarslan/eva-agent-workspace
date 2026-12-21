@@ -2,7 +2,7 @@
 // Keep the draft mapping in memory only. A trusted Eva host may register
 // pasted values in its own volatile vault. The prompt contains `$$<KIND>_<HEX8>:L$$` placeholders.
 
-import { fetchSecretsConfig, obfuscatePastedSecrets } from "./api.js";
+import { currentSessionRevision, fetchSecretsConfig, obfuscatePastedSecrets } from "./api.js";
 import { clear, el } from "./dom.js";
 
 let cachedSecretsConfig = {
@@ -13,8 +13,10 @@ let cachedSecretsConfig = {
 };
 
 const sessionSecrets = new Map();
+let guardRead = null;
 
 export function clearDraftSecrets() {
+  guardRead = null;
   sessionSecrets.clear();
   cachedSecretsConfig.vaulted_count = 0;
   cachedSecretsConfig.loaded = false;
@@ -35,6 +37,7 @@ export function getCachedSecretsMode() {
 
 export function setCachedSecretsConfig(next) {
   if (!next || typeof next !== "object") return cachedSecretsConfig;
+  guardRead = null;
   cachedSecretsConfig = {
     mode: ["auto", "on", "off"].includes(String(next.mode || "").toLowerCase())
       ? String(next.mode).toLowerCase()
@@ -48,12 +51,18 @@ export function setCachedSecretsConfig(next) {
 
 export async function loadSecretsConfig() {
   if (typeof fetch !== "function") return cachedSecretsConfig;
-  try {
-    const cfg = await fetchSecretsConfig();
-    if (cfg) setCachedSecretsConfig(cfg);
-  } catch (_err) {
-    // Older daemon or preview without secrets endpoint keeps safe default "auto".
-  }
+  const revision = currentSessionRevision();
+  if (guardRead?.revision === revision) return guardRead.pending;
+  // A composer can mount several times as its agent and accounts arrive.
+  const read = { revision };
+  guardRead = read;
+  read.pending = fetchSecretsConfig().then(cfg => {
+    if (cfg && guardRead === read && revision === currentSessionRevision()) setCachedSecretsConfig(cfg);
+    return cachedSecretsConfig;
+  }).catch(() => cachedSecretsConfig).finally(() => {
+    if (guardRead === read) guardRead = null;
+  });
+  await read.pending;
   return cachedSecretsConfig;
 }
 

@@ -605,6 +605,24 @@ summary.chat-assistant-current:hover { background: var(--surface-hover); }
   min-height: min-content;
   margin-top: auto;
 }
+/* Reviewing a request uses the space reserved for an empty greeting. */
+.chat-view:has(.chat-approvals[open]) .chat-thread:has(> .chat-empty:only-child) { display: none; }
+@media (min-width: 720px) and (max-height: 860px) {
+  .chat-view:has(.chat-empty):has(.chat-approvals[open]) { gap: var(--space-3); }
+  .chat-view:has(.chat-approvals[open]) .chat-prompts { padding-bottom: var(--space-3); }
+}
+@media (min-width: 720px) and (max-height: 755px) {
+  .chat-view:has(.chat-empty):has(.chat-approvals[open]) { padding-block: var(--space-2); gap: var(--space-2); }
+  .chat-approvals[open] .approval-card { padding: var(--space-3) var(--space-4); gap: var(--space-2); }
+  .chat-view:has(.chat-empty):has(.chat-approvals[open]) .chat-composer { padding-block: var(--space-3); gap: var(--space-2); }
+  .chat-view:has(.chat-empty):has(.chat-approvals[open]) .chat-input { min-height: 42px; }
+}
+@media (min-width: 720px) and (max-height: 670px) {
+  .chat-view:has(.chat-empty):has(.chat-approvals[open]) :is(.attention-strip, .chat-review-heading) { padding-block: var(--space-1); }
+  .chat-view .chat-empty .agent-portrait.lg { display: none; }
+  .chat-view .chat-empty { padding-block: var(--space-2); }
+  .chat-view .chat-prompts { padding-bottom: var(--space-3); }
+}
 .chat-empty {
   display: grid;
   gap: var(--space-3);
@@ -2933,6 +2951,7 @@ body:not(.keyboard-open) .chat-view:has(.trial-chat) .chat-composer-wrap { posit
   color: var(--text-muted);
   font-size: var(--text-sm);
 }
+.chat-native-bar .chat-project-access.is-full-access { color: var(--danger-text); font-weight: var(--weight-strong); }
 .chat-native-bar .chat-keyword { min-height: 31px; font-size: var(--text-sm); color: var(--text-muted); }
 .chat-native-bar .chat-keyword[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-soft-text); }
 @media (min-width: 1031px) {
@@ -3054,4 +3073,60 @@ body:not(.keyboard-open) .chat-view:has(.trial-chat) .chat-composer-wrap { posit
   .chat-native-bar .chat-project-access { font-size: var(--text-xs); }
   .chat-native-bar .chat-keyword { min-height: 38px; }
   body.keyboard-open .chat-native-bar:not(:has([aria-pressed="true"])) { display: none; }
+}
+
+/* Side-by-side with an agent screen, align controls in two rows based on
+   the actual conversation width. Keep the model beside Send on a laptop. */
+@media (min-width: 760px) {
+  @container composer (min-width: 26rem) and (max-width: 49.999rem) {
+    .chat-composer .chat-composer-footer {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      row-gap: var(--space-3);
+    }
+    .chat-composer .chat-composer-footer .chat-composer-controls {
+      display: flex;
+      flex: 1 1 100%;
+      flex-wrap: wrap;
+      gap: var(--space-2);
+    }
+    .chat-composer .chat-composer-footer .chat-composer-controls .chat-composer-select {
+      min-width: 0;
+      flex: 1 1 6rem;
+      width: auto;
+      max-width: 34cqw;
+    }
+    .chat-composer .chat-composer-footer .chat-composer-controls .chat-composer-select:has(#chat-model-connection) {
+      flex-basis: 11rem;
+      max-width: 46cqw;
+    }
+    .chat-composer .chat-composer-controls .chat-plugins-pill { flex-shrink: 0; }
+    .chat-composer .chat-composer-footer .chat-composer-end {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      flex: 1 1 100%;
+      min-width: 0;
+      gap: var(--space-4);
+    }
+    .chat-composer .chat-model-rail { flex: 1 1 auto; min-width: 0; width: auto; }
+    .chat-composer .chat-model-rail .chat-model-pill { flex: 1 1 9rem; max-width: none; }
+    .chat-composer .chat-model-rail .chat-effort-pill { flex: 0 1 7rem; max-width: 35%; }
+    .chat-composer .chat-composer-actions { flex: 0 0 auto; gap: var(--space-3); }
+    .chat-composer .chat-composer-footer .custom-select.is-compact .custom-select-trigger {
+      font-size: var(--text-sm);
+      min-height: 36px;
+      padding-inline: var(--space-3);
+    }
+    .chat-composer .chat-input { min-height: 48px; }
+    .chat-native-bar .chat-project-access { flex: 1 1 11rem; }
+    .chat-native-bar .chat-keyword { min-height: 34px; }
+  }
+  @container composer (min-width: 28rem) and (max-width: 49.999rem) {
+    .chat-composer .chat-composer-footer:not(:has(.chat-model-rail)) .chat-composer-controls:not(:has(#chat-model-connection)) {
+      flex: 1 1 19rem;
+    }
+    .chat-composer .chat-composer-footer:not(:has(.chat-model-rail)) .chat-composer-end { flex: 0 0 auto; margin-inline-start: auto; }
+  }
 }

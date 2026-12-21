@@ -17,6 +17,7 @@ use tokio::sync::Semaphore;
 use crate::{config::EvaConfig, db::EvaDb, projects, work_sessions::WorkSessionManager};
 
 mod machine;
+pub(crate) mod remote;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use machine::sample_test_child;
 pub(crate) use machine::WorkProcess;
@@ -42,6 +43,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
         .route("/api/local/watch", get(list))
         .route("/api/local/watch/terminal", get(terminal))
         .route("/api/local/watch/control", post(control))
+        .route("/api/local/watch/remote", post(remote::handle))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(Monitor {
             cfg,
@@ -81,12 +83,16 @@ struct Project {
     id: String,
     folder: PathBuf,
     children: Vec<PathBuf>,
+    exact_folder: bool,
     sandbox: bool,
     actor: String,
 }
 
 impl Project {
     fn owns(&self, cwd: &Path) -> bool {
+        if self.exact_folder {
+            return cwd == self.folder;
+        }
         cwd.starts_with(&self.folder) && !self.children.iter().any(|root| cwd.starts_with(root))
     }
 }
@@ -188,6 +194,7 @@ impl Monitor {
             id: id.into(),
             folder,
             children,
+            exact_folder: false,
             sandbox,
             actor,
         })

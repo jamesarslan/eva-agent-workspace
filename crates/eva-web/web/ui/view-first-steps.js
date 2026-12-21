@@ -1,9 +1,11 @@
 // Guided First steps view: five live checks from daemon routes, the computer's safety level, copyable commands, and starter chat handoff.
 
 import { agentSetup } from "./agent-setup.js";
+import { deviceChecks } from "./device-checks.js";
 import { pluginSetupButton } from "./plugin-start.js";
 import { trialPage } from "./api.js";
 import { connectionSummary, defaultChatAccount, signIns, chatSignIn, checkedSignIn } from "./model-connections.js";
+import { openVertex } from "./vertex-accounts.js";
 import { CHAT_ENGINES, pluginAccessReason, isVendorEngine } from "./chat-plugins.js";
 import { clear, el } from "./dom.js";
 import { chip, commandBox, icon, mark, notice, offlineChecks, panel, skeleton } from "./components.js";
@@ -532,6 +534,7 @@ export function renderFirstSteps(
     onStartChat,
     onReviewPlugins,
     onConnectModel,
+    onUseModel,
     checks = null,
     accounts = null,
     loading = false,
@@ -553,7 +556,9 @@ export function renderFirstSteps(
     harnessSettings = null,
     harnessSaving = false,
     modelConnectionsAvailable = false,
+    accountsFailed = false,
     firstSetup = false,
+    deviceReadiness = false,
     onSelectChatEngine = null,
     onRecheckAgents,
     plugins = null,
@@ -627,6 +632,15 @@ export function renderFirstSteps(
   if (loading && projects === null) {
     const p = panel("Checking your setup");
     p.body.append(skeleton(5, "setup steps"));
+    page.append(p.el);
+    return show();
+  }
+
+  if (accountsFailed) {
+    const p = panel("Couldn’t check saved accounts");
+    p.body.append(el("p", { text: "Reconnect to Eva and try again. Your saved accounts haven’t changed." }),
+      el("button", { class:"btn primary", type:"button", id:"setup-retry-accounts",
+        text:"Check accounts again", on:{click:onRetry} }));
     page.append(p.el);
     return show();
   }
@@ -1005,6 +1019,9 @@ export function renderFirstSteps(
   if (addSeveral) addSeveral.textContent = "Add tools";
   const setup = el("section", { class: "setup-path", attrs: { "aria-label": "Quick setup" } },
     model,
+    !canTry && accounts?.vertex_adc_hint && onUseModel && step("google",
+      "Google Cloud found", "Check the sign-in on this computer and choose a Gemini model.",
+      el("button", { class:"btn", type:"button", text:"Use Gemini", on:{click:()=>openVertex({useModel:onUseModel})} })),
     step(2, engineName, hint,
       buildEngineChoices(harnessSettings, harnessSaving, onSelectChatEngine, provider, engine, onRecheckAgents),
       engine === "harness" || selected?.available),
@@ -1013,6 +1030,8 @@ export function renderFirstSteps(
         el("a", { class: "btn link", href: "#/plugins?from=setup",
           text: addSeveral ? (count ? "Review" : "Browse") : count ? "Manage plugins" : "Add plugins",
           on: { click: () => onReviewPlugins?.(engine) } })), count > 0 && !basic && !isVendorEngine(engine) && inChat),
+    deviceReadiness && step("permissions","Device permissions","Check folders, agent browsers and SSH before the first task.",
+      el("button",{class:"btn",type:"button",text:"Check permissions",on:{click:()=>deviceChecks({project:savedProjectId,section:savedProjectId?"project":""})}})),
     launch);
   if (checks) setup.append(offlineChecks(checks));
   page.append(setup);

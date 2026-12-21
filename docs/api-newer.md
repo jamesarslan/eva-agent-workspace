@@ -23,7 +23,7 @@ Response (`200 OK`):
 ```json
 {
   "service": "eva-d",
-  "version": "0.23.1",
+  "version": "0.24.0",
   "status": "ok",
   "features": [
     "chat_stream",
@@ -112,7 +112,35 @@ Newer feature flags:
 - `omp_work_plugins` — select [plugin tools for one OMP Work session](#plugin-tools-in-omp-work).
 - `session_tool_allows` — thread-scoped **Allow for this chat** approvals (`allow_session: true` on `POST /api/approvals/{id}/decide`) and `GET`/`DELETE /api/dots/{dot_id}/session-allows`. See [Session-scoped tool approvals](#session-scoped-tool-approvals).
 
+- `native_project_tools`, `native_project_access` and `native_work_tools` cover Native project actions, permission review and tool-enabled Work.
+- `native_agent_routes`, `agent_suggestions`, `device_readiness` and `vertex_accounts` cover reviewed backup and worker models, drafts, permission checks and Google Cloud accounts. See [Agent workspaces](#agent-workspaces).
+
 ---
+
+## Agent workspaces
+
+See the [desktop guide](agent-workspaces.md) for user workflows, supported agents and limitations. The authenticated app reads `GET /api/agents` for the agent roster, current revisions, display options and registered machines. `GET /api/market` returns the built-in and locally installed skill catalog and kits. Neither read starts a browser, installs a skill or opens an SSH connection.
+
+The following POST routes are for the local desktop. They check the signed-in user and require a direct loopback connection with a matching local Host and Origin, `Sec-Fetch-Site: same-origin` and `X-Eva-Agent: active`. Forwarded and mobile requests are refused. Send JSON and keep the data local. Use the planner for integrations that only need to propose a job.
+
+| POST path | Purpose |
+| --- | --- |
+| `/api/agents` | Create or save a profile. Supply `name`, `role`, `instructions`, `read_only`, `archived` and `options`. Send the current `id` and `revision` when editing. A save replaces the options, invalidates the old screen and can pause routines. Full access requires explicit confirmation. Omit `memory` to preserve the notebook. |
+| `/api/agents/{id}/memory` | Read the revision and private notebook. A profile save can include `memory.preferences` and `memory.facts` with limits of 1,375 and 2,200 characters. |
+| `/api/agents/{id}/history` | Search with `project` and `query` or read a matching `message`. This is a local review. A model's opt-in history tool has a separate, smaller result limit. |
+| `/api/agents/{id}/suggestions` | Use `op: list` or `op: dismiss` with `ids`. Accepting a proposal goes through the existing editor, skill installer or Work review. Listing a proposal never applies it. |
+| `/api/agents/usage` | Request `days` of 7, 30 or 90 and optionally `agent`. Daily UTC counts cover measured Native requests and skill reads. A missing provider usage report does not imply free tokens. |
+| `/api/agents/project-files` | List a registered `project` and optional `path` array of directory names, or preview a `file` there. This is read-only. Links, protected names and unsupported previews are skipped or rejected. |
+| `/api/agents/readiness` | `op` is `status`, `screen`, `read` or `write`. Supply the registered `project` for either project check. Only `write` with `confirmed: true` tries a temporary file there. |
+| `/api/agents/vertex` | Use `action` of `status`, `check`, `save` or `remove`. Check verifies the existing Google sign-in. Save takes a `target` with project, location, model and effort. Remove uses the saved `id`. No OAuth codes or keys belong in these requests. |
+| `/api/market` | `op` supports `browse`, `search`, `review`, `paste`, `inspect`, `install`, `health` and `remove`. Installation requires a current review token, digest and acknowledgement. Removal checks the digest and assignment stamp. The installer accepts documents only. |
+| `/api/agents/screen-setup` | `op: check` inspects a registered SSH target. A confirmed `install` rechecks the target, platform, version and previous helper before updating the separate on-demand helper. |
+| `/api/agents/{id}/screen` | `op` supports `status`, `start`, `frame`, `input`, `grant`, `take` and `stop`. Use the current revision, session and thread as applicable. Supply the previous `frame_id` to skip retransmitting identical pixels. Taking control revokes the chat grant. |
+| `/api/local/watch/remote` | Supply a saved SSH `target`, a `folder` below the remote home and an `action`. Start with `op: list`. `preview` and `presets` check the folder key. `start`, `send` and `interrupt` require explicit confirmation and a current stamp. The helper accepts structured operations only. |
+
+For a direct Native Chat, `X-Eva-Agent-Revision` pins the profile. The desktop can request `X-Eva-Project-Access` of `ask`, `smart` or `full` within the saved policy. Only a reviewed request with the current primary model and `X-Eva-Agent-Routing: reviewed` can use its saved alternates. A stale selection needs fresh review. Existing messages keep their saved destination.
+
+On `POST /api/local/work-sessions`, `native_tools: true` opts a compatible Native session into project tools. A reviewed local plan uses one `session_only` launch per job with an `assignment` containing a unique `ticket` and, for a named role, `agent_id` and `revision`. Retain the same ticket across a retry to avoid duplicate launches. The `eva_work_plan` MCP tool returns a draft for Chat. It cannot grant permissions or call the launcher.
 
 ## Today
 
@@ -1984,7 +2012,7 @@ Feature flag: `mcp_server`.
 
 ### `POST /api/local/mcp`
 
-Authenticated Streamable HTTP Model Context Protocol (JSON-RPC 2.0) endpoint exposing 16 Eva workspace, question, checklist, web, memory, run, skill, artifact, and federated plugin tools: `eva_ask_user`, `eva_todo_update`, `eva_projects_list`, `eva_runs_list`, `eva_runs_start`, `eva_memory_search`, `eva_memory_remember`, `eva_spaces_save`, `eva_web_read`, `eva_web_search`, `eva_skills_list`, `eva_skills_read`, `eva_send_file`, `eva_plugins_list`, `eva_plugin_load`, and `eva_plugin_call`. Oversized tool outputs are automatically materialized cleanly.
+Authenticated Streamable HTTP Model Context Protocol (JSON-RPC 2.0) endpoint exposing Eva planning, workspace, question, checklist, web, memory, run, skill, artifact, and federated plugin tools: `eva_work_plan`, `eva_ask_user`, `eva_todo_update`, `eva_projects_list`, `eva_runs_list`, `eva_runs_start`, `eva_memory_search`, `eva_memory_remember`, `eva_memory_scope_list`, `eva_memory_scope_bind`, `eva_memory_record`, `eva_memory_rate`, `eva_spaces_save`, `eva_web_read`, `eva_web_search`, `eva_skills_list`, `eva_skills_read`, `eva_send_file`, `eva_plugins_list`, `eva_plugin_load`, and `eva_plugin_call`. Oversized tool outputs are automatically materialized cleanly.
 
 ---
 

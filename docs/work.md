@@ -16,6 +16,10 @@ Check the model and access before starting. **Back to Chat**, Escape and the clo
 
 Work starts the review at **Ask for everything**. If your server lacks that option, choose access explicitly. Chat history, tool selections and approvals stay in Chat. Check the agent’s own limits below before starting.
 
+## Assign work from Chat
+
+Use `/team` in Chat or **Plan Work** for one to four reviewed jobs. Match each to a local project, a role and an available model. `/remote` opens the separate SSH session review. See [agent workspaces](agent-workspaces.md#start-a-team-from-chat) for handoffs, the planner MCP server and remote OMP.
+
 ## Check progress
 
 Press **G W** to open Work. **Working** means the agent is busy. **Ready** means it is waiting for input. **Needs model** means Eva Native has no configured route for the session. A project can have several live sessions, even when none is working.
@@ -24,7 +28,7 @@ Press **G W** to open Work. **Working** means the agent is busy. **Ready** means
 
 Select **Preview session** at the right of a row. A wide window shows a preview beside the projects. A phone opens it under the row. Select it again to close it. When an agent reports tasks, the preview shows how many are complete and the current task. **Open to resume** takes you to the conversation. The agent waits for you to resume or send a message.
 
-Use **Requests** to open the original question or approval. Filtering by status or typing into **Search work** keeps those requests visible. Expand a project's ended sessions to read past work. The list shows up to 50 sessions with live work first. When older sessions are outside this list, search and counts cover only the displayed set.
+Use **Requests** to open the original question or approval. Filtering by status or typing into **Search work** keeps those requests visible. Expand a project's ended sessions to read past work. The list shows up to 50 sessions with live work first. When older sessions are outside this list, search and counts cover only the displayed set. When all sessions have ended, the latest session in each project is visible. Expand the earlier sessions or choose **Ended** to see them all.
 
 Select **Live stats** in a live session’s preview to see its CPU, memory and any available GPU readings in [Watch factory](web.md#watch-factory). **Open in Work** returns to the selected session.
 
@@ -64,7 +68,8 @@ the agent's own configuration.
 Choose **Start** to change a project’s last choice. **Agent** controls which models appear.
 
 - **Eva Native** lists ready model connections from Eva's settings, including OpenRouter Free when configured. The web launcher prefers the active native model for a new project when Eva Native is the Chat engine.
-  - **A specific provider** receives just the current message, with no agent tools or conversation history. If that connection fails, Eva reports the problem without trying another provider.
+  - **Project tools** keeps conversation history with a compatible direct model. It can read the selected project, request edits and run commands. Check **Access** before starting. This mode is unavailable inside an OS sandbox, with the advisor or when following an order of fallback providers. For a terminal launch use `eva work start demo-repo --project-tools --preset lane:example --trust smart --once "Check the tests"` with an actual lane ID. At Safe use `--trust strict`.
+  - **Messages only** sends just the current message to a specific provider. It has no project tools or conversation history. If the connection fails, Eva reports the problem without trying another provider. Older sessions keep their original mode.
   - **Follow Eva’s model order** lets Eva try the next connection if one fails. A command-line tool can be first or a fallback. It runs with its configured arguments and access. Work trust modes do not restrict what that tool can do on its own. Check the order in Settings before you start.
 - **OMP** lists models and saved presets. Search by model ID or choose a source to see just its models. `eva preset list` shows OMP presets, FreeHand connections and sandbox availability.
 - **FreeHand** can use a saved API account with FreeHand 0.1.5 and ACP on macOS, Linux or WSL. This requires Turbo, Experienced engineer, the default preset and Advisor off. FreeHand can run commands without asking. Eva checks the version and private profile before sending a prompt, including on Resume. If either check fails, the session stops without switching accounts. **Agent default** uses FreeHand’s own configuration.

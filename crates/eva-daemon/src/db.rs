@@ -98,6 +98,9 @@ pub struct ChatMessage {
     pub route_engine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_profile: Option<String>,
+    /// Exact model selector chosen in the composer. Accounts are stored separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_model: Option<String>,
     /// None uses the existing grants, an empty list mutes all Eva plugins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_plugins: Option<Vec<String>>,
@@ -209,11 +212,22 @@ struct RecordedTurn {
     id: String,
     question: i64,
     history: crate::chat_route::History,
+    model_notice: std::sync::Arc<std::sync::OnceLock<&'static str>>,
 }
 
 #[derive(Clone)]
 pub struct EvaDb {
     path: PathBuf,
+    /// Only true for a reviewed, same-origin stream from this desktop.
+    pub(crate) direct_chat: bool,
+    pub(crate) project_access: crate::agent_spaces::access::Access,
+    /// Compare the profile the user saw with the settings used for this turn.
+    pub(crate) reviewed_agent_revision: Option<i64>,
+    pub(crate) model_routes: Option<std::sync::Arc<crate::agent_spaces::routes::Plan>>,
+    pub(crate) screens:crate::agent_screen::Hub,
+    pub(crate) market:crate::market::Market,
+    /// Settings snapshotted under the same lock as the question.
+    pub(crate) agent: Option<crate::agent_spaces::Preferences>,
     turn: Option<RecordedTurn>,
     pub secrets_vault: std::sync::Arc<crate::secrets::SessionSecretVault>,
     // Per-fixture signals shared only by clones of this test database. Never global:
@@ -241,6 +255,13 @@ impl EvaDb {
         let db = Self {
             path,
             turn: None,
+            direct_chat: false,
+            project_access: Default::default(),
+            reviewed_agent_revision: None,
+            model_routes: None,
+            screens:Default::default(),
+            market:Default::default(),
+            agent: None,
             secrets_vault: std::sync::Arc::new(crate::secrets::SessionSecretVault::new()),
             #[cfg(test)]
             approval_ready: tokio::sync::broadcast::channel(16).0,
@@ -285,6 +306,32 @@ impl EvaDb {
                 schedule_cron TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS market_skills (
+                digest TEXT PRIMARY KEY,
+                name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                summary TEXT NOT NULL,
+                package TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS agent_settings (
+                dot_id TEXT PRIMARY KEY,
+                revision INTEGER NOT NULL,
+                profile_id TEXT NOT NULL UNIQUE,
+                custom INTEGER NOT NULL,
+                archived INTEGER NOT NULL,
+                options TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS agent_full_folders (
+                dot_id TEXT NOT NULL REFERENCES agent_settings(dot_id) ON DELETE CASCADE,
+                project_id TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                identity TEXT NOT NULL,
+                PRIMARY KEY (dot_id,project_id)
+            );
+            CREATE TABLE IF NOT EXISTS agent_notebooks (
+                dot_id TEXT PRIMARY KEY REFERENCES agent_settings(dot_id) ON DELETE CASCADE,
+                preferences TEXT NOT NULL,
+                facts TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS spaces (
                 id TEXT PRIMARY KEY,
@@ -347,7 +394,7 @@ impl EvaDb {
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN notices TEXT NOT NULL DEFAULT '[]'", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN tools_used TEXT NOT NULL DEFAULT '[]'", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN tools_used_omitted INTEGER NOT NULL DEFAULT 0", []);
-        for column in ["turn_id", "turn_outcome", "route_engine", "route_profile", "route_plugins"] {
+        for column in ["turn_id", "turn_outcome", "route_engine", "route_profile", "route_plugins", "route_model", "route_target"] {
             let present: bool = conn
                 .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name=?1)", [column], |r| r.get(0))
                 .map_err(|e| e.to_string())?;
@@ -363,6 +410,9 @@ impl EvaDb {
         // v0.9.4: `settings` (owner's run route) and `run_launches` (policy each launch used).
         crate::route::init_schema(&conn)?;
         crate::custom_routines::init_schema(&conn)?;
+        crate::agent_usage::init(&conn)?;
+        crate::agent_spaces::suggestions::init(&conn)?;
+        crate::vertex_accounts::init(&conn)?;
         // v0.10: projects (folders that chats belong to) and `threads.project_id`.
         crate::projects::init_schema(&conn)?;
         // Work Sessions (persistent interactive sessions, events, per-project profiles).
@@ -479,8 +529,12 @@ impl EvaDb {
     pub fn upsert_dot(&self, dot: &DotProfile) -> Result<(), String> {
         let conn = self.conn()?;
         conn.execute(
-            "INSERT OR REPLACE INTO dots (id, name, role, capability, model_tier, instructions, schedule_cron, enabled, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO dots (id, name, role, capability, model_tier, instructions, schedule_cron, enabled, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, role=excluded.role, capability=excluded.capability,
+                model_tier=excluded.model_tier, instructions=excluded.instructions, schedule_cron=excluded.schedule_cron,
+                enabled=excluded.enabled, updated_at=excluded.updated_at
+             WHERE NOT EXISTS (SELECT 1 FROM agent_settings WHERE dot_id=?1)",
             params![
                 dot.id,
                 dot.name,
@@ -493,8 +547,8 @@ impl EvaDb {
                 now_iso(),
             ],
         )
-        .map_err(|e| e.to_string())?;
-        Ok(())
+        .map_err(|e| e.to_string())
+        .and_then(|changed| if changed == 1 { Ok(()) } else { Err("Use Agents to update this profile.".into()) })
     }
 
     pub fn list_spaces(&self) -> Result<Vec<SpacePage>, String> {
@@ -665,7 +719,7 @@ impl EvaDb {
             .prepare("SELECT id, dot_id, COALESCE(thread_id,''), sender, model_used, content, COALESCE(notices,'[]'), COALESCE(tools_used,'[]'), COALESCE(tools_used_omitted,0), created_at, turn_id, turn_outcome, route_engine, route_profile, route_plugins,
                 CASE WHEN sender='user' AND route_engine IN ('codex','claude') AND route_plugins <> '[]'
                     AND id <= (SELECT plugin_reset_through FROM threads WHERE id=?2 AND dot_id=?1)
-                    THEN 1 ELSE 0 END
+                    THEN 1 ELSE 0 END, route_model
                 FROM messages
                 WHERE dot_id = ?1 AND COALESCE(thread_id,'') = ?2 AND id < ?4
                 AND (?5 = 0 OR sender IN ('user','assistant')) ORDER BY id DESC LIMIT ?3")
@@ -697,6 +751,7 @@ impl EvaDb {
                     turn_outcome: r.get(11)?,
                     route_engine: r.get(12)?,
                     route_profile: r.get(13)?,
+                    route_model: r.get(16)?,
                     route_plugins: raw.map(|s| match &route_native {
                         Some(scope) => scope.accounts.clone(),
                         None => serde_json::from_str(&s).unwrap_or_default(),
@@ -746,9 +801,18 @@ impl EvaDb {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn claim_turn(
         &self, dot: &str, thread: &str, id: &str, text: &str, latest_message_id: Option<i64>,
         engine: crate::config::ChatEngine, route: Option<&crate::chat_route::Route>,
+    ) -> Result<Self, String> {
+        self.claim_turn_with_model(dot, thread, id, text, latest_message_id, engine, route, Default::default())
+    }
+
+    pub(crate) fn claim_turn_with_model(
+        &self, dot: &str, thread: &str, id: &str, text: &str, latest_message_id: Option<i64>,
+        engine: crate::config::ChatEngine, route: Option<&crate::chat_route::Route>,
+        model: crate::chat_route::ModelChoice<'_>,
     ) -> Result<Self, String> {
         if self.get_dot(dot)?.is_none() {
             return Err(format!("Dot `{dot}` not found"));
@@ -760,16 +824,25 @@ impl EvaDb {
         let mut connection = self.conn()?;
         let conn = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        let history = crate::chat_route::history(&conn, dot, thread, engine, route, latest_message_id)?;
+        let preferences=crate::agent_spaces::read(&conn,dot)?;
+        if self.reviewed_agent_revision.is_some_and(|r| r != preferences.as_ref().map_or(0, |p| p.revision)) {
+            return Err(CHAT_CHANGED.into());
+        }
+        if preferences.as_ref().is_some_and(|p|p.archived){return Err("Restore this agent first.".into());}
+        if model.selector.into_iter().chain(model.target).any(|s| self.secrets_vault.unsafe_for_memory(s)) {
+            return Err("Choose a model without private text in its name.".into());
+        }
+        let history = crate::chat_route::history(&conn, dot, thread, engine, route, latest_message_id, model.target)?;
         let inserted = conn.execute(
-            "INSERT INTO messages (dot_id, thread_id, sender, model_used, content, created_at, turn_id, turn_outcome, route_engine, route_profile, route_plugins)
-             SELECT ?1, ?2, 'user', '', ?3, ?4, ?5, 'running', ?7, ?8, ?9
+            "INSERT INTO messages (dot_id, thread_id, sender, model_used, content, created_at, turn_id, turn_outcome, route_engine, route_profile, route_plugins, route_model, route_target)
+             SELECT ?1, ?2, 'user', '', ?3, ?4, ?5, 'running', ?7, ?8, ?9, ?10, ?11
              WHERE ?6 IS NULL OR (
                 ?6 = COALESCE((SELECT MAX(id) FROM messages WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2), 0)
                 AND NOT EXISTS (SELECT 1 FROM messages WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2 AND turn_outcome='running')
              )",
             params![dot, thread, text, now_iso(), id, latest_message_id, engine.as_str(),
-                route.and_then(crate::chat_route::Route::profile), history.encoded_plugins()?],
+                route.and_then(crate::chat_route::Route::profile), history.encoded_plugins()?,
+                model.selector, model.target],
         ).map_err(|e| e.to_string())?;
         if inserted == 0 {
             return Err(CHAT_CHANGED.into());
@@ -780,8 +853,12 @@ impl EvaDb {
             self.touch_thread_title_if_default(thread, text);
         }
         let mut scoped = self.clone();
+        // Older clients cannot opt into screen control or unattended approvals.
+        scoped.direct_chat &= scoped.reviewed_agent_revision.is_some();
+        scoped.agent = preferences;
         scoped.turn = Some(RecordedTurn {
             dot: dot.into(), thread: thread.into(), id: id.into(), question, history,
+            model_notice: Default::default(),
         });
         Ok(scoped)
     }
@@ -806,12 +883,22 @@ impl EvaDb {
         self.messages_before(dot, thread, limit, question.id, true)
     }
 
+    pub(crate) fn native_failure(&self, error: &eva_turns::TurnError) {
+        if let (Some(turn), Some(hint)) = (&self.turn, error.model_notice()) {
+            let _ = turn.model_notice.set(hint);
+        }
+    }
+
+    pub(crate) fn failure_notice(&self) -> Option<&'static str> {
+        self.chat_bridge().and_then(|b| b.native_failure())
+            .or_else(|| self.turn.as_ref()?.model_notice.get().copied())
+    }
+
     pub(crate) fn finish_question(&self, outcome: &str) -> Result<(), String> {
         let Some(turn) = &self.turn else { return Ok(()) };
-        // Never save a raw error in a message. The relay supplies a fixed
-        // user-facing explanation, separate from the prompt and model history.
+        // Only fixed relay or model notices, separate from the prompt and model history.
         let notices = if outcome == "failed" {
-            self.chat_bridge().and_then(|b| b.native_failure())
+            self.failure_notice()
                 .map(|reason| serde_json::json!([MessageNotice::new("model_error", reason)]).to_string())
         } else {
             None
@@ -903,6 +990,7 @@ impl EvaDb {
             turn_outcome: None,
             route_engine: None,
             route_profile: None,
+            route_model: None,
             route_plugins: None,
             route_native: None,
             route_plugins_reset: false,

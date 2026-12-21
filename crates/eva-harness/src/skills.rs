@@ -266,7 +266,7 @@ impl SkillRegistry {
 }
 
 /// Parse `name` and `description` from a `SKILL.md` YAML front-matter block (`---` ... `---`).
-pub(crate) fn parse_skill_front_matter(raw: &str) -> Result<(String, String), String> {
+pub fn parse_skill_front_matter(raw: &str) -> Result<(String, String), String> {
     let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut lines = text.lines();
     let Some(first) = lines.next() else {

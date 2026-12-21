@@ -13,14 +13,17 @@ Bring Codex, Claude Code or another [supported agent](docs/agent-sign-ins.md). T
   <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">Download</a> &nbsp; · &nbsp;
   <a href="#quick-start">Quick start</a> &nbsp; · &nbsp;
   <a href="docs/README.md">Docs</a> &nbsp; · &nbsp;
-  <a href="CHANGELOG.md">What’s new in 0.23</a>
+  <a href="CHANGELOG.md">What’s new in 0.24</a>
 </p>
 
-[![Eva’s Models screen with a searchable library and separate account controls](docs/images/models.png)](docs/model-connections.md)
+[![Eva Market with the Explore a project starter skill and public collections](docs/images/market-dark.png)](docs/agent-workspaces.md#install-and-clean-up-skills)
 
-*Eva 0.23 with sample data. Pick a model for one chat or save a default for new projects.*
+*Eva 0.24 with sample data. Explore twelve built-in skills or review a public skill before adding it to an agent.*
 
 ## Bring your setup
+
+- **[Agents](docs/agent-workspaces.md)** starts with a role, skills and a folder. Give a specialist its own browser, choose how it remembers past work and decide when it should ask.
+- **[Plan Work](docs/agent-workspaces.md#start-a-team-from-chat)** opens with `/team` in Chat. Review up to four jobs side by side with their project, account and permissions. Use `/remote` to supervise OMP on another computer.
 
 - **[Models](docs/model-connections.md)** searches presets, provider names and exact model IDs. In an idle OMP session, switch the main model without reopening the folder.
 - **[Chat](docs/web.md#eva-native-in-a-project)** can ask read-only workers to investigate a project. Review edits and commands in the same conversation.
@@ -247,6 +250,7 @@ The [Cargo workspace](Cargo.toml) builds `eva` (CLI), `eva-d` (service and web i
 | --- | --- |
 | `crates/eva-catalog` | Built-in model catalog and model file inspection. |
 | `crates/eva-cli` | The `eva` command-line client. |
+| `crates/eva-context` | Compact excerpts for long tool turns. |
 | `crates/eva-control` | Live settings shared by `eva` and `wb`. |
 | `crates/eva-daemon` | The `eva-d` service, API, Chat, Work, routines and runs. |
 | `crates/eva-doctor` | Environment checks and suggested fixes. |

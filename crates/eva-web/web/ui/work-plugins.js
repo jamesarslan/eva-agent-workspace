@@ -193,7 +193,7 @@ export function workPluginPicker() {
       for (const account of data.accounts) {
         if (typeof account?.id !== "string" || !account.id || seen.has(account.id) || !Array.isArray(account.tools)) throw new Error();
         seen.add(account.id);
-        accountTools(account);
+        if (!allowedAccounts || allowedAccounts.includes(account.id)) accountTools(account);
       }
       if (!groups.childElementCount) {
         status.textContent = data.reason || "Connect a project in Plugins, then share individual tools with OMP.";
@@ -226,7 +226,8 @@ export function workPluginPicker() {
   box.addEventListener("toggle", () => {
     if (box.open && !box.hidden && !loaded && !controller) load();
   });
-  function sync({ project, agent, account, preset, target, effort, trust, worktree, advisor, enabled, unavailable }) {
+  let allowedAccounts;
+  function sync({ project, agent, account, preset, target, effort, trust, worktree, advisor, enabled, unavailable, allowed }) {
     const show = enabled && agent === "omp" && Boolean(project);
     const reason = !show ? "" : (!account && !target) || account?.startsWith("vp_")
       ? "Choose a shared API or local model account, or an available OMP model."
@@ -234,7 +235,8 @@ export function workPluginPicker() {
         : worktree || advisor || (account && preset && preset !== "default")
           ? target ? "Turn off Advisor and the separate worktree." : "Project tools require the Default preset with Advisor and separate worktree off."
         : unavailable ? "Check the selected account first." : "";
-    const key = show ? JSON.stringify([project.id, agent, account, preset, trust, worktree, advisor, reason, target, effort]) : "";
+    const key = show ? JSON.stringify([project.id, agent, account, preset, trust, worktree, advisor, reason, target, effort, allowed]) : "";
+    allowedAccounts=allowed;
     if (scope === key) return;
     scope = key;
     destination.hidden = Boolean(reason);

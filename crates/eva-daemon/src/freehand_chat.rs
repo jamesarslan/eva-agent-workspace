@@ -1004,6 +1004,19 @@ pub(crate) fn probe_freehand_status_core(
     openai_api_key_present: bool,
     anthropic_api_key_present: bool,
 ) -> FreehandStatusInfo {
+    inspect_freehand(cfg, bin_env, user_home, openai_api_key_present, anthropic_api_key_present, true)
+}
+
+// A Chat snapshot reads configuration just like Settings, but skips the four
+// child processes. An unprobed command must not be reported as a failed one.
+fn inspect_freehand(
+    cfg: &EvaConfig,
+    bin_env: &BinEnv,
+    user_home: &Path,
+    openai_api_key_present: bool,
+    anthropic_api_key_present: bool,
+    probe_cli: bool,
+) -> FreehandStatusInfo {
     let fh = cfg.effective_freehand();
     let provider = effective_provider(&fh);
     let effort = normalize_effort(fh.effort.as_deref());
@@ -1043,13 +1056,16 @@ pub(crate) fn probe_freehand_status_core(
         };
     };
 
-    let version = run_probe_command(&bin, &["--version"], Some(user_home), PROBE_TIMEOUT)
+    let probe = |args: &[&str]| {
+        if probe_cli { run_probe_command(&bin, args, Some(user_home), PROBE_TIMEOUT) } else { None }
+    };
+    let version = probe(&["--version"])
         .filter(|(ok, _)| *ok)
         .and_then(|(_, out)| parse_freehand_version(&out));
-    let has_acp = run_probe_command(&bin, &["acp", "--help"], Some(user_home), PROBE_TIMEOUT)
+    let has_acp = probe(&["acp", "--help"])
         .is_some_and(|(ok, _)| ok);
     let cli_logged_in =
-        run_probe_command(&bin, &["status"], Some(user_home), PROBE_TIMEOUT).is_some_and(
+        probe(&["status"]).is_some_and(
             |(ok, out)| {
                 if !ok {
                     return false;
@@ -1062,7 +1078,7 @@ pub(crate) fn probe_freehand_status_core(
                     && !lower.contains("signed out")
             },
         );
-    let models = run_probe_command(&bin, &["models"], Some(user_home), PROBE_TIMEOUT)
+    let models = probe(&["models"])
         .filter(|(ok, _)| *ok)
         .map(|(_, out)| parse_freehand_models_output(&out))
         .unwrap_or_default();
@@ -1150,7 +1166,9 @@ pub(crate) fn probe_freehand_status_core(
             }
         });
 
-    let status_line = if !has_acp {
+    let status_line = if !probe_cli {
+        "FreeHand is installed. Check its version and sign-in in Settings.".into()
+    } else if !has_acp {
         format!(
             "FreeHand ({ver_str}) lacks the ACP subcommand; upgrade with: {FREEHAND_INSTALL_HINT}"
         )
@@ -1511,8 +1529,21 @@ pub fn build_harness_settings_with_env(
     cfg: &EvaConfig,
     bin_env: &BinEnv,
 ) -> HarnessSettingsResponse {
-    let freehand = probe_freehand_status_with_env(cfg, bin_env);
-    let local_lanes = discover_local_lanes(cfg);
+    harness_view(cfg, bin_env, false)
+}
+
+fn harness_view(cfg: &EvaConfig, bin_env: &BinEnv, composer: bool) -> HarnessSettingsResponse {
+    let freehand = if composer {
+        inspect_freehand(
+            cfg, bin_env, &user_freehand_home_with_env(bin_env),
+            env_var_non_empty("OPENAI_API_KEY"), env_var_non_empty("ANTHROPIC_API_KEY"), false,
+        )
+    } else {
+        probe_freehand_status_with_env(cfg, bin_env)
+    };
+    // Chat resolves defaults from model connections. Only the settings
+    // inspector uses the live /models reachability report.
+    let local_lanes = if composer { vec![] } else { discover_local_lanes(cfg) };
     let available_agents = probe_available_agents(cfg, bin_env, &freehand);
     let wb_options = build_wb_options(&available_agents, &local_lanes);
     HarnessSettingsResponse {
@@ -2548,6 +2579,9 @@ fn freehand_chat_prompt(
         None => user_text.to_owned(),
     };
     let prompt = format_prompt_for_mode(dot, mode, &request);
+    let prompt = if db.agent.is_some() && !dot.instructions.trim().is_empty(){
+        format!("Agent instructions\n{}\n\n{prompt}",dot.instructions)
+    }else{prompt};
     match db.memory_for_chat(cfg, actor, thread_id, user_text) {
         Some(notes) => format!("{notes}\n\n{prompt}"),
         None => prompt,
@@ -3851,7 +3885,7 @@ pub fn run_freehand_turn(
         let cap = crate::policy::CapabilityLevel::from_str_lossy(&dot.capability);
         let sandboxed = project.as_ref().is_some_and(|p| p.sandbox_enabled);
         let selection = if permits_plugin_servers(cap, work_level, &mode, sandboxed) {
-            cfg.plugins_for_agent(dot_id, cap).within(db.chat_plugins())
+            crate::agent_spaces::plugin_policy(cfg,dot_id,cap,db.agent.as_ref()).within(db.chat_plugins())
         } else {
             PluginSelection::None
         };
@@ -4034,8 +4068,8 @@ fn check_owner(cfg: &EvaConfig, headers: &HeaderMap) -> Result<String, Response>
     }
 }
 
-fn settings_with_saved_models(st: &HarnessApiState) -> HarnessSettingsResponse {
-    let mut settings = build_harness_settings(&st.cfg);
+fn settings_with_saved_models(st: &HarnessApiState, composer: bool) -> HarnessSettingsResponse {
+    let mut settings = harness_view(&st.cfg, &BinEnv::from_process(), composer);
     for agent in &mut settings.available_agents {
         let harness = match agent.id.as_str() {
             "harness" => "eva",
@@ -4057,7 +4091,8 @@ async fn api_get_harness_settings(
     if let Err(resp) = check_owner(&st.cfg, &headers) {
         return resp;
     }
-    match tokio::task::spawn_blocking(move || settings_with_saved_models(&st)).await {
+    let composer = headers.get("x-eva-view").is_some_and(|v| v == "composer");
+    match tokio::task::spawn_blocking(move || settings_with_saved_models(&st, composer)).await {
         Ok(body) => Json(body).into_response(),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4282,7 +4317,7 @@ async fn api_put_harness_settings(
         &format!("engine={} mode={}", next_engine.as_str(), next_mode),
     );
 
-    match tokio::task::spawn_blocking(move || settings_with_saved_models(&st)).await {
+    match tokio::task::spawn_blocking(move || settings_with_saved_models(&st, false)).await {
         Ok(resp) => Json(resp).into_response(),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,

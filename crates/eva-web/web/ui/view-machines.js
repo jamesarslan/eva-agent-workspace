@@ -1,6 +1,8 @@
 // Machines view: attached computers, reachability, post-quantum key exchange, and terminal attach/pair commands.
 
 import { request, currentSessionRevision } from "./api.js";
+import { screenSetup } from "./screen-setup.js";
+import { remoteSessions } from "./remote-watch.js";
 import { clear, el, formatClockTime, formatDateTime } from "./dom.js";
 import { chip, commandBox, empty, kv, mark, notice, panel, skeleton } from "./components.js";
 
@@ -106,6 +108,14 @@ function buildMachineCard(machine, { isChecking, checkError, onCheckMachine }) {
       "div",
       { class: "machine-card-actions" },
       chip(isChecking ? "Checking…" : reach.chipText, isChecking ? "accent" : reach.chipKind),
+      addressText && !/windows/i.test(machine.os || "") ? el("button", {
+        class: "btn sm", type: "button", text: "Screen setup",
+        on: { click: () => screenSetup(machine) },
+      }) : null,
+      addressText && !/windows/i.test(machine.os || "") ? el("button", {
+        class: "btn sm", type: "button", text: "Remote sessions",
+        on: { click: () => remoteSessions({target:machine.target||machine.address}) },
+      }) : null,
       checkBtn,
     ),
   );

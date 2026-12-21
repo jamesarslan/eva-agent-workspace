@@ -138,13 +138,14 @@ fn valid_tty(tty: &str) -> bool {
         .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
 }
 
-fn harness(exe: &str) -> Option<&'static str> {
+pub(super) fn harness(exe: &str) -> Option<&'static str> {
     match exe {
         "omp" => Some("omp"),
         "pi" => Some("pi"),
         "codex" | "codex-cli" => Some("codex"),
         "claude" | "claude-code" => Some("claude"),
         "openclaw" | "openclaw-tui" => Some("openclaw"),
+        "hermes" | "hermes-agent" => Some("hermes"),
         "freehand" => Some("freehand"),
         "gemini" => Some("gemini"),
         "opencode" => Some("opencode"),
@@ -277,7 +278,7 @@ fn target(
     })
 }
 
-fn tmux() -> Option<&'static str> {
+pub(super) fn tmux() -> Option<&'static str> {
     [
         "/usr/bin/tmux",
         "/opt/homebrew/bin/tmux",
@@ -288,7 +289,7 @@ fn tmux() -> Option<&'static str> {
     .find(|p| Path::new(p).is_file())
 }
 
-async fn command(tool: &str, args: &[&str], input: Option<&str>, limit: usize) -> Result<Vec<u8>> {
+pub(super) async fn command(tool: &str, args: &[&str], input: Option<&str>, limit: usize) -> Result<Vec<u8>> {
     let run = async {
         let mut cmd = Command::new(tool);
         crate::hide_console_window_tokio(&mut cmd);
@@ -376,14 +377,33 @@ pub(crate) async fn sample_test_child(
     serde_json::json!(snapshot.resources(work, &HashMap::new(), std::process::id()))
 }
 
+// ps, lsof and /proc can describe agents from unrelated projects. Never
+// open one of their directories to find out whether it matches. Check the
+// OS-reported path first, then verify the resolved path before returning it.
+fn checked_folder(
+    project: &Project,
+    cwd: &Path,
+    resolve: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
+) -> Option<PathBuf> {
+    if !cwd.is_absolute()
+        || !project.owns(cwd)
+        || cwd
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || cwd.to_str()?.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let path = resolve(cwd).ok()?;
+    (path == cwd && project.owns(&path)).then_some(path)
+}
+
 #[cfg(target_os = "linux")]
 async fn folders(pids: &[u32]) -> Result<HashMap<u32, PathBuf>> {
     let mut result = HashMap::new();
     for pid in pids {
         if let Ok(path) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
-            if let Ok(path) = path.canonicalize() {
-                result.insert(*pid, path);
-            }
+            result.insert(*pid, path);
         }
     }
     Ok(result)
@@ -418,9 +438,7 @@ async fn folders(pids: &[u32]) -> Result<HashMap<u32, PathBuf>> {
             current = pid.parse::<u32>().ok()
         }
         if let (Some(pid), Some(folder)) = (current, value.strip_prefix('n')) {
-            if let Ok(path) = Path::new(folder).canonicalize() {
-                result.insert(pid, path);
-            }
+            result.insert(pid, PathBuf::from(folder));
         }
     }
     Ok(result)
@@ -553,7 +571,10 @@ impl Machine for Host {
         let mut rows = Vec::new();
         for pid in pids {
             if let (Some(p), Some(cwd)) = (table.get(&pid), paths.get(&pid)) {
-                if let Some(t) = target(project, &table, p, cwd.clone(), &panes) {
+                let Some(cwd) = checked_folder(project, cwd, Path::canonicalize) else {
+                    continue;
+                };
+                if let Some(t) = target(project, &table, p, cwd, &panes) {
                     rows.push(t)
                 }
             }
@@ -634,10 +655,41 @@ mod tests {
             id: "demo".into(),
             folder: PathBuf::from("repo"),
             children: Vec::new(),
+            exact_folder: false,
             actor: "owner".into(),
             sandbox: false,
         }
     }
+    #[test]
+    fn checks_the_project_boundary_before_resolving_process_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let mut p = scope();
+        p.folder = base.join("project");
+        p.children.push(p.folder.join("private"));
+        let never = |_: &Path| -> std::io::Result<PathBuf> { panic!("opened a different folder") };
+        for other in [
+            base.join("project-copy"),
+            base.join("private"),
+            p.folder.join("private/src"),
+            p.folder.join("../other"),
+            p.folder.join("note\n"),
+            PathBuf::from("project"),
+        ] {
+            assert!(checked_folder(&p, &other, never).is_none());
+        }
+        let src = p.folder.join("src");
+        let mirror = |cwd: &Path| Ok(cwd.to_owned());
+        assert_eq!(checked_folder(&p, &src, mirror), Some(src.clone()));
+        assert!(checked_folder(&p, &src, |_| Ok(base.join("elsewhere"))).is_none());
+        p.exact_folder = true;
+        assert!(checked_folder(&p, &src, never).is_none());
+        assert_eq!(
+            checked_folder(&p, &p.folder, mirror),
+            Some(p.folder.clone())
+        );
+    }
+
     fn process() -> Process {
         Process::parse(
             "1011 65 600 1011 1011 pts/4 15.4 6144 Mon Jan 12 03:04:05 2026 /opt/bin/omp",

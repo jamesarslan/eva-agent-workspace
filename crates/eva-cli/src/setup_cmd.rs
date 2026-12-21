@@ -723,6 +723,7 @@ fn run_install_with<R: BufRead>(
             });
         }
         print_plan(&plan, "Setup plan (dry run — no changes will be made):", style)?;
+        print_permissions(host.platform())?;
         print_work_level_line(work_level)?;
         print_harness_options(&plan, chat_engine, style)?;
         print_server_plan(server_plan.as_ref(), server.as_mut())?;
@@ -735,6 +736,7 @@ fn run_install_with<R: BufRead>(
 
     if !json {
         print_plan(&plan, "Setup plan:", style)?;
+        print_permissions(host.platform())?;
         print_work_level_line(work_level)?;
         print_harness_options(&plan, chat_engine, style)?;
         print_server_plan(server_plan.as_ref(), server.as_mut())?;
@@ -1708,6 +1710,19 @@ fn print_harness_options(
         ))?;
     }
     Ok(())
+}
+
+fn setup_permissions(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Windows => "Windows · Use your normal account and a folder you can edit. If Windows Security blocks a write, check Protection history before allowing the specific Eva program. Local Chat needs no inbound firewall rule.",
+        Platform::MacOs => "macOS · Run as your own user. Grant access only to the project folder you selected. Review requests in System Settings → Privacy & Security → Files & Folders. A private agent browser needs no screen recording or Full Disk Access.",
+        Platform::Linux => "Linux · Run as your own user. Check ownership and write access for the data and project folders. A virtual desktop uses Xvfb. It needs no access to your current display.",
+    }
+}
+
+fn print_permissions(platform: Platform) -> io::Result<()> {
+    out_line(setup_permissions(platform))?;
+    out_line("Before your first task, open First steps → Check permissions. You can test folders and optional tools individually.")
 }
 
 fn print_plan(plan: &SetupPlan, heading: &str, style: &Style) -> io::Result<()> {

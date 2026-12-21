@@ -43,6 +43,8 @@ use crate::route::BinEnv;
 use crate::router::{Lane, LaneKind, ModelPurpose};
 use crate::work_policy::SessionGrant;
 
+pub(crate) mod assignment;
+pub(crate) mod native;
 mod vendor;
 mod live_model;
 mod process;
@@ -86,6 +88,20 @@ pub(crate) fn native_chat_default_lanes(cfg: &EvaConfig, db: &EvaDb) -> Result<V
     }
 }
 
+pub(crate) fn native_tool_lane(lane: &Lane) -> bool {
+    lane.enabled && lane.matches_purpose(ModelPurpose::Reasoning) && !matches!(lane.kind, LaneKind::Cli { .. })
+}
+
+fn native_tool_lanes(cfg: &EvaConfig, db: &EvaDb, preset: &str) -> Result<Vec<Lane>, String> {
+    if preset != NATIVE_CHAT_DEFAULT && !preset.starts_with("lane:") {
+        return Err(native::REVIEW.into());
+    }
+    let mut lanes = work_lanes_for_preset_with_db(cfg, db, preset)?;
+    lanes.retain(native_tool_lane);
+    if lanes.is_empty() { return Err(native::REVIEW.into()); }
+    Ok(lanes)
+}
+
 fn work_lanes_for_preset_with_db(
     cfg: &EvaConfig,
     db: &EvaDb,
@@ -100,7 +116,9 @@ fn work_lanes_for_preset_with_db(
     let provider = crate::local::shareable_providers(db).into_iter().find(|p| p.id == id);
     let lane = match provider {
         Some(rec) => crate::local::shared_provider_to_lane(db, &rec),
-        None => eva_work_lanes(cfg).find(|lane| lane.id == id),
+        None => eva_work_lanes(cfg)
+            .chain(crate::vertex_accounts::choices(cfg, db))
+            .find(|lane| lane.id == id),
     };
     lane.map(|lane| vec![lane])
         .ok_or_else(|| format!("Eva model '{id}' is unavailable. Choose a ready model in Work."))
@@ -229,7 +247,7 @@ impl TrustMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "strict" => Ok(Self::Strict),
             "ask" | "ask_on_writes" | "balanced" => Ok(Self::Ask),
-            "experienced_engineer" | "auto" => Ok(Self::ExperiencedEngineer),
+            "smart" | "experienced_engineer" | "auto" => Ok(Self::ExperiencedEngineer),
             "turbo" | "bypass" | "bypass_all" | "full_auto" => Ok(Self::Turbo),
             other => Err(format!(
                 "Unknown trust_mode '{other}'. Choose strict, ask, experienced_engineer, or turbo."
@@ -258,7 +276,7 @@ impl TrustMode {
         match self {
             Self::Strict => "The Ask for everything trust mode",
             Self::Ask => "The Ask for changes trust mode",
-            Self::ExperiencedEngineer => "The Experienced engineer trust mode",
+            Self::ExperiencedEngineer => "Smart access",
             Self::Turbo => "The Bypass all permissions (Turbo) trust mode",
         }
     }
@@ -379,6 +397,10 @@ fn is_false(v: &bool) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkSession {
     pub id: String,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub assignment: Option<assignment::Assignment>,
+    #[serde(default,skip_serializing_if="String::is_empty")]
+    pub assignment_name:String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     pub project_name: String,
@@ -390,6 +412,12 @@ pub struct WorkSession {
     pub model_override: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model_effort: String,
+    // A replacement folder at the same path must not inherit the conversation.
+    #[serde(skip)]
+    native_identity: String,
+    /// Only sessions that reviewed project tools may resume with them.
+    #[serde(default)]
+    pub native_tools: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model_connection: String,
     pub trust_mode: String,
@@ -433,6 +461,8 @@ pub struct WorkSessionEvent {
 /// Saved last-used launch profile for one project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkSessionProfile {
+    #[serde(default)]
+    pub native_tools: bool,
     pub project_id: String,
     pub harness: String,
     pub preset: String,
@@ -565,6 +595,14 @@ pub(crate) const OMP_SESSION_TRUST: &str = "experienced_engineer_once";
 /// Request parameters for creating a Work Session.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CreateWorkSessionRequest {
+    #[serde(default)]
+    pub assignment: Option<assignment::Assignment>,
+    /// Per-launch confirmation that a named agent's instructions may go to OMP.
+    #[serde(default)]
+    pub(crate) omp_role: bool,
+    /// An older client or saved text session never opts in implicitly.
+    #[serde(default)]
+    pub native_tools: bool,
     /// Optional per-session primary. The named preset still controls the other roles.
     #[serde(default)]
     pub(super) omp_primary: Option<live_model::Primary>,
@@ -729,7 +767,16 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         );",
     )
     .map_err(|e| format!("SQLite work_sessions schema failed: {e}"))?;
+    assignment::schema(conn)?;
+    if conn.prepare("SELECT native_identity FROM work_sessions LIMIT 0").is_err() {
+        conn.execute("ALTER TABLE work_sessions ADD COLUMN native_identity TEXT NOT NULL DEFAULT ''", [])
+            .map_err(|e|format!("Could not store Work folder identities: {e}"))?;
+    }
     for table in ["work_sessions", "work_session_profiles"] {
+        if conn.prepare(&format!("SELECT native_tools FROM {table} LIMIT 0")).is_err() {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN native_tools INTEGER NOT NULL DEFAULT 0"), [])
+                .map_err(|e|format!("Could not add project tool preferences: {e}"))?;
+        }
         let has_column: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='model_connection')",
@@ -1056,10 +1103,16 @@ pub(crate) fn compact_text_deltas(conn: &Connection, session_id: &str) -> rusqli
 
 fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkSession> {
     let harness: String = r.get(4)?;
-    let caps = HarnessKind::parse(&harness)
+    let native_tools = harness=="eva" && r.get::<_, i64>(21)? == 1;
+    let mut caps = HarnessKind::parse(&harness)
         .unwrap_or(HarnessKind::Eva)
         .capabilities();
+    if native_tools { caps.native_approvals = true; }
     Ok(WorkSession {
+        native_tools,
+        native_identity: r.get(22)?,
+        assignment: assignment::read(r)?,
+        assignment_name:r.get(26)?,
         id: r.get(0)?,
         project_id: r.get(1)?,
         project_name: r.get(2)?,
@@ -1144,7 +1197,7 @@ fn not_resumable_reason(s: &WorkSession) -> String {
 
 const SESSION_SELECT: &str = "SELECT id, project_id, project_name, cwd, harness, preset, trust_mode,
         advisor, worktree, sandbox_enabled, sandbox_backend, status, harness_session_id,
-        title, last_error, created_at, updated_at, ended_at, model_connection, model_override, model_effort
+        title, last_error, created_at, updated_at, ended_at, model_connection, model_override, model_effort, native_tools, native_identity, launch_ticket, assigned_agent, assigned_revision, assigned_name
     FROM work_sessions";
 
 pub fn db_list_sessions(db: &EvaDb, limit: usize) -> Result<Vec<WorkSession>, String> {
@@ -1288,7 +1341,7 @@ fn db_has_prior_turns(db: &EvaDb, session_id: &str) -> bool {
 pub fn db_get_profile(db: &EvaDb, project_id: &str) -> Result<Option<WorkSessionProfile>, String> {
     let conn = db.open_conn()?;
     conn.query_row(
-        "SELECT project_id, harness, preset, trust_mode, advisor, worktree, updated_at, model_connection
+        "SELECT project_id, harness, preset, trust_mode, advisor, worktree, updated_at, model_connection, native_tools
          FROM work_session_profiles WHERE project_id = ?1",
         params![project_id],
         |r| {
@@ -1301,6 +1354,7 @@ pub fn db_get_profile(db: &EvaDb, project_id: &str) -> Result<Option<WorkSession
                 worktree: r.get::<_, i64>(5)? != 0,
                 updated_at: r.get(6)?,
                 model_connection: r.get(7)?,
+                native_tools: r.get::<_,i64>(8)? == 1,
             })
         },
     )
@@ -1312,7 +1366,7 @@ pub fn db_list_profiles(db: &EvaDb) -> Result<HashMap<String, WorkSessionProfile
     let conn = db.open_conn()?;
     let mut stmt = conn
         .prepare(
-            "SELECT project_id, harness, preset, trust_mode, advisor, worktree, updated_at, model_connection
+            "SELECT project_id, harness, preset, trust_mode, advisor, worktree, updated_at, model_connection, native_tools
              FROM work_session_profiles",
         )
         .map_err(|e| e.to_string())?;
@@ -1327,6 +1381,7 @@ pub fn db_list_profiles(db: &EvaDb) -> Result<HashMap<String, WorkSessionProfile
                 worktree: r.get::<_, i64>(5)? != 0,
                 updated_at: r.get(6)?,
                 model_connection: r.get(7)?,
+                native_tools: r.get::<_,i64>(8)? == 1,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -1341,8 +1396,8 @@ fn db_save_profile(db: &EvaDb, profile: &WorkSessionProfile) -> Result<(), Strin
     let conn = db.open_conn()?;
     conn.execute(
         "INSERT OR REPLACE INTO work_session_profiles
-            (project_id, harness, preset, trust_mode, advisor, worktree, updated_at, model_connection)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (project_id, harness, preset, trust_mode, advisor, worktree, updated_at, model_connection, native_tools)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             profile.project_id,
             profile.harness,
@@ -1352,6 +1407,7 @@ fn db_save_profile(db: &EvaDb, profile: &WorkSessionProfile) -> Result<(), Strin
             i64::from(profile.worktree),
             profile.updated_at,
             profile.model_connection,
+            profile.native_tools,
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -1378,6 +1434,7 @@ struct LiveInner {
     expected_omp_model: Option<live_model::Primary>,
     last_error: Option<String>,
     pending_approvals: Vec<PendingApproval>,
+    native_decision: Option<native::Pending>,
     pending_questions: Vec<PendingQuestion>,
     queue: VecDeque<QueuedMessage>,
     todos: Vec<Value>,
@@ -1405,10 +1462,13 @@ impl LiveInner {
 /// One live daemon-owned Work Session surviving browser disconnects.
 pub struct LiveWorkSession {
     pub id: String,
+    assignment: Option<assignment::Assignment>,
     pub project_id: Option<String>,
     pub project_name: String,
     pub cwd: PathBuf,
     pub harness: HarnessKind,
+    native_tools: bool,
+    native_roots: Option<native::Roots>,
     pub preset: String,
     pub model_connection: String,
     bridge: std::sync::OnceLock<Bridge>,
@@ -1631,6 +1691,7 @@ impl LiveWorkSession {
     fn expire_pending(&self, when: &str) {
         let (approvals, questions) = {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.native_decision = None;
             let a: Vec<String> = g.pending_approvals.drain(..).map(|a| a.request_id).collect();
             let q: Vec<String> = g.pending_questions.drain(..).map(|q| q.request_id).collect();
             (a, q)
@@ -2111,6 +2172,11 @@ impl WorkSessionManager {
             cwd: PathBuf::from(&row.cwd),
             harness,
             preset: row.preset.clone(),
+            native_tools: row.native_tools,
+            assignment: row.assignment.clone(),
+            native_roots: (row.native_tools || (harness==HarnessKind::Omp && row.assignment.as_ref().is_some_and(|a| !a.agent_id.is_empty())))
+                .then(|| native::Roots::reopen(&self.db, row)).transpose()
+                .map_err(|msg| WorkSessionError::conflict("folder_changed", msg))?,
             model_connection: row.model_connection.clone(),
             bridge: std::sync::OnceLock::new(),
             preset_tools: std::sync::OnceLock::new(),
@@ -2134,6 +2200,7 @@ impl WorkSessionManager {
                 harness_session_id: row.harness_session_id.clone(),
                 last_error: None,
                 pending_approvals: Vec::new(),
+                native_decision: None,
                 pending_questions: Vec::new(),
                 queue: VecDeque::new(),
                 todos: Vec::new(),
@@ -2494,6 +2561,7 @@ impl WorkSessionManager {
                 .map_err(|m| WorkSessionError::bad_request("invalid_trust_mode", m))?,
             None => saved_profile
                 .as_ref()
+                .filter(|p| !req.native_tools || (p.harness == "eva" && p.native_tools))
                 .and_then(|p| TrustMode::parse(&p.trust_mode).ok())
                 .map(|t| t.clamped_to(work_level))
                 .unwrap_or_else(|| TrustMode::default_for_level(work_level)),
@@ -2524,6 +2592,39 @@ impl WorkSessionManager {
             })
             .or_else(|| default_provider.filter(|_| harness != HarnessKind::Eva).map(|p| p.connection_id()))
             .unwrap_or_default();
+        if req.omp_role && req.assignment.is_none(){
+            return Err(WorkSessionError::bad_request("missing_role","Choose the named agent in Plan Work."));
+        }
+        if let Some(assignment)=&req.assignment{
+            assignment.review(&self.cfg,&self.db,&req,project.as_ref(),trust_mode)?;
+            if assignment.previous(self)?.is_some(){
+                return Err(WorkSessionError::conflict("assignment_exists","This job already has a session. Open it in Work."));
+            }
+        }
+        if req.native_tools {
+            if harness!=HarnessKind::Eva || req.harness.as_deref()!=Some("eva") || req.cwd.is_some()
+                || req.resume_session_id.is_some() || !model_connection.is_empty() || advisor
+                || !project.as_ref().is_some_and(|p| p.shown && !p.sandbox_enabled)
+                || !(preset==NATIVE_CHAT_DEFAULT || preset.starts_with("lane:"))
+            {
+                return Err(WorkSessionError::bad_request("native_tools_unavailable", native::REVIEW));
+            }
+            // Names are convenient in the CLI. Never take the first of
+            // multiple matches when granting file and command access.
+            if let (Some(p), Some(target)) = (&project, req.project_id.as_deref().map(str::trim)) {
+                if p.id != target {
+                    let all = projects::list_projects(&self.db).map_err(WorkSessionError::Internal)?;
+                    let mut matches = all.iter().filter(|v| v.name.eq_ignore_ascii_case(target) || v.folder == target);
+                    if !matches.next().is_some_and(|v| v.id == p.id) || matches.next().is_some() {
+                        return Err(WorkSessionError::bad_request("ambiguous_project",
+                            "Choose an exact project ID from eva work to use project tools."));
+                    }
+                }
+            }
+            native_tool_lanes(&self.cfg, &self.db, &preset)
+                .map_err(|m| WorkSessionError::bad_request("native_tools_unavailable", m))?;
+            native::check_folder(&base_cwd).map_err(|m|WorkSessionError::bad_request("folder_changed",m))?;
+        }
         if harness == HarnessKind::Omp && model_connection.is_empty() {
             if let Some(id) = legacy_omp_connection(&self.db, &preset)
                 .map_err(|m| WorkSessionError::bad_request("model_unavailable", m))?
@@ -2600,8 +2701,11 @@ impl WorkSessionManager {
             create_git_worktree(&base_cwd, &self.db.data_dir(), &id)
                 .map_err(|m| WorkSessionError::bad_request("worktree_failed", m))?
         } else {
-            base_cwd
+            base_cwd.clone()
         };
+        let native_roots = (req.native_tools || req.omp_role).then(|| native::Roots::open(
+            &base_cwd, worktree.then_some(effective_cwd.as_path()),
+        )).transpose().map_err(|e|WorkSessionError::bad_request("folder_changed",e))?;
 
         let project_id = project.as_ref().map(|p| p.id.clone());
         let project_name = project
@@ -2652,8 +2756,8 @@ impl WorkSessionManager {
                 "INSERT INTO work_sessions
                     (id, project_id, project_name, cwd, harness, preset, trust_mode, advisor, worktree,
                      sandbox_enabled, sandbox_backend, status, harness_session_id, title, last_error,
-                     created_at, updated_at, ended_at, model_connection, model_override, model_effort)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'starting', ?12, ?13, NULL, ?14, ?14, NULL, ?15, ?16, ?17)",
+                     created_at, updated_at, ended_at, model_connection, model_override, model_effort, native_tools, native_identity, launch_ticket, assigned_agent, assigned_revision, assigned_name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'starting', ?12, ?13, NULL, ?14, ?14, NULL, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, COALESCE((SELECT name FROM dots WHERE id=?21),''))",
                 params![
                     id,
                     project_id,
@@ -2672,6 +2776,11 @@ impl WorkSessionManager {
                     model_connection,
                     primary.selector,
                     primary.effort,
+                    req.native_tools,
+                    native_roots.as_ref().map(|roots|roots.key()).unwrap_or_default(),
+                    req.assignment.as_ref().map(|a|a.ticket.as_str()).unwrap_or_default(),
+                    req.assignment.as_ref().map(|a|a.agent_id.as_str()).unwrap_or_default(),
+                    req.assignment.as_ref().map(|a|a.revision).unwrap_or_default(),
                 ],
             )
             .map_err(|e| WorkSessionError::Internal(format!("Failed saving work session: {e}")))?;
@@ -2746,6 +2855,7 @@ impl WorkSessionManager {
             let _ = db_save_profile(
                 &self.db,
                 &WorkSessionProfile {
+                    native_tools: req.native_tools,
                     project_id: pid.clone(),
                     harness: harness.as_str().to_string(),
                     preset: preset.clone(),
@@ -2849,6 +2959,7 @@ impl WorkSessionManager {
         selected: Option<vendor::Lease>,
         plugins: Option<omp_plugins::Selection>,
     ) -> Result<(), String> {
+        assignment::check_omp(live)?;
         let work_level = self.current_work_level();
         let env = BinEnv::from_process();
         let hsid = live
@@ -3126,6 +3237,10 @@ impl WorkSessionManager {
                 if resuming && (live.preset == NATIVE_CHAT_DEFAULT || live.preset.starts_with("lane:")) {
                     work_lanes_for_preset_with_db(&self.cfg, &self.db, &live.preset)?;
                 }
+                if live.native_tools {
+                    native_tool_lanes(&self.cfg, &self.db, &live.preset)?;
+                    native::check_project(live)?;
+                }
                 self.start_eva_fallback_driver(live).await;
                 Ok(())
             }
@@ -3169,6 +3284,13 @@ impl WorkSessionManager {
                         mgr.handle_harness_exit(&live, reason, None, &[]).await;
                     }
                     return;
+                }
+                if matches!(ev.kind.as_str(),"host_tool_call"|"approval_request"){
+                    if let Err(reason)=assignment::check_omp(&live){
+                        client.kill().await;
+                        mgr.handle_harness_exit(&live,&reason,None,&[]).await;
+                        return;
+                    }
                 }
                 let host = live.plugin_host();
                 if let Some(host) = host {
@@ -4239,6 +4361,11 @@ impl WorkSessionManager {
                 while interrupt_rx.try_recv().is_ok() {}
                 session.emit_queue_update();
                 session.set_status("running", None);
+                if session.native_tools {
+                    if native::run(&session,&cfg,queued.message,&mut interrupt_rx,&mut stop_rx).await { break; }
+                    session.set_status("idle",None);
+                    continue;
+                }
                 session.append_event(
                     "status",
                     json!({ "state": "running", "text": "Answering via Eva built-in lane" }),
@@ -4457,6 +4584,10 @@ impl WorkSessionManager {
             };
             return Err(WorkSessionError::conflict(code, reason));
         }
+        let role=assignment::for_delivery(&live)?;
+        if assignment::named_omp(&live) && msg.starts_with(['/','!']){
+            return Err(WorkSessionError::bad_request("role_command","Use a plain message for a named OMP assignment."));
+        }
         let obf = self.db.secrets_vault.obfuscate_if_enabled(&self.db, msg);
         let msg = obf.text.as_str();
         {
@@ -4482,16 +4613,9 @@ impl WorkSessionManager {
             );
         }
 
-        let mut effective_msg: Option<String> = None;
-        if !msg.trim_start().starts_with('/')
-            && !live
-                .memory_injected
-                .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            if let Some(mem_block) = self.db.render_scoped_for_request(Some(&live.cwd), msg) {
-                effective_msg = Some(format!("{mem_block}\n\n{msg}"));
-            }
-        }
+        let first = !msg.trim_start().starts_with('/')
+            && !live.memory_injected.swap(true, std::sync::atomic::Ordering::SeqCst);
+        let effective_msg = first.then(|| assignment::prompt(&live,role.as_ref(),msg)).flatten();
         let delivered_msg = effective_msg.as_deref().unwrap_or(msg);
 
         let delivered: Result<(), WorkSessionError> = match driver_guard.as_ref() {
@@ -4541,11 +4665,16 @@ impl WorkSessionManager {
                 "This work session has no active harness process.",
             )),
         };
+        if first && delivered.is_err(){
+            live.memory_injected.store(false,std::sync::atomic::Ordering::SeqCst);
+        }
         drop(driver_guard);
 
         match delivered {
             Ok(()) => {
-                let _ = self.db.remember_marked_line(Some(&live.cwd), msg);
+                if role.as_ref().is_none_or(|r|r.prefs.options.shared_memory) {
+                    let _ = self.db.remember_marked_line(Some(&live.cwd), msg);
+                }
                 // Remember the submission only once it was delivered, so a retry after an error
                 // is not silently dropped.
                 if let Some(s) = sub_id {
@@ -4788,7 +4917,10 @@ impl WorkSessionManager {
         })?;
         let driver = live.driver.lock().await;
         let _gate = live.approval_gate.lock().await;
-        let (pending, restore_at) = {
+        if norm_dec!="deny" {
+            assignment::check_omp(&live).map_err(|why|WorkSessionError::conflict("assignment_changed",why))?;
+        }
+        let (pending, restore_at, native_decision) = {
             let mut g = live.inner.lock().unwrap_or_else(|p| p.into_inner());
             let Some(pos) = g
                 .pending_approvals
@@ -4814,7 +4946,7 @@ impl WorkSessionManager {
                 }
             }
             g.note_actor(actor);
-            (g.pending_approvals.remove(pos), pos)
+            (g.pending_approvals.remove(pos), pos, g.native_decision.take())
         };
 
         let host = live.plugin_host().filter(|_| pending.tool_name.starts_with("mcp__"));
@@ -4882,6 +5014,9 @@ impl WorkSessionManager {
                 pending.tool_name
             ),
         );
+        if live.native_tools && !native_decision.is_some_and(|p|p.resolve(request_id,norm_dec=="allow")) {
+            return Err(WorkSessionError::conflict("decision_expired","This tool request has expired. Check the latest session status."));
+        }
         if refused {
             return Err(WorkSessionError::conflict("omp_plugins_unavailable", omp_plugins::CHANGED));
         }
@@ -4895,6 +5030,7 @@ impl WorkSessionManager {
             // Mark it ended before stopping the harness, so the harness exit is never mistaken
             // for a failure.
             live.set_status_text("ended", Some("Session ended"), None);
+            if live.native_tools { live.expire_pending("the session ended"); }
             live.stop_preset_tools();
             if let Some(b) = live.bridge.get() {
                 b.close();
@@ -6714,6 +6850,7 @@ done
         let (manager, db, project_id) = test_manager(&home);
         manager.set_test_bin("freehand", home.0.join("not-installed"));
         let old = WorkSessionProfile {
+            native_tools: false,
             project_id: project_id.clone(), harness: "freehand".into(), preset: "former-host".into(),
             model_connection: String::new(), trust_mode: "strict".into(),
             advisor: false, worktree: false, updated_at: now_iso(),
@@ -6828,6 +6965,206 @@ done
             mgr.create_session("owner", request).await,
             Err(WorkSessionError::BadRequest { code: "model_unavailable", .. })
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn assignments_pin_native_scope_and_deduplicate_retries() {
+        let home = TestHome::new("assignments");
+        let (mgr, db, id) = native_manager(&home);
+        let conn=db.open_conn().unwrap();
+        conn.execute_batch("INSERT INTO dots(id,name,role,capability,model_tier,instructions,schedule_cron,enabled,updated_at)
+            VALUES('agent-review','Reviewer','Quality','read_only','tier0_local_gpu','Verify totals.','',1,'now');
+            INSERT INTO agent_settings(dot_id,revision,profile_id,custom,archived,options)
+            VALUES('agent-review',1,'review',1,0,'{}');").unwrap();
+        let assignment=assignment::Assignment{ticket:"b".repeat(34),agent_id:"agent-review".into(),revision:1};
+        let spec=assignment.role(&db).unwrap().unwrap();
+        assert_eq!(spec.role,eva_turns::ToolRole::ReadOnly);
+        assert!(spec.prompt.contains("Verify totals."));
+        let project=mgr.resolve_project(&id).unwrap().unwrap();
+        let req=CreateWorkSessionRequest{
+            assignment:Some(assignment.clone()), session_only:true, worktree:Some(false), advisor:Some(false),
+            prompt:Some("Check totals".into()), model_connection:Some(String::new()), ..native_request(&id)
+        };
+        let review=|r:&CreateWorkSessionRequest|assignment.review(&mgr.cfg,&db,r,Some(&project),TrustMode::Strict);
+        review(&req).unwrap();
+        assert!(assignment.review(&mgr.cfg,&db,&req,Some(&project),TrustMode::Turbo).is_err());
+        assert!(review(&CreateWorkSessionRequest{session_only:false,..req.clone()}).is_err());
+        assert!(review(&CreateWorkSessionRequest{harness:Some("omp".into()),..req.clone()}).is_err());
+        assert!(review(&CreateWorkSessionRequest{native_tools:false,..req.clone()}).is_err());
+        assert!(review(&CreateWorkSessionRequest{prompt:Some("/run".into()),..req.clone()}).is_err());
+        assert!(assignment.previous(&mgr).unwrap().is_none());
+        // Seed an existing ticket without dispatching a prompt.
+        let row=mgr.create_session("owner",native_request(&id)).await.unwrap();
+        conn.execute("UPDATE work_sessions SET launch_ticket=?1,assigned_agent=?2,assigned_revision=1 WHERE id=?3",
+            params![assignment.ticket,assignment.agent_id,row.id]).unwrap();
+        let loaded=assignment.previous(&mgr).unwrap().unwrap();
+        assert_eq!(loaded.assignment,Some(assignment.clone()));
+        assert!(matches!(mgr.create_session("owner",req.clone()).await,Err(WorkSessionError::Conflict{code:"assignment_exists",..})));
+        assert_eq!(db_list_sessions(&db,10).unwrap().len(),1);
+        conn.execute("UPDATE agent_settings SET revision=2 WHERE dot_id='agent-review'",[]).unwrap();
+        assert!(review(&req).is_err());
+        assert!(assignment.role(&db).is_err());
+        mgr.end_session("owner",&row.id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn named_omp_pins_role_folder_apps_and_note_sharing() {
+        let home = TestHome::new("named-omp");
+        let (mgr, db, id) = native_manager(&home);
+        let conn = db.open_conn().unwrap();
+        conn.execute_batch(r#"INSERT INTO dots(id,name,role,capability,model_tier,instructions,schedule_cron,enabled,updated_at)
+            VALUES('agent-clerk','Clerk','Reports','orchestrator','tier0_local_gpu','Double check totals.','',1,'now');
+            INSERT INTO agent_settings(dot_id,revision,profile_id,custom,archived,options)
+            VALUES('agent-clerk',1,'clerk',1,0,'{"tools":{"accounts":[],"servers":[],"skills":[]}}');"#).unwrap();
+        let assignment = assignment::Assignment{ticket:"a".repeat(34),agent_id:"agent-clerk".into(),revision:1};
+        let project = mgr.resolve_project(&id).unwrap().unwrap();
+        let req = CreateWorkSessionRequest{
+            assignment: Some(assignment.clone()), session_only:true, worktree:Some(false), advisor:Some(false),
+            prompt:Some("Check totals".into()), model_connection:Some(String::new()),
+            harness:Some("omp".into()), preset:Some("primary".into()), omp_role:true, native_tools:false,
+            ..native_request(&id)
+        };
+        let review = |r:&CreateWorkSessionRequest|assignment.review(&mgr.cfg,&db,r,Some(&project),TrustMode::Strict);
+        review(&req).unwrap();
+        assert!(assignment.review(&mgr.cfg,&db,&req,Some(&project),TrustMode::Turbo).is_err());
+        assert!(review(&CreateWorkSessionRequest{omp_role:false,..req.clone()}).is_err());
+        assert!(review(&CreateWorkSessionRequest{omp_plugins:serde_json::from_value(json!([{"account_id":"other","tools":["list"]}])).unwrap(),..req.clone()}).is_err());
+        conn.execute("UPDATE agent_settings SET custom=0 WHERE dot_id='agent-clerk'",[]).unwrap();
+        assert!(review(&req).is_err());
+        conn.execute("UPDATE agent_settings SET custom=1 WHERE dot_id='agent-clerk'",[]).unwrap();
+        conn.execute("UPDATE dots SET capability='read_only' WHERE id='agent-clerk'",[]).unwrap();
+        assert!(review(&req).is_err());
+        conn.execute("UPDATE dots SET capability='orchestrator' WHERE id='agent-clerk'",[]).unwrap();
+        // Reuse a registered checkout and its real directory identity without running a CLI.
+        let mut row=mgr.create_session("owner",native_request(&id)).await.unwrap();
+        mgr.end_session("owner",&row.id).await.unwrap();
+        row.harness="omp".into();
+        row.native_tools=false;
+        row.assignment=Some(assignment.clone());
+        let live=mgr.build_live(&row,"owner",None).unwrap();
+        let mut role=assignment::for_delivery(&live).unwrap().unwrap();
+        db.set_memory_plugin_config(&crate::memory::MemoryPluginConfig{
+            global_memory_enabled:true, auto_best_practices:true, ..Default::default()
+        }).unwrap();
+        db.bind_memory_scope(live.cwd.to_str(),None,true,true).unwrap();
+        assert!(db.remember_marked_line(Some(&live.cwd),"Decision: use blue stationery").unwrap());
+        let prompt=assignment::prompt(&live,Some(&role),"Check totals").unwrap();
+        assert!(prompt.contains("Clerk") && prompt.contains("Double check totals.") && prompt.ends_with("Check totals"));
+        assert!(!prompt.contains("stationery"));
+        assert!(!serde_json::to_string(&row).unwrap().contains("Double check totals."));
+        role.prefs.options.shared_memory=true;
+        assert!(assignment::prompt(&live,Some(&role),"Check totals").unwrap().contains("stationery"));
+        conn.execute("UPDATE agent_settings SET revision=2 WHERE dot_id='agent-clerk'",[]).unwrap();
+        assert!(assignment::for_delivery(&live).is_err());
+        assert!(assignment::check_omp(&live).is_err());
+        assert!(native::check_assignment_folder(&live).is_ok());
+        std::fs::rename(&live.cwd,home.0.join("original")).unwrap();
+        std::fs::create_dir(&live.cwd).unwrap();
+        assert!(native::check_assignment_folder(&live).is_err());
+        assert!(mgr.build_live(&row,"owner",None).is_err());
+    }
+
+    fn native_manager(home: &TestHome) -> (Arc<WorkSessionManager>, EvaDb, String) {
+        let (_, db, id) = test_manager(home);
+        let cfg: EvaConfig = toml::from_str(r#"
+            [[lanes]]
+            id = "desk"
+            kind = "openai"
+            base_url = "http://127.0.0.1:8080/v1"
+            model = "local-model"
+        "#).unwrap();
+        (Arc::new(WorkSessionManager::new(Arc::new(cfg), db.clone())), db, id)
+    }
+
+    fn native_request(id:&str) -> CreateWorkSessionRequest {
+        CreateWorkSessionRequest {
+            project_id: Some(id.to_string()), harness: Some("eva".into()), trust_mode:Some("strict".into()),
+            preset:Some("lane:desk".into()), native_tools:true, ..Default::default()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_access_is_explicit_scoped_and_checked_after_reopening() {
+        let home = TestHome::new("native-access");
+        let (mgr, db, id) = native_manager(&home);
+        for bad in [
+            CreateWorkSessionRequest{preset:Some("local".into()), ..native_request(&id)},
+            CreateWorkSessionRequest{harness:Some("omp".into()), ..native_request(&id)},
+            CreateWorkSessionRequest{advisor:Some(true), ..native_request(&id)},
+            CreateWorkSessionRequest{preset:Some("lane:missing".into()), ..native_request(&id)},
+            CreateWorkSessionRequest{model_connection:Some("other".into()), ..native_request(&id)},
+            CreateWorkSessionRequest{project_id:None, ..native_request(&id)},
+        ] {assert!(mgr.create_session("owner",bad).await.is_err());}
+        let row = mgr.create_session("owner",native_request("example-project")).await.unwrap();
+        assert!(row.native_tools);
+        assert!(serde_json::to_value(&row).unwrap().get("native_identity").is_none());
+        let live=mgr.get_live(&row.id).unwrap();
+        native::check_project(&live).unwrap();
+        projects::update_project_with_sandbox(&db,&id,None,None,Some(true)).unwrap();
+        assert!(native::check_project(&live).is_err());
+        assert!(mgr.create_session("owner",native_request(&id)).await.is_err());
+        projects::update_project_with_sandbox(&db,&id,None,None,Some(false)).unwrap();
+        mgr.simulate_daemon_stop().await;
+        recover_interrupted(&db).unwrap();
+        let mgr = Arc::new(WorkSessionManager::new(mgr.cfg.clone(),db.clone()));
+        let resumed=mgr.resume_session("owner",&row.id).await.unwrap();
+        assert!(resumed.native_tools);
+        let session=mgr.get_live(&row.id).unwrap();
+        assert!(native::check_project(&session).is_ok());
+        let dir=PathBuf::from(&row.cwd);
+        std::fs::rename(&dir, home.0.join("original")).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        assert!(native::check_project(&session).is_err());
+        mgr.simulate_daemon_stop().await;
+        recover_interrupted(&db).unwrap();
+        let mgr = Arc::new(WorkSessionManager::new(mgr.cfg.clone(),db));
+        assert!(mgr.resume_session("owner",&row.id).await.is_err());
+        let plain=mgr.create_session("owner",CreateWorkSessionRequest {
+            native_tools:false,..native_request(&id)
+        }).await.unwrap();
+        assert!(!plain.native_tools);
+        mgr.end_session("owner",&plain.id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_decisions_only_accept_a_current_request_and_recheck_the_project() {
+        use eva_harness::{ApprovalDecision, ApprovalRequest, ToolKind};
+        let home = TestHome::new("native-approve");
+        let (mgr, db, id) = native_manager(&home);
+        let row=mgr.create_session("owner",native_request(&id)).await.unwrap();
+        let live=mgr.get_live(&row.id).unwrap();
+        for action in ["allow","deny","sandbox","cancel"] {
+            let copy = live.clone();
+            live.set_status("running", None);
+            let worker = tokio::task::spawn_blocking(move|| native::approve(&copy,
+                &ApprovalRequest {
+                    tool_name:"write_file".into(),kind:ToolKind::FileWrite,summary:"Write a file".into(),
+                    arguments:json!({"path":"note","content":"new private value"}),
+                }, &std::sync::atomic::AtomicBool::new(false)));
+            wait_until("Native approval",||!live.snapshot_details().0.is_empty()).await;
+            let pending = live.snapshot_details().0.pop().unwrap();
+            assert!(pending.detail.contains("new private value"));
+            let req=&pending.request_id;
+            assert!(pending.session_allow_key.is_none());
+            assert!(mgr.decide_approval("owner",&row.id,"invalid","allow").await.is_err());
+            assert!(mgr.decide_approval("owner",&row.id,req,"allow_session").await.is_err());
+            if action=="sandbox" {
+                projects::update_project_with_sandbox(&db,&id,None,None,Some(true)).unwrap();
+            }
+            if action=="cancel" { live.expire_pending("cancelled"); }
+            else {
+                mgr.decide_approval("owner",&row.id,req,if action=="deny"{"deny"}else{"allow"}).await.unwrap();
+            }
+            assert_eq!(worker.await.unwrap()==ApprovalDecision::Allow,action=="allow");
+            assert!(mgr.decide_approval("owner",&row.id,req,"allow").await.is_err());
+            assert!(live.snapshot_details().0.is_empty());
+            if action=="sandbox" {
+                projects::update_project_with_sandbox(&db,&id,None,None,Some(false)).unwrap();
+            }
+        }
+        let history=all_events(&db,&row.id);
+        assert!(!serde_json::to_string(&history).unwrap().contains("new private value"));
+        mgr.end_session("owner",&row.id).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

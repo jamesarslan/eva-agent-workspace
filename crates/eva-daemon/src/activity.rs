@@ -874,7 +874,13 @@ pub fn run_turn_recorded_with_options(
     let safe_delta = |delta: &str| on_delta(&db.secrets_vault.scrub_output(delta));
     let cancel = rec.cancel_flag();
     let engine = opts.chat_engine.unwrap_or_else(|| cfg.chat_engine_for(dot_id));
-    let db = match db.claim_turn(dot_id, thread_id, rec.id(), user_text, opts.latest_message_id, engine, opts.route.as_ref()) {
+    let db = match db.claim_turn_with_model(
+        dot_id, thread_id, rec.id(), user_text, opts.latest_message_id,
+        engine, opts.route.as_ref(),
+        crate::chat_route::ModelChoice::for_turn(
+            &cfg.lanes, engine, opts.route.as_ref(), opts.chat_model.as_deref(),
+        ),
+    ) {
         Ok(scoped) => scoped,
         Err(e) => {
             rec.finish_failed(if e == crate::db::CHAT_CHANGED { &e } else { "Could not save this question." });
@@ -928,7 +934,7 @@ pub fn run_turn_recorded_with_options(
     match &res {
         _ if stopped => rec.finish_stopped(),
         Ok((msg, _)) => rec.finish_done(&msg.model_used),
-        Err(e) => rec.finish_failed(e),
+        Err(e) => rec.finish_failed(db.failure_notice().unwrap_or(e)),
     }
     res
 }

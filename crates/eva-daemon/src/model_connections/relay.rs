@@ -204,6 +204,22 @@ fn home(accounts: &Accounts, session: &str, harness: HarnessKind) -> Result<Path
 }
 
 impl Bridge {
+    /// Pin an explicitly reviewed backup or worker to a local revision, without
+    /// contacting a provider just because the user sent a turn to another
+    /// model. The relay checks this revision again on every actual call.
+    pub(crate) async fn native_alternate(accounts: Arc<Accounts>, id: &str) -> Result<Self> {
+        let session = format!("ws_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let lookup = Arc::clone(&accounts);
+        let name=id.to_owned();
+        let revision=tokio::task::spawn_blocking(move||lookup.current(&name).map(|(_,rev)|rev))
+            .await.map_err(|_| WRONG)??;
+        let mut bridge = Self::start_verified(accounts, id, &session, HarnessKind::Eva, revision).await?;
+        bridge.temporary = true;
+        bridge.pin_native_chat()?;
+        bridge.enable_for(bridge.ticket())?;
+        Ok(bridge)
+    }
+
     pub(crate) async fn chat(
         accounts: Arc<Accounts>,
         id: &str,

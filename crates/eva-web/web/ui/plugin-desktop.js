@@ -3,6 +3,7 @@ import { currentSessionRevision, request, trialPage } from "./api.js";
 import { chip, icon, notice } from "./components.js";
 import { el } from "./dom.js";
 import { detectSecrets } from "./secrets.js";
+import { localControlHint } from "./device-checks.js";
 
 const local = ["127.0.0.1", "localhost", "[::1]"].includes(globalThis.location?.hostname) &&
   !globalThis.navigator?.userAgentData?.mobile && !/android|iphone|ipad|ipod|mobile|windows phone/i.test(globalThis.navigator?.userAgent || "") &&
@@ -284,7 +285,7 @@ function openDesktopReview(supported = true, owner = null, preset = {}) {
   const product = () => hint("DeepSeek Harness " + setup.version + " · Beta");
   const management = () => el("details", { class: "desktop-management" },
     el("summary", { text: "Setup and permissions" }),
-    product(), hint(permissions()), hint(runtime), hint(space),
+    product(), hint(permissions()), hint(localControlHint(setup.platform)), hint(runtime), hint(space),
     actions(setup.npm && setup.node ? button("Repair", () => confirmSetup("repair")) : null,
       button("Remove", () => confirmSetup("remove"))));
 
@@ -307,7 +308,7 @@ function openDesktopReview(supported = true, owner = null, preset = {}) {
         !setup.installed ? hint(space) : null,
         trialPage ? hint("This copy lives in your trial folder.") : null,
         el("details", { class: "desktop-management", open: !canInstall },
-          el("summary", { text: "Requirements" }), hint(runtime), hint(permissions())),
+          el("summary", { text: "Requirements" }), hint(runtime), hint(permissions()),hint(localControlHint(setup.platform))),
         actions(canInstall ? button(repair ? "Review repair" : "Review installation",
           () => confirmSetup(repair ? "repair" : "install"), true) : null,
         repair || setup.installed ? button("Remove", () => confirmSetup("remove")) : null));

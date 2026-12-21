@@ -9,6 +9,80 @@ pub const WEB_BLOCK_START: &str = "<<<WEB_CONTENT>>>";
 /// Closing marker for untrusted web data blocks.
 pub const WEB_BLOCK_END: &str = "<<<END_WEB_CONTENT>>>";
 
+/// Find literal phrases in the fetched document. Match across whitespace
+/// without flattening the original table rows in the result. Positions are
+/// the same zero-based word offsets used by ordinary pagination.
+pub(crate) fn find_passages(markdown: &str, term: &str, offset: usize, max_words: usize) -> PagedText {
+    const RADIUS: usize = 96;
+    const MAX_PASSAGES: usize = 6;
+    let mut folded = String::new();
+    let mut positions = Vec::new();
+    for word in markdown.split_whitespace() {
+        if !folded.is_empty() { folded.push(' '); }
+        positions.push((folded.len(), word.as_ptr() as usize - markdown.as_ptr() as usize));
+        folded.extend(word.chars().flat_map(char::to_lowercase));
+    }
+    let count = positions.len();
+    let mut out = PagedText {
+        total_words: count,
+        text: String::new(),
+        shown_words: 0,
+        remaining_words: 0,
+        next_offset: None,
+    };
+    if offset >= count { return out; }
+    let needle = term.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let first = positions[offset].0;
+    let mut end = offset;
+    let mut passages = 0;
+    let mut left = max_words.clamp(1, 1200);
+    for (at, _) in folded[first..].match_indices(&needle) {
+        let start = first + at;
+        let hit = positions.partition_point(|p| p.0 <= start).saturating_sub(1);
+        let after = positions.partition_point(|p| p.0 < start + needle.len());
+        if after <= end { continue; }
+        let span = after - hit;
+        if passages == MAX_PASSAGES || left < span {
+            if passages == 0 {
+                out.text = format!("(a match at word {hit} needs max_words of at least {span})");
+            } else {
+                out.text.push_str(&format!("\n\n[For later matches, repeat find with offset={hit}.]"));
+            }
+            break;
+        }
+        let before = RADIUS.min((left - span) / 2);
+        let from = hit.saturating_sub(before).max(end.min(hit));
+        end = (after + RADIUS).min(count).min(from + left);
+        let stop = positions.get(end).map_or(markdown.len(), |p| p.1);
+        let slice = markdown[positions[from].1..stop].trim_end();
+        if passages > 0 { out.text.push_str("\n\n"); }
+        out.text.push_str(&format!("[Passage at word {from} of {count}]\n{slice}"));
+        passages += 1;
+        out.shown_words += end - from;
+        left -= end - from;
+    }
+    if out.text.is_empty() {
+        out.text = format!("(no literal match from word {offset} of {count} for {term:?})");
+    }
+    out
+}
+
+#[test]
+fn find_passages_preserves_tables_and_paginates_repeated_queries() {
+    let source = format!("{}\nTable\nRésumé | metric\nBase | 31\nBig | 45\n\n","word ".repeat(220)).repeat(9);
+    let result = find_passages(&source, "table RÉSUMÉ", 0, usize::MAX);
+    assert_eq!(result.text.matches("[Passage at word").count(), 6);
+    assert!(result.shown_words <= 1200);
+    assert!(result.text.contains("Table\nRésumé | metric\nBase | 31\nBig | 45"));
+    let next = result.text.split_once("offset=").unwrap().1.split_once('.').unwrap().0;
+    let more = find_passages(&source, "table RÉSUMÉ", next.parse().unwrap(), 1200);
+    assert_eq!(more.text.matches("[Passage at word").count(), 3);
+    assert!(!more.text.contains("offset="));
+    let small = find_passages(&source, "table RÉSUMÉ", 0, 1);
+    assert_eq!(small.shown_words, 0);
+    assert!(small.text.contains("at least 2"));
+}
+
 /// A single page slice produced by [`paginate_markdown`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PagedText {

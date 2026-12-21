@@ -1,6 +1,7 @@
 //! Starter kits: ready-made parts for one kind of work, checked and planned before anything is written.
 #![forbid(unsafe_code)]
 
+pub mod brief;
 pub mod detect;
 pub mod env;
 pub mod freehand;

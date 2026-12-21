@@ -78,7 +78,7 @@ impl Directives {
             s.push_str("\nYou can request project edits and terminal commands in this folder. Use the actual file and command tools, asking for permission through the tool gate. Do not send this project to another agent or start a separate run unless requested. Work through implementation, tests and fixes before replying.");
         }
         if team {
-            s.push_str("\nCoordinate the request with the task tool. Identify the shared interface and dependencies first. Delegate independent parts together in one batch, with a precise assignment and enough context per worker. Workers use this model and can inspect the same project. They cannot change files, run commands or delegate. Review their results, integrate the work yourself where permitted and verify it. If a worker fails, handle the gap. Only report workers and checks that actually ran.");
+            s.push_str("\nCoordinate the request with the task tool. Identify the shared interface and dependencies first. Delegate independent parts together in one batch, with a precise assignment and enough context per worker. Workers use their configured model and can inspect the same project. They cannot change files, run commands or delegate. Review their results, integrate the work yourself where permitted and verify it. If a worker fails, handle the gap. Only report workers and checks that actually ran.");
         } else if self.workers {
             s.push_str("\nIndependent workers are unavailable in this mode. Work within your current permissions and explain that no workers ran.");
         }

@@ -446,6 +446,31 @@ impl Tool for FakeReadPageTool {
     }
 }
 
+#[test]
+fn repeated_web_reading_requests_a_conclusion_without_losing_evidence() {
+    let tmp = TempDir::new("web-progress");
+    let mut harness = Harness::new(Workspace::new(tmp.path()).unwrap(), HarnessConfig::default());
+    harness.register_tool(Box::new(FakeReadPageTool));
+    let mut session = Session::create(tmp.path().join(".sessions"), "study").unwrap();
+    let mut requests = (1..=4).map(|id| tool_reply(&id.to_string(), "read_page", r#"{"url":"https://example.com/doc"}"#)).collect::<Vec<_>>();
+    requests.push(text_reply("The evidence is mixed."));
+    let model = ScriptedModel::from_replies(requests);
+    let cancel = AtomicBool::new(false);
+    let mut events = Vec::new();
+    let result = harness.run_turn(&model, &mut session, "Summarize", &mut ApprovalGate::allow_all(), &cancel, &mut |event|events.push(event.clone())).unwrap();
+    assert_eq!(result.answer,"The evidence is mixed.");
+    assert_eq!(result.stop_reason, StopReason::Completed);
+    assert!(!result.limit_reached);
+    let seen = model.seen_requests();
+    assert_eq!(seen.len(), 5);
+    assert!(!seen[3].1.is_empty());
+    assert!(matches!(seen[3].0.last(),Some(Message::User {content}) if content.contains("same material")));
+    assert!(seen[4].1.is_empty());
+    assert!(seen[4].0.iter().any(|m|matches!(m,Message::Tool {content,..} if content.contains("example.com/doc"))));
+    assert!(events.iter().any(|event| matches!(event,HarnessEvent::Warning {message} if message.contains("repeated"))));
+    assert!(!session.messages().iter().any(|m|matches!(m,Message::User {content} if content.contains("same material"))));
+}
+
 fn assert_no_internal_tool_names(text: &str) {
     for name in [
         "run_command",

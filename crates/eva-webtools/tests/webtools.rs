@@ -639,6 +639,23 @@ fn cache_avoids_refetch_while_paging_and_expires_after_ttl() {
     assert!(out2.content.contains("five six seven eight"));
     assert!(out2.content.contains("offset=8"));
 
+    let found = tools[0].run(
+        json!({"url":"https://example.com/long","find":"SEVEN  eight","max_words":2}), &ctx,
+    );
+    assert!(!found.is_error);
+    assert!(found.content.contains("Untrusted web content"));
+    assert!(found.content.contains("URL: https://example.com/long"));
+    assert!(found.content.contains("[Passage at word 6 of 12]\nseven eight"));
+    assert!(found.content.contains("<<<END_WEB_CONTENT>>>"));
+    assert!(!found.content.contains("nine"));
+    let later = tools[0].run(json!({"url":"https://example.com/long","find":"seven","offset":7}), &ctx);
+    assert!(later.content.contains("no literal match"));
+    for term in [json!("    "), json!("x".repeat(121)), json!(0)] {
+        let invalid = tools[0].run(json!({"url":"https://example.com/other","find":term}), &ctx);
+        assert!(invalid.is_error);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
     // Advance clock past TTL -> must re-fetch.
     *now.lock().unwrap() += Duration::from_secs(121);
     let out3 = tools[0].run(

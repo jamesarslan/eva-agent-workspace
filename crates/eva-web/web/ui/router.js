@@ -77,6 +77,11 @@ export const ROUTE_MIN_LEVEL = {
   factories: "chat",
   templates: "chat",
   models: "chat",
+  agents: "chat",
+  library: "chat",
+  connections: "chat",
+  usage: "chat",
+  market: "chat",
   settings: "chat",
   runs: "work",
   "run-detail": "work",
@@ -167,7 +172,7 @@ export function parseHash(rawHash) {
     }
     return { name: "templates", params: queryParams };
   }
-  const known = new Set(["today", "first-steps", "chat", "templates", "sessions", "routines", "computer", "models", "packs", "machines", "plugins", "settings", "terminal"]);
+  const known = new Set(["today", "first-steps", "chat", "agents", "connections", "usage", "market", "library", "templates", "sessions", "routines", "computer", "models", "packs", "machines", "plugins", "settings", "terminal"]);
   if (known.has(parts[0])) {
     return { name: parts[0], params: queryParams };
   }
@@ -176,6 +181,7 @@ export function parseHash(rawHash) {
 
 export function navKeyForRoute(routeName) {
   if (routeName === "run-detail") return "runs";
+  if (routeName === "usage") return "settings";
   return routeName;
 }
 
@@ -184,7 +190,19 @@ export function syncNavCurrent(routeName) {
   for (const node of document.querySelectorAll("[data-route]")) {
     if (node.dataset.route === key) {
       const group = node.closest("details.rail-system");
-      if (group && !node.hasAttribute("aria-current")) group.open = true;
+      if (!node.hasAttribute("aria-current")) {
+        if (group) group.open = true;
+        const sections = node.closest(".rail-sections");
+        if (sections) requestAnimationFrame(() => {
+          if (!node.hasAttribute("aria-current") || !node.getClientRects().length ||
+              sections.scrollHeight <= sections.clientHeight) return;
+          const rail = sections.getBoundingClientRect();
+          const item = node.getBoundingClientRect();
+          if (item.top < rail.top || item.bottom > rail.bottom) {
+            sections.scrollTop += item.top - rail.top - (rail.height - item.height) / 2;
+          }
+        });
+      }
       node.setAttribute("aria-current", "page");
     } else {
       node.removeAttribute("aria-current");

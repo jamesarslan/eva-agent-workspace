@@ -301,7 +301,7 @@ fn preview_work_api_follows_the_work_contract() {
     let labels: Vec<&str> = modes.iter().filter_map(|m| m["label"].as_str()).collect();
     assert_eq!(
         labels,
-        ["Ask for everything", "Ask for changes", "Experienced engineer", "Bypass all permissions (Turbo)"]
+        ["Ask for everything", "Ask for changes", "Smart", "Bypass all permissions (Turbo)"]
     );
 
     // Hub: every status, newest first, needs-you items from the live session only.
@@ -2338,7 +2338,7 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
     choose(pin, cliId);
     choose(preset, "default");
     query("#work-launch-advisor").click();
-    expect(query(submit).disabled && query('input[data-trust="ask"]').checked && shows(hint, "Experienced engineer") &&
+    expect(query(submit).disabled && query('input[data-trust="ask"]').checked && shows(hint, "Smart") &&
       shows(hint, "without asking"), "FreeHand never raises permissions itself");
     query('input[data-trust="experienced_engineer"]').click();
     await waitForState(() => !query(submit).disabled, "FreeHand explicit compatible trust");

@@ -672,6 +672,7 @@ impl EvalRunner {
             skill_dirs,
             retry_base_delay: Duration::from_millis(50),
             secret_hook: None,
+            usage_observer: None,
         };
         if let Some(limit) = task.output_limit {
             harness_cfg.output_limit = limit;

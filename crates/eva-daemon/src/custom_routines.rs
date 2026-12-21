@@ -834,7 +834,8 @@ pub fn validate_input(
         .unwrap_or("eva")
         .to_string();
     match db.get_dot(&agent) {
-        Ok(Some(_)) => {}
+        Ok(Some(dot)) if dot.enabled => {}
+        Ok(Some(_)) => return Err(ValidationError::new("agent","Choose an active agent.")),
         _ => {
             return Err(ValidationError::new(
                 "agent",
@@ -1005,6 +1006,8 @@ pub fn validate_input(
         }
     }
 
+    crate::agent_spaces::routine_profile(db,&agent,&plugins)
+        .map_err(|e| ValidationError::new("plugins",e))?;
     Ok(ValidatedRoutine {
         name,
         prompt,

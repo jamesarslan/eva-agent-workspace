@@ -1519,6 +1519,57 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
         return write_json(&mut stream, status, &body, false);
     }
 
+    if path == "/api/agents" && (method == "GET" || method == "HEAD") {
+        let body = json!({
+            "dots": preview_dots_json(), "agent_settings": {}, "level": "balanced",
+            "machines": [], "linux": false
+        });
+        return write_json(&mut stream, "200 OK", &body, head_only);
+    }
+    if path == "/api/agents/usage" && method == "POST" {
+        let input: Value = serde_json::from_slice(&req_body).unwrap_or_default();
+        let days = match input["days"].as_u64() {
+            Some(7) => 7,
+            Some(90) => 90,
+            _ => 30,
+        };
+        let mut daily = serde_json::Map::new();
+        let mut turns = 0;
+        for i in 90 - days..90 {
+            let (month, day) = match i {
+                0..31 => (1, i + 1),
+                31..59 => (2, i - 30),
+                _ => (3, i - 58),
+            };
+            let n = (i * 13 + 4) % 8;
+            turns += n;
+            daily.insert(format!("2026-{month:02}-{day:02}"), json!({
+                "turns": n, "replies": 2*n, "measured": 2*n,
+                "incoming": n*950, "outgoing": n*231,
+            }));
+        }
+        let body = json!({
+            "daily":daily, "models":[["Example model",turns]],
+            "skills":[["project-review",days/4]],"outcomes":{"done":turns}
+        });
+        return write_json(&mut stream, "200 OK", &body, head_only);
+    }
+    if path.starts_with("/api/agents/") && path.ends_with("/history") && method == "POST" {
+        let body = json!({"hits":[{
+            "id":1, "thread":"example", "when":"2026-02-20T14:00:00Z", "sender":"assistant",
+            "title":"Prepare a project review",
+            "text":"Check the working tree, run the focused tests and review the changes against the acceptance criteria. Record which checks passed and which checks need a second look."
+        }]});
+        return write_json(&mut stream, "200 OK", &body, head_only);
+    }
+    if path.starts_with("/api/agents/") && path.ends_with("/memory") && method == "POST" {
+        return write_json(&mut stream, "200 OK", &json!({"revision":0,"memory":{"preferences":"","facts":""}}), head_only);
+    }
+    if path == "/api/market" && (method == "GET" || method == "HEAD") {
+        let skills = preview_starter_skills();
+        let body = json!({"skills": skills, "kits": local_kits_json("preview")["kits"]});
+        return write_json(&mut stream, "200 OK", &body, head_only);
+    }
     if path == "/api/overview" && (method == "GET" || method == "HEAD") {
         let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         return write_json(
@@ -4897,8 +4948,12 @@ fn handle_connection(mut stream: TcpStream, ctx: &ServerContext) -> io::Result<(
             }
             "/api/local/plugins/native-sources" => {
                 let kits = local_kits_json(&checked_at);
+                let mut skills = preview_starter_skills();
+                if let Some(bundled) = kits["kits"][0]["skills"].as_array() {
+                    skills.extend(bundled.iter().cloned());
+                }
                 return write_json(&mut stream, "200 OK", &json!({
-                    "servers": [], "skills": kits["kits"][0]["skills"]
+                    "servers": [], "skills": skills
                 }), head_only);
             }
             "/api/local/plugins" => {
@@ -7428,6 +7483,28 @@ fn reply_preview_run(fixture: &FixtureData, st: &mut PreviewState, id: &str, bod
         "execute": execute,
         "output": format!("{what} `{id}` in background (pid=4242). Watch live in `wb` or wait for email.")
     }))
+}
+
+fn preview_starter_skills() -> Vec<Value> {
+    let examples = [
+        ("project-orientation", "Projects", "Find the entry point, local instructions and smallest relevant test when starting work in an unfamiliar folder."),
+        ("parallel-review", "Projects", "Divide a multi-part request among independent readers and integrate their findings without duplicating work."),
+        ("compare-models", "Models", "Compare a local model, subscription or API on the same task while keeping routing, costs and outcomes clear."),
+        ("browser-check", "Web", "Verify an interactive page in the agent browser and capture reproducible evidence for a UI regression."),
+        ("inbox-triage", "Productivity", "Review selected messages, separate decisions from updates and prepare replies for review."),
+        ("daily-brief", "Productivity", "Prepare a short daily agenda from connected calendar, mail and project activity."),
+        ("handoff-notes", "Projects", "Continue work after switching models, moving to another machine or resuming an interrupted chat."),
+        ("connection-check", "Connections", "Diagnose a missing app, skill or MCP tool across an agent, chat and project."),
+        ("research-brief", "Web & browser", "When the user sends a link alone or asks about a paper, read this skill and the linked source to prepare an evidence brief."),
+        ("work-planning", "Projects", "Plan independent Work sessions with named agents, model presets and project folders. Use for multi-project requests."),
+        ("memory-care", "Routines", "Review lessons, recurring mistakes or corrections and propose small durable improvements to the agent."),
+        ("session-supervision", "Projects", "Review existing terminal and tmux sessions, identify the active job and verify progress before proposing a launch."),
+    ];
+    examples.into_iter().map(|(name, category, description)| json!({
+        "name": name, "key": name, "description": description, "category": category,
+        "builtin": true, "source": "Eva", "version": env!("CARGO_PKG_VERSION"),
+        "documents": 1, "omitted": 0, "link": ""
+    })).collect()
 }
 
 fn preview_dots_json() -> Value {

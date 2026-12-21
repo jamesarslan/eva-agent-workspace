@@ -4,6 +4,8 @@ import { clear, el, formatDateTime, formatDuration } from "./dom.js";
 import { mark, notice, panel, skeleton } from "./components.js";
 import { renderMarkdown } from "./markdown.js";
 import { buildWhatEvaDid } from "./view-chat.js";
+import { routineTemplates } from "./routine-templates.js";
+import { pluginAccountsList } from "./view-plugins.js";
 
 const EXAMPLE_PROMPTS = [
   "Every weekday at 07:30, check overnight runs in demo-repo and list anything waiting for me",
@@ -162,26 +164,16 @@ function resolveAgentName(agentId, dots) {
 }
 
 function addedPluginAccounts(pluginsData) {
-  const list = Array.isArray(pluginsData && pluginsData.plugins) ? pluginsData.plugins : [];
-  const out = [];
-  const seen = new Set();
-  for (const p of list) {
-    if (!p || !p.added) continue;
-    const accountId =
-      (typeof p.account_id === "string" && p.account_id.trim()) ||
-      (typeof p.account === "string" && p.account.trim()) ||
-      (typeof p.id === "string" && p.id.trim()) ||
-      "";
-    if (!accountId || seen.has(accountId)) continue;
-    seen.add(accountId);
-    out.push({
-      id: accountId,
-      label: (typeof p.label === "string" && p.label.trim()) || accountId,
-    });
+  const options = new Map();
+  for (const app of pluginsData?.plugins || []) {
+    if (!app || app.preview || !app.added) continue;
+    for (const account of pluginAccountsList(app)) {
+      const label = [app.label, account.label].filter((name,i,a) => name && a.indexOf(name) === i).join(" · ");
+      options.set(account.id,{id:account.id,label:label || account.id, ready:account.ready !== false});
+    }
   }
-  return out;
+  return [...options.values()];
 }
-
 function runDurationText(run) {
   if (!run) return "";
   if (String(run.outcome || "").toLowerCase() === "running" || !run.finished_at) {
@@ -293,6 +285,7 @@ function buildMakePromptCard({
 function buildRoutineEditorForm({
   editor,
   dots,
+  agentSettings,
   addedPlugins,
   saving,
   saveError,
@@ -450,10 +443,18 @@ function buildRoutineEditorForm({
     : null;
 
   const selectedPlugins = new Set(Array.isArray(editor.plugins) ? editor.plugins : []);
+  const allowed = agentSettings[currentAgent]?.options?.tools?.accounts;
+  const accounts = [...addedPlugins];
+  for (const id of selectedPlugins) {
+    if (!accounts.some(account=>account.id===id)) accounts.push({id,label:"Unavailable account",ready:false});
+  }
   let pluginsField = null;
-  if (addedPlugins.length > 0) {
+  if (accounts.length > 0 || pluginsErr) {
     const list = el("div", { class: "routine-plugins-list" });
-    for (const acc of addedPlugins) {
+    for (const acc of accounts) {
+      const blocked = Array.isArray(allowed) && !allowed.includes(acc.id);
+      const reason = blocked ? "Unavailable to this agent. Review Skills & apps in Agents." :
+        !acc.ready ? "Check this account in Connections." : "";
       const checkId = "routine-plugin-" + acc.id;
       const isChecked = selectedPlugins.has(acc.id);
       list.append(
@@ -464,8 +465,11 @@ function buildRoutineEditorForm({
             id: checkId,
             type: "checkbox",
             checked: isChecked,
-            disabled: Boolean(saving),
-            on: { change: (ev) => onTogglePlugin(acc.id, ev.target.checked) },
+            disabled: Boolean(saving) || (!!reason && !isChecked),
+            on: { change: (ev) => {
+              onTogglePlugin(acc.id, ev.target.checked);
+              if (reason && !ev.target.checked) ev.target.disabled=true;
+            } },
           }),
           el(
             "span",
@@ -473,7 +477,7 @@ function buildRoutineEditorForm({
             el("span", { class: "routine-plugin-option-name", text: acc.label }),
             el("span", {
               class: "routine-plugin-option-note",
-              text: "Only tools allowed to run without asking are used.",
+              text: reason || "Only tools allowed to run without asking are used.",
             }),
           ),
         ),
@@ -549,6 +553,7 @@ function buildRoutineEditorForm({
       scheduleErr ? el("small", { class: "field-error", text: scheduleErr }) : null,
     ),
     pluginsField,
+    el("p", {class:"hint",text:"Routines use Eva Native and the agent’s workspace. They can read from selected accounts. They cannot take control of a screen, use private chat notes or approve changes."}),
     el(
       "div",
       { class: "actions" },
@@ -557,7 +562,11 @@ function buildRoutineEditorForm({
         type: "submit",
         id: "routine-save-btn",
         disabled: Boolean(saving),
-        text: saving ? "Saving…" : "Save",
+        text: saving ? "Saving…" : isEdit || !editor.template ? "Save" : "Create routine",
+      }),
+      !isEdit && el("button", {
+        type:"button",class:"btn",id:"routine-save-paused-btn",disabled:Boolean(saving),
+        text:"Save paused",on:{click:()=>onSubmit(true)},
       }),
       el("button", {
         class: "btn",
@@ -913,6 +922,9 @@ export function renderRoutines(
     unavailable,
     data,
     dots = [],
+    agentSettings = {},
+    preferredAgent = "",
+    onUseTemplate,
     pluginsData = null,
     composerOpen = false,
     promptText = "",
@@ -959,12 +971,16 @@ export function renderRoutines(
   const addedPlugins = addedPluginAccounts(pluginsData);
 
   const headActions =
-    !unavailable && hasRoutines && !composerOpen && !editor
+    !unavailable && !editor && !draftLoading
       ? el(
           "div",
           { class: "page-head-actions" },
           el("button", {
-            class: "btn primary",
+            class: "btn primary", type: "button", id: "routine-templates-btn", text: "From template",
+            on: { click: () => routineTemplates(dots,preferredAgent,onUseTemplate) },
+          }),
+          hasRoutines && !composerOpen && el("button", {
+            class: "btn",
             type: "button",
             id: "routines-new-btn",
             text: "New routine",
@@ -985,7 +1001,7 @@ export function renderRoutines(
         el("h1", { class: "title", text: "Routines", tabindex: -1 }),
         el("p", {
           class: "lede",
-          text: "Things Eva does for you on a schedule. A routine only reads; it never changes anything or runs commands.",
+          text: "Ask an agent to check something on a schedule or after a run. Routines can only read. They can’t make changes or run commands.",
         }),
       ),
       headActions,
@@ -1035,6 +1051,7 @@ export function renderRoutines(
       buildRoutineEditorForm({
         editor,
         dots,
+        agentSettings,
         addedPlugins,
         saving,
         saveError,

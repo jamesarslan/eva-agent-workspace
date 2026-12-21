@@ -739,6 +739,14 @@ pub fn inspect_freehand_presets(
     )
 }
 
+/// Reports a credential file hint. Only gcloud can verify the current user.
+pub fn cached_google_credentials() -> bool {
+    if let Some(dir) = env::var_os("CLOUDSDK_CONFIG").filter(|p| !p.is_empty()) {
+        return PathBuf::from(dir).join("application_default_credentials.json").is_file();
+    }
+    gcloud_adc_exists(crate::default_home_dir().as_deref())
+}
+
 /// Existence-only check for Google Application Default Credentials (never opens or reads the file).
 fn gcloud_adc_exists(home: Option<&Path>) -> bool {
     if let Ok(explicit) = env::var("GOOGLE_APPLICATION_CREDENTIALS") {
@@ -975,6 +983,20 @@ pub(super) struct OmpProbe {
 }
 
 impl crate::LocalCache {
+    // Opening a composer must not wait on a concurrent CLI probe, even
+    // when the probe is still running in a different request.
+    fn known_omp_flags(&self, path: &Path) -> Option<OmpCapabilities> {
+        let slot = self.omp.try_lock().ok()?;
+        let entry = slot.as_ref()?;
+        let saved = &entry.value;
+        if entry.stored_at.elapsed() >= self.ttl || path != saved.path {
+            return None;
+        }
+        let current = fs::metadata(path).ok()?;
+        (current.len() == saved.bytes && current.modified().ok()? == saved.modified)
+            .then(|| saved.flags.clone())
+    }
+
     // One slot per cache. Keep only the parsed binary capabilities. Never
     // cache help output, user presets, account state or launch permissions.
     fn omp_flags(
@@ -1043,6 +1065,12 @@ pub fn probe_omp_capabilities_cached(
 ) -> OmpCapabilities {
     let flags = crate::default_cache().omp_flags(omp_bin, fresh, omp_flags);
     with_omp_config(flags, config_path)
+}
+
+/// Snapshot for Chat. None means a caller should request the full catalog
+/// before using OMP. Never reuse the previous file's presets or permissions.
+pub fn known_omp_capabilities(bin: &Path, config: Option<&Path>) -> Option<OmpCapabilities> {
+    crate::default_cache().known_omp_flags(bin).map(|flags| with_omp_config(flags, config))
 }
 
 /// Build the unified [`PresetsReport`] from pre-probed components (pure and fully testable).
@@ -1395,6 +1423,10 @@ otherSection:
             parse_omp_capabilities(true, "1.0", "--mode rpc --preset", None)
         };
         let read = || with_omp_config(cache.omp_flags(Some(&bin), false, probe), Some(&cfg));
+        assert!(cache.known_omp_flags(&bin).is_none());
+        let updating = cache.omp.lock().unwrap();
+        assert!(cache.known_omp_flags(&bin).is_none());
+        drop(updating);
         std::thread::scope(|s| {
             for _ in 0..4 {
                 s.spawn(|| assert!(read().supports_rpc));
@@ -1407,7 +1439,9 @@ otherSection:
         assert_eq!(count.load(Ordering::SeqCst), 1);
         cache.omp_flags(Some(&bin), true, probe);
         assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(cache.known_omp_flags(&bin).unwrap().supports_rpc);
         fs::write(&bin, "replacement").unwrap();
+        assert!(cache.known_omp_flags(&bin).is_none());
         read();
         assert_eq!(count.load(Ordering::SeqCst), 3);
         assert!(!cache.omp_flags(None, false, probe).installed);
@@ -1422,6 +1456,7 @@ otherSection:
         assert_eq!(count.load(Ordering::SeqCst), 5);
         let expired = crate::LocalCache::with_ttl(Duration::ZERO);
         expired.omp_flags(Some(&bin), false, probe);
+        assert!(expired.known_omp_flags(&bin).is_none());
         expired.omp_flags(Some(&bin), false, probe);
         assert_eq!(count.load(Ordering::SeqCst), 7);
         fs::remove_dir_all(root).unwrap();
