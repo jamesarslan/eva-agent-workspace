@@ -16,7 +16,7 @@
   <meta property="og:description" content="Choose an agent account, review what a switch shares and run a project check.">
   <meta property="og:url" content="https://jamesarslan.github.io/eva-agent-workspace/guide/">
   <meta property="og:image" content="https://jamesarslan.github.io/eva-agent-workspace/assets/eva-workflow.png">
-  <meta property="og:image:alt" content="Eva showing a date filter fix, six passing tests and a pending review">
+  <meta property="og:image:alt" content="Bench Analyst and Release Reviewer work in separate folders in Eva.">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" type="image/svg+xml" href="../assets/eva-app-dark.svg">
   <link rel="apple-touch-icon" href="../assets/eva-180.png">
@@ -29,7 +29,7 @@
   <header class="wrap nav">
     <a class="brand" href="../"><img src="../assets/eva-app-dark.svg" width="36" height="36" alt="">Eva</a>
     <nav aria-label="Main">
-      <a href="../">Overview</a><a href="../#workflow">Workflow</a><a href="../#docs">Docs</a>
+      <a href="../">Overview</a><a href="../demos/">Demos</a><a href="../#docs">Docs</a>
     </nav>
     <div class="tools">
       <button id="theme" hidden aria-label="Switch theme" class="icon">
@@ -182,6 +182,7 @@ eva setup token --copy</code></pre>
         <h3>Moving a draft from Chat?</h3>
         <p>Choose <strong>Review in Work</strong> when offered. Check the project and account before sending. Chat history and approvals stay in Chat. Eva Native and OMP can use the same <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/model-connections.md">API connection</a> in both places.</p>
         <h3 id="team">Assign work from Chat</h3>
+        <p><a href="../demos/#kit">Try the two-project sample</a> to follow along with fictional data. It includes a plan, three templates and an answer key.</p>
         <p>Under <strong>Agents → New agent</strong>, pick a template, choose a project and review the skills. Smart is the default for new specialists. Each agent can have its own browser and instructions.</p>
         <pre class="copyable request"><code>/team Check the date filter, run its tests and summarize outstanding issues.</code></pre>
         <p>Paste that line into Chat to open a local plan. Choose a folder, agent, model and access for each job. Add another folder if needed. Review the plan before starting the sessions. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/agent-workspaces.md#connect-hermes-openclaw-or-omp">Prepare plans with Hermes, OpenClaw or OMP</a>.</p>

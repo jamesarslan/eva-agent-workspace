@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light dark">
+  <title>Eva demos · Two projects and 16 ways to use agents</title>
+  <meta name="description" content="Watch two coding agents check a benchmark and a report. Download the same sample files and templates or try 16 examples for code, research and remote work.">
+  <link rel="canonical" href="https://jamesarslan.github.io/eva-agent-workspace/demos/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="One plan, two projects · Eva">
+  <meta property="og:description" content="Watch two agents at work and run the same checks with a sample plan, specialist templates and an answer key.">
+  <meta property="og:url" content="https://jamesarslan.github.io/eva-agent-workspace/demos/">
+  <meta property="og:image" content="https://jamesarslan.github.io/eva-agent-workspace/assets/eva-workflow.png">
+  <meta property="og:image:alt" content="Bench Analyst reads results.csv and Release Reviewer checks report.md in separate projects.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://jamesarslan.github.io/eva-agent-workspace/assets/eva-workflow.png">
+  <link rel="icon" type="image/svg+xml" href="../assets/eva-app-dark.svg">
+  <link rel="preload" href="../assets/fonts/space-grotesk-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="../styles.css">
+  <link rel="stylesheet" href="demos.css">
+  <script src="../app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="wrap nav">
+    <a class="brand" href="../"><img width="36" height="36" alt="" src="../assets/eva-app-dark.svg">Eva</a>
+    <nav aria-label="Main"><a href="#kit">Sample files</a><a href="#examples">Use cases</a><a href="../#workflow">Walkthrough</a><a href="../guide/">Guide</a></nav>
+    <div class="tools">
+      <button id="theme" hidden aria-label="Switch theme" class="icon">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14A9 9 0 0 1 10 4a8.6 8.6 0 0 0 10 10Z"/></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></svg>
+      </button>
+      <a class="button small" href="../#install">Install Eva <span aria-hidden="true">↓</span></a>
+    </div>
+  </header>
+  <main id="main">
+    <section class="wrap intro" aria-labelledby="headline">
+      <div class="pitch">
+        <div class="eyebrow"><i></i> Eva 0.24 &nbsp; / &nbsp; 38-second demo</div>
+        <h1 id="headline">One plan.<br><em>Two projects.</em></h1>
+        <p>One agent scores a benchmark. Another checks a release report and spots a claim the data can’t support. Try both jobs in your own workspace.</p>
+        <div class="buttons">
+          <a class="button solid" href="Eva-Field-Test.zip" download>Get the sample ZIP <span aria-hidden="true">↓</span></a>
+          <a class="button" href="#examples">16 use cases</a>
+        </div>
+        <p class="meta">Two sample folders · Three templates · Answer key</p>
+      </div>
+      <figure class="film">
+        <div class="player">
+          <video aria-label="Two real Work sessions using fictional files" width="1600" height="900" controls playsinline muted preload="none" poster="two-projects.webp" src="two-projects.mp4">
+            <a href="two-projects.mp4">Download the demo</a>
+          </video>
+          <button hidden class="play-demo"><span aria-hidden="true">▶</span> Play demo <small>0:38</small></button>
+        </div>
+        <p class="film-error" role="status" hidden>Playback didn’t start. Try the controls or <a href="two-projects.mp4" download>download the video</a>.</p>
+        <figcaption>Real sessions with sample data. Paths and account labels have been simplified.</figcaption>
+        <details>
+          <summary>Read the walkthrough</summary>
+          <p>Import the Bench Analyst template and choose its skills. In Plan Work, assign the CSV to Eva Native and a report to OMP. Check the two destinations and start the jobs.</p>
+          <p>Both agents used Gemini through Vertex AI. The analyst counted the timeout. The reviewer challenged the headline. Each read one file and left the samples unchanged. Pine passed three tests out of four. Reed passed two. The report claimed all platforms passed, even though Windows passed only one check out of five.</p>
+        </details>
+      </figure>
+    </section>
+    <section id="kit" class="band">
+      <div class="wrap section split">
+        <div class="steps">
+          <div class="eyebrow"><i></i> Field test &nbsp;/&nbsp; Sample data</div>
+          <h2>Check their work.</h2>
+          <ol role="list">
+            <li><strong>Open the two folders.</strong> Extract the <a href="Eva-Field-Test.zip" download>sample ZIP</a> and open <code>Start here.html</code>. In Work, add <b>Eva Bench</b> and <b>Eva Report</b> as separate projects.</li>
+            <li><strong>Choose your specialists.</strong> In Agents, import Bench Analyst and Release Reviewer. Select the matching skills. You can also use agents you already have.</li>
+            <li><strong>Review both jobs.</strong> In Work, open Plan Work and import <code>Plan.json</code>. Alternatively, paste the supplied <code>/team</code> command into Chat. Confirm each folder, agent, model and access level.</li>
+            <li><strong>Run and compare.</strong> Start the jobs, inspect both sessions in Work and open the answer key. End the sessions when you finish.</li>
+          </ol>
+          <p>Use a compatible tool-enabled model. A hosted model can receive sample content and may charge for use. You can use Eva Native for both jobs.</p>
+          <details class="answers">
+            <summary>Open the answer key</summary>
+            <p><strong>Eva Bench</strong> · Pine passed 3/4 and Reed passed 2/4. Both passed planning. Reed’s editing attempt timed out and counts as a failure.</p>
+            <p><strong>Eva Report</strong> · Blocked. Windows passed 1/5 checks in the fictional report. The release rule requires 5/5 on every platform. These figures are unrelated to Eva’s own tests.</p>
+          </details>
+        </div>
+        <div id="inside-eva" class="stage showcase" role="region" aria-label="Field test screenshots">
+          <div class="screen-tabs" role="group" aria-label="Choose a step">
+            <a href="plan.png" aria-current="true" data-alt="Two Work jobs with separate projects in Smart mode." data-note="Choose an agent, project and model for each job.">Plan</a>
+            <a href="review.png" data-alt="The two prompts and their destinations before launch." data-note="Review both destinations before starting.">Review</a>
+            <a href="analyst.png" data-alt="Bench Analyst counts a timeout in the benchmark." data-note="The analyst reads results.csv in Eva Bench.">Analyst</a>
+            <a href="reviewer.png" data-alt="The reviewer flags the failed checks in the sample report." data-note="The reviewer finds a contradiction in report.md.">Reviewer</a>
+          </div>
+          <a class="full-screen" href="plan.png"><img alt="Two Work jobs with separate projects in Smart mode." width="1130" height="960" loading="lazy" src="plan.png"><span>Full size <span aria-hidden="true">↗</span></span></a>
+          <div class="screen-caption"><span class="meta">Sample data</span><p aria-live="polite">Choose an agent, project and model for each job.</p></div>
+        </div>
+      </div>
+    </section>
+    <section id="examples" class="wrap section" aria-labelledby="examples-title">
+      <div class="eyebrow"><i></i> 16 use cases</div>
+      <h2 id="examples-title">What would you like to try?</h2>
+      <p class="lede">Choose a task for setup steps, a prompt where useful and a way to check the result. Copying an example never starts a job.</p>
+      <div class="catalog">
+        <nav aria-label="Use cases">
+          <a href="#projects">Projects &amp; code</a><a href="#evidence">Research &amp; models</a><a href="#devices">Browsers &amp; machines</a><a href="#repeat">Memory &amp; routines</a>
+        </nav>
+        <div>
+        <section id="projects" aria-labelledby="heading-projects">
+          <h3 id="heading-projects">Projects &amp; code</h3>
+          <details id="case-plan">
+            <summary>Split a task across folders<span>Chat</span></summary>
+            <div class="case-content">
+              <p>Choose /team in Chat. Add a second job in the plan, then pick an existing project or add a new folder for each.</p>
+              <pre class="copyable"><code>/team Check the date filter against its tests. Write a separate brief for a reviewer to check the examples in the documentation.</code></pre>
+              <p>Compare the project paths and model destinations before you start. One plan can open up to four sessions.</p>
+              <a href="../guide/#team">Read the guide <span aria-hidden="true">→</span></a>
+              <a class="permalink" href="#case-plan">Link to this example</a>
+            </div>
+          </details>
+          <details id="case-fix">
+            <summary>Reproduce a bug<span>Work</span></summary>
+            <div class="case-content">
+              <p>Start an Engineer in a sample checkout with a failing date filter. Enable Project tools for Eva Native if you want it to edit or test.</p>
+              <pre class="copyable"><code>Selecting Friday shows Thursday after a refresh. Reproduce this with one small test. Explain the cause and wait for me before editing the application.</code></pre>
+              <p>Look for the original failure, a minimal change and a passing test in the same time zone. You can try the steps here with sample data.</p>
+              <a href="../#workflow">Try the walkthrough <span aria-hidden="true">→</span></a>
+              <a class="permalink" href="#case-fix">Link to this example</a>
+            </div>
+          </details>
+          <details id="case-parallel">
+            <summary>Ask for independent reviews<span>Chat</span></summary>
+            <div class="case-content">
+              <p>Select Eva Native and a project. Allow at least two workers in the agent settings. Give the workers different questions.</p>
+              <pre class="copyable"><code>orchestrate Two read-only reviews of this project. Have one worker check input validation and another check empty states. Combine their findings and cite the files. Do not edit anything.</code></pre>
+              <p>Check each worker’s evidence. The coordinator can make changes if you ask and its access allows them.</p>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/agent-workspaces.md#models-context-and-research">Read the guide <span aria-hidden="true">→</span></a>
+              <a class="permalink" href="#case-parallel">Link to this example</a>
+            </div>
+          </details>
+          <details id="case-handoff">
+            <summary>Hand off an unfinished session<span>Work</span></summary>
+            <div class="case-content">
+              <p>Open an idle session. Review the current changes and the recent tool history first.</p>
+              <pre class="copyable"><code>Summarize the current goal, changes and checks in this session. Separate verified results from open questions. Suggest one next command without running it. Exclude credentials.</code></pre>
+              <p>Compare the handoff with the recorded tool results. Review what the next model will receive before switching.</p>
+              <a href="../guide/#work">Read the guide <span aria-hidden="true">→</span></a>
+              <a class="permalink" href="#case-handoff">Link to this example</a>
+            </div>
+          </details>
+        </section>
+        <section id="evidence" aria-labelledby="heading-evidence">
+          <h3 id="heading-evidence">Research &amp; models</h3>
+          <details id="case-paper">
+            <summary>Read a paper from a link<span>Chat</span></summary>
+            <div class="case-content">
+              <p>Choose a Researcher in Eva Native with web reading available. Paste a public paper URL as the entire message. The sample links to Attention Is All You Need.</p>
+              <pre class="copyable"><code>https://arxiv.org/abs/1706.03762</code></pre>
+              <p>Open the cited table and compare its figures with the prose. An agent can miss a conflict, so verify numbers before reusing them.</p>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/agent-workspaces.md#models-context-and-research">Read the guide <span aria-hidden="true">→</span></a>
+              <a class="permalink" href="#case-paper">Link to this example</a>
+            </div>
+          </details>
+          <details id="case-score">
+            <summary>Compare two model scores<span>Work</span></summary>
+            <div class="case-content">
+              <p>Open Eva Bench from the field test. Run the same prompt with two different models in separate sessions.</p>
+              <pre class="copyable"><code>Read results.csv. Pair rows by task. Count a timeout as a failure and flag any missing pairs or duplicates. Show each model’s pass rate and the shared successes. Leave the file unchanged.</code></pre>
+              <p>Pine passed three out of four and Reed passed two. Planning is the only shared success.</p>
+              <a href="#kit">Get the sample files <span aria-hidden="true">→</span></a>
+              <a class="permalink" href="#case-score">Link to this example</a>
+            </div>
+          </details>
+          <details id="case-report">
+            <summary>Catch a misleading headline<span>Work</span></summary>
+            <div class="case-content">
+              <p>Open the sample Eva Report folder and choose a reviewer. Set its project access to read-only when available.</p>
+              <pre class="copyable"><code>Read report.md. Test the headline against each row. Quote the first counterexample and propose a correction. Only read this file.</code></pre>
+              <p>The example requires five passes on every platform. Windows has one. This is a fictional report, unrelated to Eva’s own tests.</p>
+              <a href="#kit">Get the sample files <span aria-hidden="true">→</span></a>
+              <a class="permalink" href="#case-report">Link to this example</a>
+            </div>
+          </details>
+          <details id="case-local">
+            <summary>Compare local and hosted replies<span>Models</span></summary>
+            <div class="case-content">
+              <p>Connect a local model and check the chosen model’s capabilities. Try this invented task in a fresh chat. Start a second chat only if you want to send the same sample to a hosted provider.</p>
+              <pre class="copyable"><code>The fictional shop received 36 green parts and 24 blue parts. Six green parts failed inspection. What fraction of the usable parts are blue? Show your arithmetic.</code></pre>
+              <p>A correct answer is 24 of 54, or 4/9. Check each model name. Hosted inference can incur charges.</p>
+              <a href="../guide/#sign-ins">Read the guide <span aria-hidden="true">→</span></a>
+              <a class="permalink" href="#case-local">Link to this example</a>
+            </div>
+          </details>
+        </section>
+        <section id="devices" aria-labelledby="heading-devices">
+          <h3 id="heading-devices">Browsers &amp; machines</h3>
+          <details id="case-screen">
+            <summary>Check a page in the agent browser<span>Screen</span></summary>
+            <div class="case-content">
+              <p>In Agents, choose a browser in Workspace. Start the screen, open a public page, then grant this Native chat control. Visible content may reach the model.</p>
+              <pre class="copyable"><code>Read the visible links and headings. Which control would a new visitor use to get started? Explain your choice. Do not click, type or submit anything.</code></pre>
+              <p>Compare the reply with the page. Select Take over to revoke control. Stop screen when done. Mac browser data is temporary.</p>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/agent-workspaces.md#give-the-agent-a-screen">Read the guide <span aria-hidden="true">→</span></a>
+              <a class="permalink" href="#case-screen">Link to this example</a>
+            </div>
+          </details>
+          <details id="case-remote">
+            <summary>Find a running OMP session<span>Work</span></summary>
+            <div class="case-content">
+              <p>Save the SSH machine, select its project folder and check the on-demand helper. Use the Chat shortcut to open Remote sessions.</p>
+              <pre class="copyable"><code>/remote Check whether an OMP session already covers this folder before preparing a second task.</code></pre>
+              <p>Inspect the list first. A preview is separate. Only a supported foreground agent can receive reviewed input. A remote desktop runs with the remote account’s privileges.</p>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/agent-workspaces.md#supervise-remote-omp">Read the guide <span aria-hidden="true">→</span></a>
+              <a class="permalink" href="#case-remote">Link to this example</a>
+            </div>
+          </details>
+          <details id="case-planner">
+            <summary>Draft from another assistant<span>Terminal</span></summary>
+            <div class="case-content">
+              <p>Connect the planner to an MCP client using this command as the server. In Hermes, OpenClaw or OMP you can also use Eva’s planning skill.</p>
+              <pre class="copyable"><code>eva mcp planner</code></pre>
+              <p>The server returns a draft with eva_work_plan. Review imported jobs in Eva, choose local accounts and explicitly start them there.</p>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/agent-workspaces.md#connect-hermes-openclaw-or-omp">Read the guide <span aria-hidden="true">→</span></a>
+              <a class="permalink" href="#case-planner">Link to this example</a>
+            </div>
+          </details>
+          <details id="case-plugins">
+            <summary>Check an integration without posting<span>Connections</span></summary>
+            <div class="case-content">
+              <p>Choose an account and review which actions your assistant can call. Give a test agent only the read permissions it needs.</p>
+              <pre class="copyable"><code>List the tools you can use in this chat. Identify which ones can change external data. Do not call any tools or send anything.</code></pre>
+              <p>Compare the answer with Skills &amp; apps and the provider’s permissions. The settings and service enforce access.</p>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/agent-workspaces.md#make-a-specialist">Read the guide <span aria-hidden="true">→</span></a>
+              <a class="permalink" href="#case-plugins">Link to this example</a>
+            </div>
+          </details>
+        </section>
+        <section id="repeat" aria-labelledby="heading-repeat">
+          <h3 id="heading-repeat">Memory &amp; routines</h3>
+          <details id="case-memory">
+            <summary>Keep a project preference<span>Chat</span></summary>
+            <div class="case-content">
+              <p>Use a named Native agent. Ask for a suggestion and read the proposed note before saving it.</p>
+              <pre class="copyable"><code>Suggest a short memory for this project. Record that dates in test reports should use YYYY-MM-DD. Leave out paths, people, identifiers and account information.</code></pre>
+              <p>Accept or edit the suggestion, then start a new chat for the same specialist. Private notes are optional when you export a template.</p>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/agent-workspaces.md#keep-memory-useful">Read the guide <span aria-hidden="true">→</span></a>
+              <a class="permalink" href="#case-memory">Link to this example</a>
+            </div>
+          </details>
+          <details id="case-skill">
+            <summary>Turn a fix into a skill<span>Library</span></summary>
+            <div class="case-content">
+              <p>Find a useful reply and draft a reusable guide. Replace one-off details with inputs and verification steps.</p>
+              <pre class="copyable"><code>Draft a reusable skill for checking a release report. Include when to use it, the required evidence, steps and a stopping condition. Keep it independent of this machine.</code></pre>
+              <p>Review the text before installing it in Market. Select it for the intended agent. Check recent reads and assignments before removing it.</p>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/agent-workspaces.md#install-and-clean-up-skills">Read the guide <span aria-hidden="true">→</span></a>
+              <a class="permalink" href="#case-skill">Link to this example</a>
+            </div>
+          </details>
+          <details id="case-schedule">
+            <summary>Prepare a morning check<span>Routines</span></summary>
+            <div class="case-content">
+              <p>Choose a routine template or create a draft. Pick the agent, allowed inputs and schedule. Review the first result before leaving it enabled.</p>
+              <pre class="copyable"><code>Make a short morning brief from the available project activity. List failed checks, unanswered requests and one suggested next step. Do not notify anyone or change files.</code></pre>
+              <p>Check the intended time and destination. The Eva service has to be running at the scheduled time.</p>
+              <a href="../guide/#routines">Read the guide <span aria-hidden="true">→</span></a>
+              <a class="permalink" href="#case-schedule">Link to this example</a>
+            </div>
+          </details>
+          <details id="case-audit">
+            <summary>Review activity and costs<span>Usage</span></summary>
+            <div class="case-content">
+              <p>Choose the same seven, thirty or ninety days for each specialist. Compare calls, reported tokens and which guides were opened.</p>
+              <p>Usage omits missing token counts and work done independently by an external CLI. Check your provider’s billing records for the actual cost.</p>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/agent-workspaces.md#install-and-clean-up-skills">Read the guide <span aria-hidden="true">→</span></a>
+              <a class="permalink" href="#case-audit">Link to this example</a>
+            </div>
+          </details>
+        </section>
+        </div>
+      </div>
+    </section>
+    <section class="band">
+      <div class="wrap section more-demos">
+        <h2>Keep exploring</h2>
+        <a href="../#workflow">Try a bug fix <span>Interactive walkthrough ↗</span></a>
+        <a href="../#watch-factory">Watch a team <span>Sample session replay ↗</span></a>
+        <a href="../guide/">Set up Eva <span>Installation guide ↗</span></a>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap"><a class="brand" href="../"><img src="../assets/eva-app-dark.svg" width="32" height="32" alt="">Eva</a><a href="#top">Back to top ↑</a><a href="two-projects.mp4" download>Download the demo</a><a href="https://github.com/jamesarslan/eva-agent-workspace">GitHub ↗</a></footer>
+</body>
+</html>

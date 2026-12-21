@@ -1,0 +1,81 @@
+/* Two-project walkthrough. The video loads only when requested. */
+.player { position: relative; background: #0e1319 }
+.film video { width: 100%; height: auto; display: block; aspect-ratio: 16 / 9 }
+.play-demo:not([hidden]) {
+  position: absolute; inset: auto auto 7% 50%; transform: translateX(-50%); white-space: nowrap;
+  display: flex; align-items: center; gap: .75rem; min-height: 44px; padding: 8px 18px;
+  color: #101419; background: #fcf8ee; border-radius: 30px; border: 0;
+  box-shadow: 0 2px 6px #0005,0 12px 32px #0009; font-size: .92rem; font-weight: 600
+}
+.play-demo small { font: .78rem var(--mono); padding-left: .75rem; border-left: 1px solid #77808c }
+.play-demo:hover { background: #9ce8d9 }
+.play-demo:focus-visible { outline: 3px solid #ff9879; outline-offset: 4px }
+.film-error { padding: .8rem 1rem 0 }
+@media(max-width: 460px) {
+  .play-demo:not([hidden]) { bottom: 4%; padding-inline: 12px; font-size: .84rem }
+}
+.film figcaption { display: block; padding: 14px 20px; font-size: .82rem; line-height: 1.5 }
+.film details { margin-inline: 20px; font-size: .92rem }
+.film summary { padding-block: 14px }
+.film p,.answers p { padding-bottom: 16px; max-width: 62ch }
+.band .section { padding-block: 0 }
+.steps ol { padding: 0; list-style: none; margin-block: 1.75rem; counter-reset: step }
+.steps li { position: relative; padding-left: 3rem; color: var(--copy); counter-increment: step }
+.steps li+li { margin-top: 20px }
+.steps li::before {
+  content: counter(step,decimal-leading-zero);
+  position: absolute; inset: .15rem auto auto 0;
+  font: 600 .86rem/1.6 var(--mono); color: var(--accent)
+}
+.steps strong { color: var(--ink) }
+#kit .steps>p { font-size: .87rem; max-width: 60ch; color: var(--muted) }
+.answers { border-block: 1px solid var(--outline) }
+#kit .showcase { background: var(--bg) }
+#kit .screen-tabs { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)) }
+#kit .full-screen img { aspect-ratio: 1130 / 960; object-fit: contain; background: #0d1014 }
+.lede { max-width: 68ch; margin-top: 1.1rem }
+.catalog { display: grid; align-items: start; grid-template-columns: 220px minmax(0,1fr); gap: clamp(32px,5vw,86px); margin-top: 54px }
+.catalog nav { display: grid; gap: .35rem; position: sticky; top: 2rem; font-size: .92rem }
+.catalog nav a { display: flex; align-items: center; padding: .6rem .9rem; border-inline-start: 2px solid var(--rule); color: var(--copy); text-decoration: none }
+.catalog nav a:hover,.catalog nav a:focus-visible { background: var(--soft); border-color: var(--accent); color: var(--accent) }
+.catalog section+section { margin-top: 50px }
+.catalog section,.catalog details { scroll-margin-block: 28px }
+.catalog h3 { margin-bottom: 20px }
+.catalog details { border-bottom: 1px solid var(--rule) }
+.catalog details:first-of-type { border-top: 1px solid var(--rule) }
+.catalog summary { padding-inline: 12px }
+.catalog summary:hover,.catalog [open] summary { color: var(--accent); background: var(--band) }
+.catalog summary span { color: var(--muted); font: .82rem/1.4 var(--mono); margin-left: auto; text-align: right }
+.case-content { max-width: 80ch; padding: .25rem .75rem 1.5rem }
+.case-content p { margin: 1rem 0 }
+.case-content a { font-size: .9rem; display: inline-block; padding-block: .4rem }
+.case-content .permalink { margin-inline-start: 1.7rem; color: var(--muted) }
+.case-content pre code { min-width: 0 }
+.more-demos { display: grid; align-items: stretch; grid-template-columns: 1.35fr repeat(3,1fr); gap: clamp(20px,3vw,54px) }
+.more-demos h2 { font-size: clamp(2rem,3vw,3rem) }
+.more-demos a { color: var(--ink); text-decoration: none; font-weight: 600; padding-left: 20px; border-left: 1px solid var(--outline); display: grid; align-content: center; gap: .3rem }
+.more-demos span { color: var(--accent); font-weight: 400; font-size: .89rem }
+.more-demos a:hover span { text-decoration: underline }
+@media(max-width: 960px) {
+  .catalog { grid-template-columns: minmax(0,1fr); margin-top: 28px }
+  .catalog nav { position: static; grid-template-columns: 1fr 1fr }
+  .more-demos { grid-template-columns: repeat(2,1fr) }
+}
+@media(min-width: 631px) and (max-width: 760px) {
+  .nav nav [href="../#workflow"] { display: none }
+}
+@media(max-width: 630px) {
+  .catalog nav { font-size: .85rem }
+  .catalog nav a { padding-inline: .5rem }
+  .catalog summary { gap: .6rem; padding-inline: .35rem }
+  .catalog summary span { font-size: .74rem; max-width: 8ch }
+  .case-content { padding-inline: .4rem }
+  .case-content pre.copyable { flex-direction: column-reverse }
+  .case-content .permalink { margin: 0 0 0 1rem }
+  .more-demos { grid-template-columns: minmax(0,1fr) }
+  #kit .screen-tabs a { font-size: .8rem }
+}
+@media(max-width: 410px) {
+  #kit .screen-tabs { grid-template-columns: 1fr 1fr }
+  .case-content .permalink { display: block; margin: 0 }
+}

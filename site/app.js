@@ -79,6 +79,26 @@
     }
 
     // Each destination remains an ordinary full-size image link without JavaScript.
+    const film = document.querySelector(".player video");
+    const start = document.querySelector(".play-demo");
+    if (film && start) {
+      // Keep native controls as the fallback, including when a browser blocks playback.
+      film.controls = false;
+      start.hidden = false;
+      function revealPlayer() {
+        start.hidden = true;
+        film.controls = true;
+      }
+      film.addEventListener("play", revealPlayer, { once: true });
+      start.addEventListener("click", () => {
+        revealPlayer();
+        film.focus();
+        film.play().catch(() => {
+          document.querySelector(".film-error").hidden = false;
+        });
+      });
+    }
+
     const showcase = byId("inside-eva");
     if (showcase) {
       const links = Array.from(showcase.querySelectorAll(".screen-tabs a"));

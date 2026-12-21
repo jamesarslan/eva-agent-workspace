@@ -10,6 +10,8 @@ use xtask::workspace_root;
 const SITE_TEXT_FILES: &[&str] = &[
     "site/index.html",
     "site/guide/index.html",
+    "site/demos/index.html",
+    "site/demos/demos.css",
     "site/styles.css",
     "site/app.js",
     "site/index.md",
@@ -131,7 +133,7 @@ fn site_assets_exist_and_have_no_trackers_or_secrets() {
     }
 
     // Enforce zero unsafe DOM sinks in HTML and JS.
-    for rel in ["site/index.html", "site/guide/index.html", "site/app.js"] {
+    for rel in ["site/index.html", "site/guide/index.html", "site/demos/index.html", "site/app.js"] {
         let content = read_repo_file(&root, rel);
         for sink in ["innerHTML", "outerHTML", "document.write"] {
             assert!(
@@ -188,13 +190,47 @@ fn pages_workflow_exists_and_deploys_site() {
 }
 
 #[test]
+fn field_test_includes_downloads_and_script_free_examples() {
+    let root = workspace_root().expect("workspace_root");
+    let page = read_repo_file(&root, "site/demos/index.html");
+    let home = read_repo_file(&root, "site/index.html");
+    assert!(home.contains(r#"href="demos/""#));
+    assert!(page.contains(r#"controls playsinline muted preload="none""#));
+    assert!(page.contains("Read the walkthrough"));
+    assert_eq!(page.matches(r#"<details id="case-"#).count(), 16);
+    for id in ["plan", "paper", "remote"] {
+        assert!(home.contains(&format!("demos/#case-{id}")));
+        assert!(page.contains(&format!(r#"<details id="case-{id}""#)));
+    }
+
+    for (name, magic) in [
+        ("two-projects.webp", b"RIFF".as_slice()),
+        ("Eva-Field-Test.zip", b"PK\x03\x04"),
+        ("plan.png", b"\x89PNG"),
+        ("review.png", b"\x89PNG"),
+        ("analyst.png", b"\x89PNG"),
+        ("reviewer.png", b"\x89PNG"),
+    ] {
+        let bytes = fs::read(root.join("site/demos").join(name)).unwrap();
+        assert!(page.contains(name) && bytes.starts_with(magic), "{name}");
+    }
+    let movie = fs::read(root.join("site/demos/two-projects.mp4")).unwrap();
+    assert!(page.contains(r#"src="two-projects.mp4""#));
+    assert_eq!(movie.get(4..8), Some(b"ftyp".as_slice()));
+}
+
+#[test]
 fn discovery_links_cover_the_install_guide_and_the_advertised_version() {
     let root = workspace_root().expect("workspace_root");
     let site = "https://jamesarslan.github.io/eva-agent-workspace/";
     let sitemap = read_repo_file(&root, "site/sitemap.xml");
     let robots = read_repo_file(&root, "site/robots.txt");
     assert!(robots.contains(&format!("Sitemap: {site}sitemap.xml")));
-    for (file, path) in [("site/index.html", ""), ("site/guide/index.html", "guide/")] {
+    for (file, path) in [
+        ("site/index.html", ""),
+        ("site/guide/index.html", "guide/"),
+        ("site/demos/index.html", "demos/"),
+    ] {
         let page = read_repo_file(&root, file);
         assert!(page.contains(&format!(r#"rel="canonical" href="{site}{path}""#)));
         assert!(sitemap.contains(&format!("<loc>{site}{path}</loc>")));

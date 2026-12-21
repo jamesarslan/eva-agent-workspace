@@ -222,6 +222,37 @@ pre.copyable { display: flex; align-items: start; gap: 12px }
 .copy { font: 600 .8rem/1.35 Inter,system-ui,sans-serif; flex: none; margin: -6px -6px -6px auto; color: var(--accent); border: 1px solid var(--outline); padding: 8px 10px; border-radius: 6px }
 .copy:hover { background: var(--card) }
 
+/* A short guide to the real sessions, separate from the scripted replay. */
+.field-test {
+  display: grid; align-items: center; grid-template-columns: minmax(0,1.35fr) minmax(0,.8fr);
+  gap: clamp(32px,6vw,88px); border-radius: 18px; padding: clamp(28px,4vw,60px);
+  margin-bottom: clamp(48px,5vw,82px); color: #fcf8ee;
+  background: linear-gradient(90deg, #10171e 50%, #10171e7d), radial-gradient(#344657 1px, transparent 1px) center / 14px 14px, #10171e;
+}
+.field-test .eyebrow { color: #ff9879; margin-bottom: 16px }
+.field-test .eyebrow i { background: currentColor }
+.field-test h2 { font-size: clamp(2rem,3.55vw,3rem) }
+.field-test em { color: #ff9879; font-style: normal }
+.field-test p { color: #d3dae0; margin: 18px 0 25px; max-width: 46ch }
+.field-test .buttons { gap: 20px; font-size: .9rem }
+.field-test a { color: #fcf8ee; text-underline-offset: 4px }
+.field-test a:hover,.field-test a:focus-visible { color: #9ce8d9 }
+.field-test a:focus-visible { outline-color: #9ce8d9 }
+.field-test .button { color: #10171e; background: #fcf8ee; border-color: #fcf8ee }
+.field-test .button:hover,.field-test .button:focus-visible { color: #10171e; background: #9ce8d9; border-color: #9ce8d9 }
+.field-cases h3 { font: 600 .78rem/1.5 var(--mono); color: #9ce8d9; text-transform: uppercase; letter-spacing: .06em; margin-bottom: 8px }
+.field-cases a { display: flex; padding: 12px 0; gap: .75rem; align-items: center; justify-content: space-between; text-decoration: none; font-size: .97rem; line-height: 1.4 }
+.field-cases a+a { border-top: 1px solid #43505c }
+.field-cases span { color: #9ce8d9 }
+@media(max-width: 880px) {
+  .field-test { max-width: 640px; grid-template-columns: minmax(0,1fr) }
+}
+@media(max-width: 440px) {
+  .field-test { padding: 24px 20px 14px }
+  .field-test .buttons { gap: 14px }
+  .field-cases a { font-size: .9rem }
+}
+
 /* Guide */
 .manual { width: min(1110px,90%); padding-block: 70px 96px; display: grid; align-items: start; grid-template-columns: minmax(190px,1fr) minmax(0,3fr); gap: clamp(40px,7vw,100px) }
 .contents { position: sticky; top: 3rem }
@@ -292,7 +323,7 @@ pre.copyable { display: flex; align-items: start; gap: 12px }
   h1 { font-size: clamp(2.85rem,8vw,4.35rem) }
   .nav { min-height: 66px }
   .nav nav { gap: 1.1rem }
-  body:not(.guide) .nav nav a:is([href="#inside-eva"],[href="#docs"]) { display: none }
+  body:not(.guide) .nav nav a:is([href="demos/"],[href="#docs"]) { display: none }
   .tour-heading { display: block }
   .tour-heading p { max-width: none; margin-top: 15px }
   .tabs { margin-top: 14px }
