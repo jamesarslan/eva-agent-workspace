@@ -9,6 +9,7 @@ Bring Codex, Claude Code or another [supported agent](docs/agent-sign-ins.md). T
 
 <p align="center">
   <a href="https://jamesarslan.github.io/eva-agent-workspace/#inside-eva"><strong>Explore Eva</strong></a> &nbsp; · &nbsp;
+  <a href="https://jamesarslan.github.io/eva-agent-workspace/demos/">38-second demo and sample projects</a> &nbsp; · &nbsp;
   <a href="https://jamesarslan.github.io/eva-agent-workspace/#watch-factory">Play Watch factory</a> &nbsp; · &nbsp;
   <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">Download</a> &nbsp; · &nbsp;
   <a href="#quick-start">Quick start</a> &nbsp; · &nbsp;
