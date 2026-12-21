@@ -895,7 +895,14 @@ impl EvaDb {
     }
 
     pub(crate) fn finish_question(&self, outcome: &str) -> Result<(), String> {
-        let Some(turn) = &self.turn else { return Ok(()) };
+        if self.turn.is_none() {
+            return Ok(());
+        }
+        self.finish_question_on(&self.conn()?, outcome)
+    }
+
+    pub(crate) fn finish_question_on(&self, conn: &Connection, outcome: &str) -> Result<(), String> {
+        let turn = self.turn.as_ref().ok_or(CHAT_CHANGED)?;
         // Only fixed relay or model notices, separate from the prompt and model history.
         let notices = if outcome == "failed" {
             self.failure_notice()
@@ -903,7 +910,7 @@ impl EvaDb {
         } else {
             None
         };
-        let changed = self.conn()?.execute(
+        let changed = conn.execute(
             "UPDATE messages SET turn_outcome=?1, notices=COALESCE(?4,notices)
              WHERE id=?2 AND turn_id=?3 AND sender='user'",
             params![outcome, turn.question, turn.id, notices],
@@ -954,7 +961,25 @@ impl EvaDb {
         tools_used: &[ToolUsageRecord],
         tools_used_omitted: u32,
     ) -> Result<ChatMessage, String> {
-        let conn = self.conn()?;
+        self.append_message_on(
+            &self.conn()?, dot_id, thread_id, sender, model_used, content, notices, tools_used,
+            tools_used_omitted,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_message_on(
+        &self,
+        conn: &Connection,
+        dot_id: &str,
+        thread_id: &str,
+        sender: &str,
+        model_used: &str,
+        content: &str,
+        notices: &[MessageNotice],
+        tools_used: &[ToolUsageRecord],
+        tools_used_omitted: u32,
+    ) -> Result<ChatMessage, String> {
         let now = now_iso();
         // Protect both the durable record and the message returned to the UI.
         let content = self.secrets_vault.scrub_output(content);
@@ -1231,13 +1256,24 @@ impl EvaDb {
     }
 
     pub fn append_audit(&self, actor: &str, action: &str, detail: &str) {
-        let detail = self.secrets_vault.scrub_output(detail);
         if let Ok(conn) = self.conn() {
-            let _ = conn.execute(
-                "INSERT INTO audit_log (actor, action, detail, created_at) VALUES (?1,?2,?3,?4)",
-                params![actor, action, detail, now_iso()],
-            );
+            let _ = self.append_audit_on(&conn, actor, action, detail);
         }
+    }
+
+    pub(crate) fn append_audit_on(
+        &self,
+        conn: &Connection,
+        actor: &str,
+        action: &str,
+        detail: &str,
+    ) -> Result<(), String> {
+        let detail = self.secrets_vault.scrub_output(detail);
+        conn.execute(
+            "INSERT INTO audit_log (actor, action, detail, created_at) VALUES (?1,?2,?3,?4)",
+            params![actor, action, detail, now_iso()],
+        ).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn list_audit(&self, limit: usize) -> Result<Vec<AuditEntry>, String> {

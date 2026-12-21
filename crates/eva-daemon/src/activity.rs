@@ -474,7 +474,10 @@ pub fn init_schema(db: &EvaDb) -> Result<(), String> {
 }
 
 fn insert_event(db: &EvaDb, e: &TurnEvent) -> Result<(), String> {
-    let conn = db.open_conn()?;
+    insert_event_on(&db.open_conn()?, e)
+}
+
+fn insert_event_on(conn: &rusqlite::Connection, e: &TurnEvent) -> Result<(), String> {
     conn.execute(
         "INSERT INTO turn_events (turn_id, dot_id, thread_id, seq, ts_ms, kind, label, tool, model, source, secs, approval_id)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
@@ -720,6 +723,70 @@ impl TurnRecorder {
         self.push(drafts);
     }
 
+    /// A partial answer and its stopped status must survive together. Keep the
+    /// transaction short and notify subscribers only after SQLite has committed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_stopped_reply(
+        &self,
+        db: &EvaDb,
+        actor: &str,
+        model: &str,
+        text: &str,
+        notices: &[crate::db::MessageNotice],
+        tools: &[crate::db::ToolUsageRecord],
+        omitted: u32,
+        audit: &str,
+    ) -> Result<ChatMessage, String> {
+        let (saved, snapshot) = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if st.finished || st.events.is_empty() {
+                return Err(crate::db::CHAT_CHANGED.into());
+            }
+            let mut conn = db.open_conn()?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let mut saved = db.append_message_on(
+                &tx, &self.dot_id, &self.thread_id, "assistant", model, text, notices, tools, omitted,
+            )?;
+            if saved.turn_id.as_deref() != Some(self.id()) {
+                return Err(crate::db::CHAT_CHANGED.into());
+            }
+            db.append_audit_on(&tx, actor, "chat_dot", audit)?;
+            db.finish_question_on(&tx, "stopped")?;
+            let secs = st.events.first().map(|e| ((now_ms() - e.ts_ms) / 1000).max(0));
+            let event = self.event(&st, Draft::new("stopped", "Stopped").secs(secs));
+            insert_event_on(&tx, &event)?;
+            tx.commit().map_err(|e| e.to_string())?;
+            saved.turn_outcome = Some("stopped".into());
+            st.events.push(event);
+            st.finished = true;
+            (saved, derive_snapshot(&st.events, false))
+        };
+        if let Ok(mut reg) = registry().lock() {
+            reg.remove(&self.turn_id);
+        }
+        if let Some(snapshot) = snapshot {
+            (self.sink)(&snapshot);
+        }
+        Ok(saved)
+    }
+
+    fn event(&self, st: &RecState, d: Draft) -> TurnEvent {
+        TurnEvent {
+            turn_id: self.turn_id.clone(),
+            dot_id: self.dot_id.clone(),
+            thread_id: self.thread_id.clone(),
+            seq: st.events.last().map(|e| e.seq + 1).unwrap_or(1),
+            ts_ms: now_ms(),
+            kind: d.kind,
+            label: self.db.secrets_vault.scrub_output(&d.label),
+            tool: d.tool,
+            model: d.model,
+            source: d.source,
+            secs: d.secs,
+            approval_id: d.approval_id,
+        }
+    }
+
     fn push(&self, drafts: Vec<Draft>) {
         if drafts.is_empty() {
             return;
@@ -727,20 +794,7 @@ impl TurnRecorder {
         let snap = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             for d in drafts {
-                let e = TurnEvent {
-                    turn_id: self.turn_id.clone(),
-                    dot_id: self.dot_id.clone(),
-                    thread_id: self.thread_id.clone(),
-                    seq: st.events.last().map(|e| e.seq + 1).unwrap_or(1),
-                    ts_ms: now_ms(),
-                    kind: d.kind,
-                    label: self.db.secrets_vault.scrub_output(&d.label),
-                    tool: d.tool,
-                    model: d.model,
-                    source: d.source,
-                    secs: d.secs,
-                    approval_id: d.approval_id,
-                };
+                let e = self.event(&st, d);
                 if let Err(err) = insert_event(&self.db, &e) {
                     eprintln!("activity: could not store turn event: {err}");
                 }
@@ -904,7 +958,7 @@ pub fn run_turn_recorded_with_options(
         test_hooks::panic_if_asked(user_text);
         agent::run_dot_turn_with_options(
             cfg, &db, dot_id, thread_id, rec.id(), actor, user_text, &progress, &safe_delta, &cancel,
-            opts,
+            opts, Some(rec),
         )
     }));
     let mut res = match run {
@@ -914,6 +968,11 @@ pub fn run_turn_recorded_with_options(
             return crashed_turn_reply(&db, dot_id, thread_id, actor, rec, payload.as_ref());
         }
     };
+    // A stopped Native reply already committed the question, answer, audit and activity.
+    if matches!(&res, Ok((msg, _)) if msg.turn_id.as_deref() == Some(rec.id())
+        && msg.turn_outcome.as_deref() == Some("stopped")) {
+        return res;
+    }
     // Keep raw provider errors out of the transcript and its model history.
     // The activity protocol still reports completion of a delivered fallback.
     let stopped = cancel.load(Ordering::Relaxed) || matches!(&res, Err(e) if e == agent::STOPPED_ERR);
@@ -1203,6 +1262,60 @@ mod tests {
     fn temp_db() -> EvaDb {
         let dir = std::env::temp_dir().join(format!("eva-activity-test-{}", uuid::Uuid::new_v4().simple()));
         EvaDb::open(dir.join("eva.db")).unwrap()
+    }
+
+    #[test]
+    fn stopped_reply_is_published_once_after_all_four_writes_commit() {
+        let db = temp_db();
+        init_schema(&db).unwrap();
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let seen = outcomes.clone();
+        let rec = TurnRecorder::start(&db, "eva", "partial", Box::new(move |s| {
+            if let Some(outcome) = &s.outcome {
+                seen.lock().unwrap().push(outcome.clone());
+            }
+        }));
+        let turn = db.claim_turn(
+            "eva", "partial", rec.id(), "Count", Some(0), crate::config::ChatEngine::Harness, None,
+        ).unwrap();
+        rec.cancel_flag().store(true, Ordering::Relaxed);
+        let save = || rec.save_stopped_reply(
+            &turn, "owner", "demo", "One, two…", &[], &[], 0, "demo stopped=true",
+        );
+        let rows = || db.list_messages_for_thread("eva", "partial", 8).unwrap();
+        let audit = || db.list_audit(8).unwrap().into_iter()
+            .filter(|a| a.action == "chat_dot").count();
+
+        // Simulate a failure on the last write. Another connection must still
+        // see the question as running, without a partial answer or audit entry.
+        db.open_conn().unwrap().execute_batch(
+            "CREATE TRIGGER reject_stop BEFORE INSERT ON turn_events WHEN NEW.kind='stopped'
+             BEGIN SELECT RAISE(ABORT, 'stop write blocked'); END;",
+        ).unwrap();
+        assert!(matches!(save(), Err(e) if e.contains("stop write blocked")));
+        assert!(is_running(rec.id()));
+        assert!(outcomes.lock().unwrap().is_empty());
+        assert_eq!(rows().len(), 1);
+        assert_eq!(rows()[0].turn_outcome.as_deref(), Some("running"));
+        assert_eq!(audit(), 0);
+        assert_eq!(load_turn(&db, rec.id()).unwrap().len(), 1);
+
+        db.open_conn().unwrap().execute_batch("DROP TRIGGER reject_stop").unwrap();
+        let partial = save().unwrap();
+        assert_eq!(partial.turn_outcome.as_deref(), Some("stopped"));
+        assert!(!is_running(rec.id()));
+        assert!(save().is_err());
+        rec.finish_stopped();
+        assert_eq!(&*outcomes.lock().unwrap(), &["stopped"]);
+        assert_eq!(audit(), 1);
+        let messages = rows();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].turn_outcome.as_deref(), Some("stopped"));
+        assert_eq!(messages[1].id, partial.id);
+        assert_eq!(messages[1].content, "One, two…");
+        let events = load_turn(&db, rec.id()).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].kind, "stopped");
     }
 
     #[test]

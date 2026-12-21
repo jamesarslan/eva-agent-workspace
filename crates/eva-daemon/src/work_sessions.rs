@@ -7249,7 +7249,7 @@ done
         let home = TestHome::new("compact-while-writing");
         let db = EvaDb::open(home.0.join("eva.db")).unwrap();
         let writer = db.open_conn().unwrap();
-        let reader = db.open_conn().unwrap();
+        let mut reader = db.open_conn().unwrap();
         init_schema(&writer).unwrap();
         db_append_event(&writer, "ws_w", "text_delta", &json!({ "delta": "quick " })).unwrap();
         let tx = writer.unchecked_transaction().unwrap();

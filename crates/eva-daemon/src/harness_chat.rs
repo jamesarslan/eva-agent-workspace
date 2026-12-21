@@ -1112,7 +1112,8 @@ impl<V: Vault + Send + Sync> PluginLoader for StorePluginLoader<V> {
 
 /// Optional per-turn settings passed into harness chat (mode, model override, interactive questions broker).
 #[derive(Clone, Default)]
-pub struct HarnessTurnExtras {
+pub struct HarnessTurnExtras<'a> {
+    pub(crate) recorder: Option<&'a crate::activity::TurnRecorder>,
     pub chat_mode: Option<String>,
     pub chat_model: Option<String>,
     pub(crate) editing_project: Option<String>,
@@ -3577,7 +3578,7 @@ pub fn run_harness_turn_with_extras(
     progress: Progress,
     on_delta: DeltaSink<'_>,
     cancel: &AtomicBool,
-    extras: HarnessTurnExtras,
+    extras: HarnessTurnExtras<'_>,
 ) -> Result<(ChatMessage, bool), String> {
     let data_dir = db.data_dir();
     let loader = default_plugin_loader(&data_dir);
@@ -3786,7 +3787,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     cancel: &AtomicBool,
     plugin_loader: Option<Arc<dyn PluginLoader>>,
     bin_env: &BinEnv,
-    extras: HarnessTurnExtras,
+    extras: HarnessTurnExtras<'_>,
 ) -> Result<(ChatMessage, bool), String> {
     if cancel.load(Ordering::Relaxed) {
         return Err(STOPPED_ERR.into());
@@ -3968,7 +3969,10 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     };
 
     let (ui_tx, ui_rx) = mpsc::channel::<UiMsg>();
-    let cancel_arc = Arc::new(AtomicBool::new(cancel.load(Ordering::Relaxed)));
+    // Recorded turns share Stop with the model, approval and tool workers.
+    // Direct callers have a borrowed flag that the UI loop still forwards.
+    let cancel_arc = extras.recorder.map(|rec| rec.cancel_flag())
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(cancel.load(Ordering::Relaxed))));
     let notices_shared: Arc<Mutex<Vec<MessageNotice>>> = Arc::new(Mutex::new(Vec::new()));
     let approval_timed_out = Arc::new(AtomicBool::new(false));
     let approval_state = Arc::new(Mutex::new(ApprovalTurnState::default()));
@@ -4399,7 +4403,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
         drop(approval_ctx);
         let questions_ref = extras.questions.as_ref();
         loop {
-            if cancel.load(Ordering::Relaxed) {
+            if extras.recorder.is_none() && cancel.load(Ordering::Relaxed) {
                 cancel_arc.store(true, Ordering::Relaxed);
             }
             match ui_rx.recv_timeout(Duration::from_millis(30)) {
@@ -4525,6 +4529,14 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
                         .lock()
                         .map(|g| g.clone())
                         .unwrap_or_default();
+                    if let Some(recorder) = extras.recorder {
+                        let saved = recorder.save_stopped_reply(
+                            db, actor, model_used, &streamed_text, &notices, &tools_used,
+                            tools_used_omitted,
+                            &format!("dot={dot_id} engine=harness stopped=true model={model_used}"),
+                        )?;
+                        return Ok((saved, false));
+                    }
                     progress("saving", "Saving reply…", Some(model_used));
                     let saved = db.append_message_with_meta(
                         dot_id,
@@ -4676,6 +4688,19 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
             on_delta(&suffix);
         }
     }
+    let audit = format!(
+        "dot={dot_id} engine=harness lane={} model={}{}",
+        outcome.lane_id,
+        outcome.model_used,
+        if was_cancelled { " stopped=true" } else { "" }
+    );
+    if let Some(recorder) = extras.recorder.filter(|_| was_cancelled) {
+        let saved = recorder.save_stopped_reply(
+            db, actor, &outcome.model_used, &final_text, &notices, &tools_used, tools_used_omitted,
+            &audit,
+        )?;
+        return Ok((saved, false));
+    }
     let saved = db.append_message_with_meta(
         dot_id,
         thread_id,
@@ -4689,16 +4714,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     if publish && suggested.publish(db,dot_id,project.as_ref().map(|p|p.id.as_str()).unwrap_or(""),saved.id).is_err(){
         db.append_audit(actor, "suggestions_failed","Could not save this reply’s suggestions.");
     }
-    db.append_audit(
-        actor,
-        "chat_dot",
-        &format!(
-            "dot={dot_id} engine=harness lane={} model={}{}",
-            outcome.lane_id,
-            outcome.model_used,
-            if was_cancelled { " stopped=true" } else { "" }
-        ),
-    );
+    db.append_audit(actor, "chat_dot", &audit);
 
     Ok((saved, false))
 }
@@ -8222,6 +8238,7 @@ mod tests {
                 chat_model: None,
                 editing_project: None,
                 questions: Some(broker),
+                recorder: None,
                 desktop: None,
             },
         )
@@ -8341,6 +8358,7 @@ mod tests {
                 chat_model: None,
                 editing_project: None,
                 questions: Some(broker),
+                recorder: None,
                 desktop: None,
             },
         )

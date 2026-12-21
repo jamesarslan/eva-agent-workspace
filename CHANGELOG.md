@@ -31,6 +31,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Reliability and installation
 
+- Stop in Eva Native Chat now saves a partial reply, the stopped status, activity and audit entry together. This release bundles SQLite 3.55.0, which includes the [fix for concurrent writes during a WAL reset](https://sqlite.org/wal.html#the_wal_reset_bug).
+- While Eva checks this computer for model recommendations, you can type and keep setup options open. Work ignores invalid OMP preset lists instead of offering a model called `- name`.
+
 - Eva Native Chat retries brief outages on the selected account up to twice before a reply starts. It respects provider wait requests and leaves failed prompts ready for review with a short explanation. Stop checks the saved result right away.
 - The OpenAI-compatible client now rejects interrupted streams and incomplete tool calls, including errors inside an HTTP 200 response.
 - On Windows, Eva retries temporary profile cleanup while OMP releases its native library. Work history stays in the session folder.

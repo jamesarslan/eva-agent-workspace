@@ -3421,6 +3421,8 @@ async function waitFor(fn, label, ms = 25000) {
 
 (async () => {
   await waitFor(() => document.getElementById("chat-welcome"), "ready-lane welcome card");
+  await waitFor(() => document.querySelector('#chat-welcome .chat-setup-more[aria-busy="false"]'),
+    "ready-lane setup suggestions");
   const welcome = document.getElementById("chat-welcome");
   if (!welcome) {
     checks.push("missing #chat-welcome");
