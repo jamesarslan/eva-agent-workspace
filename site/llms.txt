@@ -5,6 +5,7 @@
 ## Start here
 
 - [Watch two real sessions](https://jamesarslan.github.io/eva-agent-workspace/demos/) and try the same checks with fictional data, three agent templates and an answer key. Choose from [16 other examples](https://jamesarslan.github.io/eva-agent-workspace/demos/#examples) for code, research, browsers and recurring work.
+- [Try the agent browser](https://jamesarslan.github.io/eva-agent-workspace/demos/browser/). Check a sample packing list, take over and put one order on hold. The practice list resets on reload.
 
 - [Inside Eva](https://jamesarslan.github.io/eva-agent-workspace/#inside-eva) shows the project list, agent accounts, tool permissions and a Watch replay with sample data.
 - [Try the date fix](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/README.md#try-a-one-file-fix) gives an input, a failing check and the expected result.

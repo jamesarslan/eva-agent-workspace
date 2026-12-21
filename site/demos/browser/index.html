@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light dark">
+  <title>Agent browser demo · Eva</title>
+  <meta name="description" content="Watch an Eva agent read a packing list in a private browser. Find the missing items, take over and put one fictional order on hold.">
+  <link rel="canonical" href="https://jamesarslan.github.io/eva-agent-workspace/demos/browser/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Can we ship all three? · Eva browser demo">
+  <meta property="og:description" content="Try a real agent browser handoff with fictional orders. Watch the demo and check the same packing list yourself.">
+  <meta property="og:url" content="https://jamesarslan.github.io/eva-agent-workspace/demos/browser/">
+  <meta property="og:image" content="https://jamesarslan.github.io/eva-agent-workspace/demos/browser/browser-handoff.webp">
+  <meta property="og:image:alt" content="Eva checks a packing list. A taped parcel sits on a label for three orders.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://jamesarslan.github.io/eva-agent-workspace/demos/browser/browser-handoff.webp">
+  <link rel="icon" type="image/svg+xml" href="../../assets/eva-app-dark.svg">
+  <link rel="preload" href="../../assets/fonts/space-grotesk-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="../../styles.css">
+  <link rel="stylesheet" href="../demos.css">
+  <script src="../../app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="wrap nav">
+    <a class="brand" href="../../"><img width="36" height="36" alt="" src="../../assets/eva-app-dark.svg">Eva</a>
+    <nav aria-label="Main"><a href="#try">Try it</a><a href="../">Two projects</a><a href="../#examples">Use cases</a><a href="../../guide/">Guide</a></nav>
+    <div class="tools">
+      <button id="theme" hidden aria-label="Switch theme" class="icon">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14A9 9 0 0 1 10 4a8.6 8.6 0 0 0 10 10Z"/></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></svg>
+      </button>
+      <a class="button small" href="../../#install">Install Eva <span aria-hidden="true">↓</span></a>
+    </div>
+  </header>
+  <main id="main">
+    <section class="wrap intro" aria-labelledby="headline">
+      <div class="pitch">
+        <div class="eyebrow"><i></i> Agent browser &nbsp; / &nbsp; 34-second demo</div>
+        <h1 id="headline">One order<br> <em>is short.</em></h1>
+        <p>Watch Willow compare three orders in its own browser. When it finds a mismatch, take over and put that parcel on hold.</p>
+        <div class="buttons">
+          <a class="button solid" href="packing/index.html" rel="noopener" target="_blank">Open practice list <span aria-hidden="true">↗</span></a>
+          <a class="button" href="#try">Try it with Eva</a>
+        </div>
+        <p class="meta">Fictional orders · No sign-in · Reload to reset</p>
+      </div>
+      <figure class="film">
+        <div class="player">
+          <video aria-label="Willow checks three orders and hands control back" width="1600" height="900" controls playsinline muted preload="none" poster="browser-handoff.webp" src="browser-handoff.mp4">
+            <a href="browser-handoff.mp4">Download the demo</a>
+          </video>
+          <button hidden class="play-demo"><span aria-hidden="true">▶</span> Play demo <small>0:34</small></button>
+        </div>
+        <p class="film-error" role="status" hidden>Playback didn’t start. Try the controls or <a href="browser-handoff.mp4" download>download the video</a>.</p>
+        <figcaption>Edited captures from a Windows session with Eva Native and Gemini.</figcaption>
+        <details>
+          <summary>Read the walkthrough</summary>
+          <p>With the list open in Willow’s browser, I granted control to one chat and asked which order was short. The agent read the page once. Order FS-205 had seven bags packed against nine ordered.</p>
+          <p>I selected <b>Take over</b> before placing the order on hold myself. Nothing was sent or shipped. The film uses a local copy of the list and hides the account name.</p>
+        </details>
+      </figure>
+    </section>
+    <section id="try" class="band" aria-labelledby="how-to">
+      <div class="wrap section split">
+        <div class="steps">
+          <div class="eyebrow"><i></i> Follow along &nbsp; / &nbsp; Smart access</div>
+          <h2 id="how-to">Your turn.</h2>
+          <ol role="list">
+            <li><strong>Choose a browser.</strong> In Agents, edit the agent’s Workspace. Select Private browser and choose the computer. Open a chat with Eva Native and a model that supports tools.</li>
+            <li><strong>Open the list.</strong> In Screen, choose Start screen. Paste the practice address into that browser. Keep private tabs closed.</li>
+            <li><strong>Ask for a check.</strong> Choose Give control, then Allow this chat. Send the sample question. The agent can read visible page content. A hosted model can receive that content and may charge for use.</li>
+            <li><strong>Make the decision.</strong> Select Take over, check the quantities and click Hold on the short order. Choose Reset list to try again, then Stop screen.</li>
+          </ol>
+          <p><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/agent-workspaces.md#give-the-agent-a-screen">Screen setup and permissions ↗</a></p>
+        </div>
+        <div class="exercise">
+          <h3>Practice address</h3>
+          <pre class="copyable"><code>https://jamesarslan.github.io/eva-agent-workspace/demos/browser/packing/index.html</code></pre>
+          <h3>Message for the agent</h3>
+          <pre class="copyable"><code>Read the packing list in your browser. Which order is short, what is missing and how many? Check all three orders. Leave the page unchanged.</code></pre>
+          <details class="answers">
+            <summary>Check the answer</summary>
+            <p><strong>FS-205</strong> is short by two canvas bags. Nine were ordered and only seven were packed. The other two orders are complete. Only the row you choose should show <strong>On hold</strong>.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+    <section class="wrap section more-demos">
+      <h2>Keep exploring</h2>
+      <a href="../">Two projects <span>38-second demo ↗</span></a>
+      <a href="../#examples">16 ways to use Eva <span>Prompts to try ↗</span></a>
+      <a href="../../guide/">Set up Eva <span>Installation guide ↗</span></a>
+    </section>
+  </main>
+  <footer class="wrap"><a class="brand" href="../../"><img src="../../assets/eva-app-dark.svg" width="32" height="32" alt="">Eva</a><a href="#top">Back to top ↑</a><a href="browser-handoff.mp4" download>Download the demo</a><a href="https://github.com/jamesarslan/eva-agent-workspace">GitHub ↗</a></footer>
+</body>
+</html>

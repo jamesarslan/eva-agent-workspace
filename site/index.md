@@ -1,6 +1,7 @@
 # Eva — a self-hosted workspace for coding agents
 
 - [Watch two real sessions](https://jamesarslan.github.io/eva-agent-workspace/demos/) and try the same checks with fictional data, three agent templates and an answer key. Choose from [16 other examples](https://jamesarslan.github.io/eva-agent-workspace/demos/#examples) for code, research, browsers and recurring work.
+- [Try the agent browser](https://jamesarslan.github.io/eva-agent-workspace/demos/browser/). Check a sample packing list, take over and put one order on hold. The practice list resets on reload.
 
 Eva lets one owner run AI coding tools from a browser. The background service, `eva-d`, keeps sessions on the host when you close the tab (with a native single-icon `eva-tray.exe` system-tray launcher on Windows). The `eva` command line manages the workspace. The `wb` workbench runs repeatable jobs.
 
