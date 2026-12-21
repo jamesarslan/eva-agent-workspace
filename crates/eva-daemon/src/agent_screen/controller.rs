@@ -139,36 +139,51 @@ impl Worker {
         })
     }
 }
+fn valid_frame_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+// Only the viewer gets picture data. The helper can omit the picture
+// when it echoes the ID of the frame this particular viewer already has.
+// Control metadata is always set locally, never by an SSH peer.
+fn screen_fields(request: &Value, mut answer: Value) -> Result<Value> {
+    let frame = request["op"] == "frame";
+    let id = answer["frame_id"].as_str().filter(|s| valid_frame_id(s));
+    let identified = frame && id.is_some();
+    let reuse = identified
+        && answer["unchanged"] == true
+        && id == request["frame_id"].as_str()
+        && answer.get("image").is_none();
+    if frame && !reuse && answer["image"].as_str().is_none_or(str::is_empty) {
+        return Err("page");
+    }
+    answer
+        .as_object_mut()
+        .ok_or("closed")?
+        .retain(|key, value| match key.as_str() {
+            "image" => frame,
+            "format" => frame && matches!(value.as_str(), Some("jpeg" | "png")),
+            "frame_id" => identified,
+            "unchanged" => reuse,
+            "desktop" | "temporary" | "width" | "height" | "tabs" | "controls" | "text"
+            | "page" | "windows" | "ok" => true,
+            _ => false,
+        });
+    Ok(answer)
+}
+
 impl Transport for Worker {
     fn exchange(&mut self, data: &Value) -> Result<Value> {
         let input = self.input.as_mut().ok_or("closed")?;
         writeln!(input, "{data}")
             .and_then(|_| input.flush())
             .map_err(|_| "closed")?;
-        let mut answer = self
+        let answer = self
             .replies
             .recv_timeout(Duration::from_secs(18))
             .map_err(|_| "closed")?;
         if answer["ok"] == true {
-            // The UI accepts only known screen fields. Control metadata is
-            // always set locally and cannot come from an SSH peer.
-            answer.as_object_mut().ok_or("closed")?.retain(|key, _| {
-                matches!(
-                    key.as_str(),
-                    "desktop"
-                        | "temporary"
-                        | "width"
-                        | "height"
-                        | "image"
-                        | "tabs"
-                        | "controls"
-                        | "text"
-                        | "page"
-                        | "windows"
-                        | "ok"
-                )
-            });
-            Ok(answer)
+            screen_fields(data, answer)
         } else {
             Err(match answer["error"].as_str() {
                 Some("folder") => "folder",
@@ -479,10 +494,7 @@ impl Hub {
                 if let Ok(mut at) = s.control.guard.last_view.lock() {
                     *at = Instant::now();
                 }
-                if !body.frame_id.is_empty()
-                    && (body.frame_id.len() != 32
-                        || !body.frame_id.bytes().all(|c| c.is_ascii_hexdigit()))
-                {
+                if !body.frame_id.is_empty() && !valid_frame_id(&body.frame_id) {
                     return Err("request");
                 }
                 json!({"op":"frame","frame_id":body.frame_id})
@@ -616,6 +628,63 @@ pub(crate) async fn handle(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn screen_transport_preserves_png_and_jpeg_cache_hits_only_for_the_viewer() {
+        for format in ["png", "jpeg"] {
+            let mut cache = super::super::FrameCache::default();
+            let mut frame = |seen: &str, data: u8| {
+                let request = json!({"op":"frame", "frame_id":seen});
+                let mut reply = json!({"ok":true, "format":format, "tabs":[],
+                    "thread":"not-local", "session":"not-local", "active":false});
+                cache
+                    .attach(&mut reply, seen, vec![data], |_| Ok("pixels".into()))
+                    .unwrap();
+                screen_fields(&request, reply).unwrap()
+            };
+            let first = frame("", 1);
+            let id = first["frame_id"].as_str().unwrap();
+            assert!(valid_frame_id(id));
+            assert_eq!(
+                first,
+                json!({"ok":true, "format":format, "tabs":[],
+                "image":"pixels", "frame_id":id})
+            );
+            assert_eq!(
+                frame(id, 1),
+                json!({"ok":true, "format":format, "tabs":[],
+                "unchanged":true, "frame_id":id})
+            );
+            assert_eq!(frame("", 1), first);
+            let next = frame(id, 2);
+            assert_ne!(next["frame_id"], id);
+            assert_eq!(next["image"], "pixels");
+            assert_eq!(frame(id, 2), next);
+        }
+    }
+
+    #[test]
+    fn screen_transport_rejects_stale_frames_and_keeps_control_local() {
+        let id = "a".repeat(32);
+        let frame = json!({"op":"frame","frame_id":id});
+        let stale = json!({"ok":true,"frame_id":"b".repeat(32),"unchanged":true});
+        assert_eq!(screen_fields(&frame, stale), Err("page"));
+        let invalid = json!({"ok":true,"image":"pixels","format":"svg","frame_id":"!",
+            "unchanged":true,"session":"not-local"});
+        assert_eq!(
+            screen_fields(&frame, invalid).unwrap(),
+            json!({"ok":true,"image":"pixels"})
+        );
+        let old = json!({"ok":true,"image":"pixels"});
+        assert_eq!(screen_fields(&frame, old.clone()).unwrap(), old);
+        let observe = json!({"op":"observe"});
+        let reply = json!({"ok":true,"text":"page","format":"png","image":"pixels",
+            "frame_id":id,"unchanged":true,"thread":"not-local","active":true});
+        assert_eq!(
+            screen_fields(&observe, reply).unwrap(),
+            json!({"ok":true,"text":"page"})
+        );
+    }
 
     struct Count(Arc<AtomicUsize>);
     impl Transport for Count {
