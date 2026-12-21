@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-21
+
+### Fixed
+
+- A screen viewer now reuses the picture it already has while the pixels stay the same. This avoids repeated image transfers over SSH. A new viewer or a missed frame still receives a full picture.
+- Linux desktops now report PNG correctly. Private browser frames use JPEG.
+
 ## [0.24.0] - 2026-12-21
 
 ### Agents and projects

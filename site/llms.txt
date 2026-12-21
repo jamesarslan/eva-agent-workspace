@@ -7,37 +7,37 @@
 - [Watch two real sessions](https://jamesarslan.github.io/eva-agent-workspace/demos/) and try the same checks with fictional data, three agent templates and an answer key. Choose from [16 other examples](https://jamesarslan.github.io/eva-agent-workspace/demos/#examples) for code, research, browsers and recurring work.
 
 - [Inside Eva](https://jamesarslan.github.io/eva-agent-workspace/#inside-eva) shows the project list, agent accounts, tool permissions and a Watch replay with sample data.
-- [Try the date fix](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/README.md#try-a-one-file-fix) gives an input, a failing check and the expected result.
+- [Try the date fix](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/README.md#try-a-one-file-fix) gives an input, a failing check and the expected result.
 
 - [Overview](https://jamesarslan.github.io/eva-agent-workspace/index.md) explains the workflow, version boundaries and permissions.
 - [Install and run Eva](https://jamesarslan.github.io/eva-agent-workspace/guide/) covers macOS, Linux, Windows, Docker and source builds.
-- [Release v0.24.0](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.24.0) has the five native downloads and [SHA256SUMS](https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.24.0/SHA256SUMS).
-- [Released documentation](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.24.0/docs) applies to that version.
+- [Release v0.24.1](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.24.1) has the five native downloads and [SHA256SUMS](https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.24.1/SHA256SUMS).
+- [Released documentation](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.24.1/docs) applies to that version.
 - [Development source](https://github.com/jamesarslan/eva-agent-workspace) includes newer changes. Check the changelog before describing a feature as released.
 
-## Workflow references for v0.24.0
+## Workflow references for v0.24.1
 
-- [Agent workspaces](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/agent-workspaces.md) explains permissions, agent browsers, remote OMP sessions, team plans, memory, skills and transfer.
-- [Local models](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/local-models.md) covers connecting a port, downloading a model and running llama.cpp.
-- [Transfer setup](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/model-connections.md#move-your-setup) explains preset import, export and reconnecting accounts.
+- [Agent workspaces](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/agent-workspaces.md) explains permissions, agent browsers, remote OMP sessions, team plans, memory, skills and transfer.
+- [Local models](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/local-models.md) covers connecting a port, downloading a model and running llama.cpp.
+- [Transfer setup](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/model-connections.md#move-your-setup) explains preset import, export and reconnecting accounts.
 
-- [First steps](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/first-steps.md) covers setup, offline checks and choosing a project.
-- [Agent sign-ins](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/agent-sign-ins.md) covers separate subscriptions, supported device codes and account switching. [Try the switch](https://jamesarslan.github.io/eva-agent-workspace/#chat) with sample messages.
-- [Model connections](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/model-connections.md) covers shared API accounts, supported agents, billing, model presets and **Review in Work**.
-- [Plugins](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/plugins.md) explains how to select tools for specific agents and accounts. Sharing starts off.
-- [Memory](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/memory.md) covers optional folder notes, paired computers and long chats.
-- [Messaging](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/messaging.md) covers Telegram and WhatsApp Business, project selection and optional progress counts.
-- [Settings guide](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/guide.md) and [starter templates](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/templates.md#a-first-run-in-english-or-swedish) include examples in English and Swedish. [Try a start page change](https://jamesarslan.github.io/eva-agent-workspace/#settings) without a model.
-- [Today](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/today.md) covers the overview at `#/today` and the read-only `eva today` summary.
-- [Worked recipes](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/recipes.md) walks through meeting actions, a regression test and release evidence.
-- [Build](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/web.md#factories) describes repeatable checks and the proof ledger.
-- [Routines](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/routines.md) covers schedules, follow-ups after Workbench runs and read-only limits.
-- [Work sessions](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/work.md) covers live progress, task previews, session input, approvals and resuming a conversation.
-- [Watch factory](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/web.md#watch-factory) explains project scope, replay, outside sessions and access limits.
-- [Projects](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/projects.md) explains how folders relate to sessions.
-- [Commands](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/commands.md) lists the available CLI operations.
-- [Local models](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/local-models.md) covers model setup.
-- [Hosting](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/hosting.md) describes containers and remote access.
-- [Safety](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/safety.md) describes the three levels and optional project sandboxing.
-- [Privacy](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/docs/privacy-and-security.md) describes storage, credentials and data that leaves the computer.
-- [Release history](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.0/CHANGELOG.md) distinguishes unreleased changes from tagged releases.
+- [First steps](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/first-steps.md) covers setup, offline checks and choosing a project.
+- [Agent sign-ins](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/agent-sign-ins.md) covers separate subscriptions, supported device codes and account switching. [Try the switch](https://jamesarslan.github.io/eva-agent-workspace/#chat) with sample messages.
+- [Model connections](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/model-connections.md) covers shared API accounts, supported agents, billing, model presets and **Review in Work**.
+- [Plugins](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/plugins.md) explains how to select tools for specific agents and accounts. Sharing starts off.
+- [Memory](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/memory.md) covers optional folder notes, paired computers and long chats.
+- [Messaging](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/messaging.md) covers Telegram and WhatsApp Business, project selection and optional progress counts.
+- [Settings guide](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/guide.md) and [starter templates](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/templates.md#a-first-run-in-english-or-swedish) include examples in English and Swedish. [Try a start page change](https://jamesarslan.github.io/eva-agent-workspace/#settings) without a model.
+- [Today](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/today.md) covers the overview at `#/today` and the read-only `eva today` summary.
+- [Worked recipes](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/recipes.md) walks through meeting actions, a regression test and release evidence.
+- [Build](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/web.md#factories) describes repeatable checks and the proof ledger.
+- [Routines](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/routines.md) covers schedules, follow-ups after Workbench runs and read-only limits.
+- [Work sessions](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/work.md) covers live progress, task previews, session input, approvals and resuming a conversation.
+- [Watch factory](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/web.md#watch-factory) explains project scope, replay, outside sessions and access limits.
+- [Projects](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/projects.md) explains how folders relate to sessions.
+- [Commands](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/commands.md) lists the available CLI operations.
+- [Local models](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/local-models.md) covers model setup.
+- [Hosting](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/hosting.md) describes containers and remote access.
+- [Safety](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/safety.md) describes the three levels and optional project sandboxing.
+- [Privacy](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/privacy-and-security.md) describes storage, credentials and data that leaves the computer.
+- [Release history](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/CHANGELOG.md) distinguishes unreleased changes from tagged releases.
