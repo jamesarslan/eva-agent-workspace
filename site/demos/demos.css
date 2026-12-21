@@ -1,4 +1,4 @@
-/* Two-project walkthrough. The video loads only when requested. */
+/* Demo walkthroughs. The video loads only when requested. */
 .player { position: relative; background: #0e1319 }
 .film video { width: 100%; height: auto; display: block; aspect-ratio: 16 / 9 }
 .play-demo:not([hidden]) {
@@ -79,3 +79,9 @@
   #kit .screen-tabs { grid-template-columns: 1fr 1fr }
   .case-content .permalink { display: block; margin: 0 }
 }
+.exercise { min-width: 0; padding: clamp(18px,3vw,40px); border: 1px solid var(--outline); border-radius: 18px; background: var(--bg) }
+.exercise h3 { font-size: 1.05rem }
+.exercise pre { margin: .75rem 0 1.75rem; white-space: pre-wrap }
+.exercise code { min-width: 0; overflow-wrap: anywhere }
+.exercise .answers { border-bottom: none }
+.exercise .answers p { padding-bottom: 0 }

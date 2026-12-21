@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <meta name="color-scheme" content="light">
+  <title>Morning dispatch · Eva practice</title>
+  <link rel="icon" href="parcel.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="packing.css">
+  <script defer src="packing.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <span class="brand"><svg viewBox="0 0 42 36" aria-hidden="true"><path d="M4 13 21 3l17 10v12L21 34 4 25Zm0 0 17 10 17-10M21 23v11M12 8l17 10v5"/></svg> Folio Supply</span>
+      <span class="sample" data-sv="Övning · Exempeldata">Practice · Sample data</span>
+    </header>
+    <section aria-labelledby="heading">
+      <div class="heading">
+        <div>
+          <div class="run" data-sv="PACKLISTA   /   01">PACKING LIST   /   01</div>
+          <h1 id="heading" data-sv="Dagens leverans">Morning dispatch</h1>
+          <p data-sv="Jämför antalet beställda och packade varor.">Compare the quantities ordered and packed.</p>
+        </div>
+        <img src="parcel.svg" width="228" height="154" alt="">
+      </div>
+      <table>
+        <caption data-sv="Tre paket väntar på kontroll">Three parcels awaiting review</caption>
+        <thead>
+          <tr>
+            <th scope="col" data-sv="Paket">Parcel</th>
+            <th scope="col" data-sv="Vara">Item</th>
+            <th scope="col" data-sv="Beställt">Ordered</th>
+            <th scope="col" data-sv="Packat">Packed</th>
+            <th scope="col" data-sv="Åtgärd">Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">FS-204</th><td data-sv="Block">Memo pads</td><td>12</td><td>12</td>
+            <td><button type="button" aria-label="Hold FS-204" aria-pressed="false" disabled>Hold</button></td>
+          </tr>
+          <tr>
+            <th scope="row">FS-205</th><td data-sv="Tygkassar">Canvas bags</td><td>9</td><td>7</td>
+            <td><button type="button" aria-label="Hold FS-205" aria-pressed="false" disabled>Hold</button></td>
+          </tr>
+          <tr>
+            <th scope="row">FS-206</th><td data-sv="Pennset">Pencil sets</td><td>6</td><td>6</td>
+            <td><button type="button" aria-label="Hold FS-206" aria-pressed="false" disabled>Hold</button></td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="summary">
+        <strong role="status" data-sv="Inga pausade paket">No parcels on hold</strong>
+        <button id="reset" type="button" data-sv="Börja om" disabled>Reset list</button>
+      </div>
+    </section>
+    <footer><span data-sv="En övning i Eva. Ändringar stannar på sidan och försvinner när du laddar om.">An Eva exercise. Changes stay on this page and reset when you reload.</span>
+      <a href="?lang=sv" lang="sv" hreflang="sv">Svenska</a>
+    </footer>
+    <noscript>Turn on JavaScript to practice placing a parcel on hold.</noscript>
+  </main>
+</body>
+</html>
