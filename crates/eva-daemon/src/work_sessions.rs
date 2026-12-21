@@ -6086,6 +6086,9 @@ mod tests {
     fn test_manager(home: &TestHome) -> (Arc<WorkSessionManager>, EvaDb, String) {
         let proj_dir = home.0.join("example-project");
         std::fs::create_dir_all(&proj_dir).unwrap();
+        // The API resolves the path before registration. A temporary folder
+        // under /var or /tmp can be an alias for /private/... on macOS.
+        let proj_dir = projects::canonicalize_clean(proj_dir).unwrap();
         let db = EvaDb::open(home.0.join("data").join("eva.db")).unwrap();
         let mgr = Arc::new(WorkSessionManager::new(Arc::new(EvaConfig::default()), db.clone()));
         let projects::AddOutcome::Added(proj) =

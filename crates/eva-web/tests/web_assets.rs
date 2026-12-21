@@ -3170,6 +3170,21 @@ fn first_run_welcome_no_model_and_signin_in_headless_browser() {
 
     let driver_a = r##"
 const checks = [];
+// Hold the optional recommendation until someone has opened the panel
+// and started typing. A welcome card can be interactive before its data arrives.
+const actualFetch = window.fetch;
+let release;
+const resume = new Promise(resolve => { release = resolve; });
+let waiting = false;
+window.fetch = async (...args) => {
+  const response = await actualFetch(...args);
+  if (new URL(response.url).pathname === "/api/local/recommendation" &&
+      !location.hash.includes("first-steps")) {
+    waiting = true;
+    await resume;
+  }
+  return response;
+};
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 async function waitFor(fn, label, ms = 25000) {
   const end = Date.now() + ms;
@@ -3191,6 +3206,25 @@ async function waitFor(fn, label, ms = 25000) {
     firstStepOrWelcome.click();
   }
   await waitFor(() => document.getElementById("chat-welcome"), "welcome card");
+  await waitFor(() => waiting, "delayed recommendation");
+  const options = document.querySelector("#chat-welcome .chat-setup-more");
+  if (options?.getAttribute("aria-busy") !== "true") checks.push("setup check not marked pending");
+  const editor = document.getElementById("chat-input");
+  if (!editor || editor.disabled) checks.push("cannot write during setup checks");
+  if (options) options.open = true;
+  if (editor) {
+    editor.focus();
+    editor.value = "Draft before the computer check";
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  release();
+  await waitFor(() => {
+    const setup = document.querySelector("#chat-welcome .chat-setup-more");
+    return setup && setup.getAttribute("aria-busy") === "false";
+  }, "local setup checks finished");
+  if (!document.querySelector("#chat-welcome .chat-setup-more[open]")) checks.push("setup options folded during loading");
+  if (document.getElementById("chat-input")?.value !== "Draft before the computer check")
+    checks.push("background check replaced draft");
   const welcome = document.getElementById("chat-welcome");
   if (!welcome) {
     checks.push("missing #chat-welcome");

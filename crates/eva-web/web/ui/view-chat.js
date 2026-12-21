@@ -3291,6 +3291,7 @@ function splitOmpModelSelector(raw, models = []) {
 function buildFirstRunWelcome({
   lanesData,
   lanesUnavailable,
+  loadingSetup,
   recommendation,
   machinesData,
   packsData,
@@ -3401,6 +3402,9 @@ function buildFirstRunWelcome({
   }
 
   const stepList = el("ul", { class: "chat-welcome-steps" });
+  if (loadingSetup) {
+    stepList.append(el("li", { class: "chat-welcome-step-detail", text: "Checking this computer for setup options…" }));
+  }
   for (const step of steps) {
     stepList.append(
       el(
@@ -3436,7 +3440,7 @@ function buildFirstRunWelcome({
   if (readyLabel) {
     const setupDetails = el(
       "details",
-      { class: "chat-setup-more" },
+      { class: "chat-setup-more", attrs: { "aria-busy": String(loadingSetup) } },
       el("summary", { text: "Setup & accounts" }),
       steps.length ? stepList : null,
       el(
@@ -3524,7 +3528,7 @@ function buildFirstRunWelcome({
     el("div", { class: "chat-start-more" },
       el("a", { class: "btn primary", href: "#/models", text: "Connect a model" }),
       el("a", { class: "btn quiet", href: "#/first-steps", text: "Guided setup" })),
-    steps.length ? el("details", { class: "chat-setup-more" },
+    steps.length ? el("details", { class: "chat-setup-more", attrs: { "aria-busy": String(loadingSetup) } },
       el("summary", { text: "Local models and other setup options" }), stepList) : null,
   );
 
@@ -3571,6 +3575,7 @@ export function renderChat(
     lanesData = null,
     lanesUnavailable = false,
     showFirstRunWelcome = false,
+    loadingSetup = false,
     trialPractice = null,
     recommendation = null,
     machinesData = null,
@@ -3961,6 +3966,7 @@ export function renderChat(
           buildFirstRunWelcome({
             lanesData,
             lanesUnavailable,
+            loadingSetup,
             recommendation,
             machinesData,
             packsData,

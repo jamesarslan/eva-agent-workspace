@@ -2691,6 +2691,7 @@ function renderCurrentRoute({ moveFocus = false } = {}) {
       lanesData: state.lanesData,
       lanesUnavailable: state.lanesUnavailable,
       showFirstRunWelcome,
+      loadingSetup: pendingWelcome === chatLoadSeq,
       trialPractice: trialChat,
       recommendation: state.recommendation,
       machinesData: state.machinesData,
@@ -3849,6 +3850,7 @@ function focusIsInside(id) {
 // Renders the current view again and puts focus (and the caret) back on the control that had it.
 function renderKeepingFocus() {
   const host = $("main-content");
+  const setupOpen = $("chat-welcome")?.querySelector(".chat-setup-more")?.open;
   const active = document.activeElement;
   const selectId = active?.closest?.(".custom-select")?.querySelector("select")?.id;
   const activeId = selectId || active?.id || "";
@@ -3857,6 +3859,10 @@ function renderKeepingFocus() {
   const selEnd = active && typeof active.selectionEnd === "number" ? active.selectionEnd : null;
   const innerScroll = active && typeof active.scrollTop === "number" ? active.scrollTop : 0;
   renderCurrentRoute();
+  if (setupOpen) {
+    const setup = $("chat-welcome")?.querySelector(".chat-setup-more");
+    if (setup) setup.open = true;
+  }
   if (onHeading) {
     focusHeading(host);
     return;
@@ -4762,6 +4768,7 @@ function startNewChat(projectId) {
 }
 
 let chatLoadSeq = 0;
+let pendingWelcome = null;
 let chatRead;
 function loadChatData(options) {
   chatRead = fetchChatData(options);
@@ -4889,39 +4896,6 @@ async function fetchChatData({ silent = false, refreshOverview = false, accounts
     state.chatHasDefaultMessages = defaultMsgs.length > 0;
     mergeApprovals(aprRes && aprRes.approvals);
 
-    // Checked agents can start a conversation without a local model. Skip
-    // unrelated setup requests when the account chooser will be shown.
-    const showAccounts = !state.lanesUnavailable && state.lanesData && !hasAnsweringLane(state.lanesData) &&
-      (signIns(state.chatAccounts).some(chatSignIn) ||
-       directChatAccounts(state.chatAccounts, chatDestination().agent).some(row => row.ready));
-    if (!showAccounts && threads.length === 0 && defaultMsgs.length === 0 && !state.welcomeDismissed && !state.agentSettings[state.chatDotId]) {
-      // The welcome panel can benefit from recommendations, but no chat,
-      // history or draft should wait for a local model process to answer.
-      const session = currentSessionRevision();
-      void Promise.allSettled([
-        state.recommendation ? Promise.resolve(state.recommendation) : fetchLocalRecommendation(),
-        state.machinesData ? Promise.resolve(state.machinesData) : fetchLocalMachines(),
-        state.packsData ? Promise.resolve(state.packsData) : fetchLocalPacks(),
-        state.servers ? Promise.resolve(state.servers) : fetchLocalServers(),
-      ]).then(([recSettled, machSettled, packsSettled, serversSettled]) => {
-        if (session !== currentSessionRevision() || state.route.name !== "chat" || state.needsSignIn ||
-            state.welcomeDismissed || state.chatStreaming || seq !== chatLoadSeq) return;
-      if (recSettled.status === "fulfilled" && recSettled.value) {
-        state.recommendation = recSettled.value;
-      }
-      if (machSettled.status === "fulfilled" && machSettled.value) {
-        state.machinesData = machSettled.value;
-      }
-      if (packsSettled.status === "fulfilled" && packsSettled.value) {
-        state.packsData = packsSettled.value;
-      }
-      if (serversSettled.status === "fulfilled" && serversSettled.value) {
-        state.servers = serversSettled.value;
-      }
-        if (!state.chatLoading) renderKeepingFocus();
-      });
-    }
-
     if (seq !== chatLoadSeq) return;
     let serverMsgs = [];
     if (state.chatNewDraft) {
@@ -4950,6 +4924,35 @@ async function fetchChatData({ silent = false, refreshOverview = false, accounts
         if (seq !== chatLoadSeq) return;
         serverMsgs = Array.isArray(msgRes && msgRes.messages) ? msgRes.messages : [];
       }
+    }
+
+    // Checked agents can start a conversation without a local model. Skip
+    // unrelated setup requests when the account chooser will be shown.
+    const showAccounts = !state.lanesUnavailable && state.lanesData && !hasAnsweringLane(state.lanesData) &&
+      (signIns(state.chatAccounts).some(chatSignIn) ||
+       directChatAccounts(state.chatAccounts, chatDestination().agent).some(row => row.ready));
+    if (!showAccounts && threads.length === 0 && defaultMsgs.length === 0 && !state.welcomeDismissed && !state.agentSettings[state.chatDotId]) {
+      // The welcome panel can benefit from recommendations, but no chat,
+      // history or draft should wait for a local model process to answer.
+      const session = currentSessionRevision();
+      const welcomeSeq = seq;
+      pendingWelcome = welcomeSeq;
+      void Promise.allSettled([
+        state.recommendation ? Promise.resolve(state.recommendation) : fetchLocalRecommendation(),
+        state.machinesData ? Promise.resolve(state.machinesData) : fetchLocalMachines(),
+        state.packsData ? Promise.resolve(state.packsData) : fetchLocalPacks(),
+        // Only a reachable lane can show which model a local server is running.
+        state.servers || !hasAnsweringLane(state.lanesData) ? Promise.resolve(state.servers) : fetchLocalServers(),
+      ]).then(([recSettled, machSettled, packsSettled, serversSettled]) => {
+        if (pendingWelcome === welcomeSeq) pendingWelcome = null;
+        if (session !== currentSessionRevision() || state.route.name !== "chat" || state.needsSignIn ||
+            state.welcomeDismissed || state.chatStreaming || welcomeSeq !== chatLoadSeq) return;
+        if (recSettled.status === "fulfilled" && recSettled.value) state.recommendation = recSettled.value;
+        if (machSettled.status === "fulfilled" && machSettled.value) state.machinesData = machSettled.value;
+        if (packsSettled.status === "fulfilled" && packsSettled.value) state.packsData = packsSettled.value;
+        if (serversSettled.status === "fulfilled" && serversSettled.value) state.servers = serversSettled.value;
+        if (!state.chatLoading) renderKeepingFocus();
+      });
     }
 
     const apiThreadId = state.chatThreadId === DEFAULT_THREAD_ID ? "" : state.chatThreadId;

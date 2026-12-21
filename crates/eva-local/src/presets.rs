@@ -299,6 +299,11 @@ pub fn parse_omp_presets(yaml_text: &str) -> Vec<OmpPreset> {
         if indent == target_preset_indent {
             finish_current(&mut current, &mut presets);
             in_model_roles = false;
+            // OMP expects a mapping keyed by preset name. A YAML sequence
+            // such as "- name: example" must not create a preset called "- name".
+            if trimmed.strip_prefix('-').is_some_and(|s| s.starts_with(char::is_whitespace)) {
+                continue;
+            }
             if let Some((key, rest)) = trimmed.split_once(':') {
                 let name = strip_yaml_scalar(key);
                 let rest_val = strip_yaml_scalar(rest);
@@ -1291,6 +1296,14 @@ mod tests {
         assert_eq!(strip_yaml_scalar("'vendor/model'\t# preferred"), "vendor/model");
         assert_eq!(strip_yaml_scalar("'before # after' # comment"), "before # after");
         assert_eq!(strip_yaml_scalar("'before # after'"), "before # after");
+    }
+
+    #[test]
+    fn omp_preset_sequence_markers_never_become_model_options() {
+        let sequence = "modelPresets:\n  - name: first\n    model: one/demo\n  - name: second\n    model: two/demo\n";
+        assert!(parse_omp_presets(sequence).is_empty());
+        let mapping = "modelPresets:\n  demo-first:\n    model: one/demo\n  'second preset':\n    model: two/demo\n";
+        assert_eq!(parse_omp_preset_names(mapping), ["demo-first", "second preset"]);
     }
 
     #[test]
