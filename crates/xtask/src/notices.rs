@@ -812,6 +812,9 @@ pub fn render_notices(
     }
     out.push_str("\nHermes Agent · running tool result excerpts in eva-context\n");
     out.push_str("https://github.com/NousResearch/hermes-agent/blob/89d051cef4283d8006fb52186e751282c05f9d42/agent/context_compressor_prune.py\n\n");
-    out.push_str(include_str!("../../eva-context/NOTICE.hermes"));
+    // Git may check the embedded notice out with CRLF on Windows.
+    let hermes = include_bytes!("../../eva-context/NOTICE.hermes");
+    out.push_str(&normalise_licence_text(hermes));
+    out.push('\n');
     Ok(out)
 }
