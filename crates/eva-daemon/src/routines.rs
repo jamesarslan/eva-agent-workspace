@@ -1052,7 +1052,6 @@ pub fn run_now_from_notice(cfg: &Arc<EvaConfig>, db: &EvaDb, routine: &str, fail
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     fn temp_db() -> EvaDb {
         let dir = std::env::temp_dir().join(format!("eva-routines-{}", uuid::Uuid::new_v4().simple()));
@@ -1070,6 +1069,16 @@ mod tests {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
     }
 
+    // A result is published before the coordinator removes its entry.
+    // Wait for that thread to drop its only sender and reject duplicate results.
+    fn wait_for_release(done: mpsc::Receiver<RunRecord>, routine: &str) {
+        assert!(matches!(
+            done.recv_timeout(Duration::from_secs(20)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        assert!(running_run(routine).is_none());
+    }
+
     fn notices(db: &EvaDb) -> usize {
         db.list_audit(500).unwrap().iter().filter(|a| a.action == "routine_notice").count()
     }
@@ -1078,24 +1087,19 @@ mod tests {
     fn overlap_is_skipped_and_recorded_and_a_slow_run_holds_the_routine() {
         let db = temp_db();
         let cfg = Arc::new(EvaConfig::default());
-        let gate = Arc::new(AtomicBool::new(false));
-        let g = gate.clone();
+        let (release, gate) = mpsc::channel();
         let Started::Started { run, done } = start(&cfg, &db, "test_a", opts(5_000), Box::new(move |_| {
-            while !g.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            gate.recv().unwrap();
             WorkOutcome::ok("did it")
         })) else { panic!() };
         let Started::Skipped { skipped, running } = start(&cfg, &db, "test_a", opts(5_000), Box::new(|_| WorkOutcome::ok("never"))) else { panic!("overlap started") };
         assert_eq!(skipped.outcome, "skipped");
         assert_eq!(running.unwrap().id, run.id);
         assert!(skipped.reason.unwrap().contains("still running"));
-        gate.store(true, Ordering::SeqCst);
-        // The waits in these tests are upper bounds only; a slow machine must not fail them.
+        release.send(()).unwrap();
         let fin = done.recv_timeout(Duration::from_secs(20)).unwrap();
         assert_eq!((fin.outcome.as_str(), fin.summary.as_deref()), ("ok", Some("did it")));
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(running_run("test_a").is_none());
+        wait_for_release(done, "test_a");
         let outcomes: Vec<String> = list_runs(&db, Some("test_a"), 10).into_iter().map(|r| r.outcome).collect();
         assert_eq!(outcomes, ["skipped", "ok"]);
         // Its progress went through the turn recorder like a chat turn.
@@ -1107,27 +1111,24 @@ mod tests {
     fn timeout_reports_once_delivers_nothing_and_blocks_overlap_until_the_work_ends() {
         let db = temp_db();
         let cfg = Arc::new(EvaConfig::default());
-        let delivered = Arc::new(AtomicBool::new(false));
-        let d2 = delivered.clone();
+        let (release, gate) = mpsc::channel();
+        let (delivery, attempted) = mpsc::channel();
         let Started::Started { done, .. } = start(&cfg, &db, MORNING_BRIEF, opts(200), Box::new(move |ctx| {
-            std::thread::sleep(Duration::from_millis(600));
-            if ctx.begin_delivery() {
-                d2.store(true, Ordering::SeqCst);
-            }
+            // A timeout ends the caller's wait, but this work is still in flight
+            // until the test has attempted the overlapping run.
+            gate.recv().unwrap();
+            delivery.send(ctx.begin_delivery()).unwrap();
             WorkOutcome::ok("sent")
         })) else { panic!() };
         let fin = done.recv_timeout(Duration::from_secs(20)).unwrap();
         assert_eq!(fin.outcome, "timed_out");
-        assert!(fin.notified_at.is_none() || fin.notified_at.is_some());
+        assert!(fin.notified_at.is_some());
         assert_eq!(notices(&db), 1);
         // Still held while the abandoned work runs.
         assert!(matches!(start(&cfg, &db, MORNING_BRIEF, opts(200), Box::new(|_| WorkOutcome::ok("x"))), Started::Skipped { .. }));
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while running_run(MORNING_BRIEF).is_some() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!delivered.load(Ordering::SeqCst), "a given-up run must not deliver");
-        assert!(running_run(MORNING_BRIEF).is_none());
+        release.send(()).unwrap();
+        assert!(!attempted.recv_timeout(Duration::from_secs(20)).unwrap(), "a given-up run must not deliver");
+        wait_for_release(done, MORNING_BRIEF);
         let run = get_run(&db, &fin.id).unwrap();
         assert!(run.notified_at.is_some());
         // notify() again for the same run does nothing.
@@ -1143,7 +1144,7 @@ mod tests {
         let run = |o: WorkOutcome| {
             let Started::Started { done, .. } = start(&cfg, &db, WORKBENCH_WATCH, opts(2_000), Box::new(move |_| o)) else { panic!() };
             let r = done.recv_timeout(Duration::from_secs(20)).unwrap();
-            std::thread::sleep(Duration::from_millis(30));
+            wait_for_release(done, WORKBENCH_WATCH);
             r
         };
         run(WorkOutcome::failed("`wb watch-events` failed: boom"));
