@@ -11,7 +11,7 @@ use crate::cache::PageCache;
 use crate::config::{WebConfig, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT};
 use crate::fallback::FallbackBackend;
 use crate::firecrawl::FirecrawlBackend;
-use crate::paging::{format_two_line_summary, paginate_markdown, wrap_untrusted_web_data};
+use crate::paging::{find_passages, format_two_line_summary, paginate_markdown, wrap_untrusted_web_data};
 
 /// Harness tool that fetches a web page and returns it as clean Markdown with paging.
 pub struct ReadPageTool {
@@ -51,6 +51,12 @@ impl Tool for ReadPageTool {
                 "url": {
                     "type": "string",
                     "description": "The http or https address of the web page to read."
+                },
+                "find": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120,
+                    "description": "Locate a term or phrase in the page, ignoring case. Returns up to six short passages with their word offsets. Use for specific findings or tables instead of repeating a full read."
                 },
                 "offset": {
                     "type": "integer",
@@ -102,6 +108,12 @@ impl Tool for ReadPageTool {
             .map(|n| (n as usize).max(1))
             .unwrap_or(self.default_max_words);
 
+        let find = match args.get("find") {
+            None => None,
+            Some(Value::String(term)) if !term.trim().is_empty() && term.chars().count() <= 120 => Some(term.as_str()),
+            _ => return ToolOutput::err("Use a word or phrase of up to 120 characters for 'find'."),
+        };
+
         let page = if let Some(cached) = self.cache.get(raw_url) {
             cached
         } else {
@@ -114,7 +126,10 @@ impl Tool for ReadPageTool {
             }
         };
 
-        let paged = paginate_markdown(&page.markdown, offset, max_words);
+        let paged = match find {
+            Some(term) => find_passages(&page.markdown, term, offset, max_words),
+            None => paginate_markdown(&page.markdown, offset, max_words),
+        };
 
         let mut body = String::new();
         if let Some(ref title) = page.title {

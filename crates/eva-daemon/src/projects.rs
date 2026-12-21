@@ -514,6 +514,16 @@ pub(crate) fn canonicalize_clean(path: impl AsRef<Path>) -> std::io::Result<Path
     fs::canonicalize(path.as_ref()).map(strip_verbatim_prefix)
 }
 
+/// Stored projects can use the Windows file API's extended prefix or a
+/// cleaned drive/UNC path. Both must still resolve to the recorded path.
+pub(crate) fn is_canonical_folder(path: &Path) -> bool {
+    canonical_folder_matches(path).unwrap_or(false)
+}
+
+pub(crate) fn canonical_folder_matches(path:&Path) -> std::io::Result<bool> {
+    fs::canonicalize(path).map(|resolved| resolved == path || strip_verbatim_prefix(resolved) == path)
+}
+
 fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {

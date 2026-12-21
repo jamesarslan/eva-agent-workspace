@@ -292,6 +292,167 @@ const ASSETS: &[(&str, Asset)] = &[
         },
     ),
     (
+        "css/studio.css",
+        Asset {
+            bytes: include_bytes!("../web/css/studio.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "ui/studio.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/studio.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-market.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-market.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/companions.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/companions.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/agent-screen.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/agent-screen.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-agents.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-agents.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/agent-model.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/agent-model.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "css/agents.css",
+        Asset {
+            bytes: include_bytes!("../web/css/agents.css"),
+            content_type: "text/css; charset=utf-8",
+        },
+    ),
+    (
+        "ui/agent-dock.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/agent-dock.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-library.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-library.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/screen-setup.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/screen-setup.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-connections.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-connections.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/routine-templates.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/routine-templates.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/view-usage.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/view-usage.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/vertex-accounts.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/vertex-accounts.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/project-pane.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/project-pane.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/device-checks.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/device-checks.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/agent-suggestions.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/agent-suggestions.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/agent-transfer.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/agent-transfer.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/skills/eva-team/SKILL.md",
+        Asset {
+            bytes: include_bytes!("../../eva-kits/skills/eva-team/SKILL.md"),
+            content_type: "text/plain; charset=utf-8",
+        },
+    ),
+    (
+        "ui/work-brief.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/work-brief.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/work-plan.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/work-plan.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
+        "ui/remote-watch.js",
+        Asset {
+            bytes: include_bytes!("../web/ui/remote-watch.js"),
+            content_type: "application/javascript; charset=utf-8",
+        },
+    ),
+    (
         "ui/view-machines.js",
         Asset {
             bytes: include_bytes!("../web/ui/view-machines.js"),

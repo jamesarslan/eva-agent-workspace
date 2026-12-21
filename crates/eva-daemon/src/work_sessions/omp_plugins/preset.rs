@@ -125,6 +125,7 @@ impl LiveWorkSession {
 
     // Runs on the MCP worker, under the endpoint lock before and after the call.
     pub(super) fn plugin_allowed(&self, ticket: u64) -> bool {
+        if super::super::assignment::check_omp(self).is_err(){return false;}
         match self.preset_tools.get() {
             Some(p) => self.plugin_active(ticket) && p.host.current() && self.plugin_active(ticket),
             None => self.bridge.get().is_some_and(|b| b.plugin_call_allowed(ticket)),

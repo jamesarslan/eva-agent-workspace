@@ -428,6 +428,8 @@ fn category_rank(category: &str) -> u8 {
 
 pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
     let effective_lanes = input.cfg.effective_lanes();
+    // Saved Google models are available to pick but aren't automatic fallbacks.
+    let google = input.db.map(|db| crate::vertex_accounts::choices(input.cfg, db)).unwrap_or_default();
     let ready_lane_ids: HashSet<String> = input
         .cfg
         .ready_lanes()
@@ -443,6 +445,9 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
     let lane_is_ready = |lane: &eva_router::Lane| -> bool {
         if !lane.enabled {
             return false;
+        }
+        if google.iter().any(|g| g.id == lane.id) {
+            return true;
         }
         if let Some(map) = input.lane_reachability {
             return map.get(&lane.id).copied().unwrap_or(false);
@@ -546,9 +551,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
                 && !shared_ids.contains(l.id.as_str())
         });
         if let Some(lane_id) = pinned_preset.and_then(|p| p.strip_prefix("lane:")) {
-            if let Some(found) = non_cli.clone().find(|l| l.id == lane_id) {
-                return Some(found);
-            }
+            return non_cli.chain(&google).find(|l| l.id == lane_id);
         }
         non_cli
             .clone()
@@ -1280,8 +1283,8 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
         });
     }
 
-    // 4g. Configured native lanes from `eva.toml` (Vertex AI ADC, local llama.cpp, HTTPS lanes).
-    for lane in &effective_lanes {
+    // 4g. Configured native lanes and explicitly saved Vertex selections.
+    for lane in effective_lanes.iter().chain(&google) {
         if matches!(lane.kind, eva_router::LaneKind::Cli { .. })
             || shared_ids.contains(lane.id.as_str())
         {

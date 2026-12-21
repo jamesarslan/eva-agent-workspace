@@ -585,6 +585,7 @@ a.work-project-name:hover { color: var(--link); text-decoration: underline; }
   white-space: normal;
   overflow-wrap: anywhere;
 }
+.check-folder { margin-inline-start: .25em; font: inherit; }
 .work-launch-path { grid-column: 1 / -1; overflow-wrap: anywhere; }
 .work-launch-scope {
   color: var(--text-muted);
@@ -968,6 +969,16 @@ a.work-project-name:hover { color: var(--link); text-decoration: underline; }
   cursor: pointer;
 }
 
+.work-native-choice { grid-column: 1 / -1; }
+.work-change-review summary { color: var(--accent); cursor: pointer; }
+.work-change-review .work-approval-cmd {
+  max-height: min(28vh, 20rem);
+  margin-top: var(--space-3);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.work-native-choice:has(:disabled) { color: var(--text-muted); cursor: default; }
 .work-check-row input[type="checkbox"] {
   width: auto;
   margin-top: var(--space-2);

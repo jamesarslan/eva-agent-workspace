@@ -320,6 +320,41 @@ fn wait_script_for_shot(shot: &DocShot) -> String {
               && document.querySelector('[data-plugin-id="github"] .plugin-tool-row'), "Updated demo account");
             document.querySelector('[data-plugin-id="github"]').scrollIntoView({block: "start"});
         "##,
+        "work-start.png" => r##"
+            const selector = '[data-work-launcher="p_notes"]';
+            await waitForState(() => document.querySelector(selector), "project list");
+            document.querySelector(selector).click();
+            await waitForState(() => document.querySelector('#work-launch-prompt') &&
+              document.querySelector('[data-launcher-submit][aria-busy="false"]'), "session controls");
+            const task = document.getElementById("work-launch-prompt");
+            task.value = "Find out why the export includes blank notes. Add a regression test and run the relevant checks.";
+            task.dispatchEvent(new Event("input", { bubbles: true }));
+            task.blur();
+        "##,
+        "work.png" => r##"
+            await waitForState(() => document.querySelector('[data-work-launcher="p_notes"]'), "project list");
+            await Promise.all(document.getAnimations().filter(a => a instanceof CSSTransition)
+              .map(a => a.finished.catch(() => {})));
+        "##,
+        "local-models.png" => r##"
+            await waitForState(() => document.querySelector("#local-search") &&
+              document.querySelector("#local-servers") && document.querySelector(".local-results > *"), "local model page");
+        "##,
+        "agents.png" | "agents-dark.png" => r##"
+            await waitForState(() => document.querySelector(".agents-page .agent-card"), "agents ready");
+        "##,
+        "market.png" | "market-dark.png" => r##"
+            await waitForState(() => document.querySelector(".market-hub"), "market ready");
+        "##,
+        "connections.png" => r##"
+            await waitForState(() => document.querySelector(".connection-entry"), "connections ready");
+        "##,
+        "library.png" => r##"
+            await waitForState(() => document.querySelector(".library-hit"), "library ready");
+        "##,
+        "usage.png" => r##"
+            await waitForState(() => document.querySelector(".usage-chart svg"), "usage ready");
+        "##,
         "settings.png" => r##"
             await waitForState(() => {
               const h1 = document.querySelector("#main-content h1");

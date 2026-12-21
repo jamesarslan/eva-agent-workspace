@@ -340,3 +340,62 @@
     --ease: 0ms;
   }
 }
+
+/* Shared desktop and illustration colours. */
+:root[data-theme="dark"]:not([data-palette="ocean"]):not([data-palette="paper"]) {
+  --bg: #0e1116;
+  --rail: #0c0f13;
+  --surface: #181c22;
+  --surface-sunken: #0c0f13;
+  --surface-elevated: #1b2028;
+  --surface-control: #20252c;
+  --surface-hover: #252b34;
+  --border: #282e36;
+  --border-strong: #37404c;
+  --border-control: #47535f;
+  --text: #ebeff6;
+  --text-muted: #b7c0cc;
+  --text-faint: #9da8b7;
+}
+
+:root {
+  --studio-shadow-subtle: #0001;
+  --studio-shadow-panel: #0003;
+  --studio-shadow-dock: #0005;
+  --studio-rim: #ffffff42;
+  --screen-matte: #06090e;
+  --art-ink: #0e1520;
+  --art-title: #f6fafb;
+  --art-text: #c6d0e0;
+  --art-accent: #e2fff9;
+  --art-button: #142022;
+  --art-button-hover: #152e30;
+  --art-control: #d5deec;
+  --art-hover: #ffffff19;
+  --art-muted: #a5ced4;
+  --art-highlight: #fff;
+}
+.art-0 { --a:#9ef9e4; --b:#18453f; }
+.art-1 { --a:#ffcb98; --b:#542943; }
+.art-2 { --a:#a6c8ff; --b:#2c3879; }
+.art-3 { --a:#ffabbe; --b:#5e2a43; }
+.art-4 { --a:#e1e9fa; --b:#273346; }
+.art-5 { --a:#d9ec84; --b:#364f32; }
+.art-6 { --a:#e9afff; --b:#513270; }
+.art-7 { --a:#a2e3ff; --b:#154478; }
+
+/* Device-local companions and accent selections */
+:root[data-trim="violet"] { --trim-light:#5541bd; --trim-dark:#b5a4ff; }
+:root[data-trim="mint"] { --trim-light:#047964; --trim-dark:#65dfb9; }
+:root[data-trim="amber"] { --trim-light:#9b520b; --trim-dark:#ffbd75; }
+:root[data-trim="rose"] { --trim-light:#b92e56; --trim-dark:#ff9eba; }
+:root[data-trim="blue"] { --trim-light:#2159b6; --trim-dark:#8ab9ff; }
+:root[data-theme][data-trim]:not([data-trim=""]) {
+  --accent:var(--trim-light); --on-accent:#fff; --link:var(--accent); --focus:var(--accent);
+  --accent-soft:color-mix(in srgb,var(--accent) 15%,var(--surface));
+  --accent-soft-text:var(--accent); --brand-dot:var(--accent);
+  --accent-hover:color-mix(in srgb,var(--accent) 88%,#000);
+}
+:root[data-theme="dark"][data-trim]:not([data-trim=""]) {
+  --accent:var(--trim-dark); --on-accent:#151520; --accent-hover:color-mix(in srgb,var(--accent) 85%,white);
+}

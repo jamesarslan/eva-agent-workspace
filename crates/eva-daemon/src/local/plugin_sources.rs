@@ -3,7 +3,7 @@ use super::{
     err, owner, EvaConfig, EvaDb, HeaderMap, IntoResponse, Json, LocalState, Query, Response,
     State, StatusCode,
 };
-use crate::{harness_chat::sources::chat_skills, policy::CapabilityLevel, projects};
+use crate::{agent_spaces, market, policy::CapabilityLevel, projects};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -12,6 +12,8 @@ pub(super) struct Sources {
     agent: String,
     #[serde(default)]
     project_id: String,
+    #[serde(default)]
+    manage: bool,
 }
 
 fn inventory(cfg: &EvaConfig, db: &EvaDb, query: Sources) -> Option<Value> {
@@ -20,7 +22,11 @@ fn inventory(cfg: &EvaConfig, db: &EvaDb, query: Sources) -> Option<Value> {
         return None;
     }
     let cap = CapabilityLevel::from_str_lossy(&agent.capability);
-    let policy = cfg.plugins_for_agent(&agent.id, cap);
+    let mut prefs = agent_spaces::load(db,&agent.id).ok()?;
+    if query.manage {
+        if let Some(p) = prefs.as_mut() { p.options.tools = None; }
+    }
+    let policy = agent_spaces::plugin_policy(cfg,&agent.id,cap,prefs.as_ref());
     let folder = if query.project_id.is_empty() {
         cfg.agent_workspace_path(&agent.id, &db.data_dir()).ok()?
     } else {
@@ -32,7 +38,8 @@ fn inventory(cfg: &EvaConfig, db: &EvaDb, query: Sources) -> Option<Value> {
         projects::check_project_folder(&path, &projects::Home::current(), &db.data_dir()).ok()?;
         path
     };
-    let skills = chat_skills(cfg, &agent.id, cap, &folder, None).into_iter()
+    let allowed = prefs.as_ref().and_then(|p|p.options.tools.as_ref()).map(|scope|scope.skills.as_slice());
+    let skills = market::available_skills(cfg, db, &agent.id, cap, &folder, allowed, prefs.as_ref(), query.manage).into_iter()
         .map(|s| json!({"name":s.name, "description":s.description.chars().take(180).collect::<String>()}))
         .collect::<Vec<_>>();
     let servers = eva_mcp::CustomMcpStore::new(db.data_dir())
@@ -95,6 +102,7 @@ mod tests {
         let query = Sources {
             agent: "eva".into(),
             project_id: String::new(),
+            manage: false,
         };
         let report = inventory(&cfg, &db, query).unwrap();
         assert_eq!(report["servers"], json!([{"id":"docs","name":"Notes"}]));

@@ -202,6 +202,17 @@ fn package_list_and_packages_without_licence_files() {
 }
 
 #[test]
+fn embedded_hermes_notice_is_complete_with_portable_line_endings() {
+    let dir = TempDir::new().unwrap();
+    let text = render(&fixture_metadata(dir.path())).expect("render notices");
+    let source = include_str!("../../eva-context/NOTICE.hermes");
+    let expected = source.lines().collect::<Vec<_>>().join("\n");
+    assert!(expected.contains("Copyright (c) 2025 Nous Research"));
+    assert!(expected.contains("registered client credentials."));
+    assert!(text.ends_with(&format!("{expected}\n")));
+}
+
+#[test]
 fn output_is_deterministic_and_has_no_local_paths() {
     let first_dir = TempDir::new().unwrap();
     let second_dir = TempDir::new().unwrap();

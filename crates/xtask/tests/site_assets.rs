@@ -205,7 +205,7 @@ fn discovery_links_cover_the_install_guide_and_the_advertised_version() {
     let version = env!("CARGO_PKG_VERSION");
     assert!(page.contains(&format!(r#"itemprop="softwareVersion" content="{version}""#)));
     assert!(page.contains(r#"id="inside-eva""#));
-    for name in ["work", "models", "plugins", "watch-factory"] {
+    for name in ["agents-dark", "market-dark", "usage", "work", "models", "plugins", "watch-factory", "local-models", "work-start"] {
         let asset = format!("assets/screens/{name}.png");
         assert!(page.contains(&format!(r#"href="{asset}""#)));
         assert_eq!(

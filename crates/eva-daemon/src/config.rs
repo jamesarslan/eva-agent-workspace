@@ -251,6 +251,8 @@ pub enum PluginSelection {
     /// A subset of catalog accounts for one conversation. A custom MCP
     /// server with the same slug must never match one of these IDs.
     CatalogOnly(Vec<String>),
+    /// Custom MCP server names never collide with account IDs.
+    Scoped { accounts: Vec<String>, servers: Vec<String> },
     None,
 }
 
@@ -260,6 +262,7 @@ impl PluginSelection {
             Self::All => true,
             Self::None => false,
             Self::Accounts(ids) | Self::CatalogOnly(ids) => ids.iter().any(|a| a == id),
+            Self::Scoped { accounts, .. } => accounts.iter().any(|a|a==id),
         }
     }
 
@@ -270,6 +273,7 @@ impl PluginSelection {
                 .iter()
                 .any(|a| a == id || a.strip_prefix("custom:") == Some(id)),
             Self::CatalogOnly(_) | Self::None => false,
+            Self::Scoped { servers, .. } => servers.iter().any(|s|s==id),
         }
     }
 

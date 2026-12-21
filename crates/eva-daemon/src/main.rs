@@ -13,6 +13,11 @@ mod activity;
 mod agent;
 mod agent_cli_chat;
 mod agent_profiles;
+mod agent_screen;
+mod agent_spaces;
+mod agent_usage;
+mod vertex_accounts;
+mod market;
 mod approvals_exec;
 mod artifacts_api;
 mod auth_limit;
@@ -22,6 +27,7 @@ mod config;
 mod connectors;
 mod custom_routines;
 mod db;
+mod directory;
 mod evidence_gate;
 mod factories_api;
 mod freehand_auth_relay;
@@ -462,6 +468,12 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("chat_plugin_scope");
     f.push("native_tool_scope");
     f.push("native_project_tools");
+    f.push("native_work_tools");
+    f.push("native_project_access");
+    f.push("native_agent_routes");
+    f.push("device_readiness");
+    f.push("agent_suggestions");
+    f.push("vertex_accounts");
     f.push("native_task_keywords");
     f.push("machine_add");
     f.push("setup_package");
@@ -634,6 +646,7 @@ async fn api_overview(State(st): State<AppState>, headers: HeaderMap) -> impl In
             "morning_brief_hour_utc": st.cfg.routines.morning_brief_hour_utc,
         },
         "dots": dots,
+        "agent_settings": agent_spaces::overview(&st.db).ok(),
         "approvals": approvals,
         "spaces": spaces,
         "audit": audit,
@@ -857,7 +870,15 @@ async fn api_create_thread(
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
-    let project_id = body.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let preference = match agent_spaces::load(&st.db,&dot_id) {
+        Ok(value) => value,
+        Err(e) => return (StatusCode::CONFLICT,Json(json!({"error":e}))).into_response(),
+    };
+    if preference.as_ref().is_some_and(|p| p.archived) {
+        return (StatusCode::CONFLICT,Json(json!({"error":"Restore this agent first."}))).into_response();
+    }
+    // An explicit empty project means the agent's own workspace.
+    let project_id = body.project_id.as_deref().or_else(|| preference.as_ref().map(|p|p.options.project.as_str())).map(str::trim).filter(|s| !s.is_empty());
     if let Some(pid) = project_id {
         match projects::get_project(&st.db, pid) {
             Ok(Some(_)) => {}
@@ -1110,7 +1131,25 @@ async fn api_chat_dot_stream(
         return (StatusCode::BAD_REQUEST, Json(json!({"error":"Choose a saved model account for this request.", "code":"local_desktop"}))).into_response();
     }
     let cfg = Arc::clone(&st.cfg);
-    let db = st.db.clone();
+    let mut db = st.db.clone();
+    db.reviewed_agent_revision = headers.get("x-eva-agent-revision")
+        .map(|v| v.to_str().ok().and_then(|s| s.parse::<i64>().ok()).unwrap_or(-1));
+    db.project_access = agent_spaces::access::Access::parse(
+        headers.get("x-eva-project-access").and_then(|v| v.to_str().ok()));
+    db.direct_chat = routed.is_some() && desktop.is_none() && query.is_none()
+        && headers.get("x-eva-agent").is_some_and(|s|s=="active")
+        && local::plugin_desktop::same_computer(peer.map(|p|p.0.0),&headers);
+    if let Some(review)=headers.get("x-eva-agent-routing"){
+        if review!="reviewed" || !db.direct_chat || route.is_none() ||
+            chat_engine!=Some(config::ChatEngine::Harness) || latest_message_id.is_none(){
+            return (StatusCode::BAD_REQUEST, Json(json!({"error":"Review these models in Eva Native Chat.","code":"chat_route"}))).into_response();
+        }
+        let profile=route.as_ref().and_then(chat_route::Route::profile);
+        match agent_spaces::routes::prepare(&st,&db,&dot_id,profile,chat_model.as_deref(),harness_chat::wants_workers(&user_text)).await{
+            Ok(plan)=>db.model_routes=Some(Arc::new(plan)),
+            Err(msg)=>return (StatusCode::CONFLICT,Json(json!({"error":msg,"code":"chat_route"}))).into_response(),
+        }
+    }
     let tid = body.thread_id;
     let questions = Arc::clone(&st.questions);
     let turn_opts = agent::TurnRunOptions {
@@ -1515,6 +1554,9 @@ async fn api_update_dot(
         Err(e) => return e.into_response(),
     };
     // The safety level is a ceiling: a capability above it is refused unless it is unchanged.
+    if !matches!(agent_spaces::load(&st.db,&dot.id),Ok(None)) || dot.id.starts_with("agent-") {
+        return (StatusCode::CONFLICT,Json(json!({"error":"Use Agents to update this profile."}))).into_response();
+    }
     let previous = st.db.get_dot(&dot.id).ok().flatten().map(|d| d.capability);
     if previous.as_deref().map(str::trim) != Some(dot.capability.trim()) {
         let work = eva_worklevel::current_level(&st.db.data_dir());
@@ -1986,8 +2028,24 @@ fn daemon_home_lock_excludes_duplicate_recovery_and_releases_on_exit() {
     drop(other);
 }
 
+fn main() {
+    // The screen helper owns a single Chrome child. Keep it single threaded
+    // while passing the two private pipe handles to the browser.
+    if std::env::args_os().skip(1).eq(["screen-host"]) {
+        eva_worklevel::mark_started_by_eva();
+        agent_screen::serve();
+        return;
+    }
+    if std::env::args_os().skip(1).eq(["work-host"]) {
+        eva_worklevel::mark_started_by_eva();
+        watch::remote::host::serve();
+        return;
+    }
+    serve_daemon();
+}
+
 #[tokio::main]
-async fn main() {
+async fn serve_daemon() {
     // Everything the daemon starts (chat commands, workers, lookups) carries this mark, so none of
     // it can raise the safety level through `eva level`. First thing, before any work is started.
     eva_worklevel::mark_started_by_eva();
@@ -2315,6 +2373,17 @@ fn build_router_with_channels(state: AppState, hub: channels::Hub) -> Router {
         .route("/api/memory/compact", post(api_compact_memory))
         .route("/api/memory/import-seeds", post(api_import_seeds))
         .route("/api/dots", put(api_update_dot))
+        .route("/api/agents", get(agent_spaces::list).post(agent_spaces::save))
+        .route("/api/market", get(market::list).post(market::act))
+        .route("/api/agents/screen-setup",post(agent_screen::setup::handle))
+        .route("/api/agents/usage",post(agent_usage::handle))
+        .route("/api/agents/project-files", post(agent_spaces::files::handle))
+        .route("/api/agents/readiness", post(agent_spaces::readiness::handle))
+        .route("/api/agents/{id}/suggestions", post(agent_spaces::suggestions::handle))
+        .route("/api/agents/vertex",post(vertex_accounts::handle))
+        .route("/api/agents/{id}/memory",post(agent_spaces::notes::inspect))
+        .route("/api/agents/{id}/history",post(agent_spaces::recall::search))
+        .route("/api/agents/{id}/screen",post(agent_screen::handle))
         .route("/api/dots/{id}/threads", get(api_list_threads).post(api_create_thread))
         .route("/api/dots/{id}/messages", get(api_list_messages))
         .route("/api/dots/{id}/chat", post(api_chat_dot))
@@ -2541,6 +2610,7 @@ mod tests {
             turn_outcome: None,
             route_engine: None,
             route_profile: None,
+            route_model: None,
             route_plugins: None,
             route_native: None,
             route_plugins_reset: false,
@@ -4724,6 +4794,10 @@ mod tests {
         assert_eq!(rows[0].content, "Explain the example");
         assert_eq!(rows[0].turn_outcome.as_deref(), Some("failed"));
         assert!(!json!(rows).to_string().contains("upstream diagnostic"));
+        assert!(rows[0].notices.iter().any(|n| n.kind == "model_error" && n.text.contains("HTTP 400")));
+        let events=activity::load_turn(&db,rows[0].turn_id.as_deref().unwrap()).unwrap();
+        assert!(events.iter().any(|e|e.kind=="failed" && e.label.contains("HTTP 400")));
+        assert!(!json!(events).to_string().contains("upstream diagnostic"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

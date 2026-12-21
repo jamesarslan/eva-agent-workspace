@@ -287,8 +287,8 @@ export async function request(
   return data;
 }
 
-export async function fetchHealth() {
-  const health = await request("/api/health", { skipAuth: true });
+export async function fetchHealth({ signal } = {}) {
+  const health = await request("/api/health", { skipAuth: true, signal });
   // The same trial can be reopened without the CLI's non-secret URL hint.
   if (trialHost && health?.trial === true) trialPage = true;
   return health;
@@ -491,7 +491,7 @@ function dispatchSseBlock(block, handlers) {
 
 export async function streamChat(
   dotId = "eva",
-  { message, thread_id = "", chat_mode = "", chat_engine = "", chat_model = "", latest_message_id = null, route = null },
+  { message, thread_id = "", chat_mode = "", chat_engine = "", chat_model = "", latest_message_id = null, route = null, agentRevision = null, projectPolicy = "ask", agentRouting = false },
   { onActivity, onStatus, onChunk, onQuestions, onTodo, onDesktopRequest, signal } = {},
 ) {
   const base = "/api/dots/" + encodeURIComponent(dotId);
@@ -503,7 +503,12 @@ export async function streamChat(
     }
     guard["X-Eva-Local-Desktop"] = "review";
   }
-  const headers = buildHeaders({ accept: "text/event-stream", hasBody: true, extra: guard });
+  const headers = buildHeaders({ accept: "text/event-stream", hasBody: true,
+    extra: route && agentRevision != null
+      ? { ...guard, "X-Eva-Agent": "active", "X-Eva-Agent-Revision": String(agentRevision),
+          ...(agentRouting && !onDesktopRequest ? { "X-Eva-Agent-Routing": "reviewed" } : {}),
+          ...(route.project_tools ? { "X-Eva-Project-Access": projectPolicy } : {}) }
+      : guard });
   const reqBody = { message, thread_id, notices: "separate" };
   if (route) reqBody.route = route;
   if (chat_mode && typeof chat_mode === "string") reqBody.chat_mode = chat_mode;
@@ -514,7 +519,7 @@ export async function streamChat(
   try {
     response = await fetch(base + (route ? "/chat/routed/stream" : "/chat/stream"), {
       method: "POST",
-      ...(onDesktopRequest ? { redirect: "error" } : {}),
+      ...(route || onDesktopRequest ? { redirect: "error" } : {}),
       headers,
       body: JSON.stringify(reqBody),
       signal,
@@ -1220,8 +1225,10 @@ export function answerQuestionBatch(batchId, payload = {}) {
 
 // --- Chat engine & FreeHand settings ---
 
-export function fetchHarnessSettings() {
-  return request("/api/settings/harness");
+export function fetchHarnessSettings({ composer = false } = {}) {
+  return request("/api/settings/harness", {
+    headers: composer ? { "X-Eva-View": "composer" } : null,
+  });
 }
 
 export function saveHarnessSettings(body) {
@@ -1378,8 +1385,8 @@ export function saveOmpWorkPreset(expected, preset) {
 
 const connectionPath = "/api/local/model-connections";
 
-export function fetchModelConnections({ signal } = {}) {
-  return request(connectionPath, { signal });
+export function fetchModelConnections({ signal, composer = false } = {}) {
+  return request(connectionPath, { signal, headers: composer ? { "X-Eva-View": "composer" } : null });
 }
 
 // Credentials go only in request bodies to Eva. Never follow a redirect with one.

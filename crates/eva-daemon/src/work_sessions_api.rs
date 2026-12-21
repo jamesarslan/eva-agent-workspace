@@ -171,9 +171,11 @@ fn map_err(err: WorkSessionError) -> Response {
 
 // Only send display metadata to the browser. A Lane also contains its resolved
 // credentials and provider address, neither of which belongs in a Work preset.
-fn eva_model_presets(cfg: &EvaConfig) -> Vec<eva_local::presets::HarnessPreset> {
+fn eva_model_presets(cfg: &EvaConfig, extra: Vec<eva_router::Lane>) -> Vec<eva_local::presets::HarnessPreset> {
     use crate::router::LaneKind;
-    eva_work_lanes(cfg)
+    let mut automatic = eva_work_lanes(cfg).peekable();
+    let has_default = automatic.peek().is_some();
+    automatic.chain(extra)
         .enumerate()
         .filter_map(|(index, lane)| {
             let model = match &lane.kind {
@@ -196,7 +198,7 @@ fn eva_model_presets(cfg: &EvaConfig) -> Vec<eva_local::presets::HarnessPreset> 
                 thinking_level: None,
                 auth_kind: None,
                 ready: true,
-                active: index == 0,
+                active: index == 0 && has_default,
                 detail: format!("Uses {model} for this session. Eva will only use this connection."),
             })
         })
@@ -210,6 +212,10 @@ fn launch_access(manager: &WorkSessionManager) -> Value {
         "omp_primary": true,
         "session_only_launch": true,
         "omp_preset_tools": true,
+        "native_work_tools": true,
+        "device_readiness": true,
+        "work_assignments": true,
+        "omp_assignments": true,
     })
 }
 
@@ -242,7 +248,7 @@ async fn api_presets(
         Ok(mut report) => {
             let providers = crate::local::shareable_providers(&st.manager.db);
             let default = crate::local::provider_default(&st.manager.db, "eva");
-            let mut native = eva_model_presets(&st.cfg);
+            let mut native = eva_model_presets(&st.cfg, crate::vertex_accounts::choices(&st.cfg, &st.manager.db));
             native.retain(|p| !providers.iter().any(|sp| p.name == format!("lane:{}", sp.id)));
             // Prefer OMP (or other installed coding harnesses) over Eva Native for Work sessions;
             // only fall back to Eva Native when OMP is not installed on this computer.
@@ -250,6 +256,7 @@ async fn api_presets(
                 && (!native.is_empty() || default.is_some())
                 && st.cfg.effective_chat_engine() == ChatEngine::Harness;
             let connections = st.manager.accounts.describe().await.ok();
+            let mut native_default_tools = false;
             if let Some(auto) = report.presets.iter_mut().find(|p| p.id == "eva:local") {
                 auto.label = "Follow Eva’s model order".into();
                 auto.ready = !connections.as_ref().is_some_and(|c| c["native_work_configured"] == false);
@@ -265,7 +272,10 @@ async fn api_presets(
                 agent.id = format!("eva:{NATIVE_CHAT_DEFAULT}");
                 agent.label = "Agent default from Chat".into();
                 agent.active = false;
-                agent.ready = native_chat_default_lanes(&st.cfg, &st.manager.db).is_ok();
+                let choices = native_chat_default_lanes(&st.cfg, &st.manager.db);
+                native_default_tools = choices.as_ref().is_ok_and(|lanes|
+                    lanes.iter().any(crate::work_sessions::native_tool_lane));
+                agent.ready = choices.is_ok();
                 agent.detail = "Uses Eva Native’s configured models without a shared API account.".into();
                 report.presets.push(agent);
             }
@@ -301,6 +311,7 @@ async fn api_presets(
                 if let Some(Value::Object(connections)) = connections {
                     obj.extend(connections);
                 }
+                obj.insert("native_default_tools".into(), json!(native_default_tools));
                 if prefer_eva {
                     obj.insert("preferred_harness".to_string(), json!("eva"));
                 }
@@ -467,6 +478,7 @@ async fn save_omp_plugins(
 /// `POST /api/local/work-sessions`
 async fn api_create_work_session(
     State(st): State<WorkSessionsApiState>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: HeaderMap,
     Json(body): Json<CreateWorkSessionRequest>,
 ) -> Response {
@@ -474,6 +486,16 @@ async fn api_create_work_session(
         Ok(a) => a,
         Err(r) => return r,
     };
+    if let Some(assignment) = &body.assignment {
+        if !crate::agent_spaces::same_desktop(peer,&headers) || !crate::memory::memory_owner(&st.cfg,&actor){
+            return (StatusCode::FORBIDDEN,Json(json!({"error":"Review this plan on the computer running Eva."}))).into_response();
+        }
+        match assignment.previous(&st.manager){
+            Ok(Some(session)) => return Json(json!({"session":session,"already_started":true})).into_response(),
+            Err(e) => return map_err(e),
+            _=>{}
+        }
+    }
     match st.manager.create_session(&actor, body).await {
         Ok(session) => {
             let (events, has_more_before) = st
@@ -1079,7 +1101,7 @@ mod tests {
             order: vec!["free".into()],
             ..Default::default()
         }));
-        let entries = eva_model_presets(&cfg);
+        let entries = eva_model_presets(&cfg, Vec::new());
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].name, "lane:free");
         assert_eq!(entries[0].model.as_deref(), Some("openrouter/free"));
@@ -1358,7 +1380,7 @@ mod tests {
             }
         }).await.unwrap();
         assert_eq!(access.as_object().unwrap().len(), 1);
-        for key in ["trust_modes", "omp_session_trust", "omp_primary", "session_only_launch", "omp_preset_tools"] {
+        for key in ["trust_modes", "omp_session_trust", "omp_primary", "session_only_launch", "omp_preset_tools", "native_work_tools", "device_readiness"] {
             assert!(!presets_body[key].is_null());
             assert_eq!(access["launch_access"][key], presets_body[key], "{key}");
         }

@@ -1,4 +1,5 @@
 // Chat start page: attention strip, top approvals, streaming conversation, folded activity steps, and earlier chats panel.
+import { reviewSuggestions } from "./agent-suggestions.js";
 
 import {
   announce,
@@ -1791,7 +1792,7 @@ export function noticeIconName(kind) {
   }
 }
 
-function buildMessageNotices(notices, { hasPendingApprovals = false, onOpenApprovals = null } = {}) {
+function buildMessageNotices(notices, { hasPendingApprovals = false, onOpenApprovals = null, onSuggestions = null } = {}) {
   if (!Array.isArray(notices) || !notices.length) return null;
   const list = el("ul", {
     class: "chat-msg-notices",
@@ -1808,6 +1809,9 @@ function buildMessageNotices(notices, { hasPendingApprovals = false, onOpenAppro
       "span",
       { class: "chat-msg-notice-text" },
       text,
+      kind === "agent_suggestions" && onSuggestions ? el("button", {
+        class:"btn link sm chat-notice-link", type:"button", text:"Review suggestions", on:{click:onSuggestions},
+      }) : null,
       showOpenApprovals
         ? el("button", {
             class: "btn link sm chat-notice-link",
@@ -2801,7 +2805,9 @@ function replyLabelFor(agentName, report) {
     if (question?.sender !== "user" || (answer?.turn_id && answer.turn_id !== question.turn_id)) return agentName;
     const engine = question.route_engine;
     if (!Object.hasOwn(ENGINE_FALLBACK_LABELS, engine)) return agentName;
-    const account = names.get(engine + "/" + question.route_profile);
+    const fallback = answer?.backup || answer?.notices?.some(n=>n.kind==="agent_backup");
+    const account = fallback ? "Backup · " + (answer.model_used || "Switching…")
+      : names.get(engine + "/" + question.route_profile);
     return [agentName, ENGINE_FALLBACK_LABELS[engine], account].filter(Boolean).join(" · ");
   };
 }
@@ -2812,6 +2818,7 @@ function buildMessageItem(
   {
     hasPendingApprovals = false,
     onOpenApprovals = null,
+    onSuggestions = null,
     streaming = false,
     onContinue = null,
     approvalProps = null,
@@ -2889,7 +2896,7 @@ function buildMessageItem(
     bubble,
     whatEvaDid,
     statusBar,
-    !isUser ? buildMessageNotices(msg.notices, { hasPendingApprovals, onOpenApprovals }) : null,
+    !isUser ? buildMessageNotices(msg.notices, { hasPendingApprovals, onOpenApprovals, onSuggestions }) : null,
   );
 }
 
@@ -3207,6 +3214,7 @@ function nativeChoices(chatAccounts, lanesData) {
         provider: c.provider || "",
         provider_label: c.provider_label || "",
         kind: c.category,
+        isDefault: c.is_chat_default,
         category: c.category || "",
         category_label: c.category_label || "",
         thinking_levels: Array.isArray(c.thinking_levels) ? c.thinking_levels : [],
@@ -3283,6 +3291,7 @@ function splitOmpModelSelector(raw, models = []) {
 function buildFirstRunWelcome({
   lanesData,
   lanesUnavailable,
+  loadingSetup,
   recommendation,
   machinesData,
   packsData,
@@ -3393,6 +3402,9 @@ function buildFirstRunWelcome({
   }
 
   const stepList = el("ul", { class: "chat-welcome-steps" });
+  if (loadingSetup) {
+    stepList.append(el("li", { class: "chat-welcome-step-detail", text: "Checking this computer for setup options…" }));
+  }
   for (const step of steps) {
     stepList.append(
       el(
@@ -3428,7 +3440,7 @@ function buildFirstRunWelcome({
   if (readyLabel) {
     const setupDetails = el(
       "details",
-      { class: "chat-setup-more" },
+      { class: "chat-setup-more", attrs: { "aria-busy": String(loadingSetup) } },
       el("summary", { text: "Setup & accounts" }),
       steps.length ? stepList : null,
       el(
@@ -3516,7 +3528,7 @@ function buildFirstRunWelcome({
     el("div", { class: "chat-start-more" },
       el("a", { class: "btn primary", href: "#/models", text: "Connect a model" }),
       el("a", { class: "btn quiet", href: "#/first-steps", text: "Guided setup" })),
-    steps.length ? el("details", { class: "chat-setup-more" },
+    steps.length ? el("details", { class: "chat-setup-more", attrs: { "aria-busy": String(loadingSetup) } },
       el("summary", { text: "Local models and other setup options" }), stepList) : null,
   );
 
@@ -3563,6 +3575,7 @@ export function renderChat(
     lanesData = null,
     lanesUnavailable = false,
     showFirstRunWelcome = false,
+    loadingSetup = false,
     trialPractice = null,
     recommendation = null,
     machinesData = null,
@@ -3640,6 +3653,9 @@ export function renderChat(
     chatPluginLimit = null,
     chatNativeTools = false,
     chatProjectTools = false,
+    chatProjectPolicy = "ask",
+    chatRoutes = null,
+    toggleAgentRoutes = null,
     chatProjectAccess = false,
     chatKeywords = false,
     chatPluginOptIn = false,
@@ -3857,8 +3873,12 @@ export function renderChat(
   const directAccounts = directChatAccounts(chatAccounts, activeEngine);
   const directAccount = directAccounts.find((row) => row.id === chatProfile);
   const native = selectedAgent.kind === "native" && !chatConnection && !chatProfile;
-  const missing = native && chatAccounts?.native_default_configured === false;
-  const configured = native && chatAccounts?.native_default_configured === true;
+  const nativeLanes = nativeChoices(chatAccounts, lanesData);
+  const parsedNat = splitNativeChatModel(chatNativeModel);
+  const chosenNative = native && parsedNat.laneId && nativeLanes.find(l => l.id === parsedNat.laneId);
+  const noDefault = chatAccounts?.native_default_configured === false;
+  const missing = native && !chosenNative && noDefault;
+  const configured = native && (!!chosenNative || chatAccounts?.native_default_configured === true);
   const profiles = signIns(chatAccounts);
   const checked = profiles.filter(p => chatSignIn(p) && canUseChatEngine(harnessSettings, p.agent));
   const choices = [...checked, ...directAccounts.filter(row => row.ready === true)];
@@ -3887,7 +3907,7 @@ export function renderChat(
         thread.setAttribute("role", "region");
         thread.setAttribute("aria-label", "Try Eva offline");
         thread.append(practice);
-      } else if (showFirstRunWelcome && api?.ready) {
+      } else if (showFirstRunWelcome && (api?.ready || chosenNative)) {
         const name = projects?.find(p => p.id === activeProjectId)?.name;
         thread.append(el("section", { class: "chat-welcome chat-empty", id: "chat-welcome" },
           el("h2", { class: "chat-empty-title", text: activeProjectId ? "What should we work on?" : "What can I help with?" }),
@@ -3946,6 +3966,7 @@ export function renderChat(
           buildFirstRunWelcome({
             lanesData,
             lanesUnavailable,
+            loadingSetup,
             recommendation,
             machinesData,
             packsData,
@@ -3976,6 +3997,7 @@ export function renderChat(
         buildMessageItem(msg, replyLabel(msgList[i - 1], msg), {
           hasPendingApprovals,
           onOpenApprovals,
+          onSuggestions: () => reviewSuggestions(activeDot, {message:msg.id}),
           streaming: Boolean(streaming),
           onContinue: msg.turn_id && msg.stopped ? null : onContinue,
           approvalProps,
@@ -4178,10 +4200,8 @@ export function renderChat(
     : [];
   const ompDefaultPreset = ompPresets.find((p) => p.name.toLowerCase() === "default") || null;
   const chatSummary = chatAccounts?.active_summary?.chat || null;
-  const nativeLanes = nativeChoices(chatAccounts, lanesData);
-  const parsedNat = splitNativeChatModel(chatNativeModel);
-  const readyNativeLane = nativeLanes[0] || null;
-  const activeLane = (parsedNat.laneId && nativeLanes.find(l => l.id === parsedNat.laneId)) || readyNativeLane;
+  const readyNativeLane = noDefault ? null : nativeLanes.find(l=>l.isDefault) || nativeLanes[0] || null;
+  const activeLane = parsedNat.laneId ? chosenNative : readyNativeLane;
   const ompDefaultModelId = String(
     ompDefaultPreset?.model || chatAccounts?.omp_default_model || (chatSummary?.engine === "omp" ? chatSummary.model : "") || "",
   ).trim();
@@ -4484,7 +4504,7 @@ export function renderChat(
         options: [
           { value: "chat", label: "Chat", subtitle: chatProjectAccess ? "Read files and answer questions" : "Questions and answers" },
           { value: "plan", label: "Plan", subtitle: "Review before making changes" },
-          { value: "build", label: "Build", subtitle: chatProjectAccess ? "Edit the project with your approval" : "Edits and tools" },
+          { value: "build", label: "Build", subtitle: chatProjectAccess ? "Edit files and run project checks" : "Edits and tools" },
           { value: "freeform", label: "Autonomous", subtitle: chatProjectAccess ? "Work through the task. Approval rules still apply." : "Work through a task independently" },
         ],
         onChange: (nextMode) => onChangeChatMode(nextMode),
@@ -4512,7 +4532,7 @@ export function renderChat(
     class: "btn sm quiet chat-plugins-pill" + (chatPluginLimit ? " limited" : ""),
     type: "button", disabled: Boolean(streaming || creatingThread),
     text: toolCount ? toolLabel + " · " + toolCount : chatPluginLimit || chatPluginOptIn ? toolLabel + " off" : toolLabel,
-    attrs: { title: review, "aria-label": review, "aria-haspopup": "dialog" },
+    attrs: { title: review, "aria-label": review, "aria-haspopup": "dialog", "aria-busy": String(Boolean(loading)) },
     on: { click: onChoosePlugins },
   }) : el("a", {
     class: "btn sm quiet chat-plugins-pill",
@@ -4522,18 +4542,25 @@ export function renderChat(
     on: { click: () => onReviewPlugins?.(activeDot.id, activeEngine) },
   });
 
+  const referenceHint = el("span", { id:"chat-reference-hint", class:"hint", hidden:true,
+    attrs:{role:"status"}, text:"Link only · Eva Native can read web sources. Add a task to use other tools." });
   function syncLocalCommand() {
     if (streaming) return;
     const template = templateQuery(input.value) !== null;
     const desktop = isDesktopCommand(input.value);
-    openWorkLink.hidden = desktop;
-    const local = template || desktop || isSettingsCommand(input.value);
+    const team = /^\/team(?:\s|$)/i.test(input.value.trim());
+    const remote = /^\/remote(?:\s|$)/i.test(input.value.trim());
+    openWorkLink.hidden = desktop || team || remote;
+    const candidate = input.value.trim();
+    referenceHint.hidden = !(chatNativeTools && !chatConnection && /^https?:\/\/\S+$/i.test(candidate)
+      && URL.canParse(candidate));
+    const local = template || desktop || team || remote || isSettingsCommand(input.value);
     const navigation = ["/today", "/watch-factory"].includes(input.value.trim()) && !chatConnection;
     actionBtn.disabled = Boolean(creatingThread || movingProject || (!local && !navigation && (chatProfileIssue || offerAgent || missing))) ||
       (retryReview ? Boolean(retryReview.blocked || retryReview.checking || chatConnection || local)
         : !local && Boolean(chatConnection && (picker.blocked || !projectSelect.value)));
     actionBtn.textContent = retryReview ? (retryReview.checking ? "Checking…" : "Send again")
-      : template ? "Templates" : desktop ? "Computer Use" : local ? "Settings guide" : chatConnection ? "Review in Work" : chatNeedsReview ? "Review switch" : "Send";
+      : template ? "Templates" : remote ? "Remote sessions" : team ? "Plan Work" : desktop ? "Computer Use" : local ? "Settings guide" : chatConnection ? "Review in Work" : chatNeedsReview ? "Review switch" : "Send";
     if (retryReview) {
       actionBtn.setAttribute("aria-describedby", "chat-retry-note");
       return;
@@ -4695,12 +4722,12 @@ export function renderChat(
       thinkingPillControl.className += " chat-composer-select chat-effort-pill";
     }
   } else if (activeEngine === "harness" && !chatProfile && !chatConnection && onChangeChatNativeModel) {
-    const canPickNativeModel = nativeLanes.length > 1 || Boolean(parsedNat.laneId);
+    const canPickNativeModel = nativeLanes.length > 1 || Boolean(parsedNat.laneId) || (nativeLanes.length > 0 && noDefault);
     const nativeLevels = Array.isArray(activeLane?.thinking_levels) ? activeLane.thinking_levels : [];
-    if (activeLane && (canPickNativeModel || nativeLevels.length > 0)) {
-      const first = nativeLanes[0];
+    if (canPickNativeModel || nativeLevels.length > 0) {
+      const first = readyNativeLane;
       const natOpts = [
-        {
+        !first ? { value:"", label:"Choose a model", shortLabel:"Choose model", disabled:true } : {
           value: "",
           label: "Default · " + (first.label || shortModelDisplay(first.model) || first.id),
           shortLabel: compactPillModelLabel(first.model || first.label || first.id),
@@ -4710,6 +4737,9 @@ export function renderChat(
           badgeKind: "accent",
         },
       ];
+      if (parsedNat.laneId && !chosenNative) {
+        natOpts.push({ value:parsedNat.laneId, label:"Model unavailable", shortLabel:"Unavailable", disabled:true });
+      }
       const seenLane = new Set([""]);
       for (const l of nativeLanes) {
         if (!l.id || seenLane.has(l.id)) continue;
@@ -4735,10 +4765,10 @@ export function renderChat(
         searchThreshold: 6,
         wideMenu: true,
         disabled: Boolean(streaming || creatingThread),
-        value: parsedNat.laneId && seenLane.has(parsedNat.laneId) ? parsedNat.laneId : "",
+        value: parsedNat.laneId || "",
         options: natOpts,
         onChange: (nextLaneId) => {
-          const picked = (nextLaneId && nativeLanes.find((l) => l.id === nextLaneId)) || nativeLanes[0];
+          const picked = nextLaneId ? nativeLanes.find((l) => l.id === nextLaneId) : readyNativeLane;
           const keepThink = parsedNat.thinking && Array.isArray(picked?.thinking_levels) && picked.thinking_levels.includes(parsedNat.thinking)
             ? parsedNat.thinking
             : "";
@@ -4820,15 +4850,28 @@ export function renderChat(
     return button;
   }
   const accessLabel = !chatProjectAccess ? "" : chatProjectTools
-    ? "Edits and commands need approval"
+    ? chatProjectPolicy === "full" ? "Full access · Tools run without approval"
+      : chatProjectPolicy === "smart" ? "Smart · Routine edits and checks run automatically"
+      : "Edits and commands need approval"
     : selectedProject ? (allProjects.some(p => p.id === selectedProject && p.sandbox_enabled)
       ? "Read-only here · Open in Work for sandboxed edits"
       : ["build", "freeform"].includes(chatMode) ? "Project edits unavailable" : "Read-only · Build or Autonomous for edits")
       : ["build", "freeform"].includes(chatMode) ? "Choose a project to edit files" : "";
-  const nativeBar = nativeOptions || accessLabel ? el("div", { class: "chat-native-bar" },
-    accessLabel ? el("span", { class: "chat-project-access", text: accessLabel, attrs: { role: "status" } }) : null,
+  const routeNames = chatRoutes ? [
+    chatRoutes.backups.length ? "Backup order · " + chatRoutes.backups.join(" → ") : "",
+    chatRoutes.worker && "Workers · " + chatRoutes.worker,
+  ].filter(Boolean).join("  /  ") : "";
+  const nativeBar = nativeOptions || accessLabel || chatRoutes ? el("div", { class: "chat-native-bar" },
+    routeNames ? el("div",{class:"chat-alt-models"},
+      el("span",{text: chatRoutes.paused ? "Alternate models paused for this agent in this tab" : routeNames,
+        attrs: {title: routeNames}}),
+      el("button",{type:"button",class:"btn sm quiet",disabled:streaming||creatingThread||!!retryReview,
+        attrs:{"aria-label":chatRoutes.paused?"Resume alternate models":"Pause alternate models for this agent in this tab"},
+        text:chatRoutes.paused?"Resume":"Pause",on:{click:toggleAgentRoutes}})
+    ) : null,
+    accessLabel ? el("span", { class: "chat-project-access" + (chatProjectTools && chatProjectPolicy === "full" ? " is-full-access" : ""), text: accessLabel, attrs: { role: "status" } }) : null,
     showWorkers ? promptShortcut("orchestrate", "Workers",
-      "Add orchestrate to request up to four read-only workers on this model. Uses additional model calls. You can also type swarm.") : null,
+      "Add orchestrate to request read-only workers. Uses additional model calls. You can also type swarm.") : null,
     nativeOptions ? promptShortcut("ultrathink", "Think deeply",
       "Add ultrathink to check assumptions and edge cases. Keeps any explicit thinking level.") : null,
   ) : null;
@@ -4889,6 +4932,7 @@ export function renderChat(
     desktopChatPanel(input, templateScope, {
       agent: activeEngine, project: selectedProject, unavailable: !!(retryReview || creatingThread || movingProject || streaming),
     }),
+    referenceHint,
     retryReview || creatingThread || movingProject || streaming ? input : withTemplates(input, "Chat", templateScope),
     el("div", { id: "chat-secret-paste-bar", class: "secret-paste-bar", hidden: true }),
     nativeBar,

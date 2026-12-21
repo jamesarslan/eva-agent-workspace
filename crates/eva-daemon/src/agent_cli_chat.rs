@@ -1882,6 +1882,9 @@ pub fn run_agent_cli_turn(
         request,
     );
 
+    let prompt = if db.agent.is_some() && !dot.instructions.trim().is_empty(){
+        format!("Agent instructions\n{}\n\n{prompt}",dot.instructions)
+    }else{prompt};
     let prompt = match db.memory_for_chat(cfg, actor, thread_id, user_text) {
         Some(block) => format!("{block}\n\n{prompt}"),
         None => prompt,
@@ -1895,11 +1898,11 @@ pub fn run_agent_cli_turn(
         profile: ctx.selected.as_deref().map(|account| account.id()),
         timeout: Duration::from_secs(cfg.chat.approval_wait_secs.clamp(1, DEFAULT_CLI_TURN_TIMEOUT.as_secs())),
         project: project.as_ref(), read_only, accounts: Vec::new(),
-    }.select(cfg.plugins_for_agent(dot_id, cap), &mode)?;
+    }.select(crate::agent_spaces::plugin_policy(cfg,dot_id,cap,db.agent.as_ref()), &mode)?;
     let sharing = (matches!(engine, CliAgentKind::Omp | CliAgentKind::Pi) && ctx.selected.is_none() && mode != "plan"
         && !project.as_ref().is_some_and(|p| p.sandbox_enabled)).then(|| {
         omp_plugins::Access {
-            policy: cfg.plugins_for_agent(dot_id, cap).within(db.chat_plugins()),
+            policy: crate::agent_spaces::plugin_policy(cfg,dot_id,cap,db.agent.as_ref()).within(db.chat_plugins()),
             read_only,
         }
     });

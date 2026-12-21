@@ -1044,7 +1044,7 @@ fn trust_modes_json(level: &str) -> Value {
         ("ask", "Ask for changes", "Runs tests and reads on its own. Asks before edits and other commands.", false),
         (
             "experienced_engineer",
-            "Experienced engineer",
+            "Smart",
             "Works on its own inside the project. Asks before pushing, deleting, installing, network writes, secrets, or anything outside the project.",
             false,
         ),
@@ -1459,7 +1459,7 @@ fn create_session(
                 "eva level turbo --confirm turbo",
             ),
             "ask" => ("Ask for changes", "Balanced", "balanced", "eva level balanced"),
-            _ => ("Experienced engineer", "Balanced", "balanced", "eva level balanced"),
+            _ => ("Smart", "Balanced", "balanced", "eva level balanced"),
         };
         write_json(
             stream,

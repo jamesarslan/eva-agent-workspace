@@ -59,6 +59,57 @@ fn preview_with_driver(
     handle
 }
 
+#[test]
+fn startup_retries_one_missing_import_then_waits_for_a_manual_retry() {
+    let Some(browser) = find_headless_browser() else {
+        eprintln!("Skipping startup check. No headless browser installed.");
+        return;
+    };
+    let (mut session, deadline) = CdpSession::launch_for_test(browser).unwrap();
+    let preview = spawn_preview_ready(PreviewScenario::Default);
+    let url = format!("http://{}/#/settings", preview.addr());
+    // Drop a dependency, not the top-level script. With a module graph,
+    // a single missing child prevents the usual retry button from loading.
+    session.send_command("Network.enable", serde_json::json!({}), deadline, "network").unwrap();
+    session.send_command(
+        "Page.addScriptToEvaluateOnNewDocument",
+        serde_json::json!({"source": "if (location.protocol==='http:') sessionStorage.launches=1+Number(sessionStorage.launches||0);"}),
+        deadline, "count initial navigations",
+    ).unwrap();
+    session.send_command(
+        "Network.setBlockedURLs", serde_json::json!({"urls": ["*/ui/work-brief.js"]}),
+        deadline, "simulate a missing work module",
+    ).unwrap();
+    session.open_and_wait(
+        &url, 390, 844, true,
+        "document.getElementById('eva-launch-retry')?.hidden === false",
+        "recoverable startup error", DEFAULT_STATE_WAIT_TIMEOUT,
+    ).unwrap();
+    let counts = session.eval_promise(
+        "new Promise(resolve => setTimeout(() => resolve([sessionStorage.launches,location.hash,performance.getEntriesByType('resource').filter(r=>r.name.includes('/api/')).length]), 700))",
+        deadline, "stopped after one retry",
+    ).unwrap();
+    assert_eq!(counts, serde_json::json!(["2", "#/settings", 0]));
+    session.send_command(
+        "Network.setBlockedURLs", serde_json::json!({"urls": []}),
+        deadline, "restore modules",
+    ).unwrap();
+    session.eval_promise(
+        "setTimeout(() => document.getElementById('eva-launch-retry').click(), 0); true",
+        deadline, "manual retry",
+    ).unwrap();
+    session.wait_for_expression(
+        "!!document.querySelector('#settings-guide-open')",
+        "original route restored", 390, 844, true, deadline, DEFAULT_STATE_WAIT_TIMEOUT,
+    ).unwrap();
+    let ready = session.eval_promise(
+        "[sessionStorage.launches,location.hash,sessionStorage.getItem('eva.launch.retry')]",
+        deadline, "marker cleared and destination unchanged",
+    ).unwrap();
+    assert_eq!(ready, serde_json::json!(["3", "#/settings", null]));
+    preview.stop();
+}
+
 fn http_request(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (String, String, String) {
     let mut stream = TcpStream::connect(addr).expect("connect to loopback preview");
     let payload = body.unwrap_or("");
@@ -3119,6 +3170,21 @@ fn first_run_welcome_no_model_and_signin_in_headless_browser() {
 
     let driver_a = r##"
 const checks = [];
+// Hold the optional recommendation until someone has opened the panel
+// and started typing. A welcome card can be interactive before its data arrives.
+const actualFetch = window.fetch;
+let release;
+const resume = new Promise(resolve => { release = resolve; });
+let waiting = false;
+window.fetch = async (...args) => {
+  const response = await actualFetch(...args);
+  if (new URL(response.url).pathname === "/api/local/recommendation" &&
+      !location.hash.includes("first-steps")) {
+    waiting = true;
+    await resume;
+  }
+  return response;
+};
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 async function waitFor(fn, label, ms = 25000) {
   const end = Date.now() + ms;
@@ -3140,6 +3206,25 @@ async function waitFor(fn, label, ms = 25000) {
     firstStepOrWelcome.click();
   }
   await waitFor(() => document.getElementById("chat-welcome"), "welcome card");
+  await waitFor(() => waiting, "delayed recommendation");
+  const options = document.querySelector("#chat-welcome .chat-setup-more");
+  if (options?.getAttribute("aria-busy") !== "true") checks.push("setup check not marked pending");
+  const editor = document.getElementById("chat-input");
+  if (!editor || editor.disabled) checks.push("cannot write during setup checks");
+  if (options) options.open = true;
+  if (editor) {
+    editor.focus();
+    editor.value = "Draft before the computer check";
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  release();
+  await waitFor(() => {
+    const setup = document.querySelector("#chat-welcome .chat-setup-more");
+    return setup && setup.getAttribute("aria-busy") === "false";
+  }, "local setup checks finished");
+  if (!document.querySelector("#chat-welcome .chat-setup-more[open]")) checks.push("setup options folded during loading");
+  if (document.getElementById("chat-input")?.value !== "Draft before the computer check")
+    checks.push("background check replaced draft");
   const welcome = document.getElementById("chat-welcome");
   if (!welcome) {
     checks.push("missing #chat-welcome");
@@ -3336,6 +3421,8 @@ async function waitFor(fn, label, ms = 25000) {
 
 (async () => {
   await waitFor(() => document.getElementById("chat-welcome"), "ready-lane welcome card");
+  await waitFor(() => document.querySelector('#chat-welcome .chat-setup-more[aria-busy="false"]'),
+    "ready-lane setup suggestions");
   const welcome = document.getElementById("chat-welcome");
   if (!welcome) {
     checks.push("missing #chat-welcome");
@@ -5359,7 +5446,7 @@ fn routines_and_chat_declined_e2e_in_headless_browser() {
     );
 
     const lede = document.querySelector(".lede")?.textContent || "";
-    if (!lede.includes("A routine only reads; it never changes anything or runs commands.")) {
+    if (!lede.includes("Routines can only read. They can’t make changes or run commands.")) {
       issues.push("unexpected Routines lede: " + lede);
     }
 
@@ -6790,6 +6877,10 @@ fn preview_endpoints_for_view(view: &str) -> Option<&'static [&'static str]> {
         "models" => Some(&["/api/local/models", "/api/local/recommendation"]),
         "packs" => Some(&["/api/local/packs"]),
         "machines" => Some(&["/api/local/machines"]),
+        "agents" => Some(&["/api/agents"]),
+        "connections" => Some(&["/api/local/plugins", "/api/local/model-connections", "/api/local/mcp-servers"]),
+        "market" => Some(&["/api/market"]),
+        "library" => Some(&["/api/agents","/api/local/projects"]),
         "plugins" => Some(&["/api/local/plugins", "/api/local/kits", "/api/local/mcp-servers"]),
         "terminal" => Some(&["/api/local/terminal/presets", "/api/local/terminal/sessions"]),
         "settings" => Some(&["/api/workbench/route", "/api/local/lanes", "/api/models/order", "/api/settings/harness"]),
@@ -6825,6 +6916,8 @@ fn preview_json_is_non_empty(path: &str, v: &Value) -> bool {
         "/api/local/recommendation" => v.as_object().is_some_and(|o| !o.is_empty()),
         "/api/local/packs" => v["packs"].as_array().is_some_and(|a| !a.is_empty()),
         "/api/local/machines" => v["machines"].as_array().is_some_and(|a| !a.is_empty()),
+        "/api/agents" => v["dots"].as_array().is_some_and(|a| !a.is_empty()),
+        "/api/market" => ["kits", "skills"].iter().all(|k| v[k].as_array().is_some_and(|a| !a.is_empty())),
         "/api/local/plugins" => v["plugins"].as_array().is_some_and(|a| !a.is_empty()),
         "/api/local/kits" => v["kits"].as_array().is_some_and(|a| !a.is_empty()),
         "/api/local/sessions" => v["sessions"].as_array().is_some_and(|a| !a.is_empty()),
@@ -7637,8 +7730,8 @@ fn three_levels_chat_work_build_in_headless_browser() {
         document.querySelector("#rail-system summary")?.getBoundingClientRect().height > 0) {
       issues.push("Essentials should expose Models and Plugins directly");
     }
-    if (chatRoutes.join(",") !== "today,chat,work,models,plugins,machines,first-steps,factories,watch-factory,templates,settings") {
-      issues.push("NothingSetUp sidebar routes expected today,chat,work,models,plugins,machines,first-steps,factories,watch-factory,templates,settings, got " + chatRoutes.join(","));
+    if (chatRoutes.join(",") !== "today,chat,work,agents,connections,market,library,models,plugins,machines,first-steps,factories,watch-factory,templates,settings") {
+      issues.push("NothingSetUp sidebar routes expected today,chat,work,agents,connections,market,library,models,plugins,machines,first-steps,factories,watch-factory,templates,settings, got " + chatRoutes.join(","));
     }
     const headingsAtChat = visibleHeadings();
     if (headingsAtChat.join(",") !== "Tools & System") {
@@ -7688,7 +7781,7 @@ fn three_levels_chat_work_build_in_headless_browser() {
     const routes = Array.from(document.querySelectorAll("#rail-nav a[data-route]"))
       .filter((el) => !el.hidden)
       .map((el) => el.dataset.route);
-    const expected = "today,chat,work,models,plugins,machines,runs,sessions,routines,factories,watch-factory,templates,packs,computer,terminal,settings";
+    const expected = "today,chat,work,agents,connections,market,library,models,plugins,machines,runs,sessions,routines,factories,watch-factory,templates,packs,computer,terminal,settings";
     if (routes.join(",") !== expected) {
       issues.push("AllDone sidebar routes expected " + expected + ", got " + routes.join(","));
     }
@@ -8392,7 +8485,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Chat Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const chatItems = visibleMapItems().join(",");
-    if (chatItems !== "general,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,updates") {
+    if (chatItems !== "general,agents,usage,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,updates") {
       issues.push("Chat Settings Map items mismatch: " + chatItems);
     }
 
@@ -8463,7 +8556,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Work Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const workItems = visibleMapItems().join(",");
-    if (workItems !== "general,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route") {
+    if (workItems !== "general,agents,usage,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route") {
       issues.push("Work Settings Map items mismatch: " + workItems);
     }
 
@@ -8511,7 +8604,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
     const buildItems = visibleMapItems().join(",");
     if (
       buildItems !==
-      "general,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route"
+      "general,agents,usage,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route"
     ) {
       issues.push("Build Settings Map items mismatch: " + buildItems);
     }
@@ -9107,7 +9200,7 @@ fn ux_upgrade_mode_switcher_command_palette_and_maintenance_in_headless_browser(
 
     // 1. Primary workspace and setup controls are always available on desktop and tablet
     if (window.innerWidth >= 720) {
-      for (const spaceId of ["nav-chat", "nav-work", "nav-models", "nav-plugins", "nav-machines"]) {
+      for (const spaceId of ["nav-chat", "nav-work", "nav-agents", "nav-connections", "nav-models", "nav-plugins", "nav-market", "nav-library", "nav-machines"]) {
         const node = document.getElementById(spaceId);
         if (!node || node.hidden) {
           issues.push("primary space nav item missing or hidden: " + spaceId);
@@ -13234,6 +13327,8 @@ fn csp_and_anti_slop_craft_rules() {
         "css/factories.css",
         "css/projects.css",
         "css/today.css",
+        "css/studio.css",
+        "css/agents.css",
     ] {
         let css = std::str::from_utf8(eva_web::asset(css_path).expect(css_path).bytes)
             .expect("utf-8 css");

@@ -270,6 +270,7 @@ pub fn run_dot_turn_streaming(
         on_delta,
         cancel,
         TurnRunOptions::default(),
+        None,
     )
 }
 
@@ -288,10 +289,18 @@ pub fn run_dot_turn_with_options(
     on_delta: crate::harness_chat::DeltaSink<'_>,
     cancel: &AtomicBool,
     opts: TurnRunOptions,
+    recorder: Option<&crate::activity::TurnRecorder>,
 ) -> Result<(ChatMessage, bool), String> {
-    let Some(dot) = db.get_dot(dot_id)? else {
+    let Some(mut dot) = db.get_dot(dot_id)? else {
         return Err(format!("Dot `{dot_id}` not found"));
     };
+    if let Some(prefs)=&db.agent{
+        if prefs.archived || !dot.enabled {return Err("Restore this agent first.".into());}
+        dot.instructions=prefs.prompt(&dot.instructions);
+        if db.direct_chat && crate::memory::memory_owner(cfg,actor) {
+            dot.instructions.push_str(&crate::agent_spaces::notes::for_chat(db,dot_id)?);
+        }
+    }
     let engine = opts.chat_engine.unwrap_or_else(|| cfg.chat_engine_for(dot_id));
     if let Some(route) = opts.route.as_ref().filter(|r| r.messenger()) {
         return crate::channels::text_turn(
@@ -312,6 +321,7 @@ pub fn run_dot_turn_with_options(
             on_delta,
             cancel,
             crate::harness_chat::HarnessTurnExtras {
+                recorder,
                 chat_mode: opts.chat_mode,
                 chat_model: opts.chat_model,
                 editing_project: opts.route.as_ref().and_then(crate::chat_route::Route::editing_project).map(str::to_owned),

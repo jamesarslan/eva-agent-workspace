@@ -38,7 +38,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Choice {
-    account_id: String,
+    pub(super) account_id: String,
     tools: Vec<String>,
 }
 

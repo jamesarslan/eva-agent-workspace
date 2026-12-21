@@ -1,0 +1,13 @@
+[package]
+name = "eva-context"
+version = "0.24.0"
+edition = "2021"
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Bounded context for Eva agents, with no network or disk access."
+publish = false
+
+[lints]
+workspace = true

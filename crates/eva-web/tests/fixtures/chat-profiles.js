@@ -109,7 +109,7 @@
       if (holdAccounts) await new Promise(resolve => { releaseAccounts = resolve; });
       if (failAccounts) return json({}, 503);
       // The first Chat request can beat a slower account list on a fresh install.
-      if (reads === 1) await new Promise(resolve => setTimeout(resolve, 220));
+      if (reads === 1) await new Promise(resolve => setTimeout(resolve, 520));
       return json({
         vendor_profiles: profiles,
         model_connections: [{ id: "lane:sample", label: "Studio", ready: true, billing: "OpenRouter Free" }],
@@ -186,7 +186,8 @@
   try {
     location.hash = "#/";
     await wait(() => location.hash.includes("first-steps") ||
-      (account()?.value === primary.id && transcript().includes("Original answer")), "stored profile");
+      (account()?.value === primary.id && account().getAttribute("aria-busy") !== "true" &&
+        transcript().includes("Original answer")), "stored profile");
     check(!location.hash.includes("first-steps"), "sent a checked account back to setup");
     const labelled = (text) => [...document.querySelectorAll(".chat-msg-label")].some((el) => el.textContent.endsWith(text));
     check(labelled("Codex CLI · Everyday"), "missing saved destination");

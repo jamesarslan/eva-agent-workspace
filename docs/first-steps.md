@@ -73,6 +73,8 @@ To see where the token file is stored, run `eva setup token`.
 
 ## 6. Pick who answers
 
+Open **Check permissions** to see guidance for this computer. Select a registered project to check read access or test temporary file creation. Both tests are optional. See [first run on each computer](agent-workspaces.md#first-run-on-each-computer) for separate checks on remote hosts.
+
 **First steps** helps you choose a model, an agent and a place to work. Use **Run offline checks** if you want to test temporary files and folder memory before connecting an account.
 
 1. Choose **Connect model**. Link a separate [agent sign-in](agent-sign-ins.md) or use a [shared API or local model](model-connections.md). For OpenRouter, select the model or paste its page link. You can sign in through the browser or import a key from a text file. Paid providers can charge for prompts and tool results.
@@ -85,6 +87,8 @@ For offline models, open [Models → Local models](local-models.md). From the te
 ![First steps guide on desktop](images/first-steps.png)
 
 ![First steps guide at phone width](images/first-steps-phone.png)
+
+For a recurring task, choose **Agents → New agent**. Pick a template and the project to open. You can adjust the model, instructions and skills later. Type `/team` in Chat to [review a plan across folders](agent-workspaces.md#start-a-team-from-chat).
 
 ## 7. Say hello
 

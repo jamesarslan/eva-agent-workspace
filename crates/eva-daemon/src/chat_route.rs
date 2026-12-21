@@ -47,6 +47,9 @@ pub(crate) struct NativeScope {
 }
 
 impl NativeScope {
+    pub(crate) fn valid_selection(&self) -> bool {
+        ChatPlugins::Native(self.clone()).valid()
+    }
     pub(crate) fn valid_skill(name: &str) -> bool {
         !name.is_empty() && name.len() <= 256 && name.trim() == name
             && !name.contains(['/', '\\']) && !name.chars().any(char::is_control)
@@ -317,6 +320,48 @@ impl History {
     }
 }
 
+/// Save the user's exact picker setting. A change of provider or OMP preset
+/// also changes who can receive chat history. Reasoning effort by itself
+/// doesn't. Prefer a literal configured lane ID over interpreting its suffix.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ModelChoice<'a> {
+    pub(crate) selector: Option<&'a str>,
+    pub(crate) target: Option<&'a str>,
+}
+
+impl<'a> ModelChoice<'a> {
+    pub(crate) fn for_turn(
+        configured: &[crate::config::LaneConfig],
+        engine: ChatEngine,
+        route: Option<&Route>,
+        selector: Option<&'a str>,
+    ) -> Self {
+        let Some(raw) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::default();
+        };
+        if route.and_then(Route::profile).is_some() {
+            return Self::default();
+        }
+        let target = match engine {
+            ChatEngine::Omp => Some(raw),
+            ChatEngine::Harness => raw.strip_prefix("lane:").map(|id| {
+                if !configured.iter().any(|lane| lane.id == id) {
+                    if let Some((base, effort)) = raw.rsplit_once(':') {
+                        if base.starts_with("lane:") && matches!(effort,
+                            "default" | "auto" | "low" | "medium" | "high" | "xhigh" | "max")
+                        {
+                            return base;
+                        }
+                    }
+                }
+                raw
+            }),
+            _ => return Self::default(),
+        };
+        Self { selector: Some(raw), target }
+    }
+}
+
 // Called in the same IMMEDIATE transaction as the user message insert. Consult
 // the last question, including a failed or stopped one, not a possibly late answer.
 pub(crate) fn history(
@@ -326,11 +371,12 @@ pub(crate) fn history(
     engine: ChatEngine,
     route: Option<&Route>,
     latest: Option<i64>,
+    target: Option<&str>,
 ) -> Result<History, String> {
     // The project can change without advancing latest_message_id. Pin the mode
     // to the current folder inside the transaction that claims the turn.
     if let Some(project) = route.and_then(Route::editing_project) {
-        if dot != "eva" || engine != ChatEngine::Harness || project.is_empty() || thread.is_empty()
+        if !crate::agent_spaces::can_coordinate(c,dot)? || engine != ChatEngine::Harness || project.is_empty() || thread.is_empty()
             || !c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM threads t JOIN projects p ON t.project_id=p.id
                    JOIN dots d ON t.dot_id=d.id WHERE t.dot_id=?1 AND t.id=?2 AND p.id=?3
@@ -342,19 +388,20 @@ pub(crate) fn history(
         }
     }
     let key = params![dot, thread];
-    let last: Option<(Option<String>, Option<String>, bool)> = c
+    let last: Option<(Option<String>, Option<String>, bool, Option<String>)> = c
         .query_row(
-            "SELECT route_engine, route_profile, route_plugins IS NOT NULL FROM messages
+            "SELECT route_engine, route_profile, route_plugins IS NOT NULL, route_target FROM messages
          WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2 AND sender='user'
          ORDER BY id DESC LIMIT 1",
             key,
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .map_err(|e| e.to_string())?;
     let profile = route.and_then(Route::profile);
     let changing = match &last {
-        Some((agent, p, _)) => agent.as_deref() != Some(engine.as_str()) || p.as_deref() != profile,
+        Some((agent, p, _, previous)) => agent.as_deref() != Some(engine.as_str())
+            || p.as_deref() != profile || previous.as_deref() != target,
         None => latest.is_some_and(|id| id != 0),
     };
     let mut native = None;
@@ -389,10 +436,12 @@ pub(crate) fn history(
             Some(ids)
         }
         // Never allow a stale or older client to silently drop a restriction.
-        None if last.as_ref().is_some_and(|(_, _, limited)| *limited) => return Err(PLUGIN_REVIEW.into()),
+        None if last.as_ref().is_some_and(|(_, _, limited, _)| *limited) => return Err(PLUGIN_REVIEW.into()),
         Some(ChatPlugins::RestoreDefaults) | None => None,
     };
-    let pinned = last.as_ref().is_some_and(|(_, p, _)| p.is_some());
+    let pinned = last.as_ref().is_some_and(|(_, p, _, previous)| {
+        p.is_some() || (changing && (previous.is_some() || target.is_some()))
+    });
     if route.is_none() && pinned {
         return Err(REVIEW.into());
     }
@@ -433,8 +482,9 @@ pub(crate) fn history(
             .query_row(
                 "SELECT MAX(id) FROM messages
              WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2 AND sender='user'
-             AND (route_engine IS NOT 'harness' OR route_profile IS NOT ?3 OR route_plugins IS NOT ?4)",
-                params![dot, thread, profile, out.encoded_plugins()?],
+             AND (route_engine IS NOT 'harness' OR route_profile IS NOT ?3 OR route_plugins IS NOT ?4
+                  OR route_target IS NOT ?5)",
+                params![dot, thread, profile, out.encoded_plugins()?, target],
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;

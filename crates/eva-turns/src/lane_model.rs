@@ -22,6 +22,8 @@ pub struct LaneModelOptions {
     pub vertex_base_url: Option<String>,
     /// Fallback answer token budget when a lane does not set `limits.max_output_tokens`.
     pub default_answer_budget: u32,
+    /// Optional working context override bound to a single lane ID.
+    pub context_window: Option<(String,usize)>,
 }
 
 impl fmt::Debug for LaneModelOptions {
@@ -39,6 +41,7 @@ impl Default for LaneModelOptions {
             token_source: Arc::new(GcloudTokenSource::new()),
             vertex_base_url: None,
             default_answer_budget: DEFAULT_MAX_OUTPUT_TOKENS,
+            context_window: None,
         }
     }
 }

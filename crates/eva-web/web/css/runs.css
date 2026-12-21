@@ -30,20 +30,32 @@
 }
 
 .filter-bar .segmented {
-  flex-wrap: nowrap;
-  overflow-x: auto;
   max-width: 100%;
-  -webkit-overflow-scrolling: touch;
-  scrollbar-width: none;
-}
-
-.filter-bar .segmented::-webkit-scrollbar {
-  display: none;
+  flex-wrap: wrap;
+  gap: var(--space-1);
 }
 
 .filter-bar .segmented .seg-btn {
-  flex: 0 0 auto;
-  white-space: nowrap;
+  margin: 0;
+  border-radius: var(--radius-md);
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 660px) {
+  .filter-bar .segmented {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .filter-bar .segmented .seg-btn {
+    justify-content: center;
+    min-height: 44px;
+    padding-inline: var(--space-2);
+  }
+  .filter-bar .segmented .seg-btn:last-child:nth-child(odd) { grid-column: span 2; }
 }
 
 /* Run row details */

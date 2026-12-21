@@ -69,6 +69,9 @@ pub trait ToolSecretHook: Send + Sync {
     fn scrub_output(&self, text: &str) -> String;
 }
 
+/// Optional per-response count observer. Receives no model input or output text.
+pub type UsageObserver = Arc<dyn Fn(Option<&Usage>) + Send + Sync>;
+
 /// Configuration for a [`Harness`] instance.
 #[derive(Clone)]
 pub struct HarnessConfig {
@@ -94,6 +97,8 @@ pub struct HarnessConfig {
     pub retry_base_delay: Duration,
     /// Optional ephemeral secret restoration / output scrubbing hook for tool execution.
     pub secret_hook: Option<Arc<dyn ToolSecretHook>>,
+    /// Count all completed model replies, including intermediate tool requests.
+    pub usage_observer: Option<UsageObserver>,
 }
 
 impl std::fmt::Debug for HarnessConfig {
@@ -126,6 +131,7 @@ impl Default for HarnessConfig {
             skill_dirs: Vec::new(),
             retry_base_delay: Duration::from_millis(500),
             secret_hook: None,
+            usage_observer: None,
         }
     }
 }
@@ -668,6 +674,14 @@ impl Harness {
             }
         }
 
+        // A wide batch can exceed the remaining window even when every
+        // individual tool obeys its cap. Avoid another failing request,
+        // without repeating any actions or editing the stored transcript.
+        let hard_limit = if force { target } else { budget.usable_tokens() };
+        if session.estimator().estimate_request(&view, specs) > hard_limit {
+            shortened |= crate::context::excerpt_current_tools(&mut view, session.estimator(), specs, target);
+        }
+
         if shortened || summarized {
             let tokens_after = session.estimator().estimate_request(&view, specs);
             let action = match (shortened, summarized) {
@@ -762,6 +776,9 @@ impl Harness {
                 Ok(reply) => {
                     if reply.finish_reason == FinishReason::Cancelled {
                         return Ok((reply, stream_events, call_meta, retried_for_length));
+                    }
+                    if let Some(observe) = &self.config.usage_observer {
+                        observe(reply.usage.as_ref());
                     }
                     if let Some(usage) = &reply.usage {
                         session
@@ -938,6 +955,7 @@ impl Harness {
         // Set when a reply hit the output limit in the middle of a tool call: the next call
         // thinks less, so the whole limit is there for the call itself.
         let mut cut_off_call_last_step = false;
+        let mut reading = reading::Reading::from(session.messages().len());
 
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -959,11 +977,16 @@ impl Harness {
                 );
             }
 
-            if steps >= self.config.max_steps {
+            approval.check_scope()?;
+            let repeats = reading.observe(session.messages());
+            if steps >= self.config.max_steps || repeats >= 3 {
+                let limit = if steps >= self.config.max_steps {
+                    LimitKind::Steps(self.config.max_steps)
+                } else { LimitKind::RepeatedSources };
                 return self.wrap_up_at_limit(
                     model,
                     session,
-                    LimitKind::Steps(self.config.max_steps),
+                    limit,
                     last_answer,
                     last_reasoning,
                     steps,
@@ -1015,6 +1038,9 @@ impl Harness {
                 view.push(Message::user(NOT_ASKED_WRAP_UP_SENTENCE));
             }
 
+            if repeats >= 2 {
+                view.push(Message::user("Recent reads returned the same material. Use the evidence you have to answer now. Only read again if a different passage or source could resolve a specific gap."));
+            }
             let think_less = std::mem::take(&mut cut_off_call_last_step);
             let (mut reply, stream_events, call_meta, retried_for_length) =
                 self.call_model_with_retries(
@@ -1805,6 +1831,9 @@ impl Harness {
                     }
                 }
 
+                // An approval can stay open after the project has been
+                // hidden, moved or switched to a sandbox.
+                approval.check_scope()?;
                 let mut run_args = parsed_args.clone();
                 let mut stripped_copied_numbers = false;
                 let mut dropped_harness_notes = false;
@@ -2188,7 +2217,13 @@ impl Harness {
         cancel: &AtomicBool,
         on_event: &mut dyn FnMut(&HarnessEvent),
     ) -> Result<TurnResult, HarnessError> {
+        let mut concluded = false;
         let (warning_msg, wrap_prompt, fallback_answer) = match limit_kind {
+            LimitKind::RepeatedSources => (
+                "The last reads repeated earlier evidence. Asking for an answer from the sources already checked.".to_owned(),
+                "Answer the user from the available evidence. Cite the sources you checked, distinguish conflicting figures and state what remains unverified. No more tools are available.",
+                "Repeated reads found no new evidence. I could not finish the answer.".to_owned(),
+            ),
             LimitKind::Steps(limit) => (
                 format!(
                     "Reached the step limit ({limit}); asking for a final summary without tools."
@@ -2291,6 +2326,8 @@ impl Harness {
                 last_usage = reply.usage.clone();
                 let visible_wrap = strip_inline_thinking(&reply.content);
                 if !visible_wrap.trim().is_empty() {
+                    concluded = matches!(limit_kind, LimitKind::RepeatedSources)
+                        && reply.finish_reason == FinishReason::Stop && reply.tool_calls.is_empty();
                     last_answer = reply.content.clone();
                     session.append_message(Message::assistant_with_provider_data(
                         reply.content,
@@ -2331,10 +2368,10 @@ impl Harness {
             on_event,
             last_answer,
             last_reasoning,
-            StopReason::MaxSteps,
+            if concluded { StopReason::Completed } else { StopReason::MaxSteps },
             steps,
             last_usage,
-            true,
+            !concluded,
             repeated_reads,
             teaching_refusals,
             not_asked_after_declines,
@@ -2852,7 +2889,10 @@ impl Harness {
     }
 }
 
+mod reading;
+
 enum LimitKind {
+    RepeatedSources,
     Steps(usize),
     ToolCalls(usize),
 }

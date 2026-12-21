@@ -22,6 +22,7 @@ This index lists every documentation page in `docs/`. For an overview of the rep
 
 ## Using Eva
 
+- [Agent workspaces](agent-workspaces.md) covers first-run permissions, specialists, private browsers, remote sessions, team plans, skill imports and memory.
 - [Today](today.md) brings requests, live work, local runs, checks and routines together in one view. Use `eva today` in a terminal.
 - [Worked recipes](recipes.md) cover a bug report, meeting notes and a release decision. [Template gallery](templates.md) explains how to customize them.
 

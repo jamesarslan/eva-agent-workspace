@@ -87,6 +87,7 @@ impl ApprovalOutcome {
 pub struct ApprovalGate {
     policy: ApprovalPolicy,
     callback: Option<Box<dyn FnMut(&ApprovalRequest) -> ApprovalOutcome + Send>>,
+    scope: Option<Box<dyn Fn() -> Result<(), String> + Send>>,
 }
 
 impl ApprovalGate {
@@ -98,6 +99,7 @@ impl ApprovalGate {
         Self {
             policy,
             callback: Some(Box::new(move |req| ApprovalOutcome::from(callback(req)))),
+            scope: None,
         }
     }
 
@@ -109,6 +111,7 @@ impl ApprovalGate {
         Self {
             policy,
             callback: Some(Box::new(callback)),
+            scope: None,
         }
     }
 
@@ -117,7 +120,22 @@ impl ApprovalGate {
         Self {
             policy: ApprovalPolicy::AllowAll,
             callback: None,
+            scope: None,
         }
+    }
+
+    /// Revalidate a live workspace after provider or approval waits. Even a
+    /// read-only tool cannot outlive the folder it was authorized to access.
+    pub fn with_scope_check(mut self, check: impl Fn() -> Result<(), String> + Send + 'static) -> Self {
+        self.scope = Some(Box::new(check));
+        self
+    }
+
+    pub(crate) fn check_scope(&self) -> Result<(), crate::HarnessError> {
+        if let Some(check) = self.scope.as_ref() {
+            check().map_err(crate::HarnessError::Workspace)?;
+        }
+        Ok(())
     }
 
     pub fn policy(&self) -> ApprovalPolicy {

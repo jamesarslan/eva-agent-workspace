@@ -835,8 +835,8 @@ eva preset import setup.json --apply                 # add reviewed choices
 eva work                                            # show the Work hub (Needs you, projects, active sessions)
 eva work connections [--json]                       # list saved accounts and host support
 eva work start [PROJECT] [--harness omp|freehand|claude|codex|eva] \
-  [--connection <ID|default>] [--preset <NAME|provider/model>] [--trust strict|ask|experienced_engineer|turbo] \
-  [--once] [--saved-tools] [--advisor] [--worktree] [--attach] [PROMPT...]
+  [--connection <ID|default>] [--preset <NAME|provider/model>] [--trust strict|ask|smart|experienced_engineer|turbo] \
+  [--once] [--project-tools] [--saved-tools] [--advisor] [--worktree] [--attach] [PROMPT...]
 eva session ls
 eva session show <SESSION_ID>
 eva session model <SESSION_ID> [--find <TEXT>]      # search the running OMP session's models
@@ -858,6 +858,11 @@ draft or set a default for new OMP projects. **Transfer setup** uses the same
 file as the CLI. Imports preserve existing presets. API model choices need a
 matching provider and account name. Reconnect sign-ins and tools on the new
 computer. Keys, permissions and installed software stay on the original machine.
+
+Use `--project-tools` to run a Native session with project files, commands and
+conversation history. Choose `--preset lane:ID` for a ready direct model or
+`--preset agent-default` for a compatible Native default. It cannot run in an
+OS sandbox or with the advisor. Check the [access options](work.md).
 
 Use `eva work start PROJECT --connection default --preset NAME --saved-tools` for
 the project's [OMP plugin list](work.md#choose-plugin-tools-for-omp-work).
@@ -1026,13 +1031,17 @@ eva freehand callback <LOOPBACK_CALLBACK_URL>
 
 ### `eva mcp`
 
+For plan drafts alone, use `eva mcp planner` over standard input and output.
+It exposes only `eva_work_plan`. Run `eva mcp planner --skill` to print the
+companion guide. See [assistant setup](agent-workspaces.md#connect-hermes-openclaw-or-omp).
+
 Serve Eva's workspace tools and connected plugins over MCP stdio (`eva mcp serve`) for FreeHand or any other local MCP client. Writes newline-delimited JSON-RPC 2.0 responses to stdout and diagnostics to stderr.
 
 ```sh
 eva mcp serve [--workspace <DIR>] [--plugins <all|none|ID...>] [--read-only]
 ```
 
-Exposes 14 workspace and plugin federation tools (`eva_projects_list`, `eva_runs_list`, `eva_runs_start`, `eva_runs_reply`, `eva_memory_search`, `eva_memory_remember`, `eva_spaces_save`, `eva_web_read`, `eva_web_search`, `eva_skills_list`, `eva_skills_read`, `eva_plugins_list`, `eva_plugin_load`, `eva_plugin_call`). Passing `--read-only` removes and refuses mutating tools. (When talking to the running daemon over Streamable HTTP at `POST /api/local/mcp`, Eva exposes 16 tools including `eva_ask_user`, `eva_todo_update`, and `eva_send_file`; see [Newer API](api-newer.md#eva-mcp-server).)
+The full server includes `eva_work_plan`, project and run commands, memory, web, skills and federated app tools. Passing `--read-only` removes and refuses mutating tools. When talking to the daemon over Streamable HTTP, `POST /api/local/mcp` also provides question, checklist and file tools. See [Newer API](api-newer.md#eva-mcp-server).
 
 ### `eva hook`
 
@@ -1055,5 +1064,5 @@ eva version
 Example output:
 
 ```text
-eva 0.23.1
+eva 0.24.0
 ```

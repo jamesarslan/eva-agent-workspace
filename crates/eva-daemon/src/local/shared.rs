@@ -317,23 +317,7 @@ pub(crate) fn default_harnesses(db: &EvaDb) -> Value {
 /// and older duplicates in eva.toml must not become extra fallback destinations.
 pub(crate) fn native_lanes(cfg: &EvaConfig, db: &EvaDb) -> Vec<eva_router::Lane> {
     if let Some(bridge) = db.chat_bridge() {
-        return vec![eva_router::Lane {
-            id: bridge.id().to_owned(),
-            label: bridge.model().to_owned(),
-            enabled: true,
-            kind: eva_router::LaneKind::OpenAi {
-                base_url: bridge.base.clone(),
-                model: bridge.model().to_owned(),
-                api_key: String::new(),
-            },
-            purposes: Vec::new(),
-            limits: eva_router::LaneLimits {
-                timeout_secs: 180,
-                max_output_tokens: Some(8192),
-                ..Default::default()
-            },
-            read_only: false,
-        }];
+        return vec![bridge_lane(bridge)];
     }
     if !db.chat_agent_default() {
         match checked_provider_default(db, "eva") {
@@ -363,6 +347,7 @@ pub(crate) fn native_agent_lanes(cfg: &EvaConfig, db: &EvaDb) -> Vec<eva_router:
         .filter(|e| e.default_account_id.is_empty())
         .and_then(|e| e.default_preset.strip_prefix("lane:"))
     {
+        lanes.extend(crate::vertex_accounts::choices(cfg, db));
         lanes.retain(|l| l.enabled && l.id == id && !matches!(l.kind, eva_router::LaneKind::Cli { .. }));
     }
     lanes
@@ -418,39 +403,53 @@ pub(crate) fn native_lanes_for_chat(
         return Ok(lanes);
     }
 
-    if let Some(rest) = raw.strip_prefix("lane:") {
-        let mut candidates = cfg.ready_lanes();
-        let saved = db
-            .open_conn()
-            .ok()
-            .and_then(|conn| all(&conn).ok())
-            .unwrap_or_default();
-        candidates.retain(|l| {
-            l.enabled
-                && !matches!(l.kind, eva_router::LaneKind::Cli { .. })
-                && !saved.iter().any(|p| p.id == l.id)
-        });
-        if let Some(chosen) = candidates.iter().find(|l| l.id == rest).cloned() {
-            return Ok(vec![chosen]);
-        }
-        if let Some((lane_id, level)) = rest.rsplit_once(':') {
-            let Some(norm) = normalize_native_thinking(level) else {
-                return Err(
-                    "Invalid thinking level. Choose default, low, medium, high, xhigh, or max."
-                        .into(),
-                );
-            };
-            if let Some(mut chosen) = candidates.into_iter().find(|l| l.id == lane_id) {
-                chosen.limits.thinking_level = norm.to_string();
-                return Ok(vec![chosen]);
-            }
-        }
-        return Err(
-            "The selected model lane is unavailable. Choose another model in Chat.".into(),
-        );
+    if raw.starts_with("lane:") {
+        return named_native_lane(cfg, db, raw).map(|lane| vec![lane]);
     }
 
     Ok(base)
+}
+
+pub(crate) fn bridge_lane(bridge:&crate::model_connections::Bridge) -> eva_router::Lane {
+    eva_router::Lane {
+            id: bridge.id().to_owned(),
+            label: bridge.model().to_owned(),
+            enabled: true,
+            kind: eva_router::LaneKind::OpenAi {
+                base_url: bridge.base.clone(),
+                model: bridge.model().to_owned(),
+                api_key: String::new(),
+            },
+            purposes: Vec::new(),
+            limits: eva_router::LaneLimits {
+                timeout_secs: 180,
+                max_output_tokens: Some(8192),
+                ..Default::default()
+            },
+            read_only: false,
+        }
+}
+
+/// Resolve an explicit model independently of the primary Chat account or any
+/// workstation default. Refuse ambiguous IDs and mirrored account records.
+pub(crate) fn named_native_lane(cfg:&EvaConfig,db:&EvaDb,raw:&str)->Result<eva_router::Lane,String>{
+    const MISSING:&str="The selected model lane is unavailable. Choose another model in Chat.";
+    let rest=raw.strip_prefix("lane:").ok_or(MISSING)?;
+    let mut candidates=cfg.ready_lanes();
+    candidates.extend(crate::vertex_accounts::choices(cfg, db));
+    let saved=db.open_conn().ok().and_then(|conn|all(&conn).ok()).ok_or(MISSING)?;
+    candidates.retain(|l|l.enabled && !matches!(l.kind,eva_router::LaneKind::Cli{..}) && !saved.iter().any(|p|p.id==l.id));
+    let mut matches=candidates.into_iter().filter_map(|mut lane|{
+        if lane.id!=rest {
+            let (id,effort)=rest.rsplit_once(':')?;
+            if id!=lane.id{return None;}
+            lane.limits.thinking_level=normalize_native_thinking(effort)?.to_string();
+        }
+        Some(lane)
+    });
+    let lane=matches.next().ok_or(MISSING)?;
+    if matches.next().is_some(){return Err(MISSING.into())}
+    Ok(lane)
 }
 
 #[cfg(test)]

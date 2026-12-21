@@ -827,3 +827,58 @@ fn vendor_plugin_project_change_preserves_history_but_requires_reselection_after
     assert!(reload()[3].route_plugins_reset);
     assert!(!db.list_messages_for_thread("eva", &other.id, 1).unwrap()[0].route_plugins_reset);
 }
+
+#[test]
+fn explicit_models_bind_history_even_after_a_failed_reply() {
+    for (engine, first, harder, alternate) in [
+        (ChatEngine::Harness, "lane:local:low", "lane:local:high", "lane:remote"),
+        (ChatEngine::Omp, "local-preset", "local-preset", "remote-preset"),
+    ] {
+        let f = Fixture::new();
+        let save = |raw: &str, review: bool| {
+            let route = host(review);
+            let choice = ModelChoice::for_turn(&[], engine, Some(&route), Some(raw));
+            f.db.claim_turn_with_model("eva", "", &uuid::Uuid::new_v4().simple().to_string(),
+                "Saved question", Some(f.latest()), engine, Some(&route), choice)
+        };
+        let turn = save(first, false).unwrap();
+        turn.finish_question("done").unwrap();
+        let turn = save(harder, false).unwrap();
+        assert!(turn.handoff().is_none());
+        assert_eq!(turn.native_epoch(), None);
+        turn.finish_question("failed").unwrap();
+        let id = f.latest();
+        assert_eq!(save(alternate, false).err().as_deref(), Some(REVIEW));
+        assert_eq!(f.claim(engine, None, id).err().as_deref(), Some(REVIEW));
+        assert_eq!(f.claim(engine, Some(&host(false)), id).err().as_deref(), Some(REVIEW));
+        assert_eq!(f.latest(), id);
+        let turn = save(alternate, true).unwrap();
+        assert!(turn.handoff().unwrap().contains("Saved question"));
+        if engine == ChatEngine::Harness {
+            assert_eq!(turn.native_epoch(), Some(id));
+        }
+        turn.finish_question("done").unwrap();
+        let next = save(alternate, false).unwrap();
+        assert!(next.handoff().is_none());
+        if engine == ChatEngine::Harness {
+            assert_eq!(next.native_epoch(), Some(id));
+        }
+        next.finish_question("done").unwrap();
+    }
+}
+
+#[test]
+fn literal_lane_names_win_over_thinking_suffixes() {
+    let cfg: crate::config::EvaConfig = toml::from_str(r#"
+        [[lanes]]
+        id = "tool:high"
+        kind = "openai"
+        base_url = "http://127.0.0.1:8080/v1"
+        model = "example"
+    "#).unwrap();
+    let target = |s: &'static str| ModelChoice::for_turn(&cfg.lanes, ChatEngine::Harness, None, Some(s)).target;
+    assert_eq!(target("lane:tool:high"), Some("lane:tool:high"));
+    assert_eq!(target("lane:tool:high:low"), Some("lane:tool:high"));
+    assert_eq!(target("lane:tool:low"), Some("lane:tool"));
+    assert_eq!(target("thinking:low"), None);
+}

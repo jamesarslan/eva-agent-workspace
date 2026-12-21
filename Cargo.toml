@@ -11,6 +11,7 @@ members = [
     "crates/eva-hardware",
     "crates/eva-sessions",
     "crates/eva-kits",
+    "crates/eva-context",
     "crates/eva-harness",
     "crates/eva-plugins",
     "crates/eva-local",

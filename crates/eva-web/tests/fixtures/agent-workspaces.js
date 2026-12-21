@@ -1,0 +1,115 @@
+// Use the real screens and data loaders. Stub the computers, four local model
+// choices and final save so the preview cannot create an account or start a model.
+(async () => {
+  const q = (s, root = document) => root.querySelector(s);
+  const wait = async (probe, label) => {
+    const until = performance.now() + 7000;
+    while (!probe()) {
+      if (performance.now() > until) throw Error("Waiting for " + label);
+      await new Promise(resolve => setTimeout(resolve, 16));
+    }
+    return probe();
+  };
+  const editor = () => q("dialog[open] .agent-editor") || q("dialog[open].agent-editor");
+  const check = (v, msg) => { if (!v) throw Error(msg); };
+  const button = (text, root = editor() || q(".agents-page") || document) =>
+    [...root.querySelectorAll("button")].find(b => b.textContent.trim() === text);
+  const field = (label) => q('[aria-label="' + label + '"]', editor());
+  function select(label, value) {
+    const el = field(label);
+    check(el && !el.disabled, "unavailable field " + label);
+    el.value = value;
+    check(el.selectedOptions.length && !el.selectedOptions[0].disabled, "unavailable option " + label);
+    el.dispatchEvent(new Event("change", { bubbles:true }));
+  }
+  function model(label, text) {
+    const item = [...field(label).options].find(o => o.textContent.includes(text));
+    check(item, label + " missing " + text);
+    select(label,item.value);
+  }
+  const real = window.fetch, calls = [];
+  const catalog = ["one", "two", "three", "four"].map(name => ({
+    kind:"lane",engine:"harness",provider_label:"Example",model_label:"Model " + name,
+    selector:"lane:" + name,can_use_in_chat:true,ready:true,thinking_levels:["medium","high"],
+  }));
+  window.fetch = async (url, opts = {}) => {
+    const u = new URL(url, location.href);
+    if (u.origin !== location.origin) throw Error("external request");
+    if (u.pathname === "/api/agents" && (!opts.method || opts.method==="GET")) {
+      const current = await (await real(url,opts)).json();
+      return Response.json({ ...current, linux:false, machines:[
+        {label:"Lab",target:"lab.example",os:"posix"}, {label:"Client",target:"client.example",os:"windows"},
+      ] });
+    }
+    if (u.pathname === "/api/local/model-connections") return Response.json({ catalog });
+    if (u.pathname === "/api/agents" && opts.method === "POST") {
+      calls.push({ payload:JSON.parse(opts.body),guard:new Headers(opts.headers).get("X-Eva-Agent") });
+      return Response.json({ok:true,id:"agent-workshop"});
+    }
+    return real(url, opts);
+  };
+  try {
+    location.hash = "#/agents";
+    await wait(() => q(".agent-card"), "agent list");
+    button("New agent").click();
+    await wait(editor,"agent editor");
+    select("Start from a template","1");
+    const name = field("Name") || q('input[type="text"]',editor());
+    name.value = "Workshop";
+    name.dispatchEvent(new Event("input",{bubbles:true}));
+    button("Workspace").click();
+    check(!field("Screen computer"),"an inactive screen has a target");
+    select("Agent screen","desktop");
+    check(field("Screen computer").selectedOptions[0].disabled,"offered a local Linux desktop on Windows");
+    button("Create agent").click();
+    check(!calls.length && editor().textContent.includes("Select a Linux computer"),"saved an unsupported target");
+    select("Screen computer","lab.example");
+    check(field("Agent screen").value==="desktop","changing computer lost the desktop choice");
+    select("Agent screen","off");
+    check(!field("Screen computer"),"off kept the old target");
+    select("Agent screen","browser");
+    button("Models").click();
+    await wait(() => field("Model for new chats"), "model catalog");
+    model("Model for new chats","Model two");
+    function budget(text) {
+      const fieldEl=field("Working context in tokens");
+      fieldEl.value=text;
+      fieldEl.dispatchEvent(new Event("input",{bubbles:true}));
+    }
+    budget("4096");
+    model("Model for new chats","Model one");
+    check(!field("Working context in tokens").value,"budget carried across models");
+    for(const bad of ["-1","0","2047","5000.5","1048577"]) {
+      budget(bad);button("Create agent").click();
+      check(!calls.length && editor().textContent.includes("whole number"),"saved invalid context");
+    }
+    budget("32768");
+    select("Reasoning","high");
+    model("Add a backup","Model two");
+    model("Add a backup","Model three");
+    model("Worker model","Model four");
+    button("Move up").click();
+    check(field("Backup 1").selectedOptions[0].textContent.includes("Model three"), "wrong backup order");
+    button("Skills & apps").click();
+    await wait(() => q('[data-key="parallel-review"] input', editor()), "starter skills");
+    check(q('[data-key="parallel-review"] input',editor()).checked, "template did not set its starter skills");
+    check(!q('[data-key="browser-check"] input',editor())?.checked, "template included unrelated skills");
+    button("Choose none").click();
+    q('[data-key="parallel-review"] input', editor()).click();
+    button("Access").click();
+    select("Project access","write");
+    const ask = field("Ask before acting");
+    check(ask.value === "smart" && [...ask.options].filter(o => o.disabled).length === 2, "wrong access for Balanced");
+    check(editor().scrollWidth <= editor().clientWidth + 1, "agent editor overflow");
+    button("Create agent").click();
+    await wait(() => calls.length,"guarded save");
+    const {payload,guard} = calls[0], o = payload.options;
+    check(calls.length === 1 && guard === "active" && payload.name === "Workshop", "unguarded save");
+    check(!payload.read_only && !o.full && !o.full_projects.length && !o.ask_changes && !o.shared_memory, "unrequested grants");
+    check(o.screen === "browser" && !o.machine && o.tools.skills.join() === "parallel-review", "lost the workspace");
+    check(o.context_window===32768,"lost working context");
+    check(o.model.model === "lane:one" && o.model.effort === "high" && o.worker_model.model === "lane:four" &&
+      o.fallbacks.map(m => m.model).join() === "lane:three,lane:two", "changed the route on save");
+    return "ok";
+  } finally { window.fetch = real; }
+})()

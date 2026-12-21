@@ -4,6 +4,22 @@ Eva replaces four earlier programs: an older daemon, an older run tool, an older
 
 The test `parity_doc_matches_workspace_tests` (`crates/xtask/tests/parity.rs`) reads this file and fails when a listed test disappears or a row lacks a valid verdict (`kept`, `kept, unproven`, `bring back`, `moved` or `dropped`). If your change removes, renames or changes one of these abilities or tests, update its row in the same pull request.
 
+## Agent workspaces
+
+| Ability | Verdict | Proof or notes |
+| --- | --- | --- |
+| Save an agent’s role, tools, project and model choices without replacing a newer edit | kept | `eva-daemon::profiles_keep_stable_browser_ids_and_reject_stale_or_legacy_edits`, `eva-web::agent_workspace_preserves_permissions_skills_and_model_order` |
+| Check the selected project and restrict full access to confirmed folders | kept | `eva-daemon::permission_checks_stay_local_explicit_and_leave_no_test_files`, `eva-daemon::full_access_needs_direct_confirmation_and_is_scoped_to_eligible_projects` |
+| Take screen control, revoke outstanding requests and keep the live image private | kept | `eva-daemon::takeover_invalidates_queued_clicks_and_pending_approvals`, `eva-daemon::private_screen_never_exposes_frame_or_desktop_as_a_model_tool` |
+| Browse local project files without following links into other folders | kept | `eva-daemon::file_review_stays_in_one_visible_local_project_and_skips_links_and_secrets` |
+| Pin a Vertex model, ordered backups and a separate worker without widening permissions | kept | `eva-daemon::only_a_named_vertex_selection_uses_the_saved_project`, `eva-daemon::backup_order_keeps_worker_out_of_failover_and_never_raises_access` |
+| Review jobs before starting Native or OMP in their selected folders, including after a lost response | kept | `eva-web::work_plans_match_only_local_choices_and_reuse_launch_tickets`, `eva-daemon::assignments_pin_native_scope_and_deduplicate_retries`, `eva-daemon::named_omp_pins_role_folder_apps_and_note_sharing` |
+| Check a remote folder and review terminal input before sending it | kept | `eva-daemon::text_requires_a_current_preview_and_explicit_review`, `eva-daemon::remote_drafts_cannot_choose_computers_grants_or_commands` |
+| Keep private notes small and scope chat recall to the chosen agent and project | kept | `eva-daemon::notebooks_are_local_bounded_independent_and_survive_unrelated_edits`, `eva-daemon::search_scopes_before_indexing_and_never_uses_fts_operators` |
+| Review proposed lessons without letting an unfinished answer edit memory or delete chats | kept | `eva-daemon::only_a_saved_direct_reply_can_leave_scoped_review_items`, `eva-daemon::suggestions_have_count_and_age_limits_without_deleting_chats` |
+| Install reviewed skill documents and inspect per-agent usage | kept | `eva-daemon::starter_skills_work_offline_and_respect_agent_choices`, `eva-daemon::reviewed_documents_require_consent_are_specific_to_an_agent_and_can_be_removed`, `eva-daemon::daily_counts_scope_agents_handle_missing_usage_and_expire` |
+| Pause routines when archiving a specialist | kept | `eva-daemon::routine_rechecks_saved_tools_and_archive_pauses_without_resuming` |
+
 ## Older daemon
 
 | Ability | Verdict | Proof or notes |

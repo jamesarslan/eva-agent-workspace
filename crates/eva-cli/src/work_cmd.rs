@@ -57,7 +57,7 @@ impl HarnessArg {
 pub(crate) enum TrustArg {
     Strict,
     Ask,
-    #[value(name = "experienced_engineer", alias = "auto")]
+    #[value(name = "smart", aliases = ["experienced_engineer", "auto"])]
     ExperiencedEngineer,
     #[value(name = "turbo", alias = "bypass")]
     Turbo,
@@ -107,14 +107,19 @@ pub(crate) struct WorkStartArgs {
     #[arg(long, requires_all = ["project", "connection"], conflicts_with_all = ["advisor", "worktree"])]
     pub(crate) saved_tools: bool,
 
+    /// Use Eva Native files, commands and history in a saved local project.
+    /// Choose --preset lane:ID or --preset agent-default. A model may receive project contents.
+    #[arg(long, requires_all = ["project", "preset"], conflicts_with_all = ["advisor","model","saved_tools"])]
+    pub(crate) project_tools: bool,
+
     /// Try these settings without changing Quick start for the project.
     #[arg(long, requires = "project")]
     pub(crate) once: bool,
 
-    /// Approval mode: strict asks for everything, ask asks for changes, experienced_engineer
-    /// (alias: auto) works on its own inside the project and asks only for risky steps, and
-    /// turbo (alias: bypass) bypasses all Eva permission prompts when the computer is in Turbo.
-    /// Left out: the project's saved mode, else experienced_engineer at Balanced and Turbo,
+    /// Strict asks before changes and commands. Ask allows familiar checks.
+    /// Smart (also experienced_engineer or auto) handles routine project edits and checks.
+    /// Turbo (alias bypass) bypasses all Eva permission prompts when the computer is in Turbo.
+    /// Defaults to the project's saved mode, else smart at Balanced and Turbo,
     /// strict at Safe.
     #[arg(long, value_enum)]
     pub(crate) trust: Option<TrustArg>,
@@ -714,6 +719,12 @@ fn build_start_payload(args: &WorkStartArgs) -> Value {
     if args.once {
         payload["session_only"] = json!(true);
     }
+    if args.project_tools {
+        payload["harness"] = json!("eva");
+        payload["model_connection"] = json!("");
+        payload["native_tools"] = json!(true);
+        payload["advisor"] = json!(false);
+    }
     if let Some(t) = args.trust.or(args.yolo.then_some(TrustArg::Turbo)) {
         payload["trust_mode"] = json!(t.as_str());
     }
@@ -783,8 +794,20 @@ fn cmd_work_start(
     }
     let preset_tools = args.saved_tools && connections::requested(&args) == Some("");
     let mut tool_model = None;
-    if args.once || preset_tools || args.model.is_some() {
+    if args.once || preset_tools || args.model.is_some() || args.project_tools {
         let report = api.get_json("/api/local/presets").unwrap_or(Value::Null);
+        if args.project_tools {
+            if report["native_work_tools"] != true {
+                return emit_error("Update the Eva server to use Native project tools.", json, 1);
+            }
+            let preset = args.preset.as_deref().map(str::trim).unwrap_or_default();
+            if !matches!(args.harness, None | Some(HarnessArg::Eva))
+                || connections::requested(&args).is_some_and(|id| !id.is_empty())
+                || !(preset == "agent-default" || preset.starts_with("lane:"))
+            {
+                return emit_error("Use --project-tools with Eva Native and --preset lane:ID or --preset agent-default.", json, 1);
+            }
+        }
         if args.once && report["session_only_launch"] != true {
             return emit_error("This Eva server cannot keep project settings unchanged. Update the server to use --once.", json, 1);
         }
@@ -3019,6 +3042,7 @@ mod tests {
     #[test]
     fn start_payload_includes_all_flags_and_omits_unset_defaults() {
         let minimal = WorkStartArgs {
+            project_tools: false,
             model: None,
             effort: None,
             project: None,
@@ -3037,6 +3061,7 @@ mod tests {
         assert_eq!(build_start_payload(&minimal), json!({}));
 
         let full = WorkStartArgs {
+            project_tools: false,
             model: None,
             effort: None,
             project: Some("demo-repo".into()),
@@ -3523,6 +3548,35 @@ mod tests {
                 let payload = calls[0].1.as_ref().unwrap();
                 assert_eq!(payload["session_only"], true);
                 assert_eq!(payload["trust_mode"], "strict");
+            }
+        }
+    }
+
+    #[test]
+    fn native_tools_require_host_support_and_pin_the_model_and_project() {
+        use clap::Parser;
+        let cmd = ["eva", "work", "start", "Demo", "--project-tools", "--preset", "lane:desk", "--trust", "smart"];
+        let crate::Command::Work { action: Some(WorkAction::Start(args)) } =
+            crate::Cli::try_parse_from(cmd).unwrap().command else { panic!() };
+        for supported in [false, true] {
+            let api = Arc::new(FakeWorkApi::new());
+            api.get_answers.lock().unwrap().push(Ok(json!({"native_work_tools":supported})));
+            api.post_answers.lock().unwrap().push(Ok(json!({
+                "session":{"id":"ws_demo","harness":"eva","native_tools":true}
+            })));
+            let status = cmd_work_start(api.clone(), args.clone(), true, &Style::plain()).unwrap();
+            assert_eq!(status == ExitCode::SUCCESS, supported);
+            let calls = posts(&api);
+            assert_eq!(calls.len(), usize::from(supported));
+            if supported {
+                let body = calls[0].1.as_ref().unwrap();
+                assert_eq!(body["project_id"], "Demo");
+                assert_eq!(body["harness"], "eva");
+                assert_eq!(body["preset"], "lane:desk");
+                assert_eq!(body["native_tools"], true);
+                assert_eq!(body["trust_mode"], "experienced_engineer");
+                assert_eq!(body["advisor"], false);
+                assert_eq!(body["model_connection"], "");
             }
         }
     }

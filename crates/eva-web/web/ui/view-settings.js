@@ -5,6 +5,8 @@ import { reviewRemoteMemory, closeRemoteMemory } from "./memory-remote.js";
 // the models in order, Setup guide, and About.
 
 import { clear, el, formatDateTime, prefersReducedMotion } from "./dom.js";
+import { petSettings } from "./companions.js";
+import { deviceChecks } from "./device-checks.js";
 import {
   chip,
   commandBox,
@@ -74,6 +76,27 @@ const SETTINGS_MAP_GROUPS = [
         desc: "Appearance and how much Eva shows.",
         keywords: "theme light dark system display color palette classic ocean paper sidebar essentials all tools everything",
         anchor: "settings-level-panel",
+      },
+      {
+        id: "agents",
+        title: "Agents",
+        desc: "Choose an agent’s instructions, skills, screen and project.",
+        keywords: "memory computer permissions workspace",
+        href: "#/agents",
+      },
+      {
+        id: "usage",
+        title: "Usage",
+        desc: "Explore message counts, tokens and skills by agent.",
+        keywords: "activity statistics model chart",
+        href: "#/usage",
+      },
+      {
+        id: "apps",
+        title: "Connections",
+        desc: "Find apps, subscriptions and MCP servers.",
+        keywords: "plugins accounts providers sign in",
+        href: "#/connections",
       },
       {
         id: "models",
@@ -427,7 +450,9 @@ function buildAppearancePanel(themeChoice, onThemeChange) {
     palettes.append(button);
   }
   explain();
-  p.body.append(seg, palettes, hint);
+  p.body.append(seg, palettes, hint, el("button", {
+    class:"btn", type:"button", text:"Companion & color", on:{click:petSettings},
+  }));
   return p.el;
 }
 
@@ -2706,7 +2731,7 @@ function buildHarnessPanel(props, preview = false) {
   return p.el;
 }
 
-function buildFirstStepsPanel(checks) {
+function buildFirstStepsPanel(checks, deviceReadiness) {
   const p = panel("Setup guide", { id: "settings-setup-panel" });
   p.el.dataset.level = "chat";
   p.body.append(
@@ -2717,6 +2742,9 @@ function buildFirstStepsPanel(checks) {
       el("a", { class: "btn link", id: "settings-first-steps-link", href: "#/first-steps" }, "Open First steps", icon("forward")),
     ),
   );
+  if (deviceReadiness) p.body.append(el("div", { class:"settings-setup-row" },
+    el("p", { class:"hint",text:"Review folder, browser and remote access on this computer." }),
+    el("button", { class:"btn",type:"button",text:"Check permissions",on:{click:()=>deviceChecks()} })));
   if (checks) p.body.append(offlineChecks(checks));
   return p.el;
 }
@@ -3482,7 +3510,7 @@ export function renderSettings(
     tagPanel(buildLevelPanel(level, onLevelChange), "general"),
     tagPanel(buildAppearancePanel(themeChoice, onThemeChange), "general"),
     tagPanel(buildTemplatesPanel(health?.features?.includes("personal_templates")), "general"),
-    tagPanel(buildFirstStepsPanel(checks), "general"),
+    tagPanel(buildFirstStepsPanel(checks, health?.features?.includes("device_readiness")), "general"),
     tagPanel(buildAboutPanel(health), "general"),
     tagPanel(buildHarnessPanel(harnessSettings, health?.service === "eva-web-preview"), "models"),
     tagPanel(

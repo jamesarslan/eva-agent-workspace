@@ -37,6 +37,9 @@
   const id = "b".repeat(32);
   window.fetch = async (url, opts = {}) => {
     const path = new URL(url, location.href).pathname;
+    if (path.endsWith("/messages") && turns.length === 0 && innerWidth <= 320) {
+      await new Promise(resolve => setTimeout(resolve, 600));
+    }
     if ((opts.method || "GET") === "GET" || path.endsWith("/threads")) return real(url, opts);
     const headers = new Headers(opts.headers);
     const body = JSON.parse(opts.body);

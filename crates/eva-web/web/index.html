@@ -34,6 +34,8 @@
     <link rel="stylesheet" href="/css/settings-hub.css" />
     <link rel="stylesheet" href="/css/settings-messaging.css" />
     <link rel="stylesheet" href="/css/today.css" />
+    <link rel="stylesheet" href="/css/studio.css" />
+    <link rel="stylesheet" href="/css/agents.css" />
   </head>
   <body>
     <a class="btn skip-link" id="skip-link" href="#main-content">Skip to main content</a>
@@ -103,6 +105,9 @@
         <line x1="6" y1="6.5" x2="6.01" y2="6.5" />
         <line x1="6" y1="17.5" x2="6.01" y2="17.5" />
       </symbol>
+      <symbol id="i-connections" viewBox="0 0 24 24">
+        <path d="M9 14.8l6-5.6M11.5 6l1.9-1.9A4.6 4.6 0 0 1 20 10.6l-3.1 3.1a4.6 4.6 0 0 1-6.3.15M12.5 18l-1.9 1.9A4.6 4.6 0 0 1 4 13.4l3.1-3.1a4.6 4.6 0 0 1 6.3-.15"/>
+      </symbol>
       <symbol id="i-plugins" viewBox="0 0 24 24">
         <path d="M12 22v-5" />
         <path d="M9 8V2" />
@@ -171,6 +176,13 @@
       <symbol id="i-first-steps" viewBox="0 0 24 24">
         <circle cx="12" cy="12" r="9" />
         <polyline points="9 12 11 14 15 10" />
+      </symbol>
+      <symbol id="i-library" viewBox="0 0 24 24">
+        <path d="M4 5v14M8 3v16m5-15v15m3-14 4 14" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none" />
+      </symbol>
+      <symbol id="i-agents" viewBox="0 0 24 24">
+        <rect x="3" y="7" width="18" height="14" rx="4"></rect>
+        <path d="M12 7V3H9M8.5 12v2m7-2v2M10 17h4M1 12v4m22-4v4"></path>
       </symbol>
       <symbol id="i-factories" viewBox="0 0 24 24">
         <circle cx="5" cy="12" r="2.5" />
@@ -275,6 +287,7 @@
       </div>
 
       <nav id="rail-nav" aria-label="Sections">
+        <div class="rail-sections">
         <a class="nav" id="nav-today" href="#/today" data-route="today" data-level="chat" aria-keyshortcuts="g t">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-today"></use></svg>
           <span class="nav-label">Today</span>
@@ -296,6 +309,22 @@
             <span class="nav-space-desc" id="nav-work-desc">Coding sessions in your projects</span>
           </span>
           <span class="nav-count nav-count-attention" id="nav-work-badge" hidden></span>
+        </a>
+        <a class="nav" id="nav-agents" href="#/agents" data-route="agents" data-level="chat">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-agents"></use></svg>
+          <span class="nav-label">Agents</span>
+        </a>
+        <a class="nav" id="nav-connections" data-short="Connect" aria-label="Connections" href="#/connections" data-route="connections" data-level="chat">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-connections"></use></svg>
+          <span class="nav-label">Connections</span>
+        </a>
+        <a class="nav" id="nav-market" href="#/market" data-route="market" data-level="chat">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-packs"></use></svg>
+          <span class="nav-label">Market</span>
+        </a>
+        <a class="nav" id="nav-library" href="#/library" data-route="library" data-level="chat">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-library"></use></svg>
+          <span class="nav-label">Library</span>
         </a>
         <div class="nav-group-label" id="rail-tools-label" data-level-heading="tools">Tools &amp; System</div>
         <a class="nav" id="nav-models" href="#/models" data-route="models" data-level="chat">
@@ -368,10 +397,6 @@
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-terminal"></use></svg>
           <span class="nav-label">Terminal</span>
         </a>
-        <a class="nav" id="nav-settings" href="#/settings" data-route="settings" data-level="chat">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg>
-          <span class="nav-label">Settings</span>
-        </a>
         <button
           class="nav nav-show-more"
           id="rail-show-more"
@@ -382,6 +407,11 @@
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-more"></use></svg>
           <span class="nav-label">Show more tools</span>
         </button>
+        </div>
+        <a class="nav" id="nav-settings" href="#/settings" data-route="settings" data-level="chat">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg>
+          <span class="nav-label">Settings</span>
+        </a>
       </nav>
 
       <div class="rail-foot">
@@ -449,7 +479,19 @@
       </div>
 
       <main id="view-host" tabindex="-1">
-        <div id="main-content"></div>
+        <div id="main-content">
+          <div class="eva-launch" id="eva-launch">
+            <svg width="104" height="104" viewBox="0 0 1024 1024" fill="none" aria-hidden="true">
+              <circle cx="512" cy="512" r="457" stroke="currentColor" opacity=".14" stroke-width="9"/>
+              <circle class="eva-orbit" cx="512" cy="512" r="457" stroke="currentColor" stroke-width="14" stroke-linecap="round" stroke-dasharray="650 2222"/>
+              <path d="M 292 512 H 732 A 220 220 0 1 0 608.4 709.7" stroke="currentColor" stroke-width="96" stroke-linecap="round" stroke-linejoin="round"/>
+              <circle cx="700.6" cy="625.3" r="46" fill="currentColor"/>
+            </svg>
+            <strong>Opening Eva</strong>
+            <span role="status" id="eva-launch-progress">Connecting to your workspace…</span>
+            <button type="button" class="btn quiet" hidden id="eva-launch-retry">Try again</button>
+          </div>
+        </div>
 
         <div class="signin-wrap" id="signin-view" hidden>
           <section class="panel signin-card" aria-labelledby="signin-title">
@@ -603,9 +645,25 @@
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plugins"></use></svg>
             <span class="nav-label">Plugins</span>
           </a>
+          <a class="nav" id="more-agents" href="#/agents" data-route="agents" data-level="chat">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-agents"></use></svg>
+            <span class="nav-label">Agents</span>
+          </a>
+          <a class="nav" id="more-connections" href="#/connections" data-route="connections" data-level="chat">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-connections"></use></svg>
+            <span class="nav-label">Connections</span>
+          </a>
           <a class="nav" id="more-models" href="#/models" data-route="models" data-level="chat">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
             <span class="nav-label">Models</span>
+          </a>
+          <a class="nav" id="more-market" href="#/market" data-route="market" data-level="chat">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-packs"></use></svg>
+            <span class="nav-label">Market</span>
+          </a>
+          <a class="nav" id="more-library" href="#/library" data-route="library" data-level="chat">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-library"></use></svg>
+            <span class="nav-label">Library</span>
           </a>
           <a class="nav" id="more-machines" href="#/machines" data-route="machines" data-level="chat">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-machines"></use></svg>
@@ -715,6 +773,6 @@
 
     <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 
-    <script type="module" src="/ui/app.js"></script>
+    <script type="module" id="eva-entry" src="/ui/app.js"></script>
   </body>
 </html>

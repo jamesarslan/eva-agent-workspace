@@ -18,11 +18,16 @@
   const choose = (n, v) => { n.value = v; n.dispatchEvent(new Event("change", { bubbles: true })); };
   const posts = [];
   let pendingInventory = null;
+  let failAccount = false, lookupCount = 0;
   const original = window.fetch;
   window.fetch = async (url, opts = {}) => {
     const u = new URL(url, location.href);
     if (u.origin !== location.origin) throw new Error("external request during first setup");
     if (opts.method === "POST") posts.push(u.pathname);
+    if (failAccount && location.hash === "#/first-steps" && u.pathname === "/api/local/model-connections") {
+      lookupCount++;
+      throw new TypeError("Connection lost");
+    }
     if (u.pathname === "/api/local/presets" && pendingInventory) await pendingInventory;
     if (u.pathname.endsWith("/offline-checks")) {
       check(opts.method === "POST" && opts.body === "{}", "unexpected offline payload");
@@ -175,7 +180,13 @@
     location.hash = "#/";
     await wait(() => $("#chat-model-connection")?.value === id, "default Chat account lost");
     fit($("#chat-composer-form"));
+    // A disconnected service should not be mistaken for an empty list.
+    failAccount = true;
     location.hash = "#/first-steps";
+    await wait(() => $("#setup-retry-accounts"), "no way to recheck accounts");
+    check(lookupCount === 2 && !$("#setup-project") && !$("#setup-chat"), "started with an unchecked default");
+    failAccount = false;
+    $("#setup-retry-accounts").click();
     const pi = '[data-first-steps-engine="pi"]';
     await wait(() => $(pi) && $("#setup-project"), "Pi picker missing");
     $(pi).click();

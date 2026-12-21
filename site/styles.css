@@ -76,7 +76,7 @@ figcaption span { color: #d5dce1; margin-left: auto; font-size: .75rem }
 /* Real screens, with direct links when scripts are disabled. */
 .showcase { padding: 0 clamp(8px,1vw,14px); background: var(--band); border: 1px solid var(--rule); border-radius: 17px; box-shadow: 0 26px 56px -28px #15273c4a }
 .screen-tabs { display: flex; justify-content: space-around; gap: .25rem; padding: 6px 0 }
-@media (max-width: 470px) {
+@media (max-width: 640px), (min-width: 881px) and (max-width: 1180px) {
   .screen-tabs { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); }
 }
 .screen-tabs a { display: grid; flex: 1; place-items: center; min-height: 44px; border-radius: 8px; color: var(--muted); font-weight: 600; font-size: .88rem; text-decoration: none }

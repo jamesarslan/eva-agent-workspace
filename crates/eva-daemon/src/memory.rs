@@ -394,6 +394,7 @@ impl EvaDb {
     /// Manual compaction summarizes one agent's default chat. Only that chat
     /// should recall it automatically. Imports and explicit search stay separate.
     pub(crate) fn chat_archive(&self, dot: &str, thread: &str, query: &str) -> Vec<ArchiveEntry> {
+        if self.agent.as_ref().is_some_and(|p| !p.options.shared_memory) {return Vec::new();}
         let topic = if thread.is_empty() { format!("chat:{dot}:") } else { String::new() };
         self.archive_entries(query, 3, Some(&topic)).unwrap_or_default()
     }
@@ -496,12 +497,14 @@ impl EvaDb {
     }
 
     pub(crate) fn memory_for_chat(&self, cfg: &EvaConfig, actor: &str, thread: &str, request: &str) -> Option<String> {
+        if self.agent.as_ref().is_some_and(|p| !p.options.shared_memory) {return None;}
         if !memory_owner(cfg, actor) { return None; }
         let project = crate::projects::project_for_turn(self, thread).ok()?;
         self.render_scoped_for_request(project.as_ref().map(|p| p.folder.as_path()), request)
     }
 
     pub(crate) fn chat_core_context(&self, cfg: &EvaConfig, actor: &str, thread: &str, request: &str) -> String {
+        if self.agent.as_ref().is_some_and(|p| !p.options.shared_memory) {return String::new();}
         let mut core = self.render_core_memory_yaml();
         if let Some(notes) = self.memory_for_chat(cfg, actor, thread, request) {
             core.push('\n');

@@ -6,9 +6,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.23.1] - 2026-12-20
+## [0.24.0] - 2026-12-21
 
-This patch builds on the [new model picker, editable Work sessions and local model setup in 0.23.0](CHANGELOG.md#0230---2026-12-20).
+### Agents and projects
+
+- Build a specialist from nine editable templates or start blank. Give it instructions, a project, skills, a model, a working context limit and a browser. Pin agents in Chat and choose an optional pixel companion.
+- Open Overview next to a conversation. Resize the panel, inspect a local project file, review recorded tool actions or open a separate terminal. First steps and Settings now include device permission checks for Windows, Linux and macOS.
+- Type `/team` in Chat or open **Plan Work**. Review up to four independent jobs with different projects, roles and models. A launch ticket protects against accidentally starting the same job twice after losing a response.
+- Connect another assistant with `eva mcp planner` and the `eva-team` skill. The planner prepares a portable draft without access to files, accounts or session launch.
+- In Eva Native Work, **Project tools** keeps conversation history and lets a compatible model read, edit and test a project. Existing message-only sessions keep their access. Smart is the default where the computer allows it. Full access requires Turbo and an explicit choice.
+
+### Screens and remote sessions
+
+- Start a separate browser per agent on Windows, Linux and macOS. A Mac browser clears site data on close. Linux also supports a virtual desktop. You can take control back during a turn.
+- Check and install an optional helper on a saved Linux or Mac SSH computer. It runs on demand. A separate screen shares the privileges of the operating system account.
+- Type `/remote` to check a remote project folder and review a proposed task. Launch OMP in a dedicated tmux pane with a specific preset. Preview the pane before sending input. External tools keep their approval settings.
+
+### Models, skills and memory
+
+- Connect a local Google Cloud sign-in to Vertex AI through **Connections**. Choose ordered backups and a worker model for eligible Native chats. Review history sharing before changing models.
+- Open **Market** for twelve starter skills, local documents and eight opt-in online sources. Review imported documents before installation. Choose individual agents before use.
+- Save private agent notes and optionally search earlier chats for the same agent and project. Review suggested lessons, instructions and skills before keeping them. Export and import templates with optional notes. The Usage page reports Native model calls, reported tokens and skill activity.
+- Send a research link on its own for a focused read in Eva Native. Page search, repeated-evidence checks and bounded excerpts help long tasks continue while keeping the full conversation on disk.
+
+### Reliability and installation
+
+- Stop in Eva Native Chat now saves a partial reply, the stopped status, activity and audit entry together. This release bundles SQLite 3.55.0, which includes the [fix for concurrent writes during a WAL reset](https://sqlite.org/wal.html#the_wal_reset_bug).
+- While Eva checks this computer for model recommendations, you can type and keep setup options open. Work ignores invalid OMP preset lists instead of offering a model called `- name`.
 
 - Eva Native Chat retries brief outages on the selected account up to twice before a reply starts. It respects provider wait requests and leaves failed prompts ready for review with a short explanation. Stop checks the saved result right away.
 - The OpenAI-compatible client now rejects interrupted streams and incomplete tool calls, including errors inside an HTTP 200 response.
@@ -18,7 +42,7 @@ This patch builds on the [new model picker, editable Work sessions and local mod
 - The service and Windows tray reject a missing or repeated `--home` path. For a folder named `-demo`, use `--home=./-demo`.
 - `eva-evals --version` reports the package version. Each release now runs the packaged programs and offline file checks on all five target platforms.
 
-Live Vertex AI sign-in remains unverified for this release.
+Live checks included Vertex AI with Google Cloud Application Default Credentials, local and remote browser profiles, and a two-project Native and OMP plan. Provider availability, access and billing depend on the account.
 
 ## [0.23.0] - 2026-12-20
 

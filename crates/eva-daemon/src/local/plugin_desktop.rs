@@ -80,6 +80,11 @@ impl Action<'_> {
 // browser's matching loopback Host, Origin and fetch metadata. These checks
 // supplement the owner's API authentication and the real desktop prompt.
 fn direct(peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
+    same_computer(peer,headers) && headers.get_all("x-eva-local-desktop").iter().count() == 1
+        && headers.get("x-eva-local-desktop").is_some_and(|v| v=="review")
+}
+
+pub(crate) fn same_computer(peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
     if !peer.is_some_and(|p| p.ip().to_canonical().is_loopback())
         || headers
             .get_all("sec-ch-ua-mobile")
@@ -116,7 +121,6 @@ fn direct(peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
         && (origin.strip_prefix("http://") == Some(host)
             || origin.strip_prefix("https://") == Some(host))
         && one("sec-fetch-site") == Some("same-origin")
-        && one("x-eva-local-desktop") == Some("review")
 }
 
 pub(super) async fn handle(

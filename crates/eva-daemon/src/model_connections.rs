@@ -723,6 +723,10 @@ impl Accounts {
     }
 
     fn report(&self) -> Result<Value> {
+        self.report_view(false)
+    }
+
+    fn report_view(&self, composer: bool) -> Result<Value> {
         // Even Vault::has can read a password on some systems. This is a
         // snapshot of configured accounts, never an authorization decision.
         let unavailable = self.unavailable.lock().map_err(|_| STORAGE)?.clone();
@@ -795,7 +799,16 @@ impl Accounts {
             Ok(_) => omp::support(),
             Err(reason) => (false, *reason),
         };
+        let mut omp_pending = false;
         let omp_caps = match &omp_bin {
+            Ok(bin) if composer => {
+                let cfg_path = eva_local::presets::default_omp_config_path();
+                eva_local::presets::known_omp_capabilities(bin, cfg_path.as_deref())
+                    .unwrap_or_else(|| {
+                        omp_pending = true;
+                        eva_local::presets::OmpCapabilities::default()
+                    })
+            }
             Ok(bin) => {
                 let cfg_path = eva_local::presets::default_omp_config_path();
                 eva_local::presets::probe_omp_capabilities_cached(
@@ -829,7 +842,10 @@ impl Accounts {
         let account = native["connection_id"].as_str().filter(|id| !id.is_empty());
         let pin = native["preset"].as_str().and_then(|p| p.strip_prefix("lane:"))
             .filter(|_| account.is_none());
-        let lanes = self.cfg.ready_lanes();
+        let mut lanes = self.cfg.ready_lanes();
+        if pin.is_some() {
+            lanes.extend(crate::vertex_accounts::choices(&self.cfg, &self.db));
+        }
         let mut routes = lanes.iter().filter(|lane| {
             lane.enabled && !providers.iter().any(|p| p.id == lane.id)
                 && pin.is_none_or(|id| lane.id == id && !matches!(lane.kind, crate::router::LaneKind::Cli { .. }))
@@ -856,6 +872,7 @@ impl Accounts {
         });
         let mut out = json!({"model_connections":entries,"vendor_profiles":vendor_profiles,
         "agent_sign_in":sign_in_options,
+        "vertex_adc_hint":eva_local::presets::cached_google_credentials(),
         "native_default_configured":native_default_configured, "native_work_configured":native_work_configured,
         "default_harnesses":defaults,"connection_support":{
             "omp":{"supported":omp,"detail":omp_reason},
@@ -864,6 +881,9 @@ impl Accounts {
         "active_summary": bundle.active_summary,
         "catalog": bundle.catalog});
         if let Some(obj) = out.as_object_mut() {
+            if omp_pending {
+                obj.insert("omp_pending".into(), json!(true));
+            }
             if !bundle.omp_models.is_empty() {
                 obj.insert("omp_models".into(), json!(bundle.omp_models));
             }
@@ -1083,7 +1103,11 @@ async fn list(State(s): State<Arc<Accounts>>, headers: HeaderMap) -> Response {
     if let Err(r) = check_owner(&s.cfg, &headers) {
         return forbidden(r);
     }
-    response(s.describe().await)
+    if headers.get("x-eva-view").is_some_and(|v| v == "composer") {
+        response(tokio::task::spawn_blocking(move || s.report_view(true)).await.unwrap_or(Err(STORAGE)))
+    } else {
+        response(s.describe().await)
+    }
 }
 async fn act(s: Arc<Accounts>, headers: HeaderMap, bytes: Bytes, a: Action) -> Response {
     let who = match check_owner(&s.cfg, &headers) {

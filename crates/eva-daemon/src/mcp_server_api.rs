@@ -83,6 +83,7 @@ fn tool_def(
 
 fn eva_tool_catalog() -> Vec<McpToolDef> {
     vec![
+        tool_def("eva_work_plan", "Draft a Work plan", eva_kits::brief::DESCRIPTION, eva_kits::brief::schema(), true, false),
         tool_def(
             "eva_ask_user",
             "Ask User Structured Questions",
@@ -797,6 +798,10 @@ impl McpServerHandler for EvaMcpHandler {
                 return Err(McpServerError::method_not_found("Use the plugin servers shared with this Chat."));
             }
             match name.as_str() {
+                "eva_work_plan" => Ok(match eva_kits::brief::command(arguments) {
+                    Ok(command) => ServerToolResult::text(command),
+                    Err(message) => ServerToolResult::error_text(message),
+                }),
                 "eva_ask_user" => self.handle_ask_user(arguments).await,
                 "eva_todo_update" => self.handle_todo_update(arguments),
                 "eva_projects_list" => {
