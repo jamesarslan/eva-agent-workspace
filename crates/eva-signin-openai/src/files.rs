@@ -660,6 +660,9 @@ mod tests {
             assert_eq!(account.read("test.json").unwrap().as_deref(), Some(value));
             let result = Command::new(&powershell)
                 .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", check])
+                // Windows PowerShell must load its own Get-Acl, even when
+                // PowerShell 7 started the test with its module search path.
+                .env_remove("PSModulePath")
                 .env("CHECK_FOLDER", &login)
                 .env("CHECK_FILE", login.join("test.json"))
                 .creation_flags(CREATE_NO_WINDOW)
