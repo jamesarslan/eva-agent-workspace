@@ -18,25 +18,18 @@
 .hub-asks { display:grid; grid-template-columns:minmax(0,1fr); gap:1px; min-width:0; }
 .hub-head { display:flex; align-items:center; gap:2px; min-width:0; border-radius:8px; }
 .hub-head:hover { background:var(--surface-hover); }
-.hub-fold { display:flex; flex:1; align-items:center; gap:7px; min-width:0; min-height:34px; padding:3px 4px; border:0; border-radius:8px; background:none; color:var(--text); font:inherit; font-size:var(--text-sm); text-align:start; cursor:pointer; }
+.hub-fold { display:flex; flex:1; align-items:center; gap:5px; min-width:0; min-height:34px; padding:3px 4px; border:0; border-radius:8px; background:none; color:var(--text); font:inherit; font-size:var(--text-sm); text-align:start; cursor:pointer; }
 .hub-fold > strong { flex:0 1 auto; min-width:0; overflow:hidden; font-weight:640; text-overflow:ellipsis; white-space:nowrap; }
 :is(.hub-fold,.hub-line) > .icon { flex:none; width:13px; height:13px; color:var(--text-faint); transform:rotate(-90deg); transition:transform var(--ease); }
 :is(.hub-fold,.hub-line)[aria-expanded=true] > .icon { transform:none; }
 .hub-state { display:flex; flex:0 1 auto; gap:0 4px; min-width:0; overflow:hidden; color:var(--text-muted); font-size:var(--text-xs); font-weight:450; text-overflow:ellipsis; white-space:nowrap; }
 /* The name goes first. Where the word has no room it slips out of sight, and its sign stays. */
-.hub-fold > .hub-state { flex:1 1000 1em; flex-wrap:wrap; justify-content:flex-end; height:1.5em; line-height:1.5em; }
+.hub-fold > .hub-state { flex:1 0 1em; flex-wrap:wrap; justify-content:flex-end; height:1.5em; line-height:1.5em; }
 .hub-state.is-ok > span:first-child { color:var(--ok); }
 .hub-state.is-warn { color:var(--warn); font-weight:640; }
-.hub-head > .btn { flex:none; width:26px; min-width:26px; height:28px; min-height:28px; padding:0; color:var(--text-muted); }
-/* Leave room for the state while keeping the menu button focusable after a move. */
-@media (hover:hover) {
-  .hub-head:not(:hover,:focus-within,:has(> .btn[aria-expanded=true])) > .btn:last-child {
-    position:absolute;
-    inset-inline-end:0;
-    opacity:0;
-    pointer-events:none;
-  }
-}
+/* Keep New chat and Options in place as the pointer or focus enters the row. */
+.hub-head > .btn.icon { flex:none; width:26px; min-width:26px; height:28px; min-height:28px; padding:0; color:var(--text-muted); }
+.hub-head > .btn:focus-visible { outline-offset:-2px; }
 .hub-head > .btn > .icon { width:15px; height:15px; }
 .hub-rows, .hub-inner { display:grid; grid-template-columns:minmax(0,1fr); gap:1px; min-width:0; }
 .hub-inner { padding-inline-start:16px; }
@@ -49,5 +42,5 @@ button.hub-other { cursor:pointer; }
 :is(.hub-line,button.hub-other):hover { background:var(--surface-hover); color:var(--text); }
 @media (pointer:coarse) {
   .hub-fold, .hub-line, button.hub-other { min-height:44px; }
-  .hub-head > .btn { width:44px; height:44px; }
+  .hub-head > .btn.icon { width:44px; height:44px; }
 }
