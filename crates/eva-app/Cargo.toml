@@ -1,0 +1,48 @@
+[package]
+name = "eva-app"
+version = "0.28.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "The Eva app for the Mac: a window with Eva's own pages, a menu bar item and notifications."
+publish = false
+
+[lib]
+name = "eva_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "eva-app"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+eva-doctor = { path = "../eva-doctor" }
+eva-endpoints = { path = "../eva-endpoints" }
+eva-notify = { path = "../eva-notify" }
+eva-setup = { path = "../eva-setup" }
+eva-worklevel = { path = "../eva-worklevel" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+ureq = { version = "2.12", default-features = false, features = ["json"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = "0.3.2"
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"] }
+objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-audio-types", "AVAudioBuffer", "AVAudioFormat", "AVAudioTypes"] }
+objc2-foundation = "0.3.2"
+objc2-speech = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-avf-audio", "SFErrors", "SFSpeechRecognitionRequest", "SFSpeechRecognitionResult", "SFSpeechRecognitionTask", "SFSpeechRecognitionTaskHint", "SFSpeechRecognizer", "SFTranscription", "SFTranscriptionSegment"] }
+objc2-user-notifications = "0.3.2"
+objc2-web-kit = "0.3.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

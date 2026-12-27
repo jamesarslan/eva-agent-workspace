@@ -1,0 +1,197 @@
+/* The Models page: one calm column. */
+.models-hub-view:has(> .models-page) { max-width: 52rem; }
+.models-page { display: grid; gap: var(--space-10); }
+.models-notices:empty { display: none; }
+.models-notices { margin-bottom: var(--space-6); }
+.models-up { display: inline-block; margin-bottom: var(--space-3); color: var(--text-muted); font-size: var(--text-md); }
+.models-block { min-width: 0; margin: 0; }
+.models-block > h2, .models-block-head > h2 { margin: 0; font-size: var(--text-dialog); font-weight: var(--weight-strong); }
+.models-block > .model-account-intro { margin: var(--space-2) 0 var(--space-4); }
+.models-block .field-error:empty { display: none; }
+.models-block-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); }
+.models-block-head .btn { color: var(--text-muted); }
+
+.models-default {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 20rem);
+  align-items: center;
+  gap: var(--space-3) var(--space-6);
+  padding: var(--space-5) 0;
+  border-bottom: 1px solid var(--border);
+}
+.models-default-title { display: flex; align-items: center; gap: var(--space-3); font-weight: var(--weight-medium); }
+.models-default-title .icon { color: var(--text-muted); }
+
+/* Accounts from three sources read as one list. */
+.models-page .models-accounts > .panel:not([hidden]) { display: block; margin: 0; padding: 0; border: 0; background: none; box-shadow: none; }
+.models-page .models-accounts > .panel > .panel-head { display: none; }
+.models-page .models-accounts .rows, .models-page .models-accounts .rows:not(:empty) { margin-top: 0; }
+.models-page .models-accounts .row {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  padding: var(--space-5) 0;
+  border-top: 0;
+  border-bottom: 1px solid var(--border);
+}
+.models-page .models-accounts .row > .model-account-actions { grid-column: 3; justify-content: flex-end; flex-wrap: nowrap; }
+.models-page .models-accounts .row > .model-account-actions:has(> .model-account-actions) { flex-wrap: wrap; }
+.models-page .account-models { color: var(--text); }
+.models-page .account-models:empty { display: none; }
+.models-page .models-group { margin: var(--space-5) 0 0; padding: 0; border: 0; border-radius: 0; }
+.models-page .models-group > :is(h2, h3) { margin: var(--space-5) 0 0; font-size: var(--text-md); font-weight: var(--weight-medium); color: var(--text-muted); }
+.models-page #models-found { display: block; }
+.models-page #models-found:not(:has(.row)) { display: none; }
+.models-page #models-found > .rows { display: block; }
+
+.model-account-manage { position: relative; }
+.model-account-manage > summary { list-style: none; }
+.model-account-manage > .model-account-more {
+  position: absolute;
+  inset-block-start: calc(100% + 4px);
+  inset-inline-end: 0;
+  z-index: 20;
+  display: grid;
+  min-width: 11rem;
+  gap: 0;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-2);
+}
+.model-account-manage > .model-account-more .btn { justify-content: flex-start; width: 100%; border: 0; background: none; font-weight: var(--weight-regular); }
+.model-account-manage > .model-account-more .btn:hover { background: var(--surface-hover); }
+
+/* What takes over sits below the default for chats, a step in. */
+.models-takeover { grid-column: 1 / -1; min-width: 0; padding-inline-start: calc(1em + var(--space-3)); }
+.models-switch { position: relative; display: inline-flex; align-items: center; justify-content: space-between; gap: var(--space-4); min-height: 32px; cursor: pointer; }
+.models-switch > input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
+.models-switch > input:focus-visible + .model-switch { outline: 2px solid var(--focus); outline-offset: 2px; }
+.models-switch > input:disabled + .model-switch { opacity: .5; }
+.models-takeover > .models-switch { display: flex; }
+.models-switch-word { color: var(--text-muted); font-size: var(--text-sm); text-align: end; }
+.models-takeover-alone { margin: 0; }
+.takeover-question { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); margin: var(--space-3) 0; color: var(--text-muted); }
+.models-order { list-style: none; margin: 0; padding: 0; }
+.models-order-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--space-3) var(--space-4);
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--border);
+}
+.models-order-row.is-only { grid-template-columns: minmax(0, 1fr) auto auto; }
+.models-order-row.is-off .row-title { color: var(--text-muted); }
+.models-order-row.is-target { background: var(--surface-hover); }
+.models-order-grip {
+  width: 10px;
+  height: 16px;
+  cursor: grab;
+  background: radial-gradient(circle, var(--text-muted) 1.2px, transparent 1.6px) 0 0 / 5px 5.33px;
+}
+.models-order-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); }
+.models-order-actions:empty { display: none; }
+.models-order-row > .models-switch { grid-column: -2 / -1; }
+.models-order-up .icon { transform: rotate(180deg); }
+#models-takeover-add { width: auto; border-color: transparent; background: none; padding-inline: 0; color: var(--link); }
+/* A finger scrolls the page. The arrows change the order there. */
+@media (hover: none) {
+  .models-order-row { grid-template-columns: minmax(0, 1fr) auto auto; }
+  .models-order-grip { display: none; }
+}
+.models-omp > summary { cursor: pointer; list-style: none; }
+.models-omp > summary::-webkit-details-marker { display: none; }
+.models-omp > summary > .icon { grid-column: 3; color: var(--text-muted); transition: transform .15s; }
+.models-omp[open] > summary > .icon { transform: rotate(180deg); }
+.models-omp > .rows { padding-inline-start: var(--space-6); }
+
+
+.models-advanced > summary { display: flex; align-items: baseline; gap: var(--space-4); padding: var(--space-4) 0; cursor: pointer; list-style: none; border-top: 1px solid var(--border); font-weight: var(--weight-medium); }
+.models-advanced > summary::-webkit-details-marker, .model-account-manage > summary::-webkit-details-marker { display: none; }
+.models-advanced > summary .row-meta { font-weight: var(--weight-regular); }
+.models-advanced > summary .icon { margin-left: auto; align-self: center; transition: transform .15s; }
+.models-advanced[open] > summary .icon { transform: rotate(180deg); }
+.models-advanced-link { display: grid; grid-template-columns: minmax(0, 1fr) auto; width: 100%; text-align: start; color: inherit; background: none; border: 0; border-bottom: 1px solid var(--border); padding: var(--space-4) 0; font: inherit; cursor: pointer; text-decoration: none; }
+.models-advanced-link:hover { background: none; }
+.models-advanced-link:hover .row-title { color: var(--link); }
+.models-advanced-link .icon { color: var(--text-muted); }
+
+@media (max-width: 640px) {
+  .models-page { gap: var(--space-8); }
+  .models-default { grid-template-columns: minmax(0, 1fr); }
+  .models-page .models-accounts .row:not(summary) { grid-template-columns: auto minmax(0, 1fr); }
+  .models-page .models-accounts .row > .model-account-actions { grid-column: 2; justify-content: flex-start; flex-wrap: wrap; }
+  .models-page .models-accounts .btn, .models-page .models-order .btn { min-height: 40px; }
+  .models-takeover { padding-inline-start: 0; }
+  .models-order-row, .models-order-row.is-only { grid-template-columns: minmax(0, 1fr) auto; }
+  .models-order-grip { display: none; }
+  .models-order-actions { grid-row: 2; grid-column: 1 / -1; justify-content: flex-start; }
+  .models-switch, #models-takeover-add { min-height: 40px; }
+  .model-account-manage > .model-account-more { inset-inline: auto 0; }
+  .models-advanced > summary { flex-wrap: wrap; }
+}
+
+@media (min-width: 721px) {
+  .models-hub-view #omp-work-preference { grid-template-columns: minmax(0, 1fr) auto; }
+}
+
+/* Every way to a model in one list, on Models and in First steps. */
+.sign-in-list[hidden] { display: none; }
+.setup-path > .sign-in-list { padding: var(--setup-gap) 0; }
+.sign-in-list #sign-in-find { flex: 0 1 17rem; min-width: 0; }
+.sign-in-status { margin: var(--space-3) 0 0; font-size: var(--text-md); color: var(--text-muted); }
+.sign-in-status.is-error { color: var(--danger-text); }
+.sign-in-status[hidden], .sign-in-status:empty { display: none; }
+.sign-in-ready-list { display: grid; gap: var(--space-2); }
+.sign-in-ready-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--border);
+  min-width: 0;
+}
+.sign-in-ready-main { display: grid; gap: 2px; min-width: 0; flex: 1 1 12rem; }
+.sign-in-ready-label { min-width: 0; overflow-wrap: anywhere; font-weight: var(--weight-medium); }
+.sign-in-way {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--border);
+  min-width: 0;
+}
+.sign-in-link-url { font-size: var(--text-sm); overflow-wrap: anywhere; word-break: break-word; }
+.sign-in-rows { margin: var(--space-4) 0 var(--space-3); }
+.sign-in-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--space-4);
+  width: 100%;
+  min-height: 44px;
+  padding: var(--space-3) var(--space-2);
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.sign-in-row:hover { background: var(--surface-hover); }
+.sign-in-row .row-main { display: grid; min-width: 0; }
+.sign-in-row .row-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sign-in-row .icon { color: var(--text-muted); rotate: -90deg; }
+.sign-in-state { color: var(--text-muted); font-size: var(--text-md); }
+@media (max-width: 560px) {
+  .sign-in-list > .models-block-head { flex-wrap: wrap; }
+  .sign-in-list #sign-in-find { flex: 1 1 100%; }
+  .sign-in-row { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .sign-in-row > .icon { display: none; }
+  .sign-in-row .row-meta { white-space: normal; }
+}

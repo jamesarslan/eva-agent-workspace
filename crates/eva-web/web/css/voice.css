@@ -1,0 +1,58 @@
+/* The microphone of the message box and the line with the words that are being spoken. */
+.box-pick.is-voice { flex: none; justify-content: center; width: 36px; padding: 0; touch-action: none; user-select: none; -webkit-touch-callout: none; }
+.box-pick.is-voice .icon { width: 19px; height: 19px; pointer-events: none; }
+.box-pick.is-voice[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-soft-text); box-shadow: inset 0 0 0 1.5px var(--accent); }
+
+.voice-line { display: flex; align-items: center; gap: var(--space-4); min-height: 32px; color: var(--text-muted); font-size: var(--text-base); line-height: 1.45; }
+.voice-level { display: inline-flex; flex: none; align-items: center; gap: 3px; height: 18px; }
+.voice-level i { width: 3px; height: 4px; border-radius: 2px; background: var(--border-control); }
+.voice-level i:nth-child(2) { --most: 14px; }
+.voice-level i:nth-child(3) { --most: 18px; }
+.voice-level:is([data-level="1"], [data-level="2"], [data-level="3"], [data-level="4"]) i:first-child,
+.voice-level:is([data-level="2"], [data-level="3"], [data-level="4"]) i:nth-child(2),
+.voice-level:is([data-level="3"], [data-level="4"]) i:nth-child(3),
+.voice-level[data-level="4"] i:nth-child(4) { height: var(--most, 9px); background: var(--accent); }
+@media (prefers-reduced-motion: no-preference) {
+  .voice-level i { transition: height 90ms ease-out; }
+}
+.voice-state { flex: 0 1 auto; min-width: 0; }
+/* Two rows with the newest words: what is older goes out at the top. */
+.voice-words { display: flex; flex: 1 1 0; flex-direction: column; justify-content: flex-end; min-width: 0; max-height: 2.9em; overflow: hidden; color: var(--text); overflow-wrap: anywhere; }
+.voice-live { color: var(--text-muted); }
+/* What was understood before the trouble stands below it. */
+.voice-line.is-trouble { flex-wrap: wrap; }
+.voice-line.is-trouble .voice-words { flex: 1 0 100%; order: 1; }
+.voice-line progress { flex: 1 1 6rem; min-width: 4rem; height: 6px; accent-color: var(--accent); }
+.voice-line .btn { flex: none; }
+.voice-languages {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  max-width: 60%;
+  min-height: 32px;
+  margin-inline-start: auto;
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-faint);
+  font: inherit;
+  font-size: var(--text-sm);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.voice-languages:is(:hover, [aria-expanded="true"]) { background: var(--surface-hover); color: var(--text); }
+.voice-place { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.voice-languages .icon { flex: none; width: 13px; height: 13px; margin-inline-start: var(--space-2); }
+
+/* Where there is little room, the place is only in the name of the button. */
+@container message-box (max-width: 520px) {
+  .voice-line { flex-wrap: wrap; gap: var(--space-3); }
+  /* A button goes below the words instead of squeezing them. */
+  .voice-line:has(> .btn:not([hidden])) .voice-words { flex-basis: 12rem; }
+  .voice-place { display: none; }
+}
+@media (max-width: 719px), (pointer: coarse) {
+  .box-pick.is-voice, .voice-languages { min-height: 44px; }
+  .box-pick.is-voice { width: 44px; }
+}

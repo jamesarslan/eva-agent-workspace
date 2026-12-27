@@ -1,7 +1,7 @@
 ---
 name: outline-draft-revise
 description: "Write or rewrite a document in passes. Use for a report, paper, article or long section: outline first, draft one section at a time, then revise separately for structure, clarity and style."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.4.0"
@@ -46,8 +46,10 @@ The shell commands are for macOS, Linux, Git Bash or WSL.
 4. Save the state before revising, so you can compare later:
 
    ```
-   cp <draft> /tmp/draft-before-revision.md
+   copy=$(mktemp); cat <draft> > "$copy"; echo "kept in $copy"
    ```
+
+   Write the name it prints in place of `<copy>` in step 8.
 
 5. Pass 1, structure. Move, add and cut. Do not reword.
    - List the headings: `grep -n '^#' <draft>` for Markdown, `grep -n -E '\\(sub)*section\*?\{' <draft>` for LaTeX, `grep -n '^=' <draft>` for Typst.
@@ -74,9 +76,7 @@ The shell commands are for macOS, Linux, Git Bash or WSL.
 8. Check that revising changed no facts:
 
    ```
-   grep -o -E '[0-9]([0-9.,]*[0-9])?%?' /tmp/draft-before-revision.md | sort > /tmp/numbers-before.txt
-   grep -o -E '[0-9]([0-9.,]*[0-9])?%?' <draft> | sort > /tmp/numbers-after.txt
-   diff /tmp/numbers-before.txt /tmp/numbers-after.txt
+   d=$(mktemp -d); grep -o -E '[0-9]([0-9.,]*[0-9])?%?' <copy> | sort > "$d/before"; grep -o -E '[0-9]([0-9.,]*[0-9])?%?' <draft> | sort > "$d/after"; diff "$d/before" "$d/after"
    ```
 
    No output: no number changed. Each line it prints is a number that was added (`>`) or removed (`<`). Put back every one you did not mean to change. With Pandoc installed, also run `pandoc <file> -t json | grep -o '"t":"Cite"' | wc -l` on both files: the count of citations should be the same unless you cut a passage on purpose.

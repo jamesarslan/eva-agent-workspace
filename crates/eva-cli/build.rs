@@ -8,9 +8,13 @@ const FILE_DESCRIPTION: &str = "Eva CLI - local-first AI agent workspace";
 const INTERNAL_NAME: &str = "eva";
 const ORIGINAL_FILENAME: &str = "eva.exe";
 
+#[cfg(feature = "full")]
 const TRAY_BIN_NAME: &str = "eva-tray";
+#[cfg(feature = "full")]
 const TRAY_FILE_DESCRIPTION: &str = "Eva Tray - local-first AI agent workspace";
+#[cfg(feature = "full")]
 const TRAY_INTERNAL_NAME: &str = "eva-tray";
+#[cfg(feature = "full")]
 const TRAY_ORIGINAL_FILENAME: &str = "eva-tray.exe";
 
 fn main() {
@@ -21,6 +25,12 @@ fn main() {
         return;
     }
 
+    // Windows gives a program 1 MB of stack, and reading all the commands in an unoptimized build
+    // needs more. Linux and macOS give 8 MB.
+    match env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+        Ok("msvc") => println!("cargo:rustc-link-arg-bin={BIN_NAME}=/STACK:8388608"),
+        _ => println!("cargo:rustc-link-arg-bin={BIN_NAME}=-Wl,--stack,8388608"),
+    }
     embed_windows_resources();
 }
 
@@ -102,7 +112,7 @@ BEGIN
             VALUE "FileDescription", "{desc}\0"
             VALUE "FileVersion", "{ver}\0"
             VALUE "InternalName", "{internal}\0"
-            VALUE "LegalCopyright", "MITNC-1.0 License\0"
+            VALUE "LegalCopyright", "MIT License\0"
             VALUE "OriginalFilename", "{orig}\0"
             VALUE "ProductName", "Eva Agent Workspace\0"
             VALUE "ProductVersion", "{ver}\0"
@@ -159,9 +169,11 @@ END
     );
     println!("cargo:rustc-link-arg-bin={BIN_NAME}={}", res_path.display());
 
+    #[cfg(feature = "full")]
     embed_tray_windows_resources(&out_dir, &version, (maj, min, pat, rev), &compiler, kind);
 }
 
+#[cfg(feature = "full")]
 fn embed_tray_windows_resources(
     out_dir: &PathBuf,
     version: &str,
@@ -225,7 +237,7 @@ BEGIN
             VALUE "FileDescription", "{desc}\0"
             VALUE "FileVersion", "{ver}\0"
             VALUE "InternalName", "{internal}\0"
-            VALUE "LegalCopyright", "MITNC-1.0 License\0"
+            VALUE "LegalCopyright", "MIT License\0"
             VALUE "OriginalFilename", "{orig}\0"
             VALUE "ProductName", "Eva Agent Workspace\0"
             VALUE "ProductVersion", "{ver}\0"
@@ -280,6 +292,7 @@ END
     println!("cargo:rustc-link-arg-bin={TRAY_BIN_NAME}={}", tray_res.display());
 }
 
+#[cfg(feature = "full")]
 fn render_eva_bgra(size: usize) -> Vec<u8> {
     const BG: (f32, f32, f32) = (0x14 as f32, 0x1b as f32, 0x1e as f32);
     const RIM: (f32, f32, f32) = (0x24 as f32, 0x33 as f32, 0x3a as f32);
@@ -349,6 +362,7 @@ fn render_eva_bgra(size: usize) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "full")]
 fn build_eva_ico(sizes: &[usize]) -> Vec<u8> {
     let mut images: Vec<(usize, Vec<u8>)> = Vec::with_capacity(sizes.len());
     for &s in sizes {

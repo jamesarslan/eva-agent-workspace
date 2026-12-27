@@ -1,12 +1,9 @@
 //! Owner-only operations on saved plugin accounts.
-use super::{
-    err, find_local_account_in_report, local_err, map_plugin_err, owner,
-    probe_plugin_tools_with_store, LocalState,
-};
+use super::{err, find_local_account_in_report, local_err, map_plugin_err, owner, LocalState};
 use axum::extract::{rejection::JsonRejection, Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
-use eva_plugins::{ChainedVault, PathLookup, PluginStore, ToolSharing};
+use eva_plugins::{ChainedVault, PluginStore};
 use serde::{
     de::{value::MapAccessDeserializer, MapAccess, Visitor},
     Deserialize, Deserializer,
@@ -165,66 +162,6 @@ pub(super) async fn install(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Input {
-    expected: Named<ToolSharing>,
-    next: Named<ToolSharing>,
-}
-
-pub(super) async fn save(
-    State(state): State<LocalState>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-    body: Result<Json<Named<Input>>, JsonRejection>,
-) -> Response {
-    if let Err(e) = owner(&state.cfg, &headers) {
-        return e;
-    }
-    let Ok(Json(Named(input))) = body else {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "Send previous and new permissions for the account and each Chat engine.",
-        );
-    };
-    match tokio::task::spawn_blocking(move || {
-        state
-            .provider
-            .set_plugin_sharing(&id, input.expected.0, input.next.0)
-    })
-    .await
-    {
-        Ok(Ok(account)) => Json(json!({ "ok": true, "account": account })).into_response(),
-        Ok(Err(e)) => local_err(e),
-        Err(_) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "Saving plugin permissions failed.",
-        ),
-    }
-}
-
-pub(super) fn save_in_dir(
-    dir: &Path,
-    id: &str,
-    expected: ToolSharing,
-    next: ToolSharing,
-) -> Result<eva_local::LocalPluginAccount, eva_local::LocalError> {
-    let store = PluginStore::open_default(dir).map_err(map_plugin_err)?;
-    store
-        .set_tool_sharing(id, expected, next, || {
-            let listing = probe_plugin_tools_with_store(&store, id, &PathLookup).ok()?;
-            (listing.reachable && listing.account_id == id)
-                .then(|| listing.tools.into_iter().map(|t| t.name).collect())
-        })
-        .map_err(map_plugin_err)?;
-    let report = eva_local::plugins_with_vault(dir, ChainedVault::for_dir(dir))?;
-    find_local_account_in_report(&report, id).ok_or_else(|| {
-        eva_local::LocalError::NotFound("Updated account not found after save.".into())
-    })
-}
-
 #[tokio::test]
 async fn plugin_adapter_install_requires_owner_exact_account_and_explicit_action() {
     let home = tempfile::tempdir().unwrap();
@@ -265,7 +202,9 @@ async fn plugin_adapter_install_requires_owner_exact_account_and_explicit_action
         };
         let action = json!({"service":"playwright","repair":false});
         let browser = format!("{id}/browser");
-        let choose = json!({"service":"playwright","action":"install","expected_managed":false});
+        // On a Mac every such account works in Eva's own browser, and there is no way to the person's.
+        let own = cfg!(target_os = "macos");
+        let choose = json!({"service":"playwright","action":"install","expected_managed":own});
         assert_eq!(post(&browser, choose.clone(), false), 403);
         assert_eq!(post("playwright/browser", choose.clone(), true), 404);
         assert_eq!(post(&format!("{browser}?action=install"), choose.clone(), true), 400);
@@ -279,13 +218,14 @@ async fn plugin_adapter_install_requires_owner_exact_account_and_explicit_action
             assert_eq!(post(&browser, invalid, true), 400);
         }
         for stale in [
-            json!({"service":"chrome-devtools","action":"install","expected_managed":false}),
-            json!({"service":"playwright","action":"repair","expected_managed":true}),
+            json!({"service":"chrome-devtools","action":"install","expected_managed":own}),
+            json!({"service":"playwright","action":"repair","expected_managed":!own}),
         ] {
             assert_eq!(post(&browser, stale, true), 409);
         }
         assert_eq!(post(&browser, choose, true), 400);
-        assert_eq!(post(&browser, json!({"service":"playwright","action":"system","expected_managed":false}), true), 200);
+        let system = json!({"service":"playwright","action":"system","expected_managed":own});
+        assert_eq!(post(&browser, system, true), if own { 400 } else { 200 });
         let path = format!("{id}/install");
         assert_eq!(post(&path, action.clone(), false), 403);
         assert_eq!(post("playwright/install", action.clone(), true), 404);
@@ -310,119 +250,6 @@ async fn plugin_adapter_install_requires_owner_exact_account_and_explicit_action
             400
         );
         assert_eq!(std::fs::read(store.store_path()).unwrap(), before);
-    })
-    .await
-    .unwrap();
-    server.abort();
-}
-
-#[tokio::test]
-async fn plugin_sharing_batch_route_requires_owner_and_current_permissions() {
-    use serde_json::Value;
-    let home = tempfile::tempdir().unwrap();
-    let store =
-        PluginStore::with_default_catalog(home.path(), eva_plugins::MemoryVault::new()).unwrap();
-    // A keyless GitHub account cannot contact a server. Revocation still has to work.
-    let id = store
-        .save_unassigned_account("github", "Docs", &Default::default(), &Default::default())
-        .unwrap()
-        .id;
-    let tool = "get_file_contents";
-    store.allow_tool(&id, tool).unwrap();
-    store.set_omp_chat_tools(&id, &[tool.into()]).unwrap();
-    store.set_pi_chat_tools(&id, &[tool.into()]).unwrap();
-    store.set_codex_chat_tools(&id, &[tool.into()]).unwrap();
-    store.set_claude_chat_tools(&id, &[tool.into()]).unwrap();
-    let mut cfg = crate::config::EvaConfig::default();
-    cfg.server.cf_access_allowed_emails = vec!["owner@example.com".into()];
-    let app: axum::Router = super::routes_with_data_dir(cfg.into(), home.path().to_owned());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!(
-        "http://{}/api/local/plugins",
-        listener.local_addr().unwrap()
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    tokio::task::spawn_blocking(move || {
-        let header = "cf-access-authenticated-user-email";
-        let owner = "owner@example.com";
-        let read = || {
-            let r: Value = ureq::get(&base)
-                .set(header, owner)
-                .call()
-                .unwrap()
-                .into_json()
-                .unwrap();
-            let plugin = r["plugins"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|p| p["id"] == "github")
-                .unwrap();
-            plugin["accounts"][0].clone()
-        };
-        let post = |account: &str, body: Value, authorized: bool| {
-            let mut req = ureq::post(&format!("{base}/{account}/sharing"));
-            if authorized {
-                req = req.set(header, owner);
-            }
-            let r = match req.send_json(body) {
-                Ok(r) | Err(ureq::Error::Status(_, r)) => r,
-                Err(e) => panic!("{e}"),
-            };
-            (r.status(), r.into_json::<Value>().unwrap())
-        };
-        let old = json!({"allowed_tools":[tool],"omp_chat_tools":[tool],"pi_chat_tools":[tool]});
-        let unchanged = json!({"expected":old,"next":old});
-        assert_eq!(post(&id, unchanged, true).0, 200);
-        let full = json!({
-            "allowed_tools":[tool],"omp_chat_tools":[tool],"pi_chat_tools":[tool],
-            "codex_chat_tools":[tool],"claude_chat_tools":[tool]
-        });
-        let empty = json!({
-            "allowed_tools":[],"omp_chat_tools":[],"pi_chat_tools":[],
-            "codex_chat_tools":[],"claude_chat_tools":[]
-        });
-        let mut revoke = json!({"expected":full,"next":empty});
-        revoke["expected"]["enabled_projects"] = json!([]);
-        let initial = read();
-        for field in ["pi_chat_tools", "codex_chat_tools", "claude_chat_tools"] {
-            assert_eq!(initial[field], json!([tool]));
-        }
-        assert_eq!(post(&id, revoke.clone(), false).0, 403);
-        assert_eq!(post("github", revoke.clone(), true).0, 404);
-        for bad in [
-            json!({"expected":full,"next":{"allowed_tools":[]}}),
-            json!({"expected":full,"next":empty,"secrets":{"key":"unexpected-value"}}),
-            json!({"expected":full,"next":[[],[],[]]}),
-            json!({"expected":full,"next":old}),
-            json!({"expected":old,"next":full}),
-            json!({"expected":old,"next":{"allowed_tools":[tool],"omp_chat_tools":[],"pi_chat_tools":[],"codex_chat_tools":null}}),
-            json!([full, empty]),
-        ] {
-            let (status, error) = post(&id, bad, true);
-            assert_eq!(status, 400);
-            assert!(!error.to_string().contains("unexpected-value"));
-        }
-        let (code, result) = post(&id, revoke.clone(), true);
-        assert_eq!(code, 200);
-        let account = &result["account"];
-        assert_eq!(account["id"], id);
-        assert_eq!(account["needs_key"], true);
-        assert_eq!(account["allowed_tools"], json!([]));
-        assert_eq!(account["omp_chat_tools"], json!([]));
-        let saved = read();
-        for field in ["pi_chat_tools", "codex_chat_tools", "claude_chat_tools"] {
-            assert_eq!(account[field], json!([]));
-            assert_eq!(saved[field], json!([]));
-        }
-        assert_eq!(post(&id, revoke, true).0, 409);
-        let mut restore = json!({"expected":empty,"next":full});
-        restore["expected"]["enabled_projects"] = json!([]);
-        let (code, error) = post(&id, restore, true);
-        assert_eq!(code, 409);
-        assert_eq!(error["code"], "conflict");
-        assert!(!error.to_string().contains("token"));
-        assert!(store.allowed_tools(&id).unwrap().is_empty());
     })
     .await
     .unwrap();

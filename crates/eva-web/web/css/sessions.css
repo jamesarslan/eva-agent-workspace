@@ -1,6 +1,5 @@
 /* Saved coding sessions. The history flag records a user's choice, not process activity. */
 .sessions-view {
-  max-width: 1160px;
   min-width: 0;
   overflow-wrap: anywhere;
   container: sessions / inline-size;
@@ -163,5 +162,5 @@
   .sessions-view:has(.is-inspecting) .sessions-folder-form { display: none; }
 }
 @media (max-width: 719px) {
-  .sessions-view { padding: 14px 16px calc(var(--bottom-bar-h) + env(safe-area-inset-bottom, 0px) + 24px); }
+  .sessions-view { padding: 14px 16px calc(env(safe-area-inset-bottom, 0px) + 24px); }
 }

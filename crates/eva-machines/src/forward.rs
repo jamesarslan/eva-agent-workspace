@@ -206,7 +206,7 @@ impl<H: MachineHost> Machines<H> {
         }
     }
 
-    fn write_tunnel(&self, path: &PathBuf, rec: &TunnelRecord) -> Result<(), MachineError> {
+    pub(crate) fn write_tunnel(&self, path: &PathBuf, rec: &TunnelRecord) -> Result<(), MachineError> {
         let json =
             serde_json::to_vec_pretty(rec).map_err(|e| MachineError::Message(e.to_string()))?;
         self.host
@@ -412,7 +412,10 @@ impl<H: MachineHost> Machines<H> {
                     .read_file(&log_path)
                     .map(|b| String::from_utf8_lossy(&b).into_owned())
                     .unwrap_or_default();
-                return Err(MachineError::Unreachable(explain(host, 255, &log)));
+                return Err(MachineError::Unreachable {
+                    message: explain(host, 255, &log),
+                    cause: crate::cause::cause(&log),
+                });
             }
             let state = self.host.pid_listening_on_port(child.pid, port);
             // A connect check alone cannot tell ssh's listener from another
@@ -435,9 +438,12 @@ impl<H: MachineHost> Machines<H> {
 
         self.host.end_child(&child, Duration::from_secs(3));
         self.write_tunnel(path, &idle)?;
-        Err(MachineError::Unreachable(format!(
-            "The SSH forward to {host} did not open within 10 seconds; check the connection, then retry."
-        )))
+        Err(MachineError::Unreachable {
+            message: format!(
+                "The SSH forward to {host} did not open within 10 seconds; check the connection, then retry."
+            ),
+            cause: crate::Cause::NoAnswer,
+        })
     }
 
     /// Open or reuse a loopback forward to `remote_port` on `host`.
@@ -485,7 +491,8 @@ impl<H: MachineHost> Machines<H> {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for path in files {
+        // The way to the Eva there comes and goes by itself. It is nobody's forward to list or end.
+        for path in files.into_iter().filter(|path| !path.ends_with(crate::eva_way::RECORD)) {
             let rec = self.load_tunnel(&path);
             let Some(local_port) = rec.port.filter(|&p| p > 0) else {
                 continue;
@@ -519,7 +526,7 @@ impl<H: MachineHost> Machines<H> {
         out
     }
 
-    /// List all forwards started by Eva across all saved machines and links,
+    /// List all forwards started by Eva across all saved computers and links,
     /// sorted by host and remote port.
     pub fn list_forwards(&self) -> Vec<ForwardEntry> {
         let mut hosts: BTreeSet<String> = self.labels().into_keys().collect();

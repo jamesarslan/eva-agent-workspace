@@ -1,6 +1,6 @@
 # Connect the iPhone app
 
-Eva has a native iPhone app for chat, the approvals inbox, voice notes and an Ops area. This page shows how to connect it to the computer Eva runs on, in one step: run `eva phone` at the computer and scan the code with the phone.
+Eva has a native iPhone app for chat, the approvals inbox and an Ops area. An older app may still offer voice notes, but Eva no longer takes them. This page shows how to connect it to the computer Eva runs on, in one step: run `eva phone` at the computer and scan the code with the phone.
 
 This release includes the [mobile web interface](web.md). Open it on your phone to use [Today](today.md), Work and Build. The native iPhone app is distributed separately. The pairing steps below apply if the app is already installed.
 

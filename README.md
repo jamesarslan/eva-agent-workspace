@@ -1,304 +1,127 @@
 # Eva
 
-[![CI](https://github.com/jamesarslan/eva-agent-workspace/actions/workflows/ci.yml/badge.svg)](https://github.com/jamesarslan/eva-agent-workspace/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/jamesarslan/eva-agent-workspace?sort=semver&label=release)](https://github.com/jamesarslan/eva-agent-workspace/releases/latest)
 
-**One workspace for your folders, models and coding agents.** Pick a project, choose a model and give the agent the tools it needs. Keep working from the browser or terminal.
+**Give Eva a bug and a test.** Eva is an open-source coding agent for your terminal, desktop and browser. With `eva run --check`, your test decides whether the fix worked.
 
-Bring Codex, Claude Code or another [supported agent](docs/agent-sign-ins.md). The built-in Eva Native agent works with an API or a [local model](docs/local-models.md). Eva is written in Rust for **macOS, Linux and Windows** and released under the [MITNC-1.0 license](LICENSE).
+**[Public beta 0.28.0](CHANGELOG.md)** · [Install Eva](docs/getting-started.md) · [Try a starter agent](docs/first-steps.md#6-pick-who-answers) · [Choose optional tools](docs/batteries.md)
 
-<p align="center">
-  <a href="https://jamesarslan.github.io/eva-agent-workspace/#inside-eva"><strong>Explore Eva</strong></a> &nbsp; · &nbsp;
-  <a href="https://jamesarslan.github.io/eva-agent-workspace/demos/">38-second demo and sample projects</a> &nbsp; · &nbsp;
-  <a href="https://jamesarslan.github.io/eva-agent-workspace/#watch-factory">Play Watch factory</a> &nbsp; · &nbsp;
-  <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/latest">Download</a> &nbsp; · &nbsp;
-  <a href="#quick-start">Quick start</a> &nbsp; · &nbsp;
-  <a href="docs/README.md">Docs</a> &nbsp; · &nbsp;
-  <a href="CHANGELOG.md">What’s new in 0.24</a>
-</p>
+Pick a model on a [connected computer](docs/other-computers.md), send a correction while Eva works and [reopen the chat by link](docs/web.md#find-archive-and-delete-chats). You can also [talk to an agent by text](docs/messaging.md) over Telegram or WhatsApp Business. Keep your work in Git while Eva is in beta.
 
-[![Eva Market with the Explore a project starter skill and public collections](docs/images/market-dark.png)](docs/agent-workspaces.md#install-and-clean-up-skills)
+[Watch the one-cent fix · 36 seconds](https://jamesarslan.github.io/eva-agent-workspace/#film) · [Choose a computer and model · 32 seconds](https://jamesarslan.github.io/eva-agent-workspace/#choose-a-machine) · [Docs for agents](https://jamesarslan.github.io/eva-agent-workspace/llms.txt)
 
-*Eva 0.24 with sample data. Explore twelve built-in skills or review a public skill before adding it to an agent.*
+In the example below, all three project tests passed. A separate check caught a half-cent rounding error. Eva tried again and the same check passed. You can review the file edits and use `/undo` to take them back.
 
-## Bring your setup
+<p align="center"><img src="docs/images/check-decides.png" width="520" alt="A terminal. Eva changes price.js. The model reports that npm test passed and writes: Not verified: nothing. Then Eva runs the check, and it fails with exit code 1. Eva changes price.js again, and the check passes on the second of three runs."></p>
 
-- **[Agents](docs/agent-workspaces.md)** starts with a role, skills and a folder. Give a specialist its own browser, choose how it remembers past work and decide when it should ask.
-- **[Plan Work](docs/agent-workspaces.md#start-a-team-from-chat)** opens with `/team` in Chat. Review up to four jobs side by side with their project, account and permissions. Use `/remote` to supervise OMP on another computer.
+*A real run in a sample project, with a 30B model on one graphics card and an adapter by Eva’s author. The model wrote that nothing was left to verify. The check, a test kept outside the project, found a mistake in the rounding, so Eva went on. That rule stood only in the test, not in the task. Ten runs of this job all ended with a passing check. “…” marks what was left out.*
 
-- **[Models](docs/model-connections.md)** searches presets, provider names and exact model IDs. In an idle OMP session, switch the main model without reopening the folder.
-- **[Chat](docs/web.md#eva-native-in-a-project)** can ask read-only workers to investigate a project. Review edits and commands in the same conversation.
-- **[Work](docs/work.md#starting-a-session)** lets you change the main model and thinking level for a single session while keeping your preset’s other roles.
-- **[Local models](docs/local-models.md)** connects to a server by port. You can also download a model and run it with llama.cpp.
-- **[Tools](docs/plugins.md)** lets you choose which connected services an agent can use in a folder.
-- **[Transfer setup](docs/model-connections.md#move-your-setup)** previews presets and account choices before import. Sign in on the destination computer to reconnect providers.
-
-## Why Eva
-
-You select Friday in a date filter. After a refresh, it says Thursday. Where did the day go?
-
-| Where | What you can do |
-| --- | --- |
-| [Chat](docs/web.md) | Explore how time zones affect dates. Take a draft into Work to test the idea. |
-| [Work](docs/work.md) | Give an agent a failing example. Review its requests and steer the fix. |
-| [Build](docs/recipes.md) | Save a regression check in a project recipe for future runs. |
-| [Watch](docs/web.md#watch-factory) | Follow the tests and open a waiting session to answer a question. |
-| [Today](docs/today.md) | Find pending approvals and see which revision passed its checks. |
-
-[Try the one-file fix](#try-a-one-file-fix) with a real agent, or [play the scripted demo](https://jamesarslan.github.io/eva-agent-workspace/#watch-factory) in your browser.
-
-## Quick start
-
-Download the [latest release](https://github.com/jamesarslan/eva-agent-workspace/releases/latest) for macOS (Apple silicon or Intel), Linux (ARM64 or x86-64) or Windows (x64). Verify it against `SHA256SUMS`. Unpack the archive and open a terminal in the extracted folder.
-
-Bundles are **unsigned and unnotarized**. On macOS the installer clears quarantine on installed copies. To run directly from the archive, check the [macOS instructions](docs/release-bundles.md#installing-and-uninstalling-a-bundle) first.
-
-### Try it without installing
-
-| Terminal | Run from the unpacked folder |
-| --- | --- |
-| macOS or Linux | `./bin/eva try` |
-| Windows PowerShell | `.\bin\eva.exe try` |
-
-1. Keep the terminal open. Choose **Sign in with trial file** in the browser and select the `secrets.env` file at the printed path.
-2. In a new **Chat** without a project, choose **Run offline checks**. Look for **3 of 3 passed**. This tests file edits, tool use and folder memory without a model or API key.
-3. Put a practice project in the printed work folder. Add and select it in a new Chat. **Inspect project** identifies file types and can suggest a test command without running it.
-
-Press **Ctrl+C** to stop. Each [trial](docs/setup-and-service.md#try-eva-without-installing-it) starts fresh at **Safe** without installing a service. The temporary folder remains on disk with your history and sign-in file. Keep it private.
-
-### Install for regular use
-
-Already using Eva? [Back up and upgrade](docs/maintenance.md) or [keep a second copy separate](docs/first-steps.md#installing-beside-another-eva).
-
-On **macOS or Linux**, run `./install.sh`, follow its PATH instructions, then set up Eva.
+**Get Eva:** [Windows · Mac · Linux](https://github.com/jamesarslan/eva-agent-workspace/releases/latest) ([step by step](docs/getting-started.md)). On a Mac, first [switch on `eva` for the terminal](docs/getting-started.md#on-a-mac-the-eva-app). Then, in your project:
 
 ```sh
-eva setup
-eva service status
+eva run --check "npm test" "Fix the bug that makes the test fail. Leave the test unchanged."
 ```
 
-If the service is stopped, run `eva service start`. Open the browser with `eva open`.
+**Let your agent set it up.** Paste this into Claude Code, Codex or another coding agent:
 
-In **Windows PowerShell**, use the setup command printed by the installer. The default is shown below.
-
-```powershell
-.\install.ps1
-& "$env:LOCALAPPDATA\Programs\Eva\eva.exe" setup
+```text
+Set up Eva on this computer. Read https://raw.githubusercontent.com/jamesarslan/eva-agent-workspace/main/docs/use-eva-from-another-agent.md and follow the text under “Let your agent set it up”.
 ```
 
-Follow the start and open commands printed by setup. To sign in, run `eva setup token --copy` and paste the token into your local browser. On Windows, use the same full path to `eva.exe` as above.
+It asks which Eva you want, looks for a model and tries one small task. You type keys and sign in yourself, never in its chat. [How another agent works with Eva](docs/use-eva-from-another-agent.md)
 
-The installer checks `SHA256SUMS` and copies the shipped programs (including `eva-tray.exe` on Windows) to your personal bin folder without administrator access or downloads. `eva setup --dry-run` previews service setup, and `eva shortcut` creates a single-icon Windows system-tray launcher with no console popups.
+Free, also for paid work, and without an Eva account. She works with your permissions and has no sandbox, and the programs are not signed yet, so Windows and macOS warn you. [Read this before you run her](#before-you-run-her).
 
-<details>
-<summary>Docker or Docker Compose</summary>
+## What you get
 
-The published image supports `linux/amd64` and `linux/arm64`. Run it with a named data volume and a port bound to this computer.
+### Your test has the last word
 
-```sh
-docker pull ghcr.io/jamesarslan/eva-agent-workspace:latest
-docker run -d --name eva -p 127.0.0.1:4310:4310 -v eva-data:/data \
-  ghcr.io/jamesarslan/eva-agent-workspace:latest
-docker exec -it eva eva connect
-```
+When the model says it is finished, Eva runs your command. If it fails, the model reads the output and goes on. After three failed checks she stops, says that it still fails and ends with exit code 6, so a script knows it too. You can set another number. [How the check works](docs/commands.md#eva-run)
 
-Alternatively, use the included [Compose file](docker-compose.yml).
+No test at hand? Type `eva` in a folder and tell her what you need.
 
-```sh
-git clone https://github.com/jamesarslan/eva-agent-workspace.git
-cd eva-agent-workspace
-docker compose pull eva
-docker compose up -d
-docker compose exec eva eva connect
-```
+### One line takes it back
 
-Open `http://127.0.0.1:4310` on the host and paste the [one-time code](docs/server.md#eva-in-docker). The printed link can point inside Docker. See [Hosting](docs/hosting.md) for source builds and optional HTTPS, Ollama and web search profiles.
+<p align="center"><img src="docs/images/undo.png" width="560" alt="A terminal. After eva -c, someone types /undo. Eva lists price.js with one line added and one removed, says that commands are not undone, and asks: Take Eva’s changes to 1 file back? After yes: 1 file is as before Eva’s changes. /redo turns that around."></p>
 
-</details>
+`eva -c` opens the job again, and `/undo` puts your files back as they were before it, however many rounds it took. It works without Git, and also for files of the project that a command deleted. You see the list first. [What it covers](docs/commands.md#commands-and-keys-of-a-conversation)
 
-<details>
-<summary>Build from source or preview the interface with sample data</summary>
+### Level with Goose, on one graphics card at home
 
-Use a current stable Rust toolchain. Run these commands from the repository root.
+56 public tasks that nobody working on Eva had read, two tries each, the same 30B model for all on one RTX 5090:
 
-```sh
-cargo build --workspace --locked
-target/debug/eva setup
-target/debug/eva service status
-```
-
-If necessary, run `target/debug/eva service start`. Open the browser with `target/debug/eva open`.
-
-For the sample workspace alone, run `cargo run -p eva-web --locked --example preview` and open `http://127.0.0.1:8787`. The preview uses example data and needs no account.
-
-</details>
-
-## Projects
-
-A project is a folder on Eva’s computer. Choose **Work → Add project** or run `eva project add <folder>`. For [another drive on Windows](docs/projects.md#adding-a-folder-on-windows), right-click Eva in the tray and choose **Add project folder…**.
-
-Choose **Start** beside a project to change the model, preset or access before you send a task. Clear **Remember settings for Quick start** to try a model once. Chat also works without a project.
-
-### Try a one-file fix
-
-You’ll need Node.js and [Oh-My-Pi (OMP)](docs/agent-setup.md). In [First steps](docs/first-steps.md), connect a model and choose OMP. You can skip plugins. Save this as `day.js` in an empty folder under your home directory.
-
-```js
-function dateLabel(timestamp) {
-  return new Date(timestamp).toISOString().slice(0, 10)
-}
-
-const day = dateLabel("2026-03-06T00:30:00+09:00")
-console.log(day)
-if (day !== "2026-03-06") process.exitCode = 1
-```
-
-Run `node day.js` in that folder. It prints `2026-03-05` and exits with an error. At half past midnight on Friday in Tokyo, it’s still Thursday in UTC.
-
-Add that folder as a project. In **Work → Start session**, choose the project, **OMP** and **Ask for everything**. Review the account before sending the task. A hosted model can receive the file and charge for the request.
-
-> Read `day.js`. Fix only `dateLabel` so it preserves the calendar day written in the timestamp. Leave the check unchanged. Show me the changed line and explain why it works.
-
-Review the edit, then run `node day.js` again. It should print `2026-03-06` and exit successfully. [Try this with your own bug report](docs/recipes.md#turn-a-bug-report-into-a-regression-test).
-
-## What needs you?
-
-Open **Today** or run `eva today`. **Needs you** links to the original question or approval. **Waiting** shows queued and paused runs. Open **Proofs** to inspect a revision and its checks.
-
-![Today with sample approvals, questions, paused work and a live session](docs/images/today.png)
-
-In Chat, enter `/watch-factory`. **Sessions** follows project activity. **Automation** shows local task lists, runs and factory plans. Choose **Play example** to explore the scripted review in **Map** or **Studio**.
-
-<details>
-<summary>Practice steering a session without touching a project</summary>
-
-Choose **Today → Play demo**, select a running session and try **Steer** or **Interrupt**. The six practice sessions are scripted. In a real session, controls depend on the agent.
-
-![The date filter practice session with a review question, recent activity and steering controls](docs/images/watch-factory.png)
-
-</details>
-
-## What it does
-
-| Feature | How to use it |
+| Program | Solved |
 | --- | --- |
-| [Agents and models](docs/model-connections.md) | Choose an account for each agent. Pi supports Chat only. A named FreeHand account requires Turbo. Review any switch that shares chat history. |
-| [Plugins](docs/plugins.md) | Connect tools through MCP. Choose access per agent and save an OMP tool selection for a project. |
-| [Templates](docs/templates.md) | Pick from 30 starters or save your own in **Settings → General → Templates**. Type `/template` to preview one and insert it as a draft. |
-| [Folder memory](docs/memory.md) | Opt in to keep a decision with one project. Preview which notes a future chat can use. |
-| [Task lists](docs/factory-batches.md) | Queue 2–10 tasks on a local Autonomous factory in Turbo. A question, failed check or missing result stops the list. **Stop after current** skips the rest. |
-| [Routines](docs/routines.md) | Run a saved request by hand, on a schedule or after a run. |
-| [Messaging](docs/messaging.md) | Practice commands in Settings before connecting Telegram or WhatsApp Business for read-only conversations. |
+| Eva, build of 23 December 2026 | 95 of 112 |
+| Goose 1.64.0 | 93 of 112 |
+| Eva, a newer trial build | 90 of 112 |
 
-## Safety levels
+The gaps are small enough to be chance. The model had an adapter by Eva’s author, and 0.28.0 itself has not run these tasks yet. [Every task, and how it was measured](docs/results.md)
 
-New installations start at **Safe**. The level applies across the computer. Chat and Work keep their own approval rules.
+### Your model, your key or your plan
 
-| Level | What happens in a coding run |
+Type [`/login`](docs/agent-sign-ins.md) in a chat, run `eva login` in a shell or open **Models** on the web page. Use `/logout` or `eva logout` to sign out or remove a key.
+
+| You have | In Eva |
 | --- | --- |
-| **Safe** | Review the plan before building. Supported workers can then edit the work copy and run project checks. |
-| **Balanced** | Work can start immediately. A reported risky command or protected change can pause the run for review. |
-| **Turbo** | Workers can run commands as you, including deleting files, installing software and pushing changes. Use only on a machine you can afford to lose. |
+| A model server: llama.cpp, vLLM, LM Studio, Ollama | She finds it on this computer by herself. [Set one up](docs/local-models.md) |
+| An API key | [Add it](docs/commands.md#eva-lanes). The service charges you |
+| A ChatGPT plan | Choose [Sign in with ChatGPT](docs/agent-sign-ins.md#sign-in-with-chatgpt-in-eva-herself) in Eva or use Codex and its own sign-in |
+| A Claude plan | Claude Code does the work. Eva [starts it in your project](docs/work.md) and shows its steps |
+| None of these | Eva can [download a model](docs/local-models.md#download-your-first-model), from 2.7 GB. How well a small one repairs bugs was not measured |
 
-Raise the level only at the host computer. Turbo needs explicit confirmation. A browser or phone can lower the level. For fewer prompts in one OMP session, see [hands-free edits and tests](docs/work.md#hands-free-edits-and-tests-for-one-session).
+With a model of your own, your words and files go to no model service. Web search still sends its search words out; `--no-web` turns it off. `eva run` takes the model that you chose last in this folder, and says which one it is.
 
-**Workers run as your user.** Eva preserves each agent’s permission checks. Workbench’s risky-command check depends on what workers report and cannot undo a command. [Read the safety rules](docs/safety.md).
+### All your computers in one place, and on your phone
 
-[OS sandboxing in Work](docs/safety.md#per-project-os-sandbox) is opt-in per project. It uses Bubblewrap on Linux or Seatbelt on macOS. If enabled but unavailable, the session cannot start. Network access stays open.
+<p align="center"><img src="docs/images/computers-side-bar.png" width="600" alt="Eva’s page in the browser. The side bar has a group for this computer and one for gpu-box. A chat of gpu-box is open."> <img src="docs/images/phone-answer.png" width="190" alt="Eva’s page at the size of a phone. She wants to run git push in demo-shop and says: Pushing to a remote repository needs your approval. Below are the buttons Allow once, Allow everything for this session and Deny."></p>
 
-## Sign-ins and keys
+With Eva and SSH on your other Macs and Linux computers, you start, follow and stop work there from the one in front of you. On a Windows computer you reach the chats. Pick an account and model configured on the computer doing the work. Its sign-ins stay there. [Connect your computers](docs/machines.md)
 
-Eva serves one owner and normally listens on `127.0.0.1:4310`. For a phone or another computer, [set up remote access](docs/server.md).
+The same page opens in the browser of your phone, once you [connect it](docs/server.md#step-by-step): read along, answer her question, stop her.
 
-- **[Agent sign-ins](docs/agent-sign-ins.md)** stay with each vendor’s unmodified command-line tool. Eva never reads, copies, proxies or stores subscription tokens.
-- **API keys and plugin secrets** use the operating system’s credential vault. When no vault is reachable on a headless server, Eva uses an owner-only file at `<EVA_HOME>/plugin-secrets.json` (mode `0600`).
-- **Remote models** can receive prompts, history, file contents and tool results. Providers set their own limits and charges. API billing is separate from subscriptions. Check [what leaves the computer](docs/privacy-and-security.md) before sharing a project.
+### Light, in Rust
 
-## Recommended local model
+| On the same Linux computer | Eva in the terminal | Goose 1.64.0 |
+| --- | --- | --- |
+| Program file | 31 MB | 160 MB |
+| Memory while it waits for your words | 23 MB | 57 MB |
 
-We recommend [Qwen4-35B-A3B-Pi-Agent](https://huggingface.co/jamesarslan/Qwen4-35B-A3B-Pi-Agent-GGUF) for coding and tool use. **Eva’s author made this optional Apache-2.0 fine-tune.** The smallest suggested setup needs a 16 GB GPU plus about 11.5 GB of free system memory, or an Apple silicon Mac with at least 24 GB of memory.
+Her input line stands within 10 milliseconds. The page for your browser comes from a second program of 56 MB, which takes up to 34 MB of memory at rest. A model on your computer or a browser needs its own on top. [How this was measured](docs/results.md#how-light-is-eva)
 
-Follow the [model guide](docs/recommended-local-model.md) to run `llama-server` with llama.cpp b12992 or newer. For a smaller machine, `eva recommend` suggests a model from the built-in catalog.
+### Only the agent, in your terminal
 
-## Other computers over SSH
+You want the agent and nothing around it? [eva-agent-cli](https://github.com/jamesarslan/eva-agent-cli) has it alone: one program, no service in the background, no page. The check, `/undo` and your own models are all in there.
 
-Add a host with `eva machines add <name> <user@host>`. Run `eva machines pair <name>` and follow its instructions, then `eva machines check <name>` to verify the connection. Eva uses [OpenSSH](docs/machines.md) and reports the negotiated key exchange.
+## Before you run her
 
-## Not built yet
+- **Sign-ins stay separate.** Each [coding agent](docs/more-coding-agents.md) keeps its own sign-in. Eva keeps her own ChatGPT sign-in in a private file on this computer and sends it only to OpenAI.
+- **She works as you, without a sandbox.** In a project she edits files and runs tests without asking, and asks before steps that look risky (without a measured judge, a new install asks before other commands too). Her rules miss things: on 25 December 2026 with the current rules, 60 of 254 known dangerous steps and 7 of 40 unseen ones ran without a question by the rules alone. `eva level safe` makes her ask before every change and command.
+- **Her agents may not change her.** She refuses when a program that they started wants to change her settings or answer her questions. There are [known ways around it](docs/safety.md#only-a-person-changes-eva).
+- **Your test decides only what it tests.** The model can change tests inside the project, so keep an important one outside. Eva runs it with your permissions and without a question, also when it runs files that the model wrote. Without `--check`, “done” is the model’s word.
+- **`/undo` is for files,** up to 5 MB each and with [other limits](docs/commands.md#commands-and-keys-of-a-conversation), not for what a command did elsewhere.
+- **What leaves the computer:** a hosted model gets your words and the files she reads. Web search is on and uses DuckDuckGo, Parallel, Keenable or Exa: [use your own, or turn it off](docs/web-reading.md#web-search). With an OpenRouter account or Google Vertex AI via the Google Cloud sign-in (not an API key of Google), a small second model there sees your words and a command before some steps, unless your own model does the work. [Everything else](docs/privacy-and-security.md)
+- **The programs are not signed yet:** [what to press](docs/getting-started.md#1-install-eva) on Windows and macOS.
+- She never updates herself, and Esc stops her. [How to remove her](docs/maintenance.md#windows-installer-and-linux-packages).
 
-- **Native Windows OS sandbox.** Use a supported Linux or macOS host for sandboxed Work sessions.
-- **Standalone desktop window.** Eva runs in a browser. `eva open --app` requests a separate browser window where supported.
-- **Public phone app.** Use the web interface on mobile. The [iPhone app](docs/phone.md) is in private testing. There is no Android app.
-- **Signed binaries and package store listings.** Use a release archive, Docker or source. Maintainers can start from a [packaging template](deploy/packaging/eva.rb).
-- **Separate user accounts.** Everyone with the owner token has the same access.
+All of it, with the numbers: [Safety](docs/safety.md).
 
-## Documentation
+## Licence
 
-Start with the [illustrated guide](https://jamesarslan.github.io/eva-agent-workspace/guide/) or browse the [full documentation index](docs/README.md).
+Eva is open source under the [MIT license](LICENSE). You can use, change, share and sell copies. Keep the copyright and permission notice with copies or substantial portions of the software.
 
-- **Set up** · [Getting started](docs/getting-started.md) · [Setup and service](docs/setup-and-service.md) · [Agent setup](docs/agent-setup.md) · [Hosting](docs/hosting.md) · [Updates and backups](docs/maintenance.md)
-- **Use Eva** · [Commands](docs/commands.md) · [Web interface](docs/web.md) · [Settings guide](docs/guide.md) · [Projects](docs/projects.md) · [Work sessions](docs/work.md) · [Import chats](docs/bringing-chats-along.md)
-- **Extend Eva** · [Models and lanes](docs/models-and-lanes.md) · [Packs](docs/packs.md) · [Web reading](docs/web-reading.md) · [Measuring the harness](docs/measuring.md) · [Architecture](docs/architecture.md) · [Release bundles](docs/release-bundles.md)
+## Read on
 
-## Repository layout
+Open [Agents](docs/first-steps.md#6-pick-who-answers) and choose **Try in Chat** for an example you can edit. See [which tools you need](docs/batteries.md), [choose a model on another computer](docs/other-computers.md#choose-a-model-on-another-computer) or [connect Telegram or WhatsApp Business](docs/messaging.md). To return to the same conversation, [copy its link or ID](docs/web.md#find-archive-and-delete-chats).
 
-The [Cargo workspace](Cargo.toml) builds `eva` (CLI), `eva-d` (service and web interface), `wb` (Workbench) and `eva-evals` (agent evaluation).
+- **Start:** [Getting started](docs/getting-started.md) · [A small bug to repair](docs/first-steps.md#a-small-bug-to-repair) · [Sample projects and films](https://jamesarslan.github.io/eva-agent-workspace/demos/)
+- **Use:** [All pages](docs/README.md) · [Commands](docs/commands.md) · [The page in your browser](docs/web.md) · [Local models](docs/local-models.md)
+- **Several computers:** [Connect them](docs/machines.md) · [Work there](docs/other-computers.md) · [Eva on a server](docs/server.md)
+- **Trust:** [Safety](docs/safety.md) · [Privacy](docs/privacy-and-security.md) · [Report a weakness](SECURITY.md)
+- **Changes:** [What is new](CHANGELOG.md) · [Updates and backups](docs/maintenance.md)
 
-<details>
-<summary>All workspace crates and supporting directories</summary>
+Eva is made by James Arslan. Something went wrong? [Open an issue](https://github.com/jamesarslan/eva-agent-workspace/issues).
 
-| Path | Role |
-| --- | --- |
-| `crates/eva-catalog` | Built-in model catalog and model file inspection. |
-| `crates/eva-cli` | The `eva` command-line client. |
-| `crates/eva-context` | Compact excerpts for long tool turns. |
-| `crates/eva-control` | Live settings shared by `eva` and `wb`. |
-| `crates/eva-daemon` | The `eva-d` service, API, Chat, Work, routines and runs. |
-| `crates/eva-doctor` | Environment checks and suggested fixes. |
-| `crates/eva-endpoints` | Model server discovery and connection checks. |
-| `crates/eva-engines` | Local model engine selection, downloads and installation. |
-| `crates/eva-evals` | Repeatable tasks for evaluating the agent and model. |
-| `crates/eva-factory` | Project recipes, approval levels, limits and worker selection. |
-| `crates/eva-hardware` | CPU, memory and GPU detection. |
-| `crates/eva-harness` | Agent loop, tools, questions, checklists and session records. |
-| `crates/eva-kits` | Project starters, FreeHand skills and slash commands. |
-| `crates/eva-local` | Shared local API response types. |
-| `crates/eva-lookaround` | Read-only project inspection and suggested checks. |
-| `crates/eva-machines` | SSH identities, key exchange reports and port forwarding. |
-| `crates/eva-mcp` | MCP client and server. |
-| `crates/eva-model-vertex` | Gemini on Vertex AI using the vendor’s `gcloud` sign-in. |
-| `crates/eva-packs` | Optional packs and hardware-aware installation plans. |
-| `crates/eva-pair` | One-time sign-in codes and pairing links. |
-| `crates/eva-plugins` | Plugin catalog, accounts, secrets and tool permissions. |
-| `crates/eva-recommend` | Local model suggestions for a given computer. |
-| `crates/eva-router` | Model selection and fallback order. |
-| `crates/eva-sessions` | Read-only access to earlier agent sessions and exported chats. |
-| `crates/eva-setup` | Setup, startup registration, side-by-side installs and removal. |
-| `crates/eva-templates` | Chat starters, Work recipes and factory jobs. |
-| `crates/eva-terminal` | Interactive terminal sessions, connection tickets and audit events. |
-| `crates/eva-turns` | One agent turn with model fallback and read-only limits. |
-| `crates/eva-web` | Embedded web interface and preview server. |
-| `crates/eva-webtools` | Web page reading and optional search services. |
-| `crates/eva-worklevel` | Computer-wide safety level and change history. |
-| `crates/wb` | Workbench runner, watcher, scanner and terminal interface. |
-| `crates/xtask` | Release bundle tooling. |
-| `dist-notes/` | Installer scripts and instructions shipped with the binaries. |
-| `deploy/` | Container, service and packaging files. |
-| `.github/` | CI, release and Pages workflows, issue and pull request templates. |
-| `docs/` | Documentation and screenshots. |
-| `gates/` | Repository checks. |
-| `site/` | Project site published with GitHub Pages. |
+### Repository layout
 
-</details>
-
-## How changes are checked
-
-Run `gates/run.sh` before submitting a change. Look for `GATES PASSED`. The script builds the workspace, runs tests in isolation, scans for secrets and checks for private names when a local list exists. CI covers Linux, macOS and Windows plus a Linux release bundle.
-
-See [AGENTS.md](AGENTS.md) for the working rules and [test coverage by feature](docs/parity.md) for the checks behind each capability.
-
-## Community, security and license
-
-- [Contribute a pull request](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md)
-- [Report a vulnerability privately](SECURITY.md)
-- [MITNC-1.0 license](LICENSE)
+One Rust workspace, one job for each crate: [all crates](docs/architecture.md#all-crates-and-folders) and [how changes are checked](docs/architecture.md#how-changes-are-checked). To take part: [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), [Code of conduct](CODE_OF_CONDUCT.md).

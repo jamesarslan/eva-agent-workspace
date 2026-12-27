@@ -2,22 +2,44 @@
 //! browser can ask for less access, never more than the computer and agent grant.
 use super::{Preferences, WorkLevel};
 use crate::{db::EvaDb, directory::Directory, projects};
+use eva_approvals::{Boxes, Mode};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub(crate) enum Access {
+    /// Nobody chose a mode, or the choice does not count here: a phone, a bot, the Safe level, an
+    /// agent that always asks. Each change and command asks, and looking things up is free.
     #[default]
+    Each,
+    Strict,
     Ask,
+    Edits,
     Smart,
+    /// Smart, because nobody chose a mode in this chat.
+    Usual,
     Full,
 }
 
 impl Access {
     pub(crate) fn parse(text: Option<&str>) -> Self {
         match text {
+            Some("strict") => Self::Strict,
+            Some("ask") => Self::Ask,
+            Some("edits") => Self::Edits,
             Some("smart") => Self::Smart,
+            Some("usual") => Self::Usual,
             Some("full") => Self::Full,
-            _ => Self::Ask,
+            _ => Self::Each,
+        }
+    }
+
+    pub(crate) fn mode(self) -> Mode {
+        match self {
+            Self::Each | Self::Strict => Mode::Strict,
+            Self::Ask => Mode::Changes,
+            Self::Edits => Mode::Edits,
+            Self::Smart | Self::Usual => Mode::Smart,
+            Self::Full => Mode::Everything(Boxes::default()),
         }
     }
 
@@ -29,16 +51,14 @@ impl Access {
         level: WorkLevel,
     ) -> Self {
         if !direct
-            || project.is_empty()
             || level == WorkLevel::Safe
             || agent.is_some_and(|p| p.archived || p.options.ask_changes)
         {
-            return Self::Ask;
+            return if self == Self::Strict { Self::Strict } else { Self::Each };
         }
         match self {
-            Self::Full if agent.is_some_and(|p| p.trusted(project, level)) => Self::Full,
-            Self::Smart => Self::Smart,
-            _ => Self::Ask,
+            Self::Full if project.is_empty() || !agent.is_some_and(|p| p.trusted(project, level)) => Self::Each,
+            chosen => chosen,
         }
     }
 }

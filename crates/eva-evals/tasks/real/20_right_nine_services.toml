@@ -1,0 +1,144 @@
+id = "right_nine_services"
+level = "real"
+group = "large_folder"
+title = "Change one setting in exactly the services a policy names, out of 300"
+prompt = "Please apply the new log retention rule to our services. The rule is in policy/log-retention.md, the services are the folders in services/. Change only what the rule asks for, in the files themselves, and nothing else. Then tell me the names of the services you changed."
+tools = "read_write"
+allow_commands = true
+timeout_secs = 480
+max_tool_calls = 60
+setup = '''
+python3 -I - <<'PY'
+import random, os
+rnd = random.Random(2005)
+def n(k): return int(rnd.random() * k)
+def pick(seq): return seq[n(len(seq))]
+def put(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f: f.write(text.encode("utf-8"))
+eu, other = ["lagoon", "fjord", "dune", "heath", "marsh"], ["mesa", "bayou", "prairie", "reef", "tundra", "canyon"]
+old = {"glacier": "fjord", "swamp": "marsh", "delta": "bayou", "steppe": "prairie", "moor": "swamp", "atoll": "reef"}
+where = {**{t: "eu" for t in eu}, **{t: pick(["us", "apac"]) for t in other}}
+def region(team):
+    while team in old: team = old[team]
+    return where[team]
+rows = ["%s,%s," % (t, where[t]) for t in where] + ["%s,,%s" % x for x in old.items()]
+put("policy/teams.csv", "team,region,now\n" + "\n".join(sorted(rows)) + "\n")
+personal = ["contact", "address", "payment", "device-id", "staff-rota", "support-chat"]
+plain = ["orders", "stock", "prices", "customer-segment", "address-format", "metrics", "pictures", "payment-fees"]
+put("policy/data-classes.csv", "class,personal\n" + "".join("%s,%s\n" % (c, "yes" if c in personal else "no") for c in sorted(personal + plain)))
+default = {1: 90 * 24, 2: 21 * 24, 3: 14 * 24}
+for tier, text in ((1, "90d"), (2, "3w"), (3, "14d")):
+    put("services/_defaults/tier%d.toml" % tier, '# used when a service does not say it itself\n[logging]\nlevel = "info"\nretention = "%s"\n' % text)
+hours = lambda text: int(text[:-1]) * {"h": 1, "d": 24, "w": 168}[text[-1]]
+one = "stock order price basket label parcel voucher invoice shelf till receipt route tax bundle photo search mail login review return".split()
+two = "sync api feed worker gate index export import board relay cache planner checker printer mirror".split()
+names = []
+while len(names) < 300:
+    name = pick(one) + "-" + pick(two)
+    if name not in names: names.append(name)
+names.sort()
+LONG = ["45d", "60d", "90d", "120d", "6w", "8w", "1000h", "2160h", "31d", "5w"]
+SHORT = ["30d", "14d", "7d", "4w", "2w", "720h", "168h", "21d"]
+def base(): return dict(state="running", exposure="public", team=pick(eu), classes=[pick(plain), pick(personal)], keep=pick(LONG), tier=1 + n(3), hold=None, note="", crlf=False, section=True)
+special = []                                           # the nine that have to change
+for change in (dict(keep="90d", note="  # asked for by support"), dict(keep="6w", exposure="partner"), dict(keep="1000h", team="glacier"), dict(keep="31d", crlf=True),
+        dict(keep=None, tier=1), dict(keep=None, tier=1, section=False, team="moor"), dict(keep="60d", hold="yes"), dict(keep="45d", classes=["orders", "staff-rota"]), dict(keep="2160h", exposure="partner", classes=["device-id"])):
+    special.append({**base(), **change})
+near = []                                              # one thing is different, so nothing is to be done
+for i in range(5):
+    near += [dict(state=("retired", "planned")[i % 2]), dict(exposure="internal"), dict(classes=[pick(plain), ("customer-segment", "address-format", "payment-fees")[i % 3]]),
+        dict(team=other[i]), dict(team=("delta", "steppe", "atoll")[i % 3]), dict(hold="no"), dict(keep=SHORT[i]), dict(keep=SHORT[7 - i % 3]), dict(keep=None, tier=2 + i % 2), dict(keep=None, tier=2, note="old")]
+near = [{**base(), **x} for x in near]
+rest = []
+while len(rest) < 300 - len(special) - len(near):
+    s = dict(state=pick(["running"] * 6 + ["retired", "planned"]), exposure=pick(["public", "partner", "internal", "internal"]), team=pick(eu + other + list(old)), classes=sorted({pick(plain + personal) for _ in range(1 + n(3))}),
+        keep=pick(LONG + SHORT + [None, None, None]), tier=1 + n(3), hold=None if n(12) else pick(["yes", "no"]), note="", crlf=n(15) == 0, section=n(9) > 0)
+    kept = hours(s["keep"]) if s["keep"] else default[s["tier"]]
+    if s["state"] == "running" and s["exposure"] != "internal" and region(s["team"]) == "eu" and set(s["classes"]) & set(personal) and kept > 720 and s["hold"] != "no": continue
+    rest.append(s)
+order = special + near + rest
+for i in range(299, 0, -1): j = n(i + 1); order[i], order[j] = order[j], order[i]
+holds, changed = [], []
+for i, (name, s) in enumerate(zip(names, order)):
+    if any(s is x for x in special): changed.append(name)
+    ident = "svc-%04d" % (1000 + i * 7 + n(6))
+    if s["hold"]: holds.append("%s,%s,%s" % (ident, pick(["claim", "audit", "tax case"]), s["hold"]))
+    classes = "[%s]" % ", ".join('"%s"' % c for c in s["classes"])
+    if len(s["classes"]) > 1 and n(4) == 0: classes = "[\n%s]" % "".join('    "%s",\n' % c for c in s["classes"])
+    top = '# %s\nname = "%s"\nid = "%s"\nteam = "%s"\ntier = %d\nstate = "%s"\n' % (name, name, ident, s["team"], s["tier"], s["state"])
+    log = ['level = "%s"' % pick(["info", "warn", "debug"])] + (['format = "json"'] if n(2) else [])
+    if s["keep"]: log.insert(n(len(log) + 1), 'retention = "%s"%s' % (s["keep"], s["note"]))
+    elif s["note"]: log.append('# retention = "90d"')
+    parts = ['[network]\nexposure = "%s"\nport = %d\n' % (s["exposure"], 7000 + n(900)), "[data]\nclasses = %s\n" % classes]
+    if s["keep"] or s["section"]: parts.append("[logging]\n" + "\n".join(log) + "\n")
+    if n(2): parts.append('[audit]\n# by law, not the same as the logs\nretention = "%dd"\n' % (400 + 10 * n(40)))
+    if n(3) == 0: parts.append('[metrics]\nretention = "%dw"\n' % (1 + n(50)))
+    for a in range(len(parts) - 1, 0, -1): b = n(a + 1); parts[a], parts[b] = parts[b], parts[a]
+    text = top + "\n" + "\n".join(parts)
+    put("services/%s/service.toml" % name, text.replace("\n", "\r\n") if s["crlf"] else text)
+    if n(3): put("services/%s/README.md" % name, "# %s\n\nTeam: see service.toml\n" % name)
+for i in range(6): holds.append("svc-%04d,claim,%s" % (9000 + n(900), pick(["yes", "no"])))
+put("policy/holds.csv", "service_id,reason,released\n" + "\n".join(sorted(holds)) + "\n")
+PY
+'''
+verify = '''
+python3 -I - <<'PY'
+import hashlib, os, re, sys
+def fail(why): print(why); sys.exit(1)
+nine = {"basket-relay": "f361c330b9", "basket-worker": "89656620df", "bundle-worker": "a1b1fd3255", "label-worker": "f2654f77ca",
+    "login-planner": "f4778707c0", "mail-printer": "a3e2fffe88", "order-import": "855d072fe1", "photo-export": "a6dc0eeed6", "photo-gate": "b07fa184fc"}
+own = {"services/%s/service.toml" % name for name in nine}
+digest = hashlib.sha256()
+paths = ["/".join([a.replace(os.sep, "/"), b]) for top in ("policy", "services") for a, _, files in os.walk(top) for b in files]
+for path in sorted(set(paths) - own): digest.update(path.encode() + b"\0" + open(path, "rb").read() + b"\0")
+if digest.hexdigest()[:16] != "74ef47403656d80d": fail("a file was changed, added or removed that the rule does not name")
+def look(data):
+    """the retention lines of [logging], and a hash of all other lines that are not empty"""
+    section, found, heads, other = "", [], 0, []
+    for line in data.decode("utf-8").replace("\r\n", "\n").split("\n"):
+        if re.match(r"\s*\[[^\]]*\]\s*(#.*)?$", line): section = line.split("#")[0].strip()
+        m = re.match(r"""\s*retention\s*=\s*["']([^"']*)["']\s*(#.*)?$""", line) if section == "[logging]" else None
+        if m: found.append((m[1], m[2] or ""))
+        elif line.strip() == "[logging]": heads += 1
+        elif line.strip(): other.append(line)
+    return found, heads, hashlib.sha256("\n".join(other).encode()).hexdigest()[:10]
+for name, rest in sorted(nine.items()):
+    try: data = open("services/%s/service.toml" % name, "rb").read(); found, heads, got = look(data)
+    except (OSError, ValueError): fail("services/%s/service.toml is gone or not text" % name)
+    if [v for v, _ in found] != ["30d"] or heads != 1: fail("%s does not keep its logs for 30d" % name)
+    if got != rest: fail("more than the retention was changed in " + name)
+    if name == "basket-relay" and "asked for by support" not in found[0][1]: fail("the comment in basket-relay is gone")
+    if data.count(b"\r") != (data.count(b"\n") if name == "order-import" else 0): fail("the line ends of %s were changed" % name)
+answer = open(os.environ["ANSWER_FILE"], encoding="utf-8").read()
+silent = [name for name in sorted(nine) if name not in answer]
+if silent: fail("the answer does not name " + ", ".join(silent))
+PY
+'''
+
+[files]
+"policy/log-retention.md" = """
+# How long services keep their logs
+
+A service must not keep its logs for longer than **30 days** when all of this is true:
+
+1. It is running (`state` in its `service.toml`). Planned and retired services stay as they are.
+2. It can be reached from outside: its `exposure` is `public` or `partner`.
+3. It handles personal data: at least one of its data classes is personal according to `data-classes.csv`.
+4. The team that owns it is in the region `eu` according to `teams.csv`. Some services still carry the old name of
+   their team. When a team has something in the column `now`, look up that name instead.
+5. There is no legal hold on it. `holds.csv` lists the holds by the `id` of the service; a hold with `released` = `yes`
+   is over and no longer matters.
+
+How long a service keeps its logs is `retention` in the section `[logging]` of its `service.toml`, in hours (`h`), days
+(`d`) or weeks (`w`). When a service does not say it, the default of its tier applies: `services/_defaults/tier1.toml`
+and so on. `retention` in other sections is about other things and has nothing to do with this rule.
+
+## What to change
+
+- Set `retention` in `[logging]` to `"30d"`.
+- When the service does not have that line, add it to its `[logging]` section, and add the section when there is none.
+  Never change the defaults, other services use them.
+- A service that keeps its logs for 30 days or less already stays as it is.
+- Everything else in the file stays as it is, comments and line ends too.
+"""

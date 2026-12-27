@@ -1,6 +1,6 @@
 //! Pinned DeepSeek Computer Use sidecar for the local owner. This is deliberately
 //! outside the account store. No harness or account grant can select the server.
-use super::{install, Error, Package};
+use super::{install, Error, Package, Progress};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -12,6 +12,8 @@ const PACKAGE: Package = Package {
     pin: PIN,
     lock: include_str!("../../assets/adapters/dsh.lock.json"),
     cli: "node_modules/@deepseek-ai/dsh/lib/bin.js",
+    // Measured there. The parts differ on every system.
+    megabytes: if cfg!(all(target_os = "macos", target_arch = "aarch64")) { Some(740) } else { None },
 };
 
 pub const SUPPORTED: bool = cfg!(any(
@@ -48,40 +50,19 @@ pub fn setup(home: &Path) -> Setup {
     }
 }
 
-pub fn install(home: &Path, repair: bool) -> Result<(), Error> {
+pub fn install(home: &Path, repair: bool, progress: &Progress) -> Result<(), Error> {
     if !SUPPORTED {
         return Err(Error::validation(
             "Computer Use needs macOS 14 or later or x64 Windows.",
         ));
     }
-    install::publish(&PACKAGE, home, &install::System, repair, || Ok(()))
+    install::publish(&PACKAGE, home, &install::System, repair, progress, || Ok(()))
 }
 
 /// Retire the private install. Leave unrelated folders and system permissions alone.
 pub fn remove(home: &Path) -> Result<(), Error> {
-    let root = PACKAGE.folder(home);
     let blocked = || Error::validation("Close Computer Use and check access to Eva’s data folder.");
-    if !SUPPORTED
-        || !home
-            .join("plugin-adapters")
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_dir())
-        || !root.symlink_metadata().is_ok_and(|m| m.is_dir())
-    {
-        return Err(blocked());
-    }
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .open(root.join("install.lock"))
-        .map_err(|_| blocked())?;
-    let _lease = install::lock_adapter(lock).map_err(|_| blocked())?;
-    let active = Package::active_id(&root).ok_or_else(blocked)?;
-    let dir = root.join(active);
-    install::prune(&root, "", None);
-    if dir.symlink_metadata().is_ok() {
-        return Err(blocked());
-    }
-    fs::remove_file(root.join("active")).map_err(|_| blocked())
+    (SUPPORTED && PACKAGE.retire(home)).then_some(()).ok_or_else(blocked)
 }
 
 /// Return just the private entry point and the system's Node interpreter. Never
@@ -199,7 +180,7 @@ mod tests {
         assert_eq!(setup(home).damaged, SUPPORTED);
         assert!(program(home).is_none());
         if !SUPPORTED {
-            assert!(install(home, false).is_err());
+            assert!(install(home, false, &Progress::default()).is_err());
         }
     }
 }

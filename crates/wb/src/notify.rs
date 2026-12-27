@@ -519,6 +519,14 @@ pub fn maybe_send_event_email(
     if !cfg.on_events.is_empty() && !cfg.on_events.iter().any(|e| e.eq_ignore_ascii_case(status)) {
         return None;
     }
+    let (subject, plain, html) = event_mail(&cfg, run_id, status, repo, harness, task, body_detail);
+    Some(send_smtp_multipart(&cfg, &subject, &plain, Some(&html)))
+}
+
+/// The subject, the text and the page of a mail about a run. A reply to it can say yes, so it
+/// writes out every sign that a mail program would hide.
+fn event_mail(cfg: &NotifyConfig, run_id: &str, status: &str, repo: &str, harness: &str, task: &str, body_detail: &str) -> (String, String, String) {
+    let (task, body_detail) = (&*eva_approvals::visible(task), &*eva_approvals::visible(body_detail));
     let short = if run_id.len() > 4 { &run_id[run_id.len() - 4..] } else { run_id };
     let (status_label, pill_bg, pill_fg) = match status {
         "awaiting_approval" | "needs_input" => ("ACTION NEEDED", "#fef3c7", "#92400e"),
@@ -611,7 +619,7 @@ pub fn maybe_send_event_email(
          </body></html>",
         html_escape(&short_title)
     );
-    Some(send_smtp_multipart(&cfg, &subject, &plain_body, Some(&html_body)))
+    (subject, plain_body, html_body)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -941,6 +949,17 @@ mod tests {
         let parsed: NotifyConfig = serde_json::from_str(&s).unwrap();
         assert_eq!(parsed.smtp_port, 465);
         assert!(parsed.enabled);
+    }
+
+    #[test]
+    fn a_mail_that_can_be_answered_with_yes_writes_out_every_sign() {
+        let cfg: NotifyConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true, "smtp_host": "smtp.example.com", "smtp_port": 465, "from_email": "a@example.com", "to_email": "b@example.com",
+        })).unwrap();
+        let (subject, plain, html) = event_mail(&cfg, "run-1", "awaiting_approval", "demo-repo", "replay", "Clean\u{202e} up", "Run `rm a\u{200b}b`\rthen stop.");
+        assert!(subject.ends_with("Clean<U+202E> up"), "{subject}");
+        assert!(plain.contains("Run `rm a<U+200B>b`\\x0dthen stop."), "{plain}");
+        assert!(html.contains("a&lt;U+200B&gt;b") && !html.contains(['\u{200b}', '\u{202e}', '\r']), "{html}");
     }
 
     #[test]

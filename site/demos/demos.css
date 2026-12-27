@@ -1,20 +1,3 @@
-/* Demo walkthroughs. The video loads only when requested. */
-.player { position: relative; background: #0e1319 }
-.film video { width: 100%; height: auto; display: block; aspect-ratio: 16 / 9 }
-.play-demo:not([hidden]) {
-  position: absolute; inset: auto auto 7% 50%; transform: translateX(-50%); white-space: nowrap;
-  display: flex; align-items: center; gap: .75rem; min-height: 44px; padding: 8px 18px;
-  color: #101419; background: #fcf8ee; border-radius: 30px; border: 0;
-  box-shadow: 0 2px 6px #0005,0 12px 32px #0009; font-size: .92rem; font-weight: 600
-}
-.play-demo small { font: .78rem var(--mono); padding-left: .75rem; border-left: 1px solid #77808c }
-.play-demo:hover { background: #9ce8d9 }
-.play-demo:focus-visible { outline: 3px solid #ff9879; outline-offset: 4px }
-.film-error { padding: .8rem 1rem 0 }
-@media(max-width: 460px) {
-  .play-demo:not([hidden]) { bottom: 4%; padding-inline: 12px; font-size: .84rem }
-}
-.film figcaption { display: block; padding: 14px 20px; font-size: .82rem; line-height: 1.5 }
 .film details { margin-inline: 20px; font-size: .92rem }
 .film summary { padding-block: 14px }
 .film p,.answers p { padding-bottom: 16px; max-width: 62ch }
@@ -61,14 +44,11 @@
   .catalog nav { position: static; grid-template-columns: 1fr 1fr }
   .more-demos { grid-template-columns: repeat(2,1fr) }
 }
-@media(min-width: 631px) and (max-width: 760px) {
-  .nav nav [href="../#workflow"] { display: none }
-}
 @media(max-width: 630px) {
   .catalog nav { font-size: .85rem }
   .catalog nav a { padding-inline: .5rem }
   .catalog summary { gap: .6rem; padding-inline: .35rem }
-  .catalog summary span { font-size: .74rem; max-width: 8ch }
+  .catalog summary span { font-size: .74rem }
   .case-content { padding-inline: .4rem }
   .case-content pre.copyable { flex-direction: column-reverse }
   .case-content .permalink { margin: 0 0 0 1rem }

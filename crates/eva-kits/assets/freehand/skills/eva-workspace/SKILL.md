@@ -1,7 +1,7 @@
 ---
 name: eva-workspace
 description: "Use Eva MCP workspace batteries, project AGENTS.md conventions, and git worktree isolation from Microsoft FreeHand."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.1.0"
@@ -29,6 +29,7 @@ Use these Eva batteries by job:
 | --- | --- |
 | `eva_projects_list` | List registered Eva projects and workspace paths |
 | `eva_runs_list` | Check active, paused, and recent Workbench runs |
+| `eva_runs_show` | Look at one run, or wait until it stops working |
 | `eva_runs_start` | Start a Workbench builder or planning run (approval-gated) |
 | `eva_runs_reply` | Reply to or approve a paused Workbench run |
 | `eva_memory_search` | Search saved workspace facts and prior decisions |

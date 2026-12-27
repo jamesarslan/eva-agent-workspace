@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/eva-acp",
+    "crates/eva-agent",
+    "crates/eva-app",
+    "crates/eva-approvals",
     "crates/eva-catalog",
     "crates/eva-daemon",
     "crates/eva-cli",
@@ -10,12 +14,18 @@ members = [
     "crates/eva-recommend",
     "crates/eva-hardware",
     "crates/eva-sessions",
+    "crates/eva-judge",
     "crates/eva-kits",
     "crates/eva-context",
+    "crates/eva-recall",
     "crates/eva-harness",
+    "crates/eva-helpers",
     "crates/eva-plugins",
+    "crates/eva-programs",
     "crates/eva-local",
     "crates/eva-web",
+    "crates/eva-model-api",
+    "crates/eva-model-codex",
     "crates/eva-model-vertex",
     "crates/eva-lookaround",
     "crates/eva-engines",
@@ -30,14 +40,23 @@ members = [
     "crates/eva-factory",
     "crates/eva-templates",
     "crates/eva-terminal",
+    "crates/eva-trust",
+    "crates/eva-tui",
     "crates/eva-worklevel",
+    "crates/eva-notify",
+    "crates/eva-permissions",
+    "crates/eva-signin-openai",
     "crates/eva-pair",
     "crates/eva-control",
+    "crates/eva-video",
+    "crates/eva-voice",
+    "crates/eva-files",
+    "crates/eva-ears",
     "crates/wb",
 ]
 
 [workspace.package]
-license-file = "LICENSE"
+license = "MIT"
 repository = "https://github.com/jamesarslan/eva-agent-workspace"
 homepage = "https://jamesarslan.github.io/eva-agent-workspace/"
 authors = ["James Arslan and Eva contributors"]

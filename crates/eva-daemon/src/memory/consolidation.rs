@@ -89,11 +89,11 @@ impl EvaDb {
             ..Preview::default()
         };
         // Same order as agent recall. Grouping never promotes a rejected copy.
-        let mut stmt = tx.prepare(
-            "SELECT id,scope_id,kind,title,body,tags,source,helpful_count,unhelpful_count,updated_at
-             FROM scoped_memories WHERE scope_id=?1 AND source='marked' AND id GLOB 'marked_*'
-             ORDER BY (helpful_count-unhelpful_count) DESC, updated_at DESC, seq DESC LIMIT ?2",
-        ).map_err(|e| e.to_string())?;
+        let mut stmt = tx.prepare(&format!(
+            "SELECT {NOTE_COLUMNS} FROM scoped_memories m
+             WHERE m.scope_id=?1 AND m.source='marked' AND m.id GLOB 'marked_*'
+             ORDER BY (m.helpful_count-m.unhelpful_count) DESC, m.updated_at DESC, m.seq DESC LIMIT ?2",
+        )).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![id, MAX_MARKED_NOTES], row_to_scoped_entry)
             .map_err(|e| e.to_string())?;
@@ -101,7 +101,9 @@ impl EvaDb {
         for row in rows {
             result.marked_count += 1;
             let note = self.visible_note(row.map_err(|e| e.to_string())?);
-            if note.body == HIDDEN_NOTE || note.unhelpful_count > note.helpful_count {
+            if note.body == HIDDEN_NOTE || note.unhelpful_count > note.helpful_count
+                || note.replaced_by.is_some() || note.stale_at.is_some()
+            {
                 continue;
             }
             result.eligible_count += 1;

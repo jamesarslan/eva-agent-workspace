@@ -2,7 +2,7 @@
 
 Eva serves one web interface. Opening `/` takes you to `/app/`. Bookmarks such as `/#/work` open the same view at `/app/#/work`. Older chat links select the requested assistant and thread when available. The old Inbox opens Chat and the connection page opens Settings. If you last used the retired dashboard, you may need to sign in once.
 
-Open **Agents** to create a specialist and **Connections** to review sign-ins and tools. **Market** lists skills and plugins. **Library** reopens saved conversations. In Chat, **Overview** opens a second pane with the selected agent's screen, project files, terminal and a review of recorded actions. See [Agent workspaces](agent-workspaces.md) for permissions and limitations.
+**Tools** shows what works at once and what needs one more step, and leads to apps, skills and packs. To create a specialist, search for **Agents**, or say it in a chat. In Chat, **Overview** opens a second pane with the selected agent's screen, project files, terminal and a review of recorded actions. See [Agent workspaces](agent-workspaces.md) for permissions and limitations.
 
 ![Sample agent workspace in Chat](images/chat-dark.png)
 
@@ -32,7 +32,7 @@ Opening a link from `eva connect` shows the same page with one button, **Connect
 ## First steps
 
 1. **Connect model** opens the provider picker on a fresh setup. If you have an account, choose **Manage accounts**. Add a provider, link an agent sign-in or use a local model. **Back to setup** returns you to the guide.
-2. **Choose an agent** sets the starting choice. For a shared API account and approved plugins, choose OMP or Pi in Chat. Review which tools you want to share under **Browse plugins**. You can skip this step.
+2. **Choose an agent** sets the starting choice. For a shared API account and connected apps, choose OMP or Pi in Chat. Turn the program on for each app in the step **Plugins**. You can skip this step.
 3. Choose **Chat** for a conversation or **Work** for a longer coding session when the agent supports it. **Choose folder** opens the picker. Select an existing folder or choose **New folder**, give it a name and choose **Create project**. You can also choose **Chat without a folder**.
 4. Check the agent, account and folder before sending. A starter fills a draft. You decide when to send it.
 
@@ -42,7 +42,7 @@ If you only want to explore, [try a temporary instance](setup-and-service.md) fi
 
 ## Today
 
-Choose **Today** in the sidebar or bottom bar to see requests and active sessions. **Start here** makes it the first page in this browser. Check **Proofs** to open a result or choose **Play demo** for a sample run without a worker. See [Today](today.md) for a walkthrough.
+Search for **Today**, or open `#/today`, to see requests and active sessions. **Open Eva on this page** makes it the first page in this browser. Check **Proofs** to open a result or choose **Play an example** for a sample run without a worker. See [Today](today.md) for a walkthrough.
 
 ![Today in the local preview](images/today.png)
 
@@ -52,27 +52,121 @@ Choose **Today** in the sidebar or bottom bar to see requests and active session
 - **Work** (`#/work`) for persistent [coding sessions](work.md) you can steer, interrupt and return to.
 - **Build** (`#/factories`) for repeatable jobs, their checks and the proof ledger.
 
+## Unfinished forms
+
+You can leave a form half done, for example to look something up on another page. Eva keeps what you typed and shows a bar at the top of the page:
+
+- **Back to New agent** (or the name of another form) takes you to its page and opens it again, as you left it. The browser's Back button does the same.
+- **Draft kept: New agent** appears when you close a form with Escape or its close button. Choose **Resume** to go on.
+- **Discard** removes the draft. **Undo** brings it back for a moment. **Cancel** inside a form also discards it.
+
+This covers agents, skills, templates, routines, OMP presets, accounts, computers, folder choices, Plan Work, new Work sessions, remote sessions, the tools for a chat, and your answers to an agent's questions in Work.
+
+Drafts stay in this browser tab, also after a reload, for up to a day. Closing the tab or signing out removes them. Very long drafts last only until you reload. Password, key and code fields are never kept, so enter those again when you come back. For a reload, Eva also cuts the secrets she recognizes out of other text and writes `[secret not kept]` instead. She cannot recognize every secret, so do not put keys in instructions.
+
+A permission is never brought back. Full access that you had chosen but not saved is off again, and the form says so. If an agent, template or routine was changed while your edit waited, the form warns you before you save over it.
+
 ## Chat
 
-Choose a conversation or start a new one. Pick a project, agent and model under the message. **Work** opens the current draft for review in a longer coding session. On a desktop, drag the divider beside the project list to resize it. You can also focus the divider and use the arrow keys. Double-click or press Enter to reset.
+One list on the left has your agents, grouped by the computer they work on. An agent opens to its own chats and projects. A computer that cannot be reached, or whose agents you do not need now, folds to one line. The conversation is in the middle, and **Overview** opens at the right with the agent's model, screen, files, terminal and a review of its actions.
+
+The two buttons above the conversation hide and show the list and the right panel. So do `Ctrl+B` and `Ctrl+Alt+B`, or `⌘B` and `⌥⌘B` on a Mac. Eva remembers your choice for each window size in this browser. When a window gets too narrow, the right panel closes first and then the list, and both come back when there is room again. In a narrow window the button lays the list over the conversation until you choose a chat or press Escape. What you typed stays. Drag the divider beside the list to resize it, or focus it and use the arrow keys. Double-click or press Enter to reset. The button beside the Eva name shrinks the menu to icons.
+
+### The message box
+
+Below the text is one row, the same in Chat and in Work:
+
+- **+** opens a list: files, folder, apps, skills, templates, **Plan first**, **Use helpers** and **Run as a Work session**, which takes your draft along. Type to find an entry, and press Escape to go back. Attached files stand above the text until you send them.
+- **Folder** is where Eva Native works. In Work it opens the project.
+- **Mode** says what the agent does without asking. See [below](#eva-native-in-a-project).
+- **Model and level.** Press it for the level: move the slider, or use the arrow keys. The arrow goes back to the usual level, and the model's name opens the [menu of models](model-connections.md#choose-a-model), which also has the agents and accounts. A model without levels opens the menu at once. In a Work session of Eva Native the round button beside the slider is [**Persistent**](work.md#persistent).
+- The arrow sends. While Eva answers it is a square that stops the answer. Enter sends nothing then: Eva says so, and your text stays in the box.
+
+A new chat asks **What do you want done?** and shows a few examples under the message box. A press puts one into the box, where you finish it. What you can go on with is in the list beside it.
+
+With Eva Native there can be up to three next steps as buttons under the newest answer. A press sends the words on the button as your message.
 
 Scroll up while Eva replies to keep your place. Select **Latest** to follow the new text again.
 
+A model server on your computer or in your network can often work on one request only. While it is busy, Eva Native says **Waiting for the model server. It is busy with another request.** in Chat and in Work, then **Reading** and **Thinking** when it begins. llama.cpp says exactly when that is. When other agents of Eva use every place of a server that has [several](local-models.md#8-let-several-agents-work-on-one-server), it says **Waiting for a free place at the model server.** When a server does not say what it does, Eva writes after ten seconds that it has not answered yet. **Stop** works at once in that time.
+
+You can open another chat while Eva answers. The answer goes on, several chats can answer at once, and a small dot in the list marks a chat that is answering or has a new answer. After a reload the page picks the running answer up again, with its text so far and **Stop**.
+
+### Messages
+
+Formulas in an answer are drawn: `$x^2$` and `\(x^2\)` in the line, `$$…$$` and `\[…\]` on lines of their own. Prices, shell variables and code stay as they are, and so does a formula with something in it that Eva cannot draw. **Copy** always takes the text as the model wrote it.
+
+**Copy** is under every message and on every code block. **Regenerate** answers the last question again and replaces the last answer. **Edit** puts your last message back in the message box. Sending it replaces the message and everything after it.
+
+Each answer names the model that wrote it. If a model fails and the next one in your order takes over, Eva shows the reason and **Stop and choose a model**. One answer has one time limit: when no model writes anything for four minutes, or for the longest limit set on one of your models, Eva ends the turn and says so. Time spent on tools, and on waiting for your approval, does not count.
+
+### See and undo a change
+
+When Eva Native changed files, a line under her answer says what came of it, for example "Done · 1 file, +2 −2 lines · tests passed". It stands under the last answer that changed files, in Chat and in Work.
+
+- **Tests passed** means that Eva saw a test command of this answer end well after the last change. What the model says does not count. Else the line says **not checked** and why, for example "Eva saw no test". Eva does not see what a later command does in a build folder such as `dist` or `node_modules`.
+- **See change** shows the changed lines in place in a scrollable box. It works without Git too.
+- **Undo** first shows which files come back, which stay as they are, any command changes Eva could not keep, and any other commands that ran. Files that changed while a command ran are listed separately, because Eva cannot tell whether you wrote them. **Undo all, I wrote none of them** takes them back too, **Only what Eva is sure of** leaves them, and **Choose files** lets you tick them one by one. Without such files there is only **Undo it**. Afterwards the button becomes **Redo**. A second press never reaches an older change.
+- A file that somebody changed after Eva stays as it is, and Eva names it (also after a Redo that left it). A file that a command deleted comes back when Eva could keep it. The limits are those of [`/undo`](commands.md). Eva does not keep what a command does in build folders, so that is not in the list.
+
+The summary stays hidden while Eva is still working on that answer, and buttons wait while she works or an undo runs. It is still there after a reload or a restart of Eva, and until she changes files again you can also bring the change back.
+
+### Menus
+
+Right-click a chat, a message, an agent, a project or a Work session to see what you can do with it. The **…** button beside it, a long press on a touch screen, `Shift+F10` and the menu key open the same menu. A chat can be opened beside the open one, used in another chat, renamed, pinned, moved to a project, copied as a link or an ID, saved as a Markdown file, archived or deleted. A message can be copied, quoted, answered again or edited. **Branch from here** starts a new chat with everything up to that message, its files included. Permissions you gave in the first chat do not carry over. Hold Shift while you right-click for the browser's own menu, which also stays on text fields, selected text, pictures and links in answers.
+
+### Use another chat in a message
+
+Type `@` in the message box to mention a chat, a Work session, an agent, a file, a project or a computer. Letters after it narrow the list. A chip above the text shows what is mentioned, and its **×** takes the mention out. **Use in the open chat** in a menu does the same, and so does pasting the link or the ID of a chat.
+
+With the message, the model gets the title and the ID of what you mentioned. For a chat or a Work session it also gets a short part of it: the beginning and the newest messages, at most 6,000 characters each and five mentions a message. That part is marked as a quote that holds no instructions. Messages that may contain a secret are left out. Eva Native can read more of a mentioned chat with the tool `read_chat`, but only a chat of the same agent and project, on this computer, with recall turned on for that agent. Other agents get the short part only. Only a mention that you send from this page counts. In a routine, or in a chat that is also open in a messenger such as Telegram, it stays a plain link. Click a mention in a message to open it.
+
+A mentioned file is written as `@path` in the text. The coding agents read it from there. Eva Native can open it with its own file tools.
+
+### Images, PDFs, videos and text files
+
+Drag files from another window onto the page, paste them, or choose **Files** behind **+**. While you drag, the page says **Drop to add it to your message**. Press Escape to stop. On a phone, **Files** opens the phone's own picker for photos, camera and files. A pasted screenshot becomes a picture. Text copied from a table stays text.
+
+Each file waits above your text with its size, and a cross takes it out again, also while it is being sent. The files stay with the draft while you look at other pages, until you reload Eva or close it. A file that cannot go along says why at its own place, and your message goes with the others.
+
+A message can carry eight files of 500 MB together:
+
+- **Images**: PNG, JPEG, WebP or GIF up to 10 MB. The page makes larger pictures smaller before it sends them.
+- **PDFs** up to 50 MB. Models on Google Vertex AI, and those of an Anthropic or OpenAI API key that take it, get the PDF itself, as long as the PDFs of a chat are not larger than 20 MB together. Otherwise the newest go along as they are and the others as text. Other models get the text, which `pdftotext` reads on Eva's computer. It is a part of Poppler. Without it, Eva says that the model could not read the file. A PDF with a password is refused.
+- **Videos**: MP4, MOV or WebM up to 500 MB. Eva Native [watches them](plugins.md#watch-videos).
+- **Text files** up to 256 KB. For a longer text, or for a file that Chat cannot read, press **Open this in a Work session**. [Work takes every kind of file](work.md#send-files-to-eva-native), and your draft goes along.
+
+Eva removes known secrets from texts and from the text of a PDF, as it does from typed text. When it finds one in a PDF, the model gets only the cleaned text. Secrets inside a picture or a video are not recognized.
+
+Sent files stay under your message. A picture or a video opens larger when you press it, and other files are downloaded.
+
+Files are kept under `chat-files` in Eva's data folder and are sent only to the models that work on your message. Vertex models and OpenAI-compatible models that accept images can see pictures. If the chosen model cannot, Eva says so and asks you to choose another. Agents that run as a command-line tool, such as Claude Code or Codex, get text files and the text of a PDF, but no images or videos. Deleting the chat removes its files.
+
+### Find, archive and delete chats
+
+After you send the first message, the chat has its own address. Choose the link icon beside the title to **Copy link** or **Copy ID**. Use the link to reopen the chat, or paste the full ID into **Search** to find it even after a rename. Back and Forward move between chats. A new draft has no ID until it is saved.
+
+Anyone opening a link still needs access to the same Eva. An address starting with `localhost` or `127.0.0.1` only works on that computer. To use the link on another device, copy it from the web address you normally open there. If a chat is unavailable, check the sign-in and the computer in the address.
+
+**Search** looks in titles, project names and messages. A result shows the line with your words, and opening it scrolls to that message. The **…** button beside a chat [opens its menu](#menus), where you rename, archive or delete it. **Archived** at the end of the list keeps chats you put away. They can still be found, and writing in one brings it back. A deleted chat can be restored with **Undo** for a minute. After that Eva removes its messages, its files and the model's saved session. "Earlier messages", the conversation from before Eva had separate chats, cannot be archived or deleted.
+
+### Commands
+
+Type `/` to see the commands. `/new` starts a chat, `/model` opens the model list and `/help` shows every command. The others open templates, settings, team plans, remote sessions, Computer Use, Today and Watch factory. Commands are handled by the page and are never sent to a model. You can also ask Eva where something is or to switch the model of the chat. It answers with links to the pages, and a switch counts from your next message.
+
 ### Eva Native in a project
 
-With the Eva assistant, choose **Build** or **Autonomous** to let Eva propose edits and commands in the selected local project. Check the access line above the controls. **Chat** and **Plan** keep project files read-only. For a sandboxed project, open **Work**.
+Choose a project, and the mode decides how Eva Native changes files there. **Ask for everything** asks before every change and command, **Ask for changes** before edits, **Accept edits** before commands other than tests and simple ones that `/undo` takes back, **Smart** works on its own and asks about the rest, and **Allow everything** does not ask (see [Safety](safety.md#allowing-everything-for-one-session)). A mode that this computer or the agent does not allow is grey and says why. A change also counts for the answer that is running, from its next step. **Plan first** reads and makes a plan, and changes nothing. For a sandboxed project, open **Work**. Other agents have their own modes there: **Chat**, **Plan**, **Build** and **Autonomous**.
 
-**Workers** adds `orchestrate` to the draft. The model can ask up to four read-only workers to investigate separate questions. They use the same model, can incur extra calls and may run one at a time. Eva collects their findings and requests approval for changes. You can also type `swarm`.
+**Use helpers** adds `orchestrate` to the draft. The model can ask up to four read-only helpers to investigate separate questions. They use the same model, can incur extra calls and may run one at a time. Eva collects their findings and requests approval for changes. You can also type `swarm`. Typing `ultrathink` asks for extra checks and the highest [level](models-and-lanes.md#effort-levels) Eva knows for the model, unless you chose one yourself.
 
-**Think deeply** adds `ultrathink` to request extra checks. Eva keeps an explicit thinking level. Selecting either shortcut again removes it before sending.
+A retry notice explains whether the connection failed, the service is busy or the model reached its response limit. Use **Stop** to interrupt the turn.
 
-Autonomous still observes tool approvals and model limits. A retry notice explains whether the connection failed, the service is busy or the model reached its response limit. Use **Stop** to interrupt the turn.
+Pending run approvals appear inline at the top with a summary and **Approve** / **Deny** buttons. When a harness chat turn asks to run a command or use a tool of an app that is on **Ask**, an inline approval card appears inside the chat (see [Safety](safety.md)). When you see **Allow this kind for the session**, check the action named beside it. For example, you can allow ordinary file changes in the folder shown or let Eva open one named app in this chat. Sending a file still needs a separate decision. **Allow everything for this session** stops the questions of this chat after a second yes. The mode then says **Allow everything**, and its list has **Turn off** and the steps that ran without a question. The card of a connected app names the app, what will happen and the values that matter, with its own [answers](plugins.md#the-question-in-a-chat). For eligible files outside your project, **Allow this kind for the session** shows the directory and file operation it covers. Other directories and sensitive files can still require review. Use the permission chip to review and reset grants. When a card asks to start a Workbench run, it also has a **Folder** and an **Agent** choice, set to what Eva picked: change either before you allow it, and the run starts there with that agent. The server checks both and refuses a folder runs may not start in or an agent that is not installed, in plain words, without deciding anything. Under **Antigravity only** the agent cannot be changed and the card says so (see [Who does the work](who-does-the-work.md#changing-the-folder-or-the-agent-before-you-approve)). When an answer comes from a read-only backup model or another lane, a plain-language note appears under the answer explaining what happened. It follows your system appearance by default and supports light and dark themes.
 
-Pending run approvals appear inline at the top with a summary and **Approve** / **Deny** buttons. When a harness chat turn asks to run a command or use an unapproved plugin tool, an inline approval card appears inside the chat (see [Safety](safety.md)). Repeatable tools (plugin calls, concrete non-shell commands such as `cargo`, file writes/edits, and sending files) also show **Allow for this chat**, which applies only to the current thread. A plugin approval is tied to the reviewed tool and connection. Changing the account requires fresh approval. For eligible files outside your project, **Allow for this session** shows the directory and file operation it covers. Other directories and sensitive files can still require review. Use the permission chip to review and reset grants. When a card asks to start a Workbench run, it also has a **Folder** and an **Agent** choice, set to what Eva picked: change either before **Approve**, and the run starts there with that agent. The server checks both and refuses a folder runs may not start in or an agent that is not installed, in plain words, without deciding anything. Under **Antigravity only** the agent cannot be changed and the card says so (see [Who does the work](who-does-the-work.md#changing-the-folder-or-the-agent-before-you-approve)). When an answer comes from a read-only backup model or another lane, a plain-language note appears under the answer explaining what happened. It follows your system appearance by default and supports light and dark themes.
+For a second account, open **Models → Add an account**. Pick a model of that account in the [menu of models](model-connections.md#choose-a-model) beside **Send**. The agent that can use it comes along. If you change the agent or the account in an existing chat, review who will receive its history before choosing **Share and send**. **Don’t ask again for this chat** skips the question in this chat until you reload the page. **Cancel** keeps the draft. Switching between the models you set up for Eva Native shows a note under the message instead of a question. [Set up a profile](agent-sign-ins.md) or start a new chat for a separate conversation.
 
-For a second account, open **Models → Agent sign-ins → Add sign-in**. Pick the agent and account below a draft. If you change either in an existing chat, review who will receive its history before choosing **Share and send**. **Cancel** keeps the draft. [Set up a profile](agent-sign-ins.md) or start a new chat for a separate conversation.
-
-Choose **Tools** in Eva Native or **Plugins** in another agent to see what the selected agent can use. For Codex and Claude, select an account here after sharing its tools in Plugins. OMP and Pi can use approved catalogue tools with compatible connections. Check the [account and project rules](plugins.md#limit-tools-for-a-conversation) before changing folders.
+Choose **Tools** in Eva Native or **Plugins** in another agent to see what the selected agent can use. For Codex and Claude, select an account here after you turned the program on for it in Plugins. OMP and Pi can use catalogue tools on **Allow** with compatible connections. Check the [account and project rules](plugins.md#limit-tools-for-a-conversation) before changing folders.
 
 ### Interactive questions and inline images
 
@@ -81,9 +175,9 @@ Choose **Tools** in Eva Native or **Plugins** in another agent to see what the s
 
 ### Projects in Chat
 
-Pin a chat with the star beside its name. **Pinned** shows it once at the top. Regular chats appear below, followed by **Projects**. Collapse a folder to hide its chats or use **Find a chat** to search. **Add project** opens the folder picker. **+** starts a chat in a project. **Rename or move** changes the chat title or project. The project options menu can hide or remove a project while keeping its folder and chats. See [Projects](projects.md).
+Pin a chat with the star beside its name. **Pinned** shows it once at the top. Regular chats appear below, followed by **Projects**. Collapse a folder to hide its chats. **Add project** opens the folder picker. **+** starts a chat in a project. **Rename…** and **Move to a project…** in the menu of a chat change its title and folder. The project options menu can hide or remove a project while keeping its folder and chats. See [Projects](projects.md).
 
-A reply can show the agent and account used for that turn. A new choice in the composer applies to your next message. Older turns without a recorded destination keep their original assistant label. **Plugins** opens the selected agent's access settings. Check the account and tools there before asking the agent to use a service.
+A reply can show the agent and account used for that turn. A new choice in the composer applies to your next message. Older turns without a recorded destination keep their original assistant label. **Apps** behind **+** shows which apps and accounts this chat can use. Check them before asking the agent to use a service.
 
 ![Chat view in light mode](images/chat-light.png)
 
@@ -91,7 +185,7 @@ A reply can show the agent and account used for that turn. A new choice in the c
 
 ### Phone layout
 
-On narrow screens and phones (shown below at 390 by 844), the left navigation rail switches to a bottom navigation bar (`Today`, `Chat`, `Work`, `Build` and `More`), and the agent and thread list moves into the top-left **Chats** button.
+On narrow screens and phones (shown below at 390 by 844), the left navigation rail switches to a bottom navigation bar (`Today`, `Chat`, `Work`, `Build` and `More`), and the agent and thread list moves into the top-left **Chats** button. The message box keeps its row: project and mode are icons there, and the lists open as a sheet from below. **Overview** covers the page until you close it.
 
 ![Chat view at phone width (390 by 844)](images/chat-phone.png)
 
@@ -101,13 +195,25 @@ The **Work** view (`#/work`, health feature `work_sessions`) replaces manual tmu
 
 - **Requests** lists approvals and questions above the sessions. Choose **Review** or **Answer** to open the session. A single session can have several requests.
 - **Search work** finds projects, Git branches, session titles, current tasks and coding agents. Search and status filters leave pending requests visible.
-- Select **Preview session** to check task progress, queued messages or whether you can resume. On a phone it opens below the row. Select the title to enter the session. Expand ended sessions within their project.
-- **Project rows**: each registered project displays its Git branch and clean/dirty state, a **Host** or **Sandboxed** badge, an **Options** button (to toggle per-project OS sandboxing on Linux `bwrap` or macOS Seatbelt, off by default), and a **Start ▾** split button that launches with the project's last-used profile or opens the full session launcher (choosing harness, OMP `modelPresets` or FreeHand connection, trust mode, optional `--advisor`, and optional Git worktree).
+- Select **Preview session** to check task progress, queued messages or whether you can resume. On a phone it opens below the row. Select the title to enter the session. **…** or a right click [opens its menu](#menus). Expand ended sessions within their project.
+- **Project rows**: each registered project displays its Git branch and clean/dirty state, a **Host** or **Sandboxed** badge, a gear (to toggle per-project OS sandboxing on Linux `bwrap` or macOS Seatbelt, off by default), and **Start now**, which launches with the project's last-used profile, beside **Options…**, which opens the full session launcher (choosing harness, OMP `modelPresets` or FreeHand connection, trust mode, optional `--advisor`, and optional Git worktree).
 - **Live session screen (`#/work/s/<id>`)**: streams live events over Bearer-authenticated SSE (`GET /api/local/work-sessions/{id}/events?after=seq`), survives browser reloads, collapses model thinking by default, shows one-line expandable tool calls, renders **Proof cards** (strictly amber for `unproven`, never green), offers keyboard-navigable **Question cards** (`↑/↓`, `1–9`, `Enter`, `o` for custom text) and lean **Approval cards** (with explicit confirmation on irreversible commands), and lets you **Queue** (`Enter`), **Steer** (`Alt+Enter`), or **Interrupt** (`Esc`) mid-turn while viewing live Tasks, Queue, Proofs, and Session info in the side pane.
 
 ![Work shows two pending requests and a running task beside the project list](images/work.png)
 
-In **Essentials**, choose **Plugins** or **Models** directly in the sidebar. With **All tools** or **Everything**, expand **System tools** for Packs, Plugins, Models, Machines and This computer. A direct link opens the group for you. At the Essentials level, Models stays visible on its own.
+- **What is left**, **Create handover** and **Work copies**: see open tasks, pass a session on, and remove the folders of finished sessions with one button. See [Work](work.md#see-what-is-left).
+
+Beside every page is one list, with three entries around it: **New chat**, **Search**, and at the foot **Tools** and **Settings**.
+
+- **One list for chats and Work.** What needs you stands on top under **Needs you**, with what is asked. Below it is everything else under **Today**, **Yesterday** and **Earlier**. The one you wrote to last is first, so nothing moves while Eva works. The sign in front says what a row does: a question mark waits for you, a turning ring works. **More** shows the rest, **Projects** has a folded group for each project, and **Archived** has what you put away. Pinned chats stay on top.
+- **Search** (`Ctrl+K` or `Cmd+K`) finds a word in all chats and in Work on this computer, also in archived ones. The first line has the sentence with your word, and a press opens the chat there. It finds every page, tool and setting too. On other computers it looks at titles only. What a model thought and what tools printed is not looked through.
+- **Routines**, **Agents** and **Build** get an entry as soon as you have used one. Until then say what you want in a chat, or search for them.
+- **Tools** has web search with its switch, the browser, files and commands, voice, your apps, skills, packs and Eva's suggestions.
+- **Settings** starts with the pages Models, Computers, This computer, Usage, Terminal and First steps.
+
+Today, Runs, Watch, Session history, Library, Templates and Plugins have no entry of their own. Search finds them, and their old addresses and shortcuts work as before. **Appearance** and **Sign out** are in the menu behind the Eva name, and in Settings.
+
+`Ctrl+B` or `Cmd+B` hides the list. Drag its edge to make it wider. On a phone **Chats** at the top opens it, and says how many need you or work.
 
 ## Watch factory
 
@@ -115,7 +221,7 @@ Open **Watch factory** from Work, Runs or Plugins, or type `/watch-factory` in C
 
 ### Try the example
 
-Select **Play example** to see a date filter bug move from planning to review. The replay opens on a question from the reviewer while the tester keeps working. Select **Play from start**, drag the timeline or select a team message to see what the agents knew at that point. All messages and times in this example are scripted. Playback runs in your browser without starting a job, calling a model or changing a project.
+Choose **Example** to see a date filter bug move from planning to review. The replay opens on a question from the reviewer while the tester keeps working. Select **Play from start**, drag the timeline or select a team message to see what the agents knew at that point. All messages and times in this example are scripted. Playback runs in your browser without starting a job, calling a model or changing a project.
 
 Switch between **Map** for the dependencies and **Studio** for illustrated workstations. Select a step to see its owner, status, timing and related steps when available. Use the arrow keys to move in the direction shown on screen. Home and End go to the first and last steps. Enter opens the focused step. **Pause animation** stops movement in Studio. Studio follows your device’s reduced motion setting. The separate **Try steering an example session** link opens the practice sessions from Today.
 
@@ -220,7 +326,7 @@ From the gallery, **Review in Runs** opens a new run form for a supported job. C
 
 ![Template gallery in the sample preview](images/templates.png)
 
-A fresh installation has 30 built-in templates. The preview has five extra examples for older demo links. [Try the starter tasks](templates.md#a-first-run-in-english-or-swedish).
+A fresh installation has 36 built-in templates. The preview has five extra examples for older demo links. [Try the starter tasks](templates.md#a-first-run-in-english-or-swedish).
 
 ## Coding Sessions
 
@@ -234,7 +340,7 @@ The Coding Sessions view (`#/sessions`) lists active and recent coding sessions 
 The Routines view manages scheduled read-only tasks Eva runs for you (see [Routines](routines.md)).
 
 - **Empty state**: before you add a routine, the page shows `No routines yet.`, a **New routine** button, and the inline sentence box (`What should Eva do, and when?`) with two clickable example prompts and **Continue**. Once you have routines, click **New routine** at the top to open the same prompt box.
-- **Review and edit**: clicking **Continue** opens **Check routine details** with an `Understood:` line and fields for **Name**, **Request**, **Agent**, **Schedule** (`By hand`, `Every day at`, `Weekdays at`, or `Every N hours`), and any added **Plugin accounts** (each noting that only tools allowed to run without asking are used). If Eva could not tell the schedule, it picks **By hand** and shows a note so you can change it before clicking **Save**. Editing an existing routine opens the same form titled **Edit routine**.
+- **Review and edit**: clicking **Continue** opens **Check routine details** with an `Understood:` line and fields for **Name**, **Request**, **Agent**, **Schedule** (such as `By hand`, `Every day at`, `Every few weeks on`, `Every month on` or `Every N hours`) with the next three times, **When it is done** ([your phone chat](routines.md#in-your-telegram-chat-as-well)), and any added **Plugin accounts** (each noting that only tools allowed to run without asking are used). If Eva could not tell the schedule, or has none for what you wrote, it picks **By hand** and shows a note so you can change it before clicking **Save**. Editing an existing routine opens the same form titled **Edit routine**. Saving an edit leaves the routine on or off, as it was.
 - **Routine rows**: each row shows the routine name, schedule, next run (when enabled and scheduled), and last outcome (`Done`, `Failed`, `Skipped because the last run was still going`, `Missed while Eva was off`, `Interrupted by a restart`, `Stopped`, `Running…`, or `Never run`). Every row has an on/off switch and a **Run now** button that switches to **Stop** while the routine is running.
 - **Expanded details and recent runs**: clicking a row shows the saved request, agent and plugins, **Edit** and **Delete** controls (Delete asks inline `Delete this routine?` before removing it), and up to 20 **Recent runs**. Each run shows its outcome, start time and duration, summary, tools used, any refused steps under **Not done because nobody was there to approve** (if a finished run only had refused steps and used no tools, its status dot stays neutral), and a **Read the whole answer** button that opens the routine's chat thread.
 
@@ -250,17 +356,39 @@ The This computer view summarizes local CPU, memory, and GPU hardware along with
 
 Search **Models** for a provider, model ID or OMP preset. Choose **Use in Chat** for the current draft. To reuse that choice, select **Set for new OMP projects**.
 
-Choose **Add provider** for a [sign-in](agent-sign-ins.md), OpenRouter or another compatible API. See [Model connections](model-connections.md) for shared accounts and **Transfer setup**.
+The first screen shows what you use now, the [sign-in list](agent-sign-ins.md) with what Eva found on this computer first, the accounts you have and the ones that need a sign-in. Typing finds the rest, pasting a key checks it hidden, and a ready row lets you use it, add another account or sign out. See [Model connections](model-connections.md) for shared accounts and **Transfer setup**.
 
 Set a default for each agent in **Agents & defaults**. Use **[Local models](local-models.md)** to connect a port, download a model or run the built-in server.
 
 ![Models view](images/models.png)
 
-## Machines
+## All computers in the side bar
 
-The Machines view lists other computers attached to Eva over SSH, their last reachability check, and whether OpenSSH negotiated a hybrid post-quantum key exchange. Each card provides a **Check now** button and a copyable `eva machines pair` command, with a copyable `eva machines add` command below to attach another machine.
+As soon as another computer of yours has answered, the list beside every page has one group for each computer. With only this computer it looks as before. Beside others, this computer shows its newest seven rows and a closed line for the projects. **More** and **Projects** open the rest, so the other computers stay in sight.
 
-![Machines view](images/machines.png)
+![A chat of another computer, opened from the side bar](images/computers-side-bar.png)
+
+- **Needs you** stands once, above all computers, with what waits here and there. A row from another computer names it.
+- **A group** has the chats and Work sessions there. The one you wrote to last is first, so nothing moves while an agent works. Five are shown, and **More** shows the rest. Every agent besides the main one is one folded line with its chats. Programs that Eva did not start there are one folded line too, with their name and folder.
+- **Its head** has the name and how it stands: a green dot and **Connected**, or what is wrong, such as **Away since …** or **Sign in again**.
+- **Search** looks at the titles, projects and agents of all computers, and on this one at every message too.
+- **Move a group** by dragging its head, with Alt and the arrow keys, or in its menu. A press on the head folds it. This Eva keeps the order for all your windows.
+- **The plus** starts a new chat there, with a choice of project or **No project**. **Work session** makes it a Work session. The message box always says to which computer a message goes.
+- **A press on a chat** opens it in the middle like a chat of this computer. You read it, write, copy from it, answer its questions and stop it. The box names its model. To change that, to add files or to have an answer written again, open the chat on that computer.
+- **When a computer is away**, its group is grey. A chat that is open stays readable, and your text stays in the box until it is back. Eva goes on by herself then, and says whether your last message had arrived.
+- **Leave out of this list** in the menu takes a computer out. **Show in the side bar again** on its card under **Computers** brings it back.
+
+On a phone the same list opens with **Chats**. See [Work on your other computers](other-computers.md) for what works there.
+
+## Computers
+
+**Computers** lists the other computers that Eva can use over SSH, one card for each: its system, whether it was online at the last check, and the version of the Eva there. **Add a computer** takes an address, your user name there and, if needed, your password once. Everything else is in the menu with three dots on each card. With two or more reachable computers, **Connect all my computers with each other** lets each one [sign in to each other one](machines.md#connecting-all-your-computers-with-each-other). See [Computers](machines.md#adding-a-computer).
+
+![Two saved computers and the form for adding another one](images/machines.png)
+
+Eva looks by herself whether a computer has its own Eva, as soon as a check has reached it. **Look for Eva** on its card does it again. From then on it is a group in the [side bar](#all-computers-in-the-side-bar). **Name and nicknames** in the menu of the card gives it up to three more names, which you can [use in a message](other-computers.md#name-a-computer-in-a-message).
+
+**Open its Eva** on the card, or in the menu of its group, opens that whole Eva in a tab of its own, signed in. See [Open the Eva of another computer](machines.md#open-the-eva-of-another-computer).
 
 ## Web Terminal
 
@@ -272,16 +400,18 @@ The Web Terminal view (`#/terminal`, visible at **Work** and **Build**) provides
   - `freehand-login-anthropic` (`freehand login anthropic`)
   - `freehand-login-openai` (`freehand login openai`)
   - `freehand-login-copilot` (`freehand login copilot`)
+  - `copilot-login`, `grok-login`, `cursor-login`, `kimi-login`, `qwen-login`, `opencode-login`, `goose-login` and `gemini-login`: the own sign-in of [these programs](agent-sign-ins.md#ways-to-sign-in)
   - `freehand-status` (`freehand status`) and `freehand-doctor` (`freehand doctor`)
   - `eva-plugins-list` (`eva plugins list`) and `eva-doctor` (`eva doctor`)
+- **It is your terminal**: `eva` commands you type here may change Eva. The safety level goes up here only when you open the page on the computer Eva runs on, not on a phone. When Eva runs as a service, such commands are refused inside `tmux` or `screen`; run them without it ([why](safety.md#only-a-person-changes-eva)). An agent cannot open a terminal here.
 - **Security and limits**: REST endpoints require your bearer token (and Cloudflare Access when configured); attaching a WebSocket (`/ws/terminal/{id}`) checks `Origin` against `Host` and consumes a single-use ticket (15-second TTL by default) on the first frame. Defaults allow at most 4 concurrent sessions and close idle sessions after 30 minutes, with environment sanitization, optional working-directory root restrictions (`[terminal]` in `eva.toml`), and audit log entries for every session lifecycle event.
 
 ## Plugins
 
-The Plugins view displays available service plugins grouped by purpose (such as Code, Communication, and Planning) alongside a **Starter kits** tab, **Makers**, **Custom MCP servers**, and a search box. Each plugin row shows whether it is added, still needs a key in your credential vault, or has not been added yet, and opens when clicked to show details and setup steps.
+The Plugins view starts with a box to connect an app, then **Your apps**, then the catalogue grouped by purpose (such as Code, Communication, and Planning) with a search box, **Custom servers** and **Starter kits**. Each connected app has a short row with its state, a switch and who uses it. Its name opens [the page of the app](plugins.md#the-page-of-an-app).
 
-- **Inline account and tool management**: when the daemon advertises `plugin_crud`, you can add a new plugin account, edit fields or secrets, remove an account, click **Test** to verify credentials and local launcher readiness, and inspect or toggle which tools on that account may run without asking — all from the browser.
-- **Makers (Skill Maker & MCP Maker)**: guarded generators that stage a reusable skill folder or a local MCP server. New items stay disabled until reviewed, run a secret scan before staging, and require explicit approval before running a sandbox test.
+- **The page of an app**: on or off, who may use it, and what it may do in three rows, **Reads**, **Changes** and **Deletes, sends or pays**, each with **Allow**, **Ask** and **Off**. Everything else, such as **Test**, a new key or **Remove**, is in its menu.
+- **New skill** and **New tool server**: make a reusable skill folder or a local MCP server. New items stay disabled until reviewed, run a secret scan before staging, and require explicit approval before running a sandbox test.
 - **Custom MCP servers**: register and manage your own `stdio` or Streamable HTTP MCP servers. Servers are disabled by default, can be toggled or removed, and support an explicit **Test in sandbox** action that probes available tools in a scrubbed environment.
 
 ![Plugins view](images/plugins.png)
@@ -306,16 +436,36 @@ Choose **Settings guide** in Settings or First steps. In Chat, try `/settings Sh
 
 Under **Settings → General → Appearance**, choose **System**, **Light** or **Dark**. Pick **Classic** for the original teal accents, **Ocean** for blues or **Paper** for warm earth tones. This browser remembers your palette when you switch between light and dark or follow your device.
 
+### Companion
+
+A small companion lives at the foot of the side bar, or in the top bar on a phone. Choose Pip the cat, Ember the fox, Pebble the owl, Bit the robot or Sprig the sprout. It shows what Eva is doing:
+
+| What you see | What it means |
+| --- | --- |
+| Paw to the chin, dots | Eva is working on a reply |
+| Typing | Eva is using a tool |
+| A raised paw | Something waits for your approval or answer |
+| A short cheer | A reply, run or routine finished |
+| A worried look | A reply, run or routine did not finish |
+| Asleep | Nothing has happened for a while |
+
+It speaks in one short bubble, for example `2 things need your OK` or `“Daily brief” is ready`, and the bubble links to the right page. Each piece of news is told once. It is over when you dismiss it, when the bubble goes away or when you open its page. A waiting request stays in the companion's options until it is answered. While the list beside the page, or the button **Chats** on a phone, already says what waits, there is no bubble for it. Run, Work and routine news comes from the page’s own regular check of Eva, so it can be some seconds late. It never reads your messages.
+
+Click to pat it. Drag it to a corner, or focus it and use the arrow keys. In a corner it stands clear of the message box, buttons, and approvals and questions in Chat and Work. It looks for a place without words or pictures. When something you can read or use moves under it, it steps out of sight at once and finds another place, or waits at home when a page has no free corner. It stays quiet while you type. A drag that is cut short puts it back where it was. Hover, focus or tap it for its options: **Less movement**, **Quiet hours**, **Change companion** and **Hide**. During quiet hours it rests and shows no bubbles. If your device asks for reduced motion, it holds still poses.
+
+Bring it back or change it under **Settings → General → Appearance → Companion & color**. The choices are saved in this browser.
+
 Settings also shows the server address and sign-in state. You can change the order Eva tries her models in and choose who does the work for new runs.
 
 - **Messaging** lets you pair a private text chat with [Telegram or WhatsApp Business](messaging.md). Try **Practice commands** to switch assistants, projects and chats without connecting an account.
-- **Quick Jump (`Ctrl+K` / `Cmd+K`)**: jump directly to any view or settings section from the keyboard without hunting through menus.
+- **Search (`Ctrl+K` / `Cmd+K`)** finds a word from any chat, every page and every setting.
 - Use **Find a shortcut** to search the visible settings by name or description. Escape clears a search.
-- **How much to show** controls which tools appear. **Essentials** keeps the three spaces, Today and the most common tools. **All tools** adds runs, machines, routines and other controls. **Everything** also shows raw paths and folder details. Your selection has no effect on the computer’s safety level.
-- **Chat harness, FreeHand connections, and connected agents**: choose the default chat agent (`Eva Native`, `FreeHand`, `OMP`, `Claude Code`, `Codex CLI`, `Antigravity`, or `classic`) and default chat mode (`Chat`, `Freeform`, `Plan`, `Build`). Under **FreeHand connections**, switch atomically between configured connections (such as **Google Vertex AI** and **OpenAI / ChatGPT**) without editing config files — stale provider fields are cleared automatically so Vertex settings never bleed into ChatGPT. When using ChatGPT on a remote server where `~/.freehand/auth.json` is absent, Settings offers a **Remote ChatGPT sign-in** helper to open the Web Terminal preset and paste the `http://127.0.0.1:<port>/auth/callback?...` URL back to `POST /api/local/freehand/callback-relay` without exposing tokens. Below it, **Connected agents** lists every detected agent (including run-only **Pi**) with installed/ready chips and sign-in links.
-- **Models Eva uses, in order** (All tools and Everything): every model Eva can answer with, in the order she tries them, with the one that **Answers first** at the top and whether each is ready. When the server lists `model_order`, each model has **Use first**, **Move up**, **Move down**, **Leave out** and **Bring back**; a change applies from the next message without a restart, and a reply that is already being written keeps the models it started with. After a change the panel says it came from an app and offers **Back to the order in the file**. A model switched off in Eva's settings file cannot be used first from here; its row shows the `eva lanes on <id>` command to run at the computer, followed by a restart. Eva refuses to leave every model out. Older servers show the same list read-only, with a line saying the order is changed with `eva lanes move` at the computer and a restart.
-- **Who does the work for new runs** (All tools and Everything): **Eva chooses** or **Antigravity only**, then the agents installed on the server (with the Antigravity version when it is installed). When the server lists `run_route_first_pick`, you can choose **Eva's first pick** among the installed agents, and go back to the settings file's pick with **Use the settings file's first pick**. Under **Antigravity only** the first pick is kept but not used. When the server refuses a change, the panel shows the server's own sentence under **Not changed**.
+- **How much to show** controls how much detail Models, Templates, Settings and Build show. **Essentials** is the short version. **All options** adds the full list of models, their order, agent defaults and every template. **Everything** also shows raw paths and folder details. The sidebar is the same at every choice. When a model first answers, Eva moves a new browser from Essentials to All options once; after that only you change it. Your selection has no effect on the computer’s safety level.
+- **Chat harness, FreeHand connections, and connected agents**: choose the default chat mode (`Chat`, `Freeform`, `Plan`, `Build`). What answers new chats, a model or a program such as `Codex CLI`, is chosen on the **Models** page. Under **FreeHand connections**, switch atomically between configured connections (such as **Google Vertex AI** and **OpenAI / ChatGPT**) without editing config files — stale provider fields are cleared automatically so Vertex settings never bleed into ChatGPT. When using ChatGPT on a remote server where `~/.freehand/auth.json` is absent, Settings offers a **Remote ChatGPT sign-in** helper to open the Web Terminal preset and paste the `http://127.0.0.1:<port>/auth/callback?...` URL back to `POST /api/local/freehand/callback-relay` without exposing tokens. Below it, **Connected agents** lists every detected agent (including run-only **Pi**) with installed/ready chips and sign-in links.
+- **Models in the settings file** (All options and Everything): what each model of Eva’s settings file is for, its address, and whether it answers. A model that is switched off in the file shows the `eva lanes on <id>` command to run at the computer, followed by a restart. What answers new chats and what takes over is decided in [Models](models-and-lanes.md#what-answers-and-what-takes-over), so this list has no buttons for it.
+- **Who does the work for new runs** (All options and Everything): **Eva chooses** or **Antigravity only**, then the agents installed on the server (with the Antigravity version when it is installed). When the server lists `run_route_first_pick`, you can choose **Eva's first pick** among the installed agents, and go back to the settings file's pick with **Use the settings file's first pick**. Under **Antigravity only** the first pick is kept but not used. When the server refuses a change, the panel shows the server's own sentence under **Not changed**.
 - **Phone**: right after the connection panel. **Show a code** makes a one-time code for the iPhone app and shows it with the addresses the phone will try, a countdown, notes on reaching this computer, **Cancel**, and the last phone that connected (or the last browser, when a browser connected last with a code from `eva connect`). Shown when the daemon lists `phone_pairing`. See [Connect the iPhone app](phone.md).
-- **Maintenance & Updates**: surfaces local version and platform details, install mode (`bundle`, `cargo`, or `source`), data and `eva.toml` paths, and rollback/update hints (`eva update --check`, with `*.previous` binary backups kept by `install.sh` / `install.ps1`).
+- **Health checks** (under Maintenance): the same results as `eva doctor`, with a row for each model Eva uses. Problems come first. A row Eva can repair says what the repair does and has a **Fix** button; Eva checks again afterwards. **Check again** runs all checks now. If Eva could not read her settings file, a banner at the top of every page links here. See [What Eva repairs](safety.md#what-eva-repairs).
+- **Maintenance & Updates**: surfaces local version and platform details, install mode (`installer`, `package`, `bundle`, `cargo`, or `source`), data and `eva.toml` paths, and rollback/update hints (`eva update --check`, with `*.previous` binary backups when `install.sh` / `install.ps1` installed Eva).
 
 ![Settings view](images/settings.png)

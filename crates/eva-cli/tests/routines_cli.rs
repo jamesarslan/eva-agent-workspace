@@ -1,3 +1,4 @@
+#![cfg(feature = "full")]
 #![forbid(unsafe_code)]
 
 mod common;
@@ -74,7 +75,7 @@ impl Drop for ScratchDir {
 
 fn eva_command(args: &[&str], scratch: &ScratchDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eva"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("USERPROFILE", scratch.home())
         .env("HOME", scratch.home())
         .env("EVA_HOME", scratch.eva_home())
@@ -242,6 +243,9 @@ impl MockServer {
             "schedule": { "kind": "weekdays", "time": "07:30" },
             "enabled": true,
             "plugins": ["calendar-work"],
+            "sites": ["mail.example.com"],
+            "browser": "my_chrome",
+            "send_result": true,
             "created_at": "2026-12-01T07:00:00Z",
             "updated_at": "2026-12-01T07:00:00Z",
             "next_run_at": "2026-12-05T07:30:00+01:00",
@@ -257,7 +261,8 @@ impl MockServer {
                 "tools_used": [
                     { "name": "calendar_list", "summary": "3 events", "failed": false, "duration_ms": 120 }
                 ],
-                "refused": []
+                "refused": [],
+                "phone": "Not sent: quiet hours"
             }
         });
         let initial_run = initial_routine["last_run"].clone();
@@ -330,6 +335,16 @@ impl MockServer {
                 }
 
                 match (req.method.as_str(), req.path.as_str()) {
+                    ("GET", "/api/local/model-menu" | "/api/local/model-menu?account=eva") => {
+                        let row = |id: &str, name: &str| json!({
+                            "id": id, "name": name, "on": true, "work": { "harness": "eva", "preset": id },
+                        });
+                        let body = json!({ "accounts": [{
+                            "id": "eva", "name": "This computer", "engine": "harness",
+                            "models": [row("lane:desk", "Demo Large"), row("lane:quick", "Demo Small")],
+                        }] });
+                        write_http_json(&mut stream, 200, "OK", &body);
+                    }
                     ("GET", "/api/routines/custom") => {
                         let body = json!({
                             "checked_at": "2026-12-04T08:00:00Z",
@@ -347,19 +362,19 @@ impl MockServer {
                         let (schedule, understood, unsure) = if lower.contains("when a run fails") {
                             (
                                 json!({ "kind": "after_run", "when": "failed" }),
-                                "After a run fails".to_string(),
+                                "After a Work run fails".to_string(),
                                 false,
                             )
                         } else if lower.contains("after every run") {
                             (
                                 json!({ "kind": "after_run", "when": "any" }),
-                                "After each run".to_string(),
+                                "After each Work run".to_string(),
                                 false,
                             )
                         } else if lower.contains("whenever a run succeeds") {
                             (
                                 json!({ "kind": "after_run", "when": "done" }),
-                                "After a run succeeds".to_string(),
+                                "After a Work run succeeds".to_string(),
                                 false,
                             )
                         } else if lower.contains("whenever") {
@@ -375,7 +390,8 @@ impl MockServer {
                                 false,
                             )
                         };
-                        let body = json!({
+                        let warn = lower.contains("~/") || lower.contains("run test") || lower.contains("command");
+                        let mut body = json!({
                             "routine": {
                                 "name": "Drafted Routine",
                                 "prompt": text,
@@ -386,8 +402,28 @@ impl MockServer {
                             },
                             "understood": understood,
                             "unsure": unsure,
+                            "capabilities": {
+                                "note": "This routine has no folder of yours and cannot run commands. It can read the web and write you an answer.",
+                                "warning": warn,
+                                "has_folder": false,
+                                "can_run_commands": false
+                            }
                         });
+                        if lower.contains("every 90 minutes") {
+                            body["cannot"] = json!("every 90 minutes");
+                        }
                         write_http_json(&mut stream, 200, "OK", &body);
+                    }
+                    ("POST", "/api/routines/custom/when") => {
+                        let mut schedule: Value = serde_json::from_str(&req.body).unwrap_or_else(|_| json!({}));
+                        if schedule["kind"] == "monthly" {
+                            schedule["on"] = json!("first mon");
+                            let body = json!({"schedule": schedule, "words": "On the first Monday of each month at 09:00",
+                                "next": ["2027-01-04T09:00:00Z", "2027-02-01T09:00:00Z", "2027-03-01T09:00:00Z"]});
+                            write_http_json(&mut stream, 200, "OK", &body);
+                        } else {
+                            write_http_text(&mut stream, 405, "Method Not Allowed", "");
+                        }
                     }
                     ("POST", "/api/routines/custom") => {
                         if let Some((status, body)) = guard.force_create_status.take() {
@@ -413,6 +449,7 @@ impl MockServer {
                             "schedule": payload["schedule"],
                             "enabled": payload["enabled"].as_bool().unwrap_or(true),
                             "plugins": payload["plugins"],
+                            "model": payload["model"].as_str().unwrap_or(""),
                             "created_at": "2026-12-04T08:01:00Z",
                             "updated_at": "2026-12-04T08:01:00Z",
                             "next_run_at": next_run_at,
@@ -438,6 +475,9 @@ impl MockServer {
                             existing["schedule"] = payload["schedule"].clone();
                             existing["enabled"] = payload["enabled"].clone();
                             existing["plugins"] = payload["plugins"].clone();
+                            if payload.get("model").is_some() {
+                                existing["model"] = payload["model"].clone();
+                            }
                             let kind = payload["schedule"]["kind"].as_str().unwrap_or("");
                             if matches!(kind, "after_run" | "manual") {
                                 existing["next_run_at"] = Value::Null;
@@ -553,7 +593,7 @@ fn routines_full_lifecycle_confirm_overrides_and_no_token_leak() {
     let list_text = String::from_utf8_lossy(&list.stdout);
     assert!(list_text.contains("Morning Briefing"), "stdout:\n{list_text}");
     assert!(list_text.contains("Weekdays at 07:30"), "stdout:\n{list_text}");
-    assert!(list_text.contains("done"), "stdout:\n{list_text}");
+    assert!(list_text.contains("finished, not checked"), "stdout:\n{list_text}");
 
     let list_json = run_eva(&["routines", "list", "--json"], &scratch);
     assert!(list_json.status.success());
@@ -624,6 +664,9 @@ fn routines_full_lifecycle_confirm_overrides_and_no_token_leak() {
     let show_text = String::from_utf8_lossy(&show.stdout);
     assert!(show_text.contains("rt_1"), "stdout:\n{show_text}");
     assert!(show_text.contains("Three meetings today"), "stdout:\n{show_text}");
+    assert!(show_text.contains("Reads:     mail.example.com (in your Chrome)"), "stdout:\n{show_text}");
+    assert!(show_text.contains("When done: Sends its answer to your phone chat"), "stdout:\n{show_text}");
+    assert!(show_text.contains("Not sent: quiet hours"), "stdout:\n{show_text}");
 
     // 6. `eva routines run <name>` waits for completion and prints answer + refused steps
     let run_wait = run_eva(&["routines", "run", "Morning Briefing"], &scratch);
@@ -897,7 +940,7 @@ fn routines_list_prints_aligned_columns_with_long_utf8_and_off_routines() {
     let r1_next = r1[..r1.find("Mon, Dec 7 at 07:30").expect("r1 next")]
         .chars()
         .count();
-    let r1_last = r1[..r1.find("done").expect("r1 last")].chars().count();
+    let r1_last = r1[..r1.find("finished, not checked").expect("r1 last")].chars().count();
     assert_eq!((r1_when, r1_next, r1_last), (when_col, next_col, last_col));
     let r1_name = r1[..r1.find("Weekdays").unwrap()].trim_end();
     assert_eq!(r1_name.chars().count(), 32, "truncated name: {r1_name}");
@@ -919,8 +962,18 @@ fn routines_list_prints_aligned_columns_with_long_utf8_and_off_routines() {
     let r3 = lines[3];
     let r3_when = r3[..r3.find("Manual").expect("r3 when")].chars().count();
     let r3_next = r3[..r3.find("off").expect("r3 next")].chars().count();
-    let r3_last = r3[..r3.find("done").expect("r3 last")].chars().count();
+    let r3_last = r3[..r3.find("finished, not checked").expect("r3 last")].chars().count();
     assert_eq!((r3_when, r3_next, r3_last), (when_col, next_col, last_col));
+}
+
+#[test]
+fn a_new_routine_shows_every_sign_of_its_prompt() {
+    let scratch = ScratchDir::new("new-signs");
+    let server = MockServer::start(Some(scratch.eva_home().display().to_string()), CANARY_TOKEN.to_string(), false);
+    scratch.configure_daemon(server.port, CANARY_TOKEN);
+    let out = run_eva(&["routines", "add", "Read the mail\u{1b}[8m and\u{200b} delete it", "--yes"], &scratch);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("  Prompt:   Read the mail\\x1b[8m and<U+200B> delete it\n"), "{text:?} {:?}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]
@@ -942,6 +995,8 @@ fn routines_edit_updates_only_given_options_and_prints_show_output() {
     assert_eq!(payload["agent"], "eva");
     assert_eq!(payload["schedule"], json!({ "kind": "weekdays", "time": "07:30" }));
     assert_eq!(payload["plugins"], json!(["calendar-work"]));
+    // Whose browser it reads in is the person's choice in Eva. A command leaves it as it is.
+    assert!(payload.get("browser").is_none() && payload.get("sites").is_none() && payload.get("send_result").is_none());
     let show = run_eva(&["routines", "show", "rt_1"], &scratch);
     assert_eq!(out.stdout, show.stdout, "edit output should match show");
 
@@ -1008,6 +1063,35 @@ fn routines_edit_updates_only_given_options_and_prints_show_output() {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let payload = server.state.lock().unwrap().last_put_payload.clone().unwrap();
     assert_eq!(payload["plugins"], json!([]));
+}
+
+#[test]
+fn a_routine_is_given_the_one_model_that_answers() {
+    let scratch = ScratchDir::new("model");
+    let server = MockServer::start(Some(scratch.eva_home().display().to_string()), CANARY_TOKEN.to_string(), false);
+    scratch.configure_daemon(server.port, CANARY_TOKEN);
+    let said = |args: &[&str]| {
+        let out = run_eva(args, &scratch);
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+    };
+    let sent = |change: bool| {
+        let state = server.state.lock().unwrap();
+        if change { state.last_put_payload.clone() } else { state.last_create_payload.clone() }
+    };
+
+    let (ok, text) = said(&["routines", "add", "Check status", "--yes", "--model", "Demo large"]);
+    assert!(ok && text.contains("Model:    only desk"), "{text}");
+    assert_eq!(sent(false).unwrap()["model"], "lane:desk");
+    let (ok, text) = said(&["routines", "add", "Check status", "--yes", "--model", "Demo"]);
+    assert!(!ok && text.contains("Several models fit Demo"), "{text}");
+
+    let (ok, text) = said(&["routines", "edit", "rt_2", "--model", "lane:quick:high"]);
+    assert!(ok && text.contains("Model:     only quick:high"), "{text}");
+    said(&["routines", "edit", "rt_2", "--name", "Status"]);
+    assert!(sent(true).unwrap().get("model").is_none(), "another change leaves the model as it is");
+    let (ok, text) = said(&["routines", "edit", "rt_2", "--model", "default"]);
+    assert!(ok && !text.contains("Model:"), "{text}");
+    assert_eq!(sent(true).unwrap()["model"], "");
 }
 
 #[test]
@@ -1129,7 +1213,7 @@ fn routines_add_shows_name_hint_and_unsure_schedule_sentence_before_question() {
     );
     assert!(
         stdout.contains(
-            "I could not tell when to run this, so it will only run when you start it. Use --daily, --weekdays or --every-hours to set a time."
+            "I could not tell when to run this, so it will only run when you start it. Use --daily, --weekdays, --weekly, --monthly, --once or --every-hours to set a time."
         ),
         "expected unsure sentence in stdout:\n{stdout}"
     );
@@ -1137,6 +1221,28 @@ fn routines_add_shows_name_hint_and_unsure_schedule_sentence_before_question() {
         stderr.contains("Create this routine?"),
         "expected confirmation prompt on stderr:\n{stderr}"
     );
+}
+
+#[test]
+fn routines_add_shows_the_next_dates_and_creates_nothing_for_a_rule_it_cannot_keep() {
+    let scratch = ScratchDir::new("add-when");
+    let server = MockServer::start(Some(scratch.eva_home().display().to_string()), CANARY_TOKEN.to_string(), false);
+    scratch.configure_daemon(server.port, CANARY_TOKEN);
+    let created = || server.state.lock().unwrap().last_create_payload.clone();
+
+    let out = run_eva(&["routines", "add", "Check the build every 90 minutes", "--yes"], &scratch);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(said.contains("Eva has no schedule for \"every 90 minutes\", so nothing was created."), "{said}");
+    assert_eq!(created(), None);
+
+    let args = ["routines", "add", "Check the build every 90 minutes", "--yes", "--monthly", "first monday 9:00"];
+    let out = run_eva(&args, &scratch);
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(said.contains("Schedule: On the first Monday of each month at 09:00"), "{said}");
+    assert!(said.contains("Next:     ") && said.contains("Jan 4 at ") && said.contains("Mar 1 at "), "{said}");
+    assert_eq!(created().unwrap()["schedule"], json!({"kind": "monthly", "time": "09:00", "on": "first mon"}));
 }
 
 #[test]
@@ -1228,9 +1334,9 @@ fn routines_after_run_add_edit_list_show_confirm_and_clash() {
 
     // Confirm question uses the plain-English wording for each --after-run value
     for (when, words) in [
-        ("any", "After each run"),
-        ("failed", "After a run fails"),
-        ("done", "After a run succeeds"),
+        ("any", "After each Work run"),
+        ("failed", "After a Work run fails"),
+        ("done", "After a Work run succeeds"),
     ] {
         let confirm = run_eva_with_stdin(
             &[
@@ -1301,9 +1407,9 @@ fn routines_after_run_add_edit_list_show_confirm_and_clash() {
     assert!(list.status.success());
     let list_out = String::from_utf8_lossy(&list.stdout);
     for (name, words) in [
-        ("After any", "After each run"),
-        ("After failed", "After a run fails"),
-        ("After done", "After a run succeeds"),
+        ("After any", "After each Work run"),
+        ("After failed", "After a Work run fails"),
+        ("After done", "After a Work run succeeds"),
     ] {
         let line = list_out
             .lines()
@@ -1315,9 +1421,9 @@ fn routines_after_run_add_edit_list_show_confirm_and_clash() {
 
     // Edit to each --after-run value
     for (when, words) in [
-        ("any", "After each run"),
-        ("failed", "After a run fails"),
-        ("done", "After a run succeeds"),
+        ("any", "After each Work run"),
+        ("failed", "After a Work run fails"),
+        ("done", "After a Work run succeeds"),
     ] {
         let edit = run_eva(&["routines", "edit", "rt_1", "--after-run", when], &scratch);
         assert!(
@@ -1715,12 +1821,15 @@ fn routines_timestamps_formatted_in_local_words_and_raw_in_json() {
     assert!(!list_out.contains(&tomorrow_frac), "raw date leaked:\n{list_out}");
     assert!(!list_out.contains(&future_z), "raw date leaked:\n{list_out}");
 
-    // Show renders Next run and Last run ("Last run:  done, today at 18:00")
+    // Show renders Next run and Last run ("Last run:  finished, not checked, today at 18:00")
     let show = run_eva(&["routines", "show", "rt_today"], &scratch);
     assert!(show.status.success());
     let show_out = String::from_utf8_lossy(&show.stdout);
     assert!(show_out.contains("Next run:  Today at 18:00"), "show:\n{show_out}");
-    assert!(show_out.contains("Last run:  done, today at 18:00"), "show:\n{show_out}");
+    assert!(
+        show_out.contains("Last run:  finished, not checked, today at 18:00"),
+        "show:\n{show_out}"
+    );
 
     // Runs renders all three forms in local human words
     let runs = run_eva(&["routines", "runs", "rt_today"], &scratch);
@@ -1798,4 +1907,72 @@ fn routines_add_and_remove_fail_without_terminal_unless_yes_passed() {
         String::from_utf8_lossy(&rem_ok.stderr)
     );
     assert_eq!(server.state.lock().unwrap().routines.len(), 1);
+}
+
+#[test]
+fn routines_add_shows_capabilities_warning_and_json_field() {
+    let scratch = ScratchDir::new("capabilities");
+    let server = MockServer::start(
+        Some(scratch.eva_home().display().to_string()),
+        CANARY_TOKEN.to_string(),
+        false,
+    );
+    scratch.configure_daemon(server.port, CANARY_TOKEN);
+
+    // Instruction naming a path shows Warning before confirmation, and does not block saving.
+    let warn_out = run_eva_with_stdin(
+        &[
+            "routines",
+            "add",
+            "Every morning at 8, tell me what is on my todo list in ~/notes",
+        ],
+        &scratch,
+        "y\n",
+    );
+    assert!(
+        warn_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&warn_out.stderr)
+    );
+    let warn_text = String::from_utf8_lossy(&warn_out.stdout);
+    assert!(
+        warn_text.contains("Warning:  This routine has no folder of yours and cannot run commands."),
+        "expected warning before confirmation:\n{warn_text}"
+    );
+    assert!(warn_text.contains("Created routine"), "must not block saving:\n{warn_text}");
+
+    // Plain instruction shows quiet Note (not Warning).
+    let quiet_out = run_eva_with_stdin(
+        &["routines", "add", "Every morning at 8, summarize the top news"],
+        &scratch,
+        "n\n",
+    );
+    assert!(quiet_out.status.success());
+    let quiet_text = String::from_utf8_lossy(&quiet_out.stdout);
+    assert!(
+        quiet_text.contains("Note:     This routine has no folder of yours and cannot run commands."),
+        "expected quiet note:\n{quiet_text}"
+    );
+    assert!(!quiet_text.contains("Warning:"), "unexpected warning:\n{quiet_text}");
+
+    // `--yes --json` carries `capabilities` as a field in the JSON output.
+    let json_out = run_eva(
+        &[
+            "routines",
+            "add",
+            "Every morning at 8, tell me what is on my todo list in ~/notes",
+            "--yes",
+            "--json",
+        ],
+        &scratch,
+    );
+    assert!(json_out.status.success());
+    let doc: Value = serde_json::from_slice(&json_out.stdout).expect("valid json");
+    assert_eq!(doc["capabilities"]["warning"], true);
+    assert_eq!(doc["capabilities"]["has_folder"], false);
+    assert_eq!(doc["capabilities"]["can_run_commands"], false);
+    assert!(doc["capabilities"]["note"]
+        .as_str()
+        .unwrap_or("")
+        .contains("no folder of yours and cannot run commands"));
 }

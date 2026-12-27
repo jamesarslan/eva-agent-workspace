@@ -1,8 +1,9 @@
 //! URL scheme, DNS resolution, and SSRF address safety checks.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 
-use url::Url;
+use url::{Host, Position, Url};
 
 use crate::error::WebError;
 use crate::net::HostResolver;
@@ -87,6 +88,44 @@ pub fn validate_url(
     })
 }
 
+/// A public page candidate for a repeat-read permission. Does no DNS lookup.
+/// The actual reader still checks resolved addresses on each request and redirect.
+pub fn public_page_candidate(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw.trim()) else { return false };
+    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match url.host() {
+        Some(Host::Domain(host)) => {
+            let name = host.trim_end_matches('.');
+            name.contains('.') && ![".local", ".localhost", ".internal", ".home.arpa"].iter().any(|suffix| name.ends_with(suffix))
+        }
+        Some(Host::Ipv4(ip)) => is_public_ipv4(ip),
+        Some(Host::Ipv6(ip)) => is_public_ipv6(ip),
+        None => false,
+    }
+}
+
+/// The port of a web address that can only be this computer: `localhost`, or a number that never
+/// leaves it. Any other name could lead elsewhere the next time somebody looks it up.
+pub fn port_on_this_computer(raw_url: &str) -> Option<u16> {
+    let url = Url::parse(raw_url.trim()).ok()?;
+    let here = match url.host()? {
+        Host::Domain(name) => name == "localhost",
+        Host::Ipv4(ip) => ip.is_loopback(),
+        Host::Ipv6(ip) => ip.is_loopback(),
+    };
+    let plain = matches!(url.scheme(), "http" | "https") && url.username().is_empty() && url.password().is_none();
+    (here && plain).then(|| url.port_or_known_default()).flatten()
+}
+
+/// The file of a `file:` address, and what stands behind its name there, such as `?page=2#top`.
+pub fn file_in_address(raw_url: &str) -> Option<(PathBuf, String)> {
+    let url = Url::parse(raw_url.trim()).ok()?;
+    let file = (url.scheme() == "file").then(|| url.to_file_path().ok()).flatten()?;
+    Some((file, url[Position::AfterPath..].to_string()))
+}
+
 /// Validate that a user-configured service base URL uses `http` or `https` and has a host.
 pub fn validate_service_url(raw_url: &str) -> Result<Url, WebError> {
     let url = Url::parse(raw_url.trim()).map_err(|e| WebError::InvalidUrl(e.to_string()))?;
@@ -102,13 +141,16 @@ pub fn validate_service_url(raw_url: &str) -> Result<Url, WebError> {
     Ok(url)
 }
 
+/// Stands for every name. No setting can say it: a name has no such letter.
+pub(crate) const ANY: &str = "\0any";
+
 /// Return `true` if `host` matches an entry in `allowed_hosts` (case-insensitive,
 /// ignoring a trailing dot or IPv6 brackets).
 pub fn is_host_allowed(host: &str, allowed_hosts: &[String]) -> bool {
     let norm = normalize_host(host);
     allowed_hosts
         .iter()
-        .any(|entry| normalize_host(entry) == norm)
+        .any(|entry| entry == ANY || normalize_host(entry) == norm)
 }
 
 fn normalize_host(host: &str) -> String {

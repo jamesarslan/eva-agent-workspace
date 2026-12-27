@@ -523,6 +523,9 @@ fn run_dist_and_run_sizes_with_fake_runner() {
             fs::write(rel.join("eva-d"), vec![0x7f; 2048]).unwrap();
             fs::write(rel.join("wb"), vec![0x7f; 512]).unwrap();
             fs::write(rel.join("eva-evals"), vec![0x7f; 256]).unwrap();
+            // One is counted on a Mac only, the other on Windows only.
+            fs::write(rel.join("eva-ears"), b"").unwrap();
+            fs::write(rel.join("eva-tray"), b"").unwrap();
             Ok(CommandOutput {
                 status_code: 0,
                 stdout: String::new(),
@@ -714,6 +717,7 @@ fn run_dist_refuses_binary_containing_home_path() {
             .unwrap();
             fs::write(rel.join("wb"), b"\x7fELF clean binary").unwrap();
             fs::write(rel.join("eva-evals"), b"\x7fELF clean binary").unwrap();
+            fs::write(rel.join("eva-ears"), b"\x7fELF clean binary").unwrap();
             Ok(CommandOutput {
                 status_code: 0,
                 stdout: String::new(),
@@ -1171,7 +1175,8 @@ fn install_sh_scenarios_in_temporary_home() {
     assert!(dry_out.contains("[dry-run]"), "stdout: {dry_out}");
     assert!(dry_out.contains("is not on your PATH"), "stdout: {dry_out}");
     assert!(dry_out.contains("~/.zshrc"), "stdout: {dry_out}");
-    assert!(dry_out.contains("eva setup"), "stdout: {dry_out}");
+    // The shell does not find `eva` before that line is added, so the next command has the whole path.
+    assert!(dry_out.contains(&format!("run: {}/.local/bin/eva setup", home.display())), "stdout: {dry_out}");
     assert!(
         !home.join(".local/bin").exists(),
         "--dry-run must not create ~/.local/bin"
@@ -1429,6 +1434,7 @@ fn run_dist_entries_all_start_with_top_folder_for_both_archive_kinds() {
                 fs::write(rel.join(format!("{bin}.exe")), format!("MZ {bin}")).unwrap();
             }
             fs::write(rel.join("eva-tray.exe"), "MZ eva-tray").unwrap();
+            fs::write(rel.join("eva-ears"), "#!/bin/sh\necho eva-ears\n").unwrap();
         }
         Ok(CommandOutput {
             status_code: 0,
@@ -1476,6 +1482,28 @@ fn run_dist_entries_all_start_with_top_folder_for_both_archive_kinds() {
         tar_paths.contains(&format!("{tar_top}THIRD-PARTY-NOTICES.txt")),
         "missing THIRD-PARTY-NOTICES.txt in tar listing"
     );
+    assert!(!tar_paths.contains(&format!("{tar_top}bin/eva-ears")), "eva-ears is for a Mac only");
+
+    // A Mac has one more program, and its install script takes it along.
+    let mac = run_dist(ws, &runner, "macos", "aarch64", &privacy).expect("macos dist");
+    check_bundle(&mac.bundle_path).expect("the bundle for a Mac must pass --check");
+    let unpacked = tmp.path().join("unpacked");
+    let mut archive = TarArchive::new(GzDecoder::new(fs::File::open(&mac.bundle_path).unwrap()));
+    archive.unpack(&unpacked).unwrap();
+    let folder = unpacked.join(bundle_top_dir("2.3.4", "macos", "aarch64"));
+    assert!(folder.join("bin/eva-ears").is_file());
+    #[cfg(unix)]
+    {
+        let bin = tmp.path().join("home-bin");
+        let install = |more: &[&str]| {
+            let out = Command::new("sh").arg(folder.join("install.sh")).arg("--bin-dir").arg(&bin).args(more).env("HOME", tmp.path()).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        install(&[]);
+        assert!(bin.join("eva-ears").is_file() && bin.join("eva-evals").is_file());
+        install(&["--uninstall", "--yes"]);
+        assert!(!bin.join("eva-ears").exists());
+    }
     assert!(
         sums_text.contains("  THIRD-PARTY-NOTICES.txt\n"),
         "SHA256SUMS missing THIRD-PARTY-NOTICES.txt:\n{sums_text}"

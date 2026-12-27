@@ -1,0 +1,16 @@
+Avrundningsfelet som tre tester missade
+
+En animerad återgivning av en körning i terminalen med en lokal modell. Filmen har instrumental musik och inget tal.
+
+00:00  [Musik] Tre tester går igenom, men beloppet på kvittot är en cent för högt.
+
+00:05  En lokal modell ändrar price.js för att rätta till rabatten. Tre tester går igenom. De gäller 10 % rabatt, ingen rabatt och att priset aldrig får bli negativt.
+
+00:11  Eva kör ett separat acceptanstest utanför projektet. Testet förväntar sig 959 cent men får 960. Det misslyckas.
+       eva run --check "node --test ../acceptance/*.js"
+
+00:16  Med 5 % rabatt på 1 010 cent blir priset 959,5 cent. Den första ändringen avrundar uppåt. Butikens regel är att avrunda en halv cent nedåt.
+
+00:24  Eva rättar avrundningen i price.js och kör samma test igen. Det går igenom på andra försöket.
+
+00:30  Låt ditt test avgöra. Eva har öppen källkod med MIT-licens. [Musiken tonar ut]

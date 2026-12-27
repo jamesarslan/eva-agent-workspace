@@ -130,6 +130,25 @@ if ($Uninstall) {
         Write-Host "Removed $ManifestPath"
     }
 
+    # eva-tray tells Windows about itself when it starts: name and icon of notifications, eva: links, start at sign-in.
+    $command = Get-ItemProperty -LiteralPath 'HKCU:\Software\Classes\eva\shell\open\command' -ErrorAction SilentlyContinue
+    if ($null -ne $command -and "$($command.'(default)')".StartsWith("`"$BinDir\eva-tray.exe`"", [StringComparison]::OrdinalIgnoreCase)) {
+        foreach ($key in 'HKCU:\Software\Classes\eva', 'HKCU:\Software\Classes\AppUserModelId\Eva.Workspace') {
+            if ($DryRun) { Write-Host "[dry-run] Would remove $key" } else {
+                Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction SilentlyContinue
+                Write-Host "Removed $key"
+            }
+        }
+    }
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $start = Get-ItemProperty -LiteralPath $runKey -Name Eva -ErrorAction SilentlyContinue
+    if ($null -ne $start -and "$($start.Eva)".StartsWith("`"$BinDir\eva-tray.exe`"", [StringComparison]::OrdinalIgnoreCase)) {
+        if ($DryRun) { Write-Host "[dry-run] Would remove Eva from the programs that start when you sign in" } else {
+            Remove-ItemProperty -LiteralPath $runKey -Name Eva
+            Write-Host 'Removed Eva from the programs that start when you sign in'
+        }
+    }
+
     Write-Host 'Previous backups (*.previous) and other files were left untouched.'
     if ($HasData) {
         if ($DryRun) {
@@ -239,6 +258,13 @@ if ($DryRun) {
     Write-Host 'Done. To set up this copy of Eva, run this in PowerShell:'
 }
 Write-Host "  & '$escapedBinDir\eva.exe' setup"
+
+# This bundle has the agent for the terminal too, so a copy that was installed alone is not needed.
+$agentAlone = Join-Path $env:LOCALAPPDATA 'Programs\eva-agent'
+if (Test-Path -LiteralPath (Join-Path $agentAlone 'uninstall.ps1')) {
+    Write-Host "The agent alone is also installed in $agentAlone. This bundle has it already. Remove that copy with:"
+    Write-Host "  powershell -ExecutionPolicy Bypass -File `"$agentAlone\uninstall.ps1`""
+}
 
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 $pathParts = @()

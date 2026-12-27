@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{AgentEntry, Os, ProcessIdentity, VaultInfo};
+use crate::settings::SettingsCheck;
+use crate::{AgentEntry, FolderTotal, Os, ProcessIdentity, VaultInfo};
 
 /// Default timeout for loopback HTTP probes.
 pub const LOCAL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -85,6 +86,13 @@ pub trait HostEnv {
     /// Ensure `dir` exists (mode `0o700` on Unix) and can be written to, leaving no leftover file.
     fn ensure_writable(&self, dir: &Path) -> bool;
 
+    /// Whether `dir` is this account's own and open to it, and a write is refused all the same: the
+    /// program that started Eva keeps her in a closed room (sandbox).
+    fn is_kept_out(&self, dir: &Path) -> bool {
+        let _ = dir;
+        false
+    }
+
     /// Unix permission bits for `dir`, or `None` on non-Unix platforms or errors.
     fn dir_mode(&self, dir: &Path) -> Option<u32>;
 
@@ -95,8 +103,26 @@ pub trait HostEnv {
         None
     }
 
+    /// Whether `path` itself is a link to another place.
+    fn is_link(&self, path: &Path) -> bool {
+        let _ = path;
+        false
+    }
+
+    /// Ask the daemon's own settings reader whether it can start with the file at `path`.
+    fn settings_check(&self, path: &Path) -> SettingsCheck {
+        let _ = path;
+        SettingsCheck::NotAsked
+    }
+
     /// Free bytes on the filesystem holding `dir`.
     fn free_bytes(&self, dir: &Path) -> Option<u64>;
+
+    /// Count the folders inside `dir` and the space they use. Links are never followed.
+    fn folder_total(&self, dir: &Path) -> FolderTotal {
+        let _ = dir;
+        FolderTotal { complete: true, ..FolderTotal::default() }
+    }
 
     /// Classify the OS credential vault without opening or reading any secret.
     fn probe_vault(&self) -> VaultInfo {
@@ -134,11 +160,26 @@ pub trait HostEnv {
 
 /// Real host environment backed by the Rust standard library.
 #[derive(Debug, Default, Clone)]
-pub struct RealEnv;
+pub struct RealEnv {
+    data_dir: Option<PathBuf>,
+    settings_reader: Option<fn(&Path) -> SettingsCheck>,
+}
 
 impl RealEnv {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Check the Eva that lives in `data_dir`, whatever the environment says.
+    pub fn at(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = Some(data_dir);
+        self
+    }
+
+    /// Ask `reader` whether the daemon can start with a settings file.
+    pub fn with_settings_reader(mut self, reader: fn(&Path) -> SettingsCheck) -> Self {
+        self.settings_reader = Some(reader);
+        self
     }
 }
 
@@ -182,12 +223,11 @@ impl HostEnv for RealEnv {
     }
 
     fn read_file(&self, path: &Path) -> Option<String> {
-        let bytes = fs::read(path).ok()?;
-        Some(String::from_utf8_lossy(&bytes).trim().to_string())
+        read_bounded_bytes(path).map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
     }
 
     fn read_raw_file(&self, path: &Path) -> Option<String> {
-        fs::read_to_string(path).ok()
+        read_bounded_bytes(path).and_then(|bytes| String::from_utf8(bytes).ok())
     }
 
     fn is_file(&self, path: &Path) -> bool {
@@ -225,6 +265,9 @@ impl HostEnv for RealEnv {
     }
 
     fn data_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.data_dir {
+            return dir.clone();
+        }
         if let Some(raw) = env::var_os("EVA_HOME").filter(|v| !v.is_empty()) {
             let p = PathBuf::from(raw);
             return strip_verbatim_path(p.canonicalize().unwrap_or(p));
@@ -236,11 +279,15 @@ impl HostEnv for RealEnv {
         let base = self
             .home_dir()
             .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        base.join(".local")
+        base.join(".eva-runtime")
     }
 
     fn ensure_writable(&self, dir: &Path) -> bool {
-        ensure_dir_writable(dir)
+        can_write_in(dir)
+    }
+
+    fn is_kept_out(&self, dir: &Path) -> bool {
+        self.home_dir().is_some_and(|home| is_open_to_the_owner(dir, &home)) && !can_write_in(dir)
     }
 
     fn dir_mode(&self, dir: &Path) -> Option<u32> {
@@ -272,13 +319,68 @@ impl HostEnv for RealEnv {
         }
     }
 
+    fn is_link(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    }
+
+    fn settings_check(&self, path: &Path) -> SettingsCheck {
+        self.settings_reader.map_or(SettingsCheck::NotAsked, |reader| reader(path))
+    }
+
     fn free_bytes(&self, dir: &Path) -> Option<u64> {
         free_disk_bytes(dir)
+    }
+
+    fn folder_total(&self, dir: &Path) -> FolderTotal {
+        measure_folders(dir, FOLDER_TIMEOUT)
     }
 
     fn process_identity(&self, pid: u32) -> Option<ProcessIdentity> {
         real_process_identity(pid)
     }
+}
+
+fn read_bounded_bytes(path: &Path) -> Option<Vec<u8>> {
+    const MAX_DOCTOR_READ_BYTES: u64 = 1024 * 1024;
+    let is_ok = |meta: &fs::Metadata| meta.is_file() && meta.len() <= MAX_DOCTOR_READ_BYTES;
+    if !is_ok(&fs::metadata(path).ok()?) {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !is_ok(&fmeta) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(fmeta.len() as usize);
+    file.take(MAX_DOCTOR_READ_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    ((bytes.len() as u64) <= MAX_DOCTOR_READ_BYTES).then_some(bytes)
+}
+
+/// Longest time spent adding up folder sizes in one check.
+const FOLDER_TIMEOUT: Duration = Duration::from_secs(4);
+
+fn measure_folders(dir: &Path, limit: Duration) -> FolderTotal {
+    let started = Instant::now();
+    let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let is_dir = |path: &Path| path.symlink_metadata().is_ok_and(|m| m.is_dir());
+    let mut open: Vec<PathBuf> = entries(dir).map(|e| e.path()).filter(|p| is_dir(p)).collect();
+    let mut total = FolderTotal { folders: open.len(), bytes: 0, complete: true };
+    while let Some(folder) = open.pop() {
+        if started.elapsed() > limit {
+            total.complete = false;
+            break;
+        }
+        for entry in entries(&folder) {
+            match entry.path().symlink_metadata() {
+                Ok(m) if m.is_dir() => open.push(entry.path()),
+                Ok(m) => total.bytes += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    total
 }
 
 /// Strips the Windows extended-length verbatim path prefix (`\\?\` or `\\?\UNC\`).
@@ -491,6 +593,10 @@ pub fn run_command_discard_stdout(argv: &[&str], timeout: Duration) -> CommandOu
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    // The log that gcloud keeps of each call can hold the token that nobody wants here.
+    cmd.env("CLOUDSDK_CORE_DISABLE_FILE_LOGGING", "1");
+    // Bare gcloud ADC probes must not silently succeed via an ambient service account override.
+    cmd.env_remove("GOOGLE_APPLICATION_CREDENTIALS");
 
     #[cfg(windows)]
     {
@@ -590,20 +696,34 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-/// Ensure `dir` exists and is writable by creating and deleting a temporary probe file.
-pub fn ensure_dir_writable(dir: &Path) -> bool {
-    if !dir.exists() {
-        if fs::create_dir_all(dir).is_err() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-        }
-    } else if !dir.is_dir() {
-        return false;
+/// Whether files can be made in `dir`, tried with one that is deleted again. A folder that is not
+/// there yet is made and taken away again: only a data folder that nobody made counts as a new Eva.
+pub fn can_write_in(dir: &Path) -> bool {
+    let missing: Vec<&Path> = dir.ancestors().take_while(|folder| !folder.as_os_str().is_empty() && !folder.exists()).collect();
+    let can = fs::create_dir_all(dir).is_ok() && takes_a_file(dir);
+    for folder in missing {
+        let _ = fs::remove_dir(folder);
     }
+    can
+}
+
+/// Whether the rights of `dir`, or of the folder it would be made in, let whoever owns `home` write.
+fn is_open_to_the_owner(dir: &Path, home: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let there = dir.ancestors().find(|folder| folder.exists()).and_then(|folder| fs::metadata(folder).ok());
+        let (Some(there), Ok(home)) = (there, fs::metadata(home)) else { return false };
+        there.is_dir() && there.uid() == home.uid() && there.mode() & 0o300 == 0o300
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, home);
+        false
+    }
+}
+
+fn takes_a_file(dir: &Path) -> bool {
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
@@ -628,6 +748,7 @@ pub fn ensure_dir_writable(dir: &Path) -> bool {
 }
 
 fn free_disk_bytes(dir: &Path) -> Option<u64> {
+    let dir = dir.ancestors().find(|folder| folder.exists())?;
     #[cfg(unix)]
     {
         let target = dir.to_string_lossy();
@@ -891,7 +1012,7 @@ impl AgentSearch<'_> {
 
     /// Resolve an executable by metadata only, without invoking it.
     pub fn resolve(&self, name: &str) -> Option<PathBuf> {
-        self.find(name, &RealEnv)
+        self.find(name, &RealEnv::new())
     }
 
     fn find<E: HostEnv + ?Sized>(&self, name: &str, host: &E) -> Option<PathBuf> {
@@ -947,10 +1068,24 @@ fn default_agent_inventory<E: HostEnv + ?Sized>(env: &E) -> Vec<AgentEntry> {
                 // Preserve existing PATH probes. Do not start newly detected
                 // home-folder programs as a side effect of a health check.
                 let on_path = shell.as_deref() == Some(path.as_str());
-                let version = if on_path {
-                    first_line(&env.run(&[&path, "--version"], Duration::from_secs(5)).1).to_string()
+                let (version, error) = if on_path {
+                    let (code, text) = env.run(&[&path, "--version"], Duration::from_secs(5));
+                    let line = first_line(&text).to_string();
+                    if code == Some(0) {
+                        (line, String::new())
+                    } else {
+                        let problem = if line.is_empty() {
+                            match code {
+                                Some(c) => format!("exited with status {c}"),
+                                None => "did not answer in time".to_string(),
+                            }
+                        } else {
+                            line
+                        };
+                        (String::new(), problem)
+                    }
                 } else {
-                    String::new()
+                    (String::new(), String::new())
                 };
                 AgentEntry {
                     name: name.to_string(),
@@ -959,6 +1094,7 @@ fn default_agent_inventory<E: HostEnv + ?Sized>(env: &E) -> Vec<AgentEntry> {
                     on_path,
                     version,
                     hint: if on_path { String::new() } else { "Eva can use this file without changing PATH.".into() },
+                    error,
                 }
             } else {
                 AgentEntry {
@@ -968,6 +1104,7 @@ fn default_agent_inventory<E: HostEnv + ?Sized>(env: &E) -> Vec<AgentEntry> {
                     on_path: false,
                     version: String::new(),
                     hint: String::new(),
+                    error: String::new(),
                 }
             }
         })

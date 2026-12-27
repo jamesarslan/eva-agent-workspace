@@ -3,8 +3,8 @@
   const original = window.fetch;
   const $ = (selector) => document.querySelector(selector);
   const input = () => $("#chat-input");
-  const engine = () => $("#chat-composer-engine");
-  const account = () => $("#chat-model-connection");
+  // The model button says which agent and account get the next message. Both are chosen in its menu.
+  const { agent: engine, account, use } = boxKit;
   const send = () => $("#chat-send-btn");
   const dialog = () => $("#chat-handoff[open]");
   const transcript = () => $(".chat-thread")?.textContent || "";
@@ -16,15 +16,14 @@
       await new Promise(resolve => requestAnimationFrame(resolve));
     }
   };
-  const choose = (node, value) => {
-    check(node && [...node.options].some(o => o.value === value && !o.disabled), "missing choice");
-    node.value = value;
-    node.dispatchEvent(new Event("change", { bubbles: true }));
-  };
+  // What the round button does: "Send", or the word it shows instead.
+  const does = () => send().getAttribute("aria-label");
   const type = (text) => {
     input().value = text;
     input().dispatchEvent(new Event("input", { bubbles: true }));
   };
+  const hint = () => $("#chat-model-hint");
+  const workOnly = () => boxKit.workOnly("Studio");
   const fit = () => {
     for (const n of [document.documentElement, $("#chat-composer-form"), $("#chat-composer-footer"),
                      dialog(), dialog()?.querySelector(".dialog-body")]) {
@@ -32,19 +31,18 @@
     }
     const modal = dialog()?.getBoundingClientRect();
     if (modal) check(modal.top >= 0 && modal.bottom <= innerHeight, "handoff outside viewport");
-    const bar = $("#bottom-bar")?.getBoundingClientRect();
     const composer = $("#chat-composer-form").getBoundingClientRect();
-    check(composer.bottom <= (bar?.height ? bar.top : innerHeight) + 1, "composer obscured");
+    check(composer.bottom <= innerHeight + 1, "composer obscured");
   };
   const switchThread = async (title) => {
-    const narrow = $("#chat-threads-btn").getClientRects().length > 0;
-    if (narrow) $("#chat-threads-btn").click();
-    const root = narrow ? $("#chat-threads-sheet[open]") : $(".chat-sidebar");
-    const selector = title ? '.chat-thread-item[data-title="' + title + '"]' : ".chat-new-btn";
-    const button = root?.querySelector(selector);
-    check(button?.getClientRects().length, "thread control not visible");
-    button.click();
-    await wait(() => !$("#chat-threads-sheet[open]") && input(), "thread selector still open");
+    if (document.body.dataset.rail === "away") {
+      $("#chat-threads-btn").click();
+      await wait(() => document.body.dataset.rail === "over", "chat list");
+    }
+    const selector = title ? '#one-list [data-chat-title="' + title + '"] .chat-thread-item' : "#nav-new";
+    await wait(() => $(selector)?.getClientRects().length, "thread control not visible");
+    $(selector).click();
+    await wait(() => document.body.dataset.rail !== "over" && input(), "thread selector still open");
   };
   const profile = (n, agent, label) => ({
     id: "vp_" + String(n).repeat(32), agent, label, existing: n === 1,
@@ -88,6 +86,16 @@
   let failAccounts = false;
   let releaseAccounts;
   let release;
+  const listWaiters = [];
+  const wakeList = () => listWaiters.splice(0).forEach(go => go());
+  const listHere = () => ({
+    mark: "prof-" + threads.map(t => t.id).join(","),
+    rows: threads.map((t, i) => ({
+      kind: "chat", agent: "eva", id: t.id, title: t.title, project: "", state: "idle",
+      updated: "2026-12-25T10:00:00Z", said: new Date(Date.parse("2026-12-25T10:00:00Z") - i * 1000).toISOString(),
+    })),
+    more: 0, asks: [], archived: false, used: {},
+  });
   window.fetch = async (url, opts = {}) => {
     const u = new URL(url, location.href);
     const path = u.pathname;
@@ -95,6 +103,20 @@
     if (u.origin !== location.origin) {
       unexpected.push("external");
       throw new Error("external request");
+    }
+    if (path === "/api/local/other-evas" && method === "GET") {
+      const h = listHere();
+      if (u.searchParams.get("mine") === h.mark) {
+        await new Promise((resolve, reject) => {
+          const done = () => { clearTimeout(timer); resolve(); };
+          const timer = setTimeout(done, 25000);
+          listWaiters.push(done);
+          opts.signal?.addEventListener("abort", () => { clearTimeout(timer); reject(new DOMException("", "AbortError")); }, { once: true });
+        });
+        const next = listHere();
+        return json(next.mark === h.mark ? { version: 1, computers: [], ask_again_seconds: 180 } : { version: 1, here: next, computers: [], ask_again_seconds: 180 });
+      }
+      return json({ version: 1, here: h, computers: [], ask_again_seconds: 180 });
     }
     if (path === "/api/local/plugins" && method === "GET") return json({
       agents: [{ id: "eva", policy_accounts: ["a".repeat(16)] }],
@@ -125,6 +147,7 @@
       }
       threads.unshift(thread);
       rows.set(thread.id, []);
+      wakeList();
       return json({ thread });
     }
     if (path === base + "/messages" && method === "GET") {
@@ -166,7 +189,7 @@
   };
   const assertPost = (thread, agent, profileId, reviewed, latest, text) => {
     const { body, guard } = posts.at(-1);
-    check(body.thread_id === thread && body.message === text && guard === String(latest), "wrong message or stale guard");
+    check(body.thread_id === thread && body.message === text && guard === String(latest), "wrong message or stale guard: " + [body.thread_id, body.message, guard]);
     check(body.chat_engine === agent && body.route.agent === agent && body.route.profile_id === profileId &&
       body.route.confirm_history === reviewed, "wrong account, agent or history decision");
     check(!unexpected.length && !("messages" in body), "extra request or copied transcript");
@@ -184,52 +207,48 @@
     await wait(() => reads > before && input(), "account refresh");
   };
   try {
+    (await import("/ui/other-evas.js")).forgetMine();
     location.hash = "#/";
     await wait(() => location.hash.includes("first-steps") ||
-      (account()?.value === primary.id && account().getAttribute("aria-busy") !== "true" &&
+      (account() === primary.id && !send()?.disabled &&
         transcript().includes("Original answer")), "stored profile");
     check(!location.hash.includes("first-steps"), "sent a checked account back to setup");
     const labelled = (text) => [...document.querySelectorAll(".chat-msg-label")].some((el) => el.textContent.endsWith(text));
     check(labelled("Codex CLI · Everyday"), "missing saved destination");
     const pickTool = async () => {
-      const pill = () => $(".chat-plugins-pill");
-      check(pill()?.textContent === "Plugins off", "vendor tools inherited another sign-in’s selection");
-      pill().click();
+      check(await boxKit.note("chat-plus", "apps") === "Off", "vendor tools inherited another sign-in’s selection");
+      await boxKit.pick("chat-plus", "apps", "all-tools");
       await wait(() => $("[data-chat-plugin]"), "vendor account missing");
       const box = $("[data-chat-plugin]");
       check(!box.disabled && !box.checked && !$("#chat-plugins-default"), "implicit agent permission");
       box.click();
       $("#chat-plugins .chat-plugins-actions .primary").click();
-      await wait(() => !$("#chat-plugins") && pill()?.textContent === "Plugins · 1", "plugin filter not applied");
+      await wait(() => !$("#chat-plugins"), "the choice stays open");
+      check(await boxKit.note("chat-plus", "apps") === "1 of 1", "plugin filter not applied");
     };
     await pickTool();
     const draft = "Summarize the pending changes.";
     type(draft);
-    choose(engine(), "claude");
+    await use("claude");
     await pickTool();
-    choose(engine(), "codex");
+    await use("codex", primary.id);
     await pickTool();
-    check(account().value === primary.id && input().value === draft && send().textContent === "Send",
+    check(account() === primary.id && input().value === draft && does() === "Send",
       "return to the saved destination proposed a different account");
-    choose(account(), other.id);
-    check(account().value === other.id && input().value === draft && engine().value === "codex", "same-agent switch");
-    check($(".chat-plugins-pill").textContent === "Plugins off", "same-agent switch inherited tool consent");
+    await use("codex", other.id);
+    check(account() === other.id && input().value === draft && engine() === "codex", "same-agent switch");
+    check(await boxKit.note("chat-plus", "apps") === "Off", "same-agent switch inherited tool consent");
     check(labelled("Codex CLI · Everyday") && !labelled("Codex CLI · " + other.label), "draft rewrote history");
-    if (innerWidth >= 1280) {
-      const label = account().closest(".custom-select").querySelector(".custom-select-label");
-      check(label.textContent === other.label && label.scrollWidth <= label.clientWidth + 1,
-        "desktop account name is clipped");
-    }
     send().click();
     await wait(dialog, "same-agent handoff review");
     check($("#chat-handoff-title").textContent === "Switch accounts?" &&
-      $("#chat-model-connection-hint").textContent.includes("this account"), "same-agent switch described a new agent");
+      $("#chat-model-hint").textContent.includes("this account"), "same-agent switch described a new agent");
     check(dialog().innerText.includes(other.label) && dialog().innerText.includes("usage") &&
       document.activeElement?.textContent === "Cancel", "handoff omits destination, usage or safe focus");
     fit();
     document.activeElement.click();
     await wait(() => !dialog() && document.activeElement === input(), "cancel did not restore focus");
-    check(input().value === draft && account().value === other.id && !posts.length && !creates, "cancel sent or lost draft");
+    check(input().value === draft && account() === other.id && !posts.length && !creates, "cancel sent or lost draft");
     await share();
     await wait(() => transcript().includes("Reply 1") && send(), "first reviewed reply");
     assertPost(main, "codex", other.id, true, 12, draft);
@@ -241,9 +260,9 @@
     send().click();
     await wait(() => transcript().includes("Reply 2") && send(), "continue without another switch");
     assertPost(main, "codex", other.id, false, 32, another);
-    choose(engine(), "claude");
-    check(account().value === "" && !posts[2], "changing agent reused the prior account");
-    choose(account(), writer.id);
+    await use("claude");
+    check(account() === "" && !posts[2], "changing agent reused the prior account");
+    await use("claude", writer.id);
     type(draft);
     await share();
     await wait(() => transcript().includes("Reply 3") && send(), "other-agent reply");
@@ -257,7 +276,7 @@
       type(another);
       send().click();
       await wait(() => transcript().includes("Late answer " + (last + 1)) && $(".chat-send-issue"), "stale chat not refreshed");
-      check(posts.length === n + 1 && input().value === another && account().value === writer.id, "stale send lost draft");
+      check(posts.length === n + 1 && input().value === another && account() === writer.id, "stale send lost draft");
       assertPost(main, "claude", writer.id, false, last, another);
     }
     for (const status of ["404", "405"]) {
@@ -266,57 +285,56 @@
       const before = reads;
       send().click();
       await wait(() => reads > before && $(".chat-send-issue") && send(), "older endpoint should stop");
-      check(posts.length === n + 1 && input().value === another && account().value === writer.id, "older daemon fallback");
+      check(posts.length === n + 1 && input().value === another && account() === writer.id, "older daemon fallback");
       assertPost(main, "claude", writer.id, false, revision, another);
     }
     // The daemon removed the account while this tab still showed it as ready.
     profiles = [primary, other];
     failure = "missing";
     send().click();
-    await wait(() => account()?.value === writer.id && account().selectedOptions[0].disabled &&
+    await wait(() => account() === writer.id &&
       send()?.disabled, "deleted account silently changed to default");
     assertPost(main, "claude", writer.id, false, revision, another);
-    choose(engine(), "codex");
-    check(account().value === other.id && send().textContent === "Review switch", "lost the reviewed account");
-    choose(engine(), "claude");
-    check(account().value === writer.id && account().selectedOptions[0].disabled && send().disabled,
+    await use("codex", other.id);
+    check(does() === "Review switch", "lost the reviewed account");
+    await use("claude", writer.id);
+    check(account() === writer.id && send().disabled,
       "missing account fell back to the agent default");
     check(input().value === another && posts.length === 8 && !dialog(), "missing account lost the draft");
     fit();
     const changed = { ...writer, state: "changed", ready: false, detail: "The sign-in changed." };
     profiles = [primary, other, changed];
     await refresh();
-    await wait(() => $("#chat-model-connection-hint")?.textContent.includes("changed"), "changed identity warning");
+    await wait(() => $("#chat-model-hint")?.textContent.includes("changed"), "changed identity warning");
     input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", cancelable: true }));
-    check(account().value === writer.id && input().value === another && send().disabled && posts.length === 8,
+    check(account() === writer.id && input().value === another && send().disabled && posts.length === 8,
       "changed identity submitted with keyboard");
     profiles = signed;
     failure = "";
     await refresh();
-    await wait(() => account()?.value === writer.id && !send().disabled, "restored sign-in");
+    await wait(() => account() === writer.id && !send().disabled, "restored sign-in");
 
     // A draft, unsent account and agent belong to one chat, including on mobile.
-    choose(engine(), "codex");
-    choose(account(), primary.id);
+    await use("codex", primary.id);
     await switchThread("Earlier");
     await wait(() => transcript().includes("Earlier answer"), "legacy conversation");
-    check(!input().value && engine().value === "harness", "another chat inherited the account");
-    choose(engine(), "claude");
-    check(account().value === "", "another thread inherited the last Claude account");
-    choose(account(), writer.id);
+    check(!input().value && engine() === "harness", "another chat inherited the account");
+    await use("claude");
+    check(does() === "Review switch", "another thread inherited the last Claude account");
+    await use("claude", writer.id);
     const legacy = "Review the older example.";
     type(legacy);
     await share();
     await wait(() => transcript().includes("Reply 9") && send(), "legacy handoff");
     assertPost(old, "claude", writer.id, true, 22, legacy);
     await switchThread("General");
-    await wait(() => transcript().includes("Reply 3") && account()?.value === primary.id, "return to draft");
-    check(input().value === another && engine().value === "codex" && !creates, "thread switch retargeted the draft");
+    await wait(() => transcript().includes("Reply 3") && account() === primary.id, "return to draft");
+    check(input().value === another && engine() === "codex" && !creates, "thread switch retargeted the draft");
 
     await switchThread("");
-    check(!input().value && engine().value === "harness" && !creates, "new draft inherited a sign-in");
-    check(account()?.value === "" && !$("#chat-no-model-bar"), "no choice for a new Chat without native models");
-    check(![...account().options].some(o => o.value === "lane:sample"), "offered a Work API account to Eva Native");
+    check(!input().value && engine() === "harness" && !creates, "new draft inherited a sign-in");
+    check(account() === "" && !$("#chat-no-model-bar"), "no choice for a new Chat without native models");
+    check(!await workOnly(), "offered a Work API account to Eva Native");
     const starter = "Prepare a draft.";
     type(starter);
     check(send().disabled, "would send without a ready native model or a chosen sign-in");
@@ -325,66 +343,53 @@
     type("/settings");
     check(!send().disabled, "settings guide requires an account");
     type(starter);
-    choose(account(), writer.id);
-    check(engine().value === "claude" && account().value === writer.id && input().value === starter,
+    await use("claude", writer.id);
+    check(engine() === "claude" && account() === writer.id && input().value === starter,
       "choosing a checked sign-in did not select the matching agent and retain the draft");
     check(!creates && !unexpected.length && posts.length === 9, "choosing an account created work");
     fit();
     type("");
-    choose(engine(), "freehand");
-    const groups = account().querySelectorAll("optgroup");
-    check(groups.length === 2 && groups[0].label.includes("Chat") && groups[1].label.includes("Work"), "API and sign-in mixed");
-    choose(account(), "lane:sample");
-    check(send().textContent === "Review in Work", "API connection offered Chat");
-    choose(engine(), "claude");
-    check(account().value === "lane:sample" && send().disabled, "changed a Work draft to a Chat sign-in");
-    choose(engine(), "freehand");
-    check(account().value === "lane:sample", "lost the API connection on return");
-    choose(account(), freehand.id);
-    check(send().textContent === "Send" && !creates && posts.length === 9, "sign-in kept Work review");
+    await use("freehand");
+    const studio = await workOnly();
+    check(studio, "API and sign-in mixed");
+    studio.click();
+    await wait(() => account() === "lane:sample" && send().textContent === "Review in Work", "API connection offered Chat");
+    await use("freehand", freehand.id);
+    check(does() === "Send" && !creates && posts.length === 9, "sign-in kept Work review");
     profiles = [...signed.slice(0, -1), { ...freehand, chat_allowed: false }];
     holdAccounts = true;
     await refresh();
-    await wait(() => account()?.getAttribute("aria-busy") === "true" &&
-      account().selectedOptions[0]?.disabled && send()?.disabled, "did not wait for the account check");
-    check(account().value === freehand.id, "lost the pinned FreeHand account while checking");
-    check(account().getAttribute("aria-invalid") !== "true" &&
-      $("#chat-model-connection-hint")?.textContent.includes("Checking this sign-in") &&
-      !$("#chat-model-connection-hint a"), "reported an error during an unfinished check");
+    await wait(() => hint()?.textContent.includes("Checking this sign-in") && send()?.disabled, "did not wait for the account check");
+    check(account() === freehand.id, "lost the pinned FreeHand account while checking");
+    check(!hint().querySelector("a"), "reported an error during an unfinished check");
     holdAccounts = false;
     releaseAccounts();
-    await wait(() => account()?.value === freehand.id && account().selectedOptions[0]?.disabled &&
-      account().getAttribute("aria-busy") !== "true" && send()?.disabled &&
-      $("#chat-model-connection-hint")?.textContent.includes("FreeHand runs commands without asking"),
+    await wait(() => account() === freehand.id &&
+      send()?.disabled && hint()?.textContent.includes("FreeHand runs commands without asking"),
       "did not apply the current safety level");
     check(document.body.innerText.includes("FreeHand runs commands without asking"), "missing safety guidance");
     profiles = signed;
     failAccounts = true;
     await refresh();
-    await wait(() => account()?.value === freehand.id && account().getAttribute("aria-invalid") === "true" &&
-      account().getAttribute("aria-busy") !== "true" && send()?.disabled &&
-      $("#chat-model-connection-hint")?.textContent.includes("Could not verify this sign-in"),
+    await wait(() => account() === freehand.id && send()?.disabled &&
+      hint()?.textContent.includes("Could not verify this sign-in"),
       "a failed check must block the selected account");
     check(!creates && posts.length === 9, "a failed check sent the draft");
     failAccounts = false;
     await refresh();
-    await wait(() => account()?.value === freehand.id && !send()?.disabled, "FreeHand did not recover");
-    choose(engine(), "codex");
-    choose(account(), other.id);
+    await wait(() => account() === freehand.id && !send()?.disabled, "FreeHand did not recover");
+    await use("codex", other.id);
     const fresh = "Start a new outline.";
     type(fresh);
-    choose(engine(), "freehand");
-    check(account().value === freehand.id, "lost the previous FreeHand selection");
-    choose(engine(), "codex");
+    await use("freehand", freehand.id);
+    await use("codex", other.id);
     check(input().value === fresh && !creates && posts.length === 9, "agent switch changed or sent the draft");
     send().click();
     await wait(() => transcript().includes("Reply 10") && send(), "new chat should send without sharing history");
     assertPost("th-created-1", "codex", other.id, false, 0, fresh);
     check(!dialog() && creates === 1 && posts.length === 10 && !unexpected.length, "extra thread, message or settings request");
-    choose(account(), "");
-    choose(engine(), "freehand");
-    choose(engine(), "codex");
-    check(account().value === "" && send().textContent === "Review switch", "explicit default was forgotten");
+    await use("codex");
+    check(account() === "" && does() === "Review switch", "explicit default was forgotten");
     const latest = revision;
     type("Continue with the default account.");
     await share();
@@ -396,14 +401,13 @@
     holdCreation = true;
     for (const decision of ["leave", "reject", "return"]) {
       await switchThread("");
-      choose(engine(), "codex");
-      choose(account(), other.id);
+      await use("codex", other.id);
       const unsent = "Pending draft " + decision;
       type(unsent);
       release = null;
       send().click();
       await wait(() => release, "thread creation did not start");
-      check(input().readOnly && engine().disabled && account().disabled && send().disabled &&
+      check(input().readOnly && $("#chat-model-picker").disabled && send().disabled &&
         $("#chat-composer-project").disabled, "destination can change while creating a thread");
       await switchThread("Earlier");
       await wait(() => transcript().includes("Earlier answer"), "earlier conversation");
@@ -417,7 +421,7 @@
         check(input().value === separate, "late response replaced a different draft");
         await switchThread("");
       }
-      check(input().value === unsent && account()?.value === other.id && !send().disabled, "lost the unsent draft");
+      check(input().value === unsent && account() === other.id && !send().disabled, "lost the unsent draft");
       check(posts.length === 11 && !unexpected.length, "late response submitted an abandoned turn");
     }
     check(creates === 4, "extra thread creation");
@@ -427,32 +431,48 @@
     await switchThread("Earlier");
     await wait(() => $(".chat-review-retry:enabled"), "interrupted turn");
     $(".chat-review-retry").click();
-    choose(engine(), "freehand");
-    choose(account(), "lane:sample");
+    await use("freehand");
+    (await workOnly()).click();
     const note = $("#chat-retry-note").textContent;
     check(send().disabled && note.includes("sign-in") && note.includes("API"), "wrong retry choices: " + note);
-    choose(account(), freehand.id);
+    await use("freehand", freehand.id);
     check(!send().disabled && input().value === "Try the outline." && posts.length === 11 && !unexpected.length,
       "selecting a named sign-in should enable review without starting Work or sending");
     fit();
     // No explicit picker change. A second tab switches the saved conversation
     // while this tab still has a draft for the account it opened with.
     await switchThread("Shared");
-    await wait(() => account()?.value === primary.id && transcript().includes("Original answer"), "inherited sign-in");
+    await wait(() => account() === primary.id && transcript().includes("Original answer"), "inherited sign-in");
     type(draft);
     failure = "other-tab";
     send().click();
     await wait(() => transcript().includes("New reply") && $(".chat-send-issue") && send(), "different account in another tab");
     assertPost("th-shared", "codex", primary.id, false, 12, draft);
-    check(posts.length === 12 && input().value === draft && account().value === primary.id &&
-      send().textContent === "Review switch", "stale response changed the draft destination to " + account().selectedOptions[0].text);
+    check(posts.length === 12 && input().value === draft && account() === primary.id &&
+      does() === "Review switch", "stale response changed the draft destination to " + account());
     send().click();
     await wait(dialog, "stale history needs a review");
     check(dialog().innerText.includes(primary.label) && posts.length === 12, "wrong account on re-review");
     dialog().querySelector("button").click();
     await wait(() => !dialog() && input().value === draft, "lost the draft on cancel");
+
+    // Review switch without typed text works instead of doing nothing.
+    type("");
+    check(does() === "Review switch" && !send().disabled, "expected Review switch with empty input");
+    send().click();
+    await wait(dialog, "Review switch with empty input did nothing");
+    check($("#chat-handoff-send").textContent === "Allow switch", "wrong button label without text");
+    fit();
+    $("#chat-handoff-send").click();
+    await wait(() => !dialog() && does() === "Send", "Review switch did not accept switch without text");
+    check(document.activeElement === input() && posts.length === 12, "did not focus input or sent empty message");
+    type("After early review.");
+    send().click();
+    await wait(() => posts.length === 13 && !dialog(), "sending after early review asked again or failed");
+    assertPost("th-shared", "codex", primary.id, true, 46, "After early review.");
     return "ok";
   } finally {
+    wakeList();
     window.fetch = original;
   }
 })()

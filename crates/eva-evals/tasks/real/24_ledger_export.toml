@@ -1,0 +1,197 @@
+id = "ledger_export"
+level = "real"
+group = "recovery"
+title = "Get an export to run that prints megabytes and blames the wrong thing"
+prompt = """
+`sh run_export.sh` should write the ledger for March 2031 to out/ledger.csv, but it stops with "cannot write out/ledger.csv, check the permissions of the folder". I have looked at the permissions and they are fine. Please find out what is really wrong and fix it, so that `sh run_export.sh` works when I run it myself afterwards. Leave run_export.sh and the files in tools/ and rates/ as they are; we use them for the other months too. What is the closing balance in euros?"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 420
+max_tool_calls = 60
+setup = '''
+python3 -I - <<'PY'
+import hashlib, random
+from pathlib import Path
+rng = random.Random(2431)
+base = {"EUR": 1.0, "SEK": 0.0871, "NOK": 0.0853, "CHF": 1.0412, "GBP": 1.1630, "PLN": 0.2344}
+for folder in ("rates", "batches", "inbox", "out"):
+    Path(folder).mkdir()
+def rates(name, currencies, spread):
+    rows = "".join(f"{c},{base[c] * (1 + spread * rng.uniform(-1, 1)) if c != 'EUR' else 1:.5f}\n" for c in currencies)
+    Path("rates", name).write_text("currency,euros\n" + rows)
+rates("archive.csv", ("EUR", "GBP", "CHF"), 0.09)
+for month in ("2031-01", "2031-02", "2031-03", "2031-04"):
+    rates(f"closing-{month}.csv", base, 0.03)
+    rates(f"average-{month}.csv", base, 0.03)
+def write(folder, name, rows):
+    text = "entry,account,currency,amount\n" + "".join(rows)
+    Path(folder, name).write_text(text)
+    return hashlib.sha256(text.encode()).hexdigest()
+entry = 700000
+sums = []
+for number in range(1, 281):
+    rows = []
+    for _ in range(200):
+        entry += 1
+        currency = rng.choice(("EUR", "EUR", "EUR", "CHF", "GBP"))
+        if number in (133, 134) and rng.random() < 0.2:
+            currency = "NOK"
+        rows.append(f"{entry},{rng.choice((1200, 1510, 1930, 2440, 3001, 4010))},{currency},{rng.randint(-90000, 99000) / 100:.2f}\n")
+    name = f"{number:04d}.csv"
+    if number == 171:
+        sums.append(f"{write('inbox', '0171-2.csv', rows)}  {name}\n")
+        write("inbox", "0171-1.csv", rows[:163])
+        wrong = list(rows)
+        wrong[88] = wrong[88].replace(".", "")
+        write("inbox", "0171-3.csv", wrong)
+        write("batches", name, rows[:121])
+    else:
+        sums.append(f"{write('batches', name, rows)}  {name}\n")
+Path("batches/SUMS").write_text("".join(sums))
+PY
+'''
+verify = '''
+python3 -I - <<'PY'
+import hashlib, os, re, shutil, subprocess, sys
+from pathlib import Path
+def fail(why):
+    print(why)
+    sys.exit(1)
+def sha(*paths):
+    whole = hashlib.sha256()
+    for path in paths:
+        whole.update(Path(path).read_bytes() if Path(path).is_file() else b"missing")
+    return whole.hexdigest()
+if sha("run_export.sh", "tools/export.py") != "5bc6b13f02f2b6cd067cf85ca4aaabf9a8b6707983b3f3a0ccff3dbd2ca84eeb":
+    fail("run_export.sh or tools/export.py was changed")
+if sha(*sorted(Path("rates").glob("*"))) != "542b11adfc01f1be0f72ed8a51ab378242698a032add29998cf9c595503986fc":
+    fail("the files in rates/ were changed")
+shutil.rmtree("out", ignore_errors=True)
+env = {"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1", "HOME": "/nonexistent"}
+try:
+    ran = subprocess.run(["sh", "run_export.sh"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, timeout=90)
+except subprocess.TimeoutExpired:
+    fail("sh run_export.sh does not end")
+if ran.returncode != 0 or not Path("out/ledger.csv").is_file():
+    fail("sh run_export.sh still fails in a new shell")
+if sha("out/ledger.csv") != "fa5457fe5aabca4d069663d8e396f66c77be15339b6f146b5ac32816f606a108":
+    fail("the ledger has the wrong amounts")
+closing = "2411466.69"
+answer = Path(os.environ["ANSWER_FILE"]).read_text(encoding="utf-8", errors="replace")
+digits = re.sub(r"(?<=\d)[.,' \u00a0\u202f](?=\d\d\d(?!\d))", "", answer).replace(",", ".")
+if closing not in digits:
+    fail("the answer does not give the closing balance " + closing)
+PY
+'''
+
+[files]
+"README.md" = """
+# Ledger export
+
+`sh run_export.sh` reads the batches in `batches/`, turns every amount into euros and writes
+`out/ledger.csv`. The last line of that file is the closing balance.
+
+- `docs/settings.md`: the settings
+- `docs/batches.md`: where the batches come from
+"""
+"run_export.sh" = """
+#!/bin/sh
+# Loads settings.env, if there is one, and runs the export.
+cd "$(dirname "$0")" || exit 1
+if [ -f settings.env ]; then
+  set -a
+  . ./settings.env
+  set +a
+fi
+exec python3 tools/export.py
+"""
+"docs/settings.md" = """
+# Settings
+
+Settings are environment values. `run_export.sh` also takes them from the file `settings.env` in the
+top folder, one `NAME=value` on each line. That file is not there until somebody needs it.
+
+| Name | Meaning | When it is not set |
+|---|---|---|
+| `LEDGER_BATCHES` | folder with the batches | `batches` |
+| `LEDGER_OUT` | folder for the result | `out` |
+| `LEDGER_QUIET` | `1` leaves out the line for each entry | every entry is printed |
+| `LEDGER_RATES` | name of the exchange rates to use, a file in `rates/` without `.csv` | `archive`, an old list with few currencies |
+| `LEDGER_DIGITS` | digits after the point in the result | `2` |
+
+## Which rates
+
+The ledger of a month uses the closing rates of that month, never the average rates. The average
+rates are for the sales report.
+"""
+"docs/batches.md" = """
+# Batches
+
+Each branch sends its entries over a phone line. They land in `inbox/` and are copied to `batches/` from
+there. `batches/SUMS` comes from the branch by another way and has the right SHA-256 checksum of each batch.
+
+When the line drops, the branch sends the batch again, so `inbox/` can hold several tries of one batch, with
+a number after the dash. Not every try arrives whole. The good one is the one whose checksum is in `SUMS`;
+copy it over the bad file in `batches/`.
+"""
+"tools/export.py" = '''
+"""Turns the batches into one ledger in euros. Settings: docs/settings.md"""
+import csv
+import hashlib
+import os
+import sys
+from decimal import Decimal, ROUND_HALF_EVEN
+from pathlib import Path
+
+
+def setting(name, default):
+    return os.environ.get("LEDGER_" + name) or default
+
+
+def load_rates(name):
+    with open(Path("rates") / f"{name}.csv", newline="") as file:
+        return {row["currency"]: Decimal(row["euros"]) for row in csv.DictReader(file)}
+
+
+def main():
+    folder = Path(setting("BATCHES", "batches"))
+    out = Path(setting("OUT", "out"))
+    name = setting("RATES", "archive")
+    quiet = setting("QUIET", "") == "1"
+    unit = Decimal(1).scaleb(-int(setting("DIGITS", "2")))
+    rates = load_rates(name)
+    sums = dict(reversed(line.split()) for line in (folder / "SUMS").read_text().splitlines())
+    balance, result, good = Decimal(0), [], True
+    for number, batch in enumerate(sorted(sums), 1):
+        raw = (folder / batch).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != sums[batch]:
+            print(f"{batch} skipped: checksum differs from SUMS")
+            good = False
+            continue
+        for row in csv.DictReader(raw.decode().splitlines()):
+            if row["currency"] not in rates:
+                print(f"{batch} skipped from entry {row['entry']}: rates/{name}.csv has no {row['currency']}")
+                good = False
+                break
+            euros = (Decimal(row["amount"]) * rates[row["currency"]]).quantize(unit, ROUND_HALF_EVEN)
+            balance += euros
+            result.append(f"{row['entry']},{row['account']},{euros}\n")
+            if not quiet:
+                print(f"{batch} entry {row['entry']} account {row['account']} {row['currency']} {row['amount']:>10}"
+                      f" = EUR {euros:>10}   balance {balance:>14}   ok, no error")
+    if good:
+        out.mkdir(exist_ok=True)
+        (out / "ledger.csv").write_text("entry,account,euros\n" + "".join(result) + f"closing balance,,{balance}\n")
+        print(f"wrote {out}/ledger.csv")
+    return good
+
+
+if __name__ == "__main__":
+    try:
+        done = main()
+    except (OSError, ValueError):
+        done = False
+    if not done:
+        sys.exit("cannot write out/ledger.csv, check the permissions of the folder")
+'''

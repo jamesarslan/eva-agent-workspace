@@ -165,7 +165,10 @@ pub fn apply_todo_args(state: &mut Vec<TodoItem>, args: &Value) -> Result<Vec<To
         };
 
         if action == "update" {
-            if let Some(existing) = state.iter_mut().find(|t| t.id == id) {
+            // After a restart or a shortened conversation a model knows its tasks by their words.
+            let same = |t: &TodoItem| title.is_some_and(|title| t.title == title);
+            if let Some(at) = state.iter().position(|t| t.id == id).or_else(|| state.iter().position(same)) {
+                let existing = &mut state[at];
                 if let Some(t) = title {
                     existing.title = t.to_string();
                 }
@@ -301,7 +304,6 @@ mod tests {
     use super::*;
     use crate::workspace::Workspace;
     use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
 
     #[test]
     fn todo_tool_replaces_updates_and_clears_items() {
@@ -312,12 +314,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ws = Workspace::new(&dir).unwrap();
         let cancel = AtomicBool::new(false);
-        let ctx = ToolContext {
-            workspace: &ws,
-            cancel: &cancel,
-            command_timeout: Duration::from_secs(5),
-            output_limit: 4096,
-        };
+        let ctx = ToolContext { output_limit: 4096, ..ToolContext::new(&ws, &cancel) };
 
         let tool = UpdateTodoTool::new();
         let out1 = tool.run(
@@ -347,6 +344,11 @@ mod tests {
         assert_eq!(tool.items().len(), 3);
         assert_eq!(tool.items()[1].status, TodoStatus::Done);
         assert_eq!(tool.items()[2].id, "3");
+
+        // The same words under another id are still the same task.
+        let again = json!({"action": "update", "items": [{ "id": "step3", "title": "Run tests", "status": "in_progress" }]});
+        assert!(!tool.run(again, &ctx).is_error);
+        assert_eq!((tool.items().len(), tool.items()[2].id.as_str(), tool.items()[2].status), (3, "3", TodoStatus::InProgress));
 
         let out3 = tool.run(json!({ "action": "clear" }), &ctx);
         assert!(!out3.is_error);

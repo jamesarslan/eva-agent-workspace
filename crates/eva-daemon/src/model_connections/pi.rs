@@ -150,7 +150,7 @@ pub(crate) fn prepare(
     let config = json!({"providers":{(PROVIDER):{
         "baseUrl":bridge.base, "api":"openai-completions", "apiKey":"local-placeholder",
         "models":[{"id":model, "name":model, "reasoning":false,
-                   "contextWindow":32768, "maxTokens":4096}]
+                   "contextWindow":bridge.context_window, "maxTokens":super::limits::output(bridge.context_window)}]
     }}});
     omp::private_file(&agent.join("models.json"), &config.to_string()).map_err(|_| FAILED)?;
     omp::private_file(

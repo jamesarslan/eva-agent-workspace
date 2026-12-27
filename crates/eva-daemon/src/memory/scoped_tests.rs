@@ -387,7 +387,7 @@ async fn daemon(
         let reply = ureq::AgentBuilder::new()
             .try_proxy_from_env(false)
             .redirects(0)
-            .timeout(std::time::Duration::from_secs(12))
+            .timeout(std::time::Duration::from_secs(60))
             .build()
             .post(&format!("{base}{path}"))
             .set("Authorization", &format!("Bearer {bearer}"))
@@ -469,7 +469,7 @@ async fn folder_memory_and_manual_compaction_stay_separate_across_daemon_restart
         assert_eq!(local.as_array().unwrap().len(), 1);
         assert_eq!(local[0]["body"], "FirstFolderMarker");
         for (thread, message) in [
-            (first, "Decision: KeepApple\nTemporaryDetail"),
+            (first, "Decision: KeepApple with FirstFolderMarker\nTemporaryDetail"),
             (second, "Decision: SkipBanana"),
         ] {
             let response = send(

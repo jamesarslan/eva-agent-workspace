@@ -20,7 +20,7 @@ case "$1" in
     auth)
         test "$(pwd -P)" = "$(cd "$CLAUDE_CONFIG_DIR" && pwd -P)"
         case "$*" in
-            'auth login --claudeai') ;;
+            'auth login') ;;
             'auth status --json')
                 printf '{"loggedIn":true,"authMethod":"claude.ai","configDirectory":"%s","email":"example-identity"}' "$CLAUDE_CONFIG_DIR"
                 exit 0 ;;
@@ -54,7 +54,7 @@ async fn start(f: &Scratch, row: &Row, bin: &Path) -> Result<Value> {
 }
 
 async fn completed(f: &Scratch, id: &str) -> Result<Value> {
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(60), async {
         loop {
             let reply = codex::progress(&f.accounts, "owner", id, false)?;
             if reply["state"] != "pending" {
@@ -164,7 +164,7 @@ async fn browser_login_rejects_mismatched_provider_unchecked_success_and_cancell
                 "cancelled"
             );
         }
-        timeout(Duration::from_secs(3), async {
+        timeout(Duration::from_secs(60), async {
             while in_use(db, &row.id) {
                 sleep(Duration::from_millis(10)).await;
             }

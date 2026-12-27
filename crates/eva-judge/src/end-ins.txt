@@ -1,0 +1,1 @@
+`request` is what a person asked a coding agent. `message` is the last message of the agent; its turn has ended and it is not working any more. Must the agent go on by itself?

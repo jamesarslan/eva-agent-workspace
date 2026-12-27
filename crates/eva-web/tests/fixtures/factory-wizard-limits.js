@@ -143,7 +143,8 @@
       check(listReads === 0, "started preparing a list without a click");
       q(draft).click();
       await find("#batch-input");
-      check(document.activeElement === q("#batch-input"), "list did not receive focus");
+      // The page puts the caret there once it has checked the factory.
+      await wait(() => document.activeElement === q("#batch-input"), "list did not receive focus");
       check(listReads === 1 && !q("#batch-input").value && q("#batch-review").disabled, "expected blank draft");
     } else {
       check(!q(draft) && !listReads, "unsupported host offered a real launch");

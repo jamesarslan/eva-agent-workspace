@@ -103,26 +103,36 @@
     fill("#templates-filter", "personal", "change");
     check(document.querySelectorAll(".template-card").length === 1 && q(".template-card").textContent.includes(title), "deleted wrong one");
 
+    // In Chat and Work the templates stand behind "+". A template that is chosen there opens at once.
+    const behindPlus = { "#chat-input": "chat-plus", "#work-composer-input": "work-plus" };
     async function insert(input, slash = false, change = false) {
-      await field(input + "-templates");
+      const plus = behindPlus[input];
+      const opener = plus ? "#" + plus : input + "-templates";
+      await field(opener);
       const prior = "My draft";
       fill(input, slash ? "/mall release memo" : prior);
       if (slash) enter(input);
-      else await click(input + "-templates");
-      const search = await wait(() => q("#template-picker .template-card") && q("#templates-search"), "picker");
-      if (input === "#chat-input" && slash) {
-        const previous = q(input);
-        (await wait(() => releaseChat, "pending Chat refresh"))();
-        await wait(() => !previous.isConnected && q(input + "-templates"), "replacement Chat composer");
-        check(q(input).value === "/mall release memo", "refresh replaced slash text");
+      else if (plus) {
+        await boxKit.pick(plus, "templates");
+        const entry = await wait(() => boxKit.entries(plus).find(id => boxKit.row(plus, id).textContent.toLowerCase().includes("release memo")), "the template behind plus");
+        boxKit.row(plus, entry).click();
+      } else await click(opener);
+      if (slash || !plus) {
+        const search = await wait(() => q("#template-picker .template-card") && q("#templates-search"), "picker");
+        if (input === "#chat-input" && slash) {
+          const previous = q(input);
+          (await wait(() => releaseChat, "pending Chat refresh"))();
+          await wait(() => !previous.isConnected && q(opener), "replacement Chat composer");
+          check(q(input).value === "/mall release memo", "refresh replaced slash text");
+        }
+        if (input === "#new-run-task") {
+          (await wait(() => releaseRuns, "pending run list"))();
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        }
+        if (slash) check(search.value === "release memo", "lost local search");
+        else fill("#templates-search", "release memo");
+        enter("#templates-search");
       }
-      if (input === "#new-run-task") {
-        (await wait(() => releaseRuns, "pending run list"))();
-        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      }
-      if (slash) check(search.value === "release memo", "lost local search");
-      else fill("#templates-search", "release memo");
-      enter("#templates-search");
       await field("#template-input-notes");
       fill("#template-input-notes", answer);
       fill("#template-input-querySelector", "Demo");
@@ -134,7 +144,7 @@
         const previous = q(input);
         const switcher = q(".chat-thread-item.is-active") ? ".chat-new-btn" : ".chat-thread-item";
         await click(switcher);
-        await wait(() => !previous.isConnected && q(input + "-templates"), "another conversation");
+        await wait(() => !previous.isConnected && q(opener), "another conversation");
         fill(input, prior);
       } else if (change) fill(input, "Another draft");
       await click("#template-insert");

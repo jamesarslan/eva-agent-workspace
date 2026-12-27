@@ -594,11 +594,40 @@ pub fn agy_output_format() -> &'static str {
     }
 }
 
+fn names_effort(model: &str) -> bool {
+    ALLOWED_EFFORTS.iter().any(|level| model.to_ascii_lowercase().ends_with(&format!("-{level}")))
+}
+
+/// Puts the chosen effort into a resolved route, or says why that profile can't use it.
+pub fn apply_effort(route: &mut RouteResolution, effort: &str) -> Result<(), String> {
+    if effort.is_empty() {
+        return Ok(());
+    }
+    if !ALLOWED_EFFORTS.contains(&effort) {
+        return Err(format!("unknown effort `{effort}`; use one of {}", ALLOWED_EFFORTS.join(", ")));
+    }
+    let profile = route.effective_profile.as_str();
+    if !(matches!(profile, "claude-cli" | "claude-sub" | "agy-cli" | "agy-sub") || route.harness == "freehand") {
+        return Err(format!(
+            "`{profile}` has no --effort setting in wb; use claude-cli, agy-cli or a freehand profile, or leave --effort out"
+        ));
+    }
+    if route.harness == "agy" && names_effort(&route.requested_model) {
+        return Err(format!("the model `{}` already names its effort; leave --effort out", route.requested_model));
+    }
+    match route.resolved_argv.iter().position(|arg| arg == "--effort") {
+        Some(at) => route.resolved_argv[at + 1] = effort.into(),
+        None => route.resolved_argv.extend(["--effort".into(), effort.into()]),
+    }
+    Ok(())
+}
+
 /// The documented flags wb passes to `agy` (never `--dangerously-skip-permissions`).
 pub fn build_agy_argv(
     prompt: &str,
     read_only: bool,
     model_override: &str,
+    effort: &str,
     print_timeout: Option<&str>,
     output_format: &str,
     safety: Safety,
@@ -610,7 +639,11 @@ pub fn build_agy_argv(
         output_format.into(),
     ];
     argv.extend(agy_mode_args(safety, read_only));
-    argv.extend(["--effort".to_string(), "medium".to_string()]);
+    // Antigravity names some models with their level, for example `…-high`. That level stands.
+    let effort = if effort.is_empty() && !names_effort(model_override) { "medium" } else { effort };
+    if !effort.is_empty() {
+        argv.extend(["--effort".to_string(), effort.to_string()]);
+    }
     if let Some(t) = print_timeout {
         argv.push("--print-timeout".into());
         argv.push(t.into());
@@ -903,7 +936,7 @@ fn resolve_single_profile_route(
                     }
                     res.effective_model = agy_model_label(model_override);
                     res.approval_mode = format!("mode={}", if read_only { "plan" } else { "auto" });
-                    res.resolved_argv = build_agy_argv("<prompt>", read_only, model_override, None, agy_output_format(), Safety::default());
+                    res.resolved_argv = build_agy_argv("<prompt>", read_only, model_override, "", None, agy_output_format(), Safety::default());
                     return res;
                 }
                 if res.effective_model.is_empty() {
@@ -955,7 +988,7 @@ fn resolve_single_profile_route(
                 });
             }
             res.effective_model = agy_model_label(model_override);
-            res.resolved_argv = build_agy_argv("<prompt>", read_only, model_override, None, agy_output_format(), Safety::default());
+            res.resolved_argv = build_agy_argv("<prompt>", read_only, model_override, "", None, agy_output_format(), Safety::default());
             res.fallback_decision = if agy_only {
                 "policy `agy-only` enforced: every stage runs through the Antigravity CLI (`agy`); no fallback to any other harness".into()
             } else {
@@ -1131,6 +1164,8 @@ pub struct InvokeOpts {
     pub prompt: String,
     pub read_only: bool,
     pub model_override: String,
+    /// Effort for tools that take one (see `apply_effort`). Empty: the tool's own.
+    pub effort: String,
     pub local_url: String,
     pub claude_config_dir: String,
     pub timeout_secs: u64,
@@ -1347,6 +1382,14 @@ pub fn sanitize_batch_arg(s: &str) -> String {
     out
 }
 
+/// Until the person trusts the folder, its hooks and MCP servers stay off here too.
+fn leave_out(tool: eva_trust::Tool, opts: &InvokeOpts, args: &mut Vec<String>) -> Result<(), String> {
+    if let Some(found) = eva_trust::leave_out(&eva_control::LocalEva::default_data_dir(), tool, &opts.cwd, args)? {
+        eprintln!("{}", eva_trust::left_out(&found));
+    }
+    Ok(())
+}
+
 fn invoke_claude(opts: &InvokeOpts, use_openrouter: bool, openrouter_default_model: Option<&str>) -> Result<HarnessResponse, String> {
     let bin = resolve_bin("claude").ok_or("`claude` CLI not found on PATH")?;
     let batch_mode = cfg!(windows) && is_windows_batch_script(&bin);
@@ -1360,17 +1403,18 @@ fn invoke_claude(opts: &InvokeOpts, use_openrouter: bool, openrouter_default_mod
     } else {
         cmd.args(["-p", &opts.prompt, "--output-format", "json"]);
     }
+    let mut more = Vec::new();
     if !opts.system_prompt.is_empty() {
-        if batch_mode {
-            let safe_sys = sanitize_batch_arg(&opts.system_prompt);
-            cmd.args(["--append-system-prompt", &safe_sys]);
-        } else {
-            cmd.args(["--append-system-prompt", &opts.system_prompt]);
-        }
+        more.extend(["--append-system-prompt".to_string(), opts.system_prompt.clone()]);
     }
+    leave_out(eva_trust::Tool::Claude, opts, &mut more)?;
+    cmd.args(more.iter().map(|arg| if batch_mode { sanitize_batch_arg(arg) } else { arg.clone() }));
     cmd.args(claude_permission_args(opts.safety, opts.read_only, &opts.check_commands));
     if !opts.claude_config_dir.is_empty() {
         cmd.env("CLAUDE_CONFIG_DIR", &opts.claude_config_dir);
+    }
+    if !use_openrouter && !opts.effort.is_empty() {
+        cmd.args(["--effort", &opts.effort]);
     }
     let mdl_hint = if use_openrouter {
         let key = load_openrouter_key().ok_or("OpenRouter API key required for OpenRouter Claude routing")?;
@@ -1420,7 +1464,7 @@ pub fn invoke_agy_with_bin(opts: &InvokeOpts, bin: &Path) -> Result<HarnessRespo
     } else {
         full_prompt.clone()
     };
-    let argv = build_agy_argv(&argv_prompt, opts.read_only, &opts.model_override, Some(&timeout_arg), agy_output_format(), opts.safety);
+    let argv = build_agy_argv(&argv_prompt, opts.read_only, &opts.model_override, &opts.effort, Some(&timeout_arg), agy_output_format(), opts.safety);
     let mut cmd = Command::new(bin);
     cmd.current_dir(&opts.cwd)
         .stdin(if batch_mode { Stdio::piped() } else { Stdio::null() })
@@ -1907,14 +1951,15 @@ pub fn invoke_omp_with_caps(
     if opts.safety == Safety::Safe {
         safe_worker_check("omp", opts.read_only)?;
     }
-    let (argv, _approval_mode) = build_omp_argv(caps, preset, opts.read_only, &opts.model_override)?;
+    let (mut argv, _approval_mode) = build_omp_argv(caps, preset, opts.read_only, &opts.model_override)?;
+    leave_out(eva_trust::Tool::Omp, opts, &mut argv)?;
     let full_prompt = if opts.system_prompt.is_empty() {
         opts.prompt.clone()
     } else {
         format!("{}\n\n{}", opts.system_prompt, opts.prompt)
     };
     let mut cmd = Command::new(bin);
-    cmd.current_dir(&opts.cwd)
+    cmd.current_dir(eva_trust::starts_in(&argv, &opts.cwd))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1925,6 +1970,7 @@ pub fn invoke_omp_with_caps(
     if std::env::var_os("PI_INTENT_TRACING").is_none() {
         cmd.env("PI_INTENT_TRACING", "1");
     }
+    eva_plugins::headless::for_omp(&eva_control::LocalEva::default_data_dir(), &mut cmd);
     run_cli_and_parse_with_stdin(
         cmd,
         "omp",
@@ -1945,7 +1991,9 @@ fn invoke_codex(opts: &InvokeOpts) -> Result<HarnessResponse, String> {
         .stderr(Stdio::piped());
     // `--sandbox read-only` / `workspace-write` (codex-cli 0.171.0 no longer accepts the older
     // `--full-auto`). Never the bypass flag, at any level.
-    cmd.args(codex_exec_args(opts.safety, opts.read_only)?);
+    let mut argv = codex_exec_args(opts.safety, opts.read_only)?;
+    leave_out(eva_trust::Tool::Codex, opts, &mut argv)?;
+    cmd.args(argv);
     let stdin_payload = if batch_mode {
         cmd.arg("-");
         Some(opts.prompt.as_str())
@@ -1965,7 +2013,8 @@ pub const FREEHAND_NO_KEY_ENV: &str = "FREEHAND_NO_KEY";
 /// Default context window written to the isolated `freehand-local` configuration.
 pub const FREEHAND_DEFAULT_LOCAL_CONTEXT_WINDOW: u64 = 131_072;
 
-const FREEHAND_ALLOWED_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// The levels Claude Code, Antigravity and FreeHand all accept.
+const ALLOWED_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 const FREEHAND_PLAN_PROMPT_NOTICE: &str =
     "READ-ONLY PLANNING MODE (EVA_FREEHAND_MODE=plan): Inspect the repository without modifying, creating, or deleting any files or running mutating commands. Output your complete plan directly in your final reply.";
@@ -2079,10 +2128,10 @@ pub fn build_freehand_argv(opts: &FreehandArgvOpts<'_>) -> Result<Vec<String>, S
 
     if let Some(effort) = opts.effort.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = effort.to_ascii_lowercase();
-        if !FREEHAND_ALLOWED_EFFORTS.contains(&lower.as_str()) {
+        if !ALLOWED_EFFORTS.contains(&lower.as_str()) {
             return Err(format!(
                 "invalid FreeHand effort `{effort}`; use one of {}",
-                FREEHAND_ALLOWED_EFFORTS.join(", ")
+                ALLOWED_EFFORTS.join(", ")
             ));
         }
         argv.push("--effort".to_string());
@@ -2434,7 +2483,7 @@ fn invoke_freehand(
     is_local: bool,
 ) -> Result<HarnessResponse, String> {
     let bin = resolve_bin("freehand").ok_or("missing capability: `freehand` CLI not found on PATH")?;
-    let turn = invoke_freehand_with_bin(opts, &bin, provider, is_local, None, None, None, None)?;
+    let turn = invoke_freehand_with_bin(opts, &bin, provider, is_local, (!opts.effort.is_empty()).then_some(opts.effort.as_str()), None, None, None)?;
     Ok(turn.response)
 }
 
@@ -3313,6 +3362,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_chosen_effort_reaches_the_tools_that_take_one_and_is_refused_elsewhere() {
+        let route = |profile: &str, model: &str| {
+            resolve_route_with_env(profile, model, false, POLICY_DEFAULT, None, Some(Path::new("/tools/agy")))
+        };
+        let level = |r: &RouteResolution| {
+            r.resolved_argv.iter().position(|a| a == "--effort").map(|at| r.resolved_argv[at + 1].clone())
+        };
+
+        let mut agy = route("agy-cli", "");
+        assert_eq!(level(&agy).as_deref(), Some("medium"));
+        apply_effort(&mut agy, "xhigh").unwrap();
+        assert_eq!(level(&agy).as_deref(), Some("xhigh"));
+        assert_eq!(agy.resolved_argv.iter().filter(|a| *a == "--effort").count(), 1);
+
+        // A model id that names its level is left alone and can't be contradicted.
+        let mut named = route("agy-cli", "example-model-high");
+        assert_eq!(level(&named), None);
+        assert!(apply_effort(&mut named, "low").unwrap_err().contains("already names its effort"));
+
+        let mut claude = route("claude-cli", "opus");
+        assert_eq!(level(&claude), None);
+        apply_effort(&mut claude, "max").unwrap();
+        assert_eq!(level(&claude).as_deref(), Some("max"));
+
+        assert!(apply_effort(&mut claude, "turbo").unwrap_err().contains("low, medium, high, xhigh, max"));
+        assert!(apply_effort(&mut route("pi", ""), "high").unwrap_err().contains("leave --effort out"));
+        apply_effort(&mut route("pi", ""), "").unwrap();
+    }
+
+    #[test]
     fn standalone_agents_use_executable_home_fallbacks() {
         let home = std::env::temp_dir().join(format!("wb-agents-{}", uuid::Uuid::new_v4().simple()));
         for (dir, name) in [(".local/bin", "omp"), (".pi/agent/bin", "pi")] {
@@ -3614,6 +3693,7 @@ exit /b 0
             prompt: "hello".into(),
             read_only: true,
             model_override: String::new(),
+            effort: String::new(),
             local_url: String::new(),
             claude_config_dir: String::new(),
             timeout_secs: 20,
@@ -3694,6 +3774,7 @@ exit /b 0
                 prompt: "hi".into(),
                 read_only: true,
                 model_override: String::new(),
+                effort: String::new(),
                 local_url: "http://127.0.0.1:9/v1".into(),
                 claude_config_dir: String::new(),
                 timeout_secs: 5,
@@ -3712,6 +3793,7 @@ exit /b 0
             prompt: "hi".into(),
             read_only: true,
             model_override: String::new(),
+            effort: String::new(),
             local_url: String::new(),
             claude_config_dir: String::new(),
             timeout_secs: 5,
@@ -3946,6 +4028,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","model":"fake-'"$pre
             prompt: "plan it".into(),
             read_only: true,
             model_override: String::new(),
+            effort: String::new(),
             local_url: String::new(),
             claude_config_dir: String::new(),
             timeout_secs: 20,
@@ -4326,6 +4409,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","model":"fake-'"$pre
             prompt: "Plan the refactor".into(),
             read_only: true,
             model_override: String::new(),
+            effort: String::new(),
             local_url: String::new(),
             claude_config_dir: String::new(),
             timeout_secs: 30,

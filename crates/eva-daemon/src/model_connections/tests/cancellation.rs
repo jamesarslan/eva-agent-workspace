@@ -113,6 +113,32 @@ fn accounts(scratch: &Scratch) -> (Arc<Accounts>, Arc<Delayed>, String) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlap_reports_busy_without_pausing_the_model_or_starting_a_second_request() {
+    let scratch = Scratch::new();
+    let (accounts, provider, id) = accounts(&scratch);
+    let bridge = Bridge::start(accounts, &id, "ws_4444444444", HarnessKind::Omp)
+        .await
+        .unwrap();
+    bridge.pin_omp_work(None).unwrap();
+    bridge.enable().unwrap();
+    let url = format!("{}/chat/completions", bridge.base);
+    let mut pause = provider.chat_gate.arm();
+    let first_url = url.clone();
+    let first = tokio::spawn(async move { post_model(&first_url, message()).await });
+    pause.wait().await;
+    let (status, body) = post_model(&url, message()).await;
+    assert_eq!(status, 400);
+    assert!(body.contains(MODEL_BUSY) && !body.contains("paused"));
+    assert_eq!(provider.fixture.calls(), 1);
+    assert!(bridge.reason().is_none());
+    bridge.disable();
+    pause.release().await;
+    assert_eq!(first.await.unwrap().0, 400);
+    bridge.enable().unwrap();
+    assert_eq!(post_model(&url, message()).await.0, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_chat_cannot_block_or_fail_the_next_turn() {
     let scratch = Scratch::new();
     let (accounts, provider, id) = accounts(&scratch);

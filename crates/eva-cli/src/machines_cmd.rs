@@ -1,8 +1,9 @@
-//! Subcommands for removing saved machines and managing loopback SSH forwards
+//! Subcommands for removing saved computers and managing loopback SSH forwards
 //! (`eva machines remove`, `forward`, `forwards`, `unforward`).
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
+use std::time::Duration;
 
 #[cfg(test)]
 use chrono::FixedOffset;
@@ -17,6 +18,8 @@ use crate::{
     cli_machine_error, confirm_yes_no, eva_data_dir, format_unix_utc, resolve_saved_machine, Style,
 };
 
+const ASK_AGAIN_WAIT: Duration = Duration::from_secs(20);
+
 #[derive(Serialize)]
 struct MachineRemoveOutput {
     name: String,
@@ -25,6 +28,9 @@ struct MachineRemoveOutput {
     forwards_stopped: usize,
     stale_forwards_removed: usize,
     ssh_files_untouched: bool,
+    /// What the owner still has to do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -248,7 +254,7 @@ pub(crate) fn run_remove_with_io<H: MachineHost, R: BufRead>(
         return write_error(
             out,
             err,
-            "This command needs an answer and there is no terminal; pass --yes to remove the saved machine without asking.",
+            "This command needs an answer and there is no terminal; pass --yes to remove the saved computer without asking.",
             json,
             2,
         );
@@ -256,7 +262,7 @@ pub(crate) fn run_remove_with_io<H: MachineHost, R: BufRead>(
 
     let forwards = machines.forwards_for(&target);
     if !yes {
-        writeln!(out, "Will remove saved machine {label} ({target}).")?;
+        writeln!(out, "Will remove saved computer {label} ({target}).")?;
         if forwards.is_empty() {
             writeln!(out, "No Eva-started port forwards for this machine.")?;
         } else {
@@ -279,8 +285,8 @@ pub(crate) fn run_remove_with_io<H: MachineHost, R: BufRead>(
             "Your own SSH settings, keys, and known_hosts stay untouched."
         )?;
 
-        let prompt = format!("Remove saved machine {label} ({target})? [y/N]: ");
-        match confirm_yes_no(&prompt, "remove the saved machine", is_tty, json, reader) {
+        let prompt = format!("Remove saved computer {label} ({target})? [y/N]: ");
+        match confirm_yes_no(&prompt, "remove the saved computer", is_tty, json, reader) {
             Ok(true) => {}
             Ok(false) => {
                 if json {
@@ -293,6 +299,7 @@ pub(crate) fn run_remove_with_io<H: MachineHost, R: BufRead>(
                             forwards_stopped: 0,
                             stale_forwards_removed: 0,
                             ssh_files_untouched: true,
+                            note: None,
                         },
                     );
                 }
@@ -311,8 +318,20 @@ pub(crate) fn run_remove_with_io<H: MachineHost, R: BufRead>(
         }
     }
 
-    match machines.remove(&target) {
-        Ok(report) => {
+    // Agents that Eva started there without questions have to ask again, and later nobody can tell
+    // that computer.
+    let told = machines.free_work(&target).is_none() || machines.eva_asks_again(&target, ASK_AGAIN_WAIT);
+    let free_work_note = (!told).then(|| {
+        format!("{label} did not answer. Agents that Eva started there may go on without asking. To end that, run on it: eva machines free-work off")
+    });
+    match machines.remove_and_revoke(&target, true) {
+        Ok((report, key_left)) => {
+            let notes: Vec<String> = key_left
+                .iter()
+                .chain(free_work_note.iter())
+                .cloned()
+                .collect();
+            let note = (!notes.is_empty()).then(|| notes.join(" "));
             if json {
                 return write_json_out(
                     out,
@@ -323,14 +342,21 @@ pub(crate) fn run_remove_with_io<H: MachineHost, R: BufRead>(
                         forwards_stopped: report.forwards_stopped,
                         stale_forwards_removed: report.stale_forwards_removed,
                         ssh_files_untouched: true,
+                        note,
                     },
                 );
             }
             writeln!(
                 out,
-                "Removed saved machine {} ({}).",
+                "Removed saved computer {} ({}).",
                 report.label, report.target
             )?;
+            if let Some(key_left) = key_left {
+                writeln!(out, "{key_left}")?;
+            }
+            if let Some(free_work_note) = free_work_note {
+                writeln!(out, "{free_work_note}")?;
+            }
             if report.forwards_stopped > 0 {
                 let noun = if report.forwards_stopped == 1 {
                     "forward"
@@ -955,6 +981,26 @@ mod tests {
     }
 
     #[test]
+    fn a_computer_hears_that_free_work_ends_before_it_is_removed() {
+        let words = "Agents that Eva started there may go on without asking.";
+        for (answer, told) in [("{\"ok\":true}\n", true), ("", false)] {
+            let m = make_machines();
+            m.save("demo-box", "user@192.0.2.10").unwrap();
+            m.set_free_work("user@192.0.2.10", "one").unwrap();
+            let there = CommandOutput { exit_code: 0, stdout: answer.into(), stderr: Vec::new() };
+            m.host().with_state(|s| s.run_queue.push_back(Ok(there)));
+            let mut out = Vec::new();
+            let code = run_remove_with_io(&m, "demo-box", true, false, false, &mut Cursor::new(Vec::<u8>::new()), &mut out, &mut Vec::new()).unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            let sent = m.host().with_state(|s| s.commands.remove(0).1.unwrap());
+            assert_eq!(String::from_utf8(sent).unwrap(), r#"{"do":"ask_again"}"#);
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(text.contains(words), !told, "{text}");
+            assert!(m.labels().is_empty());
+        }
+    }
+
+    #[test]
     fn remove_without_forwards_with_yes_says_ssh_files_stay() {
         let m = make_machines();
         m.save("demo-box", "user@192.0.2.10").unwrap();
@@ -977,7 +1023,7 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(err.is_empty());
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("Removed saved machine demo-box"));
+        assert!(text.contains("Removed saved computer demo-box"));
         assert!(text.contains("known_hosts"));
         assert!(m.labels().is_empty());
     }
@@ -1023,6 +1069,87 @@ mod tests {
         assert!(text.contains("known_hosts"));
         assert!(m.labels().is_empty());
         assert_eq!(m.host().with_state(|s| s.ended_pids.clone()), vec![10_001]);
+    }
+
+    #[test]
+    fn remove_revokes_eva_key_when_reachable_and_names_key_tail_when_offline() {
+        // 1) Reachable computer with an Eva key: removes the key remotely and prints no left-key note.
+        let m = make_machines();
+        m.save("gpu-box", "user@192.0.2.10").unwrap();
+        let key = m.identity("user@192.0.2.10").unwrap();
+        let pub_online = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOnlineKeyTail123456 eva-0123456789abcdef";
+        m.host().with_state(|s| {
+            s.files.insert(key.clone(), b"priv".to_vec());
+            s.files.insert(key.with_extension("pub"), format!("{pub_online}\n").into_bytes());
+            s.run_queue.push_back(Ok(CommandOutput {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }));
+        });
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_remove_with_io(
+            &m,
+            "gpu-box",
+            true,
+            false,
+            false,
+            &mut Cursor::new(Vec::<u8>::new()),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let cmds = m.host().with_state(|s| s.commands.clone());
+        assert_eq!(cmds.len(), 1, "expected remote revoke ssh command: {cmds:?}");
+        assert!(
+            cmds[0].0.last().unwrap().contains("AAAAC3NzaC1lZDI1NTE5AAAAIOnlineKeyTail123456"),
+            "{:?}",
+            cmds[0].0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("could not take its key off"), "{text}");
+        assert!(m.labels().is_empty());
+
+        // 2) Offline computer with an Eva key: removes locally and prints one line naming the key tail.
+        let m2 = make_machines();
+        m2.save("offline-box", "user@192.0.2.11").unwrap();
+        let id2 = eva_machines::identifier("user@192.0.2.11").unwrap();
+        let key2 = m2.identity("user@192.0.2.11").unwrap();
+        let pub_offline = format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOfflineTail98765432 eva-{id2}");
+        m2.host().with_state(|s| {
+            s.files.insert(key2.clone(), b"priv".to_vec());
+            s.files.insert(key2.with_extension("pub"), format!("{pub_offline}\n").into_bytes());
+            s.run_queue.push_back(Ok(CommandOutput {
+                exit_code: 255,
+                stdout: Vec::new(),
+                stderr: b"ssh: connect to host 192.0.2.11 port 22: Connection timed out".to_vec(),
+            }));
+        });
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        let code2 = run_remove_with_io(
+            &m2,
+            "offline-box",
+            true,
+            false,
+            false,
+            &mut Cursor::new(Vec::<u8>::new()),
+            &mut out2,
+            &mut err2,
+        )
+        .unwrap();
+        assert_eq!(code2, ExitCode::SUCCESS);
+        let text2 = String::from_utf8(out2).unwrap();
+        let key_lines: Vec<&str> = text2
+            .lines()
+            .filter(|l| l.contains("could not take its key off"))
+            .collect();
+        assert_eq!(key_lines.len(), 1, "expected one line about the key left behind:\n{text2}");
+        assert!(key_lines[0].contains("Tail98765432"), "{}", key_lines[0]);
+        assert!(!key_lines[0].contains(&format!("eva-{id2}")), "{}", key_lines[0]);
+        assert!(m2.labels().is_empty());
     }
 
     #[test]

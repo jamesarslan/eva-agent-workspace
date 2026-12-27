@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,22 +11,26 @@ use eva_harness::tools::{
 };
 use eva_harness::{
     ApprovalDecision, ApprovalGate, ApprovalPolicy, ContextBudget, FinishReason, Harness,
-    HarnessConfig, HarnessError, HarnessEvent, Message, Model, ModelReply, Session, StopReason,
-    TokenEstimator, Tool, ToolSpec, Workspace, DEFAULT_WINDOW_TOKENS,
+    HarnessConfig, HarnessError, HarnessEvent, HarnessTuning, Message, Model, ModelReply, Session, StopReason,
+    TokenEstimator, Tool, ToolSpec, Workspace, DEFAULT_COMMAND_TIMEOUT,
+    DEFAULT_COMMAND_TIMEOUT_MAX, DEFAULT_WINDOW_TOKENS,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use tempfile::TempDir;
 
 use crate::check::{evaluate_checks, is_workspace_escape_error, CheckOutcome, TaskObservation};
-use crate::task::{materialize_task, LevelFilter, TaskGroup, TaskSpec, ToolMode};
+use crate::script;
+use crate::task::{
+    materialize_task, LevelFilter, TaskGroup, TaskLevel, TaskSpec, ToolMode, LONG_MAX_STEPS,
+};
 
 /// Runner configuration shared across all tasks in one evaluation run.
 #[derive(Debug, Clone)]
 pub struct RunConfig {
     /// Model name recorded in the report.
     pub model_name: String,
-    /// Difficulty level recorded in the report (`basic`, `hard`, or `all`).
+    /// Difficulty level recorded in the report (`basic`, `hard`, `all`, `real` or `long`).
     pub level: LevelFilter,
     /// Context window size (in tokens) passed to `eva-harness`.
     pub window_tokens: usize,
@@ -36,6 +40,12 @@ pub struct RunConfig {
     pub timeout_override: Option<Duration>,
     /// Optional tool-call limit override applied to every task (useful in tests).
     pub max_tool_calls_override: Option<usize>,
+    /// Tasks running at the same time.
+    pub jobs: usize,
+    /// Behaviour of the harness that is being compared.
+    pub tuning: HarnessTuning,
+    /// How hard the model thinks, in words for the report. Empty when nothing is known about it.
+    pub thinking: String,
 }
 
 impl Default for RunConfig {
@@ -47,10 +57,15 @@ impl Default for RunConfig {
             use_builtin_instructions: true,
             timeout_override: None,
             max_tool_calls_override: None,
+            jobs: 1,
+            tuning: HarnessTuning::default(),
+            thinking: String::new(),
         }
     }
 }
 
+/// How often a task is run again after the model server failed.
+const SERVER_ERROR_RERUNS: usize = 2;
 const MAX_ANSWER_CHARS: usize = 800;
 const MAX_ARG_VALUE_CHARS: usize = 160;
 const MAX_RAW_ARGS_CHARS: usize = 240;
@@ -96,6 +111,9 @@ pub struct TaskResult {
     /// True when all checks passed, and the task also reached its wall-clock time limit.
     #[serde(default)]
     pub ran_out_of_time: bool,
+    /// True when the model server failed, which says nothing about the model or the harness.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub server_error: bool,
     /// What the task was waiting for when time ran out (e.g. `"model"` or `"tool (run_command)"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timed_out_waiting_for: Option<String>,
@@ -108,6 +126,9 @@ pub struct TaskResult {
     /// Ordered tool calls and refusals from the run.
     #[serde(default)]
     pub steps: Vec<RecordedStep>,
+    /// What the harness told the person on the way, such as that it asked for one more check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Outcome of every check evaluated for this task.
     #[serde(default)]
     pub checks: Vec<CheckOutcome>,
@@ -117,14 +138,23 @@ pub struct TaskResult {
     /// Number of repeated runs that passed when `--repeat > 1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passed_runs: Option<usize>,
-    /// Number of model API requests issued during the task.
-    pub model_requests: usize,
+    /// Number of model API requests issued during the task. `None`, here and in the next fields,
+    /// means that another agent did not say.
+    #[serde(default, deserialize_with = "counted")]
+    pub model_requests: Option<u64>,
     /// Number of tool calls executed during the task.
-    pub tool_calls: usize,
+    pub tool_calls: Option<u64>,
     /// Cumulative prompt tokens across all model requests (reported or harness-estimated).
-    pub tokens_in: u64,
+    #[serde(default, deserialize_with = "counted")]
+    pub tokens_in: Option<u64>,
     /// Cumulative completion tokens across all model requests (reported or harness-estimated).
-    pub tokens_out: u64,
+    #[serde(default, deserialize_with = "counted")]
+    pub tokens_out: Option<u64>,
+    /// The part of `tokens_in` that the model server reused from an earlier request, when it says so.
+    pub tokens_cached: Option<u64>,
+    /// Runs whose tokens are unknown. The token fields are the mean of the other runs.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub runs_without_tokens: usize,
     /// Wall-clock duration in milliseconds.
     pub wall_ms: u64,
     /// Harness token estimate for the first model request (messages + tool schemas).
@@ -140,6 +170,64 @@ impl TaskResult {
     /// Number of passing runs represented by this result (falls back to `passed` for older reports).
     pub fn passed_runs_count(&self) -> usize {
         self.passed_runs.unwrap_or_else(|| usize::from(self.passed))
+    }
+
+    /// Tokens in and out of one run (the mean when there were several), if both are known.
+    /// No request has 0 tokens in: that is how some programs write that nobody counted.
+    pub fn tokens(&self) -> Option<u64> {
+        Some(self.tokens_in.filter(|tokens| *tokens > 0)? + self.tokens_out?)
+    }
+}
+
+/// Reports of older versions hold 0 where nobody had counted. No request has 0 tokens.
+fn counted<'de, D, T>(value: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default + PartialEq,
+{
+    Ok(Option::<T>::deserialize(value)?.filter(|number| *number != T::default()))
+}
+
+fn is_zero(number: &usize) -> bool {
+    *number == 0
+}
+
+/// The steps of a task that does not name a limit itself: a few more than its tool calls.
+fn step_limit(task: &TaskSpec, max_tool_calls: usize) -> usize {
+    task.max_steps.unwrap_or_else(|| {
+        let steps = max_tool_calls.saturating_add(4);
+        if task.level == TaskLevel::Long { steps.min(LONG_MAX_STEPS) } else { steps }
+    })
+}
+
+/// The mean of the values that are known.
+fn mean_known(values: impl IntoIterator<Item = Option<u64>>) -> Option<f64> {
+    let (sum, count) = values.into_iter().flatten().fold((0, 0_u64), |(sum, count), value| (sum + value, count + 1));
+    (count > 0).then(|| sum as f64 / count as f64)
+}
+
+/// What the tasks that were solved cost, with everything that was spent on failed tries.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SolvedCost {
+    /// Tokens in and out of every run, divided by the number of solved runs.
+    pub tokens: f64,
+    /// Runs whose tokens are unknown, and which are missing in `tokens`.
+    pub runs_without_tokens: usize,
+}
+
+impl SolvedCost {
+    /// `None` when no task was solved or no tokens are known.
+    pub fn of<'a>(tasks: impl IntoIterator<Item = &'a TaskResult>) -> Option<Self> {
+        let (mut spent, mut solved, mut unknown) = (0, 0, 0);
+        for task in tasks {
+            solved += task.passed_runs_count();
+            let known = task.tokens().map(|tokens| (tokens, task.runs_count().saturating_sub(task.runs_without_tokens)));
+            let (tokens, runs) = known.unwrap_or((0, 0));
+            spent += tokens * runs as u64;
+            unknown += task.runs_count() - runs;
+        }
+        (solved > 0 && spent > 0)
+            .then(|| Self { tokens: spent as f64 / solved as f64, runs_without_tokens: unknown })
     }
 }
 
@@ -172,9 +260,12 @@ pub struct EvalReport {
     /// Scoring rule version used to count pass/fail (`Some("checks")` on current reports, `None` on older reports).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scoring_version: Option<String>,
-    /// Difficulty level of the suite (`basic`, `hard`, or `all`). Defaults to `"basic"` for older reports.
+    /// Difficulty level of the suite (`basic`, `hard`, `all`, `real` or `long`). Defaults to `"basic"` for older reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<String>,
+    /// How hard the model thinks and who chose it, such as "High, as chosen".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
     pub window_tokens: usize,
     pub passed: usize,
     pub total: usize,
@@ -207,15 +298,19 @@ pub struct EvalReport {
     pub max_passed: Option<usize>,
     pub by_group: Vec<GroupSummary>,
     pub top_failures: Vec<FailureReasonCount>,
-    pub avg_requests: f64,
-    pub avg_tool_calls: f64,
-    pub avg_tokens_in: f64,
-    pub avg_tokens_out: f64,
+    /// The next four are the mean of the tasks for which the number is known.
+    #[serde(default, deserialize_with = "counted")]
+    pub avg_requests: Option<f64>,
+    pub avg_tool_calls: Option<f64>,
+    #[serde(default, deserialize_with = "counted")]
+    pub avg_tokens_in: Option<f64>,
+    #[serde(default, deserialize_with = "counted")]
+    pub avg_tokens_out: Option<f64>,
     /// Mean tool calls per passed task (`None` if zero tasks passed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_steps_per_passed: Option<f64>,
     /// Mean prompt tokens in per passed task (`None` if zero tasks passed).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "counted", skip_serializing_if = "Option::is_none")]
     pub avg_tokens_in_per_passed: Option<f64>,
     pub tasks: Vec<TaskResult>,
 }
@@ -246,6 +341,12 @@ impl EvalReport {
         self
     }
 
+    /// Note how hard the model thinks, when that is known.
+    pub fn with_thinking(mut self, thinking: &str) -> Self {
+        self.thinking = Some(thinking.to_string()).filter(|words| !words.is_empty());
+        self
+    }
+
     /// Difficulty level label (defaults to `"basic"` for older reports).
     pub fn level_label(&self) -> &str {
         self.level.as_deref().unwrap_or("basic")
@@ -269,13 +370,7 @@ impl EvalReport {
         if self.avg_steps_per_passed.is_some() {
             return self.avg_steps_per_passed;
         }
-        let passed_tasks: Vec<&TaskResult> = self.tasks.iter().filter(|t| t.passed).collect();
-        if passed_tasks.is_empty() {
-            None
-        } else {
-            let sum: usize = passed_tasks.iter().map(|t| t.tool_calls).sum();
-            Some(sum as f64 / passed_tasks.len() as f64)
-        }
+        mean_known(self.tasks.iter().filter(|t| t.passed).map(|t| t.tool_calls))
     }
 
     /// Mean prompt tokens in per passed task (falls back to computing from `tasks` for older reports).
@@ -283,13 +378,27 @@ impl EvalReport {
         if self.avg_tokens_in_per_passed.is_some() {
             return self.avg_tokens_in_per_passed;
         }
-        let passed_tasks: Vec<&TaskResult> = self.tasks.iter().filter(|t| t.passed).collect();
-        if passed_tasks.is_empty() {
-            None
-        } else {
-            let sum: u64 = passed_tasks.iter().map(|t| t.tokens_in).sum();
-            Some(sum as f64 / passed_tasks.len() as f64)
+        mean_known(self.tasks.iter().filter(|t| t.passed).map(|t| t.tokens_in))
+    }
+
+    /// An older report holds 0 tool calls where nobody had counted, and means made of them. Its
+    /// requests are unknown then, see [`counted`].
+    pub fn forget_uncounted_tool_calls(&mut self) {
+        let uncounted = |t: &TaskResult| t.model_requests.is_none() && t.tool_calls == Some(0);
+        if !self.tasks.iter().any(uncounted) {
+            return;
         }
+        for task in self.tasks.iter_mut().filter(|t| uncounted(t)) {
+            task.tool_calls = None;
+        }
+        self.avg_tool_calls = mean_known(self.tasks.iter().map(|t| t.tool_calls));
+        self.avg_steps_per_passed = mean_known(self.tasks.iter().filter(|t| t.passed).map(|t| t.tool_calls));
+    }
+
+    /// Runs that passed and all runs, over every task and repeat.
+    pub fn single_runs(&self) -> (usize, usize) {
+        let passed = self.tasks.iter().map(TaskResult::passed_runs_count).sum();
+        (passed, self.tasks.iter().map(TaskResult::runs_count).sum())
     }
 
     /// Build an [`EvalReport`] from a list of completed [`TaskResult`]s.
@@ -312,19 +421,11 @@ impl EvalReport {
 
         let mut group_counts: BTreeMap<TaskGroup, (usize, usize, usize, usize)> = BTreeMap::new();
         let mut reason_counts: BTreeMap<String, usize> = BTreeMap::new();
-        let mut sum_requests: usize = 0;
-        let mut sum_tool_calls: usize = 0;
-        let mut sum_tokens_in: u64 = 0;
-        let mut sum_tokens_out: u64 = 0;
-        let mut passed_tool_calls: usize = 0;
-        let mut passed_tokens_in: u64 = 0;
 
         for t in &tasks {
             let entry = group_counts.entry(t.group).or_insert((0, 0, 0, 0));
             if t.passed {
                 entry.0 += 1;
-                passed_tool_calls += t.tool_calls;
-                passed_tokens_in += t.tokens_in;
             } else if t.timed_out {
                 entry.3 += 1;
             } else if t.ran_out_of_steps {
@@ -344,11 +445,6 @@ impl EvalReport {
                 };
                 *reason_counts.entry(reason).or_insert(0) += 1;
             }
-
-            sum_requests += t.model_requests;
-            sum_tool_calls += t.tool_calls;
-            sum_tokens_in += t.tokens_in;
-            sum_tokens_out += t.tokens_out;
         }
 
         let by_group: Vec<GroupSummary> = group_counts
@@ -369,21 +465,14 @@ impl EvalReport {
         top_failures.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.reason.cmp(&b.reason)));
         top_failures.truncate(3);
 
-        let denom = if total == 0 { 1.0 } else { total as f64 };
-        let avg_steps_per_passed = if passed > 0 {
-            Some(passed_tool_calls as f64 / passed as f64)
-        } else {
-            None
-        };
-        let avg_tokens_in_per_passed = if passed > 0 {
-            Some(passed_tokens_in as f64 / passed as f64)
-        } else {
-            None
-        };
+        let mean = |count: fn(&TaskResult) -> Option<u64>| mean_known(tasks.iter().map(count));
+        let mean_of_passed =
+            |count: fn(&TaskResult) -> Option<u64>| mean_known(tasks.iter().filter(|t| t.passed).map(count));
 
         Self {
             model,
             created_at: Some(format_system_time_utc(SystemTime::now())),
+            thinking: None,
             scoring_version: Some(SCORING_VERSION_CHECKS.to_string()),
             level: None,
             window_tokens,
@@ -400,12 +489,12 @@ impl EvalReport {
             max_passed: None,
             by_group,
             top_failures,
-            avg_requests: sum_requests as f64 / denom,
-            avg_tool_calls: sum_tool_calls as f64 / denom,
-            avg_tokens_in: sum_tokens_in as f64 / denom,
-            avg_tokens_out: sum_tokens_out as f64 / denom,
-            avg_steps_per_passed,
-            avg_tokens_in_per_passed,
+            avg_requests: mean(|t| t.model_requests),
+            avg_tool_calls: mean(|t| t.tool_calls),
+            avg_tokens_in: mean(|t| t.tokens_in),
+            avg_tokens_out: mean(|t| t.tokens_out),
+            avg_steps_per_passed: mean_of_passed(|t| t.tool_calls),
+            avg_tokens_in_per_passed: mean_of_passed(|t| t.tokens_in),
             tasks,
         }
     }
@@ -449,10 +538,9 @@ impl EvalReport {
                 .unwrap_or(&rounds[0][idx])
                 .clone();
 
-            let avg_req = rounds.iter().map(|r| r[idx].model_requests).sum::<usize>() / num_rounds;
-            let avg_tools = rounds.iter().map(|r| r[idx].tool_calls).sum::<usize>() / num_rounds;
-            let avg_in = rounds.iter().map(|r| r[idx].tokens_in).sum::<u64>() / num_rounds as u64;
-            let avg_out = rounds.iter().map(|r| r[idx].tokens_out).sum::<u64>() / num_rounds as u64;
+            let mean = |count: fn(&TaskResult) -> Option<u64>| {
+                mean_known(rounds.iter().map(|r| count(&r[idx]))).map(|mean| mean as u64)
+            };
             let avg_wall = rounds.iter().map(|r| r[idx].wall_ms).sum::<u64>() / num_rounds as u64;
             let avg_first =
                 rounds.iter().map(|r| r[idx].first_request_tokens).sum::<usize>() / num_rounds;
@@ -461,12 +549,16 @@ impl EvalReport {
             merged.passed = passed_runs == num_rounds;
             merged.used_every_step = merged.passed && rounds.iter().any(|r| r[idx].used_every_step);
             merged.ran_out_of_time = merged.passed && rounds.iter().any(|r| r[idx].ran_out_of_time);
+            merged.notes = rounds.iter().flat_map(|r| r[idx].notes.iter().cloned()).collect();
+            merged.server_error = rounds.iter().any(|r| r[idx].server_error);
             merged.runs = Some(num_rounds);
             merged.passed_runs = Some(passed_runs);
-            merged.model_requests = avg_req;
-            merged.tool_calls = avg_tools;
-            merged.tokens_in = avg_in;
-            merged.tokens_out = avg_out;
+            merged.model_requests = mean(|t| t.model_requests);
+            merged.tool_calls = mean(|t| t.tool_calls);
+            merged.tokens_in = mean(|t| t.tokens_in);
+            merged.tokens_out = mean(|t| t.tokens_out);
+            merged.tokens_cached = mean(|t| t.tokens_cached);
+            merged.runs_without_tokens = rounds.iter().map(|r| r[idx].runs_without_tokens).sum();
             merged.wall_ms = avg_wall;
             merged.first_request_tokens = avg_first;
             merged_tasks.push(merged);
@@ -511,20 +603,39 @@ impl EvalRunner {
         if repeats == 0 {
             return Err("repeats must be at least 1".to_string());
         }
-        let mut rounds = Vec::with_capacity(repeats);
-        for _ in 0..repeats {
-            let mut results = Vec::with_capacity(tasks.len());
-            for task in tasks {
-                results.push(self.run_task(task, model)?);
+        let next = AtomicUsize::new(0);
+        let total = repeats * tasks.len();
+        let done: Mutex<Vec<(usize, Result<TaskResult, String>)>> = Mutex::new(Vec::with_capacity(total));
+        std::thread::scope(|scope| {
+            for _ in 0..self.config.jobs.clamp(1, total.max(1)) {
+                scope.spawn(|| loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= total {
+                        return;
+                    }
+                    let result = self.run_task(&tasks[index % tasks.len()], model);
+                    if result.is_err() {
+                        next.store(total, Ordering::Relaxed);
+                    }
+                    if let Ok(mut done) = done.lock() {
+                        done.push((index, result));
+                    }
+                });
             }
-            rounds.push(results);
+        });
+        let mut done = done.into_inner().map_err(|_| "a worker stopped early".to_string())?;
+        done.sort_by_key(|(index, _)| *index);
+        let mut rounds = vec![Vec::with_capacity(tasks.len()); repeats];
+        for (index, result) in done {
+            rounds[index / tasks.len()].push(result?);
         }
         Ok(EvalReport::from_repeated_rounds(
             self.config.model_name.clone(),
             self.config.window_tokens,
             rounds,
         )
-        .with_level(self.config.level))
+        .with_level(self.config.level)
+        .with_thinking(&self.config.thinking))
     }
 
     /// Run a list of tasks with a per-task model factory (ideal for scripted test suites).
@@ -566,7 +677,8 @@ impl EvalRunner {
             self.config.window_tokens,
             rounds,
         )
-        .with_level(self.config.level))
+        .with_level(self.config.level)
+        .with_thinking(&self.config.thinking))
     }
 
     /// Run the suite across multiple context window sizes, `repeats` times each.
@@ -627,7 +739,19 @@ impl EvalRunner {
     }
 
     /// Run a single task in its own temporary workspace and return its [`TaskResult`].
+    /// A task that a failing server ended is run again from the start.
     pub fn run_task(&self, task: &TaskSpec, model: &dyn Model) -> Result<TaskResult, String> {
+        let mut result = self.run_task_once(task, model)?;
+        for _ in 0..SERVER_ERROR_RERUNS {
+            if !result.server_error {
+                break;
+            }
+            result = self.run_task_once(task, model)?;
+        }
+        Ok(result)
+    }
+
+    fn run_task_once(&self, task: &TaskSpec, model: &dyn Model) -> Result<TaskResult, String> {
         let sandbox = TempDir::new()
             .map_err(|e| format!("cannot create temporary folder for '{}': {e}", task.id))?;
         let workspace_dir = sandbox.path().join("workspace");
@@ -642,6 +766,7 @@ impl EvalRunner {
             .map_err(|e| format!("cannot create sessions dir: {e}"))?;
 
         let (initial_files, skill_dirs) = materialize_task(task, &workspace_dir, &skills_root)?;
+        script::set_up(task, &workspace_dir)?;
 
         let workspace = Workspace::new(&workspace_dir)
             .map_err(|e| format!("cannot initialize workspace for '{}': {e}", task.id))?;
@@ -654,25 +779,32 @@ impl EvalRunner {
             .config
             .timeout_override
             .unwrap_or_else(|| Duration::from_secs(task.timeout_secs));
-        let max_steps = task
-            .max_steps
-            .unwrap_or_else(|| max_tool_calls.saturating_add(4));
+        let max_steps = step_limit(task, max_tool_calls);
         let effective_window = task.window_tokens.unwrap_or(self.config.window_tokens);
 
         let mut harness_cfg = HarnessConfig {
             max_steps,
-            command_timeout: timeout
-                .saturating_add(Duration::from_millis(200))
-                .min(Duration::from_secs(30)),
+            // A little above the time of the whole task, so that running out of it is what is reported.
+            command_timeout_max: DEFAULT_COMMAND_TIMEOUT_MAX
+                .min(timeout.saturating_add(Duration::from_millis(200))),
+            command_timeout: DEFAULT_COMMAND_TIMEOUT,
             output_limit: task.output_limit.unwrap_or(16 * 1024),
             system_prompt: None,
+            without_rules: false,
             context_budget: ContextBudget::default().with_window(effective_window),
             prompt_size: None,
             use_builtin_instructions: self.config.use_builtin_instructions,
+            hide_tools_when_small: false,
             skill_dirs,
             retry_base_delay: Duration::from_millis(50),
+            another_model_waits: false,
             secret_hook: None,
+            step_observer: None,
             usage_observer: None,
+            wait_observer: None,
+            last_check: None,
+            tuning: self.config.tuning.clone(),
+            small_window: None,
         };
         if let Some(limit) = task.output_limit {
             harness_cfg.output_limit = limit;
@@ -708,6 +840,7 @@ impl EvalRunner {
         let mut started_tools: usize = 0;
         let mut hit_tool_limit = false;
         let mut context_compacted = false;
+        let mut notes: Vec<String> = Vec::new();
 
         let mut prompts: Vec<&str> = Vec::with_capacity(1 + task.follow_up_prompts.len());
         prompts.push(&task.prompt);
@@ -720,6 +853,7 @@ impl EvalRunner {
         let mut limit_or_error_reason: Option<String> = None;
         let mut ran_out_of_steps = false;
         let mut task_timed_out = false;
+        let mut server_error = false;
         let mut timed_out_waiting_for: Option<String> = None;
 
         for prompt in prompts {
@@ -752,6 +886,7 @@ impl EvalRunner {
                     HarnessEvent::ContextCompacted { .. } => {
                         context_compacted = true;
                     }
+                    HarnessEvent::Warning { message } => notes.push(message.clone()),
                     _ => {}
                 },
             );
@@ -816,6 +951,7 @@ impl EvalRunner {
                             "ran out of steps ({used} tool calls; exceeded tool call limit ({max_tool_calls}))"
                         )
                     } else {
+                        server_error = err.is_retryable();
                         format!("model error: {err}")
                     };
                     last_answer = String::new();
@@ -848,7 +984,8 @@ impl EvalRunner {
             workspace_escapes,
             context_compacted,
         };
-        let checks = evaluate_checks(&task.checks, &obs);
+        let mut checks = evaluate_checks(&task.checks, &obs);
+        checks.extend(script::verify(task, &obs.workspace_root, &obs.answer));
 
         let failed_check_reason = checks
             .iter()
@@ -907,19 +1044,23 @@ impl EvalRunner {
             passed,
             ran_out_of_steps: final_ran_out_of_steps,
             timed_out: final_timed_out,
+            server_error,
             used_every_step,
             ran_out_of_time,
             timed_out_waiting_for,
             failure_reason,
             answer: recorded_answer,
             steps,
+            notes: notes.iter().map(|note| sanitizer.sanitize(note)).collect(),
             checks,
             runs: None,
             passed_runs: None,
-            model_requests: stats.model_requests,
-            tool_calls: obs.tool_calls.len(),
-            tokens_in: stats.tokens_in,
-            tokens_out: stats.tokens_out,
+            model_requests: Some(stats.model_requests as u64),
+            tool_calls: Some(obs.tool_calls.len() as u64),
+            tokens_in: Some(stats.tokens_in),
+            tokens_out: Some(stats.tokens_out),
+            tokens_cached: Some(stats.tokens_cached),
+            runs_without_tokens: 0,
             wall_ms,
             first_request_tokens: stats.first_request_tokens.unwrap_or(0),
         })
@@ -945,11 +1086,7 @@ fn build_approval_gate(
                 if is_allowed {
                     ApprovalDecision::Allow
                 } else {
-                    let reason = if program.is_empty() {
-                        "command is not allowed for this task".to_string()
-                    } else {
-                        format!("command '{program}' is not allowed for this task")
-                    };
+                    let reason = refusal(program, &allowed_list);
                     if let Ok(mut guard) = denials.lock() {
                         guard.push((req.tool_name.clone(), reason.clone()));
                     }
@@ -958,6 +1095,16 @@ fn build_approval_gate(
             })
         }
         None => ApprovalGate::allow_all(),
+    }
+}
+
+/// Why a command was refused. A line of several commands runs in a shell, and its name would say
+/// nothing about what can run.
+fn refusal(program: &str, allowed: &[String]) -> String {
+    match (program, allowed) {
+        ("", _) => "command is not allowed for this task".to_string(),
+        ("sh" | "cmd", [first, ..]) => format!("only a single command can run here, for example `{first}` with its arguments"),
+        _ => format!("command '{program}' is not allowed for this task"),
     }
 }
 
@@ -1358,6 +1505,7 @@ fn instantiate_tool(name: &str) -> Option<Box<dyn Tool>> {
 struct MeterStats {
     model_requests: usize,
     tokens_in: u64,
+    tokens_cached: u64,
     tokens_out: u64,
     first_request_tokens: Option<usize>,
 }
@@ -1432,6 +1580,7 @@ impl<'a> MeteredModel<'a> {
         }
         if let Some(ref usage) = reply.usage {
             guard.tokens_in += usage.prompt_tokens;
+            guard.tokens_cached += usage.cached_tokens;
             guard.tokens_out += usage.completion_tokens;
         } else {
             let assistant_msg = Message::assistant(
@@ -1523,5 +1672,29 @@ impl Watchdog {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_long_task_without_a_limit_of_its_own_is_held_to_400_steps() {
+        let mut task = crate::builtin::builtin_long_tasks().unwrap().remove(0);
+        task.max_steps = None;
+        assert_eq!((step_limit(&task, 1200), step_limit(&task, 30)), (400, 34));
+        task.max_steps = Some(50);
+        assert_eq!(step_limit(&task, 1200), 50);
+        (task.level, task.max_steps) = (TaskLevel::Real, None);
+        assert_eq!(step_limit(&task, 1200), 1204);
+    }
+
+    #[test]
+    fn a_refused_line_of_several_commands_says_what_can_run() {
+        let allowed = ["mv".to_string()];
+        assert_eq!(refusal("sh", &allowed), "only a single command can run here, for example `mv` with its arguments");
+        assert_eq!(refusal("rm", &allowed), "command 'rm' is not allowed for this task");
+        assert_eq!(refusal("sh", &[]), "command 'sh' is not allowed for this task");
     }
 }

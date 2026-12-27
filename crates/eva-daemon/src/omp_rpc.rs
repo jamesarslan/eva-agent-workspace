@@ -240,6 +240,8 @@ pub struct OmpLaunchOptions {
     pub session_id: Option<String>,
     /// When resuming an existing OMP session (`--resume`). Takes precedence over `session_id`.
     pub resume_session_id: Option<String>,
+    /// Start as a copy of this OMP session (`--fork`), under `session_id`.
+    pub copy_of: Option<String>,
 }
 
 /// Build compliant OMP `--mode rpc-ui` CLI arguments.
@@ -291,6 +293,10 @@ pub fn build_omp_rpc_args(opts: &OmpLaunchOptions) -> Vec<String> {
     {
         args.push("--session-id".to_string());
         args.push(sid.to_ascii_lowercase());
+        if let Some(source) = opts.copy_of.as_deref().filter(|s| !s.is_empty()) {
+            args.push("--fork".to_string());
+            args.push(source.to_string());
+        }
     }
     args
 }
@@ -1193,6 +1199,20 @@ pub fn todo_event_from_state(state_data: &Value) -> Option<NormalizedEvent> {
     ))
 }
 
+/// The text of a status-bar line without the terminal colours an extension may add.
+fn status_text(frame: &Value) -> Option<String> {
+    let mut plain = String::new();
+    let mut chars = frame["statusText"].as_str()?.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            chars.by_ref().skip(1).find(char::is_ascii_alphabetic);
+        } else {
+            plain.push(c);
+        }
+    }
+    card_text(&Value::String(plain), 300)
+}
+
 /// Only surface a displayable excerpt. Never copy a child transcript, task arguments,
 /// session path, reasoning, or a full vendor frame to the persistent Work feed.
 fn card_text(value: &Value, limit: usize) -> Option<String> {
@@ -1318,6 +1338,28 @@ fn display_cards(frame: &Value) -> Vec<NormalizedEvent> {
     }
 }
 
+/// One line about OMP making the history shorter. OMP keeps the recent part word for word.
+fn compaction_line(frame: &Value) -> Option<NormalizedEvent> {
+    let kind = frame["type"].as_str()?;
+    let (done, text) = if kind.ends_with("_start") {
+        let text = match frame["reason"].as_str() {
+            Some("overflow") => "The history was too long for the model. OMP is making it shorter, then it goes on.",
+            _ if kind.starts_with("auto") => "The history is nearly full. OMP is making it shorter.",
+            _ => "OMP is making the history shorter. This can take a minute.",
+        };
+        (false, text.to_owned())
+    } else if frame["aborted"] == true {
+        (true, "The history stays as it was, because the step was stopped.".to_owned())
+    } else if frame["skipped"] == true {
+        (true, "OMP kept the history as it is. There was nothing to shorten.".to_owned())
+    } else if frame["result"].is_object() {
+        (true, "The history is shorter now. OMP keeps a summary of the older part.".to_owned())
+    } else {
+        (true, "OMP could not make the history shorter. Nothing was lost.".to_owned())
+    };
+    Some(NormalizedEvent::new("status", json!({"state":"compacting", "done":done, "text":text})))
+}
+
 fn helper_event(frame: &Value) -> Option<NormalizedEvent> {
     let payload = &frame["payload"];
     let lifecycle = frame["type"] == "subagent_lifecycle";
@@ -1375,23 +1417,196 @@ impl HelperProgress {
                 ) else {
                     return false;
                 };
-                if progress["status"] != "running" {
-                    return false;
-                }
-                if let Some((last, time)) = self.seen.get(&id) {
-                    if last == &tool || time.elapsed() < Duration::from_secs(2) {
-                        return false;
-                    }
-                } else if self.seen.len() >= 128 {
-                    return false;
-                }
-                self.seen.insert(id, (tool, std::time::Instant::now()));
-                true
+                progress["status"] == "running" && self.changed(id, tool)
             }
             _ => true,
         }
     }
+
+    /// A new value for `id`, at most every two seconds.
+    fn changed(&mut self, id: String, value: String) -> bool {
+        if let Some((last, time)) = self.seen.get(&id) {
+            if last == &value || time.elapsed() < Duration::from_secs(2) {
+                return false;
+            }
+        } else if self.seen.len() >= 128 {
+            return false;
+        }
+        self.seen.insert(id, (value, std::time::Instant::now()));
+        true
+    }
 }
+
+/// How long one status line stays before the next text for it is shown.
+const STATUS_STAYS: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 2000 });
+
+/// OMP's status lines. An extension can change one many times a second. The newest text waits its
+/// turn instead of being dropped, so the line never stays wrong.
+#[derive(Clone, Default)]
+struct StatusLines(Arc<StdMutex<HashMap<String, StatusLine>>>);
+
+#[derive(Default)]
+struct StatusLine {
+    shown: String,
+    since: Option<std::time::Instant>,
+    next: Option<NormalizedEvent>,
+}
+
+impl StatusLine {
+    fn show(&mut self, ev: NormalizedEvent) -> Option<NormalizedEvent> {
+        let text = ev.payload["text"].as_str().unwrap_or_default();
+        if text == self.shown {
+            return None;
+        }
+        self.shown = text.to_owned();
+        self.since = Some(std::time::Instant::now());
+        Some(ev)
+    }
+}
+
+impl StatusLines {
+    fn send(&self, ev: NormalizedEvent, to: &mpsc::UnboundedSender<NormalizedEvent>) {
+        let key = ev.payload["key"].as_str().unwrap_or_default().to_owned();
+        let Ok(mut lines) = self.0.lock() else { return };
+        if !lines.contains_key(&key) && lines.len() >= 128 {
+            return;
+        }
+        let line = lines.entry(key.clone()).or_default();
+        let wait = line.since.map(|at| STATUS_STAYS.saturating_sub(at.elapsed())).unwrap_or_default();
+        if line.next.is_none() && wait.is_zero() {
+            if let Some(ev) = line.show(ev) {
+                let _ = to.send(ev);
+            }
+            return;
+        }
+        // A timer already runs when a text waits.
+        if line.next.replace(ev).is_some() {
+            return;
+        }
+        // The sender is weak, so a waiting text never keeps the session's events open.
+        let (waiting, to) = (Arc::clone(&self.0), to.downgrade());
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let ev = waiting.lock().ok().and_then(|mut lines| {
+                let line = lines.get_mut(&key)?;
+                let ev = line.next.take()?;
+                line.show(ev)
+            });
+            if let (Some(ev), Some(to)) = (ev, to.upgrade()) {
+                let _ = to.send(ev);
+            }
+        });
+    }
+
+    /// Show every waiting text now, because the turn is over.
+    fn finish(&self, to: &mpsc::UnboundedSender<NormalizedEvent>) {
+        let Ok(mut lines) = self.0.lock() else { return };
+        for line in lines.values_mut() {
+            if let Some(ev) = line.next.take().and_then(|ev| line.show(ev)) {
+                let _ = to.send(ev);
+            }
+        }
+    }
+}
+
+/// How the sentence ends when OMP cannot reopen a session with the model it used.
+const MODEL_GONE: &str = "another model to continue.";
+
+pub(crate) fn model_gone(model: &str) -> String {
+    let named = crate::local::omp_work::valid_model_selector(model);
+    let model = if named { model } else { "a model" };
+    format!("This session used {model}, which OMP no longer lists. Choose {MODEL_GONE}")
+}
+
+/// Why a session cannot start again with its preset, when another model gets it going.
+pub(crate) fn preset_gone(preset: &str, reason: &str) -> Option<String> {
+    let cause = match reason {
+        eva_local::presets::MODEL_MISSING => format!("OMP no longer lists the main model of the preset {preset}. Choose"),
+        eva_local::presets::PROVIDER_MISSING => format!("The preset {preset} uses a provider that is not connected in OMP any more. Connect it in OMP and resume, or choose"),
+        crate::local::omp_work::PRESET_UNLISTED => format!("OMP no longer has the preset {preset}. Add it in OMP again and resume, or choose"),
+        _ => return None,
+    };
+    Some(format!("{cause} {MODEL_GONE}"))
+}
+
+pub(crate) fn is_model_gone(reason: &str) -> bool {
+    reason.ends_with(MODEL_GONE)
+}
+
+/// Why OMP stopped before it was ready. Its error output can be a stack trace, so only the one
+/// line that states the problem is shown. The rest goes to Eva's log.
+fn start_failure(notice: Option<&Value>, stderr: &[String]) -> String {
+    let told = notice.and_then(|n| n["message"].as_str()).map(str::trim).filter(|m| !m.is_empty());
+    if let (Some(message), true) = (told, notice.is_some_and(|n| n["source"] == "session-model-restore")) {
+        return model_gone(message.strip_prefix("Could not restore model ").unwrap_or_default());
+    }
+    let trace = |line: &str| line.contains(" | ") || line.starts_with("at ");
+    let lines = || stderr.iter().map(|l| l.trim()).filter(|l| !l.is_empty());
+    let named = lines().filter(|l| !trace(l)).find_map(|line| {
+        let (kind, message) = line.split_once(": ")?;
+        (kind.to_ascii_lowercase().ends_with("error") && !kind.contains(' ')).then_some(message)
+    });
+    let first = lines().next().filter(|_| !lines().any(trace));
+    let Some(reason) = told.or(named).or(first) else {
+        return "OMP stopped before it was ready. Run `omp` in the project folder to see why.".into();
+    };
+    if let Some(model) = reason.strip_prefix("Model \"").and_then(|r| r.strip_suffix("\" not found")) {
+        return model_gone(model);
+    }
+    format!("OMP could not start: {}", reason.chars().take(300).collect::<String>())
+}
+
+/// One failed reply reaches Eva as several frames: the assistant message, then a retry or the end
+/// of the run, then the prompt's own result. Report it once, and only when OMP gave up.
+#[derive(Default)]
+struct ReplyFailure {
+    held: Option<NormalizedEvent>,
+    reported: bool,
+}
+
+impl ReplyFailure {
+    fn events(&mut self, frame: &Value) -> Vec<NormalizedEvent> {
+        let mut events = translate_omp_frame(frame);
+        match frame["type"].as_str().unwrap_or("") {
+            "message_end" if frame["message"]["role"] == "assistant" => {
+                self.held = events.iter().position(|e| e.kind == "error").map(|at| events.remove(at));
+            }
+            "auto_retry_start" => self.held = None,
+            "agent_start" => self.reported = false,
+            "prompt_result" => {
+                if self.held.is_some() || self.reported {
+                    events.retain(|e| e.kind != "error");
+                }
+                self.release(&mut events);
+                self.reported = false;
+            }
+            "agent_end" if frame["isTerminal"] == false => {}
+            "auto_retry_end" | "agent_end" | "session_settled" => self.release(&mut events),
+            _ => {}
+        }
+        events
+    }
+
+    /// Put the failure before the frame's own events, so the turn never ends as a success first.
+    fn release(&mut self, events: &mut Vec<NormalizedEvent>) {
+        if let Some(failure) = self.held.take() {
+            events.insert(0, failure);
+            self.reported = true;
+        }
+    }
+}
+
+/// Why a reply failed, in plain words. OMP's own text can hold connection details.
+fn failure_cause(message: &Value) -> &'static str {
+    match message["errorStatus"].as_u64() {
+        Some(401 | 403) => "The model provider refused OMP's sign-in or key.",
+        Some(404) => "The model provider does not have this model.",
+        Some(429) => "The model provider's usage limit is reached.",
+        Some(500..=599) => "The model provider had a problem of its own.",
+        _ => "OMP could not get a reply.",
+    }
+}
+
 /// Translate one OMP RPC JSONL event frame into zero or more normalized Eva Work Session events.
 pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
     let Some(frame_type) = frame.get("type").and_then(Value::as_str) else {
@@ -1407,7 +1622,14 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
         {
             out.push(NormalizedEvent::new(
                 "error",
-                json!({ "message": "OMP could not get a reply. Check the selected OMP preset and its model server, or start a new session with Eva Native." }),
+                json!({
+                    "message": format!(
+                        "{} Check the selected OMP preset and its model server, then retry the last step.",
+                        failure_cause(&frame["message"])
+                    ),
+                    "reply_failed": true,
+                    "busy": frame["message"]["errorMessage"].as_str().is_some_and(|s| s.contains(crate::model_connections::MODEL_BUSY)),
+                }),
             ));
         }
         "message_end" | "irc_message" => return display_cards(frame),
@@ -1437,18 +1659,7 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
                             }
                         }
                     }
-                    "error" => {
-                        let msg = ev
-                            .get("error")
-                            .and_then(|e| e.get("message").or(Some(e)))
-                            .and_then(Value::as_str)
-                            .or_else(|| ev.get("reason").and_then(Value::as_str))
-                            .unwrap_or("Model stream error");
-                        out.push(NormalizedEvent::new(
-                            "error",
-                            json!({ "message": msg }),
-                        ));
-                    }
+                    // A broken stream also ends its message with `message_end`, which reports it.
                     _ => {}
                 }
             }
@@ -1552,6 +1763,16 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
             }
         }
 
+        // Todo changes made outside the `todo` tool, for example by a helper (omp 19.8.7).
+        "todo_updated" => {
+            if let Some(phases) = frame.get("phases").and_then(Value::as_array) {
+                out.push(NormalizedEvent::new(
+                    "todo_update",
+                    json!({ "phases": phases, "items": flatten_todo_phases(phases) }),
+                ));
+            }
+        }
+
         "extension_ui_request" => {
             let req_id = frame.get("id").and_then(Value::as_str).unwrap_or("");
             let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
@@ -1581,6 +1802,7 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
                             json!({
                                 "request_id": req_id,
                                 "tool_name": tool_name,
+                                "tool_call_id": frame.get("toolCallId").and_then(Value::as_str),
                                 "title": title,
                                 "detail": detail,
                                 "command": subject.command,
@@ -1596,16 +1818,17 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
                         } else {
                             title.trim().to_string()
                         };
-                        out.push(NormalizedEvent::new(
-                            "question",
-                            json!({
-                                "request_id": req_id,
-                                "method": "select",
-                                "title": title,
-                                "text": text,
-                                "options": options,
-                            }),
-                        ));
+                        let mut question = json!({
+                            "request_id": req_id,
+                            "method": "select",
+                            "title": title,
+                            "text": text,
+                            "options": options,
+                        });
+                        if frame["approval"] == true && frame["planFilePath"].is_string() {
+                            question["plan_file"] = frame["planFilePath"].clone();
+                        }
+                        out.push(NormalizedEvent::new("question", question));
                     }
                 }
                 "ask" | "form" | "confirm" | "input" | "editor" => {
@@ -1627,22 +1850,26 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
                     }
                     out.push(NormalizedEvent::new("question", payload));
                 }
-                "notify" | "setStatus" => {
-                    let text = frame
-                        .get("message")
-                        .or_else(|| frame.get("text"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
+                "notify" => {
+                    let text = frame.get("message").and_then(Value::as_str).unwrap_or("");
                     if !text.is_empty() {
-                        out.push(NormalizedEvent::new(
-                            "status",
-                            json!({
-                                "state": method,
-                                "text": text,
-                            }),
-                        ));
+                        let state = match frame["notifyType"].as_str() {
+                            Some("error") => "error",
+                            Some("warning") => "warn",
+                            _ => "info",
+                        };
+                        out.push(NormalizedEvent::new("status", json!({ "state": state, "text": text })));
                     }
                 }
+                // A line of the terminal's status bar. omp clears it by leaving out the text.
+                "setStatus" => out.push(NormalizedEvent::new(
+                    "status",
+                    json!({
+                        "state": method,
+                        "key": card_text(&frame["statusKey"], 96),
+                        "text": status_text(frame).unwrap_or_default(),
+                    }),
+                )),
                 "cancel" => {
                     let target_id = frame.get("targetId").and_then(Value::as_str).unwrap_or("");
                     out.push(NormalizedEvent::new(
@@ -1706,6 +1933,48 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
             ));
         }
 
+        "auto_retry_start" => {
+            let (attempt, most) = (frame["attempt"].as_u64(), frame["maxAttempts"].as_u64());
+            let count = match (attempt, most) {
+                (Some(n), Some(most)) => format!(" (try {n} of {most})"),
+                _ => String::new(),
+            };
+            out.push(NormalizedEvent::new(
+                "status",
+                json!({
+                    "state": "retrying",
+                    "attempt": attempt,
+                    "text": format!("The model did not answer. OMP is trying again{count}."),
+                }),
+            ));
+        }
+        "auto_retry_end" if frame["success"] == true => {
+            out.push(NormalizedEvent::new(
+                "status",
+                json!({
+                    "state": "retrying",
+                    "done": true,
+                    "text": "The model did not answer at first. OMP tried again and got a reply.",
+                }),
+            ));
+        }
+        "retry_fallback_applied" => {
+            if let Some(to) = frame["to"].as_str() {
+                out.push(NormalizedEvent::new(
+                    "status",
+                    json!({
+                        "state": "warn",
+                        "fallback_model": to,
+                        "text": format!("The model did not answer. OMP continues with {to}, as its own settings say."),
+                    }),
+                ));
+            }
+        }
+
+        "manual_compaction_start" | "auto_compaction_start" | "manual_compaction_end" | "auto_compaction_end" => {
+            out.extend(compaction_line(frame));
+        }
+
         "thinking_level_changed" => {
             // Current RPC uses thinkingLevel. Older OMP builds sent level.
             let level = ["thinkingLevel", "level", "resolved", "configured"].iter()
@@ -1736,6 +2005,9 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
 
         "notice" => {
             let text = frame.get("message").and_then(Value::as_str).unwrap_or("");
+            // OMP names its own method here. A person only needs to know that it goes on.
+            let another = frame["source"] == "compaction" && text.contains("trying the next preferred");
+            let text = if another { "The first way to shorten the history did not work. OMP is trying another." } else { text };
             let level = frame.get("level").and_then(Value::as_str).unwrap_or("info");
             out.push(NormalizedEvent::new(
                 "status",
@@ -1776,6 +2048,8 @@ pub fn translate_omp_frame(frame: &Value) -> Vec<NormalizedEvent> {
                     "error",
                     json!({
                         "message": msg,
+                        "reply_failed": true,
+                        "busy": msg.contains(crate::model_connections::MODEL_BUSY),
                         "code": err_obj.and_then(|e| e.get("code")).and_then(Value::as_str),
                         "retryable": err_obj.and_then(|e| e.get("retryable")).and_then(Value::as_bool),
                     }),
@@ -1957,6 +2231,7 @@ impl OmpRpcClient {
         let (ready_tx, ready_rx) = oneshot::channel::<Value>();
         let stderr_tail: Arc<StdMutex<VecDeque<String>>> = Arc::new(StdMutex::new(VecDeque::new()));
         let protocol_error: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+        let start_notice: Arc<StdMutex<Option<Value>>> = Arc::new(StdMutex::new(None));
 
         let connected = connection.is_some();
         let stderr_task = stderr.map(|err_pipe| {
@@ -1986,11 +2261,14 @@ impl OmpRpcClient {
             let tail = Arc::clone(&stderr_tail);
             let weak_child = Arc::downgrade(&child);
             let proto_err = Arc::clone(&protocol_error);
+            let start_notice = Arc::clone(&start_notice);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout);
                 let mut decoder = FrameDecoder::new();
                 let mut ready_opt = Some(ready_tx);
                 let mut helpers = HelperProgress::default();
+                let mut replies = ReplyFailure::default();
+                let statuses = StatusLines::default();
                 let mut line = String::new();
 
                 loop {
@@ -2042,6 +2320,12 @@ impl OmpRpcClient {
                                 }
                                 continue;
                             }
+                            if ready_opt.is_some() && ftype == "notice" && frame["level"] == "error" {
+                                if let Ok(mut slot) = start_notice.lock() {
+                                    *slot = Some(frame);
+                                }
+                                continue;
+                            }
                             if ftype == "response" {
                                 if let Some(id) = frame.get("id").and_then(Value::as_str) {
                                     if let Some(tx) = pending_map.lock().await.remove(id) {
@@ -2053,8 +2337,15 @@ impl OmpRpcClient {
                             if !helpers.admit(&frame) {
                                 continue;
                             }
-                            for norm in translate_omp_frame(&frame) {
-                                let _ = ev_tx.send(norm);
+                            for norm in replies.events(&frame) {
+                                if norm.kind == "turn_end" {
+                                    statuses.finish(&ev_tx);
+                                }
+                                if norm.payload["state"] == "setStatus" {
+                                    statuses.send(norm, &ev_tx);
+                                } else {
+                                    let _ = ev_tx.send(norm);
+                                }
                             }
                         }
                         Err(e) => {
@@ -2101,12 +2392,11 @@ impl OmpRpcClient {
             Ok(Ok(frame)) => frame,
             Ok(Err(_)) => {
                 let exit = client.wait_exit(Duration::from_secs(2)).await;
-                let diag = exit.stderr.join("\n");
-                return Err(if diag.trim().is_empty() {
-                    "OMP RPC exited before sending ready frame".to_string()
-                } else {
-                    format!("OMP RPC exited before ready: {}", diag.trim())
-                });
+                if !exit.stderr.is_empty() {
+                    eprintln!("work_sessions: omp stopped before it was ready:\n{}", exit.stderr.join("\n"));
+                }
+                let notice = start_notice.lock().ok().and_then(|n| n.clone());
+                return Err(start_failure(notice.as_ref(), &exit.stderr));
             }
             Err(_) => {
                 client.kill().await;
@@ -2261,6 +2551,24 @@ impl OmpRpcClient {
         sent
     }
 
+    /// Send one command by its name. `body` holds the command's own fields.
+    pub(crate) async fn call(
+        &self,
+        command: &str,
+        mut body: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, String> {
+        self.request_with_timeout(
+            |id| {
+                body["id"] = json!(id);
+                body["type"] = json!(command);
+                body
+            },
+            timeout.unwrap_or(COMMAND_TIMEOUT),
+        )
+        .await
+    }
+
     pub async fn prompt(
         &self,
         message: &str,
@@ -2375,7 +2683,11 @@ impl OmpRpcClient {
             let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
         }
         let buf = self.stderr_tail.lock().map(|b| b.clone()).unwrap_or_default();
-        let stderr: Vec<String> = buf.into_iter().filter(|l| !l.trim().is_empty()).collect();
+        // OMP ends with a hint to reopen the session in a terminal. It does not say why it stopped.
+        let stderr: Vec<String> = buf
+            .into_iter()
+            .filter(|l| !l.trim().is_empty() && !l.contains("omp --resume"))
+            .collect();
         let protocol_error = self.protocol_error.lock().ok().and_then(|g| g.clone());
         OmpExit {
             status,
@@ -2404,8 +2716,99 @@ mod tests {
         let message = events[0].payload["message"].as_str().unwrap();
         assert!(message.contains("OMP preset"));
         assert!(!message.contains("omitted"));
+        assert_eq!(events[0].payload["reply_failed"], true);
+        assert_eq!(events[0].payload["busy"], false);
+        frame["message"]["errorMessage"] = json!(format!("400 {}", crate::model_connections::MODEL_BUSY));
+        assert_eq!(translate_omp_frame(&frame)[0].payload["busy"], true);
         frame["message"]["stopReason"] = json!("stop");
         assert!(translate_omp_frame(&frame).is_empty());
+    }
+
+    #[test]
+    fn status_and_notice_frames_use_the_fields_omp_sends() {
+        let one = |frame: Value| translate_omp_frame(&frame).pop().map(|e| e.payload);
+        let frame = |method: &str| json!({"type":"extension_ui_request", "id":"n", "method":method});
+        let mut status = frame("setStatus");
+        status["statusKey"] = json!("build");
+        assert_eq!(one(status.clone()).unwrap(), json!({"state":"setStatus", "key":"build", "text":""}));
+        status["statusText"] = json!("\u{1b}[31mBuilding\u{1b}[0m");
+        assert_eq!(one(status).unwrap(), json!({"state":"setStatus", "key":"build", "text":"Building"}));
+        let mut note = frame("notify");
+        note["message"] = json!("Saved");
+        assert_eq!(one(note.clone()).unwrap(), json!({"state":"info", "text":"Saved"}));
+        note["notifyType"] = json!("warning");
+        assert_eq!(one(note).unwrap()["state"], "warn");
+    }
+
+    #[tokio::test]
+    async fn a_status_line_ends_on_the_last_text_omp_sent() {
+        let (to, mut from) = mpsc::unbounded_channel::<NormalizedEvent>();
+        let lines = StatusLines::default();
+        let status = |key: &str, text: &str| {
+            NormalizedEvent::new("status", json!({"state":"setStatus", "key":key, "text":text}))
+        };
+        let text = |ev: NormalizedEvent| ev.payload["text"].as_str().unwrap().to_owned();
+        // A line that was never shown needs no clearing.
+        lines.send(status("none", ""), &to);
+        for text in ["Building 1", "Building 2", "Building 3"] {
+            lines.send(status("build", text), &to);
+        }
+        lines.send(status("test", "Testing"), &to);
+        let mut shown = Vec::new();
+        for _ in 0..3 {
+            shown.push(text(from.recv().await.unwrap()));
+        }
+        assert_eq!(shown, ["Building 1", "Testing", "Building 3"]);
+
+        // The end of the turn does not wait, and a cleared line is told too.
+        lines.send(status("build", "Building 4"), &to);
+        lines.send(status("build", ""), &to);
+        lines.finish(&to);
+        let mut last = None;
+        while let Ok(ev) = from.try_recv() {
+            last = Some(text(ev));
+        }
+        assert_eq!(last.as_deref(), Some(""));
+
+        // A waiting text does not keep the channel open.
+        lines.send(status("test", "Tested"), &to);
+        lines.send(status("test", "Testing again"), &to);
+        drop(to);
+        while from.recv().await.is_some() {}
+    }
+
+    #[test]
+    fn shortening_the_history_is_told_in_plain_words() {
+        let text = |frame: Value| {
+            let events = translate_omp_frame(&frame);
+            assert_eq!(events.len(), 1);
+            events[0].payload["text"].as_str().unwrap().to_owned()
+        };
+        let another = json!({"type":"notice", "level":"warning", "source":"compaction",
+            "message":"snapcompact compaction failed (would not reduce context); trying the next preferred method"});
+        assert_eq!(text(another), "The first way to shorten the history did not work. OMP is trying another.");
+        let other = json!({"type":"notice", "level":"warning", "source":"compaction", "message":"Something else"});
+        assert_eq!(text(other), "Something else");
+        // OMP counts only the part it replaced, so the line gives no size.
+        let done = json!({"type":"manual_compaction_end", "aborted":false, "result":{"tokensBefore":2000}});
+        assert_eq!(text(done), "The history is shorter now. OMP keeps a summary of the older part.");
+        let skipped = json!({"type":"manual_compaction_end", "skipped":true});
+        assert!(text(skipped).contains("nothing to shorten"));
+        assert!(text(json!({"type":"auto_compaction_end", "aborted":true})).contains("stays as it was"));
+    }
+
+    #[test]
+    fn a_failed_start_shows_one_plain_line_and_never_a_stack_trace() {
+        let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+        let trace = lines("36211 |   throw new wP(bn[0]);\nSessionModelRestoreError: Could not restore model demo/old\n   at vx (/home/user/cli.js:1:2)");
+        let notice = json!({"source":"session-model-restore", "message":"Could not restore model demo/old"});
+        let gone = start_failure(Some(&notice), &trace);
+        assert_eq!(gone, "This session used demo/old, which OMP no longer lists. Choose another model to continue.");
+        assert!(is_model_gone(&gone));
+        assert!(is_model_gone(&start_failure(None, &lines("Model \"demo/old\" not found\n\nRun `omp models` to list all."))));
+        assert_eq!(start_failure(None, &trace), "OMP could not start: Could not restore model demo/old");
+        assert!(start_failure(None, &trace[2..]).contains("Run `omp`"));
+        assert!(start_failure(None, &[]).contains("Run `omp`"));
     }
 
     #[test]
@@ -2596,6 +2999,7 @@ done
             approval_mode: "yolo".to_string(), // must be downgraded to always-ask!
             session_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
             resume_session_id: None,
+            copy_of: None,
         };
         let args = build_omp_rpc_args(&opts);
         assert!(args.windows(2).any(|w| w == ["--mode", "rpc-ui"]));
@@ -3097,7 +3501,7 @@ done
             Ok(_) => panic!("expected a handshake failure"),
             Err(e) => e,
         };
-        assert_eq!(err, "OMP RPC exited before ready: error: unknown flag --mode");
+        assert_eq!(err, "OMP could not start: unknown flag --mode");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3110,6 +3514,7 @@ done
             approval_mode: "yolo".to_string(),
             session_id: None,
             resume_session_id: None,
+            copy_of: None,
         });
         assert!(args.windows(2).any(|w| w == ["--model", "google-vertex/gemini-4-neon:xhigh"]));
         assert!(!args.iter().any(|a| a == "--preset"));

@@ -4,13 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use eva_mcp::{Limits, McpToolDef, PluginConfig, SecretValue, Timeouts, TransportConfig};
+use eva_mcp::{Limits, PluginConfig, SecretValue, Timeouts, TransportConfig};
 
 use crate::catalog::{
     bearer_slot, expand_local_path, is_native_script, placeholder_slot, FieldKind, FieldSpec,
     ServiceEntry, ServiceReach, Transport,
 };
 use crate::launch::{FreehandAcpServer, FreehandNameValue};
+use crate::my_chrome;
+use crate::own_services::{self, is_own_service};
 use crate::store::{find_account, AccountRecord, PluginStore};
 use crate::vault::{get_secret, Vault};
 use crate::Error;
@@ -23,7 +25,7 @@ pub(crate) fn missing_program_hint(service: &str, program: &str) -> String {
     // The bundled command resolves beside Eva and never falls back to PATH.
     if program == "eva" || program.is_empty() || Path::new(program).is_absolute() {
         return format!(
-            "{service} needs the Eva CLI. Check that it is installed beside eva-d on the computer running Eva."
+            "{service} needs the program eva. Check that it is still in its folder on the computer running Eva."
         );
     }
     let tools = match program {
@@ -164,29 +166,6 @@ impl ProgramLookup for FakeProgramLookup {
     }
 }
 
-/// Return `true` when the server's tool description marks this tool as read-only
-/// (`annotations.readOnlyHint == true`).
-///
-/// This hint is advice from the server for user interfaces (such as offering an
-/// "allow all read-only tools" button); the stored choice is always the user's.
-pub fn tool_reads_only(def: &McpToolDef) -> bool {
-    def.is_reads_only_hint()
-}
-
-/// Collect the sorted, deduplicated names of tools whose server annotations mark them read-only.
-///
-/// Intended for interfaces offering an "allow all read-only tools" step; pass the
-/// user-confirmed list to [`PluginStore::set_allowed_tools`].
-pub fn read_only_tool_names(defs: &[McpToolDef]) -> Vec<String> {
-    let mut names = BTreeSet::new();
-    for def in defs {
-        if tool_reads_only(def) {
-            names.insert(def.name.clone());
-        }
-    }
-    names.into_iter().collect()
-}
-
 /// Format one short catalogue line for the model from a service entry.
 ///
 /// Contains only the service identifier and one-sentence summary — never an account
@@ -221,14 +200,45 @@ impl<V: Vault> PluginStore<V> {
         account_id: &str,
         programs: &dyn ProgramLookup,
     ) -> Result<PluginConfig, Error> {
+        self.open_config(account_id, programs, false)
+    }
+
+    /// The same for a program that gets the server itself, so that Eva cannot ask there.
+    pub fn direct_mcp_config(&self, account_id: &str, programs: &dyn ProgramLookup) -> Result<PluginConfig, Error> {
+        self.open_config(account_id, programs, true)
+    }
+
+    fn open_config(&self, account_id: &str, programs: &dyn ProgramLookup, direct: bool) -> Result<PluginConfig, Error> {
         let accounts = self.load_accounts()?;
         let record = find_account(&accounts, account_id)?;
-        let entry = self
-            .catalog()
-            .get(&record.service)
-            .ok_or_else(Error::no_service)?;
+        if record.service == my_chrome::SERVICE {
+            return Err(Error::validation(my_chrome::EVA_ONLY));
+        }
+        if record.enabled.paused {
+            return Err(Error::validation(format!("{} is off. Switch it on in Plugins to use it.", record.label)));
+        }
+        self.config_of(account_id, programs, direct)
+    }
 
-        let reach = entry.reach(record.read_only);
+    /// The same, including the person's own signed-in Chrome.
+    ///
+    /// Only for a caller that lists tools without calling one, that asks a
+    /// person before each call and refuses when nobody answers, or that reads
+    /// the listed websites of a routine whose owner chose this browser for it.
+    pub fn attended_mcp_config(
+        &self,
+        account_id: &str,
+        programs: &dyn ProgramLookup,
+    ) -> Result<PluginConfig, Error> {
+        self.config_of(account_id, programs, false)
+    }
+
+    fn config_of(&self, account_id: &str, programs: &dyn ProgramLookup, direct: bool) -> Result<PluginConfig, Error> {
+        let accounts = self.load_accounts()?;
+        let record = find_account(&accounts, account_id)?;
+        let entry = record.entry(self.catalog()).ok_or_else(Error::no_service)?;
+
+        let reach = entry.reach(if direct { record.reads_only_elsewhere() } else { record.read_only });
         if matches!(reach, ServiceReach::NotAToolServer) {
             return Err(Error::not_tool_server(format!(
                 "{} is not a tool server and cannot be connected as a plugin.",
@@ -244,7 +254,7 @@ impl<V: Vault> PluginStore<V> {
             if field.secret {
                 if record.has.get(&field.slot).copied() != Some(true) {
                     return Err(Error::missing_key(format!(
-                        "{} needs its {} saved in Plugins before it can connect.",
+                        "{} needs its {} saved before it can connect.",
                         entry.label, field.label
                     )));
                 }
@@ -265,6 +275,20 @@ impl<V: Vault> PluginStore<V> {
             .iter()
             .map(|f| (f.slot.as_str(), f))
             .collect();
+
+        // Fields can also stand inside the command or the address of a server the person added.
+        let mut hidden = Vec::new();
+        let mut inside = BTreeMap::new();
+        if is_own_service(&entry.id) {
+            for field in &entry.fields {
+                let value = if field.secret {
+                    self.fetch_secret_for_mcp(record, entry, field)?.unwrap_or_default()
+                } else {
+                    resolve_non_secret_field(record, field)
+                };
+                inside.insert(field.slot.as_str(), (field.secret, value));
+            }
+        }
 
         let transport = match reach {
             ServiceReach::NotAToolServer => unreachable!("handled above"),
@@ -318,7 +342,19 @@ impl<V: Vault> PluginStore<V> {
                     }
                 }
 
+                if entry.id == my_chrome::SERVICE {
+                    plain_env.extend(my_chrome::folder_env());
+                }
                 adapter.configure(&mut command, &mut args, &mut plain_env, self.data_dir(), record.managed_browser)?;
+                for arg in &mut args {
+                    *arg = own_services::fill(arg, |slot| {
+                        let (secret, value) = inside.get(slot)?;
+                        if *secret {
+                            hidden.push(SecretValue::new(value.clone()));
+                        }
+                        Some(value.into())
+                    });
+                }
                 TransportConfig::Stdio {
                     command,
                     args,
@@ -363,6 +399,14 @@ impl<V: Vault> PluginStore<V> {
                     }
                 }
 
+                let url = own_services::fill(&url, |slot| {
+                    let (secret, value) = inside.get(slot)?;
+                    let encoded: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+                    if *secret {
+                        hidden.extend([SecretValue::new(value.clone()), SecretValue::new(encoded.clone())]);
+                    }
+                    Some(encoded.into())
+                });
                 TransportConfig::Http {
                     url,
                     headers: plain_headers,
@@ -376,9 +420,12 @@ impl<V: Vault> PluginStore<V> {
             summary: entry.summary.clone(),
             known_tool_count: None,
             transport,
-            allowed_without_asking: record.allowed_tools.clone(),
-            timeouts: Timeouts::default(),
+            timeouts: Timeouts {
+                shutdown: if entry.id == my_chrome::SERVICE { my_chrome::CLOSE_WAIT } else { Timeouts::default().shutdown },
+                ..Timeouts::default()
+            },
             limits: Limits::default(),
+            hidden,
         };
 
         config.validate().map_err(|e| {
@@ -423,10 +470,9 @@ impl<V: Vault> PluginStore<V> {
         }
         let value = get_secret(self.vault(), &record.id, &field.slot)?;
         match value {
-            Some(v) if !v.is_empty() => Ok(Some(v)),
-            _ => Err(Error::missing_key(format!(
-                "The saved {} for {} is missing from the system credential vault; save it again in Plugins.",
-                field.label, entry.label
+            Some(v) if !v.is_empty() => self.to_send(record, &field.slot, v).map(Some),
+            _ => Err(Error::missing_key(crate::store::unavailable_key(
+                &field.label, &entry.label,
             ))),
         }
     }

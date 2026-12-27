@@ -1,48 +1,52 @@
-// Unified Models hub (#/models?tab=routing|agents|local):
-// - Tab 1: Default model & unified routing (accounts + API/local routes), guided sign-in wizard, accounts.
-// - Tab 2: Coding agents and defaults on the computer running Eva.
-// - Tab 3: Local models & inference engine manager (install/update engine, start/stop server, download/remove models).
+// The Models pages (#/models?tab=…):
+// - no tab: the default models, what takes over, the accounts and Advanced (see models-overview.js).
+// - agents: coding agents and their defaults on the computer running Eva.
+// - library: every model in one list, and the OMP presets.
+// - local: local models and the program that runs them.
 
+import { repairAccount } from "./account-row.js";
+import { loadMenu } from "./model-store.js";
+import { modelsOverview } from "./models-overview.js";
 import { modelLibrary, stopModelLibrary, transferSetup } from "./model-library.js";
 import { agentSetup, freeHandTools } from "./agent-setup.js";
 import { openRouterPicker } from "./openrouter-models.js";
-import { localModels } from "./local-models.js";
+import { defaultNow, localModels } from "./local-models.js";
 import { openVertex } from "./vertex-accounts.js";
 import { shortModelDisplay } from "./model-connections.js";
 import { clear, el } from "./dom.js";
 import {
-  chip,
   icon,
   commandBox,
   customSelect,
-  empty,
   mark,
   notice,
   panel,
   skeleton,
   stepWizardDialog,
-  tabBar,
 } from "./components.js";
 import {
   addModelRouterProvider,
   fetchHarnessDefaults,
   fetchLocalMachines,
   fetchLocalPresets,
+  fetchLocalServers,
   fetchModelRouter,
   installHarnessBatteries,
   currentSessionRevision,
   saveHarnessDefault,
   saveOmpWorkPreset,
-  setModelRouterDefault,
 } from "./api.js";
-import { plainLaneKind } from "./view-settings.js";
-import { addAgentProfile, agentProfiles, piSignInTitle, preferRemoteSignIn } from "./agent-profiles.js";
-import { accountSetupPreview, addOpenRouterAccount, connectionAccounts, deepSeekModels, effortOptions, invalidKeyFile, openRouterKeyFile, refreshConnectionAccounts } from "./connection-accounts.js";
+import { addAgentProfile, agentProfiles, piSignInTitle, preferRemoteSignIn, readyProgramAccounts, signInAgain, signInGroups, signOutAgent, useAgentSignIn } from "./agent-profiles.js";
+import { addFoundServer, foundHere, newServers } from "./found-here.js";
+import { openAcpProgram, openChatGpt, openKey, openReady, signInList } from "./sign-in-list.js";
+import { accountSetupPreview, accountsAreExamples, accountsNeedingSignIn, addOpenRouterAccount, connectionAccounts, deepSeekModels, effortOptions, firstLook, invalidKeyFile, openRouterKeyFile, refreshConnectionAccounts, removeServiceAccount, serviceAccounts } from "./connection-accounts.js";
 import { guardSavedText } from "./secrets.js";
+import { onResume, openDraft, resumeHere, setOpener, takeDraft, viewState } from "./drafts.js";
 
 let localView = null;
 let modelsChangedHandler = null;
 let modelsVisitToken = 0;
+const PAGE_TITLES = { routing: "Models", agents: "Agent programs", library: "Presets and all models", local: "Local models" };
 const newFilters = () => ({ source: "", query: "", limit: 8 });
 let modelsHubState = {
   filters: newFilters(),
@@ -51,6 +55,7 @@ let modelsHubState = {
   defaultsData: null,
   presetsData: null,
   machinesData: null,
+  servers: [],
   selectedMachine: "local",
   busyAction: "",
   actionNotice: "",
@@ -63,7 +68,6 @@ let activeProviderWizard = null;
 
 export function stopModels() {
   stopModelLibrary();
-  modelsHubState.filters = newFilters();
   activeProviderWizard?.close();
   modelsVisitToken += 1;
   localView?.stop();
@@ -76,40 +80,19 @@ export function stopModels() {
   modelsHubState.defaultsData = null;
   modelsHubState.presetsData = null;
   modelsHubState.machinesData = null;
+  modelsHubState.servers = [];
   modelsHubState.actionNotice = modelsHubState.actionError = "";
   modelsHubState.batteriesResult = null;
   modelsHubState.batteriesError = "";
   if (modelsHubState.busyAction === "batteries") modelsHubState.busyAction = "";
-  modelsHubState.selectedMachine = "local";
 }
 
 function normalizeModelsTab(raw) {
   const t = String(raw || "").trim().toLowerCase();
   if (t === "agents" || t === "harnesses") return "agents";
+  if (t === "library" || t === "presets") return "library";
   if (t === "local") return "local";
   return "routing";
-}
-
-function changeOrderLink(onOpenModelOrder) {
-  const wrap = el(
-    "p",
-    { class: "who-answers-change" },
-    el("a", {
-      class: "link",
-      href: "#/settings",
-      id: "models-change-order",
-      text: "Fallback order",
-      on: {
-        click: (ev) => {
-          if (!onOpenModelOrder) return;
-          ev.preventDefault();
-          onOpenModelOrder();
-        },
-      },
-    }),
-  );
-  wrap.dataset.level = "work";
-  return wrap;
 }
 
 function vertexGuide() {
@@ -117,70 +100,111 @@ function vertexGuide() {
     el("summary", { text: title }), ...content);
   return el("div", { class: "wizard-step-body", id: "vertex-guide" },
     el("h3", { text: "Gemini on Google Vertex AI" }),
-    el("p", { text: "Use a Google Cloud project with billing and the Vertex AI API enabled. Google Cloud charges for model use." }),
-    el("p", { text: "Use Application Default Credentials (ADC) for the user running Eva. If ADC is already set up, keep it." }),
+    el("p", { text: "Sign in with a Vertex AI API key or Google Cloud sign-in (ADC). Google Cloud charges for model use." }),
+    section("With an API key",
+      el("p", { text: "Run this in a terminal on the computer running Eva. Eva keeps the key in this computer’s credential vault." }),
+      commandBox("eva lanes add vertex --service vertex --model gemini-4-neon --key-from-vault")),
     section("Set up Google Cloud sign-in",
+      el("p", { text: "Use a Google Cloud project with billing and the Vertex AI API enabled, with Application Default Credentials (ADC) for the user running Eva. If ADC is already set up, keep it." }),
       el("p", { text: "Run this in a terminal on the computer running Eva only if needed. It replaces that user’s previous ADC sign-in, which other apps may use." }),
       commandBox("gcloud auth application-default login"),
-      el("p", { text: "A regular gcloud login is separate. Never paste credentials into Eva." })),
+      el("p", { text: "A regular gcloud login is separate. Never paste the output of gcloud into Eva." })),
     section("Use with Eva Native",
-      el("p", { text: "Already listed in Models? Choose Set as default there, or pick the model for one Work session." }),
+      el("p", { text: "Already listed in Models? Choose it there as the default model, or pick it in Chat or for one Work session." }),
       el("p", { text: "Otherwise, add a connection to eva.toml on the Eva host and restart Eva. Replace the example project and choose a supported model and location." }),
       notice("warn", "The first [[lanes]] entry replaces the older [models] list. Keep any existing models you need in the new list."),
       el("pre", { text: ['[[lanes]]', 'id = "vertex"', 'label = "Google Vertex AI"', 'kind = "vertex"',
         'enabled = true', 'project_id = "example-project"', 'location = "global"', 'model = "gemini-4-neon"'].join("\n") })),
     section("Use with OMP",
       el("p", { text: "Make GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION available to the process running Eva. In OMP, use /models to set the default role to a model such as google-vertex/gemini-4-neon." }),
-      el("p", { text: "In Chat or Work, choose OMP and Agent default. To save a preset for Work, use /modelpreset save vertex in OMP, then choose it in Models → Agents & Defaults. OMP controls its models and sign-in." })),
+      el("p", { text: "In Chat or Work, choose OMP and Agent default. To save a preset for Work, use /modelpreset save vertex in OMP, then choose it in Models → Advanced → Agent programs. OMP controls its models and sign-in." })),
   );
 }
 
-function confirmVertexDefault(route, apply) {
-  activeProviderWizard?.close();
-  const handle = stepWizardDialog({
-    id: "vertex-confirm", title: "Use Google Vertex AI first?",
-    onClose: () => { if (activeProviderWizard === handle) activeProviderWizard = null; },
-    steps: [{
-      title: "Review default", nextLabel: "Set as default",
-      render: () => el("div", { class: "wizard-step-body" },
-        el("p", { text: [route.label, route.model].filter(Boolean).join(" · ") }),
-        el("p", { text: "This clears the shared default, agent defaults using that account and the preferred agent sign-in. Saved project choices and other agent defaults stay in place." }),
-        el("p", { text: "Eva Native tries this model first in its model order. If it fails, another provider may receive the request. Google Cloud usage may cost money." })),
-      onNext: ({ close }) => { close(); apply(); return false; },
-    }],
-  });
-  activeProviderWizard = handle;
+const serviceNotes = {
+  openai_api: " API billing is separate from ChatGPT.",
+  anthropic: " API billing is separate from a Claude plan. For a plan, use Claude Code.",
+  gemini: " API billing is separate from Antigravity and Vertex AI.",
+};
+
+// Only a plain server address is kept. One with a sign-in or a query can hold a secret.
+function plainAddress(text) {
+  try {
+    const url = new URL(text);
+    return url.username || url.password || url.search || url.hash ? "" : text;
+  } catch {
+    return /[@?#]/.test(text) ? "" : text;
+  }
 }
 
-function openAddProviderWizard(refreshHost, options, returning = null) {
+// `draft` is an unfinished form to continue: names, addresses and models only. Keys, "Use as
+// default" and the no-key choice are asked again. `start` opens the form of one found key. That
+// form has a draft of its own, so the draft of another account stays where it is. `returning`
+// comes back from a sign-in in another dialog, with everything the form held.
+function openAddProviderWizard(refreshHost, options, { returning = null, draft = null, start = null } = {}) {
+  const draftKey = returning?.key || draft?.key || start?.key || "new";
+  if (!returning) draft ||= takeDraft("provider", draftKey);
+  const draftLabel = returning?.title || draft?.label || start?.title || "Add an account";
   const { piSignIn, openRouterModels, providerPresets } = options;
-  let preview = returning?.preview || false;
+  let preview = returning?.preview ?? start?.preview ?? false;
   let accountRouter = modelsHubState.router;
   activeProviderWizard?.close();
-  let providerChoice = "openrouter";
+  const first = (start || returning || draft?.data)?.provider || "";
+  let providerChoice = first || "openrouter";
   // First steps opens the picker before the account list has finished loading.
   const grokPreset = providerPresets?.xai ?? modelsHubState.router?.provider_presets?.xai;
   const deepSeekPreset = providerPresets?.deepseek ?? modelsHubState.router?.provider_presets?.deepseek;
+  const openRouterPreset = providerPresets?.openrouter ?? modelsHubState.router?.provider_presets?.openrouter;
   const presets = providerPresets?.compatible ?? modelsHubState.router?.provider_presets?.compatible;
   const services = Array.isArray(presets) ? presets.filter(s => s?.id && s.name && s.base_url) : [];
   const sample = (providerPresets ?? modelsHubState.router?.provider_presets)?.sign_in_preview === true;
+  const envKeys = modelsHubState.router?.env_keys || [];
+  const keyFor = id => envKeys.find(key => key.provider === id);
+  const keySub = (id, text) => keyFor(id) && !keyFor(id).in_use ? "Key found in " + keyFor(id).name : text;
+  const hosted = (id, title, text) => services.some(s => s.id === id)
+    ? [{ id, title, sub: sample ? "Try an example" : keySub(id, text), kind: "api" }] : [];
   const providers = [
     { id: "codex", title: "ChatGPT with Codex",
       sub: preferRemoteSignIn() ? "Chat and Work · device code" : "Chat and Work · browser or code", kind: "cli" },
+    { id: "claude", title: "Claude Code", sub: "Claude plan · Chat and Work", kind: "cli" },
+    { id: "agy", title: "Google Antigravity", sub: "Google plan · Chat only", kind: "cli" },
     { id: "omp", title: "ChatGPT with OMP", sub: "Chat and Work · other providers too", kind: "cli" },
     ...(piSignIn ? [{ id: "pi", title: piSignInTitle(), sub: "Chat only · device code · no tools", kind: "cli" }] : []),
-    { id: "claude", title: "Claude Code", sub: "Claude plan · Chat and Work", kind: "cli" },
     { id: "freehand", title: "FreeHand", sub: "Requires Turbo · Mac, Linux or WSL", kind: "cli" },
-    { id: "openrouter", title: "OpenRouter API", sub: sample ? "Try a model and effort" : "Browser sign-in or API key", kind: "api" },
-    ...(deepSeekPreset ? [{ id: "deepseek", title: "DeepSeek API", sub: sample ? "Try Flash or Pro" : "Flash or Pro with an API key", kind: "api" }] : []),
+    { id: "openrouter", title: "OpenRouter API", sub: sample ? "Try a model and effort" : keySub("openrouter", "Browser sign-in or API key"), kind: "api" },
+    ...(sample && accountsAreExamples() !== false ? [] : [{ id: "openrouter_free", title: "OpenRouter Free", sub: "Separate account, free models only", kind: "free" }]),
+    ...hosted("anthropic", "Anthropic API", "Claude models with an API key"),
+    ...hosted("gemini", "Gemini API", "Gemini models with an API key"),
+    ...(deepSeekPreset ? [{ id: "deepseek", title: "DeepSeek API", sub: sample ? "Try Flash or Pro" : keySub("deepseek", "Flash or Pro with an API key"), kind: "api" }] : []),
     { id: "openai_compat", title: services.length ? "OpenAI & compatible APIs" : "OpenAI-compatible server",
-      sub: services.length ? "Groq, Mistral, Together or your server" : "Local server or HTTPS provider", kind: "api" },
-    ...(grokPreset ? [{ id: "xai", title: "Grok API", sub: sample ? "Try an xAI example" : "Use an xAI API key", kind: "api" }] : []),
-    { id: "vertex", title: "Google Vertex AI", sub: "Gemini · Google Cloud sign-in", kind: "guide" },
+      sub: services.length ? "Groq, Mistral, Together or your server" : "Your server or HTTPS provider", kind: "api" },
+    ...(grokPreset ? [{ id: "xai", title: "Grok API", sub: sample ? "Try an xAI example" : keySub("xai", "Use an xAI API key"), kind: "api" }] : []),
+    { id: "vertex", title: "Google Vertex AI", sub: "Gemini with an API key or Google Cloud sign-in", kind: "guide" },
+    ...options.servers().map(server => ({ id: "server:" + server.base, title: server.name, sub: server.detail, kind: "server", server })),
     { id: "local_gguf", title: "Local model", sub: "Connect a server or download a model", kind: "local" },
   ];
   let wizardHandle = null;
-  const chooserTitle = "Choose a provider";
+  let unfinished = null;
+  // Another dialog or page takes over. What was typed here stays parked.
+  let leaving = false;
+  const leave = () => {
+    leaving = true;
+    wizardHandle?.close();
+  };
+  let keyLost = !start && draft?.data.key ? first : "";
+  let keyTyped = false;
+  // What was typed for each provider, so stepping back to the list loses nothing.
+  const typed = structuredClone((returning || draft?.data)?.typed || {});
+  const restored = Boolean(draft || Object.keys(typed).length);
+  let readForm = null;
+  const rememberForm = () => {
+    if (readForm) Object.assign(typed, readForm());
+    readForm = null;
+  };
+  const allTyped = () => ({ ...typed, ...readForm?.() });
+  const reopen = (more = {}) => openAddProviderWizard(refreshHost, options,
+    { returning: { key: draftKey, title: draftLabel, ...more } });
+  const chooserTitle = "Add an account";
   const clearAccountActions = (host) => {
     host.querySelectorAll(".wizard-foot-actions :is(#wizard-provider-save-btn, #wizard-provider-sign-in)")
       .forEach((action) => action.remove());
@@ -200,7 +224,11 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
     id: "models-add-wizard",
     onClose: () => {
       if (activeProviderWizard === wizardHandle) activeProviderWizard = null;
+      if (leaving) unfinished?.park();
+      else unfinished?.end();
     },
+    onDismiss: () => unfinished?.park(),
+    onCancel: () => unfinished?.discard(),
     title: chooserTitle,
     steps: [
       {
@@ -208,15 +236,17 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
         hideNext: true,
         render: ({ next }) => {
           stepTitle(chooserTitle);
+          rememberForm();
           const group = el("div", { class: "provider-groups" });
           const entries = [
-            ["Agent sign-ins", sample ? "Preview only. No account needed." : "Each agent signs in separately.", providers.filter(p => p.kind === "cli")],
-            ["API & local models", sample ? "Examples only. No API charges." : "Hosted APIs can charge separately.", providers.filter(p => p.kind !== "cli")],
-          ];
+            ["Subscriptions", sample ? "Preview only. No account needed." : "Each agent signs in separately.", ["cli"]],
+            ["API keys and cloud", sample ? "Examples only. No API charges." : "Hosted APIs can charge separately.", ["api", "free", "guide"]],
+            ["On this computer", "", ["server", "local"]],
+          ].map(([title, note, kinds]) => [title, note, providers.filter(p => kinds.includes(p.kind))]);
           for (const [title, note, options] of entries) {
             const grid = el("div", { class: "wizard-provider-grid", attrs: { role: "group", "aria-label": title } });
             group.append(el("div", { class: "provider-group" }, el("h3", { text: title }),
-              el("p", { class: "hint", text: note }), grid));
+              note ? el("p", { class: "hint", text: note }) : null, grid));
             for (const p of options) {
               grid.append(el("button", {
                 type: "button", class: "choice-card",
@@ -243,8 +273,9 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
             accountRouter = router;
           }
           if (picked?.kind === "cli") {
-            const opened = await addAgentProfile(picked.id, wizardHandle, () =>
-              openAddProviderWizard(refreshHost, options));
+            leaving = true;
+            const opened = await addAgentProfile(picked.id, wizardHandle, () => reopen({ typed }));
+            leaving = false;
             const error = wizardHandle?.dialog.querySelector("#provider-selection-error");
             if (!opened && error) {
               error.textContent = "Agent sign-ins aren’t available right now. Refresh Agent sign-ins in Models and try again.";
@@ -252,13 +283,27 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
             }
             return false;
           }
+          if (picked?.kind === "server") {
+            leave();
+            options.onServer(picked.server);
+            return false;
+          }
+          if (picked?.kind === "free") {
+            const isPreview = await accountSetupPreview();
+            if (!wizardHandle.dialog.isConnected || providerChoice !== picked.id) return false;
+            const opened = addOpenRouterAccount("", null, null, isPreview);
+            if (opened) leave();
+            else wizardHandle.dialog.querySelector("#provider-selection-error").textContent =
+              "OpenRouter accounts aren’t available right now. Refresh Models and try again.";
+            return false;
+          }
           if (picked?.id === "vertex" && options.onUseModel && !sample) {
-            wizardHandle?.close();
-            openVertex({ useModel:options.onUseModel, refresh:()=>refreshHost(true) });
+            leave();
+            vertexForm(refreshHost, options);
             return false;
           }
           if (picked && picked.kind === "local") {
-            wizardHandle?.close();
+            leave();
             window.location.hash = "#/models?tab=local";
             return false;
           }
@@ -276,11 +321,12 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
           if (picked.kind === "api") {
             const grok = picked.id === "xai";
             const deepSeek = picked.id === "deepseek";
-            const compatible = picked.id === "openai_compat";
+            const fixed = services.find(s => s.id === picked.id) || null;
+            const compatible = picked.id === "openai_compat" || Boolean(fixed);
             const example = picked.id === "openrouter" && preview;
             const sampleService = preview && !example;
-            let service = null;
-            const labelBase = grok ? "Grok" : deepSeek ? "DeepSeek" : compatible ? "OpenAI-compatible server"
+            let service = fixed;
+            const labelBase = grok ? "Grok" : deepSeek ? "DeepSeek" : fixed ? fixed.name : compatible ? "OpenAI-compatible server"
               : example ? "OpenRouter example" : "OpenRouter";
             const labels = new Set((modelsHubState.router?.routes || []).map(r => r.label?.toLowerCase()));
             const unusedLabel = base => {
@@ -289,36 +335,65 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
               return name;
             };
             let labelVal = unusedLabel(labelBase + (sampleService ? " example" : ""));
-            let modelVal = grok ? grokPreset.model : deepSeek ? deepSeekPreset.model : compatible ? ""
+            let modelVal = grok ? grokPreset.model : deepSeek ? deepSeekPreset.model : compatible ? service?.model || ""
               : openRouterModels || example ? "openrouter/auto" : "openrouter/free";
             let nonFreeModelVal = modelVal && modelVal !== "openrouter/free" && !modelVal.endsWith(":free")
               ? modelVal : "openrouter/auto";
+            // Eva's own table of what each service takes. A person's own server can take any level.
+            const efforts = (grok ? grokPreset : deepSeek ? deepSeekPreset : compatible ? null : openRouterPreset)?.efforts;
             let effortVal = "auto";
             let baseUrlVal = "";
             let previousUrl = "";
             let keyless = false;
+            // A key that is already set on Eva's computer. The account saves its name only.
+            const foundKey = () => preview ? null : keyFor(service?.id || picked.id);
+            const offerFoundKey = () => Boolean(foundKey() && !foundKey().in_use);
+            let useFound = offerFoundKey();
+            const chooseService = next => {
+              service = next;
+              modelVal = service?.model || "";
+              useFound = offerFoundKey();
+              previousUrl = baseUrlVal = "";
+              labelVal = unusedLabel((service?.name || labelBase) + (preview ? " example" : ""));
+            };
             const current = accountRouter?.active_default;
             const preferred = ["vendor_profile", "shared_provider", "api_connection"].includes(current?.kind)
               || (current?.kind === "lane" && accountRouter.order?.source === "owner") ? current : null;
             const separate = accountRouter?.has_agent_defaults ?? Object.values(modelsHubState.defaultsData?.defaults?.local || {})
               .some(d => d?.default_account_id || d?.default_preset || d?.default_model);
             // Keep the reviewed revision even if the underlying Models page refreshes.
-            const reviewed = returning?.expected_defaults || accountRouter?.defaults_revision;
+            const back = returning?.provider === picked.id ? returning : null;
+            returning = null;
+            const reviewed = back?.expected_defaults || accountRouter?.defaults_revision;
             const canReview = Boolean(accountRouter) && reviewed !== null;
             let setDefVal = canReview && !preferred && !separate;
             const guardDefaults = () => setDefVal && !preview && reviewed ? { expected_defaults: reviewed } : {};
-            if (returning && picked.id === "openrouter") {
-              labelVal = returning.label;
-              modelVal = returning.model;
+            if (back) setDefVal = canReview && back.set_default;
+            const values = () => ({ service: service?.id || "", label: labelVal, url: plainAddress(baseUrlVal),
+              model: modelVal, effort: effortVal, found: useFound });
+            const untouched = JSON.stringify(values());
+            // A found key opens its own form once. After that the form is what was typed in it.
+            const opened = start?.provider === picked.id ? start : null;
+            start = null;
+            const wanted = compatible && !fixed ? services.find(s => s.id === opened?.service) || null : null;
+            const before = typed[picked.id];
+            if (wanted && before?.service !== wanted.id) chooseService(wanted);
+            else if (before) {
+              if (compatible && !fixed) service = services.find(s => s.id === before.service) || null;
+              ({ label: labelVal, model: modelVal, effort: effortVal } = before);
+              baseUrlVal = previousUrl = before.url;
               if (modelVal && modelVal !== "openrouter/free" && !modelVal.endsWith(":free")) nonFreeModelVal = modelVal;
-              effortVal = returning.reasoning_effort;
-              setDefVal = canReview && returning.set_default;
-              returning = null;
+              useFound = Boolean(foundKey() && (before.found ?? offerFoundKey()));
             }
-            let keyEntry = picked.id !== "openrouter";
+            if (opened) useFound = Boolean(foundKey());
+            let keyEntry = picked.id !== "openrouter" || useFound || keyLost === picked.id;
+            let saved = false;
+            readForm = () => saved ? { [picked.id]: undefined }
+              : JSON.stringify(values()) !== untouched ? { [picked.id]: values() } : {};
             let busy = false;
             let errText = "";
             let okText = "";
+            let keyProblem = "";
             const pane = el("div", { class: "wizard-step-body" });
             const renderPane = () => {
               clear(pane);
@@ -326,10 +401,10 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
               const footer = wizardHandle.dialog.querySelector(".wizard-foot");
               clearAccountActions(footer);
               if (okText) {
-                pane.append(notice("ok", okText), el("p", {
-                  text: sampleService ? "Example only. Try selecting it in a new chat."
-                    : setDefVal ? "Selected for new sessions with compatible agents. Send a message to test it."
-                    : "Choose it from the account menu when starting a chat or session.",
+                pane.append(notice(keyProblem ? "warn" : "ok", okText), el("p", {
+                  text: keyProblem || (sampleService ? "Example only. Try selecting it in a new chat."
+                    : setDefVal ? "New chats and sessions use it from now on. Send a message to test it."
+                    : "Choose it from the account menu when starting a chat or session."),
                 }), el("div", { class: "actions" },
                   el("a", { class: "btn primary", href: "#/first-steps", text: "Continue setup", on: { click: () => wizardHandle?.close() } }),
                   el("button", { class: "btn", type: "button", text: "Done", on: { click: () => wizardHandle?.close() } })));
@@ -338,6 +413,7 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
                 return;
               }
               if (errText) pane.append(notice("danger", errText));
+              if (keyLost === picked.id) pane.append(notice("info", "Your draft is back without its API key. Enter the key again."));
               const form = el("form", {
                 class: "wizard-account-form", id: "wizard-account-form", attrs: { autocomplete: "off" },
                 on: { submit: async (event) => {
@@ -357,9 +433,9 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
                     footer.querySelector("#wizard-provider-sign-in").click();
                     return;
                   }
-                  const importing = file?.selected();
+                  const importing = !useFound && file?.selected();
                   const missing = !labelVal.trim() ? "label" : manual && !baseUrlVal.trim() ? "url" :
-                    !modelVal.trim() ? "model" : !sampleService && !keyless && !importing && !keyInput.value.trim() ? "key" : "";
+                    !modelVal.trim() ? "model" : !sampleService && !keyless && !useFound && !importing && !keyInput.value.trim() ? "key" : "";
                   if (missing) {
                     const input = form.querySelector("#wizard-provider-" + missing);
                     input.setCustomValidity(missing === "key" ? "Enter an API key." : "Fill in this field.");
@@ -386,12 +462,12 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
                   }
                   renderPane();
                   try {
-                    const saved = await addModelRouterProvider({
+                    const added = await unfinished.submit(() => addModelRouterProvider({
                       label: labelVal.trim(),
                       provider: service?.id || picked.id,
                       ...(!sampleService && {
                         base_url: service ? "" : baseUrlVal.trim(),
-                        api_key: keyless ? "" : key,
+                        ...(useFound ? { api_key_env: foundKey().name } : { api_key: keyless ? "" : key }),
                         keyless,
                         apply_to_all_agents: setDefVal,
                       }),
@@ -399,17 +475,20 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
                       reasoning_effort: service ? "auto" : effortVal,
                       set_default: setDefVal,
                       ...guardDefaults(),
-                    });
+                    }));
+                    saved = true;
                     if (!pane.isConnected) return;
                     await refreshConnectionAccounts();
-                    okText = "Saved " + (saved?.label || labelVal) + " (" + (saved?.model || modelVal) + ").";
-                    if (saved?.defaults_changed) {
+                    okText = "Saved " + (added?.label || labelVal) + " (" + (added?.model || modelVal) + ").";
+                    if (added?.defaults_changed) {
                       setDefVal = false;
                       okText += " Defaults changed while the form was open, so we kept the newer choices.";
                     }
+                    if (!preview && added?.id) keyProblem = await firstLook("shared:" + added.id);
                     if (refreshHost && pane.isConnected) refreshHost(true);
                   } catch (err) {
-                    errText = sampleService ? "Choose an unused example name and a public model ID." : err?.status === 409
+                    errText = sampleService ? "Choose an unused example name and a public model ID."
+                      : err?.code === "effort_unavailable" ? err.message : err?.status === 409
                       ? "Check the account name and vault, then try again."
                       : "Could not save this provider. Check the name, key, model and server URL.";
                   } finally {
@@ -426,11 +505,12 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
                 id: "wizard-provider-key",
                 placeholder: picked.id === "openrouter" ? "sk-or-v1-..." : "API key or token",
                 attrs: { autocomplete: "off", spellcheck: "false", autocapitalize: "none", autocorrect: "off" },
+                on: { input: () => { keyLost = ""; keyTyped = keyInput.value !== ""; } },
               });
               // Never carry private inputs, a model or a billing choice to a new destination.
               const clearDestination = () => {
                 keyInput.value = modelVal = errText = "";
-                keyless = setDefVal = false;
+                keyless = setDefVal = useFound = false;
                 effortVal = "auto";
               };
               const addressChanged = () => {
@@ -449,7 +529,7 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
                 ariaLabel: "Reasoning effort",
                 compact: true,
                 value: effortVal,
-                options: effortOptions(deepSeek, grok),
+                options: effortOptions(efforts, effortVal),
                 onChange: (v) => { effortVal = v; },
               });
 
@@ -509,12 +589,25 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
                 attrs: { form: form.id }, disabled: busy, text: busy ? "Saving…" : sampleService ? "Add example" : "Save & connect",
               });
               if (!file) footer.querySelector(".wizard-foot-actions").append(submit);
+              const ready = foundKey();
               const keyFields = el("div", { class: "wizard-key-fields" },
-                keyless ? null : el("div", { class: "field" },
+                ready ? el("label", { class: "memory-toggle-row" },
+                  el("input", { type: "checkbox", id: "wizard-provider-found-key", checked: useFound,
+                    on: { change: ev => {
+                      useFound = ev.target.checked;
+                      keyInput.value = errText = "";
+                      file?.clear();
+                      renderPane();
+                      pane.querySelector("#wizard-provider-found-key").focus({ preventScroll: true });
+                    } } }),
+                  el("span", { class: "memory-toggle-copy" },
+                    el("span", { class: "memory-toggle-title", text: "Use the key in " + ready.name }),
+                    el("span", { class: "memory-toggle-desc", text: "Eva saves this name, not the key. The variable must stay set where Eva runs." }))) : null,
+                keyless || useFound ? null : el("div", { class: "field" },
                   el("label", { attrs: { for: "wizard-provider-key" }, text: service ? service.name + " API key" : "API key" }),
                   keyInput,
                 ),
-                file?.control,
+                useFound ? null : file?.control,
                 file ? el("div", { class: "actions" }, submit) : null,
               );
               const credentials = !file ? keyFields : el("details", {
@@ -530,27 +623,24 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
                   }
                 } },
               }, el("summary", { text: "Use an API key or .txt file" }), keyFields);
-              if (compatible && services.length) {
+              if (compatible && services.length && !fixed) {
                 const selector = customSelect({
                   id: "wizard-provider-service", ariaLabel: "Service", value: service?.id || "custom",
                   options: [{ value: "custom", label: "Local or custom server" },
                     ...services.map(s => ({ value: s.id, label: s.name + " API" }))],
                   onChange: id => {
                     if (busy || !form.isConnected || id === (service?.id || "custom")) return;
-                    service = services.find(s => s.id === id) || null;
                     clearDestination();
-                    previousUrl = baseUrlVal = "";
-                    labelVal = unusedLabel((service?.name || labelBase) + (preview ? " example" : ""));
+                    chooseService(services.find(s => s.id === id) || null);
                     renderPane();
                     pane.querySelector("#wizard-provider-service + button")?.focus({ preventScroll: true });
                   },
                 });
                 form.append(el("div", { class: "field" },
-                  el("label", { attrs: { for: "wizard-provider-service" }, text: "Service" }), selector,
-                  service && el("p", { class: "hint", id: "wizard-provider-target" },
-                    el("code", { text: service.base_url }), " · Automatic effort.",
-                    !sampleService && service.id === "openai_api" ? " API billing is separate from ChatGPT." : "")));
+                  el("label", { attrs: { for: "wizard-provider-service" }, text: "Service" }), selector));
               }
+              if (service) form.append(el("p", { class: "hint", id: "wizard-provider-target" },
+                el("code", { text: service.base_url }), " · Automatic effort.", sampleService ? "" : serviceNotes[service.id] || ""));
               form.append(el("div", { class: service ? "wizard-key-fields" : "wizard-model-fields" },
                 el("div", { class: "field" },
                   el("label", { attrs: { for: "wizard-provider-label" }, text: example || sampleService ? "Example name" : "Display name" }),
@@ -647,15 +737,18 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
                     if (busy || !form.isConnected || !fields.valid()) return;
                     if (!catalog?.parse()) { modelInput.reportValidity(); return; }
                     if (!label.reportValidity() || !label.value.trim()) return label.focus();
+                    labelVal = label.value.trim();
+                    modelVal = modelInput.value.trim();
+                    const held = { provider: picked.id, typed: allTyped(), preview };
                     const choice = openRouterModels || example ? {
                       model: modelInput.value.trim(), reasoning_effort: effortVal, set_default: setDefVal,
                         ...guardDefaults(),
                     } : null;
-                    const name = label.value.trim();
+                    const name = labelVal;
                     const revision = currentSessionRevision();
                     const back = choice && (() => {
                       if (!activeProviderWizard && revision === currentSessionRevision()) {
-                        openAddProviderWizard(refreshHost, options, { ...choice, label: name, preview });
+                        reopen({ ...choice, ...held });
                       }
                     });
                     if (addOpenRouterAccount(name, choice, back, preview)) {
@@ -684,282 +777,24 @@ function openAddProviderWizard(refreshHost, options, returning = null) {
     ],
   });
   activeProviderWizard = wizardHandle;
-  if (returning) wizardHandle.goTo(1);
-}
-
-function formatEffortLabel(level) {
-  const key = String(level || "").trim().toLowerCase();
-  if (!key || key === "auto") return "";
-  if (key === "xhigh") return "XHigh";
-  return key.charAt(0).toUpperCase() + key.slice(1);
-}
-
-function deriveActiveSummary(lanesData) {
-  const { router, presetsData } = modelsHubState;
-  const summary = router?.active_summary || presetsData?.active_summary;
-  if (summary) return summary;
-  // Older hosts do not report an effective Work model. Never imply that the
-  // Chat choice or the first available provider is a saved project choice.
-  const route = router?.active_default || router?.routes?.find(r => r.active || r.is_default);
-  const lane = lanesData?.lanes?.find(l => l.enabled !== false && l.reachable);
-  const active = route || lane;
-  const preset = presetsData?.omp_work_preset;
-  return {
-    chat: active && {
-      engine_label: active.agent || "Eva Native",
-      provider_label: active.provider || (active.kind && !route ? plainLaneKind(active.kind) : ""),
-      model: active.raw_model || active.model,
-      model_label: active.label,
-      thinking_level: active.reasoning_effort,
-      ready: active.ready ?? active.reachable,
-    },
-    work: preset ? { harness_label: "OMP", preset } : { model_label: "Check agent defaults" },
-  };
-}
-
-function defaultPicker(router, onRefresh) {
-  const routes = (router?.routes || []).filter(r => r && r.ready !== false && r.enabled !== false &&
-    r.can_set_default !== false && ["shared_provider", "api_connection", "lane", "vendor_profile"].includes(r.kind) &&
-    !(r.kind === "lane" && r.connection_id));
-  if (!routes.length) return null;
-  const active = router.active_default;
-  const key = r => r.kind + ":" + r.id;
-  const picker = customSelect({
-    id: "models-quick-default-select", ariaLabel: "Change default for new sessions",
-    compact: true, align: "right", searchable: true, searchThreshold: 6, wideMenu: true,
-    disabled: Boolean(modelsHubState.busyAction), value: "",
-    options: [{ value: "", label: "Change default", disabled: true }, ...routes.map(r => ({
-      value: key(r), label: r.label || r.id,
-      subtitle: [r.provider, r.raw_model || r.model_display || r.model].filter(Boolean).join(" · "),
-      group: r.kind === "vendor_profile" ? "Agent sign-ins" : r.kind === "lane" ? "Eva Native" : "Accounts",
-      badge: (active ? key(active) === key(r) : r.active || r.is_default) ? "Current" : "",
-    }))],
-    onChange: value => {
-      picker.setValue("");
-      const route = routes.find(r => key(r) === value);
-      if (!route || (active && key(active) === value)) return;
-      const apply = async () => {
-        modelsHubState.busyAction = "default:" + route.id;
-        modelsHubState.actionError = "";
-        onRefresh(false);
-        try {
-          const change = { kind: route.kind, id: route.id };
-          if (route.kind === "shared_provider" || route.kind === "api_connection") {
-            change.expected_preferred = active?.kind === "vendor_profile" ? active.id : "";
-          }
-          await setModelRouterDefault(change);
-          await refreshConnectionAccounts();
-          modelsHubState.actionNotice = "Default updated to " + (route.label || route.id) + ".";
-        } catch (err) {
-          modelsHubState.actionError = err?.message || "Could not update default.";
-        } finally {
-          modelsHubState.busyAction = "";
-          onRefresh(true);
-        }
-      };
-      if (route.kind === "lane" && route.provider === "Google Vertex") return confirmVertexDefault(route, apply);
-      const scope = route.kind === "lane" ? "Eva Native will try this model first. This clears the shared default, agent defaults using that account and the preferred sign-in."
-        : route.kind === "vendor_profile" ? "New chats will use this sign-in. Compatible projects without a saved choice can also use it."
-        : "This replaces the preferred sign-in and shared default for compatible agents. API usage may cost money.";
-      const handle = stepWizardDialog({
-        id: "models-change-default", title: "Use " + (route.label || route.id) + " by default?",
-        onClose: () => { if (activeProviderWizard === handle) activeProviderWizard = null; },
-        steps: [{ title: "Review change", nextLabel: "Change default",
-          render: () => el("div", { class: "wizard-step-body" }, el("p", { text: scope }),
-            el("p", { text: "Existing chats and saved project choices stay in place." })),
-          onNext: ({ close }) => { close(); apply(); return false; } }],
-      });
-      activeProviderWizard = handle;
-    },
+  unfinished = openDraft("provider", {
+    key: draftKey, label: draftLabel, root: wizardHandle.dialog, restored,
+    // Eva never keeps the key. It only notes that one has to be entered again.
+    snapshot: () => ({ provider: readForm ? providerChoice : "", typed: allTyped(), key: keyTyped,
+      scroll: wizardHandle.dialog.querySelector(".dialog-body").scrollTop }),
+    compare: () => [allTyped(), keyTyped],
   });
-  picker.classList.add("models-quick-default");
-  return picker;
+  if (start || (returning && first)) {
+    wizardHandle.goTo(1);
+    // Opening the form of a found key is not a change yet.
+    unfinished.rebase();
+  } else if (first) {
+    wizardHandle.dialog.querySelector('[data-provider="' + first + '"]')?.click();
+  }
 }
 
-function sessionDefaults(lanesData, onRefresh, onAdd) {
-  const summary = deriveActiveSummary(lanesData);
-  const picker = defaultPicker(modelsHubState.router, onRefresh);
-  const slot = (kind, title, item) => {
-    if (kind === "chat" && item?.category === "local" && !item.model && !item.preset && !item.account_id &&
-        modelsHubState.presetsData?.model_connections?.some(row => row.ready)) {
-      return el("div", { class: "models-slot", attrs: { "data-active-slot": kind } },
-        el("div", { class: "models-slot-label" }, icon(kind), title),
-        el("strong", { text: "Choose in Chat" }), el("span", { class: "models-slot-detail", text: "No default selected" }));
-    }
-    const named = item?.preset && item.preset !== "default" && !item.preset.includes("/") &&
-      item.harness === "omp" && !item.account_id;
-    const model = named ? item.preset : item?.model_label || item?.model || item?.preset;
-    const engine = item?.engine_label || item?.harness_label;
-    const labels = [engine, named ? item.model : item?.provider_label, formatEffortLabel(item?.thinking_level)];
-    const detail = [...new Set(labels.filter(v => v && v !== model))];
-    if (item?.ready === false && model) detail.push("Check connection");
-    return el("div", { class: "models-slot", attrs: { "data-active-slot": kind } },
-      el("div", { class: "models-slot-label" }, icon(kind), title),
-      el("strong", { text: model || "No model selected", title: item?.model || model || "" }),
-      detail.length ? el("span", { class: "models-slot-detail" }, item?.ready === false ? mark("warn") : null, detail.join(" · ")) : null);
-  };
-  return el("section", { id: "models-active-summary", attrs: { "aria-label": "Defaults for new sessions" } },
-    el("div", { class: "models-active-grid" },
-      slot("chat", "New chats", summary?.chat), slot("work", "New projects", summary?.work)),
-    el("div", { class: "models-default-controls" }, picker ||
-      el("button", { class: "btn sm", type: "button", text: "Add account", on: { click: onAdd } }),
-      el("a", { class: "btn quiet sm", href: "#/models?tab=agents", text: "Agent defaults" })));
-}
-
-function buildDefaultRouterPanel(lanesData, lanesUnavailable, onRefresh) {
-  const p = panel("Eva Native");
-  p.el.dataset.level = "chat";
-  p.el.id = "models-who-answers";
-
-  const router = modelsHubState.router;
-  if (router && (Array.isArray(router.routes) || router.active_default)) {
-    // Managed connections already have their own row and actions.
-    const routesList = (Array.isArray(router.routes) ? router.routes : [])
-      .filter(r => r.kind === "lane" && !r.connection_id);
-    if (!routesList.length) {
-      p.el.hidden = true;
-      return p.el;
-    }
-    const list = el("div", { class: "rows models-router-list" });
-    for (const r of routesList) {
-      const vertex = r.provider === "Google Vertex";
-      const isDef = router.active_default
-        ? router.active_default.kind === r.kind && router.active_default.id === r.id
-        : Boolean(r.active || r.preferred);
-      const off = r.enabled === false;
-      const signedIn = r.ready || r.reachable;
-      const statusChip = off ? chip("Off") : signedIn ? (vertex ? chip("ADC available", "ok") : null) : chip("Needs check", "warn");
-      const first = vertex && r.is_first && (!router.active_default || router.active_default.kind === "lane");
-      const applyDefault = async () => {
-        modelsHubState.busyAction = "default:" + r.id;
-        modelsHubState.actionError = "";
-        if (onRefresh) onRefresh(false);
-        try {
-          await setModelRouterDefault({ kind: r.kind, id: r.id });
-          if (router.active_default?.kind === "vendor_profile") await refreshConnectionAccounts();
-          const label = r.label || r.id;
-          modelsHubState.actionNotice = vertex
-            ? label + " is first in Eva Native’s model order."
-            : "Default updated to " + label + ".";
-        } catch (err) {
-          modelsHubState.actionError = (err && err.message) || "Could not update default.";
-        } finally {
-          modelsHubState.busyAction = "";
-          if (onRefresh) onRefresh(true);
-        }
-      };
-      const setBtn = !isDef && !first
-        ? off || r.can_set_default === false ? null : el("button", {
-            type: "button",
-            class: "btn sm",
-            disabled: modelsHubState.busyAction === "default:" + r.id,
-            text: modelsHubState.busyAction === "default:" + r.id ? "Saving…" : "Set as default",
-            on: { click: () => vertex ? confirmVertexDefault(r, applyDefault) : applyDefault() },
-          })
-        : chip(first ? "First choice" : "Default", "ok");
-      const shownModel = r.model_display || r.model || "";
-      const detail = vertex ? off ? "Disabled." : signedIn
-        ? "Google sign-in available. Model access has not been tested."
-        : "Check Google Cloud sign-in and project settings on the Eva host." : r.detail;
-      list.append(
-        el(
-          "div",
-          { class: "row" + (isDef || first ? " is-default" : "") },
-          mark(!off && (r.ready || r.reachable) ? "ok" : "idle"),
-          el(
-            "div",
-            { class: "row-main" },
-            el(
-              "div",
-              { class: "rec-pick-head" },
-              el("span", { class: "row-title", text: r.label || r.id }),
-            ),
-            el("span", {
-              class: "row-meta",
-              text: [shownModel && shownModel !== r.label ? shownModel : "", r.agent || "", detail || ""]
-                .filter(Boolean)
-                .join(" · "),
-            }),
-          ),
-          el("div", { class: "row-end" }, statusChip, setBtn),
-        ),
-      );
-    }
-    p.body.append(list);
-    return p.el;
-  }
-
-  if (lanesUnavailable) {
-    p.body.append(empty("Model status is not available on this server"));
-    return p.el;
-  }
-
-  if (!lanesData) {
-    p.body.append(skeleton(2, "active model"));
-    return p.el;
-  }
-
-  const list = Array.isArray(lanesData.lanes)
-    ? lanesData.lanes
-    : Array.isArray(lanesData)
-      ? lanesData
-      : [];
-  const active = list.find((item) => item && item.enabled !== false && item.reachable === true) || null;
-
-  if (active) {
-    const metaParts = [plainLaneKind(active.kind)];
-    if (active.host) metaParts.push(active.host);
-    p.body.append(
-      el(
-        "div",
-        { class: "rows" },
-        el(
-          "div",
-          { class: "row" },
-          mark("ok"),
-          el(
-            "div",
-            { class: "row-main" },
-            el("span", { class: "row-title", text: active.label || active.id || "Model" }),
-            el("span", { class: "row-meta", text: metaParts.join(" · ") }),
-          ),
-          el("div", { class: "row-end" }, chip("Active default", "ok")),
-        ),
-      ),
-    );
-  } else {
-    p.body.append(
-      el(
-        "div",
-        { class: "rows" },
-        el(
-          "div",
-          { class: "row" },
-          mark("idle"),
-          el(
-            "div",
-            { class: "row-main" },
-            el("span", { class: "row-title", text: "No default model ready right now" }),
-            el("span", {
-              class: "row-meta",
-              text: "Sign in to an account, add an API key, or start a local model server.",
-            }),
-          ),
-          el("div", { class: "row-end" }, chip("Not ready", "warn")),
-        ),
-      ),
-    );
-  }
-
-  return p.el;
-}
-
-function buildCompactLocalSummaryCard(recReport) {
-  const pick = recReport?.recommendation?.pick;
-  const name = pick?.label || pick?.model || pick?.id;
-  return el("a", { class: "models-local-link", href: "#/models?tab=local" },
-    el("span", { text: name ? "Suggested for this computer" : "Manage local models" }),
-    el("strong", {}, name || "", el("span", { attrs: { "aria-hidden": "true" }, text: " →" })));
+function vertexForm(refreshHost, options, draft = null) {
+  openVertex({ useModel: options.onUseModel, refresh: () => refreshHost(true), draft });
 }
 
 const OMP_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
@@ -1059,7 +894,7 @@ function ompWorkPreference(current, presets, ompModels, onRefresh) {
       thinkingPicker.hidden = false;
       thinkingPicker.setOptions([
         { value: "", label: "Default thinking" },
-        ...levels.map(lvl => ({ value: lvl, label: lvl === "xhigh" ? "XHigh" : lvl.charAt(0).toUpperCase() + lvl.slice(1) })),
+        ...levels.map(lvl => ({ value: lvl, label: lvl === "xhigh" ? "Extra high" : lvl.charAt(0).toUpperCase() + lvl.slice(1) })),
       ], selectedThinking);
     } else {
       thinkingPicker.hidden = true;
@@ -1153,6 +988,10 @@ function buildAgentsDefaultsTab(onRefresh) {
       reachable: m.reachable,
     }))),
   ];
+  // The remembered computer may have been removed since.
+  if (modelsHubState.machinesData && !machinesList.some((m) => m.id === modelsHubState.selectedMachine)) {
+    modelsHubState.selectedMachine = "local";
+  }
 
   const machinePills = el("div", { class: "models-machine-pills" });
   for (const m of machinesList) {
@@ -1389,6 +1228,12 @@ function buildAgentsDefaultsTab(onRefresh) {
   return frag;
 }
 
+// OpenRouter, xAI and DeepSeek have their own forms. The other services share one.
+function startFor(key) {
+  return { provider: key.provider === "openai_api" || ["groq", "mistral", "together"].includes(key.provider)
+    ? "openai_compat" : key.provider, service: key.provider, key: "key:" + key.name, title: key.provider_name + " API key" };
+}
+
 export function renderModels(
   root,
   {
@@ -1397,30 +1242,43 @@ export function renderModels(
     hardware,
     recommendation,
     models,
-    lanesData = null,
-    lanesUnavailable = false,
-    canChangeOrder = false,
     piSignIn = false,
     openRouterModels = false,
     providerPresets,
     activeTab = "routing",
+    repair = "",
+    onRepair,
+    signIn = "",
+    onSignIn,
     fromSetup = false,
     back = null,
     onUseModel,
     onLibraryChange,
     onPluginSetup,
-    onOpenModelOrder,
     onRetry,
   },
 ) {
   localView?.stop();
   localView = null;
   const visitToken = ++modelsVisitToken;
+  // The search, source and computer chosen here stay for this tab. Signing out clears them.
+  const seen = viewState("models");
+  if (!seen.filters) {
+    seen.filters = newFilters();
+    modelsHubState.selectedMachine = "local";
+  }
+  modelsHubState.filters = seen.filters;
   let loadToken = 0;
+  let routerLoad = null;
+  let pickToken = 0;
   const currentTab = normalizeModelsTab(activeTab);
 
   const local = currentTab === "local";
   const agents = currentTab === "agents";
+  const library = currentTab === "library";
+  const ensureRouter = () => modelsHubState.router
+    ? Promise.resolve(modelsHubState.router)
+    : (routerLoad || fetchModelRouter().catch(() => null));
   const refreshHub = async (reloadAsync = false, message = "") => {
     if (visitToken !== modelsVisitToken || !root.isConnected) return;
     if (local) return localView?.refresh();
@@ -1429,11 +1287,15 @@ export function renderModels(
       modelsHubState.actionNotice = message;
     }
     if (reloadAsync && typeof fetch === "function") {
+      if (currentTab === "routing") loadMenu({ force: true });
+      ways?.refresh();
       const requestId = ++loadToken;
       const current = () => visitToken === modelsVisitToken && root.isConnected && requestId === loadToken;
       let preview;
       try {
         const presetsRequest = fetchLocalPresets().catch(() => null);
+        const routerRequest = fetchModelRouter().catch(() => null);
+        routerLoad = routerRequest;
         // A slow connection check must not hold up the local catalog. A short
         // delay avoids painting twice for fast responses.
         if (!agents && !modelsHubState.router && !modelsHubState.presetsData) {
@@ -1445,11 +1307,12 @@ export function renderModels(
           }, 150);
         }
         const [router, defaults, presets, machines] = await Promise.all([
-          fetchModelRouter().catch(() => null),
+          routerRequest,
           agents ? fetchHarnessDefaults().catch(() => null) : null,
           presetsRequest,
           agents ? fetchLocalMachines().catch(() => null) : null,
         ]);
+        if (routerLoad === routerRequest) routerLoad = null;
         if (!current()) return;
         modelsHubState.router = router;
         modelsHubState.presetsData = presets;
@@ -1464,42 +1327,193 @@ export function renderModels(
       if (!current()) return;
     }
     paint();
+    // The wizard needs the providers this visit found, so a draft waits for them.
+    if (reloadAsync) {
+      const owner = { get isConnected() { return visitToken === modelsVisitToken && root.isConnected; } };
+      setOpener("provider", (draft) => openAddProviderWizard(refreshHub, wizardOptions, { draft }), { owner });
+      if (!onResume("vertex", (draft) => vertexForm(refreshHub, wizardOptions, draft), { owner }) &&
+          !document.querySelector("dialog[open]")) resumeHere("provider") || resumeHere("preset");
+    }
   };
 
+  // One model is saved at once. More than one needs a choice, and a server that asks for a key
+  // needs the reason, so both open the same dialog as Local models.
+  const useServer = async (server, trigger) => {
+    if (trigger) trigger.disabled = true;
+    let added = null, failed = false;
+    try {
+      added = await addFoundServer(server);
+    } catch {
+      failed = true;
+    }
+    if (visitToken !== modelsVisitToken || !root.isConnected) return;
+    if (failed) {
+      modelsHubState.actionError = "Could not add " + server.name + ". Try again, or add it in Local models.";
+      return paint();
+    }
+    if (!added) {
+      if (trigger) trigger.disabled = false;
+      localView?.stop();
+      localView = localModels({ hardware, recommendation, models, loading: true, onChat: onUseModel, onConnected: connected,
+        onAdd: () => root.querySelector("#models-add-provider-btn")?.click() });
+      return localView.add(server.base);
+    }
+    connected("Added " + added.label + ". " + defaultNow(added.isDefault));
+  };
+  const connected = async (message = "") => {
+    await refreshConnectionAccounts();
+    const shown = Boolean(ways && !ways.node.hidden);
+    refreshHub(true, shown ? "" : message);
+    if (message && shown) ways.say(message);
+  };
+
+  // Without the saved accounts, a server that is already in use would look new.
+  const servers = () => modelsHubState.router ? newServers(modelsHubState.servers, modelsHubState.router.routes) : [];
+  const wizardOptions = { piSignIn, openRouterModels, providerPresets, onUseModel, servers, onServer: useServer };
+
+  const openProgram = async (one, fn) => {
+    const opened = await fn(one.agent);
+    if (!opened && visitToken === modelsVisitToken) {
+      const text = "The sign-in of " + one.name + " isn’t available right now. Refresh the models and try again.";
+      if (ways && !ways.node.hidden) ways.say(text, true);
+      else {
+        modelsHubState.actionError = text;
+        paint();
+      }
+    }
+  };
+  const openOpenRouter = async (preview, token) => {
+    const [isPreview, router] = await Promise.all([accountSetupPreview(), ensureRouter()]);
+    if (visitToken !== modelsVisitToken || !root.isConnected || token !== pickToken || document.querySelector("dialog[open]")) return;
+    if (router && !modelsHubState.router) modelsHubState.router = router;
+    openAddProviderWizard(refreshHub, wizardOptions, {
+      start: { provider: "openrouter", key: "sign-in:openrouter", title: "OpenRouter", preview: isPreview ?? preview },
+    });
+  };
+  // Every row of the list goes the way that it names. A program signs in with its own window or code.
+  const takeSignIn = async (one, report) => {
+    const preview = report?.preview === true;
+    const rows = report?.sign_ins || [];
+    const token = ++pickToken;
+    const livePick = () => visitToken === modelsVisitToken && root.isConnected && token === pickToken && !document.querySelector("dialog[open]");
+    if (one.kind === "no") {
+      ways?.say(one.why, true);
+      return;
+    }
+    if (one.kind === "chatgpt") {
+      const hasCodex = !preview && Array.isArray(one.accounts) && one.accounts.some(a => a?.ready === true);
+      const codexAccounts = hasCodex ? await readyProgramAccounts("codex", one.accounts) : [];
+      if (!livePick()) return;
+      openChatGpt(one, {
+        preview,
+        codexAccounts,
+        onUseModel,
+        onCodexUse: () => openProgram(one, useAgentSignIn),
+        onCodexSignIn: () => openProgram(one, signInAgain),
+        onCodexAdd: () => openProgram(one, addAgentProfile),
+        onCodexSignOut: acc => signOutAgent({ id: acc.id, agent: "codex", label: acc.label }),
+        onChanged: connected,
+      });
+      return;
+    }
+    if (one.kind === "program" && one.acp) {
+      openAcpProgram(one, {
+        preview,
+        onUse: onUseModel ? engine => onUseModel(engine, "", "") : null,
+        onRefresh: () => ways?.refresh(),
+      });
+      return;
+    }
+    if (one.ready && !preview && one.kind === "program") {
+      const accounts = await readyProgramAccounts(one.agent, one.accounts);
+      if (!livePick()) return;
+      openReady(one, {
+        accounts,
+        onUse: () => openProgram(one, useAgentSignIn),
+        onAnother: () => openProgram(one, addAgentProfile),
+        onSignOut: acc => signOutAgent({ id: acc.id, agent: one.agent, label: acc.label }),
+      });
+      return;
+    }
+    if (one.ready && !preview && (one.kind === "openrouter" || one.kind === "key")) {
+      // A list that is on its way knows an account that was added a moment ago. The old one does not.
+      const [isPreview, router] = await Promise.all([accountSetupPreview(), routerLoad || ensureRouter()]);
+      if (!livePick()) return;
+      if (router) {
+        modelsHubState.router = router;
+        connectionAccounts(router);
+      }
+      const accounts = await serviceAccounts(one);
+      if (!livePick()) return;
+      openReady(one, {
+        accounts: accounts.filter(a => a.removable),
+        onUse: () => {
+          const acc = accounts.find(a => a.ready) || accounts[0];
+          if (acc && onUseModel) {
+            const issue = onUseModel("harness", "", acc.id);
+            if (issue && ways) ways.say(issue, true);
+          } else if (acc) {
+            document.querySelector('.model-account-row[data-account="' + acc.id + '"]')?.scrollIntoView({ block: "center" });
+          } else if (one.kind === "openrouter") {
+            openOpenRouter(isPreview ?? preview, ++pickToken);
+          } else {
+            openKey(one, { preview, rows, onAdded: connected });
+          }
+        },
+        onAnother: () => one.kind === "openrouter"
+          ? openOpenRouter(isPreview ?? preview, ++pickToken)
+          : openKey(one, { preview, rows, onAdded: connected }),
+        onSignOut: acc => removeServiceAccount(acc.id),
+      });
+      return;
+    }
+    if (one.kind === "program") {
+      await openProgram(one, signInAgain);
+    } else if (one.kind === "openrouter") {
+      await openOpenRouter(preview, token);
+    } else if (one.kind === "google" && !preview) vertexForm(refreshHub, wizardOptions);
+    else if (one.kind === "google") openAddProviderWizard(refreshHub, wizardOptions, { start: { provider: "vertex", key: "sign-in:google", title: "Google" } });
+    else if (one.kind === "local") window.location.hash = "#/models?tab=local";
+    else openKey(one, { preview, rows, onAdded: connected });
+  };
+  const ways = currentTab === "routing" ? signInList({
+    onPick: takeSignIn,
+    onKey: (anyKey, pasted, report) => openKey(anyKey, { preview: report?.preview === true, initialKey: pasted, rows: report?.sign_ins || [], onAdded: connected }),
+    wanted: signIn,
+    onWanted: onSignIn,
+  }) : null;
+
+  let paintFound = () => {};
+  // The overview stays in place while its parts change, so that an open menu or a focused button
+  // of a row is not lost. Everything else is drawn again.
+  let overview = null;
+  const paintNotices = (box, withRouter = true) => {
+    const { actionError, actionNotice, routerError } = modelsHubState;
+    box.replaceChildren(...[
+      actionError ? notice("danger", actionError) : actionNotice ? notice("ok", actionNotice) : null,
+      withRouter && routerError ? notice("warn", routerError, {
+        actions: [el("button", { class: "btn sm", text: "Retry", on: { click: () => refreshHub(true) } })],
+      }) : null,
+    ].filter(Boolean));
+  };
   const paint = () => {
     if (visitToken !== modelsVisitToken || !root.isConnected) return;
+    if (overview?.page.isConnected) {
+      connectionAccounts(modelsHubState.router);
+      paintNotices(overview.notices);
+      return paintFound();
+    }
     const active = document.activeElement;
     const restore = active && root.contains(active) && active.closest(".model-library");
     const caret = restore && active.id === "models-search" ? [active.selectionStart, active.selectionEnd] : null;
     clear(root);
     const routing = currentTab === "routing";
-    const onAdd = () => openAddProviderWizard(refreshHub, { piSignIn, openRouterModels, providerPresets, onUseModel });
+    const onAdd = () => openAddProviderWizard(refreshHub, wizardOptions);
     const addProvider = el("button", {
       type: "button", class: "btn primary", id: "models-add-provider-btn",
-      attrs: { "aria-label": "Add account or provider" },
       on: { click: onAdd },
-    }, icon("plus"), "Add provider");
-    const tabs = tabBar({
-      id: "models-tabs",
-      ariaLabel: "Models sections",
-      active: currentTab,
-      items: [
-        { id: "routing", label: "Overview" },
-        { id: "agents", label: "Agents & defaults" },
-        { id: "local", label: "Local models" },
-      ],
-      onSelect: (tab) => {
-        const route = tab === "routing" ? "#/models" : "#/models?tab=" + tab;
-        window.location.hash = route + (fromSetup ? (tab === "routing" ? "?" : "&") + "from=setup" : "");
-      },
-    });
-    const short = { routing: "Overview", agents: "Agents", local: "Local" };
-    for (const tab of tabs.querySelectorAll("[data-tab]")) {
-      const label = tab.textContent;
-      tab.setAttribute("aria-label", label);
-      tab.replaceChildren(el("span", { class: "models-wide", text: label }),
-        el("span", { class: "models-narrow", text: short[tab.dataset.tab] }));
-    }
+    }, icon("plus"), "Add an account");
+    const onTransfer = () => transferSetup(async () => { await refreshConnectionAccounts(); refreshHub(true); }, onPluginSetup, onAdd);
 
     const page = el(
       "div",
@@ -1510,25 +1524,20 @@ export function renderModels(
         el(
           "div",
           { class: "page-head-main" },
-          el("h1", { class: "title", text: "Models", tabindex: -1 }),
+          routing ? null : el("a", { class: "link models-up", href: "#/models" + (fromSetup ? "?from=setup" : ""), text: "‹ Models" }),
+          el("h1", { class: "title", text: PAGE_TITLES[currentTab], tabindex: -1 }),
         ),
         el("div", { class: "page-head-actions" },
           fromSetup ? el("a", { class: "btn sm", href: "#/first-steps", text: "Back to setup" })
             : back ? el("a", { class: "btn sm", id: "models-back", href: back.href, text: back.text }) : null,
-          !local ? el("button", { class: "btn", type: "button", text: "Transfer setup", id: "models-transfer",
-        on: { click: () => transferSetup(async () => { await refreshConnectionAccounts(); refreshHub(true); }, onPluginSetup) } }) : null,
           local ? el("button", { type: "button", class: "btn primary", id: "local-add",
             on: { click: () => localView?.add() } }, icon("plus"), "Add local model") : routing ? addProvider : null),
       ),
-      el("div", { class: "models-nav" }, tabs,
-        routing && canChangeOrder ? changeOrderLink(onOpenModelOrder) : null),
     );
 
-    if (modelsHubState.actionError) {
-      page.append(notice("danger", modelsHubState.actionError));
-    } else if (modelsHubState.actionNotice) {
-      page.append(notice("ok", modelsHubState.actionNotice));
-    }
+    const notices = el("div", { class: "models-notices" });
+    paintNotices(notices, routing || library);
+    page.append(notices);
 
     if (error && local) {
       page.append(
@@ -1547,21 +1556,31 @@ export function renderModels(
     }
 
     if (routing) {
-      const { router, presetsData, filters, routerError } = modelsHubState;
-      if (routerError) page.append(notice("warn", routerError, {
-        actions: [el("button", { class: "btn sm", text: "Retry", on: { click: () => refreshHub(true) } })],
+      overview = { page, notices };
+      const connections = connectionAccounts(modelsHubState.router);
+      const profiles = agentProfiles(piSignIn, onUseModel);
+      const signIns = signInGroups();
+      paintFound = () => {
+        const next = foundHere({ signIns: signIns.found, servers: servers(),
+          keys: (modelsHubState.router?.env_keys || []).filter(key => !key.in_use),
+          onKey: key => openAddProviderWizard(refreshHub, wizardOptions, { start: startFor(key) }), onServer: useServer });
+        found.replaceWith(next);
+        found = next;
+      };
+      let found = el("section");
+      page.append(modelsOverview({
+        ways: ways.node, signIns: profiles, services: connections, attention: [signIns.attention, accountsNeedingSignIn()], found,
+        onVertex: () => vertexForm(refreshHub, wizardOptions),
+        onRefresh: () => Promise.all([refreshConnectionAccounts(), refreshHub(true)]),
+        onTransfer,
       }));
-      if (router || presetsData) page.append(sessionDefaults(lanesData, refreshHub, onAdd));
-      const library = router || presetsData ? modelLibrary({
+      paintFound();
+    } else if (library) {
+      const { router, presetsData, filters, routerError } = modelsHubState;
+      page.append(router || presetsData ? modelLibrary({
         catalog: router?.catalog || presetsData?.catalog, connections: presetsData?.model_connections,
-        filters, onChat: onUseModel,
-        onRefresh: refreshHub, current: presetsData?.omp_work_preset, onAdd,
-      }) : !routerError ? skeleton(4, "model library") : null;
-      const accounts = el("div", { class: "models-accounts" },
-        connectionAccounts(router), agentProfiles(piSignIn),
-        buildDefaultRouterPanel(lanesData, lanesUnavailable, refreshHub),
-        buildCompactLocalSummaryCard(recommendation));
-      page.append(el("div", { class: "models-columns" }, library, accounts));
+        filters, onChat: onUseModel, onRefresh: refreshHub, current: presetsData?.omp_work_preset, onAdd,
+      }) : !routerError ? skeleton(4, "model library") : el("span"));
     } else if (currentTab === "agents") {
       page.append(buildAgentsDefaultsTab(refreshHub));
     } else if (currentTab === "local") {
@@ -1579,16 +1598,29 @@ export function renderModels(
   };
 
   paint();
+  // The page is drawn again when its lists are there. A form that opens before that would be lost.
+  repairAccount(root, loading || currentTab !== "routing" ? "" : repair, onRepair);
   if (typeof window !== "undefined") {
     if (modelsChangedHandler) {
       window.removeEventListener("eva:models-changed", modelsChangedHandler);
     }
-    modelsChangedHandler = () => {
-      if (visitToken === modelsVisitToken && root.isConnected) refreshHub(true);
+    modelsChangedHandler = (event) => {
+      if (visitToken !== modelsVisitToken || !root.isConnected) return;
+      refreshHub(true);
+      const text = event?.detail?.message;
+      if (text && ways && !ways.node.hidden) ways.say(text, Boolean(event.detail.warning));
     };
     window.addEventListener("eva:models-changed", modelsChangedHandler);
   }
   if (!local && typeof fetch === "function") {
     refreshHub(true);
+  }
+  // A scan of this computer's own ports. It must not hold up the rest of the page.
+  if (currentTab === "routing" && typeof fetch === "function") {
+    fetchLocalServers().then(report => {
+      if (visitToken !== modelsVisitToken || !root.isConnected) return;
+      modelsHubState.servers = report?.endpoints || [];
+      paintFound();
+    }).catch(() => { /* The page works without the scan. Local models has a Rescan button. */ });
   }
 }

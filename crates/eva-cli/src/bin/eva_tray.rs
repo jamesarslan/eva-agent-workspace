@@ -10,6 +10,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[cfg(any(windows, test))]
+use eva_doctor::settings::{ask_eva_d, path_in_use, SettingsCheck};
+#[cfg(any(windows, test))]
 use serde::Deserialize;
 #[cfg(any(windows, test))]
 use std::{
@@ -17,6 +19,7 @@ use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     path::Path,
+    sync::Mutex,
     time::Duration,
 };
 
@@ -36,6 +39,10 @@ const ICON_SIZE: usize = 32;
 struct TrayArgs {
     home: Option<PathBuf>,
     no_open: bool,
+    /// A page of Eva from an `eva:` link, such as `#/routines`.
+    page: Option<String>,
+    /// The installer asks this program to end the Eva in that folder.
+    stop_in: Option<PathBuf>,
     show_help: bool,
     show_version: bool,
 }
@@ -98,6 +105,8 @@ where
     let mut args = TrayArgs {
         home: None,
         no_open: false,
+        page: None,
+        stop_in: None,
         show_help: false,
         show_version: false,
     };
@@ -111,6 +120,21 @@ where
             "--no-open" => args.no_open = true,
             "-h" | "--help" => args.show_help = true,
             "-V" | "--version" => args.show_version = true,
+            "--page" => {
+                let link = it.next().ok_or_else(|| "Missing page after `--page`.".to_string())?;
+                let page = link.as_ref().strip_prefix("eva:").and_then(eva_setup::own_page);
+                args.page = Some(page.ok_or_else(|| "That is not a page of Eva.".to_string())?.to_string());
+                // Another program wrote the link. Nothing after it may count as an option.
+                if it.next().is_some() {
+                    return Err("Nothing may follow the page.".to_string());
+                }
+                break;
+            }
+            "--stop-in" => {
+                let folder = it.next().filter(|value| !value.as_ref().trim().is_empty());
+                let folder = folder.ok_or_else(|| "Missing folder after `--stop-in`.".to_string())?;
+                args.stop_in = Some(PathBuf::from(folder.as_ref().trim().trim_end_matches(['\\', '"'])));
+            }
             "--home" => {
                 let value = it
                     .next()
@@ -157,13 +181,31 @@ fn resolve_home_dir(arg_home: Option<PathBuf>) -> PathBuf {
     std::path::absolute(&raw).unwrap_or(raw)
 }
 
+/// What `eva-d` says about a settings file. Only it knows every setting. The tray looks every few
+/// seconds, so it asks again only after the text changed.
 #[cfg(any(windows, test))]
-fn read_configured_bind(data_dir: &Path) -> String {
-    let config_path = data_dir.join(CONFIG_FILE_NAME);
-    let Ok(raw) = fs::read_to_string(&config_path) else {
-        return DEFAULT_BIND.to_string();
+fn ask_once(path: &Path) -> SettingsCheck {
+    static LAST: Mutex<Option<(PathBuf, String, SettingsCheck)>> = Mutex::new(None);
+    let Ok(text) = fs::read_to_string(path) else {
+        return ask_eva_d(path);
     };
-    let Ok(parsed) = toml::from_str::<PartialEvaConfig>(&raw) else {
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, answer)) = last.as_ref().filter(|(p, t, _)| p == path && *t == text) {
+        return answer.clone();
+    }
+    let answer = ask_eva_d(path);
+    *last = (answer != SettingsCheck::NotAsked).then(|| (path.to_path_buf(), text, answer.clone()));
+    answer
+}
+
+#[cfg(any(windows, test))]
+fn read_configured_bind(data_dir: &Path, reader: fn(&Path) -> SettingsCheck) -> String {
+    // Eva starts with her last working settings when the file is broken, so look for her there.
+    let env = eva_doctor::RealEnv::new().at(data_dir.to_path_buf()).with_settings_reader(reader);
+    let config = path_in_use(&env)
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|raw| toml::from_str::<PartialEvaConfig>(&raw).ok());
+    let Some(parsed) = config else {
         return DEFAULT_BIND.to_string();
     };
     parsed
@@ -221,7 +263,7 @@ fn resolve_app_address(bind: &str) -> Result<ResolvedAddress, String> {
 
 #[cfg(any(windows, test))]
 fn current_address(data_dir: &Path) -> ResolvedAddress {
-    let bind = read_configured_bind(data_dir);
+    let bind = read_configured_bind(data_dir, ask_once);
     resolve_app_address(&bind)
         .or_else(|_| resolve_app_address(DEFAULT_BIND))
         .expect("default bind address is valid")
@@ -553,12 +595,44 @@ fn main() -> ExitCode {
     if args.show_version || args.show_help {
         return ExitCode::SUCCESS;
     }
+    if let Some(folder) = &args.stop_in {
+        return replace::stop_in(folder);
+    }
     win_tray::run(args)
+}
+
+#[cfg(any(windows, test))]
+fn first_window_args(home: &Path, page: Option<&str>) -> Vec<std::ffi::OsString> {
+    let mut args = vec!["open".into(), "--app".into(), "--home".into(), home.into()];
+    if let Some(page) = page {
+        args.push("--page".into());
+        args.push(page.into());
+    }
+    args
+}
+
+/// A program of Windows itself, from its own folder and without a console window.
+#[cfg(windows)]
+fn hidden(program: &str) -> std::process::Command {
+    let root = env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    without_window(&root.join("System32").join(program))
+}
+
+#[cfg(windows)]
+fn without_window(program: &Path) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = std::process::Command::new(program);
+    command.stdin(std::process::Stdio::null()).creation_flags(0x0800_0000);
+    command
 }
 
 #[cfg(windows)]
 #[path = "eva_tray/folder.rs"]
 mod folder;
+
+#[cfg(any(windows, test))]
+#[path = "eva_tray/replace.rs"]
+mod replace;
 
 #[cfg(windows)]
 mod win_tray {
@@ -1058,6 +1132,60 @@ mod win_tray {
         }
     }
 
+    fn beside_me(program: &str) -> PathBuf {
+        env::current_exe().map(|me| me.with_file_name(program)).unwrap_or_default()
+    }
+
+    /// A new Eva gets her settings first, with the usual answers of `eva setup`.
+    fn set_up_if_new(home: &Path) {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        if !eva_setup::is_new(home) {
+            return;
+        }
+        // Starting at sign-in is this program's job, not a task's: a task would show a console.
+        let _ = without_window(&beside_me("eva.exe"))
+            .args(["setup", "--yes", "--json", "--no-autostart"])
+            .env("EVA_HOME", home)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !eva_setup::is_new(home) {
+            eva_setup::expect_first_open(home);
+        }
+    }
+
+    fn open_page(home: &Path, addr: &ResolvedAddress, page: Option<&str>) {
+        // `eva open` fetches the one-time link that signs the very first window in.
+        if eva_setup::first_open_is_due(home) {
+            let opened = without_window(&beside_me("eva.exe"))
+                .args(first_window_args(home, page))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if opened.is_ok_and(|status| status.success()) {
+                return;
+            }
+        }
+        open_url_in_app_window(&addr.app_url(page));
+    }
+
+    /// Give Eva's notifications their name, icon and link, unless the installer has done so.
+    fn tell_windows_about_eva(home: &Path) {
+        let icon = home.join("eva-icon.png");
+        if !icon.is_file() && fs::write(&icon, include_bytes!("../../../../brand/png/eva-192.png")).is_err() {
+            return;
+        }
+        let Ok(me) = env::current_exe() else { return };
+        let _ = eva_setup::windows_app::register_app(&me, own_home(home), &icon);
+    }
+
+    /// The data folder, when it is not the one that every program looks in by itself.
+    fn own_home(home: &Path) -> Option<&Path> {
+        let usual = env::var_os("USERPROFILE").map(|user| PathBuf::from(user).join(".eva-runtime"));
+        (!usual.is_some_and(|usual| paths_match(&usual, home))).then_some(home)
+    }
+
     fn is_pid_eva_daemon(pid: u32) -> bool {
         let Ok(out) = Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
@@ -1239,6 +1367,7 @@ mod win_tray {
 
         /// Ensure `eva-d.exe` is answering `/api/health`, spawning a hidden instance if needed.
         fn ensure_daemon_running(self: &Arc<Self>) -> ResolvedAddress {
+            set_up_if_new(&self.home);
             let addr = current_address(&self.home);
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1347,8 +1476,7 @@ mod win_tray {
             thread::spawn(move || {
                 let addr = app.ensure_daemon_running();
                 if !app.shutting_down.load(Ordering::Acquire) {
-                    let url = addr.app_url(fragment);
-                    open_url_in_app_window(&url);
+                    open_page(&app.home, &addr, fragment);
                 }
             });
         }
@@ -1712,6 +1840,17 @@ mod win_tray {
 
     pub(super) fn run(args: TrayArgs) -> ExitCode {
         let home = resolve_home_dir(args.home);
+        if args.page.is_some() {
+            // While Eva answers, a pressed notification needs only a window and no second tray.
+            let addr = current_address(&home);
+            if matches!(
+                probe_daemon_health(&addr.connect_host, addr.port, Duration::from_millis(800)),
+                HealthProbe::Healthy { .. }
+            ) {
+                open_page(&home, &addr, args.page.as_deref());
+                return ExitCode::SUCCESS;
+            }
+        }
         let home_hash = home_instance_hash(&home);
         let mutex_w = to_wide(&mutex_name_for_home(&home));
         let wake_msg = unsafe { RegisterWindowMessageW(to_wide(WAKE_MESSAGE_NAME).as_ptr()) };
@@ -1849,11 +1988,12 @@ mod win_tray {
         let startup_app = Arc::clone(&app);
         thread::spawn(move || {
             let addr = startup_app.ensure_daemon_running();
+            tell_windows_about_eva(&startup_app.home);
             if open_on_launch && !startup_app.shutting_down.load(Ordering::Acquire) {
                 let mut st = startup_app.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.last_open_at = Some(Instant::now());
                 drop(st);
-                open_url_in_app_window(&addr.app_url(None));
+                open_page(&startup_app.home, &addr, args.page.as_deref());
             }
         });
 
@@ -1953,6 +2093,33 @@ mod tests {
         assert!(parse_tray_args(["--home", "--no-open"]).is_err());
         assert!(parse_tray_args(["--home=one", "--home", "two"]).is_err());
         assert!(parse_tray_args(["--unknown"]).is_err());
+        assert_eq!(
+            parse_tray_args(["--stop-in", r"C:\Eva\"]).unwrap().stop_in,
+            Some(PathBuf::from(r"C:\Eva"))
+        );
+    }
+
+    #[test]
+    fn a_link_from_outside_opens_a_page_of_eva_and_nothing_else() {
+        let parsed = parse_tray_args(["--home", "/tmp/demo", "--page", "eva:#/routines?routine=r-1"]).unwrap();
+        assert_eq!(parsed.page.as_deref(), Some("#/routines?routine=r-1"));
+        for link in ["", "#/work", "eva:", "eva:#pair=abc", "eva:https://example.com/#/", "https://example.com", "eva:#/a b", "eva:#/\" --no-open"] {
+            assert!(parse_tray_args(["--page", link]).is_err(), "{link:?}");
+        }
+        for more in [["--home", "/tmp/other"], ["--stop-in", "/tmp/other"]] {
+            assert!(parse_tray_args(["--page", "eva:#/work", more[0], more[1]]).is_err());
+        }
+    }
+
+    #[test]
+    fn the_first_window_keeps_the_page_from_the_notification() {
+        let home = Path::new("demo folder");
+        let parsed = parse_tray_args(["--page", "eva:#/routines?routine=r-1&tab=work"]).unwrap();
+        assert_eq!(
+            first_window_args(home, parsed.page.as_deref()),
+            ["open", "--app", "--home", "demo folder", "--page", "#/routines?routine=r-1&tab=work"]
+        );
+        assert_eq!(first_window_args(home, None), ["open", "--app", "--home", "demo folder"]);
     }
 
     #[test]
@@ -1977,6 +2144,17 @@ mod tests {
             addr.app_url(Some("#/work")),
             "http://127.0.0.1:4399/app/#/work"
         );
+
+        // A lost settings file leaves Eva at the address of her last working settings.
+        fs::write(dir.0.join(eva_doctor::LAST_GOOD_SETTINGS_FILE), "[server]\nbind = \"127.0.0.1:4398\"\n").unwrap();
+        for lost in ["", "[server\n"] {
+            fs::write(dir.0.join(CONFIG_FILE_NAME), lost).unwrap();
+            assert_eq!(current_address(&dir.0).port, 4398, "{lost:?}");
+        }
+        // Only `eva-d` sees a wrong type in another section.
+        fs::write(dir.0.join(CONFIG_FILE_NAME), "[server]\nbind = \"127.0.0.1:4999\"\n[chat]\napproval_wait_secs = \"soon\"\n").unwrap();
+        assert_eq!(read_configured_bind(&dir.0, |_| SettingsCheck::Refused("wrong type".into())), "127.0.0.1:4398");
+        assert_eq!(read_configured_bind(&dir.0, |_| SettingsCheck::Usable), "127.0.0.1:4999");
 
         let ipv6 = resolve_app_address("[::]:5100").unwrap();
         assert_eq!(ipv6.connect_host, "::1");

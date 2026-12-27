@@ -1,3 +1,4 @@
+#![cfg(feature = "full")]
 #![forbid(unsafe_code)]
 
 mod common;
@@ -73,7 +74,7 @@ impl Drop for ScratchDir {
 
 fn eva_command(args: &[&str], scratch: &ScratchDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eva"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("USERPROFILE", scratch.home())
         .env("HOME", scratch.home())
         .env("EVA_HOME", scratch.eva_home())
@@ -920,8 +921,8 @@ fn work_hub_start_and_policy_refusal_plain_and_json() {
     );
     let hub_out = String::from_utf8_lossy(&hub.stdout);
     assert!(hub_out.contains("Needs you (2):"), "{hub_out}");
-    assert!(hub_out.contains("eva session allow ws_101 req_a1"), "{hub_out}");
-    assert!(hub_out.contains("eva session answer ws_101 req_q1"), "{hub_out}");
+    assert!(hub_out.contains("eva work allow ws_101 req_a1"), "{hub_out}");
+    assert!(hub_out.contains("eva work answer ws_101 req_q1"), "{hub_out}");
     assert!(hub_out.contains("demo-repo (p_demo01)  [main]  [sandbox: on]  active: 1"), "{hub_out}");
     assert!(hub_out.contains("ws_101"), "{hub_out}");
     assert!(hub_out.contains("omp/vertex-fast"), "{hub_out}");

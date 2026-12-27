@@ -3,27 +3,32 @@
 //! the child. Never forward child headers, upstream errors or raw settings.
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
-use axum::{routing::post, Router};
+use axum::{routing::{get, post}, Router};
+use eva_model_api::Service;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{mpsc, watch, Semaphore};
 
+use super::own_api::{self, OwnCall};
 use super::{omp, Accounts, Result, Revision, MODEL, PROVIDER};
 use crate::work_sessions::HarnessKind;
 use crate::work_sessions::omp_plugins::{Host, CHANGED};
 
 const WRONG: &str = "The agent requested a different model, route or tool. No request was sent.";
 const STOPPED: &str =
-    "This model connection is paused. Reconnect in Models and resume the session.";
+    "This model connection is paused. Sign in again in Models and resume the session.";
 pub(super) const RESPONSE: &str =
     "The model stopped responding. Check the server and the last completed step before retrying.";
 const SETUP: &str = "Eva could not prepare a private model session.";
 const MAX_LINE: u64 = 1024 * 1024;
 const MAX_REPLY: u64 = 16 * 1024 * 1024;
+
+/// All that the requests of one turn can take together. A request alone at its server takes all.
+const WHOLE: u32 = 64;
 
 /// Only matching turns may post or report a failure. A stopped provider
 /// request may still be unwinding on a blocking worker, but it no longer
@@ -57,14 +62,16 @@ enum Scope {
     PairedText(Value),
 }
 
-struct Route {
+pub(super) struct Route {
     accounts: Arc<Accounts>,
     id: String,
     host: String,
     revision: super::Revision,
+    /// Stable conversation id for OpenCode (`x-opencode-session`), present only for that service.
+    opencode_session: Option<String>,
     turn: Mutex<Turn>,
     cancelled: watch::Sender<u64>,
-    // At most one active call plus two obsolete upstream calls winding down.
+    // Room for the active calls and, twice as much, for obsolete upstream calls winding down.
     workers: Arc<Semaphore>,
     scope: std::sync::OnceLock<Scope>,
 }
@@ -78,13 +85,21 @@ impl Route {
         state.closed |= close;
         state.last_transient = None;
         state.epoch = state.epoch.wrapping_add(1);
-        state.permit = Arc::new(Semaphore::new(1));
+        state.permit = Arc::new(Semaphore::new(WHOLE as usize));
         self.cancelled.send_replace(state.epoch);
         if let Some(Scope::OmpWork(Some(host))) = self.scope.get() {
             host.cancel_all();
         }
     }
-    fn fail(&self, epoch: u64, msg: &'static str) -> &'static str {
+    /// The part of [`WHOLE`] that one request takes. An account gets one request at a time. A
+    /// person's own server gets as many from Eva Native as it has places, with a key or without:
+    /// only such a server ever says how many it has, and the helpers of Eva Native go by the same.
+    fn share(&self) -> u32 {
+        let own = self.revision.shared.as_ref().filter(|_| matches!(self.scope.get(), Some(Scope::NativeChat)));
+        let places = own.map_or(1, |saved| eva_harness::places(&saved.base_url)) as u32;
+        WHOLE / places.clamp(1, WHOLE)
+    }
+    pub(super) fn fail(&self, epoch: u64, msg: &'static str) -> &'static str {
         let mut state = self.state();
         if let Err(e) = state.check(epoch) {
             return e;
@@ -105,6 +120,17 @@ impl Route {
         }
         (StatusCode::BAD_REQUEST, self.fail(epoch, failure.message))
     }
+    /// Something was wrong with an answer. The client may ask again, and this is what a person reads
+    /// when it does not.
+    pub(super) fn unwell(&self, epoch: u64, message: &'static str) {
+        let mut state = self.state();
+        if state.check(epoch).is_ok() {
+            state.last_transient = Some(message);
+        }
+    }
+    pub(super) fn answered(&self) {
+        self.state().answered = true;
+    }
     fn accepted(&self, epoch: u64) -> Result<()> {
         let mut state = self.state();
         state.check(epoch)?;
@@ -114,7 +140,7 @@ impl Route {
         state.last_transient = None;
         Ok(())
     }
-    fn check(&self, epoch: u64) -> Result<()> {
+    pub(super) fn check(&self, epoch: u64) -> Result<()> {
         let state = self.state();
         state.check(epoch)?;
         if !state.allowed {
@@ -142,6 +168,7 @@ impl Route {
 }
 
 pub(crate) struct Bridge {
+    pub(crate) context_window: u32,
     pub(crate) home: PathBuf,
     pub(crate) base: String,
     pub(crate) run: Option<omp::RunHome>,
@@ -236,7 +263,24 @@ impl Bridge {
         let mut bridge = Self::start(accounts, id, &session, harness).await?;
         bridge.temporary = true;
         bridge.enable_for(bridge.ticket())?;
+        if matches!(harness, HarnessKind::Eva) {
+            bridge.know_the_model().await?;
+        }
         Ok(bridge)
+    }
+
+    /// Read what the service says about the model, when Eva does not know it yet. The key stays
+    /// behind this relay, so the turn itself cannot ask.
+    pub(crate) async fn know_the_model(&self) -> Result<()> {
+        let route = self.route.clone();
+        let service = self.service();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(key) = route.accounts.key_for(&route.id, route.revision.clone()) {
+                route.accounts.provider.know(&service, &key, route.revision.model());
+            }
+        })
+        .await
+        .map_err(|_| STOPPED)
     }
 
     pub(crate) async fn start(
@@ -256,16 +300,26 @@ impl Bridge {
         revision: super::Revision,
     ) -> Result<Self> {
         let home = home(&accounts, session, harness)?;
+        let context_window = if matches!(harness, HarnessKind::Omp) {
+            super::limits::window(accounts.provider.clone(), &revision).await
+        } else {
+            super::limits::DEFAULT_WINDOW
+        };
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .map_err(|_| SETUP)?;
         let host = listener.local_addr().map_err(|_| SETUP)?.to_string();
-        let path = format!("/{}/v1", super::opaque()?);
+        let segment = format!("/{}", super::opaque()?);
+        let path = format!("{segment}/v1");
         let base = format!("http://{host}{path}");
+        let opencode_session = revision.shared.as_ref()
+            .filter(|rec| eva_harness::is_opencode(&rec.api_base()))
+            .map(|_| uuid::Uuid::new_v4().simple().to_string());
         let route = Arc::new(Route {
             accounts,
             id: id.into(),
             revision,
+            opencode_session,
             host,
             turn: Mutex::new(Turn {
                 epoch: 0,
@@ -274,20 +328,25 @@ impl Bridge {
                 failed: None,
                 last_transient: None,
                 answered: false,
-                permit: Arc::new(Semaphore::new(1)),
+                permit: Arc::new(Semaphore::new(WHOLE as usize)),
             }),
             cancelled: watch::channel(0).0,
-            workers: Arc::new(Semaphore::new(3)),
+            workers: Arc::new(Semaphore::new(3 * WHOLE as usize)),
             scope: std::sync::OnceLock::new(),
         });
         let router = Router::new()
             .route(&format!("{path}/chat/completions"), post(completions))
-            .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+            .route(&format!("{path}/messages"), post(messages).layer(own_api::limit()))
+            .route(&format!("{path}/responses"), post(responses).layer(own_api::limit()))
+            .route(&format!("{segment}/slots"), get(slots))
+            // A short video goes with a request as text and needs this much room.
+            .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
             .with_state(route.clone());
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
         Ok(Self {
+            context_window,
             base,
             home,
             run: None,
@@ -340,6 +399,20 @@ impl Bridge {
     }
     pub(crate) fn model(&self) -> &str {
         self.route.revision.model()
+    }
+    /// The address of the account behind this relay.
+    pub(crate) fn service(&self) -> String {
+        let shared = self.route.revision.shared.as_ref();
+        shared.map_or_else(|| super::ENDPOINT.into(), |rec| rec.api_base())
+    }
+    /// The level saved with the account, for the requests of Eva Native. A managed OpenRouter Free
+    /// account has no settings of its own.
+    pub(crate) fn saved_effort(&self) -> String {
+        self.route.revision.shared.as_ref().map(|rec| rec.lane_effort().to_string()).unwrap_or_default()
+    }
+    /// Whether the server behind this relay needs no key.
+    pub(crate) fn keyless(&self) -> bool {
+        self.route.revision.shared.as_ref().is_some_and(|rec| rec.keyless)
     }
     pub(crate) fn ticket(&self) -> u64 {
         self.route.state().epoch
@@ -432,13 +505,15 @@ fn paired_text(mut body: Value, messages: &Value) -> Result<Value> {
     obj.retain(|name, value| match name.as_str() {
         "model" | "stream" | "provider" => true,
         "max_tokens" | "max_completion_tokens" => value.is_u64(),
-        "reasoning_effort" => matches!(
-            value.as_str(), Some("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
-        ),
+        "reasoning_effort" => is_level(value),
         _ => false,
     });
     obj.insert("messages".into(), messages.clone());
     Ok(body)
+}
+
+fn is_level(value: &Value) -> bool {
+    matches!(value.as_str(), Some("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"))
 }
 
 #[test]
@@ -462,7 +537,10 @@ fn paired_text_limits_the_cli_to_the_reviewed_chat_without_tools() {
     assert!(paired_text(body, &chat).is_err());
 }
 
-fn pinned(mut body: Value, revision: &Revision) -> Result<Value> {
+/// `native` is for Eva Native, where a person can pick a level for one message. Its request already
+/// holds the right level or none: it knows what the model takes, and leaves the field out once the
+/// server refused it. Every other client gets the level saved with the account.
+pub(super) fn pinned(mut body: Value, revision: &Revision, native: bool) -> Result<Value> {
     if body["model"] != revision.model()
         || !body["messages"].as_array().is_some_and(|m| !m.is_empty())
         || body["stream"] != true
@@ -498,8 +576,15 @@ fn pinned(mut body: Value, revision: &Revision) -> Result<Value> {
     {
         return Err(WRONG);
     }
-    obj.retain(|name, _| {
-        matches!(
+    // OpenRouter knows none of these fields.
+    let openrouter = revision.openrouter();
+    let says_when = |name: &str, value: &Value| native && !openrouter && matches!(name, "return_progress" | "timings_per_token") && value == true;
+    let less_thinking = |name: &str, value: &Value| {
+        native && super::native::asks_for_less_thinking(name, value) && !(openrouter && name == "chat_template_kwargs")
+    };
+    obj.retain(|name, value| {
+        let level = native && name == "reasoning_effort" && is_level(value);
+        less_thinking(name, value) || says_when(name, value) || level || matches!(
             name.as_str(),
             "model"
                 | "messages"
@@ -513,7 +598,6 @@ fn pinned(mut body: Value, revision: &Revision) -> Result<Value> {
                 | "temperature"
                 | "top_p"
                 | "stop"
-                | "reasoning_effort"
                 | "response_format"
         )
     });
@@ -523,13 +607,33 @@ fn pinned(mut body: Value, revision: &Revision) -> Result<Value> {
             json!({"max_price":{"prompt":0,"completion":0,"request":0}}),
         );
     }
-    if let Some(rec) = &revision.shared {
-        obj.remove("reasoning_effort");
-        if !matches!(rec.reasoning_effort.as_str(), "" | "auto") {
-            obj.insert("reasoning_effort".into(), json!(rec.reasoning_effort));
-        }
+    // Anthropic ignores a level in this style of request.
+    let takes_level = |rec: &&crate::local::SharedProviderRecord| !native && Service::at(&rec.api_base()) != Some(Service::Anthropic);
+    if let Some(level) = revision.shared.as_ref().filter(takes_level).and_then(|rec| rec.sent_effort()) {
+        obj.insert("reasoning_effort".into(), json!(level));
     }
     Ok(body)
+}
+
+/// Who is at work on the server behind this relay, so that a person can read why nothing comes.
+/// Only Eva Native asks, and it gets nothing else from the list.
+async fn slots(State(route): State<Arc<Route>>, h: HeaderMap) -> Response {
+    let (Some(url), Some(Scope::NativeChat)) = (super::limits::slots_url(&route.revision), route.scope.get()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if h.get("host").and_then(|v| v.to_str().ok()) != Some(route.host.as_str()) || h.contains_key("origin") {
+        return error(WRONG);
+    }
+    let epoch = route.state().epoch;
+    let found = tokio::task::spawn_blocking(move || {
+        route.check(epoch).map_err(|_| StatusCode::NOT_FOUND)?;
+        super::limits::slots(&url)
+    });
+    match found.await {
+        Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(status)) => status.into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 fn error(message: &'static str) -> Response {
@@ -538,6 +642,50 @@ fn error(message: &'static str) -> Response {
 
 fn failure_response(status: StatusCode, message: &'static str) -> Response {
     (status, Json(json!({"error":{"message":message}}))).into_response()
+}
+
+/// A request that passed every check.
+enum Call {
+    Chat(Value),
+    Own(OwnCall),
+}
+
+/// Eva Native's own requests to Anthropic.
+async fn messages(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) -> Response {
+    let call = own_call(&route, Service::Anthropic, raw);
+    relay(route, h, call).await
+}
+
+/// Eva Native's own requests to OpenAI.
+async fn responses(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) -> Response {
+    let call = own_call(&route, Service::OpenAi, raw);
+    relay(route, h, call).await
+}
+
+/// `raw` ends here, because a conversation can be long and the answer slow.
+fn own_call(route: &Route, service: Service, raw: Bytes) -> Result<Call> {
+    let native = matches!(route.scope.get(), Some(Scope::NativeChat));
+    native.then(|| OwnCall::of(service, &route.revision, &raw)).flatten().map(Call::Own).ok_or(WRONG)
+}
+
+async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) -> Response {
+    let call = serde_json::from_slice(&raw)
+        .map_err(|_| WRONG)
+        .and_then(|body| {
+            pinned(body, &route.revision, matches!(route.scope.get(), Some(Scope::NativeChat)))
+        })
+        .and_then(|body| {
+            match route.scope.get() {
+                Some(Scope::OmpWork(plugins)) => {
+                    work_tools(&body, plugins.as_ref().map_or(&[], |h| h.names()))?;
+                }
+                Some(Scope::PairedText(messages)) => return paired_text(body, messages),
+                Some(Scope::NativeChat) | None => {}
+            }
+            Ok(body)
+        });
+    drop(raw);
+    relay(route, h, call.map(Call::Chat)).await
 }
 
 fn forward(
@@ -577,6 +725,10 @@ fn forward(
             return Err(RESPONSE);
         }
         let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
+            // A comment is a sign of life while the model thinks. Its text stays here.
+            if line.starts_with(':') && tx.blocking_send(Ok(Bytes::from_static(b":\n\n"))).is_err() {
+                return Ok(());
+            }
             continue;
         };
         if data.is_empty() {
@@ -633,7 +785,7 @@ fn forward(
     }
 }
 
-async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) -> Response {
+async fn relay(route: Arc<Route>, h: HeaderMap, call: Result<Call>) -> Response {
     if h.get("host").and_then(|v| v.to_str().ok()) != Some(route.host.as_str())
         || h.contains_key("origin")
         || !h
@@ -657,31 +809,28 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
         }
         (state.epoch, state.permit.clone())
     };
-    let body = match serde_json::from_slice(&raw)
-        .map_err(|_| WRONG)
-        .and_then(|body| pinned(body, &route.revision))
-        .and_then(|body| {
-            match route.scope.get() {
-                Some(Scope::OmpWork(plugins)) => {
-                    work_tools(&body, plugins.as_ref().map_or(&[], |h| h.names()))?;
-                }
-                Some(Scope::PairedText(messages)) => return paired_text(body, messages),
-                Some(Scope::NativeChat) | None => {}
-            }
-            Ok(body)
-        })
-    {
-        Ok(value) => value,
+    let call = match call {
+        Ok(call) => call,
         Err(e) => return error(route.fail(epoch, e)),
     };
-    // A follow-up tool result can arrive just as the first response drains.
-    let Ok(Ok(permit)) =
-        tokio::time::timeout(std::time::Duration::from_millis(250), slot.acquire_owned()).await
-    else {
-        return error(STOPPED);
+    // OMP can queue its next step before the previous stream has drained.
+    // Allow a short hand-off without ever starting two provider requests.
+    let wait = if matches!(route.scope.get(), Some(Scope::OmpWork(_))) {
+        std::time::Duration::from_secs(3)
+    } else {
+        std::time::Duration::from_millis(250)
     };
-    let Ok(worker) = route.workers.clone().try_acquire_owned() else {
-        return error(STOPPED);
+    let share = route.share();
+    let permit = tokio::select! {
+        _ = route.stopped(epoch) => return error(STOPPED),
+        result = tokio::time::timeout(wait, slot.acquire_many_owned(share)) => match result {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => return error(STOPPED),
+            Err(_) => return error(route.check(epoch).err().unwrap_or(super::MODEL_BUSY)),
+        }
+    };
+    let Ok(worker) = route.workers.clone().try_acquire_many_owned(share) else {
+        return error(route.check(epoch).err().unwrap_or(super::MODEL_BUSY));
     };
     if let Err(e) = route.check(epoch) {
         return error(e);
@@ -695,11 +844,18 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
         if begin.is_closed() {
             return;
         }
+        let own = if let Call::Own(call) = &call { Some(call.service) } else { None };
         let response = route.key(epoch).map_err(super::ChatFailure::from).and_then(|key| {
             if begin.is_closed() {
                 return Err(STOPPED.into());
             }
-            route.revision.send(route.accounts.provider.as_ref(), &key, body)
+            let provider = route.accounts.provider.as_ref();
+            match call {
+                Call::Chat(body) => {
+                    route.revision.send(provider, &key, body, route.opencode_session.as_deref())
+                }
+                Call::Own(call) => call.send(&route.revision, provider, &key),
+            }
         });
         if begin.is_closed() {
             return;
@@ -707,13 +863,17 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
         match response {
             Ok(r) => {
                 if let Err(e) = route.accepted(epoch) {
-                    let _ = begin.send(Err((StatusCode::BAD_REQUEST, e)));
+                    let _ = begin.send(Err((StatusCode::BAD_REQUEST, e, None)));
                     return;
                 }
-                if begin.send(Ok(())).is_err() {
+                if begin.send(Ok(eva_harness::is_llama(&r))).is_err() {
                     return;
                 }
-                if let Err(e) = forward(&route, epoch, r, tx.clone()) {
+                let done = match own {
+                    Some(service) => own_api::forward(&route, epoch, service, r, &tx),
+                    None => forward(&route, epoch, r, tx.clone()),
+                };
+                if let Err(e) = done {
                     if !tx.is_closed() && route.check(epoch).is_ok() {
                         let message = route.fail(epoch, e);
                         let _ = tx.blocking_send(Ok(Bytes::from(format!(
@@ -724,7 +884,9 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
                 }
             }
             Err(e) => {
-                let _ = begin.send(Err(route.reject(epoch, e)));
+                let wait = e.wait;
+                let (status, message) = route.reject(epoch, e);
+                let _ = begin.send(Err((status, message, wait)));
             }
         }
     });
@@ -734,7 +896,7 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
         result=started=>result,
     };
     match accepted {
-        Ok(Ok(())) => {
+        Ok(Ok(llama)) => {
             let stream =
                 futures_util::stream::unfold((rx, route), move |(mut rx, route)| async move {
                     tokio::select! {
@@ -743,16 +905,26 @@ async fn completions(State(route): State<Arc<Route>>, h: HeaderMap, raw: Bytes) 
                         item=rx.recv()=>item.map(|c|(c,(rx,route))),
                     }
                 });
-            (
+            let mut reply = (
                 [
                     ("content-type", "text/event-stream"),
                     ("cache-control", "no-store"),
                 ],
                 Body::from_stream(stream),
             )
-                .into_response()
+                .into_response();
+            if llama {
+                reply.headers_mut().insert("server", HeaderValue::from_static("llama.cpp"));
+            }
+            reply
         }
-        Ok(Err((status, message))) => failure_response(status, message),
+        Ok(Err((status, message, wait))) => {
+            let mut reply = failure_response(status, message);
+            if let Some(value) = wait.and_then(|wait| HeaderValue::from_str(&own_api::seconds(wait)).ok()) {
+                reply.headers_mut().insert("retry-after", value);
+            }
+            reply
+        }
         Err(_) => error(PROVIDER),
     }
 }

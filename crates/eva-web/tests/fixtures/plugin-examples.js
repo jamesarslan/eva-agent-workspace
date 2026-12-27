@@ -15,7 +15,8 @@
   const catalog = async () => (await (await original(api)).json()).plugins;
   const row = id => $('[data-plugin-id="' + id + '"]');
   const form = id => $('[data-plugin-account-form="' + id + '"]');
-  const account = id => $('[data-plugin-account-card="' + id + '"]');
+  const page = id => $('[data-app-page="' + id + '"]');
+  const saved = id => $('[data-your-plugin="' + id + '"]');
   const privateValue = ["ghp", "A8z".repeat(12)].join("_");
   window.fetch = async (target, opts = {}) => {
     const url = new URL(target, location.href);
@@ -30,13 +31,13 @@
       return Response.json(report);
     }
     const data = JSON.parse(opts.body || "{}");
-    if (!url.pathname.startsWith(api + "/accounts") || !["POST", "PUT"].includes(opts.method) ||
+    if (!url.pathname.startsWith(api + "/") || opts.method !== "POST" ||
         Object.keys(data.fields || {}).length || Object.keys(data.secrets || {}).length ||
         String(opts.body).includes(privateValue)) {
       errors.push("unexpected request");
       return Response.json({}, { status: 400 });
     }
-    writes.push(opts.method);
+    writes.push(url.pathname.slice(api.length + 1).split("/").pop());
     return original(target, opts);
   };
   const safe = box => check(!box.querySelector('input[type="password"],input[type="url"],input[type="file"],.plugin-cli-helper') &&
@@ -48,7 +49,11 @@
     const initial = await catalog();
     check(initial.length === 5 && initial.every(p => p.preview && !p.fields.length && !p.setup_steps.length),
       "unexpected setup metadata");
-    for (const id of ["github", "linear", "slack", "calendar", "gmail"]) {
+    for (const id of ["github", "linear", "slack"]) {
+      const [example] = initial.find(p => p.id === id).accounts;
+      check(saved(example.id)?.innerText.includes(id === "linear" ? "Offline example" : "Example"), "example shown as a live connection");
+    }
+    for (const id of ["calendar", "gmail"]) {
       if (!row(id).open) row(id).querySelector("summary").click();
       // Re-render as a late tools refresh would, before the queued native toggle.
       $("#plugins-search-input").dispatchEvent(new Event("input", { bubbles: true }));
@@ -56,12 +61,6 @@
       if (!form(id)) $('[data-plugin-add-open="' + id + '"]').click();
       await wait(() => form(id), "missing example form");
       safe(row(id));
-      if (id === "github" || id === "linear") {
-        const card = row(id).querySelector("[data-plugin-account-card]");
-        const expected = id === "github" ? "Example" : "Offline example";
-        check(card?.innerText.includes(expected) && !card.innerText.includes("Configured"),
-          "example shown as a live connection");
-      }
       check(form(id).innerText.includes("Example name") && form(id).innerText.includes("Add example"),
         "ambiguous account action");
       if (id !== "gmail") {
@@ -80,22 +79,22 @@
     input.value = "Morning";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     form("gmail").requestSubmit();
-    await wait(() => row("gmail")?.querySelector("[data-plugin-account-card]"), "example not added");
-    const [saved] = (await catalog()).find(p => p.id === "gmail").accounts;
-    check(saved.label === "Morning" && !saved.enabled_harnesses.length && !saved.allowed_tools.length,
-      "unexpected account or permission");
-    await wait(() => account(saved.id).textContent.includes("Try the GitHub example"), "example tools guidance");
-    check(account(saved.id).textContent.includes("Example check passed") &&
-      !/Test connection|Connection check/.test(account(saved.id).textContent), "false connection status");
-    account(saved.id).querySelector("[data-plugin-edit-account]").click();
-    await wait(() => form(saved.id), "missing edit");
-    safe(form(saved.id));
-    $("#plugin-form-" + saved.id + "-h-eva").click();
-    form(saved.id).requestSubmit();
-    await wait(() => !form(saved.id), "edit failed");
-    const [changed] = (await catalog()).find(p => p.id === "gmail").accounts;
-    check(changed.enabled_harnesses.join() === "eva" && !changed.allowed_tools.length &&
-      !errors.length && writes.join() === "POST,PUT", "unexpected sharing or request");
+    await wait(() => location.hash.startsWith("#/plugins?app="), "example not added");
+    const [added] = (await catalog()).find(p => p.id === "gmail").accounts;
+    check(added.label === "Morning" && !added.allowed_tools.length, "unexpected account or permission");
+    await wait(() => page(added.id)?.textContent.includes("Eva has not seen its tools yet"), "the page of an example without tools");
+    check(!/Test connection|Connection check/.test(page(added.id).textContent), "false connection status");
+    const [github] = (await catalog()).find(p => p.id === "github").accounts;
+    location.hash = "#/plugins?app=" + github.id;
+    const rule = (part, word) => page(github.id)?.querySelector('[data-rule-of="' + part + '"] [data-rule="' + word + '"]');
+    await wait(() => rule("reads", "allow"), "the rows of an example");
+    rule("changes", "off").click();
+    await wait(() => rule("changes", "off").getAttribute("aria-pressed") === "true", "a choice in the preview");
+    rule("changes", "allow").click();
+    await wait(() => rule("changes", "allow").getAttribute("aria-pressed") === "true", "a second choice");
+    const [changed] = (await catalog()).find(p => p.id === "github").accounts;
+    check(changed.allowed_tools.join() === "list_issues,read_pr,create_issue,add_comment", "the list of plugins names other tools: " + changed.allowed_tools);
+    check(!errors.length && writes.join() === "accounts,check,access,access", "unexpected request: " + writes);
     check(document.documentElement.scrollWidth <= innerWidth + 1, "overflow");
     return "ok";
   } finally { window.fetch = original; }

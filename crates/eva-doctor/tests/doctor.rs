@@ -17,10 +17,10 @@ use eva_doctor::checks::{
 };
 #[cfg(unix)]
 use eva_doctor::env::run_command_discard_stdout;
-use eva_doctor::env::{ensure_dir_writable, CommandOutcome};
+use eva_doctor::env::{can_write_in, CommandOutcome};
 use eva_doctor::{
     counts, first_line, local_text_with_timeout, quote_path, render, run, strip_verbatim_path,
-    strip_verbatim_prefix, to_json, AgentEntry, Counts, HostEnv, Os, ProcessIdentity, RealEnv, Row,
+    strip_verbatim_prefix, to_json, AgentEntry, Counts, FolderTotal, HostEnv, Os, ProcessIdentity, RealEnv, Row,
     Status, VaultInfo,
 };
 
@@ -36,6 +36,7 @@ fn make_agent(name: &str, path: &str, on_path: bool, version: &str, hint: &str) 
         on_path,
         version: version.to_string(),
         hint: hint.to_string(),
+        error: String::new(),
     }
 }
 
@@ -86,7 +87,9 @@ struct FakeEnv {
     processes: HashMap<u32, ProcessIdentity>,
     env_vars: HashMap<String, String>,
     free_bytes: Option<u64>,
+    copies: FolderTotal,
     writable_override: Option<bool>,
+    kept_out: bool,
     dir_mode_override: Option<Option<u32>>,
     file_mode_override: Option<Option<u32>>,
     vault: VaultInfo,
@@ -129,7 +132,9 @@ impl FakeEnv {
             processes: HashMap::new(),
             env_vars: HashMap::new(),
             free_bytes: Some(100 * 1024 * 1024 * 1024),
+            copies: FolderTotal { complete: true, ..Default::default() },
             writable_override: None,
+            kept_out: false,
             dir_mode_override: None,
             file_mode_override: None,
             vault: VaultInfo {
@@ -254,7 +259,11 @@ impl HostEnv for FakeEnv {
         if let Some(v) = self.writable_override {
             return v;
         }
-        ensure_dir_writable(dir)
+        can_write_in(dir)
+    }
+
+    fn is_kept_out(&self, _dir: &Path) -> bool {
+        self.kept_out
     }
 
     fn dir_mode(&self, dir: &Path) -> Option<u32> {
@@ -294,6 +303,11 @@ impl HostEnv for FakeEnv {
 
     fn free_bytes(&self, _dir: &Path) -> Option<u64> {
         self.free_bytes
+    }
+
+    fn folder_total(&self, dir: &Path) -> FolderTotal {
+        assert!(dir.ends_with("data/worktrees"));
+        self.copies
     }
 
     fn probe_vault(&self) -> VaultInfo {
@@ -377,6 +391,7 @@ fn test_rows_follow_the_contract() {
 
     let mut expected: HashSet<String> = [
         "data-dir",
+        "work-copies",
         "vault",
         "settings-file",
         "gpu",
@@ -388,6 +403,7 @@ fn test_rows_follow_the_contract() {
         "ssh",
         "ssh_kex",
         "proxy",
+        "voice",
     ]
     .iter()
     .map(|s| (*s).to_string())
@@ -401,7 +417,8 @@ fn test_rows_follow_the_contract() {
             env.os = os;
             let rows = run(&env, None, active).expect("run all");
             assert_contract(&rows);
-            let actual: HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
+            let mut actual: HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
+            assert_eq!(actual.remove("hidden-browser"), os == Os::Darwin);
             assert_eq!(actual, expected);
         }
     }
@@ -432,7 +449,8 @@ fn test_rows_follow_the_contract() {
             env.os = os;
             let rows = run(&env, None, active).expect("run all populated");
             assert_contract(&rows);
-            let actual: HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
+            let mut actual: HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
+            assert_eq!(actual.remove("hidden-browser"), os == Os::Darwin);
             assert_eq!(actual, expected);
         }
     }
@@ -522,15 +540,27 @@ fn test_data_dir_states() {
     env.os = Os::Windows;
     env.data_dir = fresh.clone();
     assert_eq!(check_data_dir(&env).status, Status::Ok);
-    assert_eq!(fs::read_dir(&fresh).unwrap().count(), 0);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o700);
-    }
+    assert!(!tmp.path().join("fresh").exists(), "a check makes no data folder: an empty one looks like an Eva that was used");
 
     env.writable_override = Some(false);
     assert_eq!(check_data_dir(&env).status, Status::Fail);
+    // Another agent started her in its sandbox: nobody should go and change a folder that is fine.
+    env.kept_out = true;
+    assert_row(&check_data_dir(&env), Status::Warn, "closed room (sandbox)", "outside of the sandbox");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_its_rights_close_is_not_taken_for_a_sandbox() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("eva-doc-rights");
+    let data = tmp.path().join("eva");
+    fs::create_dir(&data).unwrap();
+    let env = eva_doctor::RealEnv::new().at(data.clone());
+    assert!(!env.is_kept_out(&data), "she can write there");
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(!env.is_kept_out(&data), "its rights are the reason");
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]
@@ -806,7 +836,7 @@ fn test_cli_rows_and_summary() {
     let rows = check_clis(&env);
     let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, vec!["agents", "git"]);
-    assert_row(&rows[0], Status::Fail, "No agent CLI", "Eva Native works without an extra agent");
+    assert_row(&rows[0], Status::Skip, "Eva Native works without one", "To add one");
     assert!(rows[0].fix.contains("First steps → Set up OMP or Pi") && !rows[0].fix.contains("eva setup"));
     assert_row(&rows[1], Status::Warn, "Git was not found.", "Install Git");
 
@@ -816,7 +846,7 @@ fn test_cli_rows_and_summary() {
         let row = rows.iter().find(|r| r.id == id).unwrap();
         assert_row(row, Status::Skip, "Not installed.", "First steps → Set up OMP or Pi");
     }
-    assert_eq!(rows[rows.len() - 2].status, Status::Fail);
+    assert_eq!(rows[rows.len() - 2].status, Status::Skip);
 }
 
 #[test]
@@ -864,8 +894,8 @@ fn test_port_states() {
     assert!(rows[0].fix.contains("eva serve --port N"));
     assert_row(
         &rows[1],
-        Status::Warn,
-        "used by another program",
+        Status::Skip,
+        "used by another program. Only Firecrawl needs it.",
         "Stop that program",
     );
 
@@ -969,8 +999,8 @@ fn test_docker_states() {
     });
     assert_row(
         &check_docker(&env),
-        Status::Warn,
-        "not usable",
+        Status::Skip,
+        "Only Firecrawl and the sandbox need it",
         "Docker Compose v2 is missing",
     );
 
@@ -981,17 +1011,17 @@ fn test_docker_states() {
     );
     assert_row(
         &check_docker(&env),
-        Status::Warn,
-        "not usable",
+        Status::Skip,
+        "Only Firecrawl and the sandbox need it",
         "usermod -aG docker",
     );
 
     env.set_answer("docker", Some(1), "Cannot connect to the Docker daemon");
     assert_row(
         &check_docker(&env),
-        Status::Warn,
-        "not usable",
-        "Docker is installed but not running",
+        Status::Skip,
+        "Only Firecrawl and the sandbox need it",
+        "Start Docker, then check again",
     );
 }
 
@@ -1164,6 +1194,36 @@ fn test_crashing_check_becomes_warn() {
 }
 
 #[test]
+fn work_copies_are_counted_and_large_ones_get_a_next_step() {
+    let tmp = TempDir::new("eva-doc-copies");
+    let mut env = FakeEnv::new(tmp.path());
+    let row = |env: &FakeEnv| run(env, Some(&["work-copies"]), false).unwrap().remove(0);
+    assert_eq!(row(&env).detail, "No Work session left a separate project copy.");
+
+    env.copies = FolderTotal { folders: 1, bytes: 40_000_000, complete: true };
+    assert_eq!(row(&env).status, Status::Ok);
+    assert!(row(&env).detail.starts_with("1 copy using 40 MB in "));
+
+    env.copies = FolderTotal { folders: 7, bytes: 12_300_000_000, complete: false };
+    assert_eq!(row(&env).status, Status::Warn);
+    assert!(row(&env).detail.starts_with("7 copies using more than 12.3 GB in "));
+    assert!(row(&env).fix.contains("choose Work copies"));
+
+    // The real computer: folders are added up, a loose file and a link are not followed.
+    let real = tmp.path().join("real");
+    fs::create_dir_all(real.join("one/deep")).unwrap();
+    fs::create_dir_all(real.join("two")).unwrap();
+    fs::write(real.join("one/deep/a"), [0u8; 3000]).unwrap();
+    fs::write(real.join("two/b"), [0u8; 500]).unwrap();
+    fs::write(real.join("loose"), [0u8; 9000]).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(real.join("one"), real.join("link")).unwrap();
+    let total = RealEnv::new().folder_total(&real);
+    assert_eq!(total, FolderTotal { folders: 2, bytes: 3500, complete: true });
+    assert_eq!(RealEnv::new().folder_total(&real.join("missing")).folders, 0);
+}
+
+#[test]
 fn test_unknown_id_and_json_output() {
     let tmp = TempDir::new("eva-doc-unknown");
     let env = FakeEnv::new(tmp.path());
@@ -1171,7 +1231,7 @@ fn test_unknown_id_and_json_output() {
     let err = run(&env, Some(&["proxy", "nope"]), false).unwrap_err();
     let msg = err.to_string();
     assert!(
-        msg.contains("Unknown check: nope. Choose from: data-dir, vault"),
+        msg.contains("Unknown check: nope. Choose from: data-dir, work-copies, hidden-browser, vault"),
         "unexpected error: {msg}"
     );
 
@@ -1731,23 +1791,195 @@ fn test_lane_key_checks_present_and_absent_without_leaking_value() {
     );
 }
 
+#[test]
+fn test_lane_key_file_and_credentials_file_settings_and_permissions() {
+    let tmp = TempDir::new("eva-doc-keyfile");
+    let mut env = FakeEnv::new(tmp.path());
+    let key_secret = "made-up-doctor-key-secret-778899";
+    let sa_email = "demo-sa@demo-proj.iam.gserviceaccount.com";
+
+    // settings-file recognizes api_key_file and credentials_file without requiring project_id.
+    let settings = tmp.path().join("data").join("eva.toml");
+    fs::write(
+        &settings,
+        "[[lanes]]\nid = \"g-key\"\nkind = \"vertex\"\nmodel = \"gemini-4-neon\"\napi_key_file = \"~/vertex.key\"\n\n\
+         [[lanes]]\nid = \"g-sa\"\nkind = \"vertex\"\nmodel = \"gemini-4-neon\"\ncredentials_file = \"~/sa.json\"\n",
+    )
+    .unwrap();
+    let settings_rows = run(&env, Some(&["settings-file"]), false).unwrap();
+    assert_eq!(settings_rows.len(), 1);
+    assert_eq!(settings_rows[0].status, Status::Ok, "{:?}", settings_rows[0]);
+
+    // Unix open-mode warning via HostEnv::file_mode (no secret leaked).
+    let key_path = env.home_dir.clone().unwrap().join("vertex.key");
+    env.files.insert(key_path.to_string_lossy().into_owned(), format!("{key_secret}\n"));
+    env.file_mode_override = Some(Some(0o644));
+    let key_spec = LaneKeySpec {
+        lane_id: "g-key".into(),
+        label: "Gemini".into(),
+        source: LaneKeySource::KeyFile("~/vertex.key".into()),
+    };
+    let key_path_str = key_path.to_string_lossy().into_owned();
+    assert!(!format!("{key_spec:?}").contains("vertex.key"));
+    let open_row = check_lane_key(&env, &key_spec);
+    assert_eq!(open_row.status, Status::Warn, "{open_row:?}");
+    assert!(
+        open_row.detail.contains("0644")
+            && !open_row.detail.contains(key_secret)
+            && !open_row.detail.contains("vertex.key")
+            && !open_row.detail.contains(&key_path_str)
+            && !open_row.fix.contains("vertex.key")
+    );
+
+    env.file_mode_override = Some(Some(0o600));
+    let ok_row = check_lane_key(&env, &key_spec);
+    assert_eq!(ok_row.status, Status::Ok, "{ok_row:?}");
+    assert!(!ok_row.detail.contains(key_secret) && !ok_row.detail.contains("vertex.key"));
+
+    // Windows ACL warning via HostEnv::run("icacls") handles (D)(R) and ignores (DENY)(R).
+    env.os = Os::Windows;
+    env.found.insert("gcloud".into(), "C:\\gcloud\\gcloud.cmd".into());
+    let sa_path = env.home_dir.clone().unwrap().join("sa.json");
+    let sa_path_str = sa_path.to_string_lossy().into_owned();
+    env.files.insert(
+        sa_path_str.clone(),
+        format!(r#"{{"type":"service_account","project_id":"demo-proj","client_email":"{sa_email}","token_uri":"https://oauth2.googleapis.com/token"}}"#),
+    );
+    let sa_spec = LaneKeySpec {
+        lane_id: "g-sa".into(),
+        label: "Gemini SA".into(),
+        source: LaneKeySource::CredentialsFile("~/sa.json".into()),
+    };
+    assert!(!format!("{sa_spec:?}").contains("sa.json"));
+    env.set_answer("icacls", Some(0), "C:\\keys\\sa.json Everyone:(D)(R)\n");
+    let win_warn = check_lane_key(&env, &sa_spec);
+    assert_eq!(win_warn.status, Status::Warn, "{win_warn:?}");
+    assert!(
+        win_warn.detail.contains("Windows rights")
+            && !win_warn.detail.contains(sa_email)
+            && !win_warn.detail.contains("demo-proj")
+            && !win_warn.detail.contains("sa.json")
+            && !win_warn.detail.contains(&sa_path_str)
+    );
+
+    env.set_answer("icacls", Some(0), "C:\\keys\\sa.json Everyone:(DENY)(R)\n DESKTOP\\myusers:(F)\n");
+    let win_ok = check_lane_key(&env, &sa_spec);
+    assert_eq!(win_ok.status, Status::Ok, "{win_ok:?}");
+    assert!(!win_ok.detail.contains(sa_email) && !win_ok.detail.contains("demo-proj") && !win_ok.detail.contains("sa.json"));
+
+    // Legacy official Google token endpoint is accepted; non-Google token_uri is rejected without leaking URL/metadata/path.
+    env.files.insert(
+        sa_path_str.clone(),
+        r#"{"type":"service_account","project_id":"demo-proj","token_uri":"https://accounts.google.com/o/oauth2/token"}"#.into(),
+    );
+    assert_eq!(check_lane_key(&env, &sa_spec).status, Status::Ok);
+    for bad_uri in [
+        r#""https://example.com/token""#,
+        r#""http://oauth2.googleapis.com/token""#,
+        r#""https://oauth2.googleapis.com.example.com/token""#,
+        r#""""#,
+        "null",
+    ] {
+        env.files.insert(
+            sa_path_str.clone(),
+            format!(r#"{{"type":"service_account","project_id":"demo-proj","client_email":"{sa_email}","token_uri":{bad_uri}}}"#),
+        );
+        let bad_row = check_lane_key(&env, &sa_spec);
+        assert_eq!(bad_row.status, Status::Warn, "{bad_row:?}");
+        assert!(bad_row.detail.contains("token endpoint"), "{bad_row:?}");
+        for forbidden in ["example.com", "oauth2.googleapis.com", "demo-proj", sa_email, "sa.json", sa_path_str.as_str()] {
+            assert!(!bad_row.detail.contains(forbidden) && !bad_row.fix.contains(forbidden), "leaked {forbidden}: {bad_row:?}");
+        }
+    }
+    env.files.insert(
+        sa_path_str.clone(),
+        format!(r#"{{"type":"service_account","project_id":"demo-proj","client_email":"{sa_email}","token_uri":"https://oauth2.googleapis.com/token"}}"#),
+    );
+
+    // Empty, oversized, missing-gcloud, and control-char paths warn cleanly without leaking.
+    env.files.insert(key_path_str.clone(), "   \n".into());
+    let empty_row = check_lane_key(&env, &key_spec);
+    assert_eq!(empty_row.status, Status::Warn);
+    assert!(!empty_row.detail.contains("vertex.key") && !empty_row.fix.contains("vertex.key"));
+    env.files.insert(key_path_str.clone(), "x".repeat(64 * 1024 + 1));
+    let big_row = check_lane_key(&env, &key_spec);
+    assert!(big_row.detail.contains("too large") && !big_row.detail.contains("vertex.key"));
+    let bad_path_spec = LaneKeySpec {
+        lane_id: "g-bad".into(),
+        label: "Gemini".into(),
+        source: LaneKeySource::KeyFile("a\nb.key".into()),
+    };
+    let bad_path_row = check_lane_key(&env, &bad_path_spec);
+    assert_eq!(bad_path_row.status, Status::Warn);
+    assert!(!bad_path_row.detail.contains("b.key") && !bad_path_row.fix.contains("b.key"));
+    env.found.clear();
+    let no_gcloud = check_lane_key(&env, &sa_spec);
+    assert_eq!(no_gcloud.status, Status::Warn);
+    assert!(no_gcloud.detail.contains("gcloud is not installed") && !no_gcloud.detail.contains("sa.json"));
+
+    // Expired personal sign-in offers valid GOOGLE_APPLICATION_CREDENTIALS without leaking path/secrets/project_id.
+    let mut offer_env = FakeEnv::new(tmp.path());
+    offer_env.found.insert("gcloud".into(), "/usr/bin/gcloud".into());
+    offer_env.discard_outcome = Some(CommandOutcome::Exited {
+        code: 1,
+        stderr: "ERROR: Reauthentication is needed. invalid_grant".into(),
+    });
+    let env_sa = offer_env.home_dir.clone().unwrap().join("env-sa.json");
+    let env_sa_str = env_sa.to_string_lossy().into_owned();
+    offer_env.env_vars.insert("GOOGLE_APPLICATION_CREDENTIALS".into(), env_sa_str.clone());
+    offer_env.files.insert(
+        env_sa_str.clone(),
+        format!(r#"{{"type":"service_account","project_id":"demo-secret-proj","client_email":"{sa_email}","token_uri":"https://oauth2.googleapis.com/token"}}"#),
+    );
+    let offered = check_google_signin(&offer_env);
+    assert_eq!(offered.status, Status::Warn);
+    assert!(offered.detail.contains("has run out") && offered.detail.contains("GOOGLE_APPLICATION_CREDENTIALS"));
+    assert!(offered.fix.contains("--credentials-file"));
+    for forbidden in [sa_email, "demo-secret-proj", env_sa_str.as_str(), "env-sa.json"] {
+        assert!(!offered.detail.contains(forbidden), "detail leaked {forbidden}: {}", offered.detail);
+        assert!(!offered.fix.contains(forbidden), "fix leaked {forbidden}: {}", offered.fix);
+    }
+
+    // Invalid/empty/non-SA/non-Google-endpoint GOOGLE_APPLICATION_CREDENTIALS does not trigger the SA offer.
+    for bad in [
+        "",
+        r#"{"type":"authorized_user","token_uri":"https://oauth2.googleapis.com/token"}"#,
+        r#"{"type":"service_account","token_uri":"https://example.com/token"}"#,
+        r#"{"type":"service_account","token_uri":"http://oauth2.googleapis.com/token"}"#,
+        "not-json",
+    ] {
+        offer_env.files.insert(env_sa_str.clone(), bad.into());
+        let row = check_google_signin(&offer_env);
+        assert!(row.fix.contains("gcloud auth application-default login"), "{row:?}");
+        assert!(!row.fix.contains("--credentials-file") && !row.detail.contains("example.com"), "{row:?}");
+    }
+
+    // RealEnv::read_file refuses non-files and oversized files (>1 MiB).
+    let real = RealEnv::new();
+    let big = tmp.path().join("huge.key");
+    fs::write(&big, vec![b'x'; 1024 * 1024 + 32]).unwrap();
+    assert!(real.read_file(&big).is_none());
+    assert!(real.read_file(tmp.path()).is_none());
+    #[cfg(unix)]
+    assert!(real.read_file(Path::new("/dev/null")).is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn test_run_command_discard_stdout_discards_stdout_and_enforces_timeout() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = TempDir::new("eva-doc-discard");
     let token_script = tmp.path().join("emit-token");
     let sentinel = "ya29.must-be-discarded-at-stdio-null";
     fs::write(
         &token_script,
-        format!("#!/bin/sh\necho \"{sentinel}\"\necho \"stderr note\" >&2\n"),
+        format!("echo \"{sentinel}\"\necho \"stderr note\" >&2\n"),
     )
     .unwrap();
-    fs::set_permissions(&token_script, fs::Permissions::from_mode(0o755)).unwrap();
 
+    // Run through /bin/sh rather than executing the newly written file directly so a parallel
+    // test's fork cannot hold the file open for writing and trigger ETXTBSY.
     let out = run_command_discard_stdout(
-        &[token_script.to_str().unwrap()],
+        &["/bin/sh", token_script.to_str().unwrap()],
         Duration::from_secs(2),
     );
     match out {
@@ -1760,12 +1992,11 @@ fn test_run_command_discard_stdout_discards_stdout_and_enforces_timeout() {
     }
 
     let hang_script = tmp.path().join("hang-cmd");
-    fs::write(&hang_script, "#!/bin/sh\nexec sleep 30\n").unwrap();
-    fs::set_permissions(&hang_script, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(&hang_script, "exec sleep 30\n").unwrap();
 
     let start = Instant::now();
     let timed = run_command_discard_stdout(
-        &[hang_script.to_str().unwrap()],
+        &["/bin/sh", hang_script.to_str().unwrap()],
         Duration::from_millis(150),
     );
     assert_eq!(timed, CommandOutcome::TimedOut);
@@ -1996,6 +2227,28 @@ fn test_settings_file_states() {
         cfg_key.clone(),
         r#"
 owner_name = "Alex"
+chat_engine = "omp"
+chat_mode = "freeform"
+
+[freehand]
+enabled = true
+bin = "freehand"
+model = "demo-9b"
+effort = "high"
+provider = "openai-chat"
+api_base = "http://127.0.0.1:10532/v1"
+local_lane = "local"
+enable_thinking = true
+context_window = 32768
+switch_on_limit = false
+
+[terminal]
+enabled = true
+max_sessions = 2
+idle_timeout_secs = 900
+shell = "sh"
+default_cwd = "~/demo-repo"
+allowed_cwd_roots = ["~/demo-repo"]
 
 [[lanes]]
 id = "local"
@@ -2022,6 +2275,15 @@ enabled = false
     let row_unknown = check_settings_file(&env);
     assert_row(&row_unknown, Status::Warn, "owner_nam (nearest: owner_name)", "Review eva.toml");
     assert!(row_unknown.detail.contains("completely_gone_key"));
+
+    env.files.insert(
+        cfg_key.clone(),
+        "chat_mod = 'chat'\n[freehand]\nenable_thinkng = true\n[terminal]\nmax_session = 2\n".to_string(),
+    );
+    let row_typos = check_settings_file(&env);
+    assert_row(&row_typos, Status::Warn, "chat_mod (nearest: chat_mode)", "Review eva.toml");
+    assert!(row_typos.detail.contains("freehand.enable_thinkng (nearest: enable_thinking)"));
+    assert!(row_typos.detail.contains("terminal.max_session (nearest: max_sessions)"));
 
     // 3a2. The keys a fresh `eva setup` writes are known; a misspelt key inside them is not.
     env.files.insert(
@@ -2053,13 +2315,17 @@ project_id = ""
     let row_off = check_settings_file(&env);
     assert_row(&row_off, Status::Warn, "cloud (no project id)", "Review eva.toml");
 
+    // 3c. A ChatGPT plan needs nothing but its kind.
+    env.files.insert(cfg_key.clone(), "[[lanes]]\nid = \"chatgpt\"\nkind = \"codex\"\n".to_string());
+    assert_row(&check_settings_file(&env), Status::Ok, "parsed with no unknown keys", "");
+
     // 4. Unparseable file -> Fail with path, line, column, reason in one sentence
     env.files.insert(
         cfg_key.clone(),
         "owner_name = \"Alex\"\n[server\nbind = \"127.0.0.1:4310\"\n".to_string(),
     );
     let row_fail = check_settings_file(&env);
-    assert_row(&row_fail, Status::Fail, &cfg_key, "Fix the syntax error");
+    assert_row(&row_fail, Status::Fail, &cfg_key, "Fix the mistake");
     assert!(row_fail.detail.contains("line 2"), "detail: {}", row_fail.detail);
     assert!(row_fail.detail.contains("column "), "detail: {}", row_fail.detail);
     assert!(!row_fail.detail.contains('\n'), "detail: {}", row_fail.detail);
@@ -2150,4 +2416,156 @@ fn test_strip_verbatim_prefix_and_path() {
         strip_verbatim_path(PathBuf::from("/home/user/.local/share/eva")),
         PathBuf::from("/home/user/.local/share/eva")
     );
+}
+
+/// Notes which process would be ended, and takes it from the list.
+struct Ends(std::rc::Rc<RefCell<String>>, RefCell<Vec<u32>>);
+
+impl eva_doctor::RepairFiles for Ends {
+    fn set_mode(&self, _: &Path, _: u32) -> Result<(), String> {
+        unreachable!()
+    }
+    fn keep_copy(&self, _: &Path, _: &str) -> Result<PathBuf, String> {
+        unreachable!()
+    }
+    fn move_aside(&self, _: &Path, _: &str) -> Result<PathBuf, String> {
+        unreachable!()
+    }
+    fn replace(&self, _: &Path, _: &str) -> Result<(), String> {
+        unreachable!()
+    }
+    fn end(&self, pid: u32) -> Result<(), String> {
+        self.1.borrow_mut().push(pid);
+        let left: Vec<_> = self.0.borrow().lines().filter(|l| !l.starts_with(&format!("{pid} "))).map(String::from).collect();
+        self.0.replace(left.join("\n"));
+        Ok(())
+    }
+}
+
+#[test]
+fn a_hidden_copy_of_the_persons_browser_is_named_and_ends_only_after_their_yes() {
+    let tmp = TempDir::new("eva-doctor-hidden-browser");
+    let mut env = FakeEnv::new(tmp.path());
+    let list = std::rc::Rc::new(RefCell::new(String::new()));
+    let shown = list.clone();
+    env.set_answer_fn("env", move |argv| {
+        assert!(argv.contains(&"-xwwo"), "only the person's own processes: {argv:?}");
+        (Some(0), shown.borrow().clone())
+    });
+    let row = |env: &FakeEnv| run(env, Some(&["hidden-browser"]), false).unwrap();
+    assert!(row(&env).is_empty(), "only macOS counts a program without a window as open");
+    env.os = Os::Darwin;
+    assert_eq!(row(&env)[0].status, Status::Ok);
+
+    let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+    let window = format!("30 1 Wed Dec 23 01:29:02 2026 {chrome}\n");
+    let tool = "20 1 Wed Dec 23 01:29:02 2026 /usr/bin/demo-tool serve\n";
+    let hidden = |pid: u32| format!("{pid} 20 Wed Dec 23 01:30:00 2026 {chrome} --headless=new --user-data-dir=/tmp/demo about:blank\n");
+    list.replace(format!("{window}{tool}{}", hidden(40)));
+    let found = row(&env).remove(0);
+    assert_eq!(found.status, Status::Warn);
+    assert!(found.detail.contains("Google Chrome runs without a window, started by demo-tool."), "{}", found.detail);
+    let plan = found.repair.clone().unwrap();
+    assert!(plan.contains("process 40") && plan.contains("demo-tool"), "{plan}");
+    let files = Ends(list.clone(), RefCell::default());
+    assert_eq!(eva_doctor::repair(&env, &files, &found, true).outcome, eva_doctor::Outcome::Planned);
+    // Another copy came in its place while the person read, so their yes does not count for it.
+    list.replace(format!("{window}{tool}{}", hidden(41)));
+    assert_eq!(eva_doctor::repair(&env, &files, &found, false).outcome, eva_doctor::Outcome::Skipped);
+    assert!(files.1.borrow().is_empty());
+    let done = eva_doctor::repair(&env, &files, &row(&env)[0], false);
+    assert_eq!((done.outcome, files.1.borrow().as_slice()), (eva_doctor::Outcome::Repaired, &[41][..]), "{done:?}");
+    assert_eq!(list.borrow().lines().count(), 2, "the window and the tool stay");
+
+    // The person's own profile is in use there: Eva says so and offers nothing.
+    list.replace(format!("{window}{tool}40 20 Wed Dec 23 01:30:00 2026 {chrome} --headless\n"));
+    let own = row(&env).remove(0);
+    assert_eq!((own.status, own.repair.as_ref()), (Status::Warn, None));
+    assert!(own.fix.contains("process 40"), "{}", own.fix);
+    assert_eq!(eva_doctor::repair(&env, &files, &own, false).outcome, eva_doctor::Outcome::Skipped);
+}
+
+#[test]
+fn test_voice_names_the_engine_and_never_warns() {
+    let tmp = TempDir::new("eva-doc-voice");
+    let mut env = FakeEnv::new(tmp.path());
+    let row = |env: &FakeEnv| run(env, Some(&["voice"]), false).unwrap().remove(0);
+    let nothing = row(&env);
+    assert_eq!(nothing.status, Status::Skip);
+    assert!(nothing.fix.contains("eva voice setup"), "{nothing:?}");
+
+    // The engine for English is enough for somebody who speaks nothing else.
+    let speech = env.data_dir.join("speech");
+    // Each part by itself, so that Windows writes the path as Eva does.
+    let file = |name: &str| name.split('/').fold(speech.clone(), |folder, part| folder.join(part)).to_string_lossy().into_owned();
+    env.existing_files.insert(file("cohere-transcribe-2.0-Q5_K_M.gguf"));
+    assert_eq!(row(&env).status, Status::Skip, "without its library");
+    env.existing_files.insert(file("transcribe-native-0.6.0-macos-arm64-metal/libtranscribe.dylib"));
+    assert!(row(&env).status == Status::Ok && row(&env).detail.starts_with("Eva writes down English on this computer"), "{:?}", row(&env));
+
+    // whisper-cli with a model is enough, and Eva's own server is better.
+    env.existing_files.insert(file("ggml-base.bin"));
+    env.found.insert("whisper-cli".into(), "/usr/bin/whisper-cli".into());
+    assert!(row(&env).status == Status::Ok && row(&env).detail.contains("when you stop") && row(&env).detail.contains("English goes to cohere"), "{:?}", row(&env));
+    env.existing_files.insert(file("engine/whisper-server"));
+    env.existing_files.insert(file("ggml-large-v3-turbo-q5_0.bin"));
+    assert!(row(&env).detail.contains("turbo") && row(&env).detail.contains("a few seconds"), "{:?}", row(&env));
+
+    // The server of the settings comes first when it answers.
+    env.files.insert(env.data_dir.join("eva.toml").to_string_lossy().into_owned(), "[recordings]\nspeech_url = \"http://127.0.0.1:4555/\"\n".into());
+    assert!(row(&env).detail.contains("turbo"));
+    env.ports.insert(4555);
+    env.local_pages.insert((4555, "/health".into()), r#"{"status":"ok"}"#.into());
+    assert!(row(&env).detail.contains("http://127.0.0.1:4555/ writes down"), "{:?}", row(&env));
+    env.files.insert(env.data_dir.join("eva.toml").to_string_lossy().into_owned(), "[recordings]\nspeech_url = \"http://192.0.2.10:4330\"\n".into());
+    assert!(row(&env).status == Status::Skip && row(&env).detail.contains("another computer"));
+}
+
+#[test]
+fn broken_agent_cli_version_check_is_not_ok() {
+    struct DefaultInventoryEnv<'a>(&'a FakeEnv);
+
+    impl HostEnv for DefaultInventoryEnv<'_> {
+        fn os(&self) -> Os { self.0.os() }
+        fn arch(&self) -> &str { self.0.arch() }
+        fn run(&self, argv: &[&str], timeout: Duration) -> (Option<i32>, String) { self.0.run(argv, timeout) }
+        fn which(&self, name: &str) -> Option<String> { self.0.which(name) }
+        fn read_file(&self, path: &Path) -> Option<String> { self.0.read_file(path) }
+        fn is_file(&self, path: &Path) -> bool { self.0.is_file(path) }
+        fn listening(&self, port: u16) -> bool { self.0.listening(port) }
+        fn local_text(&self, port: u16, path: &str) -> String { self.0.local_text(port, path) }
+        fn env_var(&self, name: &str) -> Option<String> { self.0.env_var(name) }
+        fn home_dir(&self) -> Option<PathBuf> { self.0.home_dir() }
+        fn data_dir(&self) -> PathBuf { self.0.data_dir() }
+        fn ensure_writable(&self, dir: &Path) -> bool { self.0.ensure_writable(dir) }
+        fn dir_mode(&self, dir: &Path) -> Option<u32> { self.0.dir_mode(dir) }
+        fn free_bytes(&self, dir: &Path) -> Option<u64> { self.0.free_bytes(dir) }
+    }
+
+    let tmp = TempDir::new("eva-doc-broken-cli");
+    let mut inner = FakeEnv::new(tmp.path());
+    inner.found.insert("hermes".into(), "/usr/local/bin/hermes".into());
+    inner.set_answer(
+        "hermes",
+        Some(1),
+        "hermes: no dependency environment is committed for this install; run `hermes pm repair`\n",
+    );
+    inner.found.insert("opencode".into(), "/usr/local/bin/opencode".into());
+    inner.set_answer("opencode", Some(0), "1.2.3\n");
+    inner.found.insert("git".into(), "/usr/bin/git".into());
+    inner.set_answer("git", Some(1), "git: missing runtime library\n");
+
+    let env = DefaultInventoryEnv(&inner);
+    let rows = check_clis(&env);
+    let by_id: HashMap<&str, &Row> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
+
+    assert_ne!(by_id["cli-hermes"].status, Status::Ok, "{:?}", by_id["cli-hermes"]);
+    assert_eq!(by_id["cli-hermes"].status, Status::Warn, "{:?}", by_id["cli-hermes"]);
+    assert!(
+        by_id["cli-hermes"].detail.contains("hermes pm repair"),
+        "{:?}",
+        by_id["cli-hermes"]
+    );
+    assert_row(by_id["cli-opencode"], Status::Ok, "1.2.3 at /usr/local/bin/opencode", "");
+    assert_ne!(by_id["git"].status, Status::Ok, "{:?}", by_id["git"]);
 }

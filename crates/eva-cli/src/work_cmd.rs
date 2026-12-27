@@ -3,9 +3,11 @@
 //! - `eva work [--json]`
 //! - `eva work connections [--json]`
 //! - `eva work start [PROJECT] [--harness ...] [--preset ...] [--connection ID|default] [--trust ...] [--advisor] [--worktree] [--attach] [--json] [PROMPT...]`
-//! - `eva session ls|show|model|send|queue|steer|stop|resume|answer|allow|deny|end|attach ...`
+//! - `eva work copies [remove|undo|cleanup] [--json]`
+//! - `eva work ls|show|model|send|queue|steer|stop|resume|answer|allow|deny|end|attach ...`
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -13,13 +15,20 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Subcommand, ValueEnum};
+use eva_acp::Program;
 use serde_json::{json, Value};
 
 use crate::daemon_client::{DaemonClient, DaemonError};
-use crate::{emit_error, out_line, print_json, Style};
+use crate::{emit_error, out_line, plural, print_json, Style};
 
+pub(crate) mod attach;
 mod connections;
+mod copies;
+mod goal;
+mod manage;
 pub(crate) mod profiles;
+mod wait;
+pub(crate) mod whole_step;
 
 static SUBMISSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -30,15 +39,53 @@ pub(crate) enum WorkAction {
 
     /// Start a new persistent work session in a project.
     Start(WorkStartArgs),
+
+    /// List the separate project folders of sessions, and remove the finished ones.
+    Copies {
+        #[command(subcommand)]
+        action: Option<copies::CopiesAction>,
+        /// Also ask GitHub, through your gh tool, whether a pull request is merged.
+        #[arg(long, global = true)]
+        pulls: bool,
+    },
+
+    #[command(flatten)]
+    Session(SessionAction),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+const AGY_NOT_IN_WORK: &str =
+    "Antigravity works in Chat and as a run (wb run --profile agy-cli), not here.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HarnessArg {
     Omp,
     Freehand,
     Claude,
     Codex,
     Eva,
+    /// GitHub Copilot, OpenCode and the others that speak the Agent Client Protocol.
+    Agent(Program),
+}
+
+impl ValueEnum for HarnessArg {
+    fn value_variants<'a>() -> &'a [Self] {
+        const ALL: [HarnessArg; 5 + Program::ALL.len()] = {
+            let mut all = [HarnessArg::Omp; 5 + Program::ALL.len()];
+            all[1] = HarnessArg::Freehand;
+            all[2] = HarnessArg::Claude;
+            all[3] = HarnessArg::Codex;
+            all[4] = HarnessArg::Eva;
+            let mut at = 0;
+            while at < Program::ALL.len() {
+                all[5 + at] = HarnessArg::Agent(Program::ALL[at]);
+                at += 1;
+            }
+            all
+        };
+        &ALL
+    }
+
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> { Some(self.as_str().into()) }
 }
 
 impl HarnessArg {
@@ -49,7 +96,40 @@ impl HarnessArg {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Eva => "eva",
+            Self::Agent(program) => program.id(),
         }
+    }
+}
+
+/// Custom clap parser so `agy` and `antigravity` point to where Antigravity works.
+#[derive(Clone, Debug)]
+struct HarnessArgParser;
+
+impl clap::builder::TypedValueParser for HarnessArgParser {
+    type Value = HarnessArg;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        if let Some(raw) = value.to_str() {
+            if matches!(raw.trim().to_ascii_lowercase().as_str(), "agy" | "antigravity") {
+                return Err(cmd.clone().error(clap::error::ErrorKind::InvalidValue, AGY_NOT_IN_WORK));
+            }
+        }
+        clap::builder::EnumValueParser::<HarnessArg>::new().parse_ref(cmd, arg, value)
+    }
+
+    fn possible_values(
+        &self,
+    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
+        Some(Box::new(
+            HarnessArg::value_variants()
+                .iter()
+                .filter_map(ValueEnum::to_possible_value),
+        ))
     }
 }
 
@@ -57,6 +137,7 @@ impl HarnessArg {
 pub(crate) enum TrustArg {
     Strict,
     Ask,
+    Edits,
     #[value(name = "smart", aliases = ["experienced_engineer", "auto"])]
     ExperiencedEngineer,
     #[value(name = "turbo", alias = "bypass")]
@@ -68,6 +149,7 @@ impl TrustArg {
         match self {
             Self::Strict => "strict",
             Self::Ask => "ask",
+            Self::Edits => "edits",
             Self::ExperiencedEngineer => "experienced_engineer",
             Self::Turbo => "turbo",
         }
@@ -80,43 +162,60 @@ pub(crate) struct WorkStartArgs {
     pub(crate) project: Option<String>,
 
     /// Coding tool to launch (omp, freehand, claude, codex, eva).
-    #[arg(long, value_enum)]
+    /// Antigravity works in Chat and as a run (wb run --profile agy-cli), not here.
+    #[arg(long, value_parser = HarnessArgParser)]
     pub(crate) harness: Option<HarnessArg>,
 
     /// Saved preset or OMP provider/model (including OpenRouter vendor/model paths).
     #[arg(long, value_name = "NAME")]
     pub(crate) preset: Option<String>,
 
-    /// OMP primary for this session. Keep the preset's other model roles.
+    /// OMP primary for this session. Keep the preset's other model roles. With --harness eva and
+    /// --connection chatgpt, a model of the ChatGPT plan. With an agent such as opencode or
+    /// copilot, a model that this agent names.
     #[arg(long, value_name = "PROVIDER/MODEL")]
     pub(crate) model: Option<String>,
 
-    /// Thinking level for the selected OMP primary.
-    #[arg(long, requires = "model", value_name = "LEVEL")]
+    /// Thinking level for the selected OMP primary, or for the model that Eva Native uses with
+    /// --preset lane:ID or --connection chatgpt.
+    #[arg(long, value_name = "LEVEL")]
     pub(crate) effort: Option<String>,
 
     /// Exact ID from `eva work connections`, or "default" for Agent default.
     /// Pair a vp_ ID with its matching --harness and --preset default.
+    /// With --harness eva: "chatgpt" for the sign-in Codex uses, or the vp_ ID of a Codex account.
     /// Named accounts require Advisor off and a project without an OS sandbox.
     /// Omit --connection to keep the project's saved account for the same agent.
     #[arg(long, value_name = "ID|default")]
     pub(crate) connection: Option<String>,
 
     /// Use saved OMP tools with a shared account or --connection default and a verified --preset or --model.
-    /// Pins the model for this session and leaves only read, write, edit and the selected tools.
-    #[arg(long, requires_all = ["project", "connection"], conflicts_with_all = ["advisor", "worktree"])]
+    /// Pins the model for this session. OMP's own sign-in keeps everything OMP can do.
+    /// A shared account leaves only read, write, edit and the selected tools.
+    #[arg(long, requires_all = ["project", "connection"])]
     pub(crate) saved_tools: bool,
 
+    /// With --saved-tools and --connection default, leave only read, write, edit and the saved tools.
+    #[arg(long, requires = "saved_tools", conflicts_with_all = ["advisor", "worktree"])]
+    pub(crate) only_saved_tools: bool,
+
     /// Use Eva Native files, commands and history in a saved local project.
-    /// Choose --preset lane:ID or --preset agent-default. A model may receive project contents.
-    #[arg(long, requires_all = ["project", "preset"], conflicts_with_all = ["advisor","model","saved_tools"])]
+    /// On by default with a project and --harness eva; use --messages-only to turn it off.
+    /// Uses Eva's own models, or the one named with --preset lane:ID or --connection chatgpt. A model
+    /// may receive project contents.
+    #[arg(long, requires = "project", conflicts_with_all = ["advisor", "saved_tools"])]
     pub(crate) project_tools: bool,
 
-    /// Try these settings without changing Quick start for the project.
+    /// Start an Eva Native session with messages only, without reading or changing project files.
+    #[arg(long, conflicts_with_all = ["project_tools", "saved_tools"])]
+    pub(crate) messages_only: bool,
+
+    /// Try these settings without changing the settings saved for the project.
     #[arg(long, requires = "project")]
     pub(crate) once: bool,
 
     /// Strict asks before changes and commands. Ask allows familiar checks.
+    /// Edits allows changing files in the project (and gives Codex or Claude Code write access in the project).
     /// Smart (also experienced_engineer or auto) handles routine project edits and checks.
     /// Turbo (alias bypass) bypasses all Eva permission prompts when the computer is in Turbo.
     /// Defaults to the project's saved mode, else smart at Balanced and Turbo,
@@ -141,6 +240,10 @@ pub(crate) struct WorkStartArgs {
     #[arg(long)]
     pub(crate) attach: bool,
 
+    /// Wait for the answer to the initial prompt and print it.
+    #[arg(long, conflicts_with = "attach")]
+    pub(crate) wait: bool,
+
     /// Optional initial prompt to send once started.
     pub(crate) prompt: Vec<String>,
 }
@@ -149,7 +252,11 @@ pub(crate) struct WorkStartArgs {
 pub(crate) enum SessionAction {
     /// List active and recent work sessions.
     #[command(alias = "list")]
-    Ls,
+    Ls {
+        /// List only the archived sessions.
+        #[arg(long)]
+        archived: bool,
+    },
 
     /// Show details, pending requests, and recent activity for one work session.
     Show {
@@ -174,6 +281,9 @@ pub(crate) enum SessionAction {
     Send {
         /// Work session id.
         id: String,
+        /// Wait for the answer to this message and print it.
+        #[arg(long)]
+        wait: bool,
         /// Message text.
         #[arg(required = true)]
         message: Vec<String>,
@@ -207,6 +317,9 @@ pub(crate) enum SessionAction {
     Resume {
         /// Work session id.
         id: String,
+        /// Continue an OMP session with another model, for example when its own is gone.
+        #[arg(long)]
+        model: Option<String>,
     },
 
     /// Answer a pending question: `answer <ID> [REQUEST_ID] <text>` or, for a form,
@@ -244,6 +357,45 @@ pub(crate) enum SessionAction {
         id: String,
     },
 
+    /// Give a work session another name.
+    Rename {
+        /// Work session id.
+        id: String,
+        /// The new name.
+        #[arg(required = true)]
+        title: Vec<String>,
+    },
+
+    /// Take a closed work session off the list. Nothing is deleted.
+    Archive {
+        /// Work session id.
+        id: String,
+        /// Put it back in the list.
+        #[arg(long)]
+        undo: bool,
+    },
+
+    /// Delete a closed work session and its saved history. Files in the project stay.
+    Delete {
+        /// Work session id.
+        id: String,
+        /// Confirm that it can be deleted.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
+    /// List the messages that wait, for example after `stop`. Send or remove one by its number.
+    Waiting {
+        /// Work session id.
+        id: String,
+        /// Send this message now.
+        #[arg(long, value_name = "NUMBER", conflicts_with = "remove")]
+        send: Option<usize>,
+        /// Remove this message without sending it.
+        #[arg(long, value_name = "NUMBER")]
+        remove: Option<usize>,
+    },
+
     /// Attach to a live work session stream (detaches cleanly without ending the session).
     Attach {
         /// Work session id.
@@ -260,6 +412,12 @@ pub(crate) trait WorkApi: Send + Sync {
     fn get_json(&self, path: &str) -> Result<Value, DaemonError>;
     fn post_json(&self, path: &str, body: &Value) -> Result<Value, DaemonError>;
     fn open_sse(&self, path: &str) -> Result<Box<dyn io::Read + Send>, DaemonError>;
+    /// Post a file as it is. The answer comes with its status.
+    fn upload_here(&self, _: &str, _: &std::path::Path) -> Result<(u16, Value), DaemonError> {
+        Err(DaemonError::Config("Files cannot go along here.".into()))
+    }
+    /// For what only a person at this computer may do. The answer comes with its status.
+    fn send_here(&self, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&Value>) -> Result<(u16, Value), DaemonError>;
 }
 
 struct RealWorkApi {
@@ -282,9 +440,17 @@ impl WorkApi for RealWorkApi {
     fn open_sse(&self, path: &str) -> Result<Box<dyn io::Read + Send>, DaemonError> {
         self.client.open_sse(path)
     }
+
+    fn upload_here(&self, path: &str, file: &std::path::Path) -> Result<(u16, Value), DaemonError> {
+        self.client.upload_here(path, file)
+    }
+
+    fn send_here(&self, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&Value>) -> Result<(u16, Value), DaemonError> {
+        self.client.request_here(method, path, headers, body)
+    }
 }
 
-fn connect_work_api() -> Result<Arc<dyn WorkApi>, DaemonError> {
+pub(crate) fn connect_work_api() -> Result<Arc<dyn WorkApi>, DaemonError> {
     let client = DaemonClient::connect_local()?;
     Ok(Arc::new(RealWorkApi { client }))
 }
@@ -310,7 +476,7 @@ pub(crate) fn run_session(
         Ok(api) => api,
         Err(err) => return emit_error(&err.user_message(), json, 1),
     };
-    run_session_with(api, action.unwrap_or(SessionAction::Ls), json, style)
+    run_here(api, action.unwrap_or(SessionAction::Ls { archived: false }), json, style)
 }
 
 pub(crate) fn run_work_with(
@@ -323,7 +489,21 @@ pub(crate) fn run_work_with(
         None => cmd_work_hub(api.as_ref(), json, style),
         Some(WorkAction::Connections) => connections::list(api.as_ref(), json),
         Some(WorkAction::Start(args)) => cmd_work_start(api, args, json, style),
+        Some(WorkAction::Copies { action, pulls }) => copies::run(api.as_ref(), action, pulls, json),
+        Some(WorkAction::Session(action)) => run_here(api, action, json, style),
     }
+}
+
+/// A person at a terminal reads all of a step before the yes. A script has no one to ask.
+fn run_here(api: Arc<dyn WorkApi>, action: SessionAction, json: bool, style: &Style) -> io::Result<ExitCode> {
+    if let (SessionAction::Allow { id, request_id, session }, false) = (&action, json) {
+        if io::stdin().is_terminal() && io::stdout().is_terminal() {
+            let decision = if *session { "allow_session" } else { "allow" };
+            let (mut answers, mut out) = (io::stdin().lock(), io::stdout());
+            return whole_step::allow(api.as_ref(), id.as_deref(), request_id.as_deref(), decision, &mut answers, &mut out);
+        }
+    }
+    run_session_with(api, action, json, style)
 }
 
 pub(crate) fn run_session_with(
@@ -333,7 +513,13 @@ pub(crate) fn run_session_with(
     style: &Style,
 ) -> io::Result<ExitCode> {
     match action {
-        SessionAction::Ls => cmd_session_ls(api.as_ref(), json, style),
+        SessionAction::Ls { archived } => cmd_session_ls(api.as_ref(), archived, json, style),
+        SessionAction::Rename { id, title } => manage::rename(api.as_ref(), &id, &title.join(" "), json),
+        SessionAction::Archive { id, undo } => manage::archive(api.as_ref(), &id, !undo, json),
+        SessionAction::Delete { id, yes } => manage::delete(api.as_ref(), &id, yes, json),
+        SessionAction::Waiting { id, send, remove } => {
+            manage::waiting(api.as_ref(), &id, send, remove, json)
+        }
         SessionAction::Show { id } => cmd_session_show(api.as_ref(), &id, json, style),
         SessionAction::Model { id, selector, find, effort } => {
             let result = if let Some(level) = effort {
@@ -350,7 +536,10 @@ pub(crate) fn run_session_with(
                 Err(reason) => emit_error(&reason, json, 1),
             }
         }
-        SessionAction::Send { id, message } => {
+        SessionAction::Send { id, wait: true, message } => {
+            cmd_session_send_wait(api, &id, &message.join(" "), json)
+        }
+        SessionAction::Send { id, wait: false, message } => {
             cmd_session_input(api.as_ref(), &id, "send", &message.join(" "), json)
         }
         SessionAction::Queue { id, message } => {
@@ -360,7 +549,9 @@ pub(crate) fn run_session_with(
             cmd_session_input(api.as_ref(), &id, "steer", &message.join(" "), json)
         }
         SessionAction::Stop { id } => cmd_session_stop(api.as_ref(), &id, json),
-        SessionAction::Resume { id } => cmd_session_resume(api.as_ref(), &id, json, style),
+        SessionAction::Resume { id, model } => {
+            cmd_session_resume(api.as_ref(), &id, model.as_deref(), json, style)
+        }
         SessionAction::Answer { id, args } => cmd_session_answer(api.as_ref(), &id, &args, json),
         SessionAction::Allow {
             id,
@@ -374,6 +565,7 @@ pub(crate) fn run_session_with(
             cmd_session_decide(api.as_ref(), id.as_deref(), request_id.as_deref(), "deny", json)
         }
         SessionAction::End { id } => cmd_session_end(api.as_ref(), &id, json),
+        SessionAction::Attach { id, after: None } if !json && crate::chat::at_terminal() => attach_here(api, &id),
         SessionAction::Attach { id, after } => {
             let stdin = Box::new(BufReader::new(io::stdin()));
             let out: Arc<Mutex<dyn Write + Send>> = Arc::new(Mutex::new(io::stdout()));
@@ -382,7 +574,7 @@ pub(crate) fn run_session_with(
     }
 }
 
-fn encode_segment(raw: &str) -> String {
+pub(crate) fn encode_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -394,7 +586,7 @@ fn encode_segment(raw: &str) -> String {
     out
 }
 
-fn next_submission_id() -> String {
+pub(crate) fn next_submission_id() -> String {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -409,6 +601,22 @@ fn str_of<'a>(v: &'a Value, keys: &[&str]) -> &'a str {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("")
+}
+
+/// The same value with every text in it as `how` writes it.
+fn each_text(value: &Value, how: fn(&str) -> String) -> Value {
+    match value {
+        Value::String(text) => how(text).into(),
+        Value::Array(all) => all.iter().map(|one| each_text(one, how)).collect(),
+        Value::Object(all) => all.iter().map(|(name, one)| (name.clone(), each_text(one, how))).collect(),
+        other => other.clone(),
+    }
+}
+
+/// Text of an agent for the terminal. Tabs stay.
+fn quiet(text: &str) -> String {
+    let mut cleaner = eva_tui::Cleaner::with_tabs();
+    cleaner.push(text) + &cleaner.finish()
 }
 
 fn bool_of(v: &Value, keys: &[&str]) -> Option<bool> {
@@ -484,13 +692,25 @@ fn render_work_hub(body: &Value, base_url: &str, style: &Style) -> Vec<String> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    if needs_you.is_empty() {
+    let repair_sessions: Vec<&Value> = body
+        .get("sessions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|s| {
+            str_of(s, &["status", "state"]) == "needs_you"
+                && !str_of(s, &["needs_you_text"]).is_empty()
+                && u64_of(s, &["pending_approvals_count"]).unwrap_or(0) == 0
+                && u64_of(s, &["pending_questions_count"]).unwrap_or(0) == 0
+        })
+        .collect();
+    let total_needs = needs_you.len() + repair_sessions.len();
+    if total_needs == 0 {
         lines.push("Needs you: nothing waiting.".to_string());
     } else {
         lines.push(format!(
-            "{} ({}):",
-            style.yellow("Needs you"),
-            needs_you.len()
+            "{} ({total_needs}):",
+            style.yellow("Needs you")
         ));
         for item in &needs_you {
             let kind = str_of(item, &["kind", "type"]);
@@ -517,13 +737,20 @@ fn render_work_hub(body: &Value, base_url: &str, style: &Style) -> Vec<String> {
             ));
             if kind_label.contains("question") {
                 lines.push(format!(
-                    "    -> eva session answer {sid} {req_id} \"<answer>\""
+                    "    -> eva work answer {sid} {req_id} \"<answer>\""
                 ));
             } else {
                 lines.push(format!(
-                    "    -> eva session allow {sid} {req_id}  |  eva session deny {sid} {req_id}"
+                    "    -> eva work allow {sid} {req_id}  |  eva work deny {sid} {req_id}"
                 ));
             }
+        }
+        for s in &repair_sessions {
+            let sid = str_of(s, &["id", "session_id"]);
+            let proj = str_of(s, &["project_name", "project", "project_id"]);
+            let note = truncate_single_line(str_of(s, &["needs_you_text"]), 160);
+            let proj_part = if proj.is_empty() { String::new() } else { format!("  [{proj}]") };
+            lines.push(format!("  [needs_you] {sid}{proj_part}  {note}"));
         }
     }
 
@@ -588,18 +815,37 @@ fn render_work_hub(body: &Value, base_url: &str, style: &Style) -> Vec<String> {
 /// Events loaded by `show` and `attach`: the newest ones (contract §3).
 const SESSION_TAIL_EVENTS: usize = 300;
 
-/// Plain words for a session's status (contract §8): working, needs you, idle,
+/// Plain words for a session's status (contract §8): working, needs you, idle, done,
 /// interrupted (with the resume command), failed: <reason>, ended.
 fn status_words(s: &Value, max_reason: usize) -> String {
+    if bool_of(s, &["open_in_terminal"]) == Some(true) {
+        return "open in a terminal".to_string();
+    }
     let id = str_of(s, &["id", "session_id"]);
     match str_of(s, &["status", "state"]) {
         "running" | "streaming" | "active" | "working" => "working".to_string(),
-        "needs_you" | "waiting" | "needs_approval" | "needs_answer" => "needs you".to_string(),
+        "needs_you" | "waiting" | "needs_approval" | "needs_answer" => {
+            let note = str_of(s, &["needs_you_text"]);
+            if note.is_empty() {
+                "needs you".to_string()
+            } else {
+                format!("needs you: {}", truncate_single_line(note, max_reason))
+            }
+        }
+        "done" => {
+            if str_of(s, &["kept_by"]) == "terminal" && !id.is_empty() {
+                format!("done — run `eva resume {id}`")
+            } else {
+                "done".to_string()
+            }
+        }
         "interrupted" => {
-            if bool_of(s, &["resumable"]) == Some(false) || id.is_empty() {
+            if str_of(s, &["kept_by"]) == "terminal" && !id.is_empty() {
+                format!("interrupted — run `eva resume {id}`")
+            } else if bool_of(s, &["resumable"]) == Some(false) || id.is_empty() {
                 "interrupted".to_string()
             } else {
-                format!("interrupted — run `eva session resume {id}`")
+                format!("interrupted — run `eva work resume {id}`")
             }
         }
         "failed" | "error" => {
@@ -617,6 +863,9 @@ fn status_words(s: &Value, max_reason: usize) -> String {
 
 fn styled_status_words(s: &Value, max_reason: usize, style: &Style) -> String {
     let words = status_words(s, max_reason);
+    if bool_of(s, &["open_in_terminal"]) == Some(true) {
+        return words;
+    }
     match str_of(s, &["status", "state"]) {
         "running" | "streaming" | "active" | "working" | "starting" => style.green(&words),
         "needs_you" | "waiting" | "needs_approval" | "needs_answer" | "interrupted" => {
@@ -652,8 +901,10 @@ fn format_session_row(s: &Value, base_url: &str, style: &Style) -> String {
     if let Some(account) = connections::selected(s) {
         parts.push(format!("connection:{account}"));
     }
-    if !trust.is_empty() {
-        parts.push(format!("trust:{trust}"));
+    match str_of(s, &["access"]) {
+        "" if trust.is_empty() => {}
+        "" => parts.push(format!("trust:{trust}")),
+        access => parts.push(format!("access: {access}")),
     }
     if sandbox_on {
         parts.push("[sandbox: on]".to_string());
@@ -686,7 +937,7 @@ fn cmd_work_hub(api: &dyn WorkApi, json: bool, style: &Style) -> io::Result<Exit
     if json {
         return print_json(&body);
     }
-    for line in render_work_hub(&body, &api.base_url(), style) {
+    for line in render_work_hub(&each_text(&body, eva_tui::visible), &api.base_url(), style) {
         out_line(&line)?;
     }
     Ok(ExitCode::SUCCESS)
@@ -713,8 +964,12 @@ fn build_start_payload(args: &WorkStartArgs) -> Value {
     if let Some(id) = connections::requested(args) {
         payload["model_connection"] = json!(id);
     }
-    if let Some(model) = args.model.as_deref() {
+    if let (Some(model), Some(HarnessArg::Agent(_))) = (args.model.as_deref(), args.harness) {
+        payload["agent_model"] = json!(model.trim());
+    } else if let Some(model) = args.model.as_deref() {
         payload["omp_primary"] = json!({"selector":model, "effort":args.effort.as_deref().unwrap_or("")});
+    } else if let Some(level) = args.effort.as_deref() {
+        payload["agent_model"] = json!(format!("thinking:{}", level.trim().to_ascii_lowercase()));
     }
     if args.once {
         payload["session_only"] = json!(true);
@@ -724,6 +979,8 @@ fn build_start_payload(args: &WorkStartArgs) -> Value {
         payload["model_connection"] = json!("");
         payload["native_tools"] = json!(true);
         payload["advisor"] = json!(false);
+    } else if args.messages_only {
+        payload["native_tools"] = json!(false);
     }
     if let Some(t) = args.trust.or(args.yolo.then_some(TrustArg::Turbo)) {
         payload["trust_mode"] = json!(t.as_str());
@@ -739,6 +996,44 @@ fn build_start_payload(args: &WorkStartArgs) -> Value {
         payload["prompt"] = json!(prompt);
     }
     payload
+}
+
+/// Start Work with the agent this project was used with last. Without one, Eva works on the
+/// files itself. Returns the ID of the session.
+pub(crate) fn start_in_project(api: &dyn WorkApi, project: &str, task: &str) -> Result<String, String> {
+    let hub = api.get_json("/api/local/work-sessions").map_err(map_work_error)?;
+    let known = hub["projects"].as_array().into_iter().flatten().find(|p| str_of(p, &["id"]) == project);
+    let last = known.map_or(&Value::Null, |p| &p["last_profile"]);
+    let mut body = json!({ "project_id": project, "project": project, "prompt": task });
+    if matches!(str_of(last, &["harness"]), "" | "eva") {
+        let preset = Some(str_of(last, &["preset"])).filter(|p| p.starts_with("lane:"));
+        body["harness"] = json!("eva");
+        body["preset"] = json!(preset.unwrap_or("agent-default"));
+        body["model_connection"] = json!("");
+        body["advisor"] = json!(false);
+        body["native_tools"] = json!(true);
+        if last["native_tools"] != true && str_of(&hub["work_level"], &["level"]) != "safe" {
+            // At Safe, Eva asks before everything anyway.
+            body["trust_mode"] = json!("ask");
+        }
+    }
+    let made = api.post_json("/api/local/work-sessions", &body).map_err(map_work_error)?;
+    match str_of(extract_session_obj(&made), &["id", "session_id"]) {
+        "" => Err("Eva did not say which session it started. eva work lists them.".into()),
+        id => Ok(id.to_string()),
+    }
+}
+
+/// OMP starts without a model, but cannot work without one. Say that, and what works instead.
+fn start_problem(why: String, args: &WorkStartArgs) -> String {
+    if !why.contains("No default model selected") {
+        return why;
+    }
+    let project = args.project.as_deref().unwrap_or("PROJECT");
+    format!(
+        "OMP has no model to work with yet. Choose one in OMP itself, or let Eva do the work with its own models: \
+         eva work start {project} --project-tools"
+    )
 }
 
 fn extract_session_obj<'a>(res: &'a Value) -> &'a Value {
@@ -764,8 +1059,10 @@ fn attach_saved_tools(api: &dyn WorkApi, payload: &mut Value) -> Result<(), Stri
     if payload["omp_tool_model"].is_null() {
         payload["preset"] = json!("default");
     }
-    payload["advisor"] = json!(false);
-    payload["worktree"] = json!(false);
+    if payload["omp_tools"].is_null() {
+        payload["advisor"] = json!(false);
+        payload["worktree"] = json!(false);
+    }
     payload["omp_plugins"] = json!(saved);
     Ok(())
 }
@@ -776,13 +1073,26 @@ fn cmd_work_start(
     json: bool,
     style: &Style,
 ) -> io::Result<ExitCode> {
-    if args.model.is_some() {
+    if args.wait && args.prompt.join(" ").trim().is_empty() {
+        return emit_error("--wait needs a prompt to wait for.", json, 2);
+    }
+    connections::use_sign_in(&mut args);
+    if args.effort.is_some() && matches!(args.harness, Some(HarnessArg::Agent(_))) {
+        return emit_error("This agent sets its thinking itself. Leave out --effort.", json, 1);
+    }
+    if args.model.is_some() && !matches!(args.harness, Some(HarnessArg::Agent(_))) {
         if !matches!(args.harness, None | Some(HarnessArg::Omp))
             || connections::requested(&args).is_some_and(|id| !id.is_empty())
         {
-            return emit_error("--model requires OMP without a pinned account.", json, 1);
+            return emit_error("--model requires OMP without a pinned account, --harness eva with --connection chatgpt, or an agent with models of its own, such as --harness opencode.", json, 1);
         }
         args.harness = Some(HarnessArg::Omp);
+    } else if args.effort.is_some() {
+        let names_lane = args.preset.as_deref().is_some_and(|preset| preset.trim().starts_with("lane:"));
+        if !names_lane || !matches!(args.harness, None | Some(HarnessArg::Eva)) {
+            return emit_error("--effort needs --model for OMP, or --preset lane:ID for Eva Native.", json, 1);
+        }
+        args.harness = Some(HarnessArg::Eva);
     }
     if args.saved_tools {
         if !matches!(args.harness, None | Some(HarnessArg::Omp))
@@ -792,11 +1102,25 @@ fn cmd_work_start(
         }
         args.harness = Some(HarnessArg::Omp);
     }
+    if args.messages_only {
+        if !matches!(args.harness, None | Some(HarnessArg::Eva)) {
+            return emit_error("Use --messages-only with --harness eva.", json, 1);
+        }
+        args.harness = Some(HarnessArg::Eva);
+    } else if args.project.as_deref().is_some_and(|p| !p.trim().is_empty())
+        && args.harness == Some(HarnessArg::Eva)
+        && !args.advisor
+        && connections::requested(&args).is_none_or(str::is_empty)
+    {
+        args.project_tools = true;
+    }
     let preset_tools = args.saved_tools && connections::requested(&args) == Some("");
     let mut tool_model = None;
+    let mut full = false;
     if args.once || preset_tools || args.model.is_some() || args.project_tools {
         let report = api.get_json("/api/local/presets").unwrap_or(Value::Null);
         if args.project_tools {
+            args.preset.get_or_insert_with(|| "agent-default".into());
             if report["native_work_tools"] != true {
                 return emit_error("Update the Eva server to use Native project tools.", json, 1);
             }
@@ -830,7 +1154,11 @@ fn cmd_work_start(
                 return emit_error("Choose a ready --preset or an exact --model for these tools.", json, 1);
             };
             tool_model = Some(selector.to_owned());
+            full = !args.only_saved_tools && report["omp_full_tools"] == true;
         }
+    }
+    if args.saved_tools && !full && (args.advisor || args.worktree) {
+        return emit_error("With a shared account or an older Eva server, --saved-tools works only without --advisor and --worktree. Use --connection default with a ready --preset or --model.", json, 1);
     }
     if let Err(message) = connections::check_start(api.as_ref(), &args) {
         return emit_error(message, json, 1);
@@ -839,6 +1167,9 @@ fn cmd_work_start(
     if let Some(selector) = tool_model {
         payload["omp_tool_model"] = json!(selector);
     }
+    if full {
+        payload["omp_tools"] = json!("full");
+    }
     if args.saved_tools {
         if let Err(message) = attach_saved_tools(api.as_ref(), &mut payload) {
             return emit_error(&message, json, 1);
@@ -846,7 +1177,7 @@ fn cmd_work_start(
     }
     let res = match api.post_json("/api/local/work-sessions", &payload) {
         Ok(r) => r,
-        Err(err) => return emit_error(&map_work_error(err), json, 1),
+        Err(err) => return emit_error(&start_problem(map_work_error(err), &args), json, 1),
     };
 
     let sess = extract_session_obj(&res);
@@ -870,6 +1201,17 @@ fn cmd_work_start(
     } else {
         session_web_url(&api.base_url(), &id)
     };
+
+    if args.wait {
+        if id.is_empty() {
+            return emit_error(
+                "Eva's daemon started the session but did not return a session id to wait for.",
+                json,
+                1,
+            );
+        }
+        return wait::wait_for_turn(api, &id, wait::TurnTarget::Start, json, true);
+    }
 
     if json && !args.attach {
         let mut out_val = res.clone();
@@ -905,8 +1247,10 @@ fn cmd_work_start(
         } else if args.connection.is_some() {
             meta.push("connection: Agent default".to_string());
         }
-        if !trust.is_empty() {
-            meta.push(format!("trust: {trust}"));
+        match str_of(sess, &["access"]) {
+            "" if trust.is_empty() => {}
+            "" => meta.push(format!("trust: {trust}")),
+            access => meta.push(format!("access: {access}")),
         }
         if sandbox_on {
             meta.push("sandbox: on".to_string());
@@ -921,6 +1265,13 @@ fn cmd_work_start(
         if !web_url.is_empty() {
             out_line(&format!("Web: {web_url}"))?;
         }
+        if harness == "eva" && sess["native_tools"] != true {
+            out_line(if args.messages_only {
+                "Messages only: this session cannot read or change project files."
+            } else {
+                "Messages only: this session cannot read the project. Name a project with --harness eva to allow it."
+            })?;
+        }
     }
 
     if args.attach {
@@ -930,6 +1281,9 @@ fn cmd_work_start(
                 json,
                 1,
             );
+        }
+        if !json && crate::chat::at_terminal() {
+            return attach_here(api, &id);
         }
         let stdin = Box::new(BufReader::new(io::stdin()));
         let out: Arc<Mutex<dyn Write + Send>> = Arc::new(Mutex::new(io::stdout()));
@@ -943,8 +1297,9 @@ fn cmd_work_start(
 // `eva session` subcommands
 // ---------------------------------------------------------------------------
 
-fn cmd_session_ls(api: &dyn WorkApi, json: bool, style: &Style) -> io::Result<ExitCode> {
-    let body = match api.get_json("/api/local/work-sessions") {
+fn cmd_session_ls(api: &dyn WorkApi, archived: bool, json: bool, style: &Style) -> io::Result<ExitCode> {
+    let path = if archived { "/api/local/work-sessions?archived=true" } else { "/api/local/work-sessions" };
+    let body = match api.get_json(path) {
         Ok(b) => b,
         Err(err) => return emit_error(&map_work_error(err), json, 1),
     };
@@ -957,13 +1312,17 @@ fn cmd_session_ls(api: &dyn WorkApi, json: bool, style: &Style) -> io::Result<Ex
         .cloned()
         .unwrap_or_default();
     if sessions.is_empty() {
-        out_line("No work sessions yet. Start one with: eva work start <project>")?;
+        out_line(if archived {
+            "No archived work sessions."
+        } else {
+            "No work sessions yet. Start one with: eva work start <project>"
+        })?;
         return Ok(ExitCode::SUCCESS);
     }
     out_line("Work sessions:")?;
     let base = api.base_url();
     for s in &sessions {
-        out_line(&format_session_row(s, &base, style))?;
+        crate::by_window::out_row(&format_session_row(&each_text(s, eva_tui::visible), &base, style))?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -988,7 +1347,7 @@ fn render_session_show(body: &Value, base_url: &str, style: &Style) -> Vec<Strin
         lines.push(format!("Status:    {status_line}"));
     }
     if status == "failed" && bool_of(sess, &["resumable"]) == Some(true) {
-        lines.push(format!("Resume:    eva session resume {id}"));
+        lines.push(format!("Resume:    eva work resume {id}"));
     }
     if !project.is_empty() {
         lines.push(format!("Project:   {project}"));
@@ -1002,17 +1361,23 @@ fn render_session_show(body: &Value, base_url: &str, style: &Style) -> Vec<Strin
     if !preset.is_empty() {
         lines.push(format!("Preset:    {preset}"));
     }
-    if let Some(model) = sess["model_override"].as_str() {
-        lines.push(format!("Model:     {model}"));
-    }
-    if let Some(effort) = sess["model_effort"].as_str() {
-        lines.push(format!("Effort:    {effort}"));
+    // What the agent uses now, or else what was chosen for it.
+    match (str_of(sess, &["current_model", "model_override"]), str_of(sess, &["current_effort", "model_effort"])) {
+        ("", "") => {}
+        ("", effort) => lines.push(format!("Effort:    {effort}")),
+        (model, "") => lines.push(format!("Model:     {model}")),
+        (model, effort) => lines.extend([format!("Model:     {model}"), format!("Effort:    {effort}")]),
     }
     if let Some(account) = connections::selected(sess) {
         lines.push(format!("Connection: {account}"));
     }
-    if !trust.is_empty() {
-        lines.push(format!("Trust:     {trust}"));
+    match str_of(sess, &["access"]) {
+        "" if trust.is_empty() => {}
+        "" => lines.push(format!("Trust:     {trust}")),
+        access => lines.push(format!("Access:    {access}")),
+    }
+    if let Some(usage) = format_session_usage(sess) {
+        lines.push(format!("Usage:     {usage}"));
     }
     lines.push(format!(
         "Sandbox:   {}",
@@ -1118,6 +1483,7 @@ fn render_session_show(body: &Value, base_url: &str, style: &Style) -> Vec<Strin
             lines.push(format!("Recent events ({} of {}):", events.len().min(20), events.len()));
             let mut renderer = EventRenderer::new(false);
             let mut rendered = Vec::new();
+            renderer.look_ahead(events);
             for ev in events.iter().rev().take(20).rev() {
                 let _ = renderer.render_value(ev, None, &mut rendered, style);
             }
@@ -1129,6 +1495,32 @@ fn render_session_show(body: &Value, base_url: &str, style: &Style) -> Vec<Strin
     }
 
     lines
+}
+
+fn format_session_usage(sess: &Value) -> Option<String> {
+    let tokens_in = sess.get("tokens_in").and_then(Value::as_u64);
+    let tokens_out = sess.get("tokens_out").and_then(Value::as_u64);
+    let cost = sess
+        .get("cost_usd")
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite() && *c > 0.0);
+    let mut parts = Vec::new();
+    if tokens_in.is_some() || tokens_out.is_some() {
+        parts.push(format!(
+            "{} in, {} out",
+            tokens_in.unwrap_or(0),
+            tokens_out.unwrap_or(0)
+        ));
+    }
+    if let Some(dollars) = cost {
+        let formatted = if dollars < 0.01 {
+            format!("${dollars:.4}")
+        } else {
+            format!("${dollars:.2}")
+        };
+        parts.push(formatted);
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 fn cmd_session_show(
@@ -1148,7 +1540,7 @@ fn cmd_session_show(
     if json {
         return print_json(&body);
     }
-    for line in render_session_show(&body, &api.base_url(), style) {
+    for line in render_session_show(&each_text(&body, eva_tui::visible), &api.base_url(), style) {
         out_line(&line)?;
     }
     Ok(ExitCode::SUCCESS)
@@ -1213,6 +1605,30 @@ fn model_summary(data: &Value) -> String {
     lines.join("\n")
 }
 
+fn cmd_session_send_wait(
+    api: Arc<dyn WorkApi>,
+    id: &str,
+    message: &str,
+    json: bool,
+) -> io::Result<ExitCode> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return emit_error("Message cannot be empty.", json, 2);
+    }
+    let submission_id = next_submission_id();
+    let target = wait::send_target(api.as_ref(), id, submission_id.clone());
+    let path = format!("/api/local/work-sessions/{}/input", encode_segment(id));
+    let body = json!({
+        "mode": "send",
+        "message": trimmed,
+        "submission_id": submission_id,
+    });
+    if let Err(err) = api.post_json(&path, &body) {
+        return emit_error(&map_work_error(err), json, 1);
+    }
+    wait::wait_for_turn(api, id, target, json, true)
+}
+
 fn cmd_session_input(
     api: &dyn WorkApi,
     id: &str,
@@ -1255,15 +1671,25 @@ fn cmd_session_stop(api: &dyn WorkApi, id: &str, json: bool) -> io::Result<ExitC
                 return print_json(&res);
             }
             out_line(&format!("Interrupted running turn in session {id}."))?;
+            if let Some(held) = manage::held_after_stop(&res, id) {
+                out_line(&held)?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Err(err) => emit_error(&map_work_error(err), json, 1),
     }
 }
 
-fn cmd_session_resume(api: &dyn WorkApi, id: &str, json: bool, style: &Style) -> io::Result<ExitCode> {
+fn cmd_session_resume(
+    api: &dyn WorkApi,
+    id: &str,
+    model: Option<&str>,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
     let path = format!("/api/local/work-sessions/{}/resume", encode_segment(id));
-    match api.post_json(&path, &json!({})) {
+    let body = model.map_or(json!({}), |model| json!({ "omp_primary": { "selector": model } }));
+    match api.post_json(&path, &body) {
         Ok(res) => {
             if json {
                 return print_json(&res);
@@ -1285,9 +1711,13 @@ fn cmd_session_resume(api: &dyn WorkApi, id: &str, json: bool, style: &Style) ->
 /// A command-line problem with its exit code (1: nothing to act on, 2: be more specific).
 type Pick<T> = Result<T, (String, u8)>;
 
+fn session_path(id: &str) -> String {
+    format!("/api/local/work-sessions/{}", encode_segment(id))
+}
+
 fn session_detail_path(id: &str) -> String {
     // One event is enough: only the session and its pending requests are needed.
-    format!("/api/local/work-sessions/{}?tail=1", encode_segment(id))
+    format!("{}?tail=1", session_path(id))
 }
 
 fn approvals_of(detail: &Value) -> Vec<Value> {
@@ -1300,7 +1730,7 @@ fn approvals_of(detail: &Value) -> Vec<Value> {
 
 fn approval_summary(a: &Value) -> String {
     truncate_single_line(
-        str_of(a, &["summary", "command", "detail", "title", "tool_name"]),
+        &eva_tui::visible(str_of(a, &["summary", "command", "detail", "title", "tool_name"])),
         72,
     )
 }
@@ -1330,7 +1760,7 @@ fn resolve_approval(
                         );
                         for a in many {
                             msg.push_str(&format!(
-                                "\n  eva session {verb} {sid} {}   {}",
+                                "\n  eva work {verb} {sid} {}   {}",
                                 str_of(a, &["request_id", "id"]),
                                 approval_summary(a)
                             ));
@@ -1374,7 +1804,7 @@ fn resolve_approval(
                     let mut msg = format!("{} approvals are waiting. Name one:", many.len());
                     for a in many {
                         msg.push_str(&format!(
-                            "\n  eva session {verb} {} {}   {}",
+                            "\n  eva work {verb} {} {}   {}",
                             str_of(a, &["session_id", "session"]),
                             str_of(a, &["request_id", "id"]),
                             approval_summary(a)
@@ -1492,9 +1922,9 @@ fn shell_word(raw: &str) -> String {
     }
 }
 
-/// `eva session answer <ID> <REQ> name=value ...` with defaults filled in.
+/// `eva work answer <ID> <REQ> name=value ...` with defaults filled in.
 fn answer_example(session_id: &str, request_id: &str, fields: &[Value]) -> String {
-    let mut parts = vec![format!("eva session answer {session_id} {request_id}")];
+    let mut parts = vec![format!("eva work answer {session_id} {request_id}")];
     for f in fields {
         let name = str_of(f, &["name"]);
         let default = field_default(f);
@@ -1539,7 +1969,7 @@ fn question_help_lines(session_id: &str, request_id: &str, q: &Value) -> Vec<Str
         } else {
             "<your answer>"
         };
-        lines.push(format!("Answer: eva session answer {session_id} {request_id} {hint}"));
+        lines.push(format!("Answer: eva work answer {session_id} {request_id} {hint}"));
     }
     lines
 }
@@ -1630,7 +2060,7 @@ fn cmd_session_answer(
         );
         for q in &questions {
             msg.push_str(&format!(
-                "\n  eva session answer {id} {} …   {}",
+                "\n  eva work answer {id} {} …   {}",
                 str_of(q, &["request_id", "id"]),
                 truncate_single_line(&question_text(q), 72)
             ));
@@ -1643,7 +2073,7 @@ fn cmd_session_answer(
         if json {
             let _ = print_json(&question)?;
         } else {
-            for line in question_help_lines(id, &request_id, &question) {
+            for line in question_help_lines(id, &request_id, &each_text(&question, eva_tui::visible)) {
                 out_line(&line)?;
             }
         }
@@ -1715,7 +2145,7 @@ fn cmd_session_end(api: &dyn WorkApi, id: &str, json: bool) -> io::Result<ExitCo
 }
 
 // ---------------------------------------------------------------------------
-// `eva session attach` — live SSE renderer + stdin command loop
+// `eva work attach` — live SSE renderer + stdin command loop
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1844,27 +2274,20 @@ pub(crate) fn parse_attach_command(line: &str) -> AttachCommand {
                     req_id = Some(tok.to_string());
                 } else {
                     return AttachCommand::Invalid(
-                        "Usage: /allow <request_id> [--session]".to_string(),
+                        "Usage: /allow [request_id] [--session]".to_string(),
                     );
                 }
             }
-            match req_id {
-                Some(request_id) => AttachCommand::Allow {
-                    request_id,
-                    session,
-                },
-                None => AttachCommand::Invalid(
-                    "Usage: /allow <request_id> [--session]".to_string(),
-                ),
-            }
+            // Without an ID it is about the only request that waits.
+            AttachCommand::Allow { request_id: req_id.unwrap_or_default(), session }
         }
         "/deny" => {
             let mut tokens = rest.split_whitespace();
             match (tokens.next(), tokens.next()) {
-                (Some(req_id), None) => AttachCommand::Deny {
-                    request_id: req_id.to_string(),
+                (req_id, None) => AttachCommand::Deny {
+                    request_id: req_id.unwrap_or_default().to_string(),
                 },
-                _ => AttachCommand::Invalid("Usage: /deny <request_id>".to_string()),
+                _ => AttachCommand::Invalid("Usage: /deny [request_id]".to_string()),
             }
         }
         "/answer" => {
@@ -1886,10 +2309,19 @@ pub(crate) fn parse_attach_command(line: &str) -> AttachCommand {
     }
 }
 
+/// The tool that the question about a folder names.
+const FOLDER: &str = "trust_folder";
+
 pub(crate) struct EventRenderer {
     json_mode: bool,
     mid_line: bool,
     in_thinking: bool,
+    /// A turn is running.
+    busy: bool,
+    /// Requests that are known to be answered, with the answer.
+    answered: HashMap<String, &'static str>,
+    /// Steps that were not shown as a whole.
+    unread: whole_step::Unread,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1905,7 +2337,36 @@ impl EventRenderer {
             json_mode,
             mid_line: false,
             in_thinking: false,
+            busy: false,
+            answered: HashMap::new(),
+            unread: Default::default(),
         }
+    }
+
+    /// Look through events that already happened, so that nothing that was answered in them is
+    /// asked again.
+    fn look_ahead(&mut self, events: &[Value]) {
+        for what in events.iter().filter_map(|e| e.get("payload")) {
+            let answer = match str_of(what, &["state"]) {
+                "approval_decided" if str_of(what, &["tool_name"]) == FOLDER => "Answered.",
+                "approval_decided" if str_of(what, &["decision"]) == "deny" => "Not allowed.",
+                "approval_decided" => "Allowed.",
+                "question_answered" => "Answered.",
+                "ui_cancelled" => "No longer asked.",
+                "expired" => {
+                    let gone = what["request_ids"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                    self.answered.extend(gone.map(|id| (id.to_string(), "No longer asked.")));
+                    continue;
+                }
+                _ => continue,
+            };
+            self.answered.insert(str_of(what, &["request_id", "target_id"]).to_string(), answer);
+        }
+    }
+
+    /// How to answer a request, or the answer it already has.
+    fn write_answer(&self, out: &mut dyn Write, id: &str, how: &str) -> io::Result<()> {
+        writeln!(out, "  {}", self.answered.get(id).copied().unwrap_or(how))
     }
 
     pub(crate) fn finish_line(&mut self, out: &mut dyn Write) -> io::Result<()> {
@@ -1926,6 +2387,20 @@ impl EventRenderer {
     }
 
     pub(crate) fn render_value(
+        &mut self,
+        event: &Value,
+        sse_event_name: Option<&str>,
+        out: &mut dyn Write,
+        style: &Style,
+    ) -> io::Result<RenderOutcome> {
+        let outcome = self.render(event, sse_event_name, out, style)?;
+        if let RenderOutcome::Busy(busy) = outcome {
+            self.busy = busy;
+        }
+        Ok(outcome)
+    }
+
+    fn render(
         &mut self,
         event: &Value,
         sse_event_name: Option<&str>,
@@ -1962,8 +2437,20 @@ impl EventRenderer {
             .or_else(|| event.get("data"))
             .filter(|v| v.is_object())
             .unwrap_or(event);
+        // A person says yes to what a request shows. Everything else only must not steer the terminal.
+        let asks = matches!(kind, "approval_request" | "question");
+        let payload = &each_text(payload, if asks { eva_tui::visible } else { quiet });
 
         match kind {
+            "user_message" => {
+                self.break_line(out)?;
+                let text = str_of(payload, &["text", "message"]);
+                for (n, line) in text.trim_end().lines().enumerate() {
+                    writeln!(out, "{} {line}", if n == 0 { ">" } else { " " })?;
+                }
+                out.flush()?;
+                Ok(RenderOutcome::Continue)
+            }
             "text_delta" | "text" => {
                 self.in_thinking = false;
                 let text = payload
@@ -2109,6 +2596,8 @@ impl EventRenderer {
                 out.flush()?;
                 Ok(RenderOutcome::Continue)
             }
+            // A finished list is over.
+            "todo_update" if payload["items"].as_array().is_some_and(Vec::is_empty) => Ok(RenderOutcome::Continue),
             "todo_update" => {
                 self.break_line(out)?;
                 writeln!(out, "[todos]")?;
@@ -2180,7 +2669,7 @@ impl EventRenderer {
                         }
                     }
                 }
-                writeln!(out, "  Reply: /answer {req_id} <your answer>")?;
+                self.write_answer(out, req_id, &format!("Reply: /answer {req_id} <your answer>"))?;
                 out.flush()?;
                 Ok(RenderOutcome::Busy(false))
             }
@@ -2205,10 +2694,21 @@ impl EventRenderer {
                 if irreversible {
                     writeln!(out, "  {}", style.red("Warning: irreversible action."))?;
                 }
-                writeln!(
-                    out,
-                    "  Decide: /allow {req_id}  |  /allow {req_id} --session  |  /deny {req_id}"
-                )?;
+                let mut how = format!("Decide: /allow {req_id}  |  /allow {req_id} --session  |  /deny {req_id}");
+                if payload["trust"].is_object() {
+                    // Both answers are kept. The text above it says what leaving means.
+                    how = format!("Answer: /allow {req_id}  ({})  |  /deny {req_id}  ({})", eva_trust::YES, eva_trust::NO);
+                }
+                if !self.answered.contains_key(req_id) {
+                    for line in eva_tui::exact(&whole_step::text(payload, summary), usize::MAX) {
+                        writeln!(out, "  {line}")?;
+                    }
+                    if !whole_step::is_whole(payload) {
+                        self.unread.lock().unwrap_or_else(|p| p.into_inner()).insert(req_id.to_string());
+                        how = format!("{} Decide: /deny {req_id}", whole_step::NOT_SHOWN);
+                    }
+                }
+                self.write_answer(out, req_id, &how)?;
                 out.flush()?;
                 Ok(RenderOutcome::Busy(false))
             }
@@ -2267,21 +2767,45 @@ impl EventRenderer {
                             .map(|a| a.len() as u64)
                     })
                     .unwrap_or(0);
-                writeln!(out, "{} {count} message(s) queued", style.dim("[queue]"))?;
+                // The message that is about to run is counted for a moment too.
+                if self.busy && count > 0 {
+                    writeln!(out, "{} {} waiting for the end of this turn", style.dim("[queue]"), plural(count as usize, "message", "messages"))?;
+                }
                 out.flush()?;
                 Ok(RenderOutcome::Continue)
             }
             "turn_end" => {
                 self.break_line(out)?;
                 let status = str_of(payload, &["status"]);
+                let denied = payload["denied"].as_u64().unwrap_or(0) as usize;
                 if status == "aborted" || status == "interrupted" {
                     writeln!(out, "{}", style.yellow("[turn interrupted]"))?;
                 } else if status == "error" {
                     let msg = str_of(payload, &["error", "message"]);
                     writeln!(out, "{} {msg}", style.red("[turn error]"))?;
+                } else if denied > 0 {
+                    writeln!(
+                        out,
+                        "{}",
+                        style.yellow(&format!(
+                            "[turn finished: {} refused]",
+                            plural(denied, "step", "steps")
+                        ))
+                    )?;
+                } else {
+                    writeln!(out, "{}", style.dim("Done"))?;
                 }
                 out.flush()?;
                 Ok(RenderOutcome::Busy(false))
+            }
+            "status" if str_of(payload, &["state"]) == "files" => Ok(RenderOutcome::Continue),
+            "status" if !goal::lines(payload).is_empty() => {
+                self.break_line(out)?;
+                for line in goal::lines(payload) {
+                    writeln!(out, "{line}")?;
+                }
+                out.flush()?;
+                Ok(RenderOutcome::Continue)
             }
             "status" => {
                 let state = str_of(payload, &["status", "state"]);
@@ -2333,7 +2857,7 @@ fn write_todo_item(out: &mut dyn Write, item: &Value) -> io::Result<()> {
     let mark = match status {
         "completed" | "done" => "[x]",
         "in_progress" | "running" => "[~]",
-        "cancelled" | "abandoned" => "[-]",
+        "cancelled" | "abandoned" | "skipped" => "[-]",
         _ => "[ ]",
     };
     writeln!(out, "  {mark} {title}")
@@ -2355,11 +2879,23 @@ Commands while attached:
   /effort [level]              Check or change the thinking level
   /steer <msg>                  Steer the currently running turn
   /stop                         Interrupt the running turn
-  /allow <req_id> [--session]   Approve a pending request (optionally for this session)
-  /deny <req_id>                Deny a pending request
+  /allow [req_id] [--session]   Approve the pending request (optionally for this session)
+  /deny [req_id]                Deny the pending request
   /answer <req_id> <answer>     Answer a pending question
   /detach                       Detach cleanly (session keeps running on Eva's daemon)
   /help                         Show this help";
+
+/// Whether Eva has a Work session with this ID, also one that no list shows any more.
+pub(crate) fn is_session(api: &dyn WorkApi, id: &str) -> bool {
+    api.get_json(&session_detail_path(id)).is_ok()
+}
+
+/// Attach on a terminal a person sits at.
+pub(crate) fn attach_here(api: Arc<dyn WorkApi>, id: &str) -> io::Result<ExitCode> {
+    let (_raw, mut screen, history) = crate::chat::open_terminal(false)?;
+    attach::open(&mut screen, &history, api, id)?;
+    Ok(ExitCode::SUCCESS)
+}
 
 /// Load the newest events of a session, print them, and say where the live stream should
 /// continue. Returns `None` when the session is not live (nothing more will happen until it is
@@ -2370,19 +2906,24 @@ fn attach_tail(
     json: bool,
     style: &Style,
     out: &Arc<Mutex<dyn Write + Send>>,
+    unread: &whole_step::Unread,
 ) -> Result<Option<u64>, String> {
     let path = format!(
         "/api/local/work-sessions/{}?tail={SESSION_TAIL_EVENTS}",
         encode_segment(id)
     );
     let body = api.get_json(&path).map_err(map_work_error)?;
-    let events = body
+    let mut events = body
         .get("events")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
     if let Ok(mut w) = out.lock() {
         let mut renderer = EventRenderer::new(json);
+        renderer.unread = Arc::clone(unread);
+        if !json {
+            events.iter_mut().for_each(|event| whole_step::fill(event, || Some(body.clone())));
+        }
         if !json && body.get("events_has_more_before").and_then(Value::as_bool) == Some(true) {
             let _ = writeln!(
                 w,
@@ -2390,6 +2931,7 @@ fn attach_tail(
                 style.dim("Showing the latest events. Earlier ones are in the web app.")
             );
         }
+        renderer.look_ahead(&events);
         for ev in &events {
             let _ = renderer.render_value(ev, None, &mut *w, style);
         }
@@ -2431,9 +2973,10 @@ pub(crate) fn cmd_session_attach_with(
 ) -> io::Result<ExitCode> {
     // Load the tail first and stream only what comes after it (contract §3); `--after` replays
     // from a given point instead.
+    let unread = whole_step::Unread::default();
     let after = match after {
         Some(a) => a,
-        None => match attach_tail(api.as_ref(), id, json, style, &out) {
+        None => match attach_tail(api.as_ref(), id, json, style, &out, &unread) {
             Ok(Some(last_seq)) => last_seq,
             Ok(None) => return Ok(ExitCode::SUCCESS),
             Err(msg) => return emit_error(&msg, json, 1),
@@ -2479,10 +3022,13 @@ pub(crate) fn cmd_session_attach_with(
     let sse_out = Arc::clone(&out);
     let sse_counter = Arc::clone(&sse_events_seen);
     let sse_style = *style;
+    let (sse_api, sse_id, sse_unread) = (Arc::clone(&api), id.to_string(), Arc::clone(&unread));
     let sse_handle = thread::spawn(move || {
+        let session = || sse_api.get_json(&session_detail_path(&sse_id)).ok();
         let mut reader = BufReader::new(stream);
         let mut parser = SseParser::default();
         let mut renderer = EventRenderer::new(json);
+        renderer.unread = sse_unread;
         let mut line = String::new();
         loop {
             if sse_stop.load(Ordering::SeqCst) {
@@ -2493,6 +3039,7 @@ pub(crate) fn cmd_session_attach_with(
                 Ok(0) => {
                     if let Some(frame) = parser.finish() {
                         if handle_sse_frame(
+                            &session,
                             &frame,
                             &mut renderer,
                             &sse_out,
@@ -2511,6 +3058,7 @@ pub(crate) fn cmd_session_attach_with(
                     }
                     if let Some(frame) = parser.feed_line(&line) {
                         if handle_sse_frame(
+                            &session,
                             &frame,
                             &mut renderer,
                             &sse_out,
@@ -2555,135 +3103,26 @@ pub(crate) fn cmd_session_attach_with(
                     if stdin_stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    match parse_attach_command(&line) {
-                        AttachCommand::Empty => {}
-                        AttachCommand::Help => {
-                            if !json {
-                                write_attach_line(&stdin_out, ATTACH_HELP_TEXT);
-                            }
+                    let command = parse_attach_command(&line);
+                    if command == AttachCommand::Detach {
+                        let _ = stdin_tx.send(AttachSignal::ExplicitDetach);
+                        break;
+                    }
+                    if json && command == AttachCommand::Help {
+                        continue;
+                    }
+                    let command = plain_answer(stdin_api.as_ref(), &session_id, command);
+                    let busy = stdin_busy.load(Ordering::SeqCst);
+                    let first = match &command {
+                        AttachCommand::Allow { request_id, .. } => {
+                            whole_step::before_yes(stdin_api.as_ref(), &session_id, request_id, &unread)
                         }
-                        AttachCommand::Detach => {
-                            let _ = stdin_tx.send(AttachSignal::ExplicitDetach);
-                            break;
-                        }
-                        AttachCommand::Invalid(msg) => {
-                            write_attach_line(&stdin_out, &msg);
-                        }
-                        AttachCommand::Send(msg) => {
-                            dispatch_attach_input(
-                                stdin_api.as_ref(),
-                                &session_id,
-                                "send",
-                                &msg,
-                                &stdin_out,
-                            );
-                        }
-                        AttachCommand::SendOrQueue(msg) => {
-                            let mode = if stdin_busy.load(Ordering::SeqCst) {
-                                "queue"
-                            } else {
-                                "send"
-                            };
-                            dispatch_attach_input(
-                                stdin_api.as_ref(),
-                                &session_id,
-                                mode,
-                                &msg,
-                                &stdin_out,
-                            );
-                        }
-                        AttachCommand::Queue(msg) => {
-                            dispatch_attach_input(
-                                stdin_api.as_ref(),
-                                &session_id,
-                                "queue",
-                                &msg,
-                                &stdin_out,
-                            );
-                        }
-                        AttachCommand::Steer(msg) => {
-                            dispatch_attach_input(
-                                stdin_api.as_ref(),
-                                &session_id,
-                                "steer",
-                                &msg,
-                                &stdin_out,
-                            );
-                        }
-                        command @ (AttachCommand::Model(_) | AttachCommand::Models(_) | AttachCommand::Effort(_)) => {
-                            let api = stdin_api.as_ref();
-                            let result = match &command {
-                                AttachCommand::Model(target) => session_model(api, &session_id, target.as_deref(), None),
-                                AttachCommand::Models(query) => session_model(api, &session_id, None, Some(query)),
-                                AttachCommand::Effort(level) => session_effort(api, &session_id, None, level),
-                                _ => unreachable!(),
-                            };
-                            write_attach_line(&stdin_out, &match result {
-                                Ok(data) => model_summary(&data),
-                                Err(reason) => format!("[error] {reason}"),
-                            });
-                        }
-                        AttachCommand::Stop => {
-                            let path = format!(
-                                "/api/local/work-sessions/{}/interrupt",
-                                encode_segment(&session_id)
-                            );
-                            if let Err(err) = stdin_api.post_json(&path, &json!({})) {
-                                write_attach_line(
-                                    &stdin_out,
-                                    &format!("[error] {}", map_work_error(err)),
-                                );
-                            }
-                        }
-                        AttachCommand::Allow {
-                            request_id,
-                            session,
-                        } => {
-                            let path = format!(
-                                "/api/local/work-sessions/{}/decide",
-                                encode_segment(&session_id)
-                            );
-                            let decision = if session { "allow_session" } else { "allow" };
-                            if let Err(err) = stdin_api.post_json(
-                                &path,
-                                &json!({ "request_id": request_id, "decision": decision }),
-                            ) {
-                                write_attach_line(
-                                    &stdin_out,
-                                    &format!("[error] {}", map_work_error(err)),
-                                );
-                            }
-                        }
-                        AttachCommand::Deny { request_id } => {
-                            let path = format!(
-                                "/api/local/work-sessions/{}/decide",
-                                encode_segment(&session_id)
-                            );
-                            if let Err(err) = stdin_api.post_json(
-                                &path,
-                                &json!({ "request_id": request_id, "decision": "deny" }),
-                            ) {
-                                write_attach_line(
-                                    &stdin_out,
-                                    &format!("[error] {}", map_work_error(err)),
-                                );
-                            }
-                        }
-                        AttachCommand::Answer { request_id, answer } => {
-                            let path = format!(
-                                "/api/local/work-sessions/{}/answer",
-                                encode_segment(&session_id)
-                            );
-                            if let Err(err) = stdin_api.post_json(
-                                &path,
-                                &json!({ "request_id": request_id, "answer": answer }),
-                            ) {
-                                write_attach_line(
-                                    &stdin_out,
-                                    &format!("[error] {}", map_work_error(err)),
-                                );
-                            }
-                        }
+                        _ => None,
+                    };
+                    match first.map_or_else(|| attach_command(stdin_api.as_ref(), &session_id, busy, command), |said| Ok(Some(said))) {
+                        Ok(Some(said)) => write_attach_line(&stdin_out, &said),
+                        Ok(None) => {}
+                        Err(why) => write_attach_line(&stdin_out, &format!("[error] {why}")),
                     }
                 }
                 Err(_) => {
@@ -2756,6 +3195,7 @@ pub(crate) fn cmd_session_attach_with(
 }
 
 fn handle_sse_frame(
+    session: &dyn Fn() -> Option<Value>,
     frame: &SseFrame,
     renderer: &mut EventRenderer,
     out: &Arc<Mutex<dyn Write + Send>>,
@@ -2767,11 +3207,14 @@ fn handle_sse_frame(
     if trimmed.is_empty() || trimmed == "[DONE]" {
         return false;
     }
-    let val: Value = match serde_json::from_str(trimmed) {
+    let mut val: Value = match serde_json::from_str(trimmed) {
         Ok(v) => v,
         Err(_) => return false,
     };
     counter.fetch_add(1, Ordering::SeqCst);
+    if !renderer.json_mode {
+        whole_step::fill(&mut val, session);
+    }
     let outcome = match out.lock() {
         Ok(mut w) => renderer
             .render_value(&val, frame.event.as_deref(), &mut *w, style)
@@ -2791,30 +3234,69 @@ fn handle_sse_frame(
     }
 }
 
-fn dispatch_attach_input(
+/// "y" and "n" by themselves answer an approval that waits. Otherwise they are a message.
+fn plain_answer(api: &dyn WorkApi, id: &str, command: AttachCommand) -> AttachCommand {
+    let AttachCommand::SendOrQueue(text) = &command else { return command };
+    let yes = matches!(text.to_lowercase().as_str(), "y" | "yes");
+    if !yes && !matches!(text.to_lowercase().as_str(), "n" | "no") {
+        return command;
+    }
+    match api.get_json(&session_detail_path(id)) {
+        Ok(detail) if !approvals_of(&detail).is_empty() => {
+            let request_id = String::new();
+            if yes { AttachCommand::Allow { request_id, session: false } } else { AttachCommand::Deny { request_id } }
+        }
+        _ => command,
+    }
+}
+
+/// Carry out one line typed while attached. Returns what to print, if there is something to say.
+fn attach_command(
     api: &dyn WorkApi,
-    session_id: &str,
-    mode: &str,
-    message: &str,
-    out: &Arc<Mutex<dyn Write + Send>>,
-) {
-    let path = format!(
-        "/api/local/work-sessions/{}/input",
-        encode_segment(session_id)
-    );
-    let body = json!({
-        "mode": mode,
-        "message": message,
-        "submission_id": next_submission_id(),
-    });
-    if let Err(err) = api.post_json(&path, &body) {
-        write_attach_line(out, &format!("[error] {}", map_work_error(err)));
+    id: &str,
+    busy: bool,
+    command: AttachCommand,
+) -> Result<Option<String>, String> {
+    let post = |path: &str, body: &Value| {
+        api.post_json(&format!("{}/{path}", session_path(id)), body)
+            .map(|_| None)
+            .map_err(map_work_error)
+    };
+    let send = |mode: &str, message: &str| {
+        post("input", &json!({ "mode": mode, "message": message, "submission_id": next_submission_id() }))
+    };
+    let decide = |request: &str, verb: &str, decision: &str| {
+        let request = resolve_approval(api, Some(id), Some(request), verb).map_err(|(why, _)| why)?.1;
+        post("decide", &json!({ "request_id": request, "decision": decision }))
+    };
+    match command {
+        AttachCommand::Empty | AttachCommand::Detach => Ok(None),
+        AttachCommand::Help => Ok(Some(ATTACH_HELP_TEXT.to_string())),
+        AttachCommand::Invalid(why) => Ok(Some(why)),
+        AttachCommand::Send(message) => send("send", &message),
+        AttachCommand::SendOrQueue(message) => send(if busy { "queue" } else { "send" }, &message),
+        AttachCommand::Queue(message) => send("queue", &message),
+        AttachCommand::Steer(message) => send("steer", &message),
+        AttachCommand::Model(target) => session_model(api, id, target.as_deref(), None).map(|m| Some(model_summary(&m))),
+        AttachCommand::Models(query) => session_model(api, id, None, Some(&query)).map(|m| Some(model_summary(&m))),
+        AttachCommand::Effort(level) => session_effort(api, id, None, &level).map(|m| Some(model_summary(&m))),
+        AttachCommand::Stop => api
+            .post_json(&format!("{}/interrupt", session_path(id)), &json!({}))
+            .map(|res| manage::held_after_stop(&res, id))
+            .map_err(map_work_error),
+        AttachCommand::Allow { request_id, session } => {
+            decide(&request_id, "allow", if session { "allow_session" } else { "allow" })
+        }
+        AttachCommand::Deny { request_id } => decide(&request_id, "deny", "deny"),
+        AttachCommand::Answer { request_id, answer } => {
+            post("answer", &json!({ "request_id": request_id, "answer": answer }))
+        }
     }
 }
 
 fn write_attach_line(out: &Arc<Mutex<dyn Write + Send>>, line: &str) {
     if let Ok(mut w) = out.lock() {
-        let _ = writeln!(w, "{line}");
+        let _ = writeln!(w, "{}", eva_tui::visible(line));
         let _ = w.flush();
     }
 }
@@ -2825,6 +3307,7 @@ mod tests {
     use std::io::Cursor;
 
     mod accounts;
+    mod copies;
 
     struct StreamingSseReader {
         rx: mpsc::Receiver<Vec<u8>>,
@@ -2851,16 +3334,16 @@ mod tests {
         }
     }
 
-    struct FakeWorkApi {
+    pub(super) struct FakeWorkApi {
         base: String,
-        calls: Mutex<Vec<(String, String, Option<Value>)>>,
-        get_answers: Mutex<Vec<Result<Value, DaemonError>>>,
+        pub(super) calls: Mutex<Vec<(String, String, Option<Value>)>>,
+        pub(super) get_answers: Mutex<Vec<Result<Value, DaemonError>>>,
         post_answers: Mutex<Vec<Result<Value, DaemonError>>>,
         sse_reader: Mutex<Option<Result<Box<dyn io::Read + Send>, DaemonError>>>,
     }
 
     impl FakeWorkApi {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 base: "http://127.0.0.1:4310".to_string(),
                 calls: Mutex::new(Vec::new()),
@@ -2870,11 +3353,11 @@ mod tests {
             }
         }
 
-        fn set_sse_bytes(&self, res: Result<Vec<u8>, DaemonError>) {
+        pub(super) fn set_sse_bytes(&self, res: Result<Vec<u8>, DaemonError>) {
             *self.sse_reader.lock().unwrap() = Some(res.map(|b| Box::new(Cursor::new(b)) as Box<dyn io::Read + Send>));
         }
 
-        fn set_sse_stream(&self, rx: mpsc::Receiver<Vec<u8>>) {
+        pub(super) fn set_sse_stream(&self, rx: mpsc::Receiver<Vec<u8>>) {
             *self.sse_reader.lock().unwrap() = Some(Ok(Box::new(StreamingSseReader {
                 rx,
                 buf: Vec::new(),
@@ -2912,6 +3395,11 @@ mod tests {
             } else {
                 q.remove(0)
             }
+        }
+
+        fn send_here(&self, method: &str, path: &str, _: &[(&str, &str)], body: Option<&Value>) -> Result<(u16, Value), DaemonError> {
+            self.calls.lock().unwrap().push((method.into(), path.to_string(), body.cloned()));
+            Ok((404, json!({})))
         }
 
         fn open_sse(&self, path: &str) -> Result<Box<dyn io::Read + Send>, DaemonError> {
@@ -3013,7 +3501,8 @@ mod tests {
             json!({ "kind": "tool_end", "payload": { "tool_name": "bash", "ok": true, "summary": "42 passed" } }),
             json!({ "kind": "todo_update", "payload": { "items": [
                 { "title": "Write code", "status": "completed" },
-                { "title": "Run tests", "status": "in_progress" }
+                { "title": "Run tests", "status": "in_progress" },
+                { "title": "Ask a colleague", "status": "skipped" }
             ]}}),
             json!({ "kind": "question", "payload": { "request_id": "q_1", "prompt": "Pick target?", "options": ["Fast", "Thorough"] } }),
             json!({ "kind": "approval_request", "payload": { "request_id": "a_1", "summary": "Run cargo publish", "irreversible": true } }),
@@ -3032,6 +3521,7 @@ mod tests {
         assert!(text.contains("[tool done] bash  42 passed"), "{text}");
         assert!(text.contains("[x] Write code"), "{text}");
         assert!(text.contains("[~] Run tests"), "{text}");
+        assert!(text.contains("[-] Ask a colleague"), "{text}");
         assert!(text.contains("[question q_1] Pick target?"), "{text}");
         assert!(text.contains("/answer q_1 <your answer>"), "{text}");
         assert!(text.contains("[approval a_1] Run cargo publish"), "{text}");
@@ -3040,9 +3530,79 @@ mod tests {
     }
 
     #[test]
-    fn start_payload_includes_all_flags_and_omits_unset_defaults() {
-        let minimal = WorkStartArgs {
+    fn a_replay_shows_your_messages_and_asks_nothing_that_was_answered() {
+        let events = [
+            json!({ "kind": "user_message", "payload": { "message": "Write notes.txt\nand tidy up" } }),
+            json!({ "kind": "queue_update", "payload": { "count": 1 } }),
+            json!({ "kind": "session_status", "payload": { "status": "running" } }),
+            json!({ "kind": "approval_request", "payload": { "request_id": "a_1", "summary": "Write notes.txt" } }),
+            json!({ "kind": "status", "payload": { "state": "approval_decided", "request_id": "a_1", "decision": "deny" } }),
+            json!({ "kind": "approval_request", "payload": { "request_id": "a_2", "summary": "Run cargo test" } }),
+            json!({ "kind": "session_status", "payload": { "status": "running" } }),
+            json!({ "kind": "queue_update", "payload": { "count": 1 } }),
+            json!({ "kind": "turn_end", "payload": { "status": "completed" } }),
+        ];
+        let mut renderer = EventRenderer::new(false);
+        renderer.look_ahead(&events);
+        let mut buf = Vec::new();
+        for ev in &events {
+            renderer.render_value(ev, None, &mut buf, &Style::plain()).unwrap();
+        }
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.starts_with("> Write notes.txt\n  and tidy up\n"), "{text}");
+        assert!(text.contains("[approval a_1] Write notes.txt\n  Not allowed.\n"), "{text}");
+        assert!(text.contains("/allow a_2") && !text.contains("/allow a_1"), "{text}");
+        assert_eq!(text.matches("[queue]").count(), 1, "only a message that waits behind a turn is counted: {text}");
+        assert!(text.ends_with("Done\n"), "{text}");
+    }
+
+    #[test]
+    fn y_and_n_answer_an_approval_that_waits_and_are_a_message_otherwise() {
+        let line = |text: &str, approvals: Value| {
+            let api = FakeWorkApi::new();
+            *api.get_answers.lock().unwrap() = vec![Ok(json!({ "pending_approvals": approvals }))];
+            plain_answer(&api, "ws_1", parse_attach_command(text))
+        };
+        let waiting = || json!([{ "request_id": "a_1" }]);
+        assert_eq!(line("y", waiting()), AttachCommand::Allow { request_id: String::new(), session: false });
+        assert_eq!(line("No", waiting()), AttachCommand::Deny { request_id: String::new() });
+        assert_eq!(line("y", json!([])), AttachCommand::SendOrQueue("y".into()));
+        assert_eq!(line("yes, but later", waiting()), AttachCommand::SendOrQueue("yes, but later".into()));
+    }
+
+    #[test]
+    fn work_in_a_project_starts_with_the_agent_used_there_last_or_with_eva_asking_first() {
+        let body = |last: Value, level: &str| {
+            let api = FakeWorkApi::new();
+            let hub = json!({ "projects": [{ "id": "p_1", "last_profile": last }], "work_level": { "level": level } });
+            *api.get_answers.lock().unwrap() = vec![Ok(hub)];
+            *api.post_answers.lock().unwrap() = vec![Ok(json!({ "session": { "id": "ws_9" } }))];
+            assert_eq!(start_in_project(&api, "p_1", "tidy up").unwrap(), "ws_9");
+            let calls = api.calls.lock().unwrap();
+            calls[1].2.clone().unwrap()
+        };
+        let first = body(Value::Null, "balanced");
+        assert_eq!((&first["harness"], &first["native_tools"], &first["trust_mode"]), (&json!("eva"), &json!(true), &json!("ask")));
+        assert!(body(Value::Null, "safe")["trust_mode"].is_null(), "Safe asks for more, not less");
+        let again = body(json!({ "harness": "eva", "preset": "lane:one", "native_tools": true, "trust_mode": "strict" }), "balanced");
+        assert_eq!((&again["preset"], &again["trust_mode"]), (&json!("lane:one"), &Value::Null), "the saved trust is kept");
+        let other = body(json!({ "harness": "codex", "preset": "default" }), "balanced");
+        assert_eq!(other, json!({ "project_id": "p_1", "project": "p_1", "prompt": "tidy up" }));
+    }
+
+    #[test]
+    fn a_start_without_an_omp_model_names_what_works_instead() {
+        let mut args = start_args();
+        args.project = Some("demo-repo".into());
+        let said = start_problem("OMP could not start: No default model selected. Use /login".into(), &args);
+        assert!(said.ends_with("eva work start demo-repo --project-tools") && !said.contains("/login"), "{said}");
+        assert_eq!(start_problem("Something else".into(), &args), "Something else");
+    }
+
+    fn start_args() -> WorkStartArgs {
+        WorkStartArgs {
             project_tools: false,
+            messages_only: false,
             model: None,
             effort: None,
             project: None,
@@ -3050,18 +3610,39 @@ mod tests {
             preset: None,
             connection: None,
             saved_tools: false,
+            only_saved_tools: false,
             once: false,
             trust: None,
             yolo: false,
             advisor: false,
             worktree: false,
             attach: false,
+            wait: false,
             prompt: vec![],
-        };
-        assert_eq!(build_start_payload(&minimal), json!({}));
+        }
+    }
+
+    #[test]
+    fn a_session_starts_with_every_agent_and_a_model_that_it_names() {
+        for program in Program::ALL {
+            let harness = HarnessArg::from_str(program.id(), false).unwrap();
+            assert_eq!(harness, HarnessArg::Agent(program));
+            let args = WorkStartArgs { harness: Some(harness), model: Some("maker/big".into()), ..start_args() };
+            assert_eq!(build_start_payload(&args), json!({"harness": program.id(), "agent_model": "maker/big"}));
+            assert_eq!(crate::settings_cmd::parse_chat_engine(program.id()), Ok(program.id()));
+        }
+        assert_eq!(HarnessArg::value_variants().len(), 5 + Program::ALL.len());
+    }
+
+    #[test]
+    fn start_payload_includes_all_flags_and_omits_unset_defaults() {
+        assert_eq!(build_start_payload(&start_args()), json!({}));
+        let own = WorkStartArgs { preset: Some("lane:desk".into()), effort: Some("High".into()), ..start_args() };
+        assert_eq!(build_start_payload(&own), json!({"preset": "lane:desk", "agent_model": "thinking:high"}));
 
         let full = WorkStartArgs {
             project_tools: false,
+            messages_only: false,
             model: None,
             effort: None,
             project: Some("demo-repo".into()),
@@ -3069,12 +3650,14 @@ mod tests {
             preset: Some("vertex-fast".into()),
             connection: None,
             saved_tools: false,
+            only_saved_tools: false,
             once: false,
             trust: Some(TrustArg::ExperiencedEngineer),
             yolo: false,
             advisor: true,
             worktree: true,
             attach: false,
+            wait: false,
             prompt: vec!["Fix".into(), "tests".into()],
         };
         let p = build_start_payload(&full);
@@ -3120,6 +3703,39 @@ mod tests {
     }
 
     #[test]
+    fn sessions_are_named_archived_deleted_and_their_waiting_messages_sent() {
+        let api = Arc::new(FakeWorkApi::new());
+        let id = || "ws_1".to_string();
+        let run = |action| run_session_with(api.clone(), action, false, &Style::plain()).unwrap();
+        let ok = ExitCode::SUCCESS;
+        assert_eq!(run(SessionAction::Rename { id: id(), title: vec!["Fix".into(), "parser".into()] }), ok);
+        assert_eq!(run(SessionAction::Archive { id: id(), undo: false }), ok);
+        assert_eq!(run(SessionAction::Archive { id: id(), undo: true }), ok);
+        assert_eq!(run(SessionAction::Delete { id: id(), yes: false }), ExitCode::from(2));
+        assert_eq!(run(SessionAction::Delete { id: id(), yes: true }), ok);
+        let queue = json!({"queue":[{"id":"m 1","message":"first","held":true},{"id":"m2","message":"second"}]});
+        api.get_answers.lock().unwrap().extend(vec![Ok(queue.clone()), Ok(queue.clone()), Ok(queue)]);
+        assert_eq!(run(SessionAction::Waiting { id: id(), send: Some(1), remove: None }), ok);
+        assert_eq!(run(SessionAction::Waiting { id: id(), send: None, remove: Some(2) }), ok);
+        assert_eq!(run(SessionAction::Waiting { id: id(), send: Some(3), remove: None }), ExitCode::from(1));
+        let calls = api.calls.lock().unwrap();
+        let sent: Vec<_> = calls.iter().filter(|c| c.0 == "POST").map(|c| (c.1.as_str(), c.2.clone().unwrap())).collect();
+        let base = "/api/local/work-sessions/ws_1";
+        assert_eq!(sent, [
+            (format!("{base}/rename").as_str(), json!({"title":"Fix parser"})),
+            (format!("{base}/archive").as_str(), json!({"archived":true})),
+            (format!("{base}/archive").as_str(), json!({"archived":false})),
+            (format!("{base}/delete").as_str(), json!({})),
+            (format!("{base}/queue/m%201/send").as_str(), json!({})),
+            (format!("{base}/queue/m2/remove").as_str(), json!({})),
+        ]);
+        drop(calls);
+        let after = manage::held_after_stop(&json!({"session":{"queue_len":2}}), "ws_1").unwrap();
+        assert!(after.starts_with("2 messages are waiting."), "{after}");
+        assert_eq!(manage::held_after_stop(&json!({"session":{"queue_len":0}}), "ws_1"), None);
+    }
+
+    #[test]
     fn session_commands_hit_exact_endpoints_and_payloads() {
         let api = Arc::new(FakeWorkApi::new());
         let style = Style::plain();
@@ -3129,6 +3745,7 @@ mod tests {
                 api.clone(),
                 SessionAction::Send {
                     id: "ws_1".into(),
+                    wait: false,
                     message: vec!["hello".into(), "there".into()],
                 },
                 false,
@@ -3229,13 +3846,15 @@ mod tests {
         );
 
         assert_eq!(
-            run_session_with(api.clone(), SessionAction::Resume { id: "ws_1".into() }, false, &style)
+            run_session_with(api.clone(), SessionAction::Resume { id: "ws_1".into(), model: None }, false, &style)
                 .unwrap(),
             ExitCode::SUCCESS
         );
+        let other = SessionAction::Resume { id: "ws_1".into(), model: Some("demo/small".into()) };
+        assert_eq!(run_session_with(api.clone(), other, false, &style).unwrap(), ExitCode::SUCCESS);
 
         let calls = api.calls.lock().unwrap().clone();
-        assert_eq!(calls.len(), 11);
+        assert_eq!(calls.len(), 12);
         assert_eq!(calls[0].1, "/api/local/work-sessions/ws_1/input");
         assert_eq!(calls[0].2.as_ref().unwrap()["mode"], "send");
         assert_eq!(calls[0].2.as_ref().unwrap()["message"], "hello there");
@@ -3277,6 +3896,8 @@ mod tests {
 
         assert_eq!(calls[9].1, "/api/local/work-sessions/ws_1/end");
         assert_eq!(calls[10].1, "/api/local/work-sessions/ws_1/resume");
+        assert_eq!(calls[10].2, Some(json!({})));
+        assert_eq!(calls[11].2, Some(json!({ "omp_primary": { "selector": "demo/small" } })));
     }
 
     #[test]
@@ -3450,7 +4071,7 @@ mod tests {
         });
         let rendered = render_work_hub(&doc, "http://127.0.0.1:4310", &Style::plain()).join("\n");
         assert!(rendered.contains("Needs you (1):"), "{rendered}");
-        assert!(rendered.contains("eva session allow ws_1 a_9"), "{rendered}");
+        assert!(rendered.contains("eva work allow ws_1 a_9"), "{rendered}");
         assert!(rendered.contains("demo-repo (p_1)"), "{rendered}");
         assert!(rendered.contains("[sandbox: on]"), "{rendered}");
         assert!(rendered.contains("active: 1"), "{rendered}");
@@ -3582,16 +4203,87 @@ mod tests {
     }
 
     #[test]
-    fn saved_tools_bind_the_exact_preset_target_and_refuse_older_hosts() {
+    fn eva_harness_in_a_project_enables_project_tools_by_default_and_messages_only_turns_them_off() {
         use clap::Parser;
-        let cmd = ["eva", "work", "start", "Demo", "--saved-tools", "--connection", "default", "--preset", "review"];
+        // With a project and --harness eva, project tools turn on by themselves with the usual approval defaults.
+        let cmd = ["eva", "work", "start", "Demo", "--harness", "eva", "Check the tests"];
         let crate::Command::Work { action: Some(WorkAction::Start(args)) } =
             crate::Cli::try_parse_from(cmd).unwrap().command else { panic!() };
+        let api = Arc::new(FakeWorkApi::new());
+        api.get_answers.lock().unwrap().push(Ok(json!({"native_work_tools": true})));
+        api.post_answers.lock().unwrap().push(Ok(json!({"session": {"id": "ws_demo", "harness": "eva", "native_tools": true}})));
+        assert_eq!(cmd_work_start(api.clone(), args, true, &Style::plain()).unwrap(), ExitCode::SUCCESS);
+        let calls = posts(&api);
+        let body = calls[0].1.as_ref().unwrap();
+        assert_eq!(body["project_id"], "Demo");
+        assert_eq!(body["harness"], "eva");
+        assert_eq!(body["preset"], "agent-default");
+        assert_eq!(body["native_tools"], true);
+        assert!(body.get("trust_mode").is_none(), "approval mode stays what it is for project tools today: {body}");
+
+        // --messages-only disables project tools explicitly.
+        let cmd = ["eva", "work", "start", "Demo", "--harness", "eva", "--messages-only", "Just talk"];
+        let crate::Command::Work { action: Some(WorkAction::Start(args)) } =
+            crate::Cli::try_parse_from(cmd).unwrap().command else { panic!() };
+        let api = Arc::new(FakeWorkApi::new());
+        api.post_answers.lock().unwrap().push(Ok(json!({"session": {"id": "ws_msg", "harness": "eva", "native_tools": false}})));
+        assert_eq!(cmd_work_start(api.clone(), args, true, &Style::plain()).unwrap(), ExitCode::SUCCESS);
+        let calls = posts(&api);
+        let body = calls[0].1.as_ref().unwrap();
+        assert_eq!(body["harness"], "eva");
+        assert_eq!(body["native_tools"], false);
+
+        // --project-tools and --messages-only cannot be passed together.
+        let conflict = ["eva", "work", "start", "Demo", "--harness", "eva", "--project-tools", "--messages-only"];
+        assert!(crate::Cli::try_parse_from(conflict).is_err());
+    }
+
+    #[test]
+    fn a_chatgpt_sign_in_is_a_model_of_eva_native() {
+        use clap::Parser;
+        let saved = "vp_66666666666666666666666666666666";
+        for (options, preset, effort) in [
+            (vec!["--connection", "chatgpt"], "lane:codex".to_string(), None),
+            (vec!["--connection", "codex", "--model", "demo-small", "--effort", "low"], "lane:codex/demo-small".into(), Some("thinking:low")),
+            (vec!["--connection", saved, "--model", "demo-small"], format!("lane:{saved}/demo-small"), None),
+        ] {
+            let cmd = ["eva", "work", "start", "Demo", "--harness", "eva", "--project-tools"];
+            let crate::Command::Work { action: Some(WorkAction::Start(args)) } =
+                crate::Cli::try_parse_from(cmd.into_iter().chain(options)).unwrap().command else { panic!() };
+            let api = Arc::new(FakeWorkApi::new());
+            api.get_answers.lock().unwrap().push(Ok(json!({"native_work_tools":true})));
+            api.post_answers.lock().unwrap().push(Ok(json!({"session":{"id":"ws_demo","harness":"eva"}})));
+            assert_eq!(cmd_work_start(api.clone(), args, true, &Style::plain()).unwrap(), ExitCode::SUCCESS);
+            let calls = posts(&api);
+            let body = calls[0].1.as_ref().unwrap();
+            assert_eq!((body["harness"].as_str(), body["preset"].as_str()), (Some("eva"), Some(preset.as_str())));
+            assert_eq!((body["model_connection"].as_str(), body["agent_model"].as_str()), (Some(""), effort), "{body}");
+        }
+    }
+
+    #[test]
+    fn saved_tools_bind_the_exact_preset_target_and_refuse_older_hosts() {
+        use clap::Parser;
+        let start = |extra: &[&str]| {
+            let cmd = ["eva", "work", "start", "Demo", "--saved-tools", "--connection", "default", "--preset", "review"];
+            let crate::Command::Work { action: Some(WorkAction::Start(args)) } =
+                crate::Cli::try_parse_from(cmd.iter().chain(extra)).unwrap().command else { panic!() };
+            args
+        };
         let catalog = json!({"omp_primary":true, "omp_preset_tools":true, "catalog":[{
             "kind":"omp_preset", "selector":"review", "model":"demo/vendor/large", "ready":true
         }]});
-        for report in [json!({"omp_primary":true}), json!({"omp_primary":true,"omp_preset_tools":true}), catalog] {
-            let ok = report["catalog"].is_array();
+        let mut newer = catalog.clone();
+        newer["omp_full_tools"] = json!(true);
+        for (report, args, sent) in [
+            (json!({"omp_primary":true}), start(&[]), None),
+            (json!({"omp_primary":true,"omp_preset_tools":true}), start(&[]), None),
+            (catalog.clone(), start(&["--worktree"]), None),
+            (catalog, start(&[]), Some((Value::Null, json!(false)))),
+            (newer.clone(), start(&["--only-saved-tools"]), Some((Value::Null, json!(false)))),
+            (newer, start(&["--worktree"]), Some((json!("full"), json!(true)))),
+        ] {
+            let ok = sent.is_some();
             let api = Arc::new(FakeWorkApi::new());
             api.get_answers.lock().unwrap().extend([
                 Ok(report),
@@ -3610,6 +4302,7 @@ mod tests {
                 assert_eq!(payload["omp_tool_model"], "demo/vendor/large");
                 assert_eq!(payload["model_connection"], "");
                 assert_eq!(payload["preset"], "review");
+                assert_eq!(Some((payload["omp_tools"].clone(), payload["worktree"].clone())), sent);
             } else {
                 assert!(requests.is_empty());
             }
@@ -3623,7 +4316,8 @@ mod tests {
         let crate::Command::Work { action: Some(WorkAction::Start(args)) } =
             crate::Cli::try_parse_from(command).unwrap().command else { panic!() };
         assert!(args.saved_tools);
-        assert!(crate::Cli::try_parse_from(command.into_iter().chain(["--worktree"])).is_err());
+        let copy = WorkStartArgs { worktree: true, ..args.clone() };
+        assert_ne!(cmd_work_start(Arc::new(FakeWorkApi::new()), copy, true, &Style::plain()).unwrap(), ExitCode::SUCCESS);
         let choices = json!([{"account_id":"demo", "tools":["read_notes"]}]);
         for list in [json!({"saved":choices}), json!({"revision":"revoked"}), json!({"saved":[]})] {
             let ok = list["saved"] == choices;
@@ -3726,6 +4420,7 @@ mod tests {
             vec!["eva", "session", "allow"],
             vec!["eva", "session", "deny", "ws_1"],
             vec!["eva", "session", "resume", "ws_1"],
+            vec!["eva", "session", "resume", "ws_1", "--model", "demo/small"],
             vec!["eva", "session", "answer", "ws_1", "remote=https://example.com/x.git", "branch=main"],
             vec!["eva", "session", "answer", "ws_1", "q_1", "use", "the", "second", "one"],
             vec!["eva", "session", "attach", "ws_1", "--after", "5"],
@@ -3789,11 +4484,18 @@ mod tests {
         assert_eq!(words(json!({ "id": "ws_1", "status": "starting" })), "starting");
         assert_eq!(
             words(json!({ "id": "ws_1", "status": "interrupted", "resumable": true })),
-            "interrupted — run `eva session resume ws_1`"
+            "interrupted — run `eva work resume ws_1`"
         );
         assert_eq!(
             words(json!({ "id": "ws_1", "status": "interrupted", "resumable": false })),
             "interrupted"
+        );
+        assert_eq!(words(json!({ "id": "ws_1", "status": "interrupted", "kept_by": "terminal", "open_in_terminal": true })), "open in a terminal");
+        assert_eq!(words(json!({ "id": "ws_1", "status": "done", "kept_by": "terminal", "resumable": true })), "done — run `eva resume ws_1`");
+        assert_eq!(words(json!({ "id": "ws_1", "status": "interrupted", "kept_by": "terminal", "resumable": true })), "interrupted — run `eva resume ws_1`");
+        assert_eq!(
+            words(json!({ "id": "ws_1", "status": "needs_you", "needs_you_text": "The Google sign-in ran out." })),
+            "needs you: The Google sign-in ran out."
         );
         assert_eq!(
             words(json!({ "id": "ws_1", "status": "failed", "last_error": "omp exited with code 7: boom" })),
@@ -3807,7 +4509,7 @@ mod tests {
             "",
             &Style::plain(),
         );
-        assert!(row.contains("interrupted — run `eva session resume ws_1`"), "{row}");
+        assert!(row.contains("interrupted — run `eva work resume ws_1`"), "{row}");
     }
 
     #[test]
@@ -3893,7 +4595,7 @@ mod tests {
         assert_eq!(code, 2);
         assert_eq!(
             msg,
-            "2 approvals are waiting. Name one:\n  eva session allow ws_5 a_1   git push\n  eva session allow ws_6 a_2   git push"
+            "2 approvals are waiting. Name one:\n  eva work allow ws_5 a_1   git push\n  eva work allow ws_6 a_2   git push"
         );
 
         // Nothing waiting.
@@ -4031,7 +4733,7 @@ mod tests {
              mode — Push mode (choose one; default normal)\n      \
              normal  Normal push (rejects non-fast-forward updates)\n      \
              force  Force push\n\
-             Answer: eva session answer ws_1 f_1 remote=… branch=main mode=normal"
+             Answer: eva work answer ws_1 f_1 remote=… branch=main mode=normal"
         );
         // Repeated names become a list (checkboxes); text with '=' stays text without fields.
         assert_eq!(
@@ -4067,10 +4769,10 @@ mod tests {
         });
         let show = render_session_show(&doc, "http://127.0.0.1:4310", &Style::plain()).join("\n");
         assert!(show.contains("Status:    failed: omp exited with code 7: fatal: provider unreachable"), "{show}");
-        assert!(show.contains("Resume:    eva session resume ws_9"), "{show}");
+        assert!(show.contains("Resume:    eva work resume ws_9"), "{show}");
         assert!(show.contains("[question] f_1: Push: Commit b3f5a45ad3 is local."), "{show}");
         assert!(show.contains("branch — Target branch (required; default main)"), "{show}");
-        assert!(show.contains("Answer: eva session answer ws_9 f_1 remote=… branch=main mode=normal"), "{show}");
+        assert!(show.contains("Answer: eva work answer ws_9 f_1 remote=… branch=main mode=normal"), "{show}");
         assert!(show.contains("Pushed the branch."), "{show}");
     }
 
@@ -4197,8 +4899,121 @@ mod tests {
         let rendered = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
         assert!(rendered.contains("Half done"), "{rendered}");
         assert!(
-            rendered.contains("Session ws_s is not running (interrupted — run `eva session resume ws_s`)."),
+            rendered.contains("Session ws_s is not running (interrupted — run `eva work resume ws_s`)."),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn show_renders_usage_with_cost_when_reported_and_without_cost_when_absent() {
+        let style = Style::plain();
+        let claude = render_session_show(
+            &json!({
+                "session": {
+                    "id": "ws_c",
+                    "status": "idle",
+                    "harness": "claude",
+                    "access": "Changes files in the project",
+                    "tokens_in": 340,
+                    "tokens_out": 80,
+                    "cost_usd": 0.03,
+                }
+            }),
+            "",
+            &style,
+        )
+        .join("\n");
+        assert!(claude.contains("Access:    Changes files in the project"), "{claude}");
+        assert!(claude.contains("Usage:     340 in, 80 out · $0.03"), "{claude}");
+
+        let codex = render_session_show(
+            &json!({
+                "session": {
+                    "id": "ws_x",
+                    "status": "idle",
+                    "harness": "codex",
+                    "tokens_in": 2000,
+                    "tokens_out": 300,
+                }
+            }),
+            "",
+            &style,
+        )
+        .join("\n");
+        assert!(codex.contains("Usage:     2000 in, 300 out"), "{codex}");
+        assert!(!codex.contains('$'), "must not show a cost when none was reported: {codex}");
+
+        let plain = render_session_show(
+            &json!({ "session": { "id": "ws_p", "status": "idle", "harness": "eva" } }),
+            "",
+            &style,
+        )
+        .join("\n");
+        assert!(!plain.contains("Usage:"), "{plain}");
+    }
+
+    #[test]
+    fn harness_flag_rejects_agy_and_antigravity_with_where_antigravity_works_and_wait_conflicts_with_attach() {
+        use clap::Parser;
+
+        #[derive(Debug, Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            action: WorkAction,
+        }
+
+        // Help mentions Antigravity and edits trust mode.
+        let mut cmd = <TestCli as clap::CommandFactory>::command();
+        let start_cmd = cmd.find_subcommand_mut("start").unwrap();
+        let help = start_cmd.render_long_help().to_string();
+        assert!(help.contains("wb run --profile agy-cli"), "{help}");
+        assert!(help.contains("--wait"), "{help}");
+
+        for bad in ["agy", "antigravity", "AGY"] {
+            let err = TestCli::try_parse_from(["work", "start", "demo-repo", "--harness", bad])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("Antigravity works in Chat and as a run (wb run --profile agy-cli), not here."),
+                "{bad}: {err}"
+            );
+        }
+
+        // --trust edits parses cleanly.
+        let parsed = TestCli::try_parse_from([
+            "work", "start", "demo-repo", "--harness", "claude", "--trust", "edits", "--wait", "hi",
+        ])
+        .unwrap();
+        match parsed.action {
+            WorkAction::Start(args) => {
+                assert_eq!(args.harness, Some(HarnessArg::Claude));
+                assert_eq!(args.trust, Some(TrustArg::Edits));
+                assert!(args.wait);
+            }
+            other => panic!("expected Start, got {other:?}"),
+        }
+
+        // --wait conflicts with --attach.
+        assert!(TestCli::try_parse_from(["work", "start", "demo-repo", "--wait", "--attach", "hi"]).is_err());
+
+        // `eva work send --wait` parses cleanly.
+        let send = TestCli::try_parse_from(["work", "send", "ws_1", "--wait", "hi"]).unwrap();
+        assert!(matches!(send.action, WorkAction::Session(SessionAction::Send { wait: true, .. })));
+    }
+
+    #[test]
+    fn event_renderer_does_not_print_done_when_steps_were_refused() {
+        let mut renderer = EventRenderer::new(false);
+        let mut buf = Vec::new();
+        renderer
+            .render_value(
+                &json!({"kind": "turn_end", "payload": {"status": "completed", "denied": 2}}),
+                None,
+                &mut buf,
+                &Style::plain(),
+            )
+            .unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("2 steps refused") && !text.contains("Done"), "{text}");
     }
 }

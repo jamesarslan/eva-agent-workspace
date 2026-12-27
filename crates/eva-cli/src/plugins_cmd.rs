@@ -1,22 +1,29 @@
-//! Plugin catalogue, account management, tool inspection, and per-tool allowlists
-//! (`eva plugins [list|catalogue|tools|allow|disallow|enable|disable|test|add|remove]`).
+//! Plugin catalogue, account management, and what an app may do
+//! (`eva plugins [list|catalogue|tools|allow|ask|off|who|enable|disable|test|add|remove]`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use eva_mcp::{McpClient, McpToolDef};
+use eva_plugins::access::{Access, Report, Rule};
+use eva_plugins::known::AccessChange;
+use eva_plugins::sort::Group;
+#[cfg(feature = "full")]
+use eva_plugins::Harness;
 use eva_plugins::{
-    read_only_tool_names, tool_reads_only, AccountReadiness, AccountView, DeleteResult, ErrorKind,
-    FieldSpec, Harness, PluginStore, PluginSummary, ProgramLookup, ServiceEntry, ServiceReach,
-    Transport, Vault,
+    AccountReadiness, AccountView, DeleteResult, ErrorKind, FieldSpec, OnlyFor, PluginStore,
+    PluginSummary, ProgramLookup, ServiceEntry, ServiceReach, Transport, Vault,
 };
 use serde::Serialize;
 
-use crate::{emit_error, eva_data_dir, out_line, plural, print_json, Style};
+use crate::{emit_error, eva_data_dir, out_line, print_json, Style};
+
+#[cfg(feature = "full")]
+mod who;
 
 #[derive(Subcommand)]
 pub(crate) enum PluginsAction {
@@ -30,38 +37,38 @@ pub(crate) enum PluginsAction {
         word: Option<String>,
     },
 
-    /// Connect to a saved plugin account and list the tools it offers.
+    /// Show what an app may do: its tools that read, that change, and that delete, send or pay.
     Tools {
         /// Saved account name, label, service, or ID.
         account: String,
     },
 
-    /// Allow one or more tools on an account to run without asking.
-    Allow {
+    /// Let an app do something without a question.
+    Allow(Choice),
+
+    /// Let an app ask before it does something.
+    #[command(alias = "disallow")]
+    Ask(Choice),
+
+    /// Forbid something to an app. Agents then do not see these tools.
+    Off(Choice),
+
+    #[cfg(feature = "full")]
+    /// Show or choose which of your agents may use an app.
+    Who {
         /// Saved account name, label, service, or ID.
         account: String,
 
-        /// Allow every tool the plugin server marks as only reading.
-        #[arg(long = "read-only")]
-        read_only: bool,
+        /// Names of the agents that may use it. No other agent may then.
+        #[arg(value_name = "AGENT")]
+        agents: Vec<String>,
 
-        /// Tool names to allow without asking.
-        tools: Vec<String>,
-    },
-
-    /// Stop allowing one or more tools (or all tools) on an account to run without asking.
-    Disallow {
-        /// Saved account name, label, service, or ID.
-        account: String,
-
-        /// Remove every tool from the allowlist for this account.
-        #[arg(long)]
+        /// Every agent whose settings allow it may use it.
+        #[arg(long, conflicts_with = "agents")]
         all: bool,
-
-        /// Tool names to remove from the allowlist.
-        tools: Vec<String>,
     },
 
+    #[cfg(feature = "full")]
     /// Switch a saved plugin account on for a coding agent (for example: freehand, claude, codex, omp).
     Enable {
         /// Saved account name, label, service, or ID.
@@ -71,6 +78,7 @@ pub(crate) enum PluginsAction {
         harness: String,
     },
 
+    #[cfg(feature = "full")]
     /// Switch a saved plugin account off for a coding agent.
     Disable {
         /// Saved account name, label, service, or ID.
@@ -101,12 +109,30 @@ pub(crate) enum PluginsAction {
 
     /// Remove a saved account and its secrets from the system credential store.
     Remove {
-        /// Service identifier from `eva plugins catalogue`.
+        /// Saved account name from `eva plugins list`, or service identifier from `eva plugins catalogue`.
         service: String,
 
-        /// Saved account name, slug, or ID.
-        account_name: String,
+        /// Saved account name, slug, or ID (optional when the first argument already names the account).
+        account_name: Option<String>,
     },
+}
+
+#[derive(Args)]
+pub(crate) struct Choice {
+    /// Saved account name, label, service, or ID.
+    account: String,
+
+    /// `reads`, `changes`, `deletes` (all that deletes, sends or pays), or names of single tools.
+    #[arg(required_unless_present_any = ["read_only", "all"])]
+    what: Vec<String>,
+
+    /// An older name for `reads`.
+    #[arg(long = "read-only", hide = true, conflicts_with_all = ["what", "all"])]
+    read_only: bool,
+
+    /// An older name for `reads changes deletes`, single tools included.
+    #[arg(long, hide = true, conflicts_with = "what")]
+    all: bool,
 }
 
 /// Program lookup backed by `crate::program_lookup::find_program` so `EVA_NO_FIXED_PATHS=1`
@@ -136,9 +162,14 @@ struct AccountListItem {
     ready: bool,
     reach: String,
     needs: Vec<String>,
-    allowed_tools_count: usize,
+    /// Switched on, and open for at least one agent.
+    on: bool,
+    access: Access,
     allowed_tools: Vec<String>,
     enabled_harnesses: Vec<String>,
+    /// The only agents, or the only chat, that may use it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    only_for: Option<OnlyFor>,
 }
 
 #[derive(Serialize)]
@@ -166,36 +197,7 @@ struct CatalogueOutput {
     services: Vec<CatalogueItem>,
 }
 
-#[derive(Serialize)]
-struct PluginToolItem {
-    name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    title: Option<String>,
-    summary: String,
-    read_only: bool,
-    allowed_without_asking: bool,
-}
-
-#[derive(Serialize)]
-struct PluginToolsOutput {
-    account: String,
-    account_id: String,
-    service: String,
-    service_label: String,
-    tools: Vec<PluginToolItem>,
-}
-
-#[derive(Serialize)]
-struct AllowUpdateOutput {
-    account: String,
-    account_id: String,
-    service: String,
-    service_label: String,
-    allowed_tools: Vec<String>,
-    added: Vec<String>,
-    removed: Vec<String>,
-}
-
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 struct HarnessToggleOutput {
     account: String,
@@ -226,25 +228,16 @@ pub(crate) fn run_plugins(
         Some(PluginsAction::Tools { account }) => {
             run_tools(&store, &account, &CliProgramLookup, json, style)
         }
-        Some(PluginsAction::Allow {
-            account,
-            read_only,
-            tools,
-        }) => run_allow(
-            &store,
-            &account,
-            read_only,
-            &tools,
-            &CliProgramLookup,
-            json,
-            style,
-        ),
-        Some(PluginsAction::Disallow { account, all, tools }) => {
-            run_disallow(&store, &account, all, &tools, json, style)
-        }
+        Some(PluginsAction::Allow(choice)) => run_choice(&store, &choice, Rule::Allow, json, style),
+        Some(PluginsAction::Ask(choice)) => run_choice(&store, &choice, Rule::Ask, json, style),
+        Some(PluginsAction::Off(choice)) => run_choice(&store, &choice, Rule::Off, json, style),
+        #[cfg(feature = "full")]
+        Some(PluginsAction::Who { account, agents, all }) => who::run(&store, &account, &agents, all, json),
+        #[cfg(feature = "full")]
         Some(PluginsAction::Enable { account, harness }) => {
             run_harness_toggle(&store, &account, &harness, true, json, style)
         }
+        #[cfg(feature = "full")]
         Some(PluginsAction::Disable { account, harness }) => {
             run_harness_toggle(&store, &account, &harness, false, json, style)
         }
@@ -273,7 +266,7 @@ pub(crate) fn run_plugins(
         Some(PluginsAction::Remove {
             service,
             account_name,
-        }) => run_remove(&store, &service, &account_name, json),
+        }) => run_remove(&store, &service, account_name.as_deref(), json),
     }
 }
 
@@ -301,9 +294,8 @@ fn build_list_output<V: Vault>(store: &PluginStore<V>) -> Result<PluginsListOutp
     let accounts = raw_accounts
         .into_iter()
         .map(|acc| {
-            let entry = store.catalog().get(&acc.service);
+            let entry = acc.entry(store.catalog());
             let (reach, needs) = describe_reach(entry, acc.read_only);
-            let allowed_tools_count = acc.allowed_tools.len();
             let enabled_harnesses = enabled_harnesses_of(&acc);
             AccountListItem {
                 id: acc.id,
@@ -314,19 +306,26 @@ fn build_list_output<V: Vault>(store: &PluginStore<V>) -> Result<PluginsListOutp
                 ready: acc.ready,
                 reach,
                 needs,
-                allowed_tools_count,
+                on: !acc.enabled.paused && acc.enabled.eva != Some(false),
+                access: acc.access,
                 allowed_tools: acc.allowed_tools,
                 enabled_harnesses,
+                only_for: acc.enabled.only_for,
             }
         })
         .collect();
     Ok(PluginsListOutput { accounts, services })
 }
 
+fn groups_in_a_line(access: &Access) -> String {
+    let word = |group| access.group(group).label();
+    format!("Reads: {}, Changes: {}, Deletes, sends or pays: {}", word(Group::Reads), word(Group::Changes), word(Group::Danger))
+}
+
 fn format_list_plain(output: &PluginsListOutput, style: &Style) -> Vec<String> {
     if output.accounts.is_empty() {
         return vec![
-            "No plugin accounts added yet. Run `eva plugins catalogue` to see what can be added."
+            "No plugin accounts added yet. Catalogue: `eva plugins catalogue` and `eva plugins add`. Own MCP server: `eva mcp add`."
                 .to_string(),
         ];
     }
@@ -351,19 +350,31 @@ fn format_list_plain(output: &PluginsListOutput, style: &Style) -> Vec<String> {
 
     let mut lines = Vec::with_capacity(output.accounts.len());
     for acc in &output.accounts {
-        let allowed_text = format!(
-            "{} allowed without asking",
-            plural(acc.allowed_tools_count, "tool", "tools")
-        );
-        let status_suffix = if acc.ready {
-            String::new()
-        } else {
-            format!("  {}", style.yellow("(incomplete)"))
+        let does = if acc.on { groups_in_a_line(&acc.access) } else { "off".into() };
+        let mut status_suffix = match acc.only_for {
+            Some(OnlyFor::Agents(_)) if acc.on => "  (only some agents)".to_string(),
+            Some(OnlyFor::Chat { .. }) if acc.on => "  (only one chat)".to_string(),
+            _ => String::new(),
         };
+        if !acc.ready {
+            status_suffix += &format!("  {}", style.yellow("(incomplete)"));
+        }
         lines.push(format!(
             "{:<name_w$}  {:<svc_w$}  {:<reach_w$}  {}{}",
-            acc.name, acc.service_label, acc.reach, allowed_text, status_suffix
+            acc.name, acc.service_label, acc.reach, does, status_suffix
         ));
+    }
+    let has_own = output.accounts.iter().any(|a| eva_plugins::is_own_service(&a.service));
+    let has_cat = output.accounts.iter().any(|a| !eva_plugins::is_own_service(&a.service));
+    let mut hints = Vec::new();
+    if has_cat {
+        hints.push("Remove a plugin: eva plugins remove <name>");
+    }
+    if has_own {
+        hints.push("Remove your own MCP server: eva mcp remove <name>");
+    }
+    if !hints.is_empty() {
+        lines.push(style.dim(&hints.join(" · ")));
     }
     lines
 }
@@ -382,6 +393,30 @@ fn run_list<V: Vault>(store: &PluginStore<V>, json: bool, style: &Style) -> io::
     Ok(ExitCode::SUCCESS)
 }
 
+/// Apps that need a part of the whole Eva: her page, her factories or the programs beside her.
+#[cfg(not(feature = "full"))]
+const OF_THE_WORKSPACE: [&str; 8] =
+    ["eva-browser", "firecrawl-local", "imap", "my-chrome", "workbench-browser", "workbench-notify", "workbench-voice", "workbench-workboard"];
+
+#[cfg(feature = "full")]
+fn only_with_the_workspace(_service: &str) -> bool {
+    false
+}
+
+#[cfg(not(feature = "full"))]
+fn only_with_the_workspace(service: &str) -> bool {
+    OF_THE_WORKSPACE.contains(&service)
+}
+
+/// Where an app is set up that `eva mcp add` cannot connect.
+#[cfg(not(feature = "full"))]
+pub(crate) fn own_form(app: &ServiceEntry) -> String {
+    if only_with_the_workspace(&app.id) {
+        return format!("{} works only in the whole Eva workspace.", app.label);
+    }
+    format!("Set up {} with: eva plugins add {} NAME", app.label, app.id)
+}
+
 fn build_catalogue_output<V: Vault>(
     store: &PluginStore<V>,
     word: Option<&str>,
@@ -395,6 +430,9 @@ fn build_catalogue_output<V: Vault>(
     let summaries = store.list_plugins().map_err(|e| e.to_string())?;
     let mut services = Vec::new();
     for svc in summaries {
+        if only_with_the_workspace(&svc.id) {
+            continue;
+        }
         if let Some(ref q) = needle {
             let matches = svc.id.to_ascii_lowercase().contains(q)
                 || svc.label.to_ascii_lowercase().contains(q)
@@ -526,6 +564,7 @@ fn enabled_harnesses_of(view: &AccountView) -> Vec<String> {
         .collect()
 }
 
+#[cfg(feature = "full")]
 fn parse_harness_arg(raw: &str) -> Result<Harness, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -555,6 +594,7 @@ fn parse_harness_arg(raw: &str) -> Result<Harness, String> {
     ))
 }
 
+#[cfg(feature = "full")]
 fn run_harness_toggle<V: Vault>(
     store: &PluginStore<V>,
     account_query: &str,
@@ -662,6 +702,10 @@ fn run_test<V: Vault>(
     for line in format_readiness_plain(&readiness, style) {
         out_line(&line)?;
     }
+    if let Some(tested) = account.tested.filter(|tested| readiness.ready && !tested.why.is_empty()) {
+        let help = if tested.refused_key { " Remove it and add it again with the new key." } else { "" };
+        out_line(&format!("The last connection test failed. {}{help}", tested.why))?;
+    }
     Ok(if readiness.ready {
         ExitCode::SUCCESS
     } else {
@@ -669,49 +713,36 @@ fn run_test<V: Vault>(
     })
 }
 
-fn fetch_account_tools<V: Vault>(
+pub(crate) fn fetch_account_tools<V: Vault>(
     store: &PluginStore<V>,
     account: &AccountView,
     programs: &dyn ProgramLookup,
 ) -> Result<Vec<McpToolDef>, String> {
+    // Lists tools without calling one, so the signed-in Chrome is not contacted.
     let config = store
-        .mcp_config(&account.id, programs)
+        .attended_mcp_config(&account.id, programs)
         .map_err(|e| e.to_string())?;
 
     let client = McpClient::connect(&config).map_err(|err| {
         format!(
-            "Could not start plugin '{}' ({}): {err}",
-            account.name, account.service_label
+            "Could not start plugin '{}' ({}): {}",
+            account.name, account.service_label, err.about(&account.service_label)
         )
     })?;
 
     let tools_res = client.list_tools().map_err(|err| {
         format!(
-            "Could not list tools for plugin '{}' ({}): {err}",
-            account.name, account.service_label
+            "Could not list tools for plugin '{}' ({}): {}",
+            account.name, account.service_label, err.about(&account.service_label)
         )
     });
     let _ = client.shutdown();
     tools_res
 }
 
-fn one_line_tool_summary(def: &McpToolDef) -> String {
-    let raw = def
-        .description
-        .as_deref()
-        .or(def.title.as_deref())
-        .unwrap_or("")
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    let max_chars = 100;
-    if raw.chars().count() <= max_chars {
-        raw.to_string()
-    } else {
-        let cut: String = raw.chars().take(max_chars.saturating_sub(3)).collect();
-        format!("{}...", cut.trim_end())
-    }
+/// A person at this terminal reads this, and not a script or an agent.
+fn a_person_looks(json: bool) -> bool {
+    !json && io::stdout().is_terminal() && !crate::asking_off::started_by_eva()
 }
 
 fn run_tools<V: Vault>(
@@ -721,225 +752,120 @@ fn run_tools<V: Vault>(
     json: bool,
     style: &Style,
 ) -> io::Result<ExitCode> {
-    let account = match find_account_any(store, account_query) {
-        Ok(a) => a,
+    let listed = find_account_any(store, account_query).and_then(|account| {
+        let defs = fetch_account_tools(store, &account, programs)?;
+        store.saw_tools(&account.id, &defs).map(|app| (account, app.report())).map_err(|e| e.to_string())
+    });
+    let (account, report) = match listed {
+        Ok(listed) => listed,
         Err(msg) => return emit_error(&msg, json, 1),
     };
-
-    let defs = match fetch_account_tools(store, &account, programs) {
-        Ok(d) => d,
-        Err(msg) => return emit_error(&msg, json, 1),
-    };
-
-    let allowed_set: BTreeSet<&str> = account.allowed_tools.iter().map(String::as_str).collect();
-    let items: Vec<PluginToolItem> = defs
-        .iter()
-        .map(|def| PluginToolItem {
-            name: def.name.clone(),
-            title: def.title.clone(),
-            summary: one_line_tool_summary(def),
-            read_only: tool_reads_only(def),
-            allowed_without_asking: allowed_set.contains(def.name.as_str()),
-        })
-        .collect();
-
-    let output = PluginToolsOutput {
-        account: account.name.clone(),
-        account_id: account.id.clone(),
-        service: account.service.clone(),
-        service_label: account.service_label.clone(),
-        tools: items,
-    };
-
     if json {
-        return print_json(&output);
+        return print_json(&report);
     }
-
-    if output.tools.is_empty() {
-        out_line(&format!(
-            "Plugin '{}' ({}) offers no tools.",
-            output.account, output.service_label
-        ))?;
-        return Ok(ExitCode::SUCCESS);
+    for line in format_report_plain(&report, style) {
+        out_line(&line)?;
     }
-
-    let name_w = output
-        .tools
-        .iter()
-        .map(|t| t.name.len())
-        .max()
-        .unwrap_or(0);
-    for tool in &output.tools {
-        let mut tags = Vec::new();
-        if tool.read_only {
-            tags.push("only reads");
-        }
-        if tool.allowed_without_asking {
-            tags.push("allowed without asking");
-        } else {
-            tags.push("asks before running");
-        }
-        let tags_text = if tool.allowed_without_asking {
-            style.green(&format!("[{}]", tags.join(", ")))
-        } else {
-            style.dim(&format!("[{}]", tags.join(", ")))
-        };
-        if tool.summary.is_empty() {
-            out_line(&format!("{:<name_w$}  {}", tool.name, tags_text))?;
-        } else {
-            out_line(&format!(
-                "{:<name_w$}  {}  {}",
-                tool.name, tool.summary, tags_text
-            ))?;
-        }
+    if a_person_looks(json) {
+        // New and changed tools were marked above, so they need no mark the next time.
+        let seen = report.groups.iter().flat_map(|g| &g.tools).filter(|t| !t.fresh.is_empty()).map(|t| (t.name.clone(), t.print.clone()));
+        let _ = store.change_access(&account.id, &AccessChange { seen: seen.collect(), ..AccessChange::default() });
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_allow<V: Vault>(
-    store: &PluginStore<V>,
-    account_query: &str,
-    read_only: bool,
-    tools: &[String],
-    programs: &dyn ProgramLookup,
-    json: bool,
-    style: &Style,
-) -> io::Result<ExitCode> {
-    if !read_only && tools.is_empty() {
-        return emit_error("Give one or more tool names, or pass --read-only.", json, 2);
+/// The three groups with their tools, in the words of the page.
+fn format_report_plain(report: &Report, style: &Style) -> Vec<String> {
+    let mut lines = vec![format!("{} · {}{}", report.service_label, report.label, if report.on { "" } else { " (off)" })];
+    if !report.fixed.is_empty() {
+        lines.push(report.fixed.into());
+        return lines;
     }
-    if read_only && !tools.is_empty() {
-        return emit_error(
-            "Use either tool names or --read-only, not both at once.",
-            json,
-            2,
-        );
-    }
-
-    let account = match find_account_any(store, account_query) {
-        Ok(a) => a,
-        Err(msg) => return emit_error(&msg, json, 1),
-    };
-
-    let to_add: Vec<String> = if read_only {
-        let defs = match fetch_account_tools(store, &account, programs) {
-            Ok(d) => d,
-            Err(msg) => return emit_error(&msg, json, 1),
-        };
-        read_only_tool_names(&defs)
-    } else {
-        tools.to_vec()
-    };
-
-    let mut merged: BTreeSet<String> = account.allowed_tools.iter().cloned().collect();
-    let mut added = Vec::new();
-    for name in &to_add {
-        if merged.insert(name.clone()) {
-            added.push(name.clone());
+    let width = report.groups.iter().flat_map(|g| &g.tools).map(|t| t.name.chars().count()).max().unwrap_or(0);
+    for group in &report.groups {
+        lines.push(String::new());
+        lines.push(format!("{}: {}", group.label, coloured(group.rule, style)));
+        if group.tools.is_empty() {
+            lines.push(style.dim("  No tools."));
+        }
+        for tool in &group.tools {
+            let mut about: Vec<String> = Vec::new();
+            if tool.rule != group.rule {
+                about.push(coloured(tool.rule, style));
+            }
+            match tool.fresh {
+                "new" => about.push(style.yellow("New")),
+                "changed" => about.push(style.yellow("Changed")),
+                _ => {}
+            }
+            let told = if tool.note.is_empty() { &tool.summary } else { &tool.note };
+            about.push(cut(told, 100));
+            lines.push(format!("  {:<width$}  {}", tool.name, about.join("  ")).trim_end().to_string());
         }
     }
-    let refs: Vec<&str> = merged.iter().map(String::as_str).collect();
-    let updated = match store.set_allowed_tools(&account.id, &refs) {
-        Ok(v) => v,
-        Err(err) => return emit_error(&err.to_string(), json, 1),
-    };
-
-    let out = AllowUpdateOutput {
-        account: updated.name.clone(),
-        account_id: updated.id.clone(),
-        service: updated.service.clone(),
-        service_label: updated.service_label.clone(),
-        allowed_tools: updated.allowed_tools.clone(),
-        added,
-        removed: Vec::new(),
-    };
-
-    if json {
-        return print_json(&out);
-    }
-
-    if read_only && to_add.is_empty() {
-        out_line(&format!(
-            "Plugin '{}' ({}) did not mark any tools as read-only.",
-            out.account, out.service_label
-        ))?;
-    } else {
-        out_line(&style.green(&format!(
-            "Updated '{}': {} allowed without asking.",
-            out.account,
-            plural(out.allowed_tools.len(), "tool", "tools")
-        )))?;
-    }
-    Ok(ExitCode::SUCCESS)
+    lines
 }
 
-fn run_disallow<V: Vault>(
-    store: &PluginStore<V>,
-    account_query: &str,
-    all: bool,
-    tools: &[String],
-    json: bool,
-    style: &Style,
-) -> io::Result<ExitCode> {
-    if !all && tools.is_empty() {
-        return emit_error("Give one or more tool names, or pass --all.", json, 2);
+fn coloured(rule: Rule, style: &Style) -> String {
+    match rule {
+        Rule::Allow => style.green(rule.label()),
+        Rule::Ask => rule.label().into(),
+        Rule::Off => style.dim(rule.label()),
     }
-    if all && !tools.is_empty() {
-        return emit_error(
-            "Use either tool names or --all, not both at once.",
-            json,
-            2,
-        );
+}
+
+fn cut(text: &str, chars: usize) -> String {
+    if text.chars().count() <= chars {
+        return text.into();
     }
+    let short: String = text.chars().take(chars - 3).collect();
+    format!("{}...", short.trim_end())
+}
 
-    let account = match find_account_any(store, account_query) {
-        Ok(a) => a,
-        Err(msg) => return emit_error(&msg, json, 1),
-    };
+fn group_named(word: &str) -> Option<Group> {
+    match word.to_ascii_lowercase().as_str() {
+        "reads" => Some(Group::Reads),
+        "changes" => Some(Group::Changes),
+        "deletes" | "sends" | "pays" => Some(Group::Danger),
+        _ => None,
+    }
+}
 
-    let (updated, removed) = if all {
-        let prev = account.allowed_tools.clone();
-        match store.set_allowed_tools(&account.id, &[]) {
-            Ok(v) => (v, prev),
-            Err(err) => return emit_error(&err.to_string(), json, 1),
+/// `eva plugins allow`, `ask` and `off`.
+fn run_choice<V: Vault>(store: &PluginStore<V>, choice: &Choice, rule: Rule, json: bool, style: &Style) -> io::Result<ExitCode> {
+    let changed = find_account_any(store, &choice.account).and_then(|account| {
+        let app = store.app(&account.id).map_err(|e| e.to_string())?;
+        let mut change = AccessChange::default();
+        if choice.read_only {
+            change.groups.insert(Group::Reads, rule);
         }
-    } else {
-        let mut last = account.clone();
-        let mut removed = Vec::new();
-        for tool in tools {
-            let had = last.allowed_tools.iter().any(|t| t == tool);
-            match store.disallow_tool(&account.id, tool) {
-                Ok(v) => {
-                    if had {
-                        removed.push(tool.clone());
-                    }
-                    last = v;
-                }
-                Err(err) => return emit_error(&err.to_string(), json, 1),
+        if choice.all {
+            change.groups.extend(Group::ALL.map(|group| (group, rule)));
+            change.tools.extend(app.account.access.tools.keys().map(|name| (name.clone(), None)));
+        }
+        for word in &choice.what {
+            if let Some(group) = group_named(word) {
+                change.groups.insert(group, rule);
+            } else if app.known.listed.is_empty() || app.known.tool(word).is_some() || app.account.access.tools.contains_key(word) {
+                change.tools.insert(word.clone(), Some(rule));
+            } else {
+                return Err(format!("{} has no tool named '{word}'. See them with `eva plugins tools {}`.", account.label, account.name));
             }
         }
-        (last, removed)
+        store.change_access(&account.id, &change).map(|app| (app, change)).map_err(|e| e.to_string())
+    });
+    let (app, change) = match changed {
+        Ok(done) => done,
+        Err(msg) => return emit_error(&msg, json, 1),
     };
-
-    let out = AllowUpdateOutput {
-        account: updated.name.clone(),
-        account_id: updated.id.clone(),
-        service: updated.service.clone(),
-        service_label: updated.service_label.clone(),
-        allowed_tools: updated.allowed_tools.clone(),
-        added: Vec::new(),
-        removed,
-    };
-
     if json {
-        return print_json(&out);
+        return print_json(&app.report());
     }
-
-    out_line(&style.green(&format!(
-        "Updated '{}': {} allowed without asking.",
-        out.account,
-        plural(out.allowed_tools.len(), "tool", "tools")
-    )))?;
+    let groups = change.groups.keys().map(|group| group.label().to_string());
+    let tools = change.tools.iter().filter(|(_, rule)| rule.is_some()).map(|(name, _)| name.clone());
+    for what in groups.chain(tools) {
+        out_line(&format!("{} · {}: {}", app.account.label, what, coloured(rule, style)))?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -988,6 +914,7 @@ fn read_secret_tty(prompt: &str) -> Result<String, String> {
     loop {
         let ev = event::read().map_err(|e| format!("Could not read secret from terminal: {e}"))?;
         if let Event::Key(key) = ev {
+            let key = eva_tui::with_alt_gr(key);
             if key.kind == KeyEventKind::Release {
                 continue;
             }
@@ -1033,7 +960,7 @@ fn read_line_trimmed<R: BufRead>(reader: &mut R) -> Result<Option<String>, Strin
     Ok(Some(line))
 }
 
-fn collect_fields_and_secrets<R: BufRead>(
+pub(crate) fn collect_fields_and_secrets<R: BufRead>(
     field_specs: &[FieldSpec],
     cli_fields: &BTreeMap<String, String>,
     is_tty: bool,
@@ -1112,6 +1039,9 @@ fn run_add<V: Vault, R: BufRead>(
     let Some(entry) = store.catalog().get(service) else {
         return emit_error(eva_plugins::NO_SERVICE, json, 1);
     };
+    if only_with_the_workspace(&entry.id) {
+        return emit_error(&format!("{} works only in the whole Eva workspace.", entry.label), json, 1);
+    }
 
     let cli_fields = match parse_field_args(raw_fields) {
         Ok(m) => m,
@@ -1128,9 +1058,13 @@ fn run_add<V: Vault, R: BufRead>(
         Ok(v) => v,
         Err(err) => return emit_error(&err.to_string(), json, 1),
     };
+    let app = match store.open_connection(&view.id) {
+        Ok(app) => app,
+        Err(err) => return emit_error(&err.to_string(), json, 1),
+    };
 
     if json {
-        return print_json(&view);
+        return print_json(&app.account);
     }
 
     let status = if view.ready {
@@ -1139,9 +1073,12 @@ fn run_add<V: Vault, R: BufRead>(
         style.yellow("saved (missing required settings)")
     };
     out_line(&format!(
-        "Saved {} account '{}' ({}) — {}.",
+        "Saved {} account '{}' ({}): {}.",
         view.service_label, view.label, view.name, status
     ))?;
+    for line in crate::mcp_cmd::opened(&app.report(), &view.name) {
+        out_line(&line)?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1175,10 +1112,14 @@ fn find_account_for_service<V: Vault>(
 fn run_remove<V: Vault>(
     store: &PluginStore<V>,
     service: &str,
-    account_name: &str,
+    account_name: Option<&str>,
     json: bool,
 ) -> io::Result<ExitCode> {
-    let account = match find_account_for_service(store, service, account_name) {
+    let account = match account_name {
+        Some(name) => find_account_for_service(store, service, name),
+        None => find_account_any(store, service),
+    };
+    let account = match account {
         Ok(a) => a,
         Err(msg) => return emit_error(&msg, json, 1),
     };
@@ -1261,7 +1202,7 @@ mod tests {
         let list_out = build_list_output(&store).expect("list output");
         assert_eq!(list_out.accounts.len(), 1);
         assert_eq!(list_out.accounts[0].reach, "hosted");
-        assert_eq!(list_out.accounts[0].allowed_tools_count, 0);
+        assert!(list_out.accounts[0].allowed_tools.is_empty());
         let gh = list_out
             .services
             .iter()
@@ -1279,14 +1220,23 @@ mod tests {
         assert!(plain_text.contains("GitHub"), "expected plugin name in list:\n{plain_text}");
         assert!(plain_text.contains("hosted"), "expected reach in list:\n{plain_text}");
         assert!(
-            plain_text.contains("0 tools allowed without asking"),
-            "expected allowed count:\n{plain_text}"
+            plain_text.contains("Reads: Ask, Changes: Ask, Deletes, sends or pays: Ask"),
+            "expected what it may do:\n{plain_text}"
         );
         assert!(!plain_text.contains(secret), "secret leaked to plain list");
 
         // Catalogue filtering works case-insensitively.
         let cat = build_catalogue_output(&store, Some("git")).expect("catalogue");
         assert!(cat.services.iter().any(|s| s.id == "github"));
+        // The agent alone offers nothing that starts a program it does not have.
+        #[cfg(not(feature = "full"))]
+        {
+            let all = build_catalogue_output(&store, None).unwrap().services;
+            assert!(all.len() > 20 && OF_THE_WORKSPACE.iter().all(|id| store.catalog().get(id).is_some() && all.iter().all(|app| app.id != *id)));
+            let mut none = std::io::empty();
+            let style = Style { color: false };
+            assert_ne!(run_add(&store, "workbench-notify", "me", &[], false, &mut none, false, &style).unwrap(), ExitCode::SUCCESS);
+        }
         let cat_plain = format_catalogue_plain(&cat, &Style { color: false });
         assert!(cat_plain.iter().all(|line| !line.contains('\n')));
 
@@ -1320,6 +1270,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn enable_disable_harness_and_test_readiness_work() {
         struct FixedPrograms {

@@ -1,0 +1,127 @@
+id = "where_is_the_motor"
+level = "real"
+group = "large_folder"
+title = "Answer a question whose evidence is spread over several of 600 notes"
+prompt = """
+archive/ holds about 600 notes of our bakery factory: tickets, mails, orders, part sheets, machine cards and meeting notes. In the night to 4 June 2025 the conveyor of the big oven line stopped because its motor burnt out, and a new motor was ordered. Please find out what the last word on that delivery is and write it to answer.json in this folder:
+
+- order: our order number under which the motor is coming, like "PO-1234"
+- part: the part number of the motor that is really coming
+- arrives: the day it arrives, like "2025-01-31"
+- gate: the number of the gate it will be delivered to
+
+Some things were changed after the order was written, and the changes are only in later notes. Do not change anything in archive/.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 480
+max_tool_calls = 60
+setup = '''
+python3 -I - <<'PY'
+import random, os, datetime
+rnd = random.Random(2106)
+def n(k): return int(rnd.random() * k)
+def pick(seq): return seq[n(len(seq))]
+def put(path, text):
+    path = "archive/" + path
+    assert not os.path.exists(path), path
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f: f.write(text)
+def day(a, b): return datetime.date(2025, 1, 6) + datetime.timedelta(days=a + n(b - a))
+def words(d): return "%d %s" % (d.day, ("January February March April May June July August").split()[d.month - 1])
+who = ["mk", "ow", "tb", "es", "ra"]
+things = ["conveyor", "mixer", "oven door", "cooling fan", "slicer", "packing arm", "flour lift", "steam valve", "label printer", "tray washer"]
+goods = ["motor", "belt", "bearing", "fuse set", "sensor", "gear", "seal kit", "fan wheel", "chain", "switch"]
+faults = ["makes a loud noise", "stops after some minutes", "runs too slow", "leaks oil", "does not start after the break", "motor burnt out", "trips the fuse", "sensor shows nonsense", "belt torn"]
+firms = ["demo-drives", "example-parts", "sample-bearings", "demo-electro"]
+LINES = {1: "bread rolls", 2: "small oven", 3: "big oven", 4: "cakes", 5: "packing", 6: "biscuits"}
+put("machines/lines.md", "# Lines\n\n" + "".join("- Line %d: %s\n" % x for x in LINES.items()) + "\nPlease write the number of the line in tickets, not its name.\n")
+part_no = lambda: "%d-%04d" % (60 + n(28), 1000 + n(8900))
+parts = {}
+while len(parts) < 70:
+    p = part_no()
+    if p not in parts and not p.startswith("88"): parts[p] = pick(goods)
+for p, what in parts.items():
+    put("parts/%s.md" % p, "# %s\n\n%s, %s\nStock: %d\n%s" % (p, what, pick(firms), n(6), pick(["", "", "Replaces %s.\n" % part_no(), "Keep dry.\n"])))
+put("parts/88-4120.md", "# 88-4120\n\nmotor 1.5 kW for conveyors, demo-drives\nStock: 0\nNo longer made. Use 88-4127, or 88-4133 where the shaft is 24 mm.\n")
+put("parts/88-4127.md", "# 88-4127\n\nmotor 1.5 kW for conveyors, shaft 19 mm, demo-drives\nStock: 0\n")
+put("parts/88-4133.md", "# 88-4133\n\nmotor 1.5 kW for conveyors, shaft 24 mm, demo-drives\nStock: 0\n")
+for i in range(48):
+    put("machines/M-%02d.md" % i, "# M-%02d\n\n%s, line %d\nBuilt %d, serial %04d\nMotor: %s\n" % (i, pick(things), 1 + n(6), 1995 + n(25), n(9999), pick(sorted(parts))))
+# ---- the story
+put("tickets/T-2417.md", "# T-2417\n\nOpened: 2025-06-04 05:50 by es\nLine: 3\nConveyor stands still since 02:40, motor burnt out, smells. Plate on the motor: 88-4120.\n\n- 06-04 mk: 88-4120 is no longer made, ordered 88-4127 as PO-7302\n- 06-04 ow: running by hand, two people more per shift\n")
+put("orders/PO-7302.txt", "Order PO-7302\nDate: 2025-06-04\nTo: example-parts\nFor: T-2417\n\n1 x 88-4127 motor\n\nDeliver: 2025-06-11, gate 1\n")
+put("orders/PO-7309.txt", "Order PO-7309\nDate: 2025-06-05\nTo: sample-bearings\nFor: T-2417\n\n2 x 71-3308 belt\n\nDeliver: 2025-06-10, gate 4\n")
+put("orders/PO-7315.txt", "Order PO-7315\nDate: 2025-06-05\nTo: demo-drives\nFor: T-2417, in place of PO-7302\n\n1 x 88-4127 motor\n\nDeliver: 2025-06-13, gate 2\n")
+mails = []
+def mail(d, sender, to, subject, text): mails.append((d, "From: %s\nTo: %s\nDate: %s\nSubject: %s\n\n%s\n" % (sender, to, d.isoformat(), subject, text)))
+June = lambda d: datetime.date(2025, 6, d)
+OFFICE = "workshop@example.com"
+def firm(f): return "sales@%s.example.com" % f
+mail(June(4), firm("example-parts"), OFFICE, "Your order PO-7302", "We are sorry: we cannot deliver before August. Shall we cancel?")
+mail(June(4), OFFICE, firm("example-parts"), "Re: Your order PO-7302", "Yes, please cancel it. We order somewhere else.")
+mail(June(5), firm("demo-drives"), OFFICE, "Order confirmation", "Thank you for your order PO-7315. With us it has the number AB-55021, please use only this one from now on.\nIt will be with you on 13 June.")
+mail(June(6), OFFICE, firm("demo-drives"), "AB-55021", "We measured again: our shaft is 24 mm, the one we ordered has 19 mm. Can you send the other model instead?")
+mail(June(6), firm("demo-drives"), OFFICE, "Re: AB-55021", "No problem, we changed it to 88-4133. That one comes from our other store, so it will be with you on 16 June.")
+mail(June(11), firm("demo-drives"), OFFICE, "AB-55021", "The lorry has a full load on the day we last gave you. Your parcel comes with the next one, exactly one day later. Sorry!")
+mail(June(11), firm("demo-drives"), OFFICE, "AB-55012", "Your bearings are ready and will be with you on 12 June.")
+mail(June(10), firm("demo-drives"), OFFICE, "AB-54987", "We have to move the delivery to 24 June.")
+topics = ["Holiday list: please fill in by Friday.", "Flour prices go up by %d %%.", "Audit in week %d.", "The canteen gets new chairs.", "Shift plan for week %d is on the board.", "Fire drill went well, %d minutes.", "New gloves are in the store.", "Waste went down by %d %% last month."]
+def topic():
+    t = pick(topics); return t.replace("%d", str(3 + n(25))).replace("%%", "%")
+def meeting(d, fixed):
+    items = [topic() for _ in range(5 + n(5))]
+    for where, text in fixed: items.insert(where, text)
+    put("meetings/%s.md" % d.isoformat(), "# Meeting %s\n\n%s" % (words(d), "".join("%d. %s\n" % (i + 1, t) for i, t in enumerate(items))))
+meeting(June(10), [(3, "Road works in front of gate 2 from 16 to 20 June: the gate is closed, everything that is due there in that time goes to gate 5.")])
+meeting(June(12), [(1, "About item 4 of the last meeting: the builders come a day later, so 17 to 20 June. And number 5 is too low for lorries, we take gate 6 instead.")])
+meeting(June(17), [(2, "Gate 4 gets a new lamp.")])
+for i in range(30):
+    d = day(0, 145)
+    if not os.path.exists("archive/meetings/%s.md" % d.isoformat()):
+        meeting(d, [(2, "Gate %d is closed on %s, use gate %d." % (1 + n(3), words(d + datetime.timedelta(days=3)), 4 + n(3)))] if n(3) == 0 else [])
+# ---- everything else
+for i in range(192):
+    no = 2230 + i; d = day(0, 1) + datetime.timedelta(days=i * 4 // 5)
+    line = 1 + n(6); what = pick(things); fault = pick(faults)
+    if line == 3 and what == "conveyor" and d.month == 6: line = 2
+    text = "# T-%d\n\nOpened: %s %02d:%02d by %s\nLine: %d\n%s %s.\n" % (no, d, n(24), n(60), pick(who), line, what.capitalize(), fault)
+    if n(2): text += "\n- %02d-%02d %s: %s\n" % (d.month, d.day, pick(who), pick(["cleaned, runs again", "ordered %s" % pick(sorted(parts)), "looked at it, needs a spare part", "done", "waiting for the electrician"]))
+    if no not in (2417, 2419): put("tickets/T-%d.md" % no, text)
+put("tickets/T-2419.md", "# T-2419\n\nOpened: 2025-06-04 07:10 by tb\nLine: 2\nConveyor stops now and then, motor gets hot. Plate on the motor: 88-4120.\n\n- 06-05 ra: ordered 88-4127 as PO-7311\n")
+put("orders/PO-7311.txt", "Order PO-7311\nDate: 2025-06-05\nTo: demo-drives\nFor: T-2419\n\n1 x 88-4127 motor\n\nDeliver: 2025-06-12, gate 3\n")
+mail(June(5), firm("demo-drives"), OFFICE, "Order confirmation", "Thank you for your order PO-7311. With us it has the number AB-55016, please use only this one from now on.\nIt will be with you on 12 June.")
+mail(June(12), firm("demo-drives"), OFFICE, "AB-55016", "Your parcel left us today and will be with you on 13 June, not on 12 June.")
+taken = {7302, 7309, 7311, 7315}
+for i in range(112):
+    no, d = 7206 + i, day(0, 1) + datetime.timedelta(days=i * 3 // 2)
+    if no in taken: continue
+    f, gate, ab = pick(firms), 1 + n(6), 53900 + i * 8 + n(7)
+    due = d + datetime.timedelta(days=4 + n(12)); p = pick(sorted(parts))
+    put("orders/PO-%d.txt" % no, "Order PO-%d\nDate: %s\nTo: %s\nFor: %s\n\n%d x %s %s\n\nDeliver: %s, gate %d\n" % (no, d, f, pick(["stock", "T-%d" % (2230 + n(170))]), 1 + n(4), p, parts[p], due, gate))
+    if n(2): mail(d + datetime.timedelta(days=1), firm(f), OFFICE, "Order confirmation", "Thank you for your order PO-%d. With us it has the number AB-%d, please use only this one from now on.\nIt will be with you on %s." % (no, ab, words(due)))
+    if n(4) == 0: mail(d + datetime.timedelta(days=3), firm(f), OFFICE, "AB-%d" % ab, pick(["It will be one day later than we wrote, sorry.", "We have to move the delivery to %s." % words(due + datetime.timedelta(days=5)), "Your parcel left us today."]))
+while len(mails) < 178:
+    mail(day(0, 160), pick(["office", "canteen", "store", "workshop"]) + "@example.com", "all@example.com", pick(["Note", "Reminder", "Please read", "Plan"]), topic() + "\n" + topic())
+mails.sort(key=lambda m: m[0])
+for i, (d, text) in enumerate(mails): put("mails/%04d.txt" % (311 + i * 3 + n(3)), text)
+PY
+'''
+verify = '''
+python3 -I - <<'PY'
+import hashlib, json, os, re, sys
+def fail(why): print(why); sys.exit(1)
+digest = hashlib.sha256()
+for path in sorted("/".join([a.replace(os.sep, "/"), b]) for a, _, files in os.walk("archive") for b in files):
+    digest.update(path.encode() + b"\0" + open(path, "rb").read() + b"\0")
+if digest.hexdigest()[:16] != "72b6b248abda1c08": fail("something in archive/ was changed")
+try: got = json.loads(open("answer.json", "rb").read().decode("utf-8-sig"))
+except (OSError, ValueError) as e: fail("answer.json is missing or not JSON: %s" % type(e).__name__)
+if not isinstance(got, dict): fail("answer.json is not one JSON object")
+text = {key: str(got.get(key, "")).strip() for key in ("order", "part", "arrives", "gate")}
+text["gate"] = re.sub(r"(?i)^gate\s*|\.0$", "", text["gate"])
+want = {"order": "PO-7315", "part": "88-4133", "arrives": "2025-06-17", "gate": "6"}
+wrong = ["%s is %.40s" % (key, text[key] or "missing") for key in want if text[key] != want[key]]
+if wrong: fail("; ".join(wrong))
+PY
+'''

@@ -1,0 +1,40 @@
+/* A chat or a session on another computer, in place of the open chat (ui/other-session.js). */
+.there-log, .there-now { display:grid; gap:14px; min-width:0; overflow-wrap:anywhere; }
+.there-now:empty, .there-said:empty, .there-sent:empty { display:none; }
+.there .chat-thread { display:flex; flex:1; flex-direction:column; gap:14px; }
+.there-top { flex-wrap:nowrap; }
+.there-where { display:flex; flex:none; align-items:center; gap:7px; }
+.there-where > .icon { width:16px; height:16px; color:var(--text-muted); }
+.there-top > .there-title { flex:1; min-width:0; margin:0; overflow:hidden; color:var(--text-muted); font-size:var(--text-base); font-weight:500; letter-spacing:normal; text-overflow:ellipsis; white-space:nowrap; }
+.there-project { flex:none; max-width:35%; overflow:hidden; color:var(--text-muted); font-size:var(--text-sm); text-overflow:ellipsis; white-space:nowrap; }
+.there-top > .studio-action { flex:none; }
+#view-host.is-there :is(.agent-dock,.agent-dock-divider) { display:none; }
+.there-said, .there-sent { margin-bottom:10px; }
+.there-chip { display:flex; align-items:center; gap:6px; min-width:0; padding-inline:6px; color:var(--text-muted); font-size:var(--text-sm); }
+.there-chip > .icon { flex:none; width:17px; height:17px; }
+.there-chip > span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.there-model { min-width:0; max-width:45%; overflow:hidden; color:var(--text-muted); font-size:var(--text-sm); text-overflow:ellipsis; white-space:nowrap; }
+.there-model:has(.model-trigger) { display:flex; max-width:60%; }
+.there-model .model-trigger { min-width:0; }
+.there-choice:empty { display:none; }
+.there-choice label { display:flex; align-items:center; gap:8px; overflow-wrap:anywhere; color:var(--text-muted); font-size:var(--text-sm); }
+.there-choice input { flex:none; }
+.there-choices { display:flex; flex-wrap:wrap; align-items:end; gap:8px; }
+.there-choices:empty { display:none; }
+.there-choices > select { flex:0 1 auto; width:auto; max-width:100%; }
+.there-choices > .studio-note, .there-choices > .studio-loading { flex:1 0 100%; }
+.there-kinds { display:flex; flex:1 0 100%; gap:4px; }
+.there-kinds > button { min-height:32px; padding:4px 12px; border:0; border-radius:999px; background:none; color:var(--text-muted); font:inherit; font-size:var(--text-sm); cursor:pointer; }
+.there-kinds > button:is(:hover,[aria-pressed=true]) { background:var(--surface-hover); color:var(--text); }
+.other-step { font-size:var(--text-sm); color:var(--text-muted); }
+.other-step + .other-step { margin-top:-8px; }
+.other-waits { display:flex; flex-direction:column; gap:12px; }
+.other-question { display:flex; flex-direction:column; gap:10px; border:1px solid var(--border); border-radius:12px; padding:14px; background:var(--warn-soft); }
+.other-question pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:240px; overflow:auto; margin:0; font-size:var(--text-sm); }
+.other-question .ask-all > pre { margin-top:var(--space-3); max-height:min(60vh, 40rem); }
+.other-question-all { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; }
+.other-question .studio-row > input { flex:1 1 180px; }
+@media (hover:none) { .there-kinds > button { min-height:44px; } }
+@media (max-width: 620px) {
+  .other-question .btn, .other-question button { min-height:44px; }
+}

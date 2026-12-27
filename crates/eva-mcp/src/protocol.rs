@@ -201,6 +201,8 @@ pub(crate) struct ListToolsResult {
 pub struct CallToolResult {
     pub content: Vec<ContentBlock>,
     pub is_error: bool,
+    /// `structuredContent`, for a caller that needs values a server wrote as JSON.
+    pub structured: Option<Value>,
 }
 
 /// One content item inside a `tools/call` result.
@@ -246,7 +248,8 @@ impl CallToolResult {
                 content.push(parse_content_block(item));
             }
         }
-        Ok(Self { content, is_error })
+        let structured = obj.get("structuredContent").cloned();
+        Ok(Self { content, is_error, structured })
     }
 }
 
@@ -412,10 +415,12 @@ mod tests {
                 {"type": "resource", "resource": {"uri": "file:///a.txt", "mimeType": "text/plain"}},
                 {"type": "resource_link", "uri": "https://example.com/doc", "name": "Doc"},
                 {"type": "custom_widget", "foo": 1}
-            ]
+            ],
+            "structuredContent": {"pages": [{"id": 1}]}
         });
         let parsed = CallToolResult::from_value(raw).expect("parse");
         assert!(!parsed.is_error);
+        assert_eq!(parsed.structured.unwrap()["pages"][0]["id"], 1);
         assert_eq!(parsed.content.len(), 6);
         assert_eq!(parsed.content[0], ContentBlock::Text("hello".to_string()));
         assert_eq!(

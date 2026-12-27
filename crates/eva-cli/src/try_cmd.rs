@@ -1,5 +1,6 @@
 //! A foreground trial with its own retained data. Only the normal
-//! setup command creates credentials. Nothing here reads or prints the token.
+//! setup command creates credentials. Nothing here prints the token. The browser
+//! signs in with a one-time link, as after `eva open --start`.
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
@@ -14,12 +15,14 @@ use std::{env, fs};
 use clap::Args;
 use eva_setup::{Platform, RealHost, SetupHost};
 
+use crate::first_start::one_time_link;
+use crate::phone_cmd::{PhoneApi, RealApi};
 use crate::open_cmd::{resolve_app_address, OpenHost, SystemOpenHost};
 use crate::{emit_error, out_line, program_lookup};
 
 #[derive(Args)]
 pub(crate) struct TryArgs {
-    /// Print the local address without opening the browser.
+    /// Print a one-time link instead of opening the browser.
     #[arg(long)]
     no_open: bool,
 
@@ -283,12 +286,43 @@ fn startup_signal(child: &mut Child, bind: &str) -> io::Result<mpsc::Receiver<()
     Ok(rx)
 }
 
+/// A link that signs one browser in to the trial at `base`, once.
+fn sign_in_link(api: &dyn PhoneApi, base: &str) -> Option<String> {
+    one_time_link(api, base).map(|link| link.replacen("/app/#", "/app/?trial=1#", 1))
+}
+
+/// Every Enter in the terminal of the trial. Without a terminal there is none.
+fn enters() -> mpsc::Receiver<()> {
+    let (tx, rx) = mpsc::channel();
+    if io::stdin().is_terminal() {
+        thread::spawn(move || io::stdin().lines().map_while(Result::ok).all(|_| tx.send(()).is_ok()));
+    }
+    rx
+}
+
+/// Give the person's browser this address, or print it.
+fn show(browser: &Arc<dyn OpenHost + Send + Sync>, url: String, signs_in: bool, no_open: bool) -> io::Result<()> {
+    if no_open {
+        return if signs_in { out_line(&format!("Open this link. It signs in one browser, within 10 minutes: {url}")) } else { Ok(()) };
+    }
+    let browser = Arc::clone(browser);
+    // Some desktop openers wait for the browser to close. Keep the owner
+    // responsive to Ctrl+C even when an opener blocks.
+    thread::Builder::new().spawn(move || {
+        if browser.open_browser(&url).is_err() {
+            let _ = out_line(&format!("Open this in your browser: {url}"));
+        }
+    })?;
+    Ok(())
+}
+
 fn serve(
     host: &impl TrialHost,
-    browser: Box<dyn OpenHost + Send>,
+    browser: Arc<dyn OpenHost + Send + Sync>,
     trial: &Trial,
     listener: TcpListener,
     args: TryArgs,
+    person: bool,
     stopped: &AtomicBool,
 ) -> io::Result<()> {
     let bind = listener.local_addr()?.to_string();
@@ -329,6 +363,12 @@ fn serve(
     }
     out_line(&format!("Eva is ready on this computer at {url}"))?;
     out_line("Keep this window open. Press Ctrl+C to stop the trial.")?;
+    // As with `eva open`: a program that Eva started gets no link that signs in.
+    let link = || person.then(|| sign_in_link(&RealApi::of(trial.data()), &base)).flatten();
+    let first = link();
+    if first.is_some() {
+        out_line("Press Connect this browser on the page. After a reload, press Enter here for a new link.")?;
+    }
     out_line(&format!(
         "Trial sign-in file at {}",
         trial.data().join(eva_setup::TOKEN_FILE_NAME).display()
@@ -344,24 +384,22 @@ fn serve(
     }
     if copied {
         out_line("Paste the token into this trial's sign-in page, then clear your clipboard and its history.")?;
-    } else {
+    } else if first.is_none() {
         if args.copy_token {
             out_line("Eva could not copy the token. Sign in manually.")?;
         }
         out_line("Choose Sign in with trial file in your browser and select the file above.")?;
         out_line("Or open it privately and paste only the value after the equals sign on the first line.")?;
     }
-    out_line("Reloading the page asks you to sign in again with this same trial file.")?;
-    if !args.no_open {
-        // Some desktop openers wait for the browser to close. Keep the owner
-        // responsive to Ctrl+C even when an opener blocks.
-        thread::Builder::new().spawn(move || {
-            if browser.open_browser(&url).is_err() {
-                let _ = out_line("Open the address above in your browser.");
-            }
-        })?;
-    }
+    let signs_in = first.is_some();
+    show(&browser, first.unwrap_or_else(|| url.clone()), signs_in, args.no_open)?;
+    let enters = enters();
     while !stopped.load(Ordering::Acquire) {
+        if enters.try_recv().is_ok() {
+            if let Some(again) = link() {
+                show(&browser, again, true, args.no_open)?;
+            }
+        }
         if daemon.0.try_wait()?.is_some() {
             return Err(io::Error::other("The trial daemon exited."));
         }
@@ -414,8 +452,8 @@ pub(crate) fn run_try(args: TryArgs, json: bool, started_by_eva: bool) -> io::Re
         host.mark_sign_in_file(&trial)?;
         let listener = host.reserve_port()?;
         trial.configure(&host, listener.local_addr()?.port())?;
-        let browser = Box::new(SystemOpenHost::new(Platform::current()));
-        serve(&host, browser, &trial, listener, args, &stopped)
+        let browser = Arc::new(SystemOpenHost::new(Platform::current()));
+        serve(&host, browser, &trial, listener, args, !started_by_eva, &stopped)
     })();
     if stopped.load(Ordering::Acquire) {
         out_line(&format!(
@@ -433,6 +471,18 @@ pub(crate) fn run_try(args: TryArgs, json: bool, started_by_eva: bool) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_browser_signs_in_to_a_trial_with_a_link_that_works_once() {
+        struct Daemon;
+        impl PhoneApi for Daemon {
+            fn call(&self, _: &str, _: &str, _: Option<&serde_json::Value>) -> Result<serde_json::Value, crate::daemon_client::DaemonError> {
+                Ok(serde_json::json!({ "code": "0123456789abcdef0123456789abcdef" }))
+            }
+        }
+        let link = sign_in_link(&Daemon, "http://127.0.0.1:49152/app/").unwrap();
+        assert_eq!(link, "http://127.0.0.1:49152/app/?trial=1#pair=0123456789abcdef0123456789abcdef");
+    }
 
     #[test]
     fn trial_windows_chrome_lookup_keeps_the_private_profile_and_path() {

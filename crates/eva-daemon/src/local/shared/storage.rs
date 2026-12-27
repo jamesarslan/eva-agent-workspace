@@ -134,6 +134,7 @@ fn select(
             local.insert((*harness).into(), rec.defaults_for(harness));
         }
         write_setting(tx, HARNESS_DEFAULTS_KEY, &map, actor)?;
+        crate::local::menu::release_work(tx, None, actor)?;
     }
     tx.execute("UPDATE agent_choices SET preferred=0 WHERE preferred=1", [])
         .map_err(conflict)?;
@@ -196,6 +197,7 @@ pub(in crate::local) fn prefer_lane(db: &EvaDb, actor: &str) -> Result<(), Local
     let mut conn = db.open_conn().map_err(LocalError::Conflict)?;
     let tx = begin_edit(&mut conn)?;
     clear_shared_default(&tx, None, actor)?;
+    crate::local::menu::release_work(&tx, None, actor)?;
     tx.execute("UPDATE agent_choices SET preferred=0 WHERE preferred=1", [])
         .map_err(conflict)?;
     tx.commit().map_err(conflict)
@@ -270,7 +272,7 @@ pub(crate) fn unique_connection_name(conn: &Connection, label: &str) -> Result<b
     unique_label(conn, label, &super::models::all(conn)?)
 }
 
-pub(super) fn unique_label(conn: &Connection, label: &str, providers: &[SharedProviderRecord]) -> Result<bool, LocalError> {
+pub(in crate::local) fn unique_label(conn: &Connection, label: &str, providers: &[SharedProviderRecord]) -> Result<bool, LocalError> {
     let folded = label.to_lowercase();
     if providers.iter().any(|r| r.label.to_lowercase() == folded) {
         return Ok(false);
@@ -301,7 +303,7 @@ pub(crate) fn save_reviewed_provider(
     if rec.account_id.is_some()
         || !rec.supported()
         || !rec.stored_slot_valid()
-        || (rec.keyless || rec.eva_local()) != key.is_empty()
+        || rec.key_in_vault() == key.is_empty()
         || crate::model_connections::account_name(&rec.label).is_err()
         || (!key.is_empty()
             && [&rec.label, &rec.model, &rec.base_url, &rec.reasoning_effort]
@@ -314,6 +316,11 @@ pub(crate) fn save_reviewed_provider(
     }
     if rec.eva_local() && rec.resolve_key(db).is_none() {
         return Err(LocalError::Conflict("Start this model in Local before adding it.".into()));
+    }
+    if let Some(variable) = rec.key_variable().filter(|_| !rec.key_present()) {
+        return Err(LocalError::Conflict(format!(
+            "{variable} is not set where Eva runs. Set it, restart Eva and try again."
+        )));
     }
     let mut conn = db.open_conn().map_err(LocalError::Conflict)?;
     let tx = begin_edit(&mut conn)?;
@@ -340,7 +347,7 @@ pub(crate) fn save_reviewed_provider(
     }
     // Never hold the write lock during a request to an external provider.
     // The slot includes a fresh UUID. On commit failure erase that slot only.
-    let vault = (!rec.keyless && !rec.eva_local()).then(|| provider_vault(db, false));
+    let vault = rec.key_in_vault().then(|| provider_vault(db, false));
     if let Some(v) = &vault {
         v.put(eva_plugins::VAULT_SERVICE, &rec.vault_slot, key)
             .map_err(|_| LocalError::Conflict("Could not save this key to the vault.".into()))?;

@@ -1,0 +1,96 @@
+/* The page of one connected app, its three rows, and the question before one of its steps. */
+.app-page { display: grid; gap: var(--space-6); max-width: 760px; }
+.app-page > :empty, .app-page .studio-stack:empty { display: none; }
+.app-page h2 { margin: var(--space-4) 0 0; font-size: var(--text-lg); }
+.app-back { display: inline-flex; align-items: center; justify-self: start; gap: var(--space-2); min-height: 32px; color: var(--text-muted); font-size: var(--text-sm); text-decoration: none; }
+.app-back:hover { color: var(--text); }
+.app-back .icon { transform: rotate(90deg); }
+.app-top { display: grid; gap: var(--space-5); }
+.app-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-5); }
+.app-letter { display: grid; place-items: center; flex: none; width: 44px; height: 44px; border-radius: var(--radius-xl); background: var(--accent-soft); color: var(--accent-soft-text); font-size: var(--text-lg); font-weight: var(--weight-strong); }
+.app-name { flex: 1 1 200px; min-width: 0; }
+.app-name h1 { margin: 0; overflow-wrap: anywhere; }
+.app-name h1:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.app-state { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-3); margin: 0; color: var(--text-muted); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.app-state .your-plugin-why { flex-basis: 100%; }
+.app-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--border-control); }
+.app-state.ok .app-dot { background: var(--ok); }
+.app-state.warn .app-dot { background: var(--warn); }
+.app-page button.app-who, .app-line { display: flex; align-items: center; gap: var(--space-4); width: 100%; min-height: 48px; padding: var(--space-4) var(--space-6); border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--surface); color: inherit; font: inherit; text-align: start; }
+.app-page button.app-who { cursor: pointer; }
+.app-page button.app-who:hover { border-color: var(--border-strong); }
+.app-who-now { flex: 1; min-width: 0; color: var(--text-muted); text-align: end; overflow-wrap: anywhere; }
+.app-who .icon { flex: none; transform: rotate(-90deg); color: var(--text-muted); }
+.app-line { background: var(--surface-sunken); }
+.app-line > :first-child { flex: 1; min-width: 0; }
+.app-line > button { flex: none; }
+.app-program { display: flex; align-items: center; justify-content: space-between; gap: var(--space-5); min-height: 40px; cursor: pointer; }
+
+.app-rule-rows { border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--surface); overflow: hidden; }
+.app-rule-rows > section + section { border-top: 1px solid var(--border); }
+.app-rule-line { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding-inline-end: var(--space-6); }
+.studio .app-rule-open { display: flex; flex: 1; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); min-width: 0; min-height: 60px; padding: var(--space-3) var(--space-3) var(--space-3) var(--space-6); border: 0; background: none; color: inherit; font: inherit; text-align: start; cursor: pointer; }
+.studio .app-rule-open:disabled { cursor: default; opacity: 1; }
+.app-rule-open > span:not(.studio-chip) { display: grid; }
+.app-rule-open strong { font-weight: var(--weight-medium); }
+.app-rule-open .icon { flex: none; transform: rotate(-90deg); color: var(--text-muted); }
+.app-rule-open[aria-expanded=true] .icon { transform: none; }
+.app-rule-open:disabled .icon { visibility: hidden; }
+.app-rule-open:focus-visible, .app-tool-about summary:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: var(--radius-md); }
+
+.app-rule { display: inline-flex; flex: none; padding: 2px; border-radius: var(--radius-md); background: var(--surface-sunken); }
+.studio .app-rule button { min-width: 46px; min-height: 30px; padding: 0 var(--space-4); border: 1px solid transparent; border-radius: var(--radius-sm); background: none; color: var(--text-muted); font: inherit; font-size: var(--text-sm); cursor: pointer; }
+.studio .app-rule button:hover { color: var(--text); }
+.studio .app-rule button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.studio .app-rule button[aria-pressed=true] { border-color: var(--border-strong); background: var(--surface); color: var(--text); font-weight: var(--weight-strong); }
+.studio .app-rule button[data-rule=allow][aria-pressed=true] { border-color: transparent; background: var(--accent-soft); color: var(--accent-soft-text); }
+.studio .app-rule button[data-rule=off][aria-pressed=true] { border-color: transparent; background: var(--danger-soft); color: var(--danger-text); }
+
+.app-tools { margin: 0; padding: 0 0 var(--space-3); list-style: none; }
+.app-tools > li { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); padding: var(--space-2) var(--space-6) var(--space-2) calc(var(--space-6) + 24px); }
+.app-tool-about { flex: 1; min-width: 0; }
+.app-tool-about summary { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--space-3); min-height: 34px; list-style: none; cursor: pointer; overflow-wrap: anywhere; }
+.app-tool-about summary::-webkit-details-marker { display: none; }
+.app-tool-about summary:hover > span:first-child { text-decoration: underline; text-underline-offset: 3px; }
+.app-tool-about p { margin: 0 0 var(--space-2); color: var(--text-muted); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.app-tool-about code { font-size: var(--text-xs); color: var(--text-muted); overflow-wrap: anywhere; }
+
+.app-question-head { display: flex; align-items: center; gap: var(--space-4); min-width: 0; }
+.app-question-head > div { min-width: 0; }
+.app-question-head .app-letter { width: 36px; height: 36px; border-radius: var(--radius-md); font-size: var(--text-md); }
+.app-question-head p { margin: 0; color: var(--text-muted); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.app-question-head h3 { margin: 0; font-size: var(--text-lg); font-weight: var(--weight-strong); line-height: 1.35; overflow-wrap: anywhere; }
+.app-question-values { display: grid; gap: var(--space-2); max-height: min(320px, 44dvh); margin: 0; overflow: auto; }
+.app-question-values > div { display: grid; grid-template-columns: minmax(84px, 150px) minmax(0, 1fr); gap: var(--space-4); }
+.app-question-values dt { color: var(--text-muted); overflow-wrap: anywhere; }
+.app-question-values dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.app-question-details summary { width: fit-content; color: var(--text-muted); font-size: var(--text-sm); cursor: pointer; }
+.folder-question { display: grid; gap: var(--space-3); justify-items: start; }
+.folder-question > * { min-width: 0; max-width: 100%; margin: 0; overflow-wrap: anywhere; }
+.folder-question h3 { font-size: var(--text-lg); font-weight: var(--weight-strong); }
+.folder-question ul { margin: 0; padding-left: var(--space-6); font-size: var(--text-sm); }
+.folder-question summary { color: var(--text-muted); font-size: var(--text-sm); cursor: pointer; }
+.folder-question-way { display: grid; grid-template-columns: 210px minmax(0, 1fr); align-items: center; gap: var(--space-4); width: 100%; }
+.folder-question-way p { margin: 0; color: var(--text-muted); font-size: var(--text-sm); }
+.app-question-details[open] { display: grid; gap: var(--space-2); }
+.app-question-details .ask-command { margin: var(--space-2) 0 0; }
+.app-question-details code { overflow-wrap: anywhere; }
+
+@media (max-width: 620px) {
+  .app-page button.app-who, .app-line { padding-inline: var(--space-5); }
+  .app-back { min-height: 44px; }
+  .app-head { flex-wrap: nowrap; }
+  .app-name { flex-basis: 0; }
+  .app-page .app-head .btn.icon { min-width: 44px; min-height: 44px; }
+  .app-rule-line { flex-wrap: wrap; gap: 0; padding: 0 var(--space-5) var(--space-4); }
+  .studio .app-rule-open { flex-basis: 100%; min-height: 52px; padding-inline: 0; }
+  .app-rule { flex: 1 1 100%; }
+  .studio .app-rule button { flex: 1; min-height: 44px; }
+  .app-tools > li { flex-wrap: wrap; gap: 0; padding: var(--space-2) var(--space-5) var(--space-3); }
+  .app-tool-about { flex-basis: 100%; }
+  .app-tool-about summary { min-height: 44px; }
+  .app-question-values > div { grid-template-columns: 1fr; gap: 0; }
+  .folder-question-way { grid-template-columns: 1fr; gap: var(--space-1); }
+  .folder-question .btn { min-height: 44px; }
+  .app-question .btn { min-height: 44px; }
+}

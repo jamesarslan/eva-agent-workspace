@@ -1,0 +1,14 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Harbour office</title>
+<style>body{font:17px system-ui;max-width:640px;margin:40px auto}label{display:block;margin:16px 0 4px}input[type=text],input[type=email],select,textarea{font:inherit;width:100%;padding:8px}fieldset{margin:16px 0}fieldset label,.rules{display:inline-block;margin-right:18px}button{font:inherit;padding:10px 18px}</style>
+<nav><a href="/form">Harbour office</a> <a href="/form?page=map">Map</a> <a href="/form?page=prices">Prices</a></nav>
+<h1>Ask the harbour office</h1>
+<p>We answer within two working days.</p>
+<form action="/result/form">
+<label for="name">Full name</label><input type="text" id="name" name="name" required>
+<label for="email">Email address</label><input type="email" id="email" name="email" required>
+<label for="topic">Topic</label><select id="topic" name="topic" required><option value="">Choose one</option><option value="general">General question</option><option value="berth">Berth booking</option><option value="lost">Lost property</option></select>
+<label for="message">Your message</label><textarea id="message" name="message" rows="5" required></textarea>
+<fieldset><legend>How should we reply?</legend><label><input type="radio" name="reply" value="email" checked> By email</label><label><input type="radio" name="reply" value="post"> By post</label></fieldset>
+<p class="rules"><label><input type="checkbox" name="rules" required> I have read the harbour rules</label></p>
+<p><button>Send request</button></p>
+</form></html>

@@ -12,11 +12,19 @@ use std::collections::{HashMap, VecDeque};
 
 use serde_json::Value;
 
-use crate::message::Message;
-use crate::tools::fs::{
-    is_harness_note_line, is_reading_note_or_header, normalize_to_crlf,
-    parse_new_line_number_prefix, LINE_NUMBERS_HEADER,
+use crate::message::{Message, ToolCall};
+use crate::repair::arguments_that_ran;
+use eva_approvals::listing::{
+    join_lines_preserving_style, split_lines_preserving_style, strip_copied_old_text,
+    strip_number_or_bar_prefix,
 };
+pub(crate) use eva_approvals::listing::parse_lone_bar_prefix;
+pub use eva_approvals::listing::{parse_any_line_number_prefix, strip_reading_notes_and_headers};
+
+use crate::tools::fs::{
+    is_harness_note_line, normalize_to_crlf, parse_new_line_number_prefix, LINE_NUMBERS_HEADER,
+};
+
 /// Maximum number of distinct files kept in the per-turn shown-listings cache (FIFO).
 pub const MAX_SHOWN_FILES: usize = 32;
 
@@ -69,14 +77,13 @@ impl ShownListings {
     /// ignored so files that genuinely contain `1 | text` lines are never mistreated.
     pub fn from_messages(messages: &[Message]) -> Self {
         let mut shown = Self::new();
-        let mut call_args: HashMap<&str, (&str, Option<Value>)> = HashMap::new();
+        let mut calls: HashMap<&str, &ToolCall> = HashMap::new();
 
         for msg in messages {
             match msg {
                 Message::Assistant { tool_calls, .. } => {
                     for tc in tool_calls {
-                        let parsed = serde_json::from_str::<Value>(&tc.arguments).ok();
-                        call_args.insert(tc.id.as_str(), (tc.name.as_str(), parsed));
+                        calls.insert(tc.id.as_str(), tc);
                     }
                 }
                 Message::Tool {
@@ -84,6 +91,7 @@ impl ShownListings {
                     name,
                     content,
                     is_error,
+                    ..
                 } => {
                     if *is_error {
                         continue;
@@ -91,9 +99,8 @@ impl ShownListings {
                     if name == "search_files" {
                         shown.record_search_output(content);
                     } else if name == "read_file" {
-                        let args = call_args
-                            .get(tool_call_id.as_str())
-                            .and_then(|(_, v)| v.as_ref());
+                        let args = calls.get(tool_call_id.as_str()).and_then(|call| arguments_that_ran(call));
+                        let args = args.as_ref();
                         let requested_numbered = args
                             .and_then(|v| v.get("numbered"))
                             .and_then(Value::as_bool)
@@ -278,111 +285,6 @@ pub fn extract_search_file_lines(output: &str) -> Vec<(String, usize, String)> {
     out
 }
 
-/// Parse a leading 1-based `<opt spaces><N><separator><rest>` line-number prefix using any
-/// observed listing separator:
-/// - tab and bar: `\t| ` (or `\t|` at EOL)
-/// - tab alone: `\t`
-/// - bar alone: ` | ` / `| ` (or ` |` / `|` at EOL)
-/// - colon and space: `: ` (or `:` at EOL)
-///
-/// Ordinary numbered lists (`1. item`, `2) item`) return `None`.
-pub fn parse_any_line_number_prefix(line: &str) -> Option<(usize, &str)> {
-    let bytes = line.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
-        pos += 1;
-    }
-    let digit_start = pos;
-    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-        pos += 1;
-    }
-    if pos == digit_start {
-        return None;
-    }
-    let num: usize = line[digit_start..pos].parse().ok()?;
-    if num == 0 {
-        return None;
-    }
-    let tail = &line[pos..];
-    if let Some(rest) = tail.strip_prefix("\t| ") {
-        Some((num, rest))
-    } else if tail == "\t|" {
-        Some((num, ""))
-    } else if let Some(rest) = tail.strip_prefix('\t') {
-        Some((num, rest))
-    } else if let Some(rest) = tail.strip_prefix(": ") {
-        Some((num, rest))
-    } else if tail == ":" {
-        Some((num, ""))
-    } else if let Some(rest) = tail.strip_prefix(" | ") {
-        Some((num, rest))
-    } else if tail == " |" {
-        Some((num, ""))
-    } else if let Some(rest) = tail.strip_prefix("| ") {
-        Some((num, rest))
-    } else if tail == "|" {
-        Some((num, ""))
-    } else {
-        None
-    }
-}
-
-/// Parse a lone leading bar separator (`<opt spaces/tabs>| <rest>`) as sometimes echoed by
-/// small models in final answers. Returns `Some(rest)` when `rest` is non-empty.
-pub(crate) fn parse_lone_bar_prefix(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start_matches([' ', '\t']);
-    let rest = trimmed.strip_prefix("| ")?;
-    if rest.is_empty() {
-        None
-    } else {
-        Some(rest)
-    }
-}
-
-fn split_lines_preserving_style(text: &str) -> (Vec<&str>, &'static str, bool) {
-    let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let trailing_newline = text.ends_with('\n');
-    let lines: Vec<&str> = text.lines().collect();
-    (lines, line_ending, trailing_newline)
-}
-
-fn join_lines_preserving_style(lines: &[&str], line_ending: &str, trailing_newline: bool) -> String {
-    if lines.is_empty() {
-        return String::new();
-    }
-    let mut out = lines.join(line_ending);
-    if trailing_newline {
-        out.push_str(line_ending);
-    }
-    out
-}
-
-/// Always strip lines that are only the legacy numbered-listing header or a `[eva: ...]`
-/// reading note. Returns `Some(cleaned)` iff at least one line was removed.
-pub fn strip_reading_notes_and_headers(text: &str) -> Option<String> {
-    if text.is_empty() {
-        return None;
-    }
-    let (raw_lines, line_ending, trailing_newline) = split_lines_preserving_style(text);
-    let mut kept: Vec<&str> = Vec::with_capacity(raw_lines.len());
-    let mut dropped = false;
-    for line in raw_lines {
-        if is_reading_note_or_header(line) {
-            dropped = true;
-        } else {
-            kept.push(line);
-        }
-    }
-    if !dropped {
-        return None;
-    }
-    Some(join_lines_preserving_style(
-        &kept,
-        line_ending,
-        trailing_newline,
-    ))
-}
-
 /// Strip echoed listing line numbers from `text` before `write_file` or `edit_file`.
 ///
 /// Strips when either:
@@ -532,14 +434,6 @@ pub fn strip_copied_line_numbers_for_write(
     ))
 }
 
-fn strip_number_or_bar_prefix(line: &str) -> Option<&str> {
-    if let Some((_, rest)) = parse_any_line_number_prefix(line) {
-        Some(rest)
-    } else {
-        parse_lone_bar_prefix(line)
-    }
-}
-
 fn count_matches_in_current(current: &str, needle: &str) -> usize {
     let direct = current.match_indices(needle).count();
     if direct > 0 {
@@ -574,37 +468,7 @@ pub fn strip_edit_args_for_shown_listings(
         return None;
     }
 
-    let (raw_lines, line_ending, trailing_newline) = split_lines_preserving_style(old_text);
-    let mut stripped_lines: Vec<&str> = Vec::with_capacity(raw_lines.len());
-    let mut stripped_prefix = false;
-    let mut dropped_notes = false;
-
-    for &line in &raw_lines {
-        if is_harness_note_line(line) {
-            dropped_notes = true;
-            continue;
-        }
-        if line.is_empty() {
-            stripped_lines.push("");
-            continue;
-        }
-        if let Some(rest) = strip_number_or_bar_prefix(line) {
-            stripped_prefix = true;
-            stripped_lines.push(rest);
-        } else {
-            stripped_lines.push(line);
-        }
-    }
-
-    if (!stripped_prefix && !dropped_notes) || stripped_lines.is_empty() {
-        return None;
-    }
-
-    let candidate_old =
-        join_lines_preserving_style(&stripped_lines, line_ending, trailing_newline);
-    if candidate_old.is_empty() || candidate_old == old_text {
-        return None;
-    }
+    let (candidate_old, stripped_prefix, dropped_notes) = strip_copied_old_text(old_text)?;
 
     let matches = count_matches_in_current(current, &candidate_old);
     let valid_match = if replace_all {

@@ -145,11 +145,9 @@
     check($(".fa-relation").textContent === "Current turn · 1 question" && $(".fa-detail").textContent.includes("1 question"),
       "request count missing or period repeated");
     check($(".fa-board.fa-still"), "motion restarted while waiting for review");
-    const footer = document.querySelector("#bottom-bar").getBoundingClientRect();
-    if (footer.height) {
+    if (innerWidth < 720) {
       $('.fa-node[data-step="event-7"]').click();
-      check($(".fa-detail .fa-jump").getBoundingClientRect().bottom <= footer.top + 1,
-        "message link under the phone navigation");
+      check($(".fa-detail .fa-jump").getBoundingClientRect().bottom <= innerHeight + 1, "message link below the screen");
     }
     const longName = "AlwaysVerifyTheExpandedKeyboardAccessibleControls";
     packet(status(9, "helper_message", "A note", { from: "QA", to: longName, message_id: "m3" }));

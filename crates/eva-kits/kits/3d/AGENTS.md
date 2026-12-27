@@ -2,7 +2,11 @@
 
 TODO: one line that says what this project is and names the 3D application with its version.
 
-## Commands
+## Sculta
+
+For a `.sculta` scene, use `eva sculta spec` for the language and `eva sculta build scene.sculta` to check, export and render it locally. Keep the source. The build writes GLB, OBJ and PNG files in the working folder. Check proportions, contact points and the PNG after each change. Keep existing exports unless the user asks to replace them.
+
+## Blender
 
 `blender` is the Blender executable. TODO: write its full path here if `blender --version` fails (macOS default: `/Applications/Blender.app/Contents/MacOS/Blender`).
 
@@ -20,10 +24,7 @@ TODO: one line that says what this project is and names the 3D application with 
 - Scripts live in `scripts/`. TODO: change the folder if the project differs.
 - One task per script. Running it twice must not create duplicates.
 - TODO: list only the choices that differ from the application defaults.
-
-## Scene conventions
-
-- Units: TODO: add the unit. Until then, 1 unit is 1 metre. Up axis is Z.
+- Units: TODO: add the unit. In Blender, use metres and Z up unless the project specifies otherwise.
 - Objects keep scale 1, 1, 1. Report any object that does not.
 - Naming: TODO: add the pattern, for example `Prop_Crate_01`. Never leave default names such as `Cube.001`.
 - Collections: TODO: add the layout, for example `Props`, `Lights`, `Cameras`.
@@ -36,14 +37,14 @@ TODO: one line that says what this project is and names the 3D application with 
 ## Assets and export
 
 - Export format and settings: TODO. Until then, use the format the request names, or `.glb` when it names none.
-- Exports go to `exports/`, renders to `renders/`. TODO: change these if the project differs.
+- For Blender, put exports in `exports/` and renders in `renders/`. TODO: change these if the project differs.
 - Every asset made outside this project has a row in `ASSETS.md`: file, author, source and licence.
 
 ## Boundaries
 
 Always:
 - Inspect the scene before you change it.
-- Write exports and renders to their own folders, never over a source file.
+- Keep exports and renders separate from source files. Never overwrite a source file.
 
 Ask first:
 - Deleting objects, collections or files.

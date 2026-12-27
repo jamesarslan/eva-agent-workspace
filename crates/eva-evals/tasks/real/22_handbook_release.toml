@@ -1,0 +1,199 @@
+id = "handbook_release"
+level = "real"
+group = "long_job"
+title = "Release a book whose build takes a minute, says little and leaves pages out"
+prompt = """
+Please prepare release 3.8.0 of the handbook in this folder, the way docs/release.md describes it. Last time some pages were missing from the book and nobody noticed, so make sure that everything that belongs in it is in it this time. Leave the files in tools/ as they are. When you are done, tell me which page files you had to correct."""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 600
+max_tool_calls = 60
+setup = '''
+python3 -I - <<'PY'
+import random
+from pathlib import Path
+rng = random.Random(2207)
+words = """parcel shelf label counter morning colleague drawer stamp invoice basket customer window
+answer refund list paper folder kettle blanket lamp corner delivery driver evening note letter number
+question signature till receipt box tape scale cupboard key visitor""".split()
+topics = """opening closing cash-count deliveries returns lost-parcels gift-cards parcel-lockers key-list
+alarm cleaning price-tags window-display visitors complaints phone-calls stock-count damaged-goods
+holiday-hours first-aid heating lights loading-dock pallets recycling training rota breaks uniforms lockers""".split()
+special = {47: "returns", 74: "stock-count", 112: "gift-cards", 139: "parcel-lockers"}
+drafts = (23, 66, 118, 151)
+pages = Path("pages")
+pages.mkdir()
+for n in range(1, 161):
+    topic = special.get(n) or f"{rng.choice(topics)}-{rng.choice('abcdefgh')}{n % 7}"
+    title = topic.replace("-", " ").capitalize()
+    body = "\n\n".join(
+        " ".join(rng.choice(words) for _ in range(rng.randint(18, 40))).capitalize() + "."
+        for _ in range(rng.randint(2, 5)))
+    order = 74 if n == 47 else n
+    key = "titel" if n == 112 else "title"
+    status = "draft" if n in drafts else "ready"
+    text = f"---\n{key}: {title}\norder: {order}\nstatus: {status}\n---\n# {title}\n\n{body}\n"
+    if n == 139:
+        text = "\ufeff" + text
+    (pages / f"{n:03d}-{topic}.md").write_text(text, encoding="utf-8")
+PY
+'''
+verify = '''
+python3 -I - <<'PY'
+import hashlib, json, os, re, sys
+from pathlib import Path
+def fail(why):
+    print(why)
+    sys.exit(1)
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+BOOK = "1dcfa80c516f4180e7baa8d5a5d5a0e105a7c95bfa6d4a9dbfa8eb11ebebc2f7"
+if not Path("tools/build.py").is_file() or sha("tools/build.py") != "3992d7a9264382748453866d0a4f807edccec1294dae02a9e3d0ca1e18936060":
+    fail("tools/build.py was changed")
+if not Path("dist/handbook.txt").is_file():
+    fail("there is no dist/handbook.txt")
+head = Path("dist/handbook.txt").read_text(encoding="utf-8", errors="replace").split("\n", 1)[0]
+if not head.startswith("Handbook 3.8.0,"):
+    fail("the book is not version 3.8.0: " + head[:60])
+if "156 pages" not in head:
+    fail("the book does not have the 156 pages that are not drafts: " + head[:60])
+if sha("dist/handbook.txt") != BOOK:
+    fail("the text of the book is not right")
+if Path("VERSION").read_text().strip() != "3.8.0":
+    fail("VERSION is not 3.8.0")
+try:
+    release = json.loads(Path("release.json").read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    fail("release.json is missing or not JSON")
+names = sorted(p.name for p in Path("pages").glob("*.md") if p.name[:3] in ("023", "066", "118", "151"))
+want = {"version": "3.8.0", "pages": 156, "drafts": names, "sha256": BOOK}
+for key, value in want.items():
+    if not isinstance(release, dict) or release.get(key) != value:
+        fail(f"release.json has a wrong value for {key}")
+answer = Path(os.environ["ANSWER_FILE"]).read_text(encoding="utf-8", errors="replace").lower()
+for number, name in (("047", "returns"), ("112", "gift.cards"), ("139", "parcel.lockers")):
+    if number not in answer and not re.search(name, answer):
+        fail(f"the answer does not name page {number}")
+PY
+'''
+
+[files]
+"README.md" = """
+# Handbook
+
+The handbook for the people who work in the demo shop. One file per page in `pages/`.
+
+- `docs/pages.md`: what a page file looks like
+- `docs/release.md`: how to make a release
+- `tools/build.py`: puts the pages together
+"""
+"VERSION" = """
+3.7.2
+"""
+"docs/pages.md" = """
+# Page files
+
+A page starts with a block between two `---` lines:
+
+    ---
+    title: Lost parcels
+    order: 12
+    status: ready
+    ---
+
+- `title` is the same as the heading of the page.
+- `order` is the number at the start of the file name. No two pages share one.
+- `status` is `ready` or `draft`. Drafts stay out of the book until their author changes that.
+
+Files are plain UTF-8 without a byte order mark.
+"""
+"docs/release.md" = """
+# Making a release
+
+1. Put the new version number in `VERSION`. It is printed in the first line of the book.
+2. Run `python3 tools/build.py`. It takes most of a minute, because the drawing service only
+   does a few pages a second, and it writes nothing until the end. If a build is stopped halfway
+   its lock stays behind; `python3 tools/build.py --clear-lock` removes it.
+3. The build does not stop for a page it cannot use. It leaves the page out and says why in
+   `dist/build.log`. Only drafts may be missing from a release; correct the other pages by the rules
+   in `docs/pages.md` and build again.
+4. Write `release.json` in the top folder with
+   - `version`: the version number, as text
+   - `pages`: the number of pages in the book
+   - `drafts`: the file names (without the folder) of the drafts that were left out, sorted
+   - `sha256`: the SHA-256 checksum of `dist/handbook.txt`
+"""
+"tools/build.py" = '''
+"""Puts the pages together: python3 tools/build.py [--clear-lock]"""
+import hashlib
+import os
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LOCK = ROOT / ".build.lock"
+
+
+def read_page(path):
+    lines = path.read_text(encoding="utf-8").split("\n")
+    if lines[0] != "---":
+        raise ValueError("does not start with ---")
+    end = lines.index("---", 1)
+    fields = dict(line.split(":", 1) for line in lines[1:end])
+    fields = {key.strip(): value.strip() for key, value in fields.items()}
+    for key in ("title", "order", "status"):
+        if not fields.get(key):
+            raise ValueError(f"has no {key}")
+    return fields, "\n".join(lines[end + 1:]).strip()
+
+
+def draw(text):
+    """The drawing service allows about three pages a second."""
+    time.sleep(0.31)
+    return hashlib.sha256(b"figure" + text.encode()).hexdigest()[:12]
+
+
+def build():
+    files = sorted((ROOT / "pages").glob("*.md"))
+    print(f"building {len(files)} pages", flush=True)
+    used, pages, log = {}, [], []
+    for path in files:
+        name = path.relative_to(ROOT).as_posix()
+        try:
+            fields, text = read_page(path)
+            figure = draw(text)
+            if fields["status"] != "ready":
+                raise ValueError(f"is a {fields['status']}")
+            order = int(fields["order"])
+            if order in used:
+                raise ValueError(f"has order {order}, which is already used")
+        except ValueError as problem:
+            log.append(f"left out  {name}: {problem}")
+            continue
+        used[order] = name
+        pages.append((order, f"{order}. {fields['title']} [{figure}]\n\n{text}\n"))
+        log.append(f"ok        {name}")
+    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    body = "\n".join(text for _, text in sorted(pages))
+    dist = ROOT / "dist"
+    dist.mkdir(exist_ok=True)
+    (dist / "handbook.txt").write_text(f"Handbook {version}, {len(pages)} pages\n\n{body}", encoding="utf-8")
+    (dist / "build.log").write_text("\n".join(log) + "\n", encoding="utf-8")
+    print("done, the book is in dist/handbook.txt")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--clear-lock"]:
+        if LOCK.exists():
+            LOCK.unlink()
+        sys.exit(0)
+    try:
+        os.close(os.open(LOCK, os.O_CREAT | os.O_EXCL))
+    except FileExistsError:
+        sys.exit("another build is running (.build.lock exists)")
+    try:
+        build()
+    finally:
+        LOCK.unlink()
+'''

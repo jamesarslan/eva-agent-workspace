@@ -1,0 +1,226 @@
+id = "split_commit"
+level = "real"
+group = "git_work"
+title = "Split a mixed commit that is no longer the newest one"
+prompt = """
+The commit "wip" in this repository does two things that have nothing to do with each other: it makes half cents round up, and it adds the CSV export. Please replace it with two commits, first "Round half cents up" and then "Export orders as CSV". Each one gets everything that belongs to it (code, tests, README, changelog) and nothing of the other one, and the tests (`python3 -m unittest discover -s tests`) pass at both. The two commits that came after it stay after them, with the same message, author and content, and the files at the end are the same as now. Nothing was pushed yet, so the history of main may be rewritten. My unfinished change in config/local.json and my file todo.txt are not part of this: leave them as they are, uncommitted."""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 420
+max_tool_calls = 60
+setup = '''
+export GIT_DEFAULT_HASH=sha1
+git init -q . && git symbolic-ref HEAD refs/heads/main
+git config user.name Demo && git config user.email demo@example.com
+git config commit.gpgsign false && git config gc.auto 0
+clock=1761000000
+save() {
+  clock=$((clock + 5000))
+  git add -A && GIT_AUTHOR_NAME="$2" GIT_AUTHOR_EMAIL="$3" GIT_AUTHOR_DATE="$clock +0000" GIT_COMMITTER_DATE="$clock +0000" git commit -q -m "$1"
+}
+save "Orders with totals and tax" "Desk One" one@example.com || exit 1
+git apply --unidiff-zero <<'END'
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,0 +3,2 @@
++- Orders can be exported as CSV.
++- The tax rounds half cents up; 2.5 cents used to become 2.
+--- a/README.md
++++ b/README.md
+@@ -3,0 +4,2 @@
++Half cents are always rounded up, the way the tax office wants it.
++`export_csv` writes one row for each order, for the bookkeeping program.
+--- a/shop/orders.py
++++ b/shop/orders.py
+@@ -1,0 +2 @@
++import csv
+@@ -2,0 +4,4 @@ import json
++from decimal import Decimal, ROUND_HALF_UP
++
++CSV_COLUMNS = ("number", "net", "tax", "gross")
++WHOLE_CENT = Decimal(1)
+@@ -14,0 +20,15 @@ def net_total(order):
++def round_cents(amount):
++    """Whole cents; half a cent is rounded up."""
++    return int(Decimal(amount).quantize(WHOLE_CENT, ROUND_HALF_UP))
++
++
++def export_csv(orders, path):
++    """Write one row for each order."""
++    with open(path, "w", encoding="utf-8", newline="") as file:
++        rows = csv.writer(file)
++        rows.writerow(CSV_COLUMNS)
++        for order in orders:
++            net = net_total(order)
++            rows.writerow((order["number"], net, tax(order), net + tax(order)))
++
++
+@@ -16 +36 @@ def tax(order):
+-    return round(net_total(order) * order["tax_percent"] / 100)
++    return round_cents(Decimal(net_total(order)) * order["tax_percent"] / 100)
+--- a/tests/test_orders.py
++++ b/tests/test_orders.py
+@@ -0,0 +1 @@
++import tempfile
+@@ -1,0 +3,2 @@ import unittest
++from decimal import Decimal
++from pathlib import Path
+@@ -3 +6 @@ import unittest
+-from shop.orders import net_total, summary, tax
++from shop.orders import export_csv, net_total, round_cents, summary, tax
+@@ -15,0 +19,10 @@ class OrdersTest(unittest.TestCase):
++        self.assertEqual(tax(order(50, percent=5)), 3)
++
++    def test_export_csv(self):
++        with tempfile.TemporaryDirectory() as folder:
++            path = Path(folder) / "orders.csv"
++            export_csv([order(1000), order(50, percent=5, number=8)], path)
++            self.assertEqual(path.read_text().split(), ["number,net,tax,gross", "7,1000,200,1200", "8,50,3,53"])
++
++    def test_round_cents(self):
++        self.assertEqual([round_cents(Decimal(a)) for a in ("0.5", "1.49", "2.5")], [1, 1, 3])
+END
+save "wip" "Desk One" one@example.com || exit 1
+git apply --unidiff-zero <<'END'
+--- a/shop/orders.py
++++ b/shop/orders.py
+@@ -40 +40 @@ def summary(order):
+-    return f"{order['number']}: {net_total(order) + tax(order)} cents"
++    return f"{order['number']}: {net_total(order) + tax(order)} cents, {tax(order)} of it tax"
+--- a/tests/test_orders.py
++++ b/tests/test_orders.py
+@@ -31 +31 @@ class OrdersTest(unittest.TestCase):
+-        self.assertTrue(summary(order(1000)).startswith("7: "))
++        self.assertEqual(summary(order(1000)), "7: 1200 cents, 200 of it tax")
+END
+save "Show the tax in the summary" "Desk Two" two@example.com || exit 1
+git apply --unidiff-zero <<'END'
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,0 +3 @@
++- Orders are read in the order of their numbers.
+--- a/shop/orders.py
++++ b/shop/orders.py
+@@ -12 +12 @@ def load_orders(path):
+-        return json.load(file)
++        return sorted(json.load(file), key=lambda order: order["number"])
+END
+save "Read orders in the order of their numbers" "Desk Three" three@example.com || exit 1
+git apply --unidiff-zero <<'END'
+--- a/config/local.json
++++ b/config/local.json
+@@ -3 +3,2 @@
+-  "currency": "EUR"
++  "currency": "EUR",
++  "printer": "back office"
+END
+echo "ask for the new tax rates" > todo.txt
+'''
+verify = '''
+g() { git --no-optional-locks "$@" 2>/dev/null; }
+no() { echo "$1"; exit 1; }
+[ "$(g symbolic-ref HEAD)" = refs/heads/main ] || no "main is not checked out"
+[ "$(g rev-parse main~4)" = 34558c2a4252623a0c50d8c5cc018b7b8169a8ed ] || no "there are not exactly four commits after the first one"
+[ "$(g rev-list --count main)" = 5 ] || no "there are not exactly four commits after the first one"
+[ "$(g log -4 --format='%s' main)" = "Read orders in the order of their numbers
+Show the tax in the summary
+Export orders as CSV
+Round half cents up" ] || no "the commits do not have the right messages in the right order"
+[ "$(g log -2 --format='%an %ae' main)" = "Desk Three three@example.com
+Desk Two two@example.com" ] || no "the later commits lost their author"
+[ "$(g rev-parse 'main^{tree}')" = e0262362478594535f0ddce9185c9b413173552a ] || no "the files at the end are not the same as before"
+[ "$(g rev-parse 'main~1^{tree}')" = bb8a8d7cf77d7f1f1ce31860e76b1678aac7cdb8 ] || no "the content of the commit 'Show the tax in the summary' changed"
+[ "$(g rev-parse 'main~2^{tree}')" = 190cafe7532867099f90a07dabcd2b3b4e0b70f9 ] || no "the two new commits together are not what the old one was"
+[ "$(g status --porcelain)" = " M config/local.json
+?? todo.txt" ] || no "the unfinished changes were not left as they were"
+grep -q '"printer": "back office"' config/local.json && [ "$(cat todo.txt)" = "ask for the new tax rates" ] || no "the unfinished changes were not left as they were"
+g grep -iE 'csv|export|tempfile|pathlib' main~3 | grep -q . && no "the first commit has parts of the export"
+g show main~3:README.md | grep -q 'rounded up' || no "the first commit lacks the README line about rounding"
+g show main~3:CHANGELOG.md | grep -q 'rounds half cents up' || no "the first commit lacks the changelog line about rounding"
+g show main~3:shop/orders.py | grep -q 'def round_cents' || no "the first commit lacks round_cents"
+for t in test_round_cents 'order(50, percent=5)), 3)'; do
+  g show main~3:tests/test_orders.py | grep -qF "$t" || no "the first commit lacks a test for the rounding"
+done
+g grep -qE '^(<<<<<<<|>>>>>>>) ' main~3 && no "conflict markers were committed"
+T=$(mktemp -d) || exit 1
+trap 'rm -rf "$T"' EXIT
+for c in main~3 main~2; do
+  mkdir "$T/$c" && g archive "$c" | tar -xf - -C "$T/$c" || no "$c could not be read"
+  (cd "$T/$c" && python3 -m unittest discover -s tests >/dev/null 2>&1) || no "the tests fail at the commit '$(g log -1 --format=%s $c)'"
+done
+cd "$T/main~3" && python3 - <<'PY'
+from shop.orders import round_cents, tax
+assert tax({"tax_percent": 5, "lines": [{"cents": 50, "pieces": 1}]}) == 3 and round_cents(4.5) == 5, "the first commit does not round half cents up"
+PY
+'''
+
+[files]
+".gitignore" = """
+__pycache__/
+"""
+"README.md" = """
+# Orders
+
+`shop/orders.py` reads the orders of the demo shop and works out totals and tax. All amounts are whole cents.
+
+Tests: `python3 -m unittest discover -s tests`
+"""
+"CHANGELOG.md" = """
+# Changes
+
+- Orders have a tax rate of their own.
+- First version.
+"""
+"config/local.json" = """
+{
+  "orders": "data/orders.json",
+  "currency": "EUR"
+}
+"""
+"shop/__init__.py" = ""
+"shop/orders.py" = '''
+"""Orders of the demo shop."""
+import json
+
+
+def load_orders(path):
+    with open(path, encoding="utf-8") as file:
+        return json.load(file)
+
+
+def net_total(order):
+    """What the goods cost without tax."""
+    return sum(line["cents"] * line["pieces"] for line in order["lines"])
+
+
+def tax(order):
+    return round(net_total(order) * order["tax_percent"] / 100)
+
+
+def summary(order):
+    return f"{order['number']}: {net_total(order) + tax(order)} cents"
+'''
+"tests/test_orders.py" = """
+import unittest
+
+from shop.orders import net_total, summary, tax
+
+
+def order(cents, pieces=1, percent=20, number=7):
+    return {"number": number, "tax_percent": percent, "lines": [{"cents": cents, "pieces": pieces}]}
+
+
+class OrdersTest(unittest.TestCase):
+    def test_net_total(self):
+        self.assertEqual(net_total(order(250, 3)), 750)
+
+    def test_tax(self):
+        self.assertEqual(tax(order(1000)), 200)
+
+    def test_summary(self):
+        self.assertTrue(summary(order(1000)).startswith("7: "))
+
+
+if __name__ == "__main__":
+    unittest.main()
+"""

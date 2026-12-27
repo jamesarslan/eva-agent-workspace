@@ -4,10 +4,11 @@
   const original = window.fetch;
   const $ = sel => document.querySelector(sel);
   const dialog = () => $("#agent-profile-dialog[open]");
-  const row = label => $('#agent-profiles [aria-label="Pi · ' + label + '"]');
+  const row = label => $(':is(#models-needs-sign-in, #agent-profiles) [aria-label="Pi · ' + label + '"]');
   const check = (v, why) => { if (!v) throw new Error(why); };
   const wait = async (probe, why) => {
-    const end = performance.now() + 4500;
+    // The limit only ends a check that never comes true. A busy computer may take long for one step.
+    const end = performance.now() + 30000;
     while (!probe()) {
       if (performance.now() > end) throw new Error(why);
       await new Promise(resolve => requestAnimationFrame(resolve));
@@ -55,7 +56,7 @@
     return original(url, opts);
   };
   const open = async (provider, label) => {
-    await wait(() => $("#agent-profile-add:enabled") && !$("#agent-profiles").inert, "profile list");
+    await wait(() => $("#agent-profiles:not([hidden])") && !$("#agent-profiles").inert, "profile list");
     $("#models-add-provider-btn").click();
     const pi = $('[data-provider="pi"]');
     check(pi.textContent.includes("Grok") && pi.textContent.includes("Kimi Code"), "hidden subscriptions");
@@ -82,8 +83,7 @@
     location.hash = "#/models";
     await open("openai-codex", "Legacy");
     await open("xai", "Studio");
-    check(row("Studio").innerText.includes("Grok") && row("Studio").innerText.includes("Chat only · no tools") &&
-      !row("Studio").innerText.includes("Make default"), "plan, tools or premature default");
+    check(row("Studio").innerText.includes("Grok") && row("Studio").innerText.includes("Chat only · no tools"), "plan or tools");
     click(row("Studio"), "Choose model");
     await wait(() => $(".profile-model-picker select"), "model choices");
     select($(".profile-model-picker select"), "demo-small");

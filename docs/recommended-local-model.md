@@ -124,13 +124,14 @@ eva lanes order
 ```
 
 ```text
+New chats start with qwen4-pi. If it does not answer, the next one takes over.
 Models Eva uses, in order:
-  1. qwen4-pi (OpenAI-compatible server, qwen4-35b-a3b-pi): answers first
+  1. qwen4-pi (OpenAI-compatible server, qwen4-35b-a3b-pi): default for chats
   2. cloud (OpenAI-compatible server, <MODEL>)
 This is the order in Eva's settings file.
 ```
 
-The web interface shows and changes the same order under Settings, "Models Eva uses, in order".
+The web interface shows and changes the same order in Models, below the default for chats.
 
 ## Licence
 

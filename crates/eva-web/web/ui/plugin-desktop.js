@@ -1,9 +1,11 @@
 // Local manual actions and an explicitly requested, single-turn Native review.
-import { currentSessionRevision, request, trialPage } from "./api.js";
+import { currentSessionRevision, trialPage } from "./api.js";
 import { chip, icon, notice } from "./components.js";
 import { el } from "./dom.js";
 import { detectSecrets } from "./secrets.js";
 import { localControlHint } from "./device-checks.js";
+import { appPicker, validApp } from "./plugin-desktop-apps.js";
+import { follow, inOneLine, installation, installingView, learn, learnFromList, post } from "./plugin-desktop-install.js";
 
 const local = ["127.0.0.1", "localhost", "[::1]"].includes(globalThis.location?.hostname) &&
   !globalThis.navigator?.userAgentData?.mobile && !/android|iphone|ipad|ipod|mobile|windows phone/i.test(globalThis.navigator?.userAgent || "") &&
@@ -13,7 +15,7 @@ export const desktopEntry = {
   summary: local ? "Use /desktop in Chat" : "Available on the computer running Eva",
 };
 const names = { count_windows: "Count windows", activate: "Bring to front" };
-const space = "Allow 2 GiB free for setup. About 740 MiB installed on Mac. Windows size varies.";
+const space = "Allow 2 GiB free for setup. It takes about 740 MB on a Mac. The size on Windows varies.";
 const runtime = "Requires Node.js 24.22.3 or later in the 24 series, or 26.13.1 or later, with npm.";
 let active;
 let receipt;
@@ -21,16 +23,11 @@ const composers = new WeakMap();
 const usage = "Try /desktop count Calculator or /desktop front Calendar.";
 const askExample = "With Eva Native, try /desktop ask How many windows does Calculator have?";
 const choose = "Choose Eva Native, Chat mode and a saved model account. Use the Eva assistant outside a sandboxed project.";
-const post = (body, signal) => request("/api/local/plugins/desktop", {
-  method: "POST", redirect: "error", headers: { "X-Eva-Local-Desktop": "review" }, signal, body,
-});
+// The pages of System Settings where a person can switch a missing permission on.
+const settings = { desktop_accessibility: ["accessibility", "Accessibility"], desktop_screen_recording: ["screen_recording", "Screen Recording"] };
 
 export function isDesktopCommand(text) {
   return /^\/desktop(?=$|[^a-z0-9])/i.test(String(text || "").trim());
-}
-
-function validApp(name) {
-  return /^\p{L}[\p{L}0-9 -]{0,47}$/u.test(name) && !/^sk-/i.test(name) && !detectSecrets(name).length;
 }
 
 // Never pass on a raw provider message, a script or the slash command.
@@ -139,10 +136,15 @@ export function openDesktopChat(supported, input, destination) {
   });
 }
 
-export function desktopRow() {
+// `state` is what the list of apps says about the last installation.
+export function desktopRow(state) {
+  const meta = el("span", { class: "row-meta", text: desktopEntry.summary });
   const description = el("span", { class: "row-main" },
-    el("span", { class: "row-title", text: desktopEntry.label }),
-    el("span", { class: "row-meta", text: desktopEntry.summary }));
+    el("span", { class: "row-title", text: desktopEntry.label }), meta);
+  if (local) {
+    learnFromList(state);
+    follow(meta, () => { meta.textContent = inOneLine(desktopEntry.summary); });
+  }
   if (!local) return el("div", { class: "row" }, description);
   return el("div", { class: "disclosure-row" },
     el("button", {
@@ -255,42 +257,79 @@ function openDesktopReview(supported = true, owner = null, preset = {}) {
       try {
         await respond(true, controller.signal);
         if (current()) closeDesktopReview();
-      } catch {
-        if (current()) show(notice("warn", "No confirmed desktop result. Check the reply in Chat."),
-          actions(button("Close", closeDesktopReview)));
+      } catch (error) {
+        if (!current()) return;
+        // The reply can end before the person has read this.
+        active.turn = null;
+        show(trouble(error), actions(button("Close", closeDesktopReview)));
       }
     };
     show(el("strong", { text: names[proposal.action] + " · " + proposal.app }),
       el("p", { text: "Return the result to Eva Native · " + turn.label + " · " + model + " in this chat." }),
-      hint("DeepSeek asks to launch, read, capture and control this app. Eva requests just this action. The app may open."),
+      hint("For this one step the helper DeepSeek Computer Use may open, see and control the app."),
       actions(button("Decline", closeDesktopReview), button("Request approval", approve, true)));
     return;
   }
 
-  let setup;
-  const app = el("input", { id: "desktop-app", type: "text", maxLength: 48, autocomplete: "off",
-    placeholder: "Calculator", spellcheck: false, required: true });
+  let setup, listed = false;
+  const app = appPicker(preset.name);
   const action = el("select", { id: "desktop-action" },
     Object.entries(names).map(([value, text]) => el("option", { value, text })));
-  if (preset.kind) {
-    app.value = preset.name;
-    action.value = preset.kind;
-  }
+  if (preset.kind) action.value = preset.kind;
   const label = (name, control) => el("label", { class: "field" },
     el("span", { class: "field-label", text: name }), control);
   const permissions = () => setup.platform === "macos"
-    ? "On macOS 14 or later, DSH Computer Use.app may need Accessibility and Screen Recording in Privacy & Security."
+    ? "Needs macOS 14 or later. To act in an app, DSH Computer Use, the helper program that Eva installs, may need Accessibility and Screen Recording in Privacy & Security."
     : "Use an unlocked x64 Windows desktop. Elevated apps may be inaccessible.";
   const safety = () => hint("Every request needs your approval on this computer. No app access is saved.");
   const product = () => hint("DeepSeek Harness " + setup.version + " · Beta");
   const management = () => el("details", { class: "desktop-management" },
     el("summary", { text: "Setup and permissions" }),
     product(), hint(permissions()), hint(localControlHint(setup.platform)), hint(runtime), hint(space),
-    actions(setup.npm && setup.node ? button("Repair", () => confirmSetup("repair")) : null,
+    actions(button("Check tools", () => send("check")),
+      setup.npm && setup.node ? button("Repair", () => confirmSetup("repair")) : null,
       button("Remove", () => confirmSetup("remove"))));
+
+  // One request that shows whether it works, through the same review as every other.
+  const tryIt = () => notice("ok", "Computer Use is installed. Try it.", { actions: [
+    button("Count the windows of Calculator", () => {
+      app.set("Calculator");
+      action.value = "count_windows";
+      preview();
+    }, true)] });
+
+  function trouble(error) {
+    const page = settings[error.code];
+    const help = page ? button("Open " + page[1] + " settings", () => openSettings(page[0])) :
+      error.code === "desktop_repair" && setup ? button("Repair", () => confirmSetup("repair")) : null;
+    return notice("warn", error.serverError || error.message || "Could not finish the request.", { actions: help ? [help] : [] });
+  }
+
+  async function openSettings(page) {
+    try { await post({ action: "open_settings", page }, controller.signal); }
+    catch (error) { if (current()) body.prepend(trouble(error)); }
+  }
+
+  function installing() {
+    title.textContent = "Installing Computer Use";
+    const view = installingView(end => {
+      if (!current()) return;
+      send("status", "", end ? null : notice("info", "The installation was stopped. Eva removed the unfinished copy."));
+    });
+    show(view.node);
+    view.start();
+  }
+
+  async function listApps() {
+    listed = true;
+    try { app.fill((await post({ action: "apps" }, controller.signal)).apps); }
+    catch { listed = false; }
+  }
 
   function render(note) {
     title.textContent = "Computer Use";
+    const job = installation();
+    if (!note && job?.problem) note = notice("warn", job.problem);
     if (!setup || !["macos", "windows"].includes(setup.platform)) {
       show(note || el("p", { text: setup?.platform === "preview"
         ? "Desktop actions are unavailable in this preview."
@@ -301,7 +340,7 @@ function openDesktopReview(supported = true, owner = null, preset = {}) {
       const repair = setup.damaged;
       const canInstall = setup.node && setup.npm && !setup.installed;
       show(note, product(),
-        el("p", { text: repair ? "The private installation is incomplete." :
+        el("p", { text: repair ? "The installation is incomplete." :
           "Count an app’s windows or bring it to the front. Start here or type /desktop in Chat." }),
         safety(),
         canInstall ? null : notice("warn", "Install Node.js with npm, then restart Eva."),
@@ -314,11 +353,12 @@ function openDesktopReview(supported = true, owner = null, preset = {}) {
         repair || setup.installed ? button("Remove", () => confirmSetup("remove")) : null));
       return;
     }
+    const trying = !note && job?.ready;
     const form = el("form", { class: "desktop-form", on: { submit: preview } },
-      label("App name", app), label("Action", action),
-      actions(el("button", { class: "btn primary", type: "submit", text: "Review action" }),
-        button("Check tools", () => send("check"))));
-    show(note, safety(), form, hint(usage + " " + askExample), management());
+      app.node, label("Action", action),
+      actions(el("button", { class: trying ? "btn" : "btn primary", type: "submit", text: "Review action" })));
+    show(trying ? tryIt() : note, form, safety(), management());
+    if (!listed) listApps();
   }
 
   function confirmSetup(kind) {
@@ -334,32 +374,39 @@ function openDesktopReview(supported = true, owner = null, preset = {}) {
 
   function preview(event) {
     event?.preventDefault();
-    const name = app.value.trim();
-    if (!validApp(name) || !Object.hasOwn(names, action.value)) {
-      render(notice("warn", "Enter the exact app name using letters, numbers, spaces or hyphens."));
+    const { name, problem, said } = app.choice();
+    if (said) return app.input.focus();
+    if (problem || !Object.hasOwn(names, action.value)) {
+      const note = notice("warn", problem || "Choose an action.");
+      render(note);
+      app.input.addEventListener("input", () => note.remove(), { once: true });
       return;
     }
     const kind = action.value;
     title.textContent = "Review action";
     show(el("strong", { text: names[kind] + " · " + name }),
-      el("p", { text: "DeepSeek asks to launch, read, capture and control this app. Eva will only request the action above. The app may open if it’s closed." }),
+      el("p", { text: "For this one step the helper DeepSeek Computer Use may open, see and control the app." }),
       hint("Confirm once on this desktop. The connection closes after the request."),
       owner ? hint("Only this Chat tab sees the result. Add it to a draft if you want to share it.") : null,
       actions(button("Back", () => render()), button("Request approval", () => send(kind, name), true)));
   }
 
-  async function send(kind, name) {
+  async function send(kind, name, note = null) {
     if (!current()) return;
     title.textContent = "Computer Use";
-    const progress = { status: "Checking setup…", install: "Installing the private copy…",
-      repair: "Repairing the private copy…", remove: "Removing the private copy…",
+    const progress = { status: "Checking setup…", install: "Starting the installation…",
+      repair: "Starting the repair…", remove: "Removing the private copy…",
       check: "Checking the tools without opening an app…" };
     show(el("p", { attrs: { role: "status" }, text: progress[kind] || "Look for a confirmation on this desktop. Deny it to cancel." }),
       name ? button("Stop waiting", closeDesktopReview) : null);
     try {
       const data = await post(name ? { action: kind, app: name } : { action: kind }, controller.signal);
       if (!current()) return;
-      if (!name && data?.setup) setup = data.setup;
+      if (!name && data?.setup) {
+        setup = data.setup;
+        learn(data.job);
+      }
+      if (name && installation()?.ready) learn(null);
       if (kind === "status" && preset.question) {
         const { question, destination, resolve } = preset;
         if (setup && !["macos", "windows"].includes(setup.platform)) {
@@ -367,7 +414,8 @@ function openDesktopReview(supported = true, owner = null, preset = {}) {
           return;
         }
         if (!data.model_review || !setup?.installed || !setup.node) {
-          show(notice("warn", "Set up Computer Use in Plugins on this computer first. Update Eva if it’s already installed."),
+          show(notice("warn", installation()?.installing ? "Computer Use is still being installed. Ask again when it is ready."
+            : "Set up Computer Use in Plugins on this computer first. Update Eva if it’s already installed."),
             actions(button("Back to Chat", closeDesktopReview)));
           return;
         }
@@ -381,6 +429,7 @@ function openDesktopReview(supported = true, owner = null, preset = {}) {
           }, true)));
         return;
       }
+      if (installation()?.installing) return installing();
       if (kind === "status" && preset.kind && setup?.installed && setup.node &&
           ["macos", "windows"].includes(setup.platform)) {
         preview();
@@ -392,7 +441,6 @@ function openDesktopReview(supported = true, owner = null, preset = {}) {
         return;
       }
       const message = result?.message || {
-        install: "Installed. Check tools before trying an app.", repair: "Repaired. Check tools to verify startup.",
         remove: "Removed the private copy.", check: "Three DeepSeek tools found. App permissions remain separate.",
       }[kind];
       const warning = data.partial_sandbox || data.dispatched === false;
@@ -406,9 +454,9 @@ function openDesktopReview(supported = true, owner = null, preset = {}) {
         return;
       }
       render(message ? notice(warning ? "warn" : "ok", message +
-        (data.partial_sandbox ? " File sandbox protection is partial on this computer." : "")) : null);
+        (data.partial_sandbox ? " File sandbox protection is partial on this computer." : "")) : note);
     } catch (error) {
-      if (current()) render(notice("warn", error.serverError || error.message || "Could not finish the request."));
+      if (current()) render(trouble(error));
     }
   }
   send("status");

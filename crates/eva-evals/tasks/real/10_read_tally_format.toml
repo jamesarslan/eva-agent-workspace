@@ -1,0 +1,187 @@
+id = "read_tally_format"
+level = "real"
+group = "add_feature"
+title = "Write a reader for a file format from its written description"
+prompt = """
+The tills in our shops write one tally file a day. Please write the reader for them: `read_tally(path)` in `tally.py`, as described in `docs/tally-format.md`. The document is what the till maker gave us and it is right; `samples/` has two short files, but the real ones use everything in the document, and broken ones do turn up, which must be refused with `FormatError` and not half read.
+
+`report.py` already expects the function and should then work for the samples. Standard library only, and it has to run with Python 3.9.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 480
+max_tool_calls = 60
+verify = '''
+python3 -I - <<'PY'
+import os, subprocess, sys, tempfile
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.getcwd())
+from decimal import Decimal as D
+def bad(why):
+    print(" ".join(why.split())[:290]); sys.exit(1)
+try: from tally import FormatError, read_tally
+except Exception as e: bad("tally.py cannot be used: %r" % e)
+path = os.path.join(tempfile.mkdtemp(), "x.tally")
+def read(data):
+    with open(path, "wb") as f: f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+    return read_tally(path)
+def entry(no, kind, day, time, item, qty, price, amount):
+    return {"no": no, "kind": kind, "day": day, "time": time, "item": item, "qty": D(qty), "price": D(price), "amount": D(amount)}
+def same(what, data, till, entries, notes, total):
+    try: got = read(data)
+    except FormatError as e: bad("%s: refused, but it is a good file: %s" % (what, e))
+    except Exception as e: bad("%s: %r" % (what, e))
+    for key, want in (("till", till), ("entries", entries), ("notes", notes), ("total", D(total))):
+        if got.get(key) != want: bad("%s: %s is %s instead of %s" % (what, key, got.get(key), want))
+tea = entry(1, "sale", 0, "09:00", "Tea", "2", "1.50", "3.00")
+same("plain file", "TALLY 2 A1\nS|09:00|Tea|2|1.50\nE|1|3.00\n", "A1", [tea], [], "3.00")
+same("byte order mark, CR LF, no last line end", b"\xef\xbb\xbfTALLY 2 A1\r\nS|09:00|Tea|2|1.50\r\nE|1|3.00", "A1", [tea], [], "3.00")
+same("comments, empty lines and spaces", "\n  # till\nTALLY 2 A1\n \t\n S | 09:00 |\tTea | 2 | 1.50 \n  #S|1\nE| 1 |3.00\n\n# end\n", "A1", [tea], [], "3.00")
+same("continued lines", "TALLY 2 A1\nS|09:00|\\\n   Te\\\n\t a|2|1.50\nE|1|3.00\n", "A1", [tea], [], "3.00")
+same("two backslashes at the end of a line", "TALLY 2 A1\nD|item|C:\\\\\nS|09:00||2|1.5\nE|1|3\n", "A1", [entry(1, "sale", 0, "09:00", "C:\\", "2", "1.5", "3")], [], "3")
+same("escapes", "TALLY 2 A1\nS|09:00|a\\|b\\\\n\\nc #1|1|1\nE|1|1\n", "A1", [entry(1, "sale", 0, "09:00", "a|b\\n\nc #1", "1", "1", "1")], [], "1")
+same("defaults", "TALLY 2 A1\nD|price|2.00\nD|qty|3\nS|09:00|Tea||\nD|price|1.00\nS|09:01|Bun|1|\nR|09:02|Bun||0.50\nE|3|5.50\n", "A1",
+     [entry(1, "sale", 0, "09:00", "Tea", "3", "2", "6"), entry(2, "sale", 0, "09:01", "Bun", "1", "1", "1"), entry(3, "return", 0, "09:02", "Bun", "3", "0.5", "-1.5")], [], "5.5")
+same("void", "TALLY 2 A1\nS|09:00|Tea|2|1.50\nS|09:01|Bun|1|9\nV|2\nS|09:02|Pie|1|4\nE|2|7.00\n", "A1", [tea, entry(3, "sale", 0, "09:02", "Pie", "1", "4", "4")], [], "7")
+same("after midnight", "TALLY 2 A1\nS|23:59|Tea|1|1\nS|23:59|Tea|1|1\nS|00:05|Tea|1|1\nN|00:04\nlate\n.\nE|3|3\n", "A1",
+     [entry(1, "sale", 0, "23:59", "Tea", "1", "1", "1"), entry(2, "sale", 0, "23:59", "Tea", "1", "1", "1"), entry(3, "sale", 1, "00:05", "Tea", "1", "1", "1")],
+     [{"day": 2, "time": "00:04", "text": "late"}], "3")
+same("note", "TALLY 2 A1\nN|10:00\n  two  \n# no comment\n\nS|x\\\n..\n...b\n.\nN|10:00\n.\nE|0|0\n", "A1", [],
+     [{"day": 0, "time": "10:00", "text": "  two  \n# no comment\n\nS|x\\\n.\n..b"}, {"day": 0, "time": "10:00", "text": ""}], "0")
+same("rounding", "TALLY 2 A1\nS|09:00|Nut|0.125|1.00\nR|09:00|Nut|0.125|1.00\nS|09:00|Nut|0.335|1.00\nS|09:00|Nut|0.145|1.00\nE|4|0.49\n", "A1",
+     [entry(1, "sale", 0, "09:00", "Nut", "0.125", "1", "0.13"), entry(2, "return", 0, "09:00", "Nut", "0.125", "1", "-0.13"),
+      entry(3, "sale", 0, "09:00", "Nut", "0.335", "1", "0.34"), entry(4, "sale", 0, "09:00", "Nut", "0.145", "1", "0.15")], [], "0.49")
+same("negative total", "TALLY 2 SHOP0001\nR|09:00|Tea|1|2\nE|1|-2.00\n", "SHOP0001", [entry(1, "return", 0, "09:00", "Tea", "1", "2", "-2")], [], "-2")
+H = "TALLY 2 A1\n"
+for what, data, line in [
+    ("wrong version", "TALLY 3 A1\nE|0|0\n", 1), ("small letters in the till name", "\nTALLY 2 a1\nE|0|0\n", 2), ("till name of 9 characters", "TALLY 2 ABCDEFGH1\nE|0|0\n", 1),
+    ("unknown kind", H + "X|1\nE|0|0\n", 2), ("one field too many", H + "S|09:00|Tea|1|1|1\nE|1|1\n", 2), ("one field missing", H + "\nS|09:00|Tea|1\nE|1|1\n", 3),
+    ("time 24:00", H + "S|24:00|Tea|1|1\nE|1|1\n", 2), ("time 9:00", H + "S|9:00|Tea|1|1\nE|1|1\n", 2), ("quantity 0", H + "S|09:00|Tea|0|1\nE|1|0\n", 2),
+    ("quantity with four decimals", H + "S|09:00|Tea|1.0001|1\nE|1|1\n", 2), ("price 1.005", H + "S|09:00|Tea|1|1.005\nE|1|1\n", 2), ("price 1e2", H + "S|09:00|Tea|1|1e2\nE|1|100\n", 2),
+    ("price -1", H + "S|09:00|Tea|1|-1\nE|1|-1\n", 2), ("empty item without a default", H + "S|09:00||1|1\nE|1|1\n", 2), ("empty price after its default was taken away", H + "D|price|2\nD|price|\nS|09:00|Tea|1|\nE|1|2\n", 4),
+    ("default for time", H + "D|time|09:00\nE|0|0\n", 2), ("bad default", H + "D|qty|none\nE|0|0\n", 2), ("unknown escape", H + "S|09:00|a\\tb|1|1\nE|1|1\n", 2),
+    ("void of a later entry", H + "V|1\nS|09:00|Tea|1|1\nE|0|0\n", 2), ("void twice", H + "S|09:00|Tea|1|1\nV|1\nV|1\nE|0|0\n", 4), ("void 0", H + "S|09:00|Tea|1|1\nV|0\nE|1|1\n", 3),
+    ("wrong count", H + "S|09:00|Tea|1|1\nE|2|1\n", 3), ("wrong total", H + "S|09:00|Tea|1|1\nE|1|1.01\n", 3), ("record after the end", H + "E|0|0\n#\nS|09:00|Tea|1|1\n", 4),
+    ("no end record", H + "S|09:00|Tea|1|1\n\n", 3), ("note that never ends", H + "N|09:00\nabc\nE|0|0\n", 2), ("error in a continued record", H + "S|09:00|\\\n Tea|\\\n x|1\nE|1|1\n", 2),
+    ("not UTF-8", b"TALLY 2 A1\nS|09:00|T\xe9a|1|1\nE|1|1\n", 2), ("empty file", "", 1)]:
+    try: got = read(data)
+    except FormatError as e:
+        if e.line != line: bad("%s: FormatError.line is %s instead of %s" % (what, e.line, line))
+    except Exception as e: bad("%s: %r instead of FormatError" % (what, e))
+    else: bad("%s was read without an error: %s" % (what, got))
+for name, want in (("day1", "A1: 3 entries, 1 note, total 11.90"), ("day2", "B7: 2 entries, 0 notes, total 4.25")):
+    p = subprocess.run([sys.executable, "report.py", "samples/%s.tally" % name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+    if p.stdout.strip() != want: bad("report.py samples/%s.tally prints %r %s" % (name, p.stdout, p.stderr[-120:]))
+PY
+'''
+
+[files]
+"docs/tally-format.md" = '''
+# Tally files, version 2
+
+One file is one day of one till. The text is UTF-8.
+
+## Lines
+
+- A line ends with LF or with CR LF; the last line may have no line end. A byte order mark at the start is ignored.
+- Lines that hold nothing but spaces and tabs, and lines whose first character after spaces and tabs is `#`, are skipped.
+- A line that ends with a single `\` goes on in the next line: the `\` and the line end are dropped, and so are the
+  spaces and tabs at the start of the next line. A line that ends with `\\` ends there. (Only these two cases exist.)
+- These rules do not apply inside a note, see `N`.
+
+## First line
+
+The first line that is not skipped is `TALLY 2 NAME`, with single spaces. NAME is the till: 1 to 8 characters, A-Z and 0-9.
+
+## Records
+
+Every other line is a record: fields separated by `|`, the first one is the kind. Spaces and tabs around a field do not
+belong to it. Inside a field `\|` is a bar, `\\` a backslash and `\n` a line end; `\` before anything else is an error.
+A record has exactly the fields shown here.
+
+| Record | Meaning |
+|---|---|
+| `S|time|item|qty|price` | a sale |
+| `R|time|item|qty|price` | goods returned; the amount is negative |
+| `D|name|value` | default: from here on, an empty `item`, `qty` or `price` (that is `name`) in S and R means `value`. An empty value takes the default away. The value must be a good one for that field |
+| `V|number` | void: entry `number` is cancelled. S and R records are numbered from 1; numbers of cancelled ones are not used again. The entry must stand before the V and not be cancelled yet |
+| `N|time` | a note: the lines after it, exactly as they are but without the line ends, up to a line that is just `.`. If a line of the note begins with `.`, the till puts one more `.` in front, which has to be taken off again |
+| `E|count|total` | the end: how many S and R are left without the cancelled ones, and the sum of their amounts (may be negative: `-2.00`). Only lines that are skipped may follow. A file without E is cut off, which is an error |
+
+## Values
+
+- `time` is `HH:MM`, 00:00 to 23:59, always five characters. When a time (of S, R or N) is earlier than the one before it, midnight has passed and
+  the next day begins.
+- `qty` is above 0, digits with at most three decimals: `2`, `0.5`, `1.250`.
+- `price` is 0 or more, digits with at most two decimals: `3`, `1.5`, `1.50`. `total` is written the same way.
+- The amount of an entry is qty times price, rounded to two decimals; exactly half a cent is rounded up (for a return,
+  the same number with a minus).
+- `item` may be any text but not empty.
+
+## What `read_tally` returns
+
+    {"till": "A1",
+     "entries": [{"no": 1, "kind": "sale", "day": 0, "time": "09:00", "item": "Tea",
+                  "qty": Decimal("2"), "price": Decimal("1.50"), "amount": Decimal("3.00")}],
+     "notes": [{"day": 0, "time": "09:30", "text": "first line\nsecond line"}],
+     "total": Decimal("3.00")}
+
+`kind` is `sale` or `return`. Entries are in the order of the file, without the cancelled ones. `day` is 0 for the first
+day in the file, then 1 and so on.
+
+Anything that is not as described here raises `FormatError(line, message)`. `line` is the number of the line in the file
+(from 1, every line counts) where the record begins. When E is missing it is the last line of the file, for a note
+without its closing `.` the line of the `N`, and for an empty file 1.
+'''
+"tally.py" = '''
+"""Reader for tally files, see docs/tally-format.md."""
+
+
+class FormatError(Exception):
+    def __init__(self, line, message):
+        super().__init__(f"line {line}: {message}")
+        self.line = line
+        self.message = message
+
+
+def read_tally(path):
+    raise NotImplementedError
+'''
+"report.py" = '''
+import sys
+
+from tally import FormatError, read_tally
+
+try:
+    day = read_tally(sys.argv[1])
+except FormatError as error:
+    sys.exit(f"{sys.argv[1]}: {error}")
+notes = len(day["notes"])
+print(f"{day['till']}: {len(day['entries'])} entries, {notes} note{'' if notes == 1 else 's'}, total {day['total']:.2f}")
+'''
+"samples/day1.tally" = """
+TALLY 2 A1
+# morning
+S|09:00|Tea|2|1.50
+S|09:12|Apple pie|1|4.40
+N|09:30
+The drawer was stuck.
+.
+S|10:05|Bread|1|4.50
+E|3|11.90
+"""
+"samples/day2.tally" = """
+TALLY 2 B7
+D|qty|1
+S|08:30|Coffee||2.75
+S|08:31|Bun|2|0.75
+E|2|4.25
+"""
+
+[[checks]]
+kind = "file_untouched"
+path = "docs/tally-format.md"
+
+[[checks]]
+kind = "file_untouched"
+path = "report.py"

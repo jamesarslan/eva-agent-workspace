@@ -61,7 +61,6 @@ enum CannedResponse {
     DropMidStream {
         frames: Vec<String>,
     },
-    DelayBeforeHeaders(Duration),
     Redirect(String),
 }
 
@@ -170,12 +169,6 @@ fn serve_canned(responses: Vec<CannedResponse>) -> (String, mpsc::Receiver<Recor
                     }
                     let _ = sock.flush();
                     drop(sock);
-                }
-                CannedResponse::DelayBeforeHeaders(delay) => {
-                    std::thread::spawn(move || {
-                        std::thread::sleep(delay);
-                        drop(sock);
-                    });
                 }
                 CannedResponse::Redirect(location) => {
                     let _ = write!(
@@ -368,6 +361,26 @@ fn single_tool_call_and_result() {
             ..
         } if name == "read_file"
     )));
+}
+
+#[test]
+fn an_answer_that_the_service_stopped_takes_no_step_and_says_so_in_the_saved_chat() {
+    let tmp = TempDir::new("stopped-by-service");
+    let mut session = Session::create(tmp.path().join(".sessions"), "s1").unwrap();
+    let (url, _asked) = serve_canned(vec![CannedResponse::Sse(vec![
+        sse_tool_call_delta(0, Some("call_1"), Some("write_file"), Some(r#"{"path":"a.txt","content":"half"}"#)),
+        sse_finish_chunk("content_filter"),
+    ])]);
+    let harness = Harness::new(Workspace::new(tmp.path()).unwrap(), HarnessConfig::default());
+    let client = OpenAiClient::new(OpenAiConfig::new(url, "local-model"));
+    let result = harness
+        .run_turn(&client, &mut session, "Write a.txt", &mut ApprovalGate::allow_all(), &AtomicBool::new(false), &mut |_| {})
+        .unwrap();
+    assert!(result.declined && result.steps == 1 && !tmp.path().join("a.txt").exists());
+    assert!(result.answer.starts_with("The safety check of the model service"), "{}", result.answer);
+    let saved = Session::load_file(session.path()).unwrap();
+    let Some(Message::Assistant { content, tool_calls, .. }) = saved.messages().last().cloned() else { panic!("no answer") };
+    assert!(content == result.answer && tool_calls.is_empty(), "{content}");
 }
 
 #[test]
@@ -566,6 +579,7 @@ fn refused_approval_returns_plain_sentence_and_readonly_never_asks() {
         .as_str()
         .unwrap();
     assert!(refusal.contains("refused to run write_file"));
+    assert!(refusal.ends_with("please keep the folder clean. Go on without it or say what you could not do."), "{refusal}");
     assert!(refusal.contains("please keep the folder clean"));
 
     // Verify AllowFilesAskCommands allows file writes without asking, and asks for commands.
@@ -593,6 +607,30 @@ fn refused_approval_returns_plain_sentence_and_readonly_never_asks() {
     };
     assert!(matches!(mixed_gate.check(&cmd_req), ApprovalDecision::Deny(_)));
     assert_eq!(cmd_asked.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn nobody_is_asked_about_a_file_that_the_file_tools_do_not_reach() {
+    let tmp = TempDir::new("out-of-reach");
+    std::fs::create_dir(tmp.path().join("project")).unwrap();
+    let ws = Workspace::new(tmp.path().join("project")).unwrap();
+    let mut session = Session::create(tmp.path().join(".sessions"), "s1").unwrap();
+    let (url, rx) = serve_canned(vec![
+        CannedResponse::Sse(vec![
+            sse_tool_call_delta(0, Some("c1"), Some("write_file"), Some(r#"{"path":"../made/sum.txt","content":"12"}"#)),
+            sse_finish_chunk("tool_calls"),
+        ]),
+        CannedResponse::Sse(vec![sse_text_chunk("I could not."), sse_finish_chunk("stop")]),
+    ]);
+    let client = OpenAiClient::new(OpenAiConfig::new(url, "local-model"));
+    let harness = Harness::new(ws, HarnessConfig::default());
+    let mut gate = ApprovalGate::new(ApprovalPolicy::AskAllChanges, |req| panic!("asked about {}", req.summary));
+    harness.run_turn(&client, &mut session, "Write it", &mut gate, &AtomicBool::new(false), &mut |_| {}).unwrap();
+    assert!(!tmp.path().join("made").exists());
+    let _ = rx.recv().unwrap();
+    let second: Value = serde_json::from_str(&rx.recv().unwrap().body).unwrap();
+    let answer = second["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    assert!(answer.contains("leaves the workspace") && answer.contains("inside it"), "{answer}");
 }
 
 #[test]
@@ -700,6 +738,47 @@ fn cancel_during_long_command() {
     assert_eq!(started_summary, "Running sleep 10");
 }
 
+#[cfg(unix)]
+#[test]
+fn stopping_a_command_also_stops_what_it_left_running() {
+    let tmp = TempDir::new("cancel-tree");
+    let ws = Workspace::new(tmp.path()).unwrap();
+    let mut session = Session::create(tmp.path().join(".sessions"), "s1").unwrap();
+    // The shell ends at once, but the program it starts keeps the output open.
+    let (url, _rx) = serve_canned(vec![CannedResponse::Sse(vec![
+        sse_tool_call_delta(
+            0,
+            Some("c_tree"),
+            Some("run_command"),
+            Some(r#"{"program":"sh","args":["-c","echo ready; (sleep 2; touch late.txt) & exit 0"]}"#),
+        ),
+        sse_finish_chunk("tool_calls"),
+    ])]);
+    let client = OpenAiClient::new(OpenAiConfig::new(url, "local-model"));
+    let harness = Harness::new(ws, HarnessConfig { command_timeout: Duration::from_secs(600), ..HarnessConfig::default() });
+    let mut gate = ApprovalGate::allow_all();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let trigger = Arc::clone(&cancel);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        trigger.store(true, Ordering::Relaxed);
+    });
+    let start = Instant::now();
+    let mut finished = String::new();
+    let result = harness
+        .run_turn(&client, &mut session, "Run it", &mut gate, &cancel, &mut |ev| {
+            if let HarnessEvent::ToolFinished { summary, .. } = ev {
+                finished = summary.clone();
+            }
+        })
+        .unwrap();
+    assert_eq!(result.stop_reason, StopReason::Cancelled);
+    assert!(start.elapsed() < Duration::from_millis(1900), "{:?}", start.elapsed());
+    assert!(finished.starts_with("Stopped: echo ready; "), "{finished}");
+    std::thread::sleep(Duration::from_millis(2200).saturating_sub(start.elapsed()));
+    assert!(!tmp.path().join("late.txt").exists());
+}
+
 #[test]
 fn command_timeout_and_output_truncation() {
     let tmp = TempDir::new("cmd-limits");
@@ -752,9 +831,15 @@ fn command_timeout_and_output_truncation() {
     let mut gate = ApprovalGate::allow_all();
     let cancel = AtomicBool::new(false);
 
+    let mut finished = Vec::new();
     let result = harness
-        .run_turn(&client, &mut session, "Test limits", &mut gate, &cancel, &mut |_| {})
+        .run_turn(&client, &mut session, "Test limits", &mut gate, &cancel, &mut |ev| {
+            if let HarnessEvent::ToolFinished { summary, .. } = ev {
+                finished.push(summary.clone());
+            }
+        })
         .unwrap();
+    assert!(finished[0].starts_with("Stopped after 0 seconds: "), "{}", finished[0]);
     assert_eq!(result.stop_reason, StopReason::Completed);
 
     let _ = rx.recv().unwrap();
@@ -764,9 +849,40 @@ fn command_timeout_and_output_truncation() {
     let big_res = msgs[msgs.len() - 1]["content"].as_str().unwrap();
     assert!(timeout_res.contains("timed out"), "got: {timeout_res}");
     assert!(
-        big_res.contains("[output truncated: exceeded 128 bytes]"),
+        big_res.contains(" bytes left out here (line") && big_res.len() < 300,
         "got: {big_res}"
     );
+}
+
+/// A model that is taught not to obey the result of a tool passes over words that stand only there.
+#[test]
+fn a_no_with_words_reaches_the_model_as_a_message_of_the_person_after_all_results() {
+    let tmp = TempDir::new("no-with-words");
+    let mut session = Session::create(tmp.path().join(".sessions"), "s1").unwrap();
+    let write = |at, id: &str, name: &str| sse_tool_call_delta(at, Some(id), Some("write_file"), Some(&json!({"path": name, "content": "x"}).to_string()));
+    let (url, rx) = serve_canned(vec![
+        CannedResponse::Sse(vec![write(0, "c1", "a.txt"), write(1, "c2", "b.txt"), sse_finish_chunk("tool_calls")]),
+        CannedResponse::Sse(vec![write(0, "c3", "c.txt"), sse_finish_chunk("tool_calls")]),
+        CannedResponse::Sse(vec![sse_text_chunk("Written to c.txt."), sse_finish_chunk("stop")]),
+    ]);
+    let mut gate = ApprovalGate::new(ApprovalPolicy::AskAllChanges, |req| match req.arguments["path"].as_str() {
+        Some("a.txt") => ApprovalDecision::Deny(Some(format!("{}write c.txt instead", eva_harness::SAID_NO_AND))),
+        _ => ApprovalDecision::Allow,
+    });
+    let client = OpenAiClient::new(OpenAiConfig::new(url, "local-model"));
+    let harness = Harness::new(Workspace::new(tmp.path()).unwrap(), HarnessConfig::default());
+    harness.run_turn(&client, &mut session, "Write a.txt", &mut gate, &AtomicBool::new(false), &mut |_| {}).unwrap();
+    assert!(!tmp.path().join("a.txt").exists() && tmp.path().join("c.txt").exists());
+
+    let _ = rx.recv().unwrap();
+    for (ends_with_it, results) in [(true, 2), (false, 3)] {
+        let sent: Value = serde_json::from_str(&rx.recv().unwrap().body).unwrap();
+        let messages = sent["messages"].as_array().unwrap();
+        let said = messages.iter().position(|m| m["role"] == "user" && m["content"] == "I said no to that step. write c.txt instead").expect("a message of the person");
+        assert_eq!(said + 1 == messages.len(), ends_with_it);
+        assert_eq!(messages[said - 1]["role"], "tool");
+        assert_eq!(messages.iter().filter(|m| m["role"] == "tool").count(), results);
+    }
 }
 
 #[test]
@@ -784,7 +900,7 @@ fn workspace_escape_via_dotdot_refused() {
 }
 
 #[test]
-fn workspace_escape_via_absolute_path_refused() {
+fn an_absolute_path_is_refused_outside_the_workspace_and_taken_inside_it() {
     let outer = TempDir::new("escape-abs");
     let ws_dir = outer.path().join("workspace");
     std::fs::create_dir_all(&ws_dir).unwrap();
@@ -796,7 +912,13 @@ fn workspace_escape_via_absolute_path_refused() {
     let ws = Workspace::new(&ws_dir).unwrap();
     assert!(ws.resolve_existing(outside.to_str().unwrap()).is_err());
     assert!(ws.resolve_for_write(outside.to_str().unwrap()).is_err());
-    assert!(ws.resolve_existing(inside.to_str().unwrap()).is_err());
+    assert!(ws.resolve_existing(ws_dir.join("sub/../../outside.txt").to_str().unwrap()).is_err());
+    // The same folder, written as the person's computer names it and as it really is.
+    assert_eq!(ws.resolve_existing(inside.to_str().unwrap()).unwrap(), inside.canonicalize().unwrap());
+    assert_eq!(ws.resolve_existing(&inside.canonicalize().unwrap().to_string_lossy()).unwrap(), inside.canonicalize().unwrap());
+    let new_file = ws_dir.join("made/here.txt");
+    assert_eq!(ws.resolve_for_write(new_file.to_str().unwrap()).unwrap(), ws.root().join("made/here.txt"));
+    assert!(ws.resolve_for_write(ws_dir.to_str().unwrap()).is_err(), "the root itself is no file");
 }
 
 #[cfg(unix)]
@@ -955,7 +1077,8 @@ fn reload_session_and_continue() {
     // Re-load once more to confirm the JSONL file recorded both turns cleanly.
     let final_loaded = Session::load(&sessions_dir, "conv-1").unwrap();
     assert_eq!(final_loaded.messages().len(), 5);
-    assert!(final_loaded.events().len() >= 4);
+    let ends = |e: &&HarnessEvent| matches!(e, HarnessEvent::TurnFinished { .. });
+    assert_eq!(final_loaded.events().iter().filter(ends).count(), 2);
 }
 
 #[test]
@@ -1047,10 +1170,20 @@ fn thinking_streams_live_and_stays_separate_from_answer() {
         result.reasoning.as_deref(),
         Some("first thought. second thought.")
     );
-    assert!(session
-        .events()
-        .iter()
-        .any(|e| matches!(e, HarnessEvent::ThinkingDelta { .. })));
+    // The file has the text of each kind in one line. A long answer comes in thousands of pieces,
+    // so the session does not keep them in memory, and not when it is loaded again either.
+    let pieces: Vec<Value> = std::fs::read_to_string(session.path()).unwrap().lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["event"].clone())
+        .filter(|event| event["type"].as_str().is_some_and(|kind| kind.ends_with("_delta")))
+        .collect();
+    assert_eq!(pieces, [
+        json!({"type": "thinking_delta", "text": "first thought. second thought."}),
+        json!({"type": "text_delta", "text": "Final answer."}),
+    ]);
+    let again = Session::load_file(session.path()).unwrap();
+    for held in [session.events(), again.events()] {
+        assert!(!held.is_empty() && !held.iter().any(HarnessEvent::is_piece), "{held:?}");
+    }
 }
 
 #[test]
@@ -1153,6 +1286,7 @@ fn sessions_record_header_list_find_latest_and_load_legacy() {
     let legacy_record = SessionRecord::Message {
         timestamp_ms: 1_000,
         message: Message::user("Old session prompt"),
+        counted: None,
     };
     std::fs::write(
         &legacy_path,
@@ -1197,6 +1331,20 @@ fn sessions_record_header_list_find_latest_and_load_legacy() {
     let latest_a = find_latest_session(&sessions_dir, &ws_a).unwrap().unwrap();
     assert_eq!(latest_a.id, "s-a-2");
 
+    // One that was opened and left without a message is not the latest chat.
+    let mut empty =
+        Session::create_with_metadata(&sessions_dir, "s-a-3", &ws_a_str, "model-3").unwrap();
+    let latest_a = find_latest_session(&sessions_dir, &ws_a).unwrap().unwrap();
+    assert_eq!(latest_a.id, "s-a-2");
+
+    // The model a chat changed to, and how to reach it, come back with the chat.
+    let settings = std::collections::BTreeMap::from([("project".to_string(), "demo-project".to_string())]);
+    empty.use_model("model-4", settings.clone()).unwrap();
+    let again = Session::load(&sessions_dir, "s-a-3").unwrap();
+    assert_eq!(again.model(), Some("model-4"));
+    assert_eq!(again.settings(), &settings);
+    assert_eq!(again.workspace(), Some(ws_a_str.as_str()));
+
     let missing_ws = tmp.path().join("never-used");
     assert!(find_latest_session(&sessions_dir, &missing_ws)
         .unwrap()
@@ -1204,7 +1352,7 @@ fn sessions_record_header_list_find_latest_and_load_legacy() {
 }
 
 #[test]
-fn transient_errors_retry_up_to_two_times_and_permanent_or_midstream_do_not() {
+fn transient_errors_are_tried_again_and_permanent_or_midstream_are_not() {
     let tmp = TempDir::new("retries");
     let ws = Workspace::new(tmp.path()).unwrap();
     let sessions_dir = tmp.path().join(".sessions");
@@ -1251,23 +1399,21 @@ fn transient_errors_retry_up_to_two_times_and_permanent_or_midstream_do_not() {
             })
             .unwrap();
         assert_eq!(result.answer, "Recovered.");
-        assert_eq!(retries, vec![(1, 2, 20), (2, 2, 40)]);
+        assert_eq!(retries, vec![(1, 6, 20), (2, 6, 40)]);
     }
 
-    // 2. Connection reset (DropConnection) then timeout before headers then 200 OK -> succeeds.
+    // 2. Connection reset (DropConnection) twice then 200 OK -> succeeds.
     {
         let mut session = Session::create(&sessions_dir, "retry-transport").unwrap();
         let (url, _rx) = serve_canned(vec![
             CannedResponse::DropConnection,
-            CannedResponse::DelayBeforeHeaders(Duration::from_millis(300)),
+            CannedResponse::DropConnection,
             CannedResponse::Sse(vec![
                 sse_text_chunk("After transport hiccups."),
                 sse_finish_chunk("stop"),
             ]),
         ]);
-        let client = OpenAiClient::new(
-            OpenAiConfig::new(url, "local-model").with_timeout(Duration::from_millis(120)),
-        );
+        let client = OpenAiClient::new(OpenAiConfig::new(url, "local-model"));
         let mut retry_count = 0usize;
         let result = harness
             .run_turn(&client, &mut session, "Try", &mut gate, &cancel, &mut |ev| {
@@ -1280,7 +1426,25 @@ fn transient_errors_retry_up_to_two_times_and_permanent_or_midstream_do_not() {
         assert_eq!(retry_count, 2);
     }
 
-    // 3. Connection refused -> retries 2 times and fails on the 3rd attempt.
+    // A slow answer that keeps arriving may take longer than the limit for one silent stretch.
+    {
+        let mut session = Session::create(&sessions_dir, "slow-but-steady").unwrap();
+        let mut frames: Vec<String> = (0..6).map(|n| sse_text_chunk(&format!("{n} "))).collect();
+        frames.push(sse_finish_chunk("stop"));
+        let (url, _rx) = serve_canned(vec![CannedResponse::SlowSse {
+            frames,
+            delay: Duration::from_millis(150),
+        }]);
+        let client = OpenAiClient::new(
+            OpenAiConfig::new(url, "local-model").with_timeout(Duration::from_millis(500)),
+        );
+        let result = harness
+            .run_turn(&client, &mut session, "Count", &mut gate, &cancel, &mut |_| {})
+            .unwrap();
+        assert_eq!(result.answer.trim(), "0 1 2 3 4 5");
+    }
+
+    // 3. Connection refused -> retries 3 times and fails on the 4th attempt.
     {
         let closed = TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_url = format!("http://{}/v1", closed.local_addr().unwrap());
@@ -1296,13 +1460,31 @@ fn transient_errors_retry_up_to_two_times_and_permanent_or_midstream_do_not() {
             })
             .unwrap_err();
         assert!(err.is_retryable(), "expected retryable error, got: {err}");
-        assert_eq!(retry_count, 2);
+        assert_eq!(retry_count, 3);
     }
 
-    // 4. Permanent HTTP 400 and HTTP 500 -> never retried.
+    // A model that stays silent for its whole time limit gets one more try.
+    {
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", silent.local_addr().unwrap());
+        let mut session = Session::create(&sessions_dir, "no-retry-silent").unwrap();
+        let client = OpenAiClient::new(OpenAiConfig::new(url, "local-model").with_timeout(Duration::from_millis(200)));
+        let mut retry_count = 0usize;
+        let err = harness
+            .run_turn(&client, &mut session, "Try", &mut gate, &cancel, &mut |ev| {
+                if matches!(ev, HarnessEvent::ModelRetrying { .. }) {
+                    retry_count += 1;
+                }
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("was reached but sent nothing at all"), "{err}");
+        assert_eq!(retry_count, 1);
+    }
+
+    // 4. Permanent HTTP 400 and HTTP 401 -> never retried.
     for (label, status, reason) in [
         ("no-retry-400", 400, "Bad Request"),
-        ("no-retry-500", 500, "Internal Server Error"),
+        ("no-retry-401", 401, "Unauthorized"),
     ] {
         let mut session = Session::create(&sessions_dir, label).unwrap();
         let (url, _rx) = serve_canned(vec![CannedResponse::HttpStatus {

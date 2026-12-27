@@ -1,0 +1,17 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Drafts</title>
+<style>body{font:17px system-ui;max-width:720px;margin:30px auto}tr>*{padding:12px;text-align:left}button{font:inherit;padding:6px 14px}#news{position:fixed;inset:0;background:#0008;display:grid;place-items:center}#news>div{background:#fff;padding:30px;width:380px}</style>
+<h1>Drafts</h1><p id="note" role="status"></p>
+<table><thead><tr><th>Name</th><th>Changed</th><th></th></tr></thead><tbody id="rows"></tbody></table>
+<dialog id="ask"><h2 id="question"></h2><p>You can bring it back later.</p><button id="keep">Keep it</button> <button id="go">Archive draft</button></dialog>
+<div id="news" role="dialog" aria-modal="true" aria-label="Newsletter"><div><h2>News from the workshop</h2><p>One letter every month.</p><input placeholder="Email address"> <p><button>Sign me up</button> <button id="no">No thanks</button></p></div></div>
+<script>
+let chosen;
+for (const [name, day] of [["Autumn plan", "2 March"], ["Winter report", "5 March"], ["Winter plan", "9 March"], ["Spring plan", "11 March"]]) {
+  const row = rows.insertRow(); row.insertCell().textContent = name; row.insertCell().textContent = day;
+  const button = document.createElement("button"); button.textContent = "Archive";
+  button.onclick = () => { chosen = [name, row]; question.textContent = "Archive “" + name + "”?"; ask.showModal(); };
+  row.insertCell().append(button);
+}
+no.onclick = () => news.remove(); keep.onclick = () => ask.close();
+go.onclick = async () => { await fetch("/result/dialog?name=" + encodeURIComponent(chosen[0])); chosen[1].remove(); note.textContent = chosen[0] + " is archived."; ask.close(); };
+</script></html>

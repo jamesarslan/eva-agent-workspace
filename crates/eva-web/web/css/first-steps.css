@@ -34,8 +34,33 @@
   line-height: 1.4;
   letter-spacing: -.015em;
 }
+.setup-number {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  margin-inline-end: var(--space-4);
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  letter-spacing: 0;
+  vertical-align: middle;
+}
+.is-next .setup-number { color: var(--on-accent, #fff); background: var(--accent); border-color: var(--accent); }
+.setup-number.is-done { color: var(--ok); border-color: currentColor; background: transparent; }
+.setup-number .icon { width: 14px; height: 14px; }
+/* The words line up with the title, not with its number. */
+.setup-row:has(.setup-number) > p, .setup-start > p { margin-inline-start: calc(26px + var(--space-4)); }
+.setup-start > .setup-buttons { margin-inline-start: calc(26px + var(--space-4)); }
+.setup-later {
+  margin: var(--space-8) 0 0;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+.first-steps-hero .lede { margin: var(--space-2) 0 0; }
 .setup-row > p, .setup-start > p, .setup-path .row-meta {
-  margin: 0;
+  margin-block: 0;
   color: var(--text-muted);
   font-size: var(--text-base);
   line-height: 1.5;
@@ -105,7 +130,6 @@
 .setup-plugins { flex-wrap: wrap; gap: var(--space-5); }
 .setup-saved select { width: 15rem; min-width: 0; text-overflow: ellipsis; }
 #setup-open-project { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
-#setup-chat { margin-left: var(--space-4); }
 .setup-path > .offline-checks { border-top: 0; }
 .setup-path .offline-caption { flex-wrap: nowrap; gap: var(--space-6); }
 .setup-path .row-meta { padding-top: var(--space-2); }
@@ -145,10 +169,10 @@
     grid-row: auto;
     justify-self: stretch;
   }
-  .setup-start:has(.setup-mode) > h2 { display: none; }
   .setup-mode .seg-btn { flex: 1 0 auto; }
   .setup-buttons { margin-top: var(--space-2); }
   .setup-plugins { gap: var(--space-4); }
+  .setup-row:has(.setup-number) > p, .setup-start > p, .setup-start > .setup-buttons { margin-inline-start: 0; }
   .setup-saved { flex: 1 1 100%; }
   .setup-saved select { flex: 1; }
   .setup-path .offline-caption { flex-wrap: wrap; gap: var(--space-2); }
@@ -159,5 +183,4 @@
   .setup-path > .is-next h2 { font-size: var(--text-lg); }
   .setup-mode .seg-btn { padding-inline: var(--space-3); }
   .setup-plugins .btn:first-child { padding-inline: var(--space-4); }
-  #setup-chat { margin-left: 0; }
 }

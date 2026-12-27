@@ -259,6 +259,26 @@ fn post(api: &dyn WorkApi, body: Value) -> Result<Value, &'static str> {
     })
 }
 
+/// A ChatGPT sign-in of Codex that is saved in Eva.
+pub(crate) struct CodexAccount {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    /// It is the sign-in that Codex itself uses, with a name.
+    pub(crate) linked: bool,
+}
+
+/// The account that `eva accounts list` shows with this name or ID. `None` when Eva is not running.
+pub(crate) fn codex_account(name: &str) -> Result<Option<CodexAccount>, String> {
+    let Ok(api) = super::connect_work_api() else { return Ok(None) };
+    let found = connections::read(api.as_ref())?.vendor_profiles.unwrap_or_default().into_iter()
+        .find(|p| p.agent == "codex" && (p.id == name || p.label.eq_ignore_ascii_case(name)));
+    match found {
+        None => Err(format!("There is no ChatGPT account called \"{name}\". See eva accounts list, or use --account chatgpt.")),
+        Some(p) if !p.ready => Err(format!("The account \"{}\" is not ready. Check it with: eva accounts check {}", p.label, p.id)),
+        Some(p) => Ok(Some(CodexAccount { id: p.id, label: p.label, linked: p.existing })),
+    }
+}
+
 fn one(api: &dyn WorkApi, body: Value) -> Result<Profile, &'static str> {
     let mut reply = post(api, body)?;
     let row = reply.get_mut("profile").ok_or(UNCONFIRMED)?.take();
@@ -438,7 +458,7 @@ pub(crate) fn run(action: Option<Action>, json: bool, worker: bool) -> io::Resul
     }
     let Ok(api) = connect_work_api() else {
         return emit_error(
-            "Could not reach this computer's Eva daemon. Check 'eva service status'.",
+            crate::overview_cmd::NOT_RUNNING,
             json,
             1,
         );

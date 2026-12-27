@@ -5,14 +5,12 @@ import { addProject, fetchLocalPresets, patchProject, patchThread, removeProject
 import { announce, clear, el } from "./dom.js";
 import { chip, icon, notice } from "./components.js";
 import { createFolderBrowser } from "./folder-picker.js";
+import { openMenuOf } from "./menu.js";
 
 const FOLD_STORAGE_KEY = "eva.chat.folded";
 const NO_PROJECT_KEY = "__none__";
 const SWITCHED_OFF_KEY = "__off__";
 const DIALOG_ID = "project-dialog";
-
-/** Show the history filter when an agent has more chats than this. */
-export const FILTER_MIN_CHATS = 8;
 
 function readFolds() {
   try {
@@ -144,8 +142,8 @@ export function buildHistoryFilter({ value = "", onChange, getRoot }) {
     type: "search",
     class: "chat-history-filter",
     value: value || "",
-    placeholder: "Find chats or projects",
-    attrs: { "aria-label": "Find chats or projects", autocomplete: "off", spellcheck: "false" },
+    placeholder: "Search chats",
+    attrs: { "aria-label": "Search chats and messages", autocomplete: "off", spellcheck: "false" },
     on: {
       input: (ev) => {
         const next = ev.target.value;
@@ -163,7 +161,7 @@ function groupHead({ key, idPrefix, title, badge, meta, folder, metaTitle, folde
     {
       class: "proj-toggle",
       type: "button",
-      attrs: { "aria-expanded": String(!folded), "aria-controls": controlsId, "data-group-key": key,
+      attrs: { "aria-expanded": String(!folded), "aria-controls": controlsId, "data-group-key": key, "data-key": idPrefix + " proj " + key,
         title: [title, metaTitle, meta, badge?.textContent].filter(Boolean).join(" · ") },
       on: { click: onToggle },
     },
@@ -292,7 +290,7 @@ export function buildProjectHistory({
             type: "button",
             id: idPrefix + "-new-" + safeId(p.id),
             title: "New chat in " + p.name,
-            attrs: { "aria-label": "New chat in " + p.name },
+            attrs: { "aria-label": "New chat in " + p.name, "data-key": idPrefix + " proj-new " + p.id },
             on: { click: () => onNewChatIn(p.id) },
           },
           el("span", { attrs: { "aria-hidden": "true" }, text: "+" }),
@@ -309,7 +307,7 @@ export function buildProjectHistory({
             type: "button",
             id: actionsId,
             title: "Project options",
-            attrs: { "aria-label": "Options for the project " + p.name, "aria-haspopup": "dialog" },
+            attrs: { "aria-label": "Options for the project " + p.name, "aria-haspopup": "menu", "aria-expanded": "false", "data-key": idPrefix + " proj-more " + p.id },
             on: { click: () => onProjectActions(p, actionsId) },
           },
           icon("more"),
@@ -320,7 +318,7 @@ export function buildProjectHistory({
     const sandboxBadge = el("span", {
       class: "proj-sandbox-badge " + (sandboxOn ? "is-on" : "is-off"),
       attrs: { "data-sandbox": sandboxOn ? "on" : "off", "data-project-sandbox": p.id },
-      text: sandboxOn ? "Sandboxed" : "Host",
+      text: sandboxOn ? "Sandboxed" : "No sandbox",
     });
     return buildGroup({
       key: p.id,
@@ -389,7 +387,7 @@ export function buildProjectHistory({
       {
         class: "proj-off-toggle",
         type: "button",
-        attrs: { "aria-expanded": String(!offFolded), "aria-controls": offListId },
+        attrs: { "aria-expanded": String(!offFolded), "aria-controls": offListId, "data-key": idPrefix + " proj-off" },
         on: {
           click: () => {
             const next = wrap.dataset.folded !== "true";
@@ -414,97 +412,23 @@ export function buildProjectHistory({
 // Project line above the conversation
 // ------------------------------------------------------------------------------------------------
 
-let folderOpen = false;
-
-/**
- * The line above a conversation: the chat's project (tap to see its folder) and the chat's
- * options; for a new chat, which project it will start in.
- */
-export function buildChatProjectBar({
-  newDraft,
-  thread,
-  projects,
-  newChatProjectId = "",
-  onPickNewChatProject,
-  onChatActions,
-}) {
-  const all = Array.isArray(projects) ? projects : [];
-  if (newDraft) {
-    const shown = all.filter((p) => p.shown !== false);
-    if (!shown.length) return null;
-    const select = el(
-      "select",
-      {
-        class: "chat-proj-select",
-        id: "chat-new-project",
-        on: { change: (ev) => onPickNewChatProject && onPickNewChatProject(ev.target.value) },
-      },
-      el("option", { value: "", text: "No project", selected: !newChatProjectId }),
-      shown.map((p) => el("option", { value: p.id, text: p.name, selected: p.id === newChatProjectId })),
-    );
-    const chosen = shown.find((p) => p.id === newChatProjectId);
-    return el(
-      "div",
-      { class: "chat-proj-bar" },
-      el(
-        "div",
-        { class: "chat-proj-row" },
-        el("label", { class: "chat-proj-label", attrs: { for: "chat-new-project" }, text: "New chat in" }),
-        select,
-      ),
-      chosen
-        ? el("p", { class: "chat-proj-folder", text: "Eva will work in " + chosen.folder })
-        : el("p", { class: "chat-proj-folder", text: "Eva will work in its own folder." }),
-    );
-  }
-  if (!thread || !thread.id) return null;
-  const project = thread.project_id ? all.find((p) => p.id === thread.project_id) : null;
-  const row = el("div", { class: "chat-proj-row" });
-  let folderLine = null;
-  if (project) {
-    const folderId = "chat-proj-folder";
-    const nameBtn = el(
-      "button",
-      {
-        class: "chat-proj-name",
-        type: "button",
-        attrs: { "aria-expanded": String(folderOpen), "aria-controls": folderId, title: "Show the project's folder" },
-        on: {
-          click: () => {
-            folderOpen = !folderOpen;
-            nameBtn.setAttribute("aria-expanded", String(folderOpen));
-            if (folderLine) folderLine.hidden = !folderOpen;
-          },
-        },
-      },
-      el("span", { class: "chat-proj-kicker", text: "Project" }),
-      el("span", { class: "chat-proj-title", text: project.name }),
-      el("span", { class: "proj-chevron", attrs: { "aria-hidden": "true" }, text: "▸" }),
-    );
-    row.append(nameBtn);
-    folderLine = el(
-      "p",
-      { class: "chat-proj-folder", id: folderId, hidden: !folderOpen },
-      "Works in ",
-      el("code", { text: project.folder }),
-      project.folder_exists === false ? el("span", { class: "chat-proj-warn", text: " This folder is missing." }) : null,
-    );
-    if (project.folder_exists === false) folderLine.hidden = false;
-  } else {
-    row.append(el("span", { class: "chat-proj-none", text: thread.title || "Chat" }));
-  }
-  if (onChatActions && thread.id !== "__default__") {
-    row.append(
-      el("button", {
-        class: "btn sm quiet chat-proj-actions",
-        type: "button",
-        id: "chat-actions-btn",
-        attrs: { "aria-haspopup": "dialog", "aria-label": "Rename or move", title: "Rename or move" },
-        on: { click: () => onChatActions(thread, "chat-actions-btn") },
-      }, icon("more")),
-    );
-  }
-  return el("div", { class: "chat-proj-bar" }, row, folderLine);
+/** The line above a conversation: its title and what can be done with the chat. */
+export function buildChatProjectBar({ thread, onChatActions }) {
+  if (!thread?.id) return null;
+  return el("div", { class: "chat-proj-bar" }, el("div", { class: "chat-proj-row" },
+    el("span", { class: "chat-proj-none", text: thread.title || "Chat" }),
+    thread.id !== "__default__" ? el("button", {
+      class: "btn icon sm quiet chat-proj-actions", type: "button", id: "chat-link-btn",
+      attrs: { "aria-haspopup": "menu", "aria-expanded": "false", "aria-label": "Chat link and session ID", title: "Chat link and session ID" },
+      on: { click: event => openMenuOf(event.currentTarget) },
+    }, icon("connections")) : null,
+    onChatActions && thread.id !== "__default__" ? el("button", {
+      class: "btn sm quiet chat-proj-actions",
+      type: "button",
+      id: "chat-actions-btn",
+      attrs: { "aria-haspopup": "menu", "aria-expanded": "false", "aria-label": "Chat options", title: "Chat options" },
+      on: { click: () => onChatActions(thread, "chat-actions-btn") },
+    }, icon("more")) : null));
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -589,7 +513,7 @@ const WHY_TEXT = {
 // Deliberately keep both the text and the selected project out of the URL.
 export function chooseTaskProject({ projects, suggestions, onPick }) {
   const available = (projects || []).filter(p => p.id && p.shown !== false && p.folder_exists !== false);
-  const openerId = "chat-open-work";
+  const openerId = "chat-plus";
   const addFolder = () => openAddProjectDialog({
     projects, suggestions, openerId, allowExisting: true, onAdded: onPick,
   });
@@ -612,7 +536,7 @@ export function chooseTaskProject({ projects, suggestions, onPick }) {
     } },
   }) : null;
   list.append(...rows, empty);
-  const intro = el("p", { class: "hint", text: "Only the draft goes to Work. This chat stays here." });
+  const intro = el("p", { class: "hint", text: "Your draft goes to Work with its files. This chat stays here." });
   const add = el("button", { class: "btn quiet", type: "button", id: "task-add-project",
     on: { click: addFolder } }, icon("plus"), "Add a project");
   body.replaceChildren(...[intro, search, list, add].filter(Boolean));
@@ -1185,7 +1109,13 @@ export function openProjectOptionsDialog({ project, chatCount = 0, sandboxInfo =
 // ------------------------------------------------------------------------------------------------
 
 /** Open the options for one chat. `onChanged(thread)` runs with the saved chat. */
-export function openChatOptionsDialog({ dotId, thread, projects, openerId = "", fallbackId = "", onChanged, save = patchThread }) {
+export function openChatOptionsDialog({
+  dotId, thread, projects, openerId = "", fallbackId = "", onChanged, save = patchThread,
+  // Only the open chat can move to another project.
+  canMove = true,
+  // (thread, "archive" | "delete") puts the chat away or removes it.
+  onRemove = null,
+}) {
   if (!thread || !thread.id) return;
   const all = Array.isArray(projects) ? projects : [];
   const view = { busy: false, error: "", title: thread.title || "", target: thread.project_id || "" };
@@ -1212,6 +1142,22 @@ export function openChatOptionsDialog({ dotId, thread, projects, openerId = "", 
         return;
       }
       view.error = errorText(err, "Could not save that.");
+      render();
+    }
+  };
+
+  const remove = async (how) => {
+    if (!current() || view.busy) return;
+    view.busy = true;
+    view.error = "";
+    render();
+    try {
+      await onRemove(thread, how);
+      if (current()) closeProjectDialog();
+    } catch (err) {
+      if (!current()) return;
+      view.busy = false;
+      view.error = errorText(err, "Could not change this chat.");
       render();
     }
   };
@@ -1245,7 +1191,7 @@ export function openChatOptionsDialog({ dotId, thread, projects, openerId = "", 
         el("div", { class: "proj-inline" }, titleInput, el("button", { class: "btn", type: "submit", disabled: view.busy, text: "Save name" })),
       ),
     );
-    const select = el(
+    const select = canMove && el(
       "select",
       { id: "chat-move", on: { change: (ev) => (view.target = ev.target.value) } },
       el("option", { value: "", text: "No project", selected: !view.target }),
@@ -1257,7 +1203,7 @@ export function openChatOptionsDialog({ dotId, thread, projects, openerId = "", 
         }),
       ),
     );
-    body.append(
+    if (canMove) body.append(
       el(
         "form",
         {
@@ -1277,6 +1223,14 @@ export function openChatOptionsDialog({ dotId, thread, projects, openerId = "", 
         el("p", { class: "hint", text: "Moving this chat changes its working folder and resets its tool approvals." }),
       ),
     );
+    if (onRemove) body.append(el("div", { class: "proj-rename chat-remove" },
+      el("div", { class: "proj-inline" },
+        el("button", { class: "btn", id: "chat-archive", type: "button", text: "Archive", disabled: view.busy,
+          on: { click: () => remove("archive") } }),
+        el("button", { class: "btn danger", id: "chat-delete", type: "button", text: "Delete chat", disabled: view.busy,
+          on: { click: () => remove("delete") } })),
+      el("p", { class: "hint", text: "Archived chats leave this list and can still be found. A deleted chat can be brought back for a minute with Undo. Then its messages and files are removed." }),
+    ));
   };
 
   render();

@@ -1,8 +1,13 @@
 //! Build helpers for Eva: deterministic release bundles, verification, and size reports.
 #![forbid(unsafe_code)]
 
+pub mod agent_repo;
 pub mod archive;
 pub mod check;
+pub mod docs_site;
+pub mod linux_packages;
+pub mod mac_app;
+pub mod manifests;
 pub mod notices;
 pub mod runner;
 pub mod scan;
@@ -170,14 +175,14 @@ pub fn build_release_binaries(
     workspace_root: &Path,
     runner: &dyn CommandRunner,
 ) -> Result<(), String> {
-    build_release_binaries_for_os(workspace_root, runner, cfg!(windows))
+    build_release_binaries_for_os(workspace_root, runner, std::env::consts::OS)
 }
 
 /// Build the target OS's shipped release binaries with path-prefix remapping enabled.
 pub fn build_release_binaries_for_os(
     workspace_root: &Path,
     runner: &dyn CommandRunner,
-    is_windows: bool,
+    os: &str,
 ) -> Result<(), String> {
     let home_dir = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -190,7 +195,7 @@ pub fn build_release_binaries_for_os(
         home_dir.as_deref(),
         cargo_home.as_deref(),
         existing_flags.as_deref(),
-        is_windows,
+        os,
     );
     let out = runner.run(&spec)?;
     if !out.success() {
@@ -248,12 +253,12 @@ pub fn run_dist(
     }
     scan_text_entries(texts_to_scan, privacy_info)?;
 
-    build_release_binaries_for_os(workspace_root, runner, is_windows)?;
+    build_release_binaries_for_os(workspace_root, runner, os)?;
 
     let exe_suffix = if is_windows { ".exe" } else { "" };
     let release_dir = workspace_root.join("target/release");
 
-    let bins = shipped_bins_for_os(is_windows);
+    let bins = shipped_bins_for_os(os);
     let mut entries = Vec::with_capacity(bins.len() + 6);
     for bin in bins {
         let bin_name = format!("{bin}{exe_suffix}");
@@ -348,13 +353,13 @@ pub fn run_sizes(
     exe_suffix: &str,
 ) -> Result<String, String> {
     let release_dir = workspace_root.join("target/release");
-    let is_windows = exe_suffix.eq_ignore_ascii_case(".exe");
-    let all_present = shipped_bins_for_os(is_windows)
+    let os = sizes::os_of(exe_suffix);
+    let all_present = shipped_bins_for_os(os)
         .iter()
         .all(|bin| release_dir.join(format!("{bin}{exe_suffix}")).is_file());
 
     if !all_present {
-        build_release_binaries_for_os(workspace_root, runner, is_windows)?;
+        build_release_binaries_for_os(workspace_root, runner, os)?;
     }
 
     let sizes = collect_binary_sizes(&release_dir, exe_suffix)?;

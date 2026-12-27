@@ -22,6 +22,10 @@ use eva_worklevel::{SetFrom, WorkLevel};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::batteries::{
+    Outcome as BatteryOutcome, Profile as BatteriesProfile, ProfilePlan as BatteriesProfilePlan,
+    RealSetupBatteries, SetupBatteries, WEB_EXPLANATION,
+};
 use crate::connect_cmd::{run_connect_with, ConnectArgs};
 use crate::daemon_client::DaemonError;
 use crate::packs_cmd::{build_pack_options, has_paid_lane_configured, print_pack_plan};
@@ -52,7 +56,7 @@ pub(crate) fn shell_quote(platform: Platform, value: &str) -> String {
     }
 }
 
-fn is_custom_data_dir(home_dir: &Path, data_dir: &Path) -> bool {
+pub(crate) fn is_custom_data_dir(home_dir: &Path, data_dir: &Path) -> bool {
     !eva_setup::paths_match(data_dir, &home_dir.join(".eva-runtime"))
 }
 
@@ -84,6 +88,16 @@ pub(crate) fn manual_start_command(
     }
 }
 
+/// `eva`, or this program's whole path while its folder is not on the PATH: then the bare name finds
+/// nothing, or another Eva.
+fn own_name(platform: Platform, exe: Option<PathBuf>, on_path: Option<PathBuf>) -> String {
+    let real = |path: PathBuf| path.canonicalize().unwrap_or(path);
+    match exe {
+        Some(exe) if on_path.map(real) != Some(real(exe.clone())) => shell_quote(platform, &exe.display().to_string()),
+        _ => "eva".to_string(),
+    }
+}
+
 /// A new PowerShell window may have a different PATH and no EVA_HOME.
 pub(crate) fn eva_cli_command(
     platform: Platform,
@@ -96,19 +110,13 @@ pub(crate) fn eva_cli_command(
         let command = manual_start_command(platform, home_dir, data_dir, &exe);
         format!("{command} {args}")
     } else {
-        format!("eva {args}")
+        let eva = own_name(platform, env::current_exe().ok(), program_lookup::find_program("eva"));
+        if !is_custom_data_dir(home_dir, data_dir) {
+            return format!("{eva} {args}");
+        }
+        let home_q = shell_quote(platform, &data_dir.display().to_string());
+        format!("EVA_HOME={home_q} {eva} {args}")
     }
-}
-
-fn register_autostart_command(platform: Platform, home_dir: &Path, data_dir: &Path) -> String {
-    if platform == Platform::Windows {
-        return eva_cli_command(platform, home_dir, data_dir, "setup");
-    }
-    if !is_custom_data_dir(home_dir, data_dir) {
-        return "eva setup".to_string();
-    }
-    let home_q = shell_quote(platform, &data_dir.display().to_string());
-    format!("EVA_HOME={home_q} eva setup")
 }
 
 fn next_commands_for(
@@ -124,12 +132,23 @@ fn next_commands_for(
         commands.push(manual_start_command(
             platform, home_dir, data_dir, daemon_bin,
         ));
-    } else if platform == Platform::Windows {
-        // Registering a task for the next sign-in does not start it now.
+    } else if platform != Platform::MacOs {
+        // Registering a task or a unit for the next sign-in does not start it now. A Mac starts it.
         commands.push(cli("service start"));
     }
     commands.extend([cli("open"), cli("doctor")]);
     commands
+}
+
+/// What is true of Eva after setup, above the next commands.
+fn closing_line(autostart_registered: bool, platform: Platform) -> &'static str {
+    match (autostart_registered, platform) {
+        (true, Platform::MacOs) => "Eva is running. Next:",
+        (true, Platform::Linux) => "Eva starts by herself when you sign in. To start and open her now:",
+        (true, Platform::Windows) => "Eva is registered to start at sign-in. To start and open it now, run these commands in PowerShell:",
+        (false, Platform::Windows) => "Eva was not registered to start at sign-in. Start it in PowerShell:",
+        (false, _) => "Eva does not start by herself. Start her, then open her in a second terminal:",
+    }
 }
 
 fn autostart_was_registered(report: &ApplyReport) -> bool {
@@ -157,7 +176,7 @@ pub(crate) struct SetupArgs {
     #[arg(long)]
     pub(crate) pack: Option<String>,
 
-    /// How much Eva may do on this computer without asking: safe (the default), balanced or
+    /// How much Eva may do on this computer without asking: safe, balanced (the default of a new install) or
     /// turbo. Turbo is never switched on with --yes; run `eva level turbo` afterwards.
     #[arg(long, value_name = "LEVEL")]
     pub(crate) level: Option<String>,
@@ -174,6 +193,12 @@ pub(crate) struct SetupArgs {
     /// With --server: the port Eva listens on (default: the port in eva.toml, else 4310).
     #[arg(long, value_name = "PORT", requires = "server", value_parser = clap::value_parser!(u16).range(1..))]
     pub(crate) port: Option<u16>,
+
+    /// Optional batteries to install after setup: manual (default, install nothing),
+    /// balanced (SearXNG, Firecrawl Local, documents, code search, memory, skills, MCP),
+    /// or all (everything eligible without sign-ins, including Sculta).
+    #[arg(long, value_name = "manual|balanced|all")]
+    pub(crate) batteries: Option<String>,
 
     #[command(subcommand)]
     pub(crate) action: Option<SetupAction>,
@@ -226,6 +251,35 @@ struct SetupJsonOutput {
     /// With `--server`: where Eva listens on the network and what to run next. Never the token.
     #[serde(skip_serializing_if = "Option::is_none")]
     server: Option<ServerJson>,
+    /// With `--batteries`: the chosen optional batteries profile, plan, and any install outcomes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batteries: Option<BatteriesJson>,
+}
+
+/// The `batteries` part of `eva setup --batteries ... --json`.
+#[derive(Serialize)]
+struct BatteriesJson {
+    profile: BatteriesProfile,
+    applied: bool,
+    ok: bool,
+    plan: BatteriesProfilePlan,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    outcomes: Vec<BatteryOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    problem: Option<String>,
+}
+
+impl BatteriesJson {
+    fn not_applied(plan: BatteriesProfilePlan) -> Self {
+        Self {
+            profile: plan.profile,
+            applied: false,
+            ok: true,
+            plan,
+            outcomes: Vec::new(),
+            problem: None,
+        }
+    }
 }
 
 /// The `server` part of `eva setup --server --json`.
@@ -266,13 +320,7 @@ struct TokenInfoOutput {
     tool: Option<String>,
 }
 
-/// Resolve the daemon's data folder (`EVA_HOME` if set, otherwise `<home>/.eva-runtime`).
-pub(crate) fn daemon_data_dir(home: &Path) -> PathBuf {
-    if let Some(dir) = env::var_os("EVA_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir);
-    }
-    home.join(".eva-runtime")
-}
+pub(crate) use crate::base::daemon_data_dir;
 
 /// Resolve the path to `eva-d` (preferring a sibling of the running `eva` binary).
 pub(crate) fn resolve_daemon_bin(platform: Platform) -> PathBuf {
@@ -385,6 +433,25 @@ pub(crate) fn find_on_path(program: &str) -> Option<PathBuf> {
     program_lookup::find_program(program)
 }
 
+/// The model servers on this computer that Eva's own settings name. They can listen on any port.
+fn own_servers(data_dir: &Path) -> Vec<String> {
+    let settings = fs::read_to_string(data_dir.join(eva_setup::CONFIG_FILE_NAME)).unwrap_or_default();
+    let settings: toml::Value = toml::from_str(&settings).unwrap_or(toml::Value::Boolean(false));
+    let lanes = settings.get("lanes").and_then(|lanes| lanes.as_array()).cloned().unwrap_or_default();
+    let on = lanes.iter().filter(|lane| lane.get("enabled").and_then(|on| on.as_bool()) != Some(false));
+    let here = |address: &&str| {
+        let host = address.split_once("://").map_or(*address, |(_, rest)| rest).split('/').next().unwrap_or_default();
+        eva_endpoints::is_loopback(host.rsplit_once(':').map_or(host, |(host, _)| host))
+    };
+    on.filter_map(|lane| lane.get("base_url")?.as_str().filter(here).map(str::to_string)).collect()
+}
+
+/// The servers that were known already come before the ones that were found, and each only once.
+fn known_first(known: Vec<eva_endpoints::DescribedEndpoint>, result: &mut eva_endpoints::ScanResult) {
+    result.endpoints.retain(|found| !known.iter().any(|known| known.base == found.base));
+    result.endpoints.splice(0..0, known);
+}
+
 struct CliSetupHost {
     inner: RealHost,
     data_dir: PathBuf,
@@ -435,6 +502,8 @@ impl SetupHost for CliSetupHost {
     }
     fn scan_endpoints(&self) -> eva_endpoints::ScanResult {
         let mut result = self.inner.scan_endpoints();
+        let known = own_servers(&self.data_dir).into_iter().filter_map(|address| eva_endpoints::probe(&address, "").ok()).collect();
+        known_first(known, &mut result);
         crate::serve_cmd::enrich_scan_with_managed_server(&self.data_dir, &mut result);
         result
     }
@@ -451,6 +520,7 @@ fn attach_managed_server_vault_key(data_dir: &Path) -> Result<(), String> {
     if !config_path.is_file() {
         return Ok(());
     }
+    crate::doctor_repair::refuse_unusable_settings(&config_path)?;
     let raw = fs::read_to_string(&config_path)
         .map_err(|e| format!("Could not read config file '{}': {e}", config_path.display()))?;
     let mut doc = raw
@@ -470,6 +540,7 @@ fn attach_managed_server_vault_key(data_dir: &Path) -> Result<(), String> {
         }
         let has_key = table.get("api_key_vault").is_some()
             || table.get("api_key_env").is_some()
+            || table.get("api_key_file").is_some()
             || table.get("vault_key").is_some();
         if has_key {
             continue;
@@ -502,10 +573,12 @@ pub(crate) fn run_setup(args: SetupArgs, json: bool, style: &Style) -> io::Resul
     let stdin = io::stdin();
     // Setup started by Eva itself (a worker, a chat command, a check) is never asked the level
     // question and cannot raise the level with `--level`: a raise needs a person at a terminal.
-    let by_eva = eva_worklevel::started_by_eva();
+    let by_eva = crate::asking_off::started_by_eva();
     if let Some(to) = args.level.as_deref().and_then(|raw| WorkLevel::parse(raw).ok()) {
         let from = eva_worklevel::load(&data_dir).level;
-        if let Some(msg) = eva_worklevel::worker_raise_refusal(from, to, by_eva) {
+        // The first setup of a computer may run from a script that nobody watches.
+        let again = to > from && eva_worklevel::load(&data_dir).set_at.is_some();
+        if let Some(msg) = eva_worklevel::worker_raise_refusal(from, to, by_eva).or_else(|| (again && crate::asking_off::nobody_asks()).then(|| crate::level_cmd::NOBODY_ASKS.into())) {
             return emit_error(&msg, json, 2);
         }
     }
@@ -514,9 +587,26 @@ pub(crate) fn run_setup(args: SetupArgs, json: bool, style: &Style) -> io::Resul
     if args.server && args.action.is_some() {
         return emit_error(SERVER_WITH_ACTION, json, 2);
     }
+    if args.batteries.is_some() && args.action.is_some() {
+        return emit_error(BATTERIES_WITH_ACTION, json, 2);
+    }
 
     match args.action {
         None => {
+            // At a terminal the level is chosen with the arrows, before anything else is said.
+            let asks = is_tty && args.level.is_none() && !(args.yes || args.dry_run || json);
+            let known = args.harness.as_deref().is_none_or(|name| ChatEngineChoice::parse(name).is_some());
+            let known_batteries = args
+                .batteries
+                .as_deref()
+                .is_none_or(|name| BatteriesProfile::parse(name).is_ok());
+            let level = match asks && known && known_batteries && crate::chat::at_terminal() {
+                true => match pick_work_level(&data_dir)? {
+                    Ok(level) => level.map(|level| level.as_str().to_string()),
+                    Err(why) => return emit_error(&why, json, 2),
+                },
+                false => args.level.clone(),
+            };
             let runtime = RealServiceRuntime;
             let api = LazyApi::default();
             // Ctrl-C is only listened for once the link is shown, so that it can cancel the
@@ -549,13 +639,16 @@ pub(crate) fn run_setup(args: SetupArgs, json: bool, style: &Style) -> io::Resul
                 args.dry_run,
                 args.no_autostart,
                 args.pack.as_deref(),
-                args.level.as_deref(),
+                level.as_deref(),
                 args.harness.as_deref(),
+                args.batteries.as_deref(),
                 is_tty,
+                by_eva,
                 &mut reader,
                 json,
                 style,
                 server,
+                &RealSetupBatteries { plugins: crate::eva_data_dir() },
             )
         }
         Some(SetupAction::Remove {
@@ -606,11 +699,14 @@ fn run_install<R: BufRead>(
         pack_id,
         level_arg,
         None,
+        None,
         is_tty,
+        false,
         reader,
         json,
         style,
         None,
+        &tests::NoopSetupBatteries,
     )
 }
 
@@ -625,14 +721,33 @@ fn run_install_with<R: BufRead>(
     pack_id: Option<&str>,
     level_arg: Option<&str>,
     harness_arg: Option<&str>,
+    batteries_arg: Option<&str>,
     is_tty: bool,
+    started_by_eva: bool,
     reader: &mut R,
     json: bool,
     style: &Style,
     mut server: Option<ServerAsk<'_>>,
+    batteries_runner: &dyn SetupBatteries,
 ) -> io::Result<ExitCode> {
     if server.as_ref().is_some_and(|ask| ask.side.started_by_eva) {
         return emit_error(SERVER_STARTED_BY_EVA, json, 2);
+    }
+    let explicit_batteries = match batteries_arg {
+        None => None,
+        Some(raw) => match BatteriesProfile::parse(raw) {
+            Ok(profile) => Some(profile),
+            Err(msg) => return emit_error(&msg, json, 2),
+        },
+    };
+    if started_by_eva
+        && !dry_run
+        && matches!(
+            explicit_batteries,
+            Some(BatteriesProfile::Balanced | BatteriesProfile::All)
+        )
+    {
+        return emit_error(BATTERIES_STARTED_BY_EVA, json, 2);
     }
     let chat_engine = match harness_arg {
         None => ChatEngineChoice::Harness,
@@ -698,6 +813,15 @@ fn run_install_with<R: BufRead>(
         None
     };
 
+    let explicit_batteries_plan = explicit_batteries.map(|profile| {
+        let list = if profile == BatteriesProfile::Manual {
+            Vec::new()
+        } else {
+            batteries_runner.list(data_dir)
+        };
+        BatteriesProfilePlan::from_list(profile, &list)
+    });
+
     if dry_run {
         if json {
             return print_json(&SetupJsonOutput {
@@ -720,6 +844,7 @@ fn run_install_with<R: BufRead>(
                     daemon_bin,
                 ),
                 server: server_plan.as_ref().map(ServerPlan::not_applied),
+                batteries: explicit_batteries_plan.map(BatteriesJson::not_applied),
             });
         }
         print_plan(&plan, "Setup plan (dry run — no changes will be made):", style)?;
@@ -730,6 +855,10 @@ fn run_install_with<R: BufRead>(
         if let Some(ref p) = pack_plan {
             out_line("")?;
             print_pack_plan(p, style)?;
+        }
+        if let Some(bp) = &explicit_batteries_plan {
+            out_line("")?;
+            print_batteries_plan(bp, style)?;
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -743,6 +872,10 @@ fn run_install_with<R: BufRead>(
         if let Some(ref p) = pack_plan {
             out_line("")?;
             print_pack_plan(p, style)?;
+        }
+        if let Some(bp) = &explicit_batteries_plan {
+            out_line("")?;
+            print_batteries_plan(bp, style)?;
         }
     }
 
@@ -778,6 +911,7 @@ fn run_install_with<R: BufRead>(
                             daemon_bin,
                         ),
                         server: server_plan.as_ref().map(ServerPlan::not_applied),
+                        batteries: explicit_batteries_plan.map(BatteriesJson::not_applied),
                     });
                 }
                 out_line("Cancelled. No changes were made.")?;
@@ -787,8 +921,13 @@ fn run_install_with<R: BufRead>(
         }
     }
 
+    let first_time = eva_setup::is_new(data_dir);
+    let recovery = is_recovery_setup(data_dir);
     let report = apply(host, &plan);
     let mut ok = report.all_ok();
+    if first_time && ok {
+        eva_setup::expect_first_open(data_dir);
+    }
     if ok {
         if let Err(msg) = attach_managed_server_vault_key(data_dir) {
             return emit_error(&msg, json, 1);
@@ -827,6 +966,61 @@ fn run_install_with<R: BufRead>(
         }
     }
 
+    if !json {
+        out_line("")?;
+        out_line("Applying setup:")?;
+        // What stays as it was is in the plan just above.
+        for (i, res) in report.results.iter().enumerate() {
+            if matches!(res.outcome, StepOutcome::Applied | StepOutcome::NotSupported | StepOutcome::Failed) {
+                out_line(&format_step_result(i + 1, res.outcome, &res.detail, style))?;
+            }
+        }
+
+        if let Some(ref rep) = pack_report {
+            out_line("")?;
+            out_line(&format!("Applying pack '{}':", rep.pack_id))?;
+            for step in &rep.steps {
+                out_line(&format!("  - {}", step.detail))?;
+            }
+        } else if let Some(ref err) = pack_error {
+            out_line("")?;
+            out_line(&style.red(&format!("Pack setup failed: {err}")))?;
+        }
+    }
+
+    let batteries_plan = if explicit_batteries_plan.is_none() && is_tty && !json && !yes && !started_by_eva && !recovery && ok {
+        let list = batteries_runner.list(data_dir);
+        let chosen = ask_batteries_profile(reader, &list, style)?;
+        Some(BatteriesProfilePlan::from_list(chosen, &list))
+    } else {
+        explicit_batteries_plan
+    };
+    let batteries_json = batteries_plan.map(|plan| {
+        let mut result = BatteriesJson::not_applied(plan);
+        if result.profile == BatteriesProfile::Manual {
+            return result;
+        }
+        if !ok {
+            result.ok = false;
+            result.problem = Some(BATTERIES_SKIPPED.into());
+            return result;
+        }
+        result.applied = true;
+        let progress = !json && io::stderr().is_terminal();
+        let mut note = |text: &str| {
+            if progress {
+                let _ = writeln!(io::stderr(), "{}", style.dim(text));
+            }
+        };
+        match batteries_runner.install_profile(data_dir, &result.plan, &mut note) {
+            Ok(outcomes) => result.outcomes = outcomes,
+            Err(why) => result.problem = Some(why),
+        }
+        result.ok = result.problem.is_none() && result.outcomes.iter().all(|o| o.ok);
+        result
+    });
+    ok &= batteries_json.as_ref().is_none_or(|result| result.ok);
+
     if json {
         // With --json the server part binds and restarts, but hands out no link and waits for
         // no browser: `eva connect` is the next command.
@@ -859,6 +1053,7 @@ fn run_install_with<R: BufRead>(
             work_level: active_level.as_str(),
             chat_engine: chat_engine.as_str(),
             server: server_json,
+            batteries: batteries_json,
         })?;
         if code != ExitCode::SUCCESS {
             return Ok(code);
@@ -870,43 +1065,31 @@ fn run_install_with<R: BufRead>(
         });
     }
 
-    out_line("")?;
-    out_line("Applying setup:")?;
-    for (i, res) in report.results.iter().enumerate() {
-        out_line(&format_step_result(i + 1, res.outcome, &res.detail, style))?;
-    }
-
-    if let Some(ref rep) = pack_report {
-        out_line("")?;
-        out_line(&format!("Applying pack '{}':", rep.pack_id))?;
-        for step in &rep.steps {
-            out_line(&format!("  - {}", step.detail))?;
+    if let Some(result) = batteries_json {
+        if let Some(problem) = result.problem {
+            out_line(&style.red(&problem))?;
+        } else if result.applied {
+            out_line("")?;
+            out_line(&format!("Optional batteries · {}", result.profile.title()))?;
+            crate::batteries::print_outcomes(&result.outcomes, style)?;
         }
-    } else if let Some(ref err) = pack_error {
-        out_line("")?;
-        out_line(&style.red(&format!("Pack setup failed: {err}")))?;
     }
 
     let cli = |args| eva_cli_command(host.platform(), &host.home_dir(), data_dir, args);
     out_line("")?;
-    out_line(&format!(
-        "Sign-in token: stored at {} (never printed; run `{}` to copy it).",
-        token_path.display(),
-        cli("setup token --copy")
-    ))?;
+    let copy = cli("setup token --copy");
+    out_line(&if first_time {
+        format!("Your browser is signed in when you open Eva for the first time. For another one, copy your sign-in token with `{copy}`.")
+    } else {
+        format!("To sign in with another browser, copy your sign-in token with `{copy}`.")
+    })?;
     if !report.all_ok() {
-        out_line("A setup step failed, so Eva left your safety level unchanged.")?;
+        out_line(&format!("A setup step failed, so Eva left your safety level unchanged ({}).", active_level.title()))?;
     }
-    out_line(&format!(
-        "Safety level: {} — {} Change it later with `{}`.",
-        active_level.title(),
-        active_level.tagline(),
-        cli("level")
-    ))?;
 
     out_line("")?;
     if attention.is_empty() {
-        out_line(&style.green("Needs attention: nothing."))?;
+        out_line(&style.green("Everything Eva needs is here."))?;
     } else {
         out_line(&style.yellow("Needs attention:"))?;
         for row in &attention {
@@ -919,15 +1102,7 @@ fn run_install_with<R: BufRead>(
 
     out_line("")?;
     let windows = host.platform() == Platform::Windows;
-    if windows && autostart_registered {
-        out_line("Eva is registered to start at sign-in. To start and open it now, run these commands in PowerShell:")?;
-    } else if autostart_registered {
-        out_line("Eva's background service is running. Next commands to try:")?;
-    } else if windows {
-        out_line("Eva was not registered to start at sign-in. Start it in PowerShell:")?;
-    } else {
-        out_line("Eva's background service was not registered to start automatically. Start it by hand, then open Eva:")?;
-    }
+    out_line(closing_line(autostart_registered, host.platform()))?;
     for (index, cmd) in next_commands.iter().enumerate() {
         if windows && !autostart_registered && index == 1 {
             out_line(SECOND_POWERSHELL)?;
@@ -935,15 +1110,11 @@ fn run_install_with<R: BufRead>(
         out_line(&format!("  {cmd}"))?;
     }
     if !autostart_registered {
-        let register_cmd = register_autostart_command(host.platform(), &host.home_dir(), data_dir);
-        out_line(&format!(
-            "To register the start-up unit later, run: {register_cmd}"
-        ))?;
+        out_line(&format!("To let Eva start with this computer later, run: {}", cli("setup")))?;
     }
-    out_line(&format!(
-        "Next: choose what to use Eva for with `{}`",
-        cli("packs")
-    ))?;
+    if pack_report.is_none() {
+        out_line(&format!("Ready-made setups to choose from: {}", cli("packs")))?;
+    }
 
     if let (Some(ask), Some(sp)) = (server, server_plan.as_ref()) {
         if ok {
@@ -966,6 +1137,119 @@ const SECOND_POWERSHELL: &str = "Keep this window open. In a second PowerShell w
 const SERVER_STARTED_BY_EVA: &str = "Putting Eva on the network and handing out a sign-in link needs a person at this computer. Open a terminal yourself and run: eva setup --server";
 const SERVER_WITH_ACTION: &str =
     "--server belongs to `eva setup` itself, not to `eva setup remove` or `eva setup token`.";
+const BATTERIES_STARTED_BY_EVA: &str = "Installing optional batteries needs a person at this computer. Open a terminal yourself and run `eva setup --batteries ...` or `eva batteries install ...`.";
+const BATTERIES_WITH_ACTION: &str =
+    "--batteries belongs to `eva setup` itself, not to `eva setup remove` or `eva setup token`.";
+const BATTERIES_SKIPPED: &str = "Setup did not finish, so optional batteries were not installed. Fix the issue above and run `eva batteries` to see the choices.";
+
+/// Whether this setup run is repairing an existing install (lost settings, missing sign-in token,
+/// or unreadable `eva.toml`) rather than a fresh or healthy install.
+fn is_recovery_setup(data_dir: &Path) -> bool {
+    let cfg = data_dir.join(CONFIG_FILE_NAME);
+    let tok = data_dir.join(TOKEN_FILE_NAME);
+    if !cfg.is_file() && !eva_setup::is_new(data_dir) {
+        return true;
+    }
+    if cfg.is_file()
+        && (!tok.is_file() || crate::doctor_repair::refuse_unusable_settings(&cfg).is_err())
+    {
+        return true;
+    }
+    false
+}
+
+fn print_batteries_plan(plan: &BatteriesProfilePlan, style: &Style) -> io::Result<()> {
+    out_line(&format!(
+        "Batteries · {} ({})",
+        plan.profile.title(),
+        plan.profile.as_str()
+    ))?;
+    out_line(&format!("  {}", plan.profile.summary()))?;
+    if plan.profile == BatteriesProfile::Manual {
+        return Ok(());
+    }
+    out_line(&format!("  {}", style.dim(WEB_EXPLANATION)))?;
+    print_battery_items(plan, style)
+}
+
+fn print_battery_items(plan: &BatteriesProfilePlan, style: &Style) -> io::Result<()> {
+    if plan.to_install.is_empty() {
+        out_line("  Nothing new to download.")?;
+    } else {
+        out_line("  To install")?;
+        for item in &plan.to_install {
+            let size = item
+                .megabytes
+                .map_or(String::new(), |mb| format!(" ({mb} MB)"));
+            out_line(&format!("    - {}: {}{size}", item.name, item.what))?;
+        }
+        if let Some(size) = &plan.size_summary {
+            out_line(&format!("  {size}"))?;
+        }
+    }
+    if !plan.ready.is_empty() {
+        out_line(&format!("  Ready · {}", plan.ready.join(", ")))?;
+    }
+    if !plan.unavailable.is_empty() {
+        out_line("  Skipped for now")?;
+        for item in &plan.unavailable {
+            let detail = if item.reason.is_empty() {
+                item.state.words().to_string()
+            } else {
+                format!("{} — {}", item.state.words(), item.reason)
+            };
+            out_line(&format!("    - {}: {}", item.name, style.dim(&detail)))?;
+        }
+    }
+    Ok(())
+}
+
+fn ask_batteries_profile<R: BufRead>(
+    reader: &mut R,
+    list: &[crate::batteries::Battery],
+    style: &Style,
+) -> io::Result<BatteriesProfile> {
+    if list.is_empty() {
+        return Ok(BatteriesProfile::Manual);
+    }
+    out_line("")?;
+    out_line("Optional batteries · Change these later with `eva batteries`.")?;
+    out_line(&format!("  {}", style.dim(WEB_EXPLANATION)))?;
+    for (i, profile) in BatteriesProfile::ALL_CHOICES.iter().enumerate() {
+        let mark = if *profile == BatteriesProfile::Manual { " (default)" } else { "" };
+        out_line(&format!("  {}. {} · {}{mark}", i + 1, profile.as_str(), profile.title()))?;
+        out_line(&format!("     {}", profile.summary()))?;
+    }
+    // Show each download and missing prerequisite once. The plan on a dry run has
+    // the same details for the chosen profile.
+    for (label, balanced) in [("Balanced", true), ("Extra tools in All", false)] {
+        let rows: Vec<_> = list.iter().filter(|b| crate::batteries::BALANCED_IDS.contains(&b.id) == balanced).cloned().collect();
+        let plan = BatteriesProfilePlan::from_list(BatteriesProfile::All, &rows);
+        if !plan.to_install.is_empty() || !plan.unavailable.is_empty() {
+            out_line(&format!("  {label}"))?;
+            print_battery_items(&plan, style)?;
+        }
+    }
+    for _ in 0..3 {
+        let mut err = io::stderr();
+        let _ = write!(err, "Choose 1, 2, 3, or n to skip [1]: ");
+        let _ = err.flush();
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(BatteriesProfile::Manual);
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "" | "n" | "no" | "1" | "manual" => return Ok(BatteriesProfile::Manual),
+            "2" | "balanced" => return Ok(BatteriesProfile::Balanced),
+            "3" | "all" => return Ok(BatteriesProfile::All),
+            _ => out_line("Please answer 1, 2, 3, or n (Enter keeps Set it up myself).")?,
+        }
+    }
+    Ok(BatteriesProfile::Manual)
+}
+
+
 /// Added to a port refusal that ends setup before the plan is shown.
 const SERVER_NOTHING_CHANGED: &str =
     "Nothing was changed. Choose a free port with: eva setup --server --port <PORT>";
@@ -1130,6 +1414,7 @@ fn plan_server(
 ) -> Result<ServerPlan, String> {
     let about_to_write = plan.steps.iter().find_map(|step| match &step.action {
         StepAction::WriteDefaultConfig { port, .. } => Some(*port),
+        StepAction::UpdateConfig { port: Some(port), .. } => Some(*port),
         _ => None,
     });
     let port = match port_arg.or(about_to_write) {
@@ -1426,6 +1711,9 @@ fn run_remove<R: BufRead>(
         }
     }
 
+    if will_delete_data {
+        crate::chatgpt_cmd::sign_out_of_all(data_dir);
+    }
     let report = apply(host, &plan);
     let ok = report.all_ok();
 
@@ -1595,7 +1883,7 @@ fn setup_work_level(
 
 /// Decide the safety level setup sets: `--level` if given; otherwise a question at a terminal; with
 /// `--yes`, `--json`, `--dry-run` or no terminal, the level already chosen on this computer, or
-/// Safe when none was ever chosen. Turbo needs the typed phrase and is never set with `--yes`.
+/// the usual one for this computer when none was ever chosen. Turbo needs the typed phrase and is never set with `--yes`.
 fn choose_work_level<R: BufRead>(
     data_dir: &Path,
     level_arg: Option<&str>,
@@ -1609,10 +1897,12 @@ fn choose_work_level<R: BufRead>(
         .ok()
         .filter(|c| c.set_at.is_some())
         .map(|c| c.level);
+    // An agent that runs setup raises nothing by that.
+    let usual = if eva_worklevel::started_by_eva() { WorkLevel::Safe } else { eva_worklevel::usual(data_dir) };
     let chosen = match level_arg {
         Some(raw) => WorkLevel::parse(raw)?,
-        None if yes || json || dry_run || !is_tty => current.unwrap_or(WorkLevel::Safe),
-        None => ask_work_level(reader, current.unwrap_or(WorkLevel::Safe))?,
+        None if yes || json || dry_run || !is_tty => current.unwrap_or(usual),
+        None => ask_work_level(reader, current.unwrap_or(usual))?,
     };
     if chosen == WorkLevel::Turbo && level_arg.is_some() && yes {
         return Err(SETUP_TURBO_WITH_YES.to_string());
@@ -1628,10 +1918,35 @@ fn choose_work_level<R: BufRead>(
     Ok(chosen)
 }
 
-/// The setup question: three levels, two lines each, Enter keeps the default.
+const LEVEL_QUESTION: &str = "How much may Eva do on this computer without asking?";
+const NO_LEVEL: &str = "No level was chosen; setup made no changes.";
+
+/// The setup question as a list. `None` where a list cannot be drawn: then it is asked in lines.
+fn pick_work_level(data_dir: &Path) -> io::Result<Result<Option<WorkLevel>, String>> {
+    let (_raw, mut screen, _) = crate::chat::open_terminal(false)?;
+    if screen.motion() == eva_tui::Motion::Words {
+        return Ok(Ok(None));
+    }
+    let now = eva_worklevel::read(data_dir).ok().filter(|kept| kept.set_at.is_some()).map(|kept| kept.level);
+    let level = level_from_list(&mut screen, now.unwrap_or_else(|| eva_worklevel::usual(data_dir)))?;
+    if let Some(level) = level {
+        screen.say(&format!("Safety level: {}. You can change it later with eva level.", level.title()), eva_tui::Paint::dim)?;
+    }
+    screen.close()?;
+    Ok(level.map(Some).ok_or_else(|| NO_LEVEL.to_string()))
+}
+
+fn level_from_list<K: eva_tui::Keys, W: Write>(screen: &mut eva_tui::Screen<K, W>, now: WorkLevel) -> io::Result<Option<WorkLevel>> {
+    let items = WorkLevel::ALL.iter().map(|level| eva_tui::Item::new(level.title(), level.tagline())).collect();
+    let at = WorkLevel::ALL.iter().position(|level| *level == now).unwrap_or(0);
+    let chosen = screen.pick(LEVEL_QUESTION, eva_tui::Picker::new(items, at), false)?.made();
+    Ok(chosen.map(|chosen| WorkLevel::ALL[chosen[0]]))
+}
+
+/// The same question in lines: three levels, two lines each, Enter keeps the default.
 fn ask_work_level<R: BufRead>(reader: &mut R, default: WorkLevel) -> Result<WorkLevel, String> {
     let w = |line: &str| out_line(line).map_err(|e| e.to_string());
-    w("How much may Eva do on this computer without asking?")?;
+    w(LEVEL_QUESTION)?;
     for (i, level) in WorkLevel::ALL.iter().enumerate() {
         let mark = if *level == default { " (default)" } else { "" };
         w(&format!("  {}. {} — {}{mark}", i + 1, level.title(), level.tagline()))?;
@@ -1660,7 +1975,7 @@ fn ask_work_level<R: BufRead>(reader: &mut R, default: WorkLevel) -> Result<Work
             _ => w("Please answer 1, 2 or 3.")?,
         }
     }
-    Err("No level was chosen; setup made no changes.".to_string())
+    Err(NO_LEVEL.to_string())
 }
 
 fn print_work_level_line(level: WorkLevel) -> io::Result<()> {
@@ -1676,10 +1991,11 @@ fn print_harness_options(
     selected: ChatEngineChoice,
     style: &Style,
 ) -> io::Result<()> {
-    if plan.harnesses.is_empty() {
+    // With only Eva's own agent there is nothing to choose.
+    if plan.freehand.is_none() && selected == ChatEngineChoice::Harness {
         return Ok(());
     }
-    out_line("Recommended chat options (choose with `--harness harness|freehand`):")?;
+    out_line("Who answers in Chat (choose with `--harness harness|freehand`):")?;
     for opt in &plan.harnesses {
         let mut tags = Vec::new();
         if opt.id == selected.as_str() {
@@ -1714,15 +2030,14 @@ fn print_harness_options(
 
 fn setup_permissions(platform: Platform) -> &'static str {
     match platform {
-        Platform::Windows => "Windows · Use your normal account and a folder you can edit. If Windows Security blocks a write, check Protection history before allowing the specific Eva program. Local Chat needs no inbound firewall rule.",
-        Platform::MacOs => "macOS · Run as your own user. Grant access only to the project folder you selected. Review requests in System Settings → Privacy & Security → Files & Folders. A private agent browser needs no screen recording or Full Disk Access.",
-        Platform::Linux => "Linux · Run as your own user. Check ownership and write access for the data and project folders. A virtual desktop uses Xvfb. It needs no access to your current display.",
+        Platform::Windows => "If Windows Security blocks a write, look in its Protection history before you allow Eva's program. Eva needs no firewall rule on this computer.",
+        Platform::MacOs => "macOS asks by itself the first time Eva opens a folder such as Documents. You can change the answer in System Settings → Privacy & Security → Files & Folders.",
+        Platform::Linux => "Eva runs as your own user and can reach the folders that you can.",
     }
 }
 
 fn print_permissions(platform: Platform) -> io::Result<()> {
-    out_line(setup_permissions(platform))?;
-    out_line("Before your first task, open First steps → Check permissions. You can test folders and optional tools individually.")
+    out_line(setup_permissions(platform))
 }
 
 fn print_plan(plan: &SetupPlan, heading: &str, style: &Style) -> io::Result<()> {
@@ -1737,7 +2052,7 @@ fn print_plan(plan: &SetupPlan, heading: &str, style: &Style) -> io::Result<()> 
         } else {
             style.yellow("[will do]     ")
         };
-        out_line(&format!("{}. {} {}", i + 1, mark, step.description))?;
+        crate::by_window::out_row(&format!("{}. {} {}", i + 1, mark, step.description))?;
     }
     Ok(())
 }
@@ -1763,6 +2078,22 @@ fn format_step_result(index: usize, outcome: StepOutcome, detail: &str, style: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) struct NoopSetupBatteries;
+
+    impl SetupBatteries for NoopSetupBatteries {
+        fn list(&self, _data: &Path) -> Vec<crate::batteries::Battery> {
+            Vec::new()
+        }
+        fn install_profile(
+            &self,
+            _data: &Path,
+            _plan: &BatteriesProfilePlan,
+            _note: &mut dyn FnMut(&str),
+        ) -> Result<Vec<BatteryOutcome>, String> {
+            Ok(Vec::new())
+        }
+    }
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::io::Cursor;
@@ -1905,6 +2236,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_server_in_evas_own_settings_is_looked_at_first() {
+        let folder = tempfile::tempdir().unwrap();
+        assert!(own_servers(folder.path()).is_empty(), "no settings");
+        let lane = |on: bool, address: &str| format!("[[lanes]]\nid = \"x\"\nenabled = {on}\nbase_url = \"{address}\"\n");
+        let settings = [(true, "http://127.0.0.1:9731/v1"), (false, "http://127.0.0.1:9732/v1"), (true, "https://models.example.com/v1"), (true, "http://localhost:9733")].map(|(on, address)| lane(on, address)).concat();
+        fs::write(folder.path().join(eva_setup::CONFIG_FILE_NAME), settings).unwrap();
+        assert_eq!(own_servers(folder.path()), ["http://127.0.0.1:9731/v1", "http://localhost:9733"]);
+
+        let server = |base: &str, label: &str| -> eva_endpoints::DescribedEndpoint {
+            serde_json::from_value(serde_json::json!({"base": base, "kind": "openai", "label": label, "auth": "none", "models": [], "protocols": {}, "compat": {}, "warnings": [], "connection_id": ""})).unwrap()
+        };
+        let mut found = ScanResult { endpoints: vec![server("http://127.0.0.1:1234", "found"), server("http://127.0.0.1:9731", "found")], hints: Vec::new() };
+        known_first(vec![server("http://127.0.0.1:9731", "known")], &mut found);
+        let order: Vec<_> = found.endpoints.iter().map(|one| (one.base.as_str(), one.label.as_str())).collect();
+        assert_eq!(order, [("http://127.0.0.1:9731", "known"), ("http://127.0.0.1:1234", "found")]);
+    }
+
     struct FakeClipboard {
         copied: RefCell<Option<String>>,
         error: Option<String>,
@@ -2000,15 +2349,24 @@ mod tests {
         let style = Style { color: false };
         let mut empty = Cursor::new(b"");
 
-        // --yes without --level on a computer that never chose: Safe, recorded as setup.
+        // --yes without --level on a computer that never had Eva: Balanced, recorded as setup.
         let code = run_install(
             &host, &data_dir, &bin, true, false, true, None, None, false, &mut empty, false, &style,
         )
         .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
         let c = eva_worklevel::read(&data_dir).unwrap();
-        assert_eq!(c.level, WorkLevel::Safe);
+        assert_eq!(c.level, WorkLevel::Balanced);
         assert_eq!(c.set_from, Some(SetFrom::Setup));
+
+        // An Eva that was used before nobody chose a level keeps Safe.
+        fs::remove_file(eva_worklevel::level_path(&data_dir)).unwrap();
+        let code = run_install(
+            &host, &data_dir, &bin, true, false, true, None, None, false, &mut empty, false, &style,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(eva_worklevel::read(&data_dir).unwrap().level, WorkLevel::Safe);
 
         // --level balanced with --yes.
         let code = run_install(
@@ -2138,29 +2496,39 @@ y
         let custom_data = Path::new("/tmp/eva-custom");
         let daemon_bin = Path::new("/home/user/.local/bin/eva-d");
 
+        // This test program is not on the PATH, so the commands name it with its whole path.
+        let eva = shell_quote(Platform::Linux, &env::current_exe().unwrap().to_string_lossy());
         assert_eq!(
             next_commands_for(true, Platform::Linux, home, &default_data, daemon_bin),
-            vec!["eva open", "eva doctor"]
+            vec![format!("{eva} service start"), format!("{eva} open"), format!("{eva} doctor")]
         );
+        // Only a Mac starts Eva while it registers her.
+        assert!(next_commands_for(true, Platform::MacOs, home, &default_data, daemon_bin)[0].ends_with(" open"));
+        for platform in [Platform::Linux, Platform::Windows] {
+            for registered in [true, false] {
+                assert!(!closing_line(registered, platform).contains("is running"));
+            }
+        }
         assert_eq!(
             next_commands_for(false, Platform::Linux, home, &default_data, daemon_bin),
-            vec!["/home/user/.local/bin/eva-d", "eva open", "eva doctor"]
+            vec!["/home/user/.local/bin/eva-d".to_string(), format!("{eva} open"), format!("{eva} doctor")]
         );
+        // Without its data folder, `eva open` would open the other Eva on this computer.
         assert_eq!(
             next_commands_for(false, Platform::Linux, home, custom_data, daemon_bin),
             vec![
-                "EVA_HOME=/tmp/eva-custom /home/user/.local/bin/eva-d",
-                "eva open",
-                "eva doctor"
+                "EVA_HOME=/tmp/eva-custom /home/user/.local/bin/eva-d".to_string(),
+                format!("EVA_HOME=/tmp/eva-custom {eva} open"),
+                format!("EVA_HOME=/tmp/eva-custom {eva} doctor"),
             ]
         );
         assert_eq!(
-            register_autostart_command(Platform::Linux, home, &default_data),
-            "eva setup"
+            eva_cli_command(Platform::Linux, home, &default_data, "setup"),
+            format!("{eva} setup")
         );
         assert_eq!(
-            register_autostart_command(Platform::Linux, home, custom_data),
-            "EVA_HOME=/tmp/eva-custom eva setup"
+            eva_cli_command(Platform::Linux, home, custom_data, "setup"),
+            format!("EVA_HOME=/tmp/eva-custom {eva} setup")
         );
 
         let win_home = Path::new(r"C:\Users\demo");
@@ -2188,7 +2556,7 @@ y
             ]
         );
         assert_eq!(
-            register_autostart_command(Platform::Windows, win_home, win_custom),
+            eva_cli_command(Platform::Windows, win_home, win_custom, "setup"),
             format!("{prefix} setup")
         );
 
@@ -2197,6 +2565,17 @@ y
         assert!(left_out.contains("[left out]"), "line was: {left_out}");
         let note = format_step_result(5, StepOutcome::Note, "No local model server.", &style);
         assert!(note.contains("[note]"), "line was: {note}");
+    }
+
+    #[test]
+    fn a_program_on_the_path_is_called_by_its_name() {
+        let here = tempfile::tempdir().unwrap();
+        let exe = here.path().join("eva");
+        fs::write(&exe, "").unwrap();
+        let name = |on_path| own_name(Platform::Linux, Some(exe.clone()), on_path);
+        assert_eq!(name(Some(exe.clone())), "eva");
+        assert_eq!(name(None), shell_quote(Platform::Linux, &exe.display().to_string()));
+        assert_ne!(name(Some("/usr/bin/eva".into())), "eva", "another Eva is first on the PATH");
     }
 
     #[test]
@@ -2234,11 +2613,16 @@ y
                 "{commands:?}"
             );
         }
-        let retry = register_autostart_command(Platform::Windows, home, &relative);
+        let retry = eva_cli_command(Platform::Windows, home, &relative, "setup");
         assert!(retry.starts_with(&prefix), "{retry}");
     }
 
     // ---- `eva setup --server` -------------------------------------------------------------
+
+    /// How setup writes an `eva` command here: this test program is not the `eva` on the PATH.
+    fn eva(args: &str) -> String {
+        eva_cli_command(Platform::Linux, Path::new("/home/user"), Path::new("/home/user/.eva-runtime"), args)
+    }
 
     use crate::phone_cmd::fakes::{FakeApi, FakePause};
     use crate::phone_cmd::PAIR_PATH;
@@ -2291,6 +2675,9 @@ y
         }
         fn verify_eva_d_pid(&self, _pid: u32) -> ProcessIdentity {
             ProcessIdentity::NotRunning
+        }
+        fn start_again(&self, _stopped: u32) -> Result<(), String> {
+            Ok(())
         }
         fn terminate_pid(&self, _pid: u32) -> Result<(), String> {
             Err("the tests stop nothing".to_string())
@@ -2379,11 +2766,14 @@ y
             None,
             None,
             None,
+            None,
             false,
+            started_by_eva,
             &mut empty,
             json,
             &style,
             ask,
+            &NoopSetupBatteries,
         )
         .expect("setup ran");
         ServerRun {
@@ -2586,9 +2976,11 @@ Waiting for the browser to connect (press Ctrl-C to stop)...
             work_level: "safe",
             chat_engine: "harness",
             server: None,
+            batteries: None,
         };
         let doc = serde_json::to_value(&plain).unwrap();
         assert!(doc.get("server").is_none(), "{doc}");
+        assert!(doc.get("batteries").is_none(), "{doc}");
     }
 
     #[test]
@@ -2622,9 +3014,10 @@ Server: Eva will listen on every network address of this computer (0.0.0.0:4310)
 Server: Eva's listening address in {} is now 0.0.0.0:4310 (it was 127.0.0.1:4310).
 No start-up unit is registered for this install, so Eva was not restarted. Start it by hand (stop it first if it is running), then ask for the one-time link:
   /usr/local/bin/eva-d
-  eva connect
+  {}
 ",
-                config_path.display()
+                config_path.display(),
+                eva("connect")
             )
         );
         assert!(r.err.is_empty());
@@ -2665,7 +3058,7 @@ No start-up unit is registered for this install, so Eva was not restarted. Start
                 "port": 4310,
                 "applied": false,
                 "restarted": false,
-                "next_commands": ["eva connect"],
+                "next_commands": [eva("connect")],
             }),
             "what a dry run reports"
         );
@@ -2692,7 +3085,7 @@ No start-up unit is registered for this install, so Eva was not restarted. Start
                 "port": 4310,
                 "applied": true,
                 "restarted": true,
-                "next_commands": ["eva connect"],
+                "next_commands": [eva("connect")],
             })
         );
         assert!(
@@ -2865,7 +3258,7 @@ No start-up unit is registered for this install, so Eva was not restarted. Start
         assert_eq!(r.code, ExitCode::from(1));
         assert_eq!(
             r.err,
-            "Eva was restarted but did not answer on port 4310 within 30 seconds. Look at its log with `eva service logs`; when Eva answers, ask for the one-time link with `eva connect`.\n"
+            format!("Eva was restarted but did not answer on port 4310 within 30 seconds. Look at its log with `{}`; when Eva answers, ask for the one-time link with `{}`.\n", eva("service logs"), eva("connect"))
         );
         assert_eq!(
             runtime.asked.borrow().len(),
@@ -2905,5 +3298,208 @@ No start-up unit is registered for this install, so Eva was not restarted. Start
             assert!(r.out.is_empty());
         }
         assert!(SERVER_STARTED_BY_EVA.contains("needs a person at this computer"));
+    }
+
+    #[test]
+    fn the_level_is_chosen_with_the_arrows_and_esc_chooses_nothing() {
+        use eva_tui::testing::{press, Reader};
+        use eva_tui::KeyCode::{Down, Enter, Esc, Up};
+        for (now, keys, chosen) in [
+            (WorkLevel::Safe, vec![Enter], Some(WorkLevel::Safe)),
+            (WorkLevel::Safe, vec![Down, Enter], Some(WorkLevel::Balanced)),
+            (WorkLevel::Balanced, vec![Enter], Some(WorkLevel::Balanced)),
+            (WorkLevel::Turbo, vec![Up, Enter], Some(WorkLevel::Balanced)),
+            (WorkLevel::Safe, vec![Down, Esc], None),
+        ] {
+            let steps = vec![("How much may Eva do", keys.into_iter().map(press).collect())];
+            let (mut screen, paper) = Reader::sit((60, 20), steps);
+            assert_eq!(level_from_list(&mut screen, now).unwrap(), chosen);
+            assert!(WorkLevel::ALL.iter().all(|level| paper.text().contains(level.title())));
+        }
+    }
+
+    struct FakeSetupBatteries {
+        items: Vec<crate::batteries::Battery>,
+        installed: RefCell<Vec<BatteriesProfile>>,
+        fail_id: Option<&'static str>,
+    }
+
+    impl FakeSetupBatteries {
+        fn sample() -> Self {
+            use crate::batteries::{Battery, Offer, State};
+            Self {
+                items: vec![
+                    Battery { id: "searxng", name: "SearXNG", state: State::Missing, about: "Docker needed.".into(), offer: None, next: Some("Install Docker.".into()) },
+                    Battery { id: "firecrawl", name: "Firecrawl Local", state: State::Missing, about: "Not installed.".into(), offer: Some(Offer { what: "via cargo".into(), megabytes: Some(45) }), next: None },
+                    Battery { id: "code-search", name: "Code search", state: State::Ready, about: "Built in.".into(), offer: None, next: None },
+                    Battery { id: "sculta", name: "3D models (Sculta)", state: State::Missing, about: "3D.".into(), offer: Some(Offer { what: "Sculta CLI".into(), megabytes: Some(8) }), next: None },
+                ],
+                installed: RefCell::new(Vec::new()),
+                fail_id: None,
+            }
+        }
+    }
+
+    impl SetupBatteries for FakeSetupBatteries {
+        fn list(&self, _data: &Path) -> Vec<crate::batteries::Battery> {
+            self.items.clone()
+        }
+
+        fn install_profile(
+            &self,
+            _data: &Path,
+            plan: &BatteriesProfilePlan,
+            _note: &mut dyn FnMut(&str),
+        ) -> Result<Vec<BatteryOutcome>, String> {
+            let profile = plan.profile;
+            self.installed.borrow_mut().push(profile);
+            let ids = profile.ids();
+            let mut out = Vec::new();
+            for item in self.items.iter().filter(|b| ids.contains(&b.id)) {
+                if item.offer.is_some() {
+                    let failed = self.fail_id == Some(item.id);
+                    out.push(BatteryOutcome {
+                        id: item.id,
+                        name: item.name,
+                        ok: !failed,
+                        new: true,
+                        missing: false,
+                        said: if failed { "install failed".into() } else { "installed".into() },
+                    });
+                } else if item.state != crate::batteries::State::Ready {
+                    out.push(BatteryOutcome {
+                        id: item.id,
+                        name: item.name,
+                        ok: true,
+                        new: false,
+                        missing: true,
+                        said: format!("{}. {}", item.state.words(), item.about),
+                    });
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn setup_batteries_flags_defaults_failures_and_agent_refusal() {
+        let style = Style { color: false };
+        let bin = PathBuf::from("/usr/local/bin/eva-d");
+
+        // Invalid --batteries returns exit 2 and writes nothing.
+        let host = FakeHost::new("bat-invalid");
+        let data_dir = host.home.join(".eva-runtime");
+        let fake = FakeSetupBatteries::sample();
+        let mut empty = Cursor::new(b"");
+        let code = run_install_with(
+            &host, &data_dir, &bin, true, false, true, None, None, None, Some("bogus"), false, false, &mut empty, true, &style, None, &fake,
+        ).unwrap();
+        assert_eq!(code, ExitCode::from(2));
+        assert!(!data_dir.exists() && fake.installed.borrow().is_empty());
+
+        // --yes alone keeps default manual (no batteries installed).
+        let code = run_install_with(
+            &host, &data_dir, &bin, true, false, true, None, None, None, None, false, false, &mut empty, false, &style, None, &fake,
+        ).unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(fake.installed.borrow().is_empty());
+
+        // --dry-run --batteries balanced --json does not install anything.
+        let host_dry = FakeHost::new("bat-dry");
+        let dry_dir = host_dry.home.join(".eva-runtime");
+        let code = run_install_with(
+            &host_dry, &dry_dir, &bin, false, true, true, None, None, None, Some("balanced"), false, false, &mut empty, true, &style, None, &fake,
+        ).unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!dry_dir.exists() && fake.installed.borrow().is_empty());
+
+        // Agent cannot install --batteries balanced or all, even on a brand-new folder with --yes.
+        for choice in ["balanced", "all"] {
+            let host_agent = FakeHost::new(&format!("bat-agent-{choice}"));
+            let agent_dir = host_agent.home.join(".eva-runtime");
+            let code = run_install_with(
+                &host_agent, &agent_dir, &bin, true, false, true, None, None, None, Some(choice), false, true, &mut empty, true, &style, None, &fake,
+            ).unwrap();
+            assert_eq!(code, ExitCode::from(2));
+            assert!(!agent_dir.exists() && fake.installed.borrow().is_empty());
+        }
+
+        // --yes --batteries balanced installs balanced; failure sets exit code 1.
+        let mut failing = FakeSetupBatteries::sample();
+        failing.fail_id = Some("firecrawl");
+        let host_fail = FakeHost::new("bat-fail");
+        let fail_dir = host_fail.home.join(".eva-runtime");
+        let code = run_install_with(
+            &host_fail, &fail_dir, &bin, true, false, true, None, None, None, Some("balanced"), false, false, &mut empty, true, &style, None, &failing,
+        ).unwrap();
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(*failing.installed.borrow(), [BatteriesProfile::Balanced]);
+
+        // JSON schema stays a single parseable object with truthful batteries fields.
+        let plan = plan_setup(&host_dry, &SetupOptions::new(&dry_dir, &bin));
+        let bp = BatteriesProfilePlan::from_list(BatteriesProfile::All, &fake.items);
+        let raw = serde_json::to_string(&SetupJsonOutput {
+            dry_run: true,
+            applied: false,
+            ok: true,
+            plan,
+            report: None,
+            pack_plan: None,
+            pack_report: None,
+            attention: Vec::new(),
+            token_path: String::new(),
+            next_commands: Vec::new(),
+            work_level: "balanced",
+            chat_engine: "harness",
+            server: None,
+            batteries: Some(BatteriesJson::not_applied(bp)),
+        }).unwrap();
+        let doc: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(doc["batteries"]["profile"], "all");
+        assert_eq!(doc["batteries"]["applied"], false);
+        assert_eq!(doc["batteries"]["plan"]["unavailable"][0]["id"], "searxng");
+        assert_eq!(doc["batteries"]["plan"]["to_install"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn interactive_setup_batteries_choices_and_recovery_skip() {
+        let style = Style { color: false };
+        let bin = PathBuf::from("/usr/local/bin/eva-d");
+
+        // Enter and `n` default safely to manual; `2` picks balanced; `3` picks all.
+        for (idx, (input, expected)) in [
+            ("2\ny\n\n", vec![]),
+            ("2\ny\nn\n", vec![]),
+            ("2\ny\n2\n", vec![BatteriesProfile::Balanced]),
+            ("2\ny\n3\n", vec![BatteriesProfile::All]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let host = FakeHost::new(&format!("bat-tty-{idx}"));
+            let data_dir = host.home.join(".eva-runtime");
+            let fake = FakeSetupBatteries::sample();
+            let mut reader = Cursor::new(input.as_bytes());
+            let code = run_install_with(
+                &host, &data_dir, &bin, false, false, true, None, None, None, None, true, false, &mut reader, false, &style, None, &fake,
+            ).unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert_eq!(*fake.installed.borrow(), expected, "input={input:?}");
+        }
+
+        // Recovery setup (eva.db exists without eva.toml) skips the interactive batteries prompt.
+        let host = FakeHost::new("bat-recovery");
+        let data_dir = host.home.join(".eva-runtime");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("eva.db"), "").unwrap();
+        assert!(is_recovery_setup(&data_dir));
+        let fake = FakeSetupBatteries::sample();
+        // Even if stdin had `3\n` queued after `2\ny\n`, recovery skips the batteries prompt.
+        let mut reader = Cursor::new(b"2\ny\n3\n");
+        let code = run_install_with(
+            &host, &data_dir, &bin, false, false, true, None, None, None, None, true, false, &mut reader, false, &style, None, &fake,
+        ).unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(fake.installed.borrow().is_empty(), "recovery must skip interactive batteries prompt");
     }
 }

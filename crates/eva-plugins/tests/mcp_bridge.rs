@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use eva_mcp::{McpToolDef, SecretValue, TransportConfig};
 use eva_plugins::{
-    model_catalogue_line, read_only_tool_names, tool_reads_only, Catalog, ErrorKind,
+    model_catalogue_line, Catalog, ErrorKind,
     FakeProgramLookup, MemoryVault, PluginStore, ServiceReach, Vault, VaultError,
 };
 use serde_json::json;
@@ -62,7 +62,7 @@ impl Vault for CountingVault {
 #[test]
 fn catalogue_entries_classify_reachability_and_needs() {
     let catalog = Catalog::default_shipped().expect("shipped catalog");
-    assert_eq!(catalog.entries().len(), 40);
+    assert_eq!(catalog.entries().len(), 41);
 
     let mut hosted = 0usize;
     let mut local_node = 0usize;
@@ -122,7 +122,7 @@ fn catalogue_entries_classify_reachability_and_needs() {
     }
 
     assert_eq!(hosted, 11);
-    assert_eq!(local_node, 13);
+    assert_eq!(local_node, 14);
     assert_eq!(local_uv, 6);
     assert_eq!(local_python, 4);
     assert_eq!(local_eva, 5);
@@ -200,16 +200,18 @@ fn browser_plugins_launch_with_isolated_profiles() {
         let account = store
             .save_unassigned_account(service, "Browser", &map(&[]), &map(&[]))
             .unwrap();
-        let config = store
-            .mcp_config(&account.id, &FakeProgramLookup::new(&["node", "npx"]))
-            .unwrap();
-        let TransportConfig::Stdio { args, secret_env, .. } = config.transport else {
+        let config = store.mcp_config(&account.id, &FakeProgramLookup::new(&["node", "npx"]));
+        if cfg!(target_os = "macos") {
+            // Never the browser of the person. How it starts Eva's own is tested beside that code.
+            assert_eq!(config.unwrap_err().message(), eva_plugins::headless::NEEDED);
+            continue;
+        }
+        let TransportConfig::Stdio { args, secret_env, .. } = config.unwrap().transport else {
             panic!("expected a local browser");
         };
         assert!(args.contains(&"--isolated".to_string()));
         assert_eq!(args.contains(&"--headless".to_string()), cfg!(target_os = "linux"));
         assert!(secret_env.is_empty());
-        assert!(config.allowed_without_asking.is_empty());
         if service == "chrome-devtools" {
             assert!(args.contains(&"--no-usage-statistics".to_string()));
             assert!(args.contains(&"--no-performance-crux".to_string()));
@@ -236,7 +238,6 @@ fn free_firecrawl_keeps_paid_accounts_separate_and_requires_no_credentials() {
     };
     assert_eq!(url, "https://mcp.firecrawl.dev/v2/mcp");
     assert!(headers.is_empty() && secret_headers.is_empty());
-    assert!(config.allowed_without_asking.is_empty());
     assert_eq!(store.vault().get_count(), 0);
 }
 
@@ -274,7 +275,6 @@ fn free_search_is_first_in_search_and_needs_no_credentials_or_local_launcher() {
     let cfg = store
         .mcp_config(&account.id, &FakeProgramLookup::empty())
         .unwrap();
-    assert!(cfg.allowed_without_asking.is_empty());
     let TransportConfig::Http {
         url,
         headers,
@@ -346,14 +346,13 @@ fn mcp_config_for_hosted_http_entry_with_required_and_optional_keys() {
 
     let cfg = store.mcp_config(&gh.id, &no_programs).unwrap();
     assert_eq!(cfg.id, "github-work");
-    assert!(cfg.allowed_without_asking.is_empty());
     match &cfg.transport {
         TransportConfig::Http {
             url,
             headers,
             secret_headers,
         } => {
-            assert_eq!(url, "https://api.githubcopilot.com/mcp/readonly");
+            assert_eq!(url, "https://api.githubcopilot.com/mcp/");
             assert!(headers.is_empty());
             assert_eq!(
                 secret_headers.get("Authorization"),
@@ -440,10 +439,7 @@ fn mcp_config_for_local_stdio_entries_node_uv_and_python() {
                 env.get("GITLAB_API_URL").map(String::as_str),
                 Some("https://gitlab.example.com/api/v4")
             );
-            assert_eq!(
-                env.get("GITLAB_PERMISSION_MODE").map(String::as_str),
-                Some("readonly")
-            );
+            assert!(!env.contains_key("GITLAB_PERMISSION_MODE"), "Eva asks before each change");
             assert!(!env.contains_key("GITLAB_PERSONAL_ACCESS_TOKEN"));
             assert_eq!(
                 secret_env.get("GITLAB_PERSONAL_ACCESS_TOKEN"),
@@ -537,7 +533,6 @@ fn mcp_config_for_blender_passes_the_optional_program_path_only_when_set() {
         .unwrap();
     assert!(plain.ready);
     let cfg = store.mcp_config(&plain.id, &launcher).unwrap();
-    assert!(cfg.allowed_without_asking.is_empty());
     match &cfg.transport {
         TransportConfig::Stdio {
             command,
@@ -755,6 +750,7 @@ fn mcp_config_fails_with_plain_sentences_for_non_server_missing_key_and_missing_
         .unwrap();
     let err = store.mcp_config(&gh_gone.id, &all_programs).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::MissingKey);
+    assert!(err.to_string().contains("Unlock the vault"));
     assert!(
         err.to_string().contains("missing from the system credential vault"),
         "unexpected message: {err}"
@@ -868,7 +864,6 @@ fn per_account_tool_permissions_and_read_only_hints_round_trip_and_upgrade() {
     let tmp = TempDir::new().unwrap();
     let vault = MemoryVault::new();
     let store = PluginStore::with_default_catalog(tmp.path(), vault).unwrap();
-    let no_programs = FakeProgramLookup::empty();
 
     let gh = store
         .save_account(
@@ -916,20 +911,11 @@ fn per_account_tool_permissions_and_read_only_hints_round_trip_and_upgrade() {
         .unwrap(),
     ];
 
-    assert!(tool_reads_only(&defs[0]));
-    assert!(tool_reads_only(&defs[1]));
-    assert!(!tool_reads_only(&defs[2]));
-    assert!(!tool_reads_only(&defs[3]));
-
-    let ro_names = read_only_tool_names(&defs);
-    assert_eq!(ro_names, vec!["get_file", "list_issues"]);
-
-    // Hint alone never mutates stored permissions.
+    // Reading the list never changes what a person chose.
+    store.saw_tools(&gh.id, &defs).unwrap();
     assert!(store.allowed_tools(&gh.id).unwrap().is_empty());
 
-    // User chooses "allow all read-only tools".
-    let ro_refs: Vec<&str> = ro_names.iter().map(String::as_str).collect();
-    let updated = store.set_allowed_tools(&gh.id, &ro_refs).unwrap();
+    let updated = store.set_allowed_tools(&gh.id, &["get_file", "list_issues"]).unwrap();
     assert_eq!(updated.allowed_tools, vec!["get_file", "list_issues"]);
 
     // Add one more, then remove one.
@@ -941,7 +927,7 @@ fn per_account_tool_permissions_and_read_only_hints_round_trip_and_upgrade() {
     let updated = store.disallow_tool(&gh.id, "list_issues").unwrap();
     assert_eq!(updated.allowed_tools, vec!["get_file", "search_code"]);
 
-    // Stored in integrations.json, NOT in the vault, and carried into PluginConfig.
+    // Stored in integrations.json, NOT in the vault.
     let on_disk = fs::read_to_string(store.store_path()).unwrap();
     assert!(on_disk.contains("allowed_tools"));
     assert!(on_disk.contains("search_code"));
@@ -950,8 +936,6 @@ fn per_account_tool_permissions_and_read_only_hints_round_trip_and_upgrade() {
         .has("Agent Workbench", &format!("integration:{}:allowed_tools", gh.id))
         .unwrap());
 
-    let cfg = store.mcp_config(&gh.id, &no_programs).unwrap();
-    assert_eq!(cfg.allowed_without_asking, vec!["get_file", "search_code"]);
 
     // Simulate upgrading from an older integrations.json file that lacks `allowed_tools`.
     let legacy_json = json!({
@@ -1126,7 +1110,6 @@ fn local_plugin_setup_identifies_the_host_and_preserves_program_paths() {
             panic!("expected local Blender server");
         };
         assert_eq!(env["BLENDER_PATH"], path);
-        assert!(config.allowed_without_asking.is_empty());
     }
     let browser = store.catalog().get("workbench-browser").unwrap();
     let help = &browser.fields[0].help;
@@ -1140,7 +1123,7 @@ fn local_plugin_setup_identifies_the_host_and_preserves_program_paths() {
         .mcp_config(&saved.id, &FakeProgramLookup::empty())
         .unwrap_err();
     assert_eq!(missing.kind(), ErrorKind::MissingProgram);
-    assert!(missing.message().contains("Eva CLI") && !missing.message().contains("PATH"));
+    assert!(missing.message().contains("the program eva") && !missing.message().contains("PATH"));
 }
 
 #[test]
@@ -1210,7 +1193,7 @@ fn neptune_requires_a_new_unshared_account_per_registered_graph() {
     assert_eq!(command, companion);
     assert_eq!(args, ["mcp", "neptune"]);
     assert_eq!(env, map(&[("EVA_NEPTUNE_GRAPH", "studio")]));
-    assert!(secret_env.is_empty() && config.allowed_without_asking.is_empty());
+    assert!(secret_env.is_empty());
     store.allow_tool(&account.id, "ServerVersion").unwrap();
     let initial = fs::read(store.store_path()).unwrap();
     assert!(save("another", Some(&account.id)).is_err());
@@ -1289,7 +1272,7 @@ fn github_cli_scope_is_required_immutable_and_uses_only_the_companion_cli() {
             ("EVA_GITHUB_REPOSITORY", "demo-org/demo-repo")
         ])
     );
-    assert!(secret_env.is_empty() && config.allowed_without_asking.is_empty());
+    assert!(secret_env.is_empty());
     store
         .allow_tool(&account.id, "github_recent_releases")
         .unwrap();
@@ -1385,7 +1368,7 @@ fn notion_cli_scope_is_required_immutable_and_never_uses_an_account_secret() {
             ("EVA_NOTION_PAGE", page)
         ])
     );
-    assert!(secret_env.is_empty() && cfg.allowed_without_asking.is_empty());
+    assert!(secret_env.is_empty());
     store
         .allow_tool(&account.id, "notion_page_summary")
         .unwrap();
@@ -1428,7 +1411,11 @@ fn runtime_without_its_launcher_fails_setup_and_tool_discovery() {
         assert_eq!(error.kind(), ErrorKind::MissingProgram);
         assert_eq!(setup.summary, error.message());
         let installed = FakeProgramLookup::new(&[runtime, launcher, "git"]);
-        assert!(store.test_account_ready(&account.id, &installed).unwrap().ready);
+        let after = store.test_account_ready(&account.id, &installed).unwrap();
+        // On a Mac a browser plugin still needs Eva's own browser then.
+        let small = cfg!(target_os = "macos") && launcher == "npx";
+        assert_eq!((after.ready, after.missing_programs.is_empty()), (!small, true));
+        assert_eq!(after.summary == eva_plugins::headless::NEEDED, small);
     }
 }
 

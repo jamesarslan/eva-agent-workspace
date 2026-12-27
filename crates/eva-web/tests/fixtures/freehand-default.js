@@ -55,9 +55,8 @@ window.fetch = async (target, options = {}) => {
   }
   return response;
 };
-const makeDefault = () => [...document.querySelectorAll(".model-account-actions button")].find(b => b.textContent === "Make default");
 location.hash = "#/models";
-await waitForState(makeDefault,"shared account action");
+await waitForState(() => query('.model-account-row[aria-label="Studio API"]'),"shared account row");
 query("#models-add-provider-btn").click();
 (await ready('#models-add-wizard [data-provider="openrouter"]')).click();
 const apply = await ready("#wizard-provider-apply-all");
@@ -96,15 +95,4 @@ choose("#work-launch-preset","default");
 expect(!query("[data-launcher-submit]").disabled && !query("#work-launch-connection").value,
   "explicit FreeHand default unavailable");
 query('dialog[data-work-dialog="launcher"]').close();
-location.hash = "#/models";
-await waitForState(makeDefault,"shared model default");
-makeDefault().click();
-const global = await ready("#shared-default-confirm");
-expect(global.innerText.includes(signed.label) && global.innerText.includes(api.label) &&
-  global.scrollWidth <= global.clientWidth + 1, "wrong sign-in or overflow");
-global.querySelector(".wizard-foot .quiet").click();
-expect(writes.length === 1 && signed.preferred, "cancel replaced a sign-in");
-makeDefault().click();
-(await ready("#shared-default-confirm .wizard-foot .primary")).click();
-await waitForState(() => !signed.preferred, "confirmed global replacement");
-expect(writes.length === 2 && !chatSends && !creates.length && !accountActions.length, "extra request");
+expect(writes.length === 1 && !chatSends && !creates.length && !accountActions.length, "extra request");

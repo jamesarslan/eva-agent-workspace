@@ -61,6 +61,11 @@ pub(crate) fn catalog(bin: &std::path::Path) -> OmpCapabilities {
     eva_local::presets::probe_omp_capabilities_cached(Some(bin), path.as_deref(), false)
 }
 
+/// A model chosen by its own ID that OMP does not list.
+pub(crate) const MODEL_UNLISTED: &str = "Choose a model listed in OMP.";
+/// A preset that is not, or no longer, in OMP's settings.
+pub(crate) const PRESET_UNLISTED: &str = "Choose a saved OMP preset on this computer.";
+
 /// Return the requested CLI argument (including effort) and the exact ID that
 /// OMP must report over RPC. A saved name alone does not guarantee a route.
 pub(crate) fn checked_selection<'a>(
@@ -68,12 +73,12 @@ pub(crate) fn checked_selection<'a>(
     caps: &'a OmpCapabilities,
 ) -> Result<(&'a str, &'a str), &'static str> {
     if valid_model_selector(name) {
-        let model = omp_model(name, &caps.models).ok_or("Choose a model listed in OMP.")?;
+        let model = omp_model(name, &caps.models).ok_or(MODEL_UNLISTED)?;
         return Ok((name, &model.selector));
     }
     let mut matching = caps.presets.iter().filter(|p| p.name == name);
     let preset = matching.next().filter(|_| valid_name(name) && matching.next().is_none())
-        .ok_or("Choose a saved OMP preset on this computer.")?;
+        .ok_or(PRESET_UNLISTED)?;
     let model = caps.preset_model(preset)?;
     let argument = preset.default_model.as_deref().filter(|s| valid_model_selector(s))
         .ok_or("Choose a primary model in OMP.")?;
@@ -143,6 +148,7 @@ fn store_with_models(
         return Err(LocalError::BadRequest(UNAVAILABLE.into()));
     }
     shared::write_setting(&tx, KEY, name, actor)?;
+    super::menu::release_work(&tx, Some("omp"), actor)?;
     tx.commit().map_err(shared::conflict)?;
     db.append_audit(
         actor,
@@ -236,7 +242,10 @@ mod tests {
         }
         let duplicate = [presets[0].clone(), presets[0].clone()];
         assert!(store(&db, "test", change("", "vertex-demo"), &duplicate).is_err());
+        let work = json!({"work":{"route":{"engine":"omp", "work":{"harness":"omp", "preset":"demo/one"}}}});
+        shared::write_setting(&db.open_conn().unwrap(), "model_menu.defaults", &work, "test").unwrap();
         store(&db, "test", change("", "vertex-demo"), &presets).unwrap();
+        assert!(menu::work_default(&db).is_none(), "the newer choice for OMP did not count");
         let reopened = EvaDb::open(file).unwrap();
         assert_eq!(saved(&reopened).unwrap(), "vertex-demo");
         assert!(matches!(

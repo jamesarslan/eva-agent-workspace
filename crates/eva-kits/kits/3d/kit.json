@@ -3,11 +3,11 @@
   "id": "3d",
   "label": "3D scenes and assets",
   "summary": "For 3D scene and asset work: inspect before changing, script small repeatable steps and export with checked scale and axes.",
-  "works_with": "Blender",
+  "works_with": "Blender or Sculta",
   "version": "0.4.0",
   "priority": 60,
   "detect": {
-    "strong": [{"glob": "*.blend"}],
+    "strong": [{"glob": "*.blend"}, {"glob": "*.sculta"}],
     "weak": [
       {"glob": "*.blend1"},
       {"glob": "*.fbx"},
@@ -21,6 +21,7 @@
     ]
   },
   "skills": [
+    {"name": "sculta-modeling"},
     {"name": "scripting-for-blender"},
     {"name": "scene-inspect"},
     {"name": "3d-export"},

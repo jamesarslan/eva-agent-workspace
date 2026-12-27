@@ -338,7 +338,7 @@ fn linux_full_setup_and_idempotence() {
     assert!(!plan1.steps[4].done);
     assert!(plan1.steps[4].note);
     assert!(plan1.steps[4].to_string().starts_with("[note]"));
-    assert!(plan1.steps[4].description.contains("eva endpoints"));
+    assert!(plan1.steps[4].description.contains("First steps"));
     assert_eq!(plan1.steps[5].id, StepId::DoctorCheck);
     assert!(!plan1.steps[5].done);
 
@@ -591,6 +591,7 @@ fn never_overwrites_existing_config_or_token() {
     let custom_tok = "EVA_API_BEARER_TOKEN=existing-user-token-kept\n";
     fs::write(&cfg_path, custom_cfg).unwrap();
     fs::write(&tok_path, custom_tok).unwrap();
+    fs::write(data_dir.join("eva.db"), b"sqlite").unwrap();
 
     let opts = SetupOptions::new(&data_dir, host.daemon_bin());
     let plan = plan_setup(&host, &opts);
@@ -887,6 +888,7 @@ fn existing_config_with_busy_port_warns_and_never_changes() {
     let cfg_path = data_dir.join(CONFIG_FILE_NAME);
     let original = "[server]\nbind = \"127.0.0.1:4310\"\n";
     fs::write(&cfg_path, original).unwrap();
+    fs::write(data_dir.join("eva.db"), b"sqlite").unwrap();
 
     let opts = SetupOptions::new(&data_dir, host.daemon_bin());
     let plan = plan_setup(&host, &opts);
@@ -1337,4 +1339,78 @@ fn setup_writes_freehand_chat_engine_and_freehand_toml_block() {
     assert!(hybrid_cfg.contains("effort = \"medium\""), "{hybrid_cfg}");
     assert!(hybrid_cfg.contains("provider = \"openai-chat\""), "{hybrid_cfg}");
     assert!(hybrid_cfg.contains("local_lane = \"local\""), "{hybrid_cfg}");
+}
+
+#[test]
+fn existing_config_adds_missing_chat_engine_and_free_port() {
+    // 1. Terminal first (`eva lanes add`), setup second in a new folder with 4310 busy:
+    //    adds chat_engine = "harness" and picks free port 4311 while keeping the lane.
+    let mut host = FakeHost::new(Platform::Linux);
+    host.busy_ports.insert(4310);
+    let data_dir = host.data_dir();
+    fs::create_dir_all(&data_dir).unwrap();
+    host.set_recorded_mode(&data_dir, 0o700);
+    let cfg_path = data_dir.join(CONFIG_FILE_NAME);
+    let lane_only = "\
+[[lanes]]
+id = \"demo\"
+kind = \"openai\"
+enabled = true
+base_url = \"http://127.0.0.1:8080/v1\"
+model = \"demo-model\"
+";
+    fs::write(&cfg_path, lane_only).unwrap();
+
+    let mut opts = SetupOptions::new(&data_dir, host.daemon_bin());
+    opts.install_autostart = false;
+    let plan = plan_setup(&host, &opts);
+    assert!(!plan.steps[1].done, "step should add missing defaults: {:?}", plan.steps[1]);
+    assert!(plan.steps[1].description.contains("4311"), "{}", plan.steps[1].description);
+    let report = apply(&host, &plan);
+    assert!(report.all_ok(), "{report:?}");
+    let updated = fs::read_to_string(&cfg_path).unwrap();
+    assert!(updated.contains("chat_engine = \"harness\""), "{updated}");
+    assert!(updated.contains("bind = \"127.0.0.1:4311\""), "{updated}");
+    assert!(updated.contains("id = \"demo\""), "{updated}");
+    // Re-running setup now keeps the file untouched.
+    let plan_again = plan_setup(&host, &opts);
+    assert!(plan_again.steps[1].done, "{:?}", plan_again.steps[1]);
+    assert!(apply(&host, &plan_again).all_ok());
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), updated);
+
+    // 2. An Eva that already ran, and may run now on 4310: her file stays as it is.
+    let mut host_used = FakeHost::new(Platform::Linux);
+    host_used.busy_ports.insert(4310);
+    let used_dir = host_used.data_dir();
+    fs::create_dir_all(&used_dir).unwrap();
+    host_used.set_recorded_mode(&used_dir, 0o700);
+    fs::write(used_dir.join("eva.db"), b"sqlite").unwrap();
+    fs::write(used_dir.join(CONFIG_FILE_NAME), lane_only).unwrap();
+    let mut opts_used = SetupOptions::new(&used_dir, host_used.daemon_bin());
+    opts_used.install_autostart = false;
+    let plan_used = plan_setup(&host_used, &opts_used);
+    assert!(apply(&host_used, &plan_used).all_ok());
+    let used_cfg = fs::read_to_string(used_dir.join(CONFIG_FILE_NAME)).unwrap();
+    assert_eq!(used_cfg, lane_only);
+
+    // 3. Existing config that explicitly sets chat_engine = "classic" without [server]:
+    //    keeps classic and adds free port.
+    let mut host_classic = FakeHost::new(Platform::Linux);
+    host_classic.busy_ports.insert(4310);
+    let classic_dir = host_classic.data_dir();
+    fs::create_dir_all(&classic_dir).unwrap();
+    host_classic.set_recorded_mode(&classic_dir, 0o700);
+    fs::write(
+        classic_dir.join(CONFIG_FILE_NAME),
+        format!("chat_engine = \"classic\"\n\n{lane_only}"),
+    )
+    .unwrap();
+    let mut opts_classic = SetupOptions::new(&classic_dir, host_classic.daemon_bin());
+    opts_classic.install_autostart = false;
+    let plan_classic = plan_setup(&host_classic, &opts_classic);
+    assert!(apply(&host_classic, &plan_classic).all_ok());
+    let classic_cfg = fs::read_to_string(classic_dir.join(CONFIG_FILE_NAME)).unwrap();
+    assert!(classic_cfg.contains("chat_engine = \"classic\""), "{classic_cfg}");
+    assert!(!classic_cfg.contains("chat_engine = \"harness\""), "{classic_cfg}");
+    assert!(classic_cfg.contains("bind = \"127.0.0.1:4311\""), "{classic_cfg}");
 }

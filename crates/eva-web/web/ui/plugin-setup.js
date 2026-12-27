@@ -1,7 +1,6 @@
 // Setup guidance and install controls derive from the host running Eva.
 import { el } from "./dom.js";
 import { chip, commandBox, notice } from "./components.js";
-import { OMP_WORK_GUIDE } from "./plugin-sharing.js";
 
 const LAUNCHER_NAMES = {
   node: "Node.js", npx: "npm", uvx: "uv", git: "Git", gh: "GitHub CLI", ntn: "Notion CLI",
@@ -29,14 +28,14 @@ const apps = new Map([
   ["slack", "Channel history and threads · Slack bot"],
   ["google-workspace", "Gmail, Drive and Calendar · Google OAuth"],
   ["microsoft-365", "Outlook and OneDrive · Microsoft sign-in"],
-  ["notion", "Pages and databases · Integration token"],
+  ["notion", "Pages and databases · Sign-in or token"],
   ["github", "Repositories and issues · Access token"],
 ]);
 
 const categoryNames = new Map(Object.entries({
   "3d": "3D design", automation: "Automation", browser: "Browsers", business: "Business",
   chat: "Chat", cloud: "Cloud services", code: "Development", data: "Databases",
-  docs: "Reference", mail: "Mail & calendars", search: "Web search", voice: "Voice & calls", work: "Workspaces",
+  docs: "Reference", own: "Added by you", mail: "Mail & calendars", search: "Web search", voice: "Voice & calls", work: "Workspaces",
 }));
 
 export function pluginCategory(plugin) {
@@ -92,7 +91,7 @@ export function adapterActions(plugin, install, savingKey, error) {
 }
 
 function canManageAdapter(plugin) {
-  return ["playwright", "chrome-devtools", "blender", "firecrawl-local"].includes(plugin.id) &&
+  return ["playwright", "chrome-devtools", "my-chrome", "blender", "firecrawl-local"].includes(plugin.id) &&
     plugin.transport === "stdio" && plugin.setup?.installable === true && typeof plugin.setup.installed === "boolean";
 }
 
@@ -105,10 +104,33 @@ function quickGuide(plugin) {
     ["playwright", "chrome-devtools", "blender", "firecrawl-local", "firecrawl-free", "firecrawl-cloud", "free-search", "github-cli", "notion-cli", "neptune-memory"].includes(plugin.id));
 }
 
+/** Say which program the computer running Eva still needs. */
+export function launcherNotice(s, onRetry) {
+  const runtime = s.missing_launcher;
+  const installer = setupLink(s.launcher_docs_url, "Get " + (["cargo", "rustc"].includes(runtime)
+    ? "Rust" : ["node", "npx"].includes(runtime) ? "Node.js" : LAUNCHER_NAMES[runtime] || runtime) + " ↗");
+  const packageName = ["node", "npx"].includes(runtime) ? "Node.js LTS with npm" : LAUNCHER_NAMES[runtime];
+  const hint = runtime === "neptune-memory"
+    ? "Set up Neptune Memory 2.45.2 and register a graph on the Mac or Linux host running Eva. Eva checks the vendor launcher in ~/.local/bin."
+    : runtime === "eva"
+    ? "Install the Eva CLI beside eva-d on the computer running Eva."
+    : "Eva cannot find " + runtime + ". Install " + (packageName || runtime) + " on the computer running Eva. Restart Eva if the PATH has changed.";
+  return notice("warn", hint, { actions: [
+    installer, el("button", { class: "btn sm", type: "button", text: "Check again", on: { click: () => onRetry?.() } }),
+  ] });
+}
+
+/** eva.toml can limit the main assistant to named accounts. */
+export function configNotice(account) {
+  return notice("warn",
+    'The main assistant cannot use this account. To grant access, add "' + account.id +
+    '" to the plugins list under [agents.eva] in eva.toml and restart Eva.');
+}
+
 export function pluginSetupGuide(plugin, onRetry, alternatives, review) {
   const s = plugin.setup;
   const guide = el("div", { class: "plugin-guide" });
-  const auth = { none: "No key", token: "Key required", "server-login": "Sign in with provider" };
+  const auth = { none: "No key", token: plugin.fields?.length && !plugin.fields.some(f => f.required) ? "Key optional" : "Key required", "server-login": "Sign in with provider" };
   const platform = { macos: "macOS", linux: "Linux", windows: "Windows" }[s.host_os];
   const localReader = plugin.id === "firecrawl-local";
   const unsupported = s.missing_launcher === "unsupported";
@@ -125,18 +147,7 @@ export function pluginSetupGuide(plugin, onRetry, alternatives, review) {
   if (unsupported) {
     guide.append(notice("warn", "Local builds require macOS or Linux on ARM64 or x86-64. Use hosted Firecrawl or Eva Native’s built-in page reader here."));
   } else if (s.missing_launcher) {
-    const runtime = s.missing_launcher;
-    const installer = setupLink(s.launcher_docs_url, "Get " + (["cargo", "rustc"].includes(runtime)
-      ? "Rust" : ["node", "npx"].includes(runtime) ? "Node.js" : LAUNCHER_NAMES[runtime] || runtime) + " ↗");
-    const packageName = ["node", "npx"].includes(runtime) ? "Node.js LTS with npm" : LAUNCHER_NAMES[runtime];
-    const hint = runtime === "neptune-memory"
-      ? "Set up Neptune Memory 2.45.2 and register a graph on the Mac or Linux host running Eva. Eva checks the vendor launcher in ~/.local/bin."
-      : runtime === "eva"
-      ? "Install the Eva CLI beside eva-d on the computer running Eva."
-      : "Eva cannot find " + runtime + ". Install " + (packageName || runtime) + " on the computer running Eva. Restart Eva if the PATH has changed.";
-    guide.append(notice("warn", hint, { actions: [
-      installer, el("button", { class: "btn sm", type: "button", text: "Check again", on: { click: () => onRetry?.() } }),
-    ] }));
+    guide.append(launcherNotice(s, onRetry));
   }
   if (s.installed === true && !unsupported) {
     guide.append(el("span", { text: "Adapter installed in Eva. New connections reuse it." }));
@@ -148,7 +159,8 @@ export function pluginSetupGuide(plugin, onRetry, alternatives, review) {
     const app = plugin.id === "blender" ? "Blender 5.1 or later" : "the browser";
     guide.append(el("span", { class: "plugin-install-notice", text:
       (plugin.added ? "" : "Install & connect downloads this adapter to Eva’s data folder and runs it. ") +
-      (s.browser?.supported ? "Requires " + tools + ". Use an installed browser or add a headless browser after connecting."
+      (s.browser && s.host_os === "macos" ? "Requires " + tools + ". The first download can take a minute."
+        : s.browser?.supported ? "Requires " + tools + ". Use an installed browser or add a headless browser after connecting."
         : "Requires " + tools + ". Install " + app + " separately. The first download can take a minute.") }));
   } else if (["npx", "uvx"].includes(s.launcher)) {
     guide.append(el("span", { text: "Connecting can download and run this package on the computer running Eva." }));
@@ -157,16 +169,16 @@ export function pluginSetupGuide(plugin, onRetry, alternatives, review) {
   const quick = quickGuide(plugin);
   const browser = ["playwright", "chrome-devtools"].includes(plugin.id);
   const missingNode = ["node", "npx"].includes(s.missing_launcher);
-  if (browser && s.browser?.supported) {
+  if (browser && s.host_os === "macos") {
+    guide.append(el("span", { text: "On a Mac it works in Eva’s small browser and never in your Chrome." +
+      (s.browser?.installed ? "" : " Eva gets it from Google after one more press, " + (s.browser?.megabytes || 100) + " MB, once.") }));
+  } else if (browser && s.browser?.supported) {
     if (!plugin.added && !s.browser.system) guide.append(el("span", { class: "hint",
       text: s.browser.installed ? "Select the existing headless browser after connecting." :
         "No system browser detected. The optional headless browser runs with a separate profile." }));
   } else if (browser && s.host_os === "windows") {
     guide.append(el("span", { text: "On the Windows computer running Eva, install stable Chrome" +
       (missingNode || s.installed ? "." : " and Node.js LTS with npm. Keep node.exe and npx.cmd in the same folder.") }));
-  } else if (browser && s.host_os === "macos") {
-    guide.append(el("span", { text: "On the Mac running Eva, " +
-      (missingNode || s.installed ? "" : "install Node.js LTS with npm and ") + "put Google Chrome in Applications." }));
   } else if (quick && steps.length && !unsupported && (!localReader || s.missing_launcher)) guide.append(el("span", { text: steps[0] }));
   const more = el("div", { class: "plugin-permission-options" });
   if (steps.length && !unsupported) {
@@ -174,8 +186,7 @@ export function pluginSetupGuide(plugin, onRetry, alternatives, review) {
     if (steps.length > from) more.append(el("ol", { class: "plugin-setup-steps" }, steps.slice(from).map((text) => el("li", { text }))));
   }
   if (quick || ["browser", "search"].includes(String(plugin.category).toLowerCase())) {
-    more.append(el("span", { text: "Compatible Chat engines include Eva Native, default FreeHand, OMP and Pi with an API connection. OMP and Pi each require explicit sharing. Agent policy still applies." }),
-      el("span", { text: OMP_WORK_GUIDE }));
+    more.append(el("span", { text: "Eva Native uses it in every project. The menu on its page turns it on for other programs." }));
     if (browser) {
       if (s.host_os === "linux") more.append(el("span", { text: "Linux runs stable Chrome or a supported system Chromium package without a window." }));
       more.append(el("span", { text: "In Pi and OMP Safe mode, browser navigation needs a read-only label. These servers currently omit that label for navigation." }));
@@ -184,7 +195,7 @@ export function pluginSetupGuide(plugin, onRetry, alternatives, review) {
   if (s.network) more.append(el("span", {}, el("strong", { text: "Network  " }), s.network));
   if (s.scopes_note && !unsupported) (localReader ? more : guide).append(el("span", { text: s.scopes_note }));
   const otherOptions = {
-    "firecrawl-local": [["firecrawl-free", "Use hosted Firecrawl"], ["free-search", "Find pages with Exa"]],
+    "firecrawl-local": [["firecrawl-free", "Use hosted Firecrawl"], ["free-search", "Find pages with Exa (optional)"]],
     "firecrawl-free": [["firecrawl-local", "Read pages locally"], ["firecrawl-cloud", "Use Firecrawl with an API key"], ["free-search", "Try Exa web search"]],
     notion: [["notion-cli", "Use Notion CLI for one page"]],
     "notion-cli": [["notion", "Use a Notion integration token"]],

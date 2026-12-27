@@ -1,7 +1,7 @@
 ---
 name: game-project-for-unreal
 description: "Work in an Unreal Engine project. Use in a folder with a .uproject file before changing C++, config or content: Source, Config and Content layout, binary assets, build and test with engine tools."
-license: LicenseRef-MITNC-1.0
+license: MIT
 compatibility: Unreal Engine 5. The build and test steps need the engine and its C++ build tools on this computer. Commands follow the engine documentation; they were not run when this skill was written.
 metadata:
   source: eva
@@ -48,15 +48,14 @@ metadata:
 5. Build the editor target. `ls Source/*.Target.cs` shows the target names; use the one ending in `Editor`. The example is for macOS. On another system take the build script from step 1 and write `Win64` or `Linux` in place of `Mac`.
 
    ```
-   "<UE>/Engine/Build/BatchFiles/Mac/Build.sh" -Target="<Project>Editor Mac Development" -Project="$PWD/<Project>.uproject" > /tmp/ue-build.log 2>&1; echo "exit=$?"; grep -n -E "error( |:)|Result:" /tmp/ue-build.log | head -n 30
+   log=$(mktemp); "<UE>/Engine/Build/BatchFiles/Mac/Build.sh" -Target="<Project>Editor Mac Development" -Project="$PWD/<Project>.uproject" > "$log" 2>&1; echo "exit=$?"; grep -n -E "error( |:)|Result:" "$log" | head -n 30
    ```
 
    Passed only when `exit=0` was printed, `grep` shows no compiler or linker error, and the `Result:` line, if the log has one, says `Result: Succeeded`. A failed build can end with `Result: Failed (<reason>)`. Fix the first error and run the same command again.
 6. Run the automation tests. In a C++ project, build first (step 5). Find the test names: `grep -rn -E "IMPLEMENT_(SIMPLE|COMPLEX)_AUTOMATION_TEST|DEFINE_SPEC" Source Plugins 2>/dev/null | head -n 40`. The text in quotes, such as `"MyGame.Inventory.AddItem"`, is the name.
 
    ```
-   "<EDITOR>" "$PWD/<Project>.uproject" -ExecCmds="Automation RunTest <filter>;Quit" -unattended -nullrhi -nosplash -abslog=/tmp/ue-tests.log; echo "exit=$?"
-   grep -n -E "Test Completed|TEST COMPLETE|No automation tests matched" /tmp/ue-tests.log | tail -n 40
+   log=$(mktemp); "<EDITOR>" "$PWD/<Project>.uproject" -ExecCmds="Automation RunTest <filter>;Quit" -unattended -nullrhi -nosplash -abslog="$log"; echo "exit=$?"; grep -n -E "Test Completed|TEST COMPLETE|No automation tests matched" "$log" | tail -n 40
    ```
 
    - `<filter>` is a test name or its beginning: `MyGame.Inventory` runs every test below it. Join several with `+`.

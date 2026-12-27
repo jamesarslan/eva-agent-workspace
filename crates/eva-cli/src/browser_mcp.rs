@@ -12,12 +12,19 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::mcp_cmd::tool_def;
+#[cfg(not(target_os = "macos"))]
 use crate::program_lookup::find_program;
 
 struct Browser {
     origin: Url,
-    executable: String,
+    /// Asked before each check. On a Mac the answer changes while this runs.
+    executable: fn() -> Option<String>,
 }
+
+#[cfg(not(target_os = "macos"))]
+const NO_BROWSER: &str = "Eva could not find Chrome, Chromium or Edge on the computer running Eva. Check Program Files on Windows or Eva's PATH on Linux.";
+#[cfg(target_os = "macos")]
+const NO_BROWSER: &str = eva_plugins::headless::NEEDED;
 
 fn local_app(input: &str) -> Result<Url, String> {
     let bad = "Use the app address on the computer running Eva, for example http://localhost:3000. Supply the page path separately.";
@@ -53,7 +60,18 @@ fn page_url(base: &Url, path: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+/// Never the person's own browser. Why says `eva_plugins::headless`.
+#[cfg(target_os = "macos")]
 fn installed_browser() -> Option<String> {
+    let program = eva_plugins::headless::program(&crate::eva_data_dir())?;
+    Some(program.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn installed_browser() -> Option<String> {
+    if let Some(own) = eva_plugins::headless::program(&crate::eva_data_dir()) {
+        return Some(own.to_string_lossy().into_owned());
+    }
     let mut candidates = Vec::new();
     #[cfg(windows)]
     for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
@@ -71,11 +89,6 @@ fn installed_browser() -> Option<String> {
             }
         }
     }
-    #[cfg(target_os = "macos")]
-    candidates.extend([
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".to_string(),
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge".to_string(),
-    ]);
     candidates.extend(
         [
             "google-chrome",
@@ -104,9 +117,10 @@ impl Browser {
             .ok_or("Provide an app path.")?;
         let url = page_url(&self.origin, path)?;
         let mobile = args.get("mobile").and_then(Value::as_bool).unwrap_or(false);
+        let executable = (self.executable)().ok_or(NO_BROWSER)?;
         let (width, height) = if mobile { (390, 844) } else { (1280, 800) };
         let deadline = Instant::now() + Duration::from_secs(18);
-        let mut browser = CdpSession::launch_isolated(&self.executable, deadline)?;
+        let mut browser = CdpSession::launch_isolated(&executable, deadline)?;
         browser.send_command(
             "Emulation.setDeviceMetricsOverride",
             json!({"width":width,"height":height,"deviceScaleFactor":1,"mobile":mobile}),
@@ -213,10 +227,7 @@ impl McpServerHandler for Browser {
 pub(crate) fn serve() -> io::Result<ExitCode> {
     let origin = local_app(&std::env::var("EVA_BROWSER_ORIGIN").unwrap_or_default())
         .map_err(io::Error::other)?;
-    let executable = installed_browser().ok_or_else(|| {
-        io::Error::other("Eva could not find Chrome, Chromium or Edge on the computer running Eva. Check Program Files on Windows, /Applications on macOS or Eva's PATH on Linux.")
-    })?;
-    let server = Browser { origin, executable };
+    let server = Browser { origin, executable: installed_browser };
     serve_stdio(&server, io::stdin().lock(), io::stdout().lock()).map_err(io::Error::other)?;
     Ok(ExitCode::SUCCESS)
 }
@@ -227,10 +238,8 @@ mod tests {
 
     #[test]
     fn browser_checks_render_a_local_test_page_with_a_fresh_profile() {
-        let Ok(executable) = std::env::var("EVA_TEST_BROWSER") else {
-            return;
-        };
-        if !std::path::Path::new(&executable).is_file() {
+        let executable = || std::env::var("EVA_TEST_BROWSER").ok();
+        if !executable().is_some_and(|program| std::path::Path::new(&program).is_file()) {
             return;
         }
         let server = eva_web::preview::PreviewServer::bind("127.0.0.1:0")

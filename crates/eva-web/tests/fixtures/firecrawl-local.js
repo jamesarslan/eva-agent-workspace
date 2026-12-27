@@ -21,7 +21,7 @@
   const get = attr => document.querySelector('[data-plugin-' + attr + '="firecrawl-local"]');
   const checkFit = () => ![document.documentElement, row()].some(n => n.scrollWidth > n.clientWidth + 1);
   const original = window.fetch;
-  let submissions = [], lists = 0, finish;
+  let submissions = [], checks = 0, finish;
   window.fetch = (url, opts = {}) => {
     const path = new URL(url, location.href).pathname;
     if (path === "/api/local/plugins") return Response.json({ plugins: [local, hosted], agents: [] });
@@ -33,10 +33,13 @@
         resolve(Response.json({ account }));
       }; });
     }
-    if (path === "/api/local/plugins/" + id + "/tools" && opts.method === "GET") {
-      lists++;
-      return Response.json({ reachable: true, tools: [{ name: "firecrawl_read_page", reads_only: true, allowed: false }] });
+    if (path === "/api/local/plugins/" + id + "/check") {
+      checks++;
+      account.enabled_harnesses = ["eva"];
+      account.tested = { ok: true, at: new Date().toISOString() };
+      return Response.json({ ok: true, app: { groups: [{ id: "reads", label: "Reads", rule: "allow", tools: [] }], programs: [] } });
     }
+    if (path === "/api/local/plugins/" + id + "/tools") return Response.json({ account_id: id, label: "Pages", listed: "", groups: [], programs: [] });
     if (path.startsWith("/api/local/plugins/") || (opts.method || "GET") !== "GET") throw new Error(path);
     return original.call(window, url, opts);
   };
@@ -68,11 +71,15 @@
     get("save-account").click();
     const [post] = submissions;
     if (!get("save-account").disabled || submissions.length !== 1 || post.service !== service ||
-        !post.install_adapter || post.enabled_harnesses.length || post.allow_read_only_tools || !checkFit()) return "implicit grant or duplicate";
+        !post.install_adapter || ["enabled_harnesses", "allow_read_only_tools", "allowed_tools"].some(key => key in post) || !checkFit()) return "implicit grant or duplicate";
     finish();
-    await wait(() => row()?.querySelector('[data-plugin-check]')?.textContent.includes("1 tool"), "discovery");
-    if (lists !== 1 || !get("install") || get("install").textContent !== "Reinstall adapter" ||
-        !row().textContent.includes("Read only") || !checkFit()) return "installed status";
+    const page = () => document.querySelector('[data-app-page="' + id + '"]');
+    await wait(() => page()?.textContent.includes("Works, checked"), "the page of the new app");
+    page().querySelector('[aria-haspopup="menu"]').click();
+    const items = () => [...document.querySelectorAll("[role=menuitem]")].map(item => item.textContent.trim());
+    await wait(() => items().includes("Repair the installation"), "its menu: " + items());
+    if (checks !== 1 ||
+        document.documentElement.scrollWidth > innerWidth + 1) return "installed status";
     return "ok";
   } finally { window.fetch = original; }
 })()

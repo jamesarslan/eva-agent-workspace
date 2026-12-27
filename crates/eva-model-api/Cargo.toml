@@ -1,0 +1,19 @@
+[package]
+name = "eva-model-api"
+version = "0.28.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Claude and GPT models for the harness, with a key, through the services' own interfaces."
+publish = false
+
+[dependencies]
+eva-harness = { path = "../eva-harness" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
+
+[lints]
+workspace = true

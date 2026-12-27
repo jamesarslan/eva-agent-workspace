@@ -12,8 +12,8 @@ Open **First steps → Settings guide**, or type `/settings` in Chat. Choose **S
 |---|---|---|
 | `/settings Dark mode` | `/inställningar Mörkt läge` | Use a dark appearance |
 | `/settings Follow system theme` | `/inställningar Följ systemets tema` | Follow the device appearance |
-| `/settings Show fewer tools` | `/inställningar Visa färre verktyg` | Simplify the sidebar |
-| `/settings Show more tools` | `/inställningar Visa fler verktyg` | Show more links in the sidebar |
+| `/settings Show fewer options` | `/inställningar Visa färre val` | Shorten Models, Templates and Settings |
+| `/settings Show more options` | `/inställningar Visa fler val` | Show model order, agent defaults and all templates |
 | `/settings Teach Eva a task` | `/inställningar Lär Eva en rutin` | Open a [skill draft](templates.md#a-first-run-in-english-or-swedish) |
 | `/settings Browse skills` | `/inställningar Visa färdigheter` | Find starter kits under Plugins |
 | `/settings Set up OpenRouter` | `/inställningar Anslut en modell` | Open [model accounts](model-connections.md) |

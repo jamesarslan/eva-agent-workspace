@@ -4,7 +4,14 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
-const NAME: &str = "mcp__kubernetes_1__list_pods";
+const NAME: &str = "eva_kubernetes_1__list_pods";
+
+/// OMP 19.8.7 refuses host tools named `mcp__` and reports todo changes in a frame of their own.
+/// 19.8.6 does neither. The newer one also stands for an OMP with one more role. Everything else
+/// the host sees is the same in both.
+pub(super) fn is_19_8_7() -> bool {
+    Path::new("omp-19.8.7").exists()
+}
 
 fn numeric_id<'a>(line: &'a str, key: &str) -> &'a str {
     line.split_once(&format!(r#""{key}":"#))
@@ -107,8 +114,15 @@ impl Peer {
         self.dispatch(command, line, reply)
     }
 
-    fn dispatch(&mut self, command: &str, line: &str, reply: impl Fn(&str)) -> bool {
+    pub(super) fn dispatch(&mut self, command: &str, line: &str, reply: impl Fn(&str)) -> bool {
         if command == "set_host_tools" {
+            if is_19_8_7() && line.contains(r#""name":"mcp__"#) {
+                let id = super::field(line, "id");
+                println!(
+                    r#"{{"type":"response","command":"{command}","id":"{id}","success":false,"error":"RPC host tool uses the \"mcp__\" prefix, which is reserved for MCP tools"}}"#
+                );
+                return true;
+            }
             assert!(line.contains(NAME));
             assert!(!line.contains("delete_pod") && !line.contains("report_issue"));
             let extra = if Path::new("extra-tool").exists() {
@@ -128,6 +142,13 @@ impl Peer {
             reply("{}");
             let n = self.serial;
             println!(r#"{{"type":"agent_start"}}"#);
+            // Both versions announce the model without naming it.
+            println!(r#"{{"type":"model_changed"}}"#);
+            if is_19_8_7() {
+                println!(
+                    r#"{{"type":"todo_updated","phases":[{{"name":"Look","tasks":[{{"content":"List pods","status":"in_progress"}}]}}]}}"#
+                );
+            }
             println!(
                 r#"{{"type":"tool_execution_start","toolName":"{NAME}","toolCallId":"c{n}","args":{{"namespace":"default"}}}}"#
             );
@@ -137,8 +158,9 @@ impl Peer {
                 );
                 return true;
             }
+            let call = if Path::new("unmatched").exists() { "other" } else { "c" };
             println!(
-                r#"{{"type":"extension_ui_request","method":"select","id":"a{n}","title":"Allow tool: {NAME}\nOrigin: MCP server tool\nArguments:\n{{\"namespace\":\"default\"}}","options":["Approve","Deny"]}}"#
+                r#"{{"type":"extension_ui_request","method":"select","id":"a{n}","title":"Allow tool: {NAME}\nArguments:\n{{\n  \"namespace\": \"default\"\n}}","options":["Approve","Deny"],"approval":true,"toolCallId":"{call}{n}"}}"#
             );
             return true;
         }
@@ -157,6 +179,11 @@ impl Peer {
             "extension_ui_response" => self.end(true),
             "host_tool_result" => {
                 assert_eq!(super::field(line, "id"), format!("h{n}"));
+                if line.contains(r#""isError":true"#) {
+                    assert!(!line.contains("disposable-pod-result"));
+                    self.end(true);
+                    return true;
+                }
                 assert!(line.contains("disposable-pod-result"));
                 self.end(false);
             }
@@ -175,6 +202,9 @@ pub(super) fn preset_peer(args: &[String]) {
     let option = |key| args.windows(2).find(|p| p[0] == key).unwrap()[1].as_str();
     assert_eq!(option("--model"), "openai-codex/basic:high");
     assert_eq!(option("--approval-mode"), "always-ask");
+    if !args.iter().any(|a| a == "--no-tools") {
+        return super::work_full::peer(args);
+    }
     assert_eq!(option("--tools"), "read,write,edit");
     for flag in ["--offline", "--no-extensions", "--no-tools", "--no-skills", "--no-rules"] {
         assert!(args.iter().any(|a| a == flag));
@@ -198,6 +228,7 @@ pub(super) fn preset_peer(args: &[String]) {
         match command {
             "negotiate_protocol" => reply(r#"{"protocolVersion":2}"#),
             "get_subagents" => reply(r#"{"subagents":[]}"#),
+            "get_session_stats" => reply(super::STATS),
             "get_state" => {
                 let model = if Path::new("different-model").exists() { "different" } else { "basic" };
                 reply(&format!(r#"{{"sessionId":"fixture","model":{{"provider":"openai-codex","id":"{model}"}},"thinkingLevel":"high"}}"#));

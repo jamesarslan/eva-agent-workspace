@@ -1,3 +1,4 @@
+#![cfg(feature = "full")]
 #![forbid(unsafe_code)]
 
 mod common;
@@ -19,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use common::{accept_with_timeout, DEFAULT_ACCEPT_TIMEOUT};
-use common::run_eva_cmd;
+use common::{keep_a_port, run_eva_cmd};
 use eva_catalog::{CatalogEntry, EngineArgsPolicy};
 #[cfg(unix)]
 use eva_engines::{key_file_path, log_path, LLAMA_TARGET};
@@ -86,7 +87,7 @@ impl Drop for ChildGuard {
 
 fn eva_command(args: &[&str], scratch: &ScratchDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eva"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("USERPROFILE", scratch.home())
         .env("HOME", scratch.home())
         .env("EVA_HOME", scratch.eva_home())
@@ -100,10 +101,13 @@ fn run_eva(args: &[&str], scratch: &ScratchDir) -> Output {
     run_eva_cmd(&mut eva_command(args, scratch))
 }
 
-#[cfg(unix)]
-fn free_loopback_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().unwrap().port()
+#[test]
+fn no_two_tests_get_the_same_port() {
+    let ports: Vec<_> = (0..300).map(|_| keep_a_port()).collect();
+    let numbers: std::collections::BTreeSet<u16> = ports.iter().map(|port| port.number).collect();
+    assert_eq!(numbers.len(), ports.len());
+    // From here on the system gives them out by itself, to anybody.
+    assert!(numbers.iter().all(|number| *number < 32_768), "{numbers:?}");
 }
 
 /// Create sparse dummy files for the smallest built-in catalog entry whose files are unique to
@@ -253,7 +257,8 @@ fn serve_start_status_logs_and_stop_plain_and_json() {
     let scratch = ScratchDir::new("lifecycle");
     let model = install_fake_model(&scratch);
     install_standin_server(&scratch, HEALTHY_STANDIN_SCRIPT);
-    let port = free_loopback_port();
+    let kept = keep_a_port();
+    let port = kept.number;
     let port_str = port.to_string();
 
     // Start without explicit MODEL -> picks recommended downloaded model.
@@ -371,7 +376,8 @@ fn serve_dry_run_prints_command_and_starts_nothing() {
     let scratch = ScratchDir::new("dry-run");
     let model = install_fake_model(&scratch);
     let bin = install_standin_server(&scratch, HEALTHY_STANDIN_SCRIPT);
-    let port = free_loopback_port();
+    let kept = keep_a_port();
+    let port = kept.number;
     let port_str = port.to_string();
 
     let plain_out = run_eva(
@@ -504,7 +510,8 @@ fn serve_early_exit_shows_log_tail_and_cleans_record() {
     let scratch = ScratchDir::new("early-exit");
     let _model = install_fake_model(&scratch);
     install_standin_server(&scratch, CRASH_STANDIN_SCRIPT);
-    let port = free_loopback_port();
+    let kept = keep_a_port();
+    let port = kept.number;
     let port_str = port.to_string();
 
     let out = run_eva(&["serve", "--port", &port_str], &scratch);
@@ -613,7 +620,8 @@ fn serve_requires_key_protects_endpoints_and_cleans_up_key_file() {
     let scratch = ScratchDir::new("key-auth");
     let model = install_fake_model(&scratch);
     install_standin_server(&scratch, HEALTHY_STANDIN_SCRIPT);
-    let port = free_loopback_port();
+    let kept = keep_a_port();
+    let port = kept.number;
     let port_str = port.to_string();
 
     // 1. Start server (keyed by default).
@@ -786,7 +794,8 @@ fn serve_no_key_starts_open_and_explains_in_one_sentence() {
     let scratch = ScratchDir::new("no-key");
     let _model = install_fake_model(&scratch);
     install_standin_server(&scratch, HEALTHY_STANDIN_SCRIPT);
-    let port = free_loopback_port();
+    let kept = keep_a_port();
+    let port = kept.number;
     let port_str = port.to_string();
 
     let start_out = run_eva(&["serve", "--port", &port_str, "--no-key"], &scratch);
@@ -827,7 +836,8 @@ fn refusal_without_key_shows_plain_sentence_in_endpoints_lanes_and_doctor() {
     let server_scratch = ScratchDir::new("refusal-server");
     let model = install_fake_model(&server_scratch);
     install_standin_server(&server_scratch, HEALTHY_STANDIN_SCRIPT);
-    let port = free_loopback_port();
+    let kept = keep_a_port();
+    let port = kept.number;
     let port_str = port.to_string();
 
     // Start a keyed server in `server_scratch`.
@@ -859,7 +869,7 @@ fn refusal_without_key_shows_plain_sentence_in_endpoints_lanes_and_doctor() {
     .expect("write eva.toml");
     let list_out = run_eva(&["lanes", "list", "--check"], &client_scratch);
     let list_stdout = String::from_utf8_lossy(&list_out.stdout);
-    assert!(list_out.status.success());
+    assert_eq!(list_out.status.code(), Some(1));
     assert!(
         list_stdout.contains(expected_msg),
         "expected refusal sentence in `eva lanes list --check`:\n{list_stdout}"
@@ -882,7 +892,8 @@ fn legacy_server_started_without_key_keeps_working_until_restarted() {
     let scratch = ScratchDir::new("legacy-server");
     let model = install_fake_model(&scratch);
     let bin = install_standin_server(&scratch, HEALTHY_STANDIN_SCRIPT);
-    let port = free_loopback_port();
+    let kept = keep_a_port();
+    let port = kept.number;
     let port_str = port.to_string();
 
     // Start a server without key (simulating an older Eva version).
@@ -937,7 +948,8 @@ fn serve_key_copy_without_standin_refuses_system_path_clipboard() {
     let scratch = ScratchDir::new("serve-key-no-standin");
     let _model = install_fake_model(&scratch);
     let _bin = install_standin_server(&scratch, HEALTHY_STANDIN_SCRIPT);
-    let port = free_loopback_port();
+    let kept = keep_a_port();
+    let port = kept.number;
     let port_str = port.to_string();
 
     let start_out = run_eva(&["serve", "--port", &port_str], &scratch);
@@ -1129,5 +1141,288 @@ keep_me = "unchanged"
     assert!(
         trimmed.contains("Settings file") && trimmed.contains("line 1"),
         "expected shared settings parse error format: {trimmed}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn open_gives_a_fresh_working_code_every_time_and_never_for_eva() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let daemon_bin = std::path::Path::new(env!("CARGO_BIN_EXE_eva")).with_file_name("eva-d");
+    assert!(
+        daemon_bin.is_file(),
+        "eva-d must be built before running this test: cargo build -p eva-runtime"
+    );
+
+    const TOKEN: &str = "demo-sign-in-token-0123456789";
+    let scratch = ScratchDir::new("open-pair");
+    let kept = keep_a_port();
+    let port = kept.number;
+    let bind = format!("127.0.0.1:{port}");
+    let expected_url = format!("http://{bind}/app/");
+
+    // Existing install: eva.toml and secrets.env, and no first-open marker.
+    fs::write(
+        scratch.eva_home().join("eva.toml"),
+        format!(
+            "[server]\nbind = \"{bind}\"\nlocal_socket = true\n\n[telegram]\nenabled = false\n\n[routines]\nmorning_brief_enabled = false\nadc_health_monitor_enabled = false\n"
+        ),
+    )
+    .expect("write eva.toml");
+    fs::write(
+        scratch.eva_home().join("secrets.env"),
+        format!("EVA_API_BEARER_TOKEN={TOKEN}\n"),
+    )
+    .expect("write secrets.env");
+    assert!(!eva_setup::first_open_is_due(&scratch.eva_home()));
+
+    let log_path = scratch.path.join("eva-d.log");
+    let log = fs::File::create(&log_path).expect("create eva-d log");
+    let child = Command::new(&daemon_bin)
+        .env_remove("EVA_STARTED_BY_EVA")
+        .env("HOME", scratch.home())
+        .env("USERPROFILE", scratch.home())
+        .env("EVA_HOME", scratch.eva_home())
+        .env("EVA_NO_FIXED_PATHS", "1")
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().expect("clone log"))
+        .stderr(log)
+        .spawn()
+        .expect("spawn eva-d");
+    let _daemon = ChildGuard(Some(child));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+            && raw_http_get(port, "/api/health", None) == 200
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "eva-d did not answer:\n{}",
+            fs::read_to_string(&log_path).unwrap_or_default()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let bin_dir = scratch.path.join("bin");
+    fs::create_dir_all(&bin_dir).expect("create bin dir");
+    let opened_file = scratch.path.join("opened-url.txt");
+    let opener_name = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let opener = bin_dir.join(opener_name);
+    fs::write(
+        &opener,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$1\" > '{}'\n", opened_file.display()),
+    )
+    .expect("write fake opener");
+    fs::set_permissions(&opener, fs::Permissions::from_mode(0o755)).expect("chmod opener");
+
+    let app_file = scratch.path.join("app-arg.txt");
+    let chrome = bin_dir.join("chromium");
+    fs::write(
+        &chrome,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$1\" > '{}'\n", app_file.display()),
+    )
+    .expect("write fake chromium");
+    fs::set_permissions(&chrome, fs::Permissions::from_mode(0o755)).expect("chmod chromium");
+
+    let read_capture = |path: &std::path::Path| -> String {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(text) = fs::read_to_string(path) {
+                if text.ends_with('\n') {
+                    return text.trim().to_string();
+                }
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "browser stand-in did not write {}",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let open = |args: &[&str], by_eva: bool, capture: &std::path::Path| -> (Output, String) {
+        let _ = fs::remove_file(capture);
+        let mut cmd = eva_command(args, &scratch);
+        cmd.env("PATH", &bin_dir);
+        if by_eva {
+            cmd.env("EVA_STARTED_BY_EVA", "1");
+        }
+        let out = run_eva_cmd(&mut cmd);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "{args:?} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            !stdout.contains("#pair=")
+                && !stderr.contains("#pair=")
+                && !stdout.contains(TOKEN)
+                && !stderr.contains(TOKEN),
+            "code or token printed by {args:?}:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        (out, read_capture(capture))
+    };
+
+    let claim = |code: &str| -> (u16, Value) {
+        let url = format!("http://{bind}/api/pair/claim");
+        let resp = match ureq::post(&url).send_json(serde_json::json!({
+            "code": code,
+            "device_name": "Test Browser",
+        })) {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => r,
+            Err(e) => panic!("POST /api/pair/claim failed: {e}"),
+        };
+        let status = resp.status();
+        let body: Value =
+            serde_json::from_str(&resp.into_string().unwrap_or_default()).unwrap_or(Value::Null);
+        (status, body)
+    };
+
+    let code_of = |url: &str| -> String {
+        let rest = url
+            .strip_prefix(&format!("{expected_url}#pair="))
+            .unwrap_or_else(|| panic!("expected {expected_url}#pair=..., got {url}"));
+        let code = rest.split('&').next().unwrap_or("");
+        assert_eq!(code.len(), 32, "expected 32-char hex code in {url}");
+        assert!(
+            code.chars().all(|c| c.is_ascii_hexdigit()),
+            "bad code in {url}"
+        );
+        code.to_string()
+    };
+
+    // 1. First `eva open --json` on an existing install yields a code, and JSON prints no code.
+    let (first_out, first_url) = open(&["open", "--json"], false, &opened_file);
+    let first_doc: Value = serde_json::from_slice(&first_out.stdout).expect("open --json");
+    assert_eq!(first_doc["url"], expected_url);
+    assert_eq!(first_doc["opened"], true);
+    let first_code = code_of(&first_url);
+
+    // 2. Second `eva open` yields a new code and replaces the unclaimed first one (no pile of codes).
+    let (_, second_url) = open(&["open"], false, &opened_file);
+    let second_code = code_of(&second_url);
+    assert_ne!(first_code, second_code, "second `eva open` must give a fresh code");
+    assert_eq!(claim(&first_code).0, 403, "unclaimed earlier code must be replaced");
+
+    // 3. Claiming the second code signs in once; reusing it fails with 410.
+    let (status, body) = claim(&second_code);
+    assert_eq!(status, 200, "second code should work: {body}");
+    assert_eq!(body["token"], TOKEN);
+    assert_eq!(claim(&second_code).0, 410, "used link must be refused");
+
+    // 4. After the link was used, `eva open --app --page ...` gives a fresh working code with --page.
+    let (_, app_arg) = open(
+        &["open", "--app", "--page", "#/routines?routine=r-1"],
+        false,
+        &app_file,
+    );
+    let app_url = app_arg
+        .strip_prefix("--app=")
+        .unwrap_or_else(|| panic!("expected --app=..., got {app_arg}"));
+    let third_code = code_of(app_url);
+    assert_ne!(third_code, second_code);
+    assert!(
+        app_url.ends_with("&go=%23%2Froutines%3Froutine%3Dr-1"),
+        "expected encoded --page in {app_url}"
+    );
+    let (status, body) = claim(&third_code);
+    assert_eq!(status, 200, "code after used link must work: {body}");
+    assert_eq!(body["token"], TOKEN);
+
+    // 5. `--print` prints only the plain address and never a code.
+    let printed = run_eva(&["open", "--print"], &scratch);
+    assert!(printed.status.success());
+    assert_eq!(String::from_utf8_lossy(&printed.stdout).trim(), expected_url);
+
+    // 6. A program started by Eva never gets a code.
+    let (_, eva_url) = open(&["open", "--page", "#/routines"], true, &opened_file);
+    assert_eq!(eva_url, format!("{expected_url}#/routines"));
+
+    // 7. No loopback address was left behind for phones.
+    assert!(eva_pair::load_saved_urls(&scratch.eva_home()).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_next_step_lane_command_works_after_setup_wrote_disabled_local_lane() {
+    struct StopGuard<'a>(&'a ScratchDir);
+    impl Drop for StopGuard<'_> {
+        fn drop(&mut self) {
+            let _ = run_eva(&["serve", "stop"], self.0);
+        }
+    }
+
+    let scratch = ScratchDir::new("next-step-after-setup");
+    let _model = install_fake_model(&scratch);
+    install_standin_server(&scratch, HEALTHY_STANDIN_SCRIPT);
+    // Reproduce what `eva setup` writes when no local server was running yet: a disabled `local` lane.
+    fs::write(
+        scratch.eva_home().join("eva.toml"),
+        eva_setup::render_default_config(None),
+    )
+    .expect("write setup eva.toml");
+
+    let kept = keep_a_port();
+    let port = kept.number;
+    let port_str = port.to_string();
+
+    let start_out = run_eva(&["serve", "--port", &port_str], &scratch);
+    let _stop = StopGuard(&scratch);
+    let start_stdout = String::from_utf8_lossy(&start_out.stdout);
+    let start_stderr = String::from_utf8_lossy(&start_out.stderr);
+    assert!(
+        start_out.status.success(),
+        "eva serve failed:\nstdout:\n{start_stdout}\nstderr:\n{start_stderr}"
+    );
+
+    let printed_cmd = start_stdout
+        .lines()
+        .find_map(|line| line.split_once("Add as a daemon lane: ").map(|(_, cmd)| cmd.trim()))
+        .unwrap_or_else(|| panic!("expected `Add as a daemon lane:` line:\n{start_stdout}"));
+    assert!(
+        printed_cmd.starts_with("eva lanes add "),
+        "unexpected lane command: {printed_cmd}"
+    );
+
+    let status_out = run_eva(&["serve", "status"], &scratch);
+    let status_stdout = String::from_utf8_lossy(&status_out.stdout);
+    assert!(status_out.status.success());
+    assert!(
+        status_stdout.contains(printed_cmd),
+        "expected status hint to contain `{printed_cmd}`:\n{status_stdout}"
+    );
+
+    // Run the printed command verbatim: it must succeed as it stands.
+    let argv: Vec<&str> = printed_cmd
+        .strip_prefix("eva ")
+        .expect("starts with eva ")
+        .split_whitespace()
+        .collect();
+    let add_out = run_eva(&argv, &scratch);
+    let add_stdout = String::from_utf8_lossy(&add_out.stdout);
+    let add_stderr = String::from_utf8_lossy(&add_out.stderr);
+    assert!(
+        add_out.status.success(),
+        "printed command `{printed_cmd}` failed:\nstdout:\n{add_stdout}\nstderr:\n{add_stderr}"
+    );
+
+    // Now that a lane points at the server, `eva serve status` omits the hint.
+    let after_status = run_eva(&["serve", "status"], &scratch);
+    let after_stdout = String::from_utf8_lossy(&after_status.stdout);
+    assert!(after_status.status.success());
+    assert!(
+        !after_stdout.contains("Hint:"),
+        "expected no hint once printed command succeeded:\n{after_stdout}"
     );
 }

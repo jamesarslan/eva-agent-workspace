@@ -1,6 +1,7 @@
 //! Approval policies and callbacks for tools that change state.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -83,11 +84,18 @@ impl ApprovalOutcome {
     }
 }
 
+/// Cloneable rule deciding whether a read-only tool call must go through approval.
+pub type AskedReads = Arc<dyn Fn(&ApprovalRequest) -> bool + Send + Sync>;
+
 /// Decides whether a tool invocation is allowed to run.
 pub struct ApprovalGate {
     policy: ApprovalPolicy,
     callback: Option<Box<dyn FnMut(&ApprovalRequest) -> ApprovalOutcome + Send>>,
     scope: Option<Box<dyn Fn() -> Result<(), String> + Send>>,
+    never: Option<Box<dyn Fn(&ApprovalRequest) -> Option<String> + Send>>,
+    asked_reads: Option<AskedReads>,
+    /// What the person said with a "no", until the model hears it.
+    said: Vec<String>,
 }
 
 impl ApprovalGate {
@@ -100,6 +108,9 @@ impl ApprovalGate {
             policy,
             callback: Some(Box::new(move |req| ApprovalOutcome::from(callback(req)))),
             scope: None,
+            never: None,
+            asked_reads: None,
+            said: Vec::new(),
         }
     }
 
@@ -112,6 +123,9 @@ impl ApprovalGate {
             policy,
             callback: Some(Box::new(callback)),
             scope: None,
+            never: None,
+            asked_reads: None,
+            said: Vec::new(),
         }
     }
 
@@ -121,6 +135,9 @@ impl ApprovalGate {
             policy: ApprovalPolicy::AllowAll,
             callback: None,
             scope: None,
+            never: None,
+            asked_reads: None,
+            said: Vec::new(),
         }
     }
 
@@ -129,6 +146,54 @@ impl ApprovalGate {
     pub fn with_scope_check(mut self, check: impl Fn() -> Result<(), String> + Send + 'static) -> Self {
         self.scope = Some(Box::new(check));
         self
+    }
+
+    /// A rule for steps that no policy and no answer allows. It sees every tool call, also the ones
+    /// that only read and the ones that run without asking.
+    pub fn with_never(mut self, rule: impl Fn(&ApprovalRequest) -> Option<String> + Send + 'static) -> Self {
+        self.never = Some(Box::new(rule));
+        self
+    }
+
+    /// Which reading steps go to the callback like a change, such as reading a file with passwords.
+    pub fn with_asked_reads(mut self, rule: Option<fn(&ApprovalRequest) -> bool>) -> Self {
+        self.asked_reads = rule.map(|rule| Arc::new(rule) as AskedReads);
+        self
+    }
+
+    /// Like [`Self::with_asked_reads`], for a rule that carries context such as a project folder.
+    pub fn with_asked_reads_fn(
+        mut self,
+        rule: impl Fn(&ApprovalRequest) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.asked_reads = Some(Arc::new(rule) as AskedReads);
+        self
+    }
+
+    /// Like [`Self::with_asked_reads`], reusing a shared rule such as from [`Self::asked_reads`].
+    pub fn with_asked_reads_shared(mut self, rule: Option<AskedReads>) -> Self {
+        self.asked_reads = rule;
+        self
+    }
+
+    /// The rule of [`Self::with_asked_reads`], for a gate around this one.
+    pub fn asked_reads(&self) -> Option<AskedReads> {
+        self.asked_reads.clone()
+    }
+
+    /// The rule of [`Self::with_asked_reads`] where this gate asks at all.
+    pub(crate) fn reads_to_ask(&self) -> Option<&(dyn Fn(&ApprovalRequest) -> bool + Send + Sync)> {
+        self.asked_reads.as_deref().filter(|_| self.policy != ApprovalPolicy::AllowAll)
+    }
+
+    /// Whether this request goes to the callback.
+    pub(crate) fn asks(&self, request: &ApprovalRequest) -> bool {
+        self.needs_approval(request.kind) || request.kind == ToolKind::ReadOnly && self.reads_to_ask().is_some_and(|rule| rule(request))
+    }
+
+    /// Why this step is refused whatever the policy says.
+    pub(crate) fn never(&self, request: &ApprovalRequest) -> Option<String> {
+        self.never.as_ref().and_then(|rule| rule(request))
     }
 
     pub(crate) fn check_scope(&self) -> Result<(), crate::HarnessError> {
@@ -161,14 +226,24 @@ impl ApprovalGate {
 
     /// Evaluate whether `request` may proceed, distinguishing a user refusal from no answer.
     pub fn check_outcome(&mut self, request: &ApprovalRequest) -> ApprovalOutcome {
-        if !self.needs_approval(request.kind) {
+        if !self.asks(request) {
             return ApprovalOutcome::Allow;
         }
 
-        match self.callback.as_mut() {
+        let outcome = match self.callback.as_mut() {
             Some(cb) => cb(request),
             None => ApprovalOutcome::NoAnswer(Some("no approval handler is configured".to_string())),
+        };
+        if let ApprovalOutcome::Declined(Some(why)) = &outcome {
+            self.said.extend(why.strip_prefix(SAID_NO_AND).map(|words| format!("I said no to that step. {words}")));
         }
+        outcome
+    }
+
+    /// The words that came with a "no" and that the model has not heard yet. They are a message of the
+    /// person: in the result of a tool alone, a model took them for an attack and passed over them.
+    pub(crate) fn words(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.said)
     }
 }
 
@@ -220,15 +295,24 @@ fn write_canonical_json(value: &Value, out: &mut String) {
     }
 }
 
+/// Begins the reason of a no that came with words of the person.
+pub const SAID_NO_AND: &str = "The person said no and says: ";
+
 /// Format a plain-sentence refusal result to return to the model.
 pub fn denial_message(request: &ApprovalRequest, reason: Option<&str>) -> String {
     match reason.map(str::trim).filter(|s| !s.is_empty()) {
+        // The words come as a message of the person, too: see `ApprovalGate::words`.
+        Some(why) if why.starts_with(SAID_NO_AND) => {
+            format!("The user refused to run {} ({}). {why}\nDo not try this step again unless they want it.", request.tool_name, request.summary)
+        }
         Some(why) => format!(
-            "The user refused to run {} ({}): {}.",
-            request.tool_name, request.summary, why
+            "The user refused to run {} ({}): {}. Go on without it or say what you could not do.",
+            request.tool_name, request.summary, why.trim_end_matches('.')
         ),
+        // A reason can name the other way, so only a bare no closes all of them.
+        // Without the other tool in it, a model wrote with `write_file` what a refused `cp` was to put there.
         None => format!(
-            "The user refused to run {} ({}).",
+            "The user refused to run {} ({}). Do not reach the same by another way or with another tool. Go on without it or say what you could not do.",
             request.tool_name, request.summary
         ),
     }
@@ -240,12 +324,19 @@ pub fn no_answer_message(request: &ApprovalRequest, reason: Option<&str>) -> Str
     let clean_reason = reason.and_then(|r| crate::phrases::sanitize_reason(r, &request.tool_name));
     match clean_reason {
         Some(why) => format!(
-            "Nobody answered in time for {action} ({why}). Do not try it again; go on without it or say what you could not do."
+            "Nobody answered in time for {action} ({why}). Do not try it again or reach the same by another way; go on without it or say what you could not do."
         ),
         None => format!(
-            "Nobody answered in time for {action}. Do not try it again; go on without it or say what you could not do."
+            "Nobody answered in time for {action}. Do not try it again or reach the same by another way; go on without it or say what you could not do."
         ),
     }
+}
+
+/// Format a result for a step whose question was still open when the turn was cut. Whoever goes on
+/// later must not read this as a no.
+pub fn cut_message(request: &ApprovalRequest) -> String {
+    let action = crate::phrases::tool_action_phrase(&request.tool_name, &request.arguments);
+    format!("The turn ended before anybody answered for {action}. It did not run, and nobody said no to it. When the work goes on, you can ask for it again.")
 }
 
 /// Format a plain-sentence result when a rule or policy refuses a step.
@@ -262,6 +353,15 @@ pub fn rule_refusal_message(request: &ApprovalRequest, reason: Option<&str>) -> 
         Some(why) => format!("{action} is not allowed here: {why}. Use another way."),
         None => format!("{action} is not allowed here. Use another way."),
     }
+}
+
+/// Format a result for a step that no mode allows. There is no other way to look for.
+pub fn never_message(request: &ApprovalRequest, reason: &str) -> String {
+    let action = crate::phrases::tool_action_phrase(&request.tool_name, &request.arguments);
+    format!(
+        "Refused {action}: {} Do not try another way. Go on without it, or tell the user what to do by hand.",
+        reason.trim()
+    )
 }
 
 fn capitalize_first(s: &str) -> String {
@@ -283,7 +383,7 @@ fn capitalize_first(s: &str) -> String {
 pub fn repeat_no_answer_message(request: &ApprovalRequest) -> String {
     let action = crate::phrases::tool_action_phrase(&request.tool_name, &request.arguments);
     format!(
-        "Nobody answered earlier in this turn for {action}. Do not try it again; go on without it or say what you could not do."
+        "Nobody answered earlier in this turn for {action}. Do not try it again or reach the same by another way; go on without it or say what you could not do."
     )
 }
 
@@ -291,7 +391,7 @@ pub fn repeat_no_answer_message(request: &ApprovalRequest) -> String {
 pub fn repeat_declined_message(request: &ApprovalRequest) -> String {
     let action = crate::phrases::tool_action_phrase(&request.tool_name, &request.arguments);
     format!(
-        "Skipped {action}: the user already said no to this step earlier in this turn. Do not try it again; go on without it or say what you could not do."
+        "Skipped {action}: the user already said no to this step earlier in this turn. Do not try it again or reach the same by another way; go on without it or say what you could not do."
     )
 }
 
@@ -300,13 +400,13 @@ pub fn decline_limit_message(request: &ApprovalRequest, limit: usize) -> String 
     let action = crate::phrases::tool_action_phrase(&request.tool_name, &request.arguments);
     match limit {
         1 => format!(
-            "Skipped {action}: not asked, because the user already said no once in this turn. Do not try it again; go on without it or say what you could not do."
+            "Skipped {action}: not asked, because the user already said no once in this turn. Do not try it again or reach the same by another way; go on without it or say what you could not do."
         ),
         2 => format!(
-            "Skipped {action}: not asked, because the user already said no twice in this turn. Do not try it again; go on without it or say what you could not do."
+            "Skipped {action}: not asked, because the user already said no twice in this turn. Do not try it again or reach the same by another way; go on without it or say what you could not do."
         ),
         n => format!(
-            "Skipped {action}: not asked, because the user already said no {n} times in this turn. Do not try it again; go on without it or say what you could not do."
+            "Skipped {action}: not asked, because the user already said no {n} times in this turn. Do not try it again or reach the same by another way; go on without it or say what you could not do."
         ),
     }
 }

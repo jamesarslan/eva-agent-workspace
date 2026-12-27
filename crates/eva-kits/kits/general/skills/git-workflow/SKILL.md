@@ -1,7 +1,7 @@
 ---
 name: git-workflow
 description: "Commit, branch, push or open a pull request with Git. Use when asked to do one of these: read status and diff first, make small commits with clear messages, never rewrite shared history."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.4.0"

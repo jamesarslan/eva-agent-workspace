@@ -1,5 +1,6 @@
 // The local return page can only deliver a short-lived code to the tab that
 // created this request. The verifier and final key stay with the daemon.
+import { inMacApp } from "./api.js";
 import { el } from "./dom.js";
 
 export function validApprovalCode(value) {
@@ -22,7 +23,8 @@ export function openRouterApproval({ url, shared, secret, submit, complete }) {
   });
   const help = el("small", { class: "hint", attrs: { role: "status" } });
   const manual = el("label", {}, el("span", { class: "field-label", text: "Authorization code" }), secret);
-  const local = shared && acceptsLocalReturn(location) && window.isSecureContext &&
+  // The return page opens in the browser, and from there no code reaches the app.
+  const local = shared && !inMacApp() && acceptsLocalReturn(location) && window.isSecureContext &&
     typeof BroadcastChannel === "function" && typeof crypto?.getRandomValues === "function";
   const method = el("div", { class: "segmented", attrs: { role: "group", "aria-label": "Finish sign-in" } });
   const option = (label, automatic) => el("button", {

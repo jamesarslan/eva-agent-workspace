@@ -1,7 +1,7 @@
 ---
 name: ci-failure-triage
 description: "Find out why a CI run failed. Use when a pipeline, workflow or check is red: read the log from the first error, reproduce it locally, tell flaky from real, fix the cause."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.4.0"
@@ -12,7 +12,7 @@ metadata:
 - A CI run, pipeline, workflow or pull request check failed and you are asked why, or asked to fix it.
 - A check passes on your computer and fails in CI.
 
-The commands use `gh`, the GitHub command-line tool. For any other CI system, or when `gh` says you are not logged in, ask the user to save the log of the failed job to a file, copy it to `/tmp/ci.log` and start at step 4.
+The commands use `gh`, the GitHub command-line tool. For any other CI system, or when `gh` says you are not logged in, ask the user to save the log of the failed job to a file and start at step 4 with that file as `<log>`.
 
 ## Steps
 
@@ -39,27 +39,26 @@ The shell commands are for macOS, Linux, Git Bash or WSL.
 3. Save the log of the failed steps and strip the colour codes:
 
    ```
-   gh run view <id> --log-failed > /tmp/ci-raw.log 2>&1; echo "exit=$?"
-   tr -d '\033' < /tmp/ci-raw.log | sed -E 's/(\^\[)?\[[0-9;]+m//g' > /tmp/ci.log; wc -l /tmp/ci.log
+   d=$(mktemp -d); gh run view <id> --log-failed > "$d/raw.log" 2>&1; echo "exit=$?"; tr -d '\033' < "$d/raw.log" | sed -E 's/(\^\[)?\[[0-9;]+m//g' > "$d/ci.log"; wc -l "$d/ci.log"
    ```
 
-   Each line is: job, tab, step, tab, then the time and the text. Do not print the whole file.
+   The last line of the answer names the log. Write that name in place of `<log>` below. Each line of the log is: job, tab, step, tab, then the time and the text. Do not print the whole file.
 4. Find the first error, not the last:
 
    ```
-   grep -n -F '##[error]' /tmp/ci.log | head -n 5
-   grep -n -w -i -E "error|errors|failed|failure|fatal|panic|traceback|denied|killed|timeout" /tmp/ci.log | head -n 20
+   grep -n -F '##[error]' <log> | head -n 5
+   grep -n -w -i -E "error|errors|failed|failure|fatal|panic|traceback|denied|killed|timeout" <log> | head -n 20
    ```
 
    - A `##[error]Process completed with exit code <n>.` line marks where a step ended. It is not the cause.
    - The cause is the first hit of the second command that is a message from a tool. Skip hits that are only a package name or a file name.
-   - Read 10 lines before it and 20 after. For a hit on line 727: `sed -n '717,747p' /tmp/ci.log | cut -f3-`.
+   - Read 10 lines before it and 20 after. For a hit on line 727: `sed -n '717,747p' <log> | cut -f3-`.
 
    Write down: the job, the step, the command that failed and the first error line.
 5. Find the command CI ran: `grep -rn -F "<step name>" .github/workflows/`. Open that file at that line and read the `run:` text of the step, plus the `env:`, `with:` and `strategy:` settings near it.
 6. Reproduce it locally.
    - `git rev-parse HEAD` should print `headSha`. If it does not, say so in the report. Do not switch branches or discard work to make it match.
-   - Run the same command: `<command> > /tmp/local.log 2>&1; echo "exit=$?"; tail -n 40 /tmp/local.log`.
+   - Run the same command: `log=$(mktemp); <command> > "$log" 2>&1; echo "exit=$?"; tail -n 40 "$log"`.
    - Compare the first error with the one from step 4.
    - If the command needs CI secrets, a service or another operating system, do not fake them. Write "not reproduced" with the reason and work from the log.
 7. Decide what kind of failure it is. Use the first row that fits:
@@ -99,7 +98,7 @@ Pushed or re-run: <no | what was asked for>
 
 ## Gotchas
 
-- `--log-failed` holds only the failed steps. When the cause is in an earlier step, such as a dependency install that printed a warning, get everything with `gh run view <id> --log > /tmp/ci-full.log 2>&1` and search that file. It is large; never print it.
+- `--log-failed` holds only the failed steps. When the cause is in an earlier step, such as a dependency install that printed a warning, get everything with `log=$(mktemp); gh run view <id> --log > "$log" 2>&1; echo "kept in $log"` and search that file. It is large; never print it.
 - When one job of a matrix fails, the others are often cancelled. Look at the job whose result is `failure`, not at the cancelled ones.
 - A re-run uses the same commit. It tests nothing you changed since.
 - A plain `grep error` also matches package names such as `error-utils`. That is why step 4 reads the hits instead of counting them.

@@ -1,7 +1,7 @@
 ---
 name: debug-systematically
 description: "Debug a failing test, error or wrong result. Use when the cause is not known yet: reproduce it first, test one hypothesis and make one change at a time, stop and report after two failed fixes."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.4.0"
@@ -19,10 +19,10 @@ Skip this skill when the error message names the exact cause and line, such as a
 
 The shell commands are for macOS, Linux, Git Bash or WSL.
 
-1. Reproduce. Write down the exact command, what you expected and what happened. Run it and keep the output:
+1. Reproduce. Write down the exact command, what you expected and what happened. Run it and keep the output. The first line names the log file:
 
    ```
-   <command> > /tmp/repro.log 2>&1; echo "exit=$?"; tail -n 40 /tmp/repro.log
+   log=$(mktemp); <command> > "$log" 2>&1; echo "exit=$? log=$log"; tail -n 40 "$log"
    ```
 
    If it does not fail, change no code. Report the command you ran and that you could not reproduce the problem.
@@ -30,7 +30,7 @@ The shell commands are for macOS, Linux, Git Bash or WSL.
 3. Read the first error, not the last:
 
    ```
-   grep -n -i -E "error|exception|panic|traceback|fail" /tmp/repro.log | head -n 20
+   grep -n -i -E "error|exception|panic|traceback|fail" <log file> | head -n 20
    ```
 
    In the stack trace, find the first line that points into this project's own code, not into a library. Open that file at that line and read the function around it.

@@ -1,0 +1,9 @@
+/* The page Computers and what is shown of other computers (ui/view-machines.js, ui/other-evas.js). */
+
+.other-eva-screen { margin:0; padding:14px; min-height:200px; max-height:min(64vh,720px); overflow:auto; white-space:pre; border-radius:var(--radius-md); background:var(--surface-sunken); font:var(--text-sm)/1.45 var(--font-mono); }
+
+@media (max-width: 720px) {
+  /* Otherwise a line could start with the dot between two of them. */
+  .machine-card-line > .computer-address { flex:1 0 100%; overflow-wrap:anywhere; }
+  .machine-card-line > .computer-address + span:not(:empty)::before { content:none; }
+}

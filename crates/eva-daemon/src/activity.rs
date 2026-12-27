@@ -91,6 +91,16 @@ pub struct RecentStep {
     pub secs: Option<i64>,
 }
 
+/// Tokens the models of one turn read and wrote, as they reported them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tokens {
+    /// What the models read anew. The rest of each request they had read before.
+    pub read: u64,
+    #[serde(default)]
+    pub reused: u64,
+    pub written: u64,
+}
+
 /// What a turn is doing now and what it just finished. Wire shape of the SSE `activity` event and
 /// of `GET /api/dots/{id}/activity`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +139,9 @@ pub struct ActivitySnapshot {
     /// Current live task checklist items for this turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub todos: Vec<eva_harness::TodoItem>,
+    /// Set on the last snapshot of a turn when every model reply in it reported its tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<Tokens>,
 }
 
 const TERMINAL: [&str; 4] = ["done", "failed", "stopped", "interrupted"];
@@ -202,6 +215,17 @@ pub fn open_tools(events: &[TurnEvent]) -> Vec<String> {
     open
 }
 
+/// The stage of a step that failed or was stopped. One that worked is `looked_at`.
+pub const STEP_FAILED: &str = "step_failed";
+
+/// The stage a finished step is reported with.
+pub fn finished_stage(failed: bool) -> &'static str {
+    if failed { STEP_FAILED } else { "looked_at" }
+}
+
+/// What a snapshot says after sources that could not be used.
+const WITHOUT_LIVE_TOOLS: &str = " unavailable — answering without live tools";
+
 /// Maps one progress tuple `(stage, text, model)` (as sent to the SSE `status` event) to the turn
 /// events it stands for, given the events so far. Pure; returns nothing when nothing changed.
 pub fn map_progress(prev: &[TurnEvent], stage: &str, text: &str, model: Option<&str>, now_ms: i64) -> Vec<Draft> {
@@ -234,6 +258,7 @@ pub fn map_progress(prev: &[TurnEvent], stage: &str, text: &str, model: Option<&
         "looked_at" => {
             out.push(Draft::new("tool_done", text).model(model));
         }
+        STEP_FAILED => out.push(Draft::new("tool_failed", text).model(model)),
         "worker" => out.push(Draft::new("step", text).model(model)),
         "thinking" => {
             out.push(Draft::new("model", "Thinking").model(model));
@@ -284,7 +309,7 @@ pub fn map_progress(prev: &[TurnEvent], stage: &str, text: &str, model: Option<&
         "failover" => {
             let low = text.to_lowercase();
             if !open.is_empty() && (low.contains("giving up") || low.contains("unavailable — answering")) {
-                out.push(Draft::new("tool_failed", format!("{} unavailable — answering without live tools", join_names(&open))));
+                out.push(Draft::new("tool_failed", format!("{}{WITHOUT_LIVE_TOOLS}", join_names(&open))));
             } else if low.starts_with("live tool lane unavailable") || low.starts_with("could not reach live tools") {
                 out.push(Draft::new("failover", "Live tools unavailable — answering without them"));
             } else if !open.is_empty() {
@@ -301,7 +326,11 @@ pub fn map_progress(prev: &[TurnEvent], stage: &str, text: &str, model: Option<&
         "model_retry" => out.push(Draft::new("retry", text).model(model)),
         "rethink" => out.push(Draft::new("retry", "The model reached its response limit. Retrying with shorter thinking.").model(model)),
         "offline" => out.push(Draft::new("failover", crate::router::OFFLINE_PROGRESS_TEXT)),
-        "routing" => out.push(Draft::new("model", "Writing the answer").model(model)),
+        // A model that has not written yet is named, so a slow one can be recognized.
+        "routing" => {
+            let label = if text.starts_with("Answering with ") { text } else { "Writing the answer" };
+            out.push(Draft::new("model", label).model(model));
+        }
         "saving" => {
             if !open.is_empty() {
                 let since = prev.iter().rev().find(|e| e.kind == "tool_start").map(|e| e.ts_ms).unwrap_or(now_ms);
@@ -373,7 +402,9 @@ pub fn derive_snapshot(events: &[TurnEvent], running: bool) -> Option<ActivitySn
         let state = if current.kind == "queued" { "queued" } else { "model" };
         // Every live check has finished and nothing newer started: Eva is assembling the answer
         // (never fall back to an older step such as "Loading memory").
-        let step = if matches!(current.kind.as_str(), "tool_done" | "source_done" | "source_failed") {
+        let step = if matches!(current.kind.as_str(), "tool_done" | "source_done" | "source_failed")
+            || (current.kind == "tool_failed" && !current.label.ends_with(WITHOUT_LIVE_TOOLS))
+        {
             "Putting the answer together".to_string()
         } else {
             current.label.clone()
@@ -408,6 +439,7 @@ pub fn derive_snapshot(events: &[TurnEvent], running: bool) -> Option<ActivitySn
         recent,
         approval_id,
         pending_questions: Vec::new(),
+        tokens: None,
         todos: Vec::new(),
     })
 }
@@ -609,7 +641,7 @@ pub fn recover_interrupted(db: &EvaDb) -> Result<usize, String> {
 struct RunningTurn {
     dot_id: String,
     thread_id: String,
-    cancel: Arc<AtomicBool>,
+    cancel: eva_harness::Cancel,
 }
 
 fn registry() -> &'static Mutex<HashMap<String, RunningTurn>> {
@@ -621,14 +653,51 @@ pub fn is_running(turn_id: &str) -> bool {
     registry().lock().map(|r| r.contains_key(turn_id)).unwrap_or(false)
 }
 
-/// Raises the cancel flag of the running turn(s) of a thread. Returns the turn ids stopped.
+/// The chats of an agent that are being answered right now (`""` = main thread).
+pub fn running_threads(dot_id: &str) -> std::collections::HashSet<String> {
+    let reg = registry().lock().unwrap_or_else(|p| p.into_inner());
+    reg.values().filter(|t| t.dot_id == dot_id).map(|t| t.thread_id.clone()).collect()
+}
+
+/// Every `(dot_id, thread_id)` that is being answered right now.
+pub fn all_running_threads() -> std::collections::HashSet<(String, String)> {
+    let reg = registry().lock().unwrap_or_else(|p| p.into_inner());
+    reg.values().map(|t| (t.dot_id.clone(), t.thread_id.clone())).collect()
+}
+
+/// Whether `turn_id` is still running in this chat (`""` = main thread).
+pub fn is_turn_running(dot_id: &str, thread_id: &str, turn_id: &str) -> bool {
+    if turn_id.is_empty() {
+        return false;
+    }
+    let reg = registry().lock().unwrap_or_else(|p| p.into_inner());
+    reg.get(turn_id)
+        .is_some_and(|t| t.dot_id == dot_id && t.thread_id == thread_id)
+}
+
+/// Raises the cancel flag of the running turn(s) of a thread because the person asked to stop it.
+/// Returns the turn ids stopped.
 #[allow(dead_code)]
 pub fn cancel_thread(dot_id: &str, thread_id: &str) -> Vec<String> {
+    cancel_thread_with(dot_id, thread_id, true)
+}
+
+/// Stops the running turn(s) of a thread so a steering message can run next, without calling off
+/// the earlier request.
+pub fn cancel_thread_for_steer(dot_id: &str, thread_id: &str) -> Vec<String> {
+    cancel_thread_with(dot_id, thread_id, false)
+}
+
+fn cancel_thread_with(dot_id: &str, thread_id: &str, by_person: bool) -> Vec<String> {
     let reg = registry().lock().unwrap_or_else(|p| p.into_inner());
     reg.iter()
         .filter(|(_, t)| t.dot_id == dot_id && t.thread_id == thread_id)
         .map(|(id, t)| {
-            t.cancel.store(true, Ordering::Relaxed);
+            if by_person {
+                t.cancel.stop_by_person();
+            } else {
+                t.cancel.stop();
+            }
             id.clone()
         })
         .collect()
@@ -639,6 +708,15 @@ pub type ActivitySink = Box<dyn Fn(&ActivitySnapshot) + Send + Sync>;
 struct RecState {
     events: Vec<TurnEvent>,
     finished: bool,
+    tokens: Option<Tokens>,
+}
+
+impl RecState {
+    fn snapshot(&self) -> Option<ActivitySnapshot> {
+        let mut snapshot = derive_snapshot(&self.events, !self.finished)?;
+        snapshot.tokens = self.tokens;
+        Some(snapshot)
+    }
 }
 
 /// Records one turn's events (SQLite + in memory) and pushes every changed snapshot to `sink`.
@@ -648,19 +726,54 @@ pub struct TurnRecorder {
     turn_id: String,
     dot_id: String,
     thread_id: String,
-    cancel: Arc<AtomicBool>,
+    cancel: eva_harness::Cancel,
     state: Mutex<RecState>,
     sink: ActivitySink,
+    gauges: Option<GaugesSink>,
+    news: Option<NewsSink>,
 }
 
+/// Hears of each step, and when the answer starts again.
+type NewsSink = Box<dyn Fn(&'static str, serde_json::Value) + Send + Sync>;
+
+/// Hears the numbers of a turn while it runs.
+type GaugesSink = Box<dyn Fn(&eva_turns::Gauges) + Send + Sync>;
+
 impl TurnRecorder {
-    /// Registers the turn and records its `queued` event.
-    pub fn start(db: &EvaDb, dot_id: &str, thread_id: &str, sink: ActivitySink) -> Self {
-        Self::start_with_cancel(db, dot_id, thread_id, sink, Arc::new(AtomicBool::new(false)))
+    pub(crate) fn with_gauges(mut self, sink: GaugesSink) -> Self {
+        self.gauges = Some(sink);
+        self
     }
 
-    /// [`TurnRecorder::start`] with a cancel flag the caller already holds (Telegram `/stop`).
-    pub fn start_with_cancel(db: &EvaDb, dot_id: &str, thread_id: &str, sink: ActivitySink, cancel: Arc<AtomicBool>) -> Self {
+    pub(crate) fn with_news(mut self, sink: NewsSink) -> Self {
+        self.news = Some(sink);
+        self
+    }
+
+    /// Tell of a step without a secret in its words.
+    pub(crate) fn news(&self, name: &'static str, mut what: serde_json::Value) {
+        let Some(sink) = &self.news else { return };
+        for key in ["label", "note", "path", "why"] {
+            if let Some(text) = what[key].as_str() {
+                what[key] = serde_json::json!(self.db.secrets_vault.scrub_output(text));
+            }
+        }
+        sink(name, what);
+    }
+
+    pub(crate) fn gauges(&self, gauges: &eva_turns::Gauges) {
+        if let Some(sink) = &self.gauges {
+            sink(gauges);
+        }
+    }
+
+    /// Registers the turn and records its `queued` event.
+    pub fn start(db: &EvaDb, dot_id: &str, thread_id: &str, sink: ActivitySink) -> Self {
+        Self::start_with_stop(db, dot_id, thread_id, sink, eva_harness::Cancel::new())
+    }
+
+    /// [`TurnRecorder::start`] with a [`eva_harness::Cancel`] the caller already holds.
+    pub fn start_with_stop(db: &EvaDb, dot_id: &str, thread_id: &str, sink: ActivitySink, cancel: eva_harness::Cancel) -> Self {
         let rec = Self::reserve(db, dot_id, thread_id, sink, cancel);
         rec.queue();
         rec
@@ -669,18 +782,20 @@ impl TurnRecorder {
     /// Keep Stop available while saving, but do not publish an activity for
     /// a rejected retry. It could hide the other tab's real running turn.
     pub fn pending_chat(db: &EvaDb, dot_id: &str, thread_id: &str, sink: ActivitySink) -> Self {
-        Self::reserve(db, dot_id, thread_id, sink, Arc::new(AtomicBool::new(false)))
+        Self::reserve(db, dot_id, thread_id, sink, eva_harness::Cancel::new())
     }
 
-    fn reserve(db: &EvaDb, dot_id: &str, thread_id: &str, sink: ActivitySink, cancel: Arc<AtomicBool>) -> Self {
+    fn reserve(db: &EvaDb, dot_id: &str, thread_id: &str, sink: ActivitySink, cancel: eva_harness::Cancel) -> Self {
         let rec = Self {
             db: db.clone(),
             turn_id: uuid::Uuid::new_v4().to_string(),
             dot_id: dot_id.to_string(),
             thread_id: thread_id.to_string(),
             cancel,
-            state: Mutex::new(RecState { events: Vec::new(), finished: false }),
+            state: Mutex::new(RecState { events: Vec::new(), finished: false, tokens: None }),
             sink,
+            gauges: None,
+            news: None,
         };
         if let Ok(mut reg) = registry().lock() {
             reg.insert(
@@ -708,7 +823,16 @@ impl TurnRecorder {
     }
 
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.flag_arc()
+    }
+
+    pub fn cancel(&self) -> eva_harness::Cancel {
         self.cancel.clone()
+    }
+
+    /// What the models of this turn reported. It goes out with the event that ends the turn.
+    pub(crate) fn used(&self, tokens: Option<Tokens>) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).tokens = tokens;
     }
 
     /// Feed one progress tuple (same arguments as the SSE `status` event).
@@ -759,7 +883,7 @@ impl TurnRecorder {
             saved.turn_outcome = Some("stopped".into());
             st.events.push(event);
             st.finished = true;
-            (saved, derive_snapshot(&st.events, false))
+            (saved, st.snapshot())
         };
         if let Ok(mut reg) = registry().lock() {
             reg.remove(&self.turn_id);
@@ -803,7 +927,7 @@ impl TurnRecorder {
                 }
                 st.events.push(e);
             }
-            derive_snapshot(&st.events, !st.finished)
+            st.snapshot()
         };
         if let Some(s) = snap {
             (self.sink)(&s);
@@ -914,7 +1038,7 @@ pub fn run_turn_recorded_with_options(
     status: Progress,
     on_delta: crate::harness_chat::DeltaSink<'_>,
     rec: &TurnRecorder,
-    opts: agent::TurnRunOptions,
+    mut opts: agent::TurnRunOptions,
 ) -> Result<(ChatMessage, bool), String> {
     // Non-HTTP callers enter here too. Protect input before it reaches any
     // model, transcript, progress stream, or memory capture.
@@ -928,11 +1052,12 @@ pub fn run_turn_recorded_with_options(
     let safe_delta = |delta: &str| on_delta(&db.secrets_vault.scrub_output(delta));
     let cancel = rec.cancel_flag();
     let engine = opts.chat_engine.unwrap_or_else(|| cfg.chat_engine_for(dot_id));
+    let named = opts.chat_model.take();
     let db = match db.claim_turn_with_model(
         dot_id, thread_id, rec.id(), user_text, opts.latest_message_id,
         engine, opts.route.as_ref(),
         crate::chat_route::ModelChoice::for_turn(
-            &cfg.lanes, engine, opts.route.as_ref(), opts.chat_model.as_deref(),
+            &cfg.lanes, engine, opts.route.as_ref(), named.as_deref(),
         ),
     ) {
         Ok(scoped) => scoped,
@@ -941,6 +1066,12 @@ pub fn run_turn_recorded_with_options(
             return Err(e);
         }
     };
+    // A message that names no model gets the owner's default for this program and account.
+    opts.chat_model = named.or_else(|| {
+        let first = cfg.ready_lanes().into_iter().find(|lane| lane.enabled).map(|lane| lane.id);
+        crate::local::menu::unnamed_choice(&db, engine, opts.route.as_ref().and_then(|r| r.profile()), first.as_deref())
+    });
+    let _chatting = db.learning.chat_started(dot_id, thread_id);
     if let Some(questions) = &opts.questions {
         questions.set_active_thread(dot_id, thread_id);
     }
@@ -971,6 +1102,7 @@ pub fn run_turn_recorded_with_options(
     // A stopped Native reply already committed the question, answer, audit and activity.
     if matches!(&res, Ok((msg, _)) if msg.turn_id.as_deref() == Some(rec.id())
         && msg.turn_outcome.as_deref() == Some("stopped")) {
+        crate::agent_spaces::learning::after_turn(cfg, &db, dot_id, thread_id, actor, user_text, "stopped");
         return res;
     }
     // Keep raw provider errors out of the transcript and its model history.
@@ -984,8 +1116,17 @@ pub fn run_turn_recorded_with_options(
         Ok(_) => "done",
     };
     db.finish_question(outcome)?;
-    if let Some(folder) = destination.filter(|_| outcome == "done") {
-        let _ = db.remember_marked_line(folder.as_deref(), user_text);
+    crate::agent_spaces::learning::after_turn(cfg, &db, dot_id, thread_id, actor, user_text, outcome);
+    let shares_notes = db.agent.as_ref().is_none_or(|p| p.options.shared_memory);
+    if let Some(folder) = destination.filter(|_| outcome == "done" && shares_notes) {
+        let full = matches!(db.save_marked_line(folder.as_deref(), user_text), Ok(crate::memory::Marked::Full));
+        if let (true, Ok((msg, _))) = (full, &mut res) {
+            let notice = crate::db::MessageNotice::new("memory_full",
+                "This note was not saved. The location already holds 100 automatic notes. Delete or replace some in Settings, Memory.");
+            if db.open_conn().and_then(|c| db.add_notice(&c, msg.id, notice.clone())).is_ok() {
+                msg.notices.push(notice);
+            }
+        }
     }
     if let Ok((msg, _)) = &mut res {
         msg.turn_outcome = Some(outcome.into());
@@ -993,7 +1134,7 @@ pub fn run_turn_recorded_with_options(
     match &res {
         _ if stopped => rec.finish_stopped(),
         Ok((msg, _)) => rec.finish_done(&msg.model_used),
-        Err(e) => rec.finish_failed(db.failure_notice().unwrap_or(e)),
+        Err(e) => rec.finish_failed(db.failure_notice().as_deref().unwrap_or(e)),
     }
     res
 }
@@ -1244,6 +1385,8 @@ mod tests {
         assert_eq!(live_label(&s, t0 + 59_000), "Writing the answer");
         assert_eq!(live_label(&s, t0 + 61_000), "Waiting for gemini-4-neon · 1 min");
         assert_eq!(live_label(&s, t0 + 185_000), "Waiting for gemini-4-neon · 3 min");
+        let evs = replay(&[(0, "routing", "Answering with Demo model", Some("demo"))]);
+        assert_eq!(live_label(&derive_snapshot(&evs, true).unwrap(), 0), "Answering with Demo model");
         let evs = replay(&[(0, "tools", "Checking Slack via MCP…", None)]);
         let s = derive_snapshot(&evs, true).unwrap();
         assert_eq!(live_label(&s, parse_ms(&s.quiet_since).unwrap() + 120_000), "Checking Slack · 2 min");
@@ -1260,8 +1403,7 @@ mod tests {
     }
 
     fn temp_db() -> EvaDb {
-        let dir = std::env::temp_dir().join(format!("eva-activity-test-{}", uuid::Uuid::new_v4().simple()));
-        EvaDb::open(dir.join("eva.db")).unwrap()
+        EvaDb::for_test()
     }
 
     #[test]

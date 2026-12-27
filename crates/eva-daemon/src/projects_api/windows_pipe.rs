@@ -2,10 +2,12 @@
 //! A loopback HTTP request, including one through a tunnel, is never local proof.
 
 use super::{api_add_project, ProjectsState};
+use crate::caller::{Door, Peer};
 use axum::{body::Bytes, extract::State, http::HeaderMap};
 use eva_local::windows_projects::{pipe_name, read_frame, write_frame, LOCATOR, MAX_FRAME};
 use std::io::{self, Write};
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
@@ -15,6 +17,7 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_READ};
+use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
 
 fn bind(name: &str) -> io::Result<NamedPipeServer> {
     // Protected DACL with a single allow entry for the object's owner (OW).
@@ -52,7 +55,7 @@ pub(crate) fn enabled(cfg: &super::EvaConfig) -> bool {
     cfg.server.local_socket && cfg.server.cf_access_allowed_emails.is_empty()
 }
 
-pub(crate) fn start(state: ProjectsState) -> io::Result<tokio::task::JoinHandle<()>> {
+pub(crate) fn start(state: ProjectsState, door: Door) -> io::Result<tokio::task::JoinHandle<()>> {
     if !state.on_computer || !enabled(&state.cfg) {
         return Err(io::Error::other("Local project access is disabled"));
     }
@@ -73,7 +76,7 @@ pub(crate) fn start(state: ProjectsState) -> io::Result<tokio::task::JoinHandle<
         let _locator = locator;
         while pipe.connect().await.is_ok() {
             let _ =
-                tokio::time::timeout(Duration::from_secs(8), serve_one(&mut pipe, state.clone()))
+                tokio::time::timeout(Duration::from_secs(8), serve_one(&mut pipe, state.clone(), door.clone()))
                     .await;
             if pipe.disconnect().is_err() {
                 break;
@@ -82,8 +85,20 @@ pub(crate) fn start(state: ProjectsState) -> io::Result<tokio::task::JoinHandle<
     }))
 }
 
-async fn serve_one(pipe: &mut NamedPipeServer, state: ProjectsState) -> io::Result<()> {
+/// The program that opened the other end.
+fn at_the_other_end(pipe: &NamedPipeServer) -> Peer {
+    let mut pid = 0;
+    // SAFETY: the pipe is open during the call, and Windows writes one number.
+    let told = unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) };
+    Peer((told != 0 && pid != 0).then_some(pid))
+}
+
+async fn serve_one(pipe: &mut NamedPipeServer, state: ProjectsState, door: Door) -> io::Result<()> {
     let bytes = read_frame(pipe).await?;
+    if let Some(why) = door.refuses_on_pipe(at_the_other_end(pipe)).await {
+        let refused = serde_json::json!({ "error": why, "code": "started_by_an_agent" });
+        return answer(pipe, 403, refused.to_string().as_bytes()).await;
+    }
     // Local requests may only register an existing directory. Reuse the
     // project's normal path, conflict, sandbox and audit checks.
     let request: serde_json::Value = serde_json::from_slice(&bytes)?;
@@ -95,8 +110,12 @@ async fn serve_one(pipe: &mut NamedPipeServer, state: ProjectsState) -> io::Resu
     let reply = axum::body::to_bytes(response.into_body(), MAX_FRAME)
         .await
         .map_err(io::Error::other)?;
+    answer(pipe, status, &reply).await
+}
+
+async fn answer(pipe: &mut NamedPipeServer, status: u16, reply: &[u8]) -> io::Result<()> {
     pipe.write_u16(status).await?;
-    write_frame(pipe, &reply).await?;
+    write_frame(pipe, reply).await?;
     // DisconnectNamedPipe would discard unread response bytes.
     let _ = pipe.read_u8().await;
     Ok(())

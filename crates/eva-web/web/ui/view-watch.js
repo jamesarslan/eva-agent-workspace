@@ -9,7 +9,9 @@ import {
 } from "./api.js";
 import { createFactoryFloor, metrics, recordSamples, states, updateResources } from "./factory-floor.js";
 import { handoff, relayCard, rehearsal, preference, projectRows, readingText, workLines, advance, examples, exampleStages, inside, belongsToProject, projectForFactory, projectForSession, lastOmpUsage } from "./watch-sources.js";
+import { decisionList } from "./approval-session.js";
 import { prepareWorkLaunch } from "./view-work.js";
+import { renderMarkdown } from "./markdown.js";
 
 const btn = (text, click, cls = "") => el("button", {
   class: "btn sm " + cls, type: "button", text, on: { click },
@@ -39,7 +41,7 @@ function watchNavigation(current, params = {}) {
   for (const [view, label, href] of [
     ["sessions", "Sessions", sessions],
     ["automation", "Automation", workflowRoute],
-    ["example", current === "example" ? "Example replay" : current === "demo" ? "Workflow replay" : "Play example",
+    ["example", current === "example" ? "Example replay" : current === "demo" ? "Workflow replay" : "Example",
       workflowRoute + "&demo=1"],
   ]) {
     nav.append(el("a", { href, text: label, class: "wf-" + view,
@@ -638,7 +640,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
         stateFilter = filter.value = scope.value = "";
         explicit = false;
         paint();
-      }) : !demo ? link("Try demo", "#/watch-factory?demo=1") : null));
+      }) : !demo ? note("Start one with New task above.") : null));
     list.scrollTop = scroll;
     if (focus) Array.from(list.children).find(n => n.dataset.row === focus)?.focus({ preventScroll: true });
     if (demo) {
@@ -718,7 +720,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
       box("summary", box("head", box("byline", d.meta, d.links), d.heading),
         row.source === "Work" ? d.plan : d.stages,
         demo ? nullNode() : box("accounting", d.resources, d.usage)),
-      box("activity", d.earlier, d.activity, d.text, d.tools, d.feedback));
+      box("activity", d.earlier, d.activity, d.text, d.decisions ||= row.source === "Work" && decisionList(row.data.id), d.tools, d.feedback));
     const savedTime = row.data?.updated || row.data?.when || row.data?.date;
     const stage = row.source === "Saved" ? formatDateTime(savedTime) || "Saved" :
       row.source === "Work" ? states[row.state] : row.stage;
@@ -731,7 +733,9 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
   }
 
   function lineNode(item) {
-    return item.relay ? relayCard(item.relay) : box("line", el("b", { text: item.name }), el("span", { text: item.text }));
+    if (item.relay) return relayCard(item.relay);
+    const said = item.name === "Agent" ? el("div", { class: "md-body" }, renderMarkdown(item.text)) : el("span", { text: item.text });
+    return box("line", el("b", { text: item.name }), said);
   }
 
   function lines(d, items) {
@@ -859,7 +863,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
         d.meta.textContent = "Session changed";
         d.tools.replaceChildren();
         d.links.replaceChildren();
-        d.plan.hidden = d.earlier.hidden = d.activity.hidden = true;
+        d.plan.hidden = d.earlier.hidden = d.activity.hidden = d.decisions.hidden = true;
         clear(d.earlier.lastChild);
         d.usage.textContent = "";
         clear(d.text);
@@ -951,6 +955,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
             if (events.length > 300) events.splice(0, 60);
           }
           if (ev.kind === "todo_update") todo(ev.payload?.items);
+          if (ev.kind === "status") d.decisions?.heard(ev.payload?.state);
           if (["session_status", "approval_request", "question"].includes(ev.kind)) {
             if (ev.kind !== "session_status" || ev.payload?.status !== s.status) {
               d.draft = draftOf(d);
@@ -971,7 +976,7 @@ function mountWatchView(host, params, { onTerminal, embedded = false }) {
         d.showMap?.remove();
         d.tools.replaceChildren();
         d.meta.textContent = "Stream unavailable";
-        d.plan.hidden = d.earlier.hidden = d.activity.hidden = true;
+        d.plan.hidden = d.earlier.hidden = d.activity.hidden = d.decisions.hidden = true;
         clear(d.earlier.lastChild);
         clear(d.text);
         return;

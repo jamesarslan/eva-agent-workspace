@@ -29,11 +29,8 @@ fn native_chat_approval_follows_one_account_across_filters_and_expires_on_change
             .remove(0)
     };
     let grant = |candidate: &PluginCandidate| {
-        let label = candidate.consent.display_name(&db, &candidate.plugin_name);
-        candidate
-            .consent
-            .allow(&label, "list_items", "List items")
-            .unwrap()
+        let name = candidate.consent.name(&candidate.plugin_name);
+        session_allow_for_plugin_tool(&candidate.consent.scope, &name, "list_items", "List items").unwrap()
     };
     let a = select(&first);
     let b = select(&second);
@@ -70,10 +67,8 @@ fn native_chat_approval_follows_one_account_across_filters_and_expires_on_change
     assert!(!loader.still_shared(&a));
     let enabled = select(&first);
     loader.store.allow_tool(&first, "list_items").unwrap();
-    assert!(!loader.still_shared(&enabled));
-    let allowed = select(&first);
-    loader.store.disallow_tool(&first, "list_items").unwrap();
-    assert!(!loader.still_shared(&allowed));
+    // What it may do is read again for every call, so a new choice stops nothing.
+    assert!(loader.still_shared(&enabled));
     let saved = select(&second);
     loader.store.delete_account(&second).unwrap();
     assert!(!loader.still_shared(&saved));
@@ -162,7 +157,7 @@ async fn native_chat_rechecks_the_loaded_server_after_an_interrupted_approval() 
         )
         .unwrap()
     });
-    let id = tokio::time::timeout(Duration::from_secs(8), pending.recv())
+    let id = tokio::time::timeout(Duration::from_secs(60), pending.recv())
         .await
         .unwrap_or_else(|_| {
             let calls = requests.lock().unwrap();

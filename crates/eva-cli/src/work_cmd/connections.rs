@@ -81,7 +81,8 @@ pub(super) fn read(api: &dyn WorkApi) -> Result<Report, &'static str> {
     for account in &mut report.model_connections {
         let valid_route = if account.id.starts_with("shared:") {
             matches!(account.provider.as_str(), "OpenRouter" | "OpenAI-compatible" | "Eva local"
-                | "DeepSeek" | "xAI" | "OpenAI" | "Groq" | "Mistral" | "Together")
+                | "DeepSeek" | "xAI" | "OpenAI" | "Anthropic" | "Google Gemini"
+                | "Groq" | "Mistral" | "Together")
                 && (1..=192).contains(&account.model.len())
                 && account.model.as_bytes()[0].is_ascii_alphanumeric()
                 && !account.model.to_ascii_lowercase().starts_with("sk-")
@@ -161,6 +162,21 @@ pub(super) fn requested(args: &WorkStartArgs) -> Option<&str> {
     args.connection
         .as_deref()
         .map(|id| if id == "default" { "" } else { id })
+}
+
+/// For Eva Native a ChatGPT sign-in is one more model lane, `lane:<sign-in>[/<model>]`.
+pub(super) fn use_sign_in(args: &mut WorkStartArgs) {
+    let id = match args.connection.as_deref().map(str::trim) {
+        Some("chatgpt" | "codex") => "codex",
+        Some(id) if eva_plugins::profiles::valid_id(id) || eva_turns::plan::id(id).is_some() => id,
+        _ => return,
+    };
+    if args.harness.map(HarnessArg::as_str) != Some("eva") || args.preset.is_some() {
+        return;
+    }
+    let model = args.model.take().map(|model| format!("/{}", model.trim())).unwrap_or_default();
+    args.preset = Some(format!("lane:{id}{model}"));
+    args.connection = None;
 }
 
 pub(super) fn check_start(api: &dyn WorkApi, args: &WorkStartArgs) -> Result<(), &'static str> {

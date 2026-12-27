@@ -1,150 +1,322 @@
-// A screen is an agent-owned browser or virtual X11 display. Images travel
+// A screen is an agent-owned browser or virtual X11 display. Pictures travel
 // directly from the authenticated helper to this view, never via chat history.
 import { el } from "./dom.js";
+import { decideApproval, streamLines } from "./api.js";
+import { ALLOW_KIND, ALLOW_ONCE, allowAllButton } from "./approval-session.js";
+import { browserButton } from "./browser-needed.js";
 import { beforeScreen, deviceChecks } from "./device-checks.js";
 import { screenSetup } from "./screen-setup.js";
-import { action, chip, failure, link, loading, note, row, send, stack, sub } from "./studio.js";
+import { siteSignIns } from "./site-signin.js";
+import { action, chip, failure, link, loading, note, row, send, stack, sub, svgNode } from "./studio.js";
+import { shownComputer } from "./visit.js";
 
-export function screenPane({ agent, settings, chat, ensureThread, onState }) {
+// Every agent screen has this size. Clicks are sent in these points, however
+// sharp the picture is.
+const WIDTH = 1440, HEIGHT = 900;
+// Control ends when nobody has looked for about half a minute.
+const CHECK_IN = 10000;
+
+// Only a page on the computer that runs Eva may show a screen.
+export const screensHere = ["127.0.0.1", "localhost", "[::1]"].includes(globalThis.location?.hostname) &&
+  !globalThis.navigator?.userAgentData?.mobile &&
+  !/android|iphone|ipad|ipod|mobile/i.test(globalThis.navigator?.userAgent || "");
+
+// What a person types in the address bar, as a full address or null.
+export function webAddress(text) {
+  const typed = text.trim();
+  if (!typed || /\s/.test(typed) || /^\d+([:/]|$)/.test(typed)) return null;
+  const bare = !/^[a-z][\w+.-]*:\/\//i.test(typed);
+  const read = scheme => new URL(bare ? scheme + "://" + typed : typed);
+  try {
+    const target = read("https"), host = target.hostname;
+    const local = /^(localhost|.+\.localhost|\[.*\]|[\d.]+)$/i.test(host);
+    if (!/^https?:$/.test(target.protocol) || target.username || target.password || !local && !host.includes(".")) return null;
+    // Sites on this computer and at a bare number rarely have a certificate.
+    return bare && local ? read("http").href : target.href;
+  } catch { return null; }
+}
+
+// `chat()` is the open chat with what the agent may do in it, and `goOn` when its last answer waits
+// for the screen. `open` gives that chat control, as the button under the answer does.
+export function screenPane({ agent, settings, chat, open, onState, large }) {
   const box = el("section", { class:"studio screen-pane", attrs: { "aria-label":agent.name + " screen" } });
   const url = "/api/agents/" + encodeURIComponent(agent.id) + "/screen";
   const options = settings?.options || {};
   const request = (op, args = {}) => send(url,{ op, ...args });
   const desktop = options.screen === "desktop";
-  const device = options.machine || "This computer";
+  const device = options.machine || shownComputer;
   const title = desktop ? "Linux desktop" : "Private browser";
-  let state = null, disposed = false, drawing = false, pending = false;
-  let timer, last = 0, lastTabs = "", lastAction = 0, queue = [], active, canvas;
-  let sequence = 0;
-  let frameId="";
-  let requestControl = null;
-  const info = el("div", { class:"screen-event",role:"status" });
-  const tabs = el("div", { class:"screen-tabs" });
-  const address = el("input", { type:"url", class:"studio-input", placeholder:"Enter a web address", autocomplete:"off", spellcheck:false, attrs:{"aria-label":"Web address"} });
-  const picture = el("img", { class:"screen-frame", alt:"Screen of " + agent.name, draggable:false, tabIndex:0, attrs:{role:"application","aria-label": "Agent screen. Click inside to type. Press Shift and Escape to leave the screen."} });
-  const tools = el("div",{class:"screen-tools"});
-  const controls = row();
+  let state = null, disposed = false, pending = false;
+  let queue = [], page = {}, asking = null, deciding = false, answered = "";
+  let sequence = 0, offered = false;
+
   const mode = el("header",{class:"screen-status"});
+  const controls = row(), means = el("div", { class:"screen-event" });
+  const ask = el("div",{class:"screen-ask",role:"status",hidden:true});
+  const info = el("div",{class:"screen-event",role:"status"});
+  const trouble = el("div",{class:"screen-event",role:"status"});
+  const where = el("div",{class:"screen-where"});
+  const tabs = el("div",{class:"screen-tabs"});
+  const address = el("input", { type:"text", class:"studio-input", placeholder:"Enter a web address", autocomplete:"off", spellcheck:false,
+    attrs:{"aria-label":"Web address",inputmode:"url",autocapitalize:"none",enterkeyhint:"go"} });
+  const picture = el("img", { class:"screen-frame", alt:"Screen of " + agent.name, draggable:false, tabIndex:0, attrs:{role:"application","aria-label": "Agent screen. Click inside to type. Press Shift and Escape to leave the screen."} });
+  picture.width=WIDTH; picture.height=HEIGHT;
+  const mark = svgNode("svg",{class:"screen-mark",viewBox:"0 0 "+WIDTH+" "+HEIGHT,"aria-hidden":"true"},svgNode("rect",{rx:7}));
+  const busy = el("div",{class:"screen-loading",hidden:true,attrs:{role:"progressbar","aria-label":"The page is loading"}});
+  // Chrome draws nothing for an empty tab, and nothing looks like a broken screen.
+  const blank = el("div",{class:"screen-blank",hidden:true,text:"New tab"});
+  const canvas = el("div",{class:"screen-display"},el("div",{class:"screen-view"},picture,blank,mark,busy));
+  const foot = stack();
+
   const button = (text, fn, className = "") => {
     const target = action(text,fn,className);
     target.disabled = pending;
     return target;
   };
+  const giveControl = now => browserButton({ name:agent.name, now, open, goOn:chat()?.goOn, cls:"studio-action primary" });
+  // An answer waits for the screen, so the panel has the button that lets it go on.
+  const waits = () => Boolean(chat()?.canGrant && chat().goOn && !state?.signing_in);
   const failed = error => info.replaceChildren(note(failure(error),"error"));
-  const mine = () => !disposed && state?.ready && !state.thread && !pending;
-  const later = delay => {
-    clearTimeout(timer);
-    if (!disposed && !document.hidden && state?.active) timer=setTimeout(()=>state.ready?frame():sync(),delay);
+  // The person has the screen, or answers a check on it while the agent waits.
+  const byHand = () => !state?.thread || Boolean(state.helping);
+  const mine = () => !disposed && state?.ready && byHand() && !pending;
+  const signins = !desktop && !options.machine && siteSignIns({ agent, onChange:({ open }) => {
+    if (state?.active) return;
+    state = { active:false, signing_in:open };
+    render();
+  } });
+
+  // ---- The address bar and the tabs, built once so typing is never lost ----
+  const navButton=(glyph,op,label)=>{
+    const b=action(glyph,()=>input({op}),"square quiet");b.setAttribute("aria-label",label);b.title=label;return b;
   };
-  const refresh = () => {
-    if (!disposed && !document.hidden && state?.active) later(0);
+  const bar=el("form",{class:"screen-url"},navButton("←","back","Back"),navButton("→","forward","Forward"),
+    navButton("↻","reload","Reload"),address,el("button",{class:"studio-action",type:"submit",text:"Go"}));
+  bar.noValidate=true;
+  bar.onsubmit=event=>{
+    event.preventDefault();
+    if(!mine()||!address.value.trim())return;
+    const target=webAddress(address.value);
+    if(!target){info.replaceChildren(note("Enter a web address, for example example.com."));return;}
+    input({op:"open",url:target});
+    picture.focus({preventScroll:true});
   };
+  address.addEventListener("focus",()=>address.select());
+  address.addEventListener("keydown",event=>{
+    if(event.key!=="Escape")return;
+    event.preventDefault();event.stopPropagation();
+    address.value=page.url||"";picture.focus({preventScroll:true});
+  });
+  const tools=el("div",{class:"screen-tools"},tabs,bar,
+    desktop&&row(action("Files",()=>input({op:"files"})),action("Terminal",()=>input({op:"terminal"}))));
+
+  // ---- Live pictures ----
+  let stream=null, checkIn=0, retry=0, sharp=false;
+  let waiting="", painting=0;
+  function unwatch(){
+    stream?.abort();stream=null;
+    clearInterval(checkIn);clearTimeout(retry);
+  }
+  function watch(){
+    unwatch();
+    if(disposed||document.hidden||!state?.ready)return;
+    const own=stream=new AbortController(), session=state.session;
+    let ended=false, said=null;
+    sharp=wantsSharp();
+    const done=error=>{
+      if(stream!==own||disposed)return;
+      unwatch();
+      if(ended||error?.status===409)void sync();
+      else retry=setTimeout(sync,1500);
+    };
+    streamLines(url,{op:"watch",session,sharp},{signal:own.signal,headers:{"X-Eva-Agent":"active"},onLine:line=>{
+      if(stream!==own)return;
+      if(line.restarted||line.why)info.replaceChildren(said=note(line.restarted||line.why));
+      else if(line.url)said?.remove(); // Pages are open again.
+      if(line.ended)ended=true;else show(line);
+    }}).then(()=>done(),done);
+    checkIn=setInterval(()=>void request("look",{session}).catch(e=>{
+      if(stream===own&&e.code==="closed")void sync();
+    }),CHECK_IN);
+  }
+  function show(line){
+    if("asking" in line)askFor(line.asking);
+    if(line.tabs){page=line;showPage();}
+    if(!line.image)return;
+    waiting="data:image/"+(line.format==="png"?"png":"jpeg")+";base64,"+line.image;
+    // A slow page shows only the newest picture.
+    painting||=requestAnimationFrame(()=>{painting=0;if(!disposed&&waiting)picture.src=waiting;waiting="";});
+  }
+  // Twice the pixels only where the view is large enough to show them.
+  const wantsSharp=()=>picture.clientWidth*(globalThis.devicePixelRatio||1)>WIDTH*1.15;
+  let sizing=0;
+  const sizes=new ResizeObserver(()=>{
+    clearTimeout(sizing);
+    sizing=setTimeout(()=>{if(stream&&wantsSharp()!==sharp)watch();},500);
+  });
+  sizes.observe(canvas);
+
+  // ---- What surrounds the picture ----
+  function showPage(){
+    const theirs=!byHand(), tab=page.tabs?.find(t=>t.active);
+    if(document.activeElement!==address)address.value=page.url||"";
+    busy.hidden=!page.loading;
+    blank.hidden=desktop||!tab||Boolean(tab.site||page.problem);
+    where.replaceChildren(...(theirs&&!desktop?[el("strong",{text:siteName(tab?.site)}),sub(tab?.site?tab.title:"")]:[]));
+    const key=JSON.stringify([page.tabs,pending]);
+    if(tabs.dataset.key!==key){
+      tabs.dataset.key=key;
+      const add=button("+",()=>input({op:"new"}),"quiet square");
+      add.setAttribute("aria-label","New browser tab");
+      tabs.replaceChildren(...(page.tabs||[]).map(tab=>{
+        const pick=button(tabName(tab),()=>input({op:"tab",tab:tab.id}),"quiet");
+        pick.setAttribute("aria-pressed",String(tab.active));pick.title=tab.site||"Blank tab";
+        const close=button("×",()=>input({op:"close",tab:tab.id}),"quiet");
+        close.setAttribute("aria-label","Close "+tabName(tab));
+        return row(pick,close);
+      }),add);
+    }
+    showTrouble(theirs);
+  }
+  const tabName=tab=>tab.title==="about:blank"?"New tab":tab.title||tab.site||"New tab";
+  const siteName=site=>site?site.replace(/^https?:\/\//,""):"New tab";
+  // An error stays until the next address. A question stays until its answer.
+  function showTrouble(theirs){
+    const {problem,dialog,said}=page;
+    const key=JSON.stringify([problem,dialog,said,theirs,pending]);
+    if(trouble.dataset.key===key)return;
+    trouble.dataset.key=key;
+    trouble.replaceChildren();
+    if(problem)trouble.append(note(problem,"error"));
+    if(said)trouble.append(note("The page says: "+said));
+    if(!dialog)return;
+    trouble.append(note((dialog.kind==="prompt"?"The page wants an answer: ":"The page asks: ")+dialog.text));
+    if(theirs)return;
+    const text=dialog.kind==="prompt"&&el("input",{type:"text",class:"studio-input",value:dialog.value||"",attrs:{"aria-label":"Your answer to the page"}});
+    if(dialog.cut)trouble.append(note("This is only the beginning of it, so you can only cancel."));
+    trouble.append(row(...dialog.cut?[]:[text,button("OK",()=>input({op:"accept",text:text?text.value:""}),"primary")],button("Cancel",()=>input({op:"dismiss"}))));
+  }
+
+  // ---- The step that waits for approval ----
+  function askFor(card){
+    asking=card?.id&&card.id!==answered?card:null;
+    deciding=false;
+    drawAsk();
+    if(!card&&state?.helping)void sync();
+  }
+  function drawAsk(){
+    const spot=asking?.box;
+    mark.toggleAttribute("hidden",!spot);
+    if(spot)for(const [name,value] of [["x",spot.x-5],["y",spot.y-5],["width",spot.w+10],["height",spot.h+10]])mark.firstChild.setAttribute(name,value);
+    ask.hidden=!asking;
+    ask.replaceChildren();
+    if(!asking)return;
+    const pick=(text,decision,forChat,kind,covers)=>{
+      const b=action(text,()=>decide(decision,forChat),kind);b.disabled=deciding;if(covers)b.title="Covers "+covers+" in this chat";return b;
+    };
+    const here=state.thread===chat()?.thread, watch=here&&chat()?.asking;
+    ask.append(sub("Waiting for your decision"),el("strong",{text:asking.title}));
+    if(asking.detail)ask.append(sub(asking.detail));
+    if(asking.robot){
+      const help=button("Take over",()=>operation("help"),"primary");
+      ask.append(row(!state?.helping&&help,pick("Continue","approve",false,state?.helping?"primary":""),pick("Skip this page","decline",false,"")));
+      return;
+    }
+    if(asking.why)ask.append(sub(asking.why));
+    ask.append(row(pick(ALLOW_ONCE,"approve",false,"primary"),
+      asking.allow&&here&&pick(ALLOW_KIND,"approve",true,"",asking.kind),
+      asking.covered&&watch&&allowAllButton(watch,{disabled:deciding,cls:"btn sm studio-action"}),pick("Deny","decline",false,"")));
+  }
+  async function decide(decision,forChat){
+    if(!asking||deciding)return;
+    const {id}=asking;
+    deciding=true;drawAsk();
+    try{
+      const context=chat();
+      const saved=context?.decide ? await context.decide(id,decision,forChat) :
+        await decideApproval(id,decision,"",null,forChat?{allowSession:true}:null);
+      if(saved===false)throw new Error("Could not save your decision. Try again.");
+      answered=id;
+    }catch(e){if(!disposed)failed(e);}
+    if(disposed||asking?.id!==id)return;
+    askFor(asking);
+  }
+
+  // ---- The pane ----
   const changed = (next) => {
-    sequence++; queue=[]; lastTabs=""; lastAction=performance.now();
+    sequence++; queue=[];
+    const other=next?.session!==state?.session;
     state=next;
-    info.replaceChildren();
+    if(other){asking=null;drawAsk();}
     onState?.(state);
-    render(); later(next?.ready?0:600);
+    render();
+    if(!state?.active)unwatch();
+    else if(!state.ready){unwatch();retry=setTimeout(sync,600);}
+    else if(other||!stream)watch();
   };
 
   function render() {
     if (disposed) return;
     if (!state?.active) {
-      frameId=""; active=null; picture.removeAttribute("src"); address.value=""; tabs.replaceChildren();
+      picture.removeAttribute("src"); waiting=""; page={}; showPage();
+      if (signins && state) signins.known(state);
+      offered=waits();
+      const give=offered && giveControl("closed");
       box.replaceChildren(el("div",{class:"screen-off"},
-        el("span",{class:"screen-device",attrs:{"aria-hidden":true}}),el("strong",{text:title}),sub(device),
-        pending ? loading("Checking and starting screen…") : button("Start screen",()=>operation("start",{revision:settings.revision}),"primary"),
+        el("span",{class:"screen-device",attrs:{"aria-hidden":true}}),
+        el("strong",{text:state?.signing_in ? "Sign-in window open" : title}),
+        sub(state?.signing_in ? "Starting the screen closes it." : device),
+        ...pending ? [loading("Checking and starting screen…")] : give ? [give.button,give.trouble] :
+          [button("Start screen",()=>operation("start",{revision:settings.revision}),"primary")],
         !pending && button(options.machine ? "Check remote setup" : "Check permissions",
           ()=>options.machine ? screenSetup({target:options.machine}) : deviceChecks({section:"screen"}), "quiet")),
+        signins && el("strong",{text:"Sign in to sites"}), signins && signins.box,
         sub(desktop ? "A separate Linux display under the same OS account. Apps can access that account’s files." :
-          "Separate from your personal tabs. Windows and Linux keep this agent’s site data. Mac browsers clear it when closed."),
+          options.keep_signins ? "Separate from your personal tabs. It stays signed in to the sites you choose." :
+          "Separate from your personal tabs. Windows and Linux keep this agent’s site data. On a Mac, turn on Keep sign-ins in the agent’s settings to stay signed in."),
         info);
       return;
     }
     if (!state.ready) { box.replaceChildren(loading("Waiting for the screen…"),info);return; }
-    const theirs=Boolean(state.thread);
-    const here=theirs && state.thread===chat()?.thread;
-    const label=theirs ? (here ? agent.name+" is in control" : "Another chat is in control") : "You’re in control";
-    const take=button("Take over",()=>operation("take"),"primary");
-    mode.replaceChildren(chip(label,theirs?"ok":""),sub(device));
-    controls.replaceChildren();
+    const theirs=!byHand(), helping=Boolean(state.helping);
     const context=chat();
-    if (theirs) controls.append(take);
-    else if (context?.canGrant) {
-      controls.append(button("Give control",reviewGrant,"primary"));
+    const here=theirs && state.thread===context?.thread;
+    if(asking)drawAsk();
+    const label=helping ? "You answer the check, "+agent.name+" waits" : theirs ? (state.routine ? "A routine is reading" : here ? agent.name+" is in control" : "Another chat is in control") : "You’re in control";
+    mode.replaceChildren(chip(label,theirs?"ok":""),sub(device));
+    controls.replaceChildren();means.replaceChildren();
+    if (theirs) controls.append(button("Take over",()=>operation(asking?.robot?"help":"take"),"primary"));
+    else if (context?.canGrant && !helping) {
+      const give=giveControl("open");
+      controls.append(give.button);
+      means.replaceChildren(sub(context.means),give.trouble);
     }
-    const expand=button(document.fullscreenElement===box?"Exit full screen":"Full screen",async()=>{
+    const full=document.fullscreenElement===box;
+    if (large && !full) controls.append(button(large.on()?"Smaller view":"Large view",()=>{large.set(!large.on());render();}));
+    controls.append(button(full?"Exit full screen":"Full screen",async()=>{
       try { if(document.fullscreenElement===box)await document.exitFullscreen();else await box.requestFullscreen(); }
-      catch {info.replaceChildren(note("Full screen is unavailable here. Drag the divider to widen the panel."));}
-    });
-    controls.append(expand,button("Stop screen",()=>operation("stop"),"danger"));
-    const bar=el("form",{class:"screen-url"});
-    const submit=()=>{
-      if(!mine())return;
-      const s=address.value.trim(); if(!s)return;
-      try {
-        const bare = !/^[a-z][\w+.-]*:\/\//i.test(s);
-        const target = bare ? new URL("//" + s, location.href) : new URL(s);
-        if (bare) target.protocol = "https:";
-        if (!target.hostname || !["http:", "https:"].includes(target.protocol) ||
-            target.username || target.password) throw new Error();
-        input({ op:"open", url:target.href });
-      } catch {
-        info.replaceChildren(note("Enter a website address without a password."));
-        return;
-      }
-      picture.focus({preventScroll:true});
-    };
-    bar.onsubmit=event=>{event.preventDefault();submit();};
-    const navButton=(glyph,op,label)=>{
-      const b=button(glyph,()=>input({op}),"square quiet");b.setAttribute("aria-label",label);b.title=label;return b;
-    };
-    bar.append(navButton("←","back","Back"),navButton("→","forward","Forward"),navButton("↻","reload","Reload"),
-      address,button("Go",submit));
-    tools.replaceChildren(tabs,bar);
-    if(desktop)tools.append(row(button("Files",()=>input({op:"files"})),button("Terminal",()=>input({op:"terminal"}))));
+      catch {info.replaceChildren(note("Full screen is unavailable here. Use the large view or drag the divider."));}
+    }),button("Stop screen",()=>operation("stop"),"danger"));
     tools.hidden=theirs;
+    for(const b of bar.querySelectorAll("button"))b.disabled=pending;
     picture.tabIndex=theirs?-1:0;
     picture.classList.toggle("watching",theirs);
-    if (!canvas) canvas=el("div",{class:"screen-display"},picture);
-    box.replaceChildren(mode,controls,info,tools,canvas);
-    if (!theirs && context && !context.canGrant) box.append(sub(context.reason || "Choose Eva Native to give this chat control."));
-    else if (!context) box.append(link("Open the agent in Chat","#/agents?id="+encodeURIComponent(agent.id),"quiet"));
-    box.append(sub((active?.temporary?"Temporary Mac browser. ":"")+(theirs?"When you take over, queued agent actions expire.":"Click the screen to type. Shift + Esc returns to Eva.")));
-    if (active) updateTabs(active);
-  }
-
-  function reviewGrant(){
-    if(!mine())return;
-    const context=chat();
-    if(!context?.canGrant)return;
-    const capability=context.readOnly ? "This agent can read the open page." :
-      context.full ? "Full access is enabled. The agent can use the screen without asking." :
-      "Smart asks before actions such as clicking, typing or navigating.";
-    const description=desktop ? "This includes the virtual desktop and its terminal, running under your Linux account." :
-      "The agent can read page text and use this profile’s signed-in sites.";
-    const no=button("Cancel",()=>{requestControl=null;info.replaceChildren();});
-    const yes=button("Allow this chat",async()=>{
-      const dest=chat();
-      if(!mine()||!dest?.canGrant||requestControl!==yes)return;
-      yes.disabled=true;
-      const key=state.session;
-      try{
-        const thread=dest.thread || await ensureThread();
-        if (!thread||!mine()||state.session!==key||!chat()?.canGrant||chat().thread!==thread||requestControl!==yes) throw new Error("Chat changed. Check the active chat before sharing.");
-        requestControl=null;
-        await operation("grant",{thread});
-      }catch(e){if(!disposed)failed(e);}
-    },"primary");
-    requestControl=yes;
-    info.replaceChildren(note(capability+" "+description+" Take over before entering passwords.","warn"),row(no,yes));
+    foot.replaceChildren();
+    if (helping) foot.append(sub("Press Continue above the picture when the check is gone."));
+    else if (!theirs && context && !context.canGrant) foot.append(sub(context.reason || "Choose Eva Native to give this chat control."));
+    else if (!context) foot.append(link("Open the agent in Chat","#/agents?id="+encodeURIComponent(agent.id),"quiet"));
+    foot.append(sub(theirs?"When you take over, queued agent actions expire.":"Click the screen to type. Shift + Esc returns to Eva."));
+    showPage();
+    if (asking?.robot) drawAsk();
+    // The picture keeps its place, and with it the keyboard, while the rest changes.
+    if (canvas.parentNode!==box) box.replaceChildren(mode,controls,means,ask,trouble,info,where,tools,canvas,foot);
   }
 
   async function operation(op,args={}){
     if(pending||disposed)return;
     const key=state?.session;
     sequence++;queue=[];pending=true;
-    clearTimeout(timer);requestControl=null;render();
+    info.replaceChildren();render();
     try{
       if (op === "start") {
         await beforeScreen(options.machine, desktop);
@@ -152,11 +324,8 @@ export function screenPane({ agent, settings, chat, ensureThread, onState }) {
       }
       const data=await request(op,key?{session:key,...args}:args);
       pending=false;
-      if(disposed){
-        if(op==="grant"&&data.thread)void request("take",{session:data.session}).catch(()=>{});
-        return;
-      }
-      active=null;changed(data);
+      if(disposed)return;
+      changed(data);
     }catch(e){
       pending=false;
       if(disposed)return;
@@ -172,63 +341,13 @@ export function screenPane({ agent, settings, chat, ensureThread, onState }) {
       if(!disposed&&ticket===sequence)changed(data);
     }catch(e){
       if(disposed||ticket!==sequence)return;
+      unwatch();
       state=null; picture.removeAttribute("src");
       box.replaceChildren(note(failure(e),"error"),button("Reconnect",sync));
     }
   }
-  function updateTabs(next){
-    const list=next.tabs||[];
-    const key=JSON.stringify(list);
-    if(lastTabs===key)return;
-    lastTabs=key;
-    const focused=list.find(tab=>tab.active);
-    if(document.activeElement!==address)address.value=focused?.site||"";
-    tabs.replaceChildren(...list.map(tab=>{
-      const pick=button(tab.title||tab.site||"New tab",()=>input({op:"tab",tab:tab.id}),"quiet");
-      pick.setAttribute("aria-pressed",String(tab.active));pick.title=tab.site||"Blank tab";
-      const close=button("×",()=>input({op:"close",tab:tab.id}),"quiet");
-      close.setAttribute("aria-label","Close "+(tab.title||"tab"));
-      return row(pick,close);
-    }),button("+",()=>input({op:"new"}),"quiet square"));
-    tabs.lastChild.setAttribute("aria-label","New browser tab");
-  }
 
-  async function frame(){
-    if(drawing||pending||disposed||!state?.ready||document.hidden||!box.isConnected)return;
-    const generation=sequence;
-    const now=performance.now();
-    drawing=true;
-    try{
-      const data=await request("frame",{session:state.session,frame_id:frameId});
-      if(disposed||generation!==sequence)return;
-      if(data.thread!==state.thread){frameId="";await sync();return;}
-      const unchanged=data.unchanged===true && frameId && frameId===data.frame_id && picture.hasAttribute("src");
-      if(!unchanged&&!data.image){frameId="";await sync();return;}
-      if(!active) {
-        active=data;
-        if(active.temporary)render();
-      }
-      active=data; updateTabs(data);
-      if(!unchanged){
-        frameId=data.frame_id||"";
-        picture.onerror=()=>{frameId="";};
-        const format=data.format==="png" ? "png" : "jpeg";
-        picture.src="data:image/"+format+";base64,"+data.image;
-      }
-      picture.width=data.width;picture.height=data.height;
-      last=performance.now();
-    }catch(e){
-      if(disposed||generation!==sequence)return;
-      if(e.status===409)await sync();
-      else failed(e);
-    }finally{
-      drawing=false;
-      const recent=performance.now()-lastAction<3500;
-      const interval=state?.thread?320:recent?125:1350;
-      later(Math.max(24,interval-Math.max(0,last-now)));
-    }
-  }
-
+  // ---- The person's own steps ----
   let processing=false;
   async function flush(){
     if(processing)return;
@@ -241,18 +360,19 @@ export function screenPane({ agent, settings, chat, ensureThread, onState }) {
         catch(e){
           if(!disposed&&key===state?.session){
             queue=[];
-            if(e.status===409)await sync();
-            failed(e);
+            if(["changed","closed"].includes(e.code))await sync();
+            // The question is already shown above the picture.
+            if(e.code!=="dialog"||!page.dialog)failed(e);
           }
           break;
         }
       }
-    }finally{processing=false;refresh();}
+    }finally{processing=false;}
   }
   function input(payload){
     if(!mine())return;
-    if(requestControl){requestControl=null;info.replaceChildren();}
-    lastAction=performance.now();
+    // A message stays until the next step. Moving the pointer is not one.
+    if(payload.op!=="move")info.replaceChildren();
     const prev=queue.at(-1)?.payload;
     if(prev?.op==="move"&&payload.op==="move")Object.assign(prev,payload);
     else if(prev?.op==="type"&&payload.op==="type"&&(prev.text.length+payload.text.length)<800)prev.text+=payload.text;
@@ -262,11 +382,11 @@ export function screenPane({ agent, settings, chat, ensureThread, onState }) {
     void flush();
   }
   function point(ev){
-    if(!active)return null;
+    if(!picture.hasAttribute("src"))return null;
     const rect=picture.getBoundingClientRect();
-    const x=Math.floor((ev.clientX-rect.left)*active.width/rect.width);
-    const y=Math.floor((ev.clientY-rect.top)*active.height/rect.height);
-    return x>=0&&y>=0&&x<active.width&&y<active.height ? {x,y}:null;
+    const x=Math.floor((ev.clientX-rect.left)*WIDTH/rect.width);
+    const y=Math.floor((ev.clientY-rect.top)*HEIGHT/rect.height);
+    return x>=0&&y>=0&&x<WIDTH&&y<HEIGHT ? {x,y}:null;
   }
   let drag, priorClick, hover=0;
   picture.addEventListener("pointerdown",e=>{
@@ -326,22 +446,35 @@ export function screenPane({ agent, settings, chat, ensureThread, onState }) {
     }
     input({op:"type",text});
   });
-  const visibility=()=>{if(document.hidden)clearTimeout(timer);else refresh();};
-  const fullscreen=()=>render();
-  const dispose=()=>{
+  // The card in the chat has the same button.
+  const helped=event=>{
+    if(!asking?.robot||asking.id!==event.detail||state?.helping)return;
+    event.preventDefault();
+    void operation("help");
+    box.scrollIntoView({block:"nearest"});
+  };
+  const visibility=()=>{if(document.hidden)unwatch();else if(state?.active)void sync();};
+  const fullscreen=()=>{if(state?.ready)render();};
+  // Nobody sees the screen from here on, so the agent waits. That takes nothing over. `back` says
+  // that the page may return, as after a reload. Only the button Take over ends the control.
+  const leave=(session,back)=>void send(url,{op:"leave",session,back},undefined,true).catch(()=>{});
+  const dispose=event=>{
     if(disposed)return;
-    disposed=true;sequence++;queue=[];clearTimeout(timer);
+    disposed=true;sequence++;queue=[];
+    unwatch();sizes.disconnect();clearTimeout(sizing);
     document.removeEventListener("visibilitychange",visibility);
     document.removeEventListener("fullscreenchange",fullscreen);
     window.removeEventListener("pagehide",dispose);
-    if(state?.thread && state.thread===chat()?.thread)void request("take",{session:state.session}).catch(()=>{});
+    window.removeEventListener("eva:help",helped);
+    if(state?.thread && state.thread===chat()?.thread)leave(state.session,event?.type==="pagehide");
     picture.removeAttribute("src");
-    active=null;
+    page={};
   };
   box.append(loading("Connecting to screen…"));
   document.addEventListener("visibilitychange",visibility);
   document.addEventListener("fullscreenchange",fullscreen);
   window.addEventListener("pagehide",dispose);
+  window.addEventListener("eva:help",helped);
   void sync();
-  return {box,dispose,refresh,update:()=>{if(state?.active)render();refresh();}};
+  return {box,dispose,sync,update:()=>{if(state?.ready||state&&!state.active&&waits()!==offered)render();}};
 }

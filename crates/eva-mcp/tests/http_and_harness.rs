@@ -11,7 +11,7 @@ use std::time::Duration;
 use eva_harness::{
     ApprovalDecision, ApprovalGate, ApprovalPolicy, FinishReason, Harness, HarnessConfig,
     HarnessError, Message, Model, ModelReply, Session, Tool, ToolCall, ToolContext, ToolKind,
-    ToolSpec, Workspace,
+    ToolSecretHook, ToolSpec, Workspace,
 };
 use eva_mcp::{
     catalogue_line, load_plugin, Limits, McpClient, McpError, McpRegistry, McpTool, PluginConfig,
@@ -19,6 +19,19 @@ use eva_mcp::{
     PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
+
+const DEMO_TOKEN: &str = "demo-token-0123456789abcdef";
+
+struct HidesDemoToken;
+
+impl ToolSecretHook for HidesDemoToken {
+    fn restore_args(&self, _tool: &str, args: Value) -> Value {
+        args
+    }
+    fn scrub_output(&self, text: &str) -> String {
+        text.replace(DEMO_TOKEN, "[hidden]")
+    }
+}
 
 #[derive(Default)]
 struct ServerState {
@@ -421,7 +434,6 @@ fn make_http_config(url: String, secret: &str) -> PluginConfig {
             headers: BTreeMap::new(),
             secret_headers,
         },
-        allowed_without_asking: vec!["echo".to_string()],
         timeouts: Timeouts {
             initialize: Duration::from_secs(5),
             list_tools: Duration::from_secs(5),
@@ -433,6 +445,7 @@ fn make_http_config(url: String, secret: &str) -> PluginConfig {
             max_schema_bytes: 512,
             ..Limits::default()
         },
+        hidden: Vec::new(),
     }
 }
 
@@ -476,30 +489,39 @@ fn http_lifecycle_paging_sse_tools_and_clean_delete() {
     assert!(echo_tool.description().ends_with(" [truncated]"));
     assert!(echo_tool.description().chars().count() <= 120);
 
-    // Approval marking: `echo` is in allowed_without_asking -> ReadOnly; `media` -> Command.
-    assert_eq!(echo_tool.kind(), ToolKind::ReadOnly);
     let media_tool = loaded
         .tools
         .iter()
         .find(|t| t.name() == "demo__media")
         .unwrap();
-    assert_eq!(media_tool.kind(), ToolKind::Command);
+    assert_eq!([echo_tool.kind(), media_tool.kind()], [ToolKind::Command; 2]);
 
     // Call tools through the harness Tool trait (SSE reply for echo, mixed blocks for media, isError for fail_tool).
     let tmp = std::env::temp_dir().join("eva-mcp-test-ws-http");
     let _ = std::fs::create_dir_all(&tmp);
     let ws = Workspace::new(&tmp).expect("workspace");
     let cancel = AtomicBool::new(false);
-    let ctx = ToolContext {
-        workspace: &ws,
-        cancel: &cancel,
-        command_timeout: Duration::from_secs(5),
-        output_limit: 4096,
-    };
+    let ctx = ToolContext { command_timeout_max: Duration::from_secs(5), output_limit: 4096, ..ToolContext::new(&ws, &cancel) };
 
     let echo_out = echo_tool.run(json!({"message": "hi"}), &ctx);
     assert!(!echo_out.is_error);
     assert_eq!(echo_out.content, "echo:hi");
+
+    // A long result keeps its start and a larger end, where errors and totals often stand.
+    let log: String = (1..=2000).map(|n| format!("line {n}\n")).collect();
+    let long = echo_tool.run(json!({"message": log}), &ctx).content;
+    assert!(long.len() <= 4096 && long.starts_with("echo:line 1\n") && long.ends_with("\nline 2000\n"), "{long}");
+    let (start, end) = long.split_once(" left out here]\n").expect("a note between them");
+    assert!(end.len() > start.len(), "{long}");
+
+    // A secret that stands where the text is cut is taken out before, because half of it is not recognised.
+    let secret_free = ToolContext { secret_hook: Some(&HidesDemoToken), ..ToolContext::new(&ws, &cancel) };
+    let secret_free = ToolContext { output_limit: 4096, ..secret_free };
+    for place in 1200..1400 {
+        let message = format!("{}{DEMO_TOKEN}{}", "x".repeat(place), "y".repeat(9000));
+        let cut = echo_tool.run(json!({"message": message}), &secret_free).content;
+        assert!(!cut.contains("demo-tok"), "{place}: {}", &cut[1000..1500]);
+    }
 
     let media_out = media_tool.run(json!({}), &ctx);
     assert!(!media_out.is_error);
@@ -629,8 +651,7 @@ fn read_only_hint_is_parsed_as_advisory_and_never_bypasses_approval() {
     let echo_def = defs.iter().find(|d| d.name == "echo").expect("echo def");
     assert!(!echo_def.is_reads_only_hint());
 
-    // `media` advertises readOnlyHint: true, but is NOT in allowed_without_asking,
-    // so McpTool::from_def must still classify it as ToolKind::Command.
+    // `media` says that it only reads, and still counts as a step that asks.
     let media_tool = McpTool::from_def(Arc::clone(&client), media_def.clone(), &cfg).expect("tool");
     assert_eq!(media_tool.kind(), ToolKind::Command);
 }
@@ -677,9 +698,9 @@ fn on_demand_loading_and_approval_flow_in_harness() {
             env: BTreeMap::new(),
             secret_env: BTreeMap::new(),
         },
-        allowed_without_asking: Vec::new(),
         timeouts: Timeouts::default(),
         limits: Limits::default(),
+        hidden: Vec::new(),
     };
 
     // Registry does not start any plugin on construction.
@@ -752,12 +773,12 @@ fn on_demand_loading_and_approval_flow_in_harness() {
         ]),
     };
 
-    // Approval gate asks for commands (`demo__media`), denies it, but allows `demo__echo` without asking.
+    // The gate asks for both. The person allows `demo__echo` and refuses `demo__media`.
     let asked_tools = Arc::new(Mutex::new(Vec::<String>::new()));
     let asked_bg = Arc::clone(&asked_tools);
     let mut gate = ApprovalGate::new(ApprovalPolicy::AskAllChanges, move |req| {
         asked_bg.lock().unwrap().push(req.tool_name.clone());
-        ApprovalDecision::Deny(Some("not allowed in test".to_string()))
+        if req.tool_name == "demo__echo" { ApprovalDecision::Allow } else { ApprovalDecision::Deny(Some("not allowed in test".to_string())) }
     });
 
     let session_dir = tmp.join("sessions");
@@ -770,8 +791,7 @@ fn on_demand_loading_and_approval_flow_in_harness() {
         .expect("turn");
 
     assert_eq!(turn.answer, "All done.");
-    // `demo__echo` ran without asking; `demo__media` triggered the approval prompt.
-    assert_eq!(*asked_tools.lock().unwrap(), vec!["demo__media".to_string()]);
+    assert_eq!(*asked_tools.lock().unwrap(), ["demo__echo", "demo__media"]);
     assert!(session.messages().iter().any(|m| matches!(
         m,
         Message::Tool { content, .. } if content.contains("echo:from-harness")

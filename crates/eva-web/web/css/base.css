@@ -11,7 +11,7 @@ body {
 body {
   margin: 0;
   display: grid;
-  grid-template-columns: var(--rail-w) minmax(0, 1fr);
+  grid-template-columns: auto minmax(0, 1fr);
   background: var(--bg);
   color: var(--text);
   font: var(--weight-regular) var(--text-base) / 1.5 var(--font-ui);
@@ -203,12 +203,8 @@ summary {
 }
 
 @media (max-width: 719px) {
-  body {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .view {
-    padding: var(--space-6) var(--page-pad) calc(var(--bottom-bar-h) + var(--space-8));
+    padding: var(--space-6) var(--page-pad) calc(var(--space-8));
   }
 }
 

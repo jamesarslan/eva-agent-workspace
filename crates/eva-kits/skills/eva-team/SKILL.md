@@ -1,7 +1,7 @@
 ---
 name: eva-team
 description: Prepare an Eva Work plan when asked to split a task across agents, projects or model presets. The user reviews it in Eva before launch.
-license: MITNC-1.0
+license: MIT
 ---
 
 # Plan work for Eva

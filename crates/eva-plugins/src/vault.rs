@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod patient;
+pub use patient::PatientVault;
+
 use crate::{Error, MAX_STORE, SPLIT_MARK, SPLIT_MAX_PARTS, SPLIT_PART, VAULT_SERVICE};
 
 /// Default filename for the owner-only file-backed fallback vault (never `integrations.json`).
@@ -192,11 +195,22 @@ impl SystemVault {
     fn map_err(err: keyring::Error) -> VaultError {
         match err {
             keyring::Error::NoEntry => VaultError::NotFound,
+            // On Linux this is a store that is locked, or a password window that was closed. Without
+            // a store or a bus to reach it, everything fails in the other way.
+            #[cfg(target_os = "linux")]
+            keyring::Error::NoStorageAccess(why) => VaultError::Backend(format!("locked: {why}")),
+            #[cfg(target_os = "linux")]
+            keyring::Error::PlatformFailure(_) => VaultError::Unavailable,
+            #[cfg(not(target_os = "linux"))]
             keyring::Error::NoStorageAccess(_) => VaultError::Unavailable,
             other => VaultError::Backend(other.to_string()),
         }
     }
 }
+
+/// `errSecItemNotFound`.
+#[cfg(target_os = "macos")]
+const NO_SUCH_ITEM: i32 = -25300;
 
 impl Vault for SystemVault {
     fn put(&self, service: &str, account: &str, value: &str) -> Result<(), VaultError> {
@@ -218,6 +232,34 @@ impl Vault for SystemVault {
         entry.delete_credential().map_err(Self::map_err)
     }
 
+    /// macOS asks the person before a program that was updated may read a secret. Looking whether
+    /// there is one needs no question, so this reads only its name there.
+    #[cfg(target_os = "macos")]
+    fn has(&self, service: &str, account: &str) -> Result<bool, VaultError> {
+        use security_framework::item::{ItemClass, ItemSearchOptions};
+        use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
+        // The codes for "there is no keychain here", as the keyring crate reads them.
+        let failed = |e: security_framework::base::Error| match e.code() {
+            -25291 | -25292 | -25294 | -25295 => VaultError::Unavailable,
+            _ => VaultError::Backend(format!("keychain: {e}")),
+        };
+        let keychain = SecKeychain::default_for_domain(SecPreferencesDomain::User).map_err(failed)?;
+        let found = ItemSearchOptions::new()
+            .keychains(&[keychain])
+            .class(ItemClass::generic_password())
+            .service(service)
+            .account(account)
+            .load_attributes(true)
+            .limit(1)
+            .search();
+        match found {
+            Ok(items) => Ok(!items.is_empty()),
+            Err(e) if e.code() == NO_SUCH_ITEM => Ok(false),
+            Err(e) => Err(failed(e)),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn has(&self, service: &str, account: &str) -> Result<bool, VaultError> {
         let entry = keyring::Entry::new(service, account).map_err(Self::map_err)?;
         match entry.get_password() {
@@ -510,14 +552,158 @@ impl Vault for FileVault {
     }
 }
 
-/// Chained credential vault: tries a primary vault ([`SystemVault`] by default) first and falls
+/// Credential vault for a data folder: the OS keyring in normal runs, or an isolated scratch file
+/// `<data_dir>/run/test-vault.json` when `EVA_NO_FIXED_PATHS=1` so tests and scratch instances
+/// never touch the computer's real key store and `eva` and `eva-d` share the same keys.
+#[derive(Debug, Clone)]
+pub enum HostVault {
+    System(SystemVault),
+    Scratch(PathBuf),
+}
+
+static SCRATCH_VAULT_LOCK: Mutex<()> = Mutex::new(());
+
+impl HostVault {
+    /// Whether this process uses the isolated scratch vault under `EVA_HOME`.
+    pub fn is_scratch() -> bool {
+        std::env::var("EVA_NO_FIXED_PATHS").ok().as_deref() == Some("1")
+    }
+
+    /// Path of the scratch vault inside `data_dir`.
+    pub fn scratch_path(data_dir: impl AsRef<Path>) -> PathBuf {
+        data_dir.as_ref().join("run").join("test-vault.json")
+    }
+
+    /// Open the vault for `data_dir`, choosing the scratch file when `EVA_NO_FIXED_PATHS=1`.
+    pub fn open(data_dir: impl AsRef<Path>) -> Self {
+        Self::open_with(data_dir, Self::is_scratch())
+    }
+
+    /// Open the vault for `data_dir` with an explicit scratch switch.
+    pub fn open_with(data_dir: impl AsRef<Path>, scratch: bool) -> Self {
+        if scratch {
+            Self::Scratch(Self::scratch_path(data_dir))
+        } else {
+            Self::System(SystemVault::new())
+        }
+    }
+
+    fn entry_key(service: &str, account: &str) -> String {
+        format!("{service}/{account}")
+    }
+
+    fn load_map(path: &Path) -> Result<BTreeMap<String, String>, VaultError> {
+        if !path.is_file() {
+            return Ok(BTreeMap::new());
+        }
+        let raw = fs::read_to_string(path).map_err(|e| VaultError::Backend(e.to_string()))?;
+        if raw.trim().is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        serde_json::from_str(&raw).map_err(|e| VaultError::Backend(e.to_string()))
+    }
+
+    fn save_map(path: &Path, map: &BTreeMap<String, String>) -> Result<(), VaultError> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        ensure_private_dir(parent)?;
+        let body =
+            serde_json::to_string_pretty(map).map_err(|e| VaultError::Backend(e.to_string()))?;
+        let suffix = random_hex_16()?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("test-vault.json");
+        let tmp = parent.join(format!("{name}.tmp.{suffix}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| VaultError::Backend(e.to_string()))?;
+        if f.write_all(body.as_bytes()).is_err() || f.sync_all().is_err() {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(VaultError::Backend("Could not write the scratch vault file.".into()));
+        }
+        drop(f);
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(VaultError::Backend(e.to_string()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+}
+
+impl Vault for HostVault {
+    fn put(&self, service: &str, account: &str, value: &str) -> Result<(), VaultError> {
+        match self {
+            Self::System(v) => v.put(service, account, value),
+            Self::Scratch(path) => {
+                let _guard = SCRATCH_VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let mut map = Self::load_map(path)?;
+                map.insert(Self::entry_key(service, account), value.to_string());
+                Self::save_map(path, &map)
+            }
+        }
+    }
+
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, VaultError> {
+        match self {
+            Self::System(v) => v.get(service, account),
+            Self::Scratch(path) => {
+                let _guard = SCRATCH_VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let map = Self::load_map(path)?;
+                Ok(map.get(&Self::entry_key(service, account)).cloned())
+            }
+        }
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<(), VaultError> {
+        match self {
+            Self::System(v) => v.delete(service, account),
+            Self::Scratch(path) => {
+                let _guard = SCRATCH_VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let mut map = Self::load_map(path)?;
+                if map.remove(&Self::entry_key(service, account)).is_none() {
+                    return Err(VaultError::NotFound);
+                }
+                Self::save_map(path, &map)
+            }
+        }
+    }
+
+    fn has(&self, service: &str, account: &str) -> Result<bool, VaultError> {
+        match self {
+            Self::System(v) => v.has(service, account),
+            Self::Scratch(path) => {
+                let _guard = SCRATCH_VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let map = Self::load_map(path)?;
+                Ok(map.contains_key(&Self::entry_key(service, account)))
+            }
+        }
+    }
+}
+
+/// Chained credential vault: tries a primary vault ([`HostVault`] by default) first and falls
 /// back transparently to a secondary vault ([`FileVault`] by default) when the primary is
 /// unavailable or fails with a headless D-Bus / Secret Service error.
 ///
 /// Lookups (`get` and `has`) check both vaults so secrets saved in either backend remain usable
 /// across desktop, SSH, systemd, and container sessions.
 #[derive(Debug, Clone)]
-pub struct ChainedVault<P = SystemVault, F = FileVault> {
+pub struct ChainedVault<P = HostVault, F = FileVault> {
     primary: P,
     fallback: F,
 }
@@ -539,11 +725,12 @@ impl<P, F> ChainedVault<P, F> {
     }
 }
 
-impl ChainedVault<SystemVault, FileVault> {
-    /// Construct the default chained vault for `data_dir`: [`SystemVault`] backed by
+impl ChainedVault<HostVault, FileVault> {
+    /// Construct the default chained vault for `data_dir`: [`HostVault`] backed by
     /// `<data_dir>/plugin-secrets.json` ([`FileVault`]) when the OS vault is unreachable.
     pub fn for_dir(data_dir: impl AsRef<Path>) -> Self {
-        Self::new(SystemVault::new(), FileVault::in_dir(data_dir))
+        let dir = data_dir.as_ref();
+        Self::new(HostVault::open(dir), FileVault::in_dir(dir))
     }
 }
 
@@ -602,6 +789,59 @@ impl<P: Vault, F: Vault> Vault for ChainedVault<P, F> {
             Ok(false) => self.fallback.has(service, account),
             Err(err) if is_headless_vault_error(&err) => self.fallback.has(service, account),
             Err(err) => Err(err),
+        }
+    }
+}
+
+/// The store of the system, and behind it the owner-only file that a person agreed to when there was
+/// no such store. It writes only into the store of the system: the file is a choice, and whoever
+/// asked for it writes there ([`FileVault`]). A store that is locked stays an answer of its own.
+#[derive(Debug, Clone)]
+pub struct WithFile<P = SystemVault> {
+    system: P,
+    file: FileVault,
+}
+
+impl<P> WithFile<P> {
+    pub fn new(system: P, data_dir: impl AsRef<Path>) -> Self {
+        Self { system, file: FileVault::in_dir(data_dir) }
+    }
+}
+
+impl<P: Vault> Vault for WithFile<P> {
+    fn put(&self, service: &str, account: &str, value: &str) -> Result<(), VaultError> {
+        // A key that is in the file stays there when it is replaced.
+        if self.file.has(service, account) == Ok(true) {
+            return self.file.put(service, account, value);
+        }
+        self.system.put(service, account, value)
+    }
+
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, VaultError> {
+        match self.file.get(service, account) {
+            Ok(Some(value)) => Ok(Some(value)),
+            // A damaged file keeps nobody from the store of the system.
+            in_file => match self.system.get(service, account) {
+                Ok(None) => in_file,
+                said => said,
+            },
+        }
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<(), VaultError> {
+        if self.file.has(service, account) == Ok(true) {
+            return self.file.delete(service, account);
+        }
+        self.system.delete(service, account)
+    }
+
+    fn has(&self, service: &str, account: &str) -> Result<bool, VaultError> {
+        match self.file.has(service, account) {
+            Ok(true) => Ok(true),
+            in_file => match self.system.has(service, account) {
+                Ok(false) => in_file,
+                said => said,
+            },
         }
     }
 }
@@ -799,4 +1039,78 @@ pub(crate) fn delete_secret<V: Vault + ?Sized>(
         }
     }
     forget_entry(vault, &user).is_ok()
+}
+
+#[cfg(test)]
+mod host_vault_tests {
+    use super::*;
+
+    #[test]
+    fn scratch_host_vault_round_trips_and_chains_through_test_vault_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let direct = HostVault::open_with(dir.path(), true);
+        let chained = ChainedVault::new(HostVault::open_with(dir.path(), true), FileVault::in_dir(dir.path()));
+
+        direct.put(VAULT_SERVICE, "lane:demo", "demo-secret-1").unwrap();
+        assert!(HostVault::scratch_path(dir.path()).is_file());
+        assert_eq!(chained.get(VAULT_SERVICE, "lane:demo").unwrap().as_deref(), Some("demo-secret-1"));
+        assert_eq!(chained.has(VAULT_SERVICE, "lane:demo"), Ok(true));
+
+        chained.put(VAULT_SERVICE, "lane:other", "demo-secret-2").unwrap();
+        assert_eq!(direct.get(VAULT_SERVICE, "lane:other").unwrap().as_deref(), Some("demo-secret-2"));
+
+        direct.delete(VAULT_SERVICE, "lane:demo").unwrap();
+        assert_eq!(chained.get(VAULT_SERVICE, "lane:demo").unwrap(), None);
+        assert_eq!(direct.delete(VAULT_SERVICE, "lane:demo"), Err(VaultError::NotFound));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn a_locked_vault_is_told_apart_from_a_computer_without_one() {
+        let why = || Box::<dyn std::error::Error + Send + Sync>::from("said no");
+        assert!(matches!(SystemVault::map_err(keyring::Error::NoStorageAccess(why())), VaultError::Backend(_)));
+        assert!(matches!(SystemVault::map_err(keyring::Error::PlatformFailure(why())), VaultError::Unavailable));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests {
+    use super::*;
+
+    #[test]
+    fn looking_for_a_secret_asks_the_person_nothing() {
+        // With questions switched off, macOS answers a read that needs one with an error.
+        let _no_questions = security_framework::os::macos::keychain::SecKeychain::disable_user_interaction().unwrap();
+        assert_ne!(SystemVault::new().has("Eva test", "no such account"), Ok(true));
+    }
+}
+
+#[cfg(test)]
+mod with_file_tests {
+    use super::*;
+
+    #[test]
+    fn a_key_in_the_file_is_found_without_a_store_and_the_file_is_never_written_unasked() {
+        let dir = tempfile::tempdir().unwrap();
+        let none = WithFile::new(UnavailableVault, dir.path());
+        assert_eq!(none.put(VAULT_SERVICE, "lane:demo", "demo-key"), Err(VaultError::Unavailable));
+        assert_eq!(none.has(VAULT_SERVICE, "lane:demo"), Err(VaultError::Unavailable));
+        assert!(!dir.path().join(FILE_VAULT_NAME).exists());
+        FileVault::in_dir(dir.path()).put(VAULT_SERVICE, "lane:demo", "demo-key").unwrap();
+        assert_eq!(none.get(VAULT_SERVICE, "lane:demo"), Ok(Some("demo-key".into())));
+        none.put(VAULT_SERVICE, "lane:demo", "other-key").unwrap();
+        assert_eq!(none.get(VAULT_SERVICE, "lane:demo"), Ok(Some("other-key".into())));
+        assert_eq!((none.delete(VAULT_SERVICE, "lane:demo"), none.delete(VAULT_SERVICE, "lane:demo")), (Ok(()), Err(VaultError::Unavailable)));
+
+        let both = WithFile::new(MemoryVault::new(), dir.path());
+        both.put(VAULT_SERVICE, "lane:demo", "demo-key").unwrap();
+        std::fs::write(dir.path().join(FILE_VAULT_NAME), "no store").unwrap();
+        assert_eq!(both.get(VAULT_SERVICE, "lane:demo"), Ok(Some("demo-key".into())));
+        assert!(matches!(both.get(VAULT_SERVICE, "lane:other"), Err(VaultError::Backend(_))));
+        assert_eq!(both.delete(VAULT_SERVICE, "lane:demo"), Ok(()));
+    }
 }

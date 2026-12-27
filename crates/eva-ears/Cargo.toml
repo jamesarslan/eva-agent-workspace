@@ -1,0 +1,18 @@
+[package]
+name = "eva-ears"
+version = "0.28.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "The program that writes English speech down with a model that whisper.cpp cannot load. It loads the library of transcribe.cpp in a process of its own."
+publish = false
+
+[dependencies]
+eva-voice = { path = "../eva-voice" }
+libloading = "0.9"
+serde_json = "1"
+
+[lints]
+workspace = true

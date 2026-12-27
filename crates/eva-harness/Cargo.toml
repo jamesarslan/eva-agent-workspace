@@ -1,8 +1,8 @@
 [package]
 name = "eva-harness"
-version = "0.24.1"
+version = "0.28.0"
 edition = "2021"
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 authors.workspace = true
 readme.workspace = true
@@ -10,10 +10,25 @@ description = "Eva's own agent harness: the loop that lets a model work on a tas
 publish = false
 
 [dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+eva-approvals = { path = "../eva-approvals" }
 eva-context = { path = "../eva-context" }
+eva-endpoints = { path = "../eva-endpoints" }
+eva-files = { path = "../eva-files" }
+eva-router = { path = "../eva-router" }
+eva-video = { path = "../eva-video" }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["raw_value"] }
+sha2 = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0"
 ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
+
+[target.'cfg(unix)'.dependencies]
+# Starts a command in a session of its own, which the standard library cannot do yet.
+process-wrap = { version = "10", default-features = false, features = ["std", "process-session"] }
 
 [lints]
 workspace = true

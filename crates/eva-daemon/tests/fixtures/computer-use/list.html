@@ -1,0 +1,24 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Kitchen shop</title>
+<style>body{font:17px system-ui;max-width:760px;margin:30px auto}li{display:flex;justify-content:space-between;padding:12px 0;border-bottom:1px solid #ccc}ul{padding:0}button{font:inherit;padding:6px 14px}#pages{display:flex;gap:14px;align-items:center}</style>
+<h1>Kitchen shop</h1><p id="note">Your list is empty.</p>
+<ul id="items"></ul>
+<div id="pages"><button id="prev">Previous</button><span id="page"></span><button id="next">Next</button></div>
+<script>
+const names = ["Oak spoon", "Steel ladle", "Blue enamel mug", "Clay bowl", "Glass jug", "Linen towel",
+  "Red enamel kettle", "Cork mat", "Bread tin", "Salt jar", "Blue enamel plate", "Tea strainer",
+  "Copper pan", "Blue enamel kettle", "Pepper mill", "Cake stand", "Wire whisk", "Egg timer",
+  "Blue enamel kettle lid", "Rolling pin", "Butter dish", "Sieve", "Tea towel", "Milk pan"];
+let page = 0;
+function draw() {
+  items.replaceChildren(...names.slice(page * 6, page * 6 + 6).map((name) => {
+    const row = document.createElement("li"), text = document.createElement("span"), add = document.createElement("button");
+    text.textContent = name; add.textContent = "Add to list";
+    add.onclick = async () => { await fetch("/result/list?item=" + encodeURIComponent(name)); note.textContent = name + " is on your list."; };
+    row.append(text, add); return row;
+  }));
+  document.getElementById("page").textContent = "Page " + (page + 1) + " of 4";
+  prev.disabled = page === 0; next.disabled = page === 3;
+}
+prev.onclick = () => { page--; draw(); }; next.onclick = () => { page++; draw(); };
+draw();
+</script></html>

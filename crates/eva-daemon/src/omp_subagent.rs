@@ -284,6 +284,9 @@ fn invoke_omp_readonly_preset(
     crate::hide_console_window(&mut cmd);
     // Coding tools never get Eva's own sign-in token.
     cmd.env_remove("EVA_API_BEARER_TOKEN");
+    // Eva may have been started in any folder, and OMP would start the MCP servers that it brings.
+    let empty = tempfile::Builder::new().prefix("eva-lookup-").tempdir().map_err(|e| format!("Could not open a temporary folder: {e}"))?;
+    cmd.current_dir(empty.path());
     cmd.args(lookup_args(preset, model_override));
     run_omp_command_cancellable(cmd, prompt, limit, cancel)
 }
@@ -420,8 +423,11 @@ fn run_omp_command_cancellable(mut cmd: Command, prompt: &str, limit: Duration, 
         OmpExit::WaitError(e) => return Err(e),
         OmpExit::Exited | OmpExit::AgentEnd => {}
     }
+    let refused = refused_tools(&stdout);
     match extract_omp_ndjson_text(&stdout) {
+        Ok(text) if !refused.is_empty() => Ok(explain_refusal(&text, &refused)),
         Ok(text) => Ok(text),
+        Err(_) if !refused.is_empty() => Err(permission_note(&refused)),
         Err(e) => {
             let tail: String = stderr.trim().chars().rev().take(240).collect::<String>().chars().rev().collect();
             if tail.is_empty() {
@@ -431,6 +437,42 @@ fn run_omp_command_cancellable(mut cmd: Command, prompt: &str, limit: Duration, 
             }
         }
     }
+}
+
+/// The tools OMP would not run because nobody can answer its question in a lookup.
+fn refused_tools(raw: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for line in raw.lines().filter(|l| l.contains("requires approval but no interactive UI")) {
+        let Ok(event) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if event["type"] != "tool_execution_end" || event["isError"] != true {
+            continue;
+        }
+        if let Some(name) = event["toolName"].as_str() {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names
+}
+
+/// OMP's own text for this offers to approve everything first. Eva points to its own connections.
+fn permission_note(tools: &[String]) -> String {
+    let names: Vec<&str> = tools.iter().map(String::as_str).collect();
+    format!(
+        "OMP asks before it uses {}, and nobody can answer it here, so that source was not checked. Connect the service in Eva under Connections to use it in chats without OMP.",
+        join_names(&names)
+    )
+}
+
+fn explain_refusal(answer: &str, tools: &[String]) -> String {
+    let kept: Vec<&str> = answer
+        .lines()
+        .filter(|l| !l.contains("approvalMode") && !l.contains("--yolo") && !l.contains("--auto-approve"))
+        .collect();
+    format!("{}\n\n{}", kept.join("\n").trim(), permission_note(tools)).trim().to_owned()
 }
 
 fn is_agent_end_line(line: &str) -> bool {
@@ -1792,6 +1834,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_lookup_tool_that_needs_permission_is_named_without_offering_to_allow_everything() {
+        let end = |error: bool, text: &str| {
+            serde_json::json!({"type":"tool_execution_end", "toolName":"mcp__mail_list_threads", "isError":error,
+                "result":{"content":[{"type":"text","text":text}]}}).to_string()
+        };
+        let refusal = "Tool \"mcp__mail_list_threads\" requires approval but no interactive UI available.\nOptions:\n 1. Set tools.approvalMode: yolo";
+        let raw = format!("{}\n{}", end(true, refusal), end(true, refusal));
+        assert_eq!(refused_tools(&raw), ["mcp__mail_list_threads"]);
+        assert!(refused_tools(&end(false, refusal)).is_empty());
+        assert!(refused_tools(&end(true, "not found")).is_empty());
+        let answer = explain_refusal("Mail was not checked.\nSet tools.approvalMode: yolo", &refused_tools(&raw));
+        assert!(answer.starts_with("Mail was not checked.\n\nOMP asks before it uses mcp__mail_list_threads"));
+        assert!(answer.contains("in Eva under Connections") && !answer.contains("yolo") && !answer.contains("tools.approval"));
+    }
+
+    #[test]
     fn detects_live_mcp_queries_and_parses_omp_ndjson() {
         assert!(needs_live_omp_tools("inbox ?"));
         assert!(needs_live_omp_tools("check slack and unread emails"));
@@ -2189,6 +2247,19 @@ preset = "unrelated"
         assert!(lane_attempts(&cfg, true).is_empty());
         let _ = std::fs::remove_file(bin);
         let _ = std::fs::remove_file(log);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lookup_never_starts_in_the_folder_that_eva_was_started_in() {
+        let (bin, log) = fake_omp_bin(&format!("pwd > \"$0.cwd\"\necho '{}'", ok_end("- answer")));
+        run_omp_readonly_subagent_with_purpose(&cfg_with_omp(&bin), "", "q", true, 5).unwrap();
+        let cwd = PathBuf::from(format!("{}.cwd", bin.display()));
+        let place = std::fs::read_to_string(&cwd).unwrap();
+        assert!(place.contains("eva-lookup-") && !std::path::Path::new(place.trim()).exists(), "{place}");
+        for file in [bin, log, cwd] {
+            let _ = std::fs::remove_file(file);
+        }
     }
 
     #[cfg(unix)]

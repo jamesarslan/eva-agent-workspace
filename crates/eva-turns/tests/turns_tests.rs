@@ -6,18 +6,19 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eva_harness::{
     ApprovalDecision, ApprovalGate, ApprovalPolicy, ContextBudget, HarnessConfig, HarnessEvent,
     Message, Session, StopReason, Workspace,
 };
 use eva_model_vertex::{AccessToken, TokenError, TokenSource};
-use eva_router::{Lane, LaneKind, LaneLimits, ModelPurpose};
+use eva_router::{ApiKey, Lane, LaneKind, LaneLimits, ModelPurpose, GOOGLE_KEY_MISSING};
 use eva_turns::{
-    backup_model_readonly_notice, lane_to_model, run_turn, tool_finish_phrase, tool_start_phrase,
-    url_host_only, ContextWindowStore, LaneEvent, LaneModelError, LaneModelOptions, SkillSource,
-    ToolRole, TurnError, TurnEvent, TurnRequest, NOTICE_KIND_BACKUP_MODEL,
+    backup_model_readonly_notice, lane_to_model, learn_facts, prepare_lane, run_turn, tool_finish_phrase, tool_start_phrase,
+    url_host_only, ContextWindowStore, Effort, EffortSource, LaneEvent, LaneModelError, LaneModelOptions, ModelFacts, Place,
+    SkillSource, ToolRole, TurnError, TurnEvent, TurnRequest, Window,
+    WindowSource, NOTICE_KIND_BACKUP_MODEL,
 };
 use serde_json::{json, Value};
 
@@ -53,7 +54,7 @@ impl Drop for TempDir {
 }
 
 struct FakeTokenSource {
-    result: Result<String, &'static str>,
+    result: Result<String, TokenError>,
 }
 
 impl FakeTokenSource {
@@ -65,7 +66,13 @@ impl FakeTokenSource {
 
     fn expired() -> Arc<dyn TokenSource> {
         Arc::new(Self {
-            result: Err("expired"),
+            result: Err(TokenError::AuthExpired),
+        })
+    }
+
+    fn gcloud_missing() -> Arc<dyn TokenSource> {
+        Arc::new(Self {
+            result: Err(TokenError::CommandNotFound("gcloud".to_string())),
         })
     }
 }
@@ -74,13 +81,14 @@ impl TokenSource for FakeTokenSource {
     fn access_token(&self) -> Result<AccessToken, TokenError> {
         match &self.result {
             Ok(tok) => Ok(AccessToken::new(tok.clone())),
-            Err(_) => Err(TokenError::AuthExpired),
+            Err(err) => Err(err.clone()),
         }
     }
 }
 
 #[derive(Debug, Clone)]
 struct RecordedRequest {
+    method: String,
     path: String,
     headers: Vec<(String, String)>,
     body: Value,
@@ -92,6 +100,13 @@ enum CannedResponse {
     Full {
         status: u16,
         content_type: String,
+        body: String,
+    },
+    /// Complete HTTP response with extra headers (for example `Retry-After`).
+    FullWithHeaders {
+        status: u16,
+        content_type: String,
+        headers: Vec<(String, String)>,
         body: String,
     },
     /// Stream raw bytes then abruptly close the connection without `[DONE]` (for mid-stream failure).
@@ -241,6 +256,15 @@ impl CannedResponse {
             body: body.to_string(),
         }
     }
+
+    fn http_error_with_retry_after(status: u16, retry_after_secs: u64, body: &str) -> Self {
+        Self::FullWithHeaders {
+            status,
+            content_type: "application/json".to_string(),
+            headers: vec![("Retry-After".to_string(), retry_after_secs.to_string())],
+            body: body.to_string(),
+        }
+    }
 }
 
 struct LoopbackServer {
@@ -318,11 +342,9 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Option<RecordedRequest
     if reader.read_line(&mut request_line).ok()? == 0 {
         return None;
     }
-    let path = request_line
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("")
-        .to_string();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
 
     let mut headers = Vec::new();
     let mut content_length: usize = 0;
@@ -348,6 +370,7 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Option<RecordedRequest
     }
     let body = serde_json::from_slice(&body_buf).unwrap_or(Value::Null);
     Some(RecordedRequest {
+        method,
         path,
         headers,
         body,
@@ -355,7 +378,7 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Option<RecordedRequest
 }
 
 fn write_http_response(stream: &mut std::net::TcpStream, resp: CannedResponse) {
-    let (status, content_type, body) = match resp {
+    let (status, content_type, headers, body) = match resp {
         CannedResponse::Full {
             status,
             content_type,
@@ -365,21 +388,39 @@ fn write_http_response(stream: &mut std::net::TcpStream, resp: CannedResponse) {
             status,
             content_type,
             body,
-        } => (status, content_type, body),
+        } => (status, content_type, Vec::new(), body),
+        CannedResponse::FullWithHeaders {
+            status,
+            content_type,
+            headers,
+            body,
+        } => (status, content_type, headers, body),
     };
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Error",
     };
+    let mut extra = String::new();
+    for (name, value) in headers {
+        extra.push_str(&format!("{name}: {value}\r\n"));
+    }
     let raw = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(raw.as_bytes());
     let _ = stream.flush();
+}
+
+fn is_streaming_completion_request(req: &RecordedRequest) -> bool {
+    req.method == "POST"
+        && req.path.ends_with("/chat/completions")
+        && req.body.get("stream").and_then(Value::as_bool) == Some(true)
 }
 
 fn closed_loopback_url() -> String {
@@ -405,6 +446,7 @@ fn openai_lane(id: &str, label: &str, base_url: &str, read_only: bool) -> Lane {
             base_url: base_url.to_string(),
             model: "demo-local-model".to_string(),
             api_key: String::new(),
+            service: String::new(),
         },
         purposes: Vec::new(),
         limits: LaneLimits {
@@ -427,6 +469,8 @@ fn vertex_lane(id: &str, label: &str) -> Lane {
             location: "global".to_string(),
             model: "demo-gemini-pro".to_string(),
             fast_model: "demo-gemini-fast".to_string(),
+            api_key: None,
+            credentials_file: None,
         },
         purposes: Vec::new(),
         limits: LaneLimits {
@@ -545,6 +589,97 @@ fn lane_to_model_maps_vertex_limits_openai_and_rejects_cli() {
 }
 
 #[test]
+fn a_lane_without_settings_sends_no_sampling_and_no_low_limit_for_a_listed_gemini_model() {
+    let server = LoopbackServer::start(vec![
+        CannedResponse::vertex_text("ok"),
+        CannedResponse::vertex_text("ok"),
+        CannedResponse::openai_text("ok"),
+    ]);
+    let opts = LaneModelOptions::new()
+        .with_token_source(FakeTokenSource::ok("fake-test-token"))
+        .with_vertex_base_url(&server.base_url);
+    let ask = |mut lane: Lane, name: &str| {
+        lane.limits.max_output_tokens = None;
+        if let LaneKind::Vertex { model, .. } = &mut lane.kind {
+            *model = name.into();
+        }
+        lane_to_model(&lane, ModelPurpose::Reasoning, &opts).unwrap().model.complete(&[Message::user("hi")], &[], &mut |_| {}).unwrap();
+    };
+    ask(vertex_lane("listed", "Gemini"), "gemini-4-neon");
+    ask(vertex_lane("unlisted", "Gemini"), "gemini-9-new");
+    ask(openai_lane("local", "Local Server", &server.base_url, false), "");
+
+    let requests = server.recorded();
+    let gemini = |n: usize| requests[n].body["generationConfig"].clone();
+    let thinks = json!({ "includeThoughts": true, "thinkingLevel": "low" });
+    assert_eq!(gemini(0), json!({ "maxOutputTokens": 65_536, "thinkingConfig": thinks }));
+    assert_eq!(gemini(1)["maxOutputTokens"], 2048 + 4000);
+    let fields: Vec<&String> = requests[2].body.as_object().unwrap().keys().collect();
+    assert_eq!(fields, ["max_tokens", "messages", "model", "stream", "stream_options"]);
+}
+
+#[test]
+fn what_a_server_showed_about_thinking_is_kept_although_every_request_has_a_client_of_its_own() {
+    let thinks = |n: usize| {
+        let call = json!([{ "index": 0, "id": format!("call-{n}"), "function": { "name": "read_file", "arguments": json!({ "path": "a.txt", "start_line": n }).to_string() } }]);
+        let chunk = json!({ "choices": [{ "delta": { "reasoning": format!("thought {n}"), "tool_calls": call }, "finish_reason": "tool_calls" }] });
+        CannedResponse::Full { status: 200, content_type: "text/event-stream".into(), body: format!("data: {chunk}\n\ndata: [DONE]\n\n") }
+    };
+    let refusal = || CannedResponse::http_error(400, r#"{"error":{"message":"messages.2.assistant.reasoning: Extra inputs are not permitted"}}"#);
+    let sent = |model: &str, replies: Vec<CannedResponse>| -> Vec<Vec<Value>> {
+        let tmp = TempDir::new("reasoning-back");
+        fs::write(tmp.path.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let server = LoopbackServer::start(replies);
+        let mut lane = openai_lane("local", "Local Server", &server.base_url, false);
+        if let LaneKind::OpenAi { model: name, .. } = &mut lane.kind {
+            *name = model.into();
+        }
+        // More than fits behind any prompt, so that each request asks for less.
+        lane.limits.max_output_tokens = Some(8_000);
+        let mut lane_options = LaneModelOptions::new();
+        lane_options.context_window = Some(("local".into(), 8_192));
+        let mut harness_config = fast_harness_config();
+        harness_config.tuning.reasoning_back = true;
+        let outcome = run_turn(
+            TurnRequest {
+                lanes: std::slice::from_ref(&lane),
+                purpose: ModelPurpose::Reasoning,
+                workspace: Workspace::new(&tmp.path).unwrap(),
+                role: ToolRole::ReadOnly,
+                harness_config,
+                user_input: "Read it.".into(),
+                images: Vec::new(),
+                lane_options,
+                extra_tools: Vec::new(),
+                extra_skills: Vec::new(),
+            },
+            &mut Session::create(&tmp.path, "s1").unwrap(),
+            &ContextWindowStore::in_memory(),
+            &mut ApprovalGate::allow_all(),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert_eq!(outcome.unwrap().turn.answer, "Done.");
+        let requests = server.recorded();
+        assert!(requests.iter().all(|r| r.body["max_tokens"].as_u64().unwrap() < 8_000));
+        let thoughts = |r: &RecordedRequest| {
+            let messages = r.body["messages"].as_array().unwrap().iter();
+            messages.filter(|m| m["role"] == "assistant").map(|m| m["reasoning"].clone()).collect()
+        };
+        requests.iter().map(thoughts).collect()
+    };
+    let done = || CannedResponse::openai_text("Done.");
+    let (one, two) = (json!("thought 1"), json!("thought 2"));
+    assert_eq!(sent("takes-it", vec![thinks(1), thinks(2), done()]), [vec![], vec![one.clone()], vec![one.clone(), two]]);
+    // One refusal is enough for the whole turn.
+    let none = Value::Null;
+    assert_eq!(
+        sent("refuses-it", vec![thinks(1), refusal(), thinks(2), done()]),
+        [vec![], vec![one], vec![none.clone()], vec![none.clone(), none]]
+    );
+}
+
+#[test]
 fn openai_lane_adds_its_thinking_room_to_the_output_limit() {
     let server = LoopbackServer::start(vec![CannedResponse::openai_text("openai ok")]);
     let opts = LaneModelOptions::new();
@@ -560,6 +695,83 @@ fn openai_lane_adds_its_thinking_room_to_the_output_limit() {
     let reqs = server.recorded();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].body["max_tokens"], json!(1024 + 3000));
+}
+
+#[test]
+fn a_model_that_writes_a_tool_call_is_heard() {
+    let server = LoopbackServer::start(vec![
+        CannedResponse::openai_tool_call("call-1", "write_file", r#"{"path":"notes.md"}"#),
+        CannedResponse::openai_text("openai ok"),
+    ]);
+    let pieces = Arc::new(AtomicUsize::new(0));
+    let heard = Arc::clone(&pieces);
+    let opts = LaneModelOptions {
+        on_tool_piece: Some(Arc::new(move || {
+            heard.fetch_add(1, Ordering::Relaxed);
+        })),
+        ..LaneModelOptions::new()
+    };
+    let lane = openai_lane("oa-1", "Local Server", &server.base_url, false);
+    let built = lane_to_model(&lane, ModelPurpose::Reasoning, &opts).unwrap();
+    for _ in 0..2 {
+        built.model.complete(&[Message::user("hi")], &[], &mut |_| {}).unwrap();
+        assert_eq!(pieces.load(Ordering::Relaxed), 1, "text has its own events");
+    }
+}
+
+#[test]
+fn openai_lane_sends_the_effort_its_owner_set_and_nothing_by_default() {
+    let effort = |level: &str| {
+        let server = LoopbackServer::start(vec![CannedResponse::openai_text("openai ok")]);
+        let mut lane = openai_lane("oa-effort", "Local Server", &server.base_url, false);
+        lane.limits.thinking_level = level.into();
+        let built = lane_to_model(&lane, ModelPurpose::Reasoning, &LaneModelOptions::new()).unwrap();
+        built.model.complete(&[Message::user("hi")], &[], &mut |_| {}).unwrap();
+        server.recorded()[0].body.get("reasoning_effort").cloned()
+    };
+    assert_eq!(effort("high"), Some(json!("high")));
+    assert_eq!(effort(""), None);
+    assert_eq!(effort("auto"), None);
+}
+
+#[test]
+fn a_request_to_a_service_follows_what_its_list_says() {
+    let address = "https://listed.example.com/v1";
+    let listed = ModelFacts {
+        context: Some(131_072),
+        answer: Some(20_000),
+        efforts: Some(vec!["high".into(), "low".into()]),
+        ..Default::default()
+    };
+    learn_facts(address, vec![("listed-model".into(), listed)]);
+    let no_credit = CannedResponse::Full {
+        status: 402,
+        content_type: "application/json".into(),
+        body: r#"{"error":{"message":"You can only afford 9000"}}"#.into(),
+    };
+    let server = LoopbackServer::start(vec![CannedResponse::openai_text("Here."), no_credit, CannedResponse::openai_text("Here.")]);
+    let mut lane = openai_lane("listed", "Listed", &server.base_url, false);
+    lane.limits = LaneLimits { thinking_level: "max".into(), ..Default::default() };
+    lane.kind = LaneKind::OpenAi {
+        base_url: server.base_url.clone(),
+        model: "listed-model".into(),
+        api_key: "demo-key".into(),
+        service: address.into(),
+    };
+    let store = ContextWindowStore::in_memory();
+    let ready = || prepare_lane(&lane, ModelPurpose::Reasoning, &LaneModelOptions::new(), &ContextBudget::default(), &store).unwrap();
+    let first = ready();
+    assert_eq!(first.context.window.to_string(), "131,072 tokens, as its service lists it");
+    assert_eq!(first.effort.notice().unwrap(), "Max is not available for this model. Used High.");
+    for _ in 0..2 {
+        let reply = ready().model.complete(&[Message::user("hi")], &[], &mut |_| {}).unwrap();
+        assert_eq!(reply.content, "Here.");
+    }
+    let sent: Vec<Value> = server.recorded().into_iter().map(|request| request.body).collect();
+    assert!(sent.iter().all(|body| body["reasoning_effort"] == "high"));
+    // The second time the credit does not cover the longest answer, so a shorter one is asked for.
+    let usual = LaneModelOptions::new().default_answer_budget + lane.limits.thinking_headroom_tokens;
+    assert_eq!(sent.iter().map(|body| &body["max_tokens"]).collect::<Vec<_>>(), [&json!(20_000), &json!(20_000), &json!(usual)]);
 }
 
 #[test]
@@ -589,6 +801,7 @@ fn failover_when_first_lane_down_and_second_answers_clean_session() {
             role: ToolRole::ReadOnly,
             harness_config: fast_harness_config(),
             user_input: "Hello there".to_string(),
+            images: Vec::new(),
             lane_options: LaneModelOptions::new(),
             extra_tools: Vec::new(),
             extra_skills: Vec::new(),
@@ -616,7 +829,7 @@ fn failover_when_first_lane_down_and_second_answers_clean_session() {
         .collect();
     assert_eq!(user_msgs.len(), 1);
 
-    // Events must announce LaneStarted -> LaneFailed -> LaneChanged (one plain sentence) -> LaneStarted.
+    // Events must announce LaneStarted -> LaneFailed -> LaneChanged (what happened and why) -> LaneStarted.
     assert!(events.iter().any(|e| matches!(
         e,
         TurnEvent::Lane(LaneEvent::LaneFailed { lane_id, .. }) if lane_id == "primary"
@@ -633,8 +846,182 @@ fn failover_when_first_lane_down_and_second_answers_clean_session() {
     let (from, to, msg) = changed.expect("expected LaneChanged event");
     assert_eq!(from, "primary");
     assert_eq!(to, "secondary");
-    assert!(msg.ends_with('.'));
-    assert!(!msg.contains(". "));
+    assert_eq!(
+        msg,
+        "Primary Server could not answer, so switching to Secondary Server. The connection to the model failed."
+    );
+}
+
+#[test]
+fn failover_on_429_or_503_with_long_retry_after_skips_retrying_and_keeps_clean_history() {
+    for (status, body, expected_reason) in [
+        (
+            429,
+            r#"{"error":{"message":"rate limit reached"}}"#,
+            "The provider limited requests (HTTP 429).",
+        ),
+        (
+            503,
+            r#"{"error":{"message":"service temporarily unavailable"}}"#,
+            "The model service returned a server error.",
+        ),
+    ] {
+        let tmp = TempDir::new(&format!("retry-after-{status}"));
+        let workspace = Workspace::new(&tmp.path).unwrap();
+        let mut session = Session::create(&tmp.path, &format!("sess-retry-after-{status}")).unwrap();
+        let store = ContextWindowStore::in_memory();
+
+        let first = LoopbackServer::start(vec![CannedResponse::http_error_with_retry_after(
+            status, 60, body,
+        )]);
+        let second = LoopbackServer::start(vec![CannedResponse::openai_text(
+            "Second lane answered.",
+        )]);
+
+        let lanes = vec![
+            openai_lane("primary", "Primary Server", &first.base_url, false),
+            openai_lane("secondary", "Secondary Server", &second.base_url, false),
+        ];
+
+        let mut events = Vec::new();
+        let mut approval = ApprovalGate::allow_all();
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+
+        let outcome = run_turn(
+            TurnRequest {
+                lanes: &lanes,
+                purpose: ModelPurpose::Reasoning,
+                workspace,
+                role: ToolRole::ReadOnly,
+                harness_config: fast_harness_config(),
+                user_input: "Hello there".to_string(),
+                images: Vec::new(),
+                lane_options: LaneModelOptions::new()
+                    .with_token_source(Arc::new(PanicTokenSource)),
+                extra_tools: Vec::new(),
+                extra_skills: Vec::new(),
+            },
+            &mut session,
+            &store,
+            &mut approval,
+            &cancel,
+            &mut |ev| {
+                // On regression, abort immediately so Retry-After: 60 never sleeps for a minute.
+                if matches!(ev, TurnEvent::Harness(HarnessEvent::ModelRetrying { .. })) {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                events.push(ev.clone());
+            },
+        )
+        .unwrap_or_else(|err| panic!("expected second lane to answer after HTTP {status}: {err}"));
+
+        let elapsed = started.elapsed();
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, TurnEvent::Harness(HarnessEvent::ModelRetrying { .. }))),
+            "HTTP {status} with Retry-After: 60 must switch lanes without ModelRetrying: {events:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "HTTP {status} failover took {elapsed:?}; must not wait on Retry-After: 60"
+        );
+        assert_eq!(outcome.turn.stop_reason, StopReason::Completed);
+        assert_eq!(outcome.turn.answer, "Second lane answered.");
+        assert_eq!(outcome.lane_id, "secondary");
+        assert_eq!(outcome.lane_label, "Secondary Server");
+        assert!(outcome.lane_changed);
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].lane_id, "primary");
+
+        // Differentiate streaming completion attempts from any service probes.
+        let first_reqs = first.recorded();
+        let first_stream_attempts: Vec<&RecordedRequest> = first_reqs
+            .iter()
+            .filter(|req| is_streaming_completion_request(req))
+            .collect();
+        assert_eq!(
+            first_stream_attempts.len(),
+            1,
+            "expected exactly one streaming attempt at first server for HTTP {status}, got: {first_reqs:?}"
+        );
+
+        let second_reqs = second.recorded();
+        let second_stream_attempts: Vec<&RecordedRequest> = second_reqs
+            .iter()
+            .filter(|req| is_streaming_completion_request(req))
+            .collect();
+        assert_eq!(
+            second_stream_attempts.len(),
+            1,
+            "expected exactly one streaming attempt at second server for HTTP {status}, got: {second_reqs:?}"
+        );
+
+        // Second lane must receive clean history with no duplicated user prompt or failed output.
+        let sent_messages = second_stream_attempts[0].body["messages"]
+            .as_array()
+            .expect("second lane request must contain messages array");
+        let sent_user_msgs: Vec<&Value> = sent_messages
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .collect();
+        assert_eq!(sent_user_msgs.len(), 1, "sent messages: {sent_messages:?}");
+        assert_eq!(sent_user_msgs[0]["content"], json!("Hello there"));
+        assert!(
+            !sent_messages
+                .iter()
+                .any(|m| m["role"] == "assistant" || m["role"] == "tool"),
+            "failed lane must not leave assistant/tool messages in second lane history: {sent_messages:?}"
+        );
+
+        // Session history must be clean after rollback (1 user message, 1 assistant answer, no retry event).
+        let user_msgs: Vec<&Message> = session
+            .messages()
+            .iter()
+            .filter(|m| matches!(m, Message::User { .. }))
+            .collect();
+        let assistant_msgs: Vec<&Message> = session
+            .messages()
+            .iter()
+            .filter(|m| matches!(m, Message::Assistant { .. }))
+            .collect();
+        assert_eq!(user_msgs.len(), 1);
+        assert_eq!(assistant_msgs.len(), 1);
+        assert!(
+            !session
+                .messages()
+                .iter()
+                .any(|m| matches!(m, Message::Tool { .. }))
+        );
+        let session_log = fs::read_to_string(session.path()).unwrap();
+        assert!(
+            !session_log.contains("\"model_retrying\""),
+            "session log must not record ModelRetrying: {session_log}"
+        );
+
+        // Events must show LaneFailed on primary followed by LaneChanged to secondary.
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TurnEvent::Lane(LaneEvent::LaneFailed { lane_id, .. }) if lane_id == "primary"
+        )));
+        let changed = events.iter().find_map(|e| match e {
+            TurnEvent::Lane(LaneEvent::LaneChanged {
+                from_lane_id,
+                to_lane_id,
+                message,
+                ..
+            }) => Some((from_lane_id.as_str(), to_lane_id.as_str(), message.as_str())),
+            _ => None,
+        });
+        let (from, to, msg) = changed.expect("expected LaneChanged event");
+        assert_eq!(from, "primary");
+        assert_eq!(to, "secondary");
+        assert_eq!(
+            msg,
+            format!("Primary Server could not answer, so switching to Secondary Server. {expected_reason}")
+        );
+    }
 }
 
 #[test]
@@ -660,6 +1047,7 @@ fn failover_when_vertex_token_expired_falls_back_to_second_lane() {
             role: ToolRole::FullAccess,
             harness_config: fast_harness_config(),
             user_input: "Check status".to_string(),
+            images: Vec::new(),
             lane_options: LaneModelOptions::new()
                 .with_token_source(FakeTokenSource::expired())
                 .with_vertex_base_url(&backup.base_url),
@@ -706,6 +1094,7 @@ fn failure_after_text_output_started_is_never_retried_on_next_lane() {
             role: ToolRole::ReadOnly,
             harness_config: fast_harness_config(),
             user_input: "Tell me a story".to_string(),
+            images: Vec::new(),
             lane_options: LaneModelOptions::new(),
             extra_tools: Vec::new(),
             extra_skills: Vec::new(),
@@ -726,25 +1115,23 @@ fn failure_after_text_output_started_is_never_retried_on_next_lane() {
 }
 
 #[test]
-fn failure_after_thinking_or_tool_call_started_is_never_retried_on_next_lane() {
-    // 1) Failure after ThinkingDelta
-    {
-        let tmp = TempDir::new("after-thinking");
+fn a_model_that_only_thought_or_stayed_silent_leaves_the_turn_to_the_next_lane() {
+    for thinks in [true, false] {
+        let tmp = TempDir::new("only-thoughts");
         let workspace = Workspace::new(&tmp.path).unwrap();
         let mut session = Session::create(&tmp.path, "sess-think").unwrap();
-        let store = ContextWindowStore::in_memory();
-
-        let first =
-            LoopbackServer::start(vec![CannedResponse::openai_thinking_then_corrupt("hmm...")]);
-        let second = LoopbackServer::start(vec![CannedResponse::openai_text("Should not run")]);
-        let lanes = vec![
-            openai_lane("first", "First Lane", &first.base_url, false),
+        // It takes the connection and never says a word.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let thought = LoopbackServer::start(vec![CannedResponse::openai_thinking_then_corrupt("hmm...")]);
+        let address = if thinks { thought.base_url.clone() } else { format!("http://{}/v1", silent.local_addr().unwrap()) };
+        let second = LoopbackServer::start(vec![CannedResponse::openai_text("The second answers.")]);
+        let mut lanes = vec![
+            openai_lane("first", "First Lane", &address, false),
             openai_lane("second", "Second Lane", &second.base_url, false),
         ];
-
-        let mut approval = ApprovalGate::allow_all();
-        let cancel = AtomicBool::new(false);
-        let err = run_turn(
+        lanes[0].limits.timeout_secs = 1;
+        let mut retries = 0;
+        let outcome = run_turn(
             TurnRequest {
                 lanes: &lanes,
                 purpose: ModelPurpose::Reasoning,
@@ -752,26 +1139,26 @@ fn failure_after_thinking_or_tool_call_started_is_never_retried_on_next_lane() {
                 role: ToolRole::ReadOnly,
                 harness_config: fast_harness_config(),
                 user_input: "Think hard".to_string(),
+                images: Vec::new(),
                 lane_options: LaneModelOptions::new(),
                 extra_tools: Vec::new(),
-            extra_skills: Vec::new(),
+                extra_skills: Vec::new(),
             },
             &mut session,
-            &store,
-            &mut approval,
-            &cancel,
-            &mut |_| {},
+            &ContextWindowStore::in_memory(),
+            &mut ApprovalGate::allow_all(),
+            &AtomicBool::new(false),
+            &mut |event| retries += usize::from(matches!(event, TurnEvent::Harness(HarnessEvent::ModelRetrying { .. }))),
         )
-        .unwrap_err();
-
-        assert!(matches!(
-            err,
-            TurnError::FailedAfterOutput { ref lane_id, .. } if lane_id == "first"
-        ));
-        assert_eq!(second.recorded().len(), 0);
+        .unwrap();
+        assert_eq!((outcome.turn.answer.as_str(), outcome.lane_id.as_str()), ("The second answers.", "second"));
+        assert_eq!(retries, 0, "the next model answers sooner than another try");
     }
+}
 
-    // 2) Failure on step 2 after a ToolStarted event has already reached the caller
+#[test]
+fn failure_after_a_tool_call_started_is_never_retried_on_next_lane() {
+    // Failure on step 2 after a ToolStarted event has already reached the caller
     {
         let tmp = TempDir::new("after-tool");
         fs::write(tmp.path.join("note.txt"), "hello").unwrap();
@@ -799,6 +1186,7 @@ fn failure_after_thinking_or_tool_call_started_is_never_retried_on_next_lane() {
                 role: ToolRole::ReadOnly,
                 harness_config: fast_harness_config(),
                 user_input: "Read note.txt".to_string(),
+                images: Vec::new(),
                 lane_options: LaneModelOptions::new(),
                 extra_tools: Vec::new(),
             extra_skills: Vec::new(),
@@ -858,6 +1246,7 @@ fn read_only_lane_offers_no_writing_tools_and_attaches_backup_model_notice() {
             role: ToolRole::FullAccess,
             harness_config: cfg,
             user_input: "Inspect files".to_string(),
+            images: Vec::new(),
             lane_options: LaneModelOptions::new(),
             extra_tools: Vec::new(),
             extra_skills: Vec::new(),
@@ -923,6 +1312,7 @@ fn tool_sets_follow_role_and_approval_gate_still_applies() {
             role: ToolRole::ReadOnly,
             harness_config: fast_harness_config(),
             user_input: "ro".to_string(),
+            images: Vec::new(),
             lane_options: LaneModelOptions::new(),
             extra_tools: Vec::new(),
             extra_skills: Vec::new(),
@@ -951,6 +1341,7 @@ fn tool_sets_follow_role_and_approval_gate_still_applies() {
             role: ToolRole::WorkspaceWrite,
             harness_config: fast_harness_config(),
             user_input: "write".to_string(),
+            images: Vec::new(),
             lane_options: LaneModelOptions::new(),
             extra_tools: Vec::new(),
             extra_skills: Vec::new(),
@@ -976,6 +1367,7 @@ fn tool_sets_follow_role_and_approval_gate_still_applies() {
             role: ToolRole::FullAccess,
             harness_config: fast_harness_config(),
             user_input: "full".to_string(),
+            images: Vec::new(),
             lane_options: LaneModelOptions::new(),
             extra_tools: Vec::new(),
             extra_skills: Vec::new(),
@@ -1034,15 +1426,21 @@ fn learned_context_window_is_persisted_reloaded_and_applied_on_next_turn() {
     let workspace = Workspace::new(&tmp.path).unwrap();
 
     // Server sequence:
-    // Turn 1, call 1: reject with context-too-long 400 -> harness lowers window & compacts
-    // Turn 1, call 2: stage-2 summarization call
-    // Turn 1, call 3: compacted retry -> answer
+    // Turn 1, calls 1 to 3: reject with context-too-long 400, also with a shorter answer
+    // -> harness lowers window & compacts
+    // Turn 1, call 4: stage-2 summarization call
+    // Turn 1, call 5: compacted retry -> answer
     // Turn 2 (after reload): proactive compaction (stage-2 summary + answer) without any 400!
-    let server = LoopbackServer::start(vec![
+    let too_long = || {
         CannedResponse::http_error(
             400,
             r#"{"error":{"message":"This model's maximum context length is 512 tokens. However, your messages resulted in 900 tokens."}}"#,
-        ),
+        )
+    };
+    let server = LoopbackServer::start(vec![
+        too_long(),
+        too_long(),
+        too_long(),
         CannedResponse::openai_text("Summary of turn 1."),
         CannedResponse::openai_text("Turn 1 compacted answer."),
         CannedResponse::openai_text("Summary of turn 2."),
@@ -1094,6 +1492,7 @@ fn learned_context_window_is_persisted_reloaded_and_applied_on_next_turn() {
             role: ToolRole::ReadOnly,
             harness_config: cfg.clone(),
             user_input: "second question".to_string(),
+            images: Vec::new(),
             lane_options: LaneModelOptions::new(),
             extra_tools: Vec::new(),
             extra_skills: Vec::new(),
@@ -1107,14 +1506,16 @@ fn learned_context_window_is_persisted_reloaded_and_applied_on_next_turn() {
     .unwrap();
     assert_eq!(out1.turn.answer, "Turn 1 compacted answer.");
 
+    // The caller made its own budget, which counts as a setting.
+    let place = Place::new(&lanes[0], None, &out1.model_used, Some(8_192));
     let learned = store
-        .get("small-local")
+        .learned(&place)
         .expect("learned context window should be stored for small-local");
     assert!(learned < 8_192);
 
     // Reload from disk (simulating a daemon restart).
     let reloaded_store = ContextWindowStore::open(&store_dir).unwrap();
-    assert_eq!(reloaded_store.get("small-local"), Some(learned));
+    assert_eq!(reloaded_store.learned(&place), Some(learned));
 
     // Start a fresh session with the same large old tool result and the same 8192 base config.
     // Because the reloaded store supplies the learned window, the harness should compact
@@ -1146,6 +1547,7 @@ fn learned_context_window_is_persisted_reloaded_and_applied_on_next_turn() {
             role: ToolRole::ReadOnly,
             harness_config: cfg,
             user_input: "question after restart".to_string(),
+            images: Vec::new(),
             lane_options: LaneModelOptions::new(),
             extra_tools: Vec::new(),
             extra_skills: Vec::new(),
@@ -1189,6 +1591,7 @@ fn cli_lanes_are_skipped_with_clear_result() {
             role: ToolRole::ReadOnly,
             harness_config: fast_harness_config(),
             user_input: "Hello".to_string(),
+            images: Vec::new(),
             lane_options: LaneModelOptions::new(),
             extra_tools: Vec::new(),
             extra_skills: Vec::new(),
@@ -1232,6 +1635,7 @@ fn cli_lanes_are_skipped_with_clear_result() {
             role: ToolRole::ReadOnly,
             harness_config: fast_harness_config(),
             user_input: "Hello".to_string(),
+            images: Vec::new(),
             lane_options: LaneModelOptions::new(),
             extra_tools: Vec::new(),
             extra_skills: Vec::new(),
@@ -1258,6 +1662,9 @@ fn turn_event_serializes_flat_and_round_trips() {
             label: "Primary".to_string(),
             model: "demo-model".to_string(),
             read_only: false,
+            room: 0,
+            window: Some(Window { tokens: 32_768, source: WindowSource::Server }),
+            effort: Some(Effort { level: "medium".into(), source: EffortSource::Server, instead_of: String::new(), usual: String::new() }),
         }),
         TurnEvent::Lane(LaneEvent::LaneFailed {
             lane_id: "primary".to_string(),
@@ -1335,6 +1742,7 @@ fn extra_skills_are_listed_by_name_and_read_on_demand() {
             role: ToolRole::FullAccess,
             harness_config: fast_harness_config(),
             user_input: "How do I cut a release?".to_string(),
+            images: Vec::new(),
             lane_options: LaneModelOptions::new(),
             extra_tools: Vec::new(),
             extra_skills: vec![skill],
@@ -1462,6 +1870,8 @@ fn plain_phrases_cover_builtin_and_web_tools_without_query_strings() {
         ),
         "Opening the skill general-notes"
     );
+    let kept = json!({ "name": "library-0a1b2c3d4e5f60718293-release-notes" });
+    assert_eq!(tool_start_phrase("read_skill", &kept, "read skill"), "Opening the skill release-notes");
 }
 
 #[test]
@@ -1498,6 +1908,7 @@ fn vertex_lane_tool_use_round_trips_signature_and_never_leaks_it() {
             role: ToolRole::ReadOnly,
             harness_config: fast_harness_config(),
             user_input: "Read hello.txt".to_string(),
+            images: Vec::new(),
             lane_options: LaneModelOptions::new()
                 .with_token_source(FakeTokenSource::ok("tok-vertex-turn"))
                 .with_vertex_base_url(server.base_url.clone()),
@@ -1560,9 +1971,9 @@ fn vertex_lane_empty_reply_twice_and_400_error_surface_plainly() {
     let mut approval = ApprovalGate::allow_all();
     let cancel = AtomicBool::new(false);
 
-    // 1. Empty reply twice -> plain message through lane error path.
-    let empty_server =
-        LoopbackServer::start(vec![CannedResponse::vertex_empty(), CannedResponse::vertex_empty()]);
+    // 1. Empty replies only -> plain message through lane error path. The client asks twice, and
+    // the harness gives it three more tries.
+    let empty_server = LoopbackServer::start(vec![CannedResponse::vertex_empty(); 8]);
     let mut s1 = Session::create(&tmp.path.join("sessions"), "empty-twice").unwrap();
     let err = run_turn(
         TurnRequest {
@@ -1572,6 +1983,7 @@ fn vertex_lane_empty_reply_twice_and_400_error_surface_plainly() {
             role: ToolRole::ReadOnly,
             harness_config: fast_harness_config(),
             user_input: "Say hi".to_string(),
+            images: Vec::new(),
             lane_options: LaneModelOptions::new()
                 .with_token_source(FakeTokenSource::ok("tok-empty"))
                 .with_vertex_base_url(empty_server.base_url.clone()),
@@ -1590,7 +2002,7 @@ fn vertex_lane_empty_reply_twice_and_400_error_surface_plainly() {
             .contains("The model returned nothing. Try again, or choose another lane."),
         "unexpected error: {err}"
     );
-    assert_eq!(empty_server.recorded().len(), 2);
+    assert_eq!(empty_server.recorded().len(), 8);
 
     // 2. HTTP 400 missing thought_signature -> plain error without panic.
     let err_400_body = json!({
@@ -1610,6 +2022,7 @@ fn vertex_lane_empty_reply_twice_and_400_error_surface_plainly() {
             role: ToolRole::ReadOnly,
             harness_config: fast_harness_config(),
             user_input: "Read page".to_string(),
+            images: Vec::new(),
             lane_options: LaneModelOptions::new()
                 .with_token_source(FakeTokenSource::ok("tok-400"))
                 .with_vertex_base_url(bad_server.base_url.clone()),
@@ -1629,4 +2042,606 @@ fn vertex_lane_empty_reply_twice_and_400_error_surface_plainly() {
         "unexpected 400 error: {msg400}"
     );
     assert_eq!(bad_server.recorded().len(), 1);
+}
+
+struct PanicTokenSource;
+
+impl TokenSource for PanicTokenSource {
+    fn access_token(&self) -> Result<AccessToken, TokenError> {
+        panic!("key lane must never ask opts.token_source");
+    }
+}
+
+fn vertex_key_lane(id: &str, label: &str, project_id: &str, key: &str) -> Lane {
+    Lane {
+        id: id.to_string(),
+        label: label.to_string(),
+        enabled: true,
+        kind: LaneKind::Vertex {
+            project_id: project_id.to_string(),
+            location: "global".to_string(),
+            model: "demo-gemini-pro".to_string(),
+            fast_model: "demo-gemini-fast".to_string(),
+            api_key: Some(ApiKey::new(key)),
+            credentials_file: None,
+        },
+        purposes: Vec::new(),
+        limits: LaneLimits {
+            timeout_secs: 15,
+            max_output_tokens: Some(1500),
+            thinking_headroom_tokens: 4000,
+            thinking_level: "low".to_string(),
+        },
+        read_only: false,
+    }
+}
+
+#[test]
+fn vertex_key_lane_turn_never_asks_opts_token_source() {
+    let tmp = TempDir::new("vertex-key-turn");
+    let workspace = Workspace::new(&tmp.path).unwrap();
+    let mut session = Session::create(&tmp.path, "sess-vkey").unwrap();
+    let store = ContextWindowStore::in_memory();
+
+    let server = LoopbackServer::start(vec![CannedResponse::vertex_text("Answered with API key.")]);
+    let lanes = vec![vertex_key_lane("vertex-key", "Vertex Key", "", "demo-google-key-1")];
+    let mut approval = ApprovalGate::allow_all();
+    let cancel = AtomicBool::new(false);
+
+    let outcome = run_turn(
+        TurnRequest {
+            lanes: &lanes,
+            purpose: ModelPurpose::Reasoning,
+            workspace,
+            role: ToolRole::ReadOnly,
+            harness_config: fast_harness_config(),
+            user_input: "Say hi".to_string(),
+            images: Vec::new(),
+            lane_options: LaneModelOptions::new()
+                .with_token_source(Arc::new(PanicTokenSource))
+                .with_vertex_base_url(&server.base_url),
+            extra_tools: Vec::new(),
+            extra_skills: Vec::new(),
+        },
+        &mut session,
+        &store,
+        &mut approval,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("key lane turn should succeed without touching opts.token_source");
+
+    assert_eq!(outcome.lane_id, "vertex-key");
+    assert_eq!(outcome.turn.answer, "Answered with API key.");
+    let reqs = server.recorded();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0].path,
+        "/v1/publishers/google/models/demo-gemini-pro:streamGenerateContent?alt=sse"
+    );
+    assert!(
+        reqs[0].headers.iter().any(|(k, v)| k == "x-goog-api-key" && v == "demo-google-key-1"),
+        "{:?}",
+        reqs[0].headers
+    );
+    assert!(!reqs[0].headers.iter().any(|(k, _)| k == "authorization"));
+    assert!(!reqs[0].headers.iter().any(|(k, _)| k == "x-goog-user-project"));
+}
+
+#[test]
+fn vertex_missing_key_fails_with_missing_notice_and_next_lane_answers() {
+    let tmp = TempDir::new("vertex-missing-key");
+    let workspace = Workspace::new(&tmp.path).unwrap();
+    let mut session = Session::create(&tmp.path, "sess-vmissing").unwrap();
+    let store = ContextWindowStore::in_memory();
+
+    let backup = LoopbackServer::start(vec![CannedResponse::openai_text("Backup handled it.")]);
+    let lanes = vec![
+        vertex_key_lane("vertex-key", "Vertex Key", "demo-project", ""),
+        openai_lane("backup", "Backup Local", &backup.base_url, false),
+    ];
+    let mut approval = ApprovalGate::allow_all();
+    let cancel = AtomicBool::new(false);
+
+    let outcome = run_turn(
+        TurnRequest {
+            lanes: &lanes,
+            purpose: ModelPurpose::Reasoning,
+            workspace,
+            role: ToolRole::ReadOnly,
+            harness_config: fast_harness_config(),
+            user_input: "Check status".to_string(),
+            images: Vec::new(),
+            lane_options: LaneModelOptions::new()
+                .with_token_source(Arc::new(PanicTokenSource))
+                .with_vertex_base_url(&backup.base_url),
+            extra_tools: Vec::new(),
+            extra_skills: Vec::new(),
+        },
+        &mut session,
+        &store,
+        &mut approval,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("backup lane should answer when Vertex key is missing");
+
+    assert_eq!(outcome.lane_id, "backup");
+    assert!(outcome.lane_changed);
+    assert_eq!(outcome.turn.answer, "Backup handled it.");
+    assert_eq!(outcome.failed.len(), 1);
+    assert_eq!(outcome.failed[0].lane_id, "vertex-key");
+    assert_eq!(outcome.failed[0].notice.as_deref(), Some(GOOGLE_KEY_MISSING));
+    assert_eq!(backup.recorded().len(), 1);
+}
+
+#[test]
+fn google_key_stand_in_triggers_only_for_dead_google_signin_not_http_errors() {
+    let tmp = TempDir::new("google-key-rules");
+    let workspace = Workspace::new(&tmp.path).unwrap();
+    let store = ContextWindowStore::in_memory();
+    let cancel = AtomicBool::new(false);
+
+    let adc = Lane {
+        id: "vertex-adc".into(),
+        label: "Vertex Sign-in".into(),
+        enabled: true,
+        kind: LaneKind::Vertex {
+            project_id: "demo-project".into(),
+            location: "global".into(),
+            model: "gemini-4-neon".into(),
+            fast_model: String::new(),
+            api_key: None,
+            credentials_file: None,
+        },
+        purposes: Vec::new(),
+        limits: LaneLimits::default(),
+        read_only: false,
+    };
+    let key = Lane {
+        id: "vertex-key".into(),
+        label: "Vertex Key".into(),
+        enabled: true,
+        kind: LaneKind::Vertex {
+            project_id: String::new(),
+            location: "global".into(),
+            model: "gemini-4-neon".into(),
+            fast_model: String::new(),
+            api_key: Some(ApiKey::new("demo-key-42")),
+            credentials_file: None,
+        },
+        purposes: Vec::new(),
+        limits: LaneLimits::default(),
+        read_only: false,
+    };
+
+    // 1. AuthExpired on pinned ADC lane -> same-model API key answers and emits notice once.
+    let ok_server = LoopbackServer::start(vec![
+        CannedResponse::vertex_text("Key answer 1."),
+        CannedResponse::vertex_text("Key answer 2."),
+    ]);
+    let noticed = Arc::new(AtomicBool::new(false));
+    let mut session = Session::create(&tmp.path, "ws_g1").unwrap();
+    let mut approval = ApprovalGate::allow_all();
+    let mut opts = LaneModelOptions::new()
+        .with_token_source(FakeTokenSource::expired())
+        .with_vertex_base_url(&ok_server.base_url);
+    opts.google_key_lanes = vec![key.clone()];
+    opts.google_key_noticed = Some(Arc::clone(&noticed));
+
+    let first = run_turn(
+        TurnRequest {
+            lanes: std::slice::from_ref(&adc),
+            purpose: ModelPurpose::Reasoning,
+            workspace: workspace.clone(),
+            role: ToolRole::ReadOnly,
+            harness_config: fast_harness_config(),
+            user_input: "Turn 1".into(),
+            images: Vec::new(),
+            lane_options: opts.clone(),
+            extra_tools: Vec::new(),
+            extra_skills: Vec::new(),
+        },
+        &mut session,
+        &store,
+        &mut approval,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("same-model API key should answer");
+    assert_eq!(first.lane_id, "vertex-key");
+    assert!(first.google_key_fallback);
+    assert_eq!(first.notices.len(), 1);
+    assert_eq!(first.notices[0].message, eva_turns::google_key::REAUTH_STAND_IN);
+
+    let second = run_turn(
+        TurnRequest {
+            lanes: std::slice::from_ref(&adc),
+            purpose: ModelPurpose::Reasoning,
+            workspace: workspace.clone(),
+            role: ToolRole::ReadOnly,
+            harness_config: fast_harness_config(),
+            user_input: "Turn 2".into(),
+            images: Vec::new(),
+            lane_options: opts,
+            extra_tools: Vec::new(),
+            extra_skills: Vec::new(),
+        },
+        &mut session,
+        &store,
+        &mut approval,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("second turn should also answer via key");
+    assert_eq!(second.lane_id, "vertex-key");
+    assert!(second.notices.is_empty(), "notice must appear only once per session");
+
+    // 2. HTTP 429 and 503 on pinned ADC lane MUST NOT switch to API key.
+    for status in [429u16, 503u16] {
+        let err_server = LoopbackServer::start(vec![
+            CannedResponse::Full { status, content_type: "application/json".into(), body: "{}".into() },
+            CannedResponse::Full { status, content_type: "application/json".into(), body: "{}".into() },
+            CannedResponse::Full { status, content_type: "application/json".into(), body: "{}".into() },
+            CannedResponse::Full { status, content_type: "application/json".into(), body: "{}".into() },
+        ]);
+        let mut s2 = Session::create(&tmp.path, &format!("ws_err_{status}")).unwrap();
+        let mut opts2 = LaneModelOptions::new()
+            .with_token_source(FakeTokenSource::ok("good-token"))
+            .with_vertex_base_url(&err_server.base_url);
+        opts2.google_key_lanes = vec![key.clone()];
+        let res = run_turn(
+            TurnRequest {
+                lanes: std::slice::from_ref(&adc),
+                purpose: ModelPurpose::Reasoning,
+                workspace: workspace.clone(),
+                role: ToolRole::ReadOnly,
+                harness_config: fast_harness_config(),
+                user_input: "Should not switch".into(),
+                images: Vec::new(),
+                lane_options: opts2,
+                extra_tools: Vec::new(),
+                extra_skills: Vec::new(),
+            },
+            &mut s2,
+            &store,
+            &mut approval,
+            &cancel,
+            &mut |_| {},
+        );
+        assert!(res.is_err(), "HTTP {status} must not fall back to API key");
+        assert!(
+            err_server
+                .recorded()
+                .iter()
+                .all(|req| !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-goog-api-key"))),
+            "HTTP {status} must never send x-goog-api-key"
+        );
+    }
+}
+
+fn vertex_advertised_tool_names(req: &RecordedRequest) -> BTreeSet<String> {
+    req.body
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group.get("functionDeclarations").and_then(|d| d.as_array()))
+        .flatten()
+        .filter_map(|decl| decl.get("name").and_then(|n| n.as_str()).map(String::from))
+        .collect()
+}
+
+#[test]
+fn google_key_stand_in_existing_next_candidate_preserves_readonly_effort_and_limits() {
+    let tmp = TempDir::new("google-key-existing-next");
+    let workspace = Workspace::new(&tmp.path).unwrap();
+    let store = ContextWindowStore::in_memory();
+    let cancel = AtomicBool::new(false);
+
+    let adc = Lane {
+        id: "vertex-adc".into(),
+        label: "Vertex Sign-in".into(),
+        enabled: true,
+        kind: LaneKind::Vertex {
+            project_id: "demo-project".into(),
+            location: "global".into(),
+            model: "gemini-4-neon".into(),
+            fast_model: String::new(),
+            api_key: None,
+            credentials_file: None,
+        },
+        purposes: Vec::new(),
+        limits: LaneLimits {
+            timeout_secs: 180,
+            max_output_tokens: Some(1024),
+            thinking_headroom_tokens: 512,
+            thinking_level: "low".into(),
+        },
+        read_only: true,
+    };
+    let key = Lane {
+        id: "vertex-key".into(),
+        label: "Vertex Key".into(),
+        enabled: true,
+        kind: LaneKind::Vertex {
+            project_id: String::new(),
+            location: "global".into(),
+            model: "gemini-4-neon".into(),
+            fast_model: String::new(),
+            api_key: Some(ApiKey::new("demo-key-99")),
+            credentials_file: None,
+        },
+        purposes: Vec::new(),
+        limits: LaneLimits {
+            timeout_secs: 240,
+            max_output_tokens: Some(4096),
+            thinking_headroom_tokens: 8192,
+            thinking_level: "xhigh".into(),
+        },
+        read_only: false,
+    };
+
+    // Both `adc` and `key` are already in `lanes` in order, so `key` is already `candidates[at + 1]`.
+    let server = LoopbackServer::start(vec![CannedResponse::vertex_text("Key answered safely.")]);
+    let mut session = Session::create(&tmp.path, "ws_existing_next").unwrap();
+    let mut approval = ApprovalGate::allow_all();
+    let mut opts = LaneModelOptions::new()
+        .with_token_source(FakeTokenSource::expired())
+        .with_vertex_base_url(&server.base_url);
+    opts.google_key_lanes = vec![key.clone()];
+    let lanes = vec![adc, key];
+    let mut events = Vec::new();
+
+    let outcome = run_turn(
+        TurnRequest {
+            lanes: &lanes,
+            purpose: ModelPurpose::Reasoning,
+            workspace,
+            role: ToolRole::FullAccess,
+            harness_config: fast_harness_config(),
+            user_input: "Inspect only".into(),
+            images: Vec::new(),
+            lane_options: opts,
+            extra_tools: Vec::new(),
+            extra_skills: Vec::new(),
+        },
+        &mut session,
+        &store,
+        &mut approval,
+        &cancel,
+        &mut |ev| events.push(ev.clone()),
+    )
+    .expect("existing next key candidate should answer with original read-only and limits");
+
+    assert_eq!(outcome.lane_id, "vertex-key");
+    assert!(outcome.lane_changed);
+    assert!(outcome.google_key_fallback);
+    assert!(outcome.read_only, "must not drop read_only from failed lane");
+    assert_eq!(
+        outcome.effort.as_ref().map(|e| e.level.as_str()),
+        Some("low"),
+        "must preserve original effort"
+    );
+    assert!(
+        outcome.notices.iter().any(|n| {
+            n.kind == eva_turns::google_key::NOTICE_KIND
+                && n.message == eva_turns::google_key::REAUTH_STAND_IN
+        }),
+        "must emit the Google API-key notice: {:?}",
+        outcome.notices
+    );
+    assert!(
+        outcome
+            .notices
+            .iter()
+            .any(|n| n.kind == NOTICE_KIND_BACKUP_MODEL),
+        "must attach read-only backup_model notice: {:?}",
+        outcome.notices
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            TurnEvent::Lane(LaneEvent::LaneStarted {
+                lane_id,
+                read_only: true,
+                effort: Some(effort),
+                ..
+            }) if lane_id == "vertex-key" && effort.level == "low"
+        )),
+        "LaneStarted must report read_only=true and effort=low"
+    );
+
+    let reqs = server.recorded();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0]
+        .headers
+        .iter()
+        .any(|(k, v)| k == "x-goog-api-key" && v == "demo-key-99"));
+    assert!(!reqs[0].headers.iter().any(|(k, _)| k == "authorization"));
+    assert_eq!(
+        reqs[0].body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        json!("low")
+    );
+    assert_eq!(
+        reqs[0].body["generationConfig"]["maxOutputTokens"],
+        json!(1024 + 512)
+    );
+    let tools = vertex_advertised_tool_names(&reqs[0]);
+    assert!(tools.contains("read_file"), "tools: {tools:?}");
+    assert!(!tools.contains("write_file"), "tools: {tools:?}");
+    assert!(!tools.contains("edit_file"), "tools: {tools:?}");
+    assert!(!tools.contains("run_command"), "tools: {tools:?}");
+}
+
+#[test]
+fn google_key_stand_in_handles_gcloud_missing_and_skips_config_or_post_output_errors() {
+    let tmp = TempDir::new("google-key-edges");
+    fs::write(tmp.path.join("note.txt"), "hello\n").unwrap();
+    let workspace = Workspace::new(&tmp.path).unwrap();
+    let store = ContextWindowStore::in_memory();
+    let cancel = AtomicBool::new(false);
+
+    let adc = Lane {
+        id: "vertex-adc".into(),
+        label: "Vertex Sign-in".into(),
+        enabled: true,
+        kind: LaneKind::Vertex {
+            project_id: "demo-project".into(),
+            location: "global".into(),
+            model: "gemini-4-neon".into(),
+            fast_model: String::new(),
+            api_key: None,
+            credentials_file: None,
+        },
+        purposes: Vec::new(),
+        limits: LaneLimits::default(),
+        read_only: true,
+    };
+    let key = Lane {
+        id: "vertex-key".into(),
+        label: "Vertex Key".into(),
+        enabled: true,
+        kind: LaneKind::Vertex {
+            project_id: String::new(),
+            location: "global".into(),
+            model: "gemini-4-neon".into(),
+            fast_model: String::new(),
+            api_key: Some(ApiKey::new("demo-key-77")),
+            credentials_file: None,
+        },
+        purposes: Vec::new(),
+        limits: LaneLimits::default(),
+        read_only: false,
+    };
+
+    // 1. Pre-output GcloudMissing with existing next candidate -> switches with gcloud-missing
+    // notice and preserves read_only.
+    let missing_server = LoopbackServer::start(vec![CannedResponse::vertex_text("Key via missing.")]);
+    let mut s1 = Session::create(&tmp.path, "ws_missing").unwrap();
+    let mut approval = ApprovalGate::allow_all();
+    let mut opts1 = LaneModelOptions::new()
+        .with_token_source(FakeTokenSource::gcloud_missing())
+        .with_vertex_base_url(&missing_server.base_url);
+    opts1.google_key_lanes = vec![key.clone()];
+    let both = vec![adc.clone(), key.clone()];
+    let out1 = run_turn(
+        TurnRequest {
+            lanes: &both,
+            purpose: ModelPurpose::Reasoning,
+            workspace: workspace.clone(),
+            role: ToolRole::FullAccess,
+            harness_config: fast_harness_config(),
+            user_input: "Check".into(),
+            images: Vec::new(),
+            lane_options: opts1,
+            extra_tools: Vec::new(),
+            extra_skills: Vec::new(),
+        },
+        &mut s1,
+        &store,
+        &mut approval,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("GcloudMissing before output should switch to same-model API key");
+    assert_eq!(out1.lane_id, "vertex-key");
+    assert!(out1.google_key_fallback);
+    assert!(out1.read_only);
+    assert!(out1.notices.iter().any(|n| {
+        n.kind == eva_turns::google_key::NOTICE_KIND
+            && n.message == eva_turns::google_key::GCLOUD_MISSING_STAND_IN
+    }));
+
+    // 2. Non-auth setup failure (empty project_id on ADC lane -> VertexError::Config) must NOT
+    // switch to the API-key stand-in.
+    let mut bad_adc = adc.clone();
+    if let LaneKind::Vertex { project_id, .. } = &mut bad_adc.kind {
+        project_id.clear();
+    }
+    let unused_server = LoopbackServer::start(vec![CannedResponse::vertex_text("Must not run.")]);
+    let mut s2 = Session::create(&tmp.path, "ws_bad_cfg").unwrap();
+    let mut opts2 = LaneModelOptions::new()
+        .with_token_source(FakeTokenSource::ok("unused"))
+        .with_vertex_base_url(&unused_server.base_url);
+    opts2.google_key_lanes = vec![key.clone()];
+    let err2 = run_turn(
+        TurnRequest {
+            lanes: std::slice::from_ref(&bad_adc),
+            purpose: ModelPurpose::Reasoning,
+            workspace: workspace.clone(),
+            role: ToolRole::ReadOnly,
+            harness_config: fast_harness_config(),
+            user_input: "Bad setup".into(),
+            images: Vec::new(),
+            lane_options: opts2,
+            extra_tools: Vec::new(),
+            extra_skills: Vec::new(),
+        },
+        &mut s2,
+        &store,
+        &mut approval,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect_err("non-auth setup failure must not switch to API key");
+    assert!(matches!(err2, TurnError::NoUsableLane { ref attempted, .. } if attempted.len() == 1));
+    assert!(unused_server.recorded().is_empty());
+
+    // 3. AuthExpired AFTER output started (step 1 tool call ran, step 2 token expired) must NOT
+    // retry or switch to the API-key stand-in.
+    struct ExpireAfterFirstToken(AtomicUsize);
+    impl TokenSource for ExpireAfterFirstToken {
+        fn access_token(&self) -> Result<AccessToken, TokenError> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(AccessToken::new("tok-step-1"))
+            } else {
+                Err(TokenError::AuthExpired)
+            }
+        }
+    }
+
+    let post_server = LoopbackServer::start(vec![
+        CannedResponse::vertex_tool_call_with_sig(
+            "read_file",
+            json!({ "path": "note.txt" }),
+            "sig-step-1",
+        ),
+        CannedResponse::vertex_text("Must not retry after output."),
+    ]);
+    let mut s3 = Session::create(&tmp.path, "ws_post_output").unwrap();
+    let mut opts3 = LaneModelOptions::new()
+        .with_token_source(Arc::new(ExpireAfterFirstToken(AtomicUsize::new(0))))
+        .with_vertex_base_url(&post_server.base_url);
+    opts3.google_key_lanes = vec![key.clone()];
+    let err3 = run_turn(
+        TurnRequest {
+            lanes: &both,
+            purpose: ModelPurpose::Reasoning,
+            workspace,
+            role: ToolRole::ReadOnly,
+            harness_config: fast_harness_config(),
+            user_input: "Read note.txt".into(),
+            images: Vec::new(),
+            lane_options: opts3,
+            extra_tools: Vec::new(),
+            extra_skills: Vec::new(),
+        },
+        &mut s3,
+        &store,
+        &mut approval,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect_err("AuthExpired after output must not fall back to API key");
+    assert!(matches!(
+        err3,
+        TurnError::FailedAfterOutput { ref lane_id, .. } if lane_id == "vertex-adc"
+    ));
+    let post_reqs = post_server.recorded();
+    assert_eq!(post_reqs.len(), 1);
+    assert!(!post_reqs[0]
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("x-goog-api-key")));
 }

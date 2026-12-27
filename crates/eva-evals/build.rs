@@ -11,12 +11,37 @@ const ORIGINAL_FILENAME: &str = "eva-evals.exe";
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    list_long_tasks();
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
     embed_windows_resources();
+}
+
+/// Every file in `tasks/long` is a built-in task. A new one needs no entry anywhere.
+fn list_long_tasks() {
+    println!("cargo:rerun-if-changed=tasks/long");
+    let folder = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by Cargo"))
+        .join("tasks")
+        .join("long");
+    let mut files: Vec<PathBuf> = fs::read_dir(&folder)
+        .expect("read tasks/long")
+        .map(|entry| entry.expect("read an entry of tasks/long").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+        .collect();
+    files.sort();
+    let entries: String = files
+        .iter()
+        .map(|path| {
+            let name = path.file_name().expect("a file has a name").to_string_lossy();
+            let path = path.to_str().expect("the path of the source folder is not UTF-8");
+            format!("    ({name:?}, include_str!({path:?})),\n")
+        })
+        .collect();
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR set by Cargo"));
+    fs::write(out_dir.join("long_tasks.rs"), format!("&[\n{entries}]\n")).expect("write long_tasks.rs");
 }
 
 fn parse_version_quad(version: &str) -> (u16, u16, u16, u16) {
@@ -97,7 +122,7 @@ BEGIN
             VALUE "FileDescription", "{desc}\0"
             VALUE "FileVersion", "{ver}\0"
             VALUE "InternalName", "{internal}\0"
-            VALUE "LegalCopyright", "MITNC-1.0 License\0"
+            VALUE "LegalCopyright", "MIT License\0"
             VALUE "OriginalFilename", "{orig}\0"
             VALUE "ProductName", "Eva Agent Workspace\0"
             VALUE "ProductVersion", "{ver}\0"

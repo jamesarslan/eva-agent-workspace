@@ -1,7 +1,7 @@
 ---
 name: verify-change
 description: "Verify a code change before reporting done. Use after any edit to run the project's test, lint and build commands, read the real output and report what passed, failed or was not run."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.4.0"
@@ -33,21 +33,21 @@ metadata:
 
    For `package.json`, run only scripts that `npm run` lists. Use `pnpm`, `yarn` or `bun` in place of `npm` when `pnpm-lock.yaml`, `yarn.lock`, or `bun.lock` or `bun.lockb` exists.
 2. List what you changed: `git status --short`. If the folder is not a Git repository, list the files you edited. Pick the tests that cover those files.
-3. Run the checks one at a time, in this order: the narrowest test for your change, the full test command, lint, then typecheck or build. Run each one in this form, which keeps the exit code and shows only the end of the output:
+3. Run the checks one at a time, in this order: the narrowest test for your change, the full test command, lint, then typecheck or build. Run each one as a command of its own, with nothing before `log=`, so that Eva does not have to ask for it. This form keeps the exit code, names the log file and shows only the end of the output:
 
    ```
-   <command> > /tmp/check.log 2>&1; echo "exit=$?"; tail -n 40 /tmp/check.log
+   log=$(mktemp); <command> > "$log" 2>&1; echo "exit=$? log=$log"; tail -n 40 "$log"
    ```
 
    In PowerShell: `<command> *> $env:TEMP\check.log; "exit=$LASTEXITCODE"; Get-Content $env:TEMP\check.log -Tail 40`
 4. Read the result. A check passed only when all of these are true:
-   - The line `exit=0` was printed.
+   - The line starts with `exit=0`.
    - The output has a summary that shows work was done: a number of tests above zero, or no errors reported.
    - The summary includes your change. If you added a test, its name appears or the count went up.
 
    "0 tests", "no tests ran" or "no test files found" means not run, whatever the exit code is.
 5. When a check fails:
-   - Find the first error, not the last: `grep -n -i -E "error|fail" /tmp/check.log | head -n 20`.
+   - Find the first error, not the last: `grep -n -i -E "error|fail" <log file> | head -n 20`.
    - If your change caused it, fix the code and run the same command again. When it passes, run the earlier checks again.
    - If it is in code you did not touch and your change cannot affect it, leave it alone. Report it as failed, with its first error line, and say why your change is not the cause.
    - If the same check still fails after two different fixes, stop and report what you tried.

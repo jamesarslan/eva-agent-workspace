@@ -169,7 +169,12 @@ fn wait_script_for_shot(shot: &DocShot) -> String {
                 view &&
                 h1 &&
                 h1.textContent.trim() === "First steps" &&
-                cards.length === 5 &&
+                view.querySelector('.setup-path [data-setup-step="server"]') &&
+                view.querySelector('.setup-path [data-setup-step="1"]') &&
+                view.querySelector('.setup-path [data-setup-step="2"]') &&
+                view.querySelector(".setup-start") &&
+                cards.length === 6 &&
+                document.getElementById("first-step-work-level") &&
                 document.querySelector('[data-first-steps-engine="omp"]') &&
                 modelCard &&
                 modelCard.dataset.state === "todo"
@@ -279,8 +284,22 @@ fn wait_script_for_shot(shot: &DocShot) -> String {
         "models.png" => r##"
             await waitForState(() => {
               const h1 = document.querySelector("#main-content h1");
-              return Boolean(h1 && h1.textContent.trim() === "Models" &&
-                document.querySelector(".models-accounts #models-who-answers") && document.querySelector(".models-local-link"));
+              const defaults = document.getElementById("models-defaults");
+              const chatDefault = document.getElementById("models-default-chat");
+              const workDefault = document.getElementById("models-default-work");
+              return Boolean(
+                h1 &&
+                h1.textContent.trim() === "Models" &&
+                defaults &&
+                !defaults.hidden &&
+                chatDefault &&
+                !chatDefault.textContent.includes("Loading") &&
+                workDefault &&
+                !workDefault.textContent.includes("Loading") &&
+                document.querySelector(".models-accounts #models-other-accounts .model-account-row") &&
+                document.querySelector("#models-found [data-found]") &&
+                document.getElementById("models-advanced")
+              );
             }, "Models view");
         "##,
         "packs.png" => r##"
@@ -296,29 +315,28 @@ fn wait_script_for_shot(shot: &DocShot) -> String {
         "machines.png" => r##"
             await waitForState(() => {
               const h1 = document.querySelector("#main-content h1");
-              return Boolean(h1 && h1.textContent.trim() === "Machines" && document.querySelector(".machine-card"));
-            }, "Machines view");
+              return Boolean(
+                h1 &&
+                h1.textContent.trim() === "Computers" &&
+                document.querySelectorAll(".machine-card").length >= 2
+              );
+            }, "Computers view");
+            const addBtn = [...document.querySelectorAll(".page-head-actions button")]
+              .find((b) => b.textContent.trim() === "Add a computer");
+            if (addBtn) {
+              addBtn.click();
+              await waitForState(() => document.querySelector("form.machine-add #machine-target"), "Add a computer form");
+              document.activeElement?.blur();
+            }
         "##,
         "plugins.png" => r##"
-            await waitForState(() => {
-              const h1 = document.querySelector("#main-content h1");
-              return Boolean(h1 && h1.textContent.trim() === "Plugins" && document.querySelector("details.disclosure-row"));
-            }, "Plugins view");
-            const github = document.querySelector('[data-plugin-id="github"]');
-            if (!github.open) github.querySelector("summary").click();
-            await waitForState(() => document.querySelector('[data-plugin-id="github"] .plugin-tool-row'),
-              "Example account permissions");
-            // The sample tool list includes a write action. Show it on a writable demo account.
-            const edit = document.querySelector('[data-plugin-id="github"] [data-plugin-edit-account]');
-            const account = edit.dataset.pluginEditAccount;
-            edit.click();
-            const form = document.querySelector('[data-plugin-account-form="' + account + '"]');
-            const readOnly = document.getElementById("plugin-form-" + account + "-ro");
-            if (readOnly.checked) readOnly.click();
-            form.requestSubmit();
-            await waitForState(() => !document.querySelector('[data-plugin-account-form="' + account + '"]')
-              && document.querySelector('[data-plugin-id="github"] .plugin-tool-row'), "Updated demo account");
-            document.querySelector('[data-plugin-id="github"]').scrollIntoView({block: "start"});
+            await waitForState(() => document.querySelector(".your-plugins .your-plugin-open"), "Your apps");
+            const open = [...document.querySelectorAll(".your-plugins .your-plugin-open")];
+            (open.find((link) => link.getAttribute("aria-label").toLowerCase().includes("github")) || open[0]).click();
+            await waitForState(() => document.querySelector(".app-rule-open"), "The page of an app");
+            for (const group of ["changes", "danger"]) document.querySelector('[data-rule-of="' + group + '"] .app-rule-open').click();
+            await waitForState(() => document.querySelectorAll('[data-rule-of^="tool:"]').length > 2, "The tools of an app");
+            document.activeElement.blur();
         "##,
         "work-start.png" => r##"
             const selector = '[data-work-launcher="p_notes"]';
@@ -337,33 +355,183 @@ fn wait_script_for_shot(shot: &DocShot) -> String {
               .map(a => a.finished.catch(() => {})));
         "##,
         "local-models.png" => r##"
-            await waitForState(() => document.querySelector("#local-search") &&
-              document.querySelector("#local-servers") && document.querySelector(".local-results > *"), "local model page");
+            await waitForState(() => {
+              const h1 = document.querySelector("#main-content h1");
+              return Boolean(
+                h1 &&
+                h1.textContent.trim() === "Local models" &&
+                document.querySelector("#local-search") &&
+                document.querySelector("#local-servers .local-row") &&
+                document.querySelector("#local-runtime .local-row") &&
+                document.querySelector(".local-results .local-row") &&
+                !document.querySelector(".skeleton")
+              );
+            }, "local model page");
         "##,
         "agents.png" | "agents-dark.png" => r##"
-            await waitForState(() => document.querySelector(".agents-page .agent-card"), "agents ready");
+            await waitForState(() => {
+              const h1 = document.querySelector(".agents-page h1");
+              return Boolean(h1 && h1.textContent.trim() === "Agents" && document.querySelector(".agents-page .agent-card"));
+            }, "agents ready");
         "##,
         "market.png" | "market-dark.png" => r##"
-            await waitForState(() => document.querySelector(".market-hub"), "market ready");
+            await waitForState(() => {
+              const h1 = document.querySelector(".market-page h1");
+              return Boolean(
+                h1 &&
+                h1.textContent.trim() === "Skills" &&
+                document.querySelector(".market-hub") &&
+                document.querySelector(".market-card") &&
+                document.querySelector(".own-skills .market-usage-row")
+              );
+            }, "skills ready");
         "##,
         "connections.png" => r##"
-            await waitForState(() => document.querySelector(".connection-entry"), "connections ready");
+            await waitForState(() => {
+              const h1 = document.querySelector(".connections-page h1");
+              const webSearch = document.querySelector(".connections-page .tool-switch");
+              return Boolean(
+                h1 &&
+                h1.textContent.trim() === "Tools" &&
+                document.querySelector(".connection-entry") &&
+                !document.querySelector(".connections-page .studio-loading") &&
+                webSearch &&
+                webSearch.textContent.includes("On")
+              );
+            }, "tools ready");
         "##,
         "library.png" => r##"
-            await waitForState(() => document.querySelector(".library-hit"), "library ready");
+            await waitForState(() => {
+              const h1 = document.querySelector(".library-page h1");
+              return Boolean(
+                h1 &&
+                h1.textContent.trim() === "Library" &&
+                document.querySelector(".library-hit") &&
+                document.querySelector(".library-reader .library-body")
+              );
+            }, "library ready");
         "##,
         "usage.png" => r##"
-            await waitForState(() => document.querySelector(".usage-chart svg"), "usage ready");
+            await waitForState(() => {
+              const h1 = document.querySelector(".usage-page h1");
+              return Boolean(
+                h1 &&
+                h1.textContent.trim() === "Usage" &&
+                document.querySelector(".usage-chart svg") &&
+                !document.querySelector(".usage-page .studio-loading")
+              );
+            }, "usage ready");
         "##,
         "settings.png" => r##"
             await waitForState(() => {
               const h1 = document.querySelector("#main-content h1");
-              return Boolean(h1 && h1.textContent.trim() === "Settings" && document.querySelector("details.lane-row"));
+              return Boolean(
+                h1 &&
+                h1.textContent.trim() === "Settings" &&
+                document.querySelector("details.lane-row") &&
+                document.querySelector("#settings-this-computer-panel:not([hidden]) .this-computer-row")
+              );
             }, "Settings view");
+        "##,
+        "watch-factory.png" => r##"
+            await waitForState(() => {
+              const h1 = document.querySelector("#main-content h1");
+              const inspector = document.querySelector(".wf-inspector");
+              return Boolean(
+                h1 &&
+                h1.textContent.trim() === "Date filter demo" &&
+                document.querySelectorAll(".wf-row").length >= 6 &&
+                document.querySelector(".wf-room canvas") &&
+                inspector &&
+                inspector.textContent.trim().length > 0
+              );
+            }, "Watch factory demo view");
+        "##,
+        "work-session.png" => r##"
+            await waitForState(() => {
+              const h1 = document.querySelector(".work-session-view h1");
+              return Boolean(
+                h1 &&
+                h1.textContent.trim().length > 0 &&
+                h1.textContent.trim() !== "Work session" &&
+                document.querySelector(".work-approval-card") &&
+                document.querySelector(".work-question-card")
+              );
+            }, "Work session view");
+        "##,
+        "factories.png" => r##"
+            await waitForState(() => {
+              const h1 = document.querySelector('.factories-view[data-loaded="true"] h1');
+              return Boolean(
+                h1 &&
+                h1.textContent.trim() === "Build" &&
+                document.querySelector(".factory-card")
+              );
+            }, "Build view");
+        "##,
+        "templates.png" => r##"
+            await waitForState(() => {
+              const h1 = document.querySelector("#main-content h1");
+              return Boolean(h1 && h1.textContent.trim() === "Templates" && document.querySelector(".template-card"));
+            }, "Templates view");
+        "##,
+        "sessions.png" => r##"
+            await waitForState(() => {
+              const h1 = document.querySelector("#main-content h1");
+              return Boolean(h1 && h1.textContent.trim() === "Session history" && document.querySelector(".session-row"));
+            }, "Session history view");
+        "##,
+        "terminal.png" => r##"
+            await waitForState(() => {
+              const h1 = document.querySelector("#main-content h1");
+              return Boolean(
+                h1 &&
+                h1.textContent.trim() === "Terminal" &&
+                document.querySelector("#terminal-presets .terminal-preset-btn") &&
+                document.getElementById("terminal-frame")
+              );
+            }, "Terminal view");
         "##,
         _ => r##"
             await waitForState(() => Boolean(document.querySelector("#main-content h1")), "view heading");
         "##,
+    };
+
+    let sidebar_wait = if shot.require_signin {
+        ""
+    } else if shot.view == Some("first-steps") {
+        r##"
+            await waitForState(() => {
+              const oneList = document.getElementById("one-list");
+              const note = oneList && oneList.querySelector(".agent-chats-note");
+              const nav = document.getElementById("nav-first-steps");
+              return Boolean(
+                document.querySelector("#conn-mark.ok") &&
+                document.getElementById("draft-bar")?.hidden !== false &&
+                oneList &&
+                note &&
+                note.textContent.trim() === "Your chats appear here." &&
+                nav &&
+                !nav.hidden
+              );
+            }, "sidebar fresh state");
+        "##
+    } else {
+        r##"
+            await waitForState(() => {
+              const oneList = document.getElementById("one-list");
+              return Boolean(
+                document.querySelector("#conn-mark.ok") &&
+                document.getElementById("draft-bar")?.hidden !== false &&
+                oneList &&
+                oneList.querySelector(".chat-thread-item") &&
+                !oneList.textContent.includes("Reading your chats") &&
+                !document.getElementById("nav-routines")?.hidden &&
+                !document.getElementById("nav-agents")?.hidden &&
+                !document.getElementById("nav-factories")?.hidden
+              );
+            }, "sidebar one-list and used pages");
+        "##
     };
 
     let verify_block = if shot.verify_logo_and_no_error {
@@ -443,6 +611,7 @@ fn wait_script_for_shot(shot: &DocShot) -> String {
               obs.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true }});
             }});
           }}
+          {sidebar_wait}
           {setup_and_check}
           await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
           let check = null;
@@ -514,6 +683,15 @@ fn run_capture(browser: &str, out_dir: PathBuf, only: Option<&str>) -> Result<()
 
     let deadline = Instant::now() + TOTAL_CAPTURE_TIMEOUT;
     let mut session = CdpSession::launch(browser, deadline)?;
+    // Clear origin storage before each page script boots so pagehide drafts (e.g. from work-start.png) never leak.
+    session.send_command(
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({
+            "source": "if (location.protocol === 'http:') { try { localStorage.clear(); sessionStorage.clear(); } catch (_) {} }",
+        }),
+        deadline,
+        "clear storage before page boot",
+    )?;
 
     let mut result = Ok(());
     for shot in shots {

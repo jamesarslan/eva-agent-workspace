@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use eva_harness::harness::teaching_result_token_budget;
 use eva_harness::{
@@ -29,13 +29,12 @@ struct TempDir {
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        // Not the time: two tests can start within one tick of the clock.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "eva-harness-resilience-{tag}-{}-{nanos}",
-            std::process::id()
+            "eva-harness-resilience-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
@@ -157,6 +156,7 @@ fn tool_reply(id: &str, name: &str, args: &str) -> ModelReply {
             prompt_tokens: 100,
             completion_tokens: 20,
             total_tokens: 120,
+            ..Default::default()
         }),
         provider_data: None,
     }
@@ -172,6 +172,7 @@ fn text_reply(text: &str) -> ModelReply {
             prompt_tokens: 110,
             completion_tokens: 15,
             total_tokens: 125,
+            ..Default::default()
         }),
         provider_data: None,
     }
@@ -187,7 +188,7 @@ fn tool_results(session: &Session) -> Vec<(String, String, bool)> {
                 content,
                 is_error,
                 ..
-            } => Some((name.clone(), content.clone(), *is_error)),
+            } => Some((name.clone(), content.to_string(), *is_error)),
             _ => None,
         })
         .collect()
@@ -449,10 +450,10 @@ impl Tool for FakeReadPageTool {
 #[test]
 fn repeated_web_reading_requests_a_conclusion_without_losing_evidence() {
     let tmp = TempDir::new("web-progress");
-    let mut harness = Harness::new(Workspace::new(tmp.path()).unwrap(), HarnessConfig::default());
+    let mut harness = Harness::new(Workspace::new(tmp.path()).unwrap(), HarnessConfig { max_steps: 40, ..HarnessConfig::default() });
     harness.register_tool(Box::new(FakeReadPageTool));
     let mut session = Session::create(tmp.path().join(".sessions"), "study").unwrap();
-    let mut requests = (1..=4).map(|id| tool_reply(&id.to_string(), "read_page", r#"{"url":"https://example.com/doc"}"#)).collect::<Vec<_>>();
+    let mut requests = (1..=21).map(|id| tool_reply(&id.to_string(), "read_page", r#"{"url":"https://example.com/doc"}"#)).collect::<Vec<_>>();
     requests.push(text_reply("The evidence is mixed."));
     let model = ScriptedModel::from_replies(requests);
     let cancel = AtomicBool::new(false);
@@ -462,13 +463,13 @@ fn repeated_web_reading_requests_a_conclusion_without_losing_evidence() {
     assert_eq!(result.stop_reason, StopReason::Completed);
     assert!(!result.limit_reached);
     let seen = model.seen_requests();
-    assert_eq!(seen.len(), 5);
-    assert!(!seen[3].1.is_empty());
-    assert!(matches!(seen[3].0.last(),Some(Message::User {content}) if content.contains("same material")));
-    assert!(seen[4].1.is_empty());
-    assert!(seen[4].0.iter().any(|m|matches!(m,Message::Tool {content,..} if content.contains("example.com/doc"))));
+    assert_eq!(seen.len(), 22, "20 rounds without anything new");
+    assert!(!seen[20].1.is_empty());
+    assert!(matches!(seen[3].0.last(),Some(Message::User {content, ..}) if content.contains("same material")));
+    assert!(seen[21].1.is_empty());
+    assert!(seen[21].0.iter().any(|m|matches!(m,Message::Tool {content,..} if content.contains("example.com/doc"))));
     assert!(events.iter().any(|event| matches!(event,HarnessEvent::Warning {message} if message.contains("repeated"))));
-    assert!(!session.messages().iter().any(|m|matches!(m,Message::User {content} if content.contains("same material"))));
+    assert!(!session.messages().iter().any(|m|matches!(m,Message::User {content, ..} if content.contains("same material"))));
 }
 
 fn assert_no_internal_tool_names(text: &str) {
@@ -549,7 +550,7 @@ fn skip_wordings_distinguish_repeat_limit_and_no_answer_for_command_file_and_web
             assert_eq!(
                 results[1].1,
                 format!(
-                    "Skipped {expected_action}: the user already said no to this step earlier in this turn. Do not try it again; go on without it or say what you could not do."
+                    "Skipped {expected_action}: the user already said no to this step earlier in this turn. Do not try it again or reach the same by another way; go on without it or say what you could not do."
                 )
             );
             assert_no_internal_tool_names(&results[1].1);
@@ -599,7 +600,7 @@ fn skip_wordings_distinguish_repeat_limit_and_no_answer_for_command_file_and_web
             assert_eq!(
                 results[2].1,
                 format!(
-                    "Skipped {expected_action}: not asked, because the user already said no twice in this turn. Do not try it again; go on without it or say what you could not do."
+                    "Skipped {expected_action}: not asked, because the user already said no twice in this turn. Do not try it again or reach the same by another way; go on without it or say what you could not do."
                 )
             );
             assert_no_internal_tool_names(&results[2].1);
@@ -649,13 +650,13 @@ fn skip_wordings_distinguish_repeat_limit_and_no_answer_for_command_file_and_web
             assert_eq!(
                 results[0].1,
                 format!(
-                    "Nobody answered in time for {expected_action}. Do not try it again; go on without it or say what you could not do."
+                    "Nobody answered in time for {expected_action}. Do not try it again or reach the same by another way; go on without it or say what you could not do."
                 )
             );
             assert_eq!(
                 results[1].1,
                 format!(
-                    "Nobody answered earlier in this turn for {expected_action}. Do not try it again; go on without it or say what you could not do."
+                    "Nobody answered earlier in this turn for {expected_action}. Do not try it again or reach the same by another way; go on without it or say what you could not do."
                 )
             );
             assert_no_internal_tool_names(&results[0].1);
@@ -666,7 +667,7 @@ fn skip_wordings_distinguish_repeat_limit_and_no_answer_for_command_file_and_web
 
 fn messages_contain_wrap_up_sentence(messages: &[Message]) -> bool {
     messages.iter().any(|m| {
-        if let Message::User { content } = m {
+        if let Message::User { content, .. } = m {
             content.contains("what you did not do") && content.contains("ask again to allow it")
         } else {
             false
@@ -1192,7 +1193,7 @@ fn all_event_kinds_never_expose_internal_tool_names() {
 
     let ws = Workspace::new(tmp.path()).unwrap();
     let cfg = HarnessConfig {
-        context_budget: ContextBudget::new(1_600, 200, 0.70),
+        context_budget: ContextBudget::new(2_400, 200, 0.70),
         skill_dirs: vec![good_skill, bad_skill],
         retry_base_delay: Duration::from_millis(1),
         ..HarnessConfig::default()
@@ -1210,12 +1211,7 @@ fn all_event_kinds_never_expose_internal_tool_names() {
         ScriptStep::Error(HarnessError::ModelTransient {
             message: "temporary hiccup".into(),
         }),
-        // 2. Context-too-long error -> ContextWindowLowered (+ possible compaction).
-        ScriptStep::Error(HarnessError::ModelHttp {
-            status: 400,
-            body: "maximum context length exceeded".into(),
-        }),
-        // 3. Call several tools including unloaded, unknown, invalid JSON, schema error,
+        // 2. Call several tools including unloaded, unknown, invalid JSON, schema error,
         //    read_skill, load_tools, read_file (big), and a refused write_file.
         ScriptStep::Reply(ModelReply {
             content: String::new(),
@@ -1268,8 +1264,12 @@ fn all_event_kinds_never_expose_internal_tool_names() {
             usage: None,
             provider_data: None,
         }),
-        // 4. Next step triggers ContextCompacted (from big.txt) and calls refused write_file +
-        //    loaded custom tool. (If stage-2 summarization runs, provide a short summary reply.)
+        // 3. Context-too-long error after reading big.txt -> ContextWindowLowered + compaction.
+        ScriptStep::Error(HarnessError::ModelHttp {
+            status: 400,
+            body: "maximum context length exceeded".into(),
+        }),
+        // 4. Retry after compaction calls refused write_file + loaded custom tool.
         ScriptStep::Reply(ModelReply {
             content: String::new(),
             reasoning: None,
@@ -1356,6 +1356,7 @@ fn all_event_kinds_never_expose_internal_tool_names() {
                 saw_retrying = true;
                 Some(message.as_str())
             }
+            HarnessEvent::ModelWorking { message, .. } => Some(message.as_str()),
             HarnessEvent::ToolStarted { summary, .. } => {
                 saw_started = true;
                 Some(summary.as_str())
@@ -1765,7 +1766,8 @@ fn edit_file_empty_old_text_handles_missing_existing_and_unloaded_write_file() {
         context_budget: ContextBudget::new(8_000, 1_024, 0.80),
         ..HarnessConfig::default()
     }
-    .with_builtin_instructions();
+    .with_builtin_instructions()
+    .with_fewer_tools_when_small();
     let harness_compact = Harness::new(ws_compact, cfg_compact);
     let mut s_compact = Session::create(tmp.path().join(".sessions"), "compact").unwrap();
 
@@ -2166,7 +2168,7 @@ impl Tool for CountingFailingTool {
 }
 
 #[test]
-fn repeated_identical_failing_call_warns_on_second_and_skips_third() {
+fn repeated_identical_failing_call_warns_on_second_skips_third_and_runs_fourth() {
     let tmp = TempDir::new("repeat-fail");
     let runs = Arc::new(AtomicUsize::new(0));
     let ws = Workspace::new(tmp.path()).unwrap();
@@ -2180,6 +2182,8 @@ fn repeated_identical_failing_call_warns_on_second_and_skips_third() {
         tool_reply("c1", "check_target", r#"{"target":"missing"}"#),
         tool_reply("c2", "check_target", r#"{"target":"missing"}"#),
         tool_reply("c3", "check_target", r#"{"target":"missing"}"#),
+        tool_reply("c4", "check_target", r#"{"target":"missing"}"#),
+        tool_reply("c5", "check_target", r#"{"target":"missing"}"#),
         text_reply("Stopped retrying."),
     ]);
 
@@ -2197,14 +2201,14 @@ fn repeated_identical_failing_call_warns_on_second_and_skips_third() {
     assert_eq!(res.stop_reason, StopReason::Completed);
     assert_eq!(
         runs.load(Ordering::SeqCst),
-        2,
-        "3rd identical failing call must not execute the tool"
+        3,
+        "every other identical failing call must not execute the tool from the 3rd on"
     );
-    assert_eq!(res.repeated_failures, 2);
-    assert_eq!(res.teaching_refusals, 3);
+    assert_eq!(res.repeated_failures, 4);
+    assert_eq!(res.teaching_refusals, 5);
 
     let results = tool_results(&session);
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 5);
     assert!(results[0].2);
     assert_eq!(results[0].1, "target 'missing' was not found");
     assert!(results[1].2);
@@ -2215,8 +2219,9 @@ fn repeated_identical_failing_call_warns_on_second_and_skips_third() {
     assert!(results[2].2);
     assert_eq!(
         results[2].1,
-        "This exact call already failed the same way; change the arguments or try a different step instead of repeating it."
+        "This exact call already failed the same way twice, so it was not tried again. Change the arguments or try a different step. If you expect another result now, send it once more and it will be tried."
     );
+    assert_eq!((&results[3], &results[4]), (&results[1], &results[2]), "sent once more, it runs");
 
     for summary in &finished_summaries {
         assert_no_internal_tool_names(summary);
@@ -2235,6 +2240,34 @@ fn builtin_instructions_include_rename_search_habit_at_every_size() {
 }
 
 #[test]
+fn what_no_mode_allows_is_refused_for_reads_and_when_nothing_asks() {
+    let tmp = TempDir::new("never");
+    std::fs::write(tmp.path().join("api.token"), "demo\n").unwrap();
+    let harness = Harness::new(Workspace::new(tmp.path()).unwrap(), HarnessConfig::default());
+    let mut session = Session::create(tmp.path().join(".sessions"), "never").unwrap();
+    let model = ScriptedModel::from_replies(vec![
+        tool_reply("c1", "read_file", r#"{"path":"api.token"}"#),
+        tool_reply("c2", "write_file", r#"{"path":"api.token","content":"x"}"#),
+        text_reply("I could not read it."),
+    ]);
+    let mut gate = ApprovalGate::allow_all()
+        .with_never(|req| (req.arguments["path"] == "api.token").then(|| "This is Eva's own key.".to_string()));
+    let mut finished = Vec::new();
+    let result = harness
+        .run_turn(&model, &mut session, "Read it", &mut gate, &AtomicBool::new(false), &mut |event| {
+            if let HarnessEvent::ToolFinished { summary, .. } = event {
+                finished.push(summary.clone());
+            }
+        })
+        .unwrap();
+    assert_eq!(result.stop_reason, StopReason::Completed);
+    let results = tool_results(&session);
+    assert!(results[..2].iter().all(|answer| answer.2 && answer.1.contains("Eva's own key") && answer.1.contains("by hand")), "{results:?}");
+    assert!(finished.iter().all(|line| line.contains("not allowed here")), "{finished:?}");
+    assert_eq!(std::fs::read_to_string(tmp.path().join("api.token")).unwrap(), "demo\n");
+}
+
+#[test]
 fn two_rule_refusals_do_not_block_allowed_command_and_real_declines_still_stop() {
     let tmp = TempDir::new("rule-refusals");
     std::fs::write(tmp.path().join("check.sh"), "echo ok-from-sh\n").unwrap();
@@ -2248,7 +2281,7 @@ fn two_rule_refusals_do_not_block_allowed_command_and_real_declines_still_stop()
         r#"{"program":"cmd","args":["/C","echo","ok-from-cmd"]}"#,
         "only cmd is allowed",
         "ok-from-cmd",
-        "Ran cmd /C echo ok-from-cmd",
+        "Ran echo ok-from-cmd",
     );
     #[cfg(not(windows))]
     let (allowed_prog, allowed_args, allowed_reason, expected_out, expected_summary) = (
@@ -2571,7 +2604,7 @@ fn read_only_instructions_present_only_when_no_write_tool_is_available_or_loadab
             .0
             .iter()
             .find_map(|m| match m {
-                Message::System { content } => Some(content.clone()),
+                Message::System { content } => Some(content.to_string()),
                 _ => None,
             })
             .unwrap_or_default()
@@ -4049,4 +4082,603 @@ fn scripted_model_makes_no_change_call_twice_then_real_edits_and_completes() {
         std::fs::read_to_string(&notes).unwrap(),
         "Primary: new_schema.txt\n"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Repeats are only refused while the model can still see the earlier result
+// ---------------------------------------------------------------------------
+
+/// Several calls in one reply. No usage, so that the size estimate stays at 4 characters per token.
+fn calls_reply(calls: &[(&str, &str, &str)]) -> ModelReply {
+    ModelReply {
+        content: String::new(),
+        reasoning: None,
+        tool_calls: calls
+            .iter()
+            .map(|(id, name, args)| ToolCall {
+                id: (*id).into(),
+                name: (*name).into(),
+                arguments: (*args).into(),
+                provider_data: None,
+            })
+            .collect(),
+        finish_reason: FinishReason::ToolCalls,
+        usage: None,
+        provider_data: None,
+    }
+}
+
+fn final_reply() -> ModelReply {
+    ModelReply { usage: None, ..text_reply("Done.") }
+}
+
+/// A folder with `a.txt`, `b.txt` and `c.txt` of about 1,000 tokens each, and a harness that makes
+/// room at 3,200 tokens.
+fn small_window_harness(tmp: &TempDir) -> Harness {
+    for name in ["a", "b", "c"] {
+        std::fs::write(tmp.path().join(format!("{name}.txt")), long_text(name)).unwrap();
+    }
+    let config = HarnessConfig {
+        context_budget: ContextBudget::new(4_000, 400, 0.80),
+        ..HarnessConfig::default()
+    };
+    Harness::new(Workspace::new(tmp.path()).unwrap(), config)
+}
+
+fn long_text(name: &str) -> String {
+    (1..=100).map(|n| format!("file {name} line {n:03} with some more words\n")).collect()
+}
+
+fn run_script(harness: &Harness, session: &mut Session, model: &ScriptedModel) -> eva_harness::TurnResult {
+    let cancel = AtomicBool::new(false);
+    harness
+        .run_turn(model, session, "Go", &mut ApprovalGate::allow_all(), &cancel, &mut |_| {})
+        .unwrap()
+}
+
+fn request_shows(request: &[Message], text: &str) -> bool {
+    request.iter().any(|m| matches!(m, Message::Tool { content, .. } if content.contains(text)))
+}
+
+/// In every request, "You already have a.txt" stands next to the whole text of a.txt.
+fn assert_notices_are_true(model: &ScriptedModel, notice: &str, text: &str) {
+    for (index, (request, _)) in model.seen_requests().iter().enumerate() {
+        assert!(
+            !request_shows(request, notice) || request_shows(request, text),
+            "request {} says '{notice}' without the text",
+            index + 1
+        );
+    }
+}
+
+#[test]
+fn a_file_that_was_shortened_to_make_room_is_given_again() {
+    let tmp = TempDir::new("reread-after-cut");
+    let harness = small_window_harness(&tmp);
+    let sessions = TempDir::new("reread-after-cut-sessions");
+    let mut session = Session::create(sessions.path(), "s").unwrap();
+    let read_a = |id| calls_reply(&[(id, "read_file", r#"{"path":"a.txt"}"#)]);
+    let model = ScriptedModel::from_replies(vec![
+        read_a("1"),
+        read_a("2"),
+        calls_reply(&[("3", "read_file", r#"{"path":"b.txt"}"#)]),
+        calls_reply(&[("4", "read_file", r#"{"path":"c.txt"}"#)]),
+        read_a("5"),
+        read_a("6"),
+        final_reply(),
+    ]);
+
+    let result = run_script(&harness, &mut session, &model);
+
+    let requests = model.seen_requests();
+    assert!(!request_shows(&requests[4].0, &long_text("a")), "a.txt was not shortened before step 5");
+    let results = tool_results(&session);
+    assert!(results[4].1.starts_with(&long_text("a")), "step 5 got: {}", results[4].1);
+    assert!(results[1].1.starts_with("You already have a.txt from step 1"), "{}", results[1].1);
+    assert!(results[4].1.contains("[note: unchanged since step 1]"));
+    assert_eq!(
+        results[5].1,
+        "You already have a.txt from step 5 and it has not changed; answer now or do a different step."
+    );
+    assert_eq!(result.repeated_reads, 3);
+    assert_notices_are_true(&model, "You already have a.txt", &long_text("a"));
+}
+
+#[test]
+fn a_listing_and_a_search_that_were_shortened_are_given_again() {
+    let tmp = TempDir::new("relist-after-cut");
+    let harness = small_window_harness(&tmp);
+    for n in 0..40 {
+        std::fs::write(tmp.path().join(format!("report-with-a-long-name-{n:02}.md")), "needle\n").unwrap();
+    }
+    let sessions = TempDir::new("relist-after-cut-sessions");
+    let mut session = Session::create(sessions.path(), "s").unwrap();
+    let both = |a, b| {
+        calls_reply(&[(a, "list_dir", "{}"), (b, "search_files", r#"{"query":"needle"}"#)])
+    };
+    let model = ScriptedModel::from_replies(vec![
+        both("1", "2"),
+        both("3", "4"),
+        calls_reply(&[("5", "read_file", r#"{"path":"a.txt"}"#)]),
+        calls_reply(&[("6", "read_file", r#"{"path":"b.txt"}"#)]),
+        calls_reply(&[("7", "read_file", r#"{"path":"c.txt"}"#)]),
+        both("8", "9"),
+        final_reply(),
+    ]);
+
+    run_script(&harness, &mut session, &model);
+
+    let results = tool_results(&session);
+    let (listing, matches) = (results[0].1.trim_end(), results[1].1.trim_end());
+    assert!(!request_shows(&model.seen_requests()[5].0, listing), "the listing was not shortened");
+    assert!(!request_shows(&model.seen_requests()[5].0, matches), "the search was not shortened");
+    assert!(results[7].1.starts_with(listing), "third listing: {}", results[7].1);
+    assert!(results[8].1.starts_with(matches), "third search: {}", results[8].1);
+}
+
+#[test]
+fn a_notice_is_corrected_when_its_text_is_shortened_later() {
+    let tmp = TempDir::new("notice-after-cut");
+    let harness = small_window_harness(&tmp);
+    let sessions = TempDir::new("notice-after-cut-sessions");
+    let mut session = Session::create(sessions.path(), "s").unwrap();
+    let read = |id, path| (id, "read_file", path);
+    let (a, b, c) = (r#"{"path":"a.txt"}"#, r#"{"path":"b.txt"}"#, r#"{"path":"c.txt"}"#);
+    let model = ScriptedModel::from_replies(vec![
+        calls_reply(&[read("1", a)]),
+        // a.txt is still whole here. The two other files in the same reply push it out.
+        calls_reply(&[read("2", a), read("3", b), read("4", c)]),
+        calls_reply(&[read("5", a)]),
+        final_reply(),
+    ]);
+
+    run_script(&harness, &mut session, &model);
+
+    let results = tool_results(&session);
+    assert!(results[1].1.starts_with("You already have a.txt from step 1"), "{}", results[1].1);
+    assert_notices_are_true(&model, "You already have a.txt", &long_text("a"));
+    let after = &model.seen_requests()[2].0;
+    assert!(
+        request_shows(after, "You saw a.txt in step 1, but that result was shortened since to make room; ask for it again if you need it."),
+        "{after:?}"
+    );
+    assert!(results[4].1.starts_with(&long_text("a")), "step 3 got: {}", results[4].1);
+}
+
+/// Passes once `a.txt` holds "fixed". Fails with a long report before that.
+struct CheckFileTool {
+    runs: Arc<AtomicUsize>,
+    report: String,
+}
+
+impl Tool for CheckFileTool {
+    fn name(&self) -> &str {
+        "check_file"
+    }
+
+    fn description(&self) -> &str {
+        "Test tool that checks a.txt."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    fn kind(&self) -> ToolKind {
+        ToolKind::Command
+    }
+
+    fn run(&self, _args: Value, ctx: &ToolContext<'_>) -> ToolOutput {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        let text = std::fs::read_to_string(ctx.workspace.root().join("a.txt")).unwrap();
+        if text.contains("fixed") {
+            ToolOutput::ok("exit status: 0\nall good", "exit 0")
+        } else {
+            ToolOutput::err(self.report.clone())
+        }
+    }
+}
+
+fn check_reply(id: &str) -> ModelReply {
+    calls_reply(&[(id, "check_file", "{}")])
+}
+
+#[test]
+fn a_failed_check_runs_again_after_a_file_changed() {
+    let tmp = TempDir::new("recheck-after-edit");
+    std::fs::write(tmp.path().join("a.txt"), "broken\n").unwrap();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut harness = Harness::new(Workspace::new(tmp.path()).unwrap(), HarnessConfig::default());
+    harness.register_tool(Box::new(CheckFileTool { runs: Arc::clone(&runs), report: "1 test failed".into() }));
+    let sessions = TempDir::new("recheck-after-edit-sessions");
+    let mut session = Session::create(sessions.path(), "s").unwrap();
+    let edit = |id, old: &str, new: &str| {
+        let args = json!({ "path": "a.txt", "old_text": old, "new_text": new }).to_string();
+        calls_reply(&[(id, "edit_file", args.as_str())])
+    };
+    let model = ScriptedModel::from_replies(vec![
+        check_reply("1"),
+        check_reply("2"),
+        edit("3", "broken", "still wrong"),
+        check_reply("4"),
+        check_reply("5"),
+        check_reply("6"),
+        edit("7", "still wrong", "fixed"),
+        check_reply("8"),
+        final_reply(),
+    ]);
+
+    let result = run_script(&harness, &mut session, &model);
+
+    let notice = "This exact call already failed the same way";
+    let results = tool_results(&session);
+    assert_eq!(results[3].1, "1 test failed", "the first check after the edit starts a new count");
+    assert!(results[4].1.starts_with("1 test failed\n") && results[4].1.contains(notice));
+    assert!(results[5].1.starts_with(notice), "nothing changed since step 5: {}", results[5].1);
+    assert_eq!((results[7].1.as_str(), results[7].2), ("exit status: 0\nall good", false));
+    assert_eq!(runs.load(Ordering::SeqCst), 5);
+    assert_eq!(result.repeated_failures, 3);
+}
+
+#[test]
+fn a_failed_check_runs_again_when_its_report_was_shortened() {
+    let tmp = TempDir::new("recheck-after-cut");
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut harness = small_window_harness(&tmp);
+    let report = long_text("report");
+    harness.register_tool(Box::new(CheckFileTool { runs: Arc::clone(&runs), report: report.clone() }));
+    let sessions = TempDir::new("recheck-after-cut-sessions");
+    let mut session = Session::create(sessions.path(), "s").unwrap();
+    let model = ScriptedModel::from_replies(vec![
+        check_reply("1"),
+        check_reply("2"),
+        calls_reply(&[("3", "read_file", r#"{"path":"b.txt"}"#)]),
+        calls_reply(&[("4", "read_file", r#"{"path":"c.txt"}"#)]),
+        check_reply("5"),
+        check_reply("6"),
+        final_reply(),
+    ]);
+
+    run_script(&harness, &mut session, &model);
+
+    assert!(!request_shows(&model.seen_requests()[4].0, &report), "the report was not shortened");
+    let results = tool_results(&session);
+    assert!(results[4].1.starts_with(&report), "step 5 got: {}", results[4].1);
+    assert!(results[5].1.starts_with("This exact call already failed"), "step 6 got: {}", results[5].1);
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
+}
+
+// ---------------------------------------------------------------------------
+// Failed output keeps its start and its end
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_failed_command_shows_its_reason_at_the_end() {
+    let long_report = format!("exit status: 1\n{}assertion failed: 3 != 4", long_text("report"));
+    let huge_report = format!(
+        "exit status: 1\n{}assertion failed: 3 != 4",
+        (0..20).map(|n| long_text(&format!("part-{n}-ü"))).collect::<String>()
+    );
+    for (report, whole) in [(long_report, true), (huge_report, false)] {
+        let tmp = TempDir::new("failed-output");
+        std::fs::write(tmp.path().join("a.txt"), "broken\n").unwrap();
+        let mut harness = Harness::new(Workspace::new(tmp.path()).unwrap(), HarnessConfig::default());
+        harness.register_tool(Box::new(CheckFileTool { runs: Arc::default(), report: report.clone() }));
+        let sessions = TempDir::new("failed-output-sessions");
+        let mut session = Session::create(sessions.path(), "s").unwrap();
+
+        run_script(&harness, &mut session, &ScriptedModel::from_replies(vec![check_reply("1"), final_reply()]));
+
+        let shown = &tool_results(&session)[0].1;
+        assert!(shown.starts_with("exit status: 1\nfile "), "{shown}");
+        assert!(shown.ends_with("\nassertion failed: 3 != 4"), "{shown}");
+        assert_eq!(*shown == report, whole);
+        if !whole {
+            let (start, end) = shown.split_once("[eva: ").expect("a line that says what is missing");
+            let (note, end) = end.split_once(" bytes) left out here]\n").unwrap();
+            let missing = note.split_once(" lines (").unwrap().1;
+            assert!(end.len() > start.len(), "the end is the larger part");
+            assert_eq!(start.len() + end.len() + missing.parse::<usize>().unwrap(), report.len());
+            assert!(shown.len() <= 11 * 1024, "{} bytes", shown.len());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Every call has a result, also when the turn was stopped
+// ---------------------------------------------------------------------------
+
+/// A person presses Stop while this tool runs.
+struct StoppedTool {
+    stop: Arc<AtomicBool>,
+}
+
+impl Tool for StoppedTool {
+    fn name(&self) -> &str {
+        "slow_step"
+    }
+
+    fn description(&self) -> &str {
+        "Test tool during which the turn is stopped."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    fn kind(&self) -> ToolKind {
+        ToolKind::ReadOnly
+    }
+
+    fn run(&self, _args: Value, _ctx: &ToolContext<'_>) -> ToolOutput {
+        self.stop.store(true, Ordering::SeqCst);
+        ToolOutput::ok("half done", "half done")
+    }
+}
+
+#[test]
+fn stopping_a_turn_answers_the_calls_that_did_not_run() {
+    let tmp = TempDir::new("stopped-calls");
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut harness = Harness::new(Workspace::new(tmp.path()).unwrap(), HarnessConfig::default());
+    harness.register_tool(Box::new(StoppedTool { stop: Arc::clone(&stop) }));
+    let sessions = TempDir::new("stopped-calls-sessions");
+    let calls = calls_reply(&[("1", "slow_step", "{}"), ("2", "list_dir", "{}"), ("3", "slow_step", "{}")]);
+    let not_run = |name: &str| (name.to_string(), "Not run: the turn was stopped.".to_string(), true);
+
+    // Stopped while the first of three calls runs.
+    let mut session = Session::create(sessions.path(), "during").unwrap();
+    let model = ScriptedModel::from_replies(vec![calls.clone()]);
+    let mut gate = ApprovalGate::allow_all();
+    let result = harness.run_turn(&model, &mut session, "Go", &mut gate, &stop, &mut |_| {}).unwrap();
+    assert_eq!(result.stop_reason, StopReason::Cancelled);
+    assert_eq!(
+        tool_results(&session),
+        [("slow_step".into(), "half done".into(), false), not_run("list_dir"), not_run("slow_step")]
+    );
+
+    // Stopped after the reply came in and before its first call.
+    stop.store(false, Ordering::SeqCst);
+    let mut session = Session::create(sessions.path(), "before").unwrap();
+    let text_then_calls = ScriptStep::ReplyWithStream {
+        reply: calls,
+        text_chunks: vec!["Looking.".into()],
+        thinking_chunks: Vec::new(),
+    };
+    let model = ScriptedModel::from_steps(vec![text_then_calls]);
+    let mut gate = ApprovalGate::allow_all();
+    harness
+        .run_turn(&model, &mut session, "Go", &mut gate, &stop, &mut |event| {
+            if matches!(event, HarnessEvent::TextDelta { .. }) {
+                stop.store(true, Ordering::SeqCst);
+            }
+        })
+        .unwrap();
+    assert_eq!(tool_results(&session), [not_run("slow_step"), not_run("list_dir"), not_run("slow_step")]);
+}
+
+#[test]
+fn a_saved_session_with_unanswered_calls_works_again() {
+    let tmp = TempDir::new("open-calls");
+    let harness = Harness::new(Workspace::new(tmp.path()).unwrap(), HarnessConfig::default());
+    let sessions = TempDir::new("open-calls-sessions");
+    let mut session = Session::create(sessions.path(), "s").unwrap();
+    // This server names the first call of every reply "call_0".
+    let healthy = calls_reply(&[("call_0", "list_dir", "{}")]).into_message();
+    let broken = calls_reply(&[("call_0", "read_file", "{}"), ("call_1", "list_dir", "{}")]).into_message();
+    let saved = [
+        Message::user("First"),
+        healthy.clone(),
+        Message::tool_result("call_0", "list_dir", "(empty)", false),
+        broken.clone(),
+        Message::tool_result("call_1", "list_dir", "(empty)", false),
+        Message::user("Second"),
+        healthy,
+    ];
+    for message in &saved {
+        session.append_message(message.clone()).unwrap();
+    }
+    let mut session = Session::load(sessions.path(), "s").unwrap();
+    let model = ScriptedModel::from_replies(vec![final_reply()]);
+
+    run_script(&harness, &mut session, &model);
+
+    let unknown = |id: &str, name: &str| {
+        Message::tool_result(
+            id,
+            name,
+            "No result was saved for this call because the turn ended early. It may have run, so check before you repeat it.",
+            true,
+        )
+    };
+    let mut expected = saved.to_vec();
+    expected.insert(4, unknown("call_0", "read_file"));
+    expected.extend([unknown("call_0", "list_dir"), Message::user("Go")]);
+    assert_eq!(model.seen_requests()[0].0, expected);
+    assert_eq!(session.messages()[..7], saved, "the saved session stays as it was");
+}
+
+#[test]
+fn a_session_with_all_results_is_sent_as_it_is() {
+    let tmp = TempDir::new("answered-calls");
+    let harness = small_window_harness(&tmp);
+    let sessions = TempDir::new("answered-calls-sessions");
+    let mut session = Session::create(sessions.path(), "s").unwrap();
+    let model = ScriptedModel::from_replies(vec![
+        calls_reply(&[("1", "list_dir", "{}"), ("1", "list_dir", "{}")]),
+        final_reply(),
+    ]);
+    run_script(&harness, &mut session, &model);
+    assert_eq!(harness.model_view(&session), session.messages());
+}
+
+// ---------------------------------------------------------------------------
+// A tool name that does not exist
+// ---------------------------------------------------------------------------
+
+fn answers_to_unknown_tools(config: HarnessConfig, extra: usize, names: &[&str]) -> Vec<String> {
+    let tmp = TempDir::new("unknown-tool");
+    let mut harness = Harness::new(Workspace::new(tmp.path()).unwrap(), config);
+    for n in 0..extra {
+        harness.register_tool(Box::new(CustomSecretTool { name: format!("lookup_number_{n:02}") }));
+    }
+    let sessions = TempDir::new("unknown-tool-sessions");
+    let mut session = Session::create(sessions.path(), "s").unwrap();
+    let args = r#"{"command":"touch made.txt","program":"touch","args":["made.txt"]}"#;
+    let mut replies: Vec<ModelReply> = names.iter().map(|name| calls_reply(&[("1", name, args)])).collect();
+    replies.push(final_reply());
+    let result = run_script(&harness, &mut session, &ScriptedModel::from_replies(replies));
+    assert_eq!(result.teaching_refusals, names.len());
+    assert!(!tmp.path().join("made.txt").exists(), "a guessed tool must never run");
+    tool_results(&session).into_iter().map(|(_, text, is_error)| {
+        assert!(is_error);
+        text
+    }).collect()
+}
+
+#[test]
+fn an_unknown_tool_is_answered_with_the_right_name_and_the_list() {
+    let all = "read_file, write_file, edit_file, list_dir, search_files, run_command";
+    let answers = answers_to_unknown_tools(
+        HarnessConfig::default(),
+        0,
+        &["bash", "Grep", "default_api.read_file", "ReadFile", "make_coffee"],
+    );
+    assert_eq!(answers[0], format!("Unknown tool 'bash'. Use run_command instead. Your tools: {all}."));
+    assert_eq!(answers[1], format!("Unknown tool 'Grep'. Use search_files instead. Your tools: {all}."));
+    for (answer, asked) in answers[2..4].iter().zip(["default_api.read_file", "ReadFile"]) {
+        assert_eq!(*answer, format!("Unknown tool '{asked}'. Use read_file instead. Your tools: {all}."));
+    }
+    assert_eq!(answers[4], format!("Unknown tool 'make_coffee'. Your tools: {all}."));
+}
+
+#[test]
+fn a_long_tool_list_is_cut_between_names_and_says_how_many_are_missing() {
+    let answer = answers_to_unknown_tools(HarnessConfig::default(), 60, &["shell"]).remove(0);
+    assert!(answer.starts_with("Unknown tool 'shell'. Use run_command instead. Your tools: read_file, "), "{answer}");
+    assert!(answer.chars().count().div_ceil(4) <= teaching_result_token_budget(8_192), "{answer}");
+    let (names, more) = answer.split_once(" (+").expect("a count of the names left out");
+    let shown = names.split_once("Your tools: ").unwrap().1.split(", ").count();
+    assert_eq!(more, format!("{} more).", 66 - shown));
+}
+
+#[test]
+fn an_unknown_tool_whose_match_is_not_loaded_says_how_to_load_it() {
+    let config = HarnessConfig {
+        context_budget: ContextBudget::new(8_000, 1_024, 0.80),
+        hide_tools_when_small: true,
+        ..HarnessConfig::default()
+    }
+    .with_builtin_instructions();
+    let answer = answers_to_unknown_tools(config, 0, &["bash"]).remove(0);
+    assert!(
+        answer.starts_with(
+            "Unknown tool 'bash'. Use run_command instead; call load_tools with {\"names\": [\"run_command\"]} first. Your tools: "
+        ),
+        "{answer}"
+    );
+}
+
+/// Writes to `a.txt` and then ends with an error, like `sed … && test` whose test fails.
+struct ChangeThenFailTool;
+
+impl Tool for ChangeThenFailTool {
+    fn name(&self) -> &str {
+        "change_then_fail"
+    }
+
+    fn description(&self) -> &str {
+        "Test tool that changes a.txt and fails."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    fn kind(&self) -> ToolKind {
+        ToolKind::Command
+    }
+
+    fn run(&self, _args: Value, ctx: &ToolContext<'_>) -> ToolOutput {
+        std::fs::write(ctx.workspace.root().join("a.txt"), "fixed\n").unwrap();
+        ToolOutput::err("exit status: 1")
+    }
+}
+
+#[test]
+fn a_failed_check_runs_again_after_another_command_changed_files_and_failed() {
+    let tmp = TempDir::new("recheck-after-failed-change");
+    std::fs::write(tmp.path().join("a.txt"), "broken\n").unwrap();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut harness = Harness::new(Workspace::new(tmp.path()).unwrap(), HarnessConfig::default());
+    harness.register_tool(Box::new(CheckFileTool { runs: Arc::clone(&runs), report: "1 test failed".into() }));
+    harness.register_tool(Box::new(ChangeThenFailTool));
+    let sessions = TempDir::new("recheck-after-failed-change-sessions");
+    let mut session = Session::create(sessions.path(), "s").unwrap();
+    let model = ScriptedModel::from_replies(vec![
+        check_reply("1"),
+        check_reply("2"),
+        check_reply("3"),
+        calls_reply(&[("4", "change_then_fail", "{}")]),
+        check_reply("5"),
+        final_reply(),
+    ]);
+
+    run_script(&harness, &mut session, &model);
+
+    let results = tool_results(&session);
+    assert!(results[2].1.starts_with("This exact call already failed"), "step 3 got: {}", results[2].1);
+    assert_eq!((results[4].1.as_str(), results[4].2), ("exit status: 0\nall good", false));
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn a_listing_that_lost_its_last_file_is_not_called_unchanged() {
+    let tmp = TempDir::new("listing-lost-file");
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(tmp.path().join(name), "x\n").unwrap();
+    }
+    let harness = Harness::new(Workspace::new(tmp.path()).unwrap(), HarnessConfig::default());
+    let sessions = TempDir::new("listing-lost-file-sessions");
+    let mut session = Session::create(sessions.path(), "s").unwrap();
+    let list = |id| calls_reply(&[(id, "list_dir", "{}")]);
+    let model = ScriptedModel::from_replies(vec![list("1"), list("2"), final_reply()]);
+    let cancel = AtomicBool::new(false);
+    harness
+        .run_turn(&model, &mut session, "Go", &mut ApprovalGate::allow_all(), &cancel, &mut |event| {
+            // Somebody else removes a file between the two listings.
+            if matches!(event, HarnessEvent::ToolFinished { tool_call_id, .. } if tool_call_id == "1") {
+                std::fs::remove_file(tmp.path().join("b.txt")).unwrap();
+            }
+        })
+        .unwrap();
+
+    let second = &tool_results(&session)[1].1;
+    assert!(second.contains("a.txt") && !second.contains("b.txt"), "{second}");
+    assert!(!second.contains("unchanged"), "{second}");
+}
+
+#[test]
+fn a_program_that_could_not_start_does_not_count_as_a_change() {
+    let tmp = TempDir::new("missing-programs");
+    let harness = Harness::new(Workspace::new(tmp.path()).unwrap(), HarnessConfig::default());
+    let sessions = TempDir::new("missing-programs-sessions");
+    let mut session = Session::create(sessions.path(), "s").unwrap();
+    let start = |id, program: &str| {
+        calls_reply(&[(id, "run_command", json!({ "program": program }).to_string().as_str())])
+    };
+    // A small model that goes back and forth between two programs that are not there.
+    let (a, b) = ("no-such-program-a", "no-such-program-b");
+    let mut replies: Vec<ModelReply> = [("1", a), ("2", b), ("3", a), ("4", b), ("5", a), ("6", b)]
+        .map(|(id, program)| start(id, program))
+        .into();
+    replies.push(final_reply());
+
+    let result = run_script(&harness, &mut session, &ScriptedModel::from_replies(replies));
+
+    let notice = "This exact call already failed the same way";
+    let results = tool_results(&session);
+    assert!(results[2].1.contains(a) && results[2].1.contains(notice), "{}", results[2].1);
+    assert!(results[4].1.starts_with(notice) && results[5].1.starts_with(notice), "{results:?}");
+    assert_eq!(result.repeated_failures, 4);
 }

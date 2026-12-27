@@ -32,7 +32,7 @@ const CLAUDE_NAMES: &[&str] = &["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.
 
 fn unreadable_project(source: &str) -> String {
     format!(
-        "{source} is not a file Eva can read. Fix or delete it, then reopen Project setup."
+        "{source} is not a file Eva can read. Fix or delete it, then try again."
     )
 }
 

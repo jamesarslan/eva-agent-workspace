@@ -47,7 +47,7 @@ use crate::db::{now_iso, ApprovalCard, EvaDb};
 const EXCERPT_CHARS: usize = 600;
 /// Bytes read from each pipe of a decision command.
 const PIPE_CAP: usize = 64 * 1024;
-/// Header carrying a client-chosen idempotency key (same as the recordings launch route).
+/// Header carrying a client-chosen idempotency key.
 pub const IDEMPOTENCY_HEADER: &str = "idempotency-key";
 /// Optional header naming the client (`ios`, `dashboard`, `telegram`, ...), used for `decided_via`.
 pub const CLIENT_HEADER: &str = "x-eva-client";
@@ -324,6 +324,10 @@ pub fn execution_json(row: Option<&ExecRow>) -> Value {
 /// A card as JSON with the additive fields: `execution`, `decided_by`, `decided_via`.
 pub fn card_json(card: &ApprovalCard, row: Option<&ExecRow>) -> Value {
     let mut v = serde_json::to_value(card).unwrap_or(Value::Null);
+    // A page would hide some signs. The saved card stays as it is, because it is what is sent or run.
+    for field in ["title", "body"] {
+        v[field] = json!(v[field].as_str().map(eva_approvals::visible));
+    }
     v["execution"] = execution_json(row);
     v["decided_by"] = json!(row.and_then(|r| r.decided_by.clone()));
     v["decided_via"] = json!(row.and_then(|r| r.decided_via.clone()));
@@ -731,9 +735,126 @@ impl HarnessDecision {
     }
 }
 
+/// Plain card-side marker for narrow `ScopedGrant` session allowances.
+/// Never stored directly in `chat_session_allows`; the real DB key lives only on `HarnessWaiter`.
+pub(crate) const SCOPED_CARD_KEY: &str = "scoped";
+
+/// Legacy built-in tool session allow keys that must never be offered or persisted.
+pub(crate) fn is_legacy_builtin_allow_key(key: &str) -> bool {
+    key.starts_with("cmd:")
+        || matches!(
+            key,
+            "tool:write_file"
+                | "tool:edit_file"
+                | "tool:send_file"
+                | eva_approvals::NEW_PACKAGES
+        )
+}
+
+/// Verified narrow grant attached to a live `HarnessWaiter` so private DB key details never
+/// appear on the approval card and stale cards cannot persist grants after mode/level/folder shifts.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingScopedAllow {
+    pub dot_id: String,
+    pub thread_id: String,
+    pub allow_key: String,
+    pub grant_key: String,
+    pub label: String,
+    pub work_level: eva_worklevel::WorkLevel,
+    pub mode: eva_approvals::Mode,
+    pub generation: u64,
+    pub thread_existed: bool,
+    pub thread_project_id: Option<String>,
+    pub tool: String,
+    pub arguments: Value,
+    pub plugin_reads: Option<(eva_approvals::ScopedGrant, String)>,
+    pub step: eva_approvals::Step,
+    pub workspace_path: std::path::PathBuf,
+    pub base_access: crate::agent_spaces::access::Access,
+    pub follows: bool,
+}
+
+impl PendingScopedAllow {
+    pub(crate) fn still_valid(&self, db: &EvaDb) -> bool {
+        if db.work_level() != self.work_level {
+            return false;
+        }
+        let scope = crate::asking_off::Scope::chat(&self.dot_id, &self.thread_id);
+        if db.chosen_access.generation(&scope) != self.generation {
+            return false;
+        }
+        let current_mode = if self.work_level == eva_worklevel::WorkLevel::Safe {
+            eva_approvals::Mode::Strict
+        } else if let Some(boxes) = db
+            .everything(&scope)
+            .filter(|_| self.follows)
+            .map(|p| p.boxes)
+        {
+            eva_approvals::Mode::Everything(boxes)
+        } else {
+            let chosen = if self.base_access == crate::agent_spaces::access::Access::Each {
+                crate::agent_spaces::access::Access::Each
+            } else {
+                db.chosen_access
+                    .of(&scope)
+                    .filter(|_| self.follows)
+                    .unwrap_or(self.base_access)
+            };
+            chosen.mode()
+        };
+        if current_mode != self.mode {
+            return false;
+        }
+        match db.get_thread(&self.thread_id) {
+            Ok(Some(t)) if t.dot_id == self.dot_id => {
+                if t.archived_at.is_some() || t.project_id != self.thread_project_id {
+                    return false;
+                }
+            }
+            Ok(Some(_)) => return false,
+            Ok(None) if self.thread_existed || self.thread_project_id.is_some() => return false,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if let Some(pid) = &self.thread_project_id {
+            let Ok(Some(project)) = crate::projects::get_project(db, pid) else {
+                return false;
+            };
+            if !project.shown || project.sandbox_enabled {
+                return false;
+            }
+            let Ok(proj_dir) = crate::projects::canonicalize_clean(&project.folder) else {
+                return false;
+            };
+            let Ok(ws_dir) = crate::projects::canonicalize_clean(&self.workspace_path) else {
+                return false;
+            };
+            if proj_dir != ws_dir {
+                return false;
+            }
+        }
+        // The MCP definition and account revision are pinned in the grant.
+        // Every dispatch also rechecks access against the loaded connection.
+        if let Some((reads, actor)) = &self.plugin_reads {
+            return reads.covers_plugin_read(&self.step)
+                && format!("{}:{}", reads.session_key(), actor.to_ascii_lowercase()) == self.grant_key;
+        }
+        let Some(fresh) = crate::modes::scoped_grant(
+            &self.tool,
+            &self.arguments,
+            &self.step,
+            &self.workspace_path,
+        ) else {
+            return false;
+        };
+        fresh.session_key() == self.grant_key
+    }
+}
+
 struct HarnessWaiter {
     turn_id: String,
     fingerprint: String,
+    scoped_allow: Option<PendingScopedAllow>,
     state: Mutex<Option<HarnessDecision>>,
     condvar: Condvar,
 }
@@ -742,6 +863,9 @@ fn harness_hub() -> &'static Mutex<HashMap<String, Arc<HarnessWaiter>>> {
     static HUB: OnceLock<Mutex<HashMap<String, Arc<HarnessWaiter>>>> = OnceLock::new();
     HUB.get_or_init(|| Mutex::new(HashMap::new()))
 }
+
+/// How long an answer that was given in the last moment may take from the card to the waiting turn.
+const ON_ITS_WAY: Duration = Duration::from_secs(20);
 
 /// Outcome of waiting for the user's decision on a `harness_tool` approval card.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -752,6 +876,8 @@ pub enum HarnessWaitOutcome {
     Denied(Option<String>),
     TimedOut,
     Cancelled,
+    /// What the card asked about no longer applies.
+    Withdrawn,
 }
 
 /// Opaque handle to a registered harness approval waiter, avoiding any race if a decision
@@ -759,14 +885,25 @@ pub enum HarnessWaitOutcome {
 pub struct HarnessWaitHandle(Arc<HarnessWaiter>);
 
 /// Register a single-use waiter for `approval_id`, bound to `turn_id` and `fingerprint`.
+#[cfg(test)]
 pub fn register_harness_waiter(
     approval_id: &str,
     turn_id: &str,
     fingerprint: &str,
 ) -> HarnessWaitHandle {
+    register_harness_waiter_with_scoped(approval_id, turn_id, fingerprint, None)
+}
+
+fn register_harness_waiter_with_scoped(
+    approval_id: &str,
+    turn_id: &str,
+    fingerprint: &str,
+    scoped_allow: Option<PendingScopedAllow>,
+) -> HarnessWaitHandle {
     let waiter = Arc::new(HarnessWaiter {
         turn_id: turn_id.to_string(),
         fingerprint: fingerprint.to_string(),
+        scoped_allow,
         state: Mutex::new(None),
         condvar: Condvar::new(),
     });
@@ -774,6 +911,34 @@ pub fn register_harness_waiter(
         hub.insert(approval_id.to_string(), Arc::clone(&waiter));
     }
     HarnessWaitHandle(waiter)
+}
+
+/// Make a card and wait for its answer. The waiting begins before anybody can see the card: an answer
+/// that comes at once would otherwise find nobody waiting and close the card, while the turn waits on.
+pub fn ask_and_wait(
+    db: &EvaDb,
+    card: (&str, &str, &str, &str),
+    turn_id: &str,
+    fingerprint: &str,
+) -> Result<(String, HarnessWaitHandle), String> {
+    ask_and_wait_with_scoped(db, card, turn_id, fingerprint, None)
+}
+
+/// [`ask_and_wait`] carrying an optional verified [`PendingScopedAllow`] in memory only.
+pub(crate) fn ask_and_wait_with_scoped(
+    db: &EvaDb,
+    (dot, title, body, payload): (&str, &str, &str, &str),
+    turn_id: &str,
+    fingerprint: &str,
+    scoped_allow: Option<PendingScopedAllow>,
+) -> Result<(String, HarnessWaitHandle), String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let waiter = register_harness_waiter_with_scoped(&id, turn_id, fingerprint, scoped_allow);
+    if let Err(e) = db.insert_harness_approval(&id, dot, title, body, payload) {
+        unregister_harness_waiter(&id);
+        return Err(e);
+    }
+    Ok((id, waiter))
 }
 
 /// Remove a waiter if still present (used on cleanup).
@@ -824,8 +989,26 @@ pub fn wait_for_harness_decision_handle(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> HarnessWaitOutcome {
+    wait_while_it_applies(handle, approval_id, turn_id, fingerprint, timeout, cancel, &|| true, &|| true)
+}
+
+/// The same wait for a card that can lose its meaning, such as a step on a screen the person took
+/// over. `applies` is checked until somebody decides. When the time is up, `close` closes the card.
+/// It says no when somebody answered in that very moment: their answer is on its way and still counts.
+#[allow(clippy::too_many_arguments)]
+pub fn wait_while_it_applies(
+    handle: HarnessWaitHandle,
+    approval_id: &str,
+    turn_id: &str,
+    fingerprint: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    applies: &dyn Fn() -> bool,
+    close: &dyn Fn() -> bool,
+) -> HarnessWaitOutcome {
     let waiter = handle.0;
-    let deadline = Instant::now() + timeout;
+    let mut deadline = Instant::now() + timeout;
+    let mut answered = false;
     let poll = Duration::from_millis(50);
 
     let outcome = loop {
@@ -841,9 +1024,18 @@ pub fn wait_for_harness_decision_handle(
                 "Approval did not match the requested step.".to_string(),
             ));
         }
+        if !applies() {
+            break HarnessWaitOutcome::Withdrawn;
+        }
         let now = Instant::now();
         if now >= deadline {
-            break HarnessWaitOutcome::TimedOut;
+            // The answer is handed over under this lock, so it is not held while the card closes.
+            drop(guard);
+            if answered || close() {
+                break HarnessWaitOutcome::TimedOut;
+            }
+            (answered, deadline) = (true, now + ON_ITS_WAY);
+            continue;
         }
         let remaining = deadline.saturating_duration_since(now).min(poll);
         let (guard, _) = waiter
@@ -871,18 +1063,38 @@ pub struct SessionAllowRecorded {
     pub label: String,
 }
 
+/// `screen` is what a card shows of the agent's screen. A site that checks whether a person is
+/// here names its check in `robot`. No saved permission may answer such a card, and neither may
+/// "Allow everything for this session".
+pub(crate) fn only_a_person(screen: &Value) -> bool {
+    screen["robot"].is_string()
+}
+
+/// A tool family requires a client that shows and confirms the listed methods.
+pub(crate) fn offers_connected_reads(card: &ApprovalCard) -> bool {
+    card.kind == "harness_tool" && serde_json::from_str::<Value>(&card.action_payload_json).ok()
+        .is_some_and(|p| p["session_allow_key"] == SCOPED_CARD_KEY && p["app"]["read_scope"].is_string())
+}
+
 /// Extracts `(dot_id, thread_id, allow_key, label)` from a `harness_tool` card's payload when
-/// the card supports session-scoped ("Allow for this chat") approval.
+/// the card supports session-scoped ("Allow this kind for the session") approval.
 pub fn session_allow_target(card: &ApprovalCard) -> Option<(String, String, String, String)> {
     if card.kind != "harness_tool" {
         return None;
     }
     let payload: Value = serde_json::from_str(&card.action_payload_json).ok()?;
+    if only_a_person(&payload["screen"]) {
+        return None;
+    }
     let allow_key = payload
         .get("session_allow_key")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())?
+        .filter(|s| {
+            !s.is_empty()
+                && !is_legacy_builtin_allow_key(s)
+                && !s.starts_with(crate::harness_chat::SCOPED_ALLOW_PREFIX)
+        })?
         .to_string();
     let dot_id = payload
         .get("dot_id")
@@ -925,23 +1137,9 @@ fn decide_harness_tool(
     if changes.is_some() && changed_text.is_none() {
         return Err("This card cannot take a changed folder or agent.".to_string());
     }
-    let session_target = if approve && allow_session {
-        session_allow_target(&card)
-    } else {
-        None
-    };
-    let clean_note = note.map(str::trim).filter(|s| !s.is_empty());
-    let effective_note = match clean_note {
-        Some(n) => Some(n),
-        None if session_target.is_some() => Some("Allowed for this chat"),
-        None => None,
-    };
-
-    // Take the live waiter if the turn is still waiting.
-    let waiter = harness_hub()
-        .lock()
-        .ok()
-        .and_then(|mut hub| hub.remove(&card_id));
+    // The turn that still waits. It stays in the list until one answer is saved: two people can
+    // answer at once, and the one who comes second must not take it for ended.
+    let waiter = harness_hub().lock().ok().and_then(|hub| hub.get(&card_id).cloned());
 
     let Some(waiter) = waiter else {
         // The turn already ended (or the daemon restarted). Close the pending record as expired
@@ -1002,6 +1200,29 @@ fn decide_harness_tool(
         return Ok((Decided::Lost(updated, row), None));
     };
 
+    let session_target = if approve && allow_session {
+        session_allow_target(&card).and_then(|(dot_id, thread_id, allow_key, label)| {
+            if allow_key == SCOPED_CARD_KEY {
+                waiter
+                    .scoped_allow
+                    .as_ref()
+                    .filter(|s| s.plugin_reads.as_ref().is_none_or(|(_, actor)| actor.eq_ignore_ascii_case(&who.actor)))
+                    .filter(|s| s.dot_id == dot_id && s.thread_id == thread_id && s.still_valid(db))
+                    .map(|s| (s.dot_id.clone(), s.thread_id.clone(), s.allow_key.clone(), s.label.clone()))
+            } else {
+                Some((dot_id, thread_id, allow_key, label))
+            }
+        })
+    } else {
+        None
+    };
+    let clean_note = note.map(str::trim).filter(|s| !s.is_empty());
+    let effective_note = match clean_note {
+        Some(n) => Some(n),
+        None if session_target.is_some() => Some("Allowed for this chat"),
+        None => None,
+    };
+
     let new_status = if approve { "approved" } else { "declined" };
     let won = with_immediate(db, |c| {
         let n = c
@@ -1055,6 +1276,7 @@ fn decide_harness_tool(
             });
             waiter.condvar.notify_all();
         }
+        unregister_harness_waiter(&card_id);
         if let (Some(c), Some(run)) = (changes, before) {
             let mut parts = Vec::new();
             if let Some(repo) = &c.repo {
@@ -1112,6 +1334,9 @@ pub fn command_timeout(cfg: &EvaConfig) -> Duration {
 
 /// Claims and (for a command card) executes a decision. Blocking.
 #[allow(dead_code)]
+/// The note of an answer by a button in Telegram. Eva writes it, not the person.
+pub const VIA_TELEGRAM: &str = "via Telegram";
+
 pub fn decide(cfg: &EvaConfig, db: &EvaDb, card_id: &str, approve: bool, note: Option<&str>, who: &Decider, claim_key: Option<&str>) -> Result<Decided, String> {
     decide_with(cfg, db, card_id, approve, note, who, claim_key, None)
 }
@@ -1181,6 +1406,52 @@ pub fn decide_with_session(
     }
 }
 
+/// Say yes to what already waits in a chat and no longer asks in this mode: its owner allowed
+/// everything, switched one of its groups off, or chose a mode that asks less. A card of a turn
+/// that follows no mode carries no judged step and keeps waiting.
+pub(crate) fn answer_waiting(db: &EvaDb, scope: &crate::asking_off::Scope, mode: eva_approvals::Mode) {
+    use crate::asking_off::Scope;
+    use eva_approvals::{decide, Mode, Step, Verdict};
+    let Scope::Chat { dot, thread } = scope else { return };
+    let waiting = db.open_conn().and_then(|conn| {
+        let text = |e: rusqlite::Error| e.to_string();
+        let mut rows = conn
+            .prepare("SELECT id, action_payload_json FROM approvals WHERE status = 'pending' AND kind = 'harness_tool' AND source_dot = ?1")
+            .map_err(text)?;
+        let rows = rows.query_map([dot], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(text)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(text)
+    });
+    let who = Decider { actor: "owner".into(), via: "asking-off".into() };
+    for (id, payload) in waiting.unwrap_or_default() {
+        let payload: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+        // A card is saved a moment before its turn waits for it. That turn looks again itself.
+        let waits = harness_hub().lock().is_ok_and(|hub| hub.contains_key(&id));
+        let counts = match mode {
+            // Looked up for every card, so that turning it off counts at once.
+            Mode::Everything(_) => db.everything(scope).map(|p| Mode::Everything(p.boxes)),
+            // A newer choice can overtake the task that answers the waiting cards.
+            _ => db.chosen_access.of(scope).map(|access| access.mode()).filter(|&current| {
+                current == mode && payload["has_mode"] == true && db.work_level() != eva_worklevel::WorkLevel::Safe
+            }),
+        };
+        let runs = payload["step"].is_object()
+            && !only_a_person(&payload["screen"])
+            && counts.is_some_and(|mode| decide(mode, &Step::restored(&payload["step"])) == Verdict::Run);
+        if !waits || !runs || payload["thread_id"] != thread.as_str() {
+            continue;
+        }
+        let Some(card) = get_card(db, &id) else { continue };
+        let done = decide_harness_tool(db, card, true, Some(AUTO_NOTE), &who, None, None, false);
+        if matches!(done, Ok((Decided::Recorded(_), _))) {
+            let what = payload["detail"].as_str().filter(|text| !text.is_empty()).or(payload["summary"].as_str());
+            db.note_auto_allowed(scope, &who.actor, payload["tool"].as_str().unwrap_or(""), what.unwrap_or(""));
+        }
+    }
+}
+
+/// The note on a card that was answered by the mode of its chat.
+pub(crate) const AUTO_NOTE: &str = "Allowed automatically";
+
 /// Run again (from `failed` / `uncertain`). Blocking.
 pub fn retry(cfg: &EvaConfig, db: &EvaDb, card_id: &str, who: &Decider, claim_key: Option<&str>) -> Result<Decided, String> {
     match claim_retry(db, card_id, who, claim_key)? {
@@ -1202,6 +1473,7 @@ pub fn lost_sentence(card: &ApprovalCard, row: Option<&ExecRow>) -> String {
     let via = match via.as_str() {
         "ios" => " from the iPhone app",
         "dashboard" => " from the dashboard",
+        "remote" => " from the dashboard on another device",
         "telegram" => " from Telegram",
         "api" => " through the API",
         _ => "",
@@ -1456,6 +1728,17 @@ pub fn client_via(headers: &HeaderMap) -> String {
     }
 }
 
+type Peer = Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>;
+
+/// [`client_via`], and whether the page was open on this computer.
+fn decided_via(peer: Peer, headers: &HeaderMap) -> String {
+    let via = client_via(headers);
+    if via == "dashboard" && crate::local::plugin_desktop::from_elsewhere(peer.map(|p| p.0 .0), headers) {
+        return "remote".into();
+    }
+    via
+}
+
 fn idem_key(headers: &HeaderMap) -> Option<String> {
     headers.get(IDEMPOTENCY_HEADER).and_then(|v| v.to_str().ok()).map(str::trim).filter(|k| !k.is_empty() && k.len() <= 200).map(str::to_string)
 }
@@ -1569,7 +1852,9 @@ pub struct DecisionInput {
     /// When true alongside `decision == "approve"`, allow this tool type for the rest of the chat.
     #[serde(default)]
     pub allow_session: Option<bool>,
-    /// Optional scope string (`"session"` is equivalent to `allow_session: true`).
+    /// `"reads"` confirms the displayed connected reads. `"session"` is the same
+    /// as `allow_session: true`. `"always"` lets this tool of an app run
+    /// without a question from now on, where the card offers that.
     #[serde(default)]
     pub scope: Option<String>,
 }
@@ -1581,8 +1866,18 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 const PRIVATE_NOTE: &str =
     "Remove credentials and protected placeholders from the note, or leave it blank.";
 
+/// "Always allow this tool", for a waiting question about an app.
+fn keep_always(db: &EvaDb, card: &str, actor: &str) -> Result<(), String> {
+    let card = get_card(db, card).filter(|card| card.status == "pending" && card.kind == "harness_tool").ok_or("This question no longer waits.")?;
+    let mut payload: Value = serde_json::from_str(&card.action_payload_json).unwrap_or_default();
+    let app: crate::harness_chat::AppCard = serde_json::from_value(payload["app"].take()).unwrap_or_default();
+    crate::harness_chat::always_allow(&db.data_dir(), &app)?;
+    db.append_audit(actor, "plugin_access", &format!("account={} tools={{\"{}\":\"allow\"}} card={}", app.always, app.tool, card.id));
+    Ok(())
+}
+
 /// `POST /api/approvals/{id}/decide` (replaces the v0.9.0 handler; same body and legacy fields).
-pub async fn api_decide(State(st): State<ExecState>, headers: HeaderMap, Path(card_id): Path<String>, Json(body): Json<DecisionInput>) -> Response {
+pub async fn api_decide(State(st): State<ExecState>, peer: Peer, headers: HeaderMap, Path(card_id): Path<String>, Json(body): Json<DecisionInput>) -> Response {
     let actor = match owner(&st.cfg, &headers) {
         Ok(a) => a,
         Err(r) => return r,
@@ -1592,17 +1887,36 @@ pub async fn api_decide(State(st): State<ExecState>, headers: HeaderMap, Path(ca
         return err(StatusCode::BAD_REQUEST, "private_text", PRIVATE_NOTE);
     }
     let approve = match body.decision.trim().to_ascii_lowercase().as_str() {
+        // The question about a folder can be left without an answer.
+        "later" => {
+            let (db, id) = (st.db.clone(), card_id.clone());
+            return match blocking(move || crate::folder_trust::leave_open(&db, &id)).await {
+                Some(true) => Json(json!({ "ok": true, "status": "expired" })).into_response(),
+                _ => err(StatusCode::CONFLICT, "not_waiting", "This question no longer waits, or it needs a yes or a no."),
+            };
+        }
         "approve" => true,
         "decline" | "reject" => false,
         other => return err(StatusCode::BAD_REQUEST, "bad_request", format!("decision must be approve or decline (got `{other}`)")),
     };
-    let allow_session = approve
-        && (body.allow_session == Some(true)
-            || body
-                .scope
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| s.eq_ignore_ascii_case("session")));
+    let scope = |word: &str| approve && body.scope.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case(word));
+    // Older clients describe a session yes as covering one tool. Require the
+    // client that displayed the actual set of reads to choose that scope.
+    let reads = scope("reads");
+    let allow_session = reads || scope("session") || approve && body.allow_session == Some(true);
+    let always = scope("always");
+    if allow_session {
+        let offered = get_card(&st.db, &card_id).as_ref().is_some_and(offers_connected_reads);
+        if reads != offered || always {
+            return err(StatusCode::CONFLICT, "scope_changed", "Check what this approval covers and choose again.");
+        }
+        if reads && harness_hub().lock().ok().and_then(|hub| hub.get(&card_id).cloned())
+            .and_then(|waiter| waiter.scoped_allow.as_ref()?.plugin_reads.as_ref().map(|(_, owner)| !owner.eq_ignore_ascii_case(&actor)))
+            .unwrap_or(false)
+        {
+            return err(StatusCode::FORBIDDEN, "not_your_turn", "Only the person who asked can allow reads in this chat.");
+        }
+    }
     // A changed folder or agent is checked before anything is recorded: a refusal leaves the card
     // waiting, so the person can choose again.
     let overrides = body.overrides.filter(|o| approve && !o.is_null());
@@ -1614,7 +1928,10 @@ pub async fn api_decide(State(st): State<ExecState>, headers: HeaderMap, Path(ca
         (true, r, p) => format!("approve:{r}|{p}"),
     };
     if allow_session {
-        action.push_str(":session");
+        action.push_str(if reads { ":reads" } else { ":session" });
+    }
+    if always {
+        action.push_str(":always");
     }
     let changes = match overrides {
         None => None,
@@ -1640,7 +1957,15 @@ pub async fn api_decide(State(st): State<ExecState>, headers: HeaderMap, Path(ca
             Ok(None) => {}
         }
     }
-    let who = Decider { actor, via: client_via(&headers) };
+    if always {
+        // Saved first: when that fails, the question still waits.
+        let (db, id, actor) = (st.db.clone(), card_id.clone(), actor.clone());
+        if let Err(why) = blocking(move || keep_always(&db, &id, &actor)).await.unwrap_or_else(|| Err("Eva could not save this. Try again.".into())) {
+            finish_key(&st.db, key.as_deref(), StatusCode::CONFLICT);
+            return err(StatusCode::CONFLICT, "always_unavailable", why);
+        }
+    }
+    let who = Decider { actor, via: decided_via(peer, &headers) };
     let note = body.note.map(|n| n.trim().chars().take(2000).collect::<String>()).filter(|n| !n.is_empty());
     let (cfg, db, id, k2) = (Arc::clone(&st.cfg), st.db.clone(), card_id.clone(), key.clone());
     let res = blocking(move || {
@@ -1787,16 +2112,15 @@ mod tests {
     use super::*;
 
     fn temp_db() -> EvaDb {
-        let dir = std::env::temp_dir().join(format!("eva-approvals-exec-{}", uuid::Uuid::new_v4().simple()));
-        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        let db = EvaDb::for_test();
         init_schema(&db).unwrap();
         db
     }
 
     /// A fake `wb` that appends its argv to a log, then sleeps / exits as the run id says.
     #[cfg(unix)]
-    fn fake_wb() -> (std::path::PathBuf, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("eva-fake-wb-{}", uuid::Uuid::new_v4().simple()));
+    fn fake_wb(db: &EvaDb) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = db.data_dir().join("fake-wb");
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("calls.log");
         let bin = dir.join("wb");
@@ -1833,6 +2157,33 @@ mod tests {
         Decider { actor: format!("{via}-owner"), via: via.into() }
     }
 
+    /// The page here and another Eva can answer in the same moment.
+    #[test]
+    fn two_answers_at_once_are_one_answer_and_the_turn_hears_it() {
+        let db = temp_db();
+        for round in 0..60 {
+            let (id, waiter) = ask_and_wait(&db, ("eva", "Write notes.txt", "", "{}"), "turn", "step").unwrap();
+            let both = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let says = |yes: bool| {
+                    let (db, id, both) = (&db, &id, &both);
+                    scope.spawn(move || {
+                        let card = get_card(db, id).unwrap();
+                        both.wait();
+                        decide_harness_tool(db, card, yes, None, &who("page"), None, None, false).unwrap().0
+                    })
+                };
+                let all = [says(true), says(false)].map(|one| one.join().unwrap());
+                let counted: Vec<_> = all.iter().filter(|one| matches!(one, Decided::Recorded(_))).collect();
+                assert_eq!(counted.len(), 1, "round {round}: {all:?}");
+                assert!(all.iter().any(|one| matches!(one, Decided::Lost(..))), "round {round}: {all:?}");
+            });
+            let end = wait_for_harness_decision_handle(waiter, &id, "turn", "step", Duration::from_secs(5), &AtomicBool::new(false));
+            let yes = get_card(&db, &id).unwrap().status == "approved";
+            assert_eq!(end, if yes { HarnessWaitOutcome::Approved } else { HarnessWaitOutcome::Denied(None) }, "round {round}");
+        }
+    }
+
     #[tokio::test]
     async fn private_approval_notes_leave_the_card_and_retry_key_untouched() {
         let home = tempfile::tempdir().unwrap();
@@ -1843,7 +2194,7 @@ mod tests {
         let state = ExecState { cfg: Arc::new(EvaConfig::default()), db: db.clone(), env: None };
         let mut headers = HeaderMap::new();
         headers.insert(IDEMPOTENCY_HEADER, "sample".parse().unwrap());
-        let submit = |note| api_decide(State(state.clone()), headers.clone(), Path(id.clone()),
+        let submit = |note| api_decide(State(state.clone()), None, headers.clone(), Path(id.clone()),
             Json(DecisionInput { decision:"decline".into(), note:Some(note),
                 overrides:None, scope:None, allow_session:None }));
         let value = ["synthetic", "private", "fixture"].join("-");
@@ -1871,7 +2222,7 @@ mod tests {
     #[test]
     fn concurrent_double_decision_runs_the_command_once_and_tells_the_loser_who_won() {
         let db = temp_db();
-        let (bin, log) = fake_wb();
+        let (bin, log) = fake_wb(&db);
         let id = card(&db, "run-slow1");
         let c = Arc::new(cfg(&bin, 20));
         let handles: Vec<_> = ["ios", "telegram", "dashboard"]
@@ -1902,7 +2253,7 @@ mod tests {
     #[test]
     fn failed_to_start_vs_nonzero_exit_vs_timeout() {
         let db = temp_db();
-        let (bin, log) = fake_wb();
+        let (bin, log) = fake_wb(&db);
         // Did not start: the binary does not exist.
         let id = card(&db, "run-a");
         let mut missing = cfg(&bin, 5);
@@ -1930,7 +2281,7 @@ mod tests {
     #[test]
     fn restart_mid_execution_is_uncertain_and_only_an_explicit_run_again_executes() {
         let db = temp_db();
-        let (bin, log) = fake_wb();
+        let (bin, log) = fake_wb(&db);
         let id = card(&db, "run-b");
         let c = cfg(&bin, 5);
         // Claim, then mark executing (as execute_claimed does before spawning), then "die".
@@ -1960,13 +2311,23 @@ mod tests {
     #[test]
     fn mark_done_resolves_uncertain_without_running_anything() {
         let db = temp_db();
-        let (bin, log) = fake_wb();
+        let (bin, log) = fake_wb(&db);
         let id = card(&db, "run-hang2");
         let _ = decide(&cfg(&bin, 1), &db, &id, false, None, &who("ios"), None).unwrap();
         let Claim::Won { card, row, .. } = mark_done(&db, &id, &who("telegram")).unwrap() else { panic!() };
         assert_eq!((card.status.as_str(), row.state.as_str()), ("declined", "done"));
         assert_eq!(row.resolved_by.as_deref(), Some("telegram-owner via telegram"));
         assert_eq!(calls(&log), vec!["reject run-hang2".to_string()]);
+    }
+
+    #[test]
+    fn a_page_gets_a_card_with_every_sign_written_out() {
+        let db = temp_db();
+        db.enqueue_approval_if_new("d1", "eva", "email_draft", "Draft\u{2060}", "Send it to a\u{202e}b", "{}").unwrap();
+        let card = db.list_approvals(1).unwrap().remove(0);
+        let page = card_json(&card, None);
+        assert_eq!((page["title"].as_str(), page["body"].as_str()), (Some("Draft<U+2060>"), Some("Send it to a<U+202E>b")));
+        assert_eq!(card.body, "Send it to a\u{202e}b", "the draft itself stays");
     }
 
     #[test]
@@ -2063,6 +2424,53 @@ mod tests {
             decide(&cfg, &db, &late_id, true, None, &who("api"), None).unwrap(),
             Decided::Lost(..)
         ));
+    }
+
+    /// Somebody waits already when the card can first be seen, so the fastest answer reaches the turn.
+    #[test]
+    fn an_answer_that_comes_at_once_reaches_the_turn() {
+        let db = temp_db();
+        for n in 0..20 {
+            let turn = format!("at-once-{n}");
+            std::thread::scope(|threads| {
+                let (db, turn) = (&db, turn.as_str());
+                let asked = threads.spawn(move || {
+                    let (id, waiter) = ask_and_wait(db, ("eva", turn, "Command:\necho hi", "{}"), turn, "f").unwrap();
+                    wait_for_harness_decision_handle(waiter, &id, turn, "f", Duration::from_secs(60), &AtomicBool::new(false))
+                });
+                let id = loop {
+                    if let Some(card) = db.list_approvals(50).unwrap().into_iter().find(|c| c.title == turn) { break card.id; }
+                };
+                let out = decide(&EvaConfig::default(), db, &id, true, None, &who("api"), None).unwrap();
+                assert!(!matches!(out, Decided::Expired(..)), "{out:?}");
+                assert_eq!(asked.join().unwrap(), HarnessWaitOutcome::Approved);
+            });
+        }
+    }
+
+    /// A yes in the very moment the time is up: the card says approved, so the step runs.
+    #[test]
+    fn an_answer_in_the_last_moment_still_counts() {
+        let db = temp_db();
+        let wait = |answer: Option<bool>| {
+            let id = db.create_harness_approval("eva", "Run a command in demo-repo", "Command:\necho hi", "{}").unwrap();
+            let handle = register_harness_waiter(&id, "t", "f");
+            std::thread::scope(|threads| {
+                let close = || {
+                    let Some(yes) = answer else { return db.expire_pending_approval(&id, None) != Ok(false) };
+                    let (db, id) = (&db, &id);
+                    threads.spawn(move || {
+                        std::thread::sleep(Duration::from_millis(200));
+                        decide(&EvaConfig::default(), db, id, yes, None, &who("api"), None).unwrap();
+                    });
+                    false
+                };
+                wait_while_it_applies(handle, &id, "t", "f", Duration::ZERO, &AtomicBool::new(false), &|| true, &close)
+            })
+        };
+        assert_eq!(wait(Some(true)), HarnessWaitOutcome::Approved);
+        assert_eq!(wait(Some(false)), HarnessWaitOutcome::Denied(None));
+        assert_eq!(wait(None), HarnessWaitOutcome::TimedOut);
     }
 
     #[test]

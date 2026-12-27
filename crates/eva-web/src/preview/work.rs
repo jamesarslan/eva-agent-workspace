@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+mod modes;
+
 use super::projects::ProjectsPreview;
 use super::{query_param, write_json, PreviewScenario};
 
@@ -63,12 +65,16 @@ struct MockSession {
     queue: Vec<Value>,
     todos: Vec<Value>,
     submission_ids: HashSet<String>,
+    /// Eva Native with project tools: the only kind that takes any file.
+    native_tools: bool,
+    files: Vec<(Value, Vec<u8>)>,
     next_seq: i64,
     next_queue_id: u32,
     /// A scripted turn that is still "typing": when it finishes.
     finish_at: Option<Instant>,
     /// Resuming starts the agent without its earlier conversation (a `context_lost` note).
     context_lost_on_resume: bool,
+    archived: bool,
 }
 
 fn capabilities(harness: &str) -> Value {
@@ -141,10 +147,13 @@ impl MockSession {
             queue: Vec::new(),
             todos: Vec::new(),
             submission_ids: HashSet::new(),
+            native_tools: false,
+            files: Vec::new(),
             next_seq: 1,
             next_queue_id: 1,
             finish_at: None,
             context_lost_on_resume: false,
+            archived: false,
         }
     }
 
@@ -405,6 +414,10 @@ impl MockSession {
             "model_override":self.model_override,
             "model_effort":self.model_effort,
             "trust_mode": self.trust_mode,
+            "access": access_label(&self.harness, &self.trust_mode),
+            "archived": self.archived,
+            "current_model": self.model_override,
+            "current_effort": self.model_effort,
             "advisor": self.advisor,
             "worktree": self.worktree,
             "sandbox_enabled": self.sandbox_enabled,
@@ -427,6 +440,10 @@ impl MockSession {
         }
         if let Some(ended) = &self.ended_at {
             out["ended_at"] = json!(ended);
+        }
+        if self.native_tools {
+            out["native_tools"] = json!(true);
+            out["capabilities"]["steer"] = json!(true);
         }
         out
     }
@@ -459,6 +476,35 @@ impl MockSession {
         let start = older.len().saturating_sub(limit);
         let events: Vec<Value> = older[start..].iter().map(|e| (*e).clone()).collect();
         json!({ "events": events, "has_more_before": start > 0 })
+    }
+
+    /// The four "What is left" lines, in the shape of the Work sessions API.
+    fn left(&self) -> Value {
+        let named = |done: bool| -> Vec<&Value> {
+            self.todos.iter().filter(|t| (t["status"] == "completed") == done).map(|t| &t["title"]).collect()
+        };
+        let (done, left) = (named(true), named(false));
+        let waiting: Vec<String> = self
+            .needs_you()
+            .iter()
+            .map(|r| {
+                let kind = if r["kind"] == "approval" { "Approve" } else { "Answer" };
+                format!("{kind}: {}", r["summary"].as_str().unwrap_or("the open request"))
+            })
+            .collect();
+        let next = match (waiting.is_empty(), self.status.as_str(), left.first()) {
+            (false, ..) => "Review the request. The agent waits until you decide.".to_string(),
+            (_, "ended", _) => "Nothing. This session has ended.".to_string(),
+            (_, "failed" | "interrupted", _) => "Resume the session to continue.".to_string(),
+            (_, "idle", _) if !self.queue.is_empty() => "Send or remove the waiting message.".to_string(),
+            (_, _, Some(task)) => format!("Ask the agent to continue with: {}", task.as_str().unwrap_or("the next task")),
+            _ => "Read the last answer. Then send a message or end the session.".to_string(),
+        };
+        json!({
+            "reported_at": if self.todos.is_empty() { Value::Null } else { json!(self.updated_at) },
+            "done_count": done.len(), "left_count": left.len(),
+            "done": done, "left": left, "waiting": waiting, "next": next,
+        })
     }
 
     fn needs_you(&self) -> Vec<Value> {
@@ -701,8 +747,9 @@ fn demo_needs_you_session() -> MockSession {
         "command": "set -e\npython3 -m pytest -q\npython3 scripts/bump_version.py --part minor\ngit add pyproject.toml CHANGELOG.md\ngit commit -m \"Release 1.4.0\"\ngit tag v1.4.0\ngit push origin main --follow-tags",
         "path": Value::Null,
         "summary": "Run the release script and push the tag",
-        "options": ["Allow", "Deny", "Allow in session"],
+        "options": ["Allow", "Deny"],
         "irreversible": false,
+        "session_allow_key": Value::Null,
         "reason": "Pushing changes the shared remote, so Ask for changes needs your OK.",
     }));
     s.set_status("needs_you", "Waiting for you");
@@ -767,6 +814,7 @@ fn demo_interrupted_session() -> MockSession {
         "summary": "Create app/limits.py",
         "options": ["Allow", "Deny"],
         "irreversible": false,
+        "session_allow_key": Value::Null,
         "reason": "Ask for changes needs your OK for new files.",
     }));
     s.set_status("needs_you", "Waiting for you");
@@ -820,6 +868,35 @@ fn demo_failed_session() -> MockSession {
     s
 }
 
+/// An Eva Native session with a finished change to inspect or undo.
+fn demo_eva_session() -> MockSession {
+    let mut s = MockSession::new(
+        "ws_eva1",
+        Some("p_web"),
+        "web-app",
+        "/home/user/dev/web-app",
+        "eva",
+        "lane:free",
+        "experienced_engineer",
+        false,
+        "Fix the discount",
+        8 * 3600,
+    );
+    s.set_status("starting", "Starting the agent");
+    s.set_status("idle", "Session ready");
+    s.user("The tests fail. Repair it.");
+    s.set_status("running", "Working");
+    s.tool("e1", "read", json!({ "path": "shop.py" }), "def discounted(amount, percent):\n    return amount + amount * percent / 100\n", false);
+    s.tool("e2", "edit", json!({ "path": "shop.py", "old_text": "amount + amount", "new_text": "amount - amount" }), "Updated shop.py.", false);
+    s.tool("e3", "bash", json!({ "command": "python3 -m pytest -q" }), "6 passed in 0.04s", false);
+    s.say("The discount was added, not taken off. The first item was left out of the total. Both are repaired.");
+    s.turn_end();
+    s.set_status("idle", "Turn finished");
+    s.set_status("ended", "Session ended");
+    s.ended_at = Some(s.updated_at.clone());
+    s
+}
+
 /// An ended session with a long history, for tail loading and "Show earlier".
 fn demo_long_session() -> MockSession {
     let mut s = MockSession::new(
@@ -855,14 +932,14 @@ fn demo_long_session() -> MockSession {
         s.think(&format!("{file} is next. I will read it and its test, then make the smallest clean change."));
         s.tool(&format!("r{n}a"), "read", json!({ "path": file }), "# file contents", false);
         s.tool(&format!("r{n}b"), "read", json!({ "path": test }), "# test contents", false);
-        s.push(
-            "tool_start",
-            json!({
-                "tool_call_id": format!("e{n}"),
-                "tool_name": "edit",
-                "args": { "path": file, "old_text": "def f(x):", "new_text": "def f(value):" },
-            }),
-        );
+        let edit = json!({ "old_text": "def f(x):", "new_text": "def f(value):" });
+        // Some agents send one edit, others a list of them.
+        let args = if n == 1 {
+            json!({ "path": file, "edits": [edit, { "old_text": "return x", "new_text": "return value" }] })
+        } else {
+            json!({ "path": file, "old_text": edit["old_text"], "new_text": edit["new_text"] })
+        };
+        s.push("tool_start", json!({ "tool_call_id": format!("e{n}"), "tool_name": "edit", "args": args }));
         s.auto("edit");
         s.push(
             "tool_end",
@@ -899,9 +976,35 @@ pub(crate) struct WorkPreview {
     next_id: u32,
     sandbox_available: bool,
     profiles: Vec<(String, Value)>,
+    everything: modes::Everything,
 }
 
 impl WorkPreview {
+    /// The rows of the one list, and what waits for an answer in them.
+    pub(super) fn in_the_list(&self) -> (Vec<Value>, Vec<Value>) {
+        let (mut rows, mut asks) = (vec![], vec![]);
+        for s in self.sessions.iter().filter(|s| !s.archived) {
+            let waiting = if s.live() { s.needs_you() } else { vec![] };
+            let title = if s.title.is_empty() { &s.project_name } else { &s.title };
+            let state = match s.status.as_str() {
+                _ if !waiting.is_empty() => "needs_you",
+                "running" | "starting" if s.live() => "running",
+                "ended" | "failed" | "interrupted" => "ended",
+                _ => "idle",
+            };
+            let mut row = json!({"kind":"session","agent":s.harness,"id":s.id,"title":title,"project":s.project_name,
+                "updated":if state == "running" { "" } else { s.updated_at.as_str() },"said":s.created_at,"state":state});
+            if let Some(project) = &s.project_id {
+                row["project_id"] = json!(project);
+            }
+            rows.push(row);
+            if let Some(first) = waiting.first() {
+                asks.push(json!({"kind":"session","agent":s.harness,"id":s.id,"title":title,"text":first["title"]}));
+            }
+        }
+        (rows, asks)
+    }
+
     pub(super) fn today(&self) -> (Vec<Value>, Vec<Value>) {
         let sessions = self.sessions.iter().map(|s| json!({
             "id": s.id, "status": s.status, "live": s.live(),
@@ -913,8 +1016,26 @@ impl WorkPreview {
         (sessions, requests)
     }
 
+    /// Open sessions that still have tasks or requests, for Today.
+    pub(super) fn open_work(&self) -> Vec<Value> {
+        self.sessions
+            .iter()
+            .filter(|s| s.live() || s.resumable)
+            .map(|s| (s, s.left()))
+            .filter(|(_, left)| left["left_count"] != 0 || left["waiting"] != json!([]))
+            .take(6)
+            .map(|(s, left)| json!({
+                "session_id": s.id, "project_name": s.project_name,
+                "harness": s.harness, "status": s.status, "left": left,
+            }))
+            .collect()
+    }
+
     pub fn new(scenario: PreviewScenario) -> Self {
-        let (sessions, profiles) = if scenario == PreviewScenario::NothingSetUp {
+        let (sessions, profiles) = if matches!(
+            scenario,
+            PreviewScenario::NothingSetUp | PreviewScenario::ModelFoundNoLane
+        ) {
             (Vec::new(), Vec::new())
         } else {
             (
@@ -925,6 +1046,7 @@ impl WorkPreview {
                     demo_interrupted_session(),
                     demo_failed_session(),
                     demo_long_session(),
+                    demo_eva_session(),
                 ],
                 vec![
                     (
@@ -971,6 +1093,7 @@ impl WorkPreview {
             next_id: 1,
             sandbox_available: true,
             profiles,
+            everything: modes::Everything::default(),
         }
     }
 
@@ -1038,46 +1161,79 @@ fn default_trust(level: &str) -> &'static str {
     }
 }
 
+/// Codex, Claude Code and FreeHand ask nobody through Eva, so each has its own choices.
+fn agent_access_json(level: &str) -> Value {
+    let balanced = |id: &str, label: String, description: &str| {
+        let mut out = json!({
+            "id": id,
+            "label": label,
+            "description": description,
+            "allowed": level != "safe",
+            "dangerous": false,
+        });
+        if level == "safe" {
+            out["reason"] = json!("Needs the Balanced level. Raise it at the computer with: eva level balanced");
+        }
+        out
+    };
+    let own = |agent: &str, description: &str| balanced("experienced_engineer", format!("{agent}'s own settings"), description);
+    let edits = |description: &str| balanced("edits", "Changes files in the project".to_string(), description);
+    let read_only = json!({
+        "id": "strict", "label": "Read only", "allowed": true, "dangerous": false,
+        "description": "The agent can read the project and answer. It cannot change files.",
+    });
+    json!({
+        "codex": [
+            read_only,
+            edits("Codex may change files and run commands in the project, inside its own sandbox without a network."),
+            own("Codex", "Codex follows the sandbox and approval settings saved for it on this computer. Eva does not ask before its edits and commands."),
+        ],
+        "claude": [
+            read_only,
+            edits("Claude Code may change files in the project. Commands that its own settings do not allow are refused, because it cannot ask you here."),
+            own("Claude Code", "Claude Code follows its own permission settings. A step they do not allow is refused, because Claude Code cannot ask you here."),
+        ],
+        "freehand": [own("FreeHand", "FreeHand can change files and run commands without asking. Use it only in a folder you trust.")],
+    })
+}
+
+fn access_label(harness: &str, trust: &str) -> Value {
+    let (modes, id) = match (harness, trust) {
+        ("codex" | "claude", "strict" | "edits") => (agent_access_json("turbo")[harness].clone(), trust),
+        ("codex" | "claude" | "freehand", _) => (agent_access_json("turbo")[harness].clone(), "experienced_engineer"),
+        (_, "turbo") => return json!("Allow everything"),
+        _ => (trust_modes_json("turbo"), trust),
+    };
+    let found = modes.as_array().into_iter().flatten().find(|m| m["id"] == id);
+    found.map_or(json!(trust), |m| m["label"].clone())
+}
+
 fn trust_modes_json(level: &str) -> Value {
     let modes = [
-        ("strict", "Ask for everything", "Asks before every change and command.", false),
-        ("ask", "Ask for changes", "Runs tests and reads on its own. Asks before edits and other commands.", false),
+        ("strict", "Ask for everything", "Asks before each change, command and web page."),
+        ("ask", "Ask for changes", "Looks and tests alone. Asks before changes and other commands."),
+        ("edits", "Accept edits", "Edits files in the project and tests alone. Asks before other commands."),
         (
             "experienced_engineer",
             "Smart",
-            "Works on its own inside the project. Asks before pushing, deleting, installing, network writes, secrets, or anything outside the project.",
-            false,
-        ),
-        (
-            "turbo",
-            "Bypass all permissions (Turbo)",
-            "Bypasses all Eva permission prompts, including pushes, deletes, installs, network writes, secrets, and paths outside the project. External CLIs keep their own settings.",
-            true,
+            "Works in the project alone. Asks before risky steps and what leaves this computer.",
         ),
     ];
     let list: Vec<Value> = modes
         .iter()
-        .map(|(id, label, description, dangerous)| {
+        .map(|(id, label, description)| {
             let allowed = trust_allowed(id, level);
             let mut out = json!({
                 "id": id,
                 "label": label,
                 "description": description,
                 "allowed": allowed,
-                "dangerous": dangerous,
             });
             if !allowed {
-                out["reason"] = if *id == "turbo" {
-                    json!(format!(
-                        "Needs the Turbo level. This computer is at the {} level. Raise it at the computer with: eva level turbo --confirm turbo",
-                        level_title(level)
-                    ))
-                } else {
-                    json!(format!(
-                        "Needs the Balanced level. This computer is at the {} level. Raise it at the computer with: eva level balanced",
-                        level_title(level)
-                    ))
-                };
+                out["reason"] = json!(format!(
+                    "Needs the Balanced level. This computer is at the {} level. Raise it at the computer with: eva level balanced",
+                    level_title(level)
+                ));
             }
             out
         })
@@ -1166,14 +1322,14 @@ fn presets_json(sandbox: Value, level: &str) -> Value {
     presets.push(json!({
         "id": "eva:local",
         "name": "local",
-        "label": "Follow Eva’s model order",
+        "label": "Default model, then the next one",
         "harness": "eva",
         "source": "builtin",
         "provider": "eva",
         "auth_kind": "local",
         "ready": true,
         "active": false,
-        "detail": "Eva can try the next model in Settings if the first one cannot answer.",
+        "detail": "Eva’s default model answers. If it cannot, the next one takes over.",
     }));
     presets.push(json!({
         "id": "eva:agent-default",
@@ -1203,8 +1359,9 @@ fn presets_json(sandbox: Value, level: &str) -> Value {
         "preferred_harness": "eva",
         "sandbox": sandbox,
         "trust_modes": trust_modes_json(level),
+        "agent_access": agent_access_json(level),
         "omp_session_trust": "experienced_engineer_once",
-        "omp_primary":true,
+        "omp_primary":true, "session_choice":true,
         "session_only_launch":true,
         "omp_preset_tools":true,
         "omp": {
@@ -1282,6 +1439,7 @@ fn normalize_trust(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "strict" => Some("strict"),
         "ask" | "ask_on_writes" | "balanced" => Some("ask"),
+        "edits" | "accept_edits" => Some("edits"),
         "experienced_engineer" | "auto" => Some("experienced_engineer"),
         "turbo" | "bypass" | "bypass_all" | "full_auto" => Some("turbo"),
         _ => None,
@@ -1319,7 +1477,7 @@ fn hub_json(st: &WorkPreview, projects: &ProjectsPreview, level: &str) -> Value 
             out
         })
         .collect();
-    let mut sessions: Vec<&MockSession> = st.sessions.iter().collect();
+    let mut sessions: Vec<&MockSession> = st.sessions.iter().filter(|s| !s.archived).collect();
     sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     let mut progress = serde_json::Map::new();
     for s in &sessions {
@@ -1337,8 +1495,14 @@ fn hub_json(st: &WorkPreview, projects: &ProjectsPreview, level: &str) -> Value 
             json!({ "done": done, "total": s.todos.len(), "current": current }),
         );
     }
+    let left: serde_json::Map<String, Value> = sessions
+        .iter()
+        .filter(|s| !s.todos.is_empty() || !s.needs_you().is_empty())
+        .map(|s| (s.id.clone(), s.left()))
+        .collect();
     let sessions: Vec<Value> = sessions.iter().map(|s| s.to_json()).collect();
     json!({
+        "left": left,
         "checked_at": "2026-12-08T10:45:00Z",
         "needs_you": needs,
         "projects": project_list,
@@ -1453,12 +1617,13 @@ fn create_session(
     if !trust_allowed(trust, level) {
         let (label, needs_title, needs_key, command) = match trust {
             "turbo" => (
-                "Bypass all permissions (Turbo)",
+                "Allow everything",
                 "Turbo",
                 "turbo",
                 "eva level turbo --confirm turbo",
             ),
             "ask" => ("Ask for changes", "Balanced", "balanced", "eva level balanced"),
+            "edits" => ("Accept edits", "Balanced", "balanced", "eva level balanced"),
             _ => ("Smart", "Balanced", "balanced", "eva level balanced"),
         };
         write_json(
@@ -1535,6 +1700,7 @@ fn create_session(
         s.model_effort = input["omp_primary"]["effort"].as_str().unwrap_or_default().to_owned();
     }
     s.advisor = advisor;
+    s.native_tools = harness == "eva" && input["native_tools"] == true;
     s.worktree = worktree;
     s.push(
         "status",
@@ -1581,10 +1747,44 @@ fn create_session(
     Ok(true)
 }
 
+/// The files of one Eva Native session: take one, serve one, take one back.
+fn handle_files(
+    stream: &mut TcpStream, s: &mut MockSession, method: &str, file: Option<&str>, preview: bool, query: &str, body: &[u8],
+) -> io::Result<bool> {
+    let Some(id) = file else {
+        if method == "POST" && s.native_tools {
+            let id = format!("{:032x}", s.files.len() + 1);
+            let name = query_param(query, "name").unwrap_or_default();
+            let facts = super::threads::file_facts(&id, &name, body);
+            s.files.push((facts.clone(), body.to_vec()));
+            write_json(stream, "200 OK", &json!({ "file": facts }), false)?;
+        } else {
+            let takes = json!({ "files": s.native_tools, "pictures": s.native_tools || s.harness == "omp", "note": "" });
+            write_json(stream, "200 OK", &takes, false)?;
+        }
+        return Ok(true);
+    };
+    let Some(index) = s.files.iter().position(|(facts, _)| facts["id"] == id) else {
+        return error(stream, "404 Not Found", "no_file", "This file is no longer saved.");
+    };
+    if method == "DELETE" {
+        s.files[index].0["id"] = Value::Null;
+        write_json(stream, "200 OK", &json!({ "ok": true }), false)?;
+    } else if preview {
+        super::write_response(stream, "200 OK", "image/png", super::PREVIEW_PNG_1X1, false)?;
+    } else {
+        let (facts, bytes) = &s.files[index];
+        super::write_response(stream, "200 OK", facts["mime"].as_str().unwrap_or_default(), bytes, false)?;
+    }
+    Ok(true)
+}
+
 fn handle_input(stream: &mut TcpStream, s: &mut MockSession, body: &[u8]) -> io::Result<bool> {
     let input = body_json(body);
     let message = input["message"].as_str().unwrap_or("").trim().to_string();
-    if message.is_empty() {
+    let wanted = input["files"].as_array().cloned().unwrap_or_default();
+    let files: Vec<Value> = s.files.iter().map(|(facts, _)| facts).filter(|facts| wanted.contains(&facts["id"])).cloned().collect();
+    if message.is_empty() && files.is_empty() {
         return error(stream, "400 Bad Request", "empty_message", "Type a message first.");
     }
     if s.status == "ended" {
@@ -1604,7 +1804,7 @@ fn handle_input(stream: &mut TcpStream, s: &mut MockSession, body: &[u8]) -> io:
         );
     }
     let mode = input["mode"].as_str().unwrap_or("send").trim().to_ascii_lowercase();
-    if !matches!(mode.as_str(), "send" | "queue" | "steer") {
+    if !matches!(mode.as_str(), "send" | "queue" | "steer") && !(mode == "guide" && s.native_tools) {
         return error(
             stream,
             "400 Bad Request",
@@ -1637,10 +1837,16 @@ fn handle_input(stream: &mut TcpStream, s: &mut MockSession, body: &[u8]) -> io:
         s.resume();
     }
     // A plain send while a turn is running waits in the queue, like the daemon's follow-up.
-    let effective = if mode == "send" && s.is_running() { "queue" } else { mode.as_str() };
+    let effective = match mode.as_str() {
+        "send" if s.is_running() => "queue",
+        "guide" if !s.is_running() => "send",
+        "guide" if files.is_empty() && s.pending_approvals.is_empty() && s.pending_questions.is_empty() => "next",
+        "guide" => "queue",
+        other => other,
+    };
     s.push(
         "user_message",
-        json!({ "mode": effective, "message": message, "submission_id": submission_id, "actor": "web" }),
+        json!({ "mode": effective, "message": message, "submission_id": submission_id, "actor": "web", "files": files }),
     );
     match effective {
         "send" => {
@@ -1657,6 +1863,7 @@ fn handle_input(stream: &mut TcpStream, s: &mut MockSession, body: &[u8]) -> io:
                     "summary": "Force-push to the remote",
                     "options": ["Allow", "Deny"],
                     "irreversible": true,
+                    "session_allow_key": Value::Null,
                     "reason": "This overwrites history on the remote and cannot be undone.",
                 }));
                 s.set_status("needs_you", "Waiting for you");
@@ -1675,6 +1882,7 @@ fn handle_input(stream: &mut TcpStream, s: &mut MockSession, body: &[u8]) -> io:
                 "mode": effective,
                 "message": message,
                 "submission_id": submission_id,
+                "files": files,
                 "created_at": s.now(),
             }));
             s.queue_update();
@@ -1839,6 +2047,10 @@ pub(super) fn handle(
         return Ok(true);
     }
 
+    if modes::handle(stream, method, path, query, body, state, work_level)? {
+        return Ok(true);
+    }
+
     // Preview-only switch so tests can see how a missing OS sandbox looks.
     if path == "/api/preview/work/sandbox" && method == "POST" {
         let input = body_json(body);
@@ -1876,11 +2088,16 @@ pub(super) fn handle(
             let pp = projects.lock().unwrap_or_else(|e| e.into_inner());
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             st.tick();
+            if query_param(query, "archived").as_deref() == Some("true") {
+                let archived: Vec<Value> = st.sessions.iter().filter(|s| s.archived).map(|s| s.to_json()).collect();
+                write_json(stream, "200 OK", &json!({ "sessions": archived }), head_only)?;
+                return Ok(true);
+            }
             let mut out = hub_json(&st, &pp, work_level);
             if query_param(query, "activity").as_deref() == Some("true") {
                 if let Some(snapshot) = out.as_object_mut() {
                     snapshot.retain(|key, _| {
-                        matches!(key.as_str(), "checked_at" | "needs_you" | "sessions" | "progress" | "has_more")
+                        matches!(key.as_str(), "checked_at" | "needs_you" | "sessions" | "progress" | "left" | "has_more")
                     });
                 }
             }
@@ -1933,6 +2150,12 @@ pub(super) fn handle(
     };
 
     match (method, parts.len(), parts.get(1).copied()) {
+        ("GET" | "HEAD", 2, Some("left")) => {
+            let left = s.left();
+            drop(st);
+            write_json(stream, "200 OK", &left, head_only)?;
+            Ok(true)
+        }
         ("GET" | "HEAD", 1, None) => {
             let out = if let Some(after) = parse_i64(query, "after") {
                 let limit = parse_usize(query, "limit").unwrap_or(TAIL_MAX).clamp(1, TAIL_MAX);
@@ -2000,7 +2223,27 @@ pub(super) fn handle(
             }
             Ok(true)
         }
+        ("POST", 2, Some("choice")) => {
+            let change = body_json(body);
+            let same = change["harness"] == s.harness.as_str() && change["model_connection"].as_str().unwrap_or_default() == s.model_connection;
+            if !same || s.harness == "omp" || s.status == "ended" {
+                return error(stream, "409 Conflict", "model_unavailable", "Start a new session to change the agent or the account.");
+            }
+            let agent_model = change["agent_model"].as_str().unwrap_or_default();
+            let (model, effort) = agent_model.rsplit_once(':').unwrap_or((agent_model, ""));
+            s.preset = change["preset"].as_str().unwrap_or_default().to_owned();
+            s.model_override = if model == "thinking" { String::new() } else { model.to_owned() };
+            s.model_effort = effort.to_owned();
+            let shown = if s.model_override.is_empty() { s.preset.clone() } else { s.model_override.clone() };
+            s.push("status", json!({"state": "model_selected", "model": shown, "effort": effort, "preset": s.preset}));
+            let out = s.to_json();
+            write_json(stream, "200 OK", &out, false)?;
+            Ok(true)
+        }
         ("POST", 2, Some("input")) => handle_input(stream, s, body),
+        ("GET" | "POST", 2, Some("files")) => handle_files(stream, s, method, None, false, query, body),
+        ("GET" | "DELETE", 3, Some("files")) => handle_files(stream, s, method, Some(parts[2]), false, query, body),
+        ("GET", 4, Some("files")) if parts[3] == "preview" => handle_files(stream, s, method, Some(parts[2]), true, query, body),
         ("POST", 2, Some("resume")) => {
             if s.status == "ended" {
                 return error(
@@ -2023,9 +2266,60 @@ pub(super) fn handle(
             write_json(stream, "200 OK", &out, false)?;
             Ok(true)
         }
+        ("POST", 2, Some("rename")) => {
+            let title = body_json(body)["title"].as_str().unwrap_or("").trim().to_string();
+            if title.is_empty() {
+                return error(stream, "400 Bad Request", "empty_title", "Type a name for this session.");
+            }
+            s.title = title;
+            write_json(stream, "200 OK", &json!({ "ok": true, "session": s.to_json() }), false)?;
+            Ok(true)
+        }
+        ("POST", 2, Some(action @ ("archive" | "delete"))) => {
+            if s.live() {
+                return error(stream, "409 Conflict", "session_open", "End this session first.");
+            }
+            if action == "archive" {
+                s.archived = body_json(body)["archived"].as_bool().unwrap_or(true);
+                write_json(stream, "200 OK", &json!({ "ok": true, "session": s.to_json() }), false)?;
+            } else {
+                st.sessions.retain(|s| s.id != id);
+                write_json(stream, "200 OK", &json!({ "ok": true }), false)?;
+            }
+            Ok(true)
+        }
+        ("POST", 4, Some("queue")) if parts[3] == "guide" => {
+            let Some(index) = s.queue.iter().position(|q| q["id"] == parts[2] && q["mode"] == "queue"
+                && q["held"] != true && q["files"].as_array().is_none_or(Vec::is_empty))
+                .filter(|_| s.native_tools && s.is_running() && s.pending_approvals.is_empty() && s.pending_questions.is_empty())
+            else {
+                return error(stream, "409 Conflict", "not_waiting", "This message is no longer waiting.");
+            };
+            let mut item = s.queue.remove(index);
+            item["mode"] = json!("next");
+            s.queue.insert(0, item);
+            s.queue_update();
+            let out = json!({ "ok": true, "session": s.to_json(), "queue": s.queue });
+            write_json(stream, "200 OK", &out, false)?;
+            Ok(true)
+        }
+        ("POST", 4, Some("queue")) if parts[3] == "send" => {
+            let Some(index) = s.queue.iter().position(|q| q["id"] == parts[2]) else {
+                return error(stream, "404 Not Found", "no_such_queue_item", "That message is gone. It may have been sent already.");
+            };
+            let sent = s.queue.remove(index);
+            s.queue_update();
+            s.push("status", json!({ "state": "held_sent", "message": sent["message"], "text": "Sent the waiting message." }));
+            s.set_status("running", "Working");
+            s.start_scripted_reply("Continuing with the message that waited.");
+            let out = json!({ "ok": true, "session": s.to_json(), "queue": s.queue });
+            write_json(stream, "200 OK", &out, false)?;
+            Ok(true)
+        }
         ("DELETE", 3, Some("queue")) => {
-            let Ok(index) = parts[2].parse::<usize>() else {
-                return error(stream, "400 Bad Request", "bad_index", "The queue position must be a number.");
+            let by_id = s.queue.iter().position(|q| q["id"] == parts[2]);
+            let Some(index) = by_id.or_else(|| parts[2].parse().ok()) else {
+                return error(stream, "404 Not Found", "no_such_queue_item", "That message is gone. It may have been sent already.");
             };
             if index >= s.queue.len() {
                 return error(
@@ -2050,8 +2344,14 @@ pub(super) fn handle(
             }
             s.push(
                 "status",
-                json!({ "state": "interrupt_requested", "text": "Interrupt requested" }),
+                json!({ "state": "interrupt_requested", "text": "Stop requested", "running": s.is_running() }),
             );
+            for item in &mut s.queue {
+                item["held"] = json!(true);
+            }
+            if !s.queue.is_empty() {
+                s.queue_update();
+            }
             if s.is_running() {
                 s.finish_at = None;
                 s.compact_deltas();

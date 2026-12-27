@@ -3,19 +3,25 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::env::{Clock, CommandRunner, HttpClient, HttpError, StdCommandRunner, SystemClock, UreqHttpClient};
+use crate::effort::{clamp_effort, gemini_effort_levels, is_own_server, openai_effort, weaker_effort};
+use crate::env::{cli_missing_message, cli_timeout_message, Clock, CommandRunner, HttpClient, HttpError, StdCommandRunner, SystemClock, UreqHttpClient};
+use crate::google_key::{google_key_place, google_key_problem, GOOGLE_KEY_HEADER};
 use crate::thinking::strip_thinking;
 use crate::types::{
-    offline_reply_text, EndpointHealth, HostedLaneConfig, Lane, LaneKind, MessagesReply, MessagesUsage, ModelPurpose,
-    Progress, RouteRequest, RouterReply, DEFAULT_MESSAGES_ANTHROPIC_VERSION, OFFLINE_PROGRESS_TEXT,
-    RETHINK_PROGRESS_TEXT,
+    google_needs_sign_in, offline_reply_text, EndpointHealth, HostedLaneConfig, Lane, LaneKind, MessagesReply, MessagesUsage, ModelPurpose,
+    Progress, RouteRequest, RouterReply, DEFAULT_MESSAGES_ANTHROPIC_VERSION, DEFAULT_SILENCE_TIMEOUT_SECS,
+    GOOGLE_SIGN_IN_STEP, OFFLINE_PROGRESS_TEXT, RETHINK_PROGRESS_TEXT,
 };
+
+/// Asks a lane that uses a ChatGPT sign-in. Returns the model and its answer.
+pub type AskSignIn = fn(&Lane, &RouteRequest<'_>) -> Result<(String, String), String>;
 
 /// Ordered failover router over a list of neutral model [`Lane`]s.
 #[derive(Clone, Debug)]
 pub struct Router<H = UreqHttpClient, C = StdCommandRunner, K = SystemClock> {
     lanes: Vec<Lane>,
     not_ready: BTreeMap<String, String>,
+    sign_in: Option<AskSignIn>,
     http: H,
     cmd: C,
     clock: K,
@@ -27,6 +33,7 @@ impl Router<UreqHttpClient, StdCommandRunner, SystemClock> {
         Self {
             lanes,
             not_ready: BTreeMap::new(),
+            sign_in: None,
             http: UreqHttpClient,
             cmd: StdCommandRunner,
             clock: SystemClock,
@@ -40,6 +47,7 @@ impl<H, C, K> Router<H, C, K> {
         Self {
             lanes,
             not_ready: BTreeMap::new(),
+            sign_in: None,
             http,
             cmd,
             clock,
@@ -52,6 +60,12 @@ impl<H, C, K> Router<H, C, K> {
     /// reason by [`Self::probe_lane`] without touching the network or spawning subprocesses.
     pub fn with_not_ready(mut self, reasons: BTreeMap<String, String>) -> Self {
         self.not_ready = reasons;
+        self
+    }
+
+    /// How to ask the lanes that use a ChatGPT sign-in. Without it they are left out.
+    pub fn with_sign_ins(mut self, ask: AskSignIn) -> Self {
+        self.sign_in = Some(ask);
         self
     }
 
@@ -189,6 +203,23 @@ pub(crate) fn messages_endpoint_url(base_url: &str) -> String {
     }
 }
 
+/// Google's OpenAI-compatible base address, which does not use a `/v1` segment.
+const GEMINI_OPENAI_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+
+/// Normalize an OpenAI-compatible base URL to its chat completions endpoint for server roots,
+/// `/v1[/]`, nested relays, explicit `/chat/completions`, and Google's canonical OpenAI-compatible
+/// endpoint.
+pub fn openai_chat_completions_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        trimmed.to_string()
+    } else if trimmed.ends_with("/v1") || trimmed == GEMINI_OPENAI_BASE {
+        format!("{trimmed}/chat/completions")
+    } else {
+        format!("{trimmed}/v1/chat/completions")
+    }
+}
+
 /// Remove any occurrence of `secret` from `text` so credentials are never echoed in errors.
 fn scrub_secret(text: &str, secret: &str) -> String {
     let key = secret.trim();
@@ -272,6 +303,27 @@ fn format_messages_http_error(label: &str, err: HttpError, api_key: &str) -> Str
     scrub_secret(&raw, api_key)
 }
 
+/// Append a message to an OpenAI- or Anthropic-shaped message list, merging consecutive `user`
+/// messages in order so strict servers never see two in a row.
+fn push_chat_message(messages: &mut Vec<Value>, role: &str, text: &str) {
+    if role == "user" {
+        if let Some(Value::String(prev)) = messages
+            .last_mut()
+            .filter(|last| last["role"] == "user")
+            .and_then(|last| last.get_mut("content"))
+        {
+            if prev.is_empty() {
+                prev.push_str(text);
+            } else if !text.is_empty() {
+                prev.push_str("\n\n");
+                prev.push_str(text);
+            }
+            return;
+        }
+    }
+    messages.push(json!({ "role": role, "content": text }));
+}
+
 /// Prompt for CLI lanes, which take one text: system prompt, the recent thread, the message.
 pub(crate) fn cli_prompt(system_prompt: &str, history: &[(String, String)], user_msg: &str) -> String {
     let mut p = String::from(system_prompt);
@@ -289,31 +341,165 @@ pub(crate) fn cli_prompt(system_prompt: &str, history: &[(String, String)], user
     p
 }
 
+/// How long Google's sign-in command may take to answer.
+const GCLOUD_TIMEOUT: Duration = Duration::from_secs(15);
+const GCLOUD_MISSING: &str = "Google's gcloud command was not found on this computer";
+const GCLOUD_SLOW: &str = "Google's sign-in command timed out after 15 seconds";
+const KEY_MISSING_STEP: &str = "Set this model's key again. Eva tries it by herself after that.";
+
+/// Why Google's sign-in command gave no answer. A slow command is not a missing one: only the
+/// second needs an install.
+fn gcloud_start_error(error: &str) -> String {
+    if error == cli_timeout_message(GCLOUD_TIMEOUT) {
+        GCLOUD_SLOW.into()
+    } else if error == cli_missing_message("gcloud") {
+        GCLOUD_MISSING.into()
+    } else {
+        format!("Google's gcloud command could not start: {error}")
+    }
+}
+
+/// Ends the next step of a model that Eva asks again without help. True for the model itself; a
+/// message that already failed is not sent again.
+pub const LOOKS_AGAIN: &str = "Eva tries again by herself.";
+
+/// What to do about a Google lane whose sign-in command failed.
+fn google_next_step(needs_reauth: bool, detail: &str) -> String {
+    if detail == GCLOUD_MISSING {
+        "Install Google's gcloud command on this computer, then run: gcloud auth application-default login".into()
+    } else if detail == GCLOUD_SLOW {
+        format!("Check the internet connection of this computer. {LOOKS_AGAIN}")
+    } else if needs_reauth {
+        GOOGLE_SIGN_IN_STEP.into()
+    } else {
+        "Run this on this computer to see what Google says: gcloud auth application-default print-access-token".into()
+    }
+}
+
+/// What to do about a Vertex service-account file lane whose token check failed.
+fn service_account_next_step(detail: &str) -> String {
+    if detail == GCLOUD_SLOW {
+        format!("Check the internet connection of this computer. {LOOKS_AGAIN}")
+    } else if detail == crate::GCLOUD_MISSING_FOR_SERVICE_ACCOUNT {
+        "Install the Google Cloud CLI, or switch this model to an API key.".into()
+    } else {
+        "Check that the credentials_file set in eva.toml exists, is a Google service account JSON, and is allowed to access this project.".into()
+    }
+}
+
+const ANTHROPIC: &str = "https://api.anthropic.com/v1";
+
+/// Where the server at `base_url` lists its models, and the headers for that. Anthropic has its own
+/// way for both, and refuses the usual one.
+fn models_request(base_url: &str, api_key: &str) -> (String, Vec<(&'static str, String)>) {
+    let (base, key) = (base_url.trim().trim_end_matches('/'), api_key.trim());
+    if base == ANTHROPIC {
+        let headers = vec![("x-api-key", key.to_string()), ("anthropic-version", DEFAULT_MESSAGES_ANTHROPIC_VERSION.to_string())];
+        return (format!("{base}/models?limit=1000"), headers);
+    }
+    let bearer = (!key.is_empty()).then(|| ("Authorization", format!("Bearer {key}")));
+    (format!("{base}/models"), bearer.into_iter().collect())
+}
+
+/// Plain words and the next step for a model server that did not list its models.
+fn server_problem(base_url: &str, error: &HttpError) -> (String, String) {
+    match error {
+        HttpError::Status(code @ (401 | 403), _) => (
+            format!("the server refused the key (HTTP {code})"),
+            "Set a valid key for this model.".to_string(),
+        ),
+        HttpError::Status(404, _) => (
+            "the address answers, but not as a model server (HTTP 404)".to_string(),
+            "Check the address of this model. It usually ends in /v1.".to_string(),
+        ),
+        HttpError::Status(code, _) => (
+            format!("the server answers with an error (HTTP {code})"),
+            format!("Wait until the server has loaded its model, or look in its log. {LOOKS_AGAIN}"),
+        ),
+        HttpError::Transport(_) => {
+            let host = host_of(base_url);
+            let step = if is_this_computer(host) {
+                format!("Start the model server on this computer. {LOOKS_AGAIN}")
+            } else {
+                start_other_computer(host)
+            };
+            ("not answering".to_string(), step)
+        }
+    }
+}
+
+fn start_other_computer(name: &str) -> String {
+    format!("Check that {name} is switched on and its model server runs. {LOOKS_AGAIN}")
+}
+
+impl EndpointHealth {
+    /// The next step without the name or address of the computer the model runs on.
+    pub fn next_step_without_address(&self) -> String {
+        if self.next_step == start_other_computer(host_of(&self.base_url)) {
+            return start_other_computer("the computer of this model");
+        }
+        self.next_step.clone()
+    }
+}
+
+/// Host name of a URL, without port or sign-in.
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(v6),
+        None => host.split(':').next().unwrap_or(host),
+    }
+}
+
+fn is_this_computer(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
+}
+
 impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
-    fn fetch_gcloud_adc_token(&self) -> Result<String, (bool, String)> {
-        let out = self
-            .cmd
-            .run(
-                "gcloud",
-                &["auth", "application-default", "print-access-token"],
-                None,
-                Duration::from_secs(15),
-            )
-            .map_err(|e| (false, format!("gcloud CLI not found: {e}")))?;
+    fn fetch_gcloud_adc_token(&self, credentials_file: Option<&std::path::Path>) -> Result<String, (bool, String)> {
+        const ARGS: &[&str] = &["auth", "application-default", "print-access-token"];
+        let out = if let Some(path) = credentials_file {
+            let expanded = crate::google_files::expand_path_if_tilde(
+                path,
+                crate::google_files::default_home().as_deref(),
+            );
+            crate::google_files::inspect_service_account_at_path(&expanded, None)
+                .map_err(|e| (false, e))?;
+            let path_str = expanded.to_string_lossy();
+            self.cmd
+                .run_with_env(
+                    "gcloud",
+                    ARGS,
+                    &[("GOOGLE_APPLICATION_CREDENTIALS", path_str.as_ref())],
+                    None,
+                    GCLOUD_TIMEOUT,
+                )
+                .map_err(|e| {
+                    let msg = if e == cli_missing_message("gcloud") {
+                        crate::GCLOUD_MISSING_FOR_SERVICE_ACCOUNT.to_string()
+                    } else {
+                        gcloud_start_error(&e)
+                    };
+                    (false, msg)
+                })?
+        } else {
+            self.cmd
+                .run("gcloud", ARGS, None, GCLOUD_TIMEOUT)
+                .map_err(|e| (false, gcloud_start_error(&e)))?
+        };
         if out.success {
             let tok = out.stdout.trim().to_string();
             if !tok.is_empty() {
                 return Ok(tok);
             }
         }
+        if credentials_file.is_some() {
+            return Err((false, crate::GCLOUD_SERVICE_ACCOUNT_TOKEN_FAILED.into()));
+        }
         let err = out.stderr.trim().to_string();
-        let low = err.to_lowercase();
-        let reauth = low.contains("invalid_rapt")
-            || low.contains("invalid_grant")
-            || low.contains("reauth")
-            || low.contains("expired")
-            || low.contains("could not automatically determine credentials")
-            || low.contains("login");
+        let reauth = google_needs_sign_in(&err);
         Err((
             reauth,
             if err.is_empty() {
@@ -332,9 +518,9 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
     /// Probe a single lane's health and reachability.
     pub fn probe_lane(&self, lane: &Lane) -> EndpointHealth {
         match &lane.kind {
-            LaneKind::Vertex { project_id, location, model, fast_model } => {
+            LaneKind::Vertex { project_id, location, model, fast_model, api_key, credentials_file } => {
                 let project = project_id.trim();
-                let base_label = lane.display_label("Google Vertex ADC");
+                let base_label = lane.display_label(if api_key.is_some() || credentials_file.is_some() { "Google Vertex" } else { "Google Vertex ADC" });
                 let label = if project.is_empty() {
                     base_label.to_string()
                 } else if base_label.contains(project) {
@@ -354,7 +540,7 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
                     tier: lane.id.clone(),
                     label,
                     base_url: if project.is_empty() {
-                        String::new()
+                        api_key.as_ref().map_or_else(String::new, |_| "vertex://".into())
                     } else {
                         format!("vertex://{project}/{location}")
                     },
@@ -363,6 +549,7 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
                     reachable: false,
                     needs_reauth: false,
                     detail: String::new(),
+                    next_step: String::new(),
                     available_models: avail,
                 };
                 if !lane.enabled {
@@ -371,25 +558,53 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
                 }
                 if let Some(reason) = self.not_ready.get(&lane.id) {
                     h.detail = reason.clone();
+                    h.next_step = KEY_MISSING_STEP.to_string();
+                    return h;
+                }
+                if let Some(key) = api_key {
+                    // Nothing says whether Google takes a key but a question to a model, which costs.
+                    let status = if key.file_path().is_some() {
+                        key.read().map(|_| ())
+                    } else if key.is_empty() {
+                        Err("the API key is missing".into())
+                    } else {
+                        Ok(())
+                    };
+                    match status {
+                        Ok(()) => {
+                            h.reachable = true;
+                            h.detail = "API key set".into();
+                        }
+                        Err(reason) => {
+                            h.detail = reason;
+                            h.next_step = KEY_MISSING_STEP.into();
+                        }
+                    }
                     return h;
                 }
                 if project.is_empty() {
                     h.detail = "not configured (set project_id in eva.toml)".into();
+                    h.next_step = "Add the Google project of this model in Models.".into();
                     return h;
                 }
-                match self.fetch_gcloud_adc_token() {
+                match self.fetch_gcloud_adc_token(credentials_file.as_deref()) {
                     Ok(_) => {
                         h.reachable = true;
                         h.detail = "ADC token valid".into();
                     }
                     Err((reauth, msg)) => {
+                        h.next_step = if credentials_file.is_some() {
+                            service_account_next_step(&msg)
+                        } else {
+                            google_next_step(reauth, &msg)
+                        };
                         h.needs_reauth = reauth;
                         h.detail = msg;
                     }
                 }
                 h
             }
-            LaneKind::OpenAi { base_url, model, api_key } => {
+            LaneKind::OpenAi { base_url, model, api_key, .. } => {
                 let mut h = EndpointHealth {
                     tier: lane.id.clone(),
                     label: lane.label.clone(),
@@ -399,6 +614,7 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
                     reachable: false,
                     needs_reauth: false,
                     detail: String::new(),
+                    next_step: String::new(),
                     available_models: Vec::new(),
                 };
                 if !lane.enabled {
@@ -407,19 +623,15 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
                 }
                 if let Some(reason) = self.not_ready.get(&lane.id) {
                     h.detail = reason.clone();
+                    h.next_step = KEY_MISSING_STEP.to_string();
                     return h;
                 }
                 if base_url.trim().is_empty() {
                     h.detail = "disabled".into();
                     return h;
                 }
-                let url = format!("{}/models", base_url.trim_end_matches('/'));
-                let auth = if api_key.trim().is_empty() {
-                    None
-                } else {
-                    Some(format!("Bearer {}", api_key.trim()))
-                };
-                let headers: Vec<(&str, &str)> = auth.as_deref().map(|a| vec![("Authorization", a)]).unwrap_or_default();
+                let (url, headers) = models_request(base_url, api_key);
+                let headers: Vec<(&str, &str)> = headers.iter().map(|(name, value)| (*name, value.as_str())).collect();
                 match self.http.get_json(&url, &headers, Duration::from_secs(2)) {
                     Ok(val) => {
                         h.reachable = true;
@@ -432,11 +644,50 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
                             }
                         }
                     }
-                    Err(_) => {
-                        h.detail = "offline / asleep".into();
-                    }
+                    Err(e) => (h.detail, h.next_step) = server_problem(base_url, &e),
                 }
                 h
+            }
+            LaneKind::Codex { bin, model, .. } => {
+                let found = lane.enabled
+                    && self.cmd.run(bin, &["--version"], None, Duration::from_secs(5)).is_ok_and(|out| out.success);
+                let (detail, next_step) = match (lane.enabled, found) {
+                    (false, _) => ("disabled", ""),
+                    (true, true) => ("installed", ""),
+                    (true, false) => ("Codex is not installed", "Install Codex, then run: codex login"),
+                };
+                EndpointHealth {
+                    tier: lane.id.clone(),
+                    label: lane.display_label("ChatGPT").to_string(),
+                    base_url: String::new(),
+                    model: model.clone(),
+                    enabled: lane.enabled,
+                    reachable: found,
+                    needs_reauth: false,
+                    detail: detail.into(),
+                    next_step: next_step.into(),
+                    available_models: Vec::new(),
+                }
+            }
+            LaneKind::ChatGpt { folder, account, model } => {
+                let found = lane.enabled && eva_signin_openai::ready(std::path::Path::new(folder), account);
+                let (detail, next_step) = match (lane.enabled, found) {
+                    (false, _) => ("disabled", ""),
+                    (true, true) => ("signed in", ""),
+                    (true, false) => ("not signed in, or not for the plan", "Sign in to ChatGPT in Eva."),
+                };
+                EndpointHealth {
+                    tier: lane.id.clone(),
+                    label: lane.display_label("ChatGPT").to_string(),
+                    base_url: String::new(),
+                    model: model.clone(),
+                    enabled: lane.enabled,
+                    reachable: found,
+                    needs_reauth: false,
+                    detail: detail.into(),
+                    next_step: next_step.into(),
+                    available_models: Vec::new(),
+                }
             }
             LaneKind::Cli { bin, preset, probe_bin, .. } => {
                 let main_bin = if bin.trim().is_empty() { "omp" } else { bin.as_str() };
@@ -456,6 +707,7 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
                             reachable: false,
                             needs_reauth: false,
                             detail: reason.clone(),
+                            next_step: KEY_MISSING_STEP.to_string(),
                             available_models: vec![model_name],
                         };
                     }
@@ -480,15 +732,22 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
                         if alt_ok { "ok" } else { "missing" }
                     )
                 };
+                let reachable = lane.enabled && (main_ok || alt_ok);
+                let next_step = if lane.enabled && !reachable {
+                    format!("Install {main_bin} on this computer, or choose another model. {LOOKS_AGAIN}")
+                } else {
+                    String::new()
+                };
                 EndpointHealth {
                     tier: lane.id.clone(),
                     label: lane.display_label(&model_name).to_string(),
                     base_url: format!("cli://{}", if main_ok { main_bin } else { probe_bin.as_str() }),
                     model: model_name.clone(),
                     enabled: lane.enabled,
-                    reachable: lane.enabled && (main_ok || alt_ok),
+                    reachable,
                     needs_reauth: false,
                     detail,
+                    next_step,
                     available_models: vec![model_name],
                 }
             }
@@ -506,35 +765,55 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
         max_tokens: u32,
         second_try: bool,
     ) -> Result<LaneAnswer, LaneError> {
-        if project_id.trim().is_empty() {
-            return Err(LaneError {
-                reauth: false,
-                out_of_room: false,
-                msg: "not configured (set project_id in eva.toml)".into(),
-            });
-        }
-        let token = self
-            .fetch_gcloud_adc_token()
-            .map_err(|(reauth, msg)| LaneError { reauth, out_of_room: false, msg })?;
-        let host = if location == "global" {
-            "https://aiplatform.googleapis.com".to_string()
-        } else {
-            format!("https://{location}-aiplatform.googleapis.com")
+        let (key, credentials_file) = match &lane.kind {
+            LaneKind::Vertex { api_key, credentials_file, .. } => (api_key.as_ref(), credentials_file.as_deref()),
+            _ => (None, None),
         };
-        let url = format!(
-            "{host}/v1/projects/{project_id}/locations/{location}/publishers/google/models/{model_name}:generateContent"
-        );
-        let mut contents = Vec::new();
+        let resolved_key = key.map(crate::ApiKey::read).transpose().map_err(LaneError::plain)?;
+        let (host, path, headers) = if let Some(resolved) = &resolved_key {
+            let (host, path) = google_key_place(project_id, location).map_err(LaneError::plain)?;
+            (host, path, vec![(GOOGLE_KEY_HEADER, resolved.clone())])
+        } else {
+            if project_id.trim().is_empty() {
+                return Err(LaneError::plain("not configured (set project_id in eva.toml)"));
+            }
+            let token = self
+                .fetch_gcloud_adc_token(credentials_file)
+                .map_err(|(reauth, msg)| LaneError { reauth, out_of_room: false, msg })?;
+            let host = if location == "global" {
+                "https://aiplatform.googleapis.com".to_string()
+            } else {
+                format!("https://{location}-aiplatform.googleapis.com")
+            };
+            let headers = vec![("Authorization", format!("Bearer {token}")), ("x-goog-user-project", project_id.to_string())];
+            (host, format!("projects/{project_id}/locations/{location}/publishers/google"), headers)
+        };
+        let url = format!("{host}/v1/{path}/models/{model_name}:generateContent");
+        let mut contents: Vec<Value> = Vec::new();
+        let push_vertex = |contents: &mut Vec<Value>, role: &str, text: &str| {
+            if role == "user" {
+                if let Some(parts) = contents
+                    .last_mut()
+                    .filter(|last| last["role"] == "user")
+                    .and_then(|last| last["parts"].as_array_mut())
+                {
+                    parts.push(json!({"text": text}));
+                    return;
+                }
+            }
+            contents.push(json!({"role": role, "parts": [{"text": text}]}));
+        };
         for (sender, text) in req.history.iter().rev().take(14).rev() {
             let role = if sender == "user" { "user" } else { "model" };
-            contents.push(json!({"role": role, "parts": [{"text": text}]}));
+            push_vertex(&mut contents, role, text);
         }
-        contents.push(json!({"role": "user", "parts": [{"text": req.user_msg}]}));
+        push_vertex(&mut contents, "user", req.user_msg);
 
         // Vertex counts thinking against maxOutputTokens: the answer budget plus room to think.
         // A second try thinks at the lowest level and gets twice the room.
         let room = max_tokens.saturating_add(lane.limits.thinking_headroom_tokens);
-        let level = if second_try { "low" } else { lane.limits.thinking_level.trim() };
+        let levels = gemini_effort_levels(model_name);
+        let mut level = clamp_effort(levels, if second_try { "low" } else { &lane.limits.thinking_level });
         let mut generation = json!({
             "temperature": 0.25,
             "maxOutputTokens": if second_try { room.saturating_mul(2) } else { room }
@@ -548,25 +827,44 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
             "generationConfig": generation
         });
         let timeout = Duration::from_secs(lane.limits.timeout_secs.max(15));
-        let auth = format!("Bearer {token}");
-        let headers = [
-            ("Authorization", auth.as_str()),
-            ("x-goog-user-project", project_id),
-            ("Content-Type", "application/json"),
-        ];
+        let headers: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .chain([("Content-Type", "application/json")])
+            .collect();
         let mut sent = self.http.post_json(&url, &headers, &body, timeout);
-        if !level.is_empty() && matches!(sent, Err(HttpError::Status(400, _))) {
-            // A model that does not take a thinking level: ask again without one.
-            if let Some(g) = body["generationConfig"].as_object_mut() {
-                g.remove("thinkingConfig");
+        // A model that refuses this level: try the next weaker one, then its own default.
+        for weaker in [weaker_effort(levels, level), ""] {
+            let about_the_key = |said: &str| key.is_some() && google_key_problem(400, said).is_some();
+            if level.is_empty() || !matches!(&sent, Err(HttpError::Status(400, said)) if !about_the_key(said)) {
+                break;
+            }
+            level = weaker;
+            if level.is_empty() {
+                if let Some(g) = body["generationConfig"].as_object_mut() {
+                    g.remove("thinkingConfig");
+                }
+            } else {
+                body["generationConfig"]["thinkingConfig"]["thinkingLevel"] = json!(level);
             }
             sent = self.http.post_json(&url, &headers, &body, timeout);
         }
         let val = sent.map_err(|e| {
+            if let Some(resolved) = &resolved_key {
+                let problem = match &e {
+                    HttpError::Status(code, said) => google_key_problem(*code, said),
+                    HttpError::Transport(_) => None,
+                };
+                return match problem {
+                    Some(problem) => LaneError::plain(problem),
+                    None => LaneError::plain(format!("Vertex API error: {}", scrub_secret(&e.to_string(), resolved))),
+                };
+            }
             let s = e.to_string();
-            let reauth = matches!(e, HttpError::Status(401, _))
-                || s.contains("401")
-                || s.to_lowercase().contains("unauthenticated");
+            let reauth = credentials_file.is_none()
+                && (matches!(e, HttpError::Status(401, _))
+                    || s.contains("401")
+                    || s.to_lowercase().contains("unauthenticated"));
             LaneError { reauth, out_of_room: false, msg: format!("Vertex API error: {s}") }
         })?;
         let (raw, hit_limit) = vertex_answer(&val);
@@ -601,18 +899,20 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
         let mut messages = vec![json!({"role": "system", "content": req.system_prompt})];
         for (sender, text) in req.history.iter().rev().take(12).rev() {
             let role = if sender == "user" { "user" } else { "assistant" };
-            messages.push(json!({"role": role, "content": text}));
+            push_chat_message(&mut messages, role, text);
         }
-        messages.push(json!({"role": "user", "content": req.user_msg}));
+        push_chat_message(&mut messages, "user", req.user_msg);
         let mut body = json!({
             "model": model,
             "messages": messages,
-            "temperature": 0.3,
             "max_tokens": max_tokens,
             "stream": false
         });
-        let effort = lane.limits.thinking_level.trim();
-        if !matches!(effort, "" | "auto") {
+        // Current Claude models refuse a request that sets a temperature.
+        if base_url.trim_end_matches('/') != ANTHROPIC {
+            body["temperature"] = json!(0.3);
+        }
+        if let Some(effort) = openai_effort(lane.kind.service_url(), &lane.limits.thinking_level) {
             body["reasoning_effort"] = json!(effort);
         }
         if base_url.trim_end_matches('/') == "https://openrouter.ai/api/v1"
@@ -630,9 +930,14 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
             auth = format!("Bearer {}", api_key.trim());
             headers.push(("Authorization", auth.as_str()));
         }
-        let val = self
-            .http
-            .post_json(&url, &headers, &body, timeout)
+        let mut reply = self.http.post_json(&url, &headers, &body, timeout);
+        let refused = matches!(&reply, Err(HttpError::Status(400 | 422 | 500, why)) if why.contains("reasoning_effort"));
+        if refused && is_own_server(lane.kind.service_url()) && body["reasoning_effort"].is_string() {
+            // The template of a model can refuse a level that its server said it takes.
+            body.as_object_mut().map(|fields| fields.remove("reasoning_effort"));
+            reply = self.http.post_json(&url, &headers, &body, timeout);
+        }
+        let val = reply
             .map_err(|e| LaneError::plain(format!("{} unreachable: {e}", lane.display_label("OpenAI-compatible model"))))?;
         let (raw_content, hit_limit, thought) = openai_answer(&val);
         let cleaned = strip_thinking(&raw_content);
@@ -670,16 +975,16 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
             return Err(format!("{label}: model is not configured"));
         }
         let url = messages_endpoint_url(&lane.base_url);
-        let timeout_secs = if lane.timeout_secs == 0 { 60 } else { lane.timeout_secs };
+        let timeout_secs = if lane.timeout_secs == 0 { DEFAULT_SILENCE_TIMEOUT_SECS } else { lane.timeout_secs };
         let timeout = Duration::from_secs(timeout_secs.max(10));
         let max_tokens = lane.effective_max_tokens(req.max_tokens).max(1);
 
         let mut messages = Vec::new();
         for (sender, text) in req.history.iter().rev().take(12).rev() {
             let role = if sender == "user" { "user" } else { "assistant" };
-            messages.push(json!({ "role": role, "content": text }));
+            push_chat_message(&mut messages, role, text);
         }
-        messages.push(json!({ "role": "user", "content": req.user_msg }));
+        push_chat_message(&mut messages, "user", req.user_msg);
 
         let mut body = json!({
             "model": model,
@@ -795,8 +1100,8 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
             }
             let max_tokens = lane.effective_max_tokens(req.max_tokens);
             match &lane.kind {
-                LaneKind::Vertex { project_id, location, model, fast_model } => {
-                    if project_id.trim().is_empty() {
+                LaneKind::Vertex { project_id, location, model, fast_model, .. } => {
+                    if !lane.kind.can_ask_google() {
                         continue;
                     }
                     let primary = match req.purpose {
@@ -857,14 +1162,14 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
                                 }
                             }
                             prev_failed = Some(if e.reauth {
-                                format!("{display_label} (sign-in expired)")
+                                format!("{display_label} (needs a sign-in)")
                             } else {
                                 display_label.to_string()
                             });
                         }
                     }
                 }
-                LaneKind::OpenAi { base_url, model, api_key } => {
+                LaneKind::OpenAi { base_url, model, api_key, .. } => {
                     if base_url.trim().is_empty() {
                         continue;
                     }
@@ -886,6 +1191,27 @@ impl<H: HttpClient, C: CommandRunner, K: Clock> Router<H, C, K> {
                         }
                         Err(e) => {
                             note_failure(&mut errors, format!("{}: {}", lane.id, e.msg));
+                            prev_failed = Some(label.to_string());
+                        }
+                    }
+                }
+                LaneKind::Codex { model, .. } | LaneKind::ChatGpt { model, .. } => {
+                    let Some(ask) = self.sign_in else { continue };
+                    let label = lane.display_label("ChatGPT");
+                    announce_hop(progress, prev_failed.as_deref(), label, model);
+                    match ask(lane, &req) {
+                        Ok((mdl, content)) => {
+                            return RouterReply {
+                                model_used: mdl,
+                                tier_used: lane.id.clone(),
+                                lane_label: label.to_string(),
+                                read_only: lane.read_only,
+                                content,
+                                adc_needs_reauth,
+                            };
+                        }
+                        Err(e) => {
+                            note_failure(&mut errors, format!("{}: {e}", lane.id));
                             prev_failed = Some(label.to_string());
                         }
                     }
@@ -946,6 +1272,8 @@ mod tests {
         post_replies: RefCell<VecDeque<Result<Value, HttpError>>>,
         posts: RefCell<Vec<RecordedPost>>,
         gets: RefCell<Vec<String>>,
+        /// The headers of every request in `gets`.
+        got_with: RefCell<Vec<Vec<(String, String)>>>,
     }
 
     impl FakeHttp {
@@ -955,6 +1283,7 @@ mod tests {
                 post_replies: RefCell::new(post_replies.into()),
                 posts: RefCell::new(Vec::new()),
                 gets: RefCell::new(Vec::new()),
+                got_with: RefCell::new(Vec::new()),
             }
         }
 
@@ -964,13 +1293,15 @@ mod tests {
                 post_replies: RefCell::new(VecDeque::new()),
                 posts: RefCell::new(Vec::new()),
                 gets: RefCell::new(Vec::new()),
+                got_with: RefCell::new(Vec::new()),
             }
         }
     }
 
     impl HttpClient for FakeHttp {
-        fn get_json(&self, url: &str, _headers: &[(&str, &str)], _timeout: Duration) -> Result<Value, HttpError> {
+        fn get_json(&self, url: &str, headers: &[(&str, &str)], _timeout: Duration) -> Result<Value, HttpError> {
             self.gets.borrow_mut().push(url.to_string());
+            self.got_with.borrow_mut().push(headers.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect());
             self.get_replies
                 .borrow_mut()
                 .pop_front()
@@ -1053,6 +1384,7 @@ mod tests {
                 base_url: base_url.into(),
                 model: model.into(),
                 api_key: String::new(),
+                service: String::new(),
             },
             purposes: Vec::new(),
             limits: LaneLimits::default(),
@@ -1070,6 +1402,8 @@ mod tests {
                 location: "global".into(),
                 model: model.into(),
                 fast_model: fast_model.into(),
+                api_key: None,
+                credentials_file: None,
             },
             purposes: Vec::new(),
             limits: LaneLimits {
@@ -1126,6 +1460,61 @@ mod tests {
         assert_eq!(vertex_answer(&ok), ("85 000 kr".to_string(), false));
         let cut = json!({"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "Ask for"}]}}]});
         assert_eq!(vertex_answer(&cut), ("Ask for".to_string(), true));
+    }
+
+    #[test]
+    fn a_claude_api_request_sets_no_temperature() {
+        for (base, expected) in [("https://api.anthropic.com/v1", false), ("https://api.example.com/v1", true)] {
+            let http = FakeHttp::new(vec![Ok(json!({"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}))]);
+            let router = Router::with_env(vec![openai_lane("demo", "Demo", base, "demo/model", false)], http, FakeCmd::new(vec![]), FakeClock(100));
+            assert_eq!(router.chat(req(ModelPurpose::Reasoning), &no_progress).content, "ok");
+            assert_eq!(router.http.posts.borrow()[0].body.get("temperature").is_some(), expected, "{base}");
+        }
+    }
+
+    #[test]
+    fn the_list_of_anthropic_is_asked_for_in_its_own_way() {
+        let probe = |base: &str| {
+            let http = FakeHttp::with_gets(vec![Ok(json!({"data": [{"id": "demo-model"}]}))]);
+            let mut lane = openai_lane("demo", "Demo", base, "demo-model", false);
+            if let LaneKind::OpenAi { api_key, .. } = &mut lane.kind {
+                *api_key = "demo-key".into();
+            }
+            let router = Router::with_env(vec![lane.clone()], http, FakeCmd::new(vec![]), FakeClock(100));
+            assert!(router.probe_lane(&lane).reachable);
+            let asked = (router.http.gets.borrow()[0].clone(), router.http.got_with.borrow()[0].clone());
+            asked
+        };
+        let of = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        for base in ["https://api.anthropic.com/v1", "https://api.anthropic.com/v1/"] {
+            let own = of(&[("x-api-key", "demo-key"), ("anthropic-version", "2023-06-01")]);
+            assert_eq!(probe(base), ("https://api.anthropic.com/v1/models?limit=1000".into(), own), "{base}");
+        }
+        let other = of(&[("Authorization", "Bearer demo-key")]);
+        assert_eq!(probe("https://api.openai.com/v1"), ("https://api.openai.com/v1/models".into(), other));
+    }
+
+    #[test]
+    fn a_level_that_a_persons_own_server_refuses_is_left_out_and_asked_again() {
+        let ask = |base: &str, status: u16, why: &str| {
+            let mut lane = openai_lane("demo", "Demo", base, "demo", false);
+            lane.limits.thinking_level = "high".into();
+            let http = FakeHttp::new(vec![
+                Err(HttpError::Status(status, why.into())),
+                Ok(json!({"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]})),
+            ]);
+            let router = Router::with_env(vec![lane], http, FakeCmd::new(vec![]), FakeClock(100));
+            let _ = router.chat(req(ModelPurpose::Reasoning), &no_progress);
+            let posts = router.http.posts.borrow();
+            posts.iter().map(|post| post.body.get("reasoning_effort").cloned()).collect::<Vec<_>>()
+        };
+        let (own, refusal) = ("http://127.0.0.1:8080/v1", "reasoning_effort: unsupported value");
+        for status in [400, 422, 500] {
+            assert_eq!(ask(own, status, refusal), [Some(json!("high")), None], "{status}");
+        }
+        // Another failure, or a hosted service, is not asked again without the level.
+        assert_eq!(ask(own, 400, "context is too long").len(), 1);
+        assert_eq!(ask("https://openrouter.ai/api/v1", 400, refusal).len(), 1);
     }
 
     #[test]
@@ -1283,6 +1672,24 @@ mod tests {
     }
 
     #[test]
+    fn vertex_sends_the_nearest_level_and_steps_down_before_dropping_it() {
+        let token = || Ok(CommandOutput { success: true, stdout: "tok-123\n".into(), stderr: String::new() });
+        let answer = || Ok(json!({"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}]}));
+        let refused = || Err(HttpError::Status(400, "Thinking level is unsupported: THINKING_LEVEL_XHIGH".into()));
+        let sent = |replies: Vec<Result<Value, HttpError>>| {
+            let mut lane = vertex_lane("cloud-vertex", "demo-proj", "gemini-4-neon", "");
+            lane.limits.thinking_level = "max".into();
+            let router = Router::with_env(vec![lane], FakeHttp::new(replies), FakeCmd::new(vec![token()]), FakeClock(100));
+            assert_eq!(router.chat(req(ModelPurpose::Reasoning), &no_progress).content, "ok");
+            let posts = router.http.posts.borrow();
+            posts.iter().map(|p| p.body["generationConfig"]["thinkingConfig"]["thinkingLevel"].clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(sent(vec![answer()]), ["xhigh"]);
+        assert_eq!(sent(vec![refused(), answer()]), ["xhigh", "high"]);
+        assert_eq!(sent(vec![refused(), refused(), answer()]), [json!("xhigh"), json!("high"), Value::Null]);
+    }
+
+    #[test]
     fn cli_lane_pipes_history_and_without_cli_lanes_filters_it() {
         let cli = Lane {
             id: "cli-backup".into(),
@@ -1356,7 +1763,7 @@ mod tests {
         assert!(r.adc_needs_reauth);
         assert!(r.read_only);
         let events = seen.into_inner();
-        assert_eq!(events[1], ("failover".into(), "Google Vertex (sign-in expired) unavailable — falling back to Local backup".into()));
+        assert_eq!(events[1], ("failover".into(), "Google Vertex (needs a sign-in) unavailable — falling back to Local backup".into()));
     }
 
     #[test]
@@ -1394,6 +1801,60 @@ mod tests {
         assert!(health[1].reachable);
         assert_eq!(health[1].available_models, vec!["qwen"]);
         assert!(health[2].reachable);
+    }
+
+    #[test]
+    fn a_lane_that_does_not_answer_names_one_next_step() {
+        let local = "http://127.0.0.1:9000/v1";
+        let remote = "http://user@gpu-box:8081/v1";
+        for (url, error, detail, step) in [
+            (local, HttpError::Transport("refused".into()), "not answering", "Start the model server on this computer"),
+            (remote, HttpError::Transport("refused".into()), "not answering", "Check that gpu-box is switched on"),
+            (local, HttpError::Status(401, "private body".into()), "refused the key", "Set a valid key"),
+            (local, HttpError::Status(404, String::new()), "HTTP 404", "Check the address"),
+            (local, HttpError::Status(503, "private body".into()), "HTTP 503", "loaded its model"),
+        ] {
+            let router = Router::with_env(
+                vec![openai_lane("gpu", "GPU", url, "demo", false)],
+                FakeHttp::with_gets(vec![Err(error), Ok(json!({"data": [{"id": "demo"}]}))]),
+                FakeCmd::new(vec![]),
+                FakeClock(100),
+            );
+            let down = &router.probe_all()[0];
+            assert!(!down.reachable && down.detail.contains(detail) && down.next_step.contains(step), "{down:?}");
+            assert!(!format!("{down:?}").contains("private body"), "{down:?}");
+            assert!(!down.next_step_without_address().contains("gpu-box"), "{down:?}");
+            // Nothing is remembered about the failure: the next look finds the server.
+            let up = &router.probe_all()[0];
+            assert!(up.reachable && up.next_step.is_empty(), "{up:?}");
+        }
+    }
+
+    #[test]
+    fn a_slow_google_sign_in_is_not_called_a_missing_program() {
+        let probe = |answer| {
+            let router = Router::with_env(
+                vec![vertex_lane("cloud", "demo-proj", "gemini-main", "gemini-fast")],
+                FakeHttp::new(vec![]),
+                FakeCmd::new(vec![answer]),
+                FakeClock(100),
+            );
+            router.probe_all().remove(0)
+        };
+        let slow = probe(Err(cli_timeout_message(GCLOUD_TIMEOUT)));
+        assert!(slow.detail.contains("timed out") && slow.next_step.contains("internet"), "{slow:?}");
+        let missing = probe(Err(cli_missing_message("gcloud")));
+        assert!(missing.detail.contains("not found") && missing.next_step.contains("Install"), "{missing:?}");
+        // What gcloud prints on a computer where nobody ever signed in, and after a sign-in ran out.
+        for stderr in [
+            "ERROR: (gcloud.auth.application-default.print-access-token) Your default credentials were not found. To set up Application Default Credentials, see https://cloud.google.com/docs/authentication/external/set-up-adc for more information.",
+            "invalid_rapt",
+        ] {
+            let signed_out = probe(Ok(CommandOutput { success: false, stdout: String::new(), stderr: stderr.into() }));
+            assert!(signed_out.needs_reauth, "{signed_out:?}");
+            assert_eq!(signed_out.next_step, GOOGLE_SIGN_IN_STEP);
+        }
+        assert!(!google_needs_sign_in("network unreachable"));
     }
 
     #[test]
@@ -1490,6 +1951,8 @@ mod tests {
                 location: "global".into(),
                 model: "gemini-4-neon".into(),
                 fast_model: "gemini-4-hydrogen".into(),
+                api_key: None,
+                credentials_file: None,
             },
             purposes: Vec::new(),
             limits: LaneLimits::default(),
@@ -1519,6 +1982,8 @@ mod tests {
                 location: "global".into(),
                 model: "gemini-4-neon".into(),
                 fast_model: "gemini-4-hydrogen".into(),
+                api_key: None,
+                credentials_file: None,
             },
             purposes: Vec::new(),
             limits: LaneLimits::default(),
@@ -1549,6 +2014,7 @@ mod tests {
                 base_url: "http://127.0.0.1:18001/v1".into(),
                 model: "demo-unready".into(),
                 api_key: String::new(),
+                service: String::new(),
             },
             purposes: Vec::new(),
             limits: LaneLimits::default(),
@@ -1562,6 +2028,7 @@ mod tests {
                 base_url: "http://127.0.0.1:18002/v1".into(),
                 model: "demo-ok".into(),
                 api_key: "sk-router-bearer-test-token".into(),
+                service: String::new(),
             },
             purposes: Vec::new(),
             limits: LaneLimits::default(),
@@ -1666,7 +2133,7 @@ mod tests {
             },
             read_only: false,
         };
-        let timeout_msg = crate::env::cli_timeout_message(Duration::from_secs(15));
+        let timeout_msg = cli_timeout_message(Duration::from_secs(15));
         let router_new = Router::with_env(
             vec![timed_lane.clone()],
             FakeHttp::new(vec![]),
@@ -1682,6 +2149,51 @@ mod tests {
             !err.contains("spawn failed"),
             "timeout result must be plain words, not a spawn error: {err}"
         );
+    }
+
+    #[test]
+    fn gcloud_that_times_out_is_not_reported_as_missing() {
+        let lane = Lane {
+            id: "vertex".into(),
+            label: "Vertex".into(),
+            enabled: true,
+            kind: LaneKind::Vertex {
+                project_id: "demo-project".into(),
+                location: "global".into(),
+                model: "demo-model".into(),
+                fast_model: String::new(),
+                api_key: None,
+                credentials_file: None,
+            },
+            purposes: Vec::new(),
+            limits: LaneLimits::default(),
+            read_only: false,
+        };
+        let detail = |reply: String| {
+            let router = Router::with_env(
+                vec![lane.clone()],
+                FakeHttp::new(vec![]),
+                FakeCmd::new(vec![Err(reply)]),
+                FakeClock(1_700_000_000_000),
+            );
+            let health = router.probe_lane(&lane);
+            assert!(!health.reachable && !health.needs_reauth);
+            health.detail
+        };
+        let slow = detail(cli_timeout_message(GCLOUD_TIMEOUT));
+        assert!(slow.contains("timed out after 15 seconds") && !slow.contains("not found"), "{slow}");
+        let missing = detail(cli_missing_message("gcloud"));
+        assert!(missing.contains("not found") && !missing.contains("timed out"), "{missing}");
+        let blocked = detail("Permission denied (os error 13)".into());
+        assert!(blocked.contains("could not start: Permission denied"), "{blocked}");
+    }
+
+    #[test]
+    fn std_command_runner_names_a_program_that_is_not_installed() {
+        let missing = StdCommandRunner
+            .run("eva-demo-missing-program", &[], None, Duration::from_secs(1))
+            .unwrap_err();
+        assert_eq!(missing, cli_missing_message("eva-demo-missing-program"));
     }
 
     #[cfg(unix)]
@@ -1957,11 +2469,282 @@ mod tests {
                 location: "us-central1".into(),
                 model: "demo-model".into(),
                 fast_model: String::new(),
+                api_key: None,
+                credentials_file: None,
             },
             purposes: Vec::new(),
             limits: LaneLimits::default(),
             read_only: false,
         };
         assert_eq!(lane.effective_context_window(), 1_000_000);
+    }
+
+    fn vertex_key_lane(id: &str, project_id: &str, model: &str, key: &str, thinking_level: &str) -> Lane {
+        Lane {
+            id: id.into(),
+            label: "Google Vertex".into(),
+            enabled: true,
+            kind: LaneKind::Vertex {
+                project_id: project_id.into(),
+                location: "global".into(),
+                model: model.into(),
+                fast_model: String::new(),
+                api_key: Some(crate::ApiKey::new(key)),
+                credentials_file: None,
+            },
+            purposes: Vec::new(),
+            limits: LaneLimits {
+                timeout_secs: 60,
+                max_output_tokens: None,
+                thinking_headroom_tokens: DEFAULT_THINKING_HEADROOM_TOKENS,
+                thinking_level: thinking_level.into(),
+            },
+            read_only: false,
+        }
+    }
+
+    #[test]
+    fn vertex_key_lane_posts_once_with_key_header_and_never_calls_gcloud() {
+        let http = FakeHttp::new(vec![Ok(json!({
+            "candidates": [{ "finishReason": "STOP", "content": { "parts": [{ "text": "Key reply." }] } }]
+        }))]);
+        let router = Router::with_env(
+            vec![vertex_key_lane("vertex-key", "", "gemini-4-neon", "demo-google-key-1", "low")],
+            http,
+            FakeCmd::new(vec![]),
+            FakeClock(100),
+        );
+
+        let reply = router.chat(req(ModelPurpose::Reasoning), &no_progress);
+        assert_eq!(reply.tier_used, "vertex-key");
+        assert_eq!(reply.content, "Key reply.");
+        assert!(!reply.adc_needs_reauth);
+
+        let posts = router.http.posts.borrow();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(
+            posts[0].url,
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-4-neon:generateContent"
+        );
+        assert!(
+            posts[0].headers.iter().any(|(k, v)| k.eq_ignore_ascii_case(GOOGLE_KEY_HEADER) && v == "demo-google-key-1"),
+            "missing key header: {:?}",
+            posts[0].headers
+        );
+        assert!(
+            !posts[0].headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+            "unexpected Authorization header: {:?}",
+            posts[0].headers
+        );
+        assert!(
+            !posts[0].headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-goog-user-project")),
+            "unexpected x-goog-user-project header: {:?}",
+            posts[0].headers
+        );
+        assert!(router.cmd.calls.borrow().is_empty(), "gcloud must never be called");
+    }
+
+    #[test]
+    fn vertex_refused_key_posts_once_does_not_set_reauth_and_fails_over() {
+        let invalid = r#"{"error":{"code":400,"message":"API key not valid.","details":[{"reason":"API_KEY_INVALID"}]}}"#;
+        let http = FakeHttp::new(vec![
+            Err(HttpError::Status(400, invalid.into())),
+            Ok(json!({ "choices": [{ "finish_reason": "stop", "message": { "content": "Backup answered." } }] })),
+        ]);
+        let router = Router::with_env(
+            vec![
+                vertex_key_lane("vertex-key", "", "gemini-4-neon", "demo-google-key-1", "high"),
+                openai_lane("backup", "Backup Local", "http://127.0.0.1:8080/v1", "demo-local", false),
+            ],
+            http,
+            FakeCmd::new(vec![]),
+            FakeClock(100),
+        );
+
+        let reply = router.chat(req(ModelPurpose::Reasoning), &no_progress);
+        assert_eq!(reply.tier_used, "backup");
+        assert_eq!(reply.content, "Backup answered.");
+        assert!(!reply.adc_needs_reauth);
+
+        let posts = router.http.posts.borrow();
+        assert_eq!(posts.len(), 2, "expected 1 Vertex post and 1 backup post, got {}", posts.len());
+        assert!(posts[0].url.contains("aiplatform.googleapis.com"), "{}", posts[0].url);
+        assert!(posts[1].url.contains("127.0.0.1:8080"), "{}", posts[1].url);
+        assert!(router.cmd.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn vertex_empty_key_posts_nothing_and_never_calls_gcloud_even_with_project() {
+        let router = Router::with_env(
+            vec![vertex_key_lane("vertex-key", "demo-project", "gemini-4-neon", "", "low")],
+            FakeHttp::new(vec![]),
+            FakeCmd::new(vec![]),
+            FakeClock(100),
+        );
+
+        let reply = router.chat(req(ModelPurpose::Reasoning), &no_progress);
+        assert_eq!(reply.tier_used, "offline");
+        assert!(!reply.adc_needs_reauth);
+        assert!(router.http.posts.borrow().is_empty());
+        assert!(router.http.gets.borrow().is_empty());
+        assert!(router.cmd.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn probe_lane_for_vertex_key_lane_starts_no_command_and_no_request() {
+        let present = vertex_key_lane("vertex-key", "", "gemini-4-neon", "demo-google-key-1", "low");
+        let missing = vertex_key_lane("vertex-empty", "demo-project", "gemini-4-neon", "", "low");
+        let router = Router::with_env(
+            vec![present.clone(), missing.clone()],
+            FakeHttp::new(vec![]),
+            FakeCmd::new(vec![]),
+            FakeClock(100),
+        );
+
+        let ok = router.probe_lane(&present);
+        assert!(ok.reachable);
+        assert!(!ok.needs_reauth);
+        assert_eq!(ok.detail, "API key set");
+        assert!(ok.next_step.is_empty());
+
+        let empty = router.probe_lane(&missing);
+        assert!(!empty.reachable);
+        assert!(!empty.needs_reauth);
+        assert_eq!(empty.detail, "the API key is missing");
+        assert!(!empty.next_step.is_empty());
+
+        assert!(router.cmd.calls.borrow().is_empty());
+        assert!(router.http.gets.borrow().is_empty());
+        assert!(router.http.posts.borrow().is_empty());
+    }
+
+    #[test]
+    fn vertex_service_account_hides_gcloud_stderr_and_preserves_missing_file_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "eva-router-sa-stderr-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let private_dir = dir.join("private-dir");
+        std::fs::create_dir_all(&private_dir).unwrap();
+        let sa_path = private_dir.join("demo-sa.json");
+        std::fs::write(
+            &sa_path,
+            r#"{"type":"service_account","project_id":"demo-project","private_key":"made-up"}"#,
+        )
+        .unwrap();
+
+        let sa_lane = Lane {
+            id: "vertex-sa".into(),
+            label: "Google Vertex SA".into(),
+            enabled: true,
+            kind: LaneKind::Vertex {
+                project_id: "demo-project".into(),
+                location: "global".into(),
+                model: "gemini-4-neon".into(),
+                fast_model: String::new(),
+                api_key: None,
+                credentials_file: Some(sa_path.clone()),
+            },
+            purposes: Vec::new(),
+            limits: LaneLimits::default(),
+            read_only: false,
+        };
+
+        let untrusted = format!(
+            "ERROR: invalid_grant loading {} for demo-sa@demo-project.iam.gserviceaccount.com untrusted-stderr-sentinel",
+            sa_path.display()
+        );
+        let router = Router::with_env(
+            vec![sa_lane.clone()],
+            FakeHttp::new(vec![]),
+            FakeCmd::new(vec![
+                Ok(CommandOutput { success: false, stdout: String::new(), stderr: untrusted.clone() }),
+                Ok(CommandOutput { success: false, stdout: String::new(), stderr: untrusted }),
+            ]),
+            FakeClock(100),
+        );
+
+        let health = router.probe_lane(&sa_lane);
+        assert!(!health.reachable);
+        assert!(!health.needs_reauth);
+        assert_eq!(health.detail, crate::GCLOUD_SERVICE_ACCOUNT_TOKEN_FAILED);
+        for text in [&health.detail, &health.next_step] {
+            for forbidden in ["private-dir", "demo-sa.json", "untrusted-stderr-sentinel", "iam.gserviceaccount.com"] {
+                assert!(!text.contains(forbidden), "leaked {forbidden}: {text}");
+            }
+        }
+
+        let reply = router.chat(req(ModelPurpose::Reasoning), &no_progress);
+        assert_eq!(reply.tier_used, "offline");
+        assert!(!reply.adc_needs_reauth);
+        for forbidden in ["private-dir", "demo-sa.json", "untrusted-stderr-sentinel", "Google needs a sign-in"] {
+            assert!(!reply.content.contains(forbidden), "chat leaked {forbidden}: {}", reply.content);
+        }
+
+        // Deleting the file produces a missing-file error without invoking gcloud or claiming expiry.
+        std::fs::remove_file(&sa_path).unwrap();
+        let gone_router = Router::with_env(
+            vec![sa_lane.clone()],
+            FakeHttp::new(vec![]),
+            FakeCmd::new(vec![]),
+            FakeClock(100),
+        );
+        let gone = gone_router.probe_lane(&sa_lane);
+        assert!(!gone.reachable);
+        assert!(!gone.needs_reauth);
+        assert!(gone.detail.contains("not found"), "missing file was masked: {}", gone.detail);
+        assert!(!gone.detail.contains("demo-sa.json") && !gone.detail.contains("private-dir"));
+        assert!(gone_router.cmd.calls.borrow().is_empty(), "gcloud must not run for a missing SA file");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openrouter_nitro_sends_exact_suffixed_id_without_free_cap_while_free_caps_and_custom_endpoints_stay_intact() {
+        let ask = |base: &str, model: &str| {
+            let mut lane = openai_lane("or-demo", "OpenRouter Demo", base, model, false);
+            lane.limits.thinking_level = "high".into();
+            let http = FakeHttp::new(vec![Ok(json!({
+                "model": model,
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]
+            }))]);
+            let router = Router::with_env(vec![lane], http, FakeCmd::new(vec![]), FakeClock(100));
+            let reply = router.chat(req(ModelPurpose::Reasoning), &no_progress);
+            assert_eq!(reply.content, "ok");
+            let posts = router.http.posts.borrow();
+            assert_eq!(posts.len(), 1);
+            (posts[0].url.clone(), posts[0].body.clone())
+        };
+
+        let canonical = "https://openrouter.ai/api/v1";
+        let nitro = "demo/demo-v4.1-flash-1214:nitro";
+        let (url, body) = ask(canonical, nitro);
+        assert_eq!(url, "https://openrouter.ai/api/v1/chat/completions");
+        assert_eq!(body["model"], nitro);
+        assert_eq!(body["reasoning_effort"], "high");
+        assert!(body.get("provider").is_none(), "no max_price cap or extra flags for :nitro");
+        assert!(body.get("usage").is_none(), "no extra usage flag for :nitro");
+
+        // Existing free-model caps remain intact for :free and openrouter/free.
+        let free_cap = json!({"max_price": {"prompt": 0, "completion": 0, "request": 0}});
+        for free_model in ["demo/demo-v4.1-flash-1214:free", "openrouter/free"] {
+            let (_, body) = ask(canonical, free_model);
+            assert_eq!(body["model"], free_model);
+            assert_eq!(body["provider"], free_cap, "{free_model}");
+        }
+
+        // Custom / non-canonical endpoints are unaffected.
+        for other in [
+            "https://custom.example.com/v1",
+            "http://openrouter.ai/api/v1",
+            "https://openrouter.ai.example.com/api/v1",
+        ] {
+            for model in [nitro, "demo/demo-v4.1-flash-1214:free"] {
+                let (_, body) = ask(other, model);
+                assert_eq!(body["model"], model);
+                assert!(body.get("provider").is_none(), "{other} {model}");
+            }
+        }
     }
 }

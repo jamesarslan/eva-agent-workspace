@@ -32,6 +32,8 @@ window.fetch = async (target, options = {}) => {
       // Reuse a synthetic session for the success navigation. Never start a real agent.
       return Response.json({ session: { id: "ws_work1" } });
     }
+    // Picking an agent asks whether it is signed in. That changes nothing.
+    if (u.pathname === "/api/local/agent-profiles" && JSON.parse(options.body).action === "host") return real(target, options);
     writes.push(u.pathname);
     return Response.json({ error: "Unexpected write" }, { status: 409 });
   }
@@ -48,28 +50,22 @@ window.fetch = async (target, options = {}) => {
   return real(target, options);
 };
 const composer = "#chat-input";
-const engine = "#chat-composer-engine";
-const profile = "#chat-model-connection";
 const text = "Check the notes editor.";
 const task = "#work-launch-prompt";
 const start = "[data-launcher-submit]:not(:disabled)";
 const pickAgent = async name => {
-  await ready(engine + ' option[value="' + name + '"]');
-  choose(engine, name);
-  await ready(profile + ' option[value="' + account + '"]');
-  if (q(profile).value !== account) choose(profile, account);
-  expect(q(engine).value === name && q(profile).value === account, "wrong Chat account");
+  await boxKit.use(name, account);
+  expect(boxKit.agent() === name && boxKit.account() === account, "wrong Chat account");
 };
 const back = async expected => {
-  await waitForState(() => q(composer)?.value === expected && q(profile)?.value === account,
+  await waitForState(() => q(composer)?.value === expected && boxKit.account() === account,
     "return to original Chat account and expected draft");
-  expect(q(composer)?.value === expected && q(profile)?.value === account, "wrong draft after review");
-  expect(!q("#chat-composer-project").value && !writes.length, "thread moved or permissions changed " + writes);
+  expect(q(composer)?.value === expected && boxKit.account() === account, "wrong draft after review");
+  expect(!boxKit.value("chat-composer-project") && !writes.length, "thread moved or permissions changed " + writes);
 };
 const picker = async () => {
-  await ready('#chat-composer-project option[value="p_notes"]');
   await ready("#chat-send-btn:not(:disabled)");
-  q("#chat-open-work").click();
+  await boxKit.pick("chat-plus", "work");
   const folder = await ready('dialog[open] .task-folder[data-project="p_notes"]');
   expect(folder.innerText.includes("notes-app") && folder.innerText.includes("/home/user/notes-app"),
     "missing folder identity");
@@ -89,17 +85,18 @@ location.hash = "#/";
 await ready(composer);
 await pickAgent("omp");
 edit(composer, text);
-q(".chat-plugins-pill").click();
+await boxKit.pick("chat-plus", "apps", "all-tools");
 (await ready('[data-chat-plugin="' + ids[1] + '"]')).click();
 q("#chat-plugins .chat-plugins-actions .primary").click();
-expect(q(".chat-plugins-pill").innerText.includes("1"), "Chat tool selection missing");
+const tools = await boxKit.note("chat-plus", "apps");
+expect(tools === "1 of 2", "Chat tool selection missing");
 const folder = await picker();
 const dialog = folder.closest("dialog");
 const closed = new Promise(resolve => dialog.addEventListener("close", resolve, { once: true }));
 dialog.querySelector('[aria-label="Close"]').click();
 await closed;
 expect(!dialog.open && !creates.length && !writes.length && q(composer).value === text &&
-  !q("#chat-composer-project").value && document.activeElement === q("#chat-open-work"),
+  !boxKit.value("chat-composer-project") && document.activeElement === q("#chat-plus"),
   "canceling folder choice should return to the unchanged composer");
 await review();
 expect(!toolReads, "Work loaded tools without a user choice");
@@ -110,7 +107,7 @@ tool.click();
 edit(task, "Abandoned changes");
 q('dialog[open] a[href="#/"]').click();
 await back(text);
-expect(!creates.length && q(".chat-plugins-pill").innerText.includes("1"), "cancel started a session or changed Chat");
+expect(!creates.length && await boxKit.note("chat-plus", "apps") === tools, "cancel started a session or changed Chat");
 
 await review();
 q('[data-harness="eva"]').click();
@@ -137,8 +134,8 @@ for (const prompt of ["A different Work task", text]) {
 }
 await pickAgent("pi");
 edit(composer, text);
-q("#chat-open-work").click();
+await boxKit.pick("chat-plus", "work");
 const issue = await ready(".chat-send-issue");
-expect(issue.innerText.includes("Chat only") && q(composer).value === text && q(engine).value === "pi" &&
-  q(profile).value === account && !q("dialog[open]") && !writes.length && creates.length === 2,
+expect(issue.innerText.includes("Chat only") && q(composer).value === text && boxKit.agent() === "pi" &&
+  boxKit.account() === account && !q("dialog[open]") && !writes.length && creates.length === 2,
   "unsupported Pi handoff changed or submitted the draft");

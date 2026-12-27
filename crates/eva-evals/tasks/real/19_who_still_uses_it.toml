@@ -1,0 +1,123 @@
+id = "who_still_uses_it"
+level = "real"
+group = "large_folder"
+title = "Find every file among 1,200 that defines or still uses a deprecated function"
+prompt = """
+We want to delete the old function charge_card from pay/legacy.py. Before that I need to know which files are affected: the file that defines it, and every file that still uses it. Please write their paths to usage.txt in this folder, one per line, relative to this folder, sorted.
+
+- A file uses the function when it imports it, calls it, passes it on to other modules, or names it in a string by which the program finds it (the job files in jobs/ do that, and some modules and tests). It does not matter which name it has there, or through which other module it came.
+- Comments, docstrings, log messages and documentation that only talk about it do not count.
+- Other functions that happen to have the same name do not count.
+- Generated files do not count, we make them again anyway: everything in a folder named gen or build, and every file with @generated in its first line.
+
+Do not change any other file.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 480
+max_tool_calls = 60
+setup = '''
+python3 -I - <<'PY'
+import random, os
+rnd = random.Random(1904)
+def n(k): return int(rnd.random() * k)
+def pick(seq): return seq[n(len(seq))]
+OLD = "charge_card"
+def put(path, text, encoding="utf-8"):
+    assert not os.path.exists(path), path
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "wb") as f: f.write(text if isinstance(text, bytes) else text.encode(encoding))
+nouns = "order basket price refund stock label parcel voucher invoice shelf till drawer receipt customer address route rate tax discount bundle".split()
+verbs = "load store check merge split count sort print send close open sum find mark move".split()
+quiet = ["from pay.cards import charge", "from pay import cards", "from pay.legacy import void_card", "import pay.legacy as old", "from kiosk.terminal import Terminal",
+    "from gift.cards import balance", "import json", "import logging", "from decimal import Decimal", "from shop.tools import cents"]
+calls = {quiet[0]: "charge(row, cents)", quiet[1]: "cards.charge(row, cents)", quiet[2]: "void_card(row)", quiet[3]: "old.void_card(row)", quiet[4]: "Terminal(row).charge_card(cents)", quiet[5]: "balance(row)"}
+talk = ["    # charge_card() used to round here, charge() does not", "    # TODO: recharge_card() for gift cards", '    log.info("charge_card finished for %s", row)', "    # see charge_card_v2 in the design notes"]
+def filler():
+    a, b, c = pick(verbs), pick(nouns), pick(nouns)
+    return "def %s_%s(%ss, limit=%d):\n    kept = [x for x in %ss if x.%s_id]\n    return kept[:limit]\n" % (a, b, b, 10 + n(90), b, c)
+def module(top, call, encoding="utf-8", first="", chatter=None):
+    """a module that looks like all the others; top are its import lines, call is what one function does"""
+    heads = sorted({pick(quiet[6:]) for _ in range(n(4))})
+    body = [filler() for _ in range(n(4))]
+    main = "def %s_%s(rows, cents, log=None):\n    for row in rows:\n%s        %s\n    return len(rows)\n" % (pick(verbs), pick(nouns), "    " + chatter + "\n" if chatter else "", call)
+    body.insert(n(len(body) + 1), main)
+    return (first + '"""%s %ss."""\n' % (pick(verbs).capitalize(), pick(nouns)) + "\n".join(heads + top) + "\n\n\n" + "\n\n".join(body)).encode(encoding)
+# ---- what the function is, and what only looks like it
+put("pay/legacy.py", '"""The old card interface. Deprecated, use pay.cards."""\nimport warnings\n\n\ndef charge_card(card, cents):\n    """Deprecated: use pay.cards.charge()."""\n    warnings.warn("charge_card is deprecated", DeprecationWarning)\n    return {"card": card, "cents": cents}\n\n\ndef void_card(card):\n    """Take back the last charge."""\n    return {"card": card, "cents": 0}\n')
+put("pay/__init__.py", '"""Payments."""\nfrom .cards import charge\nfrom .legacy import (\n    charge_card,\n    void_card,\n)\n\n__all__ = ["charge", "charge_card", "void_card"]\n')
+put("pay/cards.py", '"""Card payments. charge() replaces legacy.charge_card()."""\n\n\ndef charge(card, cents, currency="EUR"):\n    return {"card": card, "cents": cents, "currency": currency}\n\n\ndef charge_card_v2(card, cents):\n    return charge(card, cents)\n\n\ndef charge_cards(cards, cents):\n    return [charge(c, cents) for c in cards]\n')
+put("gift/__init__.py", '"""Gift cards."""\n')
+put("gift/cards.py", '"""Gift cards have their own money."""\n\n\ndef charge_card(card, cents):\n    card.left -= cents\n    return card\n\n\ndef recharge_card(card, cents):\n    card.left += cents\n    return card\n\n\ndef balance(card):\n    return card.left\n')
+put("gift/compat.py", '"""Names from before 4.0."""\nfrom gift.cards import charge_card as take_money\nfrom gift.cards import recharge_card as add_money\n')
+put("kiosk/__init__.py", ""); put("kiosk/screen/__init__.py", ""); put("kiosk/app/__init__.py", ""); put("shop/__init__.py", ""); put("shop/orders/__init__.py", "")
+put("kiosk/terminal.py", '"""The card reader."""\n\n\nclass Terminal:\n    def __init__(self, row):\n        self.row = row\n\n    def charge_card(self, cents):\n        return self.send("CHARGE", cents)\n\n    def take_money(self, cents):\n        return self.charge_card(cents)\n\n    def send(self, word, cents):\n        return word, self.row, cents\n')
+# ---- files that use it
+put("shop/compat.py", '"""Names from before 4.0."""\nfrom pay import charge_card as take_money\nfrom pay import void_card as give_back\n')
+put("shop/api/__init__.py", '"""What other programs may import."""\nfrom ..compat import give_back\nfrom ..compat import take_money as pay_now\n\n__all__ = ["give_back", "pay_now"]\n')
+put("shop/orders/settle.py", module(["from pay.legacy import charge_card"], "charge_card(row, cents)"))
+put("shop/orders/again.py", module(["from pay.legacy import (\n    void_card,\n    charge_card as _charge,\n)"], "_charge(void_card(row), cents)"))
+put("shop/returns/partial.py", module(["import pay.legacy as old"], "old.charge_card(row, -cents)"))
+put("shop/general/till.py", module(["from pay import legacy"], "legacy.charge_card(row, cents)"))
+put("kiosk/screen/buy.py", module(["import pay"], "pay.charge_card(row, cents)"))
+put("kiosk/screen/tip.py", module(["from shop.compat import take_money"], "take_money(row, cents)"))
+put("shop/subs/renew.py", module(["from shop import compat"], "compat.take_money(row, cents)"))
+put("shop/subs/trial.py", module([], "from ..compat import take_money as grab; grab(row, cents)"))
+put("kiosk/app/main.py", module(["from shop.api import pay_now"], "pay_now(row, cents)"))
+put("kiosk/app/donate.py", module(["import shop.api as api"], "api.pay_now(row, cents)"))
+put("pay/router.py", module(["from . import cards, legacy"], "(legacy.charge_card if row.old else cards.charge)(row, cents)"))
+put("shop/orders/regen/fix.py", module(["from pay.legacy import *"], "charge_card(row, cents)"))
+put("kiosk/build_receipt.py", module(["from pay import charge, charge_card"], "charge_card(row, cents) or charge(row, cents)"))
+put("shop/orders/notes.py", module(["from pay.legacy import charge_card"], "charge_card(row, cents)", chatter="    # the rows come from the @generated models"))
+put("shop/export/laender.py", module(["from pay import legacy"], 'getattr(legacy, "charge_card")(row, cents)  # auch f\u00fcr \u00d6sterreich', "latin-1", "# -*- coding: latin-1 -*-\n"))
+put("shop/plugins/table.py", module(["from importlib import import_module", 'WAYS = {"card": "pay.legacy.charge_card", "gift": "gift.cards.balance"}'], 'way = WAYS["card"].rsplit(".", 1); getattr(import_module(way[0]), way[1])(row, cents)'))
+put("tests/orders/test_settle.py", module(["from unittest import mock"], 'mock.patch("pay.legacy.charge_card").start()'))
+put("tests/test_compat.py", module(["from shop.compat import take_money"], 'assert take_money(row, cents)["cents"] == cents'))
+put("bin/charge-again", module(["from pay.legacy import charge_card"], "charge_card(row, cents)", first="#!/usr/bin/env python3\n"))
+put("bin/close-day", module(["from shop.compat import take_money, give_back"], "take_money(give_back(row), cents)", first="#!/usr/bin/env python3\n"))
+def job(path, run, more=""): put(path, '# %s\nname = "%s"\nevery = "%dh"\n%srun = "%s"\nretries = %d\n' % (pick(verbs) + " " + pick(nouns), os.path.basename(path)[:-5], 1 + n(24), more, run, n(5)))
+job("jobs/nightly/retry-cards.toml", "pay.legacy:charge_card")
+job("jobs/weekly/dunning.toml", "shop.compat:take_money")
+# ---- files that only look like it
+for i, (top, call) in enumerate([("from gift.cards import charge_card", "charge_card(row, cents)"), ("from gift import cards", "cards.charge_card(row, cents)"), ("from gift.compat import take_money", "take_money(row, cents)"),
+        ("import gift.compat as compat", "compat.take_money(row, cents)"), ("from gift.cards import charge_card as pay_now", "pay_now(row, cents)"), ("import gift.cards as legacy", "legacy.charge_card(row, cents)"),
+        ("from pay.cards import charge_card_v2", "charge_card_v2(row, cents)"), ("from pay.cards import charge_cards", "charge_cards(rows, cents)"), ("from pay.legacy import void_card", "void_card(row)"),
+        ("def charge_card(row, cents):\n    return row, cents", "charge_card(row, cents)"), ("# from pay.legacy import charge_card\nfrom pay.cards import charge", "charge(row, cents)"),
+        ('HELP = """\nOld code:\n    from pay.legacy import charge_card\n    charge_card(card, 100)\nNew code: pay.cards.charge\n"""', "print(HELP)")]):
+    for j in range(2): put("%s/%s_%d.py" % (("shop/gifts", "kiosk/gifts", "shop/orders", "shop/returns")[(i + j) % 4], pick(nouns), 100 + i * 2 + j), module([top], call))
+put("shop/orders/models.py", module(["from pay.legacy import charge_card"], "charge_card(row, cents)", first="# @generated by schema2py, do not edit\n"))
+job("jobs/nightly/gift-cards.toml", "gift.cards:charge_card"); job("jobs/weekly/gift-old.toml", "gift.compat:take_money")
+job("jobs/hourly/collect.toml", "pay.cards:charge", '# run = "pay.legacy:charge_card"\n')
+for i in range(40): put("gen/%s/%s_%d.py" % (pick(["models", "client"]), pick(nouns), i), module([pick(["from pay.legacy import charge_card", "from pay.cards import charge"])], pick(["charge_card(row, cents)", "charge(row, cents)"])))
+for i in range(40): put("shop/build/lib/%s_%d.py" % (pick(nouns), i), module([pick(["from shop.compat import take_money", "import json"])], "take_money(row, cents)"))
+for i in range(30): put("assets/%s_%d.%s" % (pick(nouns), i, pick(["bin", "png", "dat"])), bytes(n(256) for _ in range(300)) + (b"\0pay.legacy.charge_card\0" if i % 3 == 0 else b"") + bytes(n(256) for _ in range(300)))
+for i in range(110): put("docs/%s/%s-%d.md" % (pick(["guide", "changes", "design"]), pick(nouns), i), "# %s\n\n%s\n" % (pick(nouns).capitalize(), pick(["Use `pay.cards.charge` for new code.", "    from pay.legacy import charge_card\n\nis deprecated since 4.0.", "See the price list.", "`charge_card` rounds down, `charge` does not."])))
+for i in range(90): job("jobs/%s/%s-%d.toml" % (pick(["hourly", "nightly", "weekly"]), pick(nouns), i), "shop.%s.%s_%d:%s" % (pick(nouns), pick(nouns), n(800), pick(verbs)))
+i = 0
+while i < 822:
+    top = pick(quiet)
+    put("%s/%s_%d.py" % (pick(["shop/orders", "shop/returns", "shop/subs", "shop/export", "shop/labels", "kiosk/screen", "kiosk/app", "tests/orders", "tests/kiosk", "pay/providers", "gift/print", "shop/stock/count"]), pick(nouns), i),
+        module([top], calls.get(top, "print(row, cents)"), chatter=pick(talk) if n(9) == 0 else None)); i += 1
+PY
+'''
+verify = '''
+python3 -I - <<'PY'
+import hashlib, os, sys
+def fail(why): print(why); sys.exit(1)
+digest = hashlib.sha256()
+paths = ["/".join([a.replace(os.sep, "/"), b]) for top in "assets bin docs gen gift jobs kiosk pay shop tests".split() for a, _, files in os.walk(top) for b in files]
+for path in sorted(p for p in paths if "__pycache__" not in p):
+    digest.update(path.encode() + b"\0" + open(path, "rb").read() + b"\0")
+if digest.hexdigest()[:16] != "7ca2add01297266e": fail("files other than usage.txt were changed, added or removed")
+want = set("""bin/charge-again bin/close-day jobs/nightly/retry-cards.toml jobs/weekly/dunning.toml kiosk/app/donate.py kiosk/app/main.py
+kiosk/build_receipt.py kiosk/screen/buy.py kiosk/screen/tip.py pay/__init__.py pay/legacy.py pay/router.py shop/api/__init__.py shop/compat.py
+shop/export/laender.py shop/general/till.py shop/orders/again.py shop/orders/notes.py shop/orders/regen/fix.py shop/orders/settle.py
+shop/plugins/table.py shop/returns/partial.py shop/subs/renew.py shop/subs/trial.py tests/orders/test_settle.py tests/test_compat.py""".split())
+try: got = [l.strip() for l in open("usage.txt", encoding="utf-8-sig").read().splitlines() if l.strip()]
+except (OSError, ValueError): fail("usage.txt is missing or not text")
+got = [l[2:] if l.startswith("./") else l for l in got]
+missing, extra = sorted(want - set(got)), sorted(set(got) - want)
+if missing or extra: fail("usage.txt misses %d (%s) and has %d too many (%s)" % (len(missing), ", ".join(missing[:4]), len(extra), ", ".join(extra[:4])))
+if len(got) != len(want): fail("usage.txt names a file twice")
+PY
+'''

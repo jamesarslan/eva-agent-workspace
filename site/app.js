@@ -78,10 +78,11 @@
       });
     }
 
-    // Each destination remains an ordinary full-size image link without JavaScript.
-    const film = document.querySelector(".player video");
-    const start = document.querySelector(".play-demo");
-    if (film && start) {
+    for (const demo of document.querySelectorAll(".film")) {
+      const film = demo.querySelector(".player video");
+      const start = demo.querySelector(".play-demo");
+      const error = demo.querySelector(".film-error");
+      if (!film || !start || !error) continue;
       // Keep native controls as the fallback, including when a browser blocks playback.
       film.controls = false;
       start.hidden = false;
@@ -89,18 +90,29 @@
         start.hidden = true;
         film.controls = true;
       }
-      film.addEventListener("play", revealPlayer, { once: true });
+      film.addEventListener("play", () => {
+        revealPlayer();
+        error.hidden = true;
+        for (const other of document.querySelectorAll(".player video")) {
+          if (other !== film && !other.paused) other.pause();
+        }
+      });
+      film.addEventListener("error", () => {
+        revealPlayer();
+        error.hidden = false;
+      });
       start.addEventListener("click", () => {
         revealPlayer();
         film.focus();
         film.play().catch(() => {
-          document.querySelector(".film-error").hidden = false;
+          error.hidden = false;
         });
       });
     }
 
+    // Each destination remains an ordinary full-size image link without JavaScript.
     const showcase = byId("inside-eva");
-    if (showcase) {
+    if (showcase?.querySelector(".screen-tabs")) {
       const links = Array.from(showcase.querySelectorAll(".screen-tabs a"));
       const full = showcase.querySelector(".full-screen");
       const image = full.querySelector("img");
@@ -128,216 +140,19 @@
       });
     }
 
-    const tabs = Array.from(document.querySelectorAll(".tabs a"));
-    if (tabs.length) {
-      const panels = tabs.map(tab => byId(tab.hash.slice(1)));
-      const select = (index, focus) => {
-        tabs.forEach((tab, i) => {
-          tab.tabIndex = i === index ? 0 : -1;
-          tab.setAttribute("aria-selected", i === index);
-          panels[i].hidden = i !== index;
-        });
-        if (focus) {
-          tabs[index].focus({preventScroll: true});
-          history.replaceState(null, "", tabs[index].hash);
-        }
-      };
-      const list = document.querySelector(".tabs");
-      list.setAttribute("role", "tablist");
-      tabs.forEach((tab, i) => {
-        tab.id = "tab-" + panels[i].id;
-        tab.setAttribute("role", "tab");
-        tab.setAttribute("aria-controls", panels[i].id);
-        panels[i].setAttribute("role", "tabpanel");
-        panels[i].setAttribute("aria-labelledby", tab.id);
-      });
-      list.addEventListener("keydown", event => {
-        const i = tabs.indexOf(event.target);
-        const keys = {
-          ArrowRight: (i + 1) % tabs.length, ArrowLeft: (i + tabs.length - 1) % tabs.length,
-          Home: 0, End: tabs.length - 1, " ": i
-        };
-        if (Object.hasOwn(keys, event.key)) {
-          event.preventDefault();
-          select(keys[event.key], true);
-        }
-      });
-      document.querySelector(".tour").addEventListener("click", event => {
-        const link = event.target.closest("a");
-        if (!link || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-        const i = tabs.findIndex(tab => tab.href === link.href);
-        if (i < 0) return;
-        event.preventDefault();
-        select(i, true);
-        if (!list.contains(link)) list.scrollIntoView({block: "nearest"});
-      });
-      function showLinkedStep() {
-        const index = tabs.findIndex(tab => tab.hash === location.hash);
-        if (index >= 0) {
-          select(index, false);
-          panels[index].scrollIntoView();
-        }
+    // One button for this computer. The list below it stays, and works without JavaScript.
+    const get = byId("get");
+    if (get) {
+      const agent = navigator.userAgent;
+      const phone = /Android|iPhone|iPad|Mobile/.test(agent) || navigator.maxTouchPoints > 1 && /Mac/.test(agent);
+      const name = phone ? "" : /Windows/.test(agent) ? "Windows" : /Mac/.test(agent) ? "Mac" : "";
+      const own = name ? document.querySelectorAll('.platforms [data-system="' + name.toLowerCase() + '"]') : [];
+      // A page cannot tell the two kinds of Mac apart, so the button leads to both files.
+      if (own.length) get.querySelector("span").textContent = "Get Eva for " + name;
+      if (own.length === 1) {
+        get.href = own[0].href;
+        byId("other").hidden = false;
       }
-      select(0, false);
-      showLinkedStep();
-      window.addEventListener("hashchange", showLinkedStep);
-
-      // Simulated choices are local to the page and never call a service.
-      function sampleChoice(id, outcomes) {
-        const actions = byId(id);
-        const result = byId(id + "-result");
-        const initial = result.textContent;
-        actions.hidden = false;
-        actions.addEventListener("click", event => {
-          const choice = event.target.dataset.choice;
-          if (!choice) return;
-          const reset = choice === "reset";
-          for (const button of actions.children) {
-            button.hidden = button.dataset.choice === "reset" ? reset : !reset;
-          }
-          actions.querySelector("button:not([hidden])").focus();
-          result.textContent = reset ? initial : outcomes[choice];
-        });
-      }
-      sampleChoice("handoff", {
-        cancel: "Your draft stays in Chat. Use New chat to start without sharing the earlier messages.",
-        share: "In Eva, Codex would receive this conversation and your follow-up. This example sent nothing."
-      });
-      sampleChoice("decision", {
-        allow: "The test ran once and failed. It expected Friday but got Thursday. The agent can now investigate the date conversion.",
-        deny: "The command didn’t run. Ask the agent to explain the test or suggest a smaller check."
-      });
-      const trigger = byId("trigger");
-      trigger.hidden = false;
-      trigger.addEventListener("change", event => {
-        byId("routine-command").textContent = 'eva routines add "' + event.target.value + '"';
-        const copy = byId("routines").querySelector(".copy");
-        if (copy) copy.textContent = "Copy";
-      });
     }
-
-    // This review only changes the sample. It has no connection to Eva or its preferences.
-    const preference = byId("preference");
-    if (preference) {
-      const languages = preference.querySelector(".languages");
-      const actions = preference.querySelector(".buttons");
-      const status = preference.querySelector("[role=status]");
-      const labels = Array.from(preference.querySelectorAll("[data-sv]"), node =>
-        [node, node.textContent, node.dataset.sv]);
-      const messages = {
-        reset: [status.textContent, "Bara exemplet ändras. Inget sparas."],
-        apply: ["The example now opens Today first.", "I exemplet öppnas nu Idag först."],
-        keep: ["The example still opens Chat first.", "I exemplet öppnas fortfarande Chatt först."]
-      };
-      function review(language, action) {
-        const sv = language === "sv";
-        preference.lang = language;
-        preference.dataset.result = action;
-        for (const button of languages.children) button.setAttribute("aria-pressed", button.lang === language);
-        for (const [node, english, swedish] of labels) node.textContent = sv ? swedish : english;
-        if (action === "apply") {
-          const [before, after] = preference.querySelectorAll("dt");
-          before.textContent = sv ? "Tidigare" : "Before";
-          after.textContent = sv ? "Öppnas först" : "Opens first";
-        }
-        const choosing = action === "reset";
-        for (const button of actions.children) button.hidden = button.dataset.action === "reset" ? choosing : !choosing;
-        status.textContent = messages[action][sv ? 1 : 0];
-      }
-      languages.addEventListener("click", event => {
-        if (event.target.matches("button")) review(event.target.lang, preference.dataset.result);
-      });
-      actions.addEventListener("click", event => {
-        if (!event.target.dataset.action) return;
-        review(preference.lang, event.target.dataset.action);
-        actions.querySelector("button:not([hidden])").focus();
-      });
-      review("en", "reset");
-      languages.hidden = actions.hidden = false;
-    }
-
-    const player = byId("watch-factory");
-    if (!player) return;
-    const steps = Array.from(player.querySelectorAll("li"));
-    const play = byId("play");
-    const label = play.querySelector("span");
-    const timeline = player.querySelector(".ticks");
-    const quote = byId("quote");
-    const route = byId("route");
-    // The accessible transcript is the single source for the replay and its timeline.
-    const cues = [
-      ["Reproduce", "Expected Friday", "Got Thursday"],
-      ["Reproduce", "Refresh in Tokyo", "Got Thursday"],
-      ["Investigate", "UTC conversion", "Previous day"],
-      ["Edit", "Preserve the date", "1 line changed"],
-      ["Check mobile", "Date restored", "Check small screens"],
-      ["Check mobile", "Date correct", "Label wraps"],
-      ["Test", "Check leap day", "Running tests"],
-      ["Test", "Including leap day", "6 cases passed"],
-      ["Review", "6 tests passed", "Waiting for you"]
-    ];
-    let current = -1;
-    let timer;
-    const ticks = steps.map((step, index) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.setAttribute("aria-label", "Exchange " + (index + 1) + ", " + step.querySelector("b").textContent);
-      btn.addEventListener("click", () => seek(index));
-      timeline.append(btn);
-      return btn;
-    });
-    function render(index) {
-      current = index;
-      const item = steps[index];
-      byId("step").textContent = String(index + 1).padStart(2, "0") + " / 09";
-      byId("kind").textContent = item.dataset.icon;
-      route.textContent = item.querySelector("b").textContent;
-      quote.textContent = item.querySelector("span").textContent;
-      const [from, to] = route.textContent.split(" → ");
-      for (const agent of player.querySelectorAll("[data-agent]")) {
-        agent.classList.toggle("sender", agent.dataset.agent === from);
-        agent.classList.toggle("receiver", agent.dataset.agent === to);
-      }
-      const [phase, assertion, observed] = cues[index];
-      byId("phase").textContent = phase;
-      byId("assertion").textContent = assertion;
-      byId("observed").textContent = observed;
-      player.dataset.phase = index < 3 ? "before" : index < 7 ? "edit" : index === 7 ? "pass" : "review";
-      byId("prev").disabled = index === 0;
-      byId("next").disabled = index === steps.length - 1;
-      ticks.forEach((tick, i) => {
-        tick.classList.toggle("seen", i < index);
-        if (index === i) tick.setAttribute("aria-current", "step");
-        else tick.removeAttribute("aria-current");
-      });
-      updatePlay();
-    }
-    function seek(index) {
-      if (index < 0 || index >= steps.length) return;
-      clearInterval(timer);
-      timer = undefined;
-      render(index);
-    }
-    function updatePlay() {
-      play.classList.toggle("playing", Boolean(timer));
-      label.textContent = timer ? "Pause" : current === steps.length - 1 ? "Replay" : "Play demo";
-      play.setAttribute("aria-label", label.textContent);
-      player.querySelector(".exchange").setAttribute("aria-live", timer ? "off" : "polite");
-    }
-    play.addEventListener("click", () => {
-      if (timer) return seek(current);
-      if (current === steps.length - 1) render(0);
-      timer = setInterval(() => {
-        if (current + 1 === steps.length - 1) seek(current + 1);
-        else render(current + 1);
-      }, 4400);
-      updatePlay();
-    });
-    byId("prev").addEventListener("click", () => seek(current - 1));
-    byId("next").addEventListener("click", () => seek(current + 1));
-    document.addEventListener("visibilitychange", () => { if (document.hidden) seek(current); });
-    render(0);
-    player.querySelector(".exchange").hidden = false;
-    player.querySelector(".controls").hidden = false;
   });
 })();

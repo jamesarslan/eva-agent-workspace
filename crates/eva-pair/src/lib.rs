@@ -160,6 +160,27 @@ pub fn classify_url(url: &str) -> AddressKind {
     host_kind(url_host(url))
 }
 
+/// Whether a web address leads to this computer itself (`127.0.0.0/8`, `::1` or `localhost`).
+pub fn is_loopback_url(url: &str) -> bool {
+    let authority = url
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(url)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let bare = url_host(authority)
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if let Ok(v4) = bare.parse::<Ipv4Addr>() {
+        return v4.is_loopback();
+    }
+    if let Ok(v6) = bare.parse::<Ipv6Addr>() {
+        return v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback());
+    }
+    bare.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+}
+
 /// Check an address someone typed and write it the one way the link uses:
 /// `http(s)://host[:port]`, lowercase, without a trailing slash.
 ///
@@ -509,6 +530,17 @@ pub fn build_link(name: &str, urls: &[String], code: &str) -> String {
 /// sends to a server, so it does not end up in a request line or a proxy's log.
 pub fn browser_link(base_url: &str, code: &str) -> String {
     format!("{}/app/#pair={code}", base_url.trim_end_matches('/'))
+}
+
+/// Like [`browser_link`], and carries an Eva page (`#/...`) to open once signed in or when the
+/// browser already is.
+pub fn browser_link_to(base_url: &str, code: &str, page: &str) -> String {
+    let link = browser_link(base_url, code);
+    if page.starts_with("#/") {
+        format!("{link}&go={}", percent_encode(page))
+    } else {
+        link
+    }
 }
 
 /// A pairing link read back.
@@ -954,6 +986,53 @@ mod tests {
             build_link("studio", &["https://eva.example.com".to_string()], code)
                 .starts_with("eva://pair?v=1&name=studio&u=")
         );
+    }
+
+    #[test]
+    fn browser_link_to_carries_the_page_after_the_code() {
+        let code = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            browser_link_to("http://127.0.0.1:4310", code, ""),
+            format!("http://127.0.0.1:4310/app/#pair={code}")
+        );
+        assert_eq!(
+            browser_link_to("http://127.0.0.1:4310", code, "#/routines?routine=r-1"),
+            format!("http://127.0.0.1:4310/app/#pair={code}&go=%23%2Froutines%3Froutine%3Dr-1")
+        );
+        assert_eq!(
+            browser_link_to("http://127.0.0.1:4310", code, "#/work/s/a%20b"),
+            format!("http://127.0.0.1:4310/app/#pair={code}&go=%23%2Fwork%2Fs%2Fa%2520b")
+        );
+        assert_eq!(
+            browser_link_to("http://127.0.0.1:4310", code, "https://example.com"),
+            format!("http://127.0.0.1:4310/app/#pair={code}")
+        );
+    }
+
+    #[test]
+    fn loopback_urls_are_recognized() {
+        for local in [
+            "http://127.0.0.1:4310",
+            "http://127.0.0.1:4310/app/",
+            "http://127.0.0.2:4310",
+            "http://[::1]:4310",
+            "http://[::1]:4310/app/",
+            "http://[::ffff:127.0.0.1]:4310",
+            "http://localhost:4310/app/",
+            "http://LOCALHOST.:4310",
+        ] {
+            assert!(is_loopback_url(local), "expected loopback: {local}");
+        }
+        for remote in [
+            "",
+            "http://192.168.1.20:4310",
+            "http://100.64.0.10:4310",
+            "https://eva.example.com",
+            "http://localhost.example.com:4310",
+            "http://studio.local:4310",
+        ] {
+            assert!(!is_loopback_url(remote), "expected non-loopback: {remote}");
+        }
     }
 
     #[test]

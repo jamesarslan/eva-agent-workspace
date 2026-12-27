@@ -418,7 +418,7 @@ button.fa-event:hover { background: var(--surface-hover); }
 
 @media (max-width: 719px) {
   .fa-board :is(.fa-detail, .fa-node, .fa-jump, .fa-ref) {
-    scroll-margin-block-end: calc(var(--bottom-bar-h) + var(--space-4) + env(safe-area-inset-bottom, 0px));
+    scroll-margin-block-end: calc(var(--space-4) + env(safe-area-inset-bottom, 0px));
   }
 }
 

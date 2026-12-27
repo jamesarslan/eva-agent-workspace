@@ -40,6 +40,7 @@ jobs:
           set -euo pipefail
           version=$(sed -n 's/.*itemprop="softwareVersion" content="\([^"]*\)".*/\1/p' site/index.html)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
           if [[ "$latest" != "v$version" ]]; then
             echo "::notice::Keeping the current site until v$version is the latest release. Run Pages again after publication."
@@ -47,6 +48,33 @@ jobs:
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
+
+      # The documentation describes the version that one can download, not newer work on main.
+      - name: Take docs/ from the release
+        if: steps.release.outputs.ready == 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --depth 1 origin tag "v$VERSION"
+          rm -rf docs
+          git checkout "v$VERSION" -- docs brand
+          # A release from before this file has no moved pages.
+          rm -f site/moved-docs.txt
+          if git cat-file -e "v$VERSION:site/moved-docs.txt" 2>/dev/null; then
+            git checkout "v$VERSION" -- site/moved-docs.txt
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.release.outputs.ready == 'true'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-15
+        with:
+          toolchain: stable
+
+      - name: Make the documentation pages
+        if: steps.release.outputs.ready == 'true'
+        run: cargo run -p xtask --locked -- docs-site
 
       - name: Upload Pages artifact
         if: steps.release.outputs.ready == 'true'

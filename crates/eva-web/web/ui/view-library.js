@@ -1,8 +1,7 @@
-// Searches the selected agent and folder locally. A detail request always
+// Searches every chat locally, or one agent and folder. A detail request always
 // carries the same scope as its original search. Never put search terms in URLs.
 import { el } from "./dom.js";
 import { fetchProjects, request } from "./api.js";
-import { avatar } from "./companions.js";
 import { writeSkill } from "./view-market.js";
 import { reviewSuggestions } from "./agent-suggestions.js";
 import { action, chip, failure, field, head, link, loading, note, row, select,
@@ -13,12 +12,21 @@ function day(value) {
   return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString(undefined,{ day:"numeric", month:"short", year:"numeric" });
 }
 
+// Shows which words were found. Text only, never markup from a message.
+function marked(text, words) {
+  if (!words.length) return [text];
+  const found = new RegExp("(" + words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")", "giu");
+  return text.split(found).map((part, i) => i % 2 ? el("mark", { text: part }) : part);
+}
+
 export function renderLibrary(host, { params, current, onOpen }) {
   if (host.querySelector(".library-page")) return;
   const root = el("section",{class:"studio studio-page library-page"});
   host.replaceChildren(root);
   let searchId=0, detailId=0;
-  let activeAgent, activeProject;
+  let changed=()=>{};
+  const hints=action("Suggestions",()=>reviewSuggestions(people.find(d=>d.id===activeAgent.value)||people.find(d=>d.id===current)||people[0]));
+  let activeAgent, activeProject, people=[], folders=[];
   const content = stack();
   const list = el("div",{class:"library-rows"});
   const reader = el("section",{class:"library-reader",attrs:{"aria-label":"Saved message"}});
@@ -31,22 +39,26 @@ export function renderLibrary(host, { params, current, onOpen }) {
   const form = el("form",{class:"library-filter"});
   const search = el("button",{type:"submit",class:"studio-action primary",text:"Search"});
   const status=el("div",{role:"status"});
-  const endpoint=()=>"/api/agents/"+encodeURIComponent(activeAgent.value)+"/history";
-  const author=hit=>hit.sender==="user"?"You":activeAgent.selectedOptions[0]?.textContent || "Agent";
+  const lookIn=body=>send("/api/agents/"+encodeURIComponent(activeAgent.value||people[0].id)+"/history",
+    {project:activeProject.value==="*"?"":activeProject.value,all_agents:!activeAgent.value,all_projects:activeProject.value==="*",...body});
+  const agentName=hit=>people.find(p=>p.id===(hit.agent||activeAgent.value))?.name||"Agent";
+  const author=hit=>hit.sender==="user"?"You":agentName(hit);
+  const folderName=hit=>folders.find(p=>p.id===hit.project)?.name;
+  const place=hit=>[agentName(hit),folderName(hit)].filter(Boolean).join(" · ");
 
   async function detail(hit,button,scroll=false) {
     const index=++detailId;
     for(const node of list.children) node.setAttribute("aria-pressed",String(node===button));
     reader.replaceChildren(loading("Opening message…"));
     try {
-      const result = await send(endpoint(),{project:activeProject.value,message:hit.id});
+      const result = await lookIn({message:hit.id});
       if(!root.isConnected || index!==detailId) return;
       const item=result.hits[0];
       if(!item) { reader.replaceChildren(note("This message is no longer available."));return; }
-      const open=action("Open chat",()=>onOpen(activeAgent.value,item.thread),"quiet","forward");
+      const open=action("Open chat",()=>onOpen(item.agent||activeAgent.value,item.thread),"quiet","forward");
       const actions=row(open);
-      if (item.sender==="assistant") actions.append(action("Create skill from answer",()=>writeSkill(item.text),"primary"));
-      reader.replaceChildren(head(item.title),row(chip(author(item)),sub(day(item.when))),actions,
+      if (item.sender==="assistant") actions.append(action("Create skill from answer",()=>writeSkill(item.text,undefined,"",{key:"answer "+item.id}),"primary"));
+      reader.replaceChildren(head(item.title),row(chip(author(item)),sub([item.sender==="user"?place(item):folderName(item),day(item.when)].filter(Boolean).join(" · "))),actions,
         el("div",{class:"library-body",text:item.text,tabIndex:0}));
       if([...item.text].length >= 32768) reader.append(sub("Showing the first 32,768 characters. Open the chat to read the rest."));
       if(scroll && matchMedia("(max-width: 960px)").matches) reader.scrollIntoView({block:"start"});
@@ -58,21 +70,26 @@ export function renderLibrary(host, { params, current, onOpen }) {
   async function lookup() {
     const epoch=++searchId;
     ++detailId;
-    status.replaceChildren(loading("Searching this workspace…"));
+    status.replaceChildren(loading("Searching your chats…"));
     layout.hidden=true;
     reader.replaceChildren();list.replaceChildren();
     try {
-      const reply=await send(endpoint(),{project:activeProject.value,query:query.value.trim()});
+      const reply=await lookIn({query:query.value.trim()});
       if(!root.isConnected || epoch!==searchId) return;
       if(!reply.hits.length) {
         status.replaceChildren(stack(head(query.value.trim()?"No matches":"No saved messages here"),
-          sub("Select another project or agent to look in a different workspace."),row(link("Go to Chat","#/chat"))));
+          sub(activeAgent.value||activeProject.value!=="*"?"Only one agent or folder was searched.":query.value.trim()?"Try fewer or other words.":"Every chat you have with Eva can be found here again."),
+          row(activeAgent.value||activeProject.value!=="*"?action("Search all chats",()=>{activeAgent.value="";activeProject.value="*";changed();}):link("Go to Chat","#/chat"))));
         return;
       }
-      status.replaceChildren(row(chip(query.value.trim()?"Matches":"Recent messages"),sub(reply.hits.length+" shown")));
-      for (const hit of reply.hits) {
+      // One row per chat: its best match first, the others counted.
+      const chats=new Map(), words=query.value.trim().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+      for (const hit of reply.hits) chats.set(hit.thread,[...(chats.get(hit.thread)||[]),hit]);
+      status.replaceChildren(row(chip(query.value.trim()?"Matches":"Recent chats"),sub(chats.size+(chats.size===1?" chat":" chats"))));
+      for (const [hit,...more] of chats.values()) {
         const button=el("button",{type:"button",class:"library-hit",on:{click:()=>detail(hit,button,true)}},
-          row(sub(author(hit)),sub(day(hit.when))),el("strong",{text:hit.title}),sub(hit.text));
+          row(sub(place(hit)),sub(day(hit.when))),el("strong",{},...marked(hit.title,words)),
+          el("span",{class:"studio-sub"},author(hit)+": ",...marked(hit.text,words)),words.length&&more.length?sub("+ "+more.length+" more in this chat"):null);
         list.append(button);
       }
       layout.hidden=false;
@@ -87,26 +104,20 @@ export function renderLibrary(host, { params, current, onOpen }) {
     try {
       const [{dots,agent_settings:all},projects] = await Promise.all([request("/api/agents"),fetchProjects()]);
       if (!root.isConnected) return;
-      const people=dots.filter(d=>d.enabled!==false&&!all[d.id]?.archived);
-      const folders=projects.projects.filter(p=>p.shown!==false);
-      const selected=people.find(d=>d.id===(params.agent||current))||people[0];
-      if (!selected) {content.replaceChildren(link("Create an agent","#/agents?new=1","primary"));return;}
-      const face=el("div");
+      people=dots.filter(d=>d.enabled!==false&&!all[d.id]?.archived);
+      folders=projects.projects.filter(p=>p.shown!==false);
+      const selected=people.find(d=>d.id===params.agent);
+      if (!people.length) {content.replaceChildren(link("Create an agent","#/agents?new=1","primary"));return;}
       const folderFor=id=>folders.find(p=>p.id===id)?.id||"";
-      const changed=()=>{
-        const person=people.find(d=>d.id===activeAgent.value);
-        activeProject.value=folderFor(all[person.id]?.options.project);
-        face.replaceChildren(avatar(person,all[person.id]));
-        void lookup();
-      };
-      activeAgent=select("Agent",people.map(d=>[d.id,d.name]),selected.id,changed);
-      activeProject=select("Project folder",[["","Personal workspace"],...folders.map(p=>[p.id,p.name])],
-        folderFor(params.project??all[selected.id]?.options.project),lookup);
-      face.replaceChildren(avatar(selected,all[selected.id]));
+      changed=()=>void lookup();
+      activeAgent=select("Agent",[["","All agents"],...people.map(d=>[d.id,d.name])],selected?.id||"",changed);
+      activeProject=select("Project folder",[["*","All folders"],["","Without a folder"],...folders.map(p=>[p.id,p.name])],
+        params.project===undefined?"*":folderFor(params.project),lookup);
+      if(!hints.isConnected)title.lastElementChild.prepend(hints);
       form.onsubmit=e=>{e.preventDefault();void lookup();};
       query.addEventListener("search",()=>{if(!query.value)void lookup();});
-      form.replaceChildren(face,field("Agent",activeAgent),field("Project folder",activeProject),field("Search chats",query),search);
-      content.replaceChildren(form,row(action("Suggestions",()=>reviewSuggestions(people.find(d=>d.id===activeAgent.value)))),sub("Search stays on this computer and covers the first 8,192 characters of the latest 1,000 messages in this folder. Locked values are excluded."),status,layout);
+      form.replaceChildren(field("Search chats",query),field("Agent",activeAgent),field("Project folder",activeProject),search);
+      content.replaceChildren(form,el("details",{class:"studio-sub"},el("summary",{text:"Nothing leaves this computer. What is searched?"}),el("p",{text:"The latest 5,000 messages, or 1,000 when you choose one agent and one folder, up to the first 8,192 characters of each. Locked values are left out."})),status,layout);
       void lookup();
     } catch(e) {
       if(root.isConnected)content.replaceChildren(note(failure(e),"error"),row(action("Try again",load)));

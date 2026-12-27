@@ -1,7 +1,7 @@
 //! User-defined scheduled routines (`/api/routines/custom`).
 //!
-//! People can give Eva plain-word requests to carry out on a schedule (`manual`, `daily`,
-//! `weekdays`, `every_hours`). Every run executes through Eva's own Rust harness (`eva-turns`)
+//! People can give Eva plain-word requests to carry out on a schedule (see [`days`] for the ones
+//! that follow the clock). Every run executes through Eva's own Rust harness (`eva-turns`)
 //! regardless of `chat_engine`, with strict unattended safety rules:
 //! - No step that needs approval ever runs or waits; it is refused immediately, the model is told
 //!   to go on without it, and the refusal is recorded in `refused`.
@@ -17,11 +17,12 @@
 //!   supports English only.
 
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
@@ -37,14 +38,29 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::agent_spaces::{same_desktop, steps};
 use crate::config::{EvaConfig, MIN_KEEP_RUNS};
 #[cfg(test)]
 use crate::config::DEFAULT_KEEP_RUNS;
 use crate::db::{now_iso, EvaDb, ToolUsageRecord};
 use crate::harness_chat::{
-    default_plugin_loader, run_routine_harness_turn_with_plugins, PluginLoader,
+    default_plugin_loader, run_routine_harness_turn_with_plugins, PluginLoader, Reading,
 };
+use crate::my_chrome::Need;
 use crate::routines::{self, SlotAction};
+
+pub(crate) mod abilities;
+mod browser;
+mod deliver;
+pub(crate) mod chain;
+pub(crate) mod days;
+pub(crate) mod given;
+pub(crate) mod spoken;
+pub(crate) mod watch;
+pub use abilities::{describe as describe_capabilities, RoutineCapabilities, RoutineScope};
+pub use browser::Browser;
+pub use given::Given;
+use given::Start;
 
 /// Maximum character length of a routine name.
 pub const MAX_NAME_CHARS: usize = 80;
@@ -81,6 +97,8 @@ pub trait RoutineClock: Send + Sync {
     /// - Fall-back overlap (local time occurs twice) -> the earliest occurrence (never runs twice
     ///   for the same day).
     fn resolve_local(&self, date: NaiveDate, hour: u32, minute: u32) -> DateTime<FixedOffset>;
+    /// An instant with the UTC offset that this place has then, also after a clock change.
+    fn local(&self, at: DateTime<Utc>) -> DateTime<FixedOffset>;
     /// Daemon timezone name (e.g. `"Europe/London"`) or offset (e.g. `"+01:00"`).
     fn timezone_name(&self) -> String;
 }
@@ -120,6 +138,10 @@ impl RoutineClock for SystemLocalClock {
                 Local::now().fixed_offset()
             }
         }
+    }
+
+    fn local(&self, at: DateTime<Utc>) -> DateTime<FixedOffset> {
+        at.with_timezone(&Local).fixed_offset()
     }
 
     fn timezone_name(&self) -> String {
@@ -165,6 +187,18 @@ pub enum ScheduleKind {
     Weekdays,
     EveryHours,
     AfterRun,
+    /// Chosen days of the week.
+    Weekly,
+    /// Chosen days of the month.
+    Monthly,
+    /// One date, then never again.
+    Once,
+    /// When another routine has finished with a result. `on` is the ID of that routine.
+    AfterRoutine,
+    /// When a public web page shows something new. `on` is its address, `hours` how often to look.
+    PageChanges,
+    /// When files arrive or change in a project folder. `on` is the folder.
+    NewFiles,
 }
 
 impl ScheduleKind {
@@ -175,6 +209,12 @@ impl ScheduleKind {
             ScheduleKind::Weekdays => "weekdays",
             ScheduleKind::EveryHours => "every_hours",
             ScheduleKind::AfterRun => "after_run",
+            ScheduleKind::Weekly => "weekly",
+            ScheduleKind::Monthly => "monthly",
+            ScheduleKind::Once => "once",
+            ScheduleKind::AfterRoutine => "after_routine",
+            ScheduleKind::PageChanges => "page_changes",
+            ScheduleKind::NewFiles => "new_files",
         }
     }
 
@@ -185,6 +225,12 @@ impl ScheduleKind {
             "weekdays" => Some(ScheduleKind::Weekdays),
             "every_hours" => Some(ScheduleKind::EveryHours),
             "after_run" => Some(ScheduleKind::AfterRun),
+            "weekly" => Some(ScheduleKind::Weekly),
+            "monthly" => Some(ScheduleKind::Monthly),
+            "once" => Some(ScheduleKind::Once),
+            "after_routine" => Some(ScheduleKind::AfterRoutine),
+            "page_changes" => Some(ScheduleKind::PageChanges),
+            "new_files" => Some(ScheduleKind::NewFiles),
             _ => None,
         }
     }
@@ -218,9 +264,9 @@ impl AfterRunWhen {
 
     pub fn understood_label(self) -> &'static str {
         match self {
-            AfterRunWhen::Any => "After each run",
-            AfterRunWhen::Failed => "After a run fails",
-            AfterRunWhen::Done => "After a run succeeds",
+            AfterRunWhen::Any => "After each Work run",
+            AfterRunWhen::Failed => "After a Work run fails",
+            AfterRunWhen::Done => "After a Work run succeeds",
         }
     }
 
@@ -236,21 +282,30 @@ impl AfterRunWhen {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutineSchedule {
     pub kind: ScheduleKind,
+    /// One time of day or several, see [`days`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hours: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<AfterRunWhen>,
+    /// The days of a weekly, monthly or one-time schedule, see [`days`], or what the other kinds
+    /// watch: the ID of a routine, a page or a folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
 }
 
-/// Trigger metadata for a routine run started when a Workbench run finishes.
+/// What started a run that has no time of its own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutineRunTrigger {
+    /// `run` for a Workbench run, `routine` for the routine before it, `page` or `files`.
     pub kind: String,
     pub run_id: String,
     /// `"failed"` | `"done"`
     pub outcome: String,
+    /// The routine before it, the new line of a page or the new file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl RoutineRunTrigger {
@@ -259,6 +314,7 @@ impl RoutineRunTrigger {
             kind: "run".to_string(),
             run_id: run_id.into(),
             outcome: outcome.into(),
+            name: None,
         }
     }
 }
@@ -281,6 +337,9 @@ pub struct CustomRoutineRun {
     pub thread_id: String,
     pub tools_used: Vec<ToolUsageRecord>,
     pub refused: Vec<String>,
+    /// Whether its answer went to the phone chat, such as `Sent to your phone chat`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub phone: String,
 }
 
 /// Wire shape of a run in the cross-routine feed (`GET /api/routines/custom/runs`).
@@ -301,12 +360,42 @@ pub struct CustomRoutineView {
     pub schedule: RoutineSchedule,
     pub enabled: bool,
     pub plugins: Vec<String>,
+    /// Sites this routine may open and read.
+    #[serde(default)]
+    pub sites: Vec<String>,
+    /// The one model that answers, as `lane:<id>[:<level>]`. Empty follows the order in Models.
+    #[serde(default)]
+    pub model: String,
+    /// Whose browser it reads them in.
+    #[serde(default)]
+    pub browser: Browser,
+    /// The whole answer of a run that started by itself also goes to the phone chat.
+    #[serde(default)]
+    pub send_result: bool,
     pub created_at: String,
     pub updated_at: String,
+    /// What its schedule waits for, such as `Waits for the sign-in to slack.com`. Empty when it runs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub waits: String,
+    /// A schedule that follows the clock, in the words that Eva uses for it everywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run: Option<CustomRoutineRun>,
+    /// The routine it starts after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<chain::After>,
+    /// The last result it handed on or was handed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed: Option<chain::Handed>,
+    /// What Eva saw last on the page or in the folder it watches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<watch::Seen>,
+    /// Honest note on what this routine can and cannot do (populated by HTTP handlers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<RoutineCapabilities>,
 }
 
 /// Draft routine shape returned by `POST /api/routines/custom/draft` (without id and dates).
@@ -325,6 +414,15 @@ pub struct DraftResponse {
     pub routine: RoutineDraftBody,
     pub understood: String,
     pub unsure: bool,
+    /// The rule in the sentence that no schedule can keep, in the words of the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cannot: Option<String>,
+    /// The next three times it would start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next: Vec<String>,
+    /// Honest note on what this routine can and cannot do, plus warning flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<RoutineCapabilities>,
 }
 
 /// Internal DB row for a custom routine.
@@ -337,6 +435,10 @@ pub struct CustomRoutineRecord {
     pub schedule: RoutineSchedule,
     pub enabled: bool,
     pub plugins: Vec<String>,
+    pub sites: Vec<String>,
+    pub model: String,
+    pub browser: Browser,
+    pub send_result: bool,
     pub thread_id: String,
     pub created_at: String,
     pub updated_at: String,
@@ -357,8 +459,12 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             schedule_time TEXT,
             schedule_hours INTEGER,
             schedule_when TEXT,
+            schedule_on TEXT,
             enabled INTEGER NOT NULL DEFAULT 1,
             plugins_json TEXT NOT NULL DEFAULT '[]',
+            sites_json TEXT NOT NULL DEFAULT '[]',
+            browser TEXT NOT NULL DEFAULT '',
+            send_result INTEGER NOT NULL DEFAULT 0,
             thread_id TEXT NOT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -378,6 +484,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             refused_json TEXT NOT NULL DEFAULT '[]',
             trigger_json TEXT,
             notified_at TEXT,
+            phone TEXT NOT NULL DEFAULT '',
             seq INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_custom_runs_routine ON custom_routine_runs(routine_id, seq);
@@ -385,8 +492,19 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_custom_runs_seq ON custom_routine_runs(seq DESC);",
     )
     .map_err(|e| format!("custom_routines schema init failed: {e}"))?;
+    chain::init_schema(conn)?;
+    watch::init_schema(conn)?;
     let _ = conn.execute("ALTER TABLE custom_routines ADD COLUMN schedule_when TEXT", []);
+    let _ = conn.execute("ALTER TABLE custom_routines ADD COLUMN schedule_on TEXT", []);
+    let _ = conn.execute(
+        "ALTER TABLE custom_routines ADD COLUMN sites_json TEXT NOT NULL DEFAULT '[]'",
+        [],
+    );
+    let _ = conn.execute("ALTER TABLE custom_routines ADD COLUMN model TEXT NOT NULL DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE custom_routines ADD COLUMN browser TEXT NOT NULL DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE custom_routines ADD COLUMN send_result INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE custom_routine_runs ADD COLUMN trigger_json TEXT", []);
+    let _ = conn.execute("ALTER TABLE custom_routine_runs ADD COLUMN phone TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute(
         "ALTER TABLE custom_routine_runs ADD COLUMN routine_name TEXT NOT NULL DEFAULT ''",
         [],
@@ -418,12 +536,17 @@ fn routine_from_row(r: &rusqlite::Row) -> rusqlite::Result<CustomRoutineRecord> 
             time,
             hours: hours.and_then(|h| u32::try_from(h).ok()),
             when: when_s.as_deref().and_then(AfterRunWhen::parse),
+            on: r.get(14)?,
         },
         enabled: r.get::<_, i64>(8)? != 0,
         plugins,
         thread_id: r.get(10)?,
         created_at: r.get(11)?,
         updated_at: r.get(12)?,
+        sites: serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or_default(),
+        model: r.get(15)?,
+        browser: Browser::parse(&r.get::<_, String>(16)?),
+        send_result: r.get(17)?,
     })
 }
 
@@ -445,11 +568,12 @@ fn run_from_row(r: &rusqlite::Row) -> rusqlite::Result<CustomRoutineRun> {
         thread_id: r.get(7)?,
         tools_used: serde_json::from_str(&tools_raw).unwrap_or_default(),
         refused: serde_json::from_str(&refused_raw).unwrap_or_default(),
+        phone: r.get(11)?,
     })
 }
 
-const ROUTINE_COLS: &str = "id, name, prompt, agent, schedule_kind, schedule_time, schedule_hours, schedule_when, enabled, plugins_json, thread_id, created_at, updated_at";
-const RUN_COLS: &str = "id, routine_id, scheduled_for, started_at, finished_at, outcome, summary, thread_id, tools_used_json, refused_json, trigger_json";
+const ROUTINE_COLS: &str = "id, name, prompt, agent, schedule_kind, schedule_time, schedule_hours, schedule_when, enabled, plugins_json, thread_id, created_at, updated_at, sites_json, schedule_on, model, browser, send_result";
+const RUN_COLS: &str = "id, routine_id, scheduled_for, started_at, finished_at, outcome, summary, thread_id, tools_used_json, refused_json, trigger_json, phone";
 
 pub fn list_records(db: &EvaDb) -> Result<Vec<CustomRoutineRecord>, String> {
     let conn = db.open_conn()?;
@@ -597,13 +721,13 @@ pub fn list_all_runs(
 
     let feed_from_row = |r: &rusqlite::Row| -> rusqlite::Result<CustomRoutineFeedRun> {
         let run = run_from_row(r)?;
-        let routine_name: String = r.get(11)?;
+        let routine_name: String = r.get(12)?;
         Ok(CustomRoutineFeedRun { run, routine_name })
     };
 
     let mut rows: Vec<CustomRoutineFeedRun> = if let Some(seq) = before_seq {
         let sql = "SELECT r.id, r.routine_id, r.scheduled_for, r.started_at, r.finished_at, r.outcome,
-                          r.summary, r.thread_id, r.tools_used_json, r.refused_json, r.trigger_json,
+                          r.summary, r.thread_id, r.tools_used_json, r.refused_json, r.trigger_json, r.phone,
                           COALESCE(NULLIF(r.routine_name, ''), c.name, '')
                    FROM custom_routine_runs r
                    LEFT JOIN custom_routines c ON c.id = r.routine_id
@@ -618,7 +742,7 @@ pub fn list_all_runs(
             .unwrap_or_default()
     } else {
         let sql = "SELECT r.id, r.routine_id, r.scheduled_for, r.started_at, r.finished_at, r.outcome,
-                          r.summary, r.thread_id, r.tools_used_json, r.refused_json, r.trigger_json,
+                          r.summary, r.thread_id, r.tools_used_json, r.refused_json, r.trigger_json, r.phone,
                           COALESCE(NULLIF(r.routine_name, ''), c.name, '')
                    FROM custom_routine_runs r
                    LEFT JOIN custom_routines c ON c.id = r.routine_id
@@ -701,6 +825,7 @@ fn mark_run_notified_cas(db: &EvaDb, run_id: &str) -> bool {
 pub fn recover(db: &EvaDb) -> Result<Vec<(CustomRoutineRun, String)>, String> {
     let conn = db.open_conn()?;
     init_schema(&conn)?;
+    deliver::recover(&conn);
     let ids: Vec<String> = {
         let mut stmt = conn
             .prepare("SELECT id FROM custom_routine_runs WHERE outcome = 'running'")
@@ -746,10 +871,27 @@ pub struct RoutineInput {
     #[serde(default)]
     pub agent: Option<String>,
     pub schedule: Option<RawScheduleInput>,
+    /// Omit when editing to keep the routine on or off as it is.
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
     pub plugins: Option<Vec<String>>,
+    /// Omit when editing to keep the saved sites.
+    #[serde(default)]
+    pub sites: Option<Vec<String>>,
+    /// Omit when editing to keep the saved model. Empty follows the order in Models.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Omit when editing to keep the saved choice.
+    #[serde(default)]
+    pub browser: Option<Browser>,
+    /// Omit when editing to keep the saved choice.
+    #[serde(default)]
+    pub send_result: Option<bool>,
+    /// A person chose the browser or the phone chat on the computer that runs Eva. Never read from
+    /// a request.
+    #[serde(skip)]
+    pub chosen_here: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -762,6 +904,33 @@ pub struct RawScheduleInput {
     pub hours: Option<u32>,
     #[serde(default)]
     pub when: Option<String>,
+    #[serde(default)]
+    pub on: Option<String>,
+}
+
+impl RoutineInput {
+    /// A routine without accounts and sites, to check like one from the form.
+    pub(crate) fn of(name: &str, prompt: &str, agent: &str, schedule: &RoutineSchedule) -> Self {
+        Self {
+            name: name.into(),
+            prompt: prompt.into(),
+            agent: Some(agent.into()),
+            schedule: Some(RawScheduleInput {
+                kind: schedule.kind.as_str().into(),
+                time: schedule.time.clone(),
+                hours: schedule.hours,
+                when: schedule.when.map(|w| w.as_str().into()),
+                on: schedule.on.clone(),
+            }),
+            enabled: None,
+            plugins: None,
+            sites: None,
+            model: None,
+            browser: None,
+            send_result: None,
+            chosen_here: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -786,6 +955,48 @@ pub struct ValidatedRoutine {
     pub schedule: RoutineSchedule,
     pub enabled: bool,
     pub plugins: Vec<String>,
+    pub sites: Vec<String>,
+    /// `None` keeps the model of a saved routine.
+    pub model: Option<String>,
+    pub browser: Browser,
+    /// `None` keeps the choice of a saved routine.
+    pub send_result: Option<bool>,
+}
+
+/// Most sites one routine may read.
+pub const MAX_SITES: usize = 8;
+
+/// Reduce an address to the public host a routine may read, or `None`.
+///
+/// Computer names, IP addresses and home network names stay out, so a scheduled run cannot be
+/// pointed at a router or a private service.
+pub fn site_host(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    let url = if text.contains("://") {
+        url::Url::parse(text).ok()?
+    } else {
+        url::Url::parse(&format!("https://{text}")).ok()?
+    };
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    let Some(url::Host::Domain(name)) = url.host() else {
+        return None;
+    };
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    let last = name.rsplit('.').next()?;
+    let private = ["local", "localhost", "internal", "lan", "home", "arpa", "test", "invalid"];
+    (name.contains('.') && name.len() <= 253 && !private.contains(&last)).then_some(name)
+}
+
+/// Whether a page belongs to one of the allowed hosts. `www` counts as the same site.
+pub fn site_allowed(sites: &[String], address: &str) -> bool {
+    let bare = |s: &str| s.strip_prefix("www.").unwrap_or(s).to_string();
+    site_host(address).is_some_and(|host| sites.iter().any(|s| bare(s) == bare(&host)))
 }
 
 /// Parse `"HH:MM"` into `(hour, minute)` and normalized `"HH:MM"`.
@@ -847,10 +1058,83 @@ pub fn validate_input(
     let Some(raw_sched) = input.schedule.as_ref() else {
         return Err(ValidationError::new("schedule", "Choose a schedule."));
     };
+    let schedule = validate_schedule(db, raw_sched)?;
+
+    let mut plugins = Vec::new();
+    if let Some(raw_plugins) = input.plugins.as_ref() {
+        for raw in raw_plugins {
+            let id = raw.trim();
+            if id.is_empty() {
+                return Err(ValidationError::new(
+                    "plugins",
+                    "Plugin account IDs cannot be blank.",
+                ));
+            }
+            let exists = plugin_loader
+                .map(|loader| loader.account_exists(id))
+                .unwrap_or(false);
+            if !exists {
+                return Err(ValidationError::new(
+                    "plugins",
+                    format!("No plugin account named '{id}' exists."),
+                ));
+            }
+            let account = crate::config::PluginSelection::CatalogOnly(vec![id.to_string()]);
+            if plugin_loader.is_some_and(|l| l.list_candidates(&account).iter().any(|c| c.my_chrome)) {
+                return Err(ValidationError::new("plugins", eva_plugins::my_chrome::NOT_AN_ACCOUNT));
+            }
+            if !plugins.iter().any(|p| p == id) {
+                plugins.push(id.to_string());
+            }
+        }
+    }
+
+    let prefs = crate::agent_spaces::routine_profile(db,&agent,&plugins)
+        .map_err(|e| ValidationError::new("plugins",e))?;
+    let mut sites = Vec::new();
+    for raw in input.sites.iter().flatten().filter(|s| !s.trim().is_empty()) {
+        let Some(host) = site_host(raw) else {
+            return Err(ValidationError::new(
+                "sites",
+                "Use public site names such as news.example.com.",
+            ));
+        };
+        if !sites.contains(&host) {
+            sites.push(host);
+        }
+    }
+    if sites.len() > MAX_SITES {
+        return Err(ValidationError::new("sites", format!("Choose up to {MAX_SITES} sites.")));
+    }
+    let browser = browser::check(input, &sites)?;
+    if browser == Browser::Own
+        && !sites.is_empty()
+        && !prefs.is_some_and(|p| p.options.screen != crate::agent_spaces::Screen::Off)
+    {
+        return Err(ValidationError::new(
+            "sites",
+            "This agent has no browser yet. Turn on its screen in Agents, then add sites.",
+        ));
+    }
+    Ok(ValidatedRoutine {
+        name,
+        prompt,
+        agent,
+        schedule,
+        enabled: input.enabled.unwrap_or(true),
+        plugins,
+        sites,
+        model: input.model.as_deref().map(|m| m.trim().to_owned()),
+        browser,
+        send_result: input.send_result,
+    })
+}
+
+fn validate_schedule(db: &EvaDb, raw_sched: &RawScheduleInput) -> Result<RoutineSchedule, ValidationError> {
     let Some(kind) = ScheduleKind::parse(&raw_sched.kind) else {
         return Err(ValidationError::new(
             "schedule",
-            "Schedule kind must be manual, daily, weekdays, every_hours, or after_run.",
+            "Schedule kind must be manual, daily, weekdays, weekly, monthly, once, every_hours, after_run, after_routine, page_changes, or new_files.",
         ));
     };
 
@@ -859,7 +1143,29 @@ pub fn validate_input(
         .as_deref()
         .is_some_and(|w| !w.trim().is_empty());
 
-    let schedule = match kind {
+    let on = raw_sched.on.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let on = match kind {
+        ScheduleKind::Weekly => Some(on.and_then(days::weekly).ok_or_else(|| {
+            ValidationError::new("schedule", "Choose at least one day, such as mon or mon,thu. For every second week write mon every 2 weeks.")
+        })?),
+        ScheduleKind::Monthly => Some(on.and_then(days::monthly).ok_or_else(|| {
+            ValidationError::new("schedule", "Choose days of the month, such as 1,15 or first mon or last day.")
+        })?),
+        ScheduleKind::Once => Some(on.and_then(days::date).map(|d| d.to_string()).ok_or_else(
+            || ValidationError::new("schedule", "Choose a date such as 2026-12-24."),
+        )?),
+        ScheduleKind::AfterRoutine | ScheduleKind::PageChanges | ScheduleKind::NewFiles => {
+            Some(watched(db, kind, on.unwrap_or(""))?)
+        }
+        _ if on.is_some() => {
+            return Err(ValidationError::new(
+                "schedule",
+                "Only weekly, monthly and one-time schedules can set days or a date.",
+            ))
+        }
+        _ => None,
+    };
+    Ok(match kind {
         ScheduleKind::Manual => {
             if has_when {
                 return Err(ValidationError::new(
@@ -880,9 +1186,10 @@ pub fn validate_input(
                 time: None,
                 hours: None,
                 when: None,
+                on: None,
             }
         }
-        ScheduleKind::Daily | ScheduleKind::Weekdays => {
+        ScheduleKind::Daily | ScheduleKind::Weekdays | ScheduleKind::Weekly | ScheduleKind::Monthly | ScheduleKind::Once => {
             if has_when {
                 return Err(ValidationError::new(
                     "schedule.when",
@@ -892,26 +1199,30 @@ pub fn validate_input(
             if raw_sched.hours.is_some() {
                 return Err(ValidationError::new(
                     "schedule",
-                    "Daily and weekday schedules use a time, not hours.",
+                    "This schedule uses a time, not hours.",
                 ));
             }
             let Some(raw_time) = raw_sched.time.as_deref() else {
                 return Err(ValidationError::new(
                     "schedule",
-                    "Daily and weekday schedules need a time such as 08:00.",
+                    "This schedule needs a time such as 08:00.",
                 ));
             };
-            let Some((_, _, norm_time)) = parse_hhmm(raw_time) else {
+            let Some(times) = days::times(raw_time) else {
                 return Err(ValidationError::new(
                     "schedule",
-                    "Time must be in 24-hour HH:MM form, from 00:00 to 23:59.",
+                    "Time must be in 24-hour HH:MM form, from 00:00 to 23:59. Put a comma between several times.",
                 ));
             };
+            if times.split(',').count() > 24 {
+                return Err(ValidationError::new("schedule", "Choose up to 24 times a day."));
+            }
             RoutineSchedule {
                 kind,
-                time: Some(norm_time),
+                time: Some(times),
                 hours: None,
                 when: None,
+                on,
             }
         }
         ScheduleKind::EveryHours => {
@@ -944,6 +1255,7 @@ pub fn validate_input(
                 time: None,
                 hours: Some(hours),
                 when: None,
+                on: None,
             }
         }
         ScheduleKind::AfterRun => {
@@ -977,45 +1289,74 @@ pub fn validate_input(
                 time: None,
                 hours: None,
                 when: Some(when),
+                on: None,
             }
         }
-    };
-
-    let mut plugins = Vec::new();
-    if let Some(raw_plugins) = input.plugins.as_ref() {
-        for raw in raw_plugins {
-            let id = raw.trim();
-            if id.is_empty() {
+        ScheduleKind::AfterRoutine | ScheduleKind::PageChanges | ScheduleKind::NewFiles => {
+            if has_when {
+                return Err(ValidationError::new("schedule.when", "Only an after-run schedule can set when."));
+            }
+            let timed = raw_sched.time.as_deref().is_some_and(|t| !t.trim().is_empty());
+            let looks = kind == ScheduleKind::PageChanges;
+            if timed || !looks && raw_sched.hours.is_some() {
+                return Err(ValidationError::new("schedule", "This schedule cannot also set a time or hours."));
+            }
+            let hours = looks.then(|| raw_sched.hours.unwrap_or(watch::PAGE_HOURS));
+            if hours.is_some_and(|h| h == 0 || h > MAX_EVERY_HOURS) {
                 return Err(ValidationError::new(
-                    "plugins",
-                    "Plugin account IDs cannot be blank.",
+                    "schedule",
+                    format!("Eva can look at a page every 1 to {MAX_EVERY_HOURS} hours."),
                 ));
             }
-            let exists = plugin_loader
-                .map(|loader| loader.account_exists(id))
-                .unwrap_or(false);
-            if !exists {
-                return Err(ValidationError::new(
-                    "plugins",
-                    format!("No plugin account named '{id}' exists."),
-                ));
-            }
-            if !plugins.iter().any(|p| p == id) {
-                plugins.push(id.to_string());
-            }
+            RoutineSchedule { kind, time: None, hours, when: None, on }
         }
-    }
-
-    crate::agent_spaces::routine_profile(db,&agent,&plugins)
-        .map_err(|e| ValidationError::new("plugins",e))?;
-    Ok(ValidatedRoutine {
-        name,
-        prompt,
-        agent,
-        schedule,
-        enabled: input.enabled.unwrap_or(true),
-        plugins,
     })
+}
+
+/// What a routine watches, in the form that is saved. Whether it is there now is checked by
+/// [`can_start`] when the choice is new, so that a routine can still be paused afterwards.
+fn watched(db: &EvaDb, kind: ScheduleKind, on: &str) -> Result<String, ValidationError> {
+    let bad = |text: &str| Err(ValidationError::new("schedule", text));
+    match kind {
+        ScheduleKind::PageChanges => watch::address(db, on).map_err(|e| ValidationError::new("schedule", e)),
+        ScheduleKind::AfterRoutine if on.is_empty() || on.len() > 64 => bad("Choose the routine that comes before this one."),
+        ScheduleKind::NewFiles if on.is_empty() || on.len() > 1_000 => bad("Choose the project folder to watch."),
+        _ => Ok(on.to_owned()),
+    }
+}
+
+/// Check a schedule that was just chosen: a date still ahead, a routine without a circle, or a
+/// folder that Eva may look into. The folder gets its real path, and a schedule of every few weeks
+/// the day it counts from.
+pub(crate) fn can_start(
+    db: &EvaDb,
+    own: Option<&str>,
+    schedule: &mut RoutineSchedule,
+    clock: &dyn RoutineClock,
+) -> Result<(), String> {
+    let before = own.and_then(|id| get_record(db, id).ok().flatten()).map(|saved| saved.schedule);
+    days::settle(schedule, before.as_ref(), clock);
+    days::still_ahead(schedule, clock)?;
+    let on = schedule.on.clone().unwrap_or_default();
+    match schedule.kind {
+        ScheduleKind::AfterRoutine => chain::check(db, own, &on)?,
+        ScheduleKind::NewFiles => schedule.on = Some(watch::folder(db, &on)?.to_string_lossy().into_owned()),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Chats of routines of `agent` in which nothing was written yet.
+pub(crate) fn unused_chats(db: &EvaDb, agent: &str) -> HashSet<String> {
+    let read = || -> rusqlite::Result<HashSet<String>> {
+        let conn = db.open_conn().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut all = conn.prepare(
+            "SELECT thread_id FROM custom_routines WHERE agent = ?1 AND thread_id NOT IN (SELECT thread_id FROM messages WHERE dot_id = ?1)",
+        )?;
+        let chats = all.query_map([agent], |row| row.get(0))?.collect();
+        chats
+    };
+    read().unwrap_or_default()
 }
 
 pub fn create_routine(
@@ -1034,15 +1375,20 @@ pub fn create_routine(
         schedule: v.schedule,
         enabled: v.enabled,
         plugins: v.plugins,
+        sites: v.sites,
+        model: v.model.unwrap_or_default(),
+        browser: v.browser,
+        send_result: v.send_result.unwrap_or_default(),
         thread_id: thread.id,
         created_at: now.clone(),
         updated_at: now,
     };
     let plugins_json = serde_json::to_string(&rec.plugins).unwrap_or_else(|_| "[]".into());
+    let sites_json = serde_json::to_string(&rec.sites).unwrap_or_else(|_| "[]".into());
     let conn = db.open_conn()?;
     conn.execute(
-        "INSERT INTO custom_routines (id, name, prompt, agent, schedule_kind, schedule_time, schedule_hours, schedule_when, enabled, plugins_json, thread_id, created_at, updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        "INSERT INTO custom_routines (id, name, prompt, agent, schedule_kind, schedule_time, schedule_hours, schedule_when, enabled, plugins_json, thread_id, created_at, updated_at, sites_json, schedule_on, model, browser, send_result)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
         params![
             rec.id,
             rec.name,
@@ -1057,9 +1403,15 @@ pub fn create_routine(
             rec.thread_id,
             rec.created_at,
             rec.updated_at,
+            sites_json,
+            rec.schedule.on,
+            rec.model,
+            rec.browser.as_str(),
+            rec.send_result,
         ],
     )
     .map_err(|e| e.to_string())?;
+    steps::browser_chosen(db, &rec)?;
     Ok(build_view(db, &rec, clock))
 }
 
@@ -1088,14 +1440,19 @@ pub fn update_routine(
         schedule: v.schedule,
         enabled: v.enabled,
         plugins: v.plugins,
+        sites: v.sites,
+        model: v.model.unwrap_or_else(|| existing.model.clone()),
+        browser: v.browser,
+        send_result: v.send_result.unwrap_or(existing.send_result),
         thread_id,
         created_at: existing.created_at.clone(),
         updated_at,
     };
     let plugins_json = serde_json::to_string(&rec.plugins).unwrap_or_else(|_| "[]".into());
+    let sites_json = serde_json::to_string(&rec.sites).unwrap_or_else(|_| "[]".into());
     let conn = db.open_conn()?;
     conn.execute(
-        "UPDATE custom_routines SET name=?2, prompt=?3, agent=?4, schedule_kind=?5, schedule_time=?6, schedule_hours=?7, schedule_when=?8, enabled=?9, plugins_json=?10, thread_id=?11, updated_at=?12 WHERE id=?1",
+        "UPDATE custom_routines SET name=?2, prompt=?3, agent=?4, schedule_kind=?5, schedule_time=?6, schedule_hours=?7, schedule_when=?8, enabled=?9, plugins_json=?10, thread_id=?11, updated_at=?12, sites_json=?13, schedule_on=?14, model=?15, browser=?16, send_result=?17 WHERE id=?1",
         params![
             rec.id,
             rec.name,
@@ -1109,14 +1466,59 @@ pub fn update_routine(
             plugins_json,
             rec.thread_id,
             rec.updated_at,
+            sites_json,
+            rec.schedule.on,
+            rec.model,
+            rec.browser.as_str(),
+            rec.send_result,
         ],
     )
     .map_err(|e| e.to_string())?;
+    if rec.enabled && !existing.enabled {
+        // What changed while it was off was never meant to start it.
+        watch::forget(&conn, &rec.id);
+    }
+    steps::browser_chosen(db, &rec)?;
+    if existing.agent != rec.agent || existing.sites != rec.sites || existing.browser != rec.browser {
+        steps::release(db, &existing.agent, &existing.sites);
+    }
     Ok(build_view(db, &rec, clock))
+}
+
+/// Let a routine read an account that was connected after it was made. It keeps its place in the
+/// schedule.
+pub(crate) fn add_account(db: &EvaDb, rec: &CustomRoutineRecord, id: &str, loader: &dyn PluginLoader) -> Result<(), String> {
+    let mut plugins = rec.plugins.clone();
+    if !plugins.iter().any(|p| p == id) {
+        plugins.push(id.to_owned());
+    }
+    let mut input = RoutineInput::of(&rec.name, &rec.prompt, &rec.agent, &rec.schedule);
+    input.plugins = Some(plugins);
+    let checked = validate_input(db, &input, Some(loader)).map_err(|e| e.message)?;
+    set_list(db, "plugins_json", &rec.id, &checked.plugins)
+}
+
+pub(crate) fn set_sites(db: &EvaDb, id: &str, sites: &[String]) -> Result<(), String> {
+    set_list(db, "sites_json", id, sites)
+}
+
+/// End reading in the person's Chrome for one routine. It waits until they choose again.
+pub(crate) fn end_chrome(db: &EvaDb, id: &str) -> Result<(), String> {
+    let sql = "UPDATE custom_routines SET browser=?2 WHERE id=?1 AND browser='my_chrome'";
+    db.open_conn()?.execute(sql, params![id, Browser::Ended.as_str()]).map_err(|e| e.to_string())?;
+    let rec = get_record(db, id)?.ok_or("This routine was deleted.")?;
+    steps::browser_chosen(db, &rec)
+}
+
+fn set_list(db: &EvaDb, column: &'static str, id: &str, list: &[String]) -> Result<(), String> {
+    let sql = format!("UPDATE custom_routines SET {column}=?2 WHERE id=?1");
+    let list = serde_json::to_string(list).map_err(|e| e.to_string())?;
+    db.open_conn()?.execute(&sql, params![id, list]).map(|_| ()).map_err(|e| e.to_string())
 }
 
 pub fn delete_routine(db: &EvaDb, id: &str) -> Result<bool, String> {
     let _ = stop_custom(id);
+    let known = get_record(db, id)?;
     let conn = db.open_conn()?;
     let affected = conn
         .execute("DELETE FROM custom_routines WHERE id = ?1", params![id])
@@ -1126,6 +1528,12 @@ pub fn delete_routine(db: &EvaDb, id: &str) -> Result<bool, String> {
             "DELETE FROM routine_state WHERE routine = ?1",
             params![routine_state_key(id)],
         );
+        chain::forget(&conn, id);
+        watch::forget(&conn, id);
+        steps::forget_routine(db, id);
+        if let Some(rec) = known {
+            steps::release(db, &rec.agent, &rec.sites);
+        }
     }
     Ok(affected > 0)
 }
@@ -1146,78 +1554,40 @@ fn format_local_rfc3339(dt: DateTime<FixedOffset>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Secs, false)
 }
 
-/// Latest scheduled local slot at or before `now` for a `daily` or `weekdays` routine.
-/// Returns `(resolved_local_dt, slot_key)`.
-pub fn latest_local_slot(
-    clock: &dyn RoutineClock,
-    kind: ScheduleKind,
-    hour: u32,
-    minute: u32,
-) -> Option<(DateTime<FixedOffset>, String)> {
-    let now_utc = clock.now_utc();
-    let today = clock.now_local().date_naive();
-    for back in 0..=7i64 {
-        let day = today - ChronoDuration::days(back);
-        if kind == ScheduleKind::Weekdays && !is_weekday(day) {
-            continue;
-        }
-        let resolved = clock.resolve_local(day, hour, minute);
-        if resolved.with_timezone(&Utc) <= now_utc {
-            return Some((resolved, make_slot_key(day, hour, minute)));
-        }
+/// What the schedule of this routine waits for, in words. Empty when it runs.
+fn waits_for(db: &EvaDb, rec: &CustomRoutineRecord) -> String {
+    if !rec.enabled || rec.schedule.kind == ScheduleKind::Manual {
+        return String::new();
     }
-    None
+    steps::waits(&steps::of_routine(db, rec))
 }
 
-/// Next scheduled run time (with local offset) for a routine, or `None` for manual/disabled.
+/// Next scheduled run time (with local offset) for a routine, or `None` for one that is manual,
+/// switched off or waiting for the person.
 pub fn compute_next_run_at(
     db: &EvaDb,
     rec: &CustomRoutineRecord,
     clock: &dyn RoutineClock,
 ) -> Option<String> {
-    if !rec.enabled {
+    if !rec.enabled || !waits_for(db, rec).is_empty() {
         return None;
     }
-    let now_utc = clock.now_utc();
-    match rec.schedule.kind {
-        ScheduleKind::Manual | ScheduleKind::AfterRun => None,
-        ScheduleKind::Daily | ScheduleKind::Weekdays => {
-            let (hour, minute, _) = parse_hhmm(rec.schedule.time.as_deref()?)?;
-            let today = clock.now_local().date_naive();
-            for ahead in 0..=8i64 {
-                let day = today + ChronoDuration::days(ahead);
-                if rec.schedule.kind == ScheduleKind::Weekdays && !is_weekday(day) {
-                    continue;
-                }
-                let resolved = clock.resolve_local(day, hour, minute);
-                let key = make_slot_key(day, hour, minute);
-                if resolved.with_timezone(&Utc) > now_utc && !slot_has_run(db, &rec.id, &key) {
-                    return Some(format_local_rfc3339(resolved));
-                }
-            }
-            None
-        }
-        ScheduleKind::EveryHours => {
-            let hours = rec.schedule.hours?;
-            let base = last_run(db, &rec.id, true)
-                .and_then(|r| DateTime::parse_from_rfc3339(&r.started_at).ok())
-                .map(|d| d.with_timezone(&Utc))
-                .or_else(|| {
-                    DateTime::parse_from_rfc3339(&rec.created_at)
-                        .ok()
-                        .map(|d| d.with_timezone(&Utc))
-                })
-                .unwrap_or(now_utc);
-            let next_utc = base + ChronoDuration::hours(i64::from(hours));
-            let target = if next_utc > now_utc {
-                next_utc
-            } else {
-                now_utc
-            };
-            let local = target.with_timezone(clock.now_local().offset());
-            Some(format_local_rfc3339(local))
-        }
+    if rec.schedule.kind == ScheduleKind::EveryHours {
+        return Some(format_local_rfc3339(clock.local(hours_due(db, rec)?.max(clock.now_utc()))));
     }
+    let slots = days::next(clock, &rec.schedule, 2).into_iter();
+    slots.filter(|(_, key)| !slot_has_run(db, &rec.id, key)).map(|(at, _)| format_local_rfc3339(at)).next()
+}
+
+/// When a routine that runs every few hours started last. A new one counts from when it was made.
+pub(crate) fn last_start(db: &EvaDb, rec: &CustomRoutineRecord) -> Option<DateTime<Utc>> {
+    let read = |raw: &str| DateTime::parse_from_rfc3339(raw).ok().map(|at| at.with_timezone(&Utc));
+    last_run(db, &rec.id, true).and_then(|run| read(&run.started_at)).or_else(|| read(&rec.created_at))
+}
+
+fn hours_due(db: &EvaDb, rec: &CustomRoutineRecord) -> Option<DateTime<Utc>> {
+    let hours = ChronoDuration::hours(i64::from(rec.schedule.hours?));
+    Some(last_start(db, rec)? + hours)
 }
 
 pub fn build_view(
@@ -1233,10 +1603,20 @@ pub fn build_view(
         schedule: rec.schedule.clone(),
         enabled: rec.enabled,
         plugins: rec.plugins.clone(),
+        sites: rec.sites.clone(),
+        model: rec.model.clone(),
+        browser: rec.browser,
+        send_result: rec.send_result,
         created_at: rec.created_at.clone(),
         updated_at: rec.updated_at.clone(),
+        waits: waits_for(db, rec),
+        words: days::words(&rec.schedule),
         next_run_at: compute_next_run_at(db, rec, clock),
         last_run: last_run(db, &rec.id, false),
+        after: chain::after(db, rec),
+        handed: chain::last(db, rec),
+        seen: watch::seen(db, rec),
+        capabilities: None,
     }
 }
 
@@ -1248,15 +1628,46 @@ pub fn build_view(
 ///
 /// Supported schedule phrases (English only for now):
 /// - After a Workbench run: `"after every run"`, `"after each run"`, `"when a run fails"`, `"whenever a run succeeds"`
-/// - Daily times: `"every day at 8"`, `"daily at 6:15 pm"`, `"every day at 12am"`, `"at 08:30 every day"`
+/// - Daily times: `"every day at 8"`, `"daily at 6:15 pm"`, `"every day at 12am"`, `"at 08:30 every day"`, `"every day at 9 and 17"`
 /// - Weekday times: `"each weekday at 7:30"`, `"every weekday at 7:30"`, `"at 18:00 on weekdays"`, `"weekdays at 9am"`
 /// - Hourly intervals: `"every 6 hours"`, `"every six hours"`, `"every hour"`, `"twice a day"` (every 12 hours)
-/// - Anything else defaults to `"manual"` with `unsure: true`.
-pub fn parse_draft(raw_text: &str) -> DraftResponse {
-    let prompt = raw_text.trim().to_string();
-    let lower = prompt.to_ascii_lowercase();
+/// - Hours of the day: `"every three hours between 9 and 18"`, also on chosen days
+/// - Chosen days: `"every Monday at 9"`, `"on Mondays and Thursdays at 17:00"`, `"weekly"` (Monday)
+/// - Every few weeks: `"every second week on Friday"`, `"every other Monday"`
+/// - Days of a month: `"the first Monday of each month"`, `"on the 1st and the 15th"`, `"at the end of each month"`
+/// - One date: `"tomorrow at 3 pm"`, `"on Friday at 15:00"`, `"on 2026-12-24 at 9:00"`
+/// - No time: mornings and days start at 08:00, evenings at 18:00 and nights at 21:00
+/// - Anything else defaults to `"manual"` with `unsure: true`. A rule that no schedule can keep,
+///   such as `"every 90 minutes"`, is named in `cannot`.
+pub fn parse_draft(raw_text: &str, clock: &dyn RoutineClock) -> DraftResponse {
+    let mut draft = parse_draft_on(raw_text, clock.now_local().date_naive());
+    days::settle(&mut draft.routine.schedule, None, clock);
+    draft.next = days::upcoming(&draft.routine.schedule, None, clock);
+    draft
+}
 
-    let (schedule, understood, unsure, stripped_for_name) = parse_schedule_from_text(&prompt, &lower);
+fn parse_draft_on(raw_text: &str, today: NaiveDate) -> DraftResponse {
+    let prompt = raw_text.trim().to_string();
+
+    let (found, cannot) = match spoken::read(&prompt, today) {
+        spoken::When::Known(schedule, used) => (Some((schedule, used)), None),
+        spoken::When::Cannot(rule) => (None, Some(rule)),
+        spoken::When::Unsaid => (None, None),
+    };
+    let unsure = found.is_none();
+    let (schedule, understood, stripped_for_name) = match found {
+        Some((schedule, used)) => {
+            let tokens = tokenize_spans(&prompt);
+            let remove: Vec<bool> = (0..tokens.len()).map(|at| used.contains(&at)).collect();
+            let words = days::words(&schedule).or_else(|| schedule.when.map(|when| when.understood_label().to_owned()));
+            (schedule, words.unwrap_or_default(), remove_token_indices(&prompt, &tokens, &remove))
+        }
+        None => (
+            RoutineSchedule { kind: ScheduleKind::Manual, time: None, hours: None, when: None, on: None },
+            "Run only when you start it".to_string(),
+            prompt.clone(),
+        ),
+    };
     let name = extract_routine_name(&stripped_for_name, &prompt);
     let draft_prompt = if unsure {
         prompt.clone()
@@ -1275,6 +1686,9 @@ pub fn parse_draft(raw_text: &str) -> DraftResponse {
         },
         understood,
         unsure,
+        cannot,
+        next: Vec::new(),
+        capabilities: None,
     }
 }
 
@@ -1543,323 +1957,6 @@ fn parse_after_run_from_tokens(tokens: &[SpanToken]) -> Option<(AfterRunWhen, Ve
         }
     }
     None
-}
-
-fn parse_schedule_from_text(
-    original: &str,
-    _lower: &str,
-) -> (RoutineSchedule, String, bool, String) {
-    let tokens = tokenize_spans(original);
-    let mut remove = vec![false; tokens.len()];
-
-    // 0. After a Workbench run ("when a run fails", "after every run", "whenever a run succeeds", ...)
-    if let Some((when, idxs)) = parse_after_run_from_tokens(&tokens) {
-        for idx in idxs {
-            remove[idx] = true;
-        }
-        let stripped = remove_token_indices(original, &tokens, &remove);
-        return (
-            RoutineSchedule {
-                kind: ScheduleKind::AfterRun,
-                time: None,
-                hours: None,
-                when: Some(when),
-            },
-            when.understood_label().to_string(),
-            false,
-            stripped,
-        );
-    }
-
-    // 1. "twice a day" / "twice daily"
-    for i in 0..tokens.len() {
-        if tokens[i].clean == "twice" {
-            if i + 2 < tokens.len()
-                && tokens[i + 1].clean == "a"
-                && tokens[i + 2].clean == "day"
-            {
-                remove[i] = true;
-                remove[i + 1] = true;
-                remove[i + 2] = true;
-                let stripped = remove_token_indices(original, &tokens, &remove);
-                return (
-                    RoutineSchedule {
-                        kind: ScheduleKind::EveryHours,
-                        time: None,
-                        hours: Some(12),
-                        when: None,
-                    },
-                    "Every 12 hours".to_string(),
-                    false,
-                    stripped,
-                );
-            }
-            if i + 1 < tokens.len() && tokens[i + 1].clean == "daily" {
-                remove[i] = true;
-                remove[i + 1] = true;
-                let stripped = remove_token_indices(original, &tokens, &remove);
-                return (
-                    RoutineSchedule {
-                        kind: ScheduleKind::EveryHours,
-                        time: None,
-                        hours: Some(12),
-                        when: None,
-                    },
-                    "Every 12 hours".to_string(),
-                    false,
-                    stripped,
-                );
-            }
-        }
-    }
-
-    // 2. "every hour" / "each hour" / "hourly" / "once an hour" / "every N hours"
-    for i in 0..tokens.len() {
-        let w = tokens[i].clean.as_str();
-        if w == "hourly" {
-            remove[i] = true;
-            let stripped = remove_token_indices(original, &tokens, &remove);
-            return (
-                RoutineSchedule {
-                    kind: ScheduleKind::EveryHours,
-                    time: None,
-                    hours: Some(1),
-                    when: None,
-                },
-                "Every hour".to_string(),
-                false,
-                stripped,
-            );
-        }
-        if (w == "every" || w == "each") && i + 1 < tokens.len() {
-            let w1 = tokens[i + 1].clean.as_str();
-            if matches!(w1, "hour" | "hr") {
-                remove[i] = true;
-                remove[i + 1] = true;
-                let stripped = remove_token_indices(original, &tokens, &remove);
-                return (
-                    RoutineSchedule {
-                        kind: ScheduleKind::EveryHours,
-                        time: None,
-                        hours: Some(1),
-                        when: None,
-                    },
-                    "Every hour".to_string(),
-                    false,
-                    stripped,
-                );
-            }
-            if let Some(n) = parse_word_number(w1) {
-                if n >= 1 && n <= MAX_EVERY_HOURS && i + 2 < tokens.len() {
-                    let w2 = tokens[i + 2].clean.as_str();
-                    if matches!(w2, "hours" | "hour" | "hrs" | "hr") {
-                        remove[i] = true;
-                        remove[i + 1] = true;
-                        remove[i + 2] = true;
-                        let stripped = remove_token_indices(original, &tokens, &remove);
-                        let understood = if n == 1 {
-                            "Every hour".to_string()
-                        } else {
-                            format!("Every {n} hours")
-                        };
-                        return (
-                            RoutineSchedule {
-                                kind: ScheduleKind::EveryHours,
-                                time: None,
-                                hours: Some(n),
-                                when: None,
-                            },
-                            understood,
-                            false,
-                            stripped,
-                        );
-                    }
-                }
-            }
-            // "every twenty four hours" (two-word number)
-            if w1 == "twenty" && i + 3 < tokens.len() {
-                if let Some(ones) = parse_word_number(&tokens[i + 2].clean) {
-                    if (1..=9).contains(&ones)
-                        && matches!(tokens[i + 3].clean.as_str(), "hours" | "hour" | "hrs" | "hr")
-                    {
-                        let n = 20 + ones;
-                        remove[i] = true;
-                        remove[i + 1] = true;
-                        remove[i + 2] = true;
-                        remove[i + 3] = true;
-                        let stripped = remove_token_indices(original, &tokens, &remove);
-                        return (
-                            RoutineSchedule {
-                                kind: ScheduleKind::EveryHours,
-                                time: None,
-                                hours: Some(n),
-                                when: None,
-                            },
-                            format!("Every {n} hours"),
-                            false,
-                            stripped,
-                        );
-                    }
-                }
-            }
-        }
-        if w == "once"
-            && i + 2 < tokens.len()
-            && tokens[i + 1].clean == "an"
-            && matches!(tokens[i + 2].clean.as_str(), "hour" | "hr")
-        {
-            remove[i] = true;
-            remove[i + 1] = true;
-            remove[i + 2] = true;
-            let stripped = remove_token_indices(original, &tokens, &remove);
-            return (
-                RoutineSchedule {
-                    kind: ScheduleKind::EveryHours,
-                    time: None,
-                    hours: Some(1),
-                    when: None,
-                },
-                "Every hour".to_string(),
-                false,
-                stripped,
-            );
-        }
-    }
-
-    // 3. Detect daily / weekday cadence keywords and a time of day.
-    let mut cadence: Option<(ScheduleKind, Vec<usize>)> = None;
-    for i in 0..tokens.len() {
-        let w = tokens[i].clean.as_str();
-        // Weekday phrases
-        if matches!(w, "every" | "each" | "on")
-            && i + 1 < tokens.len()
-            && matches!(tokens[i + 1].clean.as_str(), "weekday" | "weekdays")
-        {
-            cadence = Some((ScheduleKind::Weekdays, vec![i, i + 1]));
-            break;
-        }
-        if matches!(w, "weekday" | "weekdays") {
-            cadence = Some((ScheduleKind::Weekdays, vec![i]));
-            break;
-        }
-        if w == "mon-fri" {
-            cadence = Some((ScheduleKind::Weekdays, vec![i]));
-            break;
-        }
-        if matches!(w, "monday" | "mon")
-            && i + 2 < tokens.len()
-            && matches!(tokens[i + 1].clean.as_str(), "to" | "through" | "-")
-            && matches!(tokens[i + 2].clean.as_str(), "friday" | "fri")
-        {
-            cadence = Some((ScheduleKind::Weekdays, vec![i, i + 1, i + 2]));
-            break;
-        }
-    }
-
-    if cadence.is_none() {
-        for i in 0..tokens.len() {
-            let w = tokens[i].clean.as_str();
-            if matches!(w, "every" | "each")
-                && i + 1 < tokens.len()
-                && matches!(
-                    tokens[i + 1].clean.as_str(),
-                    "day" | "morning" | "evening" | "night"
-                )
-            {
-                cadence = Some((ScheduleKind::Daily, vec![i, i + 1]));
-                break;
-            }
-            if matches!(w, "daily" | "everyday") {
-                cadence = Some((ScheduleKind::Daily, vec![i]));
-                break;
-            }
-            if w == "once"
-                && i + 2 < tokens.len()
-                && tokens[i + 1].clean == "a"
-                && tokens[i + 2].clean == "day"
-            {
-                cadence = Some((ScheduleKind::Daily, vec![i, i + 1, i + 2]));
-                break;
-            }
-        }
-    }
-
-    // Look for a time of day ("at 7:30", "at 8", "at 6:15 pm", "18:00", "9am").
-    let mut parsed_time: Option<(u32, u32, Vec<usize>)> = None;
-    for i in 0..tokens.len() {
-        if tokens[i].clean == "at" && i + 1 < tokens.len() {
-            if let Some((h, m, consumed)) = parse_time_at(&tokens, i + 1, true) {
-                let mut idxs = vec![i];
-                for k in 0..consumed {
-                    idxs.push(i + 1 + k);
-                }
-                parsed_time = Some((h, m, idxs));
-                break;
-            }
-        }
-    }
-    if parsed_time.is_none() {
-        for i in 0..tokens.len() {
-            if let Some((h, m, consumed)) = parse_time_at(&tokens, i, false) {
-                let mut idxs = Vec::new();
-                for k in 0..consumed {
-                    idxs.push(i + k);
-                }
-                parsed_time = Some((h, m, idxs));
-                break;
-            }
-        }
-    }
-
-    if let (Some((kind, cadence_idxs)), Some((mut hour, minute, time_idxs))) = (cadence, parsed_time)
-    {
-        // Adjust bare evening/night hour (e.g., "every evening at 7" -> 19:00) if no am/pm was used.
-        let is_evening = cadence_idxs
-            .iter()
-            .any(|&idx| matches!(tokens[idx].clean.as_str(), "evening" | "night"));
-        let has_ampm = time_idxs.iter().any(|&idx| {
-            let c = tokens[idx].clean.as_str();
-            c.ends_with("am") || c.ends_with("pm") || c.ends_with("a.m.") || c.ends_with("p.m.")
-        });
-        if is_evening && !has_ampm && (1..=11).contains(&hour) {
-            hour += 12;
-        }
-
-        for idx in cadence_idxs.into_iter().chain(time_idxs.into_iter()) {
-            remove[idx] = true;
-        }
-        let stripped = remove_token_indices(original, &tokens, &remove);
-        let time_str = format!("{hour:02}:{minute:02}");
-        let understood = match kind {
-            ScheduleKind::Daily => format!("Every day at {time_str}"),
-            ScheduleKind::Weekdays => format!("Every weekday at {time_str}"),
-            _ => format!("At {time_str}"),
-        };
-        return (
-            RoutineSchedule {
-                kind,
-                time: Some(time_str),
-                hours: None,
-                when: None,
-            },
-            understood,
-            false,
-            stripped,
-        );
-    }
-
-    // Fallback: manual with unsure = true
-    (
-        RoutineSchedule {
-            kind: ScheduleKind::Manual,
-            time: None,
-            hours: None,
-            when: None,
-        },
-        "Run only when you start it".to_string(),
-        true,
-        original.to_string(),
-    )
 }
 
 fn capitalize_first(text: &str) -> String {
@@ -2478,8 +2575,15 @@ fn summarize_answer(text: &str) -> String {
     format!("{}…", window.trim_end())
 }
 
+/// How a refusal starts when a listed website gave no page. It says what the owner can do.
+pub(crate) const UNREAD_SITE: &str = "Could not read ";
+
 fn unattended_refusal_prefix(refused_entry: &str) -> String {
     let s = refused_entry.trim();
+    // Only a refused step waits for an approval. Every other sentence already gives its reason.
+    if !s.starts_with("Refused") && !s.is_empty() {
+        return s.to_string();
+    }
     if let Some(rest) = s.strip_prefix("Refused to run command `") {
         if let Some((cmd, _)) = rest.split_once('`') {
             let cmd = cmd.trim();
@@ -2538,14 +2642,90 @@ fn unattended_refusal_prefix(refused_entry: &str) -> String {
     "Could not do this unattended: it needs approval for a step.".to_string()
 }
 
-fn summarize_done_run(answer: &str, tools_used: &[ToolUsageRecord], refused: &[String]) -> String {
-    let any_step_succeeded = tools_used
+fn is_bookkeeping_tool(name: &str) -> bool {
+    matches!(name, "load_tools" | "update_todo" | "ask_user")
+}
+
+/// Whether a step gave the run something to report. Planning and asking do not.
+fn any_step_succeeded(tools_used: &[ToolUsageRecord]) -> bool {
+    tools_used
         .iter()
-        .any(|t| !t.failed && t.name != "load_tools");
-    if !refused.is_empty() && !any_step_succeeded {
-        let prefix = unattended_refusal_prefix(&refused[0]);
+        .any(|t| !t.failed && !is_bookkeeping_tool(&t.name))
+}
+
+/// True when the turn ran tool steps and every one of them failed (from the recorded tool ledger).
+fn all_tool_steps_failed(tools_used: &[ToolUsageRecord]) -> bool {
+    let has_substantive = tools_used.iter().any(|t| !is_bookkeeping_tool(&t.name));
+    if has_substantive {
+        !any_step_succeeded(tools_used)
+    } else {
+        !tools_used.is_empty() && tools_used.iter().all(|t| t.failed)
+    }
+}
+
+fn failed_tool_reason(tools_used: &[ToolUsageRecord]) -> String {
+    let pick = tools_used
+        .iter()
+        .find(|t| t.failed && !is_bookkeeping_tool(&t.name) && !t.summary.trim().is_empty())
+        .or_else(|| tools_used.iter().find(|t| t.failed && !t.summary.trim().is_empty()));
+    let Some(step) = pick else {
+        return "Every tool step failed.".to_string();
+    };
+    let clean = step.summary.trim();
+    if clean.ends_with(['.', '!', '?']) {
+        clean.to_string()
+    } else {
+        format!("{clean}.")
+    }
+}
+
+/// A run in which every step failed did not do its job, whatever the model says about it. The same
+/// holds when a listed website gave no page and nothing else worked. Nobody checks the other runs,
+/// so `done` is shown as "Finished, not checked".
+#[cfg(test)]
+fn finished_outcome(tools_used: &[ToolUsageRecord], refused: &[String]) -> &'static str {
+    finished_outcome_with_extra(tools_used, refused, false)
+}
+
+fn finished_outcome_with_extra(
+    tools_used: &[ToolUsageRecord],
+    refused: &[String],
+    extra_succeeded: bool,
+) -> &'static str {
+    let any_ok = extra_succeeded || any_step_succeeded(tools_used);
+    let unread = refused.iter().any(|r| r.starts_with(UNREAD_SITE));
+    if (!any_ok && all_tool_steps_failed(tools_used)) || (unread && !any_ok) {
+        "failed"
+    } else {
+        "done"
+    }
+}
+
+#[cfg(test)]
+fn summarize_done_run(answer: &str, tools_used: &[ToolUsageRecord], refused: &[String]) -> String {
+    summarize_done_run_with_extra(answer, tools_used, refused, false)
+}
+
+fn summarize_done_run_with_extra(
+    answer: &str,
+    tools_used: &[ToolUsageRecord],
+    refused: &[String],
+    extra_succeeded: bool,
+) -> String {
+    let any_ok = extra_succeeded || any_step_succeeded(tools_used);
+    if !refused.is_empty() && !any_ok {
+        let unread = refused.iter().find(|r| r.starts_with(UNREAD_SITE));
+        let prefix = unattended_refusal_prefix(unread.unwrap_or(&refused[0]));
         let clean_answer = answer.trim();
         if clean_answer.is_empty() {
+            summarize_answer(&prefix)
+        } else {
+            summarize_answer(&format!("{prefix} {clean_answer}"))
+        }
+    } else if !any_ok && all_tool_steps_failed(tools_used) {
+        let prefix = failed_tool_reason(tools_used);
+        let clean_answer = answer.trim();
+        if clean_answer.is_empty() || clean_answer.starts_with(&prefix) {
             summarize_answer(&prefix)
         } else {
             summarize_answer(&format!("{prefix} {clean_answer}"))
@@ -2615,6 +2795,7 @@ pub fn notify_problem_if_needed(
         &key,
         routine_name,
         &run.id,
+        &run.outcome,
         &run.summary,
     );
 }
@@ -2647,6 +2828,24 @@ pub fn start_custom(
     )
 }
 
+/// Whether a routine that starts by itself has started as often as it may within the last hour.
+fn often(db: &EvaDb, rec: &CustomRoutineRecord, now: DateTime<Utc>) -> bool {
+    let cutoff = (now - ChronoDuration::hours(1)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    count_recent_starts(db, &rec.id, &cutoff) >= MAX_AFTER_RUN_STARTS_PER_HOUR
+}
+
+/// A routine writes into its own chat. When the person deleted that chat, it gets a new one.
+fn with_chat(db: &EvaDb, rec: &CustomRoutineRecord) -> Result<CustomRoutineRecord, String> {
+    let mut rec = rec.clone();
+    if db.get_thread(&rec.thread_id)?.is_none() {
+        rec.thread_id = db.create_thread(&rec.agent, &rec.name)?.id;
+        db.open_conn()?
+            .execute("UPDATE custom_routines SET thread_id=?2 WHERE id=?1", params![rec.id, rec.thread_id])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(rec)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_custom_inner(
     cfg: &Arc<EvaConfig>,
@@ -2655,10 +2854,11 @@ fn start_custom_inner(
     scheduled_for: Option<String>,
     slot_key: Option<String>,
     trigger: Option<RoutineRunTrigger>,
-    prompt_override: Option<String>,
+    start: Option<Start>,
     clock: &dyn RoutineClock,
     plugin_loader: Option<Arc<dyn PluginLoader>>,
 ) -> Result<StartCustomResult, String> {
+    let rec = &with_chat(db, rec)?;
     let now_utc = clock.now_utc();
     let started_at = now_utc.to_rfc3339_opts(SecondsFormat::Millis, true);
     let is_auto = scheduled_for.is_some() || trigger.is_some();
@@ -2683,6 +2883,7 @@ fn start_custom_inner(
             thread_id: rec.thread_id.clone(),
             tools_used: Vec::new(),
             refused: Vec::new(),
+            phone: String::new(),
         };
         insert_run(
             db,
@@ -2695,9 +2896,7 @@ fn start_custom_inner(
     }
 
     if trigger.is_some() {
-        let cutoff = (now_utc - ChronoDuration::hours(1))
-            .to_rfc3339_opts(SecondsFormat::Millis, true);
-        if count_recent_starts(db, &rec.id, &cutoff) >= MAX_AFTER_RUN_STARTS_PER_HOUR {
+        if often(db, rec, now_utc) {
             drop(reg);
             let skipped = CustomRoutineRun {
                 id: Uuid::new_v4().to_string(),
@@ -2713,6 +2912,7 @@ fn start_custom_inner(
                 thread_id: rec.thread_id.clone(),
                 tools_used: Vec::new(),
                 refused: Vec::new(),
+                phone: String::new(),
             };
             insert_run(
                 db,
@@ -2737,6 +2937,7 @@ fn start_custom_inner(
         thread_id: rec.thread_id.clone(),
         tools_used: Vec::new(),
         refused: Vec::new(),
+        phone: String::new(),
     };
     insert_run(
         db,
@@ -2764,11 +2965,20 @@ fn start_custom_inner(
     let w_cfg = Arc::clone(cfg);
     let w_db = db.clone();
     let w_rec = rec.clone();
-    let w_prompt = prompt_override.unwrap_or_else(|| rec.prompt.clone());
+    let Start { text: w_prompt, mut given } =
+        start.unwrap_or_else(|| Start { text: chain::request(db, rec, &rec.prompt), given: Given::Nothing });
+    // It works with the person's files, also when only their names are known or the person starts it.
+    if rec.schedule.kind == ScheduleKind::NewFiles {
+        given = Given::Private;
+    }
+    // What the next routine gets is as private as what this one reads and was given.
+    let private = given == Given::Private || chain::reads_private(db, rec);
     let w_run_id = run.id.clone();
     let w_cancel = Arc::clone(&cancel);
     let w_loader = plugin_loader.or_else(|| default_plugin_loader(&w_db.data_dir()));
+    let m_loader = w_loader.clone();
     let max_steps = cfg.routines.max_steps.max(1);
+    let retry_secs = if is_auto { cfg.routines.retry_after_secs.min(900) } else { 0 };
 
     std::thread::spawn(move || {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2777,18 +2987,37 @@ fn start_custom_inner(
                 Ok(None) => return Err(format!("Agent '{}' no longer exists.", w_rec.agent)),
                 Err(e) => return Err(e),
             };
-            run_routine_harness_turn_with_plugins(
-                &w_cfg,
-                &w_db,
-                &dot,
-                &w_rec.thread_id,
-                &w_run_id,
-                &w_prompt,
-                &w_rec.plugins,
-                max_steps,
-                &w_cancel,
-                w_loader,
-            )
+            let turn = |session: &str| {
+                run_routine_harness_turn_with_plugins(
+                    &w_cfg,
+                    &w_db,
+                    &dot,
+                    &w_rec.thread_id,
+                    session,
+                    &w_prompt,
+                    &w_rec.model,
+                    &w_rec.plugins,
+                    Reading { sites: &w_rec.sites, chrome: (w_rec.browser != Browser::Own).then_some(&w_rec.id), given },
+                    max_steps,
+                    &w_cancel,
+                    w_loader.clone(),
+                )
+            };
+            match turn(&w_run_id) {
+                // Routines only read, so a second try after a model or network problem is safe.
+                Err(e) if retry_secs > 0 && model_was_unreachable(&e) => {
+                    let until = std::time::Instant::now() + Duration::from_secs(retry_secs);
+                    while std::time::Instant::now() < until && !w_cancel.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    if w_cancel.load(Ordering::SeqCst) {
+                        return Err(e);
+                    }
+                    turn(&format!("{w_run_id}-again"))
+                        .map_err(|e| format!("{} Eva tried twice.", e.trim_end()))
+                }
+                result => result,
+            }
         }))
         .unwrap_or_else(|_| Err("The routine run crashed unexpectedly.".to_string()));
         let _ = work_tx.send(res);
@@ -2799,7 +3028,7 @@ fn start_custom_inner(
     let m_rec = rec.clone();
     let m_run = run.clone();
     let timeout_secs = cfg.routines.run_timeout_secs.max(1);
-    let timeout = Duration::from_secs(timeout_secs);
+    let timeout = Duration::from_secs(timeout_secs + retry_secs);
 
     std::thread::spawn(move || {
         let timed_out;
@@ -2820,6 +3049,7 @@ fn start_custom_inner(
         };
 
         let fin_iso = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let mut answer = String::new();
         let (outcome, summary, tools_used, refused) = if timed_out {
             (
                 "failed".to_string(),
@@ -2845,8 +3075,19 @@ fn start_custom_inner(
                     res.refused,
                 ),
                 Ok(res) => {
-                    let summary = summarize_done_run(&res.answer, &res.tools_used, &res.refused);
-                    ("done".to_string(), summary, res.tools_used, res.refused)
+                    let summary = summarize_done_run_with_extra(
+                        &res.answer,
+                        &res.tools_used,
+                        &res.refused,
+                        res.any_tool_succeeded,
+                    );
+                    let outcome = finished_outcome_with_extra(
+                        &res.tools_used,
+                        &res.refused,
+                        res.any_tool_succeeded,
+                    );
+                    answer = res.answer;
+                    (outcome.to_string(), summary, res.tools_used, res.refused)
                 }
                 Err(err) => {
                     if stop_requested.load(Ordering::SeqCst) {
@@ -2882,7 +3123,20 @@ fn start_custom_inner(
             ..m_run.clone()
         });
 
+        chain::hand_on(&m_db, &m_rec, &final_run, &answer, private);
+        steps::settle_chrome(&m_db, m_loader.as_deref(), &m_rec);
+        if let Some(todo) = steps::after_run(&m_db, &m_rec, &final_run) {
+            if let Err(e) = steps::tell(&m_db, &m_rec, &final_run, &todo) {
+                eprintln!("custom_routines: could not leave the missing step in the chat: {e}");
+            }
+        }
         notify_problem_if_needed(&m_cfg, &m_db, &m_rec.name, &final_run);
+        let ended_well = final_run.outcome == "done";
+        if is_auto && ended_well {
+            if let Some(text) = finished_notice(chain::stays_inside(&m_db, &m_rec), &final_run.summary) {
+                routines::desktop_notice(&m_cfg, &m_rec.name, &text, &routines::page_of(&m_rec.id));
+            }
+        }
         let _ = done_tx.send(final_run);
 
         if timed_out {
@@ -2894,6 +3148,9 @@ fn start_custom_inner(
                 reg.remove(&m_rec.id);
             }
         }
+        if is_auto && ended_well {
+            deliver::send(&m_cfg, &m_db, &m_run, &answer, Utc::now(), || deliver::phone_chat(&m_cfg, &m_db));
+        }
     });
 
     Ok(StartCustomResult::Started { run, done: done_rx })
@@ -2903,6 +3160,24 @@ fn start_custom_inner(
 // Scheduler pass
 // ------------------------------------------------------------------------------------------------
 
+/// What the desktop shows when a scheduled run finishes without failing. Nothing when there was
+/// nothing to report. Mail and app content stays inside Eva, since a notification can show on a
+/// locked screen.
+fn finished_notice(stays_inside: bool, summary: &str) -> Option<String> {
+    if chain::nothing_to_hand_on(summary) {
+        return None;
+    }
+    if !stays_inside {
+        return Some(summary.trim().to_string());
+    }
+    Some("Finished, not checked. Open Eva to read it.".into())
+}
+
+/// The model or its network failed, not the routine itself.
+fn model_was_unreachable(error: &str) -> bool {
+    error.starts_with("All model lanes failed") || error.contains("failed after output started")
+}
+
 fn late_text(secs: i64) -> String {
     let m = secs / 60;
     if m < 60 {
@@ -2910,6 +3185,27 @@ fn late_text(secs: i64) -> String {
     } else {
         format!("{} h {} min", m / 60, m % 60)
     }
+}
+
+/// Whether the browser this routine reads with is busy with a sign-in by hand.
+fn signing_in(db: &EvaDb, rec: &CustomRoutineRecord) -> bool {
+    rec.browser == Browser::Own && !rec.sites.is_empty() && db.screens.signing_in(&rec.agent)
+}
+
+/// When a time that passed while the routine waited for the person became due: as soon as the last
+/// step was done. Only for today or a one-time routine, since the next time covers the others.
+fn waited_until(
+    rec: &CustomRoutineRecord,
+    needs: &[steps::Step],
+    slot: DateTime<FixedOffset>,
+    saved: DateTime<Utc>,
+    clock: &dyn RoutineClock,
+) -> Option<DateTime<Utc>> {
+    let today = slot.date_naive() == clock.now_local().date_naive();
+    let slot = slot.with_timezone(&Utc);
+    steps::ready_since(needs).filter(|ready| {
+        *ready > slot && slot >= saved && (today || rec.schedule.kind == ScheduleKind::Once)
+    })
 }
 
 /// Evaluate all enabled custom routines once against `clock` and start due runs or record missed
@@ -2930,30 +3226,49 @@ pub fn tick_custom(
     let now_utc = clock.now_utc();
     let window_mins = cfg.routines.late_run_window_mins;
     let mut started_rxs = Vec::new();
+    let saved = plugin_loader.clone().or_else(|| default_plugin_loader(&db.data_dir()));
+    steps::connect_apps(db, saved.as_deref(), false);
 
     for rec in routines {
-        if !rec.enabled {
+        // Its page says what is missing, also when it only runs by hand.
+        let need = steps::settle_chrome(db, saved.as_deref(), &rec);
+        if need.is_none() {
+            db.chrome.settled(&rec.id);
+        }
+        // The others start from a time of the day, and these from something that happens.
+        let by_event = matches!(rec.schedule.kind, ScheduleKind::AfterRun | ScheduleKind::AfterRoutine) || watch::watches(&rec);
+        if !rec.enabled || by_event || rec.schedule.kind == ScheduleKind::Manual {
+            continue;
+        }
+        if let Some(need) = need {
+            browser::tell_once(cfg, db, &rec, need, clock);
+        }
+        // It starts by itself once the person has done what is missing, and never while they
+        // are signing in with the browser it needs.
+        let needs = steps::of_routine(db, &rec);
+        if !steps::waits(&needs).is_empty() || signing_in(db, &rec) {
             continue;
         }
         match rec.schedule.kind {
-            ScheduleKind::Manual | ScheduleKind::AfterRun => {}
-            ScheduleKind::Daily | ScheduleKind::Weekdays => {
-                let Some((hour, minute, _)) = rec.schedule.time.as_deref().and_then(parse_hhmm)
-                else {
-                    continue;
-                };
-                let Some((slot_local, slot_key)) =
-                    latest_local_slot(clock, rec.schedule.kind, hour, minute)
-                else {
+            ScheduleKind::Manual
+            | ScheduleKind::AfterRun
+            | ScheduleKind::AfterRoutine
+            | ScheduleKind::PageChanges
+            | ScheduleKind::NewFiles => {}
+            ScheduleKind::Daily | ScheduleKind::Weekdays | ScheduleKind::Weekly | ScheduleKind::Monthly | ScheduleKind::Once => {
+                let Some((slot_local, slot_key)) = days::latest(clock, &rec.schedule) else {
                     continue;
                 };
                 let slot_utc = slot_local.with_timezone(&Utc);
-                let created_utc = DateTime::parse_from_rfc3339(&rec.created_at)
+                // A time that had already passed when the owner last saved or resumed the
+                // routine was never due.
+                let saved_utc = DateTime::parse_from_rfc3339(&rec.updated_at)
                     .ok()
                     .map(|d| d.with_timezone(&Utc))
                     .unwrap_or(now_utc);
                 let has_run = slot_has_run(db, &rec.id, &slot_key);
-                match routines::slot_action(now_utc, slot_utc, created_utc, has_run, window_mins) {
+                let due_utc = waited_until(&rec, &needs, slot_local, saved_utc, clock).unwrap_or(slot_utc);
+                match routines::slot_action(now_utc, due_utc, saved_utc, has_run, window_mins) {
                     SlotAction::Nothing => {}
                     SlotAction::Run(_late) => {
                         let scheduled_for = format_local_rfc3339(slot_local);
@@ -2981,14 +3296,14 @@ pub fn tick_custom(
                             finished_at: Some(now_s),
                             outcome: "missed".to_string(),
                             summary: format!(
-                                "Eva was not running at {:02}:{:02} and came back {} later, past the {window_mins}-minute window.",
-                                hour,
-                                minute,
+                                "Eva was not running at {} and came back {} later, past the {window_mins}-minute window.",
+                                slot_key.rsplit('-').next().unwrap_or_default(),
                                 late_text(late)
                             ),
                             thread_id: rec.thread_id.clone(),
                             tools_used: Vec::new(),
                             refused: Vec::new(),
+                            phone: String::new(),
                         };
                         if insert_run(
                             db,
@@ -3005,23 +3320,11 @@ pub fn tick_custom(
                 }
             }
             ScheduleKind::EveryHours => {
-                let Some(hours) = rec.schedule.hours else {
+                let Some(due_utc) = hours_due(db, &rec) else {
                     continue;
                 };
-                let interval = ChronoDuration::hours(i64::from(hours));
-                let last_start = last_run(db, &rec.id, true)
-                    .and_then(|r| DateTime::parse_from_rfc3339(&r.started_at).ok())
-                    .map(|d| d.with_timezone(&Utc))
-                    .or_else(|| {
-                        DateTime::parse_from_rfc3339(&rec.created_at)
-                            .ok()
-                            .map(|d| d.with_timezone(&Utc))
-                    })
-                    .unwrap_or(now_utc);
-                let due_utc = last_start + interval;
                 if now_utc >= due_utc {
-                    let due_local = due_utc.with_timezone(clock.now_local().offset());
-                    let scheduled_for = format_local_rfc3339(due_local);
+                    let scheduled_for = format_local_rfc3339(clock.local(due_utc));
                     if let Ok(StartCustomResult::Started { done, .. }) = start_custom(
                         cfg,
                         db,
@@ -3038,6 +3341,9 @@ pub fn tick_custom(
         }
     }
 
+    started_rxs.extend(chain::tick(cfg, db, clock, plugin_loader.clone()));
+    let eyes: Arc<dyn watch::Eyes> = Arc::new(watch::OwnEyes { cfg: Arc::clone(cfg), data: db.data_dir() });
+    started_rxs.extend(watch::tick(cfg, db, clock, plugin_loader, &eyes).runs);
     started_rxs
 }
 
@@ -3241,7 +3547,15 @@ pub fn tick_after_run(
                 continue;
             }
             let trigger = RoutineRunTrigger::run(&wb_run.run_id, &wb_run.outcome);
-            let prompt = format_after_run_prompt(wb_run, &rec.prompt);
+            let saved = plugin_loader.clone().or_else(|| default_plugin_loader(&db.data_dir()));
+            steps::settle_chrome(db, saved.as_deref(), rec);
+            let waits = waits_for(db, rec);
+            if !waits.is_empty() {
+                // Recorded, so the runs that finish meanwhile do not all start it at once later.
+                chain::record_skipped(cfg, db, rec, trigger, &slot_key, format!("{waits}."), clock);
+                continue;
+            }
+            let text = format_after_run_prompt(wb_run, &chain::request(db, rec, &rec.prompt));
             if let Ok(StartCustomResult::Started { done, .. }) = start_custom_inner(
                 cfg,
                 db,
@@ -3249,7 +3563,7 @@ pub fn tick_after_run(
                 None,
                 Some(slot_key.clone()),
                 Some(trigger),
-                Some(prompt),
+                Some(Start { text, given: Given::Nothing }),
                 clock,
                 plugin_loader.clone(),
             ) {
@@ -3316,6 +3630,7 @@ async fn api_list(State(st): State<CustomRoutinesState>, headers: HeaderMap) -> 
         return r;
     }
     let limit = st.cfg.routines.max_custom;
+    let cfg = Arc::clone(&st.cfg);
     let db = st.db.clone();
     let clock = Arc::clone(&st.clock);
     let res = tokio::task::spawn_blocking(move || {
@@ -3330,6 +3645,8 @@ async fn api_list(State(st): State<CustomRoutinesState>, headers: HeaderMap) -> 
             "checked_at": checked_at,
             "timezone": timezone,
             "limit": limit,
+            // Whether a routine could send its answer to a phone chat now.
+            "phone_chat": deliver::connected(&cfg, &db),
             "routines": routines,
         }))
     })
@@ -3345,6 +3662,41 @@ async fn api_list(State(st): State<CustomRoutinesState>, headers: HeaderMap) -> 
 struct DraftInput {
     #[serde(default)]
     text: String,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    plugins: Option<Vec<String>>,
+    #[serde(default)]
+    sites: Option<Vec<String>>,
+    #[serde(default)]
+    browser: Option<Browser>,
+    #[serde(default)]
+    schedule: Option<RawScheduleInput>,
+}
+
+#[derive(Deserialize)]
+struct CapabilitiesInput {
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    schedule: Option<RawScheduleInput>,
+    #[serde(default)]
+    plugins: Vec<String>,
+    #[serde(default)]
+    sites: Vec<String>,
+    #[serde(default)]
+    browser: Browser,
+}
+
+#[derive(Deserialize)]
+struct WhenInput {
+    #[serde(flatten)]
+    schedule: RawScheduleInput,
+    /// The saved routine that it would change.
+    #[serde(default)]
+    id: Option<String>,
 }
 
 /// `POST /api/routines/custom/draft` — Rule-based English-only parser (no model call, changes nothing).
@@ -3359,19 +3711,157 @@ async fn api_draft(
     if body.text.trim().is_empty() {
         return bad_field("text", "Write what you want this routine to do.");
     }
-    Json(parse_draft(&body.text)).into_response()
+    let cfg = Arc::clone(&st.cfg);
+    let db = st.db.clone();
+    let clock = Arc::clone(&st.clock);
+    let loader = effective_plugin_loader(&st);
+    let res = tokio::task::spawn_blocking(move || {
+        let mut draft = parse_draft(&body.text, clock.as_ref());
+        let agent = body
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&draft.routine.agent);
+        let schedule_kind = body
+            .schedule
+            .as_ref()
+            .and_then(|s| ScheduleKind::parse(&s.kind))
+            .unwrap_or(draft.routine.schedule.kind);
+        let schedule_on = body
+            .schedule
+            .as_ref()
+            .and_then(|s| s.on.as_deref())
+            .or(draft.routine.schedule.on.as_deref());
+        let plugins = body.plugins.as_deref().unwrap_or(&draft.routine.plugins);
+        let sites = body.sites.as_deref().unwrap_or(&[]);
+        let browser = body.browser.unwrap_or_default();
+        draft.capabilities = Some(describe_capabilities(
+            Some(&cfg),
+            &db,
+            &RoutineScope {
+                agent,
+                prompt: &draft.routine.prompt,
+                schedule_kind,
+                schedule_on,
+                plugins,
+                sites,
+                browser,
+                new_agent_internet: None,
+                new_agent_keeps_signins: None,
+            },
+            loader.as_deref(),
+        ));
+        draft
+    })
+    .await;
+    match res {
+        Ok(draft) => Json(draft).into_response(),
+        Err(_) => json_err(StatusCode::INTERNAL_SERVER_ERROR, "Could not draft routine."),
+    }
+}
+
+/// `POST /api/routines/custom/capabilities`: honest note on what a routine with these settings can
+/// and cannot do, plus whether its instruction asks for a folder or command it lacks.
+async fn api_capabilities(
+    State(st): State<CustomRoutinesState>,
+    headers: HeaderMap,
+    Json(body): Json<CapabilitiesInput>,
+) -> Response {
+    if let Err(r) = owner(&st.cfg, &headers) {
+        return r;
+    }
+    let cfg = Arc::clone(&st.cfg);
+    let db = st.db.clone();
+    let loader = effective_plugin_loader(&st);
+    let res = tokio::task::spawn_blocking(move || {
+        let agent = body
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("eva");
+        let schedule_kind = body
+            .schedule
+            .as_ref()
+            .and_then(|s| ScheduleKind::parse(&s.kind))
+            .unwrap_or(ScheduleKind::Manual);
+        let schedule_on = body.schedule.as_ref().and_then(|s| s.on.as_deref());
+        describe_capabilities(
+            Some(&cfg),
+            &db,
+            &RoutineScope {
+                agent,
+                prompt: &body.prompt,
+                schedule_kind,
+                schedule_on,
+                plugins: &body.plugins,
+                sites: &body.sites,
+                browser: body.browser,
+                new_agent_internet: None,
+                new_agent_keeps_signins: None,
+            },
+            loader.as_deref(),
+        )
+    })
+    .await;
+    match res {
+        Ok(caps) => Json(caps).into_response(),
+        Err(_) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not inspect routine capabilities.",
+        ),
+    }
+}
+
+/// `POST /api/routines/custom/when`: a schedule that is not saved yet, in words and with the next
+/// three times it would start. Changes nothing.
+async fn api_when(
+    State(st): State<CustomRoutinesState>,
+    headers: HeaderMap,
+    Json(body): Json<WhenInput>,
+) -> Response {
+    if let Err(r) = owner(&st.cfg, &headers) {
+        return r;
+    }
+    let saved = match body.id.map(|id| get_record(&st.db, &id)).transpose() {
+        Ok(saved) => saved.flatten(),
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    // Nothing but the time is looked at here. Saving checks the rest.
+    if matches!(body.schedule.kind.trim(), "after_routine" | "page_changes" | "new_files") {
+        return Json(json!({ "next": [] })).into_response();
+    }
+    let mut schedule = match validate_schedule(&st.db, &body.schedule) {
+        Ok(schedule) => schedule,
+        Err(e) => return bad_field(e.field, e.message),
+    };
+    if let Err(e) = days::still_ahead(&schedule, st.clock.as_ref()) {
+        return bad_field("schedule", e);
+    }
+    days::settle(&mut schedule, saved.as_ref().map(|rec| &rec.schedule), st.clock.as_ref());
+    let last = saved.as_ref().filter(|_| schedule.kind == ScheduleKind::EveryHours).and_then(|rec| last_start(&st.db, rec));
+    Json(json!({
+        "schedule": schedule,
+        "words": days::words(&schedule),
+        "next": days::upcoming(&schedule, last, st.clock.as_ref()),
+    }))
+    .into_response()
 }
 
 async fn api_create(
     State(st): State<CustomRoutinesState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
-    Json(body): Json<RoutineInput>,
+    Json(mut body): Json<RoutineInput>,
 ) -> Response {
+    body.chosen_here = same_desktop(peer, &headers);
     let actor = match owner(&st.cfg, &headers) {
         Ok(a) => a,
         Err(r) => return r,
     };
     let limit = st.cfg.routines.max_custom;
+    let cfg = Arc::clone(&st.cfg);
     let db = st.db.clone();
     let clock = Arc::clone(&st.clock);
     let loader = effective_plugin_loader(&st);
@@ -3384,10 +3874,31 @@ async fn api_create(
                 format!("You already have {limit} routines, which is the limit."),
             ));
         }
-        let validated = validate_input(&db, &body, loader.as_deref())
+        deliver::may_turn_on(&body, false)?;
+        let mut validated = validate_input(&db, &body, loader.as_deref())
             .map_err(|e| (StatusCode::BAD_REQUEST, Some(e.field), e.message))?;
+        check_model(&cfg, &db, validated.model.as_deref(), "")?;
+        can_start(&db, None, &mut validated.schedule, clock.as_ref())
+            .map_err(|e| (StatusCode::BAD_REQUEST, Some("schedule"), e))?;
         let view = create_routine(&db, validated, clock.as_ref())
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, None, e))?;
+        let mut view = settled(&db, loader.as_deref(), view, clock.as_ref());
+        view.capabilities = Some(describe_capabilities(
+            Some(&cfg),
+            &db,
+            &RoutineScope {
+                agent: &view.agent,
+                prompt: &view.prompt,
+                schedule_kind: view.schedule.kind,
+                schedule_on: view.schedule.on.as_deref(),
+                plugins: &view.plugins,
+                sites: &view.sites,
+                browser: view.browser,
+                new_agent_internet: None,
+                new_agent_keeps_signins: None,
+            },
+            loader.as_deref(),
+        ));
         db.append_audit(
             &actor,
             "custom_routine_created",
@@ -3405,35 +3916,111 @@ async fn api_create(
     }
 }
 
+/// A routine that was just saved, with what the person's Chrome needs for it now.
+pub(crate) fn settled(db: &EvaDb, loader: Option<&dyn PluginLoader>, view: CustomRoutineView, clock: &dyn RoutineClock) -> CustomRoutineView {
+    match get_record(db, &view.id) {
+        Ok(Some(rec)) if rec.browser != Browser::Own => {
+            steps::settle_chrome(db, loader, &rec);
+            build_view(db, &rec, clock)
+        }
+        _ => view,
+    }
+}
+
+type ChangeError = (StatusCode, Option<&'static str>, String);
+
+/// A newly chosen model must be able to answer. One that was saved before may be away for now.
+fn check_model(cfg: &EvaConfig, db: &EvaDb, chosen: Option<&str>, before: &str) -> Result<(), ChangeError> {
+    match chosen {
+        Some(model) if !model.is_empty() && model != before => crate::work_sessions::chosen_lanes(cfg, db, model)
+            .map(|_| ())
+            .map_err(|e| (StatusCode::BAD_REQUEST, Some("model"), e)),
+        _ => Ok(()),
+    }
+}
+
+/// Save a changed routine, with the same checks from the web page and from another Eva. Another Eva
+/// changes no model, so it needs no `cfg`.
+pub(crate) fn change(
+    cfg: Option<&EvaConfig>,
+    db: &EvaDb,
+    id: &str,
+    mut body: RoutineInput,
+    clock: &dyn RoutineClock,
+    loader: Option<Arc<dyn PluginLoader>>,
+    actor: &str,
+) -> Result<CustomRoutineView, ChangeError> {
+    let Some(existing) =
+        get_record(db, id).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, None, e))?
+    else {
+        return Err((StatusCode::NOT_FOUND, None, "Routine not found.".to_string()));
+    };
+    deliver::may_turn_on(&body, existing.send_result)?;
+    body.sites.get_or_insert_with(|| existing.sites.clone());
+    body.enabled.get_or_insert(existing.enabled);
+    let mut validated = browser::keep(&mut body, &existing)
+        .and_then(|()| validate_input(db, &body, loader.as_deref()))
+        .map_err(|e| (StatusCode::BAD_REQUEST, Some(e.field), e.message))?;
+    if let Some(cfg) = cfg {
+        check_model(cfg, db, validated.model.as_deref(), &existing.model)?;
+    }
+    if validated.schedule != existing.schedule {
+        can_start(db, Some(id), &mut validated.schedule, clock)
+            .map_err(|e| (StatusCode::BAD_REQUEST, Some("schedule"), e))?;
+    }
+    let view = update_routine(db, &existing, validated, clock)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, None, e))?;
+    let view = settled(db, loader.as_deref(), view, clock);
+    db.append_audit(
+        actor,
+        "custom_routine_updated",
+        &format!("id={} name={}", view.id, view.name),
+    );
+    Ok(view)
+}
+
+/// Read the websites of a routine in the browser that the person has just chosen.
+pub(crate) fn choose_browser(
+    db: &EvaDb,
+    have: &CustomRoutineRecord,
+    browser: Browser,
+    loader: Arc<dyn PluginLoader>,
+    actor: &str,
+) -> Result<(), String> {
+    let mut input = RoutineInput::of(&have.name, &have.prompt, &have.agent, &have.schedule);
+    input.plugins = Some(have.plugins.clone());
+    (input.browser, input.chosen_here) = (Some(browser), true);
+    change(None, db, &have.id, input, &SystemLocalClock, Some(loader), actor).map(|_| ()).map_err(|e| e.2)
+}
+
+/// Switch a routine on or off and keep everything else about it.
+pub(crate) fn switch(db: &EvaDb, id: &str, on: bool, actor: &str) -> Result<bool, String> {
+    let Some(have) = get_record(db, id)? else { return Ok(false) };
+    let mut input = RoutineInput::of(&have.name, &have.prompt, &have.agent, &have.schedule);
+    input.enabled = Some(on);
+    input.plugins = Some(have.plugins);
+    let loader = default_plugin_loader(&db.data_dir());
+    change(None, db, id, input, &SystemLocalClock, loader, actor).map(|_| true).map_err(|e| e.2)
+}
+
 async fn api_update(
     State(st): State<CustomRoutinesState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(body): Json<RoutineInput>,
+    Json(mut body): Json<RoutineInput>,
 ) -> Response {
+    body.chosen_here = same_desktop(peer, &headers);
     let actor = match owner(&st.cfg, &headers) {
         Ok(a) => a,
         Err(r) => return r,
     };
+    let cfg = Arc::clone(&st.cfg);
     let db = st.db.clone();
     let clock = Arc::clone(&st.clock);
     let loader = effective_plugin_loader(&st);
     let res = tokio::task::spawn_blocking(move || {
-        let Some(existing) =
-            get_record(&db, &id).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, None, e))?
-        else {
-            return Err((StatusCode::NOT_FOUND, None, "Routine not found.".to_string()));
-        };
-        let validated = validate_input(&db, &body, loader.as_deref())
-            .map_err(|e| (StatusCode::BAD_REQUEST, Some(e.field), e.message))?;
-        let view = update_routine(&db, &existing, validated, clock.as_ref())
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, None, e))?;
-        db.append_audit(
-            &actor,
-            "custom_routine_updated",
-            &format!("id={} name={}", view.id, view.name),
-        );
-        Ok(view)
+        change(Some(&cfg), &db, &id, body, clock.as_ref(), loader, &actor)
     })
     .await;
 
@@ -3471,6 +4058,46 @@ async fn api_delete(
     }
 }
 
+const SIGNING_IN: &str =
+    "The sign-in window of this agent is still open. Finish there, press I've signed in, then try again.";
+
+/// Start a routine now, as Run now does.
+pub(crate) fn run_now(
+    cfg: &Arc<EvaConfig>,
+    db: &EvaDb,
+    id: &str,
+    clock: &dyn RoutineClock,
+    loader: Option<Arc<dyn PluginLoader>>,
+    actor: &str,
+) -> Result<CustomRoutineRun, (StatusCode, String)> {
+    let Some(rec) = get_record(db, id).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+    else {
+        return Err((StatusCode::NOT_FOUND, "Routine not found.".to_string()));
+    };
+    if signing_in(db, &rec) {
+        return Err((StatusCode::CONFLICT, SIGNING_IN.to_string()));
+    }
+    let loader = loader.or_else(|| default_plugin_loader(&db.data_dir()));
+    if let Some(need) = steps::settle_chrome(db, loader.as_deref(), &rec) {
+        return Err((StatusCode::CONFLICT, format!("This routine waits for {}.", need.waits())));
+    }
+    match start_custom(cfg, db, &rec, None, None, clock, loader) {
+        Ok(StartCustomResult::Started { run, .. }) => {
+            db.append_audit(
+                actor,
+                "custom_routine_run",
+                &format!("id={} run={}", rec.id, run.id),
+            );
+            Ok(run)
+        }
+        Ok(StartCustomResult::AlreadyRunning) | Ok(StartCustomResult::Skipped(_)) => Err((
+            StatusCode::CONFLICT,
+            "This routine is already running.".to_string(),
+        )),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
+    }
+}
+
 async fn api_run_now(
     State(st): State<CustomRoutinesState>,
     headers: HeaderMap,
@@ -3484,27 +4111,7 @@ async fn api_run_now(
     let db = st.db.clone();
     let clock = Arc::clone(&st.clock);
     let loader = effective_plugin_loader(&st);
-    let res = tokio::task::spawn_blocking(move || {
-        let Some(rec) = get_record(&db, &id).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
-        else {
-            return Err((StatusCode::NOT_FOUND, "Routine not found.".to_string()));
-        };
-        match start_custom(&cfg, &db, &rec, None, None, clock.as_ref(), loader) {
-            Ok(StartCustomResult::Started { run, .. }) => {
-                db.append_audit(
-                    &actor,
-                    "custom_routine_run",
-                    &format!("id={} run={}", rec.id, run.id),
-                );
-                Ok(run)
-            }
-            Ok(StartCustomResult::AlreadyRunning) | Ok(StartCustomResult::Skipped(_)) => Err((
-                StatusCode::CONFLICT,
-                "This routine is already running.".to_string(),
-            )),
-            Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
-        }
-    })
+    let res = tokio::task::spawn_blocking(move || run_now(&cfg, &db, &id, clock.as_ref(), loader, &actor))
     .await;
 
     match res {
@@ -3624,6 +4231,8 @@ pub fn routes_with_state<S: Clone + Send + Sync + 'static>(st: CustomRoutinesSta
     Router::new()
         .route("/api/routines/custom", get(api_list).post(api_create))
         .route("/api/routines/custom/draft", post(api_draft))
+        .route("/api/routines/custom/capabilities", post(api_capabilities))
+        .route("/api/routines/custom/when", post(api_when))
         .route("/api/routines/custom/runs", get(api_all_runs))
         .route(
             "/api/routines/custom/{id}",
@@ -3639,6 +4248,13 @@ pub fn routes_with_state<S: Clone + Send + Sync + 'static>(st: CustomRoutinesSta
 mod tests {
     use super::*;
     use std::sync::RwLock;
+
+    mod handing;
+    mod dates;
+    mod offered;
+    mod phone;
+    mod waiting;
+    mod watching;
 
     /// Deterministic test clock with programmable DST offset rules.
     struct FakeClock {
@@ -3698,6 +4314,10 @@ mod tests {
             }
         }
 
+        fn local(&self, at: DateTime<Utc>) -> DateTime<FixedOffset> {
+            at.with_timezone(&(self.utc_offset)(at))
+        }
+
         fn timezone_name(&self) -> String {
             self.tz_name.clone()
         }
@@ -3741,7 +4361,7 @@ mod tests {
                 None,
                 None,
                 false,
-                "Every weekday at 07:30",
+                "Weekdays at 07:30",
                 "Read these three pages",
                 "Read these three pages and tell me what changed",
             ),
@@ -3752,7 +4372,7 @@ mod tests {
                 None,
                 None,
                 false,
-                "Every weekday at 07:30",
+                "Weekdays at 07:30",
                 "Read example.com",
                 "Read https://example.com and tell me in one sentence what changed",
             ),
@@ -3763,7 +4383,7 @@ mod tests {
                 None,
                 None,
                 false,
-                "Every weekday at 18:00",
+                "Weekdays at 18:00",
                 "Summarize open pull requests",
                 "Summarize open pull requests and recent commits",
             ),
@@ -3906,7 +4526,7 @@ mod tests {
                 None,
                 Some(AfterRunWhen::Any),
                 false,
-                "After each run",
+                "After each Work run",
                 "What the run was about",
                 "Tell me in one sentence what the run was about",
             ),
@@ -3917,7 +4537,7 @@ mod tests {
                 None,
                 Some(AfterRunWhen::Failed),
                 false,
-                "After a run fails",
+                "After a Work run fails",
                 "What broke in the tests",
                 "Tell me in two sentences what broke in the tests",
             ),
@@ -3928,7 +4548,7 @@ mod tests {
                 None,
                 Some(AfterRunWhen::Done),
                 false,
-                "After a run succeeds",
+                "After a Work run succeeds",
                 "List the latest build artifacts",
                 "List the latest build artifacts and check sizes",
             ),
@@ -4005,7 +4625,7 @@ mod tests {
                 None,
                 None,
                 false,
-                "Every weekday at 09:00",
+                "Weekdays at 09:00",
                 "Review the very recent deployment",
                 "Review the very recent deployment metrics and error rates",
             ),
@@ -4015,7 +4635,7 @@ mod tests {
         for &(text, kind, time, hours, when, unsure, understood, expected_name, expected_prompt) in
             cases
         {
-            let d = parse_draft(text);
+            let d = parse_draft(text, &SystemLocalClock);
             assert_eq!(d.routine.schedule.kind, kind, "input: {text}");
             assert_eq!(d.routine.schedule.time.as_deref(), time, "input: {text}");
             assert_eq!(d.routine.schedule.hours, hours, "input: {text}");
@@ -4045,6 +4665,164 @@ mod tests {
             assert!(d.routine.enabled);
             assert!(d.routine.plugins.is_empty());
         }
+    }
+
+    #[test]
+    fn notifications_keep_private_content_and_empty_results_away() {
+        let (dir, db) = temp_db();
+        let clock = SystemLocalClock;
+        let input: RoutineInput = serde_json::from_value(json!({"name":"Call","prompt":"Remind me",
+            "schedule":{"kind":"manual"}})).unwrap();
+        let v = validate_input(&db, &input, None).map_err(|e| e.message).unwrap();
+        let view = create_routine(&db, v, &clock).unwrap();
+        let mut rec = get_record(&db, &view.id).unwrap().unwrap();
+        assert_eq!(
+            finished_notice(chain::stays_inside(&db, &rec), "Call the dentist.").as_deref(),
+            Some("Call the dentist.")
+        );
+        assert_eq!(finished_notice(false, "Nothing new."), None);
+        assert_eq!(finished_notice(false, "I looked at three pages. Nothing to hand on."), None);
+        rec.sites = vec!["mail.example.com".into()];
+        let private = finished_notice(chain::stays_inside(&db, &rec), "Sam wrote about the contract.").unwrap();
+        assert_eq!(private, "Finished, not checked. Open Eva to read it.");
+        assert!(!private.contains("Sam"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_chat_of_a_routine_is_unused_until_something_is_in_it() {
+        let (dir, db) = temp_db();
+        let input = serde_json::from_value(json!({"name":"Brief","prompt":"Write a brief","schedule":{"kind":"manual"}})).unwrap();
+        let view = create_routine(&db, validate_input(&db, &input, None).map_err(|e| e.message).unwrap(), &SystemLocalClock).unwrap();
+        let chat = get_record(&db, &view.id).unwrap().unwrap().thread_id;
+        let empty = db.create_thread("eva", "New").unwrap().id;
+        assert_eq!(unused_chats(&db, "eva"), [chat.clone()].into(), "{empty} is not of a routine");
+        assert!(unused_chats(&db, "forge").is_empty());
+        db.append_message_in_thread("eva", &chat, "assistant", "demo", "Good morning.").unwrap();
+        assert!(unused_chats(&db, "eva").is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_routine_keeps_its_model_until_someone_changes_it() {
+        let (dir, db) = temp_db();
+        let mut cfg = EvaConfig::default();
+        cfg.lanes = vec![toml::from_str(
+            "id = \"demo\"\nkind = \"openai\"\nenabled = true\nmodel = \"demo-large\"\nbase_url = \"http://127.0.0.1:9/v1\"",
+        )
+        .unwrap()];
+        let edit = |id: &str, extra: serde_json::Value| {
+            let mut body = json!({"name":"Brief","prompt":"Write a brief","schedule":{"kind":"manual"}});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let body = serde_json::from_value(body).unwrap();
+            change(Some(&cfg), &db, id, body, &SystemLocalClock, None, "owner")
+        };
+        let input = serde_json::from_value(json!({"name":"Brief","prompt":"Write a brief","schedule":{"kind":"manual"}})).unwrap();
+        let view = create_routine(&db, validate_input(&db, &input, None).map_err(|e| e.message).unwrap(), &SystemLocalClock).unwrap();
+        assert_eq!(view.model, "");
+        assert_eq!(edit(&view.id, json!({"model":"lane:demo"})).unwrap().model, "lane:demo");
+        assert_eq!(edit(&view.id, json!({})).unwrap().model, "lane:demo");
+        assert_eq!(edit(&view.id, json!({"model":"lane:other"})).unwrap_err().1, Some("model"));
+        // The switch in the list does not lose it.
+        assert!(switch(&db, &view.id, true, "owner").unwrap());
+        assert_eq!(get_record(&db, &view.id).unwrap().unwrap().model, "lane:demo");
+        assert_eq!(edit(&view.id, json!({"model":""})).unwrap().model, "");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drafts_understand_days_dates_and_plain_times_of_day() {
+        // A Monday.
+        let today = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        for (text, kind, on, time, understood) in [
+            ("every Monday at 9 check the news", ScheduleKind::Weekly, Some("mon"), "09:00", "Every Monday at 09:00"),
+            ("on Mondays, Thursdays and Fridays at 17:00 list open issues", ScheduleKind::Weekly, Some("mon,thu,fri"), "17:00", "Every Monday, Thursday and Friday at 17:00"),
+            ("every week on friday at 4 pm write a summary", ScheduleKind::Weekly, Some("fri"), "16:00", "Every Friday at 16:00"),
+            ("check the backup log weekly", ScheduleKind::Weekly, Some("mon"), "08:00", "Every Monday at 08:00"),
+            ("tomorrow at 3 pm check the release page", ScheduleKind::Once, Some("2026-12-22"), "15:00", "Once on 2026-12-22 at 15:00"),
+            ("on Monday at 10:30 read the notes", ScheduleKind::Once, Some("2026-12-28"), "10:30", "Once on 2026-12-28 at 10:30"),
+            ("on 2027-01-04 at 9:00 check the news", ScheduleKind::Once, Some("2027-01-04"), "09:00", "Once on 2027-01-04 at 09:00"),
+            ("every morning write me a brief", ScheduleKind::Daily, None, "08:00", "Every day at 08:00"),
+            ("every evening list what changed today", ScheduleKind::Daily, None, "18:00", "Every day at 18:00"),
+        ] {
+            let d = parse_draft_on(text, today);
+            assert_eq!(d.routine.schedule.kind, kind, "{text}");
+            assert_eq!(d.routine.schedule.on.as_deref(), on, "{text}");
+            assert_eq!(d.routine.schedule.time.as_deref(), Some(time), "{text}");
+            assert_eq!(d.understood, understood, "{text}");
+            assert!(!d.unsure, "{text}");
+        }
+        for text in ["summarize the weekly report", "what should I do tomorrow", "tell me about Monday"] {
+            assert!(parse_draft_on(text, today).unsure, "{text}");
+        }
+    }
+
+    #[test]
+    fn weekly_and_one_time_routines_run_on_their_days_only() {
+        let (dir, db) = temp_db();
+        // Monday 2026-12-21, 07:00 UTC.
+        let start = Utc.with_ymd_and_hms(2026, 12, 21, 7, 0, 0).unwrap();
+        let clock = FakeClock::fixed(start, 0, "UTC");
+        let save = |kind: &str, on: &str| {
+            let input = RoutineInput {
+                name: kind.into(),
+                prompt: "Check".into(),
+                agent: None,
+                schedule: Some(RawScheduleInput {
+                    kind: kind.into(),
+                    time: Some("08:00".into()),
+                    hours: None,
+                    when: None,
+                    on: Some(on.into()),
+                }),
+                enabled: None,
+                plugins: None,
+                sites: None,
+                model: None,
+                browser: None,
+                send_result: None,
+                chosen_here: false,
+            };
+            let v = validate_input(&db, &input, None).map_err(|e| e.message)?;
+            days::still_ahead(&v.schedule, &clock)?;
+            create_routine(&db, v, &clock)
+        };
+        assert!(save("weekly", "").is_err());
+        assert!(save("weekly", "someday").is_err());
+        assert!(save("daily", "mon").is_err());
+        assert!(save("once", "2026-12-20").unwrap_err().contains("not passed"));
+        let week = save("weekly", "Thursday, mon").unwrap();
+        assert_eq!(week.schedule.on.as_deref(), Some("mon,thu"));
+        assert!(week.next_run_at.unwrap().starts_with("2026-12-21T08:00"));
+        let once = save("once", "2027-02-03").unwrap();
+        assert!(once.next_run_at.unwrap().starts_with("2027-02-03T08:00"));
+
+        let next = |id: &str| build_view(&db, &get_record(&db, id).unwrap().unwrap(), &clock).next_run_at;
+        clock.set_utc(Utc.with_ymd_and_hms(2026, 12, 22, 9, 0, 0).unwrap());
+        assert!(next(&week.id).unwrap().starts_with("2026-12-24T08:00"));
+        clock.set_utc(Utc.with_ymd_and_hms(2027, 2, 3, 8, 0, 5).unwrap());
+        assert_eq!(next(&once.id), None);
+        let rec = get_record(&db, &once.id).unwrap().unwrap();
+        let (slot, key) = days::latest(&clock, &rec.schedule).unwrap();
+        assert_eq!((slot.with_timezone(&Utc), key.as_str()), (Utc.with_ymd_and_hms(2027, 2, 3, 8, 0, 0).unwrap(), "2027-02-03-08:00"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_routine_whose_chat_was_deleted_gets_a_new_one() {
+        let (dir, db) = temp_db();
+        let clock = FakeClock::fixed(Utc.with_ymd_and_hms(2026, 12, 21, 7, 0, 0).unwrap(), 0, "UTC");
+        let input: RoutineInput = serde_json::from_value(json!({
+            "name": "Morning", "prompt": "Check", "schedule": {"kind": "daily", "time": "08:00"},
+        })).unwrap();
+        let id = create_routine(&db, validate_input(&db, &input, None).map_err(|e| e.message).unwrap(), &clock).unwrap().id;
+        let rec = get_record(&db, &id).unwrap().unwrap();
+        assert_eq!(with_chat(&db, &rec).unwrap().thread_id, rec.thread_id);
+        db.delete_thread(&rec.agent, &rec.thread_id).unwrap();
+        let next = with_chat(&db, &rec).unwrap().thread_id;
+        assert_eq!(db.get_thread(&next).unwrap().unwrap().title, "Morning");
+        assert_eq!(get_record(&db, &id).unwrap().unwrap().thread_id, next);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -4088,11 +4866,40 @@ mod tests {
     }
 
     #[test]
+    fn a_routine_stopped_by_a_sign_in_page_fails_and_says_what_to_do() {
+        let used = |name: &str, failed| ToolUsageRecord {
+            allowed: false,
+            name: name.into(),
+            summary: String::new(),
+            duration_ms: 1,
+            failed,
+        };
+        let sign_in = format!("{UNREAD_SITE}mail.example.com: it asks for a sign-in. Sign in there.");
+        let refused = [
+            "Did not open news.example.org. This routine may read only mail.example.com.".to_string(),
+            sign_in.clone(),
+        ];
+        let blocked = [used("update_todo", false), used("agent_screen", true)];
+        assert_eq!(finished_outcome(&blocked, &refused), "failed");
+        let summary = summarize_done_run("There is no mail to report.", &blocked, &refused);
+        assert_eq!(summary, format!("{sign_in} There is no mail to report."));
+
+        // Another listed page was read, so there is an answer. The refused one stays in the list.
+        let partly = [used("agent_screen", true), used("agent_screen", false)];
+        assert_eq!(finished_outcome(&partly, &refused), "done");
+        assert_eq!(summarize_done_run("Two news items.", &partly, &refused), "Two news items.");
+        // Every substantive tool step failed (`agent_screen` failed), so this run is failed too.
+        assert_eq!(finished_outcome(&blocked, &refused[..1]), "failed");
+        assert!(summarize_done_run("", &blocked, &refused[..1]).starts_with("Did not open news.example.org."));
+    }
+
+    #[test]
     fn summarize_done_run_prefixes_when_all_steps_refused_and_keeps_normal_when_mixed() {
         let refused_cmd = vec![
             "Refused to run command `uname -a` because this routine runs unattended.".to_string(),
         ];
         let failed_only = vec![ToolUsageRecord {
+            allowed: false,
             name: "run_command".into(),
             summary: "Run command: uname -a".into(),
             duration_ms: 1,
@@ -4111,12 +4918,14 @@ mod tests {
         // Mixed: one step succeeded and one was refused -> keep normal summary.
         let mixed_tools = vec![
             ToolUsageRecord {
+                allowed: false,
                 name: "read_file".into(),
                 summary: "Read README.md".into(),
                 duration_ms: 2,
                 failed: false,
             },
             ToolUsageRecord {
+                allowed: false,
                 name: "run_command".into(),
                 summary: "Run command: uname -a".into(),
                 duration_ms: 1,
@@ -4179,9 +4988,14 @@ mod tests {
                     time: Some("08:00".into()),
                     hours: None,
                     when: None,
+                    on: None,
                 },
                 enabled: true,
                 plugins: Vec::new(),
+                sites: Vec::new(),
+                model: None,
+                browser: Default::default(),
+                send_result: None,
             },
             &clock,
         )
@@ -4199,6 +5013,7 @@ mod tests {
             thread_id: rec.thread_id.clone(),
             tools_used: Vec::new(),
             refused: Vec::new(),
+            phone: String::new(),
         };
         insert_run(
             &db,
@@ -4229,6 +5044,7 @@ mod tests {
             thread_id: rec.thread_id.clone(),
             tools_used: Vec::new(),
             refused: Vec::new(),
+            phone: String::new(),
         };
         insert_run(
             &db,
@@ -4280,9 +5096,14 @@ mod tests {
                     time: Some("07:00".into()),
                     hours: None,
                     when: None,
+                    on: None,
                 },
                 enabled: true,
                 plugins: Vec::new(),
+                sites: Vec::new(),
+                model: None,
+                browser: Default::default(),
+                send_result: None,
             },
             &clock,
         )
@@ -4298,9 +5119,14 @@ mod tests {
                     time: Some("06:15".into()),
                     hours: None,
                     when: None,
+                    on: None,
                 },
                 enabled: true,
                 plugins: Vec::new(),
+                sites: Vec::new(),
+                model: None,
+                browser: Default::default(),
+                send_result: None,
             },
             &clock,
         )
@@ -4394,9 +5220,14 @@ mod tests {
                     time: Some("02:30".into()),
                     hours: None,
                     when: None,
+                    on: None,
                 },
                 enabled: true,
                 plugins: Vec::new(),
+                sites: Vec::new(),
+                model: None,
+                browser: Default::default(),
+                send_result: None,
             },
             &spring_clock,
         )
@@ -4466,9 +5297,14 @@ mod tests {
                     time: Some("02:30".into()),
                     hours: None,
                     when: None,
+                    on: None,
                 },
                 enabled: true,
                 plugins: Vec::new(),
+                sites: Vec::new(),
+                model: None,
+                browser: Default::default(),
+                send_result: None,
             },
             &fall_clock,
         )
@@ -4531,9 +5367,14 @@ mod tests {
                     time: None,
                     hours: Some(6),
                     when: None,
+                    on: None,
                 },
                 enabled: true,
                 plugins: Vec::new(),
+                sites: Vec::new(),
+                model: None,
+                browser: Default::default(),
+                send_result: None,
             },
             &clock,
         )
@@ -4611,49 +5452,49 @@ mod tests {
             (
                 "when a run fails, read its report and tell me what went wrong",
                 AfterRunWhen::Failed,
-                "After a run fails",
+                "After a Work run fails",
                 "Read its report",
                 "Read its report and tell me what went wrong",
             ),
             (
                 "after every run, summarize what changed",
                 AfterRunWhen::Any,
-                "After each run",
+                "After each Work run",
                 "Summarize what changed",
                 "Summarize what changed",
             ),
             (
                 "whenever a run succeeds, post a short summary",
                 AfterRunWhen::Done,
-                "After a run succeeds",
+                "After a Work run succeeds",
                 "Post a short summary",
                 "Post a short summary",
             ),
             (
                 "after each run, check the diff",
                 AfterRunWhen::Any,
-                "After each run",
+                "After each Work run",
                 "Check the diff",
                 "Check the diff",
             ),
             (
                 "when a workbench run is blocked, explain why it stopped",
                 AfterRunWhen::Failed,
-                "After a run fails",
+                "After a Work run fails",
                 "Explain why it stopped",
                 "Explain why it stopped",
             ),
             (
                 "after a completed run, list the changed files",
                 AfterRunWhen::Done,
-                "After a run succeeds",
+                "After a Work run succeeds",
                 "List the changed files",
                 "List the changed files",
             ),
         ];
 
         for &(text, expected_when, expected_understood, expected_name, expected_prompt) in cases {
-            let d = parse_draft(text);
+            let d = parse_draft(text, &SystemLocalClock);
             assert_eq!(d.routine.schedule.kind, ScheduleKind::AfterRun, "input: {text}");
             assert_eq!(d.routine.schedule.when, Some(expected_when), "input: {text}");
             assert_eq!(d.routine.schedule.time, None, "input: {text}");
@@ -4691,9 +5532,15 @@ mod tests {
                     time: None,
                     hours: None,
                     when: Some(raw_when.into()),
+                    on: None,
                 }),
                 enabled: Some(true),
                 plugins: None,
+                sites: None,
+                model: None,
+                browser: None,
+                send_result: None,
+                chosen_here: false,
             };
             let validated = validate_input(&db, &input, None).unwrap();
             assert_eq!(validated.schedule.kind, ScheduleKind::AfterRun);
@@ -4716,9 +5563,15 @@ mod tests {
                     time: None,
                     hours: None,
                     when: bad_when,
+                    on: None,
                 }),
                 enabled: Some(true),
                 plugins: None,
+                sites: None,
+                model: None,
+                browser: None,
+                send_result: None,
+                chosen_here: false,
             };
             let err = validate_input(&db, &input, None).err().expect("expected error");
             assert_eq!(err.field, "schedule.when");
@@ -4734,9 +5587,15 @@ mod tests {
                 time: None,
                 hours: None,
                 when: Some("any".into()),
+                on: None,
             }),
             enabled: Some(true),
             plugins: None,
+            sites: None,
+            model: None,
+            browser: None,
+            send_result: None,
+            chosen_here: false,
         };
         let err = validate_input(&db, &bad_manual, None).err().expect("expected error");
         assert_eq!(err.field, "schedule.when");
@@ -4797,6 +5656,7 @@ mod tests {
 
         let db = EvaDb::open(db_path).unwrap();
         let rec = get_record(&db, "old-r1").unwrap().expect("old routine must open");
+        assert_eq!((rec.browser, rec.send_result), (Browser::Own, false));
         assert_eq!(rec.schedule.kind, ScheduleKind::Daily);
         assert_eq!(rec.schedule.time.as_deref(), Some("08:00"));
         assert_eq!(rec.schedule.when, None);
@@ -4808,7 +5668,7 @@ mod tests {
 
         let old_run = get_run(&db, "old-run1").expect("old run must open");
         assert_eq!(old_run.outcome, "done");
-        assert!(old_run.trigger.is_none());
+        assert!(old_run.trigger.is_none() && old_run.phone.is_empty());
         let old_run_json = serde_json::to_value(&old_run).unwrap();
         assert!(old_run_json.get("trigger").is_none());
 
@@ -4943,9 +5803,14 @@ mod tests {
                         time: None,
                         hours: None,
                         when: Some(when),
+                        on: None,
                     },
                     enabled,
                     plugins: Vec::new(),
+                    sites: Vec::new(),
+                    model: None,
+                    browser: Default::default(),
+                    send_result: None,
                 },
                 &clock,
             )
@@ -5095,9 +5960,14 @@ mod tests {
                     time: None,
                     hours: None,
                     when: None,
+                    on: None,
                 },
                 enabled: true,
                 plugins: Vec::new(),
+                sites: Vec::new(),
+                model: None,
+                browser: Default::default(),
+                send_result: None,
             },
             &clock,
         )
@@ -5120,6 +5990,7 @@ mod tests {
             thread_id: rec.thread_id.clone(),
             tools_used: Vec::new(),
             refused: Vec::new(),
+            phone: String::new(),
         };
 
         // Insert one active running run first (lowest seq).
@@ -5215,9 +6086,14 @@ mod tests {
                         time: None,
                         hours: None,
                         when: None,
+                        on: None,
                     },
                     enabled: true,
                     plugins: Vec::new(),
+                    sites: Vec::new(),
+                    model: None,
+                    browser: Default::default(),
+                    send_result: None,
                 },
                 &clock,
             )
@@ -5243,6 +6119,7 @@ mod tests {
                     thread_id: rec.thread_id.clone(),
                     tools_used: Vec::new(),
                     refused: Vec::new(),
+                    phone: String::new(),
                 },
                 &rec.name,
                 None,
@@ -5294,6 +6171,124 @@ mod tests {
         let (all, more_all) = list_all_runs(&db, 999, None);
         assert_eq!(all.len(), 5);
         assert!(!more_all);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finished_outcome_is_failed_when_every_step_failed() {
+        let step = |name: &str, summary: &str, failed: bool| ToolUsageRecord {
+            allowed: false,
+            name: name.into(),
+            summary: summary.into(),
+            duration_ms: 5,
+            failed,
+        };
+
+        // Missing folder (single failed tool step, no refusal) -> failed with recorded tool error.
+        let missing = [step("list_dir", "Could not list ~/notes", true)];
+        assert_eq!(finished_outcome(&missing, &[]), "failed");
+        assert_eq!(
+            summarize_done_run("No todo items found.", &missing, &[]),
+            "Could not list ~/notes. No todo items found."
+        );
+
+        // Multiple failed steps -> failed with first recorded failure reason.
+        let both_failed = [
+            step("list_dir", "Could not list ~/notes", true),
+            step("read_file", "Could not read ~/notes/todo.md", true),
+        ];
+        assert_eq!(finished_outcome(&both_failed, &[]), "failed");
+        assert_eq!(
+            summarize_done_run("", &both_failed, &[]),
+            "Could not list ~/notes."
+        );
+
+        // Planning tool succeeded, but the only real tool step failed -> failed.
+        let plan_then_fail = [
+            step("update_todo", "Updated checklist", false),
+            step("read_file", "Could not read ~/notes/todo.md", true),
+        ];
+        assert_eq!(finished_outcome(&plan_then_fail, &[]), "failed");
+
+        // An answer without any step.
+        assert_eq!(finished_outcome(&[], &[]), "done");
+        assert_eq!(summarize_done_run("Plain answer.", &[], &[]), "Plain answer.");
+
+        // One step worked.
+        let one_ok = [step("read_page", "Read example.com", false)];
+        assert_eq!(finished_outcome(&one_ok, &[]), "done");
+
+        // One worked and one failed.
+        let mixed = [
+            step("read_page", "Read example.com", false),
+            step("read_file", "Could not read ~/notes/todo.md", true),
+        ];
+        assert_eq!(finished_outcome(&mixed, &[]), "done");
+    }
+
+    #[tokio::test]
+    async fn api_draft_and_capabilities_report_honest_limits_and_warnings() {
+        let (dir, db) = temp_db();
+        let st = CustomRoutinesState {
+            cfg: Arc::new(EvaConfig::default()),
+            db,
+            clock: Arc::new(FakeClock::fixed(Utc::now(), 0, "UTC")),
+            plugin_loader: None,
+        };
+
+        // Sentence naming ~/notes -> warning is true and note states no folder / no commands.
+        let resp = api_draft(
+            State(st.clone()),
+            HeaderMap::new(),
+            Json(DraftInput {
+                text: "Every morning at 8, tell me what is on my todo list in ~/notes".into(),
+                agent: None,
+                plugins: None,
+                sites: None,
+                browser: None,
+                schedule: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["capabilities"]["warning"], true);
+        assert_eq!(body["capabilities"]["has_folder"], false);
+        assert_eq!(body["capabilities"]["can_run_commands"], false);
+        assert_eq!(
+            body["capabilities"]["note"],
+            "This routine has no folder of yours and cannot run commands. It can read the web and write you an answer."
+        );
+
+        // Plain web sentence -> quiet line (warning: false).
+        let resp2 = api_capabilities(
+            State(st),
+            HeaderMap::new(),
+            Json(CapabilitiesInput {
+                agent: Some("eva".into()),
+                prompt: "Read https://example.com/releases and summarize changes".into(),
+                schedule: Some(RawScheduleInput {
+                    kind: "daily".into(),
+                    time: Some("08:00".into()),
+                    hours: None,
+                    when: None,
+                    on: None,
+                }),
+                plugins: Vec::new(),
+                sites: Vec::new(),
+                browser: Browser::Own,
+            }),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let bytes2 = axum::body::to_bytes(resp2.into_body(), 16 * 1024).await.unwrap();
+        let caps: RoutineCapabilities = serde_json::from_slice(&bytes2).unwrap();
+        assert!(!caps.warning);
+        assert!(!caps.has_folder);
+        assert!(!caps.can_run_commands);
+        assert!(caps.note.contains("no folder of yours and cannot run commands"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

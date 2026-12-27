@@ -1,7 +1,7 @@
 ---
 name: notebook-hygiene
 description: "Jupyter notebook checks. Use when creating, editing, running or committing a .ipynb file: it runs top to bottom, large outputs are cleared, shared code is in modules, no secrets in cells."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.4.0"
@@ -16,9 +16,10 @@ First read `AGENTS.md`, section `Notebooks`. It says whether you may run noteboo
 
 ## Steps
 
-1. Inspect the saved state. Save this as `/tmp/nb_check.py` (PowerShell: `$env:TEMP\nb_check.py`). It needs only the standard library and changes nothing.
+1. Inspect the saved state with this one command. It needs only the standard library, writes no file and does not change the notebook. On Windows, save the Python lines as `$env:TEMP\nb_check.py` and run them with `python`.
 
-   ```python
+   ```sh
+   python3 -c '
    import json, sys
 
    with open(sys.argv[1], encoding="utf-8") as f:
@@ -33,9 +34,10 @@ First read `AGENTS.md`, section `Notebooks`. It says whether you may run noteboo
        errors = [o.get("ename") for o in outputs if o.get("output_type") == "error"]
        if size > 10000 or errors:
            print("cell", number, "output bytes:", size, "errors:", errors)
+   ' <notebook>
    ```
 
-   Run `python3 /tmp/nb_check.py <notebook>` and read the result:
+   Read the result:
 
    | Result | Meaning | Do |
    | --- | --- | --- |
@@ -65,27 +67,27 @@ First read `AGENTS.md`, section `Notebooks`. It says whether you may run noteboo
          f.write("\n")
      ```
 
-   - Then run the step 1 script again. It must not raise `JSONDecodeError`.
+   - Then run the command of step 1 again. It must not raise `JSONDecodeError`.
    - Order the cells so that the notebook reads top to bottom: imports and settings in the first code cell, no cell that needs a name defined further down.
    - Use paths relative to the notebook's folder. Find absolute paths with `grep -n -o -E '(/Users/|/home/|[A-Z]:\\\\)[^"]*' <notebook> | head -n 10` and replace them.
 
 3. Run it top to bottom, only when `AGENTS.md` allows it or the user agreed. This executes into a copy; the notebook itself does not change. Put the run form of the project environment in front (see the `python-env` skill), for example `uv run`:
 
    ```
-   jupyter nbconvert --to notebook --execute <notebook> --output-dir /tmp/nbcheck --output check > /tmp/nbrun.log 2>&1; echo "exit=$?"; tail -n 15 /tmp/nbrun.log
+   d=$(mktemp -d); jupyter nbconvert --to notebook --execute <notebook> --output-dir "$d" --output check > "$d/run.log" 2>&1; echo "exit=$?"; tail -n 15 "$d/run.log"
    ```
 
-   - Pass: `exit=0`, and the log ends with `Writing <n> bytes to /tmp/nbcheck/check.ipynb`.
+   - Pass: `exit=0`, and the log ends with `Writing <n> bytes to <folder>/check.ipynb`.
    - `CellExecutionError`: the log shows the failing cell and the exception. Fix that cell and run the command again.
    - `No such kernel named <x>`: the notebook asks for a kernel this environment does not have. Add `--ExecutePreprocessor.kernel_name=python3` and run again.
    - A cell may hang or run very long: add `--ExecutePreprocessor.timeout=600` to stop any cell after 600 seconds.
    - `jupyter: command not found`, `No module named jupyter` or `Jupyter command jupyter-nbconvert not found`: the environment lacks `nbconvert`. Running also needs `ipykernel`. Ask before you add them.
    - After two failed fixes of the same cell, stop and report the cell number and the exception.
 
-   To store the fresh outputs in the notebook itself, replace `--output-dir /tmp/nbcheck --output check` with `--inplace`. Do that only when the project keeps outputs and you were asked to update them.
+   To store the fresh outputs in the notebook itself, replace `--output-dir "$d" --output check` with `--inplace`. Do that only when the project keeps outputs and you were asked to update them.
 
 4. Deal with outputs according to the project's rule:
-   - Outputs are cleared: `jupyter nbconvert --clear-output --inplace <notebook>`, with the same run form in front. Check: the step 1 script prints `never run` equal to `code cells`.
+   - Outputs are cleared: `jupyter nbconvert --clear-output --inplace <notebook>`, with the same run form in front. Check: the command of step 1 prints `never run` equal to `code cells`.
    - Outputs are kept: make large ones small at the source, then run again with `--inplace`. Show `df.head()` instead of a whole table, remove debug prints, and save big figures to files (see the `plot-to-file` skill).
    - No rule yet: change nothing. Report the cells and their sizes.
 
@@ -108,7 +110,7 @@ First read `AGENTS.md`, section `Notebooks`. It says whether you may run noteboo
    - A line with the value written out is a leak. Replace it with `os.environ["<NAME>"]` and clear that cell's outputs.
    - If the file with the secret was already committed or shared, stop and tell the user. The secret must be replaced; deleting the line does not undo the leak.
 
-7. Before a commit: run the step 1 script once more, then `git --no-pager diff --stat -- <notebook>`. Thousands of changed lines for a small edit mean outputs came along. Go back to step 4.
+7. Before a commit: run the command of step 1 once more, then `git --no-pager diff --stat -- <notebook>`. Thousands of changed lines for a small edit mean outputs came along. Go back to step 4.
 
 ## Report
 

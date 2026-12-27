@@ -41,6 +41,10 @@ const HIDDEN_EVA_HOME_DIRS: [&[&str]; 4] = [
     &[".config", "eva-gates"],
 ];
 
+/// Folder in Eva's data folder with the settings file Eva gives an OMP session. It holds tool
+/// rules and no secrets. A sandboxed OMP may read it, but not change it.
+pub const OMP_SETTINGS_DIR: &str = "omp-settings";
+
 /// Name of the pointer file Eva's daemon writes in `<EVA_HOME>/run/` when its control socket had
 /// to move to a shorter folder (see `eva-daemon`'s `local_socket.rs`).
 const SOCKET_POINTER_FILE: &str = "eva.sock.path";
@@ -255,6 +259,18 @@ fn hidden_paths(
     all
 }
 
+/// The folders with OMP's session settings inside the hidden folders, for an OMP command only.
+fn shown_settings(
+    hidden: &[PathBuf],
+    harness: &str,
+    path_exists: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    if !harness.trim().eq_ignore_ascii_case("omp") {
+        return Vec::new();
+    }
+    hidden.iter().map(|h| h.join(OMP_SETTINGS_DIR)).filter(|p| path_exists(p)).collect()
+}
+
 /// Writable runtime folders a harness needs. Everything else under the harness's home folder
 /// stays read-only.
 fn harness_writable_runtime_dirs(home: &Path, harness: &str) -> Vec<PathBuf> {
@@ -409,6 +425,11 @@ pub fn build_sandbox_argv(
             for dir in &hidden {
                 push_pair(&mut out, "--tmpfs", dir.as_os_str());
             }
+            for dir in shown_settings(&hidden, harness, path_exists) {
+                out.push(OsString::from("--ro-bind"));
+                out.push(dir.as_os_str().to_os_string());
+                out.push(dir.into_os_string());
+            }
 
             // A project inside a hidden folder (an Eva work copy in `<EVA_HOME>/worktrees/`) is
             // bound again on top of the empty mount.
@@ -489,6 +510,24 @@ fn push_seatbelt_hide(profile: &mut String, dirs: &[&PathBuf]) {
     profile.push_str(")\n");
 }
 
+/// Let the hidden folders on the way down to `dir` be looked up, but not listed or read.
+fn push_seatbelt_way_down(profile: &mut String, dir: &Path, hidden: &[PathBuf]) {
+    let mut ways_down: Vec<&Path> = dir
+        .ancestors()
+        .skip(1)
+        .filter(|a| hidden.iter().any(|h| a.starts_with(h)))
+        .collect();
+    ways_down.reverse();
+    if ways_down.is_empty() {
+        return;
+    }
+    profile.push_str("(allow file-read-metadata\n");
+    for dir in ways_down {
+        profile.push_str(&format!("  (literal \"{}\")\n", escape_sbpl(dir)));
+    }
+    profile.push_str(")\n");
+}
+
 /// Build an Apple Seatbelt (SBPL) profile allowing writes only to `project_dir`, private temp,
 /// and existing harness runtime folders, while denying reading, writing and socket connections
 /// inside the credential folders and Eva's private folders (later rules win in SBPL).
@@ -524,6 +563,11 @@ pub fn build_seatbelt_profile(
 
     push_seatbelt_hide(&mut profile, &hidden.iter().collect::<Vec<_>>());
 
+    for dir in shown_settings(&hidden, harness, path_exists) {
+        profile.push_str(&format!("(allow file-read*\n  (subpath \"{}\")\n)\n", escape_sbpl(&dir)));
+        push_seatbelt_way_down(&mut profile, &dir, &hidden);
+    }
+
     // A project inside a hidden folder (an Eva work copy in `<EVA_HOME>/worktrees/`) is opened up
     // again, and anything hidden inside that project is closed again after it. The folders on
     // the way down to it may be looked up (not listed or read): tools such as git resolve the
@@ -536,19 +580,7 @@ pub fn build_seatbelt_profile(
         profile.push_str(&format!(
             "(allow network-outbound\n  (remote unix-socket (subpath \"{project}\"))\n)\n"
         ));
-        let mut ways_down: Vec<&Path> = project_dir
-            .ancestors()
-            .skip(1)
-            .filter(|a| hidden.iter().any(|h| a.starts_with(h)))
-            .collect();
-        ways_down.reverse();
-        if !ways_down.is_empty() {
-            profile.push_str("(allow file-read-metadata\n");
-            for dir in ways_down {
-                profile.push_str(&format!("  (literal \"{}\")\n", escape_sbpl(dir)));
-            }
-            profile.push_str(")\n");
-        }
+        push_seatbelt_way_down(&mut profile, project_dir, &hidden);
         let nested: Vec<&PathBuf> = hidden_inside_project(&hidden, project_dir).collect();
         push_seatbelt_hide(&mut profile, &nested);
     }
@@ -570,7 +602,7 @@ pub fn wrap_command_in_sandbox_for(
 ) -> Result<(), String> {
     let orig_program = cmd.get_program().to_os_string();
     let orig_args: Vec<OsString> = cmd.get_args().map(OsStr::to_os_string).collect();
-    let (wrapper_program, wrapper_args) = build_sandbox_argv(
+    let (wrapper_program, mut wrapper_args) = build_sandbox_argv(
         os,
         &orig_program,
         &orig_args,
@@ -582,6 +614,13 @@ pub fn wrap_command_in_sandbox_for(
         seatbelt_bin,
         path_exists,
     )?;
+
+    // OMP can start beside the project, so that it does not take settings from there.
+    if let Some(beside) = cmd.get_current_dir().filter(|dir| dir.ends_with(OMP_SETTINGS_DIR)) {
+        if let Some(at) = wrapper_args.iter().position(|arg| arg == "--chdir") {
+            wrapper_args[at + 1] = beside.as_os_str().to_os_string();
+        }
+    }
 
     let mut wrapped = Command::new(wrapper_program);
     wrapped.args(wrapper_args);
@@ -1117,6 +1156,50 @@ mod tests {
             sb(&nested)
         )));
         assert!(!profile.contains("(allow file-read* file-write*"), "{profile}");
+    }
+
+    #[test]
+    fn only_a_sandboxed_omp_may_read_its_session_settings() {
+        let home = PathBuf::from("/home/user");
+        let project = home.join("demo-repo");
+        let eva_home = home.join(".eva-runtime");
+        let settings = eva_home.join(OMP_SETTINGS_DIR);
+        let existing: HashSet<PathBuf> =
+            [eva_home.clone(), settings.clone(), project.clone()].into_iter().collect();
+
+        let args = linux_args(&project, "omp", &home, &[], &existing);
+        assert!(
+            pos_of(&args, "--ro-bind", &settings).unwrap() > pos_of(&args, "--tmpfs", &eva_home).unwrap()
+        );
+        assert_eq!(pos_of(&args, "--bind", &settings), None);
+        let codex = linux_args(&project, "codex", &home, &[], &existing);
+        assert_eq!(pos_of(&codex, "--ro-bind", &settings), None);
+
+        let profile = mac_profile(&project, "omp", &home, &[], &existing);
+        assert!(profile.ends_with(&format!(
+            "(allow file-read*\n  (subpath \"{}\")\n)\n(allow file-read-metadata\n  (literal \"{}\")\n)\n",
+            escape_sbpl(&settings),
+            escape_sbpl(&eva_home)
+        )));
+        assert!(!mac_profile(&project, "codex", &home, &[], &existing).contains(OMP_SETTINGS_DIR));
+    }
+
+    #[test]
+    fn omp_beside_its_project_starts_there_and_keeps_only_the_project_writable() {
+        let home = PathBuf::from("/home/user");
+        let project = home.join("demo-repo");
+        let beside = home.join(".eva-runtime").join(OMP_SETTINGS_DIR);
+        for start in [&project, &beside] {
+            let mut cmd = Command::new("omp");
+            cmd.current_dir(start);
+            wrap_command_in_sandbox_for(&mut cmd, "linux", &project, "omp", Some(&home), &[],
+                Some(Path::new(LINUX_BWRAP_PATH)), None, &|p| p == project).unwrap();
+            let args = arg_strings(&cmd);
+            let after = |word: &str| args.iter().position(|a| a == word).map(|at| args[at + 1].clone()).unwrap();
+            assert_eq!(after("--chdir"), start.to_string_lossy());
+            assert!(args.windows(2).any(|w| w[0] == "--bind" && Path::new(&w[1]) == project));
+            assert!(!args.windows(2).any(|w| w[0] == "--bind" && Path::new(&w[1]) == beside));
+        }
     }
 
     #[test]

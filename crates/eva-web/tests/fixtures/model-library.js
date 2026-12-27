@@ -25,7 +25,8 @@
       posts.push(body);
       if (body.package.plugins) return json({
         add: body.package.omp_presets ? ["OMP config.yml · Evening · default = vendor/large"] : [],
-        keep: [], reconnect: ["Plugin · gmail", "Plugin · calendar", "Plugin · missing-app"],
+        keep: [], reconnect: ["Plugin · gmail", "Plugin · calendar", "Plugin · missing-app",
+          "Account · My server · demo (OpenAI-compatible) · add it in Models, then import again"],
         applied: body.apply, review: "transfer",
       });
       return json({ add: ["OMP config.yml · Evening · default = vendor/large, task = vendor/fast · high"],
@@ -52,6 +53,8 @@
     return json(router);
   };
   location.hash = "#/models";
+  await wait(() => q("#models-advanced"), "Models");
+  q('#models-advanced a[href="#/models?tab=library"]').click();
   await wait(() => q("#models-search"), "no library");
   const search = text => {
     q("#models-search").value = text;
@@ -96,10 +99,9 @@
   q('.library-item[data-kind="omp_model"]').click();
   q(".library-dialog[open] select").value = "xhigh";
   action("Use in Chat").click();
-  await wait(() => q("#chat-omp-model")?.value === "openai/gpt-5", "Chat handoff");
-  expect(q("#chat-omp-thinking")?.value === "xhigh", "lost thinking level");
-  expect(q("#chat-composer-engine")?.value === "omp", "wrong agent");
-  expect(!q("#chat-model-connection")?.value, "pinned connection overrode the selected OMP model");
+  await wait(() => menuKit.shown("chat-model-picker") === "GPT-5 · Extra high", "Chat handoff or its thinking level");
+  expect(boxKit.agent() === "omp", "wrong agent");
+  expect(!boxKit.account(), "pinned connection overrode the selected OMP model");
   location.hash = "#/models";
   await wait(() => q("#models-transfer"), "transfer action");
   const review = async presets => {
@@ -133,6 +135,14 @@
   expect(!posts.at(-1).apply && !pluginWrites, "preview connected a service or applied an import");
   q("#plugins-filter").value = "";
   q("#plugins-filter").dispatchEvent(new Event("change"));
+  q("#plugins-search-input").value = "github";
+  q("#plugins-search-input").dispatchEvent(new Event("input", { bubbles: true }));
   await wait(() => q('#plugin-catalog [data-plugin-id="github"]'), "could not return to all plugins");
+  location.hash = "#/models";
+  await wait(() => q("#models-transfer"), "Models again");
+  await review();
+  expect(q("dialog[open]").innerText.includes("Nothing is added yet."), "a review without changes reads as done");
+  action("Add an account").click();
+  await wait(() => q("#models-add-wizard"), "no way to add the missing account");
   return "ok";
 })()

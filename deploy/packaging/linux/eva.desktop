@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Eva
+GenericName=Personal assistant
+Comment=Works on a problem until your own test passes, or says that it still fails
+Exec=/usr/bin/eva open --app --start
+Icon=eva
+Terminal=false
+Categories=Utility;
+Keywords=assistant;agent;chat;

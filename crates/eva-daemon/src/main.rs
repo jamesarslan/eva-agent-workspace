@@ -9,6 +9,7 @@
 //! Unix socket (`<EVA_HOME>/run/eva.sock`, `eva-d evidence-check`).
 //! v0.9.4: run route — who does the work (`/api/workbench/route`, `route::*`).
 
+mod acp_agents;
 mod activity;
 mod agent;
 mod agent_cli_chat;
@@ -16,24 +17,38 @@ mod agent_profiles;
 mod agent_screen;
 mod agent_spaces;
 mod agent_usage;
+mod asking_off;
+mod caller;
 mod vertex_accounts;
 mod market;
 mod approvals_exec;
 mod artifacts_api;
 mod auth_limit;
 mod channels;
+mod chat_files;
+mod chat_history;
+mod chat_references;
+mod chat_live;
+mod chat_mode;
 mod chat_route;
+mod cli_api;
 mod config;
+mod connect_card;
 mod connectors;
 mod custom_routines;
 mod db;
 mod directory;
 mod evidence_gate;
+#[cfg(test)]
+mod fake_model;
 mod factories_api;
+mod find_skill;
 mod freehand_auth_relay;
 mod freehand_chat;
+mod git_read;
 mod harness_chat;
 mod job_files;
+mod level_words;
 mod local;
 mod local_socket;
 mod makers_api;
@@ -43,14 +58,19 @@ mod memory;
 mod model_catalog;
 mod model_connections;
 mod model_order;
-mod notes;
-mod notes_ai;
-mod notes_launch;
-mod notes_pipeline;
+mod modes;
+mod my_chrome;
+mod next_steps;
 mod omp_rpc;
 mod omp_subagent;
+mod open_eva;
+mod open_folder;
+mod other_evas;
+mod own_words;
 mod phone_pair;
 mod policy;
+mod programs;
+mod prompt_words;
 mod projects;
 mod projects_api;
 mod proof_api;
@@ -58,28 +78,28 @@ mod questions_api;
 
 /// Hide console windows for background subprocesses on Windows (`CREATE_NO_WINDOW`)
 /// so a detached daemon never pops open Windows Terminal windows on Windows 11.
+/// The agents, tools and commands that the daemon starts pass here, so this is also where Eva's own
+/// keys stay behind.
 #[inline]
 pub(crate) fn hide_console_window(cmd: &mut std::process::Command) {
+    eva_router::without_own_keys(cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    #[cfg(not(windows))]
-    let _ = cmd;
 }
 
 /// Hide console windows for background `tokio::process::Command` subprocesses on Windows.
 #[inline]
 pub(crate) fn hide_console_window_tokio(cmd: &mut tokio::process::Command) {
+    eva_router::without_own_keys(cmd.as_std_mut());
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    #[cfg(not(windows))]
-    let _ = cmd;
 }
 mod remote_machines;
 mod route;
@@ -87,32 +107,54 @@ mod router;
 mod run_folders;
 mod routines;
 mod runs;
+mod folder_trust;
+mod second_look;
+mod secret_values;
+mod sent_files;
 mod secrets;
 mod sessions_api;
+mod self_check;
+mod server_effort;
+mod server_words;
+mod shown_change;
+mod stand_ins;
+mod settings_health;
 mod speech;
+mod taken_out;
 mod telegram;
 mod templates_api;
 mod terminal_api;
 mod tg_format;
+mod this_computer;
 mod today;
+mod typed_keys;
+mod video;
+mod voice;
 mod wb_plugin;
+mod waiting;
 mod watch;
+mod web_files;
+mod find;
+mod web_search;
+mod web_sources;
+mod whole_body;
+mod work_files;
 mod work_level_api;
 mod work_policy;
 mod work_sessions;
 mod work_sessions_api;
+mod work_tidy_api;
 
 /// Daemon version sourced once from Cargo.toml.
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-use std::convert::Infallible;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Json, Redirect, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
@@ -121,7 +163,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::agent::DiscoveredSkill;
-use crate::config::{default_data_dir, load_config_checked, load_secret, EvaConfig};
+use crate::config::{default_data_dir, load_secret, EvaConfig};
 use crate::db::{ApprovalCard, DotProfile, EvaDb};
 use crate::policy::{ActionKind, CapabilityLevel};
 use crate::router::EndpointHealth;
@@ -231,7 +273,11 @@ async fn require_api_bearer(State(st): State<AppState>, req: Request, next: Next
             if let Some(key) = client_key.as_deref() {
                 st.auth_limiter.record_success(key);
             }
-            next.run(req).await
+            if req.headers().contains_key("x-eva-in-front") {
+                waiting::page_in_front();
+            }
+            let door = caller::Door::new(Arc::clone(&st.terminal));
+            caller::keep_agents_out(State(door), req, next).await
         }
         Err((code, Json(mut body))) => {
             // Read what the caller sent before refusing, so the refusal arrives instead of a
@@ -308,80 +354,6 @@ async fn app_redirect(State(st): State<AppState>, headers: HeaderMap) -> Respons
     ([(header::CACHE_CONTROL, "no-store")], Redirect::permanent("/app/")).into_response()
 }
 
-/// A shared path for the entire module graph. Relative imports inherit it, so a change to
-/// even one embedded dependency gives every module a fresh URL, including same-version builds.
-/// This is only a browser cache key, never a signature or an authorization credential.
-fn web_asset_prefix() -> &'static str {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    use std::sync::OnceLock;
-
-    static PREFIX: OnceLock<String> = OnceLock::new();
-    PREFIX.get_or_init(|| {
-        let mut hash = DefaultHasher::new();
-        for path in eva_web::asset_paths() {
-            path.hash(&mut hash);
-            eva_web::asset(path).expect("listed asset").bytes.hash(&mut hash);
-        }
-        format!("assets/{:016x}/", hash.finish())
-    })
-}
-
-fn serve_app_asset(st: &AppState, headers: &HeaderMap, path: &str) -> Response {
-    if let Err(e) = check_cf_access(&st.cfg, headers) {
-        return e.into_response();
-    }
-    // Existing open clients can still request unversioned assets. A stale build prefix
-    // must never silently resolve to a different build's JavaScript.
-    let path = path
-        .strip_prefix(web_asset_prefix())
-        .filter(|file| file.starts_with("ui/") || file.starts_with("css/"))
-        .unwrap_or(path);
-    let Some(item) = eva_web::asset(path) else {
-        return (
-            StatusCode::NOT_FOUND,
-            [
-                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
-                (header::CONTENT_SECURITY_POLICY, eva_web::CSP),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            "Not found",
-        )
-            .into_response();
-    };
-    let is_html = item.content_type.starts_with("text/html");
-    let cache = "no-store";
-    let hdrs = [
-        (header::CONTENT_TYPE, item.content_type),
-        (header::CONTENT_SECURITY_POLICY, eva_web::CSP),
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        (header::REFERRER_POLICY, "no-referrer"),
-        (header::CACHE_CONTROL, cache),
-    ];
-    if is_html {
-        let html = std::str::from_utf8(item.bytes)
-            .unwrap_or_default()
-            .replace("src=\"/ui/", &format!("src=\"/app/{}ui/", web_asset_prefix()))
-            .replace("href=\"/css/", &format!("href=\"/app/{}css/", web_asset_prefix()));
-        (hdrs, html).into_response()
-    } else {
-        (hdrs, item.bytes).into_response()
-    }
-}
-
-async fn app_index(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    serve_app_asset(&st, &headers, "index.html")
-}
-
-async fn app_asset(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Path(path): Path<String>,
-) -> Response {
-    serve_app_asset(&st, &headers, &path)
-}
-
 async fn api_health(State(st): State<AppState>) -> Json<Value> {
     let bearer_enforced = normalize_bearer(st.api_bearer.as_deref()).is_some();
     let mut body = json!({
@@ -398,6 +370,7 @@ async fn api_health(State(st): State<AppState>) -> Json<Value> {
         "makers": true,
         "telegram_enabled": st.cfg.telegram.enabled && telegram::telegram_token().is_some(),
         "telegram_bot": st.cfg.telegram.bot_username,
+        "settings": st.cfg.settings_watch.report(),
         "status": "ok"
     });
     if !bearer_enforced {
@@ -423,7 +396,6 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
         "approvals_list",
         "today",
         "turn_activity",
-        "recordings",
         "approval_execution",
         "routine_runs",
         "connectors",
@@ -441,6 +413,7 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("plugins");
     f.push("packs");
     f.push("machines");
+    f.push("other_evas");
     f.push("models");
     f.push("templates");
     f.push("personal_templates");
@@ -451,6 +424,7 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("work_level");
     f.push("phone_pairing");
     f.push("model_order");
+    f.push("web_search");
     f.push("run_route_first_pick");
     // The web app's "New run" form (`run_folders` in the run route) and `POST /api/runs/{id}/reply`.
     f.push("run_start");
@@ -463,7 +437,6 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("terminal");
     f.push("mcp_server");
     f.push("plugin_crud");
-    f.push("plugin_sharing_batch");
     f.push("first_plugin_setup");
     f.push("chat_plugin_scope");
     f.push("native_tool_scope");
@@ -473,54 +446,64 @@ fn health_features(local_socket: bool, cfg: &EvaConfig) -> Vec<&'static str> {
     f.push("native_agent_routes");
     f.push("device_readiness");
     f.push("agent_suggestions");
+    f.push("open_folder");
+    f.push("own_skills");
+    f.push("chat_setup");
     f.push("vertex_accounts");
     f.push("native_task_keywords");
     f.push("machine_add");
+    // Adding a computer with one password, `/api/local/computers/…`.
+    f.push("computers");
     f.push("setup_package");
     f.push("chat_channels");
     f.push("vendor_chat_plugins");
     f.push("memory_consolidation");
     f.push("paired_project_memory");
     f.push("openrouter_models");
+    // One menu of models for every account, `/api/local/model-menu`.
+    f.push("model_menu");
     f.push("plugin_project_access");
+    f.push("plugin_connect");
     f.push("desktop_review");
     f.push("omp_work_plugins");
     #[cfg(unix)]
     f.push("pi_chat_signin");
     f.push("session_tool_allows");
+    f.push("asking_off");
     f.push("work_sessions");
     f.push("model_connections");
     f.push("agent_profiles");
     f.push("chat_stop");
+    f.push("chat_steer");
     f.push("freehand_connection_switch");
     f.push("freehand_callback_relay");
     f.push("proofs");
     f.push("offline_checks");
+    f.push("doctor_repair");
     f
 }
 
 fn custom_schedule_label(schedule: &custom_routines::RoutineSchedule) -> String {
+    let one_time = schedule.time.as_deref().is_none_or(|time| !time.contains(','));
     match schedule.kind {
         custom_routines::ScheduleKind::Manual => "Manual".to_string(),
-        custom_routines::ScheduleKind::Daily => {
+        custom_routines::ScheduleKind::Daily if one_time => {
             format!("Daily at {}", schedule.time.as_deref().unwrap_or("08:00"))
         }
-        custom_routines::ScheduleKind::Weekdays => {
+        custom_routines::ScheduleKind::Weekdays if one_time => {
             format!("Weekdays at {}", schedule.time.as_deref().unwrap_or("08:00"))
-        }
-        custom_routines::ScheduleKind::EveryHours => {
-            let h = schedule.hours.unwrap_or(1);
-            if h == 1 {
-                "Every hour".to_string()
-            } else {
-                format!("Every {h} hours")
-            }
         }
         custom_routines::ScheduleKind::AfterRun => schedule
             .when
             .unwrap_or(custom_routines::AfterRunWhen::Any)
             .understood_label()
             .to_string(),
+        custom_routines::ScheduleKind::AfterRoutine => "After another routine".to_string(),
+        custom_routines::ScheduleKind::PageChanges => format!("When {} changes", schedule.on.as_deref().unwrap_or("a page")),
+        custom_routines::ScheduleKind::NewFiles => {
+            format!("When a file arrives, changes or is deleted in {}", custom_routines::watch::place(schedule.on.as_deref().unwrap_or("a folder")))
+        }
+        _ => custom_routines::days::words(schedule).unwrap_or_else(|| "On a schedule".to_string()),
     }
 }
 
@@ -660,7 +643,7 @@ async fn api_overview(State(st): State<AppState>, headers: HeaderMap) -> impl In
         "accounts": st.cfg.connectors.accounts,
         "default_repo": st.cfg.workbench.default_repo,
         "workbench": cached.workbench,
-        "recordings": notes::overview_summary(&st.cfg, &st.db),
+        "recordings": taken_out::overview(),
         "routines": routines::overview(&st.cfg, &st.db),
         "connectors": connectors::overview(),
         "runs": runs
@@ -706,6 +689,37 @@ struct ChatInput {
     chat_model: Option<String>,
     #[serde(default)]
     route: Option<chat_route::Choice>,
+    /// Uploaded files (`chat_files`) sent with this message.
+    #[serde(default)]
+    files: Vec<String>,
+    /// An earlier question this one replaces, with every message after it.
+    #[serde(default)]
+    replace_from: Option<i64>,
+    /// Ask an agent on its default route whether it is signed in before the message is saved.
+    /// The web chat sets it; "Send anyway" leaves it out.
+    #[serde(default)]
+    check_sign_in: bool,
+}
+
+/// What a failed turn tells the client. The code lets the chat offer the right next step.
+fn turn_error(e: &str) -> Value {
+    if e == db::CHAT_BUSY {
+        return json!({ "code": "chat_busy", "error": e });
+    }
+    if e == db::CHAT_CHANGED {
+        return json!({ "code": "chat_changed", "error": e });
+    }
+    if e == chat_route::REVIEW || e == chat_route::TOO_LONG || e == chat_route::PLUGIN_REVIEW {
+        return json!({ "code": "chat_route", "error": e });
+    }
+    // SQLite's own words for a full disk, and those of the system for a file.
+    if e.contains("disk is full") || e.contains("No space left on device") {
+        return json!({ "code": "disk_full", "error": "The disk of the computer Eva runs on is full. Free some space, then send your message again." });
+    }
+    match agent_profiles::host::signed_out(e) {
+        Some((agent, account)) => json!({ "code": "sign_in_required", "agent": agent, "account": account, "error": e }),
+        None => json!({ "error": e }),
+    }
 }
 
 /// A guarded retry names the latest message the user reviewed, or 0 for an
@@ -798,7 +812,7 @@ fn parse_chat_turn_overrides(
             || !matches!(chat_mode.as_deref(), Some("freeform" | "build")))
     {
         return Err((StatusCode::BAD_REQUEST, Json(json!({
-            "error":"Choose a project and Build or Autonomous in Eva Native to request changes."
+            "error":"Choose a folder in Eva Native (not Plan first) to request changes."
         }))).into_response());
     }
     Ok((chat_engine, chat_mode, chat_model))
@@ -836,6 +850,9 @@ const THREADS_MAX_LIMIT: usize = 1000;
 struct ThreadsQuery {
     #[serde(default)]
     limit: Option<String>,
+    /// List the chats that were put away instead of the current ones.
+    #[serde(default)]
+    archived: bool,
 }
 
 async fn api_list_threads(
@@ -854,9 +871,29 @@ async fn api_list_threads(
         .filter(|n| *n >= 1)
         .map(|n| n.min(THREADS_MAX_LIMIT))
         .unwrap_or(THREADS_DEFAULT_LIMIT);
-    let mut threads = st.db.list_threads(&dot_id, limit + 1).unwrap_or_default();
+    let mut threads = if q.archived {
+        st.db.archived_threads(&dot_id, limit + 1)
+    } else {
+        st.db.list_threads(&dot_id, limit + 1)
+    }
+    .unwrap_or_default();
     let has_more = threads.len() > limit;
     threads.truncate(limit);
+    let running = activity::running_threads(&dot_id);
+    let unused = custom_routines::unused_chats(&st.db, &dot_id);
+    let threads: Vec<Value> = threads
+        .iter()
+        .map(|t| {
+            let mut item = json!(t);
+            if running.contains(&t.id) {
+                item["running"] = json!(true);
+            }
+            if unused.contains(&t.id) {
+                item["unused"] = json!(true);
+            }
+            item
+        })
+        .collect();
     Json(json!({ "dot_id": dot_id, "threads": threads, "has_more": has_more })).into_response()
 }
 
@@ -911,10 +948,11 @@ async fn api_list_messages(
         return e.into_response();
     }
     let separate = is_separate_notices(tq.notices.as_deref());
-    let messages = match st.db.list_messages_for_thread(&dot_id, &tq.thread_id, 60) {
+    let mut messages = match st.db.list_messages_for_thread(&dot_id, &tq.thread_id, 60) {
         Ok(rows) => rows,
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Could not read the conversation." }))).into_response(),
     };
+    st.db.drop_spent_undos(&mut messages);
     let msgs: Vec<db::ChatMessage> = messages
         .into_iter()
         .map(|m| m.for_notices_mode(separate))
@@ -937,7 +975,7 @@ async fn api_chat_dot(
         Err(e) => return e.into_response(),
     };
     let user_text = body.message.trim().to_string();
-    if user_text.is_empty() {
+    if user_text.is_empty() && body.files.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Empty message"}))).into_response();
     }
     let (chat_engine, chat_mode, chat_model) = match parse_chat_turn_overrides(&body) {
@@ -955,12 +993,27 @@ async fn api_chat_dot(
         .obfuscate_if_enabled(&st.db, &user_text)
         .text;
     let chat_engine = chat_engine.or_else(|| routed.is_none().then(|| st.cfg.chat_engine_for(&dot_id)));
-    let route = match chat_route::prepare(&st, &headers, routed.is_some(), body.route, chat_engine, latest_message_id).await {
+    let engine = chat_engine.unwrap_or_else(|| st.cfg.chat_engine_for(&dot_id));
+    if let Err(e) = st.db.check_files(&dot_id, &body.thread_id, &body.files, engine) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e, "code": "chat_file" }))).into_response();
+    }
+    let asked = Some(stand_ins::Asked { dot_id: &dot_id, selector: chat_model.as_deref() });
+    let route = match chat_route::prepare(&st, &headers, routed.is_some(), body.route, chat_engine, latest_message_id, asked).await {
         Ok(route) => route,
         Err(resp) => return resp,
     };
+    if body.check_sign_in {
+        if let Some(sentence) = chat_route::signed_out(route.as_ref(), chat_engine).await {
+            return (StatusCode::CONFLICT, Json(turn_error(&sentence))).into_response();
+        }
+    }
     let cfg = Arc::clone(&st.cfg);
-    let db = st.db.clone();
+    let mut db = st.db.clone();
+    db.files = body.files;
+    db.replace_from = body.replace_from;
+    let answers = chat_engine.unwrap_or_else(|| st.cfg.chat_engine_for(&dot_id));
+    let profile = route.as_ref().and_then(chat_route::Route::profile);
+    db.stand_ins = stand_ins::prepare(&st, &dot_id, answers, profile, chat_model.as_deref()).await.map(Arc::new);
     let tid = body.thread_id.clone();
     let turn_opts = agent::TurnRunOptions {
         desktop: None,
@@ -970,6 +1023,7 @@ async fn api_chat_dot(
         chat_mode,
         chat_model,
         questions: Some(Arc::clone(&st.questions)),
+        work_sessions: st.work_sessions.clone(),
         local_mcp_url: Some(freehand_chat::local_mcp_url_for_bind(&st.cfg.server.bind)),
         api_bearer: st.api_bearer.clone(),
     };
@@ -1004,13 +1058,13 @@ async fn api_chat_dot(
             }
             Json(payload).into_response()
         }
-        Err(e) if e == db::CHAT_CHANGED => {
-            (StatusCode::CONFLICT, Json(json!({ "code": "chat_changed", "error": e }))).into_response()
+        Err(e) => {
+            let body = turn_error(&e);
+            // 409 means that nothing was saved. A sign-in can also fail after the message was.
+            let unsent = matches!(body["code"].as_str(), Some("chat_busy" | "chat_changed" | "chat_route"));
+            let status = if unsent { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+            (status, Json(body)).into_response()
         }
-        Err(e) if e == chat_route::REVIEW || e == chat_route::TOO_LONG || e == chat_route::PLUGIN_REVIEW => {
-            (StatusCode::CONFLICT, Json(json!({ "code": "chat_route", "error": e }))).into_response()
-        }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
 
@@ -1023,6 +1077,12 @@ fn chat_stream_keep_alive(every: Duration) -> KeepAlive {
 
 fn sse_status_payload(stage: &str, text: &str, model: Option<&str>) -> Value {
     let mut v = json!({ "stage": stage, "text": text });
+    if stage == "worker" {
+        if let Some((id, state)) = harness_chat::tasks::worker_state(text) {
+            v["worker_id"] = json!(id);
+            v["worker_state"] = json!(state);
+        }
+    }
     if stage == "approval" {
         if let Some(id) = model.filter(|m| !m.is_empty()) {
             v["approval_id"] = json!(id);
@@ -1058,22 +1118,22 @@ fn note_streamed_text(raw: &str) {
 
 fn emit_filtered_delta(
     filter: &std::cell::RefCell<eva_router::ThinkingStreamFilter>,
-    tx: &mpsc::UnboundedSender<Event>,
+    feed: &chat_live::Feed,
     chunk: &str,
 ) {
     let clean = filter.borrow_mut().push(chunk);
     if !clean.is_empty() {
-        let _ = tx.send(sse_event("delta", &json!({ "delta": clean, "text": clean })));
+        feed.send("delta", json!({ "delta": clean, "text": clean }));
     }
 }
 
 fn flush_filtered_delta(
     filter: std::cell::RefCell<eva_router::ThinkingStreamFilter>,
-    tx: &mpsc::UnboundedSender<Event>,
+    feed: &chat_live::Feed,
 ) {
     let tail = filter.into_inner().finish();
     if !tail.is_empty() {
-        let _ = tx.send(sse_event("delta", &json!({ "delta": tail, "text": tail })));
+        feed.send("delta", json!({ "delta": tail, "text": tail }));
     }
 }
 
@@ -1095,7 +1155,7 @@ async fn api_chat_dot_stream(
         Err(e) => return e.into_response(),
     };
     let user_text = body.message.trim().to_string();
-    if user_text.is_empty() {
+    if user_text.is_empty() && body.files.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Empty message"}))).into_response();
     }
     let (chat_engine, chat_mode, chat_model) = match parse_chat_turn_overrides(&body) {
@@ -1113,6 +1173,10 @@ async fn api_chat_dot_stream(
         .obfuscate_if_enabled(&st.db, &user_text)
         .text;
     let chat_engine = chat_engine.or_else(|| routed.is_none().then(|| st.cfg.chat_engine_for(&dot_id)));
+    let engine = chat_engine.unwrap_or_else(|| st.cfg.chat_engine_for(&dot_id));
+    if let Err(e) = st.db.check_files(&dot_id, &body.thread_id, &body.files, engine) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": e, "code": "chat_file" }))).into_response();
+    }
     let (tx, rx) = mpsc::unbounded_channel::<Event>();
     let desktop = if headers.contains_key("x-eva-local-desktop") {
         let guarded = routed.is_some() && query.is_none() && dot_id == "eva"
@@ -1123,22 +1187,39 @@ async fn api_chat_dot_stream(
             Err(resp) => return resp,
         }
     } else { None };
-    let route = match chat_route::prepare(&st, &headers, routed.is_some(), body.route, chat_engine, latest_message_id).await {
+    // An agent with models of its own, or one that uses this computer, keeps to its account.
+    let asked = (desktop.is_none() && !headers.contains_key("x-eva-agent-routing"))
+        .then_some(stand_ins::Asked { dot_id: &dot_id, selector: chat_model.as_deref() });
+    let route = match chat_route::prepare(&st, &headers, routed.is_some(), body.route, chat_engine, latest_message_id, asked).await {
         Ok(route) => route,
         Err(resp) => return resp,
     };
+    if body.check_sign_in {
+        if let Some(sentence) = chat_route::signed_out(route.as_ref(), chat_engine).await {
+            return (StatusCode::CONFLICT, Json(turn_error(&sentence))).into_response();
+        }
+    }
     if desktop.is_some() && route.as_ref().and_then(chat_route::Route::profile).is_none() {
         return (StatusCode::BAD_REQUEST, Json(json!({"error":"Choose a saved model account for this request.", "code":"local_desktop"}))).into_response();
     }
     let cfg = Arc::clone(&st.cfg);
     let mut db = st.db.clone();
+    db.files = body.files;
+    db.replace_from = body.replace_from;
     db.reviewed_agent_revision = headers.get("x-eva-agent-revision")
         .map(|v| v.to_str().ok().and_then(|s| s.parse::<i64>().ok()).unwrap_or(-1));
-    db.project_access = agent_spaces::access::Access::parse(
-        headers.get("x-eva-project-access").and_then(|v| v.to_str().ok()));
+    db.mentions = desktop.is_none();
     db.direct_chat = routed.is_some() && desktop.is_none() && query.is_none()
         && headers.get("x-eva-agent").is_some_and(|s|s=="active")
         && local::plugin_desktop::same_computer(peer.map(|p|p.0.0),&headers);
+    db.project_access = {
+        use agent_spaces::access::Access;
+        let sent = Access::parse(headers.get("x-eva-project-access").and_then(|v| v.to_str().ok()));
+        let agent = agent_spaces::load(&st.db, &dot_id).ok().flatten();
+        let level = eva_worklevel::current_level(&st.db.data_dir());
+        let free = Access::Smart.limited(db.direct_chat, agent.as_ref(), "", level) == Access::Smart;
+        chat_mode::for_turn(&st.db, &dot_id, &body.thread_id, sent, free)
+    };
     if let Some(review)=headers.get("x-eva-agent-routing"){
         if review!="reviewed" || !db.direct_chat || route.is_none() ||
             chat_engine!=Some(config::ChatEngine::Harness) || latest_message_id.is_none(){
@@ -1149,6 +1230,9 @@ async fn api_chat_dot_stream(
             Ok(plan)=>db.model_routes=Some(Arc::new(plan)),
             Err(msg)=>return (StatusCode::CONFLICT,Json(json!({"error":msg,"code":"chat_route"}))).into_response(),
         }
+    } else if desktop.is_none() {
+        let profile = route.as_ref().and_then(chat_route::Route::profile);
+        db.stand_ins = stand_ins::prepare(&st, &dot_id, engine, profile, chat_model.as_deref()).await.map(Arc::new);
     }
     let tid = body.thread_id;
     let questions = Arc::clone(&st.questions);
@@ -1160,14 +1244,41 @@ async fn api_chat_dot_stream(
         chat_mode,
         chat_model,
         questions: Some(Arc::clone(&questions)),
+        work_sessions: st.work_sessions.clone(),
         local_mcp_url: Some(freehand_chat::local_mcp_url_for_bind(&st.cfg.server.bind)),
         api_bearer: st.api_bearer.clone(),
     };
-    // Detached on purpose: if the client disconnects, sends fail silently and the turn still completes + saves.
+    // `feed` also keeps what was shown, so the page can come back to it (`chat_live`).
+    let feed = chat_live::Feed::new(tx, &dot_id, &tid);
+    answer_chat(cfg, db, ChatTurn { dot_id, tid, actor, user_text, separate, opts: turn_opts }, questions, feed, None);
+    chat_live::stream(rx)
+}
+
+/// One question to an agent, with everything that was decided about it.
+struct ChatTurn {
+    dot_id: String,
+    tid: String,
+    actor: String,
+    user_text: String,
+    separate: bool,
+    opts: agent::TurnRunOptions,
+}
+
+/// Detached on purpose: if the client disconnects, sends fail silently and the turn still completes + saves.
+/// `saved` hears when the question is in the chat. It hears nothing when the question was refused.
+fn answer_chat(
+    cfg: Arc<EvaConfig>,
+    db: EvaDb,
+    turn: ChatTurn,
+    questions: Arc<questions_api::QuestionBroker>,
+    feed: chat_live::Feed,
+    saved: Option<tokio::sync::oneshot::Sender<()>>,
+) -> tokio::task::JoinHandle<Result<(), String>> {
+    let ChatTurn { dot_id, tid, actor, user_text, separate, opts: turn_opts } = turn;
     tokio::spawn(async move {
         let mut broker_rx = questions.subscribe();
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let fwd_tx = tx.clone();
+        let fwd_feed = feed.clone();
         let fwd_dot = dot_id.clone();
         let fwd_tid = tid.clone();
         let forwarder = tokio::spawn(async move {
@@ -1177,17 +1288,14 @@ async fn api_chat_dot_stream(
                     thread_id: t,
                     batch,
                 } if d == fwd_dot && t == fwd_tid => {
-                    let _ = fwd_tx.send(sse_event(
-                        "questions",
-                        &json!({ "batch": batch, "dot_id": d, "thread_id": t }),
-                    ));
+                    fwd_feed.send("questions", json!({ "batch": batch, "dot_id": d, "thread_id": t }));
                 }
                 questions_api::BrokerEvent::TodoUpdated {
                     dot_id: d,
                     thread_id: t,
                     items,
                 } if d == fwd_dot && t == fwd_tid => {
-                    let _ = fwd_tx.send(sse_event("todo", &json!({ "items": items })));
+                    fwd_feed.send("todo", json!({ "items": items }));
                 }
                 _ => {}
             };
@@ -1208,27 +1316,38 @@ async fn api_chat_dot_stream(
             }
         });
 
-        let status_tx = tx.clone();
-        let activity_tx = tx.clone();
-        let delta_tx = tx.clone();
+        let turn_feed = feed.clone();
         let snap_questions = Arc::clone(&questions);
         let snap_dot = dot_id.clone();
         let snap_tid = tid.clone();
         let res = tokio::task::spawn_blocking(move || {
+            let feed = turn_feed;
+            let (activity_feed, gauges_feed, news_feed) = (feed.clone(), feed.clone(), feed.clone());
+            let activity_db = db.clone();
+            let saved = std::sync::Mutex::new(saved);
             let rec = activity::TurnRecorder::pending_chat(
                 &db,
                 &dot_id,
                 &tid,
                 Box::new(move |snap| {
+                    // The first activity comes right after the question was saved.
+                    if !activity_feed.started() {
+                        activity_feed.start(&snap.turn_id, activity_db.question_id(&snap.turn_id));
+                        if let Some(saved) = saved.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                            let _ = saved.send(());
+                        }
+                    }
                     let mut enriched = snap.clone();
                     enriched.pending_questions =
                         snap_questions.list_pending(Some(&snap_dot), Some(&snap_tid));
                     enriched.todos = snap_questions.get_todos(&snap_dot, &snap_tid);
-                    let _ = activity_tx.send(sse_event("activity", &json!(enriched)));
+                    activity_feed.send("activity", json!(enriched));
                 }),
-            );
+            )
+            .with_gauges(Box::new(move |gauges| gauges_feed.send("gauges", json!(gauges))))
+            .with_news(Box::new(move |name, what| news_feed.send(name, what)));
             let progress = |stage: &str, text: &str, model: Option<&str>| {
-                let _ = status_tx.send(sse_event("status", &sse_status_payload(stage, text, model)));
+                feed.send("status", sse_status_payload(stage, text, model));
             };
             let filter = std::cell::RefCell::new(new_stream_filter());
             let streamed = std::cell::RefCell::new(String::new());
@@ -1238,14 +1357,14 @@ async fn api_chat_dot_stream(
                     db.first_delta.notify_one();
                 }
                 streamed.borrow_mut().push_str(text);
-                emit_filtered_delta(&filter, &delta_tx, text);
+                emit_filtered_delta(&filter, &feed, text);
             };
             let turn_res = activity::run_turn_recorded_with_options(
                 &cfg, &db, &dot_id, &tid, &actor, &user_text, &progress, &on_delta, &rec, turn_opts,
             );
             note_streamed_text(&streamed.borrow());
             if turn_res.is_ok() {
-                flush_filtered_delta(filter, &delta_tx);
+                flush_filtered_delta(filter, &feed);
             }
             turn_res
         })
@@ -1253,7 +1372,7 @@ async fn api_chat_dot_stream(
         .unwrap_or_else(|_| Err("chat task panicked".into()));
         let _ = stop_tx.send(());
         let _ = forwarder.await;
-        let terminal = match res {
+        match res {
             Ok((saved, adc_reauth)) => {
                 let view = saved.for_notices_mode(separate);
                 let mut payload = json!({
@@ -1265,22 +1384,56 @@ async fn api_chat_dot_stream(
                 if view.tools_used_omitted > 0 {
                     payload["tools_used_omitted"] = json!(view.tools_used_omitted);
                 }
-                sse_event("reply", &payload)
+                feed.finish("reply", payload);
+                Ok(())
             }
-            Err(e) if e == db::CHAT_CHANGED => sse_event("error", &json!({ "code": "chat_changed", "error": e })),
-            Err(e) if e == chat_route::REVIEW || e == chat_route::TOO_LONG || e == chat_route::PLUGIN_REVIEW => sse_event("error", &json!({ "code": "chat_route", "error": e })),
-            Err(e) => sse_event("error", &json!({ "error": e })),
-        };
-        let _ = tx.send(terminal);
-    });
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|ev| (Ok::<Event, Infallible>(ev), rx))
-    });
-    (
-        [("x-accel-buffering", "no")],
-        Sse::new(stream).keep_alive(chat_stream_keep_alive(CHAT_STREAM_PING)),
-    )
-        .into_response()
+            Err(e) => {
+                feed.finish("error", turn_error(&e));
+                Err(e)
+            }
+        }
+    })
+}
+
+/// A message that came without a page, in the words of whoever sent it.
+struct SentHere {
+    dot: String,
+    thread: String,
+    actor: String,
+    text: String,
+    /// The last message that was there when the route was chosen.
+    last: i64,
+    chosen: chat_route::Again,
+}
+
+/// Save it and let the agent answer. Ends when the question is in the chat, or with why it is not.
+async fn take_message(st: &AppState, mut db: EvaDb, sent: SentHere) -> Result<(), String> {
+    let SentHere { dot, thread, actor, text, last, chosen } = sent;
+    let user_text = st.db.secrets_vault.obfuscate_if_enabled(&st.db, text.trim()).text;
+    db.stand_ins = if chosen.explicit { None } else {
+        stand_ins::prepare(st, &dot, chosen.engine, chosen.route.profile(), chosen.model.as_deref()).await.map(Arc::new)
+    };
+    let (nobody, _) = mpsc::unbounded_channel::<Event>();
+    let feed = chat_live::Feed::new(nobody, &dot, &thread);
+    let opts = agent::TurnRunOptions {
+        desktop: None,
+        latest_message_id: Some(last),
+        route: Some(chosen.route),
+        chat_engine: Some(chosen.engine),
+        chat_mode: Some(chosen.mode.into()),
+        chat_model: chosen.model,
+        questions: Some(Arc::clone(&st.questions)),
+        work_sessions: st.work_sessions.clone(),
+        local_mcp_url: Some(freehand_chat::local_mcp_url_for_bind(&st.cfg.server.bind)),
+        api_bearer: st.api_bearer.clone(),
+    };
+    let (saved, is_saved) = tokio::sync::oneshot::channel();
+    let turn = ChatTurn { dot_id: dot, tid: thread, actor, user_text, separate: true, opts };
+    let answer = answer_chat(Arc::clone(&st.cfg), db, turn, Arc::clone(&st.questions), feed, Some(saved));
+    match is_saved.await {
+        Ok(()) => Ok(()),
+        Err(_) => answer.await.unwrap_or_else(|_| Err("chat task panicked".into())),
+    }
 }
 
 /// v0.9.0: the newest turn of a thread, for a client that reconnects mid-turn.
@@ -1318,16 +1471,25 @@ async fn api_stop_dot_turn(
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
-    let body_tid = serde_json::from_slice::<Value>(&body)
-        .ok()
+    let parsed_body = serde_json::from_slice::<Value>(&body).ok();
+    let body_tid = parsed_body
+        .as_ref()
         .and_then(|v| v.get("thread_id").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_default();
+    let steer = parsed_body
+        .as_ref()
+        .and_then(|v| v.get("steer").and_then(Value::as_bool))
+        .unwrap_or(false);
     let thread_id = if !body_tid.trim().is_empty() {
         body_tid.trim().to_string()
     } else {
         tq.thread_id.trim().to_string()
     };
-    let stopped = activity::cancel_thread(&dot_id, &thread_id);
+    let stopped = if steer {
+        activity::cancel_thread_for_steer(&dot_id, &thread_id)
+    } else {
+        activity::cancel_thread(&dot_id, &thread_id)
+    };
     st.db.append_audit(
         &actor,
         "chat_turn_stop",
@@ -1364,7 +1526,7 @@ async fn api_list_session_allows(
     if let Err(e) = check_cf_access(&st.cfg, &headers) {
         return e.into_response();
     }
-    match st.db.list_chat_session_allows(&dot_id, &q.thread_id) {
+    match harness_chat::session_allows_for_review(&st.db, &dot_id, &q.thread_id) {
         Ok(allows) => Json(json!({
             "dot_id": dot_id,
             "thread_id": q.thread_id,
@@ -1401,9 +1563,7 @@ async fn api_clear_session_allows(
                     key_opt.unwrap_or("*"),
                 ),
             );
-            let allows = st
-                .db
-                .list_chat_session_allows(&dot_id, &q.thread_id)
+            let allows = harness_chat::session_allows_for_review(&st.db, &dot_id, &q.thread_id)
                 .unwrap_or_default();
             Json(json!({
                 "ok": true,
@@ -1424,6 +1584,9 @@ struct MemoryPatchInput {
     value: String,
     #[serde(default = "default_fact")]
     category: String,
+    /// Set by `eva mcp`, so the list of notes shows that an agent wrote it.
+    #[serde(default)]
+    connected: bool,
 }
 fn default_fact() -> String { "fact".into() }
 
@@ -1436,8 +1599,9 @@ async fn api_patch_memory(
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
-    match st.db.patch_core_state(&body.key, &body.value, &body.category) {
-        Ok(()) => {
+    let origin = if body.connected { memory::Origin::Connected } else { memory::Origin::Owner };
+    match st.db.save_core_note(&body.key, &body.value, &body.category, origin) {
+        Ok(_) => {
             st.db.append_audit(&actor, "patch_memory", "Saved a core note");
             Json(json!({ "ok": true, "core_yaml": st.db.render_core_memory_yaml() })).into_response()
         }
@@ -1460,7 +1624,8 @@ async fn api_search_memory(
         return e.into_response();
     }
     let hits = st.db.search_archive(&sq.q, 20).unwrap_or_default();
-    Json(json!({ "query": sq.q, "results": hits })).into_response()
+    let core_yaml = st.db.render_core_memory_yaml();
+    Json(json!({ "query": sq.q, "results": hits, "core_yaml": core_yaml })).into_response()
 }
 
 async fn api_compact_memory(
@@ -1476,7 +1641,7 @@ async fn api_compact_memory(
     phone_pair::drain_body(body).await;
     let cfg = Arc::clone(&st.cfg);
     let db = st.db.clone();
-    let res = tokio::task::spawn_blocking(move || memory::compact_dot_history_lanes(&cfg.ready_lanes(), &db, "eva"))
+    let res = tokio::task::spawn_blocking(move || memory::compact_dot_history_lanes(&agent_spaces::routes::of(&cfg, &db, "eva")?, &db, "eva"))
         .await
         .unwrap_or_else(|_| Err("compaction panicked".into()));
     match res {
@@ -1809,14 +1974,15 @@ async fn api_launch_wb(
     let task2 = task.clone();
     let work = eva_worklevel::current_level(&st.db.data_dir());
     let res = tokio::task::spawn_blocking(move || {
-        wb_plugin::launch_wb_task(&wb, &repo_for_wb, &p2, &wf2, &task2, policy, work)
+        let msg = wb_plugin::launch_wb_task(&wb, &repo_for_wb, &p2, &wf2, &task2, policy, work)?;
+        let run_id = wb_plugin::id_of_started(&wb.wb_bin, &msg);
+        Ok::<_, String>((msg, run_id))
     })
     .await
     .unwrap_or_else(|_| Err("launch panicked".into()));
 
     match res {
-        Ok(msg) => {
-            let run_id = wb_plugin::extract_run_id(&msg);
+        Ok((msg, run_id)) => {
             route::record_launch(
                 &st.db,
                 "api",
@@ -1887,7 +2053,7 @@ async fn api_launch_swarm(
         let r = eva_worklevel::check_ceiling(work, eva_worklevel::WorkLevel::Balanced, "A swarm")
             .expect_err("Safe is below Balanced");
         let mut body = r.to_json();
-        body["error"] = json!(wb_plugin::SAFE_REFUSES_SWARM);
+        body["error"] = json!(wb_plugin::safe_refuses_swarm());
         return (StatusCode::CONFLICT, Json(body)).into_response();
     }
     // Enforced inside `launch_wb_swarm`; asked here first for the status and code (see `api_launch_wb`).
@@ -1934,7 +2100,7 @@ async fn evidence_check(st: AppState, actor: String, via: &'static str, body: ev
     let given = body.run_id.clone();
     // The run link is decided when the check arrives ("the run that is running at that moment").
     let (run_id, linked_by) = tokio::task::spawn_blocking(move || runs::link_for_check(&cfg, given.as_deref())).await.unwrap_or((None, None));
-    let lanes = st.cfg.ready_lanes();
+    let lanes = st.cfg.answering_lanes();
     let title = body.title.clone();
     let verdict = tokio::task::spawn_blocking(move || evidence_gate::run_evidence_gate_lanes(&lanes, &body))
         .await
@@ -2029,6 +2195,10 @@ fn daemon_home_lock_excludes_duplicate_recovery_and_releases_on_exit() {
 }
 
 fn main() {
+    // ssh started this program to ask a question. It carries that to the running Eva and ends.
+    if let Some(socket) = std::env::var_os(eva_machines::askpass::SOCKET_ENV) {
+        std::process::exit(eva_machines::askpass::ask(std::path::Path::new(&socket)));
+    }
     // The screen helper owns a single Chrome child. Keep it single threaded
     // while passing the two private pipe handles to the browser.
     if std::env::args_os().skip(1).eq(["screen-host"]) {
@@ -2036,11 +2206,23 @@ fn main() {
         agent_screen::serve();
         return;
     }
+    // Beside a sign-in window: it ends the window when Eva is gone.
+    if std::env::args_os().nth(1).is_some_and(|word| word == "sign-in-window") {
+        std::process::exit(agent_screen::keep_window(std::env::args_os().skip(2)));
+    }
     if std::env::args_os().skip(1).eq(["work-host"]) {
         eva_worklevel::mark_started_by_eva();
         watch::remote::host::serve();
         return;
     }
+    if std::env::args_os().nth(1).is_some_and(|word| word == "small-browser") {
+        match std::env::args_os().skip(2).collect::<Vec<_>>().as_slice() {
+            [] => return local::small_browser::answer(false),
+            [get] if get == "get" => return local::small_browser::answer(true),
+            _ => {}
+        }
+    }
+    programs::reach();
     serve_daemon();
 }
 
@@ -2048,6 +2230,7 @@ fn main() {
 async fn serve_daemon() {
     // Everything the daemon starts (chat commands, workers, lookups) carries this mark, so none of
     // it can raise the safety level through `eva level`. First thing, before any work is started.
+    caller::note_start();
     eva_worklevel::mark_started_by_eva();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let (home_override, args) = match parse_home_arg(&raw_args) {
@@ -2072,7 +2255,8 @@ async fn serve_daemon() {
                 "Eva background service\n\n\
                  Usage: eva-d [--home <DIR>]\n       eva-d [--home <DIR>] evidence-check --help\n\n\
                  Run without a command to start Eva. Use --home to select the data folder.\n\
-                 Use eva service status to check a running service.\n\n\
+                 Use eva service status to check a running service.\n\
+                 Use eva-d check-settings <FILE> to check a settings file without starting Eva.\n\n\
                  -h, --help       Show this help\n\
                  -V, --version    Show the version"
             );
@@ -2081,24 +2265,38 @@ async fn serve_daemon() {
         [command, rest @ ..] if command == "evidence-check" => {
             std::process::exit(local_socket::evidence_check_cli(rest));
         }
+        [command, rest @ ..] if command == "check-settings" => {
+            std::process::exit(settings_health::check_settings_cli(rest));
+        }
         _ => {
             eprintln!("eva-d: unexpected arguments. Run eva-d --help for usage.");
             std::process::exit(2);
         }
     }
-    let loaded = match load_config_checked() {
+    let data_dir = default_data_dir();
+    // Before the settings are read with their keys, and before anything is started: no agent,
+    // command, terminal or Git filter inherits them.
+    eva_router::take_own_keys(settings_health::google_key_variables(&data_dir));
+    if data_dir != config::usual_data_dir() {
+        eva_worklevel::name_data_folder(&data_dir);
+    }
+    let mut loaded = match settings_health::load_or_last_good(&data_dir) {
         Ok(loaded) => loaded,
-        Err(msg) => {
-            eprintln!("{msg}");
+        Err(problem) => {
+            eprintln!("{}", problem.message);
             std::process::exit(1);
         }
     };
+    if let Some(problem) = &loaded.instead_of {
+        eprintln!("{}", settings_health::last_good_notice(&data_dir, problem));
+    }
     eprintln!("{}", loaded.startup_report());
+    loaded.config.settings_watch = settings_health::SettingsWatch::started(&data_dir, &loaded);
+    let settings_text = loaded.text.filter(|_| loaded.instead_of.is_none());
     let cfg = Arc::new(loaded.config);
     if cfg.lanes_override_models {
         eprintln!("Both [[lanes]] and [models] are set in eva.toml; using [[lanes]].");
     }
-    let data_dir = default_data_dir();
     let _home_lock = lock_daemon_home(&data_dir).unwrap_or_else(|message| {
         eprintln!("{message}");
         std::process::exit(1)
@@ -2109,13 +2307,32 @@ async fn serve_daemon() {
         eprintln!("Eva cannot listen on {} ({error}). Check 'eva service status' before starting another service.", cfg.server.bind);
         std::process::exit(1)
     });
+    // Her rules need the real port, so she does not start without it.
+    let port = listener.local_addr().expect("a listening address has a port").port();
+    agent_screen::serving(port);
+    eva_approvals::serving(port);
+    caller::serving(port);
+    eva_approvals::keeps_data_in(&data_dir);
+    cfg.protect_secret_files();
+    eva_notify::app::keeps_data_in(&data_dir);
+    // This Eva owns the folder now, so a sign-in window that is still open there belongs to nobody.
+    agent_screen::clear_windows(&data_dir);
     let (db, (sc, ac)) = EvaDb::open_daemon(&data_dir).expect("failed initializing Eva SQLite DB");
     // The owner's model order (if any) is laid over the file before anything asks for the lanes.
     model_order::load_into(&cfg, &db);
+    vertex_accounts::load_keys_at_start(&cfg, &db, eva_plugins::PatientVault::for_dir(&data_dir, config::VAULT_PATIENCE));
+    eva_turns::keep_facts_in(&data_dir);
+    if let Err(e) = eva_plugins::PluginStore::open_default(&data_dir).and_then(|store| store.close_for_older_versions()) {
+        eprintln!("plugins: could not check the saved limits: {e}");
+    }
     match activity::recover_interrupted(&db) {
         Ok(0) => {}
         Ok(n) => db.append_audit("eva-d", "turns_interrupted", &format!("{n} turn(s) were running when eva-d stopped; marked interrupted")),
         Err(e) => eprintln!("activity: boot recovery failed: {e}"),
+    }
+    // Undo belongs to the page that offered it. What was deleted before this start goes now.
+    if let Err(e) = db.purge_deleted_threads(0) {
+        eprintln!("chats: removing deleted chats failed: {e}");
     }
     match work_sessions::recover_interrupted(&db) {
         Ok(0) => {}
@@ -2152,6 +2369,15 @@ async fn serve_daemon() {
             Vec::new()
         }
     };
+    if let Err(e) = open_folder::recover(&db) {
+        eprintln!("open_folder: {e}");
+    }
+    if let Err(e) = agent_spaces::suggestions::recover(&db) {
+        eprintln!("agent_spaces: could not settle unfinished setups: {e}");
+    }
+    if let Err(e) = agent_spaces::steps::upgrade(&db) {
+        eprintln!("agent_spaces: could not read the steps of older setups: {e}");
+    }
     db.append_audit(
         "eva-d",
         "boot",
@@ -2172,11 +2398,14 @@ async fn serve_daemon() {
         tokio::spawn(async move {
             loop {
                 let c = Arc::clone(&h_cfg);
-                let fresh = tokio::task::spawn_blocking(move || CachedSystemHealth {
-                    models: router::probe_all_for_config(&c),
-                    skills: agent::discover_skills(&c.connectors.skills_dirs),
-                    workbench: wb_plugin::fetch_wb_status(&c.workbench),
-                    refreshed_at: Some(std::time::Instant::now()),
+                let fresh = tokio::task::spawn_blocking(move || {
+                    self_check::look_again_for_keys(&c, false);
+                    CachedSystemHealth {
+                        models: router::probe_all_for_config(&c),
+                        skills: agent::discover_skills(&c.connectors.skills_dirs),
+                        workbench: wb_plugin::fetch_wb_status(&c.workbench),
+                        refreshed_at: Some(std::time::Instant::now()),
+                    }
                 })
                 .await;
                 if let Ok(val) = fresh {
@@ -2199,11 +2428,16 @@ async fn serve_daemon() {
     // 3. Routines (v0.9.1 runner): Workbench watcher (the read-only Sentinel poll), Vertex watchdog,
     // morning brief, and custom routines. Each run is recorded; overlaps are skipped; failures produce one notice.
     routines::spawn(Arc::clone(&cfg), db.clone(), interrupted_runs, interrupted_custom_runs);
+    // Without any other model, a ChatGPT sign-in answers. Only Codex can say whether there is one.
+    let (own, saved) = (Arc::clone(&cfg), db.clone());
+    tokio::spawn(async move { agent_profiles::lent::look(&own, &saved).await });
 
-    // 4. Recordings worker (one recording at a time through the local speech service; restart-safe)
-    notes_pipeline::spawn_worker(Arc::clone(&cfg), db.clone());
+    // Automatic notes that nothing used for 90 days leave recall. They stay in Settings.
+    if let Err(e) = db.set_unused_notes_aside() {
+        eprintln!("memory: unused notes were not checked: {e}");
+    }
 
-    // 5. Local Unix socket (v0.9.2): health + evidence check only, no bearer.
+    // 4. Local Unix socket (v0.9.2): health + evidence check only, no bearer.
     let sock_path = local_socket::socket_path();
     let unix_listener = if cfg.server.local_socket {
         match local_socket::bind(&sock_path) {
@@ -2227,6 +2461,13 @@ async fn serve_daemon() {
         Arc::clone(&cfg),
         db.clone(),
     ));
+    db.computers.sessions_are(&cfg, &work_sessions);
+    tokio::spawn(Arc::clone(&work_sessions).resume_goals());
+    // What terminals wrote while eva-d was away. There can be thousands of chats, so nobody waits.
+    {
+        let sessions = Arc::clone(&work_sessions);
+        std::thread::spawn(move || sessions.follow_terminals());
+    }
     {
         let reaper = Arc::clone(&terminal);
         tokio::spawn(async move {
@@ -2235,6 +2476,18 @@ async fn serve_daemon() {
             loop {
                 interval.tick().await;
                 let _ = reaper.reap_idle_sessions();
+            }
+        });
+    }
+    {
+        let copies = work_sessions.copies.clone();
+        tokio::spawn(async move {
+            let mut hourly = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(60), Duration::from_secs(3600));
+            hourly.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                hourly.tick().await;
+                let copies = copies.clone();
+                let _ = tokio::task::spawn_blocking(move || copies.tidy()).await;
             }
         });
     }
@@ -2254,13 +2507,29 @@ async fn serve_daemon() {
     #[cfg(windows)]
     if projects_api::windows_pipe::enabled(&cfg) {
         let projects = projects_api::ProjectsState::new(cfg.clone(), state.db.clone(), true);
-        if let Err(e) = projects_api::windows_pipe::start(projects) {
+        let door = caller::Door::new(Arc::clone(&state.terminal));
+        if let Err(e) = projects_api::windows_pipe::start(projects, door) {
             eprintln!("Windows project channel unavailable ({e}). Projects inside home still work over HTTP.");
         }
     }
+    let sessions = state.work_sessions.clone();
+    let (doors, voice) = (state.db.doors.clone(), state.db.voice.clone());
+    local_socket::remove_on_shutdown(unix_listener.is_some().then(|| sock_path.clone()), async move {
+        if let Some(sessions) = sessions {
+            sessions.stop_agents().await;
+        }
+        let _ = tokio::task::spawn_blocking(move || voice.end()).await;
+        let _ = tokio::task::spawn_blocking(eva_plugins::stop_installations).await;
+        // A computer that is away right now does not hold this up.
+        let _ = tokio::time::timeout(Duration::from_secs(2), doors.end_all()).await;
+        // Last, because a turn that still works can start another one until the end.
+        eva_harness::tools::stop_running_commands();
+    });
+    // The local terminal, browser and existing Telegram listener share pairing
+    // state, cancellations and a single receiver for each connection.
+    let hub = channels::Hub::start_host(state.clone());
     if let Some(ul) = unix_listener {
-        let local_app = build_local_router(state.clone());
-        local_socket::remove_on_shutdown(sock_path.clone());
+        let local_app = local_router_with_channels(state.clone(), hub.clone());
         let actual_sock = local_socket::resolve_socket_path(&sock_path);
         println!("Local socket listening on {}", actual_sock.display());
         tokio::spawn(async move {
@@ -2269,8 +2538,11 @@ async fn serve_daemon() {
             }
         });
     }
-    // Reuse the configured bot listener for opt-in project chats.
-    let hub = channels::Hub::start_host(state.clone());
+    waiting::spawn(state.clone());
+    other_evas::late::spawn(state.clone());
+    local::keep_looking_for_computers(state.db.data_dir());
+    open_eva::restore(&state);
+    voice::sweep(&state.db.data_dir());
     telegram::spawn_telegram_and_routines(Arc::clone(&cfg), state.db.clone(), hub.clone());
     let app = build_router_with_channels(state, hub);
 
@@ -2286,6 +2558,7 @@ async fn serve_daemon() {
     if let Some(warn) = no_token_startup_warning(bearer_enforced) {
         eprintln!("{warn}");
     }
+    settings_health::remember_working_settings(&data_dir, settings_text.as_deref());
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -2363,6 +2636,7 @@ fn build_router_with_channels(state: AppState, hub: channels::Hub) -> Router {
     });
     Router::new()
         .route("/api/overview", get(api_overview))
+        .route("/api/local/caller", get(caller::api_show).with_state(caller::Door::new(Arc::clone(&state.terminal))))
         .route("/api/wb/doctor", get(api_wb_doctor))
         .route("/api/wb/launch", post(api_launch_wb))
         .route("/api/wb/swarm", post(api_launch_swarm))
@@ -2375,11 +2649,14 @@ fn build_router_with_channels(state: AppState, hub: channels::Hub) -> Router {
         .route("/api/dots", put(api_update_dot))
         .route("/api/agents", get(agent_spaces::list).post(agent_spaces::save))
         .route("/api/market", get(market::list).post(market::act))
+        .route("/api/own-skills", get(agent_spaces::own_skills::api::show).post(agent_spaces::own_skills::api::act))
         .route("/api/agents/screen-setup",post(agent_screen::setup::handle))
         .route("/api/agents/usage",post(agent_usage::handle))
         .route("/api/agents/project-files", post(agent_spaces::files::handle))
+        .route("/api/agents/plugin-access", post(agent_spaces::apps::set))
         .route("/api/agents/readiness", post(agent_spaces::readiness::handle))
         .route("/api/agents/{id}/suggestions", post(agent_spaces::suggestions::handle))
+        .route("/api/agents/setup", get(agent_spaces::steps::api::show).post(agent_spaces::steps::api::act))
         .route("/api/agents/vertex",post(vertex_accounts::handle))
         .route("/api/agents/{id}/memory",post(agent_spaces::notes::inspect))
         .route("/api/agents/{id}/history",post(agent_spaces::recall::search))
@@ -2391,16 +2668,24 @@ fn build_router_with_channels(state: AppState, hub: channels::Hub) -> Router {
         // A server that predates account selection must not ignore the user's choice.
         .route("/api/dots/{id}/chat/routed", post(api_chat_dot).layer(axum::Extension(chat_route::Endpoint)))
         .route("/api/dots/{id}/chat/routed/stream", post(api_chat_dot_stream).layer(axum::Extension(chat_route::Endpoint)))
+        .route("/api/dots/{id}/chat/live", get(chat_live::follow))
+        .route("/api/dots/{id}/chat/steer", post(chat_live::steer::send))
         .route("/api/dots/{id}/activity", get(api_thread_activity))
         .route("/api/dots/{id}/stop", post(api_stop_dot_turn))
         .route(
             "/api/dots/{id}/session-allows",
             get(api_list_session_allows).delete(api_clear_session_allows),
         )
+        .route("/api/open-folder/{id}", get(open_folder::api_show).post(open_folder::api_act))
+        .route("/api/chat-mode", post(chat_mode::api_choose))
+        .route("/api/asking-off/offer", get(asking_off::api_offer))
+        .route("/api/asking-off", get(asking_off::api_show).post(asking_off::api_start).delete(asking_off::api_end))
         .route("/api/spaces", post(api_save_space))
         .route("/api/approvals", get(api_list_approvals))
         .route("/api/today", get(today::snapshot))
         .route("/api/today/details", get(today::details))
+        .merge(taken_out::routes())
+        .merge(this_computer::routes())
         .merge(approvals_exec::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(
             routines::routes(Arc::clone(&state.cfg), state.db.clone()).route_layer(
@@ -2409,7 +2694,8 @@ fn build_router_with_channels(state: AppState, hub: channels::Hub) -> Router {
         )
         .merge(custom_routines::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(connectors::routes(Arc::clone(&state.cfg)))
-        .merge(notes::routes(Arc::clone(&state.cfg), state.db.clone()))
+        .merge(other_evas::routes(state.clone()))
+        .merge(open_eva::routes(state.clone()))
         .merge(runs::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(route::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(model_order::routes(
@@ -2418,7 +2704,14 @@ fn build_router_with_channels(state: AppState, hub: channels::Hub) -> Router {
             model_order::BY_APP,
             Some(model_order_hook(Arc::clone(&state.cfg), Arc::clone(&state.health_cache))),
         ))
+        .merge(web_search::routes(Arc::clone(&state.cfg), state.db.clone()))
+        .merge(find::routes(Arc::clone(&state.cfg), state.db.clone()))
+        .merge(video::routes(Arc::clone(&state.cfg), state.db.clone()))
+        .merge(voice::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(local::routes_with_db(Arc::clone(&state.cfg), state.db.clone()))
+        .merge(chat_history::routes(Arc::clone(&state.cfg), state.db.clone()))
+        .merge(chat_references::routes(Arc::clone(&state.cfg), state.db.clone()))
+        .merge(chat_files::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(factories_api::routes(Arc::clone(&state.cfg), state.db.clone(), hub.batches.clone()))
         .merge(memory::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(secrets::routes(
@@ -2448,6 +2741,9 @@ fn build_router_with_channels(state: AppState, hub: channels::Hub) -> Router {
         .merge(makers_api::routes(Arc::clone(&state.cfg), state.db.data_dir()))
         .merge(projects_api::routes(Arc::clone(&state.cfg), state.db.clone()))
         .merge(work_level_api::routes(Arc::clone(&state.cfg), state.db.data_dir()))
+        .merge(work_tidy_api::routes(Arc::clone(&state.cfg), Arc::clone(&ws_manager)))
+        .merge(cli_api::routes(Arc::clone(&state.cfg), Arc::clone(&ws_manager)))
+        .merge(cli_api::details::routes(Arc::clone(&state.cfg), state.db.clone(), Arc::clone(&ws_manager)))
         .merge(work_sessions_api::routes(Arc::clone(&state.cfg), ws_manager))
         .route(
             "/api/local/phone/pair",
@@ -2465,8 +2761,8 @@ fn build_router_with_channels(state: AppState, hub: channels::Hub) -> Router {
         .route("/manifest.webmanifest", get(dashboard_manifest))
         .route("/watch-factory", get(|| async { Redirect::temporary("/app/#/watch-factory") }))
         .route("/app", get(app_redirect))
-        .route("/app/", get(app_index))
-        .route("/app/{*path}", get(app_asset))
+        .route("/app/", get(web_files::app_index))
+        .route("/app/{*path}", get(web_files::app_asset))
         .route("/api/health", get(api_health))
         .route("/api/pair/claim", post(phone_pair::api_claim))
         .merge(terminal_api::ws_routes(
@@ -2474,14 +2770,40 @@ fn build_router_with_channels(state: AppState, hub: channels::Hub) -> Router {
             Arc::clone(&state.terminal),
             normalize_bearer(state.api_bearer.as_deref()).is_some(),
         ))
+        .layer(middleware::from_fn(whole_body::take))
         .with_state(state)
 }
 
-/// v0.9.2: the routes served on the local Unix socket, and nothing else.
-fn build_local_router(state: AppState) -> Router {
+/// What `eva mcp serve` offers to Claude Code, Codex and other programs of the owner, on the local
+/// Unix socket. The file permission of the socket is the check, so no Cloudflare header is needed.
+/// `for_agents` in `caller` lists the ones that change something.
+fn routes_for_connected_programs(state: &AppState) -> Router<AppState> {
+    let mut cfg = (*state.cfg).clone();
+    cfg.server.cf_access_allowed_emails.clear();
+    let cfg = Arc::new(cfg);
+    let here = AppState { cfg: Arc::clone(&cfg), ..state.clone() };
     Router::new()
+        .route("/api/memory/search", get(api_search_memory))
+        .route("/api/memory/patch", post(api_patch_memory))
+        .route("/api/spaces", post(api_save_space))
+        .route("/api/wb/launch", post(api_launch_wb))
+        .with_state(here)
+        .merge(runs::computer_routes(cfg, state.db.clone()))
+}
+
+/// v0.9.2: the routes served on the local Unix socket, and nothing else.
+#[cfg(test)]
+fn build_local_router(state: AppState) -> Router {
+    local_router_with_channels(state.clone(), channels::Hub::for_routes(state))
+}
+
+fn local_router_with_channels(state: AppState, hub: channels::Hub) -> Router {
+    let door = caller::Door::new(Arc::clone(&state.terminal));
+    Router::new()
+        .route("/api/local/caller", get(caller::api_show).with_state(door.clone()))
         .route("/api/health", get(api_health))
         .route("/api/evidence/check", post(api_evidence_check_local))
+        .merge(routes_for_connected_programs(&state))
         // v0.10: on the computer itself `eva project add` may add any folder.
         .merge(projects_api::computer_routes(Arc::clone(&state.cfg), state.db.clone()))
         // `eva lanes order|use|skip|unskip` and `eva route` (also `wb order` / `wb route`) on the
@@ -2493,6 +2815,7 @@ fn build_local_router(state: AppState) -> Router {
             Some(model_order_hook(Arc::clone(&state.cfg), Arc::clone(&state.health_cache))),
         ))
         .merge(route::computer_routes(Arc::clone(&state.cfg), state.db.clone()))
+        .merge(other_evas::computer_routes(state.clone()))
         // `eva phone` on the computer itself; the claim stays on the network router only.
         .route(
             "/api/local/phone/pair",
@@ -2501,6 +2824,10 @@ fn build_local_router(state: AppState) -> Router {
                 .delete(phone_pair::api_cancel),
         )
         .route("/api/local/phone/addresses", delete(phone_pair::api_forget))
+        .merge(hub.computer_router())
+        // No token here, so the program at the other end is what counts.
+        .layer(middleware::from_fn_with_state(door, caller::keep_agents_out))
+        .layer(middleware::from_fn(whole_body::take))
         .with_state(state)
 }
 
@@ -2508,6 +2835,28 @@ fn build_local_router(state: AppState) -> Router {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+    use axum::response::sse::Sse;
+    use std::convert::Infallible;
+
+    mod takeover;
+
+    /// An empty Eva that wants a sign-in.
+    pub(crate) fn state_with_token(dir: &std::path::Path, token: &str) -> AppState {
+        AppState {
+            cfg: Arc::new(EvaConfig::default()),
+            db: EvaDb::open(dir.join("eva.db")).unwrap(),
+            health_cache: Arc::new(RwLock::new(CachedSystemHealth::default())),
+            api_bearer: Some(Arc::from(token)),
+            local_socket: false,
+            auth_limiter: Arc::new(auth_limit::AuthRateLimiter::new(20, Duration::from_secs(60))),
+            phone: Default::default(),
+            questions: Default::default(),
+            terminal: Arc::new(eva_terminal::TerminalManager::new(
+                eva_terminal::TerminalConfig::default(),
+            )),
+            work_sessions: None,
+        }
+    }
 
     fn auth(v: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -2529,6 +2878,18 @@ mod tests {
             decided_at: None,
             decision_note: None,
         }
+    }
+
+    #[test]
+    fn a_full_disk_is_said_in_plain_words() {
+        // A database that may not grow fails the same way as one on a full disk.
+        let dir = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join("full.db")).unwrap();
+        conn.execute_batch("CREATE TABLE t(x BLOB); PRAGMA max_page_count=4;").unwrap();
+        let error = conn.execute("INSERT INTO t VALUES (zeroblob(1000000))", []).unwrap_err().to_string();
+        let told = turn_error(&error);
+        assert_eq!(told["code"], "disk_full", "{error}");
+        assert!(told["error"].as_str().unwrap().ends_with("Free some space, then send your message again."));
     }
 
     #[test]
@@ -2620,6 +2981,7 @@ mod tests {
             notices: Vec::new(),
             tools_used: Vec::new(),
             tools_used_omitted: 0,
+            files: Vec::new(),
             created_at: "2026-12-02T00:00:00Z".into(),
         };
         let events = vec![
@@ -2705,12 +3067,16 @@ mod tests {
                 call("GET", "/api/today/details", None, None),
                 call("POST", "/api/dots/scout/chat/stream", None, Some(r#"{"message":"hi"}"#)),
                 call("POST", "/api/dots/scout/chat/stream", Some("t0k"), Some(r#"{"message":"  "}"#)),
+                call("GET", "/api/local/work-sessions/ws_1/change", None, None),
+                call("POST", "/api/local/work-sessions/ws_1/undo", None, Some("{}")),
+                call("GET", "/api/dots/eva/threads/t1/change", None, None),
+                call("POST", "/api/dots/eva/threads/t1/undo", None, Some("{}")),
             ]
         })
         .await
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(statuses, [200, 200, 401, 401, 200, 200, 400, 401, 401, 200, 401, 401, 400]);
+        assert_eq!(statuses, [200, 200, 401, 401, 200, 200, 400, 401, 401, 200, 401, 401, 400, 401, 401, 401, 401]);
     }
 
     /// The safety level on the main router: health feature, the route itself, agent capability
@@ -2921,6 +3287,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn today_names_recent_routine_runs_without_their_text() {
+        let dir = std::env::temp_dir().join(format!("eva-today-{}", uuid::Uuid::new_v4().simple()));
+        let mut st = offline_state(&dir);
+        let conn = st.db.open_conn().unwrap();
+        conn.execute_batch(
+            "INSERT INTO custom_routines (id,name,prompt,agent,schedule_kind,thread_id,created_at,updated_at)
+             VALUES ('r1','Daily recap','omit prompt','eva','manual','omit thread','2026-01-01','2026-01-01');
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 7)
+             INSERT INTO custom_routine_runs (id,routine_id,seq,started_at,outcome,summary,thread_id)
+             SELECT 'run'||i,'r1',i,'2026-01-01T08:00:00Z',CASE WHEN i = 7 THEN 'running' ELSE 'done' END,
+                    'omit summary','omit thread' FROM n;",
+        )
+        .unwrap();
+        let read = |st: AppState| async move {
+            let res = today::snapshot(State(st), HeaderMap::new()).await;
+            let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        };
+        Arc::make_mut(&mut st.cfg).routines.custom_enabled = true;
+        let value = read(st.clone()).await;
+        let runs = value["routine_runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 5);
+        assert_eq!(runs[0], json!({"id":"run7", "name":"Daily recap", "outcome":"running"}));
+        assert!(!value.to_string().contains("omit"));
+        Arc::make_mut(&mut st.cfg).routines.custom_enabled = false;
+        assert!(read(st.clone()).await["routine_runs"].is_null());
+        drop(conn);
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn today_details_limit_proofs_and_do_not_return_prompts_or_commands() {
         let dir = std::env::temp_dir().join(format!("eva-today-{}", uuid::Uuid::new_v4().simple()));
@@ -3057,12 +3455,14 @@ mod tests {
         assert_eq!(stages, ["context", "routing", "failover", "offline", "saving"], "{body}");
         let (last_ev, last) = old.last().unwrap();
         assert_eq!(last_ev, "reply");
-        assert!(last["reply"]["content"].as_str().unwrap().contains("could not reach any configured model right now"));
+        let reply = last["reply"]["content"].as_str().unwrap();
+        assert!(reply.starts_with("No model answered. ") && reply.contains("Next step: "), "{reply}");
         assert_eq!(frames.last().unwrap().0, "reply", "terminal event stays last");
 
-        // New client: activity first (queued) and just before the terminal event (done).
+        // New client: the saved question, then activity (queued), and just before the terminal event (done).
         let acts: Vec<&Value> = frames.iter().filter(|(e, _)| e == "activity").map(|(_, d)| d).collect();
-        assert_eq!(frames[0].0, "activity");
+        assert_eq!((frames[0].0.as_str(), frames[1].0.as_str()), ("started", "activity"));
+        assert_eq!(frames[0].1["turn_id"], acts[0]["turn_id"]);
         assert_eq!(acts[0]["state"], "queued");
         assert_eq!(acts[0]["thread_id"], "th-x");
         let fin = &frames[frames.len() - 2];
@@ -3213,17 +3613,19 @@ mod tests {
         assert!(features.contains(&"runs") && !features.contains(&"local_socket"), "{features:?}");
     }
 
-    /// v0.9.2: the Unix socket serves health and the evidence check without a bearer, nothing else;
-    /// the check is stored and linked to the only running run.
+    /// The Unix socket serves the evidence check without a bearer, and what `eva mcp serve` needs,
+    /// also when Cloudflare lets only some people in. The rest of Eva is not there. The check is
+    /// stored and linked to the only running run.
     #[cfg(unix)]
     #[tokio::test]
-    async fn local_socket_serves_only_health_and_evidence_check() {
+    async fn local_socket_serves_only_what_programs_of_this_computer_need() {
         let f = crate::runs::tests::Fixture::new();
         let bin = crate::runs::tests::fake_wb(&f);
         let dir = f.dir.join("home");
         let mut state = offline_state(&dir);
         let mut cfg = (*state.cfg).clone();
         cfg.workbench.wb_bin = bin.display().to_string();
+        cfg.server.cf_access_allowed_emails = vec!["owner@example.com".into()];
         state.cfg = Arc::new(cfg);
         state.api_bearer = Some(Arc::from("t0k"));
         state.local_socket = true;
@@ -3240,12 +3642,31 @@ mod tests {
                 local_socket::http_over_socket(&s2, "GET", "/api/runs", None, t).unwrap(),
                 local_socket::http_over_socket(&s2, "POST", "/api/evidence/check", Some(r#"{"title":"Receipt check","execution_log":"tests 3/3 passed"}"#), t).unwrap(),
                 local_socket::http_over_socket(&s2, "POST", "/api/evidence/check", Some(r#"{"title":"Named","run_id":"run-20261203-120550-6724"}"#), t).unwrap(),
+                local_socket::http_over_socket(&s2, "GET", "/api/local/projects", None, t).unwrap(),
+                local_socket::http_over_socket(&s2, "GET", "/api/memory/search?q=door", None, t).unwrap(),
+                local_socket::http_over_socket(&s2, "POST", "/api/memory/patch", Some(r#"{"key":"door","value":"Blue."}"#), t).unwrap(),
+                local_socket::http_over_socket(&s2, "POST", "/api/spaces", Some(r#"{"space":"notes","title":"Doors","body_md":"Blue."}"#), t).unwrap(),
+                // Found, and refused for what they miss.
+                local_socket::http_over_socket(&s2, "POST", "/api/wb/launch", Some(r#"{"task":" "}"#), t).unwrap(),
+                local_socket::http_over_socket(&s2, "POST", &format!("/api/runs/{}/reply", crate::runs::tests::WAITING_ID), Some(r#"{"text":" "}"#), t).unwrap(),
             ]
         })
         .await
         .unwrap();
         let codes: Vec<u16> = got.iter().map(|g| g.0).collect();
-        assert_eq!(codes, [200, 404, 404, 200, 200]);
+        assert_eq!(codes, [200, 404, 200, 200, 200, 200, 200, 200, 200, 422, 422], "{got:?}");
+        let s3 = sock.clone();
+        let there = tokio::task::spawn_blocking(move || {
+            let asks = [
+                ("GET", "/api/approvals"), ("GET", "/api/runs/run-20261203-120550-6724"), ("GET", "/api/runs/run-20261203-120550-6724/files"),
+                ("POST", "/api/memory/compact"), ("GET", "/api/local/plugins"), ("GET", "/api/local/secrets/config"), ("PUT", "/api/local/work-level"),
+                ("POST", "/api/asking-off"), ("POST", "/api/local/terminal/sessions"), ("POST", "/api/pair/claim"), ("PUT", "/api/settings/harness"),
+            ];
+            asks.map(|(method, path)| (path, local_socket::http_over_socket(&s3, method, path, Some("{}"), Duration::from_secs(20)).unwrap().0))
+        });
+        for (path, status) in there.await.unwrap() {
+            assert_eq!(status, 404, "{path}");
+        }
         let health: Value = serde_json::from_str(&got[0].1).unwrap();
         assert!(health["features"].as_array().unwrap().iter().any(|f| f == "local_socket"));
         let ev: Value = serde_json::from_str(&got[3].1).unwrap();
@@ -3565,6 +3986,13 @@ mod tests {
                 status_of(ureq::post(&format!("{base}/api/local/packs/paid-chat/setup")).call()),
             ));
             unauth.push((
+                "POST /api/local/doctor/repair",
+                status_of(
+                    ureq::post(&format!("{base}/api/local/doctor/repair"))
+                        .send_json(json!({ "id": "settings-file" })),
+                ),
+            ));
+            unauth.push((
                 "GET /api/local/packs/jobs/missing",
                 status_of(ureq::get(&format!("{base}/api/local/packs/jobs/missing")).call()),
             ));
@@ -3602,245 +4030,6 @@ mod tests {
                 _ => unreachable!(),
             }
         }
-    }
-
-    /// `/app` serves `eva-web` with CSP, `nosniff`, and no-store HTML; rejects traversal;
-    /// `/` redirects to the same interface; data routes keep their bearer check.
-    #[tokio::test]
-    async fn app_routes_serve_eva_web_with_headers_and_refuse_traversal() {
-        use std::io::{Read, Write};
-
-        let dir = std::env::temp_dir().join(format!("eva-d-test-{}", uuid::Uuid::new_v4().simple()));
-        let mut state = offline_state(&dir);
-        state.api_bearer = Some(Arc::from("t0k"));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base = format!("http://{addr}");
-        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
-
-        let (redir, index, script, root, bad_statuses, raw_traversal, api_statuses) =
-            tokio::task::spawn_blocking(move || {
-                let no_redir = ureq::AgentBuilder::new().redirects(0).build();
-
-                let r_redir = no_redir.get(&format!("{base}/app")).call().unwrap();
-                let redir = (
-                    r_redir.status(),
-                    r_redir.header("location").unwrap_or("").to_string(),
-                );
-
-                let r_idx = ureq::get(&format!("{base}/app/")).call().unwrap();
-                let index = (
-                    r_idx.status(),
-                    r_idx.header("content-type").unwrap_or("").to_string(),
-                    r_idx.header("content-security-policy").unwrap_or("").to_string(),
-                    r_idx.header("x-content-type-options").unwrap_or("").to_string(),
-                    r_idx.header("cache-control").unwrap_or("").to_string(),
-                    r_idx.into_string().unwrap(),
-                );
-
-                let r_js = ureq::get(&format!("{base}/app/ui/app.js")).call().unwrap();
-                let script = (
-                    r_js.status(),
-                    r_js.header("content-type").unwrap_or("").to_string(),
-                    r_js.header("content-security-policy").unwrap_or("").to_string(),
-                    r_js.header("x-content-type-options").unwrap_or("").to_string(),
-                    r_js.into_string().unwrap(),
-                );
-
-                let response = no_redir.get(&format!("{base}/")).call().unwrap();
-                let root = (
-                    response.status(),
-                    response.header("location").unwrap_or("").to_string(),
-                    response.header("cache-control").unwrap_or("").to_string(),
-                );
-
-                let status_of = |path: &str| -> u16 {
-                    match ureq::get(&format!("{base}{path}")).call() {
-                        Ok(r) => r.status(),
-                        Err(ureq::Error::Status(code, _)) => code,
-                        Err(e) => panic!("{path}: {e}"),
-                    }
-                };
-                let bad_statuses = [
-                    "/app/%2e%2e/Cargo.toml",
-                    "/app/ui/..%2fCargo.toml",
-                    "/app/..%5cCargo.toml",
-                    "/app/does-not-exist",
-                ]
-                .map(status_of);
-
-                // Raw TCP request so the client does not normalize `..` out of the request target.
-                let mut stream = std::net::TcpStream::connect(addr).unwrap();
-                stream
-                    .write_all(
-                        format!(
-                            "GET /app/../Cargo.toml HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-                        )
-                        .as_bytes(),
-                    )
-                    .unwrap();
-                let mut raw_resp = String::new();
-                stream.read_to_string(&mut raw_resp).unwrap();
-                let raw_status_line = raw_resp.lines().next().unwrap_or("").to_string();
-
-                let api_statuses = [
-                    "/api/overview",
-                    "/api/runs",
-                    "/api/local/doctor",
-                ]
-                .map(status_of);
-
-                (redir, index, script, root, bad_statuses, raw_status_line, api_statuses)
-            })
-            .await
-            .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-
-        assert_eq!(redir, (308, "/app/".to_string()));
-        assert_eq!(index.0, 200);
-        assert_eq!(index.1, "text/html; charset=utf-8");
-        assert_eq!(index.2, eva_web::CSP);
-        assert_eq!(index.3, "nosniff");
-        assert_eq!(index.4, "no-store");
-        let prefix = web_asset_prefix();
-        assert!(index.5.contains(&format!("src=\"/app/{prefix}ui/app.js\"")));
-        assert!(index.5.contains(&format!("href=\"/app/{prefix}css/tokens.css\"")));
-        assert!(!index.5.contains("Try the new interface"));
-
-        assert_eq!(script.0, 200);
-        assert_eq!(script.1, "application/javascript; charset=utf-8");
-        assert_eq!(script.2, eva_web::CSP);
-        assert_eq!(script.3, "nosniff");
-        assert_eq!(
-            script.4.as_bytes(),
-            eva_web::asset("ui/app.js").unwrap().bytes
-        );
-
-        assert_eq!(root, (307, "/app/".into(), "no-store".into()));
-
-        assert_eq!(bad_statuses, [404, 404, 404, 404]);
-        assert!(
-            raw_traversal.starts_with("HTTP/1.1 404 "),
-            "expected 404 for raw traversal, got: {raw_traversal}"
-        );
-        assert_eq!(api_statuses, [401, 401, 401]);
-    }
-
-    /// `/app/` JS and CSS assets send `Cache-Control: no-store` so proxies and browsers never
-    /// serve stale UI scripts after an upgrade, including direct imports.
-    #[tokio::test]
-    async fn serve_app_asset_revalidates_the_entire_module_graph() {
-        let dir = std::env::temp_dir().join(format!(
-            "eva-d-cache-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let mut state = offline_state(&dir);
-        state.api_bearer = Some(Arc::from("t0k"));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
-
-        tokio::task::spawn_blocking(move || {
-            let prefix = web_asset_prefix();
-            for asset in ["ui/app.js", "ui/router.js", "css/tokens.css"] {
-                for url in [format!("{base}/app/{asset}"), format!("{base}/app/{prefix}{asset}")] {
-                    let response = ureq::get(&url).call().unwrap();
-                    assert_eq!(response.header("cache-control"), Some("no-store"));
-                    assert_eq!(response.into_string().unwrap().as_bytes(), eva_web::asset(asset).unwrap().bytes);
-                }
-            }
-            for path in ["assets/obsolete/ui/app.js".to_string(), "tests/fixtures/prior-client.html".to_string(), format!("{prefix}index.html")] {
-                let url = format!("{base}/app/{path}");
-                assert!(matches!(ureq::get(&url).call(), Err(ureq::Error::Status(404, _))), "{url}");
-            }
-        })
-        .await
-        .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The browser keeps the fragment through the redirect, loads the current module
-    /// graph and shows its sign-in screen without sending API credentials to the server.
-    #[tokio::test]
-    async fn root_opens_current_interface_in_headless_browser() {
-        use eva_web::headless::{CdpSession, HEADLESS_TEST_TIMEOUT};
-        let Some(browser_bin) = eva_web::headless::find_headless_browser() else {
-            eprintln!("skipping headless browser test: no chromium/chrome found");
-            return;
-        };
-        let dir = std::env::temp_dir().join(format!("eva-root-{}", uuid::Uuid::new_v4().simple()));
-        let mut state = offline_state(&dir);
-        state.api_bearer = test_bearer();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
-
-        tokio::task::spawn_blocking(move || {
-            let mut cdp = CdpSession::launch(browser_bin, std::time::Instant::now() + HEADLESS_TEST_TIMEOUT)
-                .expect("launch headless browser");
-            let ready = r#"(() => {
-                const signIn = document.getElementById('signin-view');
-                if (!signIn || signIn.hidden) return false;
-                const modules = performance.getEntriesByType('resource').filter(r => r.name.endsWith('/ui/router.js'));
-                if (!modules.some(r => r.name.includes('/app/assets/'))) return false;
-                return location.pathname + location.hash;
-            })()"#;
-            for (hash, expected) in [
-                ("#/work", "/app/#/work"),
-                ("#/ops/connection", "/app/#/settings"),
-                ("#/chat/forge", "/app/#/chat"),
-                ("#/inbox", "/app/#/inbox"),
-            ] {
-                let url = format!("{base}/{hash}");
-                let landed = cdp.open_and_wait(&url, 412, 850, true, ready, "current sign-in", Duration::from_secs(20)).unwrap();
-                assert_eq!(landed, expected);
-            }
-        }).await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `/app` routes follow the same Cloudflare Access allowlist as `/`.
-    #[tokio::test]
-    async fn app_routes_enforce_cf_access_like_dashboard() {
-        let dir = std::env::temp_dir().join(format!("eva-d-test-{}", uuid::Uuid::new_v4().simple()));
-        let mut state = offline_state(&dir);
-        let mut cfg = (*state.cfg).clone();
-        cfg.server.cf_access_allowed_emails = vec!["owner@example.com".into()];
-        state.cfg = Arc::new(cfg);
-        state.api_bearer = Some(Arc::from("t0k"));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
-
-        let got = tokio::task::spawn_blocking(move || {
-            let no_redir = ureq::AgentBuilder::new().redirects(0).build();
-            let call = |path: &str, email: Option<&str>| -> u16 {
-                let mut req = no_redir.get(&format!("{base}{path}"));
-                if let Some(e) = email {
-                    req = req.set("cf-access-authenticated-user-email", e);
-                }
-                match req.call() {
-                    Ok(r) => r.status(),
-                    Err(ureq::Error::Status(code, _)) => code,
-                    Err(e) => panic!("{path}: {e}"),
-                }
-            };
-            [
-                call("/", None),
-                call("/app", None),
-                call("/app/", None),
-                call("/app/ui/app.js", None),
-                call("/", Some("owner@example.com")),
-                call("/app", Some("owner@example.com")),
-                call("/app/", Some("owner@example.com")),
-                call("/app/ui/app.js", Some("owner@example.com")),
-            ]
-        })
-        .await
-        .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-
-        assert_eq!(got, [403, 403, 403, 403, 307, 308, 200, 200]);
     }
 
     /// Chat replies, SSE chat stream terminal events, and stored message listings return structured
@@ -3989,6 +4178,12 @@ mod tests {
     enum MockReply {
         Immediate { status: u16, content_type: &'static str, body: String },
         SlowSse { chunks: Vec<String>, delay: Duration },
+        GatedSse {
+            initial: Vec<String>,
+            release: tokio::sync::watch::Receiver<bool>,
+            timeout: Duration,
+            rest: Vec<String>,
+        },
     }
 
     async fn spawn_mock_openai<F>(handler: F) -> (String, Arc<std::sync::Mutex<Vec<Value>>>)
@@ -4002,12 +4197,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut call_idx = 0usize;
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             while let Ok((mut sock, _)) = listener.accept().await {
                 let rec = Arc::clone(&rec_clone);
                 let h = Arc::clone(&handler);
-                let idx = call_idx;
-                call_idx += 1;
+                let calls = Arc::clone(&calls);
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 4096];
@@ -4022,6 +4216,13 @@ mod tests {
                         }
                     };
                     let head = String::from_utf8_lossy(&buf[..header_end]);
+                    // Eva asks a local server which window it has loaded. This one does not say.
+                    if head.starts_with("GET ") {
+                        let none = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(none.as_bytes()).await;
+                        return;
+                    }
+                    let idx = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let content_len: usize = head
                         .lines()
                         .find_map(|l| {
@@ -4063,6 +4264,30 @@ mod tests {
                                 }
                                 let _ = sock.flush().await;
                                 tokio::time::sleep(delay).await;
+                            }
+                        }
+                        MockReply::GatedSse { initial, mut release, timeout, rest } => {
+                            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                            if sock.write_all(head.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            for chunk in initial {
+                                if sock.write_all(chunk.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                let _ = sock.flush().await;
+                            }
+                            let released = tokio::time::timeout(timeout, release.wait_for(|go| *go))
+                                .await
+                                .is_ok_and(|res| res.is_ok());
+                            if !released {
+                                return;
+                            }
+                            for chunk in rest {
+                                if sock.write_all(chunk.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                let _ = sock.flush().await;
                             }
                         }
                     }
@@ -4128,6 +4353,8 @@ mod tests {
             api_key: String::new(),
             api_key_env: String::new(),
             api_key_vault: String::new(),
+            api_key_file: String::new(),
+            credentials_file: String::new(),
             bin: String::new(),
             args: Vec::new(),
             preset: String::new(),
@@ -4249,7 +4476,7 @@ mod tests {
         assert_eq!(calls.len(), 3);
         let third_msgs = calls[2]["messages"].to_string();
         assert!(third_msgs.contains("hello from workspace"));
-        assert!(third_msgs.contains("nobody answered"));
+        assert!(third_msgs.contains("Nobody answered in time"));
 
         // Stored message in SQLite also carries the notice and audit trail was recorded.
         let stored = db.list_messages_for_thread("forge", "th-h1", 10).unwrap();
@@ -4402,8 +4629,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn harness_failover_before_output_emits_progress_and_answers_on_backup() {
+    /// One message to a chat whose first model fails: the frames, and how often the backup was asked.
+    async fn message_with_a_broken_first_model(takes_over: Option<bool>) -> (Vec<(String, Value)>, usize) {
         let dir = std::env::temp_dir().join(format!("eva-harness-failover-{}", uuid::Uuid::new_v4().simple()));
         let (bad_url, _) = spawn_mock_openai(|_, _| MockReply::Immediate {
             status: 500,
@@ -4411,7 +4638,7 @@ mod tests {
             body: r#"{"error":{"message":"primary down"}}"#.into(),
         })
         .await;
-        let (good_url, _) = spawn_mock_openai(|_, _| MockReply::Immediate {
+        let (good_url, asked) = spawn_mock_openai(|_, _| MockReply::Immediate {
             status: 200,
             content_type: "text/event-stream",
             body: openai_sse_text(&["Backup answered cleanly."]),
@@ -4424,6 +4651,9 @@ mod tests {
             make_openai_lane("primary", "Primary Lane", &bad_url, "m1", false),
             make_openai_lane("backup", "Backup Lane", &good_url, "m2", false),
         ];
+
+        assert!(cfg.chat.fallback_to_classic);
+        cfg.lane_choice.set(takes_over.map(|on| config::LaneChoice { takes_over: Some(on), ..Default::default() }));
 
         let db = EvaDb::open(dir.join("eva.db")).unwrap();
         activity::recover_interrupted(&db).unwrap();
@@ -4448,7 +4678,8 @@ mod tests {
         let raw = tokio::task::spawn_blocking(move || {
             authed_post(&format!("{base}/api/dots/eva/chat/stream"))
                 .set("Content-Type", "application/json")
-                .send_string(r#"{"message":"hello","thread_id":"th-fo"}"#)
+                .set("x-eva-agent-revision", "0")
+                .send_string(r#"{"message":"hello","thread_id":"th-fo","notices":"separate"}"#)
                 .unwrap()
                 .into_string()
                 .unwrap()
@@ -4456,17 +4687,37 @@ mod tests {
         .await
         .unwrap();
 
-        let frames = sse_frames(&raw);
+        let _ = std::fs::remove_dir_all(&dir);
+        let count = asked.lock().unwrap().len();
+        (sse_frames(&raw), count)
+    }
+
+    #[tokio::test]
+    async fn harness_failover_before_output_emits_progress_and_answers_on_backup() {
+        let (frames, asked) = message_with_a_broken_first_model(None).await;
+        assert_eq!(asked, 1);
         assert!(
             frames.iter().any(|(ev, v)| ev == "status"
                 && v["stage"] == "failover"
-                && v["text"].as_str().unwrap_or("").contains("Primary Lane")),
+                && v["text"].as_str().unwrap_or("").contains("M1 could not answer")),
             "expected failover status line: {frames:?}"
         );
         let reply = frames.iter().find(|(ev, _)| ev == "reply").unwrap();
         assert_eq!(reply.1["reply"]["content"], "Backup answered cleanly.");
+        // The answer says that another model wrote it.
+        let notices = reply.1["notices"].as_array().unwrap();
+        assert!(
+            notices.iter().any(|n| n["kind"] == "agent_backup"
+                && n["text"].as_str().unwrap_or("").starts_with("M1 did not answer, so M2 took over.")),
+            "{notices:?}"
+        );
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[tokio::test]
+    async fn without_takeover_a_failed_model_never_hands_the_chat_to_another() {
+        let (frames, asked) = message_with_a_broken_first_model(Some(false)).await;
+        assert_eq!(asked, 0, "the older engine must not ask the backup either");
+        assert!(!format!("{frames:?}").contains("Backup answered cleanly."), "{frames:?}");
     }
 
     #[tokio::test]
@@ -4717,6 +4968,10 @@ mod tests {
             reader.read_exact(&mut [0]).unwrap();
             // Drop this connection before the provider can possibly answer.
         }).await.unwrap();
+        // Eva first asks which window is loaded and whether the model has tools. This server hangs up.
+        for _ in 0..2 {
+            drop(tokio::time::timeout(Duration::from_secs(20), model.accept()).await.unwrap().unwrap());
+        }
         let (mut socket, _) = tokio::time::timeout(Duration::from_secs(20), model.accept()).await.unwrap().unwrap();
         tokio::time::timeout(Duration::from_secs(20), async {
             let mut request = Vec::new();
@@ -4893,6 +5148,220 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_running_native_chat_takes_only_its_own_follow_up_once_between_steps() {
+        native_chat_follow_up(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_native_chat_does_not_retry_the_original_question_after_a_follow_up() {
+        native_chat_follow_up(true).await;
+    }
+
+    async fn native_chat_follow_up(fail: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = Duration::from_secs(20);
+        let (go, wait) = tokio::sync::watch::channel(false);
+        let (url, calls) = spawn_mock_openai(move |index, _| if index == 0 {
+            MockReply::GatedSse {
+                initial: vec![], release: wait.clone(), timeout: limit,
+                rest: vec![openai_sse_text(&["The first part."])],
+            }
+        } else if fail && index == 1 {
+            MockReply::Immediate { status: 400, content_type: "application/json", body: r#"{"error":{"message":"Request rejected"}}"#.into() }
+        } else {
+            MockReply::Immediate { status: 200, content_type: "text/event-stream", body: openai_sse_text(&["Both parts done."]) }
+        }).await;
+        let mut st = offline_state(dir.path());
+        Arc::make_mut(&mut st.cfg).lanes = vec![make_openai_lane("demo", "Demo", &url, "demo", false)];
+        let thread = st.db.create_thread("eva", "Demo").unwrap().id;
+        let peer = Some(axum::Extension(axum::extract::ConnectInfo("127.0.0.1:12345".parse().unwrap())));
+        let mut headers = HeaderMap::new();
+        for (k,v) in [("host","localhost"), ("origin","http://localhost"), ("sec-fetch-site","same-origin"),
+            ("x-eva-agent","active"), ("x-eva-agent-revision","0"), ("x-eva-latest-message-id","0")] {
+            headers.insert(k, v.parse().unwrap());
+        }
+        let ask = |headers, message: &str| {
+            let question = json!({"message":message, "thread_id":thread, "chat_engine":"harness",
+                "route":{"agent":"harness","profile_id":"default","confirm_history":false}});
+            api_chat_dot_stream(State(st.clone()), Some(axum::Extension(chat_route::Endpoint)), peer,
+                axum::extract::RawQuery(None), headers, Path("eva".into()), Json(serde_json::from_value(question).unwrap()))
+        };
+        let stream = ask(headers.clone(), "First part").await;
+        assert_eq!(stream.status(), StatusCode::OK);
+        tokio::time::timeout(limit, async {
+            while calls.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("first model call");
+        let turn = st.db.list_messages_for_thread("eva", &thread, 1).unwrap()[0].turn_id.clone().unwrap();
+        let follow = |peer, id: &str| chat_live::steer::send(State(st.clone()), peer, headers.clone(), Path("eva".into()),
+            Json(serde_json::from_value(json!({"thread_id":thread,"turn_id":id,"submission_id":"follow","message":"Also the second"})).unwrap()));
+        async fn read(r: Response) -> String {
+            String::from_utf8(axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap()
+        }
+        assert_eq!(follow(None, &turn).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(read(follow(peer, "an older turn").await).await, r#"{"accepted":false}"#);
+        let handoff = follow(peer, &turn);
+        tokio::pin!(handoff);
+        assert!(futures_util::FutureExt::now_or_never(handoff.as_mut()).is_none(), "must wait for a safe step");
+        assert_eq!(read(follow(peer, &turn).await).await, r#"{"accepted":false}"#);
+        go.send(true).unwrap();
+        let accepted: Value = serde_json::from_str(&read(handoff.await).await).unwrap();
+        let frames = sse_frames(&read(stream).await);
+        assert_eq!(accepted["accepted"], true, "{frames:?}");
+        assert_eq!(frames.iter().filter(|(name, data)| name == "steered" && data == &accepted).count(), 1);
+        let rows = st.db.list_messages_for_thread("eva", &thread, 10).unwrap();
+        assert_eq!(rows[0].content, "First part\n\nAlso the second");
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 2, "each request should run once, even if the second one fails");
+            assert_eq!(calls[1]["messages"].to_string().matches("Also the second").count(), 1);
+        }
+        if fail {
+            assert_eq!(frames.last().unwrap().0, "error");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].turn_outcome.as_deref(), Some("failed"));
+            headers.insert("x-eva-latest-message-id", rows[0].id.into());
+            let resumed = sse_frames(&read(ask(headers, "Continue").await).await);
+            assert_eq!(resumed.last().unwrap().0, "reply");
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 3);
+            assert_eq!(calls[2]["messages"].to_string().matches("Also the second").count(), 1);
+        } else {
+            assert_eq!(frames.last().unwrap().0, "reply");
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].turn_outcome.as_deref(), Some("done"));
+            assert_eq!(rows[1].turn_id.as_ref(), Some(&turn));
+        }
+    }
+
+    #[tokio::test]
+    async fn two_chats_answer_at_once_and_a_reloaded_page_picks_its_answer_up_again() {
+        let dir = std::env::temp_dir().join(format!("eva-live-{}", uuid::Uuid::new_v4().simple()));
+        let piece = |text: &str| format!(
+            "data: {}\n\n",
+            json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":Value::Null}]})
+        );
+        let wait_limit = Duration::from_secs(30);
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let (url, _) = spawn_mock_openai(move |_, request| {
+            let name = if request["messages"].to_string().contains("about apples") { "apples" } else { "pears" };
+            MockReply::GatedSse {
+                initial: vec![piece(&format!("{name}-first "))],
+                release: release_rx.clone(),
+                timeout: wait_limit,
+                rest: vec![piece(". "), piece(&format!("{name}-last")), "data: [DONE]\n\n".into()],
+            }
+        }).await;
+        let mut state = offline_state(&dir);
+        let cfg = Arc::make_mut(&mut state.cfg);
+        cfg.chat_engine = config::ChatEngine::Harness;
+        cfg.lanes = vec![make_openai_lane("local", "Slow Loopback", &url, "mock-slow", false)];
+        let db = state.db.clone();
+        let apples = db.create_thread("eva", "Apples").unwrap().id;
+        let pears = db.create_thread("eva", "Pears").unwrap().id;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+        let (a, b) = (apples.clone(), pears.clone());
+        tokio::task::spawn_blocking(move || {
+            fn read_until(reader: &mut impl std::io::Read, seen: &mut Vec<u8>, needle: &str) {
+                loop {
+                    let found = {
+                        let text = String::from_utf8_lossy(seen);
+                        text.find(needle).is_some_and(|i| text[i..].contains("\n\n"))
+                    };
+                    if found {
+                        break;
+                    }
+                    let mut bytes = [0; 512];
+                    let n = reader.read(&mut bytes).unwrap_or_else(|e| {
+                        panic!("failed reading stream before {needle:?}: {e}; seen={}", String::from_utf8_lossy(seen))
+                    });
+                    assert_ne!(n, 0, "stream ended before {needle:?}: {}", String::from_utf8_lossy(seen));
+                    seen.extend_from_slice(&bytes[..n]);
+                }
+            }
+            let send = |thread: &str, text: &str, latest: &str| {
+                authed_post(&format!("{base}/api/dots/eva/chat/stream"))
+                    .timeout(wait_limit)
+                    .set("Content-Type", "application/json")
+                    .set("X-Eva-Latest-Message-Id", latest)
+                    .send_string(&json!({"message": text, "thread_id": thread}).to_string())
+                    .unwrap()
+            };
+            // Read until the first text, then close the page.
+            let leave = |response: ureq::Response, text: &str| {
+                let mut reader = response.into_reader();
+                let mut seen = Vec::new();
+                read_until(&mut reader, &mut seen, text);
+                String::from_utf8_lossy(&seen).into_owned()
+            };
+            let first = leave(send(&a, "Write about apples", "0"), "apples-first");
+            let started = &sse_frames(&first).into_iter().find(|(name, _)| name == "started").unwrap().1;
+            assert!(started["message_id"].is_i64() && started["turn_id"].is_string());
+            leave(send(&b, "Write about fruit", "0"), "pears-first");
+
+            let get = |path: &str| -> Value {
+                authed_get(&format!("{base}/api/dots/eva/{path}"))
+                    .timeout(wait_limit)
+                    .call()
+                    .unwrap()
+                    .into_json()
+                    .unwrap()
+            };
+            let list = get("threads");
+            assert_eq!(list["threads"].as_array().unwrap().iter().filter(|t| t["running"] == true).count(), 2);
+            let id = started["message_id"].to_string();
+            let refused = send(&a, "Again", &id).into_string().unwrap();
+            let error = sse_frames(&refused).into_iter().find(|(name, _)| name == "error").unwrap().1;
+            assert_eq!(error["code"], "chat_busy");
+
+            // Open both /live streams and verify replayed initial content before letting either turn finish.
+            let open_live = |thread: &str, expected: &str| {
+                let mut reader = authed_get(&format!("{base}/api/dots/eva/chat/live?thread_id={thread}"))
+                    .timeout(wait_limit)
+                    .call()
+                    .unwrap()
+                    .into_reader();
+                let mut seen = Vec::new();
+                read_until(&mut reader, &mut seen, expected);
+                (reader, seen)
+            };
+            let live_a = open_live(&a, "apples-first");
+            let live_b = open_live(&b, "pears-first");
+            release_tx.send(true).unwrap();
+
+            for ((mut reader, mut seen), mine, other) in [(live_a, "apples", "pears"), (live_b, "pears", "apples")] {
+                std::io::Read::read_to_end(&mut reader, &mut seen).unwrap_or_else(|e| {
+                    panic!("failed finishing live stream for {mine}: {e}; seen={}", String::from_utf8_lossy(&seen))
+                });
+                let raw = String::from_utf8(seen).unwrap();
+                let frames = sse_frames(&raw);
+                let text: String = frames.iter().filter(|(name, _)| name == "delta").filter_map(|(_, v)| v["delta"].as_str()).collect();
+                for piece in ["first", "last"] {
+                    assert_eq!(text.matches(&format!("{mine}-{piece}")).count(), 1, "{text}");
+                }
+                assert!(!raw.contains(other), "{raw}");
+                let reply = &frames.iter().find(|(name, _)| name == "reply").unwrap().1["reply"];
+                assert_eq!(reply["content"].as_str().unwrap().trim(), text.trim());
+            }
+            let done = authed_get(&format!("{base}/api/dots/eva/chat/live?thread_id={a}"))
+                .timeout(wait_limit)
+                .call()
+                .unwrap()
+                .into_string()
+                .unwrap();
+            assert_eq!(sse_frames(&done)[0].0, "idle");
+            assert!(get("threads")["threads"].as_array().unwrap().iter().all(|t| t["running"].is_null()));
+        }).await.unwrap();
+        assert_eq!(db.list_messages_for_thread("eva", &apples, 9).unwrap().len(), 2);
+        assert_eq!(db.list_messages_for_thread("eva", &pears, 9).unwrap().len(), 2);
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn harness_web_read_page_answers_with_untrusted_marking_host_only_activity_and_tool_list() {
         let dir = std::env::temp_dir().join(format!("eva-harness-web-read-{}", uuid::Uuid::new_v4().simple()));
 
@@ -5024,14 +5493,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn harness_web_search_absent_without_service_and_present_with_service() {
+    async fn harness_web_search_needs_no_service_and_uses_the_owners_one_when_it_is_set() {
         let dir = std::env::temp_dir().join(format!("eva-harness-search-{}", uuid::Uuid::new_v4().simple()));
 
-        // Part A: without reader_url, read_page is offered and search_web is absent.
+        // Part A: without reader_url, both tools are offered.
         let (mock_a, rec_a) = spawn_mock_openai(|_, _| MockReply::Immediate {
             status: 200,
             content_type: "text/event-stream",
-            body: openai_sse_text(&["No search configured."]),
+            body: openai_sse_text(&["Hello."]),
         })
         .await;
 
@@ -5079,9 +5548,9 @@ mod tests {
             .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
             .collect();
         assert!(tools_a.contains(&"read_page".to_string()));
-        assert!(!tools_a.contains(&"search_web".to_string()));
+        assert!(tools_a.contains(&"search_web".to_string()));
 
-        // Part B: with a canned loopback Firecrawl service and key env var, search_web is offered and works.
+        // Part B: with a canned loopback Firecrawl service and key env var, search_web asks that service.
         let saw_auth = Arc::new(std::sync::Mutex::new(None::<String>));
         let saw_auth_srv = Arc::clone(&saw_auth);
         let fc_app = Router::new().route(
@@ -5252,9 +5721,12 @@ mod tests {
             "Could not read 127.0.0.1: Eva does not read addresses on this computer or your private network";
         assert_eq!(reply.1["tools_used"][0]["summary"], expected_phrase);
         assert!(
-            frames.iter().any(|(ev, v)| ev == "status" && v["stage"] == "looked_at" && v["text"] == expected_phrase),
+            frames.iter().any(|(ev, v)| ev == "status" && v["stage"] == activity::STEP_FAILED && v["text"] == expected_phrase),
             "expected plain private-address wording in progress lines: {frames:?}"
         );
+        let told = frames.iter().filter(|(ev, _)| ev == "activity").flat_map(|(_, v)| v["recent"].as_array().unwrap());
+        let kinds: Vec<&Value> = told.filter(|step| step["label"] == expected_phrase).map(|step| &step["kind"]).collect();
+        assert!(!kinds.is_empty() && kinds.iter().all(|kind| *kind == "tool_failed"), "a failed step is told as done: {kinds:?}");
         for (_, v) in &frames {
             let s = v.to_string();
             assert!(!s.contains("secret=1"), "query leaked in SSE frame: {s}");
@@ -5319,6 +5791,7 @@ mod tests {
         cfg.lanes = vec![make_openai_lane("local", "Loopback", &mock_url, "m-kit", false)];
 
         let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        fake_model::with_room(&cfg, &db);
         activity::recover_interrupted(&db).unwrap();
         let state = AppState {
             cfg: Arc::new(cfg),
@@ -5745,7 +6218,9 @@ for raw in sys.stdin:
             "/prior-client-test",
             axum::routing::get(|| async { axum::response::Html(PRIOR_CLIENT) }),
         );
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        // Like the real server, so that Eva sees where the page is open.
+        let app = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (base, db)
     }
 
@@ -5856,7 +6331,7 @@ for raw in sys.stdin:
             let id1 = card["id"].as_str().unwrap().to_string();
             assert_ne!(id1, other_id);
             let text = card["text"].as_str().unwrap();
-            assert!(text.contains("Run a command in demo-repo"), "{text}");
+            assert!(text.contains("Run a command?"), "{text}");
             assert!(text.contains("echo approve-me"), "the same summary as Inbox: {text}");
             assert!(card["time"].as_str().unwrap().contains("left to answer"), "{card}");
             assert_eq!(card["buttons"], json!(["Approve", "Deny"]));
@@ -6108,7 +6583,7 @@ for raw in sys.stdin:
         let card1 = wait_for_pending_harness_card(&base, &mut ready).await;
         let id1 = card1["id"].as_str().unwrap().to_string();
         assert_eq!(card1["kind"], "harness_tool");
-        assert_eq!(card1["title"], "Run a command in demo-repo");
+        assert_eq!(card1["title"], "Run a command?");
         assert!(card1["body"].as_str().unwrap().contains("echo first-cmd"));
         let payload1: Value =
             serde_json::from_str(card1["action_payload_json"].as_str().unwrap()).unwrap();
@@ -6393,7 +6868,7 @@ for raw in sys.stdin:
         });
 
         // Wait for the non-allowed tool approval card, verify title & shortened args, then approve.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let card = loop {
             if let Ok(cards) = db.list_approvals(20) {
                 if let Some(c) = cards
@@ -6409,9 +6884,12 @@ for raw in sys.stdin:
             );
             tokio::time::sleep(Duration::from_millis(30)).await;
         };
-        assert_eq!(card.title, "Use Demo Plugin: Delete item");
-        assert!(card.body.contains("42"));
-        assert!(card.body.contains('…'), "expected long arg value to be shortened: {}", card.body);
+        assert_eq!(card.title, "Demo Plugin · Private Demo Label: Delete item");
+        assert!(card.body.contains("42") && card.body.contains(&"x".repeat(250)), "Details have the whole call: {}", card.body);
+        let app = serde_json::from_str::<Value>(&card.action_payload_json).unwrap()["app"].clone();
+        assert_eq!(app["values"][0], json!(["Item id", "42"]));
+        assert!(app["values"][1][1].as_str().unwrap().ends_with('…'), "a long value is cut: {app}");
+        assert_eq!(app["always"], "", "what deletes cannot be allowed for good on a card");
 
         let who = approvals_exec::Decider {
             actor: "local-owner".into(),
@@ -6483,33 +6961,14 @@ for raw in sys.stdin:
             .unwrap();
         let store = Arc::new(store);
 
-        // Direct store-backed probe & update check + process cleanup.
         let programs = eva_plugins::FakeProgramLookup::new(&["python"]);
-        let r1 = local::probe_plugin_tools_with_store(&store, &acct.id, &programs).unwrap();
-        assert!(r1.reachable);
-        assert_eq!(r1.account_id, acct.id);
-        assert_eq!(r1.plugin_name, "Demo Plugin");
-        assert_eq!(r1.tools.len(), 2);
-        let read_t = r1.tools.iter().find(|t| t.name == "read_items").unwrap();
-        let del_t = r1.tools.iter().find(|t| t.name == "delete_item").unwrap();
-        assert!(read_t.reads_only);
-        assert!(!read_t.allowed);
-        assert!(!del_t.reads_only);
-        assert!(!del_t.allowed);
-
-        // Update allowed list via set_plugin_allowed_tools_with_store.
-        let r2 = local::set_plugin_allowed_tools_with_store(
-            &store,
-            &acct.id,
-            &["read_items".to_string()],
-            &programs,
-        )
-        .unwrap();
-        assert!(r2.tools.iter().find(|t| t.name == "read_items").unwrap().allowed);
-        assert!(!r2.tools.iter().find(|t| t.name == "delete_item").unwrap().allowed);
+        assert_eq!(local::probe_plugin_tools(&store, &acct.id, &programs).unwrap().tools, Ok(2));
+        let groups = store.app(&acct.id).unwrap().report().groups;
+        let names = |n: usize| groups[n].tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>();
+        assert_eq!((names(0), names(1), names(2)), (vec!["read_items"], vec![], vec!["delete_item"]));
 
         // Unknown account -> NotFound (404).
-        let err_missing = local::probe_plugin_tools_with_store(&store, "no-such-acct", &programs);
+        let err_missing = local::probe_plugin_tools(&store, "no-such-acct", &programs);
         assert!(matches!(err_missing, Err(eva_local::LocalError::NotFound(_))));
 
         // Verify fake MCP server exited after probe.
@@ -6538,10 +6997,10 @@ for raw in sys.stdin:
             };
             let mut s2 = 0u16;
             for attempt in 0..3 {
-                match ureq::post(&format!("{base}/api/local/plugins/unknown/tools"))
+                match ureq::post(&format!("{base}/api/local/plugins/unknown/access"))
                     .set("Connection", "close")
                     .set("Content-Type", "application/json")
-                    .send_string(r#"{"allowed":[]}"#)
+                    .send_string(r#"{"groups":{"danger":"allow"}}"#)
                 {
                     Err(ureq::Error::Status(code, _)) => {
                         s2 = code;
@@ -6777,7 +7236,7 @@ for raw in sys.stdin:
         // Model received the "already said no / do not try again" result on the repeat.
         let rec_str = recorded.lock().unwrap().last().unwrap().to_string();
         assert!(
-            rec_str.contains("already said no") && rec_str.contains("do not try"),
+            rec_str.contains("already said no to this step") && rec_str.contains("Do not try it again"),
             "expected repeat-refusal instruction to model: {rec_str}"
         );
 
@@ -7160,7 +7619,7 @@ for raw in sys.stdin:
                 Some(json!({"text": "each weekday at 7:30 read these three pages and tell me what changed"})),
             );
             assert_eq!(code, 200);
-            assert_eq!(draft["understood"], "Every weekday at 07:30");
+            assert_eq!(draft["understood"], "Weekdays at 07:30");
             assert_eq!(draft["unsure"], false);
             assert_eq!(draft["routine"]["schedule"]["kind"], "weekdays");
             assert_eq!(draft["routine"]["schedule"]["time"], "07:30");
@@ -7317,6 +7776,20 @@ for raw in sys.stdin:
             assert_eq!(updated["name"], "Morning news updated");
             assert_eq!(updated["agent"], "scout");
             assert!(updated.get("next_run_at").is_none());
+
+            // An edit that says nothing about on or off keeps a paused routine paused.
+            let (cu, kept) = http_json(
+                "PUT",
+                &format!("{base}/api/routines/custom/{id1}"),
+                tok,
+                Some(json!({
+                    "name": "Morning news",
+                    "prompt": "Summarize today's notes",
+                    "agent": "scout",
+                    "schedule": {"kind": "weekdays", "time": "07:30"}
+                })),
+            );
+            assert_eq!((cu, kept["name"].as_str(), kept["enabled"].as_bool()), (200, Some("Morning news"), Some(false)));
 
             // Delete r1 -> { "ok": true }.
             let (cd, del) = http_json(
@@ -7693,9 +8166,14 @@ for raw in sys.stdin:
                     time: None,
                     hours: None,
                     when: None,
+                    on: None,
                 },
                 enabled: true,
                 plugins: Vec::new(),
+                sites: Vec::new(),
+                model: None,
+                browser: Default::default(),
+                send_result: None,
             },
             &clock,
         )
@@ -7709,7 +8187,7 @@ for raw in sys.stdin:
             .await
             .unwrap();
 
-        assert_eq!(fin.outcome, "done");
+        assert_eq!(fin.outcome, "failed");
         assert_eq!(
             fin.summary,
             "Could not do this unattended: it needs to run a command (echo hi). Continued without running the command."
@@ -7724,6 +8202,8 @@ for raw in sys.stdin:
         // Verify the instructions sent to the stand-in model include both routine-run sentences.
         let calls = rec.lock().unwrap();
         assert!(!calls.is_empty(), "expected at least one model call");
+        let told = calls[1]["messages"].to_string();
+        assert!(told.contains("Nobody answered in time") && !told.contains("user refused"), "nobody was there to say no: {told}");
         let sys_content = calls[0]["messages"]
             .as_array()
             .and_then(|msgs| {
@@ -7742,6 +8222,165 @@ for raw in sys.stdin:
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn custom_routine_missing_folder_tool_error_ends_failed_with_reason() {
+        let dir = std::env::temp_dir().join(format!(
+            "eva-cr-missing-folder-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let (mock_url, _) = spawn_mock_openai(move |n, _| match n {
+            0 => MockReply::Immediate {
+                status: 200,
+                content_type: "text/event-stream",
+                body: openai_sse_tool_call("c1", "list_dir", r#"{"path":"~/notes"}"#),
+            },
+            _ => MockReply::Immediate {
+                status: 200,
+                content_type: "text/event-stream",
+                body: openai_sse_text(&["All done, nothing pending on your todo list."]),
+            },
+        })
+        .await;
+
+        let mut cfg = EvaConfig::default();
+        cfg.agents.insert(
+            "eva".into(),
+            config::AgentConfig {
+                chat_engine: Some(config::ChatEngine::Harness),
+                workspace: Some(ws.display().to_string()),
+                kits: Some(Vec::new()),
+                plugins: None,
+            },
+        );
+        cfg.lanes = vec![make_openai_lane("local", "Loopback", &mock_url, "m-nf", false)];
+
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        routines::init_schema(&db).unwrap();
+        let cfg = Arc::new(cfg);
+
+        let clock = custom_routines::SystemLocalClock;
+        let view = custom_routines::create_routine(
+            &db,
+            custom_routines::ValidatedRoutine {
+                name: "Todo list".into(),
+                prompt: "Tell me what is on my todo list in ~/notes".into(),
+                agent: "eva".into(),
+                schedule: custom_routines::RoutineSchedule {
+                    kind: custom_routines::ScheduleKind::Manual,
+                    time: None,
+                    hours: None,
+                    when: None,
+                    on: None,
+                },
+                enabled: true,
+                plugins: Vec::new(),
+                sites: Vec::new(),
+                model: None,
+                browser: Default::default(),
+                send_result: None,
+            },
+            &clock,
+        )
+        .unwrap();
+        let rec_routine = custom_routines::get_record(&db, &view.id).unwrap().unwrap();
+        let done = match custom_routines::start_custom(&cfg, &db, &rec_routine, None, None, &clock, None).unwrap() {
+            custom_routines::StartCustomResult::Started { done, .. } => done,
+            _ => panic!("expected started"),
+        };
+        let fin = tokio::task::spawn_blocking(move || done.recv_timeout(Duration::from_secs(5)).unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(fin.outcome, "failed");
+        assert!(
+            fin.tools_used.len() == 1 && fin.tools_used[0].name == "list_dir" && fin.tools_used[0].failed,
+            "expected recorded failed tool call: {:?}",
+            fin.tools_used
+        );
+        assert!(
+            fin.summary.starts_with("Could not list"),
+            "expected recorded tool failure reason first, got: {}",
+            fin.summary
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scheduled_run_tries_again_and_sees_its_previous_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        // The first scheduled run meets a broken model once. The second run works at once.
+        let (url, rec) = spawn_mock_openai(move |n, _| match n {
+            0 => MockReply::Immediate {
+                status: 400,
+                content_type: "application/json",
+                body: r#"{"error":{"message":"model is loading"}}"#.into(),
+            },
+            _ => MockReply::Immediate {
+                status: 200,
+                content_type: "text/event-stream",
+                body: openai_sse_text(&["Three new issues."]),
+            },
+        })
+        .await;
+        let mut cfg = EvaConfig::default();
+        cfg.routines.retry_after_secs = 1;
+        cfg.lanes = vec![make_openai_lane("local", "Loopback", &url, "m-ref", false)];
+        let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
+        routines::init_schema(&db).unwrap();
+        let cfg = Arc::new(cfg);
+        let clock = custom_routines::SystemLocalClock;
+        let view = custom_routines::create_routine(
+            &db,
+            custom_routines::ValidatedRoutine {
+                name: "Issues".into(),
+                prompt: "List new issues".into(),
+                agent: "eva".into(),
+                schedule: custom_routines::RoutineSchedule {
+                    kind: custom_routines::ScheduleKind::Daily,
+                    time: Some("08:00".into()),
+                    hours: None,
+                    when: None,
+                    on: None,
+                },
+                enabled: true,
+                plugins: Vec::new(),
+                sites: Vec::new(),
+                model: None,
+                browser: Default::default(),
+                send_result: None,
+            },
+            &clock,
+        )
+        .unwrap();
+        let rec_routine = custom_routines::get_record(&db, &view.id).unwrap().unwrap();
+        for _ in 0..2 {
+            let slot = Some("2026-12-21T08:00:00+00:00".to_string());
+            let done = match custom_routines::start_custom(&cfg, &db, &rec_routine, slot, None, &clock, None).unwrap() {
+                custom_routines::StartCustomResult::Started { done, .. } => done,
+                _ => panic!("expected started"),
+            };
+            let fin = tokio::task::spawn_blocking(move || done.recv_timeout(Duration::from_secs(15)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!((fin.outcome.as_str(), fin.summary.as_str()), ("done", "Three new issues."));
+            while custom_routines::is_running(&view.id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let calls = rec.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        let system = |i: usize| calls[i]["messages"][0]["content"].as_str().unwrap().to_owned();
+        assert!(!system(1).contains("<previous_answer>"));
+        assert!(system(1).contains("Today is "));
+        assert!(system(2).contains("<previous_answer>\nThree new issues.\n</previous_answer>"));
+        let tools = calls[1]["tools"].to_string();
+        assert!(!tools.contains("\"remember\""), "a routine must not change lasting memory");
     }
 
     #[tokio::test]
@@ -7788,9 +8427,14 @@ for raw in sys.stdin:
                     time: None,
                     hours: None,
                     when: None,
+                    on: None,
                 },
                 enabled: true,
                 plugins: Vec::new(),
+                sites: Vec::new(),
+                model: None,
+                browser: Default::default(),
+                send_result: None,
             },
             &clock,
         )
@@ -7845,9 +8489,14 @@ for raw in sys.stdin:
                     time: None,
                     hours: None,
                     when: None,
+                    on: None,
                 },
                 enabled: true,
                 plugins: Vec::new(),
+                sites: Vec::new(),
+                model: None,
+                browser: Default::default(),
+                send_result: None,
             },
             &clock,
         )
@@ -7902,9 +8551,14 @@ for raw in sys.stdin:
                     time: None,
                     hours: None,
                     when: None,
+                    on: None,
                 },
                 enabled: true,
                 plugins: Vec::new(),
+                sites: Vec::new(),
+                model: None,
+                browser: Default::default(),
+                send_result: None,
             },
             &clock,
         )
@@ -8016,9 +8670,14 @@ for raw in sys.stdin:
                     time: None,
                     hours: None,
                     when: None,
+                    on: None,
                 },
                 enabled: true,
                 plugins: vec![demo_acct.id.clone()],
+                sites: Vec::new(),
+                model: None,
+                browser: Default::default(),
+                send_result: None,
             },
             &clock,
         )
@@ -8135,7 +8794,7 @@ for raw in sys.stdin:
             );
             assert_eq!(st, 200);
             assert_eq!(draft_body["routine"]["schedule"], json!({ "kind": "after_run", "when": "failed" }));
-            assert_eq!(draft_body["understood"], "After a run fails");
+            assert_eq!(draft_body["understood"], "After a Work run fails");
             assert_eq!(draft_body["unsure"], false);
             assert_eq!(draft_body["routine"]["prompt"], "Read its report and tell me what went wrong");
 
@@ -8297,6 +8956,7 @@ for raw in sys.stdin:
     #[test]
     fn chat_stream_filter_holds_back_thinking_with_split_closing_tag() {
         let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
+        let feed = chat_live::Feed::new(tx, "eva", "");
         let filter = std::cell::RefCell::new(eva_router::ThinkingStreamFilter::new());
         let pieces = [
             "First I should ",
@@ -8309,7 +8969,7 @@ for raw in sys.stdin:
             "of France.",
         ];
         for (idx, piece) in pieces.iter().enumerate() {
-            emit_filtered_delta(&filter, &tx, piece);
+            emit_filtered_delta(&filter, &feed, piece);
             if idx <= 5 {
                 assert!(
                     rx.try_recv().is_err(),
@@ -8317,8 +8977,8 @@ for raw in sys.stdin:
                 );
             }
         }
-        flush_filtered_delta(filter, &tx);
-        drop(tx);
+        flush_filtered_delta(filter, &feed);
+        drop(feed);
 
         let mut emitted = Vec::new();
         while let Ok(ev) = rx.try_recv() {
@@ -8334,8 +8994,9 @@ for raw in sys.stdin:
     #[test]
     fn chat_stream_shows_plain_text_at_once_until_a_lone_closing_tag_was_seen() {
         let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
+        let feed = chat_live::Feed::new(tx, "eva", "");
         let filter = std::cell::RefCell::new(eva_router::ThinkingStreamFilter::showing_at_once());
-        emit_filtered_delta(&filter, &tx, "Paris is the capital ");
+        emit_filtered_delta(&filter, &feed, "Paris is the capital ");
         let first = rx.try_recv().expect("plain text is sent as it arrives");
         assert!(format!("{first:?}").contains("Paris is the capital "));
         assert!(eva_router::has_lone_closing_tag("thinking\n</think>\nParis."));
@@ -8462,7 +9123,7 @@ for raw in sys.stdin:
                 .any(|n| n["text"] == "the model used its whole answer length on thinking"),
             "expected thinking-length notice: {chat_json}"
         );
-        assert_eq!(calls.lock().unwrap().len(), 2, "extra ask must happen at most once");
+        assert_eq!(calls.lock().unwrap().len(), 3, "one more try with the tools and one without");
         assert_eq!(calls.lock().unwrap()[1]["chat_template_kwargs"]["enable_thinking"], json!(false));
         assert_eq!(logs_chat.len(), 1, "expected one daemon log line: {logs_chat:?}");
         let log = &logs_chat[0];
@@ -8694,9 +9355,11 @@ for raw in sys.stdin:
         let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
         let filter = std::cell::RefCell::new(eva_router::ThinkingStreamFilter::showing_at_once());
         // First piece emits immediately via emit_filtered_delta; trailing `<` is held and flushed via flush_filtered_delta.
-        emit_filtered_delta(&filter, &tx, "Hello ");
-        emit_filtered_delta(&filter, &tx, "world<");
-        flush_filtered_delta(filter, &tx);
+        let feed = chat_live::Feed::new(tx, "eva", "");
+        emit_filtered_delta(&filter, &feed, "Hello ");
+        emit_filtered_delta(&filter, &feed, "world<");
+        flush_filtered_delta(filter, &feed);
+        let tx = feed;
         drop(tx);
 
         let mut events = Vec::new();
@@ -9006,7 +9669,7 @@ for raw in sys.stdin:
             }
         }
 
-        for expected in ["activity", "status", "delta", "reply", "error"] {
+        for expected in ["started", "activity", "status", "delta", "reply", "error"] {
             assert!(
                 seen_events.contains(expected),
                 "recorded streams should exercise `{expected}` event; saw: {seen_events:?}"
@@ -9093,6 +9756,7 @@ for raw in sys.stdin:
                     ("POST", "/api/evidence/check", Some(r#"{"title":"x"}"#)),
                     ("POST", "/api/dots/eva/chat/stream", Some(r#"{"message":"hi"}"#)),
                     ("GET", "/api/local/doctor", None),
+                    ("POST", "/api/local/doctor/repair", Some(r#"{"id":"settings-file"}"#)),
                     ("GET", "/api/local/hardware", None),
                     ("GET", "/api/local/lanes", None),
                     ("GET", "/api/runs", None),
@@ -9100,6 +9764,10 @@ for raw in sys.stdin:
                     ("GET", "/api/routines/custom", None),
                     ("GET", "/api/connectors", None),
                     ("GET", "/api/recordings", None),
+                    ("GET", "/api/local/work-sessions/ws_1/change", None),
+                    ("POST", "/api/local/work-sessions/ws_1/undo", Some("{}")),
+                    ("GET", "/api/dots/eva/threads/t1/change", None),
+                    ("POST", "/api/dots/eva/threads/t1/undo", Some("{}")),
                 ];
                 for (method, path, body) in protected {
                     for hdr in [None, Some("anything")] {
@@ -9902,7 +10570,6 @@ for raw in sys.stdin:
         let mut state = offline_state(&dir);
         let mut cfg = (*state.cfg).clone();
         cfg.routines.custom_enabled = true;
-        cfg.recordings.enabled = true;
         cfg.connectors.probe_enabled = false;
         cfg.workbench.wb_bin = "/nonexistent-wb-for-test".into();
         state.cfg = Arc::new(cfg);
@@ -9992,7 +10659,6 @@ for raw in sys.stdin:
                 "bearer_auth",
                 "approvals_list",
                 "turn_activity",
-                "recordings",
                 "approval_execution",
                 "routine_runs",
                 "connectors",
@@ -10012,6 +10678,8 @@ for raw in sys.stdin:
             }
             // Health is readable without a token: it never carries the projects themselves.
             assert!(health.get("projects").is_none());
+            // Recordings were taken out, so no app is told that it can send one.
+            assert!(!features.contains(&"recordings"));
 
             // 2. GET /api/overview
             let (st, ov) = get_json("/api/overview", true);
@@ -10054,6 +10722,15 @@ for raw in sys.stdin:
             assert_eq!(st, 200);
             assert_eq!(mp["ok"], true);
             assert!(mp["core_yaml"].as_str().unwrap().contains("demo_parity"));
+            // `eva mcp` marks its notes. A note that is too long is refused, not cut.
+            let from_agent = |value: &str| json!({"key":"project.demo_agent","value":value,"connected":true});
+            assert_eq!(post_json("/api/memory/patch", from_agent("checked")).0, 200);
+            assert_eq!(post_json("/api/memory/patch", from_agent(&"x".repeat(241))).0, 400);
+            let (_, core) = get_json("/api/local/memory/core", true);
+            let note = |key: &str| core["notes"].as_array().unwrap().iter().find(|n| n["key"] == key).unwrap().clone();
+            assert_eq!(note("project.demo_parity")["origin"], "owner");
+            let marked = note("project.demo_agent");
+            assert_eq!((&marked["origin"], &marked["value"]), (&json!("connected"), &json!("checked")));
 
             let (st, ms) = get_json("/api/memory/search?q=demo-repo", true);
             assert_eq!(st, 200);
@@ -10173,8 +10850,21 @@ for raw in sys.stdin:
             // 14. GET /api/recordings
             let (st, recs) = get_json("/api/recordings", true);
             assert_eq!(st, 200);
-            assert!(recs["recordings"].is_array());
-            assert!(recs.get("next_cursor").is_some());
+            assert_eq!(recs, json!({ "recordings": [], "next_cursor": null }));
+            // An older app must never believe that Eva kept a recording.
+            // It gets the sentence also when the recording is long, not a broken connection.
+            let long = json!({ "sound": "0".repeat(24 << 20) });
+            let (st, refused) = put_json("/api/recordings/11111111-2222-4333-8444-555555555555?title=Standup", long);
+            assert_eq!((st, &refused["code"]), (410, &json!("taken_out")));
+            assert!(refused["error"].as_str().unwrap().contains("stay in her data folder"), "{refused}");
+            assert_eq!(get_json("/api/recordings/catalog", false).0, 401);
+            // A page of the version before that is still open says why its plans are not shown.
+            for path in ["/api/local/release-plans", "/api/local/release-plans/rel_1"] {
+                let (st, refused) = get_json(path, true);
+                assert_eq!(st, 410, "{path}");
+                assert!(refused["error"].as_str().unwrap().starts_with("Eva no longer has release plans"), "{refused}");
+            }
+            assert_eq!((&ov["recordings"]["enabled"], &ov["recordings"]["total"]), (&json!(false), &json!(0)));
         })
         .await
         .unwrap();
@@ -10728,6 +11418,7 @@ for raw in sys.stdin:
             reachable: true,
             needs_reauth: false,
             detail: "ok".into(),
+            next_step: String::new(),
             available_models: Vec::new(),
         }
     }
@@ -11245,56 +11936,57 @@ for raw in sys.stdin:
         ));
         let ws = dir.join("demo-repo");
         std::fs::create_dir_all(&ws).unwrap();
+        let ws = projects::canonicalize_clean(&ws).unwrap();
 
         let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let step_srv = Arc::clone(&step);
         let (mock_url, _recorded) = spawn_mock_openai(move |_, _| {
             let s = step_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             match s {
-                // Turn 1 (th-s1): call git --version -> prompts, user approves with allow_session: true
+                // Turn 1 (th-s1): ordinary write_file in ws -> prompts, user approves with allow_session: true
                 0 => MockReply::Immediate {
                     status: 200,
                     content_type: "text/event-stream",
                     body: openai_sse_tool_call(
                         "call_t1",
-                        "run_command",
-                        r#"{"program":"git","args":["--version"]}"#,
+                        "write_file",
+                        r#"{"path":"a.txt","content":"one\n"}"#,
                     ),
                 },
                 1 => MockReply::Immediate {
                     status: 200,
                     content_type: "text/event-stream",
-                    body: openai_sse_text(&["Turn 1 ran git."]),
+                    body: openai_sse_text(&["Turn 1 wrote a.txt."]),
                 },
-                // Turn 2 (SAME thread th-s1): call git --version again -> MUST auto-allow with ZERO cards!
+                // Turn 2 (SAME thread th-s1): another ordinary write_file in ws -> MUST auto-allow with ZERO cards!
                 2 => MockReply::Immediate {
                     status: 200,
                     content_type: "text/event-stream",
                     body: openai_sse_tool_call(
                         "call_t2",
-                        "run_command",
-                        r#"{"program":"git","args":["--version"]}"#,
+                        "write_file",
+                        r#"{"path":"b.txt","content":"two\n"}"#,
                     ),
                 },
                 3 => MockReply::Immediate {
                     status: 200,
                     content_type: "text/event-stream",
-                    body: openai_sse_text(&["Turn 2 ran git without asking."]),
+                    body: openai_sse_text(&["Turn 2 wrote b.txt without asking."]),
                 },
-                // Turn 3 (NEW thread th-s2): call git --version -> MUST still prompt!
+                // Turn 3 (NEW thread th-s2): write_file in ws -> MUST still prompt!
                 4 => MockReply::Immediate {
                     status: 200,
                     content_type: "text/event-stream",
                     body: openai_sse_tool_call(
                         "call_t3",
-                        "run_command",
-                        r#"{"program":"git","args":["--version"]}"#,
+                        "write_file",
+                        r#"{"path":"c.txt","content":"three\n"}"#,
                     ),
                 },
                 5 => MockReply::Immediate {
                     status: 200,
                     content_type: "text/event-stream",
-                    body: openai_sse_text(&["Turn 3 ran git after new-thread approval."]),
+                    body: openai_sse_text(&["Turn 3 wrote c.txt after new-thread approval."]),
                 },
                 // Turn 4 (th-shell): call bash -> NO session_allow_key emitted, allow_session: true ignored!
                 6 => MockReply::Immediate {
@@ -11306,10 +11998,25 @@ for raw in sys.stdin:
                         r#"{"program":"bash","args":["-c","echo nope"]}"#,
                     ),
                 },
-                _ => MockReply::Immediate {
+                7 => MockReply::Immediate {
                     status: 200,
                     content_type: "text/event-stream",
                     body: openai_sse_text(&["Finished shell turn."]),
+                },
+                // Turn 5 (th-cmd): general command git -> NO session_allow_key emitted, allow_session: true ignored!
+                8 => MockReply::Immediate {
+                    status: 200,
+                    content_type: "text/event-stream",
+                    body: openai_sse_tool_call(
+                        "call_t5",
+                        "run_command",
+                        r#"{"program":"git","args":["--version"]}"#,
+                    ),
+                },
+                _ => MockReply::Immediate {
+                    status: 200,
+                    content_type: "text/event-stream",
+                    body: openai_sse_text(&["Finished cmd turn."]),
                 },
             }
         })
@@ -11367,13 +12074,29 @@ for raw in sys.stdin:
             "missing session_tool_allows feature: {health}"
         );
 
+        let sample_args = json!({"path": "a.txt", "content": "one\n"});
+        let sample_grant = eva_approvals::scoped_grant(
+            "write_file",
+            &sample_args,
+            &eva_approvals::judge_call("write_file", &sample_args, &ws),
+            &ws,
+            &[],
+        )
+        .unwrap();
+        let expected_label = sample_grant.label();
+        let expected_key = harness_chat::scoped_allow_key(
+            db.work_level(),
+            eva_approvals::Mode::Strict,
+            &sample_grant,
+        );
+
         // --- Turn 1 (th-s1): prompts, approve with allow_session: true ---
         let turn1 = tokio::task::spawn_blocking({
             let b = base.clone();
             move || {
                 authed_post(&format!("{b}/api/dots/forge/chat"))
                     .set("Content-Type", "application/json")
-                    .send_string(r#"{"message":"check git version","thread_id":"th-s1"}"#)
+                    .send_string(r#"{"message":"write a.txt","thread_id":"th-s1"}"#)
                     .unwrap()
                     .into_json::<Value>()
                     .unwrap()
@@ -11383,8 +12106,12 @@ for raw in sys.stdin:
         let card1 = wait_for_pending_harness_card(&base, &mut ready).await;
         let id1 = card1["id"].as_str().unwrap().to_string();
         let p1: Value = serde_json::from_str(card1["action_payload_json"].as_str().unwrap()).unwrap();
-        assert_eq!(p1["session_allow_key"], "cmd:git");
-        assert_eq!(p1["session_allow_label"], "git commands");
+        assert_eq!(p1["session_allow_key"], approvals_exec::SCOPED_CARD_KEY);
+        assert_eq!(p1["session_allow_label"], expected_label);
+        assert!(
+            !p1.to_string().contains(&sample_grant.session_key()),
+            "card payload must not expose private DB key: {p1}"
+        );
 
         let decide1: Value = tokio::task::spawn_blocking({
             let b = base.clone();
@@ -11403,18 +12130,24 @@ for raw in sys.stdin:
         assert_eq!(decide1["ok"], true, "{decide1}");
         assert_eq!(decide1["status"], "approved", "{decide1}");
         assert_eq!(decide1["session_allowed"], true, "{decide1}");
-        assert_eq!(decide1["session_allow_key"], "cmd:git", "{decide1}");
-        assert_eq!(decide1["session_allow_label"], "git commands", "{decide1}");
+        assert_eq!(decide1["session_allow_key"], expected_key, "{decide1}");
+        assert_eq!(decide1["session_allow_label"], expected_label, "{decide1}");
         assert_eq!(decide1["card"]["decision_note"], "Allowed for this chat", "{decide1}");
 
         let reply1 = turn1.await.unwrap();
-        assert_eq!(reply1["reply"]["content"], "Turn 1 ran git.");
-        assert!(db.has_chat_session_allow("forge", "th-s1", "cmd:git"));
+        assert_eq!(reply1["reply"]["content"], "Turn 1 wrote a.txt.");
+        assert!(db.has_chat_session_allow("forge", "th-s1", &expected_key));
+        // The API and audit may return the revocation handle. The filesystem
+        // identity and encoded path behind that handle must stay private.
+        let private = sample_grant.session_key();
+        assert!(!decide1.to_string().contains(&private), "approval exported a filesystem identifier");
+        assert!(!db.list_chat_session_allows("forge", "th-s1").unwrap().iter().any(|entry| entry.allow_key.contains(&private)));
+        assert!(!db.list_audit(50).unwrap().iter().any(|line| line.detail.contains(&private)));
         assert!(db
             .list_audit(50)
             .unwrap()
             .iter()
-            .any(|a| a.action == "approval_session_allowed" && a.detail.contains("cmd:git")));
+            .any(|a| a.action == "approval_session_allowed" && a.detail.contains(&expected_key)));
 
         // --- Turn 2 (SAME thread th-s1): ZERO approval prompts! ---
         let count_before_turn2 = db.list_approvals(50).unwrap().len();
@@ -11424,7 +12157,7 @@ for raw in sys.stdin:
             move || {
                 authed_post(&format!("{b}/api/dots/forge/chat"))
                     .set("Content-Type", "application/json")
-                    .send_string(r#"{"message":"check git version again","thread_id":"th-s1"}"#)
+                    .send_string(r#"{"message":"write b.txt","thread_id":"th-s1"}"#)
                     .unwrap()
                     .into_json()
                     .unwrap()
@@ -11432,7 +12165,7 @@ for raw in sys.stdin:
         })
         .await
         .unwrap();
-        assert_eq!(reply2["reply"]["content"], "Turn 2 ran git without asking.");
+        assert_eq!(reply2["reply"]["content"], "Turn 2 wrote b.txt without asking.");
         assert_eq!(
             db.list_approvals(50).unwrap().len(),
             1,
@@ -11442,7 +12175,7 @@ for raw in sys.stdin:
             .list_audit(50)
             .unwrap()
             .iter()
-            .any(|a| a.action == "approval_session_auto_allowed" && a.detail.contains("cmd:git")));
+            .any(|a| a.action == "approval_session_auto_allowed" && a.detail.contains(&expected_key)));
 
         // --- Turn 3 (NEW thread th-s2): MUST STILL prompt! Approve via scope: "session" ---
         let turn3 = tokio::task::spawn_blocking({
@@ -11450,7 +12183,7 @@ for raw in sys.stdin:
             move || {
                 authed_post(&format!("{b}/api/dots/forge/chat"))
                     .set("Content-Type", "application/json")
-                    .send_string(r#"{"message":"check git in new thread","thread_id":"th-s2"}"#)
+                    .send_string(r#"{"message":"write c.txt in new thread","thread_id":"th-s2"}"#)
                     .unwrap()
                     .into_json::<Value>()
                     .unwrap()
@@ -11475,8 +12208,8 @@ for raw in sys.stdin:
         .unwrap();
         assert_eq!(decide3["session_allowed"], true, "{decide3}");
         let reply3 = turn3.await.unwrap();
-        assert_eq!(reply3["reply"]["content"], "Turn 3 ran git after new-thread approval.");
-        assert!(db.has_chat_session_allow("forge", "th-s2", "cmd:git"));
+        assert_eq!(reply3["reply"]["content"], "Turn 3 wrote c.txt after new-thread approval.");
+        assert!(db.has_chat_session_allow("forge", "th-s2", &expected_key));
 
         // --- Turn 4 (th-shell): raw bash card has NO session_allow_key and never persists ---
         let turn4 = tokio::task::spawn_blocking({
@@ -11511,6 +12244,40 @@ for raw in sys.stdin:
         assert!(decide4.get("session_allowed").is_none(), "bash must not return session_allowed: {decide4}");
         let _ = turn4.await.unwrap();
         assert!(db.list_chat_session_allows("forge", "th-shell").unwrap().is_empty());
+
+        // --- Turn 5 (th-cmd): general command git also has NO session_allow_key and never persists ---
+        let turn5 = tokio::task::spawn_blocking({
+            let b = base.clone();
+            move || {
+                authed_post(&format!("{b}/api/dots/forge/chat"))
+                    .set("Content-Type", "application/json")
+                    .send_string(r#"{"message":"check git","thread_id":"th-cmd"}"#)
+                    .unwrap()
+                    .into_json::<Value>()
+                    .unwrap()
+            }
+        });
+        let card5 = wait_for_pending_harness_card(&base, &mut ready).await;
+        let id5 = card5["id"].as_str().unwrap().to_string();
+        let p5: Value = serde_json::from_str(card5["action_payload_json"].as_str().unwrap()).unwrap();
+        assert!(p5.get("session_allow_key").is_none(), "git must never have session_allow_key: {p5}");
+        let decide5: Value = tokio::task::spawn_blocking({
+            let b = base.clone();
+            let id = id5.clone();
+            move || {
+                authed_post(&format!("{b}/api/approvals/{id}/decide"))
+                    .set("Content-Type", "application/json")
+                    .send_string(r#"{"decision":"approve","allow_session":true}"#)
+                    .unwrap()
+                    .into_json()
+                    .unwrap()
+            }
+        })
+        .await
+        .unwrap();
+        assert!(decide5.get("session_allowed").is_none(), "git must not return session_allowed: {decide5}");
+        let _ = turn5.await.unwrap();
+        assert!(db.list_chat_session_allows("forge", "th-cmd").unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

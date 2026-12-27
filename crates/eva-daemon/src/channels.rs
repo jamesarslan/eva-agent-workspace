@@ -207,7 +207,7 @@ struct Live {
     send_failed: bool,
     waiting: bool,
     verified: bool,
-    active: Option<Arc<AtomicBool>>,
+    active: Option<eva_harness::Cancel>,
 }
 struct Session {
     live: Mutex<Live>,
@@ -250,14 +250,16 @@ impl Session {
     }
     fn stop(&self) -> bool {
         if let Some(task) = &self.lock().active {
-            task.store(true, Ordering::Release);
+            task.stop_by_person();
             return true;
         }
         false
     }
     fn close(&self) {
         self.closed.send_replace(true);
-        self.stop();
+        if let Some(task) = &self.lock().active {
+            task.stop();
+        }
     }
 }
 
@@ -266,6 +268,42 @@ impl Live {
         !self.link.enabled()
             && (self.pair.is_none() || Utc::now().timestamp() >= self.link.created + PAIR_SECONDS)
     }
+}
+
+fn saved_links(db: &EvaDb) -> Result<Vec<Link>> {
+    let c = db.open_conn().map_err(|_| NO_STORAGE)?;
+    let mut q = c
+        .prepare("SELECT settings FROM messaging_links ORDER BY id")
+        .map_err(|_| NO_STORAGE)?;
+    let rows = q
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|_| NO_STORAGE)?;
+    let mut links = Vec::new();
+    for row in rows {
+        let link: Link =
+            serde_json::from_str(&row.map_err(|_| NO_STORAGE)?).map_err(|_| NO_STORAGE)?;
+        if Uuid::parse_str(&link.id).is_err() || links.len() >= CAPACITY {
+            return Err(NO_STORAGE);
+        }
+        links.push(link);
+    }
+    Ok(links)
+}
+
+/// The Telegram chat that was confirmed first with a bot of its own.
+fn phone_link(db: &EvaDb) -> Option<Link> {
+    let own = |l: &Link| l.kind == Kind::Telegram && l.enabled() && !l.existing;
+    saved_links(db).ok()?.into_iter().filter(own).min_by_key(|l| l.created)
+}
+
+pub(crate) fn has_phone_chat(db: &EvaDb) -> bool {
+    phone_link(db).is_some()
+}
+
+/// The bot and the chat of that link, to send something that nobody asked for in the chat.
+pub(crate) fn phone_chat(db: &EvaDb) -> Option<(crate::telegram::Tg, i64)> {
+    let link = phone_link(db)?;
+    Some((transport::Official::default().bot(&link.key(db).ok()?), link.peer.parse().ok()?))
 }
 
 #[derive(Clone)]
@@ -322,23 +360,7 @@ impl Hub {
     }
 
     fn read(&self) -> Result<Vec<Link>> {
-        let c = self.st.db.open_conn().map_err(|_| NO_STORAGE)?;
-        let mut q = c
-            .prepare("SELECT settings FROM messaging_links ORDER BY id")
-            .map_err(|_| NO_STORAGE)?;
-        let rows = q
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|_| NO_STORAGE)?;
-        let mut links = Vec::new();
-        for row in rows {
-            let link: Link =
-                serde_json::from_str(&row.map_err(|_| NO_STORAGE)?).map_err(|_| NO_STORAGE)?;
-            if Uuid::parse_str(&link.id).is_err() || links.len() >= CAPACITY {
-                return Err(NO_STORAGE);
-            }
-            links.push(link);
-        }
-        Ok(links)
+        saved_links(&self.st.db)
     }
 
     fn restore(&self) -> Result<()> {
@@ -372,6 +394,14 @@ impl Hub {
     fn can_connect(&self) -> bool {
         !self.failed.load(Ordering::Acquire)
             && crate::normalize_bearer(self.st.api_bearer.as_deref()).is_some()
+    }
+    // Only on the user-owned Unix socket, behind the same process check
+    // as phone pairing. Do not mount these handlers on the network router.
+    pub(crate) fn computer_router(self) -> Router<AppState> {
+        Router::new()
+            .route("/api/local/channels", get(api::computer_status).post(api::computer_change))
+            .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+            .with_state(self)
     }
     pub(crate) fn router(self) -> Router<AppState> {
         Router::new()

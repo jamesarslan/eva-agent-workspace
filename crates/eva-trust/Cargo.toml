@@ -1,0 +1,23 @@
+[package]
+name = "eva-trust"
+version = "0.28.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Finds programs a folder brings that run by themselves, describes them in plain words, and remembers whether the person trusts them."
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", features = ["clock"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

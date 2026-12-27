@@ -180,7 +180,7 @@
 }
 @media (max-width: 719px) {
   .templates-view :is(.template-preview, button, input, textarea, select, a) {
-    scroll-margin-block-end: calc(var(--bottom-bar-h) + var(--space-6) + env(safe-area-inset-bottom, 0px));
+    scroll-margin-block-end: calc(var(--space-6) + env(safe-area-inset-bottom, 0px));
   }
 }
 @media (max-width: 640px) {

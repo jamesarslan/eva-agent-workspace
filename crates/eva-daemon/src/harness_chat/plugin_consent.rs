@@ -1,6 +1,6 @@
 //! Native Chat approvals belong to one account, independent of its position
 //! in a filtered catalogue. Keep account labels out of the model's messages.
-use super::{one_line, session_allow_for_plugin_tool, EvaDb};
+use super::one_line;
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -8,7 +8,6 @@ use sha2::{Digest, Sha256};
 pub(super) struct PluginConsent {
     pub scope: String,
     label: String,
-    allowed: Vec<String>,
 }
 
 impl PluginConsent {
@@ -20,7 +19,6 @@ impl PluginConsent {
                 account.native_revision.as_deref().unwrap_or("original")
             ),
             label: account.label.clone(),
-            allowed: account.allowed_tools.clone(),
         }
     }
 
@@ -31,22 +29,16 @@ impl PluginConsent {
         Self {
             scope: format!("custom:{fingerprint:x}"),
             label: String::new(),
-            allowed: Vec::new(),
         }
     }
 
-    pub fn display_name(&self, db: &EvaDb, service: &str) -> String {
-        if self.label.is_empty() {
-            return service.to_string();
+    /// The app as the person knows it: with the name of the account when that says more.
+    pub fn name(&self, service: &str) -> String {
+        let label = one_line(&self.label);
+        if label.is_empty() || label.eq_ignore_ascii_case(service) {
+            service.to_string()
+        } else {
+            format!("{service} · {label}")
         }
-        format!(
-            "{} · {}",
-            service,
-            one_line(&db.secrets_vault.scrub_output(&self.label))
-        )
-    }
-
-    pub fn allow(&self, owner_label: &str, name: &str, title: &str) -> Option<(String, String)> {
-        session_allow_for_plugin_tool(&self.scope, owner_label, name, title)
     }
 }

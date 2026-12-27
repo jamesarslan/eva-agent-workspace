@@ -14,8 +14,14 @@ const SITE_TEXT_FILES: &[&str] = &[
     "site/demos/demos.css",
     "site/styles.css",
     "site/app.js",
+    "site/docs.css",
+    "site/docs.js",
+    "site/moved-docs.txt",
     "site/index.md",
+    "site/AGENTS.md",
+    "site/llm.txt",
     "site/llms.txt",
+    "site/llms-full.txt",
     "site/robots.txt",
     "site/sitemap.xml",
 ];
@@ -133,7 +139,7 @@ fn site_assets_exist_and_have_no_trackers_or_secrets() {
     }
 
     // Enforce zero unsafe DOM sinks in HTML and JS.
-    for rel in ["site/index.html", "site/guide/index.html", "site/demos/index.html", "site/app.js"] {
+    for rel in ["site/index.html", "site/guide/index.html", "site/demos/index.html", "site/app.js", "site/docs.js"] {
         let content = read_repo_file(&root, rel);
         for sink in ["innerHTML", "outerHTML", "document.write"] {
             assert!(
@@ -225,6 +231,7 @@ fn discovery_links_cover_the_install_guide_and_the_advertised_version() {
     let site = "https://jamesarslan.github.io/eva-agent-workspace/";
     let sitemap = read_repo_file(&root, "site/sitemap.xml");
     let robots = read_repo_file(&root, "site/robots.txt");
+    assert_eq!(read_repo_file(&root, "site/llm.txt"), read_repo_file(&root, "site/llms.txt"));
     assert!(robots.contains(&format!("Sitemap: {site}sitemap.xml")));
     for (file, path) in [
         ("site/index.html", ""),
@@ -257,8 +264,37 @@ fn discovery_links_cover_the_install_guide_and_the_advertised_version() {
     );
     assert!(page.contains(r#"id="watch-factory""#));
     assert_eq!(page.matches("<li data-icon=").count(), 9);
-    for file in ["site/llms.txt", "site/index.md", "site/guide/index.html"] {
+    for file in ["site/llms.txt", "site/llms-full.txt", "site/AGENTS.md", "site/index.md", "site/guide/index.html"] {
         let text = read_repo_file(&root, file);
         assert!(text.contains(&format!("v{version}")), "{file} needs a release update");
+    }
+}
+
+#[test]
+fn both_walkthroughs_have_posters_captions_and_readable_transcripts_in_each_language() {
+    let root = workspace_root().expect("workspace_root");
+    let page = read_repo_file(&root, "site/index.html");
+    let sitemap = read_repo_file(&root, "site/sitemap.xml");
+    for (name, seconds) in [("check-again", 36), ("choose-a-machine", 32)] {
+        assert!(page.contains(&format!(r#"itemprop="duration" content="PT{seconds}S""#)));
+        for language in ["en", "sv"] {
+            let stem = format!("assets/{name}-{language}");
+            for ext in ["mp4", "txt", "vtt"] {
+                assert!(page.contains(&format!(r#""{stem}.{ext}""#)), "missing {stem}.{ext}");
+            }
+            assert!(sitemap.contains(&format!("{stem}.webp</video:thumbnail_loc>")));
+            assert!(sitemap.contains(&format!("{stem}.mp4</video:content_loc>")));
+            let file = |ext| root.join(format!("site/{stem}.{ext}"));
+            let video = fs::read(file("mp4")).unwrap();
+            let poster = fs::read(file("webp")).unwrap();
+            assert_eq!(video.get(4..8), Some(b"ftyp".as_slice()));
+            assert_eq!(poster.get(8..12), Some(b"WEBP".as_slice()));
+            let captions = fs::read_to_string(file("vtt")).unwrap();
+            assert!(captions.starts_with("WEBVTT"));
+            assert!(captions.contains(&format!("--> 00:00:{seconds}.000")));
+            let transcript = fs::read_to_string(file("txt")).unwrap();
+            assert!(transcript.contains("00:00"));
+            assert!(transcript.lines().filter(|line| line.starts_with("00:")).count() >= 5);
+        }
     }
 }

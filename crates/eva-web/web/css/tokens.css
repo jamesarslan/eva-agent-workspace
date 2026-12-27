@@ -1,4 +1,4 @@
-/* Design tokens carried over from the Agent Workbench desktop interface (MITNC-1.0). */
+/* Design tokens carried over from the Agent Workbench desktop interface (MIT). */
 :root,
 :root[data-theme="light"] {
   color-scheme: light;
@@ -39,12 +39,6 @@
   --accent-soft-text: #07594f;
   --focus: #0f8078;
 
-  --feature-bg: #1c292d;
-  --feature-border: #253b3e;
-  --feature-rule: #738c91;
-  --feature-spot: #9de8d7;
-  --feature-text: #fcfcf8;
-  --feature-copy: #d7e3e4;
 
   /* status */
   --ok: #178558;
@@ -77,6 +71,7 @@
   --text-dialog: 18px;
   --text-xl: 20px;
   --text-2xl: 28px;
+  --title-spacing: -.03em;
   --weight-regular: 400;
   --weight-medium: 500;
   --weight-strong: 600;
@@ -103,11 +98,9 @@
   --radius-pill: 999px;
 
   /* sizes */
-  --rail-w: 224px;
-  --rail-collapsed-w: 72px;
+  --rail-w: 280px;
   --header-h: 56px;
-  --bottom-bar-h: 60px;
-  --control-h: 38px;
+    --control-h: 38px;
   --control-h-sm: 32px;
   --row-h: 44px;
   --nav-h: 36px;
@@ -139,7 +132,6 @@
   --text: #f3f5f5;
   --text-muted: #b1bdc1;
   --text-faint: #96a3aa;
-  --feature-border: #38495c;
   --ink: #ecf1f3;
   --ink-hover: #cdd7db;
   --on-ink: #17191c;
@@ -197,11 +189,6 @@
   --accent-soft: #d9eaff;
   --accent-soft-text: #0d448a;
   --focus: #1a65bb;
-  --feature-bg: #0c2747;
-  --feature-border: #244568;
-  --feature-rule: #6787ad;
-  --feature-spot: #8dd9ff;
-  --feature-copy: #d4e6f9;
   --info-text: #194879;
   --info-soft: #e5f1ff;
   --info-border: #c1d9f6;
@@ -255,11 +242,6 @@
   --accent-soft: #f5dfc9;
   --accent-soft-text: #71320f;
   --focus: #a45126;
-  --feature-bg: #39291f;
-  --feature-border: #664a33;
-  --feature-rule: #9c816b;
-  --feature-spot: #fed0a3;
-  --feature-copy: #efdfcc;
   --info-text: #654931;
   --info-soft: #f6ebd9;
   --info-border: #e6d3b9;
@@ -294,9 +276,10 @@
 
 /* Desktop density follows the window. Keep small secondary labels legible. */
 @media (min-width: 1200px) {
-  :root {
+  :root,
+  :root[data-theme] {
     --workspace-max: clamp(1290px, 85vw, 1880px);
-    --content-max: clamp(1100px, 76vw, 1510px);
+    --content-max: clamp(1100px, 84vw, 1440px);
     --side-w: clamp(320px, 23vw, 408px);
     --page-pad: clamp(26px, 2.2vw, 44px);
     --text-xs: 13px;
@@ -313,7 +296,6 @@
 @media (max-width: 1030px) {
   :root,
   :root[data-theme] {
-    --rail-w: 60px;
     --page-pad: 16px;
   }
 }
@@ -364,6 +346,9 @@
   --studio-shadow-dock: #0005;
   --studio-rim: #ffffff42;
   --screen-matte: #06090e;
+  --screen-blank: #ffffff;
+  --screen-blank-text: #767676;
+  --screen-mark: #ff8a1f;
   --art-ink: #0e1520;
   --art-title: #f6fafb;
   --art-text: #c6d0e0;

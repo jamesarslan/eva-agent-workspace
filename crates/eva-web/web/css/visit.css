@@ -1,0 +1,24 @@
+/* The marks of a page that shows the Eva of another computer. */
+:root { --visit:#7a3fb0; }
+[data-theme="dark"] { --visit:#c79bf0; }
+
+.mode-switcher-menu { left:0; right:0; grid-template-columns:minmax(0,1fr); padding:6px; }
+body #rail .mode-switcher-menu .nav { gap:8px; padding-inline:8px; font-size:var(--text-sm); }
+
+.studio-sheet.center > .studio-sheet-body:empty { display:none; }
+
+/* Another computer: a line across the top, its name instead of Eva's, and its colour. */
+[data-visit] body::before { content:""; position:fixed; inset:0 0 auto; height:3px; background:var(--visit); z-index:300; pointer-events:none; }
+[data-visit] .brand-name { color:var(--visit); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+[data-visit] .brand-mark-dot { fill:var(--visit); }
+[data-visit] #conn-text { color:var(--visit); font-weight:var(--weight-strong); }
+/* Chat without the list shows the name nowhere else. */
+#visit-name { display:none; position:fixed; top:0; left:50%; transform:translateX(-50%); z-index:300; max-width:40vw; padding:1px 10px 2px; border-radius:0 0 8px 8px; background:var(--visit); color:var(--bg); font-size:11px; font-weight:var(--weight-strong); line-height:14px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; pointer-events:none; }
+@media (min-width:1031px) { body[data-rail="away"][data-page="chat"] #visit-name { display:block; } }
+#visit-lost { position:fixed; top:62px; left:50%; transform:translateX(-50%); z-index:300; margin:0; width:max-content; max-width:calc(100vw - 24px); padding:7px 14px; border-radius:18px; background:var(--visit); color:var(--bg); font-size:var(--text-sm); font-weight:var(--weight-strong); box-shadow:var(--shadow-2); }
+
+[data-visit]:has(#visit-lost) #conn-text { display:none; }
+
+/* The way back stands where the form for a token is on Eva's own page. */
+[data-visit] :is(#signin-form,#signin-cmd-host,#signin-trial-file,#signin-error) { display:none; }
+#signin-lede .actions { display:flex; margin-top:var(--space-4); }

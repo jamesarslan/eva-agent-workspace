@@ -8,15 +8,12 @@ use crate::types::SessionError;
 
 /// Most bytes read from one transcript when listing sessions.
 pub const HEAD: usize = 262_144;
-/// Most files or rows examined per store per call.
+/// How many of the newest sessions of each program are opened to find a folder or words.
 pub const SCAN: usize = 400;
 /// Maximum display length of a sanitized session title.
 pub const TITLE_CAP: usize = 130;
 /// Maximum display length of a sanitized date string.
 pub const DATE_CAP: usize = 40;
-/// Maximum bytes read from a single header line in OMP/Pi transcripts.
-pub const LINE_CAP: usize = 32_768;
-
 /// Returns whether `value` is a safe session identifier (`[A-Za-z0-9][A-Za-z0-9._:-]{0,127}`).
 pub fn is_valid_session_id(value: &str) -> bool {
     let bytes = value.as_bytes();
@@ -180,7 +177,8 @@ pub fn project_dir(raw: &str) -> Result<String, SessionError> {
     Ok(resolved.to_string_lossy().into_owned())
 }
 
-fn try_canonical_key(raw: &str) -> Option<String> {
+/// What two spellings of the same existing folder have in common.
+pub(crate) fn folder_key(raw: &str) -> Option<String> {
     if raw.trim().is_empty() || raw.contains('\0') {
         return None;
     }
@@ -207,9 +205,14 @@ fn try_canonical_key(raw: &str) -> Option<String> {
     }
 }
 
+/// The last part of a folder, as it is written.
+pub(crate) fn last_part(folder: &str) -> &str {
+    folder.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default()
+}
+
 /// Returns whether two paths resolve to the same existing filesystem location.
 pub fn same_folder(a: &str, b: &str) -> bool {
-    match (try_canonical_key(a), try_canonical_key(b)) {
+    match (folder_key(a), folder_key(b)) {
         (Some(ka), Some(kb)) => ka == kb,
         _ => false,
     }
@@ -226,38 +229,4 @@ pub fn under(path: &Path, canonical_base: &Path) -> bool {
     } else {
         resolved.starts_with(canonical_base)
     }
-}
-
-/// Returns up to `SCAN` newest regular files under `root`, sorted by modification time descending.
-pub fn newest<I>(root: &Path, files: I) -> Vec<(i64, PathBuf)>
-where
-    I: IntoIterator<Item = PathBuf>,
-{
-    let Ok(base) = canonicalize_clean(root) else {
-        return Vec::new();
-    };
-    let mut found: Vec<((i64, u32), PathBuf)> = Vec::new();
-    for f in files {
-        let Ok(meta) = fs::metadata(&f) else {
-            continue;
-        };
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        let Ok(modified) = meta.modified() else {
-            continue;
-        };
-        found.push((system_time_parts(modified), f));
-    }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut kept = Vec::new();
-    for ((secs, _), f) in found {
-        if under(&f, &base) {
-            kept.push((secs, f));
-            if kept.len() == SCAN {
-                break;
-            }
-        }
-    }
-    kept
 }

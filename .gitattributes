@@ -1,0 +1,12 @@
+# Keep scripts, embedded text and release inputs identical on every platform.
+* text=auto eol=lf
+
+*.car binary
+*.der binary
+*.icns binary
+*.ico binary
+*.mp4 binary
+*.png binary
+*.webp binary
+*.woff2 binary
+*.zip binary

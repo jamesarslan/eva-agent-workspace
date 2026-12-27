@@ -2,11 +2,13 @@
 
 A project is a folder on the computer Eva runs on. Chats can belong to a project: a chat in a project works in that folder, and the chat history is grouped by project.
 
-Projects are optional. Chats without a project appear above **Projects** in the sidebar.
+Projects are optional. The list beside the page has all chats and Work by day, and under **Projects** a folded group for each project.
 
 ## Adding a project
 
 To start from an empty folder in the web interface, choose **First steps → Choose folder**. Browse to the parent folder, select **New folder** and enter one name. **Create project** creates that child folder on the Eva host. Choose an existing folder directly to add it instead. Creating a folder never replaces an existing item. [Folder memory](web.md#folder-memory) can be enabled separately.
+
+You can also ask for it. Tell Eva Native in Chat to work in a folder, or to create one, and [one card](work.md#work-in-a-folder-from-chat) adds the project and starts the work. **New folder…** in **Start a Work session** creates an empty one in your home folder.
 
 Choose where to add the project.
 
@@ -65,7 +67,7 @@ When a chat belongs to a project:
 
 ## Project folders are run folders
 
-While a project is switched on, Eva may start Workbench runs in its folder and in folders inside it, from anywhere a run can be started: a chat, the "New run" form, the message bot, a recording or the API. The folder shows in the "New run" form's folder list marked "project". This needs no setting and no restart. Links and `..` are followed first, so a link inside the project folder that points somewhere else does not count. See [The folders a run may start in](who-does-the-work.md#the-folders-a-run-may-start-in).
+While a project is switched on, Eva may start Workbench runs in its folder and in folders inside it, from anywhere a run can be started: a chat, the "New run" form, the message bot or the API. The folder shows in the "New run" form's folder list marked "project". This needs no setting and no restart. Links and `..` are followed first, so a link inside the project folder that points somewhere else does not count. See [The folders a run may start in](who-does-the-work.md#the-folders-a-run-may-start-in).
 
 A switched-off or removed project's folder is not a run folder (unless it is also your main project or listed under `[workbench] run_folders`). A chat in a switched-off project that asks for a run without naming a folder gets a short note saying the project is switched off, and nothing starts.
 
@@ -75,14 +77,14 @@ A project is also where [Work sessions](work.md) run: a coding tool such as omp 
 
 ## Per-project OS sandbox
 
-Each project has a **Sandbox** switch (off by default). It applies to the project's [Work sessions](work.md#the-project-sandbox); chats and Workbench runs in the project are not sandboxed. When it is on, Eva starts each Work session's coding tool inside the operating system's sandbox:
+Each project has a **Sandbox** switch (off by default). It applies to the project's [Work sessions](work.md#the-project-sandbox); chats and Workbench runs in the project are not sandboxed. A session in a folder inside the project, or in a Git work copy of it, is sandboxed too. When it is on, Eva starts each Work session's coding tool inside the operating system's sandbox:
 
 - **Linux (`bwrap`):** `/` is read-only, `/tmp` is private, and only the project folder and the coding tool's own working folders (for omp, `~/.omp/agent` and its run, log and cache folders) are writable. Empty mounts hide `~/.ssh`, `~/.aws`, `~/.gnupg` and Eva's own private folders: Eva's data folder (`EVA_HOME`, by default `~/.eva-runtime`, with `secrets.env`, `eva.db` and the `eva.sock` control socket), `~/.eva`, `~/.workbench-cli` and `~/.config/eva-gates`.
 - **macOS (`sandbox-exec`):** a Seatbelt profile allows writes only to the project folder, temporary folders and the coding tool's own working folders, and refuses reading, writing and socket connections in the same hidden folders.
 - **The network stays open**, because the models need it.
 - **Fail-closed:** if Sandbox is on and the computer has no supported backend (including native Windows, where neither `bwrap` nor `sandbox-exec` exists), Eva refuses to start the session (`409 sandbox_unavailable`) rather than running it unsandboxed.
 
-Toggle it in **Work -> Options**, **Projects**, or from the command line:
+Toggle it with the gear beside the project in **Work**, in **Projects**, or from the command line:
 
 ```sh
 eva project add ~/code/web-app --sandbox

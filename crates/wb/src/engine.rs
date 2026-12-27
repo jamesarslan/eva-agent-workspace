@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,9 @@ pub struct RunConfig {
     pub policy_file: Option<PathBuf>,
     pub arch_file: Option<String>,
     pub model_override: String,
+    /// Effort for the stages that run on Claude Code, Antigravity or FreeHand. Empty: the tool's own.
+    #[serde(default)]
+    pub effort: String,
     pub local_url: String,
     pub claude_config_dir: String,
     pub min_free_ram_gb: f64,
@@ -611,7 +614,8 @@ fn read_context_brief(repo: &Path, arch_file: Option<&str>) -> String {
 pub fn build_run_preview(cfg: &RunConfig) -> Result<RunPreview, String> {
     let mut eff = cfg.clone();
     apply_safety_before_route(&mut eff)?;
-    let route = preflight_route(&eff.policy, &eff.profile, &eff.model_override, false)?;
+    let mut route = preflight_route(&eff.policy, &eff.profile, &eff.model_override, false)?;
+    crate::harnesses::apply_effort(&mut route, &eff.effort)?;
     eff.policy = route.policy.clone();
     eff.profile = route.effective_profile.clone();
 
@@ -827,6 +831,11 @@ fn fire_notify_hook(notify_cmd: Option<&str>, run_id: &str, status: &str, messag
         .spawn();
 }
 
+/// A mail about a plan can be answered with yes, so it has all of the plan.
+fn plan_mail(about: &str, title: &str, plan: &str) -> String {
+    format!("{about}\n\n--- {title} ---\n{plan}")
+}
+
 fn dispatch_all_notifications(
     db: &RegistryDb,
     notify_cmd: Option<&str>,
@@ -886,7 +895,8 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
     let t0 = Instant::now();
     let requested_auto = cfg.profile.trim().is_empty() || cfg.profile.trim() == "auto";
     let safety_notes = apply_safety_before_route(&mut cfg)?;
-    let route = preflight_route(&cfg.policy, &cfg.profile, &cfg.model_override, false)?;
+    let mut route = preflight_route(&cfg.policy, &cfg.profile, &cfg.model_override, false)?;
+    crate::harnesses::apply_effort(&mut route, &cfg.effort)?;
     cfg.policy = route.policy.clone();
     cfg.profile = route.effective_profile.clone();
     if let Some(plan_p) = cfg
@@ -1120,6 +1130,7 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
         prompt: format!("Analyze and plan this task (read-only):\n\n{}", cfg.task),
         read_only: true,
         model_override: cfg.model_override.clone(),
+        effort: cfg.effort.clone(),
         local_url: cfg.local_url.clone(),
         claude_config_dir: cfg.claude_config_dir.clone(),
         timeout_secs: cfg.timeout_secs,
@@ -1339,12 +1350,10 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
             .map(|c| format!("Plan risk: {} ({})\n", c.risk, c.verdict))
             .unwrap_or_default();
         let guard_line = if guard_note.is_empty() { String::new() } else { format!("{guard_note}\n") };
-        let mail_body = format!(
-            "Stage: Awaiting your review / answer (Explain-Loop Pass #1)\n\
-             {risk_line}{guard_line}{}\n\n\
-             --- Agent Reasoning & Proposed Plan ---\n{}",
-            crate::estimate_label(rec.cost_usd),
-            plan_text.chars().take(3500).collect::<String>()
+        let mail_body = plan_mail(
+            &format!("Stage: Awaiting your review / answer (Explain-Loop Pass #1)\n{risk_line}{guard_line}{}", crate::estimate_label(rec.cost_usd)),
+            "Agent Reasoning & Proposed Plan",
+            &plan_text,
         );
         dispatch_all_notifications(
             &db,
@@ -1410,17 +1419,210 @@ pub fn run_factory(mut cfg: RunConfig) -> Result<RunSummary, String> {
     )
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcEntry {
+    pid: u32,
+    ppid: u32,
+    pgid: u32,
+}
+
+#[cfg(unix)]
+fn parse_ps_entries(text: &str) -> Vec<ProcEntry> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let pid = parts.next()?.parse::<u32>().ok()?;
+            let ppid = parts.next()?.parse::<u32>().ok()?;
+            let pgid = parts.next()?.parse::<u32>().ok()?;
+            Some(ProcEntry { pid, ppid, pgid })
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn read_ps_entries() -> Option<Vec<ProcEntry>> {
+    let out = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid="])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let entries = parse_ps_entries(&String::from_utf8_lossy(&out.stdout));
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries)
+    }
+}
+
+#[cfg(unix)]
+fn valid_signal_target(id: u32, self_pid: u32) -> bool {
+    id > 1 && id <= i32::MAX as u32 && id != self_pid
+}
+
+/// Collect `roots` (plus members of `existing_groups`) and all their descendants from `entries`,
+/// along with process groups led by `roots` or one of those descendants. Never includes pid 0,
+/// pid 1, `self_pid`, or `self_pgid` (so a foreground shell's process group is never hit).
+#[cfg(unix)]
+fn collect_descendants_and_groups(
+    roots: &[u32],
+    existing_groups: &[u32],
+    self_pid: u32,
+    self_pgid: u32,
+    entries: &[ProcEntry],
+) -> (Vec<u32>, Vec<u32>) {
+    let mut pids: Vec<u32> = Vec::new();
+    for &r in roots {
+        if valid_signal_target(r, self_pid) && !pids.contains(&r) {
+            pids.push(r);
+        }
+    }
+    for e in entries {
+        if existing_groups.contains(&e.pgid)
+            && valid_signal_target(e.pid, self_pid)
+            && !pids.contains(&e.pid)
+        {
+            pids.push(e.pid);
+        }
+    }
+    let mut idx = 0;
+    while let Some(&parent) = pids.get(idx) {
+        for e in entries {
+            if e.ppid == parent && valid_signal_target(e.pid, self_pid) && !pids.contains(&e.pid) {
+                pids.push(e.pid);
+            }
+        }
+        idx += 1;
+    }
+
+    let mut groups: Vec<u32> = Vec::new();
+    for &g in existing_groups {
+        if valid_signal_target(g, self_pid) && g != self_pgid && !groups.contains(&g) {
+            groups.push(g);
+        }
+    }
+    for e in entries {
+        // Signal a process group only when its leader is the root pid or one of its descendants.
+        if pids.contains(&e.pid)
+            && pids.contains(&e.pgid)
+            && valid_signal_target(e.pgid, self_pid)
+            && e.pgid != self_pgid
+            && !groups.contains(&e.pgid)
+        {
+            groups.push(e.pgid);
+        }
+    }
+    (pids, groups)
+}
+
+#[cfg(unix)]
+fn current_pgid() -> u32 {
+    extern "C" {
+        fn getpgrp() -> i32;
+    }
+    let g = unsafe { getpgrp() };
+    if g > 0 { g as u32 } else { 0 }
+}
+
+#[cfg(unix)]
+fn send_signal_raw(target: i32, sig: i32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    unsafe {
+        kill(target, sig);
+    }
+}
+
+#[cfg(unix)]
+fn is_pgid_alive(pgid: u32) -> bool {
+    if pgid <= 1 || pgid > i32::MAX as u32 {
+        return false;
+    }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let rc = unsafe { kill(-(pgid as i32), 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)
+}
+
+#[cfg(unix)]
+fn signal_targets(pids: &[u32], groups: &[u32], sig: i32, self_pid: u32, self_pgid: u32) {
+    for &g in groups {
+        if valid_signal_target(g, self_pid) && g != self_pgid {
+            send_signal_raw(-(g as i32), sig);
+        }
+    }
+    for &p in pids {
+        if valid_signal_target(p, self_pid) {
+            send_signal_raw(p as i32, sig);
+        }
+    }
+}
+
+/// Stop `pid` and all of its descendants cleanly (SIGTERM, short grace wait, then SIGKILL).
+/// Descendants are collected from one `ps` snapshot before the first signal so children
+/// reparented to pid 1 after the parent exits are still reached.
 pub fn terminate_pid(pid: u32) {
-    if pid == 0 || pid == std::process::id() {
+    let self_pid = std::process::id();
+    if pid <= 1 || pid == self_pid {
         return;
     }
     #[cfg(unix)]
     {
-        let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).stdin(Stdio::null()).output();
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        if crate::system::is_pid_alive(pid) {
-            let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).stdin(Stdio::null()).output();
+        const SIGTERM: i32 = 15;
+        const SIGKILL: i32 = 9;
+        if pid > i32::MAX as u32 {
+            return;
         }
+        let self_pgid = current_pgid();
+        let (mut pids, mut groups) = match read_ps_entries() {
+            Some(entries) if entries.iter().any(|e| e.pid == pid) => {
+                collect_descendants_and_groups(&[pid], &[], self_pid, self_pgid, &entries)
+            }
+            Some(_) => {
+                if !crate::system::is_pid_alive(pid) {
+                    return;
+                }
+                (vec![pid], Vec::new())
+            }
+            // Without `ps`, fall back to signaling only the single pid.
+            None => (vec![pid], Vec::new()),
+        };
+
+        signal_targets(&pids, &groups, SIGTERM, self_pid, self_pgid);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            pids.retain(|&p| crate::system::is_pid_alive(p));
+            groups.retain(|&g| is_pgid_alive(g));
+            if pids.is_empty() && groups.is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // Look once more for descendants spawned while the process was shutting down.
+        if let Some(entries) = read_ps_entries() {
+            let (more_pids, more_groups) =
+                collect_descendants_and_groups(&pids, &groups, self_pid, self_pgid, &entries);
+            for p in more_pids {
+                if !pids.contains(&p) {
+                    pids.push(p);
+                }
+            }
+            for g in more_groups {
+                if !groups.contains(&g) {
+                    groups.push(g);
+                }
+            }
+        }
+        pids.retain(|&p| crate::system::is_pid_alive(p));
+        groups.retain(|&g| is_pgid_alive(g));
+        signal_targets(&pids, &groups, SIGKILL, self_pid, self_pgid);
     }
     #[cfg(target_os = "windows")]
     {
@@ -1668,6 +1870,7 @@ pub(crate) fn resume_inner(
                 prompt: format!("TASK:\n{}\n\nPREVIOUS PLAN:\n{}\n\nOPERATOR FEEDBACK:\n{}", cp.config.task, cp.plan_text, feedback),
                 read_only: true,
                 model_override: cp.config.model_override.clone(),
+                effort: cp.config.effort.clone(),
                 local_url: cp.config.local_url.clone(),
                 claude_config_dir: cp.config.claude_config_dir.clone(),
                 timeout_secs: cp.config.timeout_secs.max(480),
@@ -1772,11 +1975,10 @@ pub(crate) fn resume_inner(
                 .map(|c| format!("Plan risk: {} ({})\n", c.risk, c.verdict))
                 .unwrap_or_default();
             let guard_line = if guard_note.is_empty() { String::new() } else { format!("{guard_note}\n") };
-            let mail_body = format!(
-                "Stage: Revised plan v{} awaiting your review\n{risk_line}{guard_line}{}\n\n--- Revised Agent Reasoning & Plan ---\n{}",
-                cp.iteration,
-                crate::estimate_label(rec.cost_usd),
-                revised_plan.chars().take(3500).collect::<String>()
+            let mail_body = plan_mail(
+                &format!("Stage: Revised plan v{} awaiting your review\n{risk_line}{guard_line}{}", cp.iteration, crate::estimate_label(rec.cost_usd)),
+                "Revised Agent Reasoning & Plan",
+                &revised_plan,
             );
             dispatch_all_notifications(&db, cp.config.notify_cmd.as_deref(), &rec, "awaiting_approval", &rec.bubble, &mail_body);
             return Ok(RunSummary {
@@ -2907,10 +3109,11 @@ fn has_tracked_files_under_dir_name(exec_dir: &Path, dir_name: &str) -> bool {
         .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
 }
 
-/// Stage worktree changes while excluding untracked build-artifact directories
-/// (such as `target/` or `__pycache__/`) when the repository does not track them.
-/// Returns `Ok(true)` if at least one change is staged for commit, or `Ok(false)`
-/// if only excluded build artifacts were dirty.
+/// Stage worktree changes while excluding ignored paths and untracked build-artifact
+/// directories (such as `target/` or `__pycache__/`) when the repository does not track them.
+/// Lists candidate paths via `git ls-files -z` first so ignored folders do not make `git add`
+/// fail, and pipes NUL-delimited literal paths to `git add` to handle any filename or count.
+/// Returns `Ok(true)` if at least one change is staged for commit, or `Ok(false)` otherwise.
 pub(crate) fn stage_worktree_changes(exec_dir: &Path) -> Result<bool, String> {
     let mut pathspecs: Vec<String> = vec![".".to_string()];
     for dir_name in UNTRACKED_BUILD_ARTIFACT_DIRS {
@@ -2920,20 +3123,96 @@ pub(crate) fn stage_worktree_changes(exec_dir: &Path) -> Result<bool, String> {
         }
     }
 
-    let add_out = crate::background_command("git")
-        .args(["-C", &exec_dir.to_string_lossy(), "add", "-A", "--"])
+    let ls_out = crate::background_command("git")
+        .args([
+            "-C",
+            &exec_dir.to_string_lossy(),
+            "--no-optional-locks",
+            "ls-files",
+            "-z",
+            "--modified",
+            "--deleted",
+            "--others",
+            "--exclude-standard",
+            "--",
+        ])
         .args(&pathspecs)
         .stdin(Stdio::null())
         .output();
-    match add_out {
-        Ok(o) if o.status.success() => {}
+    let ls_bytes = match ls_out {
+        Ok(o) if o.status.success() => o.stdout,
         Ok(o) => {
             let stderr = String::from_utf8_lossy(&o.stderr);
             let stdout = String::from_utf8_lossy(&o.stdout);
             return Err(format_git_failure_sentence("stage", &stderr, &stdout));
         }
         Err(e) => {
-            return Err(format!("Could not stage changes: {e}."));
+            return Err(format!("Could not list changes to stage: {e}."));
+        }
+    };
+
+    // Deleted tracked files appear under both `--modified` and `--deleted`; deduplicate once.
+    let mut seen: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+    let mut payload: Vec<u8> = Vec::new();
+    for entry in ls_bytes.split(|&b| b == 0) {
+        if !entry.is_empty() && seen.insert(entry) {
+            payload.extend_from_slice(entry);
+            payload.push(0);
+        }
+    }
+
+    if !payload.is_empty() {
+        // `ls-files --exclude-standard` already excluded untracked ignored files; `-f` lets
+        // already-tracked files under ignored folders (e.g. a tracked fixture inside `target/`)
+        // be re-staged when passed as explicit pathspecs.
+        let mut child = crate::background_command("git")
+            .args([
+                "-C",
+                &exec_dir.to_string_lossy(),
+                "--literal-pathspecs",
+                "add",
+                "-A",
+                "-f",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Could not stage changes: {e}."))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Could not pass file list to git add.".to_string())?;
+        // Feed stdin on a worker thread while draining stdout/stderr so large lists never deadlock.
+        let (add_out, write_res) = std::thread::scope(|s| {
+            let writer = s.spawn(move || {
+                use std::io::Write;
+                let res = stdin.write_all(&payload);
+                drop(stdin);
+                res
+            });
+            let out = child.wait_with_output();
+            let w = writer
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("git add stdin writer failed")));
+            (out, w)
+        });
+        match add_out {
+            Ok(o) if o.status.success() => {
+                if let Err(e) = write_res {
+                    return Err(format!("Could not pass file list to git add: {e}."));
+                }
+            }
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                let stdout = String::from_utf8_lossy(&o.stdout);
+                return Err(format_git_failure_sentence("stage", &stderr, &stdout));
+            }
+            Err(e) => {
+                return Err(format!("Could not stage changes: {e}."));
+            }
         }
     }
 
@@ -2945,13 +3224,12 @@ pub(crate) fn stage_worktree_changes(exec_dir: &Path) -> Result<bool, String> {
             "diff",
             "--cached",
             "--name-only",
+            "-z",
         ])
         .stdin(Stdio::null())
         .output();
     match staged_out {
-        Ok(o) if o.status.success() => {
-            Ok(!String::from_utf8_lossy(&o.stdout).trim().is_empty())
-        }
+        Ok(o) if o.status.success() => Ok(!o.stdout.is_empty()),
         Ok(o) => {
             let stderr = String::from_utf8_lossy(&o.stderr);
             let stdout = String::from_utf8_lossy(&o.stdout);
@@ -4222,6 +4500,7 @@ fn finish_execution_phase(
                 prompt: current_prompt.clone(),
                 read_only: false,
                 model_override: cfg.model_override.clone(),
+                effort: cfg.effort.clone(),
                 local_url: cfg.local_url.clone(),
                 claude_config_dir: cfg.claude_config_dir.clone(),
                 timeout_secs: cfg.timeout_secs,
@@ -5365,6 +5644,7 @@ fn run_plan_critic(
             prompt: critic_prompt,
             read_only: true,
             model_override: cfg.model_override.clone(),
+            effort: cfg.effort.clone(),
             local_url: cfg.local_url.clone(),
             claude_config_dir: cfg.claude_config_dir.clone(),
             timeout_secs: cfg.timeout_secs,
@@ -5393,6 +5673,7 @@ fn run_plan_critic(
                     prompt: retry_prompt,
                     read_only: true,
                     model_override: cfg.model_override.clone(),
+                    effort: cfg.effort.clone(),
                     local_url: cfg.local_url.clone(),
                     claude_config_dir: cfg.claude_config_dir.clone(),
                     timeout_secs: cfg.timeout_secs,
@@ -5490,6 +5771,7 @@ fn run_plan_critic(
                 ),
                 read_only: true,
                 model_override: cfg.model_override.clone(),
+                effort: cfg.effort.clone(),
                 local_url: cfg.local_url.clone(),
                 claude_config_dir: cfg.claude_config_dir.clone(),
                 timeout_secs: cfg.timeout_secs,
@@ -5651,6 +5933,7 @@ fn invoke_one_reviewer(
         prompt: prompt.clone(),
         read_only: true,
         model_override: cfg.model_override.clone(),
+        effort: cfg.effort.clone(),
         local_url: cfg.local_url.clone(),
         claude_config_dir: cfg.claude_config_dir.clone(),
         timeout_secs: cfg.timeout_secs,
@@ -5680,6 +5963,7 @@ fn invoke_one_reviewer(
                 prompt: retry_prompt,
                 read_only: true,
                 model_override: cfg.model_override.clone(),
+                effort: cfg.effort.clone(),
                 local_url: cfg.local_url.clone(),
                 claude_config_dir: cfg.claude_config_dir.clone(),
                 timeout_secs: cfg.timeout_secs,
@@ -6591,6 +6875,12 @@ mod tests {
     }
 
     #[test]
+    fn a_mail_that_can_be_answered_with_yes_has_all_of_a_long_plan() {
+        let plan = "Read one more file.\n".repeat(400) + "Then delete it.";
+        assert!(plan_mail("Stage: Awaiting your review", "Plan", &plan).ends_with(&format!("--- Plan ---\n{plan}")));
+    }
+
+    #[test]
     fn verification_gate_distinguishes_not_run_pass_fail_and_blocked() {
         let (root, repo, _base) = init_unicode_space_repo();
 
@@ -6796,6 +7086,7 @@ mod tests {
                 policy_file: None,
                 arch_file: None,
                 model_override: String::new(),
+                effort: String::new(),
                 local_url: String::new(),
                 claude_config_dir: String::new(),
                 min_free_ram_gb: 0.1,
@@ -6873,6 +7164,7 @@ mod tests {
             policy_file: None,
             arch_file: None,
             model_override: String::new(),
+            effort: String::new(),
             local_url: String::new(),
             claude_config_dir: String::new(),
             min_free_ram_gb: 0.05,
@@ -7669,5 +7961,253 @@ mod tests {
         assert_eq!(committed_tracked, vec!["target/fixture.txt".to_string()]);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_worktree_changes_handles_ignored_build_dirs_special_names_deletes_renames_and_long_lists() {
+        let (root, repo, _base) = init_unicode_space_repo();
+        let staged_names = |dir: &Path| -> Vec<String> {
+            let out = crate::background_command("git")
+                .args([
+                    "-C",
+                    &dir.to_string_lossy(),
+                    "diff",
+                    "--cached",
+                    "--no-renames",
+                    "--name-only",
+                    "-z",
+                ])
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let mut names: Vec<String> = out
+                .stdout
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        // Set up .gitignore ignoring root `target/` and nested `web/node_modules/`, plus tracked files
+        // including one inside `target/` (forced), one to delete, and one to rename.
+        fs::write(repo.join(".gitignore"), "target/\nweb/node_modules/\n").unwrap();
+        fs::write(repo.join("to_delete.txt"), "bye\n").unwrap();
+        fs::write(repo.join("old_name.txt"), "same content for rename detection\n").unwrap();
+        fs::create_dir_all(repo.join("target")).unwrap();
+        fs::write(repo.join("target/fixture.txt"), "v1\n").unwrap();
+        git_run(&repo, &["add", ".gitignore", "to_delete.txt", "old_name.txt"]);
+        git_run(&repo, &["add", "-f", "target/fixture.txt"]);
+        git_run(&repo, &["commit", "-m", "seed repo"]);
+
+        // 1. Nothing to stage (only ignored root/nested build folders and non-ignored __pycache__) -> Ok(false).
+        fs::create_dir_all(repo.join("target/debug")).unwrap();
+        fs::write(repo.join("target/debug/bin"), "ignored root\n").unwrap();
+        fs::create_dir_all(repo.join("web/node_modules/pkg")).unwrap();
+        fs::write(repo.join("web/node_modules/pkg/index.js"), "ignored nested\n").unwrap();
+        fs::create_dir_all(repo.join("pkg/__pycache__")).unwrap();
+        fs::write(repo.join("pkg/__pycache__/a.pyc"), "unignored build dir\n").unwrap();
+        assert_eq!(stage_worktree_changes(&repo), Ok(false));
+        assert!(staged_names(&repo).is_empty());
+
+        // 2. Ignored root & nested build folders + unignored build folder + tracked file under target/
+        //    + deleted file + renamed file + weird filenames (spaces, umlauts, leading `-` and `:`).
+        fs::write(repo.join("target/fixture.txt"), "v2\n").unwrap();
+        fs::remove_file(repo.join("to_delete.txt")).unwrap();
+        fs::rename(repo.join("old_name.txt"), repo.join("new_name.txt")).unwrap();
+        fs::write(repo.join("space file.txt"), "sp\n").unwrap();
+        fs::write(repo.join("über_äöü.txt"), "umlaut\n").unwrap();
+        fs::write(repo.join("-dash.txt"), "dash\n").unwrap();
+        fs::write(repo.join("--flag.txt"), "flag\n").unwrap();
+        #[cfg(unix)]
+        {
+            fs::write(repo.join(":colon.txt"), "colon\n").unwrap();
+            fs::write(repo.join(":(exclude)magic.txt"), "magic\n").unwrap();
+        }
+
+        assert_eq!(stage_worktree_changes(&repo), Ok(true));
+        let staged = staged_names(&repo);
+        let mut expected = vec![
+            "--flag.txt",
+            "-dash.txt",
+            "new_name.txt",
+            "old_name.txt",
+            "space file.txt",
+            "target/fixture.txt",
+            "to_delete.txt",
+            "über_äöü.txt",
+        ];
+        #[cfg(unix)]
+        {
+            expected.push(":(exclude)magic.txt");
+            expected.push(":colon.txt");
+        }
+        expected.sort();
+        assert_eq!(staged, expected);
+        let status_out = crate::background_command("git")
+            .args(["-C", &repo.to_string_lossy(), "diff", "--cached", "--name-status"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let status_txt = String::from_utf8_lossy(&status_out.stdout);
+        assert!(status_txt.contains("D\tto_delete.txt"), "expected deletion in:\n{status_txt}");
+        assert!(
+            status_txt.contains("R100\told_name.txt\tnew_name.txt"),
+            "expected rename in:\n{status_txt}"
+        );
+        git_run(&repo, &["commit", "-m", "commit mixed changes"]);
+
+        // 3. Deleting a tracked file inside an ignored folder stages cleanly; afterwards an
+        //    ignored root build dir with no tracked files under it is skipped without error.
+        fs::remove_file(repo.join("target/fixture.txt")).unwrap();
+        assert_eq!(stage_worktree_changes(&repo), Ok(true));
+        assert_eq!(staged_names(&repo), vec!["target/fixture.txt".to_string()]);
+        git_run(&repo, &["commit", "-m", "delete tracked target fixture"]);
+
+        fs::create_dir_all(repo.join("target/release")).unwrap();
+        fs::write(repo.join("target/release/app"), "bin\n").unwrap();
+        fs::write(repo.join("real.txt"), "real\n").unwrap();
+        assert_eq!(stage_worktree_changes(&repo), Ok(true));
+        assert_eq!(staged_names(&repo), vec!["real.txt".to_string()]);
+        git_run(&repo, &["commit", "-m", "commit with ignored target"]);
+
+        // 4. Clean tree with nothing dirty at all -> Ok(false).
+        assert_eq!(stage_worktree_changes(&repo), Ok(false));
+
+        // 5. Very long list of files piped through stdin (exceeds typical pipe/argv limits).
+        let many_dir = repo.join("many_files_with_a_reasonably_long_directory_name_for_stdin_streaming");
+        fs::create_dir_all(&many_dir).unwrap();
+        let file_count = 1500usize;
+        for i in 0..file_count {
+            let name = format!("item_{i:04}_padding_to_grow_total_pathspec_payload_past_buffer.txt");
+            fs::write(many_dir.join(name), "x\n").unwrap();
+        }
+        assert_eq!(stage_worktree_changes(&repo), Ok(true));
+        assert_eq!(staged_names(&repo).len(), file_count);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_tree_collection_skips_shared_shell_group_self_and_system_pids() {
+        let ps = "\
+    1     0     1\n\
+  500     1   500\n\
+  600   500   500\n\
+  610   600   500\n\
+  620   600   620\n\
+  621   620   620\n\
+  700   500   500\n\
+  800   610   800\n";
+        let entries = parse_ps_entries(ps);
+        // Foreground run (pid 600) shares the user's shell group (500); wb stop is pid 700 in group 500.
+        let (pids, groups) = collect_descendants_and_groups(&[600], &[], 700, 500, &entries);
+        assert_eq!(pids, vec![600, 610, 620, 800, 621]);
+        // Group 500 is NOT led by 600 or a descendant, so it must NOT be hit; 620 and 800 ARE.
+        assert_eq!(groups, vec![620, 800]);
+
+        // Never signal self or self's process group even if self sits inside the tree.
+        let (pids2, groups2) = collect_descendants_and_groups(&[600], &[], 620, 620, &entries);
+        assert!(!pids2.contains(&620));
+        assert!(!groups2.contains(&620));
+        assert!(!pids2.contains(&0) && !pids2.contains(&1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_pid_ends_setsid_child_and_grandchild_without_touching_sibling() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-term-tree-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let setsid_file = dir.join("setsid.pid");
+        let mid_file = dir.join("mid.pid");
+        let grandchild_file = dir.join("grandchild.pid");
+
+        let script = format!(
+            "perl -MPOSIX -e 'POSIX::setsid(); open F, \">\", $ARGV[0] or die; print F \"$$\\n\"; close F; exec \"sleep\", \"60\"' '{}' &\n\
+             sh -c 'sleep 60 & echo $! > \"{}\"; wait' &\n\
+             echo $! > '{}'\n\
+             wait\n",
+            setsid_file.display(),
+            grandchild_file.display(),
+            mid_file.display(),
+        );
+        let mut shell = Command::new("sh")
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut sibling = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let read_pid = |path: &Path| -> u32 {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Ok(raw) = fs::read_to_string(path) {
+                    if raw.ends_with('\n') {
+                        if let Ok(p) = raw.trim().parse::<u32>() {
+                            return p;
+                        }
+                    }
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {}", path.display());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        let shell_pid = shell.id();
+        let setsid_pid = read_pid(&setsid_file);
+        let mid_pid = read_pid(&mid_file);
+        let grandchild_pid = read_pid(&grandchild_file);
+        let sibling_pid = sibling.id();
+
+        assert!(crate::system::is_pid_alive(setsid_pid));
+        assert!(crate::system::is_pid_alive(grandchild_pid));
+        assert!(crate::system::is_pid_alive(sibling_pid));
+
+        terminate_pid(shell_pid);
+        let _ = shell.wait();
+
+        let gone = |p: u32| -> bool {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while crate::system::is_pid_alive(p) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            !crate::system::is_pid_alive(p)
+        };
+        let shell_gone = gone(shell_pid);
+        let setsid_gone = gone(setsid_pid);
+        let mid_gone = gone(mid_pid);
+        let grandchild_gone = gone(grandchild_pid);
+        let sibling_alive = sibling.try_wait().unwrap().is_none() && crate::system::is_pid_alive(sibling_pid);
+
+        // Clean up every test process regardless of assertion outcomes.
+        for p in [setsid_pid, mid_pid, grandchild_pid] {
+            if crate::system::is_pid_alive(p) {
+                send_signal_raw(p as i32, 9);
+            }
+        }
+        let _ = sibling.kill();
+        let _ = sibling.wait();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(shell_gone, "shell {shell_pid} still alive");
+        assert!(setsid_gone, "setsid child {setsid_pid} still alive");
+        assert!(mid_gone, "intermediate child {mid_pid} still alive");
+        assert!(grandchild_gone, "grandchild {grandchild_pid} still alive");
+        assert!(sibling_alive, "unrelated sibling sleep {sibling_pid} was killed");
     }
 }

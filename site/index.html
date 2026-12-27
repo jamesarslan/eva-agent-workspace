@@ -3,25 +3,31 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
   <meta name="color-scheme" content="light dark">
-  <title>Eva — Run AI coding agents on your own computer</title>
-  <meta name="description" content="Choose models and tools for each project. Run coding agents on your computer, connect a local server or bring an existing subscription.">
-  <meta name="robots" content="index, follow, max-image-preview:large">
+  <title>Eva · Open-source coding agent for your terminal and browser</title>
+  <meta name="description" content="Fix a bug with a local model or a cloud provider. Eva runs your test, retries failed checks and lets you undo file edits on macOS, Linux and Windows.">
+  <meta name="robots" content="index, follow, max-image-preview:large, max-video-preview:-1">
   <link rel="canonical" href="https://jamesarslan.github.io/eva-agent-workspace/">
   <link rel="alternate" type="text/markdown" href="index.md" title="Eva in Markdown">
   <link rel="alternate" type="text/plain" href="llms.txt" title="Documentation for agents">
+  <link rel="alternate" type="text/plain" href="llms-full.txt" title="Full Eva reference">
+  <link rel="describedby" type="text/markdown" href="AGENTS.md" title="Reading guide for agents">
   <link rel="sitemap" type="application/xml" href="sitemap.xml">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Eva — A workspace for your coding agents">
-  <meta property="og:description" content="Follow a bug from the first question to a tested change. Try Eva in your browser, then run it on hardware you own.">
+  <meta property="og:site_name" content="Eva">
+  <meta property="og:title" content="Eva · Let your tests decide when it’s fixed">
+  <meta property="og:description" content="Three tests passed. A separate check caught a one-cent bug. Watch Eva fix it with a local model.">
   <meta property="og:url" content="https://jamesarslan.github.io/eva-agent-workspace/">
   <meta property="og:image" content="https://jamesarslan.github.io/eva-agent-workspace/assets/eva-workflow.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
-  <meta property="og:image:alt" content="Bench Analyst and Release Reviewer work in separate folders in Eva.">
+  <meta property="og:image:alt" content="A terminal: the project’s tests pass, the check fails with exit code 1, Eva goes on, and the check passes on the second run.">
   <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Eva · Let your tests decide when it’s fixed">
+  <meta name="twitter:description" content="Watch a local model fix the one-cent bug that three tests missed.">
+  <meta name="twitter:image:alt" content="The project tests pass, an independent check fails, and Eva fixes the rounding on the next attempt.">
   <meta name="twitter:image" content="https://jamesarslan.github.io/eva-agent-workspace/assets/eva-workflow.png">
   <link rel="icon" type="image/svg+xml" href="assets/eva-app-dark.svg">
   <link rel="apple-touch-icon" href="assets/eva-180.png">
@@ -29,19 +35,19 @@
   <link rel="stylesheet" href="styles.css">
   <script src="app.js"></script>
 </head>
-<body itemscope itemtype="https://schema.org/SoftwareApplication">
+<body class="home" itemscope itemtype="https://schema.org/SoftwareApplication">
   <meta itemprop="name" content="Eva">
-  <meta itemprop="softwareVersion" content="0.24.1">
+  <meta itemprop="softwareVersion" content="0.28.0">
   <meta itemprop="operatingSystem" content="Linux, macOS, Windows">
   <meta itemprop="applicationCategory" content="DeveloperApplication">
   <link itemprop="url" href="https://jamesarslan.github.io/eva-agent-workspace/">
-  <link itemprop="license" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/LICENSE">
-  <link itemprop="downloadUrl" href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.24.1">
+  <link itemprop="license" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/LICENSE">
+  <link itemprop="downloadUrl" href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.28.0">
   <a class="skip" href="#main">Skip to content</a>
   <header class="wrap nav">
     <a class="brand" href="#top"><img width="36" height="36" alt="" src="assets/eva-app-dark.svg">Eva</a>
     <nav aria-label="Main">
-      <a href="demos/">Demos</a><a href="#workflow">Walkthrough</a><a href="#install">Install</a><a href="#watch-factory">Watch</a><a href="guide/">Guide</a><a href="#docs">Docs</a>
+      <a href="#test">How it works</a><a href="#results">Results</a><a href="demos/">Demos</a><a href="guide/">Guide</a><a href="docs/">Docs</a>
     </nav>
     <div class="tools">
       <button id="theme" hidden aria-label="Switch theme" class="icon">
@@ -54,325 +60,256 @@
   <main id="main">
     <section class="wrap intro" aria-labelledby="headline">
       <div class="pitch">
-        <div class="eyebrow"><i></i> Eva 0.24 &nbsp;/&nbsp; Source-available &nbsp;/&nbsp; MITNC-1.0</div>
-        <h1 id="headline">Your agents.<br><em>Your machine.</em></h1>
-        <p itemprop="description">Give each coding agent a folder, a model and its own skills. Plan work across projects, watch a private browser and take over when you need to.</p>
+        <div class="eyebrow"><i aria-hidden="true"></i>Public beta 0.28.0 · MIT</div>
+        <h1 id="headline">Let your tests decide <em>when it’s fixed.</em></h1>
+        <p itemprop="description">Eva is an open-source coding agent for your terminal and browser. Give Eva a bug and a check to run. If it fails, Eva reads the error and tries again. Use a local model, an API key or a ChatGPT plan.</p>
         <div class="buttons">
-          <a class="button solid" href="#install">Install Eva <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg></a>
-          <a class="button" href="demos/">Watch demo <span aria-hidden="true">→</span></a>
+          <a class="button solid" id="get" href="#install"><span>Get Eva</span> <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg></a>
+          <a class="more" href="#install" id="other" hidden>Other systems</a>
+          <a class="more" href="#try-an-agent">Meet the agents →</a>
         </div>
-        <p class="meta">macOS &nbsp;·&nbsp; Linux &nbsp;·&nbsp; Windows &nbsp;·&nbsp; Docker</p>
-      </div>
-      <div id="inside-eva" class="stage showcase" role="region" aria-label="Inside Eva">
-        <div class="screen-tabs" role="group" aria-label="Open a sample screen">
-          <a href="assets/screens/agents-dark.png" aria-current="true" data-alt="Eva’s Agents page with four specialists and their permissions." data-note="Give each agent its own instructions, skills and project. Choose when it can act.">Agents</a>
-          <a href="assets/screens/market-dark.png" data-alt="Eva Market shows starter skills and public collections." data-note="Read a skill, check the source and choose which agents can use it.">Market</a>
-          <a href="assets/screens/models.png" data-alt="Eva’s model library beside saved accounts and sign-ins." data-note="Search by model, provider or preset. Choose a model for your draft or save a default.">Models</a>
-          <a href="assets/screens/local-models.png" data-alt="Eva’s local model library with a server and engine controls." data-note="Enter a local server’s port or download a model and run it with llama.cpp.">Local</a>
-          <a href="assets/screens/work.png" data-alt="Work shows a test fix in progress and a release waiting for approval." data-note="See what’s running in each folder and which decisions need you.">Projects</a>
-          <a href="assets/screens/work-start.png" data-alt="A new Work session with project, task, preset, main model and thinking controls." data-note="Try a model for one session or remember a preset for the project.">Start</a>
-          <a href="assets/screens/plugins.png" data-alt="Plugins shows a GitHub example with permissions for each agent and project." data-note="Choose the tools a project can use and which actions need permission.">Tools</a>
-          <a href="assets/screens/watch-factory.png" data-alt="Watch shows six sessions in the date filter example and a question from the reviewer." data-note="Follow a test, read the reviewer’s question and open the session that needs you.">Watch</a>
-          <a href="assets/screens/usage.png" data-alt="Eva’s Usage page with a daily token chart and an agent filter." data-note="Check the last 7, 30 or 90 days of recorded activity by agent.">Usage</a>
-        </div>
-        <a class="full-screen" href="assets/screens/agents-dark.png">
-          <img width="1280" height="800" fetchpriority="high" src="assets/screens/agents-dark.png" alt="Eva’s Agents page with four specialists and their permissions.">
-          <span>Full size <span aria-hidden="true">↗</span></span>
-        </a>
-        <div class="screen-caption">
-          <span class="meta">Sample data</span>
-          <p aria-live="polite">Give each agent its own instructions, skills and project. Choose when it can act.</p>
-        </div>
-      </div>
-    </section>
-    <section class="wrap field-test" aria-labelledby="field-title">
-      <div>
-        <div class="eyebrow"><i></i> Field test &nbsp;/&nbsp; 38 seconds</div>
-        <h2 id="field-title">One plan. <em>Two projects.</em></h2>
-        <p>Watch one agent score a benchmark while another spots a mistake in a release report. Then try the same two jobs yourself.</p>
-        <div class="buttons">
-          <a class="button" href="demos/">Watch the demo <span aria-hidden="true">→</span></a>
-          <a href="demos/Eva-Field-Test.zip" download>Get the sample ZIP ↓</a>
-        </div>
-      </div>
-      <div class="field-cases">
-        <h3>Try a use case</h3>
-        <a href="demos/#case-plan">Split work across folders <span>→</span></a>
-        <a href="demos/#case-paper">Read a paper from a link <span>→</span></a>
-        <a href="demos/browser/">Take over an agent’s browser <span>→</span></a>
-        <a href="demos/#case-remote">Find a remote OMP session <span>→</span></a>
-        <a href="demos/#examples">All 16 examples <span>↗</span></a>
-      </div>
-    </section>
-    <section id="workflow" class="wrap section" aria-labelledby="tour-title">
-      <div class="eyebrow" id="use-cases"><i></i> Interactive walkthrough</div>
-      <div class="tour-heading">
-        <h2 id="tour-title">Where did Friday go?</h2>
-        <p>Try the steps with sample data. Nothing is sent or run.</p>
-      </div>
-      <div class="tour">
-        <div class="tabs" role="group" aria-label="Walkthrough steps">
-          <a href="#chat"><span>01</span> Chat</a>
-          <a href="#work"><span>02</span> Work</a>
-          <a href="#factory"><span>03</span> Build</a>
-          <a href="#routines"><span>04</span> Routines</a>
-          <a href="#today"><span>05</span> Today</a>
-        </div>
-
-        <div class="example split" id="chat">
-          <div>
-            <h3>Choose your model or agent.</h3>
-            <p>“I pick Friday, but after a refresh I see Thursday.” Start with a shared API provider, local engine or signed-in agent. You’ve asked OMP about the bug and want a second opinion from Codex.</p>
-            <p>Pick Codex below your follow-up. Choose <strong>Review switch</strong> to see what it would receive. To keep the earlier messages private, start a new chat.</p>
-            <a class="more" href="guide/#sign-ins">Set up models and sign-ins →</a>
-          </div>
-          <div class="sample">
-            <div class="sample-bar"><span>Sample chat</span><strong>Codex · Studio</strong></div>
-            <div class="sample-body">
-              <strong>Switch to Codex?</strong>
-              <p>Codex would read the saved questions and replies in this chat. The provider may count them toward usage.</p>
-              <div id="handoff" class="buttons" hidden>
-                <button class="button" type="button" data-choice="cancel">Cancel</button>
-                <button class="button solid" type="button" data-choice="share">Share and send</button>
-                <button class="more" type="button" data-choice="reset" hidden>Try again ↺</button>
-              </div>
-              <p id="handoff-result" role="status">This example stays in your browser.</p>
-              <a class="more" href="#work">Next, review a Work request →</a>
-            </div>
-          </div>
-        </div>
-
-        <div class="example split" id="work">
-          <div>
-            <h3>Choose the model and access.</h3>
-            <p>In Work, choose <strong>Start</strong> beside your project. Pick an OMP preset and change the main model or thinking level. The other roles stay in place.</p>
-            <p>Choose <strong>Ask for everything</strong> to review each command. Try approving or denying this test.</p>
-            <a class="more" href="guide/#work">Start your first session →</a>
-          </div>
-          <div class="sample">
-            <div class="sample-bar"><span>demo-repo</span><strong>Sample request</strong></div>
-            <div class="sample-body">
-              <strong>Run the date filter test?</strong>
-              <pre><code>node day.js</code></pre>
-              <div id="decision" class="buttons" hidden>
-                <button class="button solid" type="button" data-choice="allow">Approve once</button>
-                <button class="button" type="button" data-choice="deny">Deny</button>
-                <button class="more" type="button" data-choice="reset" hidden>Try again ↺</button>
-              </div>
-              <p id="decision-result" role="status">In this example, the agent asks before running the test.</p>
-            </div>
-          </div>
-        </div>
-
-        <div class="example split" id="factory">
-          <div>
-            <h3>Keep the test for the next fix.</h3>
-            <p>The bug came from converting a calendar day into a timestamp. In Build, save the date test as a check for future changes.</p>
-            <p>Open the Proof ledger to see what the check covered. Here, all six dates passed. The phone layout still needs a look.</p>
-            <a class="more" href="guide/#checks">Save a project check →</a>
-          </div>
-          <div class="sample">
-            <div class="sample-bar"><span>demo-repo</span><strong>Example results</strong></div>
-            <details open>
-              <summary>Calendar dates <span>Passed</span></summary>
-              <p><code>node day.js</code> now prints <code>2026-03-06</code>. Five extra checks cover leap day, month-end and other time zones.</p>
-            </details>
-            <details>
-              <summary>Phone layout <span>Unproven</span></summary>
-              <p>The test checks the saved day. It can’t catch a label wrapping on a small screen. Check the narrow view before merging.</p>
-            </details>
-          </div>
-        </div>
-
-        <div class="example split" id="routines">
-          <div>
-            <h3>Follow up automatically.</h3>
-            <p>Ask Eva for a short note after a Workbench run, or schedule a regular review. Pick a trigger to see the command you’d use.</p>
-            <p>Routines can read and answer. They can’t run shell commands or change files. Each routine keeps its answers in one chat thread.</p>
-            <a class="more" href="guide/#routines">Create a routine →</a>
-          </div>
-          <div class="sample">
-            <div class="sample-bar"><span>demo-repo</span><strong>Routine preview</strong></div>
-            <div class="sample-body">
-              <label id="trigger" hidden>When
-                <select>
-                  <option value="When a run fails, summarize the task and suggest one next step">After a run fails</option>
-                  <option value="Whenever a run succeeds, draft a release note from the task">After a run succeeds</option>
-                  <option value="Every weekday at 9, summarize open tasks in demo-repo">Weekdays at 09:00</option>
-                </select>
-              </label>
-              <pre class="copyable"><code id="routine-command" aria-live="polite">eva routines add "When a run fails, summarize the task and suggest one next step"</code></pre>
-              <p>Eva asks you to review the draft before saving it.</p>
-            </div>
-          </div>
-        </div>
-
-        <div class="example split" id="today">
-          <div>
-            <h3>See what needs you.</h3>
-            <p>Open Today to find waiting requests, active sessions and recent runs. Choose an item under <strong>Needs you</strong> to answer a question or review a command where it came from.</p>
-            <p>At a terminal, run <code>eva today</code> for a summary.</p>
-            <a class="more" href="guide/#today">Open Today in Eva →</a>
-          </div>
-          <div class="sample">
-            <div class="sample-bar"><span>demo-repo</span><strong>Revisit an example</strong></div>
-            <div class="revisit">
-              <a href="#work">Review the test command <span>Work →</span></a>
-              <a href="#factory">Check the evidence <span>Build →</span></a>
-              <a href="#routines">Draft a follow-up <span>Routines →</span></a>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-    <section id="settings" class="wrap section split" aria-labelledby="settings-title">
-      <div>
-        <div class="eyebrow"><i></i> Settings preview</div>
-        <h2 id="settings-title">What opens first?</h2>
-        <p>In Chat, use <code>/settings</code> to review your start page, theme or sidebar in English or Swedish. Try it before connecting a model.</p>
-        <a class="more" href="guide/#starters">Try four starter templates →</a>
-      </div>
-      <div class="sample" id="preference">
-        <div class="sample-bar">
-          <strong data-sv="Startsida">Start page</strong>
-          <div class="languages" role="group" lang="en" aria-label="Example language" hidden>
-            <button type="button" lang="en" aria-pressed="true">English</button>
-            <button type="button" lang="sv" aria-pressed="false">Svenska</button>
-          </div>
-        </div>
-        <div class="sample-body">
-          <code data-sv="/inställningar Öppna Idag först">/settings Open Today first</code>
-          <noscript><p lang="sv"><code>/inställningar Öppna Idag först</code></p></noscript>
-          <dl class="comparison">
-            <div>
-              <dt data-sv="Nu">Current</dt>
-              <dd>
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9l-5 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm3 5h8m-8 4h4"/></svg>
-                <span data-sv="Chatt">Chat</span>
-              </dd>
-            </div>
-            <div>
-              <dt data-sv="Förslag">Proposed</dt>
-              <dd>
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm3-3v6m8-6v6M3 11h18m-13 5h3"/></svg>
-                <span data-sv="Idag">Today</span>
-              </dd>
-            </div>
-          </dl>
-          <div class="buttons" hidden>
-            <button class="button solid" type="button" data-action="apply" data-sv="Spara ändringen">Apply change</button>
-            <button class="button" type="button" data-action="keep" data-sv="Behåll Chatt">Keep Chat</button>
-            <button class="more" type="button" data-action="reset" data-sv="Prova igen ↺" hidden>Try again ↺</button>
-          </div>
-          <p role="status">Only this example changes. Nothing is saved.</p>
-        </div>
-      </div>
-    </section>
-    <section id="install" class="band">
-      <div class="wrap split">
-        <div>
-          <div class="eyebrow"><i></i> Install Eva v0.24.1</div>
-          <h2>Start where your code lives.</h2>
-          <p>Choose your platform and verify the download. The guide takes you from an empty folder to your first session.</p>
-          <a class="more" href="guide/">Installation and first run →</a>
-        </div>
-        <div class="panel">
-          <h3>Choose your platform</h3>
-          <div class="platforms">
-            <a href="guide/#macos">macOS <span>Apple silicon or Intel</span></a>
-            <a href="guide/#linux">Linux <span>x86_64 or ARM64</span></a>
-            <a href="guide/#windows">Windows <span>x64 ZIP · PowerShell</span></a>
-            <a href="guide/#docker">Docker <span>Container image</span></a>
-            <a href="guide/#source">From source <span>Git and stable Rust</span></a>
-          </div>
-          <div class="panel-foot"><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.24.1">All downloads ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.24.1/SHA256SUMS">Checksums ↗</a></div>
-        </div>
-      </div>
-    </section>
-    <section class="wrap section split handoffs" aria-labelledby="handoff-title">
-      <div>
-        <div class="eyebrow"><i></i> Watch factory</div>
-        <h2 id="handoff-title">Follow one fix<br>from test to review.</h2>
-        <p>Someone picks Friday. After a refresh, the app shows Thursday. Watch the builder, tester and reviewer narrow it down to one line of code.</p>
-        <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/README.md#try-a-one-file-fix">Run the example yourself →</a>
+        <pre class="copyable"><code>eva run --check "npm test" "Fix the bug that makes the test fail. Leave the test unchanged."</code></pre>
+        <p class="meta">macOS, Linux and Windows · No Eva account needed.<br>Eva runs with your permissions and has no sandbox. <a href="#before">Read the safety notes</a>.</p>
       </div>
       <div class="stage">
-        <figure id="watch-factory" aria-labelledby="demo-title">
+        <figure id="film" class="film" itemprop="video" itemscope itemtype="https://schema.org/VideoObject">
+          <meta itemprop="uploadDate" content="2026-12-27">
+          <meta itemprop="duration" content="PT36S">
+          <meta itemprop="inLanguage" content="en">
+          <link itemprop="thumbnailUrl" href="assets/check-again-en.webp">
+          <div class="player">
+            <video itemprop="contentUrl" aria-labelledby="film-title" controls playsinline preload="none" width="1920" height="1080" poster="assets/check-again-en.webp" src="assets/check-again-en.mp4">
+              <track kind="captions" label="English" src="assets/check-again-en.vtt" srclang="en">
+              <track kind="subtitles" label="Svenska" src="assets/check-again-sv.vtt" srclang="sv">
+              <a href="assets/check-again-en.mp4">Download the film</a>
+            </video>
+            <button type="button" class="play-demo" hidden><span aria-hidden="true">▶</span> Watch the fix <small>0:36</small></button>
+          </div>
+          <p class="film-error" role="status" hidden>Use the player controls or <a href="assets/check-again-en.mp4" download>download the film</a>.</p>
           <figcaption>
-            <svg class="handoff-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="5" r="3"/><path d="M5 8v8m14-8c0 6-14 3-14 8"/></svg>
-            <strong id="demo-title">Date filter</strong><span>Scripted demo · 9 steps</span>
+            <strong itemprop="name" id="film-title">The rounding bug three tests missed</strong>
+            <p itemprop="description">An animation of a real run in a sample shop. A local model reported success. Eva’s separate check caught a one-cent error.</p>
           </figcaption>
-          <div class="handoff-map" aria-hidden="true">
-            <div class="handoff-nodes">
-              <span data-agent="Builder">Builder</span><span data-agent="Tester">Tester</span><span data-agent="Advisor">Advisor</span><span data-agent="Design">Design</span><span data-agent="Preview">Preview</span>
-            </div>
-            <div class="diff-card">
-              <div><b>day.js</b><span id="phase">Reproduce</span></div>
-              <div class="diff-code">
-                <code>function dateLabel(timestamp) {</code>
-                <code class="minus">− return new Date(timestamp).toISOString().slice(0, 10)</code>
-                <code class="plus">+ return timestamp.slice(0, 10)</code>
-                <code>}</code>
-              </div>
-              <div class="diff-result"><b id="assertion">6 tests passed</b> <span id="observed">Waiting for you</span></div>
-            </div>
-          </div>
-          <div class="exchange" hidden>
-            <div class="who"><span id="kind" aria-hidden="true">?</span> <b id="route">Builder → Tester</b> <span id="step">01 / 09</span></div>
-            <p id="quote">Can you make the missing day happen again?</p>
-          </div>
-          <div class="controls" hidden>
-            <button type="button" id="play" aria-label="Play demo"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M7 4v16l13-8Z"/></svg><svg viewBox="0 0 24 24" aria-hidden="true"><path stroke-width="4" d="M8 4v16M16 4v16"/></svg><span>Play demo</span></button>
-            <div class="ticks" role="group" aria-label="Jump to an exchange"></div>
-            <button type="button" class="icon" id="prev" aria-label="Previous exchange"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button>
-            <button type="button" class="icon" id="next" aria-label="Next exchange"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
-          </div>
-          <div class="demo-foot">
-            <details id="transcript">
-              <summary>Transcript</summary>
-              <ol>
-                <li data-icon="?"><b>Builder → Tester</b> <span>Can you make the missing day happen again?</span></li>
-                <li data-icon="↩"><b>Tester → Builder</b> <span>Yes. Pick Friday in Tokyo, refresh, and it’s Thursday.</span></li>
-                <li data-icon="?"><b>Builder → Advisor</b> <span>Should I change how we store every date?</span></li>
-                <li data-icon="✦"><b>Advisor → Builder</b> <span>Keep it small. Save just the day in this filter.</span></li>
-                <li data-icon="?"><b>Builder → Design</b> <span>Does the narrow phone view keep Friday too?</span></li>
-                <li data-icon="↩"><b>Design → Builder</b> <span>It does now. The label still wraps on small screens.</span></li>
-                <li data-icon="✦"><b>Advisor → Tester</b> <span>Check month-end before we trust this. February is sneaky.</span></li>
-                <li data-icon="↩"><b>Tester → Advisor</b> <span>Six cases pass, including leap day. Saved searches are unchanged.</span></li>
-                <li data-icon="◆"><b>Advisor → Preview</b> <span>Keep the fix in preview. A person decides whether it ships.</span></li>
-              </ol>
-              <p>In Eva, type <code>/watch-factory</code> in Chat. Choose <strong>Play example</strong> to try a sample or <strong>Sessions</strong> to see a project. <a href="guide/#watch">Try it in Eva →</a></p>
-            </details>
-            <a class="more" href="guide/#watch">Try it in Eva →</a>
-          </div>
         </figure>
+        <div class="proof-links">
+          <a href="assets/check-decides.png">See the terminal output</a>
+          <a lang="sv" hreflang="sv" href="assets/check-again-sv.mp4">Se filmen på svenska</a>
+        </div>
+        <details class="proof-text">
+          <summary>Read the 36-second demo</summary>
+          <p>The local 30B model fixed the discount in <code>price.js</code>. All three project tests passed. Eva then ran <code>node --test ../acceptance/*.js</code>, a separate check outside the project.</p>
+          <p>Five percent off 1,010 cents is 959.5 cents. The shop rounds exact halves down, so 960 failed. The model changed the rounding rule. Eva ran the check again and 959 passed.</p>
+          <p>All ten runs of this one task ended with a passing check. They used an earlier build, one graphics card and an adapter by Eva’s author. The film condenses one run. The music is instrumental.</p>
+          <p><a href="assets/check-again-en.txt">Timed transcript</a> · <a lang="sv" hreflang="sv" href="assets/check-again-sv.txt">Text på svenska</a></p>
+        </details>
       </div>
     </section>
+
+    <section class="band" id="test">
+      <div class="wrap split">
+        <div>
+          <h2>Your test has the last word.</h2>
+          <p>When the model says it is finished, Eva runs your command. If it fails, the model reads the output and goes on.</p>
+          <p>After three failed checks she stops, says that it still fails and ends with exit code 6. You can set another number.</p>
+          <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/commands.md#eva-run">How the check works ↗</a>
+        </div>
+        <div>
+          <h2>One line takes it back.</h2>
+          <p><code>eva -c</code> opens the job again, and <code>/undo</code> puts your files back as they were before it, however many rounds it took. It works without Git.</p>
+          <figure><a href="assets/undo.png"><img src="assets/undo.png" width="1520" height="594" loading="lazy" alt="A terminal. After eva -c, someone types /undo. Eva lists price.js with one line added and one removed, says that commands are not undone, and asks: Take Eva’s changes to 1 file back? After yes: 1 file is as before Eva’s changes. /redo turns that around."></a></figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap section" id="results">
+      <div class="split">
+        <div>
+          <h2>One GPU, 56 tasks, two tries each.</h2>
+          <p>Eva and Goose ran the same public tasks with the same 30B model on one RTX 5090. The people working on Eva had not read the tasks beforehand.</p>
+          <p>The gaps are small enough to be chance. The model had an adapter by Eva’s author, and 0.28.0 itself has not run these tasks yet.</p>
+          <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/results.md">Every task, and how it was measured ↗</a>
+        </div>
+        <dl class="panel rows numbers">
+          <div><dt>Eva, build of 23 December 2026</dt><dd>95 of 112</dd></div>
+          <div><dt>Goose 1.64.0</dt><dd>93 of 112</dd></div>
+          <div><dt>Eva, a newer trial build</dt><dd>90 of 112</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <section class="band" id="models">
+      <div class="wrap split">
+        <div>
+          <h2>Your model, your key or your plan.</h2>
+          <p>With a model of your own, your words and files go to no model service. Web search still sends its search words out; <code>--no-web</code> turns it off.</p>
+          <p><code>eva run</code> takes the model that you chose last in this folder, and says which one it is.</p>
+          <a class="more" href="guide/#model">Connect a model →</a>
+        </div>
+        <dl class="panel rows">
+          <div><dt>Your own server</dt><dd>llama.cpp, vLLM, LM Studio, Ollama. She finds it by herself</dd></div>
+          <div><dt>An API key</dt><dd>The service charges you</dd></div>
+          <div><dt>A ChatGPT plan</dt><dd>Through the Codex program</dd></div>
+          <div><dt>A Claude plan</dt><dd>Claude Code does the work, Eva starts it and shows its steps</dd></div>
+          <div><dt>None of these</dt><dd>Eva can download a model, from 2.7 GB. How well a small one repairs bugs was not measured</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <section class="wrap section split" id="try-an-agent">
+      <div>
+        <h2>Who should take the first task?</h2>
+        <p>Open <strong>Agents</strong> to see what each one does. Choose <strong>Try in Chat</strong> for an example. Edit the question and send it when you’re ready.</p>
+        <a class="more" href="docs/first-steps/#6-pick-who-answers">Meet the starter agents →</a>
+      </div>
+      <dl class="panel rows">
+        <div><dt><a href="docs/batteries/">Choose tools</a></dt><dd>See what’s built in and what needs a download</dd></div>
+        <div><dt><a href="docs/other-computers/#choose-a-model-on-another-computer">Switch computers</a></dt><dd>Pick a model and account on the machine doing the work</dd></div>
+        <div><dt><a href="docs/why-she-asks/#let-eva-repeat-a-read">Review access</a></dt><dd>Let Eva repeat specific reads in one chat</dd></div>
+        <div><dt><a href="docs/web/#find-archive-and-delete-chats">Find a chat</a></dt><dd>Copy its link or search by ID</dd></div>
+        <div><dt><a href="docs/messaging/">Message an agent</a></dt><dd>Set up Telegram or WhatsApp Business</dd></div>
+      </dl>
+    </section>
+
+    <section class="wrap section" id="computers">
+      <h2>Choose where the work runs.</h2>
+      <p>Open a chat on your other computer. Pick a model and an account configured there. Your draft stays in the message box and your sign-ins stay on that computer.</p>
+      <div class="both">
+        <div>
+          <figure id="choose-a-machine" class="film" itemprop="video" itemscope itemtype="https://schema.org/VideoObject">
+            <meta itemprop="uploadDate" content="2026-12-27">
+            <meta itemprop="duration" content="PT32S">
+            <meta itemprop="inLanguage" content="en">
+            <link itemprop="thumbnailUrl" href="assets/choose-a-machine-en.webp">
+            <div class="player">
+              <video itemprop="contentUrl" aria-labelledby="machine-title" controls playsinline muted preload="none" width="1920" height="1080" poster="assets/choose-a-machine-en.webp" src="assets/choose-a-machine-en.mp4">
+                <track kind="captions" label="English" src="assets/choose-a-machine-en.vtt" srclang="en">
+                <track kind="subtitles" label="Svenska" src="assets/choose-a-machine-sv.vtt" srclang="sv">
+                <a href="assets/choose-a-machine-en.mp4">Download the walkthrough</a>
+              </video>
+              <button type="button" class="play-demo" hidden><span aria-hidden="true">▶</span> Watch the steps <small>0:32</small></button>
+            </div>
+            <p class="film-error" role="status" hidden>Use the controls or <a href="assets/choose-a-machine-en.mp4" download>download the walkthrough</a>.</p>
+            <figcaption>
+              <strong itemprop="name" id="machine-title">Choose a computer and a model</strong>
+              <p itemprop="description">Start a chat on Studio, choose Muse Quality and set effort to High. This silent walkthrough uses the real interface with sample computers. The draft stays unsent.</p>
+            </figcaption>
+          </figure>
+          <div class="proof-links">
+            <a href="assets/choose-a-machine-en.txt">Read the steps</a>
+            <a lang="sv" hreflang="sv" href="assets/choose-a-machine-sv.mp4">Se filmen på svenska</a>
+            <a lang="sv" hreflang="sv" href="assets/choose-a-machine-sv.txt">Steg för steg</a>
+          </div>
+          <p class="machine-note"><a href="assets/computers.png">See connected computers</a>. Use Eva and SSH to chat on Windows, macOS or Linux. Starting a remote Work session or running a remote command requires macOS or Linux on that computer.</p>
+        </div>
+        <figure class="phone" id="phone"><a href="assets/phone.png"><img src="assets/phone.png" width="780" height="1688" loading="lazy" alt="Eva’s page at the size of a phone. She wants to run git push in demo-shop and says: Pushing to a remote repository needs your approval. Below are the buttons Allow once, Allow everything for this session and Deny."></a><figcaption>In the phone’s browser: read along, answer her question, stop her.</figcaption></figure>
+      </div>
+      <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/other-computers.md">Work on another computer ↗</a> <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/server.md#step-by-step">Connect your phone’s browser ↗</a>
+    </section>
+
+    <section class="band" id="light">
+      <div class="wrap split">
+        <div>
+          <h2>A small Rust client.</h2>
+          <p>In 21 starts on one Linux computer, Eva’s terminal prompt appeared in 2 to 5 milliseconds. These measurements used a development build close to 0.27.0 on 25 December 2026.</p>
+          <p>The optional browser service used 18 to 34 MB of memory at rest. The figures exclude the model server and browser.</p>
+          <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/results.md#how-light-is-eva">How this was measured ↗</a>
+        </div>
+        <dl class="panel rows numbers">
+          <div><dt>Program file, Eva in the terminal</dt><dd>31 MB</dd></div>
+          <div><dt>Program file, Goose 1.64.0</dt><dd>160 MB</dd></div>
+          <div><dt>Memory while waiting for you, Eva</dt><dd>23 MB</dd></div>
+          <div><dt>Memory while waiting for you, Goose</dt><dd>57 MB</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <section id="install" class="wrap section split">
+      <div>
+        <h2>Get Eva.</h2>
+        <p>Download the file for your computer and open it. Windows and macOS warn you, because the programs are not signed yet. The guide says what to press and takes you to a first repaired bug.</p>
+        <p>On a Mac, first <a href="guide/#mac-terminal">switch on <code>eva</code> for the terminal</a>.</p>
+        <a class="more" href="guide/">Install, step by step →</a>
+        <h3 id="from-agent">Let your agent set it up.</h3>
+        <p>Paste this into Claude Code, Codex or another coding agent. It asks which Eva you want, looks for a model and tries one small task. You type keys and sign in yourself, never in its chat.</p>
+        <pre class="copyable"><code>Set up Eva on this computer. Read https://raw.githubusercontent.com/jamesarslan/eva-agent-workspace/main/docs/use-eva-from-another-agent.md and follow the text under “Let your agent set it up”.</code></pre>
+        <p><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/use-eva-from-another-agent.md">How another agent works with Eva</a></p>
+        <h3 id="agent">Only the agent, in your terminal?</h3>
+        <p><a href="https://github.com/jamesarslan/eva-agent-cli">eva-agent-cli</a> has it alone: one program, no service in the background, no page. The check, <code>/undo</code> and your own models are all in there.</p>
+      </div>
+      <div class="panel">
+        <div class="platforms">
+          <a data-system="windows" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.0/Eva-0.28.0-windows-x86_64-setup.exe">Windows <span>x64</span></a>
+          <a data-system="mac" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.0/Eva-0.28.0-macos-aarch64.dmg">Mac <span>Apple silicon</span></a>
+          <a data-system="mac" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.0/Eva-0.28.0-macos-x86_64.dmg">Mac <span>Intel</span></a>
+          <a data-system="linux" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.0/eva_0.28.0_amd64.deb">Debian, Ubuntu <span>x86_64</span></a>
+          <a data-system="linux" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.0/eva-0.28.0-1.x86_64.rpm">Fedora <span>x86_64</span></a>
+          <a href="guide/#install">Other ways <span>ARM64, archive, Docker, source</span></a>
+        </div>
+        <p><a href="docs/hosting/#native-installers--packages">Homebrew, Scoop and WinGet files →</a></p>
+        <div class="panel-foot"><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.28.0">All downloads ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.0/SHA256SUMS">Checksums ↗</a></div>
+      </div>
+    </section>
+
     <section class="wrap section split" id="docs">
-      <div><div class="eyebrow"><i></i> Field guide</div><h2>Before you run it.</h2><p>Eva is free under the MITNC-1.0 license. Your model provider may charge for use.</p>
+      <div>
+        <h2 id="before">Before you run her.</h2>
+        <p>Eva costs nothing. Your model service may charge you.</p>
         <span itemprop="offers" itemscope itemtype="https://schema.org/Offer"><meta itemprop="price" content="0"><meta itemprop="priceCurrency" content="USD"></span>
-        <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/tree/v0.24.1/docs">All documentation ↗</a>
+        <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/safety.md">All safety rules, with the numbers ↗</a>
+        <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/README.md">All pages of the documentation ↗</a>
+        <div class="field-cases">
+          <h3>Try it with sample projects</h3>
+          <a href="demos/#case-plan">Split work across folders <span>→</span></a>
+          <a href="demos/#case-paper">Read a paper from a link <span>→</span></a>
+          <a href="demos/#case-remote">Find a session on another computer <span>→</span></a>
+          <a href="demos/browser/">Take over an agent’s browser <span>→</span></a>
+        </div>
       </div>
       <div class="questions">
-        <details id="teams"><summary>Can I assign work in several folders?</summary>
-          <p>Type <code>/team</code> in Chat. Review up to four jobs with a separate agent, folder and model for each. You can save the plan and use it again. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/agent-workspaces.md#start-a-team-from-chat">Set up a team</a></p></details>
-        <details id="models" open><summary>Which agents and providers can I use?</summary>
-          <p>Sign in separately with Codex, Claude Code, OMP, Pi or FreeHand. Pi is Chat only. For a shared API model, use Eva Native or OMP in Chat and Work, Pi in Chat or supported FreeHand installations in Work. API billing is separate from subscriptions. <a href="guide/#sign-ins">Choose an account</a></p></details>
-        <details id="live"><summary>How do I follow my own agents?</summary>
-          <p>Enter <code>/watch-factory</code> in Chat or open <strong>Watch</strong> from Work, Runs or Plugins. Choose <strong>Sessions</strong> for project agents or <strong>Automation</strong> for runs and plans. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/web.md#watch-factory">Watch factory</a></p></details>
-        <details id="local-model"><summary>Can I keep a project and memory local?</summary>
-          <p>Eva stores chats and optional <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/memory.md">folder notes</a> on the host. A cloud model can receive prompts, recalled notes and tool results. For local work, choose a <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/local-models.md">local model</a> and check which tools can use the network.</p></details>
-        <details id="safety"><summary>When does Eva ask for approval?</summary>
-          <p id="approvals">New installations start at Safe. Work requests depend on the session’s access and the agent’s own permissions. The optional project sandbox is off by default on Linux and macOS. Without it, an agent can act as your user. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/safety.md">Safety levels</a></p></details>
-        <details id="phone"><summary>Can I check a run from my phone?</summary>
-          <p id="from-phone">Yes. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/server.md#step-by-step">Connect your phone browser</a> to review requests. For progress counts only, opt in to <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/messaging.md#check-progress-from-your-phone">/watch in Telegram or WhatsApp Business</a>. Paired chats can’t approve actions.</p></details>
-        <details id="machines"><summary>Can I use a second computer?</summary>
-          <p>Connect a machine you control over SSH. Eva is designed for one owner. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/machines.md">Machine setup</a></p></details>
+        <details id="safety" open><summary>What may she do on my computer?</summary>
+          <p>She works as you, without a sandbox. In a project she edits files and runs tests without asking, and asks before steps that look risky (without a measured judge, a new install asks before other commands too). Her rules miss things: on 25 December 2026 with the current rules, 60 of 254 known dangerous steps and 7 of 40 unseen ones ran without a question by the rules alone. <code>eva level safe</code> makes her ask before every change and command.</p>
+          <p>When a program that her agents started wants to change her settings or answer her questions, she refuses. There are <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/safety.md#only-a-person-changes-eva">known ways around it</a>. She never updates herself, and Esc stops her. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/maintenance.md#windows-installer-and-linux-packages">How to remove her</a></p></details>
+        <details id="limits"><summary>What do the test and /undo not cover?</summary>
+          <p>Your test decides only what it tests. The model can change tests inside the project, so keep an important one outside. The test runs without a question and with your permissions, also when it runs files that the model wrote. Without <code>--check</code>, “done” is the model’s word.</p>
+          <p><code>/undo</code> is for files, up to 5 MB each and with <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/commands.md#commands-and-keys-of-a-conversation">other limits</a>, not for what a command did elsewhere.</p></details>
+        <details id="privacy"><summary>What leaves my computer?</summary>
+          <p>With a hosted model, your words and the files she reads. Web search is on and sends its words to DuckDuckGo, Parallel, Keenable or Exa: <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/web-reading.md#web-search">use your own, or turn it off</a>. With an OpenRouter account or Google Vertex AI via the Google Cloud sign-in (not an API key of Google), a small second model there also sees your words and a command before some steps, unless your own model does the work. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/privacy-and-security.md">Everything else</a></p></details>
+        <details id="not-for-you"><summary>When is Eva not for me?</summary>
+          <p>You have no key, and your computer is too small for a model of its own. You need signed programs, or a sandbox around the agent.</p></details>
+        <details id="licence"><summary>What does the licence say?</summary>
+          <p>Eva is open source under the <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/LICENSE">MIT license</a>. You can use, change, share and sell copies. Keep the copyright and permission notice with copies or substantial portions of the software.</p></details>
+        <details id="inside-eva"><summary>What does she look like in the browser?</summary>
+          <p>Nine pages, with sample data. Each opens as a picture. The pictures are older than 0.27.</p>
+          <ul>
+          <li><a href="assets/screens/agents-dark.png">Agents</a> Give each agent its own instructions, skills and project. Choose when it can act.</li>
+          <li><a href="assets/screens/market-dark.png">Market</a> Read a skill, check the source and choose which agents can use it.</li>
+          <li><a href="assets/screens/models.png">Models</a> Search by model, provider or preset. Choose a model for your draft or save a default.</li>
+          <li><a href="assets/screens/local-models.png">Local</a> Enter a local server’s port or download a model and run it with llama.cpp.</li>
+          <li><a href="assets/screens/work.png">Projects</a> See what’s running in each folder and which decisions need you.</li>
+          <li><a href="assets/screens/work-start.png">Start</a> Try a model for one session or remember a preset for the project.</li>
+          <li><a href="assets/screens/plugins.png">Tools</a> Choose who may use an app, and which of its steps need your OK.</li>
+          <li><a href="assets/screens/watch-factory.png">Watch</a> Follow a test, read the reviewer’s question and open the session that needs you.</li>
+          <li><a href="assets/screens/usage.png">Usage</a> Check the last 7, 30 or 90 days of recorded activity by agent.</li>
+          </ul></details>
+        <details id="watch-factory"><summary>How do several agents repair one bug?</summary>
+          <p>A written example in nine steps. Someone picks Friday; after a refresh the page shows Thursday. In Eva, choose <strong>Play an example</strong> in <strong>Today</strong>. It needs no model.</p>
+      <ol>
+        <li data-icon="?"><b>Builder → Tester</b> <span>Can you make the missing day happen again?</span></li>
+        <li data-icon="↩"><b>Tester → Builder</b> <span>Yes. Pick Friday in Stockholm, refresh, and it’s Thursday.</span></li>
+        <li data-icon="?"><b>Builder → Advisor</b> <span>Should I change how we store every date?</span></li>
+        <li data-icon="✦"><b>Advisor → Builder</b> <span>Keep it smaller. This filter needs a day, not the time of day.</span></li>
+        <li data-icon="?"><b>Builder → Design</b> <span>Does the narrow phone view keep Friday too?</span></li>
+        <li data-icon="↩"><b>Design → Builder</b> <span>It does now. The label still wraps on small screens.</span></li>
+        <li data-icon="✦"><b>Advisor → Tester</b> <span>Check month-end before we trust this. February is sneaky.</span></li>
+        <li data-icon="↩"><b>Tester → Advisor</b> <span>Six cases pass, including leap day. Saved searches are unchanged.</span></li>
+        <li data-icon="◆"><b>Advisor → Preview</b> <span>Keep the fix in preview. A person decides whether it ships.</span></li>
+      </ol>
+          <p><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/first-steps.md#a-small-bug-to-repair">Repair a bug like this yourself</a></p></details>
       </div>
     </section>
   </main>
   <footer class="wrap"><a class="brand" href="#top"><img src="assets/eva-app-dark.svg" width="32" height="32" alt="">Eva</a>
-    <a href="guide/">Guide</a><a href="index.md">Markdown</a><a href="llms.txt">llms.txt</a><a href="sitemap.xml">Sitemap</a><a href="https://github.com/jamesarslan/eva-agent-workspace">GitHub ↗</a>
+    <span>Made by James Arslan</span><a href="guide/">Guide</a><a href="index.md">Markdown</a><a href="llms.txt">llms.txt</a><a href="AGENTS.md">Agent guide</a><a href="sitemap.xml">Sitemap</a><a href="https://github.com/jamesarslan/eva-agent-workspace">GitHub ↗</a>
   </footer>
 </body>
 </html>

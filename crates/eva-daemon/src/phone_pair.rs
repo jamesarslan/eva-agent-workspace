@@ -39,6 +39,9 @@ pub(crate) const CLAIM_MAX_FAILURES: usize = 10;
 pub(crate) const CLAIM_WINDOW: Duration = Duration::from_secs(600);
 /// Largest claim body read (a code and a device name fit easily).
 pub(crate) const CLAIM_BODY_LIMIT: usize = 2048;
+/// How long a window has to open, and how many may open at once.
+const VISIT_TTL: Duration = Duration::from_secs(120);
+const MAX_VISITS: usize = 4;
 const DEVICE_NAME_MAX: usize = 64;
 const DEFAULT_DEVICE_NAME: &str = "iPhone";
 const DEFAULT_BROWSER_NAME: &str = "Browser";
@@ -48,6 +51,8 @@ const DEFAULT_BROWSER_NAME: &str = "Browser";
 enum PairKind {
     Phone,
     Browser,
+    /// The owner opens this Eva from another computer of theirs.
+    Visit,
 }
 
 impl PairKind {
@@ -64,6 +69,7 @@ impl PairKind {
         match self {
             PairKind::Phone => "phone",
             PairKind::Browser => "browser",
+            PairKind::Visit => "another-eva",
         }
     }
 
@@ -71,7 +77,7 @@ impl PairKind {
     fn default_device_name(self) -> &'static str {
         match self {
             PairKind::Phone => DEFAULT_DEVICE_NAME,
-            PairKind::Browser => DEFAULT_BROWSER_NAME,
+            PairKind::Browser | PairKind::Visit => DEFAULT_BROWSER_NAME,
         }
     }
 
@@ -79,6 +85,7 @@ impl PairKind {
         match self {
             PairKind::Phone => "phone_paired",
             PairKind::Browser => "browser_paired",
+            PairKind::Visit => "opened_from_another_computer",
         }
     }
 }
@@ -162,6 +169,9 @@ struct LastClaim {
 #[derive(Default)]
 struct Inner {
     waiting: Option<Waiting>,
+    /// Codes for windows that open right now. They have a place of their own, so that opening this
+    /// Eva from another computer never ends a code that a phone waits for.
+    visits: Vec<Waiting>,
     last_claim: Option<LastClaim>,
 }
 
@@ -172,6 +182,30 @@ impl Inner {
             self.waiting = None;
         }
         self.waiting.as_mut()
+    }
+
+    /// Take the window that this code was made for: one of another computer, or the one that
+    /// `eva open` opens here.
+    fn right_window(&mut self, given: &str, now: Instant) -> Option<Waiting> {
+        self.visits.retain(|w| !w.expired(now));
+        if let Some(at) = self.visits.iter().position(|w| crate::ct_eq(given.as_bytes(), w.code.as_bytes())) {
+            return Some(self.visits.remove(at));
+        }
+        let here = self.live(now)?;
+        if here.kind != PairKind::Browser || !crate::ct_eq(given.as_bytes(), here.code.as_bytes()) {
+            return None;
+        }
+        self.waiting.take()
+    }
+
+    /// The same, and a wrong code counts against the windows of other computers.
+    fn window(&mut self, given: &str, now: Instant) -> Option<Waiting> {
+        if let Some(window) = self.right_window(given, now) {
+            return Some(window);
+        }
+        self.visits.iter_mut().for_each(|w| w.wrong += 1);
+        self.visits.retain(|w| w.wrong < MAX_WRONG_CODES);
+        None
     }
 }
 
@@ -206,6 +240,24 @@ impl PhonePairing {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// A code for a window that the owner opens from another computer right now.
+    pub(crate) fn code_for_visit(&self) -> Result<String, String> {
+        let code = eva_pair::new_code()?;
+        let mut inner = self.lock();
+        if inner.visits.len() >= MAX_VISITS {
+            inner.visits.remove(0);
+        }
+        inner.visits.push(Waiting {
+            code: code.clone(),
+            kind: PairKind::Visit,
+            name: computer_name(),
+            expires: Instant::now() + VISIT_TTL,
+            expires_at: String::new(),
+            wrong: 0,
+        });
+        Ok(code)
+    }
 }
 
 fn err(status: StatusCode, code: &str, msg: &str) -> Response {
@@ -213,7 +265,7 @@ fn err(status: StatusCode, code: &str, msg: &str) -> Response {
 }
 
 /// This computer's name, looked up once.
-fn computer_name() -> String {
+pub(crate) fn computer_name() -> String {
     static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(|| eva_pair::host_name().unwrap_or_else(|| eva_pair::DEFAULT_NAME.to_string()))
         .clone()
@@ -276,7 +328,7 @@ pub(crate) async fn api_start(
             "no_sign_in_token",
             match kind {
                 PairKind::Phone => "No sign-in token is set, so a phone cannot sign in. Run `eva setup` on this computer to make one.",
-                PairKind::Browser => "No sign-in token is set, so a browser on another computer cannot sign in. Run `eva setup` on this computer to make one.",
+                PairKind::Browser | PairKind::Visit => "No sign-in token is set, so a browser on another computer cannot sign in. Run `eva setup` on this computer to make one.",
             },
         );
     }
@@ -557,14 +609,14 @@ pub(crate) async fn api_claim(State(st): State<AppState>, req: Request) -> Respo
         auth_limit::listen_ip(&st.cfg.server.bind),
     );
     let limiter = Arc::clone(&st.phone.limiter);
-    if let Some(retry_after) = limiter.check_limited(&key) {
-        drain_body(req.into_body()).await;
-        return claim_too_many(retry_after);
-    }
+    // Old links from the same address may have used up the tries. The owner opened a fresh window a
+    // moment ago, and nobody guesses its code of 128 random bits, so that one still opens. Another
+    // code is not looked at and does not count.
+    let limited = limiter.check_limited(&key);
     let Some(raw) = read_capped(req.into_body(), CLAIM_BODY_LIMIT).await else {
-        return claim_refusal(
-            StatusCode::BAD_REQUEST,
-            "The request is too large or was cut off.",
+        return limited.map_or_else(
+            || claim_refusal(StatusCode::BAD_REQUEST, "The request is too large or was cut off."),
+            claim_too_many,
         );
     };
     let parsed: Option<Value> = serde_json::from_slice(&raw).ok();
@@ -575,9 +627,9 @@ pub(crate) async fn api_claim(State(st): State<AppState>, req: Request) -> Respo
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
     else {
-        return claim_refusal(
-            StatusCode::BAD_REQUEST,
-            "Send the code as JSON: {\"code\": \"...\", \"device_name\": \"...\"}.",
+        return limited.map_or_else(
+            || claim_refusal(StatusCode::BAD_REQUEST, "Send the code as JSON: {\"code\": \"...\", \"device_name\": \"...\"}."),
+            claim_too_many,
         );
     };
     // The name the claimant gives for itself; what it is (a phone or a browser) comes from the
@@ -592,40 +644,49 @@ pub(crate) async fn api_claim(State(st): State<AppState>, req: Request) -> Respo
     let outcome = {
         let mut inner = st.phone.lock();
         let now = Instant::now();
+        // Before a code that ran out is dropped, for the sentence that says so.
         let expired = inner.waiting.as_ref().is_some_and(|w| w.expired(now));
-        match inner.live(now) {
-            None if expired => Outcome::Refused(StatusCode::GONE, EXPIRED_MSG),
-            None => Outcome::Refused(StatusCode::GONE, GONE_MSG),
-            Some(w) if !crate::ct_eq(given.as_bytes(), w.code.as_bytes()) => {
+        let window = match limited {
+            None => inner.window(&given, now),
+            Some(retry_after) => match inner.right_window(&given, now) {
+                None => return claim_too_many(retry_after),
+                right => right,
+            },
+        };
+        let taken = match (window, inner.live(now)) {
+            (Some(window), _) => Ok(window),
+            (None, None) if expired => Err((StatusCode::GONE, EXPIRED_MSG)),
+            (None, None) => Err((StatusCode::GONE, GONE_MSG)),
+            (None, Some(w)) if !crate::ct_eq(given.as_bytes(), w.code.as_bytes()) => {
                 w.wrong += 1;
                 if w.wrong >= MAX_WRONG_CODES {
                     inner.waiting = None;
                 }
-                Outcome::Refused(StatusCode::FORBIDDEN, WRONG_MSG)
+                Err((StatusCode::FORBIDDEN, WRONG_MSG))
             }
-            Some(_) => {
-                let Some(w) = inner.waiting.take() else {
-                    unreachable!("a live code was just found")
-                };
-                match crate::normalize_bearer(st.api_bearer.as_deref()) {
-                    Some(token) => {
-                        let device_name =
-                            given_name.unwrap_or_else(|| w.kind.default_device_name().to_string());
-                        inner.last_claim = Some(LastClaim {
-                            device_name: device_name.clone(),
-                            kind: w.kind,
-                            at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
-                        });
-                        Outcome::Paired {
-                            token: Arc::from(token),
-                            server_name: w.name,
-                            kind: w.kind,
-                            device_name,
-                        }
-                    }
-                    None => Outcome::Refused(StatusCode::GONE, GONE_MSG),
+            (None, Some(_)) => inner.waiting.take().ok_or((StatusCode::GONE, GONE_MSG)),
+        };
+        match (taken, crate::normalize_bearer(st.api_bearer.as_deref())) {
+            (Ok(w), Some(token)) => {
+                let device_name =
+                    given_name.unwrap_or_else(|| w.kind.default_device_name().to_string());
+                // `eva phone` and `eva connect` wait for this to change. A visit is neither.
+                if w.kind != PairKind::Visit {
+                    inner.last_claim = Some(LastClaim {
+                        device_name: device_name.clone(),
+                        kind: w.kind,
+                        at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+                    });
+                }
+                Outcome::Paired {
+                    token: Arc::from(token),
+                    server_name: w.name,
+                    kind: w.kind,
+                    device_name,
                 }
             }
+            (Ok(_), None) => Outcome::Refused(StatusCode::GONE, GONE_MSG),
+            (Err((status, msg)), _) => Outcome::Refused(status, msg),
         }
     };
 
@@ -637,6 +698,9 @@ pub(crate) async fn api_claim(State(st): State<AppState>, req: Request) -> Respo
             device_name,
         } => {
             limiter.record_success(&key);
+            // An old sign-in in this browser may have asked too often just now. The code proved
+            // the person, so their new sign-in does not have to wait for that.
+            st.auth_limiter.record_success(&key);
             st.db.append_audit(
                 kind.id(),
                 kind.audit_action(),
@@ -743,6 +807,26 @@ mod tests {
             None,
             Some(json!({ "code": code, "device_name": "Demo iPhone" })),
         )
+    }
+
+    #[tokio::test]
+    async fn a_code_signs_in_at_once_after_an_old_sign_in_asked_too_often() {
+        let (st, _scratch) = state("127.0.0.1:4310", Some(TOKEN), PhonePairing::default());
+        let base = serve(crate::build_router(st)).await;
+        tokio::task::spawn_blocking(move || {
+            let pair = format!("{base}/api/local/phone/pair");
+            let made = call("POST", &pair, Some(TOKEN), Some(json!({ "for": "browser", "urls": ["http://127.0.0.1:4310"] })));
+            let code = js(&made.2)["code"].as_str().unwrap().to_string();
+            while call("GET", &pair, Some("old-demo-token"), None).0 != 429 {}
+            // Neither the right token nor a wrong code ends the wait.
+            assert_eq!(call("GET", &pair, Some(TOKEN), None).0, 429);
+            assert_eq!(claim(&base, &"0".repeat(32)).0, 403);
+            assert_eq!(call("GET", &pair, Some(TOKEN), None).0, 429);
+            assert_eq!(claim(&base, &code).0, 200);
+            assert_eq!(call("GET", &pair, Some(TOKEN), None).0, 200);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1158,6 +1242,80 @@ mod tests {
             let (s, retry, _) = claim(&base, &code);
             assert_eq!(s, 429);
             assert!(retry.is_some());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fresh_window_opens_also_after_too_many_old_links() {
+        let (st, _scratch) = state("127.0.0.1:4310", Some(TOKEN), PhonePairing::default());
+        let phone = st.phone.clone();
+        let base = serve(crate::build_router(st)).await;
+        tokio::task::spawn_blocking(move || {
+            let pair = format!("{base}/api/local/phone/pair");
+            while claim(&base, "ffff").0 != 429 {}
+            let started = js(&call("POST", &pair, Some(TOKEN), Some(json!({ "urls": ["https://eva.example.com"] }))).2);
+            let (one, two) = (phone.code_for_visit().unwrap(), phone.code_for_visit().unwrap());
+            // Wrong codes are still held off, and do not end the windows that wait.
+            for _ in 0..2 * MAX_WRONG_CODES {
+                assert_eq!(claim(&base, "ffff").0, 429);
+            }
+            assert_eq!(js(&claim(&base, &one).2)["token"], TOKEN);
+            // The right code proved the person, so the tries begin again.
+            assert_eq!(claim(&base, &one).0, 403, "a code works once");
+            while claim(&base, "ffff").0 != 429 {}
+            assert_eq!(claim(&base, started["code"].as_str().unwrap()).0, 429, "the code of a phone waits");
+            assert_eq!(claim(&base, &two).0, 429, "five wrong codes end a window");
+        })
+        .await
+        .unwrap();
+    }
+
+    /// `eva open` on this computer makes its code with `"for": "browser"`.
+    #[tokio::test]
+    async fn eva_open_signs_in_also_after_too_many_wrong_codes() {
+        let (st, _scratch) = state("127.0.0.1:4310", Some(TOKEN), PhonePairing::default());
+        let base = serve(crate::build_router(st)).await;
+        tokio::task::spawn_blocking(move || {
+            while claim(&base, "ffff").0 != 429 {}
+            let asked = json!({ "for": "browser", "urls": ["http://127.0.0.1:4310"] });
+            let started = js(&call("POST", &format!("{base}/api/local/phone/pair"), Some(TOKEN), Some(asked)).2);
+            let code = started["code"].as_str().unwrap();
+            for _ in 0..2 * MAX_WRONG_CODES {
+                assert_eq!(claim(&base, "ffff").0, 429, "a wrong code is still held off");
+            }
+            assert_eq!(js(&claim(&base, code).2)["token"], TOKEN);
+            assert_eq!(claim(&base, code).0, 410, "a code works once");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn opening_eva_from_another_computer_leaves_a_waiting_phone_alone() {
+        let (st, _scratch) = state("127.0.0.1:4310", Some(TOKEN), PhonePairing::default());
+        let phone = st.phone.clone();
+        let visits: Vec<_> = (0..=MAX_VISITS).map(|_| phone.code_for_visit().unwrap()).collect();
+        let base = serve(crate::build_router(st)).await;
+        tokio::task::spawn_blocking(move || {
+            let pair = format!("{base}/api/local/phone/pair");
+            let started = js(&call("POST", &pair, Some(TOKEN), Some(json!({ "urls": ["https://eva.example.com"] }))).2);
+            // The oldest window lost its place to a newer one. The others open in any order.
+            assert_eq!(claim(&base, &visits[0]).0, 403);
+            for code in [&visits[2], &visits[1]] {
+                assert_eq!(js(&claim(&base, code).2)["token"], TOKEN);
+            }
+            assert_eq!(claim(&base, &visits[2]).0, 403, "a code works once");
+            let status = js(&call("GET", &pair, Some(TOKEN), None).2);
+            assert_eq!((&status["waiting"], &status["last_claim"]), (&json!(true), &Value::Null));
+            assert_eq!(claim(&base, started["code"].as_str().unwrap()).0, 200);
+            // Guessing ends the codes that wait.
+            let last = phone.code_for_visit().unwrap();
+            for _ in 0..MAX_WRONG_CODES {
+                claim(&base, "0123456789abcdef0123456789abcdef");
+            }
+            assert_eq!(claim(&base, &last).0, 410);
         })
         .await
         .unwrap();

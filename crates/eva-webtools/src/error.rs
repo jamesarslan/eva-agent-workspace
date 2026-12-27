@@ -29,8 +29,10 @@ pub enum WebError {
     InvalidResponse(String),
     /// The backend reported a service-level error.
     ServiceError(String),
-    /// Search was requested on a backend that does not support web search.
-    SearchUnsupported,
+    /// A search source refuses for now: a limit or a robot check.
+    Limited(String),
+    /// No search source answered; what each of them said.
+    NoSearchAnswer(String),
 }
 
 impl fmt::Display for WebError {
@@ -69,9 +71,11 @@ impl fmt::Display for WebError {
             Self::Transport(msg) => write!(f, "network request failed: {msg}"),
             Self::InvalidResponse(msg) => write!(f, "could not read service response: {msg}"),
             Self::ServiceError(msg) => write!(f, "web service returned an error: {msg}"),
-            Self::SearchUnsupported => {
-                write!(f, "web search is not available without a configured search service")
-            }
+            Self::Limited(why) => write!(f, "the search service {why}"),
+            Self::NoSearchAnswer(tried) => write!(
+                f,
+                "No search service answered just now ({tried}). Read a page you know with read_page, or try again in a few minutes."
+            ),
         }
     }
 }

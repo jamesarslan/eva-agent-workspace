@@ -5,25 +5,33 @@ use axum::extract::{rejection::JsonRejection, ConnectInfo, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::Extension;
+use cause::{Cause, Permission};
 use eva_plugins::desktop;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
 
+mod apps;
+mod cause;
 pub(crate) mod chat;
 mod mcp;
 mod process;
+mod question;
+pub(super) mod setup;
 #[cfg(test)]
 mod tests;
 
 static ACTIVE: Mutex<()> = Mutex::const_new(());
 const LOCAL: &str = "Open Eva directly on the computer running it to use the desktop.";
-const BAD: &str = "Choose one action and enter the exact app name, without a path or extension.";
+const BAD: &str = "Choose one action and one app, without a path or extension.";
 const BROKEN: &str =
     "Computer Use did not start as expected. Check Node.js and repair the installation.";
-const FAILED: &str = "Check that the desktop is unlocked, the app name matches and DSH has the required system permissions.";
+const UNREADABLE: &str = "Computer Use gave an answer that Eva could not read. Try again.";
+const LOCKED: &str = "This computer is locked. Unlock it, then try again.";
+const INSTALLING: &str = "Computer Use is still being installed.";
+const BUSY: &str = "Finish the open desktop request first.";
 const DENIED: &str = "The request was declined or expired. No access was saved.";
 const UNEXPECTED: &str =
     "The permission request did not match the chosen app and action. Eva refused it.";
@@ -34,7 +42,12 @@ pub(super) enum Input {
     Status {},
     Install {},
     Repair {},
+    Cancel {},
     Remove {},
+    Apps {},
+    OpenSettings {
+        page: Permission,
+    },
     Check {},
     CountWindows {
         app: String,
@@ -56,6 +69,14 @@ enum Action<'a> {
 }
 
 impl Action<'_> {
+    /// The same action on the app that Eva found for the name.
+    fn on(self, name: &str) -> Action<'_> {
+        match self {
+            Self::Count(_) => Action::Count(name),
+            Self::Activate(_) => Action::Activate(name),
+        }
+    }
+
     fn parts(&self) -> (&str, &'static str) {
         match self {
             Self::Count(name) => (name, "Count open windows"),
@@ -63,6 +84,7 @@ impl Action<'_> {
         }
     }
 
+    /// For a name that somebody typed or a model proposed. Names from Eva's own list can be others.
     fn valid(&self) -> bool {
         let name = self.parts().0;
         name.starts_with(char::is_alphabetic)
@@ -84,8 +106,10 @@ fn direct(peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
         && headers.get("x-eva-local-desktop").is_some_and(|v| v=="review")
 }
 
-pub(crate) fn same_computer(peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
-    if !peer.is_some_and(|p| p.ip().to_canonical().is_loopback())
+/// The request shows signs of a phone, a proxy or another computer. A program of this computer,
+/// such as `eva work`, shows none.
+pub(crate) fn from_elsewhere(peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
+    !peer.is_some_and(|p| p.ip().to_canonical().is_loopback())
         || headers
             .get_all("sec-ch-ua-mobile")
             .iter()
@@ -102,7 +126,10 @@ pub(crate) fn same_computer(peer: Option<SocketAddr>, headers: &HeaderMap) -> bo
                 || name.starts_with("x-forwarded")
                 || matches!(name, "via" | "forwarded" | "x-real-ip" | "x-client-ip")
         })
-    {
+}
+
+pub(crate) fn same_computer(peer: Option<SocketAddr>, headers: &HeaderMap) -> bool {
+    if from_elsewhere(peer, headers) {
         return false;
     }
     let one = |key| {
@@ -150,37 +177,59 @@ pub(super) async fn handle(
     {
         return chat::respond(&db, request_id, proposal, approve).await;
     }
-    let Ok(active) = ACTIVE.try_lock() else {
-        return err(
-            StatusCode::CONFLICT,
-            "busy",
-            "Finish the open desktop request first.",
-        );
-    };
     let home = db.data_dir();
-    if matches!(
-        input,
-        Input::Status {} | Input::Install {} | Input::Repair {} | Input::Remove {}
-    ) {
-        // Keep the lock across disconnects while a publish is in progress.
-        return match tokio::task::spawn_blocking(move || {
-            let _guard = active;
-            match input {
-                Input::Install {} => desktop::install(&home, false)?,
-                Input::Repair {} => desktop::install(&home, true)?,
-                Input::Remove {} => desktop::remove(&home)?,
-                _ => {}
-            }
-            Ok(desktop::setup(&home))
-        })
-        .await
-        {
-            Ok(Ok(setup)) => {
-                Json(json!({"ok":true,"setup":setup,"model_review":true})).into_response()
-            }
-            Ok(Err(e)) => local_err(map_plugin_err(e)),
-            Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, "desktop_error", BROKEN),
-        };
+    let ended = || err(StatusCode::SERVICE_UNAVAILABLE, "desktop_error", BROKEN);
+    let status = |home: PathBuf| async move {
+        match tokio::task::spawn_blocking(move || setup::status(&home)).await {
+            Ok(status) => Json(status).into_response(),
+            Err(_) => ended(),
+        }
+    };
+    // None of these waits for an installation or another request.
+    match &input {
+        Input::Install {} | Input::Repair {} if setup::running(&home) => return status(home).await,
+        Input::Status {} => return status(home).await,
+        Input::Cancel {} => {
+            setup::cancel(&home);
+            return status(home).await;
+        }
+        Input::Apps {} => {
+            let row = |app: &apps::App| json!({"name": app.name, "running": app.running});
+            let apps = apps::list().await.map(|apps| apps.iter().map(row).collect::<Vec<_>>());
+            return Json(json!({"ok": true, "apps": apps})).into_response();
+        }
+        Input::OpenSettings { page } => {
+            return if process::open_settings(*page).await {
+                Json(json!({"ok": true})).into_response()
+            } else {
+                err(StatusCode::BAD_REQUEST, "desktop_request", "Eva could not open System Settings. Open Privacy & Security there yourself.")
+            };
+        }
+        _ => {}
+    }
+    let Ok(active) = ACTIVE.try_lock() else {
+        let reason = if setup::running(&home) { INSTALLING } else { BUSY };
+        return err(StatusCode::CONFLICT, "busy", reason);
+    };
+    match input {
+        Input::Install {} | Input::Repair {} => {
+            let repair = matches!(input, Input::Repair {});
+            setup::start(home.clone(), active, move |home, progress| desktop::install(home, repair, progress).map_err(|e| e.to_string()));
+            return status(home).await;
+        }
+        Input::Remove {} => {
+            let folder = home.clone();
+            let removed = tokio::task::spawn_blocking(move || desktop::remove(&folder)).await;
+            return match removed {
+                Ok(Ok(())) => {
+                    setup::forget(&home);
+                    status(home).await
+                }
+                Ok(Err(e)) => local_err(map_plugin_err(e)),
+                Err(_) => ended(),
+            };
+        }
+        _ => {}
     }
     let action = match &input {
         Input::CountWindows { app } => Some(Action::Count(app)),
@@ -189,20 +238,32 @@ pub(super) async fn handle(
     };
     match perform(&home, action, &process::System(None)).await {
         Ok(value) => Json(value).into_response(),
-        Err(reason) => err(StatusCode::BAD_REQUEST, "desktop_request", reason),
+        Err(cause) => err(StatusCode::BAD_REQUEST, cause.code(), &cause.text()),
     }
+}
+
+/// One action and the app it is for.
+struct Request<'a> {
+    action: Action<'a>,
+    target: apps::Target,
 }
 
 async fn perform(
     home: &Path,
     action: Option<Action<'_>>,
     device: &impl process::Device,
-) -> Result<Value, &'static str> {
-    if action.is_some_and(|a| !a.valid()) {
-        return Err(BAD);
-    }
+) -> Result<Value, Cause> {
+    let request = match action {
+        None => None,
+        Some(action) => {
+            let (name, plain, apps) = (action.parts().0.to_owned(), action.valid(), device.apps().await);
+            // Reads the description of the app from the disk.
+            let choice = tokio::task::spawn_blocking(move || apps::choose(&name, plain, apps.as_deref()));
+            Some(Request { action, target: choice.await.map_err(|_| BROKEN)?? })
+        }
+    };
     let mut server = device.start(home).await?;
-    let result = mcp::exchange(&mut server, action, device).await;
+    let result = mcp::exchange(&mut server, request.as_ref(), device).await;
     server.close().await;
     result
 }

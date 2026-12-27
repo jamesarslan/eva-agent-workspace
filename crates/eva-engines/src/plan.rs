@@ -319,7 +319,7 @@ fn support_for(
             )
         } else if !info.supported {
             format!(
-                "{engine} is not available on this computer; attach a running endpoint in Connections instead."
+                "{engine} is not available on this computer; attach a running endpoint in Models instead."
             )
         } else if !cuda {
             let label = info

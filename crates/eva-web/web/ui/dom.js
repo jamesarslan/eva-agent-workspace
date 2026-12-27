@@ -39,6 +39,43 @@ export function clear(node) {
   node.replaceChildren();
 }
 
+const agingNodes = new Map();
+let agingTimer = 0;
+
+function stopAgingTimer() {
+  if (!agingTimer) return;
+  clearInterval(agingTimer);
+  agingTimer = 0;
+}
+
+export function renewAgingText() {
+  for (const [node, text] of agingNodes) {
+    if (!node.isConnected) {
+      agingNodes.delete(node);
+      continue;
+    }
+    const next = String(text() ?? "");
+    if (node.textContent !== next) node.textContent = next;
+  }
+  if (!agingNodes.size) stopAgingTimer();
+  return agingNodes.size;
+}
+
+/** Text that says how long ago something was: it is written again every half minute while it is on the page. */
+export function agingText(node, text) {
+  if (!node) return node;
+  if (typeof text !== "function") {
+    agingNodes.delete(node);
+    if (!agingNodes.size) stopAgingTimer();
+    return node;
+  }
+  const next = String(text() ?? "");
+  if (node.textContent !== next) node.textContent = next;
+  agingNodes.set(node, text);
+  if (!agingTimer) agingTimer = setInterval(renewAgingText, 30_000);
+  return node;
+}
+
 export function announce(message) {
   const region = $("live-announcer");
   if (!region || !message) return;
@@ -136,6 +173,19 @@ export function formatDateTime(isoOrMs, nowMs = Date.now(), locale = undefined) 
   }
 
   return formatLocalShortDate(date, now, locale);
+}
+
+// A time in the future: "today 08:00", "tomorrow 08:00", "Monday 08:00", or a date.
+export function formatNextTime(iso, nowMs = Date.now(), locale = undefined) {
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return "";
+  const now = new Date(nowMs);
+  const days = Math.round((new Date(date.getFullYear(), date.getMonth(), date.getDate())
+    - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 86400000);
+  const day = days === 0 ? "today" : days === 1 ? "tomorrow"
+    : days > 1 && days < 7 ? date.toLocaleDateString(locale, { weekday: "long" })
+    : formatLocalShortDate(date, now, locale);
+  return day + " " + formatLocalTime(date, locale);
 }
 
 export function formatRelativeTime(isoOrMs, nowMs = Date.now(), locale = undefined) {
@@ -342,5 +392,16 @@ export function friendlyWorkerName(raw) {
   if (lower.startsWith("claude")) {
     return "Claude Code";
   }
+  const acp = {
+    copilot: "GitHub Copilot",
+    grok: "Grok Build",
+    cursor: "Cursor",
+    kimi: "Kimi Code",
+    qwen: "Qwen Code",
+    opencode: "OpenCode",
+    goose: "Goose",
+    gemini: "Gemini CLI",
+  };
+  if (Object.hasOwn(acp, lower)) return acp[lower];
   return clean;
 }

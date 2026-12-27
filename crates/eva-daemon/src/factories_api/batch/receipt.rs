@@ -91,11 +91,12 @@ pub(super) fn check(
     started: DateTime<Utc>,
     output: &CommandOutput,
 ) -> Receipt {
-    if !output.success || output.exit_code != Some(0) {
-        return Receipt::failed();
-    }
-    let Some(summary) = read(output) else {
-        return Receipt::blocked(MISSING);
+    // A run that failed or was held back ends with 1 as well, and still tells which one it was.
+    let well = output.success && output.exit_code == Some(0);
+    let summary = match serde_json::from_str::<Value>(&output.stdout) {
+        Ok(summary) if well || summary["run_id"].is_string() && summary["error"].is_null() => summary,
+        _ if well => return Receipt::blocked(MISSING),
+        _ => return Receipt::failed(),
     };
     let Some(id) = summary["run_id"]
         .as_str()
@@ -139,7 +140,7 @@ pub(super) fn check(
             message: "Workbench did not finish this task. Review the linked run before retrying.",
             ..Receipt::failed()
         },
-        Some("completed" | "merged") if verified(recipe, &summary, &status, &cp) => Receipt {
+        Some("completed" | "merged") if well && verified(recipe, &summary, &status, &cp) => Receipt {
             status: TaskStatus::Completed,
             message: match summary["delivery_state"].as_str() {
                 Some("merged") => "Checks passed and changes merged.",

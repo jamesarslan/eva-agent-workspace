@@ -35,6 +35,16 @@ function checkPage() {
   checkStorage();
 }
 
+// `eva try` opens the page with a link that works once.
+async function openLink(code) {
+  location.hash = "#pair=" + code;
+  await waitFor(() => !$("signin-pair-connect").hidden, "the link shows no button");
+  check(!location.href.includes(code), "the code stays in the address");
+  check($("signin-title").textContent === "Sign in to your Eva trial", "trial title with a link");
+  check(!/eva connect|secrets\.env/.test($("signin-view").innerText), "the link asks for more than one press");
+  $("signin-pair-connect").click();
+}
+
 async function selectFile(text, name = "secrets.env") {
   const field = $("signin-private-file");
   const files = new DataTransfer();
@@ -110,6 +120,7 @@ try {
     sessionStorage.setItem(key, "old-tab");
   }
   await waitFor(() => !$("signin-view").hidden, "trial sign-in missing");
+  if (!$("signin-pair-connect").hidden) $("signin-pair-cancel").click();
   checkPage();
   $("signin-token").value = "EVA_API_BEARER_TOKEN=" + token;
   $("signin-submit").click();
@@ -157,6 +168,12 @@ try {
   $("signout-btn").click();
   await waitFor(() => !$("signin-view").hidden, "trial sign-out");
   checkPage();
+  await openLink("f".repeat(32)); // A link that was used.
+  await waitFor(() => $("signin-error").textContent.includes("Press Enter in the trial window"), "what to do about a used link");
+  checkPage();
+  await openLink(wrong);
+  await waitFor(() => $("signin-view").hidden, "sign-in with the link");
+  checkStorage();
   result.textContent = "PASS";
 } catch (error) {
   result.textContent = "FAIL: " + error.message;

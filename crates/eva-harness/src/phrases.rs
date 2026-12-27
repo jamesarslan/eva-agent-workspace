@@ -6,7 +6,9 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
+use crate::command_words::shown_command;
 use crate::tool::ToolOutput;
+use crate::tools::fs::is_no_change_output;
 
 const KNOWN_INTERNAL_TOOL_NAMES: &[&str] = &[
     "read_file",
@@ -15,6 +17,7 @@ const KNOWN_INTERNAL_TOOL_NAMES: &[&str] = &[
     "list_dir",
     "search_files",
     "run_command",
+    "run_shell",
     "load_tools",
     "read_skill",
     "read_page",
@@ -22,6 +25,22 @@ const KNOWN_INTERNAL_TOOL_NAMES: &[&str] = &[
     "ask_user",
     "update_todo",
 ];
+
+/// What sort of step a call of this tool is: `read`, `search`, `change`, `run`, `web`, `app`,
+/// `helper`, `own` or `other`. An `own` step is seen in another way: the plan changes, a question is asked.
+pub fn step_kind(tool_name: &str) -> &'static str {
+    match tool_name {
+        "read_file" | "list_dir" | "read_skill" => "read",
+        "search_files" => "search",
+        "write_file" | "edit_file" => "change",
+        "run_command" | "run_shell" => "run",
+        "read_page" | "search_web" => "web",
+        "load_plugin" | "call_plugin" | "use_plugin_tool" => "app",
+        "task" => "helper",
+        "update_todo" | "ask_user" | "load_tools" => "own",
+        _ => "other",
+    }
+}
 
 /// Extract only the host portion of a URL for display, stripping scheme, credentials, port,
 /// path, query string, and fragment. Never returns a query string.
@@ -59,7 +78,13 @@ pub fn url_host_only(raw: &str) -> String {
     }
 }
 
-fn clip_phrase(s: &str, max_chars: usize) -> String {
+/// The name a person knows. A skill from the library also carries its checksum.
+pub fn skill_label(name: &str) -> &str {
+    let rest = name.strip_prefix("library-").and_then(|r| r.split_once('-'));
+    rest.filter(|(sum, _)| sum.len() == 20 && sum.bytes().all(|b| b.is_ascii_hexdigit())).map_or(name, |(_, label)| label)
+}
+
+pub(crate) fn clip_phrase(s: &str, max_chars: usize) -> String {
     let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= max_chars {
         collapsed
@@ -82,26 +107,6 @@ fn clean_rel_path(raw: Option<&str>) -> Option<String> {
     }
 }
 
-fn command_preview(args: &Value) -> String {
-    let program = args
-        .get("program")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("a command");
-    let mut parts = vec![program.to_string()];
-    if let Some(arr) = args.get("args").and_then(Value::as_array) {
-        for item in arr.iter().take(3) {
-            if let Some(s) = item.as_str() {
-                if !s.is_empty() {
-                    parts.push(s.to_string());
-                }
-            }
-        }
-    }
-    clip_phrase(&parts.join(" "), 50)
-}
-
 fn contains_internal_tool_name(text: &str, tool_name: &str) -> bool {
     if !tool_name.is_empty() && text.contains(tool_name) {
         return true;
@@ -112,8 +117,15 @@ fn contains_internal_tool_name(text: &str, tool_name: &str) -> bool {
 }
 
 fn sanitize_user_phrase(text: &str, tool_name: &str, default_phrase: &str) -> String {
+    phrase_of(text, tool_name, default_phrase, 90)
+}
+
+/// Why a step was not done can end with what to do about it, so it is not cut short.
+const LONGEST_REASON: usize = 400;
+
+fn phrase_of(text: &str, tool_name: &str, default_phrase: &str, most: usize) -> String {
     let stripped = strip_query_from_text(text);
-    let clipped = clip_phrase(&stripped, 90);
+    let clipped = clip_phrase(&stripped, most);
     if clipped.is_empty() || contains_internal_tool_name(&clipped, tool_name) {
         default_phrase.to_string()
     } else {
@@ -154,7 +166,7 @@ pub fn tool_action_phrase(tool_name: &str, args: &Value) -> String {
                 (None, None) => "searching workspace files".to_string(),
             }
         }
-        "run_command" => format!("running {}", command_preview(args)),
+        "run_command" => format!("running {}", shown_command(args)),
         "read_skill" => {
             let name = args
                 .get("name")
@@ -225,12 +237,12 @@ pub fn tool_start_phrase(tool_name: &str, args: &Value, fallback: &str) -> Strin
                 (None, None) => "Searching workspace files".to_string(),
             }
         }
-        "run_command" => format!("Running {}", command_preview(args)),
+        "run_command" => format!("Running {}", shown_command(args)),
         "read_skill" => {
             let name = args
                 .get("name")
                 .and_then(Value::as_str)
-                .map(|s| clip_phrase(s, 40))
+                .map(|s| clip_phrase(skill_label(s), 40))
                 .filter(|s| !s.is_empty());
             match name {
                 Some(n) => format!("Opening the skill {n}"),
@@ -273,9 +285,13 @@ pub fn tool_finish_phrase(tool_name: &str, args: &Value, output: &ToolOutput) ->
         return failure_phrase(tool_name, args, output);
     }
 
+    if is_no_change_output(output) {
+        return output.summary.clone();
+    }
+
     match tool_name {
         "list_dir" => {
-            let count = count_list_entries(&output.content);
+            let count = listed_total(&output.summary).unwrap_or_else(|| count_list_entries(&output.content));
             let dir = clean_rel_path(args.get("path").and_then(Value::as_str));
             match (count, dir) {
                 (0, None) => "Workspace folder is empty".to_string(),
@@ -314,12 +330,15 @@ pub fn tool_finish_phrase(tool_name: &str, args: &Value, output: &ToolOutput) ->
                 None => format!("Found matches in {files} {unit}"),
             }
         }
-        "run_command" => format!("Ran {}", command_preview(args)),
+        "run_command" => match crate::tools::command_exit::benign_note(&output.summary) {
+            Some(note) => format!("Ran {} · {note}", shown_command(args)),
+            None => format!("Ran {}", shown_command(args)),
+        },
         "read_skill" => {
             let name = args
                 .get("name")
                 .and_then(Value::as_str)
-                .map(|s| clip_phrase(s, 40))
+                .map(|s| clip_phrase(skill_label(s), 40))
                 .filter(|s| !s.is_empty());
             match name {
                 Some(n) => format!("Opened the skill {n}"),
@@ -364,7 +383,7 @@ pub(crate) fn sanitize_reason(text: &str, tool_name: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let clean = sanitize_user_phrase(trimmed, tool_name, "");
+    let clean = phrase_of(trimmed, tool_name, "", LONGEST_REASON);
     if clean.is_empty() {
         None
     } else {
@@ -479,7 +498,10 @@ fn failure_phrase(tool_name: &str, args: &Value, output: &ToolOutput) -> String 
             None => "Could not list the workspace folder".to_string(),
         },
         "search_files" => "Could not search workspace files".to_string(),
-        "run_command" => format!("Command failed: {}", command_preview(args)),
+        "run_command" if raw_summary.starts_with(crate::tools::command::STOPPED) => {
+            format!("{raw_summary}: {}", shown_command(args))
+        }
+        "run_command" => format!("Command failed: {}", shown_command(args)),
         "load_tools" => "Could not load additional tools".to_string(),
         "read_page" => {
             let host = args
@@ -551,6 +573,11 @@ fn strip_query_from_text(text: &str) -> String {
         }
     }
     words.join(" ")
+}
+
+/// How many entries the folder has, also when only a part of them is shown.
+fn listed_total(summary: &str) -> Option<usize> {
+    summary.strip_prefix("listed ")?.split(' ').next()?.parse().ok()
 }
 
 fn count_list_entries(content: &str) -> usize {

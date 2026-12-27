@@ -477,9 +477,9 @@ fn loopback_streamable_http_roundtrip_with_mcp_client() {
             headers: BTreeMap::new(),
             secret_headers: BTreeMap::new(),
         },
-        allowed_without_asking: Vec::new(),
         timeouts: Timeouts::default(),
         limits: Limits::default(),
+        hidden: Vec::new(),
     };
 
     let client = McpClient::connect(&cfg).expect("connect to loopback HTTP MCP server");

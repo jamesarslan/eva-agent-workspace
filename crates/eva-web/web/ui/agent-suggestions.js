@@ -6,13 +6,13 @@ import { action, chip, failure, flash, head, loading, note, row, send, sheet, st
 
 const kinds = { preference:"Preference", fact:"Fact", instructions:"Standing instructions", skill:"Skill", work:"Work plan", remote:"Remote task" };
 const endpoint = id => "/api/agents/" + encodeURIComponent(id) + "/suggestions";
-export const listSuggestions = id => send(endpoint(id),{op:"list"});
+export const listSuggestions = (id, message) => send(endpoint(id),{op:"list",...(message ? {message} : {})});
 export const discardSuggestions = (id, ids) => send(endpoint(id),{op:"dismiss",ids});
 export const isNote = draft => ["preference","fact","instructions"].includes(draft?.kind);
 
 export function reviewSuggestions(agent, {message, edit} = {}) {
   const panel = sheet("Suggestions for " + agent.name, {size:"wide"});
-  const prompt = sub("Review each draft before using it. Eva keeps up to 16 suggestions for this agent for 30 days. Discarding a draft leaves the chat intact.");
+  const prompt = sub("Review each draft before using it. Eva keeps up to 16 suggestions for this agent for 30 days, and up to 6 from looking back at finished work. Discarding a draft leaves the chat intact.");
   const workspace = stack(), status = stack();
   let requests = 0, folders = [];
   panel.body.append(prompt,status,workspace);
@@ -44,8 +44,10 @@ export function reviewSuggestions(agent, {message, edit} = {}) {
   async function accept(item) {
     try {
       if (item.draft.kind==="skill") {
-        const { writeSkill } = await import("./view-market.js");
-        if(panel.dialog.open) writeSkill(item.draft.text,done(item),item.draft.title);
+        const { writeSkill, improveSkill } = await import("./view-market.js");
+        if(!panel.dialog.open) return;
+        if(item.draft.replaces) improveSkill(item.draft.replaces,item.draft.text,done(item));
+        else writeSkill(item.draft.text,done(item),item.draft.title,{key:"suggestion "+item.id});
       } else if (item.draft.kind==="remote") {
         const [{remoteSessions},index]=await Promise.all([import("./remote-watch.js"),request("/api/agents")]);
         const saved=index.agent_settings[agent.id],job=item.draft.jobs[0];
@@ -68,9 +70,9 @@ export function reviewSuggestions(agent, {message, edit} = {}) {
     const source = item.project ? folders.find(f=>f.id===item.project)?.name || "Project unavailable" : "Personal workspace";
     const selected = !!message && item.message===message;
     const container = el("section",{class:"suggestion-card" + (selected?" selected":"")});
-    const label = d.kind==="remote" ? "Review remote task" : work ? "Review Work plan" : skill ? "Edit skill" : d.kind==="instructions" ? "Edit instructions" : "Edit memory";
-    container.append(row(chip(kinds[d.kind]),sub(source+" · "+new Date(item.created*1000).toLocaleString()),
-      selected && chip("From this reply","ok")),head(d.title));
+    const label = d.kind==="remote" ? "Review remote task" : work ? "Review Work plan" : skill ? (d.replaces ? "Review changes" : "Edit skill") : d.kind==="instructions" ? "Edit instructions" : "Edit memory";
+    container.append(row(chip(d.replaces ? "Better skill" : kinds[d.kind]),sub(source+" · "+new Date(item.created*1000).toLocaleString()),
+      d.learned && chip("From a look back"),selected && chip("From this reply","ok")),head(d.title));
     if(work || d.kind==="remote"){
       container.append(el("ol",{},...d.jobs.map(job=>el("li",{},el("strong",{text:job.purpose}),
         sub([job.project,job.agent,job.preset].filter(Boolean).join(" · ")),el("p",{text:job.task})))));
@@ -78,7 +80,9 @@ export function reviewSuggestions(agent, {message, edit} = {}) {
     container.append(row(action(label,()=>accept(item),"primary"),action("Discard",()=>remove([item.id]),"quiet")));
     return container;
   }
-  function draw(items) {
+  function draw(all) {
+    // A setup has its own card under the reply that prepared it.
+    const items = all.filter(i => i.draft.kind !== "setup");
     workspace.replaceChildren();
     status.replaceChildren();
     panel.foot.replaceChildren(close);

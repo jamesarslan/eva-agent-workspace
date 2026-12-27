@@ -23,27 +23,21 @@ impl Hub {
             .with_state(self.clone())
     }
 
-    pub(super) async fn ensure_listener(&self) -> Result<()> {
-        if self
-            .listener
+    pub(super) fn whatsapp_listening(&self) -> bool {
+        self.listener
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|s| !s.is_closed())
-        {
+    }
+
+    pub(super) async fn ensure_listener(&self) -> Result<()> {
+        if self.whatsapp_listening() {
             return Ok(());
         }
         let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, self.port))
             .await
-            .map_err(|_| {
-                for s in self.links().values() {
-                    let mut l = s.lock();
-                    if l.link.kind == Kind::Whatsapp {
-                        l.offline = true;
-                    }
-                }
-                BUSY
-            })?;
+            .map_err(|_| BUSY)?;
         let (stop, mut changes) = watch::channel(false);
         let app = self.webhook();
         *self.listener.lock().unwrap_or_else(|p| p.into_inner()) = Some(stop);

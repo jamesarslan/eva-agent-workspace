@@ -1,4 +1,6 @@
 // Safe Markdown formatter that builds DOM nodes directly and never parses HTML strings.
+import { formulaAt, isFormulaLine, joinFormulas } from "./math.js";
+import { tableChart } from "./table-chart.js";
 
 const ARTIFACT_PATH_PREFIX = "/api/files/artifact?";
 
@@ -133,17 +135,76 @@ export function formatNonHttpTarget(raw) {
   return { fileName, fullPath };
 }
 
-function appendInline(parent, text) {
+// Where a "(address)" ends. Addresses may contain balanced brackets of their own.
+function closingParen(src, from) {
+  let depth = 0;
+  for (let i = from; i < src.length; i += 1) {
+    if (src[i] === "(") depth += 1;
+    else if (src[i] === ")") {
+      if (!depth) return i;
+      depth -= 1;
+    }
+  }
+  return src.indexOf(")", from);
+}
+
+function linkTarget(raw) {
+  const titled = raw.trim().match(/^(\S+)\s+(?:"[^"]*"|'[^']*')$/);
+  return (titled ? titled[1] : raw).replace(/^<(.*)>$/, "$1");
+}
+
+// A bare web address, without the punctuation that ends the sentence around it.
+function bareAddress(src, from) {
+  const match = /^https?:\/\/[^\s<>`"]+/.exec(src.slice(from));
+  if (!match || /[A-Za-z0-9]/.test(src[from - 1] || "")) return "";
+  let url = match[0];
+  for (;;) {
+    const last = url[url.length - 1];
+    const open = url.split("(").length;
+    const extra = last === ")" && url.split(")").length > open;
+    if (!extra && !/[.,;:!?'*_~\]]/.test(last)) return url;
+    url = url.slice(0, -1);
+  }
+}
+
+function buildLink(url, label) {
+  const a = document.createElement("a");
+  a.className = "link md-link";
+  a.href = url;
+  if (!url.startsWith("#")) {
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+  }
+  if (label === null) a.textContent = url;
+  else appendInline(a, label, true);
+  return a;
+}
+
+const NEXT_SPECIAL = /[\\`[*_~!<$]|https?:\/\//g;
+
+function appendInline(parent, text, inLink = false) {
   const src = String(text || "");
   let i = 0;
 
   const pushText = (s) => {
-    if (s) parent.append(document.createTextNode(s));
+    s.split("\n").forEach((part, idx) => {
+      if (idx > 0) parent.append(document.createElement("br"));
+      if (part) parent.append(document.createTextNode(part));
+    });
   };
 
   while (i < src.length) {
+    // Formula
+    const formula = formulaAt(src, i);
+    if (formula) {
+      if (formula.node) parent.append(formula.node);
+      else pushText(formula.source.replaceAll("\v", "\n"));
+      i = formula.end;
+      continue;
+    }
+
     // Escaped punctuation
-    if (src[i] === "\\" && i + 1 < src.length && /[\\`*_{}[\]()#+\-.!~|]/.test(src[i + 1])) {
+    if (src[i] === "\\" && i + 1 < src.length && /[\\`*_{}[\]()#+\-.!~|$]/.test(src[i + 1])) {
       pushText(src[i + 1]);
       i += 2;
       continue;
@@ -166,10 +227,10 @@ function appendInline(parent, text) {
     if (src[i] === "!" && src[i + 1] === "[") {
       const closeBracket = src.indexOf("]", i + 2);
       if (closeBracket >= i + 2 && src[closeBracket + 1] === "(") {
-        const closeParen = src.indexOf(")", closeBracket + 2);
+        const closeParen = closingParen(src, closeBracket + 2);
         if (closeParen > closeBracket + 2) {
           const alt = src.slice(i + 2, closeBracket);
-          const rawUrl = src.slice(closeBracket + 2, closeParen);
+          const rawUrl = linkTarget(src.slice(closeBracket + 2, closeParen));
           const artifactUrl = safeArtifactUrl(rawUrl);
           if (artifactUrl) {
             parent.append(buildArtifactFigure(alt, artifactUrl));
@@ -183,13 +244,13 @@ function appendInline(parent, text) {
     }
 
     // Markdown link [label](url)
-    if (src[i] === "[") {
+    if (src[i] === "[" && !inLink) {
       const closeBracket = src.indexOf("]", i + 1);
       if (closeBracket > i + 1 && src[closeBracket + 1] === "(") {
-        const closeParen = src.indexOf(")", closeBracket + 2);
+        const closeParen = closingParen(src, closeBracket + 2);
         if (closeParen > closeBracket + 2) {
           const label = src.slice(i + 1, closeBracket);
-          const rawUrl = src.slice(closeBracket + 2, closeParen);
+          const rawUrl = linkTarget(src.slice(closeBracket + 2, closeParen));
           const artifactUrl = safeArtifactUrl(rawUrl);
           if (artifactUrl) {
             const filename = artifactFilenameFromUrl(artifactUrl);
@@ -199,22 +260,14 @@ function appendInline(parent, text) {
             a.setAttribute("role", "button");
             a.setAttribute("data-artifact-download", artifactUrl);
             a.setAttribute("data-artifact-filename", filename);
-            appendInline(a, label || filename);
+            appendInline(a, label || filename, true);
             parent.append(a);
             i = closeParen + 1;
             continue;
           }
           const url = safeLinkUrl(rawUrl);
           if (url) {
-            const a = document.createElement("a");
-            a.className = "link md-link";
-            a.href = url;
-            if (!url.startsWith("#")) {
-              a.target = "_blank";
-              a.rel = "noopener noreferrer";
-            }
-            appendInline(a, label);
-            parent.append(a);
+            parent.append(buildLink(url, label));
           } else {
             const nonHttp = formatNonHttpTarget(rawUrl);
             if (nonHttp) {
@@ -233,13 +286,29 @@ function appendInline(parent, text) {
       }
     }
 
+    // Bare address, with or without <angle brackets>
+    if (!inLink && (src[i] === "h" || src[i] === "<")) {
+      const angled = src[i] === "<";
+      const found = bareAddress(src, i + (angled ? 1 : 0));
+      const url = found ? safeLinkUrl(found) : "";
+      const end = i + found.length + (angled ? 1 : 0);
+      if (url && (!angled || src[end] === ">")) {
+        const a = buildLink(url, null);
+        a.textContent = found;
+        parent.append(a);
+        i = end + (angled ? 1 : 0);
+        continue;
+      }
+    }
+
     // Strong (**text** or __text__)
     if ((src.startsWith("**", i) || src.startsWith("__", i)) && i + 4 <= src.length) {
       const marker = src.slice(i, i + 2);
-      const end = src.indexOf(marker, i + 2);
+      let end = src.indexOf(marker, i + 2);
       if (end > i + 2) {
+        while (src[end + 2] === marker[0]) end += 1;
         const strong = document.createElement("strong");
-        appendInline(strong, src.slice(i + 2, end));
+        appendInline(strong, src.slice(i + 2, end), inLink);
         parent.append(strong);
         i = end + 2;
         continue;
@@ -251,19 +320,20 @@ function appendInline(parent, text) {
       const end = src.indexOf("~~", i + 2);
       if (end > i + 2) {
         const del = document.createElement("del");
-        appendInline(del, src.slice(i + 2, end));
+        appendInline(del, src.slice(i + 2, end), inLink);
         parent.append(del);
         i = end + 2;
         continue;
       }
     }
 
-    // Emphasis (*text*)
-    if (src[i] === "*" && src[i + 1] !== "*" && src[i + 1] !== " ") {
-      const end = src.indexOf("*", i + 1);
-      if (end > i + 1 && src[end - 1] !== " ") {
+    // Emphasis (*text*, or _text_ around whole words so file_names stay as they are)
+    if ((src[i] === "*" || (src[i] === "_" && !/\w/.test(src[i - 1] || ""))) &&
+        src[i + 1] !== src[i] && src[i + 1] !== " ") {
+      const end = src.indexOf(src[i], i + 1);
+      if (end > i + 1 && src[end - 1] !== " " && (src[i] === "*" || !/\w/.test(src[end + 1] || ""))) {
         const em = document.createElement("em");
-        appendInline(em, src.slice(i + 1, end));
+        appendInline(em, src.slice(i + 1, end), inLink);
         parent.append(em);
         i = end + 1;
         continue;
@@ -271,28 +341,42 @@ function appendInline(parent, text) {
     }
 
     // Advance to next special character
-    let next = i + 1;
-    while (next < src.length && !/[\\`[*_~!]/.test(src[next])) {
-      next += 1;
-    }
+    NEXT_SPECIAL.lastIndex = i + 1;
+    const special = NEXT_SPECIAL.exec(src);
+    const next = special ? special.index : src.length;
     pushText(src.slice(i, next));
     i = next;
   }
 }
 
+// Split on "|", but not on an escaped one or one inside inline code.
 function splitTableRow(line) {
-  let trimmed = line.trim();
-  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
-  return trimmed.split("|").map((cell) => cell.trim());
+  const cells = [""];
+  let code = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const c = line[i];
+    if (c === "\\" && line[i + 1] === "|") {
+      cells[cells.length - 1] += "|";
+      i += 1;
+      continue;
+    }
+    if (c === "`") code = !code && line.indexOf("`", i + 1) > 0;
+    if (c === "|" && !code) cells.push("");
+    else cells[cells.length - 1] += c;
+  }
+  if (cells.length > 1 && !cells[0].trim()) cells.shift();
+  if (cells.length > 1 && !cells[cells.length - 1].trim()) cells.pop();
+  return cells.map((cell) => cell.trim());
 }
 
 function isTableSeparator(line) {
-  const trimmed = line.trim();
-  if (!trimmed.includes("-")) return false;
-  const cells = splitTableRow(trimmed);
-  if (!cells.length) return false;
-  return cells.every((c) => /^:?-{3,}:?$/.test(c));
+  if (!line.includes("-") || !(line.includes("|") || /-{3}/.test(line))) return false;
+  return splitTableRow(line).every((c) => /^:?-+:?$/.test(c));
+}
+
+function cellAlignment(separator) {
+  if (!separator || !separator.endsWith(":")) return "";
+  return separator.startsWith(":") ? "is-center" : "is-end";
 }
 
 function isProseTable(headers, rows) {
@@ -319,10 +403,12 @@ function isProseTable(headers, rows) {
   return false;
 }
 
-function buildTable(headerLine, bodyLines) {
+function buildTable(headerLine, separatorLine, bodyLines, charts) {
   const headers = splitTableRow(headerLine);
+  const aligned = splitTableRow(separatorLine).map(cellAlignment);
   const rows = bodyLines.map((line) => {
     const cells = splitTableRow(line);
+    if (cells.length !== headers.length) charts = false;
     while (cells.length < headers.length) cells.push("");
     return cells.slice(0, headers.length);
   });
@@ -336,12 +422,13 @@ function buildTable(headerLine, bodyLines) {
 
   const thead = document.createElement("thead");
   const headRow = document.createElement("tr");
-  for (const h of headers) {
+  headers.forEach((h, idx) => {
     const th = document.createElement("th");
     th.scope = "col";
+    if (aligned[idx]) th.className = aligned[idx];
     appendInline(th, h);
     headRow.append(th);
-  }
+  });
   thead.append(headRow);
   table.append(thead);
 
@@ -351,6 +438,7 @@ function buildTable(headerLine, bodyLines) {
     row.forEach((cell, idx) => {
       const td = document.createElement("td");
       td.setAttribute("data-label", headers[idx] || "");
+      if (aligned[idx]) td.className = aligned[idx];
       appendInline(td, cell);
       tr.append(td);
     });
@@ -358,30 +446,140 @@ function buildTable(headerLine, bodyLines) {
   }
   table.append(tbody);
   wrap.append(table);
-  return wrap;
+  const chart = charts && !prose && aligned.length === headers.length && tableChart(headers, rows);
+  return { wrap, chart };
+}
+
+const LIST_ITEM = /^( *)([-*+]|\d{1,9}[.)])(?:\s+(.*)|$)/;
+const MAX_DEPTH = 12;
+
+function indentOf(line) {
+  return line.length - line.trimStart().length;
 }
 
 function isBlockStarter(lines, idx) {
   const line = lines[idx];
   if (!line || !line.trim()) return true;
   const trimmed = line.trim();
-  if (/^```/.test(trimmed)) return true;
+  if (/^(```|~~~)/.test(trimmed)) return true;
   if (/^#{1,6}\s+/.test(trimmed)) return true;
   if (/^>\s?/.test(trimmed)) return true;
-  if (/^[-*+]\s+/.test(trimmed)) return true;
-  if (/^\d+\.\s+/.test(trimmed)) return true;
+  if (/^(?:[-*+]|\d{1,9}[.)])\s+/.test(trimmed)) return true;
   if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) return true;
-  if (matchStandaloneArtifactImage(trimmed)) return true;
+  if (matchStandaloneArtifactImage(trimmed) || isFormulaLine(trimmed)) return true;
   if (trimmed.includes("|") && idx + 1 < lines.length && isTableSeparator(lines[idx + 1])) {
     return true;
   }
   return false;
 }
 
-export function renderMarkdown(rawText) {
+// The copy button is handled in chat-actions.js, so this file stays free of side effects.
+function buildCode(lang, text) {
+  const box = document.createElement("div");
+  box.className = "md-code";
+  const bar = document.createElement("div");
+  bar.className = "md-code-bar";
+  const name = document.createElement("span");
+  name.className = "md-code-lang";
+  name.textContent = lang || "text";
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "md-code-copy";
+  copy.setAttribute("data-copy-code", "");
+  copy.setAttribute("aria-label", "Copy code");
+  copy.textContent = "Copy";
+  bar.append(name, copy);
+  const pre = document.createElement("pre");
+  pre.className = "md-pre";
+  pre.tabIndex = 0;
+  const code = document.createElement("code");
+  if (lang) code.dataset.lang = lang;
+  code.textContent = text;
+  pre.append(code);
+  box.append(bar, pre);
+  return box;
+}
+
+function appendLines(parent, textLines, breaks) {
+  appendInline(parent, textLines.map((line) => line.trim()).join(breaks ? "\n" : " "));
+}
+
+// One list and everything indented below its items. Returns the line after it.
+function appendList(frag, lines, start, breaks, depth) {
+  const first = lines[start].match(LIST_ITEM);
+  const base = first[1].length;
+  const ordered = /\d/.test(first[2]);
+  const list = document.createElement(ordered ? "ol" : "ul");
+  list.className = "md-list";
+  if (ordered && Number.parseInt(first[2], 10) > 1) list.start = Number.parseInt(first[2], 10);
+
+  let i = start;
+  while (i < lines.length) {
+    const item = lines[i].match(LIST_ITEM);
+    if (!item || item[1].length > base + 1 || /\d/.test(item[2]) !== ordered) break;
+    const head = [item[3] || ""];
+    const rest = [];
+    i += 1;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) {
+        const next = lines.slice(i).find((l) => l.trim()) || "";
+        if (indentOf(next) < base + 2) break;
+        rest.push("");
+      } else if (indentOf(line) >= base + 2) {
+        if (rest.length || isBlockStarter(lines, i)) rest.push(line);
+        else head.push(line);
+      } else if (!rest.length && !isBlockStarter(lines, i)) {
+        head.push(line);
+      } else break;
+      i += 1;
+    }
+    list.append(buildListItem(head, rest, breaks, depth));
+    // Blank lines between items do not end the list.
+    let after = i;
+    while (after < lines.length && !lines[after].trim()) after += 1;
+    const next = after > i && after < lines.length ? lines[after].match(LIST_ITEM) : null;
+    if (next && next[1].length <= base + 1 && /\d/.test(next[2]) === ordered) i = after;
+  }
+  frag.append(list);
+  return i;
+}
+
+function buildListItem(head, rest, breaks, depth) {
+  const li = document.createElement("li");
+  const task = head[0].match(/^\[([ xX])\]\s+(.*)$/);
+  if (task) {
+    li.className = "md-task";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.disabled = true;
+    box.checked = task[1] !== " ";
+    box.setAttribute("aria-label", box.checked ? "Done" : "Not done");
+    li.append(box);
+    head[0] = task[2];
+  }
+  appendLines(li, head, breaks);
+  const indents = rest.filter((l) => l.trim()).map(indentOf);
+  if (indents.length) {
+    const cut = Math.min(...indents);
+    li.append(renderBlocks(rest.map((l) => l.slice(cut)), breaks, depth + 1));
+  }
+  return li;
+}
+
+// `breaks` keeps single line breaks, as people and models write them in chat. Leave it off for
+// files that wrap their lines at a fixed width.
+export function renderMarkdown(rawText, { breaks = false, charts = false } = {}) {
+  const lines = String(rawText || "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/^[ \t]+/, (space) => space.replace(/\t/g, "    ")));
+  return renderBlocks(joinFormulas(lines), breaks, 0, charts);
+}
+
+function renderBlocks(lines, breaks, depth, charts = false) {
   const frag = document.createDocumentFragment();
-  const normalized = String(rawText || "").replace(/\r\n?/g, "\n");
-  const lines = normalized.split("\n");
+  let chartCount = 0;
   let i = 0;
 
   while (i < lines.length) {
@@ -394,24 +592,18 @@ export function renderMarkdown(rawText) {
     }
 
     // Fenced code block
-    const fenceMatch = trimmed.match(/^```([a-zA-Z0-9_-]*)/);
-    if (fenceMatch) {
-      const lang = fenceMatch[1] || "";
+    const fence = trimmed.match(/^(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/);
+    if (fence) {
+      const margin = indentOf(line);
+      const closing = new RegExp("^" + fence[1][0] + "{" + fence[1].length + ",}$");
       i += 1;
       const codeLines = [];
-      while (i < lines.length && !lines[i].trim().startsWith("```")) {
-        codeLines.push(lines[i]);
+      while (i < lines.length && !closing.test(lines[i].trim())) {
+        codeLines.push(lines[i].slice(Math.min(margin, indentOf(lines[i]))));
         i += 1;
       }
       if (i < lines.length) i += 1;
-
-      const pre = document.createElement("pre");
-      pre.className = "md-pre";
-      const code = document.createElement("code");
-      if (lang) code.dataset.lang = lang;
-      code.textContent = codeLines.join("\n");
-      pre.append(code);
-      frag.append(pre);
+      frag.append(buildCode(fence[2].slice(0, 32), codeLines.join("\n")));
       continue;
     }
 
@@ -446,19 +638,24 @@ export function renderMarkdown(rawText) {
 
     // Table
     if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
-      const headerLine = lines[i];
+      const [headerLine, separatorLine] = [lines[i], lines[i + 1]];
       i += 2;
       const bodyLines = [];
       while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
         bodyLines.push(lines[i]);
         i += 1;
       }
-      frag.append(buildTable(headerLine, bodyLines));
+      const { wrap, chart } = buildTable(headerLine, separatorLine, bodyLines, charts && chartCount < 3);
+      frag.append(wrap);
+      if (chart) {
+        frag.append(chart);
+        chartCount++;
+      }
       continue;
     }
 
     // Blockquote
-    if (/^>\s?/.test(trimmed)) {
+    if (/^>\s?/.test(trimmed) && depth < MAX_DEPTH) {
       const quoteLines = [];
       while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
         quoteLines.push(lines[i].trim().replace(/^>\s?/, ""));
@@ -466,61 +663,30 @@ export function renderMarkdown(rawText) {
       }
       const bq = document.createElement("blockquote");
       bq.className = "md-quote";
-      bq.append(renderMarkdown(quoteLines.join("\n")));
+      bq.append(renderBlocks(quoteLines, breaks, depth + 1));
       frag.append(bq);
       continue;
     }
 
-    // Unordered list
-    if (/^[-*+]\s+/.test(trimmed)) {
-      const ul = document.createElement("ul");
-      ul.className = "md-list";
-      while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
-        const li = document.createElement("li");
-        appendInline(li, lines[i].trim().replace(/^[-*+]\s+/, ""));
-        ul.append(li);
-        i += 1;
-      }
-      frag.append(ul);
+    // List
+    if (LIST_ITEM.test(line) && depth < MAX_DEPTH) {
+      i = appendList(frag, lines, i, breaks, depth);
       continue;
     }
 
-    // Ordered list
-    if (/^\d+\.\s+/.test(trimmed)) {
-      const ol = document.createElement("ol");
-      ol.className = "md-list";
-      const numMatch = trimmed.match(/^(\d+)\.\s+/);
-      const startNum = numMatch ? Number.parseInt(numMatch[1], 10) : 1;
-      if (Number.isFinite(startNum) && startNum > 1) {
-        ol.start = startNum;
-      }
-      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-        const li = document.createElement("li");
-        appendInline(li, lines[i].trim().replace(/^\d+\.\s+/, ""));
-        ol.append(li);
-        i += 1;
-      }
-      frag.append(ol);
-      continue;
-    }
-
-    // Paragraph
-    const paraLines = [];
-    while (i < lines.length && !isBlockStarter(lines, i)) {
-      paraLines.push(lines[i].trim());
+    // Paragraph. The first line always belongs to it, even past the nesting limit. A formula on a
+    // line of its own is one by itself.
+    const paraLines = [line];
+    const alone = isFormulaLine(trimmed);
+    i += 1;
+    while (!alone && i < lines.length && !isBlockStarter(lines, i)) {
+      paraLines.push(lines[i]);
       i += 1;
     }
-    if (paraLines.length) {
-      const p = document.createElement("p");
-      p.className = "md-p";
-      paraLines.forEach((pLine, idx) => {
-        if (idx > 0) p.append(document.createTextNode(" "));
-        appendInline(p, pLine);
-      });
-      frag.append(p);
-    } else {
-      i += 1;
-    }
+    const p = document.createElement("p");
+    p.className = "md-p";
+    appendLines(p, paraLines, breaks);
+    frag.append(p);
   }
 
   return frag;

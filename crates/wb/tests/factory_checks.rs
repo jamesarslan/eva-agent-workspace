@@ -48,7 +48,7 @@ fn init_git_repo(label: &str) -> (PathBuf, PathBuf) {
 
 fn run_wb(home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wb"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("USERPROFILE", home)
         .env("EVA_HOME", home)
         .env_remove("WB_CRITIC")
@@ -422,7 +422,7 @@ fn reviewers_approve_repair_block_and_use_base_commit_rules() {
         ],
         &[("WB_REPLAY_SCRIPT", &block_script.to_string_lossy())],
     );
-    assert!(out3.status.success(), "stderr={}", String::from_utf8_lossy(&out3.stderr));
+    assert_eq!(out3.status.code(), Some(1), "stderr={}", String::from_utf8_lossy(&out3.stderr));
     let v3: Value = serde_json::from_slice(&out3.stdout).expect("valid json");
     assert_eq!(v3["status"], "failed");
     let summary3 = v3["summary"].as_str().unwrap_or("");
@@ -515,7 +515,7 @@ fn unreadable_answer_twice_is_no_verdict_and_blocks_only_with_strict_review() {
         ],
         &[("WB_REPLAY_SCRIPT", &bad_script.to_string_lossy())],
     );
-    assert!(out2.status.success());
+    assert_eq!(out2.status.code(), Some(1));
     let v2: Value = serde_json::from_slice(&out2.stdout).expect("valid json");
     assert_eq!(v2["status"], "failed");
     assert!(
@@ -643,7 +643,7 @@ fn negative_test_fails_on_base_passes_on_base_skipped_and_cleans_up_worktree() {
         ],
         &[("WB_REPLAY_SCRIPT", &weak_script.to_string_lossy())],
     );
-    assert!(out2.status.success());
+    assert_eq!(out2.status.code(), Some(1));
     let v2: Value = serde_json::from_slice(&out2.stdout).expect("valid json");
     assert_eq!(v2["status"], "failed");
     assert_eq!(v2["negative_test_report"]["status"], "failed");

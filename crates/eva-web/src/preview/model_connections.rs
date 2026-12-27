@@ -4,8 +4,10 @@ use super::{json, PreviewState, Value};
 
 const AGENTS: [&str; 4] = ["eva", "omp", "freehand", "pi"];
 
-pub(super) const HOSTED_APIS: [(&str, &str, &str); 4] = [
+pub(super) const HOSTED_APIS: [(&str, &str, &str); 6] = [
     ("openai_api", "OpenAI", "https://api.openai.com/v1"),
+    ("anthropic", "Anthropic", "https://api.anthropic.com/v1"),
+    ("gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai"),
     ("groq", "Groq", "https://api.groq.com/openai/v1"),
     ("mistral", "Mistral", "https://api.mistral.ai/v1"),
     ("together", "Together", "https://api.together.ai/v1"),
@@ -97,16 +99,41 @@ pub(super) fn category_meta(row: &Value) -> (&'static str, &'static str, &'stati
     }
 }
 
-pub(super) fn thinking_levels_for(row: &Value) -> Vec<&'static str> {
-    let service = row["service"].as_str().unwrap_or_default();
-    if service == "deepseek" {
-        vec!["low", "high", "max"]
-    } else if service == "xai" {
-        vec!["low", "medium", "high", "xhigh"]
-    } else if row["provider"] == "openrouter" || service == "openai_compat" {
-        vec!["low", "medium", "high", "xhigh", "max"]
-    } else {
-        Vec::new()
+/// The levels a saved account can be given, as in `eva_router::account_effort_levels`.
+pub(super) fn effort_choices(service: &str) -> &'static [&'static str] {
+    match service {
+        "openrouter" | "openai_compat" => &["low", "medium", "high", "xhigh", "max"],
+        "xai" => &["low", "medium", "high", "xhigh"],
+        "deepseek" => &["low", "high", "max"],
+        _ => &[],
+    }
+}
+
+fn effort_unavailable() -> (&'static str, Value) {
+    (
+        "400 Bad Request",
+        json!({"code":"effort_unavailable",
+            "error":"This service does not take that reasoning effort. Choose Auto or another level."}),
+    )
+}
+
+fn takes_effort(service: &str, effort: &str) -> bool {
+    effort == "auto" || effort_choices(service).contains(&effort)
+}
+
+fn service(row: &Value) -> &str {
+    if row["provider"] == "openrouter" { "openrouter" } else { row["service"].as_str().unwrap_or_default() }
+}
+
+pub(super) fn effort_choices_for(row: &Value) -> &'static [&'static str] {
+    effort_choices(service(row))
+}
+
+/// The levels one message can ask for. Eva does not know what a person's own server takes.
+pub(super) fn thinking_levels_for(row: &Value) -> &'static [&'static str] {
+    match service(row) {
+        "openai_compat" => &[],
+        known => effort_choices(known),
     }
 }
 
@@ -166,21 +193,12 @@ pub(super) fn update_model(
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c))
         })
-        || !matches!(effort.as_str(), "auto" | "low" | "medium" | "high" | "xhigh" | "max")
+        || (kind == "deepseek" && !matches!(model.as_str(), "deepseek-flash" | "deepseek-v4-pro"))
     {
         return invalid;
     }
-    match kind {
-        "openrouter" | "openai_compat" => {}
-        "xai" if effort != "max" => {}
-        "deepseek"
-            if matches!(model.as_str(), "deepseek-flash" | "deepseek-v4-pro")
-                && matches!(effort.as_str(), "auto" | "low" | "high" | "max") => {}
-        _ => {
-            if !HOSTED_APIS.iter().any(|(hid, _, _)| *hid == kind) || effort != "auto" {
-                return invalid;
-            }
-        }
+    if !takes_effort(kind, &effort) {
+        return effort_unavailable();
     }
 
     let folded = label.to_lowercase();
@@ -315,16 +333,14 @@ fn save_example(
     let base = match kind {
         _ if local_example => input["base_url"].as_str(),
         "openrouter" | "openai_compat" => None,
-        "xai" if effort != "max" => Some("https://api.x.ai/v1"),
-        "deepseek"
-            if matches!(model, "deepseek-flash" | "deepseek-v4-pro")
-                && matches!(effort, "auto" | "low" | "high" | "max") =>
-        {
+        _ if !takes_effort(kind, effort) => return effort_unavailable(),
+        "xai" => Some("https://api.x.ai/v1"),
+        "deepseek" if matches!(model, "deepseek-flash" | "deepseek-v4-pro") => {
             Some("https://api.deepseek.com/v1")
         }
         _ => match HOSTED_APIS.iter().find(|(id, _, _)| *id == kind) {
-            Some((_, _, url)) if effort == "auto" => Some(*url),
-            _ => return invalid,
+            Some((_, _, url)) => Some(*url),
+            None => return invalid,
         },
     };
     if super::agent_profiles::looks_private(model)
@@ -479,6 +495,7 @@ pub(super) fn report(st: &PreviewState, out: &mut Value) {
             "reasoning_effort":row["reasoning_effort"], "shared":true, "preferred":preferred,
             "example":row["example"] == true,
             "category":category, "category_label":category_label, "auth_source":auth_source,
+            "local": category == "local",
             "can_change_model": row["account_id"].is_null(),
             "free_only": free_only,
             "thinking_levels": levels,

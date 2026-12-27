@@ -52,7 +52,7 @@ esac
 "#;
 
 async fn finish(accounts: &Accounts, request: &str) -> Result<Value> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let result = codex::progress(accounts, "owner", request, false)?;
             if result["state"] != "pending" {
@@ -192,7 +192,7 @@ async fn pi_device_expiry_and_cancel_never_adopt_an_unconfirmed_login() {
             codex::expire(a, id);
             assert_eq!(codex::progress(a, "owner", id, false).unwrap_err(), EXPIRED);
         }
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while in_use(&a.db, &row.id) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }

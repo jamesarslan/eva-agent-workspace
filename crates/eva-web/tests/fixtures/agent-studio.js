@@ -44,7 +44,9 @@
     input('[aria-label="Search the market"]',"parallel-review");
     await wait(()=>q(".market-card"),"skill filter");
     check(document.querySelectorAll(".market-card").length===1,"unexpected results");
-    q(".pet-home").click();
+    q(".pet-more").click();
+    await wait(()=>q(".pet-menu[data-side] button"),"companion options");
+    click("Change companion",".pet-menu");
     await wait(()=>q("dialog[open] .pet-choice"),"companion choices");
     document.querySelectorAll("dialog[open] .pet-choice")[1].click();
     input('dialog[open] input[maxlength="20"]',"Copper");
@@ -66,7 +68,7 @@
     location.hash="#/usage";
     await wait(()=>q(".usage-chart svg") && !q("dialog[open]"),"activity and dismissed draft");
     for(const period of [7,90]) {
-      click(period+"d",".usage-page");
+      click(period+" days",".usage-page");
       await wait(()=>days.at(-1)===period && q(".usage-chart svg"),"usage period");
       fit();
     }

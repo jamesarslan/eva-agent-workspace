@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,16 +21,87 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  source:
+    # On a PR the runner checks out a merge commit. Record its SHA so a manual
+    # rehearsal can compare the actual tree before relying on this result.
+    name: Source ${{ github.sha }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      verified: ${{ steps.prior.outputs.verified }}
+    steps:
+      - name: Identify the commit
+        run: echo "Checking $GITHUB_SHA"
+      - name: Check for a recent full CI run on this commit
+        if: inputs.release
+        id: prior
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A published tag requires a successful push to main. A manual rehearsal
+          # may also use a PR from this repository with an identical checkout.
+          # An unknown result, missing job or API error runs all checks here.
+          set -euo pipefail
+          fresh() { echo "Running all checks on this commit."; exit 0; }
+          api="repos/$GITHUB_REPOSITORY"
+          run=$(gh api "$api/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=50" |
+            jq -er 'first(.workflow_runs[] | select(
+              .head_sha == env.GITHUB_SHA and .head_repository.full_name == env.GITHUB_REPOSITORY and
+              .path == ".github/workflows/ci.yml" and .status == "completed" and .conclusion == "success" and
+              (.created_at | fromdateiso8601) >= (now - 86400) and
+              ((.event == "push" and .head_branch == "main") or
+               (env.GITHUB_EVENT_NAME == "workflow_dispatch" and .event == "pull_request" and
+                .head_branch == env.GITHUB_REF_NAME and any(.pull_requests[]; .base.ref == "main")))
+            ) | .id)') || fresh
+          [[ $run =~ ^[0-9]+$ ]] || fresh
+          tested=$(gh api "$api/actions/runs/$run/jobs?per_page=100" |
+            jq -er 'select(.total_count == (.jobs | length) and .total_count >= 18 and
+              all(.jobs[]; .status == "completed" and .conclusion == "success")) |
+              [.jobs[].name | select(test("^Source [0-9a-f]{40}$"))] |
+              select(length == 1) | .[0] | split(" ")[1]') || fresh
+          if [[ $tested != "$GITHUB_SHA" ]]; then
+            [[ $GITHUB_EVENT_NAME == workflow_dispatch ]] || fresh
+            tree=$(gh api "$api/git/commits/$tested" --jq .tree.sha) || fresh
+            head=$(gh api "$api/git/commits/$GITHUB_SHA" --jq .tree.sha) || fresh
+            [[ $tree =~ ^[0-9a-f]{40}$ && $tree == "$head" ]] || fresh
+          fi
+          echo "Verified $GITHUB_SHA in [full CI]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run)." >> "$GITHUB_STEP_SUMMARY"
+          echo "verified=true" >> "$GITHUB_OUTPUT"
+
   build-and-test:
-    name: Build & Test (${{ matrix.os }})
+    needs: source
+    if: needs.source.outputs.verified != 'true'
+    name: ${{ matrix.suite }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || 60 }}
+    env:
+      SUITE: ${{ matrix.suite }}
+      # The terminal cases spend most of their time waiting for keystrokes.
+      EVA_RIG_JOBS: 4
+      # Retain source lines for backtraces without linking full debug data
+      # into every test binary. Release artifacts use their own profiles.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        # All three named crates also appear as exclusions in the workspace
+        # group. New workspace members go into that group automatically.
+        suite: [workspace, eva-runtime, eva-cli, eva-web]
+        include:
+          - os: ubuntu-latest
+            suite: standalone
+          - os: windows-latest
+            suite: runtime-connections
+          - os: windows-latest
+            suite: runtime-peers
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -40,12 +115,65 @@ jobs:
 
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.suite }}
+
+      # who_asks opens 17,000 files before opening a socket. On a small Mac
+      # the kernel can cap the process even if the hard limit says unlimited.
+      - name: Check file capacity for the Mac daemon tests
+        if: runner.os == 'macOS' && matrix.suite == 'eva-runtime'
+        shell: bash
+        run: |
+          sysctl kern.maxfiles kern.maxfilesperproc kern.num_files
+          ulimit -Sn
+          ulimit -Hn
+          if [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]; then
+            if (( $(sysctl -n kern.maxfiles) < 65536 )); then
+              sudo -n sysctl -w kern.maxfiles=65536
+            fi
+            if (( $(sysctl -n kern.maxfilesperproc) < 17500 )); then
+              sudo -n sysctl -w kern.maxfilesperproc=24576
+            fi
+          fi
+          ulimit -S -n 17500
+          perl -MIO::Socket::INET -e '
+            for (1..17000) { open(my $f, "<", "/dev/null") or die "open $_: $!"; push @files, $f }
+            IO::Socket::INET->new(Proto => "tcp") or die "socket: $!";
+          '
 
       - name: Build workspace
+        if: matrix.suite == 'workspace'
         run: cargo build --workspace --locked
 
-      - name: Test workspace (Unix)
-        if: runner.os != 'Windows'
+      # Some integration tests start a second program from target/debug.
+      # Build it on the runner that exercises it, before any offline checks.
+      - name: Build the daemon for Unix terminal tests
+        if: matrix.suite == 'eva-cli' && runner.os != 'Windows'
+        run: cargo build --workspace --locked --bin eva-d
+
+      # Start one isolated browser before the parallel tests. On a cold
+      # runner several concurrent first launches can all miss the initial
+      # DevTools handshake. Keep the product and test deadlines unchanged.
+      - name: Check the Linux browser before running the suite
+        if: runner.os == 'Linux' && (matrix.suite == 'eva-runtime' || matrix.suite == 'eva-web')
+        shell: bash
+        run: |
+          browser=$(command -v google-chrome)
+          "$browser" --version
+          if [[ "$SUITE" == eva-web ]]; then node --version; fi
+          scratch=$(mktemp -d "$RUNNER_TEMP/chrome.XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          mkdir -m 700 "$scratch/runtime"
+          env -i PATH="$PATH" HOME="$scratch" XDG_RUNTIME_DIR="$scratch/runtime" \
+            timeout -k 5s 45s "$browser" --headless=new --disable-gpu --no-first-run \
+              --user-data-dir="$scratch/profile" --disable-background-networking \
+              --disable-extensions --disable-sync --no-default-browser-check \
+              --dump-dom 'data:text/html,<body>ready</body>' > "$scratch/page"
+          grep -Fq '<body>ready</body>' "$scratch/page"
+          echo "EVA_TEST_BROWSER=$browser" >> "$GITHUB_ENV"
+
+      - name: Test ${{ matrix.suite }} (Unix)
+        if: runner.os != 'Windows' && matrix.suite != 'standalone'
         shell: bash
         run: |
           SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/eva-ci.XXXXXX")"
@@ -53,9 +181,48 @@ jobs:
           export USERPROFILE="$SCRATCH/home"
           export EVA_HOME="$SCRATCH/eva-home"
           mkdir -p "$USERPROFILE" "$EVA_HOME"
-          cargo test --workspace --locked
+          case "$SUITE" in
+            workspace) cargo test --workspace --locked --no-fail-fast --exclude eva-cli --exclude eva-runtime --exclude eva-web ;;
+            eva-runtime)
+              if [[ "$RUNNER_OS" == Linux ]]; then
+                # Only the real browser walks need a launch to themselves.
+                # Use the same filter on both halves and report either failure.
+                walks=agent_screen::walk::
+                result=0
+                cargo test --locked --no-fail-fast -p "$SUITE" -- "$walks" --test-threads=1 || result=$?
+                cargo test --locked --no-fail-fast -p "$SUITE" -- --skip "$walks" || result=$?
+                exit "$result"
+              fi
+              cargo test --locked --no-fail-fast -p "$SUITE"
+              ;;
+            eva-cli|eva-web) cargo test --locked --no-fail-fast -p "$SUITE" ;;
+            *) exit 1 ;;
+          esac
 
-      - name: Test workspace (Windows)
+      # Use the same headless executable on every server. A desktop browser
+      # can keep running without ever answering the first pipe command.
+      - name: Prepare the browser for the Windows screen tests
+        if: runner.os == 'Windows' && matrix.suite == 'eva-runtime'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $version = '159.0.8154.112'
+          $digest = '7ad3b156ffc0c19e6cb6ecb2767c00b4d97496425d1792688e1a98bed58e8ccd'
+          $url = "https://storage.googleapis.com/chrome-for-testing-public/$version/win64/chrome-headless-shell-win64.zip"
+          $archive = Join-Path $env:RUNNER_TEMP 'browser.zip'
+          $root = Join-Path $env:RUNNER_TEMP 'browser'
+          curl.exe --fail --silent --show-error --retry 2 --max-time 80 --output $archive $url
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $digest) {
+            throw 'The test browser archive did not match its SHA-256 checksum'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $root
+          $browser = Join-Path $root 'chrome-headless-shell-win64\chrome-headless-shell.exe'
+          if (-not (Test-Path -LiteralPath $browser -PathType Leaf)) { throw 'Test browser missing' }
+          "EVA_TEST_BROWSER=$browser" >> $env:GITHUB_ENV
+          Write-Host "Using Chrome Headless Shell $version for the screen tests"
+
+      - name: Test ${{ matrix.suite }} (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         # Parallel test daemons compete for disk on hosted Windows runners. Keep the
@@ -70,26 +237,68 @@ jobs:
           if (-not $env:RUSTUP_HOME) { $env:RUSTUP_HOME = Join-Path $env:USERPROFILE ".rustup" }
           if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $env:USERPROFILE ".cargo" }
           $env:USERPROFILE = "$scratch\home"
+          $env:HOME = $env:USERPROFILE
           $env:EVA_HOME = "$scratch\eva-home"
           try {
-            cargo test --workspace --locked
+            if ($env:SUITE -eq 'workspace') {
+              cargo test --workspace --locked --no-fail-fast --exclude eva-cli --exclude eva-runtime --exclude eva-web
+            } elseif ($env:SUITE -in 'eva-runtime', 'runtime-connections', 'runtime-peers') {
+              # Balance by measured duration, not test count. A test matching
+              # both lists belongs to peers. New modules run in the main group.
+              $peers = 'other_evas::', 'harness_chat::', 'work_policy::', 'memory::'
+              $connections = 'agent_spaces::', 'custom_routines::', 'model_connections::', 'work_sessions::'
+              [string[]]$filters = if ($env:SUITE -eq 'runtime-peers') {
+                $peers
+              } elseif ($env:SUITE -eq 'runtime-connections') {
+                $peers | ForEach-Object { "--skip=$_" }
+                $connections
+              } else {
+                if (-not $env:EVA_TEST_BROWSER -or -not (Test-Path -LiteralPath $env:EVA_TEST_BROWSER -PathType Leaf)) {
+                  throw 'The Windows screen tests need the prepared browser'
+                }
+                ($peers + $connections) | ForEach-Object { "--skip=$_" }
+              }
+              cargo test --locked --no-fail-fast -p eva-runtime -- @filters
+            } elseif ($env:SUITE -in 'eva-cli', 'eva-web') {
+              cargo test --locked --no-fail-fast -p $env:SUITE
+            } else {
+              throw 'Unknown test group'
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $scratch
           }
 
+      # The agent of the terminal has a repository of its own, made from this one
+      # (docs/release-bundles.md). It is this program without the feature "full".
+      - name: Test the agent alone, and make its repository
+        if: matrix.suite == 'standalone'
+        shell: bash
+        run: |
+          SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/eva-ci.XXXXXX")"
+          trap 'rm -rf "$SCRATCH"' EXIT
+          export USERPROFILE="$SCRATCH/home"
+          export EVA_HOME="$SCRATCH/eva-home"
+          mkdir -p "$USERPROFILE" "$EVA_HOME"
+          cargo test -p eva-cli --no-default-features --locked --no-fail-fast
+          cargo run -p xtask --locked -- agent-repo example/eva-agent-cli "$SCRATCH/agent"
+          cd "$SCRATCH/agent" && cargo check --workspace --all-targets --locked
+
       - name: Secret scan (Unix)
-        if: runner.os != 'Windows'
+        if: matrix.suite == 'workspace' && runner.os != 'Windows'
         shell: bash
         run: ./target/debug/wb scan .
 
       - name: Secret scan (Windows)
-        if: runner.os == 'Windows'
+        if: matrix.suite == 'workspace' && runner.os == 'Windows'
         shell: pwsh
         run: .\target\debug\wb.exe scan .
 
   # Builds and checks a release bundle the way the release workflow does, so a change that
   # breaks the bundle is caught before a version tag is pushed.
   dist:
+    needs: source
+    if: needs.source.outputs.verified != 'true'
     name: Release bundle (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -122,6 +331,8 @@ jobs:
           cargo run -p xtask --locked -- dist --check "${bundles[0]}"
 
   container:
+    needs: source
+    if: needs.source.outputs.verified != 'true'
     name: Container health and isolation
     runs-on: ubuntu-latest
     timeout-minutes: 45

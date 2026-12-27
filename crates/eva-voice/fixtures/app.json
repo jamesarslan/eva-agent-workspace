@@ -1,0 +1,35 @@
+{
+  "page": [
+    {"do": "hello"},
+    {"do": "start", "take": "a1", "language": "en-US", "hints": ["demo-repo", "eva-daemon"]},
+    {"do": "sound", "take": "a1", "from": 0, "pcm": "AAABAP//"},
+    {"do": "end", "take": "a1"},
+    {"do": "cancel", "take": "a1"},
+    {"do": "fetch", "language": "sv"},
+    {"do": "stop_fetch", "language": "sv"},
+    {"do": "settings", "of": "microphone"},
+    {"do": "settings", "of": "speech"}
+  ],
+  "app": [
+    {"is": "hello", "languages": ["en-US", "sv-SE"], "ready": ["en-US", "en-GB"], "microphone": "not_asked", "speech": "on"},
+    {"is": "hello", "languages": ["en-US", "sv-SE"], "ready": ["en-US", "en-GB"], "can_fetch": ["sv-SE", "tr-TR"], "microphone": "on"},
+    {"is": "started", "take": "a1"},
+    {"is": "words", "take": "a1", "committed": "", "live": "open the demo", "final": false},
+    {"is": "words", "take": "a1", "committed": "Open the demo-repo project.", "live": "", "final": true},
+    {"is": "trouble", "take": "a1", "why": "not_allowed"},
+    {"is": "trouble", "take": "a1", "why": "language"},
+    {"is": "trouble", "take": "a1", "why": "away"},
+    {"is": "fetch", "language": "sv", "state": "running", "percent": 42},
+    {"is": "fetch", "language": "sv", "state": "ready", "percent": 100},
+    {"is": "fetch", "language": "sv", "state": "failed", "percent": 42},
+    {"is": "fetch", "language": "sv", "state": "stopped", "percent": 42}
+  ],
+  "refused": [
+    {"do": "allow"},
+    {"do": "hello", "open": "gpu-box"},
+    {"do": "start", "take": "a1"},
+    {"do": "settings", "of": "camera"},
+    {"do": "fetch"}
+  ],
+  "permissions": {"notifications": "on", "microphone": "not_asked", "speech": "off"}
+}

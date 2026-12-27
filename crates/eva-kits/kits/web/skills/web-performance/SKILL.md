@@ -1,7 +1,7 @@
 ---
 name: web-performance
 description: "Measure and fix web performance. Use when a page loads slowly, a bundle is too large or a component re-renders too often: measure first, change one thing, measure again, keep only what helps."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.4.0"
@@ -40,7 +40,7 @@ The shell commands are for macOS, Linux, Git Bash or WSL.
 1. Build, and keep the log:
 
    ```
-   <build command> > /tmp/build.log 2>&1; echo "exit=$?"; tail -n 40 /tmp/build.log
+   log=$(mktemp); <build command> > "$log" 2>&1; echo "exit=$? log=$log"; tail -n 40 "$log"
    ```
 
    Go on only when it prints `exit=0`. The log or the framework's config file names the output folder, for example `dist`.

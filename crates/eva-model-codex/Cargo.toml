@@ -1,0 +1,22 @@
+[package]
+name = "eva-model-codex"
+version = "0.28.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "ChatGPT models for the harness, through Codex's own app server and its sign-in."
+publish = false
+
+[dependencies]
+eva-harness = { path = "../eva-harness" }
+eva-router = { path = "../eva-router" }
+serde_json = "1.0"
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

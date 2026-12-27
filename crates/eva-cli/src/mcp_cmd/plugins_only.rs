@@ -4,7 +4,9 @@
 use super::{convert_call_tool_result, CliProgramLookup, McpServeArgs};
 use eva_mcp::server::{serve_stdio, BoxFuture, McpServerError, McpServerHandler, ServerToolResult};
 use eva_mcp::{McpClient, McpToolDef, ServerInfo};
-use eva_plugins::{tool_reads_only, AccountRecord, ChainedVault, PluginStore};
+use eva_plugins::access::{Caller, Says, Who};
+use eva_plugins::sort::surely_reads;
+use eva_plugins::{AccountRecord, ChainedVault, PluginStore};
 use serde_json::Value;
 use std::{io, path::PathBuf, process::ExitCode, sync::OnceLock, time::Duration};
 
@@ -57,6 +59,8 @@ struct SharedPlugin {
 struct Upstream {
     client: McpClient,
     tools: Vec<McpToolDef>,
+    /// The saved account once this list was kept with it.
+    account: AccountRecord,
 }
 
 impl Drop for Upstream {
@@ -115,11 +119,19 @@ impl SharedPlugin {
         let mut server = Upstream {
             client,
             tools: Vec::new(),
+            account: self.account.clone(),
         };
         let tools = server
             .client
             .list_tools()
             .map_err(|_| "Could not list the shared tools. Test the connection in Plugins.")?;
+        // A tool that changed since the person looked asks first, and nobody can be asked here.
+        let id = &self.account.id;
+        let app = self.store.saw_tools(id, &tools).or_else(|_| self.store.app(id)).map_err(|_| REFUSED)?;
+        server.account = self
+            .saved()
+            .filter(|now| now.native_revision == self.account.native_revision && now.read_only == self.account.read_only)
+            .ok_or(REFUSED)?;
         if self.engine.scoped() {
             let mut seen = std::collections::BTreeSet::new();
             if tools.iter().any(|tool| {
@@ -132,7 +144,9 @@ impl SharedPlugin {
             .into_iter()
             .filter(|tool| {
                 self.engine.tools(&self.account).contains(&tool.name)
-                    && (!self.read_only || tool_reads_only(tool))
+                    && self.engine.tools(&server.account).contains(&tool.name)
+                    && app.allows(tool)
+                    && (!self.read_only || surely_reads(&self.account.service, tool))
             })
             .collect();
         // A selected server with no usable tools must fail startup. Codex
@@ -143,14 +157,22 @@ impl SharedPlugin {
         Ok(server)
     }
 
+    /// What the person chose for this call at this moment.
+    fn allows(&self, tool: &McpToolDef, arguments: &Value) -> bool {
+        let caller = Caller { who: Who::Helper, only_reads: self.read_only };
+        let folder = self.project.clone().unwrap_or_default();
+        self.store.app(&self.account.id).is_ok_and(|app| app.decide(tool, arguments, &folder, &caller).says == Says::Allow)
+    }
+
     // Re-check the saved account on every request. Revocations take effect
     // immediately. Additional tools need a fresh connection.
     fn unchanged(&self) -> bool {
-        (!self.engine.scoped() || self.account.allows_chat_project(self.project.as_deref()))
-            && self
-                .engine
-                .accounts(&self.store)
-                .is_ok_and(|rows| rows.contains(&self.account))
+        let account = self.upstream.get().and_then(|up| up.as_ref().ok()).map_or(&self.account, |up| &up.account);
+        (!self.engine.scoped() || account.allows_chat_project(self.project.as_deref())) && self.saved().as_ref() == Some(account)
+    }
+
+    fn saved(&self) -> Option<AccountRecord> {
+        self.engine.accounts(&self.store).ok()?.into_iter().find(|row| row.id == self.account.id)
     }
 }
 
@@ -194,7 +216,7 @@ impl McpServerHandler for SharedPlugin {
             .upstream
             .get()
             .and_then(|upstream| upstream.as_ref().ok())
-            .filter(|server| server.tools.iter().any(|tool| tool.name == name) && self.unchanged());
+            .filter(|server| server.tools.iter().any(|tool| tool.name == name && self.allows(tool, &arguments)) && self.unchanged());
         let result = if let Some(server) = permitted {
             server
                 .client

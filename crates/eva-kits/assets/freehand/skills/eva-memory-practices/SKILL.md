@@ -1,7 +1,7 @@
 ---
 name: eva-memory-practices
 description: "Use Eva's opt-in global and folder-scoped memory (constraints, decisions, procedures, lessons) safely across harnesses."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.1.0"

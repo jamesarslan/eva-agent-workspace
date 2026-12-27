@@ -15,3 +15,5 @@ secrets.env
 *.key
 *.p12
 .claude/
+# Made from docs/ by `cargo run -p xtask --locked -- docs-site`
+/site/docs/

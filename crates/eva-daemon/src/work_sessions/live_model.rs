@@ -6,8 +6,13 @@ use crate::local::omp_work::valid_model_selector;
 const UNAVAILABLE: &str = "OMP could not confirm the available models. Try again.";
 const UNVERIFIED: &str =
     "OMP could not confirm the new model. The session stopped before sending a prompt.";
+/// Error code for a stopped session that needs another model before it can go on.
+pub(crate) const MODEL_MISSING: &str = "omp_model_missing";
 const MISMATCH: &str =
     "OMP did not confirm the selected model. No prompt was sent. Check the preset in Models.";
+/// Plugin tools were reviewed for one model, so a session with them never goes on with another.
+const TOOLS_MOVED: &str =
+    "OMP moved this session to another model after errors. Its plugin tools were approved for the first model only, so no prompt was sent. Start a new session.";
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -15,6 +20,12 @@ pub(crate) struct Primary {
     pub(super) selector: String,
     #[serde(default)]
     pub(super) effort: String,
+}
+
+/// The thinking level the session is set to. With "auto" OMP reports the level it picked for the
+/// last reply as `thinkingLevel` and the setting itself as `configuredThinkingLevel`.
+fn thinking_level(state: &Value) -> Option<&str> {
+    state["configuredThinkingLevel"].as_str().or_else(|| state["thinkingLevel"].as_str())
 }
 
 fn effort_level(s: &str) -> bool {
@@ -38,7 +49,7 @@ impl Primary {
 
     fn accepts(&self, state: &Value) -> bool {
         selector(&state["model"]).as_ref() == Some(&self.selector)
-            && (self.effort.is_empty() || state["thinkingLevel"].as_str() == Some(&self.effort))
+            && (self.effort.is_empty() || thinking_level(state) == Some(&self.effort))
     }
 
     fn validate(&self, caps: &eva_local::presets::OmpCapabilities) -> Result<(), &'static str> {
@@ -56,11 +67,32 @@ pub(super) fn verify(live: &LiveWorkSession, state: Option<&Value>) -> Result<()
     let inner = live.inner.lock().map_err(|_| MISMATCH)?;
     if let Some(expected) = &inner.expected_omp_model {
         let state = state.ok_or(MISMATCH)?;
-        if !expected.accepts(state) {
+        let current = selector(&state["model"]);
+        let replaced = !expected.accepts(state)
+            && current.is_some_and(|model| inner.omp_fallbacks.iter().any(|to| names_model(to, &model)));
+        if replaced && live.preset_tools.get().is_some() {
+            return Err(TOOLS_MOVED);
+        }
+        if !replaced && !expected.accepts(state) {
             return Err(MISMATCH);
         }
     }
     Ok(())
+}
+
+/// OMP adds a thinking level to the name of a model it moves to.
+fn names_model(to: &str, model: &str) -> bool {
+    to.strip_prefix(model).is_some_and(|rest| rest.is_empty() || rest.strip_prefix(':').is_some_and(effort_level))
+}
+
+/// OMP says it went on with another model, as the person's own OMP settings tell it to. This can
+/// be about a helper or an adviser. Returns the session's own model when it is the one that moved.
+pub(super) async fn note_fallback(live: &LiveWorkSession, client: &OmpRpcClient, to: &str) -> Option<String> {
+    if let Ok(mut inner) = live.inner.lock() {
+        inner.omp_fallbacks.insert(to.chars().take(200).collect());
+    }
+    let model = selector(&client.get_state().await.ok()?["model"])?;
+    names_model(to, &model).then_some(model)
 }
 
 pub(super) async fn before_prompt(
@@ -80,6 +112,13 @@ pub(super) fn selector(model: &Value) -> Option<String> {
     let id = model["id"].as_str()?;
     let key = format!("{provider}/{id}");
     (!provider.contains('/') && !id.is_empty() && valid_model_selector(&key)).then_some(key)
+}
+
+/// Remember what OMP says it uses now.
+pub(super) fn note(live: &LiveWorkSession, state: &Value) {
+    if let Some(model) = selector(&state["model"]) {
+        live.note_model(&model, thinking_level(state).filter(|s| effort_level(s)).unwrap_or_default());
+    }
 }
 
 async fn available(client: &OmpRpcClient) -> Result<Vec<String>, &'static str> {
@@ -104,7 +143,7 @@ async fn current(client: &OmpRpcClient, live: &LiveWorkSession) -> Option<Primar
     if state["sessionId"].as_str()? != inner.harness_session_id.as_deref()? {
         return None;
     }
-    let effort = state["thinkingLevel"].as_str().filter(|s| effort_level(s)).unwrap_or_default();
+    let effort = thinking_level(&state).filter(|s| effort_level(s)).unwrap_or_default();
     Some(Primary { selector: selector(&state["model"])?, effort: effort.to_owned() })
 }
 
@@ -133,15 +172,7 @@ impl WorkSessionManager {
             return Ok(None);
         }
         let unavailable = |reason| WorkSessionError::conflict("preset_unavailable", reason);
-        let bin = self.harness_bin(&BinEnv::from_process(), "omp")
-            .ok_or_else(|| unavailable("Install OMP on this computer."))?;
-        let discover = move || crate::local::omp_work::catalog(&bin);
-        #[cfg(test)]
-        let discover = {
-            let injected = self.test_omp_catalog.get().cloned();
-            move || injected.unwrap_or_else(discover)
-        };
-        let caps = tokio::task::spawn_blocking(discover).await.map_err(|_| unavailable(UNAVAILABLE))?;
+        let caps = self.omp_catalog().await.map_err(unavailable)?;
         // Even a custom main model cannot make an unavailable preset usable.
         let base = if default { None } else {
             let (argument, selector) = crate::local::omp_work::checked_selection(preset, &caps)
@@ -157,20 +188,68 @@ impl WorkSessionManager {
         Ok(base)
     }
 
+    /// The model a stopped session starts with again, when it is not one changed in the session.
+    pub(super) async fn resume_target(&self, row: &WorkSession) -> Result<Option<Primary>, WorkSessionError> {
+        use crate::local::omp_work::MODEL_UNLISTED;
+        self.omp_target(&row.harness, &row.model_connection, &row.preset, None).await.map_err(|error| {
+            let WorkSessionError::Conflict { message, .. } = &error else { return error };
+            let text = if message == MODEL_UNLISTED {
+                Some(crate::omp_rpc::model_gone(&row.preset))
+            } else {
+                crate::omp_rpc::preset_gone(&row.preset, message)
+            };
+            text.map(|text| WorkSessionError::conflict(MODEL_MISSING, text)).unwrap_or(error)
+        })
+    }
+
+    /// Whether OMP's settings can be read and no longer hold this preset. OMP refuses to start
+    /// with a name it does not know, even next to a model of its own.
+    pub(super) async fn preset_removed(&self, preset: &str) -> bool {
+        if !crate::local::omp_work::valid_name(preset) {
+            return false;
+        }
+        let caps = self.omp_catalog().await;
+        caps.is_ok_and(|caps| caps.installed && caps.config_found && !caps.presets.iter().any(|p| p.name == preset))
+    }
+
+    async fn omp_catalog(&self) -> Result<eva_local::presets::OmpCapabilities, &'static str> {
+        let bin = self.harness_bin(&BinEnv::from_process(), "omp").ok_or("Install OMP on this computer.")?;
+        let discover = move || crate::local::omp_work::catalog(&bin);
+        #[cfg(test)]
+        let discover = {
+            let injected = self.test_omp_catalog.get().cloned();
+            move || injected.unwrap_or_else(discover)
+        };
+        tokio::task::spawn_blocking(discover).await.map_err(|_| UNAVAILABLE)
+    }
+
+    /// Check the model a person picked for a stopped session. The preset keeps its other roles.
+    pub(super) async fn resume_choice(&self, row: &WorkSession, choice: &Primary) -> Result<Option<Primary>, WorkSessionError> {
+        if row.harness != "omp" || !row.model_connection.is_empty() {
+            return Err(WorkSessionError::conflict(
+                "model_unavailable",
+                "This session keeps its model account. Start a new session to change it.",
+            ));
+        }
+        self.omp_target("omp", "", "default", Some(choice)).await
+    }
+
     pub(super) async fn restore_live_model(
         live: &LiveWorkSession,
         client: &OmpRpcClient,
         row: &WorkSession,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), String> {
         let target = Primary::saved(row).map_err(|_| UNAVAILABLE)?;
         let (provider, id) = target.selector.split_once('/').ok_or(UNAVAILABLE)?;
-        if !available(client).await?.contains(&target.selector) { return Err(UNAVAILABLE); }
+        if !available(client).await?.contains(&target.selector) {
+            return Err(crate::omp_rpc::model_gone(&target.selector));
+        }
         let _ = client.set_model(provider, id, Some(&target.effort), None).await;
         let state = client.get_state().await.map_err(|_| UNAVAILABLE)?;
         if !target.accepts(&state) || state["sessionId"].as_str() != live.inner.lock()
             .map_err(|_| UNAVAILABLE)?.harness_session_id.as_deref() {
             return Err(
-                "The session's model could not be restored. Check OMP or start a new session.",
+                "The session's model could not be restored. Check OMP or start a new session.".into(),
             );
         }
         Ok(())
@@ -215,7 +294,7 @@ impl WorkSessionManager {
             let g = live.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.status == "idle"
                 && !g.running_turn
-                && g.queue.is_empty()
+                && !g.has_waiting()
                 && g.pending_questions.is_empty()
                 && g.pending_approvals.is_empty()
         };
@@ -285,15 +364,36 @@ impl WorkSessionManager {
                 return Err(unavailable(UNVERIFIED));
             }
             if let Ok(mut inner) = live.inner.lock() {
-                inner.note_actor(actor);
+                live.wrote(&mut inner, actor);
                 inner.expected_omp_model = Some(selected.clone());
-                inner.session_allows.clear();
+                inner.omp_fallbacks.clear();
+                inner.clear_grants();
             }
             live.append_event("status", json!({"state":"model_selected", "model":target, "effort":selected.effort}));
             self.db
                 .append_audit(actor, "work_session_model", &format!("session={id}"));
-            return Ok(json!({"current": target, "effort": after.map(|p| p.effort)}));
+            let effort = after.map(|p| p.effort).unwrap_or_default();
+            live.note_model(target, &effort);
+            return Ok(json!({"current": target, "effort": effort}));
         }
         Ok(json!({"current": target, "effort": before.effort}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_thinking_matches_the_setting_and_not_the_level_omp_picked() {
+        let mut state = json!({
+            "model":{"provider":"openrouter", "id":"demo/new"},
+            "thinkingLevel":"high", "configuredThinkingLevel":"auto"
+        });
+        let wants = |effort: &str| Primary { selector: "openrouter/demo/new".into(), effort: effort.into() };
+        assert!(wants("auto").accepts(&state) && wants("").accepts(&state));
+        assert!(!wants("high").accepts(&state));
+        state["configuredThinkingLevel"] = Value::Null;
+        assert!(wants("high").accepts(&state) && !wants("auto").accepts(&state));
     }
 }

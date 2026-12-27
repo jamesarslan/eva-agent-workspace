@@ -1,7 +1,42 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-  <url><loc>https://jamesarslan.github.io/eva-agent-workspace/</loc><lastmod>2026-12-21</lastmod></url>
-  <url><loc>https://jamesarslan.github.io/eva-agent-workspace/guide/</loc><lastmod>2026-12-21</lastmod></url>
-  <url><loc>https://jamesarslan.github.io/eva-agent-workspace/demos/</loc><lastmod>2026-12-21</lastmod></url>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:video="http://www.google.com/schemas/sitemap-video/1.1">
+  <url>
+    <loc>https://jamesarslan.github.io/eva-agent-workspace/</loc>
+    <lastmod>2026-12-27</lastmod>
+    <video:video>
+      <video:thumbnail_loc>https://jamesarslan.github.io/eva-agent-workspace/assets/check-again-en.webp</video:thumbnail_loc>
+      <video:title>The rounding bug three tests missed</video:title>
+      <video:description>The local model reported three passing tests. Eva ran a separate check, caught the rounding error and tried again. The second fix passed.</video:description>
+      <video:content_loc>https://jamesarslan.github.io/eva-agent-workspace/assets/check-again-en.mp4</video:content_loc>
+      <video:duration>36</video:duration>
+    </video:video>
+    <video:video>
+      <video:thumbnail_loc>https://jamesarslan.github.io/eva-agent-workspace/assets/check-again-sv.webp</video:thumbnail_loc>
+      <video:title>Avrundningsfelet som tre tester missade</video:title>
+      <video:description>Den lokala modellen rapporterade att tre tester gick igenom. Eva körde ett separat test, hittade avrundningsfelet och försökte igen. Den andra ändringen klarade testet.</video:description>
+      <video:content_loc>https://jamesarslan.github.io/eva-agent-workspace/assets/check-again-sv.mp4</video:content_loc>
+      <video:duration>36</video:duration>
+    </video:video>
+    <video:video>
+      <video:thumbnail_loc>https://jamesarslan.github.io/eva-agent-workspace/assets/choose-a-machine-en.webp</video:thumbnail_loc>
+      <video:title>Choose a computer and a model</video:title>
+      <video:description>Start a chat on Studio, choose Muse Quality and set effort to High in the Eva interface. The computers are examples. The draft stays unsent.</video:description>
+      <video:content_loc>https://jamesarslan.github.io/eva-agent-workspace/assets/choose-a-machine-en.mp4</video:content_loc>
+      <video:duration>32</video:duration>
+    </video:video>
+    <video:video>
+      <video:thumbnail_loc>https://jamesarslan.github.io/eva-agent-workspace/assets/choose-a-machine-sv.webp</video:thumbnail_loc>
+      <video:title>Välj dator och modell</video:title>
+      <video:description>Öppna en chatt på Studio, välj Muse Quality och ställ in High i Eva. Datorerna är exempel. Utkastet ligger kvar utan att skickas.</video:description>
+      <video:content_loc>https://jamesarslan.github.io/eva-agent-workspace/assets/choose-a-machine-sv.mp4</video:content_loc>
+      <video:duration>32</video:duration>
+    </video:video>
+  </url>
+  <url><loc>https://jamesarslan.github.io/eva-agent-workspace/guide/</loc><lastmod>2026-12-27</lastmod></url>
+  <url><loc>https://jamesarslan.github.io/eva-agent-workspace/demos/</loc><lastmod>2026-12-27</lastmod></url>
   <url><loc>https://jamesarslan.github.io/eva-agent-workspace/demos/browser/</loc><lastmod>2026-12-21</lastmod></url>
+  <url><loc>https://jamesarslan.github.io/eva-agent-workspace/index.md</loc><lastmod>2026-12-27</lastmod></url>
+  <url><loc>https://jamesarslan.github.io/eva-agent-workspace/AGENTS.md</loc><lastmod>2026-12-27</lastmod></url>
+  <url><loc>https://jamesarslan.github.io/eva-agent-workspace/llms.txt</loc><lastmod>2026-12-27</lastmod></url>
+  <url><loc>https://jamesarslan.github.io/eva-agent-workspace/llms-full.txt</loc><lastmod>2026-12-27</lastmod></url>
 </urlset>

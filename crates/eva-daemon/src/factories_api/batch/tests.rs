@@ -150,7 +150,9 @@ impl FactoryHost for StandIn {
                 "stage_id":"distil","diff_sha":"deadbeef","profile_id":"example","checkpoint_json":cp.to_string()},
             "guard_findings":[],
         });
-        Ok(output(summary))
+        // The workbench ends with 1 when the run failed.
+        let failed = summary["status"] == "failed";
+        Ok(CommandOutput { success: !failed, exit_code: Some(failed.into()), ..output(summary) })
     }
 }
 

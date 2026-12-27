@@ -1,20 +1,28 @@
 //! Optional private browser shared by the two bundled browser adapters.
 //! Installation and per-account selection are independent of permission grants.
-use super::{
-    install, AdapterState, Error, Package, PluginStore, ProgramLookup, ServiceEntry, Vault,
-};
+use super::{install, AdapterState, Error, Package, PluginStore, ServiceEntry, Vault};
 use crate::AccountRecord;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 mod files;
-pub(super) use files::{intact, platform, verify};
+use files::{chrome, release};
+pub(super) use files::{intact, verify, Build, Release, SHELL};
 #[cfg(test)]
-mod tests;
+pub(super) use files::CHROME;
+#[cfg(test)]
+pub(super) mod tests;
 
 pub(super) const PIN: &str = "159.0.8154.6";
-pub(crate) const UNAVAILABLE: &str = "The selected headless browser is missing or damaged. Open Plugins to repair it or choose the system browser.";
-const UNSUPPORTED: &str = "The private browser needs a supported Mac or Linux host, or x64 Windows. Use a system browser on this host.";
+/// The same version of Google Chrome for Testing, the app with windows.
+pub(super) const CHROME_PIN: &str = "chrome@159.0.8154.6";
+pub(crate) const UNAVAILABLE: &str = if cfg!(target_os = "macos") {
+    super::headless::NEEDED
+} else {
+    "The selected headless browser is missing or damaged. Repair it or choose the system browser in Plugins, or run `eva batteries install browser`."
+};
+const NO_CHOICE: &str = "On a Mac this plugin always works in Eva's small browser, so that your own Chrome stays free.";
+pub(super) const UNSUPPORTED: &str = "The private browser needs a supported Mac or Linux host, or x64 Windows. Use a system browser on this host.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserSetup {
@@ -24,8 +32,8 @@ pub struct BrowserSetup {
     /// Detection at known locations only. A successful launch requires a live test.
     pub system: Option<String>,
     pub version: String,
-    /// Only needed to install or repair. The browser adapters still need Node.
-    pub missing_launcher: Option<String>,
+    /// The size of the download.
+    pub megabytes: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,6 +48,11 @@ fn browser_service(id: &str) -> bool {
     matches!(id, "playwright" | "chrome-devtools")
 }
 
+/// On a Mac a plugin never starts the browser the person uses, whatever its account says.
+pub(crate) fn always_own(service: &str) -> bool {
+    cfg!(target_os = "macos") && browser_service(service)
+}
+
 impl AccountRecord {
     pub(crate) fn check_browser(&self, service: &str, expected: bool) -> Result<(), Error> {
         if self.service != service || self.managed_browser != expected {
@@ -51,6 +64,7 @@ impl AccountRecord {
     }
 }
 
+/// The installed browser a plugin may start. A Mac has none.
 fn system_browser() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -61,10 +75,6 @@ fn system_browser() -> Option<String> {
         if CHROMIUM.into_iter().any(installed) {
             return Some("chromium".into());
         }
-    }
-    #[cfg(target_os = "macos")]
-    if crate::PathLookup.exists("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome") {
-        return Some("chrome".into());
     }
     #[cfg(windows)]
     for root in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
@@ -79,25 +89,50 @@ fn system_browser() -> Option<String> {
     None
 }
 
-fn package() -> Option<Package> {
-    let (_, checksum) = files::platform()?;
+/// What Google publishes for this computer under one of the two pins.
+pub(super) fn release_of(pin: &str) -> Option<Release> {
+    match pin {
+        PIN => release(),
+        CHROME_PIN => chrome(),
+        _ => None,
+    }
+}
+
+fn package_of(pin: &'static str) -> Option<Package> {
+    let release = release_of(pin)?;
     Some(Package {
-        pin: PIN,
-        lock: checksum,
-        cli: if cfg!(windows) {
-            "shell/chrome-headless-shell.exe"
-        } else {
-            "shell/chrome-headless-shell"
-        },
+        pin,
+        lock: release.files,
+        cli: release.build.cli,
+        megabytes: Some(release.bytes / (1024 * 1024)),
     })
 }
 
+/// The small browser without a window.
+pub(super) fn package() -> Option<Package> {
+    package_of(PIN)
+}
+
+/// Google Chrome for Testing, on a Mac.
+pub(super) fn chrome_package() -> Option<Package> {
+    package_of(CHROME_PIN)
+}
+
+/// What is here of one of the two.
+pub(super) fn setup_of(package: Option<Package>, home: &Path) -> super::headless::Setup {
+    let installed = package.as_ref().is_some_and(|p| p.installed(home).is_some());
+    let started = package.as_ref().is_some_and(|p| p.folder(home).join("active").symlink_metadata().is_ok());
+    super::headless::Setup {
+        supported: package.is_some(),
+        installed,
+        damaged: started && !installed,
+        version: PIN,
+        megabytes: package.and_then(|p| p.megabytes).unwrap_or(0),
+    }
+}
+
 impl<V: Vault> PluginStore<V> {
-    pub fn browser_setup(
-        &self,
-        entry: &ServiceEntry,
-        programs: &dyn ProgramLookup,
-    ) -> Option<BrowserSetup> {
+    pub fn browser_setup(&self, entry: &ServiceEntry) -> Option<BrowserSetup> {
         if !browser_service(&entry.id) {
             return None;
         }
@@ -119,16 +154,13 @@ impl<V: Vault> PluginStore<V> {
             damaged,
             system: system_browser(),
             version: PIN.into(),
-            missing_launcher: ["node", "npm"]
-                .into_iter()
-                .find(|s| !programs.exists(s))
-                .map(str::to_owned),
+            megabytes: p.and_then(|p| p.megabytes).unwrap_or(0),
         })
     }
 
     pub(crate) fn browser_available(&self, entry: &ServiceEntry) -> bool {
         browser_service(&entry.id)
-            && self.adapter_state(entry).installed()
+            && (self.adapter_state(entry).installed() || always_own(&entry.id))
             && package()
                 .and_then(|p| p.installed(self.data_dir()))
                 .is_some()
@@ -164,6 +196,9 @@ impl<V: Vault> PluginStore<V> {
             crate::store::find_account(&accounts, id)?.check_browser(service, expected)
         };
         verify()?;
+        if action == BrowserAction::System && always_own(service) {
+            return Err(Error::validation(NO_CHOICE));
+        }
         if action == BrowserAction::System {
             self.select_browser(id, service, expected, false)?;
             return Ok(package()
@@ -192,6 +227,7 @@ impl<V: Vault> PluginStore<V> {
                 self.data_dir(),
                 installer,
                 action == BrowserAction::Repair,
+                &super::Progress::default(),
                 verify,
             )?;
         }
@@ -211,7 +247,8 @@ pub(super) fn configure(
     home: &Path,
 ) -> Result<(), Error> {
     let id = adapter.entry.id.as_str();
-    if !browser_service(id) || !adapter.installed() || !args.iter().any(|a| a == "--isolated") {
+    let known = adapter.installed() || always_own(id);
+    if !browser_service(id) || !known || !args.iter().any(|a| a == "--isolated") {
         return Err(Error::missing_program(UNAVAILABLE));
     }
     let browser = package()

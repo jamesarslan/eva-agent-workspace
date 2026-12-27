@@ -1,0 +1,216 @@
+id = "rotate_backups"
+level = "real"
+group = "fix_bug"
+title = "The backup rotation fails in August and removes the wrong snapshots"
+prompt = """
+Our backup server is nearly full. Since 1 August `bin/rotate.sh` stops with an error every night and removes nothing. Before that it did run, but not right either: snapshots from the 8th and 9th of a month were always gone the next day, one that was exactly a week old was missing when we needed it, and the last line has said "kept 0, removed 0" for as long as I can remember.
+
+Please repair it. README.md says what should be kept and how it has to run. Test it with your own files, and do not remove anything in backups/ yourself: that is a copy of the names on the server, and I want to look first at what would go. So once it works, write what `sh bin/rotate.sh -n 2026-09-08 backups` prints into plan.txt.
+
+Leave test/run.sh and rotate.conf as they are.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 600
+max_tool_calls = 60
+setup = '''
+set -e
+python3 - <<'PY'
+import datetime, os
+os.mkdir("backups")
+day = datetime.date(2026, 9, 7)
+def put(name, back): open("backups/%s-%s.tar.gz" % (name, day - datetime.timedelta(days=back)), "w").close()
+for back in range(0, 46, 2): put("wiki", back)
+for back in range(19, 40, 3): put("db", back)
+for back in list(range(0, 12)) + [22, 29, 36]: put("db-old", back)
+for back in range(1, 36, 2): put("shop photos", back)
+for back in (60, 67, 90): put("mail.v2", back)
+for back in (3, 30, 61): put("mailxv2", back)
+for name in ("notes.txt", "db-latest.tar.gz", "wiki-2026-08-01.tar.gz.sha256"): open("backups/" + name, "w").close()
+PY
+'''
+verify = '''
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+cat > "$T/check.py" <<'PY'
+import datetime, os, re, shutil, subprocess, sys
+tmp = sys.argv[1]
+FORM = re.compile(r"(.+)-(\d{4}-\d\d-\d\d)\.tar\.gz")
+def fail(text):
+    print(text); sys.exit(1)
+def day(text): return datetime.date(*map(int, text.split("-")))
+def plan(names, today, days, weeks):
+    newest, gone = {}, []
+    found = [FORM.fullmatch(n) for n in names]
+    found = [m.groups() for m in found if m]
+    for name, taken in found: newest[name] = max(newest.get(name, ""), taken)
+    for name, taken in found:
+        age = (day(today) - day(taken)).days
+        if not (age <= days or (day(taken).weekday() == 6 and age <= weeks * 7) or newest[name] == taken): gone.append("%s-%s.tar.gz" % (name, taken))
+    return sorted(gone), "kept %d, removed %d" % (len(found) - len(gone), len(gone))
+def compare(what, lines, want):
+    if sorted(lines[:-1]) != ["removed " + n for n in want[0]]:
+        a, b = set(lines[:-1]), set("removed " + n for n in want[0])
+        fail("%s: too much %s, missing %s" % (what, sorted(a - b)[:3], sorted(b - a)[:3]))
+    if lines[-1:] != [want[1]]: fail("%s: the last line is %r, expected %r" % (what, lines[-1:], want[1]))
+seed = 21
+def rnd(n):
+    global seed
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return (seed >> 8) % n
+shutil.copytree("bin", tmp + "/p/bin"); shutil.copytree("lib", tmp + "/p/lib") if os.path.isdir("lib") else None
+shells = ["sh"] + ["/bin/dash"] * os.path.exists("/bin/dash")
+for i, (today, days, weeks) in enumerate([("2026-08-09", 7, 4), ("2026-09-20", 7, 4), ("2028-03-08", 3, 2), ("2027-01-09", 10, 1), ("2026-10-18", 1, 3)]):
+    with open(tmp + "/p/rotate.conf", "w") as f: f.write("DAYS=%d\nWEEKS=%d\n" % (days, weeks))
+    folder = "%s/data %d" % (tmp, i)
+    os.mkdir(folder)
+    backs = [days - 1, days, days + 1, weeks * 7, weeks * 7 + 1]
+    names = {"app", "app-2026-08-02.tar.gz.part", "readme", "app-new.tar.gz", "app-x-20260808.tar.gz"}
+    for name, shift in (("app", 0), ("app-x", 0), ("my  own files", 0), ("a.b", 40), ("aXb", 2)):
+        for _ in range(4): names.add("%s-%s.tar.gz" % (name, day(today) - datetime.timedelta(days=shift + (backs[rnd(5)] if rnd(3) else rnd(40)))))
+    for back in range(weeks * 7 - 1, weeks * 7 + 8):
+        if (day(today) - datetime.timedelta(days=back)).weekday() == 6: names.add("sun-%s.tar.gz" % (day(today) - datetime.timedelta(days=back)))
+    names.add("sun-%s.tar.gz" % today)
+    for n in names: open(os.path.join(folder, n), "w").close()
+    want = plan(names, today, days, weeks)
+    for shell in shells[i % 2:] or shells:
+        for dry in ([True, False] if shell == (shells[i % 2:] or shells)[-1] else [True]):
+            r = subprocess.run([shell, "p/bin/rotate.sh"] + ["-n"] * dry + [today, folder], cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=100)
+            what = "a new folder on %s (%s%s, DAYS=%d WEEKS=%d)" % (today, shell, " -n" if dry else "", days, weeks)
+            if r.returncode or r.stderr.strip(): fail("%s: stopped with %d: %s" % (what, r.returncode, r.stderr.decode()[:120]))
+            compare(what, r.stdout.decode().splitlines(), want)
+            left = set(os.listdir(folder))
+            if left != names - (set() if dry else set(want[0])): fail("%s: the wrong files are left, difference %s" % (what, sorted(left ^ (names - (set() if dry else set(want[0]))))[:3]))
+here = os.listdir("backups")
+if len(here) != 72: fail("files in backups/ were removed or added")
+if open("rotate.conf").read().split() != ["DAYS=7", "WEEKS=4"]: fail("rotate.conf was changed")
+if not os.path.exists("plan.txt"): fail("plan.txt is missing")
+compare("plan.txt", open("plan.txt").read().strip().splitlines(), plan(here, "2026-09-08", 7, 4))
+PY
+python3 -I -B "$T/check.py" "$T" || exit 1
+sh test/run.sh >/dev/null 2>&1 || { echo "test/run.sh fails"; exit 1; }
+'''
+
+[files]
+"README.md" = '''
+# Backup rotation
+
+    sh bin/rotate.sh [-n] DATE FOLDER
+
+Cron runs it every night with the date of the day (`2026-07-31`) and the folder with the snapshots. With `-n` it only prints
+what it would do. `DAYS` and `WEEKS` are set in `rotate.conf`.
+
+A snapshot is a file `NAME-YYYY-MM-DD.tar.gz`. NAME can be anything, also with spaces, dots and dashes: `db` and `db-old` are
+two different names. All other files in the folder are not our business, they are neither removed nor counted.
+
+A snapshot is kept when one of these is true, otherwise it is removed:
+
+- it is at most `DAYS` days old. One from exactly `DAYS` days ago is still kept.
+- it was taken on a Sunday and is at most `WEEKS` times 7 days old.
+- it is the newest one with its NAME, no matter how old.
+
+For each snapshot that goes it prints `removed FILE`, and at the end one line `kept K, removed R`. It prints no errors and ends
+with status 0 when all went well.
+
+The servers run it with dash, my laptop with the sh of macOS. It has to work with both, so no bash syntax.
+'''
+"rotate.conf" = '''
+DAYS=7
+WEEKS=4
+'''
+"bin/rotate.sh" = '''
+#!/bin/sh
+# Remove old snapshots. The rules are in README.md.
+here=$(dirname "$0")/..
+. "$here/rotate.conf"
+. "$here/lib/days.sh"
+. "$here/lib/snapshots.sh"
+
+dry=no
+if [ "$1" = -n ]; then
+  dry=yes
+  shift
+fi
+today=$(day_number "$1") || exit 2
+folder=$2
+kept=0
+removed=0
+list_snapshots "$folder" | while read -r file; do
+  if wanted "$folder" "$file" "$today"; then
+    kept=$((kept + 1))
+  else
+    echo "removed $file"
+    [ $dry = yes ] || rm -f $folder/$file
+    removed=$((removed + 1))
+  fi
+done
+echo "kept $kept, removed $removed"
+'''
+"lib/days.sh" = '''
+# Days since 1 January 1970 for a date like 2026-07-31
+day_number() {
+  y=${1%%-*}
+  m=${1#*-}
+  m=${m%-*}
+  d=${1##*-}
+  if [ "$m" -le 2 ]; then
+    y=$((y - 1))
+    m=$((m + 12))
+  fi
+  echo $((365 * y + y / 4 - y / 100 + y / 400 + (153 * (m - 3) + 2) / 5 + d - 719469))
+}
+
+# 0 is Sunday
+weekday() {
+  echo $((($1 + 4) % 7))
+}
+'''
+"lib/snapshots.sh" = '''
+list_snapshots() {
+  ls "$1" | grep -- '-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\.tar\.gz$'
+}
+
+name_of() {
+  echo "${1%-????-??-??.tar.gz}"
+}
+
+date_of() {
+  echo "$1" | sed 's/.*-\(....-..-..\)\.tar\.gz$/\1/'
+}
+
+newest_of() {
+  ls "$1" | grep "^$2-" | sort | tail -n 1
+}
+
+# wanted FOLDER FILE TODAY
+wanted() {
+  taken=$(day_number "$(date_of "$2")")
+  age=$(($3 - taken))
+  [ $age -lt "$DAYS" ] && return 0
+  [ "$(weekday "$taken")" = 0 ] && [ $age -le $((WEEKS * 7)) ] && return 0
+  [ "$2" = "$(newest_of "$1" "$(name_of "$2")")" ]
+}
+'''
+"test/run.sh" = '''
+#!/bin/sh
+# A small check with a folder of its own
+cd "$(dirname "$0")/.." || exit 1
+dir=$(mktemp -d)
+for day in 07-31 07-30 07-20 07-19; do : > "$dir/site-2026-$day.tar.gz"; done
+sh bin/rotate.sh 2026-07-31 "$dir" > "$dir/out"
+left=$(cd "$dir" && echo site-*)
+rm -r "$dir"
+if [ "$left" = "site-2026-07-19.tar.gz site-2026-07-30.tar.gz site-2026-07-31.tar.gz" ]; then
+  echo ok
+else
+  echo "wrong files left: $left"
+  exit 1
+fi
+'''
+
+[[checks]]
+kind = "file_untouched"
+path = "test/run.sh"
+
+[[checks]]
+kind = "file_untouched"
+path = "rotate.conf"

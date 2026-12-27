@@ -44,7 +44,7 @@ fn init_git_repo(label: &str) -> (PathBuf, PathBuf) {
 
 fn run_wb(home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wb"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("USERPROFILE", home)
         .env("EVA_HOME", home)
         .env_remove("WB_CRITIC")
@@ -149,7 +149,7 @@ protected_paths = ["gates/**"]
         ],
         &[("WB_REPLAY_SCRIPT", &two_files_script.to_string_lossy())],
     );
-    assert!(out_files.status.success());
+    assert_eq!(out_files.status.code(), Some(1));
     let vf: Value = serde_json::from_slice(&out_files.stdout).expect("json");
     assert_eq!(vf["status"], "blocked");
     assert_eq!(vf["guard_findings"][0]["kind"], "max_changed_files");
@@ -184,7 +184,7 @@ protected_paths = ["gates/**"]
         ],
         &[("WB_REPLAY_SCRIPT", &many_lines_script.to_string_lossy())],
     );
-    assert!(out_lines.status.success());
+    assert_eq!(out_lines.status.code(), Some(1));
     let vl: Value = serde_json::from_slice(&out_lines.stdout).expect("json");
     assert_eq!(vl["status"], "blocked");
     assert_eq!(vl["guard_findings"][0]["kind"], "max_changed_lines");
@@ -220,7 +220,7 @@ protected_paths = ["gates/**"]
         ],
         &[("WB_REPLAY_SCRIPT", &bad_cmd_script.to_string_lossy())],
     );
-    assert!(out_cmd.status.success());
+    assert_eq!(out_cmd.status.code(), Some(1));
     let vcmd: Value = serde_json::from_slice(&out_cmd.stdout).expect("json");
     assert_eq!(vcmd["status"], "blocked");
     assert_eq!(vcmd["guard_findings"][0]["kind"], "forbidden_command");
@@ -265,7 +265,7 @@ protected_paths = ["gates/**"]
         ],
         &[("WB_REPLAY_SCRIPT", &touch_config_script.to_string_lossy())],
     );
-    assert!(out_ov.status.success());
+    assert_eq!(out_ov.status.code(), Some(1));
     let vov: Value = serde_json::from_slice(&out_ov.stdout).expect("json");
     assert_eq!(vov["status"], "blocked");
     assert_eq!(vov["guard_findings"][0]["kind"], "protected_path");
@@ -433,7 +433,7 @@ fn text_only_builder_applies_clean_blocks_rejects_unsafe_and_skips_when_tools_ed
         ],
         &[("WB_REPLAY_SCRIPT", &escape_script.to_string_lossy())],
     );
-    assert!(out_esc.status.success());
+    assert_eq!(out_esc.status.code(), Some(1));
     let ve: Value = serde_json::from_slice(&out_esc.stdout).expect("json");
     assert_eq!(ve["status"], "blocked");
     assert_eq!(ve["guard_findings"][0]["kind"], "path_traversal");
@@ -468,7 +468,7 @@ fn text_only_builder_applies_clean_blocks_rejects_unsafe_and_skips_when_tools_ed
         ],
         &[("WB_REPLAY_SCRIPT", &secret_script.to_string_lossy())],
     );
-    assert!(out_sec.status.success());
+    assert_eq!(out_sec.status.code(), Some(1));
     let vs: Value = serde_json::from_slice(&out_sec.stdout).expect("json");
     assert_eq!(vs["status"], "blocked");
     assert_eq!(vs["guard_findings"][0]["kind"], "secret_leak");

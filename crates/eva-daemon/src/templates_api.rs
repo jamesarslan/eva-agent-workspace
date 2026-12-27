@@ -16,7 +16,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use eva_factory::FactoryStore;
 use eva_packs::load_registry as load_packs_registry;
-use eva_plugins::{PluginStore, SystemVault, UnavailableVault};
+use eva_plugins::{HostVault, PluginStore, UnavailableVault};
 use eva_templates::{
     evaluate_needs, fill_preview, get_template, list_template_entries, EnvironmentCheck,
     NeedStatus, TemplateAction, TemplateBlank, TemplateError, TemplateKind, TemplateLevel,
@@ -160,7 +160,7 @@ impl EnvironmentCheck for DaemonEnvCheck {
 
     fn is_plugin_on(&self, plugin_id: &str) -> bool {
         if self.use_system_vault {
-            if let Ok(store) = PluginStore::with_default_catalog(&self.data_dir, SystemVault::new())
+            if let Ok(store) = PluginStore::with_default_catalog(&self.data_dir, HostVault::open(&self.data_dir))
             {
                 if let Ok(accounts) = store.list_accounts(None) {
                     return accounts

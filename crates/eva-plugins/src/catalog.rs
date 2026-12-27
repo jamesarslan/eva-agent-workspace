@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
+use crate::connect::sign_in;
 use crate::{Error, ErrorKind};
 
 #[cfg(any(target_os = "linux", test))]
@@ -61,7 +62,7 @@ const ENTRY_KEYS: &[&str] = &[
     "warning",
     "triggers",
 ];
-const OPTIONAL_KEYS: &[&str] = &["write_option", "login"];
+const OPTIONAL_KEYS: &[&str] = &["write_option", "login", "sign_in", "key_check"];
 const FIELD_KEYS: &[&str] = &[
     "slot",
     "label",
@@ -146,7 +147,7 @@ impl Harness {
     /// Plain-language delivery description.
     pub fn note(self) -> &'static str {
         match self {
-            Harness::Omp => "Workbench adds these servers to the OMP profile it creates for the session.",
+            Harness::Omp => "`wb launch --profile omp --plugin <name>` starts OMP with the tools you shared with OMP Chat.",
             Harness::Pi => "Workbench writes these servers to the Pi settings folder it creates for the session.",
             Harness::Claude => "Workbench passes these servers to Claude Code with --mcp-config when it starts the session.",
             Harness::Codex => "Workbench passes these servers to Codex as configuration overrides when it starts the session.",
@@ -276,6 +277,14 @@ pub struct ModeOption {
     pub note: Option<String>,
 }
 
+/// One small read that shows whether a key is good. For servers that list their tools without
+/// looking at the key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyCheck {
+    pub tool: String,
+    pub args: serde_json::Value,
+}
+
 /// A validated service entry from the catalogue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceEntry {
@@ -302,9 +311,40 @@ pub struct ServiceEntry {
     pub network: String,
     pub warning: String,
     pub triggers: bool,
+    /// The hosted address of this app at which a person can sign in with the browser instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_check: Option<KeyCheck>,
 }
 
 impl ServiceEntry {
+    /// The same app for an account with a sign-in in the browser: the hosted server, no key, and
+    /// nothing to install.
+    pub(crate) fn signed_in(&self) -> Option<Self> {
+        let url = self.sign_in.clone()?;
+        let host = Url::parse(&url).ok()?.host_str()?.to_string();
+        Some(Self {
+            transport: Transport::Http,
+            auth: AuthKind::Token,
+            server: Some(ServerTemplate::Http { url, headers: BTreeMap::from([sign_in::header(sign_in::SLOT)]) }),
+            fields: vec![sign_in::field()],
+            setup: vec![format!("If the sign-in ended, open Plugins, choose Test on the row of {}, then Sign in again.", self.label)],
+            scopes_note: String::new(),
+            read_only_option: None,
+            write_option: None,
+            key_check: None,
+            login: Vec::new(),
+            licence: "Hosted service".into(),
+            version: "hosted".into(),
+            requires: Vec::new(),
+            network: format!("{host}."),
+            // The one of a downloaded program is about that program.
+            warning: if self.transport == Transport::Http { self.warning.clone() } else { String::new() },
+            ..self.clone()
+        })
+    }
+
     /// True when the read-only switch changes how the server starts, in either direction.
     pub fn read_only_enforced(&self) -> bool {
         let has_change = |opt: &Option<ModeOption>| {
@@ -313,6 +353,15 @@ impl ServiceEntry {
             })
         };
         has_change(&self.read_only_option) || has_change(&self.write_option)
+    }
+
+    /// Whether a new account starts the server so that it lists only what reads. Eva asks before
+    /// each change, so apps for code, tickets and mail list everything. A database or a cloud
+    /// account starts closed, because one tool can do both there, and so does Slack, whose setup
+    /// asks only for permissions to read.
+    pub fn reads_only_at_first(&self) -> bool {
+        let lists_all = ["github", "gitlab", "linear", "atlassian", "microsoft-365", "microsoft-365-org", "google-workspace"];
+        self.read_only_enforced() && !lists_all.contains(&self.id.as_str())
     }
 
     /// Active mode option for the given `read_only` flag.
@@ -437,6 +486,8 @@ pub struct ServiceView {
 pub struct Catalog {
     entries: Vec<ServiceEntry>,
     by_id: BTreeMap<String, usize>,
+    /// How the same services are reached with a sign-in in the browser.
+    signed_in: BTreeMap<String, ServiceEntry>,
 }
 
 impl Catalog {
@@ -491,7 +542,19 @@ impl Catalog {
             by_id.insert(entry.id.clone(), entries.len());
             entries.push(entry);
         }
-        Ok(Self { entries, by_id })
+        let signed_in = entries.iter().filter_map(|e| Some((e.id.clone(), e.signed_in()?))).collect();
+        Ok(Self { entries, by_id, signed_in })
+    }
+
+    /// Add the servers the person set up. A shipped plugin always wins over one with the same id.
+    pub(crate) fn with_own(mut self, services: Vec<ServiceEntry>) -> Self {
+        for entry in services {
+            if !self.by_id.contains_key(&entry.id) {
+                self.by_id.insert(entry.id.clone(), self.entries.len());
+                self.entries.push(entry);
+            }
+        }
+        self
     }
 
     /// Load and validate a catalogue from a JSON file on disk.
@@ -513,6 +576,12 @@ impl Catalog {
     /// Look up one service by ID.
     pub fn get(&self, id: &str) -> Option<&ServiceEntry> {
         self.by_id.get(id).map(|&idx| &self.entries[idx])
+    }
+
+    /// The entry an account works with. One with a sign-in in the browser has no key and no
+    /// program to start, so read an account's server, fields and needs from here.
+    pub fn for_account(&self, service: &str, signed_in: bool) -> Option<&ServiceEntry> {
+        self.signed_in.get(service).filter(|_| signed_in).or_else(|| self.get(service))
     }
 }
 
@@ -1152,6 +1221,10 @@ fn check_entry(raw: &Value, native_root: Option<&Path>) -> Result<(), Error> {
         if let Some(wobj) = wo.as_object() {
             need(!wobj.contains_key("note"))?;
         }
+    }
+
+    if let Some(address) = obj.get("sign_in") {
+        need(transport != "none" && address.as_str().is_some_and(url_ok))?;
     }
 
     if let Some(login) = obj.get("login") {

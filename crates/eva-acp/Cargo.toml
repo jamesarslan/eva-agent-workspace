@@ -1,0 +1,16 @@
+[package]
+name = "eva-acp"
+version = "0.28.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Speaks the Agent Client Protocol with a coding agent: the messages, the questions it asks, and what each agent is called and needs."
+publish = false
+
+[dependencies]
+serde_json = "1.0"
+
+[lints]
+workspace = true

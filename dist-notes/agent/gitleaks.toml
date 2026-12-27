@@ -1,0 +1,9 @@
+# The secret scan of CI reads this. The values below are made up and stand in the test data. Only they
+# are left out, so a real key in the same files is still found.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Made-up keys in the test data"
+regexTarget = "line"
+regexes = ['''proj-(A1b2C3d4E5)+\b''', '''Bearer sk-demo-123\b''', '''Bearer local-dev-token\b''']

@@ -1,0 +1,938 @@
+{
+ "notes": [
+  {
+   "id": "finish-jade",
+   "place": "folder",
+   "kind": "decision",
+   "title": "From a message",
+   "body": "Use the jade finish on every lantern",
+   "age_days": 60,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "finish-teal",
+   "place": "folder",
+   "kind": "decision",
+   "title": "From a message",
+   "body": "Use the teal finish on every lantern instead",
+   "age_days": 3,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "glass",
+   "place": "folder",
+   "kind": "decision",
+   "title": "Lantern glass",
+   "body": "Frosted panes, 3 mm thick, cut on site",
+   "age_days": 120,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "handle",
+   "place": "folder",
+   "kind": "lesson",
+   "title": "Handles",
+   "body": "Brass handles tarnish outdoors. Wax them before shipping.",
+   "age_days": 200,
+   "tags": [
+    "brass"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "export-csv",
+   "place": "folder",
+   "kind": "procedure",
+   "title": "Exporting orders",
+   "body": "Run the nightly job, then copy the CSV file to the archive folder.",
+   "age_days": 35,
+   "tags": [
+    "export"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "export-pdf",
+   "place": "folder",
+   "kind": "lesson",
+   "title": "Exporting invoices",
+   "body": "PDF files lose their fonts unless the fonts are embedded.",
+   "age_days": 80,
+   "tags": [
+    "pdf"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "retention-30",
+   "place": "folder",
+   "kind": "constraint",
+   "title": "From a message",
+   "body": "Keep webhook records for 30 days",
+   "age_days": 90,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0,
+   "replaced_by": "retention-45"
+  },
+  {
+   "id": "retention-45",
+   "place": "folder",
+   "kind": "constraint",
+   "title": "From a message",
+   "body": "Keep webhook records for 45 days",
+   "age_days": 10,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "webhook-retry",
+   "place": "folder",
+   "kind": "lesson",
+   "title": "Webhook retries",
+   "body": "The sender gives up after five attempts. Replay missed events from the queue page.",
+   "age_days": 25,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "tests-one",
+   "place": "folder",
+   "kind": "procedure",
+   "title": "Running the tests",
+   "body": "Run them on a single thread. The fixtures share one temporary folder.",
+   "age_days": 150,
+   "tags": [
+    "tests"
+   ],
+   "helpful": 4,
+   "unhelpful": 0
+  },
+  {
+   "id": "tests-slow",
+   "place": "folder",
+   "kind": "lesson",
+   "title": "Slow test suite",
+   "body": "Most of the time goes to starting the browser. Reuse one window.",
+   "age_days": 40,
+   "tags": [
+    "tests"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "branch",
+   "place": "folder",
+   "kind": "constraint",
+   "title": "Branches",
+   "body": "Never push to main. Open a pull request for each change.",
+   "age_days": 300,
+   "tags": [
+    "git"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "release",
+   "place": "folder",
+   "kind": "procedure",
+   "title": "Release steps",
+   "body": "Tag the version, wait for the checks, then publish the notes.",
+   "age_days": 20,
+   "tags": [
+    "release"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "changelog",
+   "place": "folder",
+   "kind": "decision",
+   "title": "Changelog",
+   "body": "Write one sentence per change, newest at the top.",
+   "age_days": 45,
+   "tags": [
+    "release"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "port",
+   "place": "folder",
+   "kind": "decision",
+   "title": "Preview server",
+   "body": "Listens on port 4173 so it never collides with the API.",
+   "age_days": 70,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "db-pool",
+   "place": "folder",
+   "kind": "lesson",
+   "title": "Database connections",
+   "body": "Timeouts under load came from a pool of 5. Raised to 20.",
+   "age_days": 15,
+   "tags": [
+    "postgres"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "migrations",
+   "place": "folder",
+   "kind": "constraint",
+   "title": "Migrations",
+   "body": "Every schema change needs a script that also works on a copy of last month's data.",
+   "age_days": 110,
+   "tags": [
+    "postgres"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "money",
+   "place": "folder",
+   "kind": "constraint",
+   "title": "Amounts",
+   "body": "Store prices as whole cents. Floating point caused rounding errors.",
+   "age_days": 240,
+   "tags": [
+    "money"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "vat",
+   "place": "folder",
+   "kind": "decision",
+   "title": "VAT",
+   "body": "Show prices with tax to private buyers and without tax to companies.",
+   "age_days": 33,
+   "tags": [
+    "money"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "invoice-number",
+   "place": "folder",
+   "kind": "decision",
+   "title": "Invoice numbers",
+   "body": "They continue from 2041 and are never reused after a cancellation.",
+   "age_days": 14,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "dates",
+   "place": "folder",
+   "kind": "constraint",
+   "title": "Dates",
+   "body": "Write dates as year, month, day in files and in the interface.",
+   "age_days": 95,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "icons",
+   "place": "folder",
+   "kind": "lesson",
+   "title": "Icons",
+   "body": "Outline icons vanish on the dark theme. Use the filled set there.",
+   "age_days": 28,
+   "tags": [
+    "theme"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "dark",
+   "place": "folder",
+   "kind": "decision",
+   "title": "Dark theme",
+   "body": "Follows the computer's setting. There is no separate switch.",
+   "age_days": 50,
+   "tags": [
+    "theme"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "cache-old",
+   "place": "folder",
+   "kind": "lesson",
+   "title": "Image cache",
+   "body": "Clearing the cache by hand fixed the stale thumbnails.",
+   "age_days": 210,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "cache-new",
+   "place": "folder",
+   "kind": "lesson",
+   "title": "Stale thumbnails",
+   "body": "Thumbnails refresh when the file name carries a hash. No manual clearing is needed.",
+   "age_days": 6,
+   "tags": [],
+   "helpful": 3,
+   "unhelpful": 0
+  },
+  {
+   "id": "printer",
+   "place": "folder",
+   "kind": "lesson",
+   "title": "Label printer",
+   "body": "It drops the first label after sleep. Print a blank one first.",
+   "age_days": 130,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "courier",
+   "place": "folder",
+   "kind": "decision",
+   "title": "Courier",
+   "body": "Fragile parcels go with the morning pickup because the evening van has no straps.",
+   "age_days": 48,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "packing",
+   "place": "folder",
+   "kind": "procedure",
+   "title": "Packing glass",
+   "body": "Two layers of paper, then a box inside a box. Mark both sides.",
+   "age_days": 75,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "battery",
+   "place": "folder",
+   "kind": "constraint",
+   "title": "Batteries",
+   "body": "Ship lithium cells uninstalled and with taped contacts.",
+   "age_days": 160,
+   "tags": [
+    "shipping"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "customs",
+   "place": "folder",
+   "kind": "lesson",
+   "title": "Customs forms",
+   "body": "The tariff code for the lamp body differs from the code for spare parts.",
+   "age_days": 65,
+   "tags": [
+    "shipping"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "swedish",
+   "place": "folder",
+   "kind": "decision",
+   "title": "From a message",
+   "body": "Kontrollera mätvärden i 37 minuter innan leverans",
+   "age_days": 22,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "german",
+   "place": "folder",
+   "kind": "decision",
+   "title": "From a message",
+   "body": "Rechnungen immer mit Umlauten prüfen, zum Beispiel Größe",
+   "age_days": 19,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "japanese",
+   "place": "folder",
+   "kind": "decision",
+   "title": "From a message",
+   "body": "受信記録 は 22 時間 保存",
+   "age_days": 12,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "wrong-tip",
+   "place": "folder",
+   "kind": "lesson",
+   "title": "Faster builds",
+   "body": "Delete the lock file before every build.",
+   "age_days": 18,
+   "tags": [
+    "build"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "build-cache",
+   "place": "folder",
+   "kind": "lesson",
+   "title": "Faster builds",
+   "body": "Point the compiler cache at the second disk. Builds drop from nine minutes to three.",
+   "age_days": 55,
+   "tags": [
+    "build"
+   ],
+   "helpful": 5,
+   "unhelpful": 0
+  },
+  {
+   "id": "metric",
+   "place": "global",
+   "kind": "constraint",
+   "title": "Units",
+   "body": "Give lengths in millimetres and weights in grams.",
+   "age_days": 180,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "tone",
+   "place": "global",
+   "kind": "constraint",
+   "title": "Writing tone",
+   "body": "Short sentences, no exclamation marks, no slang.",
+   "age_days": 220,
+   "tags": [
+    "writing"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "letters",
+   "place": "global",
+   "kind": "procedure",
+   "title": "Letters to customers",
+   "body": "Start with the answer, then the reason, then what happens next.",
+   "age_days": 85,
+   "tags": [
+    "writing"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "meetings",
+   "place": "global",
+   "kind": "decision",
+   "title": "Meetings",
+   "body": "No meetings on Fridays. Send a written update instead.",
+   "age_days": 42,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "backup",
+   "place": "global",
+   "kind": "procedure",
+   "title": "Backups",
+   "body": "Copy the data folder to the external disk each Sunday and open one file to check it.",
+   "age_days": 100,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "passwords",
+   "place": "global",
+   "kind": "constraint",
+   "title": "Sign-in details",
+   "body": "Keep them in the password manager and never in a note or a chat.",
+   "age_days": 250,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "editor",
+   "place": "global",
+   "kind": "lesson",
+   "title": "Editor",
+   "body": "Format on save fights with the linter. Turn one of them off.",
+   "age_days": 17,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "screens",
+   "place": "global",
+   "kind": "lesson",
+   "title": "Screenshots",
+   "body": "Hide the bookmarks bar before taking pictures for the guide.",
+   "age_days": 31,
+   "tags": [
+    "docs"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "docs",
+   "place": "global",
+   "kind": "decision",
+   "title": "Guides",
+   "body": "Each guide has one task, a picture of the result and a way back.",
+   "age_days": 58,
+   "tags": [
+    "docs"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "colour",
+   "place": "global",
+   "kind": "constraint",
+   "title": "Contrast",
+   "body": "Text needs a contrast of at least 4.5 to 1 against its background.",
+   "age_days": 140,
+   "tags": [
+    "theme"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "travel",
+   "place": "global",
+   "kind": "lesson",
+   "title": "Train trips",
+   "body": "Book the quiet carriage two weeks ahead, it fills up.",
+   "age_days": 27,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "coffee",
+   "place": "global",
+   "kind": "lesson",
+   "title": "Coffee machine",
+   "body": "Descale it monthly or the pump gets loud.",
+   "age_days": 8,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "budget",
+   "place": "global",
+   "kind": "decision",
+   "title": "Budget",
+   "body": "Anything above 500 needs a second look before ordering.",
+   "age_days": 38,
+   "tags": [
+    "money"
+   ],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "holiday",
+   "place": "global",
+   "kind": "decision",
+   "title": "Holidays",
+   "body": "The workshop closes for the last two weeks of July.",
+   "age_days": 190,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "scans",
+   "place": "global",
+   "kind": "procedure",
+   "title": "Scanned papers",
+   "body": "Name each scan with its date first so the folder sorts itself.",
+   "age_days": 105,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "deploy-web",
+   "place": "folder",
+   "kind": "constraint",
+   "title": "Web app",
+   "body": "Never deploy the web app on Fridays.",
+   "age_days": 30,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "deploy-billing",
+   "place": "folder",
+   "kind": "constraint",
+   "title": "Billing app",
+   "body": "Never deploy the billing app on Fridays.",
+   "age_days": 4,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "port-staging",
+   "place": "folder",
+   "kind": "constraint",
+   "title": "Staging database",
+   "body": "The staging database listens on port 5433.",
+   "age_days": 26,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  },
+  {
+   "id": "port-production",
+   "place": "folder",
+   "kind": "constraint",
+   "title": "Production database",
+   "body": "The production database listens on port 5432.",
+   "age_days": 5,
+   "tags": [],
+   "helpful": 0,
+   "unhelpful": 0
+  }
+ ],
+ "questions": [
+  {
+   "ask": "Which finish should I use on the lanterns?",
+   "want": [
+    "finish-teal"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "How long do we keep the webhook records?",
+   "want": [
+    "retention-45"
+   ],
+   "avoid": [
+    "retention-30"
+   ]
+  },
+  {
+   "ask": "What thickness is the lantern glass?",
+   "want": [
+    "glass"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "Can you export the orders for me?",
+   "want": [
+    "export-csv"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "Why do the fonts look wrong in the invoice PDFs?",
+   "want": [
+    "export-pdf"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "The brass handle on an outdoor lamp went dull, what did we learn?",
+   "want": [
+    "handle"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "How do I run the tests here?",
+   "want": [
+    "tests-one"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "The test suite takes forever. What makes it slow?",
+   "want": [
+    "tests-slow"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "May I push this commit straight to main?",
+   "want": [
+    "branch"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "Please prepare the next release",
+   "want": [
+    "release"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "Which port does the preview server use?",
+   "want": [
+    "port"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "We see database timeouts under load again",
+   "want": [
+    "db-pool"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "I want to change the schema. What does a migration need?",
+   "want": [
+    "migrations"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "How should I store prices in the new table?",
+   "want": [
+    "money"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "Do companies see tax in the shop?",
+   "want": [
+    "vat"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "What is the next invoice number after a cancelled invoice?",
+   "want": [
+    "invoice-number"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "How do we write a date in the interface?",
+   "want": [
+    "dates"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "The icons are missing when the theme is dark",
+   "want": [
+    "icons"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "Thumbnails are stale after I replace a picture",
+   "want": [
+    "cache-new"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "The label printer skipped a label this morning",
+   "want": [
+    "printer"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "How do I pack glasses for shipping?",
+   "want": [
+    "packing"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "Can we ship a lamp with lithium batteries inside?",
+   "want": [
+    "battery"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "Kan du påminna mig om vad vi bestämde om mätvärden?",
+   "want": [
+    "swedish"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "Wie prüfen wir Rechnungen mit Umlauten?",
+   "want": [
+    "german"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "Could you pull up our decision about 受信記録?",
+   "want": [
+    "japanese"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "How can I make builds faster?",
+   "want": [
+    "build-cache"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "What length should the bracket be, and in which unit?",
+   "want": [
+    "metric"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "Draft a letter to a customer about a late delivery",
+   "want": [
+    "letters"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "Can we schedule a meeting on Friday?",
+   "want": [
+    "meetings"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "When did we say backups run?",
+   "want": [
+    "backup"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "Is this text contrast good enough?",
+   "want": [
+    "colour"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "I need new screenshots for the guide",
+   "want": [
+    "screens",
+    "docs"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "Is the workshop open at the end of July?",
+   "want": [
+    "holiday"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "What are the rules for deploying on Fridays?",
+   "want": [
+    "deploy-web",
+    "deploy-billing"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "Which ports do our databases use?",
+   "want": [
+    "port-staging",
+    "port-production"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "Can I deploy the web app this Friday?",
+   "want": [
+    "deploy-web"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "Which port does the staging database use?",
+   "want": [
+    "port-staging"
+   ],
+   "avoid": []
+  },
+  {
+   "ask": "What is the capital of Peru?",
+   "want": [],
+   "avoid": []
+  },
+  {
+   "ask": "Write a poem about the sea",
+   "want": [],
+   "avoid": []
+  },
+  {
+   "ask": "Thanks, that is all for today",
+   "want": [],
+   "avoid": []
+  },
+  {
+   "ask": "Explain how photosynthesis works",
+   "want": [],
+   "avoid": []
+  },
+  {
+   "ask": "Translate this sentence into Spanish",
+   "want": [],
+   "avoid": []
+  }
+ ]
+}

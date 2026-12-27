@@ -1,4 +1,5 @@
-//! Reading web pages and searching the web as harness tools, through a service the user chooses.
+//! Reading web pages and searching the web as harness tools: with the owner's own service first,
+//! and without a key otherwise.
 #![forbid(unsafe_code)]
 
 pub mod backend;
@@ -9,11 +10,13 @@ pub mod fallback;
 pub mod firecrawl;
 pub mod html;
 pub mod net;
+pub mod pages;
 pub mod paging;
 pub mod safety;
+pub mod search;
 pub mod tools;
 
-pub use backend::{PageContent, SearchResult, WebBackend};
+pub use backend::{PageContent, WebBackend};
 pub use cache::{ClockFn, PageCache};
 pub use config::{
     ApiKey, FirecrawlConfig, WebConfig, DEFAULT_CACHE_CAPACITY, DEFAULT_CACHE_TTL,
@@ -28,12 +31,15 @@ pub use net::{
     fetch_with_redirects, FetchedResponse, HostResolver, HttpMethod, HttpRequest, HttpResponse,
     HttpTransport, SystemResolver, UreqTransport,
 };
+pub use pages::{PageObserver, SeenPage};
 pub use paging::{
     format_two_line_summary, paginate_markdown, wrap_untrusted_web_data, PagedText,
     UNTRUSTED_DATA_NOTICE, WEB_BLOCK_END, WEB_BLOCK_START,
 };
-pub use safety::{is_host_allowed, is_public_ip, validate_url, ValidatedUrl};
+pub use safety::{file_in_address, is_host_allowed, is_public_ip, port_on_this_computer, public_page_candidate, validate_url, ValidatedUrl};
+pub use search::{
+    SearchAnswer, SearchAsk, SearchChain, SearchChoice, SearchResult, SearchSource, SearchUse, SourceId,
+};
 pub use tools::{
-    build_tools, build_tools_with_backend, build_tools_with_backend_and_cache, ReadPageTool,
-    SearchWebTool,
+    build_tools, build_tools_watched, build_tools_with, build_tools_with_cache, fresh_reader, ReadPageTool, SearchWebTool, SEARCH_OFF,
 };

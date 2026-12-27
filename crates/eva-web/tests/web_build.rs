@@ -919,21 +919,28 @@ function checkNoOverflow(screen) {
 
     // 2. Per-project Sandbox toggle round-trip in Chat project options
     window.location.hash = "#/";
-    await waitForState(
-      () => document.querySelector('[data-project-sandbox="p_web"]') || document.getElementById("chat-threads-btn"),
-      "Chat view loaded",
-    );
-    let optsBtn = document.getElementById("side-acts-p_web");
-    if (!optsBtn || optsBtn.offsetParent === null) {
-      const threadsBtn = document.getElementById("chat-threads-btn");
-      if (threadsBtn) threadsBtn.click();
-      optsBtn = await waitForState(() => document.getElementById("sheet-acts-p_web"), "Mobile sheet project options button");
+    await waitForState(() => document.getElementById("chat-input"), "Chat view loaded");
+    if (document.body.dataset.rail === "away") {
+      document.getElementById("chat-threads-btn").click();
+      await waitForState(() => document.body.dataset.rail === "over", "Phone rail drawer opened");
     }
+    const projectsFold = await waitForState(
+      () => document.querySelector('#one-list .hub-line[data-key="fold listProjects"]'),
+      "Projects fold in #one-list",
+    );
+    if (projectsFold && projectsFold.getAttribute("aria-expanded") !== "true") {
+      projectsFold.click();
+    }
+    const optsBtn = await waitForState(
+      () => document.getElementById("side-acts-p_web"),
+      "Project options button in #one-list",
+    );
     const badgeBefore = document.querySelector('[data-project-sandbox="p_web"]');
-    if (!badgeBefore || badgeBefore.dataset.sandbox !== "off" || badgeBefore.textContent.trim() !== "Host") {
-      issues.push("p_web initial sandbox badge should be Host (off)");
+    if (!badgeBefore || badgeBefore.dataset.sandbox !== "off" || badgeBefore.textContent.trim() !== "No sandbox") {
+      issues.push("p_web initial sandbox badge should be No sandbox (off)");
     }
     optsBtn.click();
+    [...document.querySelectorAll(".menu-item")].find((b) => b.textContent.trim() === "Rename or change…").click();
     await waitForState(
       () => document.querySelector('#project-dialog[open] #proj-sandbox-on') &&
         document.getElementById("proj-sandbox-backend")?.textContent.includes("bubblewrap"),
@@ -958,7 +965,7 @@ function checkNoOverflow(screen) {
     );
 
     // 3. FreeHand connection switcher in Settings
-    window.location.hash = "#/settings";
+    document.getElementById("nav-settings").click();
     const modelsCat = await waitForState(() => document.getElementById("settings-cat-models"), "Settings categories rendered");
     modelsCat?.click();
     await waitForState(

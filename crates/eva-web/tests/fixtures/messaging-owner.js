@@ -79,7 +79,7 @@
       else if (data.action === "projects") Object.assign(report.accounts[0], {
         project_ids: data.project_ids, show_progress: data.show_progress,
       });
-      else if (data.action === "disconnect") report.accounts = [];
+      else if (data.action === "disconnect") report.accounts = report.accounts.filter(a => a.id !== data.id);
     }
     return Response.json(report);
   };
@@ -221,11 +221,31 @@
       writes[5].expected_peer === peer && writes[5].expected_bot === "12345" && writes[5].action === "existing" &&
       writes[5].confirm && writes[5].project_ids.join() === "p3" && Object.keys(writes[5]).length === 5,
       "existing bot requested keys or lost choice");
+    // A formerly dedicated bot can be left offline when the configured bot starts.
+    const saved = "a".repeat(32);
+    report.accounts.push({ ...bot, id: saved, state: "offline", label: "Saved bot", peer_hint: peer, project_ids: ["p3"] });
+    await refresh();
+    const row = find("Disconnect")?.closest(".msg-account");
+    check(row?.textContent.includes("Saved bot") && row.querySelectorAll("button").length === 1 &&
+      find("Unlink chats") && !find("Add bot"), "paused bot must offer only disconnect");
+    click("Disconnect");
+    const stale = find("Disconnect now");
+    report.can_connect = false;
+    await refresh();
+    stale.click();
+    check(!find("Disconnect") && writes.length === 6, "old confirmation removed an account after losing access");
+    report.can_connect = true;
+    await refresh();
+    click("Disconnect");
+    click("Disconnect now");
+    await wait(() => !find("Disconnect") && find("Unlink chats"), "only the configured bot remains");
+    check(writes.length === 7 && writes[6].action === "disconnect" && writes[6].id === saved &&
+      Object.keys(writes[6]).length === 2, "wrong saved bot removed");
     click("Unlink chats");
     check(panel().innerText.includes("original bot"), "unclear unlink");
     click("Unlink now");
     await wait(() => find("Use existing bot"), "unlink");
-    check(writes[6].action === "disconnect" && writes[6].id === id && !find("Add bot"),"secondary poll after unlink");
+    check(writes[7].action === "disconnect" && writes[7].id === id && !find("Add bot"),"secondary poll after unlink");
     report = { ...report, legacy_telegram: false, can_connect: true, accounts: [] };
     await refresh();
     click("Add bot");
@@ -248,10 +268,23 @@
     await new Promise(resolve => realTimer(resolve, 40));
     check($(".msg-practice") && !$(".msg-provider"), "late status replaced example");
     delay = null;
+    clearSettingsSession();
+    setToken("sample-owner", { remember: true });
+    draw();
+    $("#settings-cat-messaging").click();
+    await wait(() => find("Add bot"), "remembered sign-in");
+    click("Add bot");
+    const remembered = field("token");
+    remembered.value = secret;
+    localStorage.removeItem("eva.session.token");
+    window.dispatchEvent(new StorageEvent("storage", { key: "eva.session.token", storageArea: localStorage }));
+    check(!remembered.value && !panel().querySelector("input") &&
+      panel().textContent.includes("another tab"), "owner change kept a live form");
+    setToken("sample-owner");
     draw("eva-web-preview");
     await wait(() => $(".msg-status")?.textContent.includes("Could not"), "inconsistent preview");
     check(!find("Add bot") && !find("Add number") && !panel().querySelector("input"), "preview accepted a live form");
-    check(!violations.length && writes.length === 8 && launches.length === 1, "transport boundary");
+    check(!violations.length && writes.length === 9 && launches.length === 1, "transport boundary");
     return "ok";
   } finally {
     release?.();

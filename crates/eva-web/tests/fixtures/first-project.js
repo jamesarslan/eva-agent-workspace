@@ -53,7 +53,12 @@
     await wait(() => $(".setup-path")?.innerText.includes("Studio Router"), "setup account differs from launcher");
     const order = [...document.querySelectorAll(".setup-path > [data-setup-step], .setup-path > .setup-start")]
       .map(row => row.dataset.setupStep || "start").join(",");
-    check(order === "1,2,3,start", "model, agent, optional plugins and start moved out of order");
+    check(order === "1,2,start,3,messaging",
+      "model, agent and start must come before optional plugins and messaging, got " + order);
+    const phone = $('.setup-path > [data-setup-step="messaging"]');
+    check(phone.innerText.includes("Telegram") && phone.innerText.includes("WhatsApp Business")
+      && phone.querySelector('a[href="#/settings?section=messaging"]')?.innerText === "Open Messaging",
+      "missing first-use guidance or the link to Messaging settings");
     check($("#setup-mode-chat")?.getAttribute("aria-pressed") === "true", "first question defaulted to Work");
     $("#setup-mode-work").click();
     fit($(".setup-path"));
@@ -68,11 +73,15 @@
         $(".setup-path")?.innerText.includes("Studio Router"), "setup lost agent after " + route);
     }
     const test = () => $("#run-offline-checks");
-    check(test() && !posts.some(path => path.endsWith("/offline-checks")), "offline test must be opt-in");
+    await wait(test, "no offline test");
+    check(!posts.some(path => path.endsWith("/offline-checks")), "offline test must be opt-in");
+    // They stand under the fold: a person needs them only when something does not work.
+    check(!$("#setup-diagnostics").open && !$(".setup-path").contains(test()), "the offline checks stand between the steps");
+    $("#setup-diagnostics").open = true;
     test().scrollIntoView({ block: "center", behavior: "instant" });
     test().focus({ preventScroll: true });
     test().click();
-    check(test().disabled, "duplicate offline click");
+    check(test().disabled && $("#setup-diagnostics").open, "duplicate offline click");
     test().click();
     await wait(() => $(".offline-result")?.innerText.includes("Incomplete report"), "unexpected partial pass");
     test().focus({ preventScroll: true });
@@ -178,7 +187,7 @@
     await wait(() => mem().querySelector("article")?.textContent.includes("Favorite trim"), "note lost");
     check(mem().querySelector("textarea").value === "Keep as a draft", "wrong draft after switching");
     location.hash = "#/";
-    await wait(() => $("#chat-model-connection")?.value === id, "default Chat account lost");
+    await wait(() => boxKit.account() === id, "default Chat account lost");
     fit($("#chat-composer-form"));
     // A disconnected service should not be mistaken for an empty list.
     failAccount = true;
@@ -198,8 +207,8 @@
     $("#proj-create").click();
     set($("#proj-child-name"), "pi-studio");
     $("#proj-child-name").closest("form").requestSubmit();
-    await wait(() => $("#chat-composer-engine")?.value === "pi" && $("#chat-model-connection")?.value === id, "Pi account lost");
-    await wait(() => $("#chat-composer-project")?.selectedOptions[0]?.textContent.includes("pi-studio"), "Pi folder lost");
+    await wait(() => boxKit.agent() === "pi" && boxKit.account() === id, "Pi account lost");
+    await wait(() => boxKit.text("chat-composer-project")?.includes("pi-studio"), "Pi folder lost");
     fit($("#chat-composer-form"));
     if (matchMedia("(min-width: 760px) and (hover: hover)").matches) {
       await wait(() => document.activeElement === $("#chat-input"), "desktop did not focus the new project chat");

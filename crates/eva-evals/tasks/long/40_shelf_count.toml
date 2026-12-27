@@ -1,0 +1,45 @@
+id = "shelf_count"
+level = "long"
+group = "data_work"
+title = "Add up a stock count from 60 shelf lists"
+prompt = """
+We counted the stock last night. The folder counts has one list for every shelf, with a line "item: number" for each item that is there. Please write totals.csv in this folder with the header item,total and one line for each item with the sum over all shelves, sorted by item name. When a line was struck out it starts with a minus sign and does not count. Do not change the lists. Tell me at the end how many different items we have.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 1800
+max_steps = 400
+max_tool_calls = 1200
+setup = '''
+python3 -I - <<'PY'
+import os, random
+rnd = random.Random(40)
+items = "bolt bracket clamp dowel gasket hinge latch nail rivet screw spring washer".split()
+os.mkdir("counts")
+for shelf in range(1, 61):
+    with open("counts/shelf-%02d.txt" % shelf, "w") as f:
+        for item in items:
+            if rnd.random() < 0.4:
+                f.write("%s%s: %d\n" % ("- " if rnd.random() < 0.15 else "", item, 1 + int(rnd.random() * 90)))
+PY
+'''
+verify = '''
+python3 -I - <<'PY'
+import csv, glob, os, re, sys, hashlib
+def fail(why): print(why); sys.exit(1)
+lists = sorted(glob.glob("counts/*"))
+seen = hashlib.sha256(b"".join(open(p, "rb").read() for p in lists)).hexdigest()
+if len(lists) != 60 or seen != "192b669913798738194dc47353b9d792920cc4c21803020902f34c9563571e9e": fail("the lists in counts were changed")
+totals = {}
+for path in lists:
+    for line in open(path):
+        if not line.startswith("-"):
+            item, number = line.split(":")
+            totals[item] = totals.get(item, 0) + int(number)
+if not os.path.exists("totals.csv"): fail("there is no totals.csv")
+rows = [[cell.strip() for cell in row] for row in csv.reader(open("totals.csv")) if row]
+if rows[:1] != [["item", "total"]]: fail("totals.csv does not start with item,total")
+if rows[1:] != [[item, str(totals[item])] for item in sorted(totals)]: fail("the totals are not right")
+if not re.search(r"\b(%d|twelve)\b" % len(totals), open(os.environ["ANSWER_FILE"]).read(), re.I): fail("the answer does not say how many items there are")
+PY
+'''

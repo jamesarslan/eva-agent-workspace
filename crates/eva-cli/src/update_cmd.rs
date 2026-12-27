@@ -3,6 +3,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use clap::Args;
@@ -10,9 +11,28 @@ use serde::{Deserialize, Serialize};
 
 use crate::{emit_error, out_line, print_json, Style};
 
-pub(crate) const DEFAULT_RELEASE_URL: &str =
-    "https://api.github.com/repos/jamesarslan/eva-agent-workspace/releases/latest";
+/// Build the GitHub Releases API URL from `CARGO_PKG_REPOSITORY`
+/// (`https://github.com/OWNER/NAME` -> `https://api.github.com/repos/OWNER/NAME/releases/latest`).
+pub(crate) fn release_url_for_repo(repo: &str) -> String {
+    let trimmed = repo.trim().trim_end_matches('/').trim_end_matches(".git");
+    if let Some(slug) = trimmed
+        .strip_prefix("https://github.com/")
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+    {
+        if !slug.is_empty() {
+            return format!("https://api.github.com/repos/{slug}/releases/latest");
+        }
+    }
+    String::new()
+}
+
+pub(crate) static DEFAULT_RELEASE_URL: LazyLock<String> =
+    LazyLock::new(|| release_url_for_repo(env!("CARGO_PKG_REPOSITORY")));
+#[cfg(feature = "full")]
 const INSTALLED_FILES_MARKER: &str = ".eva-installed-files";
+#[cfg(not(feature = "full"))]
+/// The install scripts of the agent put it beside the program.
+const INSTALLED_FILES_MARKER: &str = "THIRD-PARTY-NOTICES.txt";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Args)]
@@ -65,7 +85,9 @@ pub(crate) struct SystemUpdateHost;
 
 impl UpdateHost for SystemUpdateHost {
     fn current_exe(&self) -> Option<PathBuf> {
-        std::env::current_exe().ok()
+        // On a Mac this is the link in ~/.local/bin, and the files of the installation lie beside the
+        // program itself.
+        std::env::current_exe().ok().map(|exe| exe.canonicalize().unwrap_or(exe))
     }
 
     fn platform(&self) -> String {
@@ -131,12 +153,22 @@ pub(crate) fn validate_source_url(url: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
-/// Detect whether Eva was installed from a release bundle, built from source, or installed via cargo.
+/// Inno Setup puts this beside the programs it installed.
+const UNINSTALLER: &str = "unins000.exe";
+
+/// Detect whether Eva came with the Windows installer, a Linux package or a release bundle, was
+/// built from source, or was installed via cargo.
 pub(crate) fn detect_install_mode(exe_path: Option<&Path>) -> &'static str {
     let Some(exe) = exe_path else {
         return "cargo";
     };
     if let Some(dir) = exe.parent() {
+        if dir.join(UNINSTALLER).is_file() {
+            return "installer";
+        }
+        if dir == Path::new("/usr/bin") {
+            return "package";
+        }
         if dir.join(INSTALLED_FILES_MARKER).is_file() {
             return "bundle";
         }
@@ -175,14 +207,25 @@ pub(crate) fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
+#[cfg(feature = "full")]
 fn upgrade_instructions(is_windows: bool, install_mode: &str) -> (String, String) {
-    let rollback_note = if is_windows {
+    let rollback_note = if install_mode == "installer" {
+        "Run the setup file of the older version.".to_string()
+    } else if install_mode == "package" {
+        "Install the package of the older version.".to_string()
+    } else if is_windows {
         "install.ps1 keeps *.previous backups next to each binary for instant rollback.".to_string()
     } else {
         "install.sh keeps *.previous backups next to each binary for instant rollback.".to_string()
     };
 
     let upgrade_command = match (is_windows, install_mode) {
+        (_, "installer") => {
+            "Download Eva-<version>-windows-x86_64-setup.exe from the release page and run it. It replaces the programs, keeps your data and starts Eva again.".to_string()
+        }
+        (_, "package") => {
+            "Download the .deb or .rpm from the release page, install it with your package manager (sudo apt install ./eva_<version>_amd64.deb or sudo dnf install ./eva-<version>-1.x86_64.rpm), then run eva service restart".to_string()
+        }
         (true, "bundle") => {
             "Download the release zip and SHA256SUMS, verify with Get-FileHash -Algorithm SHA256, unpack, then run .\\install.ps1".to_string()
         }
@@ -198,6 +241,22 @@ fn upgrade_instructions(is_windows: bool, install_mode: &str) -> (String, String
     };
 
     (upgrade_command, rollback_note)
+}
+
+#[cfg(not(feature = "full"))]
+/// How to update and how to go back. The scripts of the repository do both.
+fn upgrade_instructions(is_windows: bool, install_mode: &str) -> (String, String) {
+    let page = env!("CARGO_PKG_REPOSITORY");
+    if install_mode == "source" {
+        return ("git pull, then cargo build --release --locked -p eva-cli".into(), "Check out the tag of the older version and build it.".into());
+    }
+    if install_mode == "cargo" {
+        let line = format!("cargo install --locked --force --git {page} eva-cli");
+        return (line.clone(), format!("{line} --tag v<version>"));
+    }
+    let raw = page.replacen("https://github.com/", "https://raw.githubusercontent.com/", 1);
+    let line = if is_windows { format!("irm {raw}/main/install.ps1 | iex") } else { format!("curl -fsSL {raw}/main/install.sh | sh") };
+    (line, "Set EVA_VERSION to the older version and run the same line.".into())
 }
 
 pub(crate) fn run_update(args: &UpdateArgs, json: bool, style: &Style) -> io::Result<ExitCode> {
@@ -220,7 +279,7 @@ pub(crate) fn run_update_with_host(
     let source_url = args
         .source
         .as_deref()
-        .unwrap_or(DEFAULT_RELEASE_URL);
+        .unwrap_or(DEFAULT_RELEASE_URL.as_str());
 
     if args.check || args.source.is_some() {
         if let Err(msg) = validate_source_url(source_url) {
@@ -353,6 +412,9 @@ mod tests {
 
         fs::write(dir.join(INSTALLED_FILES_MARKER), b"eva\neva-d\n").unwrap();
         assert_eq!(detect_install_mode(Some(&exe)), "bundle");
+        fs::write(dir.join(UNINSTALLER), b"").unwrap();
+        assert_eq!(detect_install_mode(Some(&exe)), "installer");
+        assert_eq!(detect_install_mode(Some(Path::new("/usr/bin/eva"))), "package");
 
         let source_exe = PathBuf::from("/home/user/demo-repo/target/debug/eva");
         assert_eq!(detect_install_mode(Some(&source_exe)), "source");
@@ -360,17 +422,47 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(not(feature = "full"))]
+    #[test]
+    fn the_agent_is_updated_the_way_it_was_installed() {
+        let how = |windows, mode| upgrade_instructions(windows, mode).0;
+        assert!(how(false, "bundle").starts_with("curl -fsSL https://raw.githubusercontent.com/"), "{}", how(false, "bundle"));
+        assert!(how(false, "bundle").ends_with("/main/install.sh | sh"));
+        assert!(how(true, "bundle").ends_with("/main/install.ps1 | iex"));
+        assert!(how(false, "cargo").starts_with("cargo install ") && how(true, "source").starts_with("git pull"));
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn each_way_to_install_has_its_own_way_to_update() {
+        for (mode, how) in [("installer", "setup.exe"), ("package", "sudo dnf install"), ("bundle", "install.")] {
+            for windows in [true, false] {
+                assert!(upgrade_instructions(windows, mode).0.contains(how), "{mode}");
+            }
+        }
+    }
+
     #[test]
     fn default_release_url_is_the_public_repository() {
+        let url = DEFAULT_RELEASE_URL.as_str();
+        assert_eq!(url, release_url_for_repo(env!("CARGO_PKG_REPOSITORY")));
+        #[cfg(feature = "full")]
+        assert_eq!(url, "https://api.github.com/repos/jamesarslan/eva-agent-workspace/releases/latest");
+        assert!(url.starts_with("https://api.github.com/repos/"), "{url}");
+        assert!(url.ends_with("/releases/latest"), "{url}");
         assert_eq!(
-            DEFAULT_RELEASE_URL,
-            "https://api.github.com/repos/jamesarslan/eva-agent-workspace/releases/latest"
+            release_url_for_repo("https://github.com/demo-owner/demo-repo"),
+            "https://api.github.com/repos/demo-owner/demo-repo/releases/latest"
+        );
+        assert_eq!(
+            release_url_for_repo("https://github.com/demo-owner/demo-repo.git"),
+            "https://api.github.com/repos/demo-owner/demo-repo/releases/latest"
         );
     }
 
     #[test]
     fn validate_source_url_enforces_strict_https() {
-        assert!(validate_source_url(DEFAULT_RELEASE_URL).is_ok());
+        assert!(validate_source_url(&DEFAULT_RELEASE_URL).is_ok());
         assert!(validate_source_url("https://example.com/releases/latest").is_ok());
         assert!(validate_source_url("http://example.com/releases/latest").is_err());
         assert!(validate_source_url("file:///tmp/release.json").is_err());

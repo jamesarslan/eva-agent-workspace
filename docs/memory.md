@@ -2,6 +2,16 @@
 
 Use a **folder note** for a decision that should follow a project into a new chat. Use **All projects** for something you want to share everywhere, such as a preferred unit of measurement. Keep a detail in the current chat if other chats should not pick it up as a saved note.
 
+## Notes for every chat
+
+Open **Settings → Memory & Best Practices → Notes for every chat**. These short notes go with each chat, except for agents that keep their own memory. Rules go first, then reply styles, preferences and facts. If the notes no longer fit, the list shows which ones Eva leaves out.
+
+Use **Add note for every chat**, **Edit** or **Delete**. A note has at most 240 characters. A longer one is refused instead of cut. If you add a note with a name that is already in the list, Eva says so and replaces the older text only when you save again. After each change, **Undo** puts the earlier text back. An agent can save a note here when you ask it to remember something. The reply then shows **Saved a note to memory** with its own **Undo**. If the note changed again after that, Undo leaves it alone and says so.
+
+Eva Native never writes here directly in two cases. An agent whose shared memory is off drafts the note instead. The same happens when your message has an attached file, or when the agent used a tool that can return text from someone else while answering. That covers project files, file searches, commands, helpers, web pages and plugin results. Both drafts wait in **Review suggestions**. Eva tracks this for the current message only. The Classic engine has no drafts. There an agent whose shared memory is off, or one that answers a message with a file, cannot save the note, and a line under the reply says why.
+
+A command-line agent that has Eva's MCP tools can save a note here directly, because Eva cannot see what it read first. The list marks these notes **Saved by a connected agent**. In a FreeHand chat, an agent whose shared memory is off does not get the memory tools.
+
 ## Remember a project decision
 
 1. Open **Settings → Memory & Best Practices → Add folder**. Pick **This computer** and the project folder, then choose **Use this folder**.
@@ -33,6 +43,12 @@ Eva saves only the first line after a successful Chat reply or an accepted Work 
 
 In a project, automatic notes go only to its enabled folder. If that folder has no permission to save marked lines, the line is skipped. Outside a project, the **All projects** switches control capture.
 
+## Keep notes current
+
+Choose **Edit** to correct a note. When you save a note about the same subject as an existing one, Eva shows both. **Replace this note** keeps the older one in the list and out of recall. **Keep both** leaves them as they are. Use **Use again** to bring a replaced note back. If you delete the newer note, Eva uses the older one again.
+
+Automatic notes that no request matched for 90 days are set aside when Eva starts. Decisions, constraints and notes you wrote yourself stay. Nothing is deleted, and **Use again** restores a note. When a location reaches 100 automatic notes, a notice under the reply tells you that Eva stopped saving marked lines there.
+
 ## Group repeated notes for recall
 
 Select a location and open **Recall preview**. The counts show how many automatically saved notes qualify for recall and how many would remain after grouping. For example, `Lesson: Check dimensions.` and `Lesson: Check  dimensions.` differ by one extra space. The preview shows which copy Eva would use.
@@ -45,7 +61,9 @@ Use **Show more** to review older notes. In **Find a note here**, every search w
 
 ## Review what the model can receive
 
-For a Chat question and the first regular Work message, Eva searches enabled notes locally. It gives priority to keyword matches and alternates between the folder and shared notes. The combined note block sent to the model is limited to 1,200 characters. Keep important details near the start of a note.
+For a Chat question and the first regular Work message, Eva searches enabled notes locally. It matches other forms of the same English word, so `lanterns` finds `lantern`. Closer matches go first. Notes you rated helpful gain weight and older notes lose some, except decisions and constraints. A note that barely matches the request stays out. When two decisions or constraints look alike, the newer one goes first and the model is told to follow it if they disagree. Eva leaves the older one out only after you choose **Replace this note**, because two similar rules can both apply. The combined note block sent to the model is limited to 1,200 characters. Keep important details near the start of a note.
+
+Text without spaces between words, such as Japanese or Chinese, only matches when the note contains the same run of characters.
 
 Use **Helpful** or **Unhelpful** to rate a note. More negative than positive ratings keep it out of automatic recall. Turn off a location to keep its notes for later, or choose **Delete → Delete note** to remove a note. Eva Native refreshes the current notes when resuming a chat. Earlier messages, recorded sessions and material already sent to a provider can still contain the original details.
 
@@ -63,11 +81,11 @@ Each connection uses a private temporary working folder and a fresh vendor sessi
 
 ## Continue a long chat
 
-- **Eva Native** can shorten older tool results and ask the model to summarize earlier turns when space runs low. This can count toward provider usage. The summary belongs to that session. The saved conversation remains available.
+- **Eva Native** can shorten older tool results and ask the model to summarize earlier turns when space runs low. Your newest message is always sent whole, and a shortened result says that a part was left out, so that the model can ask for it again. This can count toward provider usage. The summary belongs to that session. The saved conversation remains available.
 - **Classic** normally sends the six most recent questions and replies.
 - **Command-line agents with a saved account** receive recent complete messages from the same chat, up to 200 messages and 64 KiB of formatted text. A notice below the reply tells you when some or all prior messages did not fit. Restate any detail needed for the next answer.
 
-When you [switch the agent or account](agent-sign-ins.md#switch-in-chat), review who will receive your earlier questions and replies. Eva refuses an oversized handoff. Start a new chat with the details you want to share. Moving an existing chat to another project keeps its questions and replies, so use a new chat if those should stay separate.
+When you [switch the agent or account](more-coding-agents.md#switch-in-chat), review who will receive your earlier questions and replies. Eva refuses an oversized handoff. Start a new chat with the details you want to share. Moving an existing chat to another project keeps its questions and replies, so use a new chat if those should stay separate.
 
 FreeHand starts a fresh session if a saved named chat has no recorded folder or its folder has changed. Its previous messages remain in Eva.
 

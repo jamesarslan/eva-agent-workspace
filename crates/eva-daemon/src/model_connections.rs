@@ -11,10 +11,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
 use axum::Router;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use eva_plugins::{SystemVault, Vault, VAULT_SERVICE};
+use eva_plugins::{openrouter, HostVault, Vault, VAULT_SERVICE};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
+use eva_model_api::Trouble;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -28,7 +28,10 @@ use eva_worklevel::WorkLevel;
 use crate::work_sessions_api::check_owner;
 
 pub(crate) mod freehand;
+mod limits;
+mod native;
 pub(crate) mod omp;
+mod own_api;
 pub(crate) mod pi;
 mod relay;
 pub(crate) use relay::Bridge;
@@ -36,23 +39,27 @@ pub const MODEL: &str = "openrouter/free";
 pub(crate) const ENDPOINT: &str = "https://openrouter.ai/api/v1";
 const EXPIRES: Duration = Duration::from_secs(600);
 const MAX_PENDING: usize = 8;
+const KEY_VARIABLE: &str =
+    "The key variable of this account is not set where Eva runs. Set it, restart Eva and try again.";
 const MISSING: &str =
-    "This model connection is unavailable. Reconnect in Models or choose another account.";
+    "This model connection is unavailable. Sign in again in Models or choose another account.";
 const STORAGE: &str = "Could not update model connections. Nothing was switched.";
 const VAULT: &str = "Cannot open the system credential vault. Unlock it and try again.";
 const LOGIN: &str = "Sign-in expired or cancelled. Start again from Models.";
 const BUSY: &str = "This account changed. Check it in Models and resume the session.";
 const DUPLICATE: &str =
-    "There is already an account with this name. Reconnect it or choose a new name.";
+    "There is already an account with this name. Sign in to it again or choose a new name.";
 const BAD_INPUT: &str = "Check the account details and try again.";
 const PROVIDER: &str = "OpenRouter is unavailable. Check your connection and try again later.";
 const TIMEOUT: &str = "OpenRouter timed out. Check the last completed step before retrying.";
 const AUTH: &str =
-    "OpenRouter rejected this sign-in. Reconnect in Models or update the CLI connection.";
+    "OpenRouter rejected this sign-in. Sign in again in Models or update the CLI connection.";
 const ACCESS: &str =
     "OpenRouter denied access (403). Check the account permissions with OpenRouter.";
 const PAYMENT: &str = "OpenRouter requires payment (402). Check the account’s credit and spending limits before retrying.";
 const LIMITED: &str = "OpenRouter rate limit (429). Wait before retrying.";
+pub(crate) const MODEL_BUSY: &str =
+    "This model is still answering another request. Retry the last step when it finishes.";
 
 // Keep relay and session errors on the same closed list. Never forward provider
 // text or raw headers, or advise an earlier retry than the server requested.
@@ -175,13 +182,13 @@ impl Revision {
         self.shared.as_ref().is_none_or(|p| p.provider == "openrouter")
     }
 
-    fn send(&self, provider: &dyn Provider, key: &str, body: Value) -> ChatResult {
+    fn send(&self, provider: &dyn Provider, key: &str, body: Value, session: Option<&str>) -> ChatResult {
         // Never treat a new connection kind as an OpenRouter account.
         match &self.shared {
             None => provider.chat(key, body),
             Some(rec) if rec.supported() && rec.provider == "openrouter" => provider.chat(key, body),
             Some(rec) if rec.supported() && (rec.provider == "openai_compat" || rec.eva_local()) => {
-                provider.compatible_chat(&rec.base_url, key, body)
+                provider.compatible_chat(rec, key, body, session)
             }
             _ => Err(MISSING.into()),
         }
@@ -211,9 +218,7 @@ pub(crate) fn scrub(frame: &mut Value, base: &str) -> std::result::Result<(), St
 }
 
 fn opaque() -> Result<String> {
-    let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).map_err(|_| STORAGE)?;
-    Ok(URL_SAFE_NO_PAD.encode(bytes))
+    openrouter::random().ok_or(STORAGE)
 }
 
 pub(crate) fn account_name(label: &str) -> Result<String> {
@@ -238,10 +243,6 @@ fn key_valid(key: &str) -> bool {
     (8..=1024).contains(&key.len()) && key.bytes().all(|c| c.is_ascii_graphic())
 }
 
-fn challenge(verifier: &str) -> String {
-    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
-}
-
 pub fn init(conn: &rusqlite::Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS model_connections (
@@ -258,38 +259,76 @@ pub fn init(conn: &rusqlite::Connection) -> Result<()> {
 struct ChatFailure {
     message: &'static str,
     retry: Option<StatusCode>,
+    /// How long the service asked to wait before that.
+    wait: Option<Duration>,
 }
 
 impl From<&'static str> for ChatFailure {
     fn from(message: &'static str) -> Self {
-        Self { message, retry: None }
+        Self { message, retry: None, wait: None }
     }
 }
 
 type ChatResult = std::result::Result<ureq::Response, ChatFailure>;
 
 trait Provider: Send + Sync {
+    fn local_props(&self, _url: &str) -> Option<Value> {
+        None
+    }
+    /// Ask servers on this computer which effort levels their models take, before a list shows them.
+    fn learn_efforts(&self, _places: Vec<crate::server_effort::Place>) {}
+    /// Read what the service at this address says about its model, when Eva does not know it yet.
+    fn know(&self, _service: &str, _key: &str, _model: &str) {}
     fn check(&self, key: &str) -> Result<()>;
     fn exchange(&self, code: &str, verifier: &str) -> Result<String>;
     fn chat(&self, key: &str, body: Value) -> ChatResult;
-    fn compatible_chat(&self, base: &str, key: &str, body: Value) -> ChatResult {
+    fn compatible_chat(
+        &self,
+        saved: &crate::local::SharedProviderRecord,
+        key: &str,
+        body: Value,
+        session: Option<&str>,
+    ) -> ChatResult {
         // This URL comes exclusively from the validated saved connection.
-        let endpoint = if base.ends_with("/chat/completions") { base.to_owned() }
-            else if base.ends_with("/v1") { format!("{base}/chat/completions") }
-            else { format!("{base}/v1/chat/completions") };
-        let mut request = ureq::AgentBuilder::new()
-            .redirects(0)
-            .try_proxy_from_env(false)
-            .timeout_connect(Duration::from_secs(7))
-            .timeout(Duration::from_secs(120))
-            .build().post(&endpoint);
-        if !key.is_empty() {
-            request = request.set("Authorization", &format!("Bearer {key}"));
-        }
-        accept_chat(request.send_json(body), ChatEndpoint::Compatible)
+        let endpoint = format!("{}/chat/completions", saved.api_base());
+        let payload = serde_json::to_vec(&body).map_err(|_| ChatFailure::from(PROVIDER))?;
+        let less_thinking = native::thinks_less(&body);
+        drop(body);
+        let request = compatible_request(saved, &endpoint, key, session, payload.len());
+        accept_chat(send_once(request, payload), ChatEndpoint::Compatible, less_thinking)
+    }
+    /// Where Eva Native's own requests to Anthropic and OpenAI go.
+    fn own_address(&self, saved: &crate::local::SharedProviderRecord, service: eva_model_api::Service) -> ureq::Request {
+        own_api::address(saved, service)
     }
 }
 struct OpenRouter;
+
+fn compatible_request(
+    saved: &crate::local::SharedProviderRecord,
+    endpoint: &str,
+    key: &str,
+    session: Option<&str>,
+    payload_len: usize,
+) -> ureq::Request {
+    let mut request = limits::streaming(limits::silence(saved, payload_len))
+        .try_proxy_from_env(false)
+        .build()
+        .post(endpoint)
+        .set("Content-Type", "application/json");
+    if !key.is_empty() {
+        request = request.set("Authorization", &format!("Bearer {key}"));
+    }
+    if let Some(session) = session.filter(|_| eva_harness::is_opencode(&saved.api_base())) {
+        request = request.set(eva_harness::OPENCODE_SESSION_HEADER, session);
+    }
+    request
+}
+
+/// Sends a request and keeps nothing of it. A conversation can be long and the answer slow.
+fn send_once(request: ureq::Request, payload: Vec<u8>) -> std::result::Result<ureq::Response, ureq::Error> {
+    request.set("Content-Length", &payload.len().to_string()).send(std::io::Cursor::new(payload))
+}
 
 fn retry_hint(value: &str, now: i64) -> Option<&'static str> {
     let seconds = if value.bytes().all(|c| c.is_ascii_digit()) {
@@ -303,6 +342,30 @@ fn retry_hint(value: &str, now: i64) -> Option<&'static str> {
     RETRY_HINTS
         .iter()
         .find_map(|&(wait, hint)| (seconds > 0 && seconds <= wait).then_some(hint))
+}
+
+/// Whether this is about an account that cannot answer now, so that another model may take over. An
+/// account that changed meanwhile is not: a person looks at that first.
+pub(crate) fn cannot_answer(reason: &str) -> bool {
+    not_set_up(reason) || [AUTH, ACCESS, PAYMENT, PROVIDER, TIMEOUT, LIMITED, SERVER_AWAY, SERVER_SILENT].contains(&reason)
+        || [401, 402, 429, 500, 504].iter().any(|status| server_error(*status) == reason)
+        || RETRY_HINTS.iter().any(|(_, hint)| *hint == reason)
+        || Trouble::is_account(reason)
+}
+
+/// Whether Eva could not even ask, because the key is not there.
+pub(crate) fn not_set_up(reason: &str) -> bool {
+    [MISSING, VAULT, KEY_VARIABLE].contains(&reason)
+}
+
+/// What a person does about it: change the key, or look at the account. Nothing when only time helps.
+pub(crate) fn repair(reason: &str) -> Option<&'static str> {
+    match reason {
+        AUTH | ACCESS | MISSING | SERVER_REFUSED => Some("key"),
+        PAYMENT | VAULT | KEY_VARIABLE | SERVER_PAYMENT => Some("account"),
+        _ if Trouble::is_account(reason) => Some("account"),
+        _ => None,
+    }
 }
 
 fn provider_error(status: u16) -> Option<&'static str> {
@@ -326,10 +389,17 @@ enum ChatEndpoint {
 const SERVER_TIMEOUT: &str =
     "The model server timed out. Check the last completed step before retrying.";
 
+const SERVER_REFUSED: &str = "The model server rejected access. Check this connection in Models.";
+const SERVER_AWAY: &str = "The model server does not answer. Start it, or check its address in Models.";
+const SERVER_SILENT: &str =
+    "The selected model server did not answer. Check its address and the last completed step before retrying.";
+const SERVER_PAYMENT: &str =
+    "The model server requires payment. Check the account balance and spending limits.";
+
 fn server_error(status: u16) -> &'static str {
     match status {
-        401 | 403 => "The model server rejected access. Check this connection in Models.",
-        402 => "The model server requires payment. Check the account balance and spending limits.",
+        401 | 403 => SERVER_REFUSED,
+        402 => SERVER_PAYMENT,
         408 | 504 => SERVER_TIMEOUT,
         429 => "The model server is rate limiting requests. Wait before retrying.",
         500..=599 => "The model server is unavailable. Check the server and try again later.",
@@ -337,7 +407,22 @@ fn server_error(status: u16) -> &'static str {
     }
 }
 
-fn accept_chat(reply: std::result::Result<ureq::Response, ureq::Error>, endpoint: ChatEndpoint) -> ChatResult {
+fn accept_chat(
+    reply: std::result::Result<ureq::Response, ureq::Error>,
+    endpoint: ChatEndpoint,
+    less_thinking: bool,
+) -> ChatResult {
+    if let Err(ureq::Error::Status(code @ (400 | 413 | 422 | 500), response)) = reply {
+        let mut body = Vec::new();
+        let _ = response.into_reader().take(65536).read_to_end(&mut body);
+        if let Some(message) = native::refusal(code, &String::from_utf8_lossy(&body), less_thinking) {
+            return Err(ChatFailure { message, retry: Some(StatusCode::BAD_REQUEST), wait: None });
+        }
+        return Err(ChatFailure::from(match endpoint {
+            ChatEndpoint::OpenRouter => provider_error(code).unwrap_or(PROVIDER),
+            ChatEndpoint::Compatible => server_error(code),
+        }));
+    }
     // Let the harness own the only retry budget. Never shorten a provider's
     // requested wait, or replay a request whose delivery is uncertain.
     let retry = match &reply {
@@ -358,10 +443,14 @@ fn accept_chat(reply: std::result::Result<ureq::Response, ureq::Error>, endpoint
             Err(ureq::Error::Transport(t)) if transport_io(&t).is_some_and(timed_out) => {
                 Err(SERVER_TIMEOUT)
             }
-            _ => Err("The selected model server did not answer. Check its address and the last completed step before retrying."),
+            // Nothing was sent, so there is no step to look at first.
+            Err(ureq::Error::Transport(t)) if matches!(t.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns) => {
+                Err(SERVER_AWAY)
+            }
+            _ => Err(SERVER_SILENT),
         },
     };
-    result.map_err(|message| ChatFailure { message, retry })
+    result.map_err(|message| ChatFailure { message, retry, wait: None })
 }
 
 fn transport_io(error: &ureq::Transport) -> Option<std::io::ErrorKind> {
@@ -408,6 +497,15 @@ fn client(timeout: u64) -> ureq::Agent {
         .build()
 }
 impl Provider for OpenRouter {
+    fn local_props(&self, url: &str) -> Option<Value> {
+        limits::fetch(url)
+    }
+    fn learn_efforts(&self, places: Vec<crate::server_effort::Place>) {
+        crate::server_effort::refresh(places);
+    }
+    fn know(&self, service: &str, key: &str, model: &str) {
+        eva_turns::ensure_facts(service, key, model);
+    }
     fn check(&self, key: &str) -> Result<()> {
         let reply = read_json(accept(
             client(12)
@@ -426,25 +524,40 @@ impl Provider for OpenRouter {
         Ok(())
     }
     fn exchange(&self, code: &str, verifier: &str) -> Result<String> {
-        let reply = read_json(accept(
-            client(15).post(&format!("{ENDPOINT}/auth/keys")).send_json(
-                json!({"code":code,"code_verifier":verifier,"code_challenge_method":"S256"}),
-            ),
-        )?)?;
-        reply["key"]
-            .as_str()
-            .filter(|k| key_valid(k))
-            .map(str::to_owned)
-            .ok_or(AUTH)
+        openrouter::key_for(verifier, code).map_err(|why| match why {
+            openrouter::NoKey::Code => AUTH,
+            openrouter::NoKey::Away => PROVIDER,
+        })
     }
     fn chat(&self, key: &str, body: Value) -> ChatResult {
-        accept_chat(
-            client(120)
-                .post(&format!("{ENDPOINT}/chat/completions"))
-                .set("Authorization", &format!("Bearer {key}"))
-                .send_json(body),
-            ChatEndpoint::OpenRouter,
-        )
+        let less_thinking = native::thinks_less(&body);
+        let payload = serde_json::to_vec(&body).map_err(|_| ChatFailure::from(PROVIDER))?;
+        drop(body);
+        let request = limits::streaming(limits::SILENCE)
+            .https_only(true)
+            .build()
+            .post(&format!("{ENDPOINT}/chat/completions"))
+            .set("Content-Type", "application/json")
+            .set("Authorization", &format!("Bearer {key}"));
+        accept_chat(send_once(request, payload), ChatEndpoint::OpenRouter, less_thinking)
+    }
+}
+
+/// One very small request to this account and model, only when a person presses Check.
+pub(crate) fn try_model(rec: &crate::local::SharedProviderRecord, key: &str) -> std::result::Result<(), String> {
+    let revision = Revision { generation: 0, digest: [0; 32], shared: Some(rec.clone()) };
+    // Newer OpenAI models refuse `max_tokens`, other services do not know its successor.
+    let limit = if rec.api_base() == "https://api.openai.com/v1" { "max_completion_tokens" } else { "max_tokens" };
+    let mut body = json!({"model": rec.model, "stream": false,
+        "messages": [{"role": "user", "content": "Reply with OK."}]});
+    body[limit] = json!(16);
+    let session = eva_harness::is_opencode(&rec.api_base()).then_some("eva-key-check");
+    let reply = revision.send(&OpenRouter, key, body, session).map_err(|e| e.message.to_string())?;
+    let said = read_json(reply).map_err(str::to_owned)?;
+    if said["choices"].as_array().is_some_and(|c| !c.is_empty()) {
+        Ok(())
+    } else {
+        Err("The service answered, but not with this model. Check the model ID.".into())
     }
 }
 
@@ -513,10 +626,11 @@ fn unique_name(conn: &rusqlite::Connection, name: &str) -> Result<()> {
 
 impl Accounts {
     pub fn new(cfg: Arc<EvaConfig>, db: EvaDb) -> Self {
+        let vault: Arc<dyn Vault + Send + Sync> = Arc::new(HostVault::open(db.data_dir()));
         Self {
             cfg,
             db,
-            vault: Arc::new(SystemVault::new()),
+            vault,
             native_logins: Default::default(),
             provider: Arc::new(OpenRouter),
             pending: Mutex::default(),
@@ -558,7 +672,13 @@ impl Accounts {
         self.current(id).map(|(key, _)| key)
     }
     fn lane_settings(&self) -> Result<EvaConfig> {
-        let p = self.db.data_dir().join("eva.toml");
+        // While Eva runs on the last settings that worked, those are the ones to compare with.
+        let name = if self.cfg.settings_watch.on_last_good() {
+            eva_doctor::LAST_GOOD_SETTINGS_FILE
+        } else {
+            crate::config::SETTINGS_FILE
+        };
+        let p = self.db.data_dir().join(name);
         let raw = std::fs::read_to_string(&p).map_err(|_| MISSING)?;
         crate::config::load_config_from_str_checked(&p, &raw)
             .map(|v| v.config)
@@ -601,7 +721,11 @@ impl Accounts {
                 if !shared.as_ref().is_some_and(|r| r.eva_local()) {
                     unavailable.insert(id.to_owned());
                 }
-                return Err(if result.is_err() { VAULT } else { MISSING });
+                return Err(match &shared {
+                    _ if result.is_err() => VAULT,
+                    Some(rec) if rec.key_variable().is_some() => KEY_VARIABLE,
+                    _ => MISSING,
+                });
             }
         };
         let revision = Revision {
@@ -693,6 +817,7 @@ impl Accounts {
             });
         }
         unavailable.remove(&id);
+        crate::local::menu::health::cleared(&self.db, &id);
         Ok(id)
     }
     fn remove(&self, id: &str) -> Result<()> {
@@ -729,7 +854,7 @@ impl Accounts {
     fn report_view(&self, composer: bool) -> Result<Value> {
         // Even Vault::has can read a password on some systems. This is a
         // snapshot of configured accounts, never an authorization decision.
-        let unavailable = self.unavailable.lock().map_err(|_| STORAGE)?.clone();
+        let mut unavailable = self.unavailable.lock().map_err(|_| STORAGE)?.clone();
         let conn = self.db.open_conn().map_err(|_| STORAGE)?;
         let mut stmt = conn
             .prepare("SELECT id,label FROM model_connections ORDER BY label COLLATE NOCASE")
@@ -753,6 +878,8 @@ impl Accounts {
             entry["preferred"] = json!(preferred.as_deref().is_some_and(|id| entry["id"] == id));
         }
         let providers = crate::local::list_shared_providers(&self.db);
+        self.provider.learn_efforts(crate::server_effort::places(&self.cfg.ready_lanes(), &providers));
+        unavailable.extend(crate::local::missing_key_ids(&providers));
         for rec in &providers {
             let id = rec.connection_id();
             let ready = rec.supported() && !unavailable.contains(&id);
@@ -760,7 +887,8 @@ impl Accounts {
                 crate::model_catalog::classify_shared_provider(rec);
             let thinking_levels = crate::model_catalog::shared_provider_thinking_levels(rec);
             let free_only = rec.provider == "openrouter" && crate::local::is_free_model(&rec.model);
-            let billing = if rec.local_server() {
+            let local = rec.local_server();
+            let billing = if local {
                 format!("Local · {}", rec.model)
             } else if rec.provider == "openrouter" && rec.model == MODEL {
                 "OpenRouter Free · API".into()
@@ -771,11 +899,15 @@ impl Accounts {
                 "id": id, "label": rec.label, "model": rec.model, "provider": rec.provider_name(),
                 "account_id": rec.account_id, "account_label": rec.account_label(&providers),
                 "category": category, "category_label": category_label, "auth_source": auth_source,
+                "local": local,
                 "can_change_model": rec.account_id.is_none() && !rec.eva_local(), "free_only": free_only,
                 "thinking_levels": thinking_levels,
+                "default_thinking": crate::model_catalog::shared_provider_default_thinking(rec),
                 "billing": billing, "keyless":rec.keyless, "reasoning_effort": rec.reasoning_effort, "chat_agents": ["harness", "omp", "pi"],
                 "ready": ready, "managed": false, "shared": true, "preferred": preferred.as_ref() == Some(&rec.id),
-                "detail": if ready { "Saved in Models." } else { "Check this connection in Models." }
+                "key_env": rec.key_variable(),
+                "detail": rec.missing_key().unwrap_or_else(||
+                    if ready { "Saved in Models." } else { "Check this connection in Models." }.into())
             }));
         }
         let mut fresh = None;
@@ -846,6 +978,13 @@ impl Accounts {
         if pin.is_some() {
             lanes.extend(crate::vertex_accounts::choices(&self.cfg, &self.db));
         }
+        lanes.extend(match pin {
+            Some(id) => crate::agent_profiles::lent::lane(&self.cfg, &self.db, id).ok(),
+            None if providers.is_empty() && !lanes.iter().any(|lane| lane.enabled) => {
+                crate::agent_profiles::lent::automatic(&self.cfg, &self.db)
+            }
+            None => None,
+        });
         let mut routes = lanes.iter().filter(|lane| {
             lane.enabled && !providers.iter().any(|p| p.id == lane.id)
                 && pin.is_none_or(|id| lane.id == id && !matches!(lane.kind, crate::router::LaneKind::Cli { .. }))
@@ -865,6 +1004,7 @@ impl Accounts {
             default_harnesses: &defaults,
             sign_in_options: &sign_in_options,
             omp_caps: &omp_caps,
+            omp_pending,
             omp_work_preset: &omp_work_preset,
             unavailable_ids: &unavailable,
             lane_reachability: None,
@@ -879,6 +1019,8 @@ impl Accounts {
             "freehand":{"supported":fh,"detail":freehand_reason}
         },
         "active_summary": bundle.active_summary,
+        "native_first": bundle.native_first,
+        "untested_models": [],
         "catalog": bundle.catalog});
         if let Some(obj) = out.as_object_mut() {
             if omp_pending {
@@ -912,10 +1054,7 @@ impl Accounts {
             return Err("Finish or cancel a pending sign-in before starting another.");
         }
         let verifier = opaque()?;
-        let url = format!(
-            "https://openrouter.ai/auth?code_challenge={}&code_challenge_method=S256",
-            challenge(&verifier)
-        );
+        let url = openrouter::page_for(&verifier);
         let id = Uuid::new_v4().simple().to_string();
         all.insert(
             id.clone(),
@@ -963,10 +1102,15 @@ impl Accounts {
             }
             (Action::Check(id), Input::Empty {}) => {
                 let revision = self.check(&id, None)?;
+                if revision.openrouter() {
+                    crate::local::menu::health::cleared(&self.db, &id);
+                }
                 let detail = if revision.openrouter() {
                     "OpenRouter accepted this API key. Model availability can change."
                 } else if revision.shared.as_ref().is_some_and(|p| p.keyless) {
                     "A local server is configured without a key. Send a message to test it."
+                } else if revision.shared.as_ref().is_some_and(|p| p.key_variable().is_some()) {
+                    "The key variable is set. The model server is checked when you send a message."
                 } else {
                     "The saved key is available. The model server is checked when you send a message."
                 };
@@ -1109,6 +1253,13 @@ async fn list(State(s): State<Arc<Accounts>>, headers: HeaderMap) -> Response {
         response(s.describe().await)
     }
 }
+/// The agents of `acp_agents` with their state. It starts none of them.
+async fn coding_agents(State(s): State<Arc<Accounts>>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_owner(&s.cfg, &headers) {
+        return forbidden(r);
+    }
+    response(tokio::task::spawn_blocking(|| json!({"agents": crate::acp_agents::list()})).await.map_err(|_| STORAGE))
+}
 async fn act(s: Arc<Accounts>, headers: HeaderMap, bytes: Bytes, a: Action) -> Response {
     let who = match check_owner(&s.cfg, &headers) {
         Ok(actor) => actor.to_ascii_lowercase(),
@@ -1161,6 +1312,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(s: Arc<Accounts>) -> Router<S> {
         );
     Router::new()
         .route("/api/local/agent-profiles", post(crate::agent_profiles::act))
+        .route("/api/local/coding-agents", get(coding_agents))
         .route(
             "/api/local/model-connections",
             get(list).post(|State(s), h, b| act(s, h, b, Action::Add)),
@@ -1171,4 +1323,4 @@ pub fn routes<S: Clone + Send + Sync + 'static>(s: Arc<Accounts>) -> Router<S> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

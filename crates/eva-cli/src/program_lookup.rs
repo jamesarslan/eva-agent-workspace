@@ -80,11 +80,29 @@ impl ProgramLookup for SystemProgramLookup {
     }
 }
 
+/// Finds the program of a vendor in which a person may be signed in.
+///
+/// Unit tests (`cfg!(test)`) never touch the host `PATH`; they inject a fake lookup instead.
+/// When `EVA_NO_FIXED_PATHS=1` is set (integration/demo tests on Unix and Windows), only `PATH`
+/// entries before the first standard system directory that live inside `std::env::temp_dir()` are
+/// searched, so tests never inspect real vendor programs while temp-dir test fakes still work.
+pub(crate) fn find_agent(program: &str) -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    if !fixed_paths_disabled() {
+        return find_program(program);
+    }
+    let path_var = env::var_os("PATH")?;
+    find_isolated_program_in_path(program, &path_var, false)
+}
+
 /// Resolve an external program through the shared lookup seam.
 pub(crate) fn find_program(program: &str) -> Option<PathBuf> {
     SystemProgramLookup::from_env().find_program(program)
 }
 
+#[cfg(feature = "full")]
 /// Resolve a clipboard program.
 ///
 /// When `EVA_NO_FIXED_PATHS=1` is set (tests), only search `PATH` entries that
@@ -96,10 +114,10 @@ pub(crate) fn find_clipboard_program(program: &str) -> Option<PathBuf> {
         return find_program(program);
     }
     let path_var = env::var_os("PATH")?;
-    find_clipboard_program_in_path(program, &path_var, false)
+    find_isolated_program_in_path(program, &path_var, false)
 }
 
-fn find_clipboard_program_in_path(
+fn find_isolated_program_in_path(
     program: &str,
     path_var: &OsStr,
     allow_fixed_paths: bool,
@@ -245,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_lookup_stops_at_system_dir_when_fixed_paths_disabled() {
+    fn isolated_lookup_stops_at_system_dir_and_allows_temp_dir_fakes() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -270,12 +288,12 @@ mod tests {
 
         let path_after_sys = env::join_paths([&before_dir, &sys_dir, &after_dir]).unwrap();
         assert_eq!(
-            find_clipboard_program_in_path(tool, &path_after_sys, false),
+            find_isolated_program_in_path(tool, &path_after_sys, false),
             None,
             "must not search past system directory when fixed paths are disabled"
         );
         assert_eq!(
-            find_clipboard_program_in_path(tool, &path_after_sys, true),
+            find_isolated_program_in_path(tool, &path_after_sys, true),
             Some(after_bin.clone()),
             "normal mode keeps scanning PATH"
         );
@@ -283,10 +301,18 @@ mod tests {
         let before_bin = before_dir.join(tool);
         fs::write(&before_bin, "#!/bin/sh\n").unwrap();
         assert_eq!(
-            find_clipboard_program_in_path(tool, &path_after_sys, false),
-            Some(before_bin),
+            find_isolated_program_in_path(tool, &path_after_sys, false),
+            Some(before_bin.clone()),
             "test stand-in inside temp_dir before system dir must be found"
         );
+
+        // Fixed paths and directories outside temp_dir are rejected when isolated.
+        assert_eq!(
+            find_isolated_program_in_path(&before_bin.to_string_lossy(), &path_after_sys, false),
+            None,
+            "direct paths must be rejected when fixed paths are disabled"
+        );
+        assert_eq!(find_agent(tool), None, "unit tests never find host vendor programs");
 
         let _ = fs::remove_dir_all(&root);
     }

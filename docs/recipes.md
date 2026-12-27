@@ -95,3 +95,7 @@ After review, repeat without `--print` to ask your chat model. **Hold build 8.**
 The import check passed on build 7. Look up or rerun that check on build 8
 and compare the result with the original log before approving a release.
 The draft is for review. Tagging and publishing are separate decisions.
+
+Use `tester-guide` to collect results from people. Paste what they report,
+with the build they tested, as evidence here. To move the approved build to
+the next branch, use `promote-release`.

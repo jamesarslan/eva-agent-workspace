@@ -32,6 +32,8 @@
   const writes = [], reads = [];
   let refresh = 0, loaded = "";
   const paint = () => renderSessions(host, props);
+  // This part is about the list of one folder.
+  [...host.querySelectorAll(".session-reach button")].find(b => b.textContent === "This folder").click();
   const props = {
     data: { folder, sessions }, folderQuery: folder,
     onFolderChange: value => { props.folderQuery = value; },

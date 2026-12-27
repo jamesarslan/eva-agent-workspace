@@ -1,3 +1,4 @@
+import { settingsLinks } from "./settings-links.js";
 import { freeHandTools } from "./agent-setup.js";
 import { watchSettings } from "./watch-sources.js";
 import { reviewRemoteMemory, closeRemoteMemory } from "./memory-remote.js";
@@ -5,8 +6,11 @@ import { reviewRemoteMemory, closeRemoteMemory } from "./memory-remote.js";
 // the models in order, Setup guide, and About.
 
 import { clear, el, formatDateTime, prefersReducedMotion } from "./dom.js";
-import { petSettings } from "./companions.js";
+import { companionSetting } from "./pet.js";
+import { elsewhere } from "./visit.js";
 import { deviceChecks } from "./device-checks.js";
+import { thisComputer } from "./this-computer.js";
+import { clearDiagnostics, diagnosticsPanel } from "./diagnostics.js";
 import {
   chip,
   commandBox,
@@ -27,6 +31,7 @@ import {
   bindMemoryScope,
   clearSecretsVault,
   deleteMemoryEntry,
+  editMemoryEntry,
   fetchMemoryConfig,
   fetchMemoryEntries,
   fetchMemoryScopes,
@@ -37,13 +42,17 @@ import {
   recordMemoryEntry,
   saveMemoryConfig,
   saveSecretsConfig,
+  setMemoryEntryState,
   trialPage,
 } from "./api.js";
 import { openFolderPickerDialog } from "./folder-picker.js";
+import { setOpener } from "./drafts.js";
 import { attachPastedSecretGuard, clearDraftSecrets, credentialSettingsLinks, detectSecrets, setCachedSecretsConfig } from "./secrets.js";
 import { isLevelVisible, LEVELS, LEVEL_META, normalizeLevel } from "./router.js";
+import { coreNotesSection, newCoreNotes, noteAuthor } from "./core-notes.js";
 import { settingsGuideButton } from "./settings-guide.js";
 import { clearMessaging, messagingPanel } from "./settings-messaging.js";
+import { webSearchPanel } from "./settings-web-search.js";
 const APPEARANCE_OPTIONS = [
   { id: "system", label: "System" },
   { id: "light", label: "Light" },
@@ -93,22 +102,22 @@ const SETTINGS_MAP_GROUPS = [
       },
       {
         id: "apps",
-        title: "Connections",
-        desc: "Find apps, subscriptions and MCP servers.",
-        keywords: "plugins accounts providers sign in",
+        title: "Tools",
+        desc: "Web search, browser, voice, apps and tool servers.",
+        keywords: "connections plugins accounts providers sign in",
         href: "#/connections",
       },
       {
         id: "models",
         title: "Models",
-        desc: "Manage model accounts, agent sign-ins and downloads.",
-        keywords: "provider api key subscription OpenRouter Vertex Gemini",
+        desc: "Choose the default model and what takes over. Manage accounts, sign-ins and downloads.",
+        keywords: "provider api key subscription OpenRouter Vertex Gemini model order backup",
         href: "#/models",
       },
       {
         id: "chat-defaults",
         title: "Chat defaults",
-        desc: "Set the Chat agent and mode, configure FreeHand or change Watch preferences.",
+        desc: "Set the Chat mode, configure FreeHand or change Watch preferences.",
         keywords: "engine default chat mode agent availability plan freeform build live monitor",
         anchor: "settings-harness-panel",
         feature: "chat_defaults",
@@ -118,6 +127,14 @@ const SETTINGS_MAP_GROUPS = [
         title: "Plugins & connectors",
         desc: "Connected accounts and allowed tools.",
         href: "#/plugins",
+      },
+      {
+        id: "web-search",
+        title: "Web search",
+        desc: "Choose where agents search the web, or switch search off.",
+        keywords: "duckduckgo searxng firecrawl exa internet browse news source",
+        anchor: "settings-web-search-panel",
+        feature: "web_search",
       },
       {
         id: "memory",
@@ -130,6 +147,7 @@ const SETTINGS_MAP_GROUPS = [
         id: "safety",
         title: "Safety & sandbox",
         desc: "Review approvals and Safe, Balanced or Turbo mode.",
+        keywords: "allow everything full access yolo permissions turbo safe balanced",
         anchor: "settings-work-level-panel",
         feature: "work_level",
       },
@@ -170,9 +188,16 @@ const SETTINGS_MAP_GROUPS = [
       {
         id: "system",
         title: "System",
-        desc: "First steps, offline checks and version details.",
-        keywords: "setup guide about",
+        desc: "Permissions of this computer, first steps and version details.",
+        keywords: "setup guide about notifications start at sign in accessibility offline checks",
         anchor: "settings-setup-panel",
+      },
+      {
+        id: "health-checks",
+        title: "Health checks",
+        desc: "See what is wrong with Eva and repair it.",
+        keywords: "doctor diagnostics problem broken fix repair settings file",
+        anchor: "settings-diagnostics-panel",
       },
       {
         id: "updates",
@@ -208,13 +233,13 @@ const SETTINGS_MAP_GROUPS = [
       {
         id: "machines",
         title: "Other computers",
-        desc: "Extra machines paired with Eva.",
+        desc: "Other computers that Eva works with.",
         href: "#/machines",
       },
       {
         id: "model-order",
-        title: "Model order",
-        desc: "Which model Eva tries first, and which next if it is busy.",
+        title: "Models in the settings file",
+        desc: "What each model is for, and whether it answers.",
         anchor: "settings-models-order-panel",
       },
       {
@@ -352,7 +377,7 @@ function buildSettingsMap(level, features, previousFilter, onAnchor) {
     if (!query) status.textContent = "";
     else if (count) status.textContent = count + (count === 1 ? " shortcut found." : " shortcuts found.");
     else status.textContent = hiddenMatches
-      ? "Choose All tools in General to see these shortcuts."
+      ? "Choose All options in General to see these shortcuts."
       : "No matching shortcuts. Try another word or clear the search.";
   }
   filter.addEventListener("input", () => { setExpanded(Boolean(filter.value.trim())); filterLinks(); });
@@ -403,7 +428,7 @@ function buildLevelPanel(level, onLevelChange) {
   }
   p.body.append(group, el("p", {
     id: "settings-level-hint", class: "hint",
-    text: "Choose All tools for runs and model order, or Everything for full paths too. Saved in this browser.",
+    text: "All options adds the default coding agent and the models in the settings file. Everything adds full folder paths. Saved in this browser.",
   }));
   return p.el;
 }
@@ -450,9 +475,7 @@ function buildAppearancePanel(themeChoice, onThemeChange) {
     palettes.append(button);
   }
   explain();
-  p.body.append(seg, palettes, hint, el("button", {
-    class:"btn", type:"button", text:"Companion & color", on:{click:petSettings},
-  }));
+  p.body.append(seg, palettes, hint, companionSetting());
   return p.el;
 }
 
@@ -1208,10 +1231,11 @@ export function plainLaneKind(kind) {
 export function laneKindExplanation(kind) {
   const lower = String(kind || "").trim().toLowerCase();
   if (lower.includes("vertex") || lower === "cloud") {
-    return "A model service signed in with its own tool.";
+    return "A model service signed in with its own tool or an API key.";
   }
   if (
-    lower.includes("openai") ||
+    // The word of the settings file for every server that speaks like OpenAI. "OpenAI" is the service.
+    kind === "openai" ||
     lower.includes("server") ||
     lower === "local" ||
     lower === "remote"
@@ -1239,7 +1263,7 @@ export function laneStateInfo(lane) {
     return {
       disabled: false,
       markState: "warn",
-      chipText: "Sign-in expired",
+      chipText: "Needs a sign-in",
       chipKind: "warn",
       detail: typeof lane.detail === "string" ? lane.detail.trim() : "",
     };
@@ -1296,7 +1320,7 @@ function buildLanesPanel({
     : Array.isArray(data)
       ? data
       : [];
-  const p = panel("Model routing order", {
+  const p = panel("Models in the settings file", {
     count: data ? lanes.length : undefined,
     id: "settings-models-order-panel",
   });
@@ -1415,11 +1439,6 @@ function purposeText(purposes) {
   return list.map((p) => PURPOSE_WORDS[p] || String(p)).join(", ");
 }
 
-const CHANGED_BY_WORDS = {
-  app: "from an app",
-  computer: "on the computer",
-};
-
 // The reachability check of /api/local/lanes for one model, matched by id.
 function reachabilityOf(lanesData, id) {
   const list = Array.isArray(lanesData && lanesData.lanes)
@@ -1430,10 +1449,10 @@ function reachabilityOf(lanesData, id) {
   return list.find((l) => l && l.id === id) || null;
 }
 
-// Plain state of one model in the order: left out, off in the file, not ready, or how it answers.
+// Plain state of one model of the settings file: turned off by the owner, off in the file, not ready, or how it answers.
 export function orderRowState(row, reach) {
   if (row.off_by === "owner") {
-    return { markState: "idle", chips: [chip("Left out")], detail: "", off: true };
+    return { markState: "idle", chips: [chip("Not used anywhere")], detail: "", off: true };
   }
   if (row.off_by === "config" || row.on === false) {
     return {
@@ -1463,58 +1482,24 @@ export function orderRowState(row, reach) {
   };
 }
 
-function orderButton({ text, action, lane, label, disabled, pending, onClick }) {
-  const names = {
-    first: "Use " + label + " first",
-    up: "Move " + label + " up",
-    down: "Move " + label + " down",
-    off: "Leave " + label + " out",
-    on: "Bring " + label + " back",
-  };
-  return el("button", {
-    class: "btn sm" + (action === "first" ? " order-first-btn" : ""),
-    type: "button",
-    text,
-    attrs: {
-      "aria-label": names[action],
-      "aria-disabled": disabled || pending ? "true" : null,
-      "data-order-lane": lane,
-      "data-order-action": action,
-    },
-    on: {
-      click: () => {
-        if (!disabled && !pending) onClick();
-      },
-    },
-  });
-}
-
 function buildModelOrderPanel({
   loading,
   error,
   data,
-  saving,
-  actionError,
   lanesData,
   expandedLaneIds,
   onToggleLane,
-  onFirst,
-  onMove,
-  onLeaveOut,
-  onBringBack,
-  onReset,
   onRetry,
 }) {
-  const rows = Array.isArray(data && data.lanes) ? data.lanes.filter((l) => l && l.id) : [];
-  const p = panel("Model routing order", {
+  const rows = Array.isArray(data && data.lanes) ? data.lanes.filter((l) => l && l.id && !l.added) : [];
+  const p = panel("Models in the settings file", {
     count: data ? rows.length : undefined,
     id: "settings-models-order-panel",
   });
   p.el.dataset.level = "work";
-  p.el.dataset.orderChangeable = "true";
-  p.body.append(el("p", { class: "hint" },
-    "This order applies to Eva’s own replies. To choose a ChatGPT model or default sign-in, open ",
-    el("a", { attrs: { href: "#/models" }, text: "Models → Agent sign-ins" }), "."));
+  p.body.append(el("p", { class: "lanes-intro" },
+    "What each model is for, and whether it answers. Choose the default model and what takes over in ",
+    el("a", { attrs: { href: "#/models" }, text: "Models" }), "."));
 
   if (loading && !data) {
     p.body.append(skeleton(3, "models"));
@@ -1537,103 +1522,21 @@ function buildModelOrderPanel({
     return p.el;
   }
 
-  p.body.append(
-    el("p", {
-      class: "lanes-intro",
-      text: "Eva tries these models in order and moves down the list when one does not answer. Changes apply from the next message, without a restart.",
-    }),
-  );
-
   if (!rows.length) {
     p.body.append(empty("No models configured"));
     return p.el;
   }
 
-  const labelOf = (row) => row.label || "This model";
-  const first = rows.find((r) => r.id === data.answers_first) || null;
-  // The daemon names the first model that is on and ready; the last check may say it cannot answer.
-  const firstReach = first ? reachabilityOf(lanesData, first.id) : null;
-  let firstStuck = "";
-  if (firstReach && firstReach.enabled !== false && firstReach.needs_reauth === true) {
-    firstStuck = " Its sign-in has expired, so Eva uses the next model until it is signed in again.";
-  } else if (firstReach && firstReach.enabled !== false && firstReach.reachable === false) {
-    firstStuck = " It did not answer at the last check, so Eva uses the next model that does.";
-  }
-  p.body.append(
-    el(
-      "p",
-      { class: "order-first", id: "settings-models-first", tabindex: -1 },
-      first
-        ? ["Answers first: ", el("strong", { text: labelOf(first) }), "." + firstStuck]
-        : "No model can answer right now: every model is left out, switched off, or not ready.",
-    ),
-  );
-
-  const owner = data.source === "owner";
-  const when = owner ? formatDateTime(data.changed_at) : "";
-  const sourceText = owner
-    ? "You changed this order" +
-      (CHANGED_BY_WORDS[data.changed_by] ? " " + CHANGED_BY_WORDS[data.changed_by] : "") +
-      "." +
-      (when ? " " + when + "." : "")
-    : "This is the order in Eva’s settings file.";
-  p.body.append(
-    el(
-      "div",
-      { class: "order-source" },
-      el("p", { class: "order-source-text", id: "settings-models-source", text: sourceText }),
-      owner
-        ? el("button", {
-            class: "btn sm",
-            type: "button",
-            id: "settings-models-reset",
-            text: "Back to the order in the file",
-            attrs: { "aria-disabled": saving ? "true" : null },
-            on: {
-              click: () => {
-                if (!saving && onReset) onReset();
-              },
-            },
-          })
-        : null,
-    ),
-  );
-
-  const notes = Array.isArray(data.notes) ? data.notes.filter((t) => typeof t === "string" && t.trim()) : [];
-  for (const t of notes) p.body.append(el("p", { class: "hint order-note", text: t }));
-
-  if (actionError) {
-    p.body.append(
-      el(
-        "div",
-        { class: "order-error", id: "settings-models-error" },
-        notice("danger", actionError, { title: "Not changed" }),
-      ),
-    );
-  }
-  if (saving) {
-    p.body.append(el("p", { class: "hint", id: "settings-models-saving", text: "Saving the new order…" }));
-  }
-
-  const list = el("ol", {
-    class: "order-list",
-    attrs: {
-      "aria-label": "Models in the order Eva tries them",
-      "aria-busy": saving ? "true" : null,
-    },
-  });
-  rows.forEach((row, idx) => {
-    const label = labelOf(row);
+  const list = el("ul", { class: "order-list", attrs: { "aria-label": "Models in the settings file" } });
+  rows.forEach((row) => {
     const reach = reachabilityOf(lanesData, row.id);
     const st = orderRowState(row, reach);
-    const isFirst = first && row.id === first.id;
     const kindWords = plainLaneKind(row.kind_label || (reach && reach.kind) || row.kind);
     const metaParts = [kindWords];
     if (row.model) metaParts.push(row.model);
     if (row.host) metaParts.push(row.host);
 
     const chips = [];
-    if (isFirst) chips.push(chip("Answers first", "accent"));
     if (!st.off && row.read_only) chips.push(chip("Backup, read-only", "warn"));
     chips.push(...st.chips);
 
@@ -1672,13 +1575,12 @@ function buildModelOrderPanel({
         el(
           "div",
           { class: "lane-order" },
-          el("span", { class: "lane-index", text: String(idx + 1) }),
           mark(st.markState),
         ),
         el(
           "div",
           { class: "row-main" },
-          el("span", { class: "row-title", text: label }),
+          el("span", { class: "row-title", text: row.name || row.label || "This model" }),
           el("span", { class: "row-meta", text: metaParts.join(" · ") }),
           st.detail ? el("span", { class: "lane-detail" + (st.quiet ? " is-quiet" : ""), text: st.detail }) : null,
         ),
@@ -1687,144 +1589,10 @@ function buildModelOrderPanel({
       el("div", { class: "disclosure-body lane-body" }, bodyParts),
     );
 
-    const pending = Boolean(saving);
-    const actions = el(
-      "div",
-      {
-        class: "order-actions",
-        attrs: { role: "group", "aria-label": "Change the place of " + label },
-      },
-      row.off_by === "config"
-        ? null
-        : orderButton({
-            text: "Use first",
-            action: "first",
-            lane: row.id,
-            label,
-            disabled: idx === 0 && row.on !== false,
-            pending,
-            onClick: () => onFirst && onFirst(row),
-          }),
-      orderButton({
-        text: "Move up",
-        action: "up",
-        lane: row.id,
-        label,
-        disabled: idx === 0,
-        pending,
-        onClick: () => onMove && onMove(row, -1),
-      }),
-      orderButton({
-        text: "Move down",
-        action: "down",
-        lane: row.id,
-        label,
-        disabled: idx === rows.length - 1,
-        pending,
-        onClick: () => onMove && onMove(row, 1),
-      }),
-      row.off_by === "owner"
-        ? orderButton({
-            text: "Bring back",
-            action: "on",
-            lane: row.id,
-            label,
-            disabled: false,
-            pending,
-            onClick: () => onBringBack && onBringBack(row),
-          })
-        : row.off_by === "config"
-          ? null
-          : orderButton({
-              text: "Leave out",
-              action: "off",
-              lane: row.id,
-              label,
-              disabled: false,
-              pending,
-              onClick: () => onLeaveOut && onLeaveOut(row),
-            }),
-    );
-
-    list.append(
-      el(
-        "li",
-        {
-          class: "order-row" + (isFirst ? " is-first" : ""),
-          attrs: { "data-order-row": row.id },
-        },
-        details,
-        actions,
-      ),
-    );
+    list.append(el("li", { class: "order-row", attrs: { "data-order-row": row.id } }, details));
   });
   p.body.append(list);
   return p.el;
-}
-
-const ENGINE_CHOICES = [
-  {
-    id: "harness",
-    title: "Eva Native",
-    description: "Built-in tool loop over your configured REST models with approvals and clarifying questions.",
-  },
-  {
-    id: "freehand",
-    title: "Microsoft FreeHand",
-    description: "Interactive FreeHand agent with ACP streaming, shell tools, and Eva MCP batteries.",
-  },
-  {
-    id: "classic",
-    title: "Classic",
-    description: "Legacy single-turn model routing and action blocks.",
-  },
-];
-
-export function harnessChatEngineChoices(data) {
-  const avail =
-    data && Array.isArray(data.available_agents) ? data.available_agents.filter((a) => a && a.id) : [];
-  if (!avail.length) {
-    return ENGINE_CHOICES.map((c) => ({
-      ...c,
-      available: true,
-      ready: true,
-      login_preset: null,
-    }));
-  }
-  const fallbackDesc = new Map(ENGINE_CHOICES.map((c) => [c.id, c.description]));
-  const choices = [];
-  const seen = new Set();
-  for (const agent of avail) {
-    if (agent.supports_chat !== true) continue;
-    const id = String(agent.id);
-    if (seen.has(id)) continue;
-    seen.add(id);
-    choices.push({
-      id,
-      title: String(agent.label || id),
-      description:
-        (typeof agent.detail === "string" && agent.detail.trim()) ||
-        fallbackDesc.get(id) ||
-        "Connected chat agent on this server.",
-      available: agent.available !== false,
-      ready: Boolean(agent.ready),
-      login_preset:
-        typeof agent.login_preset === "string" && agent.login_preset.trim()
-          ? agent.login_preset.trim()
-          : null,
-    });
-  }
-  if (!seen.has("classic")) {
-    choices.push({
-      id: "classic",
-      title: "Classic",
-      description: fallbackDesc.get("classic"),
-      available: true,
-      ready: true,
-      login_preset: null,
-    });
-  }
-  return choices;
 }
 
 function agentCapabilitySummary(agent) {
@@ -1843,7 +1611,10 @@ function buildConnectedAgentsOverview(availableAgents) {
   for (const agent of agents) {
     const installed = agent.available === true;
     const ready = installed && agent.ready === true;
-    const markState = ready ? "ok" : installed ? "warn" : "idle";
+    // An agent with its own sign-in is called signed in only after a check on this computer.
+    const signedOut = installed && agent.sign_in === "signed_out";
+    const unproven = installed && ["not_checked", "unclear"].includes(agent.sign_in);
+    const markState = signedOut ? "warn" : unproven ? "idle" : ready ? "ok" : installed ? "warn" : "idle";
     const metaParts = [];
     if (typeof agent.detail === "string" && agent.detail.trim()) {
       metaParts.push(agent.detail.trim());
@@ -1851,14 +1622,18 @@ function buildConnectedAgentsOverview(availableAgents) {
     const caps = agentCapabilitySummary(agent);
     if (caps) metaParts.push(caps);
     const endNodes = [];
-    if (ready) {
-      endNodes.push(chip("Ready", "ok"));
+    if (signedOut) {
+      endNodes.push(chip(agent.id === "omp" ? "Needs a model" : "Not signed in", "warn"));
+    } else if (unproven) {
+      endNodes.push(chip("Installed"));
+    } else if (ready) {
+      endNodes.push(chip(agent.sign_in ? "Signed in" : "Ready", "ok"));
     } else if (installed) {
       endNodes.push(chip("Installed", "warn"));
     } else {
       endNodes.push(chip("Not installed"));
     }
-    if (installed && !ready && typeof agent.login_preset === "string" && agent.login_preset.trim()) {
+    if (installed && (!ready || signedOut) && typeof agent.login_preset === "string" && agent.login_preset.trim()) {
       endNodes.push(
         el("a", {
           class: "btn sm quiet",
@@ -1897,13 +1672,13 @@ function buildConnectedAgentsOverview(availableAgents) {
 }
 
 export const FREEHAND_PROVIDERS = [
-  { id: "default", label: "Default (FreeHand active connection)" },
-  { id: "vertex", label: "Google Vertex AI (gcloud ADC)" },
-  { id: "openai-responses", label: "ChatGPT plan (openai-responses)" },
-  { id: "openai-chat", label: "Local model (openai-chat)" },
-  { id: "anthropic", label: "Anthropic API (anthropic)" },
-  { id: "openai", label: "OpenAI API (openai)" },
-  { id: "copilot", label: "GitHub Copilot (copilot)" },
+  { id: "default", label: "As FreeHand is set up" },
+  { id: "vertex", label: "Google Vertex AI (Google Cloud sign-in)" },
+  { id: "openai-responses", label: "ChatGPT plan" },
+  { id: "openai-chat", label: "Local model" },
+  { id: "anthropic", label: "Anthropic API" },
+  { id: "openai", label: "OpenAI API" },
+  { id: "copilot", label: "GitHub Copilot" },
 ];
 
 export const SETTINGS_CHAT_MODES = [
@@ -2114,7 +1889,7 @@ function buildFreehandConnectionsBlock({
     typeof isRemoteHost === "boolean"
       ? isRemoteHost
       : typeof window !== "undefined" && window.location
-        ? !isLoopbackHost(window.location.hostname)
+        ? elsewhere || !isLoopbackHost(window.location.hostname)
         : false;
   const showRemoteChatgpt =
     effectiveProvider === "openai-responses" && !effectiveSignedIn && remote;
@@ -2373,7 +2148,7 @@ function buildHarnessPanel(props, preview = false) {
   p.body.append(el("p", { class: "hint",
     text: !props || unavailable
       ? "Open Models to manage accounts, sign-ins and model choices."
-      : "Set the agent and mode for Chat. In Work, choose an agent and preset at launch.",
+      : "Models decides what answers new chats. In Work, choose an agent and preset at launch.",
   }));
   if (!props || unavailable) return p.el;
 
@@ -2402,11 +2177,10 @@ function buildHarnessPanel(props, preview = false) {
     draft && typeof draft === "object"
       ? draft
       : {
-          chat_engine: data.chat_engine || "harness",
           chat_mode: data.chat_mode || "chat",
           provider: fh.provider || "openai-responses",
           model: fh.model || "",
-          effort: fh.effort || "medium",
+          effort: fh.effort || "high",
           local_lane: fh.local_lane || "",
           enable_thinking: fh.enable_thinking !== false,
         };
@@ -2415,48 +2189,22 @@ function buildHarnessPanel(props, preview = false) {
     if (onChangeDraft) onChangeDraft(field, value);
   };
 
-  // Preserve a previously chosen agent even if it is absent from the latest
-  // inventory. A select would otherwise display the first available option.
-  const engineChoices = harnessChatEngineChoices(data);
-  const selected = engineChoices.find(item => item.id === formState.chat_engine);
-  const unavailableAgent = !selected?.available;
-  const engine = el("select", {
-    id: "settings-chat-engine", disabled: saving,
-    attrs: { "aria-describedby": "settings-engine-hint" },
-    on: { change: event => updateField("chat_engine", event.target.value) },
-  }, !selected ? el("option", {
-    value: formState.chat_engine, selected: true, disabled: true, text: formState.chat_engine + " · Unavailable",
-  }) : null, engineChoices.map(choice => el("option", {
-    value: choice.id, selected: choice === selected, disabled: !choice.available,
-    attrs: { "data-engine-choice": choice.id }, title: choice.description,
-    text: choice.title + (!choice.available ? " · Unavailable" : !choice.ready ? " · Check setup" : ""),
-  })));
   const unavailableMode = !SETTINGS_CHAT_MODES.some(opt => opt.id === formState.chat_mode);
   const mode = el("select", {
     id: "settings-chat-mode", disabled: saving,
-    attrs: { "aria-describedby": "settings-engine-hint" },
+    attrs: { "aria-describedby": unavailableMode ? "settings-mode-hint" : null },
     on: { change: event => updateField("chat_mode", event.target.value) },
   }, unavailableMode ? el("option", {
     value: formState.chat_mode, selected: true, disabled: true, text: formState.chat_mode + " · Unavailable",
   }) : null, SETTINGS_CHAT_MODES.map(opt => el("option", {
     value: opt.id, selected: opt.id === formState.chat_mode, text: opt.label,
   })));
-  const hint = unavailableAgent ? "This agent is unavailable. Choose an installed Chat agent before saving."
-    : unavailableMode ? "This mode is unavailable. Choose a Chat mode before saving."
-    : selected.id === "freehand" ? "FreeHand can run commands without asking. Review its settings below."
-    : selected.id === "omp" ? "Use Work for OMP file edits. Chat tool access depends on the account."
-    : selected.id === "pi" ? "Pi is available in Chat with a shared model or its own sign-in."
-    : "Tools and approvals depend on the agent and project.";
-  p.body.append(
-    el("div", { class: "settings-engine-fields" },
-      el("div", { class: "field" }, el("label", { class: "field-label", htmlFor: engine.id, text: "Chat agent" }), engine),
-      el("div", { class: "field" }, el("label", { class: "field-label", htmlFor: mode.id, text: "Default chat mode" }), mode)),
-    el("p", { class: "hint", id: "settings-engine-hint", text: hint }),
-  );
+  p.body.append(el("div", { class: "field" }, el("label", { class: "field-label", htmlFor: mode.id, text: "Default chat mode" }), mode,
+    unavailableMode ? el("p", { class: "hint", id: "settings-mode-hint", text: "This mode is unavailable. Choose a Chat mode before saving." }) : null));
 
   const freehandPanel = el("details", {
     class: "wf-freehand", id: "settings-freehand",
-    open: formState.chat_engine === "freehand" || Boolean(freehandSwitchError || freehandCallbackError || freehandLimitError ||
+    open: data.chat_engine === "freehand" || Boolean(freehandSwitchError || freehandCallbackError || freehandLimitError ||
       installingBatteries || batteriesError || batteriesResult),
   }, el("summary", {}, "FreeHand account, provider & model", icon("chevron")));
   p.body.append(freehandPanel);
@@ -2695,7 +2443,7 @@ function buildHarnessPanel(props, preview = false) {
         class: "btn sm primary",
         type: "button",
         id: "settings-harness-save",
-        disabled: Boolean(saving || unavailableAgent || unavailableMode),
+        disabled: Boolean(saving || unavailableMode),
         text: saving ? "Saving…" : "Save Chat defaults",
         on: { click: () => onSave && onSave() },
       }),
@@ -2743,8 +2491,8 @@ function buildFirstStepsPanel(checks, deviceReadiness) {
     ),
   );
   if (deviceReadiness) p.body.append(el("div", { class:"settings-setup-row" },
-    el("p", { class:"hint",text:"Review folder, browser and remote access on this computer." }),
-    el("button", { class:"btn",type:"button",text:"Check permissions",on:{click:()=>deviceChecks()} })));
+    el("p", { class:"hint",text:"Check that agents can reach your folders, their browser and other computers." }),
+    el("button", { class:"btn",type:"button",text:"Check access",on:{click:()=>deviceChecks()} })));
   if (checks) p.body.append(offlineChecks(checks));
   return p.el;
 }
@@ -2753,13 +2501,7 @@ function buildAboutPanel(health) {
   const p = panel("About", { id: "settings-about-panel" });
   p.el.dataset.level = "chat";
   const version = (health && health.version) || "Unknown";
-  const service = (health && health.service) || "eva-d";
-  p.body.append(
-    kv([
-      ["Version", version],
-      ["Service", service],
-    ]),
-  );
+  p.body.append(kv([["Version", version]]));
   return p.el;
 }
 
@@ -2775,27 +2517,25 @@ function buildMaintenancePanel({ loading, data, unavailable, health }) {
   const platform = (data && data.platform) || fallbackText;
   if (trialPage) {
     p.body.append(
-      kv([["Current version", currentVersion], ["Platform", platform]]),
+      kv([["Current version", currentVersion], ["System", platform]]),
       el("p", { class: "hint", text: "Save any work you want to keep before stopping this trial. Each launch starts in a fresh temporary folder." }),
     );
     return p.el;
   }
-  const installMode = (data && data.install_mode) || fallbackText;
   const dataDir = (data && data.data_dir) || fallbackText;
   const configPath = (data && data.config_path) || fallbackText;
-  const backupHint =
-    (data && data.backup_hint) ||
-    "Run 'eva update --check' in a terminal to check for newer releases.";
+  // Only the install script keeps the programs that it replaces.
+  const goingBack = data?.install_mode === "bundle" ? "An update keeps the programs it replaces beside the new ones, with .previous in their names."
+    : ["installer", "package"].includes(data?.install_mode) ? "Install the older version again to go back." : "";
 
   p.body.append(
     kv([
       ["Current version", currentVersion],
-      ["Platform", platform],
-      ["Install mode", installMode],
+      ["System", platform],
       ["Data folder", dataDir],
-      ["Config path", configPath],
-      ["Backup hint", backupHint],
+      ["Settings file", configPath],
     ]),
+    ...(goingBack ? [el("p", { class: "hint", text: goingBack })] : []),
     el(
       "div",
       { class: "maintenance-commands" },
@@ -2822,6 +2562,7 @@ function newMemoryPanel() {
     config: null, scopes: [], selected: "", drafts: new Map(), query: "",
     entries: [], fetching: false, serial: 0, pending: 0, confirm: "", next: null,
     preview: null, previewSeq: 0, expanded: "", missing: new Set(),
+    core: newCoreNotes(), editing: null, similar: null,
   };
 }
 
@@ -2829,6 +2570,7 @@ let memoryPanelState = newMemoryPanel();
 
 export function clearSettingsSession() {
   clearMessaging();
+  clearDiagnostics();
   closeRemoteMemory();
   document.getElementById("folder-picker-dialog")?.close();
   clearDraftSecrets();
@@ -2846,7 +2588,7 @@ function buildMemoryPanel(returning, features = []) {
   const st = memoryPanelState;
   st.panel = panelView.el;
   const content = el("div", { class: "memory-panel-content" });
-  panelView.body.append(content);
+  panelView.body.append(coreNotesSection(st.core), content);
   const scope = () => st.scopes.find((item) => item.id === st.selected);
   const active = () => memoryPanelState === st;
   const folderKey = (path) => path?.startsWith("/") ? path :
@@ -2869,6 +2611,10 @@ function buildMemoryPanel(returning, features = []) {
     if (st.fetching && !st.entries.length) return rows.append(status("Looking up notes…"));
     if (!st.entries.length) return rows.append(status(st.query ? "No matching notes here." : "No notes here yet."));
     for (const note of st.entries) {
+      if (st.editing?.id === note.id) {
+        rows.append(noteEditor(st.editing));
+        continue;
+      }
       const rate = (vote) => save(() => rateMemoryEntry(note.id, vote), "Feedback saved.");
       const deficit = (note.unhelpful_count || 0) - (note.helpful_count || 0);
       const controls = st.confirm === note.id
@@ -2876,6 +2622,7 @@ function buildMemoryPanel(returning, features = []) {
            action("Delete note", () => save(() => deleteMemoryEntry(note.id), "Note deleted."), "btn sm danger")]
         : [action("Helpful " + (note.helpful_count || 0), () => rate(true), "btn sm quiet"),
            action("Unhelpful " + (note.unhelpful_count || 0), () => rate(false), "btn sm quiet"),
+           action("Edit", () => { st.editing = { id: note.id, kind: note.kind, title: note.title, body: note.body }; redraw(); }, "btn sm quiet"),
            action("Delete", () => { st.confirm = note.id; redraw(); }, "btn sm quiet")];
       rows.append(el("article", { class: "memory-entry-card" },
         el("div", { class: "memory-entry-head" },
@@ -2883,10 +2630,52 @@ function buildMemoryPanel(returning, features = []) {
           el("div", { class: "memory-entry-actions" }, ...controls)),
         el("p", { class: "memory-entry-body", text: note.body }),
         deficit > 0 && el("small", { class: "memory-skipped", text: "Skipped in recall. " +
-          (deficit === 1 ? "Choose Helpful to undo." : "Choose Helpful " + deficit + " times to undo.") })));
+          (deficit === 1 ? "Choose Helpful to undo." : "Choose Helpful " + deficit + " times to undo.") }),
+        noteAuthor(note) && el("small", { class: "memory-skipped", text: noteAuthor(note) + "." }),
+        (note.replaced_by || note.stale_at) && el("div", { class: "memory-entry-state" },
+          el("small", { class: "memory-skipped", text: note.replaced_by
+            ? "Eva no longer uses this note. A newer one replaced it."
+            : "Eva no longer uses this note. No request needed it for 90 days." }),
+          action("Use again", () => save(() => setMemoryEntryState(note.id, { state: "active" }), "Eva uses this note again."), "btn sm quiet"))));
     }
     if (st.next !== null) rows.append(action(st.fetching ? "Loading…" : "Show more",
       () => refreshEntries(0, st.next), "btn sm", st.fetching));
+  }
+
+  function noteEditor(draft) {
+    const warning = el("p", { class: "hint", hidden: true, attrs: { role: "alert" } });
+    const input = (tag, key, label, max) => el(tag, { value: draft[key], maxLength: max, required: true, disabled: st.saving,
+      attrs: { "aria-label": label }, on: { input: event => { draft[key] = event.target.value; warning.hidden = true; } } });
+    const submit = (event) => {
+      event.preventDefault();
+      const change = { kind: draft.kind, title: draft.title.trim(), body: draft.body.trim() };
+      if (!change.title || !change.body) return;
+      if ([change.title, change.body].some(text => text.includes(":L$$") || detectSecrets(text).length)) {
+        warning.textContent = "Remove secrets and protected placeholders before saving a note.";
+        warning.hidden = false;
+        return;
+      }
+      save(async () => { await editMemoryEntry(draft.id, change); st.editing = null; }, "Note updated.");
+    };
+    return el("form", { class: "memory-add-box", on: { submit } },
+      input("input", "title", "Edit title", 160), input("textarea", "body", "Edit note", 1800), warning,
+      el("div", { class: "core-notes-actions" },
+        el("button", { type: "submit", class: "btn sm primary", text: "Save changes", disabled: st.saving }),
+        action("Cancel", () => { st.editing = null; redraw(); }, "btn sm quiet")));
+  }
+
+  // The person decides whether a new note takes the place of an older one.
+  function similarNotes({ note, others }) {
+    const replace = (older) => save(async () => {
+      await setMemoryEntryState(older.id, { state: "replaced", by: note.id });
+      const left = others.filter(other => other !== older);
+      st.similar = left.length ? { note, others: left } : null;
+    }, "Eva uses the new note from now on.");
+    return el("div", { class: "memory-similar", attrs: { role: "group", "aria-label": "Similar notes" } },
+      el("strong", { text: "You already have a note about this." }),
+      ...others.map(older => el("div", { class: "memory-preview-row" }, chip(older.kind),
+        el("span", { text: older.title + ": " + older.body }), action("Replace this note", () => replace(older)))),
+      action("Keep both", () => { st.similar = null; redraw(); }, "btn sm quiet"));
   }
 
   function refreshEntries(delay = 0, offset = 0) {
@@ -2990,6 +2779,7 @@ function buildMemoryPanel(returning, features = []) {
     st.preview = null;
     st.selected = id;
     st.failure = st.notice = st.query = "";
+    st.editing = st.similar = null;
     refreshEntries();
     redraw();
   }
@@ -3043,13 +2833,15 @@ function buildMemoryPanel(returning, features = []) {
     }
   }
 
-  function browse() {
+  setOpener("folder-memory", chooseFolder, { owner: content });
+  const browse = () => chooseFolder();
+  function chooseFolder(draft = null) {
     if (!active() || !content.isConnected) return;
     // Open immediately. A background settings refresh can replace this button
     // while projects load, but the folder picker belongs to the whole page.
     openFolderPickerDialog({
-      title: "Add folder memory", confirmLabel: "Use this folder",
-      allowMachines: true, loadProjects: fetchProjects,
+      purpose: "memory", title: "Add folder memory", confirmLabel: "Use this folder",
+      allowMachines: true, loadProjects: fetchProjects, draft,
       onPickPaired: remoteMemory ? (path, machine) => { if (active()) reviewRemoteMemory(path, machine); } : null,
       onPick(path, machine) {
         if (!active()) return;
@@ -3072,6 +2864,7 @@ function buildMemoryPanel(returning, features = []) {
     clear(content);
     if (st.failure) content.append(notice("danger", st.failure), action("Reload", () => { st.failure = ""; refresh(); }));
     else if (st.notice) content.append(status(st.notice));
+    if (st.similar) content.append(similarNotes(st.similar));
     if (!st.config) {
       if (!st.failure) content.append(status("Loading memory locations…"));
       return;
@@ -3186,7 +2979,8 @@ function buildMemoryPanel(returning, features = []) {
         return;
       }
       save(async () => {
-        await recordMemoryEntry({ ...draft, scope_id: current.id });
+        const { entry, similar } = await recordMemoryEntry({ ...draft, scope_id: current.id });
+        st.similar = similar?.length ? { note: entry, others: similar } : null;
         st.drafts.delete(current.id);
         st.query = "";
       }, remote ? "Reference note saved on this computer." : "Note saved to " + place + ".");
@@ -3435,9 +3229,14 @@ export function renderSettings(
     workLevel = null,
     phonePair = null,
     harnessSettings = null,
+    onRepaired = () => {},
   },
 ) {
   let categoryHost = null;
+  const diagnostics = diagnosticsPanel({
+    canRepair: Boolean(health?.features?.includes("doctor_repair")),
+    onRepaired,
+  });
   const messaging = health?.features?.includes("chat_channels") ?
     messagingPanel(root, { preview: health.service === "eva-web-preview", signedIn }) : null;
   if (messaging) messaging.el.classList.remove("is-cat-hidden");
@@ -3456,6 +3255,7 @@ export function renderSettings(
       sec.className = sec.className.replace(/\bis-cat-hidden\b/g, "").trim() + (match ? "" : " is-cat-hidden");
     }
     messaging?.show(settingsActiveCategory === "messaging");
+    diagnostics.show(settingsActiveCategory === "maintenance");
   };
 
   const tagPanel = (node, catId) => {
@@ -3470,7 +3270,8 @@ export function renderSettings(
   const { nav, filter, browse, close } = buildSettingsMap(
     level,
     [phonePair?.available && "phone_pairing", workLevel?.available && "work_level",
-      harnessSettings && !harnessSettings.unavailable && "chat_defaults", messaging && "chat_channels"],
+      harnessSettings && !harnessSettings.unavailable && "chat_defaults", messaging && "chat_channels",
+      health?.features?.includes("web_search") && "web_search"],
     typeof root.querySelector === "function" ? root.querySelector("#settings-map-filter") : null,
     (anchor) => scrollToSettingsAnchor(anchor, applyCategory),
   );
@@ -3507,9 +3308,11 @@ export function renderSettings(
   const pane = el(
     "div",
     { class: "settings-cat-pane" },
-    tagPanel(buildLevelPanel(level, onLevelChange), "general"),
+    tagPanel(settingsLinks(), "general"),
     tagPanel(buildAppearancePanel(themeChoice, onThemeChange), "general"),
+    tagPanel(buildLevelPanel(level, onLevelChange), "general"),
     tagPanel(buildTemplatesPanel(health?.features?.includes("personal_templates")), "general"),
+    tagPanel(thisComputer(), "general"),
     tagPanel(buildFirstStepsPanel(checks, health?.features?.includes("device_readiness")), "general"),
     tagPanel(buildAboutPanel(health), "general"),
     tagPanel(buildHarnessPanel(harnessSettings, health?.service === "eva-web-preview"), "models"),
@@ -3543,9 +3346,11 @@ export function renderSettings(
     tagPanel(buildMemoryPanel(returning, health?.features), "memory"),
     tagPanel(workLevel && workLevel.available ? buildWorkLevelPanel(workLevel) : null, "safety"),
     tagPanel(buildSecretsPanel(), "safety"),
+    tagPanel(health?.features?.includes("web_search") ? webSearchPanel() : null, "connections"),
     tagPanel(buildConnectionPanel({ authEnforced, signedIn, onSignOut }), "connections"),
     tagPanel(phonePair && phonePair.available ? buildPhonePanel(phonePair) : null, "connections"),
     tagPanel(messaging?.el, "messaging"),
+    tagPanel(diagnostics.el, "maintenance"),
     tagPanel(
       buildMaintenancePanel({
         loading: updateStatusLoading,
@@ -3584,4 +3389,5 @@ export function renderSettings(
   }
   root.append(page);
   messaging?.show(settingsActiveCategory === "messaging");
+  diagnostics.show(settingsActiveCategory === "maintenance");
 }

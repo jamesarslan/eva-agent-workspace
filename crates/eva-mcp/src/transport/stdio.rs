@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{build_subprocess_env, SecretValue};
 use crate::error::{scrub_secrets, McpError};
+use crate::last_words;
 use crate::protocol::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
 use crate::transport::Transport;
 
@@ -65,6 +66,8 @@ pub(crate) struct StdioTransport {
     stdout_rx: Mutex<Receiver<StdoutEvent>>,
     child: Mutex<Option<Child>>,
     stderr_log: Arc<Mutex<String>>,
+    stderr_reader: Option<thread::JoinHandle<()>>,
+    max_stderr_bytes: usize,
     secrets: Vec<String>,
     closed: AtomicBool,
     shutdown_timeout: Duration,
@@ -172,7 +175,7 @@ impl StdioTransport {
         });
 
         let stderr_log = Arc::new(Mutex::new(String::new()));
-        if let Some(mut stderr_pipe) = stderr {
+        let stderr_reader = stderr.map(|mut stderr_pipe| {
             let log_buf = Arc::clone(&stderr_log);
             let secrets_clone = secrets.clone();
             thread::spawn(move || {
@@ -190,14 +193,16 @@ impl StdioTransport {
                         Err(_) => break,
                     }
                 }
-            });
-        }
+            })
+        });
 
         Ok(Self {
             stdin: Mutex::new(Some(stdin)),
             stdout_rx: Mutex::new(rx),
             child: Mutex::new(Some(child)),
             stderr_log,
+            stderr_reader,
+            max_stderr_bytes,
             secrets,
             closed: AtomicBool::new(false),
             shutdown_timeout,
@@ -217,12 +222,21 @@ impl StdioTransport {
             .write_all(payload.as_bytes())
             .and_then(|()| stdin.write_all(b"\n"))
             .and_then(|()| stdin.flush())
-            .map_err(|e| {
-                McpError::Transport(scrub_secrets(
-                    &format!("failed to write to plugin stdin: {e}"),
-                    &self.secrets,
-                ))
-            })
+            // Nobody reads any more.
+            .map_err(|_| self.ended())
+    }
+
+    /// The program is gone. Its last words can still be on the way.
+    fn ended(&self) -> McpError {
+        let end = Instant::now() + Duration::from_millis(500);
+        // Something it started can keep the pipe open for longer.
+        while self.stderr_reader.as_ref().is_some_and(|reader| !reader.is_finished()) && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let log = self.stderr_log();
+        // A cut never falls inside a character, so up to three more bytes can be gone.
+        let cut = log.len() + 3 >= self.max_stderr_bytes;
+        McpError::Ended(last_words::ended(&log, cut, &self.secrets))
     }
 }
 
@@ -277,9 +291,7 @@ impl Transport for StdioTransport {
                     }
                 }
                 Ok(StdoutEvent::Eof) => {
-                    return Err(McpError::Transport(
-                        "plugin subprocess exited before replying".to_string(),
-                    ));
+                    return Err(self.ended());
                 }
                 Ok(StdoutEvent::Error(e)) => {
                     return Err(McpError::Transport(scrub_secrets(

@@ -132,8 +132,9 @@ function waitForState(fn, label, maxMs = 15000) {
   });
 }
 "##;
+    let box_kit = include_str!("fixtures/message-box-common.js");
     let full_driver = format!(
-        "{wait_helper}\n(async () => {{\n  try {{\n{driver_js}\n  }} catch (err) {{\n    issues.push(\"exception: \" + String(err && err.stack ? err.stack : err));\n  }}\n  const out = document.createElement(\"div\");\n  out.id = \"{result_id}\";\n  out.hidden = true;\n  out.textContent = issues.length ? \"FAIL: \" + issues.join(\" | \") : \"PASS\";\n  document.body.append(out);\n}})();\n"
+        "{wait_helper}\n{box_kit}\n(async () => {{\n  try {{\n{driver_js}\n  }} catch (err) {{\n    issues.push(\"exception: \" + String(err && err.stack ? err.stack : err));\n  }}\n  const out = document.createElement(\"div\");\n  out.id = \"{result_id}\";\n  out.hidden = true;\n  out.textContent = issues.length ? \"FAIL: \" + issues.join(\" | \") : \"PASS\";\n  document.body.append(out);\n}})();\n"
     );
 
     let mut session = launch_cdp_session(browser_bin);
@@ -288,21 +289,21 @@ fn preview_work_api_follows_the_work_contract() {
     assert!(presets["presets"].as_array().unwrap().iter().any(|p| p["harness"] == "claude"));
     let modes = presets["trust_modes"].as_array().expect("trust_modes");
     let ids: Vec<&str> = modes.iter().filter_map(|m| m["id"].as_str()).collect();
-    assert_eq!(ids, ["strict", "ask", "experienced_engineer", "turbo"]);
+    assert_eq!(ids, ["strict", "ask", "edits", "experienced_engineer"]);
     assert!(
-        modes.iter().filter(|m| m["id"] != "turbo").all(|m| m["allowed"] == true),
+        modes.iter().all(|m| m["allowed"] == true),
         "Balanced allows strict, ask, and experienced_engineer: {modes:?}"
     );
-    let turbo_mode = modes.iter().find(|m| m["id"] == "turbo").expect("turbo mode");
-    assert_eq!(turbo_mode["allowed"], false);
-    assert_eq!(turbo_mode["dangerous"], true);
-    assert!(turbo_mode["reason"].as_str().unwrap_or("").contains("eva level turbo --confirm turbo"));
     assert!(modes.iter().all(|m| m["label"].is_string() && m["description"].is_string()));
     let labels: Vec<&str> = modes.iter().filter_map(|m| m["label"].as_str()).collect();
-    assert_eq!(
-        labels,
-        ["Ask for everything", "Ask for changes", "Smart", "Bypass all permissions (Turbo)"]
-    );
+    // "Allow everything" is no saved mode. It is switched on for one session at a time.
+    assert_eq!(labels, ["Ask for everything", "Ask for changes", "Accept edits", "Smart"]);
+    for agent in ["codex", "claude"] {
+        let choices = presets["agent_access"][agent].as_array().expect("agent_access");
+        let agent_ids: Vec<&str> = choices.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(agent_ids, ["strict", "edits", "experienced_engineer"]);
+        assert_eq!(choices[1]["label"], "Changes files in the project");
+    }
 
     // Hub: every status, newest first, needs-you items from the live session only.
     let (status, _, body) = http_get(addr, "/api/local/work-sessions");
@@ -336,8 +337,9 @@ fn preview_work_api_follows_the_work_contract() {
     let (status, _, body) = http_get(addr, "/api/local/work-sessions?activity=true");
     assert_eq!(status, "HTTP/1.1 200 OK");
     let activity = json_of(&body, "work activity");
-    assert_eq!(activity.as_object().unwrap().len(), 5);
-    for key in ["sessions", "needs_you", "progress", "has_more"] {
+    assert_eq!(activity.as_object().unwrap().len(), 6);
+    assert_eq!(activity["left"]["ws_work1"]["left_count"], 1);
+    for key in ["sessions", "needs_you", "progress", "left", "has_more"] {
         assert_eq!(activity[key], hub[key], "{key}");
     }
     assert_eq!(activity["has_more"], false);
@@ -517,7 +519,7 @@ fn preview_work_api_follows_the_work_contract() {
     let (status, _, _) = http_delete(addr, "/api/local/work-sessions/ws_demo1/queue/99");
     assert_eq!(status, "HTTP/1.1 404 Not Found");
     let (status, _, _) = http_delete(addr, "/api/local/work-sessions/ws_demo1/queue/abc");
-    assert_eq!(status, "HTTP/1.1 400 Bad Request");
+    assert_eq!(status, "HTTP/1.1 404 Not Found");
 
     // Form answers: a required field must be filled; the answer is sent as `data`.
     let (status, _, body) = http_post(
@@ -815,7 +817,7 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
     if (!document.querySelector('.work-session-row[data-session-id="ws_fail1"]')?.textContent.includes("Failed")) {
       issues.push("ws_fail1 row should say Failed");
     }
-    if (!textOf('[data-project-card="p_demo"]').includes("No sessions yet.")) {
+    if (!textOf('[data-project-card="p_demo"]').includes("No sessions yet")) {
       issues.push("a project without sessions should say so");
     }
 
@@ -826,12 +828,14 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
     if (peek?.hidden || currentPreview() !== "#/work/s/ws_work1" ||
         !peek?.textContent.includes("Commit the fix") || peek.querySelector("progress")?.value !== 2 ||
         peek.querySelector("progress")?.max !== 3) issues.push("running session task preview missing");
-    if (peek?.querySelector(".work-peek-watch")?.getAttribute("href") !== "#/watch-factory?project=p_notes&session=ws_work1") {
+    if (peek?.querySelector(".work-peek-watch")?.getAttribute("href") !== "#/work/p/p_notes?watch=ws_work1") {
       issues.push("live stats must follow the exact Work session");
     }
     choosePreview("ws_demo1");
     if (!peek?.textContent.includes("2 requests") || currentPreview() !== "#/work/s/ws_demo1" ||
-        peek?.querySelector("button")) issues.push("requests need review in the original session");
+        [...(peek?.querySelectorAll("button") || [])].some((b) => b.textContent !== "Rename")) {
+      issues.push("requests need review in the original session");
+    }
     choosePreview("ws_int1");
     if (peek?.querySelector(".work-peek-watch")) issues.push("interrupted session offered live stats");
     if (!peek?.textContent.includes("Open to resume") || currentPreview() !== "#/work/s/ws_int1" ||
@@ -894,7 +898,7 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       if (!apiRow.includes(expected)) issues.push("example-api row missing " + expected);
     }
     const notesRow = textOf('[data-project-id="p_notes"]');
-    for (const expected of ["Host", "main", "uncommitted changes", "2 active sessions"]) {
+    for (const expected of ["No sandbox", "main", "uncommitted changes", "2 active sessions"]) {
       if (!notesRow.includes(expected)) issues.push("notes-app row missing " + expected);
     }
 
@@ -974,8 +978,8 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
     );
     optDlg?.querySelector('[data-sandbox-value="off"]')?.click();
     await waitForState(
-      () => document.querySelector('[data-project-id="p_web"]')?.textContent.includes("Host"),
-      "web-app badge back to Host",
+      () => document.querySelector('[data-project-id="p_web"]')?.textContent.includes("No sandbox"),
+      "web-app badge back to No sandbox",
     );
     optDlg?.close();
 
@@ -989,17 +993,11 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       "launcher checked the model and permissions");
     const trustInputs = () => Array.from(launchDlg.querySelectorAll('input[name="work-launch-trust"]'));
     if (textOf("#work-launch-level") !== "Level: Balanced") issues.push("launcher misreported the Balanced level");
-    if (trustInputs().map((i) => i.value).join(",") !== "strict,ask,experienced_engineer,turbo") {
+    if (trustInputs().map((i) => i.value).join(",") !== "strict,ask,edits,experienced_engineer") {
       issues.push("trust options: " + trustInputs().map((i) => i.value).join(","));
     }
-    if (!trustInputs().filter((i) => i.value !== "turbo").every((i) => !i.disabled)) {
-      issues.push("strict, ask, and experienced_engineer must be allowed at Balanced");
-    }
-    if (!launchDlg.querySelector('input[data-trust="turbo"]')?.disabled) {
-      issues.push("turbo bypass must be disabled at Balanced");
-    }
-    if (!launchDlg.querySelector("#work-turbo-bypass")?.hidden) {
-      issues.push("turbo bypass bar must stay hidden at Balanced");
+    if (!trustInputs().every((i) => !i.disabled)) {
+      issues.push("Balanced allows every mode");
     }
     const checkedTrust = trustInputs().find((i) => i.checked)?.value;
     if (checkedTrust !== "experienced_engineer") issues.push("default trust should be the saved one, got " + checkedTrust);
@@ -1090,24 +1088,10 @@ fn work_hub_projects_launcher_and_options_in_headless_browser() {
       "launcher shows the new Turbo level",
     );
     if (turboDlg.querySelector('input[data-trust]:disabled')) issues.push("Turbo unexpectedly locked trust modes");
-    const bypassBar = turboDlg.querySelector("#work-turbo-bypass");
-    const bypassBtn = turboDlg.querySelector("#work-turbo-bypass-btn");
-    if (!bypassBar || bypassBar.hidden || !bypassBtn) {
-      issues.push("Turbo must show the Bypass all permissions toggle");
-    } else {
-      bypassBtn.click();
-      if (turboDlg.querySelector('input[name="work-launch-trust"]:checked')?.value !== "turbo" ||
-          bypassBtn.getAttribute("aria-pressed") !== "true" ||
-          !turboDlg.querySelector('[data-launcher-submit="true"]')?.classList.contains("danger") ||
-          !turboDlg.querySelector(".work-launcher-warnings")?.textContent.includes("Bypass all permissions active")) {
-        issues.push("Bypass all permissions button did not arm Turbo danger mode");
-      }
-      bypassBtn.click();
-      if (turboDlg.querySelector('input[name="work-launch-trust"]:checked')?.value !== "experienced_engineer" ||
-          bypassBtn.getAttribute("aria-pressed") !== "false" ||
-          turboDlg.querySelector('[data-launcher-submit="true"]')?.classList.contains("danger")) {
-        issues.push("Bypass all permissions button did not disarm cleanly");
-      }
+    // The level of the computer adds no further choice: "Allow everything" is the same row at every level.
+    if (Array.from(turboDlg.querySelectorAll("input[data-trust]")).map((i) => i.value).join() !== "strict,ask,edits,experienced_engineer" ||
+        !turboDlg.querySelector("#work-launch-everything") || turboDlg.textContent.includes("Bypass")) {
+      issues.push("the launcher offers other modes than the message box");
     }
     const levelBanner = document.querySelector("#work-level-banner");
     if (!levelBanner?.innerText.includes("This computer is in Turbo") || levelBanner.hidden) {
@@ -1295,9 +1279,11 @@ fn work_needs_you_session_approval_and_form_in_headless_browser() {
       issues.push("session title: " + textOf("#main-content h1"));
     }
     const meta = textOf(".work-session-meta");
-    for (const expected of ["Needs you", "example-api", "OMP", "default", "Ask for changes", "Sandboxed"]) {
+    for (const expected of ["example-api", "OMP", "default", "Sandboxed"]) {
       if (!meta.includes(expected)) issues.push("header missing: " + expected);
     }
+    if (boxKit.text("work-access") !== "Ask for changes") issues.push("the message box names another access: " + boxKit.text("work-access"));
+    if (!document.querySelector("[data-work-now]")?.hidden) issues.push("header should stay quiet while a waiting card is shown: " + textOf("[data-work-now]"));
     if (document.querySelector("[data-session-resume]")) issues.push("a live session has no Resume button");
 
     // Timeline in plain words.
@@ -1311,25 +1297,20 @@ fn work_needs_you_session_approval_and_form_in_headless_browser() {
       issues.push("Unproven proof chip must be amber");
     }
 
-    // Approval: summary as headline, long command folded, quiet reason, three buttons.
+    // Approval: summary as headline, command shown in full (never shortened), quiet reason, no session grant for git push.
     const card = document.querySelector('.work-approval-card[data-approval-id="a_demo1"]');
     if (card.querySelector(".work-card-title")?.textContent !== "Run the release script and push the tag") {
       issues.push("approval headline should be the summary");
     }
     const cmd = card.querySelector("[data-approval-command]");
-    if (cmd?.dataset.collapsed !== "true" || cmd.textContent.includes("--follow-tags")) {
-      issues.push("long command should start folded");
+    if (!cmd || !cmd.textContent.includes("git push origin main --follow-tags") || card.querySelector("[data-approval-show-all]")) {
+      issues.push("command should be shown in full without folding");
     }
     if (!card.querySelector(".work-approval-reason")?.textContent.includes("Ask for changes needs your OK")) {
       issues.push("approval reason missing");
     }
     const actions = Array.from(card.querySelectorAll("[data-approval-action]")).map((b) => b.textContent.trim());
-    if (actions.join("|") !== "Approve|Approve for this session|Deny") issues.push("approval buttons: " + actions.join("|"));
-    card.querySelector("[data-approval-show-all]")?.click();
-    await waitForState(
-      () => document.querySelector('[data-approval-command="a_demo1"]')?.textContent.includes("git push origin main --follow-tags"),
-      "Show all unfolds the command",
-    );
+    if (actions.join("|") !== "Allow once|Deny") issues.push("approval buttons: " + actions.join("|"));
 
     // Form question: native controls from the fields, required marks, drafts, required check.
     const q = document.querySelector('.work-question-card[data-question-id="q_demo1"]');
@@ -1400,7 +1381,6 @@ fn work_needs_you_session_approval_and_form_in_headless_browser() {
     await waitForState(
       () =>
         !document.querySelector('.work-approval-card[data-approval-id="a_demo1"]') &&
-        document.querySelector('[data-work-timeline="true"]')?.textContent.includes("You approved: Run the release script and push the tag") &&
         document.querySelector(".work-status-pill")?.textContent.includes("Working"),
       "approved with Enter; status from session_status",
     );
@@ -1432,7 +1412,7 @@ fn work_needs_you_session_approval_and_form_in_headless_browser() {
       issues.push("an irreversible step cannot be approved for the whole session");
     }
     const steerBtn = document.querySelector('[data-composer-steer="true"]');
-    if (!steerBtn?.disabled || !steerBtn.getAttribute("data-steer-disabled-reason")) {
+    if (!steerBtn?.disabled || !steerBtn.title.includes("Claude Code cannot change course")) {
       issues.push("Steer must be disabled with a reason for Claude Code");
     }
     irrev?.querySelector('[data-approval-action="allow"]')?.click();
@@ -1443,7 +1423,11 @@ fn work_needs_you_session_approval_and_form_in_headless_browser() {
       "irreversible approval confirmed",
     );
 
+    // Ending closes the conversation for good, so Eva asks first.
     document.querySelector('[data-session-end="true"]')?.click();
+    const endDialog = await waitForState(() => document.querySelector('dialog[open][aria-label="End this session?"]'), "end question");
+    if (document.querySelector(".work-status-pill")?.textContent.includes("Ended")) issues.push("ended without a question");
+    Array.from(endDialog?.querySelectorAll("button") || []).find((b) => b.textContent === "End session")?.click();
     await waitForState(
       () =>
         document.querySelector(".work-status-pill")?.textContent.includes("Ended") &&
@@ -1492,13 +1476,12 @@ fn work_session_timeline_resume_and_history_in_headless_browser() {
       "Finished “Fix blank and empty notes in notes.py”",
       "Ran",
       "python3 test_notes.py",
-      "Approved automatically: 1 file change and 1 command.",
       "All four tests pass now.",
     ]) {
       if (!timeline.includes(expected)) issues.push("working timeline missing: " + expected);
     }
-    if (timeline.includes("auto-approved under Experienced Engineer policy")) {
-      issues.push("auto approvals should be one quiet line, not raw status text");
+    if (/approved automatically|auto-approved|you approved/i.test(timeline)) {
+      issues.push("an answer or a mode left a line of its own in the conversation");
     }
     const editRow = Array.from(document.querySelectorAll("details.work-tool")).find((d) => d.textContent.includes("Edited notes.py"));
     editRow?.querySelector("summary")?.click();
@@ -1617,6 +1600,11 @@ fn work_session_timeline_resume_and_history_in_headless_browser() {
     }
     if (clicks !== 2) issues.push("expected two pages of history, got " + clicks);
     if (!textOf('[data-work-timeline="true"]').includes(firstUser)) issues.push("all history should be loaded at the end");
+    const manyEdits = Array.from(document.querySelectorAll("details.work-tool")).find((d) => d.textContent.includes("Edited notes.py"));
+    const everyChange = manyEdits?.querySelector(".work-code-diff")?.textContent || "";
+    for (const line of ["- def f(x):", "+ def f(value):", "- return x", "+ return value"]) {
+      if (!everyChange.includes(line)) issues.push("a step with several edits should show each: " + line + " in " + everyChange);
+    }
     const opened = performance.getEntriesByType("resource").some((e) => e.name.includes("/ws_demo3/events"));
     if (opened) issues.push("an ended session must not open the live stream");
     "##
@@ -1848,6 +1836,7 @@ fn work_chat_review_pins_the_folder_and_rejects_missing_destinations() {
     const q = sel => document.querySelector(sel);
     const { prepareWorkLaunch } = await import("/ui/view-work.js");
     const text = "Review the failing test without applying changes.";
+    (await waitForState(() => q("#chat-input") && q("#nav-new"), "New chat")).click();
     const draft = await waitForState(() => q("#chat-input"), "Chat draft");
     draft.value = text;
     draft.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1927,11 +1916,10 @@ fn work_zero_horizontal_overflow_across_viewports_and_themes() {
       button?.click();
       if (preview?.hidden || button?.closest(".work-session-line")?.nextElementSibling !== preview ||
           !preview?.textContent.includes("Commit the fix")) issues.push("phone preview missing below selected session");
-      const bottom = document.querySelector("#bottom-bar").getBoundingClientRect().top || innerHeight;
       const links = Array.from(preview.querySelectorAll("a"));
       if (links.length !== 2 || links.some(a => {
         const r = a.getBoundingClientRect();
-        return r.height < 44 || r.bottom > bottom + 1 ||
+        return r.height < 44 || r.bottom > innerHeight + 1 ||
           !a.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
       }) || preview.scrollWidth > preview.clientWidth + 1) issues.push("phone preview links are clipped");
       checkOverflow("phone preview");
@@ -1983,7 +1971,8 @@ fn work_zero_horizontal_overflow_across_viewports_and_themes() {
       await waitForState(
         () =>
           document.querySelector('[data-work-screen="session"]') &&
-          document.querySelector(".work-status-pill") &&
+          // A question that waits stands in place of the state.
+          document.querySelector(".work-status-pill, .work-approval-card") &&
           document.querySelector('[data-work-timeline="true"]')?.children.length > 2,
         id + " loaded",
       );
@@ -2043,7 +2032,7 @@ fn model_connections_manage_accounts_and_single_use_codes_in_headless_browser() 
       expect(!/sample-key|sample-code|sample-error|one-request/.test(shown), "private input appeared outside the dialog");
     };
     await ready(card + " .model-account-row");
-    expect(!action("Reconnect") && !action("Remove"), "CLI-only entry must stay read-only");
+    expect(!action("Sign in again") && !action("Remove"), "CLI-only entry must stay read-only");
     action("Check").click();
     await waitForState(() => query(card).innerText.includes("accepted"), "CLI check result");
     const accountFetch = window.fetch;
@@ -2063,7 +2052,12 @@ fn model_connections_manage_accounts_and_single_use_codes_in_headless_browser() 
       verifyPrivate();
     }
     window.fetch = accountFetch;
-    action("OpenRouter Free").click();
+    const addFree = async () => {
+      query("#models-add-provider-btn").click();
+      query('#models-add-wizard [data-provider="openrouter_free"]').click();
+      await ready("#model-account-label");
+    };
+    await addFree();
     query("#model-account-label").value = "Travel";
     const key = query(credential);
     expect(key.type === "password" && !key.name && key.autocomplete === "off", "protected input");
@@ -2077,13 +2071,13 @@ fn model_connections_manage_accounts_and_single_use_codes_in_headless_browser() 
     await closed();
     expect(query(card).innerText.includes("Travel"), "refresh after add");
     expect(query(card).scrollWidth <= query(card).clientWidth + 1, "account panel overflow");
-    action("Reconnect").click();
+    action("Sign in again").click();
     query(credential).value = "sample-key";
     submit();
     await closed();
     expect(accountActions.includes("/named%3Ablue/reconnect"), "encoded reconnect");
     const begin = () => {
-      action("Reconnect").click();
+      action("Sign in again").click();
       action("Sign in with OpenRouter", dialog).click();
     };
     begin();
@@ -2138,7 +2132,7 @@ fn model_connections_manage_accounts_and_single_use_codes_in_headless_browser() 
     submit();
     await closed();
     expect(!action("Remove") && !query(card).innerText.includes("Travel"), "refresh after remove");
-    action("OpenRouter Free").click();
+    await addFree();
     query("#model-account-label").value = "Travel";
     let resolve;
     lateSignIn = new Promise((done) => { resolve = done; });
@@ -2171,7 +2165,9 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
     let driver = concat!(
         include_str!("fixtures/model-connections.js"),
         r##"
-    const chat = "#chat-model-connection";
+    const hintOfChat = "#chat-model-connection-hint";
+    const { account: chat } = boxKit;
+    const project = () => boxKit.value("chat-composer-project");
     const pin = "#work-launch-connection";
     const hint = pin + "-hint";
     const preset = "#work-launch-preset";
@@ -2207,53 +2203,52 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
       return fetchPreview(target, options);
     };
     location.hash = "#/";
-    await ready('#chat-composer-engine option[value="omp"]');
-    expect(!query(chat) && shows("#chat-send-btn", "Send"), "normal Chat defaults preserved");
-    choose("#chat-composer-engine", "freehand");
-    await ready(chat);
-    expect(query(chat).disabled && shows(chat + "-hint", "macOS or Linux"), "unsupported explanation");
-    choose("#chat-composer-engine", "omp");
-    await waitForState(() => query(chat) && !query(chat).disabled, "OMP available");
-    expect(query(chat + ' option[value="named:blue"]').disabled &&
-      query(chat + ' option[value="lane:studio"]').textContent.includes("CLI"), "distinct duplicate names and unavailable account");
-    const thread = (title) => [...document.querySelectorAll(".chat-thread-item")]
-      .find((el) => el.querySelector(".chat-thread-title")?.textContent === title);
+    await ready("#chat-model-picker:enabled");
+    expect(!chat() && query("#chat-send-btn").getAttribute("aria-label") === "Send", "normal Chat defaults preserved");
+    await boxKit.use("freehand");
+    expect(!await boxKit.workOnly("Studio (CLI)"), "an account that FreeHand cannot use here was offered");
+    await boxKit.use("omp");
     await ready(".chat-continue-btn");
-    choose(chat, cliId);
-    await ready('#chat-composer-project option[value="p_notes"]');
-    choose("#chat-composer-project", "");
+    const studio = await boxKit.workOnly("Studio (CLI)");
+    const offered = [...document.querySelectorAll("#chat-model-picker-menu .model-row-name")].map((node) => node.textContent);
+    expect(studio && !offered.includes("Studio") && !offered.includes("Studio (Eva)"), "distinct duplicate names and unavailable account: " + offered);
+    const thread = (title) => document.querySelector(`#one-list [data-chat-title="${title}"] .chat-thread-item`);
+    studio.click();
+    await waitForState(() => chat() === cliId, "the account for Work");
+    await ready("#chat-composer-project:enabled");
+    await boxKit.pick("chat-composer-project", "none");
     input("#chat-input", "/inställningar Lägg till ett modellkonto");
     expect(shows("#chat-send-btn", "Settings guide") && !query("#chat-send-btn").disabled,
       "local guide works without a target for the named account");
     enter("#chat-input");
     const guide = await ready("dialog.settings-guide[open]");
-    expect(guide.lang === "sv" && query("#guide-result a")?.hash === "#/models" && location.hash === "#/",
+    expect(guide.lang === "sv" && query("#guide-result a")?.hash === "#/models" && location.hash === "#/chat/eva/th-main",
       "Swedish setup opens a local preview before any handoff");
     guide.dispatchEvent(new Event("cancel", { cancelable: true }));
-    expect(!query("dialog.settings-guide[open]") && !chatSends && !creates.length && query(chat)?.value === cliId,
+    expect(!query("dialog.settings-guide[open]") && !chatSends && !creates.length && chat() === cliId,
       "guide keeps the existing selection private and intact");
     input("#chat-input", text);
     enter("#chat-input");
-    expect(query("#chat-send-btn").disabled && !chatSends && !creates.length && location.hash === "#/",
+    expect(query("#chat-send-btn").disabled && !chatSends && !creates.length && location.hash === "#/chat/eva/th-main",
       "missing project cannot send on another agent");
-    choose("#chat-composer-project", "p_notes");
+    await boxKit.pick("chat-composer-project", "p_notes");
     input("#chat-input", text);
     expect(!query(".chat-continue-btn"), "Continue cannot redirect an existing Chat to a new session");
     thread("Morning check-in").click();
-    await waitForState(() => thread("Morning check-in")?.classList.contains("is-active") && !query(chat)?.value,
+    await waitForState(() => thread("Morning check-in")?.classList.contains("is-active") && !chat(),
       "different thread has its own composer");
-    expect(!query("#chat-input").value && !query("#chat-composer-project").value, "no draft or target leaked");
+    expect(!query("#chat-input").value && !project(), "no draft or target leaked");
     input("#chat-input", "Different task");
     query(".chat-new-btn").click();
-    expect(!query(chat).value && !query("#chat-input").value, "new conversation starts with its own destination");
+    expect(!chat() && !query("#chat-input").value, "new conversation starts with its own destination");
     thread("General").click();
-    await waitForState(() => query(chat)?.value === cliId && query("#chat-input")?.value === text &&
-      query("#chat-composer-project")?.value === "p_notes", "return to named draft");
+    await waitForState(() => chat() === cliId && query("#chat-input")?.value === text &&
+      project() === "p_notes", "return to named draft");
     expect(!query(".chat-continue-btn") && !chatSends && !creates.length, "thread changes never send a draft");
-    expect(shows("#chat-send-btn", "Review in Work") && !query("#chat-open-work"), "Chat handoff is explicit");
-    expect(shows(chat + "-hint", "OMP") && shows(chat + "-hint", "OpenRouter Free"), "effective account and agent");
-    expect(shows(chat + "-hint", "read, write and edit local files") &&
-      shows(chat + "-hint", "GitHub") && shows(chat + "-hint", "Eva Native"), "connected Chat tool boundary");
+    expect(shows("#chat-send-btn", "Review in Work") && !(await boxKit.list("chat-plus")).includes("work"), "Chat handoff is explicit");
+    expect(shows(hintOfChat, "OMP") && shows(hintOfChat, "OpenRouter Free"), "effective account and agent");
+    expect(shows(hintOfChat, "read, write and edit local files") &&
+      shows(hintOfChat, "GitHub") && shows(hintOfChat, "Eva Native"), "connected Chat tool boundary");
     fits("#chat-composer-form");
     expect(!query("#chat-send-btn").disabled, "valid Chat choice allows review");
     enter("#chat-input");
@@ -2272,7 +2267,7 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
     expect(!creates.length, "keyboard cannot bypass conflicts");
     await close();
     location.hash = "#/";
-    await waitForState(() => query(chat)?.value === cliId && !query("#chat-send-btn").disabled, "draft restored");
+    await waitForState(() => chat() === cliId && !query("#chat-send-btn").disabled, "draft restored");
     expect(query("#chat-input").value === text, "cancel keeps draft");
     query("#chat-send-btn").click();
     await ready(pin);
@@ -2294,15 +2289,15 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
       actual?.trust_mode === "ask" && actual?.harness === "omp" && actual?.preset === "default" &&
       !actual?.advisor && actual?.worktree && actual?.prompt === text, "one exact Work creation");
     location.hash = "#/";
-    await ready(chat);
-    expect(!query("#chat-input").value && !query(chat).value, "draft and pin clear on success");
+    await ready("#chat-model-picker:enabled");
+    expect(!query("#chat-input").value && !chat(), "draft and pin clear on success");
     await ready(".chat-continue-btn");
     thread("Morning check-in").click();
     await waitForState(() => query("#chat-input")?.value === "Different task", "other unsent draft was preserved");
     location.hash = "#/work";
     await ready(quick);
     expect(query(quick).getAttribute("aria-label").includes("read, write and edit local files") &&
-      shows(".work-project-account", "GitHub"), "saved connection quick start names tool limits");
+      query(".work-project-account").title.includes("GitHub"), "saved connection quick start names tool limits");
     query(quick).click();
     await startSession();
     expect(creates.length === 2 && creates[1].model_connection === cliId && creates[1].harness === "omp", "quick start retains pin");
@@ -2338,12 +2333,21 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
     choose(pin, cliId);
     choose(preset, "default");
     query("#work-launch-advisor").click();
-    expect(query(submit).disabled && query('input[data-trust="ask"]').checked && shows(hint, "Smart") &&
-      shows(hint, "without asking"), "FreeHand never raises permissions itself");
+    expect(query(submit).disabled && !query("input[data-trust]:checked") && shows(launcher + " .work-access", "Choose access") &&
+      shows(hint, "FreeHand's own settings") && shows(hint, "without asking"), "FreeHand never raises permissions itself");
+    query('[data-harness="omp"]').click();
+    query('[data-harness="freehand"]').click();
+    expect(!query("input[data-trust]:checked"), "going back and forth must not raise permissions either");
+    choose(pin, cliId);
     query('input[data-trust="experienced_engineer"]').click();
     await waitForState(() => !query(submit).disabled, "FreeHand explicit compatible trust");
     expect(shows(hint, "without asking") && shows(hint, "GitHub") && shows(hint, "Eva Native"),
       "FreeHand keeps commands and plugin guidance visible once eligible");
+    query('[data-harness="omp"]').click();
+    query('input[data-trust="ask"]').click();
+    query('[data-harness="codex"]').click();
+    expect(query("input[data-trust]:checked")?.value === "strict" && shows(launcher + " .work-access", "Read only") &&
+      !query('input[data-trust="ask"]'), "Codex cannot ask first, so asking becomes reading");
     query('[data-harness="claude"]').click();
     expect(query(submit).disabled && query(pin).value === cliId, "unsupported agent never silently resets account");
     choose("#work-launch-project", "p_api");
@@ -2361,7 +2365,7 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
     saved = cliId;
     location.hash = "#/work/p/p_notes";
     await waitForState(() => shows("#main-content h1", "notes-app"), "filtered project");
-    query(quick).click();
+    (await ready(quick)).click();
     await ready(pin);
     expect(query(pin).value === cliId && query(submit).disabled && creates.length === 3, "legacy host cannot start a stale pin");
     "##
@@ -2378,6 +2382,73 @@ fn model_connections_review_chat_draft_and_guard_work_launch_in_headless_browser
 }
 
 #[test]
+fn work_sends_once_when_enter_precedes_account_loading_and_keeps_unverified_drafts() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    const preview = window.fetch;
+    const checks = [], sent = [];
+    window.fetch = async (target, options = {}) => {
+      const path = new URL(target, location.href).pathname;
+      if (path === accountPath) return new Promise(resolve => checks.push(resolve));
+      if (path.endsWith("/input")) sent.push(JSON.parse(options.body));
+      return preview(target, options);
+    };
+    for (const available of [true, false]) {
+      const launch = await browserFetch(workPath, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project_id: "p_notes", harness: "omp", preset: "default", trust_mode: "strict" }),
+      });
+      saved = cliId;
+      const id = (await launch.json()).session.id;
+      location.hash = "#/work/s/" + id;
+      await waitForState(() => checks.length === 1, "initial account lookup");
+      const input = query("#work-composer-input");
+      const draft = available ? "Read the sample" : "Keep this draft";
+      input.value = draft;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      const send = query("[data-composer-send]");
+      expect(!send.disabled, "cannot request a send while checking the account");
+      expect(query(".work-composer-hint").innerText.includes("Checking"), "missing account progress");
+      const enter = () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", cancelable: true }));
+      if (available) enter(); else send.click();
+      enter();
+      expect(input.disabled && send.disabled && checks.length === 2, "one verification per send");
+      expect(sent.length === (available ? 0 : 1), "sent before verification");
+      if (checks.length !== 2) throw new Error("Missing send-time check");
+      const [initial, current] = checks.splice(0);
+      current(json(available ? report : { ...report, model_connections: [] }));
+      await waitForState(() => !input.disabled, "send settled");
+      initial(json(report));
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(sent.length === 1 && sent[0].message === "Read the sample" && sent[0].submission_id,
+        "lost or duplicate input");
+      if (available) {
+        expect(!input.value, "delivered message stayed in the composer");
+      } else {
+        expect(input.value === draft && send.disabled, "stale account result re-enabled send or lost the draft");
+        expect(query(".work-session-banner").innerText.includes("saved connection is missing"),
+          "missing connection needs a recovery notice");
+      }
+    }
+    "##
+    );
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-work-early-send.js",
+        driver,
+        "work-early-send-result",
+        &[("1280,800", false), ("375,812", true)],
+    );
+}
+
+#[test]
 fn live_omp_picker_filters_by_provider_and_preserves_draft_across_switches() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
@@ -2388,8 +2459,42 @@ fn live_omp_picker_filters_by_provider_and_preserves_draft_across_switches() {
         PreviewScenario::Default,
         "#/today",
         "/test-live-model.js",
-        concat!(include_str!("fixtures/model-connections.js"), include_str!("fixtures/live-model.js")),
+        concat!(include_str!("fixtures/model-connections.js"), include_str!("fixtures/model-menu-common.js"), include_str!("fixtures/live-model.js")),
         "live-model-result",
+        &[("1280,800", false), ("375,812", true)],
+    );
+}
+
+#[test]
+fn a_chatgpt_plan_that_eva_native_uses_is_an_account_like_every_other() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-lent-sign-in.js",
+        concat!(include_str!("fixtures/model-connections.js"), include_str!("fixtures/model-menu-common.js"), include_str!("fixtures/lent-sign-in.js")),
+        "lent-sign-in-result",
+        &[("1280,800", false), ("375,812", true)],
+    );
+}
+
+#[test]
+fn work_starts_with_the_chosen_default_and_a_project_keeps_its_own_model() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-work-default.js",
+        concat!(include_str!("fixtures/model-connections.js"), include_str!("fixtures/model-menu-common.js"), include_str!("fixtures/work-default.js")),
+        "work-default-result",
         &[("1280,800", false), ("375,812", true)],
     );
 }
@@ -2405,7 +2510,7 @@ fn vertex_guide_and_omp_work_default_keep_existing_routes_separate() {
         PreviewScenario::Default,
         "#/today",
         "/test-vertex-work.js",
-        concat!(include_str!("fixtures/model-connections.js"), include_str!("fixtures/vertex-work.js")),
+        concat!(include_str!("fixtures/model-connections.js"), include_str!("fixtures/model-menu-common.js"), include_str!("fixtures/vertex-work.js")),
         "vertex-work-result",
         &[("1280,800", false), ("375,812", true)],
     );
@@ -2729,8 +2834,10 @@ fn model_connections_recover_without_redirecting_session_or_losing_draft() {
       "review must leave original session and draft untouched");
     location.hash = "#/work/s/ws_int1";
     await waitForState(() => query(".work-session-meta")?.innerText.includes("example-api"), "another conversation");
-    expect(!query(field).value && !JSON.stringify([localStorage, sessionStorage]).includes(draft),
-      "never carry a draft to another conversation or browser storage");
+    const kept = Object.keys(sessionStorage).filter(name => sessionStorage[name].includes(draft));
+    expect(!query(field).value && !JSON.stringify(localStorage).includes(draft) &&
+      kept.length === 1 && session.endsWith("/" + kept[0].split(".").pop()),
+      "a draft stays with its own conversation, in this tab only");
     "##
     );
     run_headless_driver_for_scenario(
@@ -2753,7 +2860,7 @@ fn work_api_handoff_returns_to_the_named_chat_account() {
     let driver = concat!(
         include_str!("fixtures/model-connections.js"),
         r##"
-    const chat = "#chat-model-connection";
+    const { account: chat } = boxKit;
     const pin = "#work-launch-connection";
     const selected = { id: "vp_" + "1".repeat(32), agent: "omp", label: "Writing",
       installed: true, ready: true, state: "ready", chat_allowed: true, billing: "OMP profile" };
@@ -2785,26 +2892,24 @@ fn work_api_handoff_returns_to_the_named_chat_account() {
       query("#chat-input").dispatchEvent(new Event("input", { bubbles: true }));
     };
     location.hash = "#/";
-    await ready('#chat-composer-engine option[value="omp"]');
+    await ready("#chat-model-picker:enabled");
     if (populated) {
-      await waitForState(() => query(chat)?.value === selected.id && document.body.innerText.includes("Original answer"),
+      await waitForState(() => chat() === selected.id && document.body.innerText.includes("Original answer"),
         "inherited sign-in");
     } else {
-      choose("#chat-composer-engine", "omp");
-      await ready(chat + ' option[value="' + selected.id + '"]');
-      choose(chat, selected.id);
+      await boxKit.use("omp", selected.id);
     }
-    choose(chat, cliId);
-    await ready('#chat-composer-project option[value="p_notes"]');
-    choose("#chat-composer-project", "p_notes");
+    (await boxKit.workOnly("Studio")).click();
+    await boxKit.pick("chat-composer-project", "p_notes");
     type("Review the example");
+    await waitForState(() => !query("#chat-send-btn").disabled, "the review is ready");
     query("#chat-send-btn").click();
     await ready(pin);
     expect(query(pin).value === cliId && !posts.length && !creates.length, "review did not send");
     if (!populated) {
       query('dialog[data-work-dialog="launcher"]').close();
       location.hash = "#/";
-      await waitForState(() => query(chat)?.value === cliId && !query("#chat-send-btn").disabled, "review after cancel");
+      await waitForState(() => chat() === cliId && !query("#chat-send-btn").disabled, "review after cancel");
       expect(query("#chat-input").value === "Review the example" && !creates.length && !posts.length,
         "cancel lost the draft or sent a request");
       query("#chat-send-btn").click();
@@ -2820,19 +2925,18 @@ fn work_api_handoff_returns_to_the_named_chat_account() {
     if (olderHost) {
       old = true;
       location.hash = "#/";
-      await waitForState(() => query(chat)?.getAttribute("aria-invalid") === "true", "account check unavailable");
-      expect(query(chat)?.value === selected.id && query("#chat-send-btn")?.disabled &&
+      await waitForState(() => query("#chat-model-hint")?.classList.contains("is-blocked"), "account check unavailable");
+      expect(chat() === selected.id && query("#chat-send-btn")?.disabled &&
         !posts.length, "older host switched the Chat account");
       location.hash = "#/settings";
       await ready("#settings-guide-open");
       old = false;
     }
     location.hash = "#/";
-    await ready(chat + ' option[value="' + selected.id + '"]');
+    await waitForState(() => chat() === selected.id, "the sign-in of this chat");
     await waitForState(() => !query("#chat-send-btn").disabled &&
       (!populated || document.body.innerText.includes("Original answer")), "Chat restored");
-    expect(!query("#chat-input").value && query(chat).value === selected.id,
-      "Work draft cleared but Chat shows " + query(chat).selectedOptions[0].text);
+    expect(!query("#chat-input").value && chat() === selected.id, "Work draft cleared but Chat shows " + chat());
     const form = query("#chat-composer-form");
     expect(form.scrollWidth <= form.clientWidth + 1, "composer overflow");
     type("Check the draft");
@@ -2944,6 +3048,8 @@ fn work_vendor_sign_ins_keep_the_agent_account_and_unsent_draft_across_recovery(
     expect(query(hint).getBoundingClientRect().bottom <= footer.top && footer.bottom <= innerHeight,
       "account details and launch actions visible together");
     edit(prompt, draft);
+    // Another account of the same program sits with the program, one click away.
+    query(".work-program > summary").click();
     query(pin).focus();
     choose(pin, other.id);
     expect(query(pin).selectedOptions[0].text.includes("separate") && document.activeElement === query(pin), "separate sign-in");
@@ -2967,7 +3073,7 @@ fn work_vendor_sign_ins_keep_the_agent_account_and_unsent_draft_across_recovery(
     query('[data-harness="freehand"]').click();
     choose(pin, freehand.id);
     expect(query(submit).disabled && shows(hint, "Turbo") && shows(hint, "without asking") &&
-      query('input[data-trust="strict"]').checked, "FreeHand does not silently change trust");
+      !query("input[data-trust]:checked"), "FreeHand does not silently change trust");
     query('[data-harness="codex"]').click();
     choose(pin, other.id);
     query("#work-launch-advisor").click();
@@ -3015,7 +3121,7 @@ fn work_vendor_sign_ins_keep_the_agent_account_and_unsent_draft_across_recovery(
     const send = query("[data-composer-send]");
     send.scrollIntoView({ block: "center", behavior: "instant" });
     const button = send.getBoundingClientRect();
-    expect(send === document.elementFromPoint(button.x + button.width / 2, button.y + button.height / 2),
+    expect(send.contains(document.elementFromPoint(button.x + button.width / 2, button.y + button.height / 2)),
       "bottom navigation must not obscure the send button");
     query(review).click();
     await ready(hint + " button:enabled");
@@ -3211,25 +3317,13 @@ fn pasted_secret_guards_cover_chat_work_launch_followups_and_note_fields() {
     expect(again.value !== previousLock, "new paste reactivated a cleared lock");
     privatePage();
 
-    // Exercise the real controls without sending a task or deciding a real card.
-    const { buildApprovalCard } = await import("/ui/view-chat.js");
+    // Exercise the real controls without sending a task.
     const { renderFactories } = await import("/ui/view-factories.js");
     const scratch = document.createElement("div");
     document.body.append(scratch);
     let attempts = 0;
     const savedCount = vaults;
     const save = () => { attempts++; };
-    const card = buildApprovalCard({ id: "sample", status: "pending", kind: "review", body: "" },
-      { confirming: { id: "sample", decision: "decline" }, onConfirmDecide: save });
-    scratch.append(card);
-    const note = card.querySelector(".approval-note-input");
-    paste(note, token);
-    note.value = token;
-    card.querySelector(".approval-confirm-btns button").click();
-    expect(!attempts && card.querySelector(".field-error:not([hidden])"), "private denial note submitted");
-    note.value = "Review first";
-    card.querySelector(".approval-confirm-btns button").click();
-    expect(attempts === 1, "corrected denial blocked");
     const props = { wizard: { open: true, step: 2, folder: "demo" }, data: { factories: [{name:"demo"}] },
       runPanelName: "demo", runState: { name: "demo", checkedAt: 1, revision: "sample" },
       onPlan: save, onWizardStep: save, onPrepare: save, onSubmitRun: save };
@@ -3248,10 +3342,10 @@ fn pasted_secret_guards_cover_chat_work_launch_followups_and_note_fields() {
     const check = scratch.querySelector("#factory-wizard-check");
     check.value = "echo " + token;
     check.form.requestSubmit();
-    expect(attempts === 1 && vaults === savedCount, "saved or vaulted a private Factory field");
+    expect(!attempts && vaults === savedCount, "saved or vaulted a private Factory field");
     check.value = "cargo test";
     check.form.requestSubmit();
-    expect(attempts === 2, "ordinary check blocked");
+    expect(attempts === 1, "ordinary check blocked");
     scratch.remove();
     privatePage();
     "##
@@ -3289,13 +3383,23 @@ fn work_session_approval_shows_the_write_scope_and_no_reuse_for_sensitive_files(
       if (path !== detailPath) return result;
       const detail = await result.json();
       detail.pending_approvals = [
-        { request_id: "write-1", tool_name: "write", summary: "Write ../docs/notes.md", path: "../docs/notes.md",
-          outside_folder: true, session_allow_key: "write_outside",
-          reason: "A session approval covers only ‘write’ on ordinary files directly in /example/docs." },
+        { request_id: "write-1", tool_name: "write", summary: "Write docs/notes.md", path: "docs/notes.md",
+          detail: "Path: docs/notes.md\nContent:\nBuy tea\nBuy milk", session_allow_key: "file",
+          reason: "Ask for changes needs your OK. A session approval covers only file changes in /home/user/example-api. Secrets, settings, links and other folders still ask." },
+        { request_id: "app-1", tool_name: "run_command", summary: "Open Calculator?", command: "open -a Calculator",
+          session_allow_key: "app",
+          reason: "Opening a local app needs your approval. A session approval covers only opening Calculator. Other apps and commands still ask." },
+        { request_id: "read-outside", tool_name: "read", summary: "Read ../docs/readme.md", path: "../docs/readme.md",
+          outside_folder: true, session_allow_key: "read_outside",
+          reason: "A session approval covers only ‘read’ on ordinary files directly in /example/docs. Subfolders and sensitive files need separate approval." },
         { request_id: "sensitive", tool_name: "read", summary: "Read a sensitive file", path: "../docs/.env",
           session_allow_key: null, reason: "This file may contain passwords or keys." },
         { request_id: "unclear", tool_name: "write", summary: "Write two files",
           outside_folder: true, session_allow_key: null, reason: "Review both files." },
+        { request_id: "omitted", tool_name: "bash", summary: "Run a command?", command: "cargo test",
+          reason: "This is not a known check." },
+        { request_id: "legacy", tool_name: "write", summary: "Write ../docs/other.md", path: "../docs/other.md",
+          outside_folder: true, session_allow_key: "write_outside", reason: "Review outside writes each time." },
       ];
       detail.pending_questions = [];
       return json(detail);
@@ -3303,16 +3407,23 @@ fn work_session_approval_shows_the_write_scope_and_no_reuse_for_sensitive_files(
     location.hash = "#/work/s/ws_demo1";
     const card = (id) => query('.work-approval-card[data-approval-id="' + id + '"]');
     const session = '[data-approval-action="allow_session"]';
-    await waitForState(() => card("write-1") && card("sensitive") && card("unclear"), "three requests");
-    expect(query('.work-session-meta a[href="#/watch-factory?project=p_api&session=ws_demo1"]'), "session lost its Watch target");
+    await waitForState(() => card("write-1") && card("app-1") && card("read-outside") && card("sensitive") && card("unclear") && card("omitted") && card("legacy"), "seven requests");
+    expect(query('.work-session-meta a[href="#/work/p/p_api?watch=ws_demo1"]'), "session lost its Watch target");
     const scoped = card("write-1");
     const button = scoped.querySelector(session);
-    expect(scoped.innerText.includes("/example/docs") && scoped.innerText.includes("Outside project folder"),
-      "outside folder scope missing");
+    expect(scoped.innerText.includes("/home/user/example-api"), "verified folder scope missing");
     expect(button && button.title.includes("same folder") && !button.title.includes("reading"), "write scope unclear");
-    expect(scoped.innerText.split("../docs/notes.md").length === 2, "path should appear once");
+    expect(scoped.innerText.split("docs/notes.md").length === 2, "path should appear once");
+    expect(scoped.querySelector(".work-change-review")?.open &&
+      scoped.querySelector(".work-change-review pre").textContent === "Buy tea\nBuy milk", "the text to write must be visible");
+    const appBtn = card("app-1").querySelector(session);
+    expect(appBtn && appBtn.title.includes("only this app") && card("app-1").innerText.includes("opening Calculator"), "app scope unclear");
+    const readCard = card("read-outside");
+    const readBtn = readCard.querySelector(session);
+    expect(readCard.innerText.includes("/example/docs") && readCard.innerText.includes("Outside project folder") && readBtn?.title.includes("reading"),
+      "outside read scope missing");
     expect(card("sensitive").innerText.includes("../docs/.env"), "file omitted from the title must stay visible");
-    for (const id of ["sensitive", "unclear"]) {
+    for (const id of ["sensitive", "unclear", "omitted", "legacy"]) {
       expect(!card(id).querySelector(session) && card(id).querySelectorAll("[data-approval-action]").length === 2,
         "unsafe session option for " + id);
     }
@@ -3335,6 +3446,326 @@ fn work_session_approval_shows_the_write_scope_and_no_reuse_for_sensitive_files(
 }
 
 #[test]
+fn a_step_can_be_read_to_its_last_line_before_it_can_be_allowed() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    const preview = window.fetch;
+    const decisions = [];
+    const detailPath = workPath + "/ws_demo1";
+    const file = Array.from({ length: 300 }, (_, i) => "KEY_" + (i + 1) + "=value").join("\n") + "\nLAST_KEY=value\n";
+    const long = "File contents, 301 lines (" + file.length + " bytes)\n" + file;
+    const ask = (id, more) => ({ request_id: id, session_allow_key: null, reason: "It asks.", covered: true, ...more });
+    // What a second look at the session gets: "first" its first words, "waits" nothing yet,
+    // "breaks" no connection, "whole" all of it.
+    let reads = "first", omp = false;
+    const held = [];
+    window.fetch = async (target, options = {}) => {
+      const path = new URL(target, location.href).pathname;
+      if (path === detailPath + "/decide") {
+        decisions.push(JSON.parse(options.body));
+        return json({ ok: true });
+      }
+      const result = await preview(target, options);
+      if (path !== detailPath) return result;
+      const detail = await result.json();
+      if (reads === "waits") await new Promise((done) => held.push(done));
+      if (reads === "breaks") throw new TypeError("no connection");
+      if (reads === "first") reads = "waits";
+      detail.session = { ...detail.session, harness: "eva", native_tools: true };
+      detail.pending_questions = [];
+      detail.pending_approvals = [
+        ask("write", { tool_name: "write_file", summary: "Write config/.env", path: "config/.env",
+          ...(reads !== "whole" ? { detail: long.slice(0, 400), partial: true } : { detail: long }) }),
+        ask("gone", { tool_name: "bash", summary: "Run a long command", command: "echo one", detail: "echo one", also: "Name: demo-server", cut: true }),
+      ];
+      if (omp) {
+        detail.session = { ...detail.session, harness: "omp", native_tools: false };
+        detail.pending_approvals = [ask("omp", { tool_name: "write", summary: "Write config/.env", path: "config/.env",
+          detail: "Path: config/.env\nPurpose: Writing\nContent:\n" + file }),
+          ask("hidden", { tool_name: "edit", summary: "Edit a.txt", path: "a.txt", detail: "Path: a.txt\nNew text: o<U+202E>ne" }),
+          ask("plain", { tool_name: "edit", summary: "Edit b.txt", path: "b.txt", detail: "Path: b.txt\nNew text: two" })];
+        const call = (n, path, new_text) => ({ seq: (detail.events_last_seq || 0) + n, ts: new Date().toISOString(), kind: "tool_start",
+          payload: { tool_call_id: "e" + n, tool_name: "edit", args: { path, old_text: "one", new_text } } });
+        detail.events = [...(detail.events || []), call(1, "a.txt", "o\u202ene"), call(2, "b.txt", "two \u26a0\ufe0f")];
+      }
+      return json(detail);
+    };
+    location.hash = "#/work/s/ws_demo1";
+    const card = (id) => query('.work-approval-card[data-approval-id="' + id + '"]');
+    const allow = (id) => card(id)?.querySelector('[data-approval-action="allow"]');
+    const press = (id, key) => card(id).dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+
+    // Only its first words are here so far.
+    await waitForState(() => card("write")?.innerText.includes("Reading all of this step"), "the first words");
+    expect(allow("write").disabled && !card("write").querySelector("pre"), "nothing can be allowed yet");
+    press("write", "a");
+    expect(!query('[data-approval-action="allow-waiting"]'), "and not with the others either");
+
+    // A step of which a part is missing has only a no.
+    expect(!allow("gone") && card("gone").querySelector('[data-approval-action="deny"]'), "a yes to a part");
+    expect(card("gone").innerText.includes("left out a part of this step"), "why there is no yes: " + card("gone").innerText);
+    expect(card("gone").innerText.includes("Name: demo-server"), "what the call says besides its command");
+    press("gone", "a");
+    press("gone", "s");
+    expect(decisions.length === 0, "a key said yes: " + JSON.stringify(decisions));
+
+    // Eva reads the rest. When that fails, the page says so and goes on when it is asked to.
+    reads = "breaks";
+    held.splice(0).forEach((done) => done());
+    await waitForState(() => card("write")?.innerText.includes("Try again"), "it says that it failed");
+    expect(allow("write").disabled, "allowed after a failure");
+    reads = "whole";
+    [...card("write").querySelectorAll("button")].find((b) => b.innerText === "Try again").click();
+    await waitForState(() => card("write")?.querySelector(".work-change-review"), "the whole file");
+    const box = card("write").querySelector(".work-change-review");
+    expect(box.querySelector("summary").innerText === "Review change · 301 lines" && !box.open, "the number of lines: " + box.querySelector("summary").innerText);
+    expect(card("write").innerText.includes("File contents, 301 lines"), "both say the same number");
+    box.querySelector("summary").click();
+    expect(box.open && box.querySelector("pre").textContent === file, "every line of the file");
+    expect(card("write").scrollWidth <= card("write").clientWidth + 1, "it fits");
+    expect(!allow("write").disabled, "now it can be allowed");
+    allow("write").click();
+    await waitForState(() => decisions.length === 1, "a yes");
+    expect(decisions[0].request_id === "write" && decisions[0].decision === "allow", JSON.stringify(decisions));
+
+    // OMP has other values of the call above the file. They are no lines of it.
+    omp = true;
+    location.hash = "#/work";
+    await waitForState(() => !query(".work-session-meta"), "another page");
+    location.hash = "#/work/s/ws_demo1";
+    await waitForState(() => card("omp")?.querySelector(".work-change-review"), "the call of OMP");
+    const call = card("omp").querySelector(".work-change-review");
+    expect(call.querySelector("summary").textContent === "Review change · 301 lines", "lines of the file: " + call.querySelector("summary").textContent);
+    expect(card("omp").querySelector(".ask-line").textContent === "Purpose: Writing" && call.querySelector("pre").textContent === file, "all of the call is there");
+    // The step in the list has the text as the agent sent it. Where that hides a sign, the card shows what Eva wrote out.
+    await waitForState(() => card("plain")?.querySelector(".is-new, .work-code-add, pre")?.textContent.includes("two"), "the change of a plain edit");
+    expect(card("plain").textContent.includes("- one"), "a plain edit still shows its lines: " + card("plain").textContent);
+    expect(card("hidden").textContent.includes("o<U+202E>ne") && !card("hidden").textContent.includes("\u202e"), "a hidden sign: " + JSON.stringify(card("hidden").textContent));
+    "##
+    );
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-work-whole-step.js",
+        driver,
+        "work-whole-step-result",
+        &[("320,640", false), ("1280,800", true)],
+    );
+}
+
+#[test]
+fn work_shows_its_mode_as_one_word_and_allows_everything_after_one_warning() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    const preview = window.fetch;
+    const decisions = [], changes = [], access = [];
+    const detailPath = workPath + "/ws_demo1";
+    const nativePath = workPath + "/ws_demo2";
+    let answerAccess;
+    const ask = (id, more = {}) => ({ request_id: id, tool_name: "run_command", summary: "Run a command", command: "cargo test -p " + id,
+      folder: "/home/user/demo-repo", covered: true, session_allow_key: null, reason: "This is not a known check.", ...more });
+    let waiting = [ask("one"), ask("two", { summary: "run: cargo test -p two, for up to 5 minutes" }), ask("force", { command: "git push --force", covered: false, irreversible: true, session_allow_key: null })];
+    let on = false, known = false, blocked = null, list = [], boxes = { in_my_name: true, deletes: true };
+    window.fetch = async (target, options = {}) => {
+      const url = new URL(target, location.href), method = options.method || "GET";
+      if (url.pathname === "/api/asking-off") {
+        const body = options.body ? JSON.parse(options.body) : null;
+        if (method !== "GET") changes.push([method, body?.session_id || url.searchParams.get("session_id"), body?.understood, body?.in_my_name, body?.deletes]);
+        if (method === "POST") {
+          on = known = true;
+          boxes = { in_my_name: body.in_my_name, deletes: body.deletes };
+          list = list.concat(waiting.filter(a => a.covered).map(a => ({ tool: a.tool_name, what: a.command, at: "2026-12-22T12:00:00Z" })));
+          waiting = waiting.filter(a => !a.covered);
+        }
+        if (method === "DELETE") on = false;
+        return json({ asking_off: on, confirmed: known, offered: !blocked, reason: blocked, allowed: list, allowed_count: list.length,
+          warning: "It can delete things and send data.", never: "Eva never wipes a disk.",
+          boxes: [{ id: "in_my_name", label: "Ask before paying", ticked: boxes.in_my_name }, { id: "deletes", label: "Ask before deleting", ticked: boxes.deletes }] });
+      }
+      if (url.pathname === detailPath + "/access" || url.pathname === nativePath + "/access") {
+        if (method === "POST" && answerAccess) return answerAccess();
+        if (method === "POST") { access.push(JSON.parse(options.body).trust_mode); on = false; }
+        const mode = access.at(-1) || "ask";
+        return json({ trust_mode: mode, access: mode === "ask" ? "Ask for changes" : "Smart", counts: "Counts from the next step.", everything: on, options: [
+          { id: "ask", label: "Ask for changes", description: "Asks.", allowed: true },
+          { id: "experienced_engineer", label: "Smart", description: "Runs checks.", allowed: true },
+          { id: "strict", label: "Ask for everything", description: "Asks always.", allowed: false, reason: "Not for this agent." }] });
+      }
+      if (url.pathname === detailPath + "/decide") {
+        const body = JSON.parse(options.body);
+        decisions.push(body.request_id + ":" + body.decision);
+        waiting = waiting.filter(a => a.request_id !== body.request_id);
+        return json({ ok: true });
+      }
+      const result = await preview(target, options);
+      if (url.pathname === nativePath) {
+        const detail = await result.json();
+        Object.assign(detail.session, { harness: "eva", preset: "lane:free", native_tools: true, trust_mode: "ask" });
+        return json(detail);
+      }
+      if (url.pathname !== detailPath) return result;
+      return json({ ...await result.json(), pending_approvals: waiting, pending_questions: [] });
+    };
+    const card = (id) => query('.work-approval-card[data-approval-id="' + id + '"]');
+    const everything = '[data-action="allow-everything"]';
+    const press = (id, key, target = card(id)) => target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+
+    location.hash = "#/work/s/ws_demo1";
+    await waitForState(() => card("one")?.querySelector(everything) && query("#work-access"), "the offer and the mode");
+    expect(card("one").innerText.includes("cargo test -p one") && Boolean(card("one").querySelector('[title="/home/user/demo-repo"]')), "command or folder title missing");
+    expect(!card("one").querySelector('[data-approval-action="allow_session"]'), "general cargo command must not offer session repeat");
+    expect(!card("force").querySelector(everything), "a step that cannot be undone never offers everything");
+    expect(query('[data-approval-action="allow-waiting"]').textContent === "Allow all 2", "Allow all counts the wrong steps");
+    const mode = () => boxKit.value("work-access"), row = (id) => boxKit.row("work-access", id);
+    await waitForState(() => mode() === "ask", "the mode while Eva asks");
+    expect(boxKit.text("work-access") === "Ask for changes" && !query("#work-access").classList.contains("is-warning") && query("#work-access").closest(".work-composer"), "the mode is not one word in the message box");
+    blocked = "Only you, at the computer that runs Eva, can do this.";
+    await boxKit.open("work-access");
+    await waitForState(() => boxKit.off("work-access", "everything") && row("everything").textContent.includes(blocked), "Allow everything must say why it is not offered");
+    expect(["strict", "ask", "experienced_engineer", "everything"].every(row) && row("strict").textContent.includes("Not for this agent."), "the list lacks a mode or a reason");
+    expect(!row("box-deletes") && !row("turn-off"), "boxes or Turn off before anything is on");
+    await boxKit.close("work-access");
+    blocked = null;
+    await boxKit.open("work-access");
+    await waitForState(() => !boxKit.off("work-access", "everything") && card("one").querySelector(everything), "the list reads the offer again");
+    await boxKit.close("work-access");
+
+    expect(card("two").querySelector(".work-card-title").textContent === "Run a command for up to 5 minutes?", "the headline repeats the command or lost the time");
+    const still = card("one").getBoundingClientRect().height;
+    card("one").focus();
+    expect(card("one").getBoundingClientRect().height === still, "the card grows on focus and moves the button under the pointer");
+
+    // The first time there is one warning with two unticked boxes. Nothing is sent when the person keeps asking.
+    card("one").querySelector(everything).click();
+    const dialog = await ready("#allow-all-dialog");
+    expect(dialog.innerText.includes("It can delete things and send data.") && dialog.innerText.includes("Eva never wipes a disk."), "warning missing");
+    const ticks = Array.from(dialog.querySelectorAll("input[data-box]"));
+    expect(ticks.length === 2 && ticks.every((box) => !box.checked), "both boxes start off");
+    const edge = dialog.getBoundingClientRect(), yes = query("#allow-all-confirm").getBoundingClientRect();
+    expect(edge.right - yes.right >= 8 && edge.bottom - yes.bottom >= 8, "the buttons touch the edge of the dialog");
+    dialog.querySelector("button").click();
+    await waitForState(() => !query("#allow-all-dialog"), "dialog closed");
+    expect(!changes.length && !decisions.length, "Keep asking must change nothing");
+
+    card("one").querySelector(everything).click();
+    (await ready('#allow-all-dialog input[data-box="deletes"]')).click();
+    query("#allow-all-confirm").click();
+    await waitForState(() => mode() === "everything", "the mode says that everything is allowed");
+    expect(JSON.stringify(changes) === JSON.stringify([["POST", "ws_demo1", true, false, true]]), "start: " + JSON.stringify(changes));
+    await waitForState(() => !card("one") && !card("two") && card("force"), "the covered questions leave, the other one stays");
+    expect(!/asking is off|allowed automatically/i.test(document.body.innerText), "a box or a line over the conversation");
+    // With nothing left to answer, the mode is in sight without scrolling, also after another page.
+    const rest = waiting;
+    waiting = [];
+    location.hash = "#/work";
+    await waitForState(() => !card("force"), "left the session");
+    location.hash = "#/work/s/ws_demo1";
+    await waitForState(() => mode() === "everything" && !card("force"), "the session after another page");
+    const shown = query("#work-access"), at = shown.getBoundingClientRect();
+    expect(shown.classList.contains("is-warning") && shown.getAttribute("aria-label").includes("Allow everything") &&
+      shown.contains(document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2)), "the mode is out of sight: " + shown.outerHTML);
+    expect(document.documentElement.scrollWidth <= innerWidth, "the message box overflows");
+    // The list holds the rest: the two groups as they were left, Turn off and what ran.
+    await boxKit.open("work-access");
+    await waitForState(() => row("box-in_my_name"), "the two groups");
+    expect(!boxKit.on("work-access", "box-in_my_name") && boxKit.on("work-access", "box-deletes"), "the boxes are not as they were left");
+    row("box-in_my_name").click();
+    await waitForState(() => changes.length === 2, "one group");
+    expect(JSON.stringify(changes[1]) === JSON.stringify(["POST", "ws_demo1", true, true, true]) && !query("#allow-all-dialog"), "a box asks again: " + JSON.stringify(changes[1]));
+    await boxKit.close("work-access");
+    // What ran without a question stays listed after Eva asks again.
+    expect(await boxKit.note("work-access", "ran") === "2", "how many steps ran");
+    await waitForState(() => !boxKit.off("work-access", "turn-off"), "Turn off");
+    await boxKit.pick("work-access", "turn-off");
+    await waitForState(() => mode() === "ask" && changes.at(-1)[0] === "DELETE", "Eva asks again");
+    await boxKit.pick("work-access", "ran");
+    await waitForState(() => boxKit.card("work-access")?.textContent.includes("cargo test -p one") && boxKit.card("work-access").textContent.includes("cargo test -p two"), "the steps that ran");
+    query("#work-access").click();
+    await waitForState(() => !boxKit.card("work-access"), "the list closes");
+    // No second warning in the same session.
+    await boxKit.pick("work-access", "everything");
+    await waitForState(() => mode() === "everything", "on again");
+    expect(!query("#allow-all-dialog"), "the warning came twice");
+    await boxKit.pick("work-access", "turn-off");
+    await waitForState(() => mode() === "ask", "off again");
+    waiting = rest;
+
+    // The keys decide the card with the focus, and only that.
+    waiting = [
+      ask("three", { summary: "Open Calculator?", command: "open -a Calculator", session_allow_key: "app",
+        reason: "Opening a local app needs your approval. A session approval covers only opening Calculator. Other apps and commands still ask." }),
+      ask("four"),
+      ask("five"),
+    ];
+    decisions.length = 0;
+    location.hash = "#/work";
+    await waitForState(() => !query("#work-access"), "left the session");
+    location.hash = "#/work/s/ws_demo1";
+    await waitForState(() => card("three") && card("five"), "new requests");
+    press("three", "a", query("#work-composer-input"));
+    press("three", "s");
+    await waitForState(() => !card("three"), "S");
+    press("four", "a");
+    await waitForState(() => !card("four"), "A");
+    press("five", "d");
+    await waitForState(() => !card("five"), "D");
+    expect(decisions.join() === "three:allow_session,four:allow,five:deny", "keys: " + decisions.join());
+
+    await boxKit.pick("work-access", "experienced_engineer");
+    await waitForState(() => mode() === "experienced_engineer" && !query("#work-access").disabled, "access changed");
+    expect(access.join() === "experienced_engineer", "access: " + access.join());
+
+    // Native Work shares the last confirmed mode with future chats.
+    access.length = 0;
+    location.hash = "#/work/s/ws_demo2";
+    await waitForState(() => mode() === "ask", "Native Work access");
+    const last = () => localStorage.getItem("eva.mode.last");
+    localStorage.setItem("eva.mode.last", "ask");
+    let reply;
+    answerAccess = () => new Promise(resolve => { reply = resolve; });
+    await boxKit.pick("work-access", "experienced_engineer");
+    await waitForState(() => reply, "the pending access change");
+    expect(mode() === "ask" && last() === "ask", "an unconfirmed mode was remembered");
+    reply(json({ code: "access_fixed", error: "This mode is unavailable." }, 409));
+    await waitForState(() => query("#work-access")?.title.includes("This mode is unavailable"), "access refused");
+    expect(mode() === "ask" && last() === "ask", "a refused mode was remembered");
+    answerAccess = null;
+    await boxKit.pick("work-access", "experienced_engineer");
+    await waitForState(() => mode() === "experienced_engineer" && last() === "smart", "confirmed access remembered");
+    reply = null;
+    answerAccess = () => new Promise(resolve => { reply = resolve; });
+    await boxKit.pick("work-access", "ask");
+    await waitForState(() => reply, "the second pending access change");
+    location.hash = "#/work";
+    await ready("[data-work-new-session]");
+    reply(json({ trust_mode: "ask", access: "Ask for changes" }));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(last() === "smart", "a late reply changed the mode after leaving the session");
+    "##
+    );
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/today",
+        "/test-work-asking-off.js",
+        driver,
+        "work-asking-off-result",
+        &[("320,640", false), ("1280,800", true)],
+    );
+}
+
+#[test]
 fn work_reviews_keep_decisions_reachable_and_ended_sessions_read_only() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
@@ -3347,9 +3778,8 @@ fn work_reviews_keep_decisions_reachable_and_ended_sessions_read_only() {
     const visible = (el) => {
       if (!el) return false;
       const r = el.getBoundingClientRect();
-      const bottom = query("#bottom-bar").getBoundingClientRect().top || innerHeight;
       return r.width && r.height && r.top >= query("#view-host").getBoundingClientRect().top &&
-        r.bottom <= bottom && r.left >= 0 && r.right <= innerWidth &&
+        r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth &&
         el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
     };
     const composer = "#work-composer-input";
@@ -3364,31 +3794,38 @@ fn work_reviews_keep_decisions_reachable_and_ended_sessions_read_only() {
       if (saved && new URL(target, location.href).pathname === accountPath) {
         await new Promise(resolve => { release = resolve; });
       }
-      return preview(target, options);
+      const result = await preview(target, options);
+      if (new URL(target, location.href).pathname !== workPath + "/ws_demo1") return result;
+      const detail = await result.json();
+      detail.pending_approvals.unshift({
+        request_id: "open-calculator", tool_name: "run_command", command: "open -a Calculator",
+        summary: "Open Calculator?", reason: "This permission covers opening Calculator in this session.",
+        session_allow_key: "app"
+      });
+      return json(detail);
     };
-    await ready(".work-approval-card");
+    location.hash = "#/work/s/ws_demo1";
+    await ready('.work-approval-card[data-approval-id="open-calculator"]');
+    expect(!query('[data-approval-id="a_demo1"] [data-approval-action="allow_session"]'),
+      "a release command must never offer repeat approval");
     await document.fonts.ready;
     await paint();
     expect(!document.activeElement.closest(".work-pending-cards"), "unseen decision took focus");
-    expect(visible(query(composer)) && visible(review()), "composer or review button hidden");
-    review().click();
+    expect(visible(query(composer)), "composer hidden");
+    query(".work-approval-card").scrollIntoView({ block: "center" });
+    query(".work-approval-card").focus({ preventScroll: true });
     await paint();
-    expect(document.activeElement === query(".work-approval-card"), "review should focus the request");
-    const origin = query(".work-approval-context")?.innerText || "";
-    expect(origin.includes("OMP") && origin.includes("example-api"), "approval missing agent or project");
+    expect(document.activeElement === query(".work-approval-card"), "card should take focus");
     for (const key of ["Enter", "Escape"]) {
       const event = new KeyboardEvent("keydown", { key, repeat: true, cancelable: true, bubbles: true });
       document.activeElement.dispatchEvent(event);
       expect(event.defaultPrevented, "key repeat should never decide a request");
     }
-    query("[data-approval-show-all]").click();
-    await paint();
-    expect(document.activeElement === query("[data-approval-show-all]"), "command disclosure lost focus");
     for (const selector of [".work-card-title", ".work-approval-cmd", ".work-approval-reason",
       ...["allow", "allow_session", "deny"].map(value => '[data-approval-action="' + value + '"]')]) {
       const el = query(".work-approval-card " + selector);
       expect(visible(el), "approval obscured: " + selector);
-      if (innerWidth < 720 && el.matches("button")) expect(el.offsetHeight >= 44, "small touch target");
+      if (innerWidth < 720 && el?.matches("button")) expect(el.offsetHeight >= 44, "small touch target");
     }
 
     // A delayed account result can add a full recovery notice above an existing draft.
@@ -3428,7 +3865,7 @@ fn work_reviews_keep_decisions_reachable_and_ended_sessions_read_only() {
     run_headless_driver_for_scenario(
         browser_bin,
         PreviewScenario::Default,
-        "#/work/s/ws_demo1",
+        "#/work",
         "/test-work-decisions.js",
         driver,
         "work-decisions-result",
@@ -3502,8 +3939,11 @@ fn model_connections_import_one_device_key_only_on_save_and_keep_model_effort() 
     };
     location.hash = "#/models";
     await ready("#model-accounts .model-account-row");
-    const add = () => Array.from(query("#model-accounts").querySelectorAll("button")).find(b=>b.textContent === "OpenRouter Free").click();
-    add();
+    const add = async () => {
+      (await ready("#models-add-provider-btn")).click();
+      (await ready('#models-add-wizard [data-provider="openrouter_free"]')).click();
+    };
+    await add();
     const dialog = ".model-account-dialog[open]";
     const form = await ready(dialog+" form");
     query("#model-account-label").value = "Studio Free";
@@ -3641,5 +4081,62 @@ fn model_connections_import_one_device_key_only_on_save_and_keep_model_effort() 
         driver,
         "account-file-import-result",
         &[("1280,800", false), ("375,812", true)],
+    );
+}
+
+#[test]
+fn a_waiting_work_session_says_the_question_once_and_keeps_the_message_box_in_view() {
+    let Some(browser_bin) = find_headless_browser() else {
+        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
+        return;
+    };
+    let driver = concat!(
+        include_str!("fixtures/model-connections.js"),
+        r##"
+    const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const preview = window.fetch;
+    window.fetch = async (target, options = {}) => {
+      const res = await preview(target, options);
+      if (new URL(target, location.href).pathname !== workPath + "/ws_demo1") return res;
+      const detail = await res.json();
+      detail.pending_questions = [];
+      detail.pending_approvals = detail.pending_approvals.slice(0, 1);
+      return json(detail);
+    };
+    location.hash = "#/work/s/ws_demo1";
+    await ready(".work-approval-card");
+    await document.fonts.ready;
+    // Wait long enough for leftCard's 400ms timer to run.
+    await new Promise(resolve => setTimeout(resolve, 600));
+    await paint();
+
+    const sessionText = query(".work-session-view").innerText;
+    for (const repeat of ["Needs you", "Needs your OK", "What is left", "Waiting for you", "Review ("]) {
+      expect(!sessionText.includes(repeat), "repeated waiting notice in Work session: " + repeat + "\n" + sessionText);
+    }
+    const leftSide = query('[data-side-section="left"]');
+    expect(!leftSide || leftSide.hidden || !leftSide.innerText.includes("Next"), "What is left/Next still visible in side pane");
+
+    // The side list keeps its one line under Needs you.
+    expect(query("#one-list")?.innerText.includes("Needs you"), "side list lost Needs you");
+
+    // At 1440x900 the approval card and message box are both cleanly in view (message box not cut off).
+    const hostTop = query("#view-host").getBoundingClientRect().top;
+    const composer = query(".work-composer").getBoundingClientRect();
+    const input = query("#work-composer-input").getBoundingClientRect();
+    expect(composer.height > 0 && composer.top >= hostTop && composer.bottom <= window.innerHeight + 1,
+      "message box cut off at 1440x900: " + JSON.stringify({ composer, hostTop, innerHeight: window.innerHeight }));
+    expect(input.height > 0 && input.bottom <= window.innerHeight + 1,
+      "composer input cut off: " + JSON.stringify(input));
+    "##
+    );
+    run_headless_driver_for_scenario(
+        browser_bin,
+        PreviewScenario::Default,
+        "#/work",
+        "/test-work-waiting-once.js",
+        driver,
+        "work-waiting-once-result",
+        &[("1440,900", false)],
     );
 }

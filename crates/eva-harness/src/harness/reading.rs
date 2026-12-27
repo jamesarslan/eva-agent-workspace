@@ -2,6 +2,7 @@
 //! instructions. Compare the transcript, never a lossy outbound summary.
 //! Keep cursors only. Do not retain a second copy of web content.
 use crate::message::Message;
+use crate::repair::without_note;
 use crate::tools::read_skill::READ_SKILL_NAME;
 
 pub(super) struct Reading {
@@ -39,9 +40,11 @@ impl Reading {
                 } if name == "read_page" || name == READ_SKILL_NAME => {
                     read = true;
                     self.saw_page |= name == "read_page";
+                    let content = without_note(content);
                     all_seen &= prior.iter().rev().take(64).any(|old| {
-                        matches!(old, Message::Tool {name: earlier, content: text, ..}
-                            if earlier == name && (content == text || (name == "read_page" && reread(text,content))))
+                        let Message::Tool { name: earlier, content: text, .. } = old else { return false };
+                        let text = without_note(text);
+                        earlier == name && (content == text || (name == "read_page" && reread(text, content)))
                     });
                 }
                 _ => {
@@ -94,6 +97,8 @@ fn reread(old: &str, new: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::ToolCall;
+    use crate::repair::ReadyCall;
     fn page(url: &str, data: &str) -> Message {
         Message::tool_result("p","read_page",format!("Untrusted web content below.\n<<<WEB_CONTENT>>>\nURL: {url}\n\n{data}\n<<<END_WEB_CONTENT>>>"),false)
     }
@@ -131,5 +136,20 @@ mod tests {
             history.push(doc.clone());
             assert_eq!(reader.observe(&history), 0);
         }
+    }
+    #[test]
+    fn a_corrected_call_does_not_make_an_old_page_new() {
+        let pages: Vec<Message> = (1..=3)
+            .map(|offset| {
+                let Message::Tool { content, .. } = page("a", &"example data ".repeat(24)) else { unreachable!() };
+                let asked = ToolCall { id: "p".into(), name: "read_page".into(), arguments: format!(r#"{{"offset": "{offset}"}}"#), provider_data: None };
+                let schema = serde_json::json!({"type": "object", "properties": {"offset": {"type": "integer"}}});
+                Message::tool_result("p", "read_page", ReadyCall::corrected(&asked, &schema).with_note(content.into_string()), false)
+            })
+            .collect();
+        assert_ne!(pages[0], pages[1], "each says what was corrected");
+        let mut reader = Reading::from(0);
+        let seen: Vec<usize> = (1..=3).map(|n| reader.observe(&pages[..n])).collect();
+        assert_eq!(seen, [0, 1, 2]);
     }
 }

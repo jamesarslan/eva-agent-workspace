@@ -40,7 +40,7 @@ impl Official {
             .redirects(0)
             .build()
     }
-    fn bot(&self, keys: &Keys) -> Tg {
+    pub(super) fn bot(&self, keys: &Keys) -> Tg {
         Tg::new(self.telegram, &keys.token)
     }
 }
@@ -335,12 +335,15 @@ pub(super) async fn receive(hub: &Hub, session: &Arc<Session>, msg: Incoming) ->
     if !remember(&hub.st.db, &link.id, &msg.id)? {
         return Ok(());
     }
+    let vault = &hub.st.db.secrets_vault;
+    let text = vault.obfuscate_if_enabled(&hub.st.db, &msg.text).text;
     let immediate = if msg.text.chars().count() > MAX_PROMPT {
         Some("That message is too long. Send up to 4,096 characters at once.".into())
-    } else if hub.st.db.secrets_vault.scrub_output(&msg.text) != msg.text {
+    } else if vault.scrub_output(&text) != text {
+        // Hiding secrets is off in the settings. From a phone they still stay out.
         Some("That looks like a credential. It was not sent to the model. Manage credentials in Eva’s settings.".into())
     } else {
-        conversation::dispatch(hub, session, &link, &msg.text)
+        conversation::dispatch(hub, session, &link, &text)
     };
     if let Some(text) = immediate {
         if let Some(permit) = pending {

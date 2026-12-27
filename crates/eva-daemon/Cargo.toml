@@ -1,12 +1,12 @@
 [package]
 name = "eva-runtime"
-version = "0.24.1"
+version = "0.28.0"
 edition = "2021"
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 authors.workspace = true
 readme.workspace = true
-description = "Eva — Pure Rust 24/7 Local Multi-Agent Digital Teammate OS, Workbench CLI Plugin & Cloudflare Zero Trust Dashboard"
+description = "The background service of Eva: chats, work in projects, routines and runs, with the web interface built in."
 
 [[bin]]
 name = "eva-d"
@@ -20,28 +20,47 @@ which = "7.0"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["clock", "serde"] }
+eva-agent = { path = "../eva-agent" }
+eva-approvals = { path = "../eva-approvals" }
 eva-catalog = { path = "../eva-catalog" }
+eva-doctor = { path = "../eva-doctor" }
 eva-engines = { path = "../eva-engines" }
 eva-evals = { path = "../eva-evals" }
 eva-factory = { path = "../eva-factory" }
 eva-hardware = { path = "../eva-hardware" }
+eva-files = { path = "../eva-files" }
 eva-harness = { path = "../eva-harness" }
+eva-helpers = { path = "../eva-helpers" }
+eva-judge = { path = "../eva-judge" }
 eva-kits = { path = "../eva-kits" }
 eva-local = { path = "../eva-local" }
 eva-lookaround = { path = "../eva-lookaround" }
 eva-machines = { path = "../eva-machines" }
 eva-mcp = { path = "../eva-mcp" }
+eva-model-api = { path = "../eva-model-api" }
+eva-model-vertex = { path = "../eva-model-vertex" }
 eva-packs = { path = "../eva-packs" }
 eva-pair = { path = "../eva-pair" }
+eva-endpoints = { path = "../eva-endpoints" }
 eva-plugins = { path = "../eva-plugins" }
+eva-programs = { path = "../eva-programs" }
+eva-recall = { path = "../eva-recall" }
 eva-router = { path = "../eva-router" }
 eva-sessions = { path = "../eva-sessions" }
+eva-signin-openai = { path = "../eva-signin-openai" }
 eva-templates = { path = "../eva-templates" }
 eva-terminal = { path = "../eva-terminal" }
 eva-turns = { path = "../eva-turns" }
+eva-video = { path = "../eva-video" }
+eva-voice = { path = "../eva-voice" }
 eva-web = { path = "../eva-web" }
 eva-webtools = { path = "../eva-webtools" }
 eva-worklevel = { path = "../eva-worklevel" }
+eva-notify = { path = "../eva-notify" }
+eva-permissions = { path = "../eva-permissions" }
+eva-trust = { path = "../eva-trust" }
+eva-acp = { path = "../eva-acp" }
+flate2 = "1.1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.2"
 ring = "0.17"
@@ -49,6 +68,7 @@ rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 toml = "0.8"
@@ -56,16 +76,27 @@ ureq = { version = "2.12", default-features = false, features = ["json", "tls"] 
 url = "2"
 uuid = { version = "1.29", features = ["v4"] }
 
+[dev-dependencies]
+eva-judge = { path = "../eva-judge", features = ["testing"] }
+tar = "0.4"
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFCGTypes", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGGeometry", "CGWindow"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", features = ["xtest"] }
 png = "0.18"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Wdk_System_SystemInformation", "Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"] }
 
 [lints]
 workspace = true

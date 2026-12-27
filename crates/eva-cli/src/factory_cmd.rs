@@ -21,7 +21,7 @@ use eva_factory::{
 use eva_machines::{MachineSummary, Machines, SystemHost, PQ_KEX_OPTION};
 use serde::Serialize;
 
-use crate::{emit_error, out_line, print_json, program_lookup, setup_cmd, Style};
+use crate::{emit_error, out_line, print_json, program_lookup, Style};
 
 #[derive(Subcommand)]
 pub(crate) enum FactoryAction {
@@ -30,7 +30,7 @@ pub(crate) enum FactoryAction {
 
     /// List saved code factories (local by default, or on a paired machine).
     List {
-        /// Show factories on a paired machine (`local`, `all`, or a saved machine name).
+        /// Show factories on a paired machine (`local`, `all`, or a saved computer name).
         #[arg(long)]
         machine: Option<String>,
     },
@@ -356,10 +356,7 @@ fn emit_refusal(r: WorkLevelRefusal, json: bool) -> io::Result<ExitCode> {
     Ok(ExitCode::from(2))
 }
 
-pub(crate) fn resolve_eva_home() -> PathBuf {
-    let host = eva_setup::RealHost::new();
-    setup_cmd::daemon_data_dir(&eva_setup::SetupHost::home_dir(&host))
-}
+pub(crate) use crate::base::resolve_eva_home;
 
 /// Locate the `wb` engine binary using the same conventions as `eva-daemon` and `eva-cli`.
 ///
@@ -529,7 +526,7 @@ fn report_folder_diff(diff: &FolderDiff, _json: bool) {
     } else {
         let _ = writeln!(err, "Shareable differences:");
         for line in &diff.shareable_changes {
-            let _ = writeln!(err, "  {line}");
+            let _ = writeln!(err, "  {}", eva_tui::visible(line));
         }
     }
 }
@@ -1097,7 +1094,7 @@ fn run_new(
     if !args.yes {
         let preview = recipe.to_toml_string().unwrap_or_default();
         let mut err = io::stderr().lock();
-        let _ = writeln!(err, "Recipe to save:\n{preview}");
+        let _ = writeln!(err, "Recipe to save:\n{}", eva_tui::visible(&preview));
         drop(err);
         if !prompt_yes_no("Save this factory recipe? [y/N]: ")? {
             return emit_error("Factory creation cancelled.", json, 1);
@@ -1124,7 +1121,7 @@ fn run_new(
                 let _ = writeln!(err, "Folder: {}", recipe.folder);
                 let _ = writeln!(err, "Check command(s) to run:");
                 for cmd in &recipe.checks {
-                    let _ = writeln!(err, "  {cmd}");
+                    let _ = writeln!(err, "  {}", eva_approvals::visible_command(cmd));
                 }
                 drop(err);
                 if !prompt_yes_no("run these here? [y/N]: ")? {

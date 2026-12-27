@@ -1,0 +1,65 @@
+/* What the approval cards share, and the mode of a chat or a Work session. */
+.ask-command,
+.ask-change {
+  margin: 0;
+  padding: var(--space-4) var(--space-5);
+  max-height: 16rem;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-sunken);
+  font: var(--text-sm) / 1.5 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* A long step starts with its first lines. When it is open, the whole text takes their place. */
+.ask-start:has(+ .ask-all[open]) { display: none; }
+.ask-all > summary { width: fit-content; cursor: pointer; color: var(--accent); font-size: var(--text-sm); }
+.ask-all > pre { margin-top: var(--space-3); max-height: min(60vh, 40rem); }
+.ask-change span { display: block; }
+.ask-change .is-new { color: var(--ok-text); }
+.ask-change .is-old { color: var(--danger-text); }
+.ask-line,
+.ask-why,
+.ask-keys { margin: 0; font-size: var(--text-sm); color: var(--text-muted); overflow-wrap: anywhere; }
+.ask-line code { font-family: var(--font-mono); color: var(--text); }
+/* A name with two spaces is another name. */
+.ask-line code, .work-approval-path, .work-approval-card .work-card-title { white-space: pre-wrap; }
+.ask-why { color: var(--text); }
+/* Its place is always kept: a card that grows on focus would move the button under the pointer. */
+.ask-keys { display: none; margin-left: auto; align-self: center; font-size: var(--text-xs); }
+@media (hover: hover) and (pointer: fine) {
+  .ask-keys { display: block; visibility: hidden; }
+  .approval-card:focus-within .ask-keys,
+  .work-approval-card:focus-within .ask-keys { visibility: visible; }
+}
+
+/* The two groups that "Allow everything" still asks about. */
+.mode-box { display: flex; align-items: flex-start; gap: var(--space-4); line-height: 1.4; cursor: pointer; }
+.mode-box input { flex: none; margin: 2px 0 0; accent-color: var(--accent); }
+.allowed-mark { display: inline-flex; flex: none; align-items: center; color: var(--text-faint); }
+.allowed-mark .icon { width: 13px; height: 13px; }
+.allowed-list summary { cursor: pointer; color: var(--text-muted); }
+.allowed-list ol { display: grid; gap: var(--space-1); max-height: 14rem; margin: var(--space-2) 0 0; padding: 0; overflow: auto; list-style: none; }
+.allowed-list li { display: flex; gap: var(--space-4); }
+.allowed-list time { flex: none; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.decision-list li > span { min-width: 0; }
+.decision-list code { display: block; }
+.allowed-list code { font-family: var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.allow-all-dialog { max-width: 32rem; }
+.allow-all-dialog .dialog-body { display: grid; gap: var(--space-4); }
+.allow-all-dialog p { margin: 0; }
+.allow-all-warning { font-weight: 600; }
+.allow-all-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-4); padding: 0 var(--space-6) var(--space-6); }
+.work-allow-waiting { justify-self: start; }
+
+@media (max-width: 719px), (pointer: coarse) {
+  .approval-card .btn,
+  .work-approval-card .btn,
+  .work-question-card .btn,
+  .question-batch-card .btn,
+  .allow-all-dialog .btn {
+    min-height: 44px;
+  }
+}

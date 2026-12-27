@@ -1,0 +1,24 @@
+{
+  "fill-specializations" : [
+    { "value" : { "solid" : "srgb:0.95686,0.96471,0.97255,1.00000" } },
+    { "appearance" : "dark", "value" : { "solid" : "srgb:0.04314,0.05882,0.07843,1.00000" } }
+  ],
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "glass" : false,
+          "image-name-specializations" : [
+            { "value" : "mark-ink.svg" },
+            { "appearance" : "dark", "value" : "mark-light.svg" }
+          ],
+          "name" : "mark",
+          "position" : { "scale" : 1.1, "translation-in-points" : [ 0, 0 ] }
+        }
+      ],
+      "shadow" : { "kind" : "none", "opacity" : 0 },
+      "translucency" : { "enabled" : false, "value" : 0 }
+    }
+  ],
+  "supported-platforms" : { "squares" : [ "macOS" ] }
+}

@@ -16,7 +16,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::runner::{CommandRunner, CommandSpec, SHIPPED_BINS};
+use crate::runner::{CommandRunner, CommandSpec, MAC_EXTRA_BINS, SHIPPED_BINS};
 
 /// File name of the notices file at the top of every bundle.
 pub const NOTICES_FILENAME: &str = "THIRD-PARTY-NOTICES.txt";
@@ -173,7 +173,12 @@ pub fn generate_notices(
             metadata.stderr.trim()
         ));
     }
-    let shipped = shipped_packages(&metadata.stdout)?;
+    let mut shipped = shipped_packages(&metadata.stdout)?;
+    if triple.contains("apple") {
+        let meta = parse_metadata(&metadata.stdout)?;
+        let (packages, members) = packages_and_members(&meta)?;
+        shipped.extend(package_names(packages, &members, &MAC_EXTRA_BINS)?);
+    }
     let tree = runner.run(&cargo_tree_command(workspace_root, &triple, &shipped))?;
     if !tree.success() {
         return Err(format!(
@@ -192,7 +197,12 @@ pub fn notices_from_cargo(
     tree_output: &str,
     target_triple: &str,
 ) -> Result<String, String> {
-    let packages = third_party_packages(metadata_json, tree_output)?;
+    notices_of(&SHIPPED_BINS, metadata_json, tree_output, target_triple)
+}
+
+/// The same for these programs only.
+pub fn notices_of(bins: &[&str], metadata_json: &str, tree_output: &str, target_triple: &str) -> Result<String, String> {
+    let packages = packages_of(bins, metadata_json, tree_output)?;
     check_licence_policy(&packages)?;
     render_notices(&packages, target_triple)
 }
@@ -238,13 +248,14 @@ fn is_member(package: &Value, members: &BTreeSet<&str>) -> bool {
         .is_some_and(|id| members.contains(id))
 }
 
-/// Names of the workspace packages that build the shipped binaries, each once.
-fn shipped_package_names(
+/// Names of the workspace packages that build these programs, each once.
+fn package_names(
     packages: &[Value],
     members: &BTreeSet<&str>,
+    bins: &[&str],
 ) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = Vec::new();
-    for bin in SHIPPED_BINS {
+    for bin in bins {
         let name = packages
             .iter()
             .find(|p| is_member(p, members) && builds_bin(p, bin))
@@ -264,7 +275,7 @@ fn shipped_package_names(
 pub fn shipped_packages(metadata_json: &str) -> Result<Vec<String>, String> {
     let meta = parse_metadata(metadata_json)?;
     let (packages, members) = packages_and_members(&meta)?;
-    shipped_package_names(packages, &members)
+    package_names(packages, &members, &SHIPPED_BINS)
 }
 
 /// The `(name, version)` of every package in the output of [`cargo_tree_command`]. Each line starts
@@ -293,10 +304,14 @@ pub fn third_party_packages(
     metadata_json: &str,
     tree_output: &str,
 ) -> Result<Vec<ThirdPartyPackage>, String> {
+    packages_of(&SHIPPED_BINS, metadata_json, tree_output)
+}
+
+fn packages_of(bins: &[&str], metadata_json: &str, tree_output: &str) -> Result<Vec<ThirdPartyPackage>, String> {
     let meta = parse_metadata(metadata_json)?;
     let (packages, members) = packages_and_members(&meta)?;
     let built = tree_packages(tree_output)?;
-    for shipped in shipped_package_names(packages, &members)? {
+    for shipped in package_names(packages, &members, bins)? {
         if !built.iter().any(|(name, _)| *name == shipped) {
             return Err(format!(
                 "`cargo tree` does not list the workspace package `{shipped}`."
@@ -734,7 +749,7 @@ pub fn render_notices(
     out.push_str("\n\n");
     out.push_str(
         "This file lists the third-party Rust packages that are built into the\n\
-         programs in this bundle (eva, eva-d, wb and eva-evals), with their licences.\n\
+         programs in this bundle, with their licences.\n\
          Eva itself is under the licence in the LICENSE file. That licence does not\n\
          cover the packages below: each one keeps its own licence.\n\n",
     );

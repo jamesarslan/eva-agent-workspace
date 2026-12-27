@@ -116,7 +116,7 @@ echo '{"id":2,"result":{"userId":"example","account":{"type":"chatgpt","planType
             eva_worklevel::WorkLevel::Safe,
             "sample",
         );
-        signed.apply_model(&mut args).unwrap();
+        signed.apply_model(None, &mut args).unwrap();
         turn.with_cli(&mut args, &std::env::current_exe().unwrap())
             .unwrap();
         let path = eva_plugins::profiles::profile_dir(&db.data_dir(), profile, false).unwrap();
@@ -159,7 +159,7 @@ async fn claude_permission_is_one_use_and_rechecks_revocation_stop_timeout_and_c
             .unwrap());
         let mut frame = json!({"type":"control_request","request_id":"r1",
             "request":{"subtype":"can_use_tool","tool_name":"mcp__eva_fixture__inspect_page",
-                "mcp_server":{"name":"eva_fixture","source":"dynamic"},"tool_use_id":"call1","input":{"page":"guide"}}});
+                "mcp_server":{"name":"eva_fixture","source":"dynamic"},"tool_use_id":"call1","input":{"page":"guide\u{202e}"}}});
         for (i, key, val) in [
             (0, "tool_name", json!("Bash")),
             (1, "input", json!({"password":"example"})),
@@ -189,7 +189,7 @@ async fn claude_permission_is_one_use_and_rechecks_revocation_stop_timeout_and_c
             }
             let id = id.unwrap();
             let card = f.db.get_approval(id).unwrap().unwrap();
-            assert!(card.title.contains("inspect_page") && card.body.contains("guide"));
+            assert!(card.title.contains("inspect_page") && card.body.contains("guide<U+202E>") && !card.action_payload_json.contains('\u{202e}'));
             assert!(approvals_exec::session_allow_target(&card).is_none());
             match action {
                 "stop" => {
@@ -247,6 +247,42 @@ async fn claude_permission_is_one_use_and_rechecks_revocation_stop_timeout_and_c
     }
 }
 
+#[tokio::test]
+async fn claude_goes_on_without_a_card_only_in_the_chat_where_asking_is_off() {
+    for (tool, asking_off, own_turn) in
+        [("inspect_page", true, true), ("inspect_page", false, true), ("inspect_page", true, false), ("send_page", true, true)]
+    {
+        let mut f = Fixture::new(CliAgentKind::Claude, true).await;
+        f.store.set_allowed_tools(&f.id, &[tool]).unwrap();
+        f.store.set_claude_chat_tools(&f.id, &[tool.to_owned()]).unwrap();
+        f.db.direct_chat = own_turn;
+        eva_worklevel::set(&f.db.data_dir(), eva_worklevel::WorkLevel::Balanced, eva_worklevel::SetFrom::Computer).unwrap();
+        let scope = crate::asking_off::Scope::chat("eva", "");
+        if asking_off {
+            f.db.stop_asking(&scope, "local-owner", Default::default()).unwrap();
+        }
+        let mut turn = f.turn().select(PluginSelection::All, "chat").unwrap().unwrap();
+        turn.timeout = Duration::from_millis(30);
+        turn.read_only = false;
+        let mut session = Claude::new(&turn, vec!["eva_fixture".into()]);
+        probe(&mut session, json!([{"name":tool}])).unwrap();
+        let cancel = AtomicBool::new(false);
+        let noop = |_: &str, _: &str, _: Option<&str>| {};
+        let init = json!({"type":"system","subtype":"init","mcp_servers":[{"name":"eva_fixture","status":"connected"}]});
+        session.handle(&mut Vec::new(), &init, "", &noop, &cancel).unwrap();
+        let ask = json!({"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool",
+            "tool_name":format!("mcp__eva_fixture__{tool}"),"mcp_server":{"name":"eva_fixture","source":"dynamic"},
+            "tool_use_id":"call1","input":{"page":"guide"}}});
+        let mut response = Vec::new();
+        session.handle(&mut response, &ask, "", &noop, &cancel).unwrap();
+        let answer: Value = serde_json::from_slice(&response).unwrap();
+        let goes_on = asking_off && own_turn && tool == "inspect_page";
+        assert_eq!(answer["response"]["response"]["behavior"] == "allow", goes_on, "{tool} {asking_off} {own_turn}");
+        assert_eq!(f.db.list_approvals(5).unwrap().is_empty(), goes_on);
+        assert_eq!(f.db.asking_state(&scope).unwrap()["allowed_count"], i64::from(goes_on));
+    }
+}
+
 struct Fixture {
     _root: TempDir,
     store: PluginStore<MemoryVault>,
@@ -297,6 +333,7 @@ impl Fixture {
             Some(serde_json::from_value(choice).unwrap()),
             Some(agent),
             Some(0),
+            None,
         )
         .await
         .unwrap();

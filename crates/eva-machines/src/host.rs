@@ -9,11 +9,15 @@ use std::process::{Command, Stdio};
 #[cfg(windows)]
 mod windows_forward;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
 use windows_forward::Child;
+
+use crate::askpass::Secret;
+use crate::cause::OTHERS;
+use crate::other_eva::line::Pipe;
 
 /// Result of running a subprocess to completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +61,47 @@ pub trait MachineHost {
         timeout: Duration,
     ) -> Result<CommandOutput, CommandError>;
 
+    /// Like [`run_command`](Self::run_command), for an answer that is not trusted. Reads at most
+    /// `most` bytes and one more, so the caller can tell that an answer was too long.
+    fn run_capped(
+        &self,
+        argv: &[String],
+        stdin: Option<&[u8]>,
+        timeout: Duration,
+        most: usize,
+    ) -> Result<CommandOutput, CommandError> {
+        let mut out = self.run_command(argv, stdin, timeout)?;
+        out.stdout.truncate(most + 1);
+        Ok(out)
+    }
+
+    /// Whether [`run_asking`](Self::run_asking) works here. It needs a Unix socket.
+    fn can_ask(&self) -> bool {
+        false
+    }
+
+    /// Run ssh and let it ask: `helper` is Eva's own program, which carries each question to
+    /// `answer`. When `answer` has nothing to give, ssh is stopped at once.
+    fn run_asking(
+        &self,
+        _argv: &[String],
+        _helper: &Path,
+        _timeout: Duration,
+        _answer: &mut dyn FnMut(&str) -> Option<Secret>,
+    ) -> Result<CommandOutput, CommandError> {
+        Err(CommandError::Io("A password cannot be used from this computer.".to_string()))
+    }
+
+    /// Run ssh in the terminal of the person, so that it can ask them itself. Gives its exit code.
+    fn run_in_terminal(&self, _argv: &[String]) -> Result<i32, CommandError> {
+        Err(CommandError::Io("There is no terminal here.".to_string()))
+    }
+
+    /// Start a program that goes on, with its two ends.
+    fn open_pipe(&self, _argv: &[String]) -> Result<Pipe, CommandError> {
+        Err(CommandError::NotFound)
+    }
+
     fn spawn_forward(
         &self,
         argv: &[String],
@@ -98,6 +143,9 @@ pub trait MachineHost {
 
     fn ensure_private_dir(&self, path: &Path) -> Result<(), io::Error>;
 
+    /// Remove a folder that holds nothing any more. One that still holds something stays.
+    fn remove_empty_dir(&self, _path: &Path) {}
+
     fn file_exists(&self, path: &Path) -> bool;
 
     fn list_tunnel_files(&self, dir: &Path) -> Result<Vec<PathBuf>, io::Error>;
@@ -105,6 +153,11 @@ pub trait MachineHost {
     fn now_unix_secs(&self) -> u64;
 
     fn sleep_ms(&self, millis: u64);
+
+    /// The short name of this computer, when known (for example `studio` or `laptop`).
+    fn computer_name(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Production host backed by the local operating system (Linux, macOS, Windows).
@@ -128,9 +181,158 @@ impl SystemHost {
     }
 }
 
-impl MachineHost for SystemHost {
-    fn run_command(
-        &self,
+/// What a pipe has given so far. The reader is not joined: a program that ssh left behind can
+/// hold the pipe open long after ssh itself has ended.
+struct Collected {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    ended: mpsc::Receiver<()>,
+}
+
+fn collect(pipe: impl Read + Send + 'static, most: usize) -> Collected {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let (end, ended) = mpsc::channel();
+    let store = Arc::clone(&bytes);
+    thread::spawn(move || {
+        let mut pipe = pipe.take(most as u64);
+        let mut chunk = [0u8; 8192];
+        while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+            store.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
+        }
+        let _ = end.send(());
+    });
+    Collected { bytes, ended }
+}
+
+impl Collected {
+    fn take(self, wait: Duration) -> Vec<u8> {
+        let _ = self.ended.recv_timeout(wait);
+        std::mem::take(&mut *self.bytes.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// All that OpenSSH needs. Eva's own settings and keys stay out of the program that talks to
+/// another computer.
+const SSH_ENVIRONMENT: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TEMP", "SystemRoot", "ProgramData",
+    "USERPROFILE", "SSH_AUTH_SOCK",
+];
+
+/// How long a program that has ended may still hold its last words back.
+const LAST_WORDS: Duration = Duration::from_millis(500);
+
+/// A command with nothing of Eva's own environment.
+fn bare(argv: &[String]) -> Result<Command, CommandError> {
+    let Some((program, args)) = argv.split_first() else {
+        return Err(CommandError::Io("empty command".to_string()));
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .env_clear()
+        .envs(SSH_ENVIRONMENT.iter().filter_map(|k| std::env::var_os(k).map(|v| (k, v))))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    Ok(cmd)
+}
+
+fn not_started(err: io::Error) -> CommandError {
+    match err.kind() {
+        io::ErrorKind::NotFound => CommandError::NotFound,
+        _ => CommandError::Io(err.to_string()),
+    }
+}
+
+/// Most that is read of what ssh says about itself. ssh takes 1024 lines before the first one of the
+/// other computer, and keeps up to 1 KB of each.
+const OWN_WORDS: u64 = 2 * 1024 * 1024;
+
+/// The file that `ssh -v` writes its own words into. The greeting of the other computer, its
+/// programs and a computer on the way go to stderr, where anybody can write a line that looks like
+/// one of ssh.
+struct OwnWords {
+    folder: PathBuf,
+}
+
+impl OwnWords {
+    /// The command with the file, when this is `ssh -v` and the file can be private.
+    fn of(argv: &[String]) -> Option<(Self, Vec<String>)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if argv.first()? != "ssh" || !argv.iter().any(|a| a == "-v") {
+            return None;
+        }
+        let name = format!(
+            "eva-ssh-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_nanos()
+        );
+        let folder = std::env::temp_dir().join(name);
+        #[cfg(unix)]
+        let new = {
+            let mut new = fs::DirBuilder::new();
+            std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
+            new
+        };
+        #[cfg(not(unix))]
+        let new = fs::DirBuilder::new();
+        // A folder that is there already belongs to somebody else.
+        new.create(&folder).ok()?;
+        let own = Self { folder };
+        let mut with = vec!["ssh".to_owned(), "-E".into(), own.file().to_str()?.to_owned()];
+        with.extend_from_slice(&argv[1..]);
+        Some((own, with))
+    }
+
+    fn file(&self) -> PathBuf {
+        self.folder.join("ssh.log")
+    }
+
+    /// What ssh said, then what the others said.
+    fn before(&self, others: Vec<u8>) -> Vec<u8> {
+        let mut said = Vec::new();
+        if let Ok(file) = File::open(self.file()) {
+            let _ = file.take(OWN_WORDS + 1).read_to_end(&mut said);
+        }
+        // Without the end, nothing says how it ended. Then nothing of it counts.
+        if said.len() as u64 > OWN_WORDS {
+            said = b"debug1: too many words".to_vec();
+        }
+        // `ssh -v` always says something, so this was a program that does not know the file.
+        if said.is_empty() {
+            return others;
+        }
+        said.extend(format!("\n{OTHERS}\n").bytes());
+        said.extend(others);
+        said
+    }
+}
+
+impl Drop for OwnWords {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.file());
+        let _ = fs::remove_dir(&self.folder);
+    }
+}
+
+/// Run a command. The words of `ssh -v` itself come first in stderr, apart from all others.
+fn apart(
+    argv: &[String],
+    run: impl FnOnce(&[String]) -> Result<CommandOutput, CommandError>,
+) -> Result<CommandOutput, CommandError> {
+    let Some((own, with)) = OwnWords::of(argv) else { return run(argv) };
+    let mut out = run(&with)?;
+    out.stderr = own.before(out.stderr);
+    Ok(out)
+}
+
+impl SystemHost {
+    fn run_whole(
         argv: &[String],
         stdin: Option<&[u8]>,
         timeout: Duration,
@@ -227,6 +429,142 @@ impl MachineHost for SystemHost {
         })
     }
 
+    fn run_most(
+        argv: &[String],
+        stdin: Option<&[u8]>,
+        timeout: Duration,
+        most: usize,
+    ) -> Result<CommandOutput, CommandError> {
+        let mut cmd = bare(argv)?;
+        cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+        let deadline = Instant::now() + timeout;
+        let mut child = cmd.spawn().map_err(not_started)?;
+        if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+            let owned = bytes.to_vec();
+            thread::spawn(move || {
+                let _ = pipe.write_all(&owned);
+            });
+        }
+        let missing = || CommandError::Io("no output pipe".to_string());
+        let stdout = collect(child.stdout.take().ok_or_else(missing)?, most + 1);
+        let stderr = collect(child.stderr.take().ok_or_else(missing)?, 64 * 1024);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                stopped => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(match stopped {
+                        Err(err) => CommandError::Io(err.to_string()),
+                        Ok(_) => CommandError::Timeout,
+                    });
+                }
+            }
+        };
+        Ok(CommandOutput {
+            exit_code: status.code().unwrap_or(-1),
+            stdout: stdout.take(LAST_WORDS),
+            stderr: stderr.take(LAST_WORDS),
+        })
+    }
+
+    #[cfg(unix)]
+    fn run_with_questions(
+        argv: &[String],
+        helper: &Path,
+        timeout: Duration,
+        answer: &mut dyn FnMut(&str) -> Option<Secret>,
+    ) -> Result<CommandOutput, CommandError> {
+        let desk = crate::askpass::Desk::open()
+            .map_err(|_| CommandError::Io("Eva could not prepare the sign-in.".to_string()))?;
+        let mut child = bare(argv)?
+            .env("SSH_ASKPASS", helper)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env(crate::askpass::SOCKET_ENV, desk.path())
+            .spawn()
+            .map_err(not_started)?;
+        let missing = || CommandError::Io("no output pipe".to_string());
+        let stdout = collect(child.stdout.take().ok_or_else(missing)?, 64 * 1024);
+        let stderr = collect(child.stderr.take().ok_or_else(missing)?, 64 * 1024);
+        let deadline = Instant::now() + timeout;
+        let ended = loop {
+            if !desk.serve(answer) {
+                break Ok(-1);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status.code().unwrap_or(-1)),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(None) => break Err(CommandError::Timeout),
+                Err(err) => break Err(CommandError::Io(err.to_string())),
+            }
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        let exit_code = ended?;
+        Ok(CommandOutput {
+            exit_code,
+            stdout: stdout.take(LAST_WORDS),
+            stderr: stderr.take(LAST_WORDS),
+        })
+    }
+}
+
+impl MachineHost for SystemHost {
+    fn run_command(
+        &self,
+        argv: &[String],
+        stdin: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<CommandOutput, CommandError> {
+        apart(argv, |argv| Self::run_whole(argv, stdin, timeout))
+    }
+
+    fn run_capped(
+        &self,
+        argv: &[String],
+        stdin: Option<&[u8]>,
+        timeout: Duration,
+        most: usize,
+    ) -> Result<CommandOutput, CommandError> {
+        apart(argv, |argv| Self::run_most(argv, stdin, timeout, most))
+    }
+
+    fn open_pipe(&self, argv: &[String]) -> Result<Pipe, CommandError> {
+        let mut child = bare(argv)?.stdin(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(not_started)?;
+        let missing = || CommandError::Io("no pipe".to_string());
+        let write = Box::new(child.stdin.take().ok_or_else(missing)?);
+        let read = Box::new(child.stdout.take().ok_or_else(missing)?);
+        let end = Box::new(move || {
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        Ok(Pipe { write, read, end })
+    }
+
+    fn can_ask(&self) -> bool {
+        cfg!(unix)
+    }
+
+    fn run_in_terminal(&self, argv: &[String]) -> Result<i32, CommandError> {
+        let mut cmd = bare(argv)?;
+        cmd.envs(std::env::var_os("TERM").map(|term| ("TERM", term)));
+        cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        let done = cmd.status().map_err(not_started)?;
+        Ok(done.code().unwrap_or(-1))
+    }
+
+    #[cfg(unix)]
+    fn run_asking(
+        &self,
+        argv: &[String],
+        helper: &Path,
+        timeout: Duration,
+        answer: &mut dyn FnMut(&str) -> Option<Secret>,
+    ) -> Result<CommandOutput, CommandError> {
+        apart(argv, |argv| Self::run_with_questions(argv, helper, timeout, answer))
+    }
+
     fn spawn_forward(
         &self,
         argv: &[String],
@@ -265,8 +603,11 @@ impl MachineHost for SystemHost {
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut guard) = self.children.lock() {
+            // One that has ended is let go, so that a long-lived host keeps none of them.
             #[cfg(windows)]
             guard.retain(|_, previous| windows_forward::poll(previous).is_none());
+            #[cfg(not(windows))]
+            guard.retain(|_, previous| !matches!(previous.try_wait(), Ok(Some(_))));
             guard.insert(id, child);
         }
         Ok(ChildHandle { id, pid })
@@ -447,6 +788,10 @@ impl MachineHost for SystemHost {
         Ok(())
     }
 
+    fn remove_empty_dir(&self, path: &Path) {
+        let _ = fs::remove_dir(path);
+    }
+
     fn file_exists(&self, path: &Path) -> bool {
         path.is_file()
     }
@@ -479,6 +824,31 @@ impl MachineHost for SystemHost {
 
     fn sleep_ms(&self, millis: u64) {
         thread::sleep(Duration::from_millis(millis));
+    }
+
+    fn computer_name(&self) -> Option<String> {
+        for var in ["HOSTNAME", "COMPUTERNAME"] {
+            if let Ok(value) = std::env::var(var) {
+                if let Some(name) = crate::identity::clean_key_name(&value) {
+                    return Some(name);
+                }
+            }
+        }
+        let mut cmd = Command::new("hostname");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        crate::identity::clean_key_name(&String::from_utf8_lossy(&out.stdout))
     }
 }
 
@@ -685,4 +1055,42 @@ fn os_pid_listening_on_port(pid: u32, port: u16) -> Option<bool> {
 #[cfg(not(target_os = "linux"))]
 fn os_pid_listening_on_port(_pid: u32, _port: u16) -> Option<bool> {
     None
+}
+
+#[cfg(test)]
+mod own_words {
+    use super::*;
+
+    #[test]
+    fn the_words_of_ssh_come_apart_from_those_of_the_other_computer() {
+        let mut file = PathBuf::new();
+        let words = |more: &[&str]| [&["ssh", "-o", "BatchMode=yes"], more, &["box", "exit"]].concat().into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let done = apart(&words(&["-v"]), |argv| {
+            assert_eq!((argv[0].as_str(), argv[1].as_str(), &argv[3..]), ("ssh", "-E", &words(&["-v"])[1..]));
+            file = PathBuf::from(&argv[2]);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(fs::metadata(file.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+            }
+            fs::write(&file, "debug1: own").unwrap();
+            Ok(CommandOutput { exit_code: 0, stdout: Vec::new(), stderr: b"greeting".to_vec() })
+        }).unwrap();
+        assert_eq!(String::from_utf8(done.stderr).unwrap(), format!("debug1: own\n{OTHERS}\ngreeting"));
+        assert!(!file.parent().unwrap().exists(), "nothing is left over");
+        // Without its end, nothing that ssh said counts, and nothing of the others takes its place.
+        let long = apart(&words(&["-v"]), |argv| {
+            fs::write(&argv[2], vec![b'x'; OWN_WORDS as usize + 1]).unwrap();
+            Ok(CommandOutput { exit_code: 255, stdout: Vec::new(), stderr: b"Permission denied (publickey)".to_vec() })
+        }).unwrap();
+        assert_eq!(crate::cause::cause(&String::from_utf8(long.stderr).unwrap()), crate::cause::Cause::Other);
+        // Every other command runs as it is.
+        for argv in [words(&[]), vec!["ssh-keygen".to_owned(), "-v".into()]] {
+            let done = apart(&argv, |same| {
+                assert_eq!(same, argv);
+                Ok(CommandOutput { exit_code: 0, stdout: Vec::new(), stderr: b"as it is".to_vec() })
+            }).unwrap();
+            assert_eq!(done.stderr, b"as it is");
+        }
+    }
 }

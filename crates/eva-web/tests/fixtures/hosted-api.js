@@ -127,7 +127,26 @@
         body.reasoning_effort === "auto" && !body.keyless && !body.set_default && !body.apply_to_all_agents &&
         body.base_url === "", "wrong destination or options");
     }
-    check(writes.length === 8 && !unexpected.length, "extra request");
+    // These two have a card of their own and start with an editable model.
+    for (const [id, name, url, note] of [
+      ["anthropic", "Anthropic", "https://api.anthropic.com/v1", "separate from a Claude plan"],
+      ["gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "separate from Antigravity"],
+    ]) {
+      await wait(() => $("#models-add-provider-btn"), "Models");
+      $("#models-add-provider-btn").click();
+      $('[data-provider="' + id + '"]').click();
+      await wait(() => fields("target"), "missing " + name);
+      check(fields("target").querySelector("code").textContent === url && fields("target").innerText.includes(note) &&
+        !fields("service") && !fields("url") && !fields("keyless") && !fields("effort") &&
+        fields("model").value && fields("label").value === name, "wrong " + name + " form");
+      write("model", "demo/name");
+      write("key", "synthetic input");
+      await save();
+      const { keyed, body } = writes.at(-1);
+      check(keyed && body.provider === id && body.model === "demo/name" && body.base_url === "" &&
+        body.reasoning_effort === "auto" && !("api_key_env" in body), "wrong " + name + " request");
+    }
+    check(writes.length === 10 && !unexpected.length, "extra request");
     return "ok";
   } finally { window.fetch = original; }
 })()

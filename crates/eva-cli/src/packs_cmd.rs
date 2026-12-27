@@ -181,7 +181,7 @@ pub(crate) fn has_paid_lane_configured(data_dir: &Path) -> Result<bool, String> 
                                     return Ok(true);
                                 }
                             }
-                            "cli" => return Ok(true),
+                            "codex" | "cli" => return Ok(true),
                             "openai" => {
                                 let api_key = lane
                                     .get("api_key")

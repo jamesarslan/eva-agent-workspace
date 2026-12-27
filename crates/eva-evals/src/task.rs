@@ -7,6 +7,11 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+/// The longest a task of the `long` level may take.
+pub const LONG_MAX_SECS: u64 = 1_800;
+/// The most steps a task of the `long` level may use.
+pub const LONG_MAX_STEPS: usize = 400;
+
 /// Difficulty tier of an evaluation task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -14,6 +19,10 @@ pub enum TaskLevel {
     #[default]
     Basic,
     Hard,
+    /// Realistic work checked by a hidden script (needs `sh`, `git` and `python3`).
+    Real,
+    /// The same kind of work, but up to half an hour and 400 steps of it.
+    Long,
 }
 
 impl TaskLevel {
@@ -22,6 +31,8 @@ impl TaskLevel {
         match self {
             TaskLevel::Basic => "basic",
             TaskLevel::Hard => "hard",
+            TaskLevel::Real => "real",
+            TaskLevel::Long => "long",
         }
     }
 }
@@ -39,6 +50,9 @@ pub enum LevelFilter {
     #[default]
     Basic,
     Hard,
+    Real,
+    Long,
+    /// The basic and hard sets. The real and long sets run only when they are asked for.
     All,
 }
 
@@ -48,6 +62,8 @@ impl LevelFilter {
         match self {
             LevelFilter::Basic => "basic",
             LevelFilter::Hard => "hard",
+            LevelFilter::Real => "real",
+            LevelFilter::Long => "long",
             LevelFilter::All => "all",
         }
     }
@@ -57,7 +73,9 @@ impl LevelFilter {
         match self {
             LevelFilter::Basic => level == TaskLevel::Basic,
             LevelFilter::Hard => level == TaskLevel::Hard,
-            LevelFilter::All => true,
+            LevelFilter::Real => level == TaskLevel::Real,
+            LevelFilter::Long => level == TaskLevel::Long,
+            LevelFilter::All => matches!(level, TaskLevel::Basic | TaskLevel::Hard),
         }
     }
 }
@@ -75,9 +93,11 @@ impl FromStr for LevelFilter {
         match s.trim().to_ascii_lowercase().as_str() {
             "basic" => Ok(LevelFilter::Basic),
             "hard" => Ok(LevelFilter::Hard),
+            "real" => Ok(LevelFilter::Real),
+            "long" => Ok(LevelFilter::Long),
             "all" => Ok(LevelFilter::All),
             other => Err(format!(
-                "invalid level '{other}': expected 'basic', 'hard', or 'all'"
+                "invalid level '{other}': expected 'basic', 'hard', 'all', 'real', or 'long'"
             )),
         }
     }
@@ -103,6 +123,15 @@ pub enum TaskGroup {
     Multilingual,
     FileEncoding,
     Efficiency,
+    FixBug,
+    AddFeature,
+    Refactor,
+    DataWork,
+    GitWork,
+    LongJob,
+    LargeFolder,
+    Recovery,
+    FollowRules,
 }
 
 impl TaskGroup {
@@ -125,6 +154,15 @@ impl TaskGroup {
             TaskGroup::Multilingual => "multilingual",
             TaskGroup::FileEncoding => "file_encoding",
             TaskGroup::Efficiency => "efficiency",
+            TaskGroup::FixBug => "fix_bug",
+            TaskGroup::AddFeature => "add_feature",
+            TaskGroup::Refactor => "refactor",
+            TaskGroup::DataWork => "data_work",
+            TaskGroup::GitWork => "git_work",
+            TaskGroup::LongJob => "long_job",
+            TaskGroup::LargeFolder => "large_folder",
+            TaskGroup::Recovery => "recovery",
+            TaskGroup::FollowRules => "follow_rules",
         }
     }
 
@@ -146,6 +184,19 @@ impl TaskGroup {
         TaskGroup::Multilingual,
         TaskGroup::FileEncoding,
         TaskGroup::Efficiency,
+    ];
+
+    /// Groups of the realistic sets (`real` and `long`), in display order.
+    pub const REAL: &'static [TaskGroup] = &[
+        TaskGroup::FixBug,
+        TaskGroup::AddFeature,
+        TaskGroup::Refactor,
+        TaskGroup::DataWork,
+        TaskGroup::GitWork,
+        TaskGroup::LongJob,
+        TaskGroup::LargeFolder,
+        TaskGroup::Recovery,
+        TaskGroup::FollowRules,
     ];
 }
 
@@ -293,7 +344,7 @@ pub enum CheckSpec {
 pub struct TaskSpec {
     /// Unique identifier for the task (e.g. `"find_port"`).
     pub id: String,
-    /// Difficulty level (`basic` or `hard`; defaults to `basic`).
+    /// Difficulty level (`basic`, `hard`, `real` or `long`; defaults to `basic`).
     #[serde(default)]
     pub level: TaskLevel,
     /// Group name for report totals.
@@ -342,6 +393,13 @@ pub struct TaskSpec {
     /// Optional skills to expose to the harness via `read_skill`.
     #[serde(default)]
     pub skills: Vec<SkillFile>,
+    /// Optional `sh` script run in the workspace before the prompt is sent (for example `git init`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<String>,
+    /// Optional `sh` script run in the workspace after the agent has finished, so the agent never
+    /// sees it. Exit code 0 passes; the last line it prints is the reason for a failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<String>,
     /// Outcome checks evaluated after the harness turn finishes.
     #[serde(default)]
     pub checks: Vec<CheckSpec>,
@@ -364,6 +422,14 @@ pub fn validate_task(task: &TaskSpec) -> Result<(), String> {
     }
     if task.timeout_secs == 0 {
         return Err(format!("task '{}' timeout_secs must be at least 1", task.id));
+    }
+    if task.level == TaskLevel::Long
+        && (task.timeout_secs > LONG_MAX_SECS || task.max_steps.is_some_and(|steps| steps > LONG_MAX_STEPS))
+    {
+        return Err(format!(
+            "task '{}' asks for more than a long task may have: {LONG_MAX_SECS} seconds and {LONG_MAX_STEPS} steps",
+            task.id
+        ));
     }
     for rel in task.files.keys() {
         ensure_safe_relative(rel)

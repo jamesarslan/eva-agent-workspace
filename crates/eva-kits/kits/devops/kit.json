@@ -4,7 +4,7 @@
   "label": "DevOps and infrastructure",
   "summary": "For infrastructure and delivery code: plan and read before anything changes, keep secrets out of output and never apply unasked.",
   "works_with": "Terraform, OpenTofu, Docker, Kubernetes",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "priority": 50,
   "detect": {
     "strong": [
@@ -34,7 +34,8 @@
     {"name": "container-build"},
     {"name": "ci-failure-triage"},
     {"name": "cluster-inspect"},
-    {"name": "secrets-hygiene"}
+    {"name": "secrets-hygiene"},
+    {"name": "release-promotion"}
   ],
   "mcp": [
     {

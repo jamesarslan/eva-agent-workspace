@@ -5,8 +5,8 @@
 //! `agent`), `wb status <id> --json` and `wb events --run <id> --json`, each spawned with a hard
 //! time limit from a blocking task. Nothing is guessed: a stage is `done` only when wb moved past
 //! it, a run is `verified` only when wb's own `[DISTIL]` tag says the check passed, a phase is
-//! `evidenced` only when its declared output file exists, `needs` / `origin` stay `null` unless a
-//! stored record links them.
+//! `evidenced` only when its declared output file exists, `needs` stays `null` unless a
+//! stored record links it.
 //!
 //! Stage ids and their order come from wb 1.9.1 (`tui-rs/src/engine.rs`): every workflow runs
 //! `intake -> spec -> build -> gate -> guardrails -> distil`; `explain-loop` (when not `dark`) and the
@@ -1816,7 +1816,7 @@ fn derived_for(cfg: &EvaConfig, id: &str, task: &str, repo: Option<&Path>, activ
 }
 
 // ------------------------------------------------------------------------------------------------
-// Links to Eva's own records (approval cards, recording launches, evidence checks)
+// Links to Eva's own records (approval cards, launches, evidence checks)
 // ------------------------------------------------------------------------------------------------
 
 /// Pending approval card per run id (`wb_approval` cards carry `wb_run_id`, see `approvals_exec`).
@@ -1879,13 +1879,9 @@ pub fn needs_json(id: &str, status: &str, cards: &HashMap<String, String>) -> Va
     json!({ "kind": kind, "approval_id": cards.get(id), "summary": summary })
 }
 
-/// A finished Workbench launch from a recording (`recording_launches`).
+/// A Workbench launch that Eva made (`run_launches`).
 #[derive(Clone, Debug, Default)]
 pub struct Launch {
-    pub id: String,
-    pub recording_id: String,
-    pub recording_title: String,
-    pub dot_id: Option<String>,
     pub created: f64,
     pub output: String,
     pub pid: Option<i64>,
@@ -1894,63 +1890,15 @@ pub struct Launch {
     pub policy: Option<String>,
 }
 
-pub fn recording_launches(db: &EvaDb) -> Vec<Launch> {
-    let Ok(conn) = db.open_conn() else { return Vec::new() };
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT l.id, l.recording_id, COALESCE(r.title, ''), l.dot_id, l.created_at, l.result_json
-         FROM recording_launches l LEFT JOIN recordings r ON r.id = l.recording_id
-         WHERE l.kind = 'workbench' AND l.status = 'done' ORDER BY l.created_at DESC LIMIT 300",
-    ) else {
-        return Vec::new();
-    };
-    let rows = stmt.query_map([], |r| {
-        let result: String = r.get(5)?;
-        let created: String = r.get(4)?;
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, created, result))
-    });
-    let Ok(rows) = rows else { return Vec::new() };
-    rows.flatten()
-        .map(|(id, recording_id, recording_title, dot_id, created, result)| {
-            let v: Value = serde_json::from_str(&result).unwrap_or(Value::Null);
-            Launch {
-                id,
-                recording_id,
-                recording_title,
-                dot_id,
-                created: parse_iso(&created).unwrap_or(0.0),
-                output: st(&v["output"]).to_string(),
-                pid: v["pid"].as_i64(),
-                task_chars: v["task_chars"].as_i64(),
-                policy: None,
-            }
-        })
-        .collect()
-}
-
-/// The recording launch that started a run: its output names the run id, or exactly one launch
-/// made just before the run started has the run's process id or the run's exact task length.
-pub fn origin_for(id: &str, inst: &Value, task_chars: usize, launches: &[Launch]) -> Value {
-    match pick_launch(id, inst, task_chars, launches) {
-        Some(l) => json!({
-            "kind": "recording",
-            "recording_id": l.recording_id,
-            "title": if l.recording_title.is_empty() { Value::Null } else { json!(l.recording_title) },
-            "dot_id": l.dot_id,
-            "thread_id": null,
-            "launch_id": l.id,
-        }),
-        None => Value::Null,
-    }
-}
-
 /// v0.9.4 `route` of a run: plain words for its profile, and the policy Eva launched it with when
-/// one of Eva's launch records is linked to it by the same exact evidence as `origin` (else null).
+/// one of Eva's launch records is linked to it by exact evidence (else null).
 pub fn route_for(id: &str, inst: &Value, task_chars: usize, launches: &[Launch]) -> Value {
     let policy = pick_launch(id, inst, task_chars, launches).and_then(|l| l.policy.clone());
     json!({ "policy": policy, "label": crate::route::profile_label(st(&inst["profile_id"])) })
 }
 
-/// The one launch that started a run, never guessed (see [`origin_for`]).
+/// The one launch that started a run, never guessed: its output names the run id, or exactly one
+/// launch made just before the run started has the run's process id or the run's exact task length.
 fn pick_launch<'a>(id: &str, inst: &Value, task_chars: usize, launches: &'a [Launch]) -> Option<&'a Launch> {
     let started = num(&inst["started_at"]).unwrap_or(0.0);
     let pid = inst["pid"].as_i64();
@@ -2087,7 +2035,6 @@ pub struct Ctx {
     pub now: f64,
     pub stall_secs: u64,
     pub cards: HashMap<String, String>,
-    pub launches: Vec<Launch>,
     /// v0.9.4: Eva's own launch records (`run_launches`), for `route.policy`.
     pub route_launches: Vec<Launch>,
 }
@@ -2114,10 +2061,11 @@ pub fn summary_json(inst: &Value, cp: &Value, d: &Derived, tag_text: Option<&str
     }
     json!({
         "id": id,
-        "title": title_of(&task),
+        "title": eva_approvals::visible(&title_of(&task)),
         "kind": d.kind(),
         "workflow": workflow,
         "repo": inst["repo"],
+        "branch": inst["branch"],
         "profile": inst["profile_id"],
         "harness": inst["harness"],
         "autonomy": inst["autonomy"],
@@ -2135,7 +2083,10 @@ pub fn summary_json(inst: &Value, cp: &Value, d: &Derived, tag_text: Option<&str
         "tokens": { "prompt": inst["prompt_tokens"], "completion": inst["completion_tokens"] },
         "live": live_json(inst, status, ctx.now, ctx.stall_secs),
         "needs": needs,
-        "origin": origin_for(id, inst, task.chars().count(), &ctx.launches),
+        // Another program gets only this list, and can say yes to a run in it.
+        "plan": if accepts_reply(inst, cp) { plan_json(state, st(&cp["plan_text"])) } else { Value::Null },
+        // Only a recording was ever named here. Phone apps still read the field.
+        "origin": null,
         "route": route_for(id, inst, task.chars().count(), &ctx.route_launches),
         "workspace_files": listing.map(|l| json!(l.total)).unwrap_or(Value::Null),
         "workspace_newest_at": iso_opt(listing.and_then(|l| l.newest)),
@@ -2257,6 +2208,7 @@ pub fn plan_json(state: &str, plan_preview: &str) -> Value {
     if state != "waiting" || plan_preview.trim().is_empty() {
         return Value::Null;
     }
+    let plan_preview = eva_approvals::visible(plan_preview);
     let n = plan_preview.chars().count();
     json!({ "text": plan_preview.chars().take(SUMMARY_MAX).collect::<String>(), "truncated": n > SUMMARY_MAX })
 }
@@ -2294,7 +2246,6 @@ fn ctx_for(cfg: &EvaConfig, db: &EvaDb) -> Ctx {
         now: now_epoch(),
         stall_secs: cfg.workbench.stall_secs,
         cards: pending_cards(db),
-        launches: recording_launches(db),
         route_launches: crate::route::launches(db),
     }
 }
@@ -2416,7 +2367,7 @@ pub fn run_detail(cfg: &EvaConfig, db: &EvaDb, id: &str) -> Result<Value, (Statu
     let stages = workflow_stages(&workflow, &mode, has_review(&inst, &evs));
     run["stage"] = if st(&inst["stage_id"]).is_empty() { Value::Null } else { stage_json(&stages, st(&inst["stage_id"]), status_str) };
     let chars = task.chars().count();
-    run["task"] = json!({ "text": task.chars().take(TASK_MAX).collect::<String>(), "chars": chars, "truncated": chars > TASK_MAX });
+    run["task"] = json!({ "text": eva_approvals::visible(&task.chars().take(TASK_MAX).collect::<String>()), "chars": chars, "truncated": chars > TASK_MAX });
     run["timeline"] = json!(build_timeline(&stages, &inst, &evs, ctx.now));
     run["phases"] = match &d.phases {
         Some(p) if !p.items.is_empty() => json!({ "source": p.source, "note": PHASES_NOTE, "items": p.items }),
@@ -2431,7 +2382,7 @@ pub fn run_detail(cfg: &EvaConfig, db: &EvaDb, id: &str) -> Result<Value, (Statu
     if let Some(revision) = revision {
         run["reply_revision"] = json!(revision);
         run["plan"] = plan_json(state, st(&status["plan_preview"]));
-        run["questions"] = json!(extract_run_questions(st(&status["plan_preview"]), &envelopes, raw_steps_slice));
+        run["questions"] = eva_approvals::visible_json(&json!(extract_run_questions(st(&status["plan_preview"]), &envelopes, raw_steps_slice)));
     } else {
         run["plan"] = Value::Null;
         run["questions"] = json!([]);
@@ -2966,6 +2917,14 @@ pub fn routes_with_state<S: Clone + Send + Sync + 'static>(s: RunsState) -> Rout
         .with_state(s)
 }
 
+/// The list and the answer to a question, for the local Unix socket.
+pub fn computer_routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) -> Router<S> {
+    Router::new()
+        .route("/api/runs", get(api_list))
+        .route("/api/runs/{id}/reply", post(api_reply))
+        .with_state(RunsState { cfg, db, eva_home: None, remote: Arc::new(SshRemoteMachineClient) })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -3049,7 +3008,7 @@ pub(crate) mod tests {
     }
 
     fn ctx() -> Ctx {
-        Ctx { now: 1796316004.0, stall_secs: 900, cards: HashMap::new(), launches: Vec::new(), route_launches: Vec::new() }
+        Ctx { now: 1796316004.0, stall_secs: 900, cards: HashMap::new(), route_launches: Vec::new() }
     }
 
     fn states(tl: &[Value]) -> Vec<(String, String)> {
@@ -3520,33 +3479,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn origin_needs_exact_evidence() {
+    fn a_launch_is_linked_only_by_exact_evidence() {
         let f = Fixture::new();
         let inst = list_instance(&f, FACTORY_ID);
         let chars = full_task(&inst, &checkpoint(&inst)).chars().count();
         let started = inst["started_at"].as_f64().unwrap();
-        let l = |id: &str, created: f64, output: &str, pid: Option<i64>, tc: Option<i64>| Launch {
-            id: id.into(),
-            recording_id: format!("rec-{id}"),
-            recording_title: "Standup".into(),
-            dot_id: Some("forge".into()),
-            created,
-            output: output.into(),
-            pid,
-            task_chars: tc,
-            policy: None,
+        let l = |created: f64, output: &str, pid: Option<i64>, task_chars: Option<i64>| Launch {
+            created, output: output.into(), pid, task_chars, policy: None,
         };
-        let by_pid = origin_for(FACTORY_ID, &inst, chars, &[l("a", started - 2.0, "Detached background factory spawned (pid=242212, ...)", Some(242212), None)]);
-        assert_eq!(by_pid["recording_id"], "rec-a");
-        assert_eq!(by_pid["kind"], "recording");
-        let by_chars = origin_for(FACTORY_ID, &inst, chars, &[l("b", started - 1.0, "", Some(1), Some(chars as i64))]);
-        assert_eq!(by_chars["launch_id"], "b");
-        let by_output = origin_for(FACTORY_ID, &inst, chars, &[l("c", 0.0, &format!("started {FACTORY_ID}"), None, None)]);
-        assert_eq!(by_output["launch_id"], "c");
+        let linked = |launches: &[Launch]| pick_launch(FACTORY_ID, &inst, chars, launches).is_some();
+        assert!(linked(&[l(started - 2.0, "Detached background factory spawned (pid=242212, ...)", Some(242212), None)]));
+        assert!(linked(&[l(started - 1.0, "", Some(1), Some(chars as i64))]));
+        assert!(linked(&[l(0.0, &format!("started {FACTORY_ID}"), None, None)]));
         // Too long before the run started, or two candidates: not guessed.
-        assert!(origin_for(FACTORY_ID, &inst, chars, &[l("d", started - 600.0, "", Some(242212), None)]).is_null());
-        assert!(origin_for(FACTORY_ID, &inst, chars, &[l("e", started - 1.0, "", Some(242212), None), l("g", started - 3.0, "", None, Some(chars as i64))]).is_null());
-        assert!(origin_for(FACTORY_ID, &inst, chars, &[]).is_null());
+        assert!(!linked(&[l(started - 600.0, "", Some(242212), None)]));
+        assert!(!linked(&[l(started - 1.0, "", Some(242212), None), l(started - 3.0, "", None, Some(chars as i64))]));
+        assert!(!linked(&[]));
     }
 
     /// v0.9.4: `route` names the profile in plain words and carries the policy only for a run linked
@@ -3558,7 +3506,7 @@ pub(crate) mod tests {
         let chars = full_task(&inst, &checkpoint(&inst)).chars().count();
         let started = inst["started_at"].as_f64().unwrap();
         let label = crate::route::profile_label(inst["profile_id"].as_str().unwrap());
-        let mine = Launch { id: "l1".into(), created: started - 2.0, pid: inst["pid"].as_i64(), policy: Some("agy-only".into()), ..Default::default() };
+        let mine = Launch { created: started - 2.0, pid: inst["pid"].as_i64(), policy: Some("agy-only".into()), ..Default::default() };
         let r = route_for(FACTORY_ID, &inst, chars, std::slice::from_ref(&mine));
         assert_eq!((r["policy"].as_str(), r["label"].as_str()), (Some("agy-only"), label.as_deref()));
         let none = route_for(FACTORY_ID, &inst, chars, &[]);
@@ -3798,8 +3746,7 @@ pub(crate) mod tests {
     }
 
     pub fn temp_db() -> EvaDb {
-        let dir = std::env::temp_dir().join(format!("eva-runs-db-{}", uuid::Uuid::new_v4().simple()));
-        EvaDb::open(dir.join("eva.db")).unwrap()
+        EvaDb::for_test()
     }
 
     /// A fake `wb` that answers from the fixtures (read-only commands only).
@@ -3990,6 +3937,23 @@ pub(crate) mod tests {
         let long = "é".repeat(SUMMARY_MAX + 5);
         let cut = plan_json("waiting", &long);
         assert_eq!((cut["text"].as_str().unwrap().chars().count(), cut["truncated"].as_bool()), (SUMMARY_MAX, Some(true)));
+    }
+
+    /// A parent agent reads it over `eva mcp serve`, a person on the page. Both can say yes to it.
+    #[test]
+    fn a_waiting_run_writes_out_what_a_page_would_hide() {
+        assert_eq!(plan_json("waiting", "Run a\u{202e}b\rthen\u{200b} c")["text"], "Run a<U+202E>b\\x0dthen<U+200B> c");
+        let f = Fixture::new();
+        let mut inst = list_instance(&f, WAITING_ID);
+        inst["task"] = json!("Tidy\u{202e} up");
+        let shown = |inst: &Value, cp: Value| summary_json(inst, &cp, &Derived::default(), None, &ctx());
+        let cp = json!({"plan_text": "rm a\u{202e}b"});
+        assert_eq!(shown(&inst, cp.clone())["title"], "Tidy<U+202E> up");
+        assert_eq!(shown(&inst, cp.clone())["plan"], json!({"text": "rm a<U+202E>b", "truncated": false}));
+        // The safety check is answered elsewhere, and a run that works asks nothing.
+        assert!(shown(&inst, json!({"plan_text": "rm a", "awaiting_guard_approval": true}))["plan"].is_null());
+        inst["status"] = json!("running");
+        assert!(shown(&inst, cp)["plan"].is_null());
     }
 
     #[test]

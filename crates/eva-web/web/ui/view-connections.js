@@ -1,23 +1,24 @@
-// Directory of accounts and apps on the current Eva host. Setup uses the
+// Tools: what every chat can do already, then the apps and MCP servers of the current Eva host. Models have a page of their own. Setup uses the
 // existing, guarded forms. Visiting this page never starts an OAuth flow.
 import { el } from "./dom.js";
-import { currentSessionRevision, fetchCustomMcpServers, fetchLocalPlugins, fetchModelConnections } from "./api.js";
+import { currentSessionRevision, fetchCustomMcpServers, fetchLocalPlugins } from "./api.js";
 import { icon } from "./components.js";
-import { openVertex } from "./vertex-accounts.js";
 import { connectPlanner } from "./work-brief.js";
-import { engineLabel } from "./agent-model.js";
 import { pluginAccountsList } from "./view-plugins.js";
-import { action, chip, failure, flash, head, link, loading, nav, note, row, stack, sub } from "./studio.js";
+import { viewState } from "./drafts.js";
+import { connectBox } from "./plugin-connect.js";
+import { toolGuide, toolsFront } from "./tools-front.js";
+import { action, chip, failure, head, link, loading, nav, note, row, stack, sub } from "./studio.js";
 
 const sections = {
   code: "Engineering", work: "Productivity", chat: "Messaging", mail: "Mail & calendars",
   data: "Databases", business: "Business", cloud: "Cloud services", docs: "Reference",
-  search: "Search", automation: "Automation", voice: "Voice", browser: "Web & browser", "3d": "3D & design",
+  own: "Added by you", search: "Search", automation: "Automation", voice: "Voice", browser: "Web & browser", "3d": "3D & design",
 };
 const symbols = {
   code:"work", work:"library", chat:"chat", mail:"notice-draft", data:"models", business:"templates",
   cloud:"machines", docs:"notice-page", search:"search", automation:"routines",
-  voice:"notice-info", browser:"computer", "3d":"packs", ai:"agents", provider:"models",
+  voice:"notice-info", browser:"computer", "3d":"packs",
 };
 
 function logo(name, kind) {
@@ -34,23 +35,30 @@ function entry({ title, kind, description, status, tone, controls }) {
   return box;
 }
 
-export function renderConnections(host, { openPlugin, openMcp, openProvider, signIn, useModel, piSignIn }) {
+export function renderConnections(host, { openPlugin, openMcp, canConnect }) {
   if (host.querySelector(".connections-page")) return;
   const revision = currentSessionRevision();
-  let tab="all", show="all", generation=0, items=[], pending=0, errors=[];
+  const seen=viewState("connections");
+  let {tab="all", show="all"}=seen;
+  if (tab==="models") tab="all";
+  let generation=0, items=[], pending=0, errors=[];
   const root=el("section",{class:"studio studio-page connections-page"});
-  const query=el("input", {type:"search", class:"studio-input", placeholder:"Find apps, models or accounts",
+  const query=el("input", {type:"search", class:"studio-input", placeholder:"Find an app",
+    value:seen.query || "",
     attrs:{"aria-label":"Search connections"}, on:{input:draw}});
   const tabs=el("div",{class:"market-toolbar connection-toolbar"},query);
   const messages=el("div",{class:"studio-stack",role:"status"});
   const groups=stack();
+  const guide=action("Setup guide",toolGuide,"","library");
+  guide.setAttribute("aria-haspopup","dialog");
   const header=el("header",{class:"studio-mast"},
-    stack(el("h1",{text:"Connections"}),sub("Use an existing sign-in on this computer or connect another account. Choose each agent’s access in Agents.")),
-    row(action("Add MCP server",openMcp,"","plus"),action("Add account",openProvider,"primary","plus")));
-  const shortcuts=row(link("Agent access","#/agents","quiet"),link("Local models","#/models?tab=local","quiet"),
+    el("h1",{text:"Tools"}),row(guide,canConnect ? null : action("Add MCP server",openMcp,"","plus")));
+  const yours=el("div",{class:"tools-apps",tabIndex:-1},head("Your apps"),sub("Choose in Agents which agent may use which app."));
+  const shortcuts=row(link("Agent access","#/agents","quiet"),link("Models","#/models","quiet"),
     link("Manage plugins","#/plugins","quiet"),action("Connect an assistant",connectPlanner,"quiet"),action("Refresh",()=>load(true),"quiet","refresh"));
   shortcuts.lastElementChild.id="refresh-connections";
-  root.append(header,tabs,messages,groups,shortcuts);
+  const box=canConnect ? connectBox({openOwnForm:openPlugin,changed:()=>load(true)}) : "";
+  root.append(header,toolsFront(()=>{yours.scrollIntoView({block:"start"});(box?.querySelector?.("input")||query).focus({preventScroll:true});}),yours,box,tabs,messages,groups,shortcuts);
   host.replaceChildren(root);
 
   function changeTab(next){ tab=next; show="all"; filters(); draw(); }
@@ -58,7 +66,7 @@ export function renderConnections(host, { openPlugin, openMcp, openProvider, sig
     const count=k=>pending ? undefined : items.filter(i=>i.kind===k || i.tab===k).length;
     // Late provider responses must not detach the search field or reset the caret.
     const active=document.activeElement;
-    const type=nav([["all","All"],["apps","Apps",count("apps")],["models","Models",count("models")],
+    const type=nav([["all","All"],["apps","Apps",count("apps")],
       ["chat","Messaging",count("chat")],["mcp","MCP",count("mcp")]],tab,changeTab,"Connection type");
     const saved=nav([["all","All"],["saved","Saved"]],show,k=>{show=k; filters(); draw();},"Connection status");
     for(const [old,next] of [[query.previousElementSibling,type],[query.nextElementSibling,saved]]){
@@ -70,6 +78,7 @@ export function renderConnections(host, { openPlugin, openMcp, openProvider, sig
     }
   }
   function draw(){
+    Object.assign(seen,{tab,show,query:query.value});
     const text=query.value.toLowerCase().trim().split(/\s+/);
     const matches=items.filter(i=>(tab==="all"||i.tab===tab||i.kind===tab)&&(show==="all"||i.saved)&&
       text.every(w=>[i.title,i.group,i.description,i.keywords,i.status].join(" ").toLowerCase().includes(w)));
@@ -117,68 +126,9 @@ export function renderConnections(host, { openPlugin, openMcp, openProvider, sig
     }
   }
 
-  function chat(agent,model,profile){
-    return action("Use in chat",()=>{
-      const error=useModel(agent,model,profile);
-      if (error) flash(error);
-    });
-  }
-
-  function models(data){
-    const choices=data.catalog||[];
-    const vertex=()=>openVertex({useModel,refresh:()=>load(true)});
-    if (typeof data.vertex_adc_hint === "boolean") {
-      const found=data.vertex_adc_hint;
-      items.push({tab:"models",kind:"provider",group:found?"On this computer":"More models",order:found?4:31,
-        title:"Google Vertex AI",saved:found,status:found?"Sign-in file found":"",
-        description:"Use Gemini with Google Cloud Application Default Credentials.",keywords:"ADC gcloud",
-        controls:[action(found?"Choose model":"Connect",vertex)]});
-    }
-    for (const lane of choices.filter(c=>c.kind==="lane"&&c.engine==="harness")){
-      const google=lane.provider==="google-vertex";
-      const ready=lane.ready && lane.can_use_in_chat;
-      items.push({tab:"models",kind:"provider",group:"Model accounts",order:2,title:lane.model_label||lane.model,
-        saved:true,keywords:[lane.provider_label,lane.provider,lane.model].join(" "),
-        description:google?"Gemini · Google Cloud sign-in":lane.detail,
-        status:ready?"Configured":"Check setup",tone:ready?"ok":"warn",
-        controls:[ready&&chat("harness",lane.selector,""),google?action("Manage",vertex):link("Manage","#/models")]});
-    }
-    for(const profile of data.vendor_profiles||[]){
-      const item=choices.find(i=>i.kind==="vendor_profile"&&i.connection_id===profile.id);
-      const enabled=item?.ready && item.can_use_in_chat;
-      items.push({tab:"models",kind:"ai",group:"Agent sign-ins",order:1,saved:true,
-        title:profile.label||engineLabel(profile.agent), keywords:profile.billing,
-        description:[engineLabel(profile.agent),profile.model||profile.billing].filter(Boolean).join(" · "),
-        status:enabled?"Linked":"Check setup",tone:enabled?"ok":"warn",
-        controls:[enabled&&chat(profile.agent,"",profile.id),link("Manage","#/models")]});
-    }
-    for(const account of data.model_connections||[]){
-      const ready=account.ready && account.chat_agents?.includes("harness");
-      items.push({tab:"models",kind:"provider",group:"Model accounts",order:2,title:account.label||account.id,
-        saved:true,keywords:[account.account_label,account.billing,account.category_label].join(" "),
-        description:[account.category_label,account.provider,account.model].filter(Boolean).join(" · "),
-        status:account.ready?"Configured":"Check setup",tone:account.ready?"ok":"warn",
-        controls:[ready&&chat("harness","",account.id),link("Manage","#/models")]});
-    }
-    for(const engine of ["codex","claude","omp","pi","freehand"]){
-      const option=data.agent_sign_in?.[engine];
-      if (!option || (engine==="pi"&&!piSignIn)) continue;
-      const local=choices.find(c=>c.kind==="detected_cli"&&c.engine===engine&&c.can_use_in_chat);
-      const linked=data.vendor_profiles?.some(p=>p.agent===engine);
-      if (linked && !local) continue;
-      const vendor=engine==="codex"?"ChatGPT · Codex":engineLabel(engine);
-      const ready=option.installed;
-      items.push({tab:"models",kind:"ai",group:ready?"On this computer":"More agents",order:ready?4:32,
-        title:vendor,description:ready?"Uses the agent’s own sign-in. The agent checks access when you use it." :
-          "Install the agent on this computer to connect a subscription.",saved:false,
-        status:ready?"CLI found":"Not installed",keywords:"subscription",
-        controls:[local&&chat(engine,"",""),ready?action("Sign in",()=>signIn(engine)):link("Setup","#/models")]});
-    }
-  }
-
   function load(fresh=false){
     const key=++generation;
-    pending=3; errors=[]; items=[]; filters(); draw();
+    pending=2; errors=[]; items=[]; filters(); draw();
     const alive=()=>key===generation && revision===currentSessionRevision() && root.isConnected;
     const add=async (label,task,apply)=>{
       try {const data=await task;if(alive()) apply(data);}
@@ -186,7 +136,6 @@ export function renderConnections(host, { openPlugin, openMcp, openProvider, sig
       finally{if(alive()){pending--; if(!pending) filters();draw();}}
     };
     void add("Apps",fetchLocalPlugins({fresh}),apps);
-    void add("Sign-ins",fetchModelConnections({composer:true}),models);
     void add("MCP",fetchCustomMcpServers(),servers);
   }
   root.addEventListener("keydown",event=>{

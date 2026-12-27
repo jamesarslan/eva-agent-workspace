@@ -10,14 +10,16 @@
   const send = () => $("#chat-send-btn");
   const buttons = () => [...document.querySelectorAll(".chat-review-retry")];
   const transcript = () => $(".chat-thread")?.textContent || "";
-  const failureText = routed ? "The model server rejected access." : "couldn’t finish";
+  const failureText = routed
+    ? "No model answered. Demo model: the connection to the model failed. Next step: Start the model server on this computer. Then send your message again."
+    : "couldn’t finish";
   const type = text => {
     input().value = text;
     input().dispatchEvent(new Event("input", { bubbles: true }));
   };
   const check = (ok, why) => { if (!ok) throw new Error(why); };
-  const wait = async (probe, why) => {
-    for (let i = 0; i < 250; i++) {
+  const wait = async (probe, why, seconds = 5) => {
+    for (let i = 0; i < seconds * 50; i++) {
       if (probe()) return;
       await new Promise(resolve => setTimeout(resolve, 20));
     }
@@ -30,7 +32,10 @@
   const rows = [
     { id: 1, sender: "user", content: first },
     { id: 2, sender: "user", content: "A later question", turn_id: "one", turn_outcome: "done" },
-    { id: 3, sender: "user", content: "The stopped question", turn_id: "two", turn_outcome: "stopped" },
+    { id: 3, sender: "user", content: "The stopped question", turn_id: "two", turn_outcome: "stopped", tools_used: [
+      { name: "agent_screen", summary: "Clicked \"Learn more\" (link) on www.example.com.", duration_ms: 20, failed: false },
+      { name: "agent_screen", summary: "Clicking item 9", duration_ms: 5, failed: true },
+    ] },
     { id: 4, sender: "assistant", content: "A late answer", turn_id: "one" },
     { id: 5, sender: "user", content: "An empty response", turn_id: "three", turn_outcome: "empty" },
     { id: 6, sender: "user", content: "Interrupted question", turn_id: "four", turn_outcome: "interrupted" },
@@ -40,11 +45,12 @@
   const invalidRoutes = [];
   let release, gate, busy = false, wrongThread = false, collision = false;
   let accountGate, releaseAccounts;
-  let stopping, stopReads = 0;
+  let stopping, stopReads = 0, down = false;
   window.fetch = async (url, opts = {}) => {
     const u = new URL(url, location.href);
     const thread = u.searchParams.get("thread_id");
     if (u.pathname === "/api/dots/eva/messages" && thread === "th-main") {
+      if (down) throw new TypeError("Disconnected");
       if (gate) await gate;
       if (stopping && ++stopReads === 2) {
         stopping.turn_outcome = "stopped";
@@ -77,6 +83,7 @@
       }
       const turn_id = "send-" + posts.length;
       const content = body.message;
+      if (content === "Full disk") return stream(frame("error", { code: "disk_full", error: "The disk is full. Free some space." }));
       if (content === "Not saved" && posts.length === 4) throw new TypeError("Disconnected");
       const question = { id: rows.length + 1, sender: "user", content, turn_id, turn_outcome: "running",
         ...(routed ? { route_engine: "harness" } : {}) };
@@ -117,7 +124,11 @@
     type("Keep this draft");
     buttons()[1].click();
     check(input().value === "The stopped question", "a late answer attached to the wrong question");
+    check(document.querySelectorAll(".chat-turn-steps").length === 1, "the steps are not under their question");
+    const done = [...document.querySelectorAll(".chat-retry-steps li")].map(item => item.textContent).join();
+    check(done === "Clicked \"Learn more\" (link) on www.example.com.", "wrong steps before a retry: " + done);
     $(".chat-retry-review button").click();
+    check(!$(".chat-retry-steps"), "steps stayed after cancelling");
     check(input().value === "Keep this draft" && !posts.length, "cancel changed the draft or sent a turn");
     buttons()[0].click();
     check(input().value === first && input() === document.activeElement, "review did not focus the original text");
@@ -181,9 +192,13 @@
       "late completion did not stop retry");
     check(posts.length === 3 && !location.href.includes("Fail"), "late turn was resent");
     $(".chat-retry-review button").click();
+    // Eva is away for a moment. When she answers again, the page finds out by itself what became of the question.
     type("Not saved");
+    down = true;
     send().click();
-    await wait(() => transcript().includes("hasn’t appeared"), "missing provisional question");
+    await wait(() => transcript().includes("Connection lost."), "a lost connection is not said");
+    down = false;
+    await wait(() => transcript().includes("did not reach Eva"), "missing provisional question", 14);
     buttons().at(-1).click();
     check(input().value === "Not saved", "lost unsaved question");
     send().click();
@@ -218,6 +233,16 @@
     await wait(() => transcript().includes("Original folder"), "reload repeated turn IDs");
     check(/Missing reply.*No answer was written.*First run.*Changed folder.*Second run.*Original folder/s.test(transcript()),
       "reused turn IDs reordered answers or hid a missing reply");
+    // Eva could not save the question: it goes back into the box with the reason.
+    if (!routed) {
+      collision = false;
+      rows.find(m => m.turn_outcome === "running").turn_outcome = "done";
+      type("Full disk");
+      await wait(() => $("#chat-send-btn:enabled"), "send after the reload");
+      send().click();
+      await wait(() => input().value === "Full disk" && document.body.innerText.includes("Free some space."), "a full disk is not said");
+      check(!transcript().includes("Full disk") && !transcript().includes("did not reach"), "an unsaved question stands in the chat");
+    }
     check(!invalidRoutes.length, "wrong stream or stale route guard on POST " + invalidRoutes.join(", "));
     return "ok";
   } catch (error) {

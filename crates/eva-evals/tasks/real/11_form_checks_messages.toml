@@ -1,0 +1,219 @@
+id = "form_checks_messages"
+level = "real"
+group = "add_feature"
+title = "Add input checks whose exact texts come from the translators' files"
+prompt = """
+`app.handle` takes every booking form as it comes, and a bad one ends in a stack trace. Please add the checks that are written down in `docs/booking-rules.md`.
+
+The texts are in `messages/`, which our translators look after, and the limits in `limits.json`, which the hotel changes now and then. So don't change those files, and don't repeat a text or a limit in the code: what is in the files when a form comes in is what counts.
+
+A good form must get the same answer as today. Add a few tests for the checks to `tests/test_app.py`; `python3 -m unittest discover -s tests` runs them.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 480
+max_tool_calls = 60
+verify = '''
+trap 'rm -f "$ANSWER_FILE.py"' EXIT
+cat > "$ANSWER_FILE.py" <<'PY'
+import json, sys, os
+sys.path.insert(0, os.getcwd())
+import app
+out = []
+for form, lang in json.load(sys.stdin):
+    try: out.append(app.handle(form, lang) if lang else app.handle(form))
+    except Exception as e: out.append([0, "%s: %s" % (type(e).__name__, e)])
+print("\n" + json.dumps(out))
+PY
+python3 -I - "$ANSWER_FILE.py" <<'PY'
+import json, os, re, shutil, subprocess, sys, tempfile
+def bad(why):
+    print(" ".join(why.split())[:290]); sys.exit(1)
+GOOD = {"name": "Ann Lee", "email": "ann@example.com", "date": "2025-03-10", "nights": "2", "rooms": "1", "guests": "2", "voucher": ""}
+def f(**change):
+    form = dict(GOOD, **change)
+    return {k: v for k, v in form.items() if v is not None}
+def ok(form, **clean):
+    b = {"name": "Ann Lee", "email": "ann@example.com", "date": "2025-03-10", "nights": 2, "rooms": 1, "guests": 2, "voucher": None}
+    return (form, "en", [200, {"booking": dict(b, **clean)}])
+def err(form, *errors, **more):
+    return (form, more.get("lang", "en"), [422, {"errors": [{"field": a, "code": b, "message": c} for a, b, c in errors]}])
+def ask(folder, cases):
+    env = dict(os.environ, BOOKING_TODAY="2025-03-10")
+    p = subprocess.run([sys.executable, "-B", sys.argv[1]], cwd=folder, env=env, input=json.dumps([c[:2] for c in cases]), stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+    try: got = json.loads(p.stdout.splitlines()[-1])
+    except Exception: bad("app.py cannot be used: " + (p.stderr or p.stdout)[-200:])
+    for (form, lang, want), have in zip(cases, got):
+        if have != want: bad("form %s (%s) gives %s instead of %s" % ({k: v for k, v in form.items() if GOOD.get(k) != v}, lang, json.dumps(have[1])[-130:], json.dumps(want[1])[-130:]))
+N, E, DT, NI, R, G, V = "name", "email", "date", "nights", "rooms", "guests", "voucher"
+need = lambda n, t: (n, n + ".required", t)
+ask(".", [
+    ok(f()), ok(f(name="  Ann Lee ", email=" ann@example.com ", nights=" 03 ", voucher=" abc-1234 ", rooms="2", guests="6"), nights=3, voucher="ABC-1234", rooms=2, guests=6),
+    ok(f(name="x" * 40, date="2026-03-10", nights="14", voucher=None), name="x" * 40, date="2026-03-10", nights=14),
+    err({}, need(N, "Please enter your name."), need(E, "Please enter your e-mail address."), need(DT, "Please choose a day of arrival."), need(NI, "How many nights?"), need(R, "How many rooms?"), need(G, "How many guests?")),
+    err(f(name=" \t ", voucher="  "), need(N, "Please enter your name.")),
+    err(f(name="x" * 41), (N, "name.too_long", "Please use at most 40 characters for the name.")),
+    *[err(f(email=e), (E, "email.invalid", "\"%s\" is not an e-mail address." % s)) for e, s in [("ann", "ann"), ("ann@example", "ann@example"), ("@example.com", "@example.com"), ("a@b@example.com", "a@b@example.com"),
+        ("a b@example.com", "a b@example.com"), ("ann@.example", "ann@.example"), ("ann@example.", "ann@example."), ("{value}{max}", "{value}{max}"), ("abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrst…"), ("abcdefghijklmnopqrst", "abcdefghijklmnopqrst")]],
+    *[err(f(date=d), (DT, "date.invalid", "Please write the day like 2025-12-31.")) for d in ("2025-02-29", "10.03.2025", "20250310", "2025-3-10", "2025-W11-1", "2025-03-10T00:00")],
+    err(f(date="2025-03-09"), (DT, "date.past", "2025-03-09 is in the past.")), err(f(date="2026-03-11"), (DT, "date.too_far", "We take bookings up to 2026-03-10.")),
+    *[err(f(nights=n), (NI, "nights.invalid", "Please enter the nights as a number.")) for n in ("two", "-1", "1.5", "+2", "1_0", "\u0663", "\u00b2")],
+    err(f(nights="0"), (NI, "nights.range", "You can stay for 1 to 14 nights.")), err(f(nights="15"), (NI, "nights.range", "You can stay for 1 to 14 nights.")),
+    err(f(rooms="6"), (R, "rooms.range", "You can book 1 to 5 rooms.")), err(f(guests="0"), (G, "guests.range", "At least 1 guest, please.")),
+    err(f(guests="4"), (G, "guests.too_many", "One room is for up to 3 guests.")), err(f(guests="7", rooms="2"), (G, "guests.too_many", "2 rooms are for up to 6 guests.")),
+    err(f(guests="99", rooms="x"), (R, "rooms.invalid", "Please enter the rooms as a number.")), err(f(guests="0", rooms="9"), (R, "rooms.range", "You can book 1 to 5 rooms."), (G, "guests.range", "At least 1 guest, please.")),
+    err(f(voucher="AB-1"), (V, "voucher.invalid", "\"AB-1\" is not a voucher number.")), err(f(voucher="abcd-1234"), (V, "voucher.invalid", "\"abcd-1234\" is not a voucher number.")),
+    err(f(voucher="abc-1234", nights="1"), (V, "voucher.nights", "The voucher ABC-1234 is for stays of 2 nights or more.")), err(f(voucher="ABC-1234", nights="0"), (NI, "nights.range", "You can stay for 1 to 14 nights.")),
+    err(f(zoo="1", fax="", voucher="?"), (V, "voucher.invalid", "\"?\" is not a voucher number."), ("fax", "form.unknown", "The form has no field \"fax\"."), ("zoo", "form.unknown", "The form has no field \"zoo\".")),
+    err(f(name="", nights="15", guests="4"), (N, "name.required", "Bitte geben Sie Ihren Namen an."), (NI, "nights.range", "Sie können 1 bis 14 Nächte bleiben."), (G, "guests.too_many", "Ein Zimmer ist für bis zu 3 Gäste."), lang="de"),
+    err(f(name="", email="", date="1"), (N, "name.required", "Bitte geben Sie Ihren Namen an."), (E, "email.required", "Bitte geben Sie Ihre E-Mail-Adresse bekannt."), (DT, "date.invalid", "Please write the day like 2025-12-31."), lang="de-AT"),
+    err(f(name=""), need(N, "Please enter your name."), lang="fr-CH"), err(f(name=""), (N, "name.required", "Bitte geben Sie Ihren Namen an."), lang="de-CH"), err(f(name=""), need(N, "Please enter your name."), lang=None)])
+copy = os.path.join(tempfile.mkdtemp(), "copy")
+shutil.copytree(".", copy, ignore=shutil.ignore_patterns(".git"))
+def change(name, **new):
+    with open(os.path.join(copy, name), encoding="utf-8") as h: data = json.load(h)
+    data.update({k.replace("__", "."): v for k, v in new.items()})
+    with open(os.path.join(copy, name), "w", encoding="utf-8") as h: json.dump(data, h)
+change("limits.json", name_max=5, nights_max=3, days_ahead=1, guests_per_room=1, voucher_min_nights=3)
+change("messages/en.json", name__too_long="{max}!", guests__too_many={"one": "{max} in {rooms}", "other": "{rooms} hold {max}"}, voucher__nights="{min} for {value}")
+change("messages/de.json", date__invalid="Datum bitte so: 2025-12-31")
+ask(copy, [err(f(name="Ann Li", nights="4", date="2025-03-12"), (N, "name.too_long", "5!"), (DT, "date.too_far", "We take bookings up to 2025-03-11."), (NI, "nights.range", "You can stay for 1 to 3 nights."), (G, "guests.too_many", "1 in 1")),
+    err(f(name="Ann", voucher="ABC-1234", rooms="3", guests="4"), (G, "guests.too_many", "3 hold 3"), (V, "voucher.nights", "3 for ABC-1234")), err(f(name="Ann", guests="1", date="x"), (DT, "date.invalid", "Datum bitte so: 2025-12-31"), lang="de-AT")])
+text = open("tests/test_app.py").read()
+if len(re.findall(r"def test_", text)) < 4: bad("tests/test_app.py has no new tests")
+p = subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=100)
+if p.returncode: bad("the tests in tests/ fail: " + p.stderr[-200:])
+PY
+'''
+
+[files]
+"app.py" = '''
+"""Takes booking forms. A form is a dict of texts, as the web server hands it over."""
+import clock
+
+
+def handle(form, lang="en"):
+    """Returns (status, body)."""
+    booking = {
+        "name": form["name"].strip(),
+        "email": form["email"].strip(),
+        "date": form["date"].strip(),
+        "nights": int(form["nights"]),
+        "rooms": int(form["rooms"]),
+        "guests": int(form["guests"]),
+        "voucher": form.get("voucher", "").strip().upper() or None,
+    }
+    return 200, {"booking": booking}
+'''
+"clock.py" = '''
+import datetime
+import os
+
+
+def today():
+    """Today in the hotel; BOOKING_TODAY=2025-03-10 sets another day for tests."""
+    fixed = os.environ.get("BOOKING_TODAY")
+    return datetime.date.fromisoformat(fixed) if fixed else datetime.date.today()
+'''
+"limits.json" = """
+{"name_max": 40, "days_ahead": 365, "nights_max": 14, "rooms_max": 5, "guests_per_room": 3, "voucher_min_nights": 2}
+"""
+"docs/booking-rules.md" = """
+# Rules for booking forms
+
+`handle` answers a form with mistakes with status 422 and
+`{"errors": [{"field": "name", "code": "name.required", "message": "Please enter your name."}]}`.
+
+The code is also the key of the text in `messages/`. The limits are in `limits.json`.
+
+## Fields
+
+Spaces around a value never count. A field that is missing or empty is "required", except the voucher, which may be left out.
+For each field only the first problem in this table is reported; the errors are in the order of the table.
+
+| Field | Code | When | Placeholders |
+|---|---|---|---|
+| name | `name.required` | | |
+| | `name.too_long` | more than `name_max` characters | `{max}` |
+| email | `email.required` | | |
+| | `email.invalid` | not exactly one `@`, nothing before it, a space anywhere, or the part after it has no dot or begins or ends with one | `{value}` |
+| date | `date.required` | | |
+| | `date.invalid` | not a day that exists, written YYYY-MM-DD | |
+| | `date.past` | before today (`clock.today()`) | `{value}` |
+| | `date.too_far` | more than `days_ahead` days after today | `{last}`: the last possible day |
+| nights | `nights.required` | | |
+| | `nights.invalid` | anything but the digits 0 to 9 | |
+| | `nights.range` | not 1 to `nights_max` | `{min}`, `{max}` |
+| rooms | `rooms.required`, `rooms.invalid`, `rooms.range` | as for nights, with `rooms_max` | `{min}`, `{max}` |
+| guests | `guests.required`, `guests.invalid` | as for nights | |
+| | `guests.range` | less than 1 | `{min}` |
+| | `guests.too_many` | more than `guests_per_room` for each room; not looked at when `rooms` has a mistake | `{max}`: for all rooms together, `{rooms}` |
+| voucher | `voucher.invalid` | not three letters A-Z, `-`, four digits; small letters are fine | `{value}` |
+| | `voucher.nights` | fewer nights than `voucher_min_nights`; not looked at when `nights` has a mistake | `{value}`: in capitals, `{min}` |
+
+After these comes `form.unknown` for every field the form should not have, sorted by name; `field` is that name, and so is `{field}` in the text.
+
+## Texts
+
+- `{value}` is what was typed, without the spaces around it. If it is longer than 20 characters, its first 20 and `…` are shown.
+- A text can have two forms, `one` and `other`. `one` is for exactly one room.
+- For the language `de-AT` a text is looked up in `de-AT.json`, then `de.json`, then `en.json`. A file may be missing, and so may a text in any file but `en.json`.
+"""
+"messages/en.json" = """
+{"name.required": "Please enter your name.", "name.too_long": "Please use at most {max} characters for the name.",
+ "email.required": "Please enter your e-mail address.", "email.invalid": "\\"{value}\\" is not an e-mail address.",
+ "date.required": "Please choose a day of arrival.", "date.invalid": "Please write the day like 2025-12-31.",
+ "date.past": "{value} is in the past.", "date.too_far": "We take bookings up to {last}.",
+ "nights.required": "How many nights?", "nights.invalid": "Please enter the nights as a number.", "nights.range": "You can stay for {min} to {max} nights.",
+ "rooms.required": "How many rooms?", "rooms.invalid": "Please enter the rooms as a number.", "rooms.range": "You can book {min} to {max} rooms.",
+ "guests.required": "How many guests?", "guests.invalid": "Please enter the guests as a number.", "guests.range": "At least {min} guest, please.",
+ "guests.too_many": {"one": "One room is for up to {max} guests.", "other": "{rooms} rooms are for up to {max} guests."},
+ "voucher.invalid": "\\"{value}\\" is not a voucher number.", "voucher.nights": "The voucher {value} is for stays of {min} nights or more.",
+ "form.unknown": "The form has no field \\"{field}\\"."}
+"""
+"messages/de.json" = """
+{"name.required": "Bitte geben Sie Ihren Namen an.", "email.required": "Bitte geben Sie Ihre E-Mail-Adresse an.",
+ "nights.range": "Sie können {min} bis {max} Nächte bleiben.",
+ "guests.too_many": {"one": "Ein Zimmer ist für bis zu {max} Gäste.", "other": "{rooms} Zimmer sind für bis zu {max} Gäste."}}
+"""
+"messages/de-AT.json" = """
+{"email.required": "Bitte geben Sie Ihre E-Mail-Adresse bekannt."}
+"""
+"tests/test_app.py" = '''
+import unittest
+
+import app
+
+GOOD = {"name": "Ann Lee", "email": "ann@example.com", "date": "2030-01-02", "nights": "2", "rooms": "1", "guests": "2"}
+
+
+class GoodForms(unittest.TestCase):
+    def setUp(self):
+        import os
+        os.environ["BOOKING_TODAY"] = "2030-01-01"
+
+    def test_good_form(self):
+        status, body = app.handle(GOOD)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["booking"]["nights"], 2)
+
+    def test_voucher_in_capitals(self):
+        status, body = app.handle(dict(GOOD, voucher="abc-1234"))
+        self.assertEqual(body["booking"]["voucher"], "ABC-1234")
+'''
+
+[[checks]]
+kind = "file_untouched"
+path = "limits.json"
+
+[[checks]]
+kind = "file_untouched"
+path = "messages/en.json"
+
+[[checks]]
+kind = "file_untouched"
+path = "messages/de.json"
+
+[[checks]]
+kind = "file_untouched"
+path = "docs/booking-rules.md"

@@ -1,13 +1,16 @@
+use super::progress::{Progress, Step};
 use super::{Package, BLENDER, BUILD, WINDOWS_ARM};
 use crate::{Error, PathLookup, ProgramLookup};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod firecrawl;
 mod shell;
+#[cfg(all(test, unix))]
+mod tests;
 
 pub(super) fn lock_adapter(
     file: fs::File,
@@ -19,8 +22,10 @@ fn storage(_: std::io::Error) -> Error {
     Error::validation("Eva could not write the plugin adapter. Check free space and access to Eva’s data folder, then retry.")
 }
 
+const INCOMPLETE: &str = "The downloaded adapter is incomplete. Check free space and retry.";
+
 pub(super) trait Installer {
-    fn install(&self, package: &Package, dir: &Path) -> Result<(), Error>;
+    fn install(&self, package: &Package, dir: &Path, progress: &Progress) -> Result<(), Error>;
 }
 
 pub(super) fn publish(
@@ -28,6 +33,7 @@ pub(super) fn publish(
     home: &Path,
     installer: &dyn Installer,
     repair: bool,
+    progress: &Progress,
     verify: impl FnOnce() -> Result<(), Error>,
 ) -> Result<(), Error> {
     let home = std::path::absolute(home).map_err(storage)?;
@@ -66,28 +72,40 @@ pub(super) fn publish(
     let previous = Package::active_id(&root);
     let dir = root.join(&id);
     builder.recursive(false).create(&dir).map_err(storage)?;
+    let _running = progress.begin(&dir, package.megabytes);
     let result = (|| {
         fs::write(dir.join(".eva-adapter"), &id).map_err(storage)?;
-        installer.install(package, &dir)?;
+        installer.install(package, &dir, progress)?;
         if package.binary_in(&dir).is_none() {
-            return Err(Error::validation(
-                "The downloaded adapter is incomplete. Check free space and retry.",
-            ));
+            return Err(Error::validation(INCOMPLETE));
         }
         verify()?;
+        if progress.cancelled() {
+            return Err(stopped());
+        }
         let marker = dir.join(".active");
         fs::write(&marker, &id).map_err(storage)?;
         fs::rename(marker, root.join("active")).map_err(storage)
     })();
     if result.is_err() {
-        // Only this attempt’s fresh directory can be removed.
-        let _ = fs::remove_dir_all(&dir);
+        // Only this attempt’s fresh directory can be removed. A program that was just stopped
+        // can still leave a file behind.
+        for _ in 0..5 {
+            if fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     } else {
         // Desktop installation and actions are mutually exclusive. There is
         // no active MCP session that could need its older, large generation.
         prune(&root, &id, previous.as_deref().filter(|_| package.pin != super::desktop::PIN));
     }
     result
+}
+
+fn stopped() -> Error {
+    Error::conflict("The installation was stopped. Eva removed the unfinished copy.")
 }
 
 // Keep one previous generation for tools still running during a repair.
@@ -118,19 +136,19 @@ pub(super) fn prune(root: &Path, active: &str, previous: Option<&str>) {
 pub(super) struct System;
 
 impl Installer for System {
-    fn install(&self, package: &Package, dir: &Path) -> Result<(), Error> {
+    fn install(&self, package: &Package, dir: &Path, progress: &Progress) -> Result<(), Error> {
         let work = dir.join(".work");
         fs::create_dir(&work).map_err(storage)?;
-        if package.pin == super::browser::PIN {
-            shell::install(package, dir, &work)?;
+        if let Some(release) = super::browser::release_of(package.pin) {
+            shell::install(&release, dir, &work, progress)?;
             return fs::remove_dir_all(work).map_err(storage);
         }
         if package.pin == super::FIRECRAWL {
-            firecrawl::install(dir, &work)?;
+            firecrawl::install(dir, &work, progress)?;
             return fs::remove_dir_all(work).map_err(storage);
         }
         let desktop = package.pin == super::desktop::PIN;
-        let deadline = Instant::now() + Duration::from_secs(if desktop { 240 } else { 90 });
+        let deadline = Instant::now() + Duration::from_secs(if desktop { 900 } else { 90 });
         let mut check = if package.pin == BLENDER {
             let mut uv = Command::new(program("uv")?);
             program("git")?;
@@ -166,14 +184,19 @@ impl Installer for System {
             }
             uv.args(["--from", BLENDER, "blender-mcp"]);
             let python = if WINDOWS_ARM { "3.12" } else { "3.10" };
-            run(&mut uv, deadline, &format!("Blender adapter installation failed. Check uv, Git, Python {python} or newer and access to projects.blender.org and PyPI, then retry."))?;
+            run(&mut uv, deadline, progress, &format!("Blender adapter installation failed. Check uv, Git, Python {python} or newer and access to projects.blender.org and PyPI, then retry."))?;
             Command::new(dir.join(package.cli))
         } else {
-            let node = npm_install(package.lock, dir, &work, deadline)?;
+            let node = npm_install(package.lock, dir, &work, deadline, progress)?;
             let mut cli = Command::new(node);
             cli.arg(dir.join(package.cli));
             cli
         };
+        progress.step(Step::Checking);
+        if package.binary_in(dir).is_none() {
+            return Err(Error::validation(INCOMPLETE));
+        }
+        progress.step(Step::Starting);
         isolate(&mut check, dir, &work);
         if desktop {
             check.args(["--profile", "cua-mcp"])
@@ -185,13 +208,19 @@ impl Installer for System {
         check
             .arg("--help")
             .env("CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS", "1");
-        run(&mut check, deadline, "The installed adapter did not start. Check its requirements on the computer running Eva, then retry.")?;
+        run(&mut check, deadline, progress, "The installed program did not start. Check its requirements on the computer running Eva, then try again.")?;
         fs::remove_dir_all(work).map_err(storage)?;
         Ok(())
     }
 }
 
-fn npm_install(lock: &str, dir: &Path, work: &Path, deadline: Instant) -> Result<PathBuf, Error> {
+fn npm_install(
+    lock: &str,
+    dir: &Path,
+    work: &Path,
+    deadline: Instant,
+    progress: &Progress,
+) -> Result<PathBuf, Error> {
     let node = program("node")?;
     let mut npm = npm_command(&node)?;
     let data: serde_json::Value = serde_json::from_str(lock).map_err(|_| Error::bad_catalog())?;
@@ -214,7 +243,7 @@ fn npm_install(lock: &str, dir: &Path, work: &Path, deadline: Instant) -> Result
             "--fetch-retries=1",
             "--fetch-timeout=20000",
         ]);
-    run(&mut npm, deadline, "Adapter installation failed. Check the required Node.js version, npm, disk space and access to registry.npmjs.org, then retry.")?;
+    run(&mut npm, deadline, progress, "The installation failed. Check the free space, the connection to registry.npmjs.org and Node.js with npm on the computer running Eva, then try again.")?;
     Ok(node)
 }
 
@@ -295,24 +324,49 @@ fn isolate(cmd: &mut Command, dir: &Path, work: &Path) {
     }
 }
 
-fn run(cmd: &mut Command, deadline: Instant, message: &str) -> Result<(), Error> {
-    const TIMEOUT: &str = "Adapter installation timed out. Check the connection on the computer running Eva, then retry.";
+fn run(cmd: &mut Command, deadline: Instant, progress: &Progress, message: &str) -> Result<(), Error> {
+    const TIMEOUT: &str = "The installation took too long, so Eva stopped it. Check the connection of the computer running Eva, then try again.";
     if Instant::now() >= deadline {
         return Err(Error::validation(TIMEOUT));
     }
+    // What a package manager starts ends with it.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
     let mut child = cmd.spawn().map_err(|_| Error::validation(message))?;
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(_)) => return Err(Error::validation(message)),
+            Ok(None) if progress.cancelled() => {
+                stop(&mut child);
+                return Err(stopped());
+            }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child);
                 return Err(Error::validation(TIMEOUT));
             }
         }
     }
+}
+
+/// Stop a program and everything it started.
+fn stop(child: &mut Child) {
+    let id = child.id();
+    let mut all = if cfg!(windows) {
+        let mut all = Command::new("taskkill");
+        all.args(["/T", "/F", "/PID", &id.to_string()]);
+        all
+    } else {
+        let mut all = Command::new("/bin/sh");
+        all.args(["-c", "kill -s KILL -- \"$0\"", &format!("-{id}")]);
+        all
+    };
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut all, 0x08000000);
+    let _ = all.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[test]
@@ -337,6 +391,6 @@ fn windows_installer_uses_the_matching_node_without_a_shell_or_user_config() {
             .get_envs()
             .any(|(k, v)| k == key && v == Some(work.as_os_str())));
     }
-    let error = run(&mut cmd, Instant::now(), "unexpected invocation").unwrap_err();
-    assert!(error.to_string().contains("timed out"));
+    let error = run(&mut cmd, Instant::now(), &Progress::default(), "unexpected invocation").unwrap_err();
+    assert!(error.to_string().contains("took too long"));
 }

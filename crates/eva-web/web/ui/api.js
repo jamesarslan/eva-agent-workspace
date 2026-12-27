@@ -1,20 +1,34 @@
 // Single daemon API client: attaches the session bearer token and turns failures into one plain sentence.
 
+import { elsewhere } from "./visit.js";
+
 const TOKEN_KEY = "eva.session.token";
 
 // A trial can reuse a previous loopback port. Never read or replace a
 // remembered sign-in there. Only the active page holds the trial bearer.
 const trialHost = typeof location !== "undefined" && ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
 export let trialPage = trialHost && new URLSearchParams(location.search).get("trial") === "1";
-let trialToken = "";
+// The sign-in of a trial or of another computer's Eva. It ends with the page.
+let pageToken = "";
 
 let unauthorizedHandler = null;
 let connectionHandler = null;
 let sessionRevision = 0;
 export function currentSessionRevision() { return sessionRevision; }
 
+// Remembered sign-ins can change in another tab without a call to setToken
+// here. This tab may instead have an independent, temporary sign-in.
+export function rememberedSignInChanged(event) {
+  if (trialPage || elsewhere || (event.key !== null && event.key !== TOKEN_KEY)) return false;
+  try {
+    return event.storageArea === localStorage && !sessionStorage.getItem(TOKEN_KEY);
+  } catch {
+    return true;
+  }
+}
+
 export function getToken() {
-  if (trialPage) return trialToken;
+  if (trialPage || elsewhere) return pageToken;
   try {
     const fromSession = sessionStorage.getItem(TOKEN_KEY);
     if (fromSession) return fromSession;
@@ -31,8 +45,8 @@ export function getToken() {
 export function setToken(token, { remember = false } = {}) {
   sessionRevision++;
   const clean = String(token || "").trim();
-  if (trialPage) {
-    trialToken = clean;
+  if (trialPage || elsewhere) {
+    pageToken = clean;
     return;
   }
   if (!clean) {
@@ -104,6 +118,7 @@ function rejectUnauthorized(revision, headers, notify = true) {
 }
 
 function plainErrorMessage(status, body) {
+  if (/disk is full|No space left on device/.test(body?.error)) return "The disk of the computer Eva runs on is full. Free some space, then try again.";
   if (status === 400) {
     if (body && typeof body.error === "string" && body.error.trim()) {
       return body.error.trim();
@@ -157,6 +172,7 @@ export class ApiError extends Error {
       serverError = "",
       activeRunId = "",
       retryAfterSeconds = 0,
+      signIn = null,
     } = {},
   ) {
     super(message);
@@ -174,8 +190,13 @@ export class ApiError extends Error {
     this.serverError = serverError;
     this.activeRunId = activeRunId;
     this.retryAfterSeconds = retryAfterSeconds;
+    // The agent that needs a sign-in, and whether it is a saved account: { agent, account }.
+    this.signIn = signIn;
   }
 }
+
+/** The page stands in the Eva app for the Mac, which opens other sites in the person's browser. */
+export const inMacApp = () => Boolean(globalThis.webkit?.messageHandlers?.eva);
 
 export function buildHeaders({ skipAuth = false, accept = "application/json", extra = null, hasBody = false } = {}) {
   const headers = { Accept: accept };
@@ -185,6 +206,8 @@ export function buildHeaders({ skipAuth = false, accept = "application/json", ex
   if (!skipAuth) {
     const token = getToken();
     if (token) headers.Authorization = "Bearer " + token;
+    // Somebody looks at Eva, so she needs no notification for what waits.
+    if (globalThis.document?.hasFocus?.()) headers["X-Eva-In-Front"] = "1";
   }
   if (extra) {
     for (const [k, v] of Object.entries(extra)) {
@@ -194,7 +217,7 @@ export function buildHeaders({ skipAuth = false, accept = "application/json", ex
   return headers;
 }
 
-function newIdempotencyKey() {
+export function newIdempotencyKey() {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
   }
@@ -211,6 +234,7 @@ export async function request(
     skipAuth = false,
     suppressUnauthorized = false,
     redirect = "follow",
+    keepalive = false,
   } = {},
 ) {
   const hasBody = body !== undefined;
@@ -225,6 +249,7 @@ export async function request(
       redirect,
       body: hasBody ? JSON.stringify(body) : undefined,
       signal,
+      keepalive,
       credentials: "same-origin",
       cache: "no-store",
     });
@@ -247,7 +272,8 @@ export async function request(
   if (response.status === 401) rejectUnauthorized(revision, headers, !skipAuth && !suppressUnauthorized);
 
   if (!response.ok) {
-    if (response.status >= 500) {
+    // With a code it is this Eva that answers, and another computer that did not or cannot.
+    if (response.status >= 500 && !([501, 502].includes(response.status) && typeof data?.code === "string")) {
       reportConnection("warn", "Problem connecting");
     } else {
       reportConnection("ok", "Connected");
@@ -285,6 +311,62 @@ export async function request(
 
   reportConnection("ok", "Connected");
   return data;
+}
+
+// One request about speech. A speech engine that is away is no trouble with the connection to Eva.
+export async function voiceRequest(path = "", { method = "GET", body, signal, keepalive = false } = {}) {
+  const revision = sessionRevision;
+  const sound = body instanceof Uint8Array;
+  const headers = buildHeaders({ hasBody: body !== undefined, extra: sound ? { "Content-Type": "application/octet-stream" } : null });
+  let response;
+  try {
+    response = await fetch("/api/voice" + path, { method, headers, signal, keepalive, redirect: "manual",
+      body: sound || body === undefined ? body : JSON.stringify(body), credentials: "same-origin", cache: "no-store" });
+  } catch (err) {
+    if (err?.name === "AbortError") throw err;
+    throw new ApiError("Could not reach Eva.");
+  }
+  if (response.status === 401) rejectUnauthorized(revision, headers);
+  const data = await response.json().catch(() => null);
+  // Eva never answers like this. A hosted address with its own sign-in shows its sign-in page.
+  if (response.type === "opaqueredirect" || (response.ok && !data && response.status !== 204)) {
+    throw Object.assign(new ApiError("Your sign-in to this address may have ended. Sign in again in another tab."), { code: "signed_out" });
+  }
+  if (!response.ok) {
+    throw Object.assign(new ApiError(plainErrorMessage(response.status, data), {
+      status: response.status, code: data?.code || "", serverError: data?.error || "",
+    }), { next: data?.next });
+  }
+  return data;
+}
+
+// One JSON object per line, for as long as the server keeps the answer open.
+export async function streamLines(path, body, { signal, headers: extra, onLine }) {
+  const revision = sessionRevision;
+  const headers = buildHeaders({ accept: "application/x-ndjson", extra, hasBody: true });
+  const response = await fetch(path, {
+    method: "POST", headers, body: JSON.stringify(body), signal,
+    redirect: "error", credentials: "same-origin", cache: "no-store",
+  });
+  if (response.status === 401) rejectUnauthorized(revision, headers, true);
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    throw new ApiError(plainErrorMessage(response.status, data), {
+      status: response.status, code: data?.code || "", serverError: data?.error || "",
+    });
+  }
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let held = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    const parts = value.split("\n");
+    held += parts.shift();
+    for (const part of parts) {
+      if (held) onLine(JSON.parse(held));
+      held = part;
+    }
+  }
 }
 
 export async function fetchHealth({ signal } = {}) {
@@ -336,22 +418,10 @@ export function updateWorkbenchFirstPick(profileId) {
   });
 }
 
-// --- Model order (the order Eva tries her models in, changed while she runs) ---
+// --- Models of the settings file, in the order Eva tries them. `changeModelMenu` changes it. ---
 
 export function fetchModelOrder() {
   return request("/api/models/order");
-}
-
-// One change: { first: id } or { order: [ids] } or { off: [ids] }.
-export function updateModelOrder(change) {
-  return request("/api/models/order", {
-    method: "PUT",
-    body: change,
-  });
-}
-
-export function resetModelOrder() {
-  return request("/api/models/order", { method: "DELETE" });
 }
 
 export function fetchRuns(scope = "all", limit = 100, machine = "") {
@@ -384,32 +454,131 @@ export function replyToRun(id, text, { execute = false, dotId = "eva", revision,
 
 // --- Dots / Chat ---
 
-export function fetchThreads(dotId = "eva", { limit = 0 } = {}) {
-  const qs = limit ? "?limit=" + encodeURIComponent(String(limit)) : "";
+// Chats asked for per agent; the list says when there are more.
+export const THREADS_LIMIT = 500;
+
+export function fetchThreads(dotId = "eva", { limit = 0, archived = false } = {}) {
+  const qs = archived ? "?archived=true" : limit ? "?limit=" + encodeURIComponent(String(limit)) : "";
   return request("/api/dots/" + encodeURIComponent(dotId) + "/threads" + qs);
 }
 
 export function createThread(dotId = "eva", title = "", projectId = "") {
-  const body = { title };
-  if (projectId) body.project_id = projectId;
+  // Without a project it says so. Left out, Eva takes the project that the agent usually works in.
+  const body = { title, project_id: projectId };
   return request("/api/dots/" + encodeURIComponent(dotId) + "/threads", {
     method: "POST",
     body,
   });
 }
 
-// Rename a chat ({ title }) and/or move it ({ project_id: "p_…" | null }).
+function threadPath(dotId, threadId) {
+  return "/api/dots/" + encodeURIComponent(dotId) + "/threads/" + encodeURIComponent(threadId);
+}
+
+// Rename a chat ({ title }), move it ({ project_id: "p_…" | null }) or put it away ({ archived }).
 export function patchThread(dotId, threadId, changes) {
-  return request(
-    "/api/dots/" + encodeURIComponent(dotId) + "/threads/" + encodeURIComponent(threadId),
-    { method: "PATCH", body: changes },
-  );
+  return request(threadPath(dotId, threadId), { method: "PATCH", body: changes });
+}
+
+// The chat can come back for `undo_seconds`. After that Eva removes it for good.
+export function deleteThread(dotId, threadId) {
+  return request(threadPath(dotId, threadId), { method: "DELETE" });
+}
+
+export function restoreThread(dotId, threadId) {
+  return request(threadPath(dotId, threadId) + "/restore", { method: "POST", body: {} });
+}
+
+/** A new chat with everything up to and including one message. */
+export function branchThread(dotId, threadId, messageId) {
+  return request(threadPath(dotId, threadId) + "/branch", { method: "POST", body: { message_id: messageId } });
+}
+
+/** The newest chats of every agent and Work sessions whose title has these words, or this ID. */
+export function fetchReferences(words, signal) {
+  return request("/api/references?q=" + encodeURIComponent(words), { signal });
+}
+
+export function searchChats(dotId, words, signal) {
+  return request("/api/dots/" + encodeURIComponent(dotId) + "/chat/search?q=" + encodeURIComponent(words), { signal });
+}
+
+// --- Files sent with a message ---
+
+// Where the files of one message live: how they are sent, read and taken back.
+function filePlace(folder, work, query = {}) {
+  const address = (id) => folder + "/" + encodeURIComponent(id);
+  return {
+    work, address,
+    /** One picture of a video that was sent. */
+    preview: (id) => address(id) + "/preview",
+    /** `onSent` hears how much of the file is on its way, from 0 to 1. */
+    send: (name, blob, onSent, signal) => sendFile(folder + "?" + new URLSearchParams({ ...query, name }), name, blob, onSent, signal),
+    /** Use a sent file again without sending its bytes a second time. */
+    copy: async (id) => savedFile(200, await request(address(id) + "?" + new URLSearchParams(query), { method: "POST" })),
+    read: (id) => readBlob(address(id)),
+    remove: (id) => request(address(id), { method: "DELETE" }),
+  };
+}
+
+/** The files of a chat. Only sending one needs `thread`. */
+export const chatPlace = (dot, thread = "") =>
+  filePlace("/api/dots/" + encodeURIComponent(dot) + "/chat/files", false, { thread_id: thread });
+
+/** The files of a Work session. */
+export const workPlace = (id) => filePlace("/api/local/work-sessions/" + encodeURIComponent(id) + "/files", true);
+
+/** What a Work session takes: { files, pictures, note }. */
+export const fetchWorkSessionTakes = (id) => request("/api/local/work-sessions/" + encodeURIComponent(id) + "/files");
+
+async function sendFile(address, name, blob, onSent, signal) {
+  const revision = sessionRevision;
+  const headers = buildHeaders({ extra: { "Content-Type": "application/octet-stream" } });
+  let status, answer;
+  try {
+    ({ status, answer } = await sendWithProgress(address, headers, blob, onSent, signal));
+  } catch {
+    throw new ApiError("Could not reach Eva to send " + name + ".");
+  }
+  if (status === 401) rejectUnauthorized(revision, headers);
+  return savedFile(status, answer);
+}
+
+// Only this older way of sending tells how far it is.
+function sendWithProgress(address, headers, blob, onSent, signal) {
+  return new Promise((done, failed) => {
+    const sending = new XMLHttpRequest();
+    sending.open("POST", address);
+    for (const [key, value] of Object.entries(headers)) sending.setRequestHeader(key, value);
+    sending.responseType = "json";
+    sending.upload.addEventListener("progress", (ev) => { if (ev.lengthComputable) onSent(ev.loaded / ev.total); });
+    sending.addEventListener("load", () => done({ status: sending.status, answer: sending.response }));
+    for (const name of ["error", "abort"]) sending.addEventListener(name, failed);
+    signal.addEventListener("abort", () => sending.abort(), { once: true });
+    sending.send(blob);
+  });
+}
+
+function savedFile(status, answer) {
+  if (status < 200 || status > 299 || !answer?.file) throw new ApiError(plainErrorMessage(status, answer), { status });
+  return answer.file;
+}
+
+async function readBlob(address) {
+  const revision = sessionRevision;
+  const headers = buildHeaders({ accept: "*/*", hasBody: false });
+  const response = await fetch(address, { headers, credentials: "same-origin", cache: "no-store" })
+    .catch(() => { throw new ApiError("Could not reach Eva. Check that the service is running."); });
+  if (response.status === 401) rejectUnauthorized(revision, headers);
+  if (!response.ok) throw new ApiError(plainErrorMessage(response.status, await response.json().catch(() => null)), { status: response.status });
+  return response.blob();
 }
 
 // --- Projects (folders that chats belong to) ---
 
-export function fetchProjects() {
-  return request("/api/local/projects");
+// Looking for folders to suggest takes seconds, so pages ask for the saved ones only.
+export function fetchProjects({ suggestions = false } = {}) {
+  return request("/api/local/projects" + (suggestions ? "" : "?suggestions=0"));
 }
 
 export function addProject(folder, name = "", createChild = "") {
@@ -436,10 +605,10 @@ export function fetchFolders(path = "", opts = {}) {
 }
 
 export function fetchMessages(dotId = "eva", threadId = "") {
-  const params = new URLSearchParams();
+  // The page shows notices itself, so they must not be in the text as well.
+  const params = new URLSearchParams({ notices: "separate" });
   if (threadId) params.set("thread_id", threadId);
-  const qs = params.toString();
-  return request("/api/dots/" + encodeURIComponent(dotId) + "/messages" + (qs ? "?" + qs : ""));
+  return request("/api/dots/" + encodeURIComponent(dotId) + "/messages?" + params);
 }
 
 export function fetchActivity(dotId = "eva", threadId = "") {
@@ -468,7 +637,13 @@ function dispatchSseBlock(block, handlers) {
     return null;
   }
 
-  if (eventName === "activity" && handlers.onActivity) {
+  if (eventName === "started" && handlers.onStarted) {
+    handlers.onStarted(payload);
+  } else if (eventName === "steer" && handlers.onSteer) {
+    handlers.onSteer(payload);
+  } else if (eventName === "steered" && handlers.onSteered) {
+    handlers.onSteered(payload);
+  } else if (eventName === "activity" && handlers.onActivity) {
     handlers.onActivity(payload);
   } else if (eventName === "status" && handlers.onStatus) {
     handlers.onStatus(payload);
@@ -481,7 +656,7 @@ function dispatchSseBlock(block, handlers) {
     handlers.onTodo(payload);
   } else if (eventName === "desktop_request" && handlers.onDesktopRequest) {
     handlers.onDesktopRequest(payload);
-  } else if (eventName === "reply") {
+  } else if (eventName === "reply" || eventName === "idle") {
     return { type: "reply", payload };
   } else if (eventName === "error") {
     return { type: "error", payload };
@@ -489,11 +664,15 @@ function dispatchSseBlock(block, handlers) {
   return null;
 }
 
+const signInNeeded = body => body?.code === "sign_in_required" && typeof body.agent === "string"
+  ? { agent: body.agent, account: body.account === true } : null;
+
 export async function streamChat(
   dotId = "eva",
-  { message, thread_id = "", chat_mode = "", chat_engine = "", chat_model = "", latest_message_id = null, route = null, agentRevision = null, projectPolicy = "ask", agentRouting = false },
-  { onActivity, onStatus, onChunk, onQuestions, onTodo, onDesktopRequest, signal } = {},
+  { message, thread_id = "", files = [], replace_from = null, chat_mode = "", chat_engine = "", chat_model = "", latest_message_id = null, route = null, agentRevision = null, projectPolicy = "", agentRouting = false, checkSignIn = false },
+  handlers = {},
 ) {
+  const { onDesktopRequest, signal } = handlers;
   const base = "/api/dots/" + encodeURIComponent(dotId);
   const revision = sessionRevision;
   const guard = latest_message_id == null ? null : { "X-Eva-Latest-Message-Id": String(latest_message_id) };
@@ -507,13 +686,16 @@ export async function streamChat(
     extra: route && agentRevision != null
       ? { ...guard, "X-Eva-Agent": "active", "X-Eva-Agent-Revision": String(agentRevision),
           ...(agentRouting && !onDesktopRequest ? { "X-Eva-Agent-Routing": "reviewed" } : {}),
-          ...(route.project_tools ? { "X-Eva-Project-Access": projectPolicy } : {}) }
+          ...(projectPolicy ? { "X-Eva-Project-Access": projectPolicy } : {}) }
       : guard });
   const reqBody = { message, thread_id, notices: "separate" };
+  if (files.length) reqBody.files = files;
+  if (replace_from != null) reqBody.replace_from = replace_from;
   if (route) reqBody.route = route;
   if (chat_mode && typeof chat_mode === "string") reqBody.chat_mode = chat_mode;
   if (chat_engine && typeof chat_engine === "string") reqBody.chat_engine = chat_engine;
   if (chat_model && typeof chat_model === "string") reqBody.chat_model = chat_model;
+  if (checkSignIn) reqBody.check_sign_in = true;
 
   let response;
   try {
@@ -556,7 +738,7 @@ export async function streamChat(
       errBody = null;
     }
     reportConnection("warn", "Problem connecting");
-    throw new ApiError(plainErrorMessage(response.status, errBody), { status: response.status, code: errBody?.code });
+    throw new ApiError(plainErrorMessage(response.status, errBody), { status: response.status, code: errBody?.code, signIn: signInNeeded(errBody) });
   }
 
   reportConnection("ok", "Connected");
@@ -566,6 +748,11 @@ export async function streamChat(
     return response.json();
   }
 
+  return readAnswer(response, handlers);
+}
+
+// The events of one answer. Returns the last one, or null when the connection ended without it.
+async function readAnswer(response, handlers) {
   const reader = response.body && response.body.getReader ? response.body.getReader() : null;
   if (!reader) {
     throw new ApiError("Your browser could not read the live response stream.");
@@ -574,6 +761,14 @@ export async function streamChat(
   const decoder = new TextDecoder();
   let buffer = "";
   let terminalReply = null;
+  const take = (block) => {
+    const result = dispatchSseBlock(block, handlers);
+    if (result?.type === "error") {
+      const msg = typeof result.payload?.error === "string" ? result.payload.error : "Eva could not finish that answer.";
+      throw new ApiError(msg, { code: result.payload?.code, signIn: signInNeeded(result.payload) });
+    }
+    if (result?.type === "reply") terminalReply = result.payload;
+  };
 
   try {
     while (true) {
@@ -584,33 +779,11 @@ export async function streamChat(
       while (sepIdx !== -1) {
         const block = buffer.slice(0, sepIdx);
         buffer = buffer.slice(sepIdx + 2);
-        const result = dispatchSseBlock(block, { onActivity, onStatus, onChunk, onQuestions, onTodo, onDesktopRequest });
-        if (result && result.type === "error") {
-          const msg =
-            result.payload && typeof result.payload.error === "string"
-              ? result.payload.error
-              : "Eva could not finish that answer.";
-          throw new ApiError(msg, { code: result.payload?.code });
-        }
-        if (result && result.type === "reply") {
-          terminalReply = result.payload;
-        }
+        take(block);
         sepIdx = buffer.indexOf("\n\n");
       }
     }
-    if (buffer.trim()) {
-      const result = dispatchSseBlock(buffer, { onActivity, onStatus, onChunk, onQuestions, onTodo, onDesktopRequest });
-      if (result && result.type === "error") {
-        const msg =
-          result.payload && typeof result.payload.error === "string"
-            ? result.payload.error
-            : "Eva could not finish that answer.";
-        throw new ApiError(msg, { code: result.payload?.code });
-      }
-      if (result && result.type === "reply") {
-        terminalReply = result.payload;
-      }
-    }
+    if (buffer.trim()) take(buffer);
   } finally {
     try {
       reader.releaseLock();
@@ -620,6 +793,20 @@ export async function streamChat(
   }
 
   return terminalReply;
+}
+
+// Join the answer a chat is writing now, for example after a reload. Everything written so far
+// comes first. With nothing running the result has no reply; the saved messages then have it.
+export async function followChat(dotId, threadId, handlers) {
+  const revision = sessionRevision;
+  const headers = buildHeaders({ accept: "text/event-stream" });
+  const path = "/api/dots/" + encodeURIComponent(dotId) + "/chat/live?thread_id=" + encodeURIComponent(threadId || "");
+  const response = await fetch(path, {
+    headers, signal: handlers.signal, credentials: "same-origin", cache: "no-store",
+  });
+  if (response.status === 401) rejectUnauthorized(revision, headers);
+  if (!response.ok) throw new ApiError("Could not read the running answer.", { status: response.status });
+  return readAnswer(response, handlers);
 }
 
 export function stopChat(dotId = "eva", threadId = "") {
@@ -643,18 +830,38 @@ export function fetchApproval(id) {
 
 // `overrides`: a waiting Workbench run's changed folder and/or agent ({ repo, profile }), sent only
 // when the person changed something on the card; without it the request is what it always was.
-// `opts`: optional `{ allowSession: true }` for session-scoped tool approval (sent only on approve).
+// `opts`: `{ allowSession: true }` for the rest of the chat, `{ always: true }` for good (only on approve).
 export function decideApproval(id, decision, note = "", overrides = null, opts = null) {
   const body = { decision };
   if (note && note.trim()) body.note = note.trim();
   if (overrides && typeof overrides === "object" && Object.keys(overrides).length) body.overrides = overrides;
-  if (opts && opts.allowSession && decision === "approve") body.allow_session = true;
+  if (opts && opts.allowSession && decision === "approve") {
+    if (opts.reads) body.scope = "reads";
+    else body.allow_session = true;
+  }
+  // The person's own choice for this tool of an app, kept from now on.
+  if (opts && opts.always && decision === "approve") body.scope = "always";
   return request("/api/approvals/" + encodeURIComponent(id) + "/decide", {
     method: "POST",
     body,
     headers: { "Idempotency-Key": newIdempotencyKey() },
   });
 }
+
+// "Allow everything for this session" of one chat or Work session: GET looks, POST turns it on with
+// its two boxes after the person read the warning, DELETE turns it off.
+export function askingOffRequest(method, target, boxes) {
+  const start = method === "POST";
+  const path = "/api/asking-off" + (start ? "" : "?" + new URLSearchParams(target));
+  return request(path, { method, ...(start ? { body: { ...target, ...boxes, understood: true } } : {}), headers: { "X-Eva-Agent": "active" } });
+}
+
+// What "Allow everything for this session" would mean, before a session is there.
+export const askingOffOffer = () => request("/api/asking-off/offer", { headers: { "X-Eva-Agent": "active" } });
+
+// Another mode for a chat. It ends "Allow everything", and counts from the next step of a running answer.
+export const chooseChatMode = (chat, mode) =>
+  request("/api/chat-mode", { method: "POST", body: { ...chat, mode }, headers: { "X-Eva-Agent": "active" } });
 
 export async function fetchSessionAllows(dotId = "eva", threadId = "") {
   const params = new URLSearchParams();
@@ -715,6 +922,11 @@ export function runOfflineChecks() {
 
 export function fetchLocalDoctor({ fresh = false } = {}) {
   return request(withFresh("/api/local/doctor", fresh));
+}
+
+/** `shown` is the repair the person read. Eva changes nothing when it is another one by now. */
+export function repairDoctorCheck(id, shown) {
+  return request("/api/local/doctor/repair", { method: "POST", body: { id, shown } });
 }
 
 export function fetchLocalServers({ fresh = false } = {}) {
@@ -796,10 +1008,10 @@ export function fetchLocalLanes({ fresh = false } = {}) {
   return request(withFresh("/api/local/lanes", fresh));
 }
 
-export function carryLocalSession(folder, id) {
+export function carryLocalSession(folder, id, agent) {
   return request("/api/local/sessions/carry", {
     method: "POST",
-    body: { folder, id },
+    body: { folder, id, agent },
   });
 }
 
@@ -845,21 +1057,9 @@ export function removeLocalPack(id) {
 
 // --- Plugin tools & accounts ---
 
-export function fetchLocalPluginTools(account, { signal } = {}) {
-  return request("/api/local/plugins/" + encodeURIComponent(account) + "/tools", { signal });
-}
-
-export function savePluginSharing(account, expected, next, signal) {
-  return request("/api/local/plugins/" + encodeURIComponent(account) + "/sharing", {
-    method: "POST", body: { expected, next }, signal,
-  });
-}
-
-export function saveLocalPluginTools(account, allowed) {
-  return request("/api/local/plugins/" + encodeURIComponent(account) + "/tools", {
-    method: "POST",
-    body: { allowed: Array.isArray(allowed) ? allowed : [] },
-  });
+/** Ask an app for its tools now. Answers { ok, app } or { ok: false, problem }. */
+export function checkPlugin(account, { signal } = {}) {
+  return request("/api/local/plugins/" + encodeURIComponent(account) + "/check", { method: "POST", body: {}, signal });
 }
 
 export function createPluginAccount(body) {
@@ -964,16 +1164,26 @@ export function draftCustomRoutine(text) {
   });
 }
 
+export function checkCustomRoutineCapabilities(payload) {
+  return request("/api/routines/custom/capabilities", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+// Says that the person chose this on a page of Eva. A page of another website cannot send it.
+const HERE = { "X-Eva-Agent": "active" };
+
 export function createCustomRoutine(payload) {
   return request("/api/routines/custom", {
-    method: "POST",
+    method: "POST", redirect: "error", headers: HERE,
     body: payload,
   });
 }
 
 export function updateCustomRoutine(id, payload) {
   return request("/api/routines/custom/" + encodeURIComponent(id), {
-    method: "PUT",
+    method: "PUT", redirect: "error", headers: HERE,
     body: payload,
   });
 }
@@ -1283,6 +1493,12 @@ function blobToDataUrl(blob) {
   });
 }
 
+// Files Eva serves to this page: those a tool made, and those a person sent in a chat.
+export function isEvaFile(url) {
+  return url.startsWith("/api/files/artifact?") ||
+    /^\/api\/(dots\/[^/?#]+\/chat|local\/work-sessions\/[^/?#]+)\/files\/[0-9a-f]+(\/preview)?$/.test(url);
+}
+
 export function clearArtifactCache() {
   artifactDataUrlCache.clear();
   artifactInflight.clear();
@@ -1296,7 +1512,7 @@ export function getCachedArtifactDataUrl(artifactUrl) {
 
 export async function fetchArtifactDataUrl(artifactUrl) {
   const key = String(artifactUrl || "").trim();
-  if (!key.startsWith("/api/files/artifact?")) {
+  if (!isEvaFile(key)) {
     throw new ApiError("That file link is not allowed.");
   }
   const cached = artifactDataUrlCache.get(key);
@@ -1389,6 +1605,18 @@ export function fetchModelConnections({ signal, composer = false } = {}) {
   return request(connectionPath, { signal, headers: composer ? { "X-Eva-View": "composer" } : null });
 }
 
+// The menu of models. Reading it asks no provider. `account` returns one account with every model,
+// `search` looks for extra models within that account or across all accounts.
+export function readModelMenu({ account, search } = {}) {
+  const query = new URLSearchParams({ ...(account && { account }), ...(search && { search }) }).toString();
+  return request("/api/local/model-menu" + (query ? "?" + query : ""));
+}
+
+export const changeModelMenu = (body) => request("/api/local/model-menu", { method: "POST", body, redirect: "error" });
+
+// Asks an installed agent about its own sign-in and models. Sent only on the owner's choice.
+export const checkAgentSignIn = (body) => request("/api/local/agent-profiles", { method: "POST", body, redirect: "error" });
+
 // Credentials go only in request bodies to Eva. Never follow a redirect with one.
 function connectionPost(suffix, body) {
   return request(connectionPath + suffix, { method: "POST", body, redirect: "error" });
@@ -1436,6 +1664,7 @@ export function saveWorkPlugins(project_id, choices, expected) {
 export function createWorkSession(payload = {}) {
   return request("/api/local/work-sessions", {
     method: "POST",
+    headers: HERE,
     body: payload,
   });
 }
@@ -1462,10 +1691,16 @@ export function fetchWorkSessionHistory(id, { before, limit = 200, signal } = {}
   );
 }
 
-export function resumeWorkSession(id) {
+/** The turns before this one, in the file of the program that wrote them. */
+export function fetchEarlierTurns(id, before, folder = "") {
+  const find = new URLSearchParams({ limit: "50", before: String(before), ...(folder && { folder }) });
+  return request("/api/local/sessions/" + encodeURIComponent(id) + "?" + find);
+}
+
+export function resumeWorkSession(id, model = "") {
   return request("/api/local/work-sessions/" + encodeURIComponent(id) + "/resume", {
     method: "POST",
-    body: {},
+    body: model ? { omp_primary: { selector: model } } : {},
   });
 }
 
@@ -1479,17 +1714,36 @@ export function switchWorkSessionModel(id, expected, selector, thinking = null) 
   });
 }
 
-export function sendWorkSessionInput(id, { mode = "send", message, submissionId = "" } = {}) {
+/** Another model or level for an Eva Native, Codex or Claude Code session, from the next message on. */
+export function chooseWorkSessionModel(id, { harness, preset, model_connection, agent_model }) {
+  return request("/api/local/work-sessions/" + encodeURIComponent(id) + "/choice", {
+    method: "POST", body: { harness, preset, model_connection, agent_model },
+  });
+}
+
+// OMP's page of the whole conversation, as a file to save.
+export const fetchWorkSessionPage = (id) => readBlob("/api/local/work-sessions/" + encodeURIComponent(id) + "/export");
+
+export function sendWorkSessionInput(id, { mode = "send", message, submissionId = "", images = [], files = [], persistent = null } = {}) {
   return request("/api/local/work-sessions/" + encodeURIComponent(id) + "/input", {
     method: "POST",
     body: {
       mode,
       message,
       submission_id: submissionId || newIdempotencyKey(),
+      ...(images.length ? { images } : {}),
+      ...(files.length ? { files } : {}),
+      ...(persistent ? { persistent } : {}),
     },
   });
 }
 
+/** Pause a goal, let it go on, switch it off, or change its limits. */
+export function changeWorkGoal(id, action, limits = {}) {
+  return request("/api/local/work-sessions/" + encodeURIComponent(id) + "/goal", { method: "POST", body: { action, limits } });
+}
+
+// By the message's id, or its place in the list for older servers.
 export function removeWorkSessionQueueItem(id, index) {
   return request(
     "/api/local/work-sessions/" + encodeURIComponent(id) + "/queue/" + encodeURIComponent(String(index)),
@@ -1669,13 +1923,6 @@ export function fetchModelRouter() {
   return request("/api/local/model-router", { headers: { "X-Eva-Model-View": "library" } });
 }
 
-export function setModelRouterDefault(body) {
-  return request("/api/local/model-router/default", {
-    method: "PUT",
-    body,
-  });
-}
-
 export function addModelRouterProvider(body) {
   return request("/api/local/model-router/provider", {
     method: "POST",
@@ -1684,15 +1931,7 @@ export function addModelRouterProvider(body) {
   });
 }
 
-// A model inherits its account's connection. Never send provider settings here.
-export function addAccountModel(id, { label, model, reasoning_effort }) {
-  return request("/api/local/model-router/provider/" + encodeURIComponent(id) + "/models", {
-    method: "POST",
-    redirect: "error",
-    body: { label, model, reasoning_effort },
-  });
-}
-
+// `change` is a new model with its effort, or a new key.
 export function updateModelRouterProvider(id, { model, reasoning_effort }) {
   return request("/api/local/model-router/provider/" + encodeURIComponent(id), {
     method: "PATCH",
@@ -1701,8 +1940,17 @@ export function updateModelRouterProvider(id, { model, reasoning_effort }) {
   });
 }
 
-export function deleteModelRouterProvider(id) {
-  return request("/api/local/model-router/provider/" + encodeURIComponent(id), {
+export function replaceModelRouterKey(id, api_key) {
+  return request("/api/local/model-router/provider/" + encodeURIComponent(id) + "/key", {
+    method: "PUT",
+    redirect: "error",
+    body: { api_key },
+  });
+}
+
+// With `models`, the models saved for the account go too.
+export function deleteModelRouterProvider(id, { models = false } = {}) {
+  return request("/api/local/model-router/provider/" + encodeURIComponent(id) + (models ? "?models=true" : ""), {
     method: "DELETE",
   });
 }
@@ -1850,6 +2098,31 @@ export function rateMemoryEntry(id, helpful) {
     method: "POST",
     body: { helpful: Boolean(helpful) },
   });
+}
+
+export function editMemoryEntry(id, body) {
+  return request("/api/local/memory/entries/" + encodeURIComponent(id), { method: "PUT", body });
+}
+
+// { state: "active" } or { state: "replaced", by: id of the newer note }
+export function setMemoryEntryState(id, body) {
+  return request("/api/local/memory/entries/" + encodeURIComponent(id) + "/state", { method: "POST", body });
+}
+
+export function fetchCoreNotes() {
+  return request("/api/local/memory/core");
+}
+
+export function saveCoreNote(key, body) {
+  return request("/api/local/memory/core/" + encodeURIComponent(key), { method: "PUT", body });
+}
+
+export function deleteCoreNote(key) {
+  return request("/api/local/memory/core/" + encodeURIComponent(key), { method: "DELETE" });
+}
+
+export function undoCoreNote(id) {
+  return request("/api/local/memory/core/undo", { method: "POST", body: { id } });
 }
 
 export function deleteMemoryEntry(id) {

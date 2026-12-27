@@ -1,7 +1,7 @@
 ---
 name: session-supervision
 description: Review existing terminal and tmux sessions, identify the active job and verify progress before proposing a launch.
-license: MITNC-1.0
+license: MIT
 ---
 
 When available, use remote_sessions for the owner's saved SSH folder only. It reports session types and pane numbers. It cannot read a terminal transcript, send keys or run a command. An incomplete list is not proof that a session ended. Ask the owner to check the pane in Remote sessions if its state matters. Honor the exact folder and model preset they name.

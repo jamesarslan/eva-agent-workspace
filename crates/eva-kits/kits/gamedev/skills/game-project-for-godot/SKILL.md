@@ -1,7 +1,7 @@
 ---
 name: game-project-for-godot
 description: "Work in a Godot project. Use in a folder with project.godot before changing scripts, scenes or assets: where files go, what not to edit by hand, how to check scripts and run tests with no window."
-license: LicenseRef-MITNC-1.0
+license: MIT
 compatibility: Godot 4.3 or later. The import, check, test and run steps need the Godot editor executable on this computer. Import, check and run commands checked with Godot 4.7.
 metadata:
   source: eva
@@ -43,14 +43,14 @@ Written for Godot 4.3 or later. If step 1 shows an older version, do steps 1 to 
 4. Import. Do this when the `.godot/` folder is missing (a fresh copy of the project) and after you add or replace an image, sound or model:
 
    ```
-   godot --headless --path . --import > /tmp/godot-import.log 2>&1; echo "exit=$?"; grep -n "ERROR" /tmp/godot-import.log | head -n 20
+   log=$(mktemp); godot --headless --path . --import > "$log" 2>&1; echo "exit=$?"; grep -n "ERROR" "$log" | head -n 20
    ```
 
    Check: `exit=0`, and each new asset now has a file named `<asset>.import` beside it.
 5. Check every `.gd` file you changed, one command per file. If `.godot/` is missing, do step 4 first.
 
    ```
-   godot --headless --path . --check-only --script res://<path/to/file.gd> > /tmp/godot-check.log 2>&1; echo "exit=$?"; grep -n -A 1 -E "SCRIPT ERROR|ERROR:" /tmp/godot-check.log
+   log=$(mktemp); godot --headless --path . --check-only --script res://<path/to/file.gd> > "$log" 2>&1; echo "exit=$?"; grep -n -A 1 -E "SCRIPT ERROR|ERROR:" "$log"
    ```
 
    Passed only when `exit=0` was printed and `grep` printed nothing. An error looks like `SCRIPT ERROR: Parse Error: <message>`, and the line after it gives the file and line number. Fix it and run the same command again.
@@ -60,7 +60,7 @@ Written for Godot 4.3 or later. If step 1 shows an older version, do steps 1 to 
    - `addons/gut` exists:
 
      ```
-     godot --headless --path . -s addons/gut/gut_cmdln.gd -gexit > /tmp/godot-test.log 2>&1; echo "exit=$?"; tail -n 25 /tmp/godot-test.log
+     log=$(mktemp); godot --headless --path . -s addons/gut/gut_cmdln.gd -gexit > "$log" 2>&1; echo "exit=$?"; tail -n 25 "$log"
      ```
 
      With no `.gutconfig.json` in the project, add `-gdir=res://<test folder> -ginclude_subdirs`. One file: add `-gtest=res://<path/to/test_file.gd>`. Tests whose name contains a text: add `-gunit_test_name=<text>`. Passed when `exit=0` and the totals at the end show no failing test. `exit=1` means at least one test failed.
@@ -75,7 +75,7 @@ Written for Godot 4.3 or later. If step 1 shows an older version, do steps 1 to 
 7. Run the game with no window for a short time and read the log:
 
    ```
-   godot --headless --path . --quit-after 300 > /tmp/godot-run.log 2>&1; echo "exit=$?"; grep -n -A 1 -E "SCRIPT ERROR|ERROR:" /tmp/godot-run.log | head -n 30
+   log=$(mktemp); godot --headless --path . --quit-after 300 > "$log" 2>&1; echo "exit=$?"; grep -n -A 1 -E "SCRIPT ERROR|ERROR:" "$log" | head -n 30
    ```
 
    To run one scene instead of the main scene, add its path at the end: `res://<path/to/scene.tscn>`. `--quit-after 300` stops after 300 frames. Passed when `exit=0` and `grep` printed nothing.

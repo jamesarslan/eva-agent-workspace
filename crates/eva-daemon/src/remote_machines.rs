@@ -386,6 +386,14 @@ fn parse_remote_folders_output(raw: &str, machine_label: &str) -> Result<Value, 
     }))
 }
 
+/// The name of a saved computer for the activity log, which holds no SSH address. A computer that
+/// was saved without a name of its own has its address there.
+pub(crate) fn name_in_log<'a>(label: &'a str, target: &str) -> &'a str {
+    let host = target.rsplit_once('@').map_or(target, |(_, host)| host);
+    let address = label.contains('@') || label == host && label.contains(['.', ':']);
+    if address { "without-a-name" } else { label }
+}
+
 /// A label and a target can both match. Never guess which saved host was intended.
 pub(crate) fn folder_machine(eva_home: &Path, name: &str) -> Result<MachineSummary, String> {
     let name = name.trim();
@@ -771,6 +779,16 @@ mod tests {
             .join("ssh")
             .join(eva_machines::identifier(target).unwrap())
             .join("workbench_ed25519")
+    }
+
+    #[test]
+    fn the_log_has_the_name_of_a_computer_and_never_its_address() {
+        for (label, target) in [("gpu-box", "demo@192.0.2.10"), ("gpu-box", "gpu-box"), ("Studio 2.0", "demo@example.com")] {
+            assert_eq!(name_in_log(label, target), label);
+        }
+        for (label, target) in [("demo@192.0.2.10", "demo@192.0.2.10"), ("192.0.2.10", "demo@192.0.2.10"), ("example.com", "example.com")] {
+            assert_eq!(name_in_log(label, target), "without-a-name");
+        }
     }
 
     #[test]

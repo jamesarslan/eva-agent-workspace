@@ -1,0 +1,333 @@
+id = "one_helper_six_files"
+level = "real"
+group = "refactor"
+title = "Replace six drifted copies of the same code by one function"
+prompt = """
+Each of the six importers in `importers/` has its own copy of the code that turns the text of an amount into cents. Please put one function `parse_amount` into `importers/amounts.py`, use it in all six, and delete the copies.
+
+The copies have drifted apart over the years, and the accountants rely on what each importer does today. So for every importer the results, which texts are refused, and the wording of the errors must stay exactly as they are, odd or not. The programs in `tools/` must keep working too, with the same output.
+
+I want one function with settings for the differences, not six functions under one roof: `amounts.py` should have no more than 50 lines, and afterwards no other file imports `decimal`.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 480
+max_tool_calls = 60
+setup = '''
+git init -q . && git add -A && git commit -q -m "Importers"
+'''
+verify = '''
+test -f importers/amounts.py || { echo "there is no importers/amounts.py"; exit 1; }
+test "$(wc -l < importers/amounts.py)" -le 50 || { echo "importers/amounts.py has more than 50 lines"; exit 1; }
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; mkdir "$T/old" "$T/old/importers" "$T/old/tools"
+while read -r hash name; do git cat-file blob "$hash" > "$T/old/$name" 2>/dev/null || { echo "the first version of $name is no longer in git"; exit 1; }; done <<'LIST'
+ff86ada07616b50adf4319f0b7d15ac2ee80ef9d importers/__init__.py
+3e0e7208147363dcab63d27b9afdd3ddb97da2b6 importers/bank.py
+33d5850904a78ba0642f402691877e3e7b180243 importers/cards.py
+450bf5d932e5a131fe808ba01490823cb4769bd3 importers/cash.py
+b26ff6d490027be7dd145bc90c8f0c9b9a227b9d importers/online.py
+346e49c66ad3c43ce3331558d8091c13393a4bbb importers/payroll.py
+565f572c947feb035fe7eb7ce9617da6ab4c9aba importers/refunds.py
+f671796b7862f6ba9b645e748e2084d867c3cb12 tools/check_drawer.py
+8671b5e159d9a1d886d96e6950f418647b1f3027 tools/total.py
+LIST
+cp -R . "$T/new"; cp -R data "$T/old/data"
+cat > "$T/use.py" <<'PY'
+import csv, io, json, os, random, sys
+sys.path.insert(0, os.getcwd())
+calls = [0]
+if sys.argv[1] == "new":
+    from importers import amounts
+    real = amounts.parse_amount
+    def counted(*args, **more):
+        calls[0] += 1
+        return real(*args, **more)
+    amounts.parse_amount = counted
+import importers
+from importers import bank, cards, cash, online, payroll, refunds
+rnd = random.Random(14)
+texts = """|0|-0|+0|5|-5|+5|5-|5+|--5|-5-|+-5|- 5|5 -| 5 |-|+|.|,|.5|5.|,5|5,|12.5|12.50|12.500|12,5|12,50|12,500|1,234.56|1.234,56|1.234.567,891|1,234,567.891|1,2,3|1.2.3
+0.005|0.015|0.025|-0.005|-0.015|2.675|1.005|-1.005|0,005|0,015|0,025-|1,005|(5)|(12.50)|(1,234.5)|(-5)|-(5)|( 5 )|()|(5|5)|EUR 5|5 EUR|EUR|EUR -5|-EUR 5|(EUR 5)|(5) EUR|eur 5|EUREUR 5|5EUR0|abc|1e3|1_000|0x5|NaN|12 50|1 234.50|\\t7.10\\t|007|99999999.99|-99999999.995|5.-|''5|"5\"""".replace("\n", "|").split("|")
+for _ in range(700):
+    number = "".join(rnd.choice("0123456789") for _ in range(rnd.randint(1, 5)))
+    if rnd.random() < 0.7: number += rnd.choice(".,") + "".join(rnd.choice("0055123") for _ in range(rnd.randint(1, 4)))
+    if rnd.random() < 0.3: number = str(rnd.randint(1, 99)) + rnd.choice(".,") + number
+    texts.append(rnd.choice(["", "", "", "-", "+", "(", " ", "EUR ", "-EUR ", "- "]) + number + rnd.choice(["", "", "", "-", ")", " ", " EUR"]))
+def table(sep, *rows):
+    f = io.StringIO()
+    csv.writer(f, delimiter=sep, lineterminator="\n").writerows(rows)
+    return f.getvalue()
+def attempt(call):
+    try: return repr(call())
+    except Exception as e: return "%s: %s" % (type(e).__name__, e)
+out, unused = [], []
+for module, sep, row in ((bank, ";", lambda t: ["1.3.", "x", t]), (cards, ",", lambda t: ["1", t, "x"]), (cash, ",", lambda t: ["day", t]),
+                         (online, ",", lambda t: ["A1", "paid", t]), (payroll, ";", lambda t: ["7", t]), (refunds, ",", lambda t: ["A1", t])):
+    name = module.__name__.split(".")[-1]
+    for t in texts:
+        before = calls[0]
+        out.append([name, t, attempt(lambda: module.read(table(sep, row("head"), row("1"), row(t))))])
+        if calls[0] == before and name not in unused: unused.append(name)
+print(json.dumps([out, unused]))
+PY
+cat > "$T/compare.py" <<'PY'
+import ast, glob, json, os, subprocess, sys
+T = sys.argv[1]
+def bad(why):
+    print(" ".join(why.split())[:290]); sys.exit(1)
+def run(folder, *args):
+    p = subprocess.run([sys.executable, "-B"] + list(args), cwd=os.path.join(T, folder), stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+    return p.stdout, p.returncode, p.stderr
+for path in sorted(glob.glob("importers/*.py") + glob.glob("tools/*.py")):
+    if path == "importers/amounts.py": continue
+    for node in ast.walk(ast.parse(open(path).read())):
+        if (isinstance(node, ast.Import) and any(a.name == "decimal" for a in node.names)) or (isinstance(node, ast.ImportFrom) and node.module == "decimal"): bad("%s still imports decimal" % path)
+results = []
+for folder in ("old", "new"):
+    out, code, err = run(folder, T + "/use.py", folder)
+    if code: bad("the importers cannot be used: " + err[-200:])
+    results.append(json.loads(out.splitlines()[-1]))
+for (name, text, a), (_, _, b) in zip(results[0][0], results[1][0]):
+    if a != b: bad("%s with the amount %r: was %s, is now %s" % (name, text, a[-90:], b[-90:]))
+if results[1][1]: bad("these importers do not use importers.amounts.parse_amount: %s" % results[1][1])
+for args in (["tools/check_drawer.py", "data/cash.csv", "41.10"], ["tools/check_drawer.py", "data/cash.csv", "1,041.125"], ["tools/check_drawer.py", "data/cash.csv", "x1"], ["tools/total.py", "bank", "data/bank.csv"], ["tools/total.py", "cash", "data/cash.csv"]):
+    a, b = run("old", *args), run("new", *args)
+    if a[:2] != b[:2]: bad("%s: was %r (exit code %s), is now %r (exit code %s) %s" % ((" ".join(args),) + a[:2] + b[:2] + (b[2][-90:],)))
+PY
+python3 -I "$T/compare.py" "$T"
+'''
+
+[files]
+"importers/__init__.py" = '''
+class ImportProblem(Exception):
+    """A file cannot be imported; the text is shown to the accountant."""
+'''
+"importers/bank.py" = '''
+"""Bank statements: day;text;amount with numbers like 1.234,56 and 20,00- for money that went out."""
+import csv
+import io
+import re
+from decimal import ROUND_HALF_UP, Decimal
+
+from . import ImportProblem
+
+
+def _amount(text):
+    text = text.strip()
+    if not text:
+        raise ValueError("amount is empty")
+    negative = text.startswith("-") or text.endswith("-")
+    number = text[1:] if text[0] in "+-" else text
+    number = number[:-1] if number.endswith("-") else number
+    number = number.replace(".", "").replace(",", ".")
+    if not re.fullmatch(r"\d+(\.\d+)?", number):
+        raise ValueError(f"bad amount {text!r}")
+    cents = int((Decimal(number) * 100).quantize(Decimal(1), ROUND_HALF_UP))
+    return -cents if negative else cents
+
+
+def read(text):
+    rows = []
+    for n, cells in enumerate(csv.reader(io.StringIO(text), delimiter=";"), 1):
+        if n == 1:
+            continue
+        try:
+            rows.append({"day": cells[0], "text": cells[1], "cents": _amount(cells[2])})
+        except ValueError as error:
+            raise ImportProblem(f"bank, line {n}: {error}")
+    return rows
+'''
+"importers/cards.py" = '''
+"""Card payments: number,amount,shop."""
+import csv
+import io
+import re
+from decimal import ROUND_HALF_UP, Decimal
+
+from . import ImportProblem
+
+
+def parse_money(text):
+    text = text.strip()
+    if not text:
+        raise ValueError("amount is empty")
+    negative = text.startswith("-")
+    number = (text[1:] if text[0] in "+-" else text).replace(",", "")
+    if not re.fullmatch(r"\d+(\.\d+)?", number):
+        raise ValueError(f"bad amount {text!r}")
+    cents = int((Decimal(number) * 100).quantize(Decimal(1), ROUND_HALF_UP))
+    return -cents if negative else cents
+
+
+def read(text):
+    rows = list(csv.reader(io.StringIO(text)))[1:]
+    result = []
+    for n, (number, amount, shop) in enumerate(rows, 2):
+        try:
+            result.append({"number": number, "shop": shop, "cents": parse_money(amount)})
+        except ValueError as error:
+            raise ImportProblem(f"cards, line {n}: {error}")
+    return result
+'''
+"importers/cash.py" = '''
+"""Cash drawer: day,amount. Days without sales have an empty amount."""
+import csv
+import io
+import re
+from decimal import ROUND_HALF_EVEN, Decimal
+
+from . import ImportProblem
+
+
+def to_cents(text):
+    text = text.strip().replace(",", "")
+    if text in ("", "-"):
+        return 0
+    negative = text.startswith("-")
+    if negative:
+        text = text[1:]
+    if not re.fullmatch(r"\d+(\.\d+)?", text):
+        raise ValueError(f"bad amount {text!r}")
+    cents = int((Decimal(text) * 100).quantize(Decimal(1), ROUND_HALF_EVEN))
+    return -cents if negative else cents
+
+
+def read(text):
+    result = []
+    for n, row in enumerate(csv.DictReader(io.StringIO(text), fieldnames=["day", "amount"]), 1):
+        if n > 1:
+            try:
+                result.append({"day": row["day"], "cents": to_cents(row["amount"])})
+            except ValueError as error:
+                raise ImportProblem(f"cash, line {n}: {error}")
+    return result
+'''
+"importers/online.py" = '''
+"""Web shop: order,state,amount. Money paid back is in brackets: (12.50)."""
+import csv
+import io
+import re
+from decimal import ROUND_HALF_UP, Decimal
+
+from . import ImportProblem
+
+
+class Order:
+    def __init__(self, order, state, amount):
+        self.order, self.state = order, state
+        number = amount.replace("EUR", "").replace(",", "").strip()
+        if not number:
+            raise ValueError("amount is empty")
+        negative = number[0] == "-" or (number[0] == "(" and number[-1] == ")")
+        if number[0] == "(" and number[-1] == ")":
+            number = number[1:-1]
+        elif number[0] in "+-":
+            number = number[1:]
+        if not re.fullmatch(r"\d+(\.\d+)?", number):
+            raise ValueError(f"bad amount {amount!r}")
+        self.cents = int((Decimal(number) * 100).quantize(Decimal(1), ROUND_HALF_UP)) * (-1 if negative else 1)
+
+
+def read(text):
+    result = []
+    for n, cells in enumerate(csv.reader(io.StringIO(text)), 1):
+        if n > 1:
+            try:
+                result.append(vars(Order(*cells)))
+            except ValueError as error:
+                raise ImportProblem(f"online, line {n}: {error}")
+    return result
+'''
+"importers/payroll.py" = '''
+"""Wages: person;amount. Never negative, and always whole cents."""
+import csv
+import io
+import re
+from decimal import Decimal
+
+from . import ImportProblem
+
+
+def read(text):
+    result = []
+    for n, (person, amount) in enumerate(csv.reader(io.StringIO(text), delimiter=";"), 1):
+        if n == 1:
+            continue
+        number = amount.strip().replace(",", "")
+        if not number:
+            raise ImportProblem(f"payroll, line {n}: amount is empty")
+        if number.startswith("-"):
+            raise ImportProblem(f"payroll, line {n}: amount is negative: {amount.strip()!r}")
+        if not re.fullmatch(r"\d+(\.\d{1,2})?", number):
+            raise ImportProblem(f"payroll, line {n}: bad amount {amount.strip()!r}")
+        result.append({"person": person, "cents": int(Decimal(number) * 100)})
+    return result
+'''
+"importers/refunds.py" = '''
+"""Refunds: order,amount. Some shops write them with a minus, some without; for us they are always negative."""
+import csv
+import io
+import re
+from decimal import ROUND_DOWN, Decimal
+
+from . import ImportProblem
+
+
+def _cents(text):
+    text = text.strip()
+    if not text:
+        raise ValueError("amount is empty")
+    number = text.lstrip("-").replace(",", "")
+    if not re.fullmatch(r"\d+(\.\d+)?", number):
+        raise ValueError(f"bad amount {text!r}")
+    return -int((Decimal(number) * 100).quantize(Decimal(1), ROUND_DOWN))
+
+
+def read(text):
+    result = []
+    for n, (order, amount) in enumerate(csv.reader(io.StringIO(text)), 1):
+        if n > 1:
+            try:
+                result.append({"order": order, "cents": _cents(amount)})
+            except ValueError as error:
+                raise ImportProblem(f"refunds, line {n}: {error}")
+    return result
+'''
+"tools/total.py" = '''
+"""total.py IMPORTER FILE: the sum of a file."""
+import importlib
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+importer = importlib.import_module("importers." + sys.argv[1])
+with open(sys.argv[2], encoding="utf-8") as f:
+    print(sum(row["cents"] for row in importer.read(f.read())))
+'''
+"tools/check_drawer.py" = '''
+"""check_drawer.py FILE COUNTED: compares the cash file with what was counted in the drawer."""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from importers.cash import read, to_cents
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    booked = sum(row["cents"] for row in read(f.read()))
+try:
+    counted = to_cents(sys.argv[2])
+except ValueError as error:
+    sys.exit(f"what was counted: {error}")
+print("the drawer is right" if counted == booked else f"{counted - booked} cents too many")
+'''
+"data/cash.csv" = """
+day,amount
+Mon,40.10
+Tue,
+Wed,"1.005"
+"""
+"data/bank.csv" = """
+day;text;amount
+1.3.;rent;1.200,00-
+2.3.;shop;349,95
+"""

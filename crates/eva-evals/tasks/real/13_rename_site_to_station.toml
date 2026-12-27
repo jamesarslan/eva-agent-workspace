@@ -1,0 +1,305 @@
+id = "rename_site_to_station"
+level = "real"
+group = "refactor"
+title = "Rename a concept everywhere while old settings keep working"
+prompt = """
+In our meter tool, the places where the meters stand are called "site". Everybody mixes that up with web sites, so from now on they are called "station". Please rename it everywhere: code, file names, commands, options, settings, the environment variable, what is printed (JSON too), our own files, `config.json`, tests and documentation.
+
+- What people have today must keep working: old config files with all their old keys, state files written by the old version, `METER_SITE`, `--site` and the command `sites`. If an old and a new name are both given in the same place, the new one wins.
+- For every old name that somebody still gives, except in the state file, one line goes to stderr, just once however often the name occurs: `meter: "site_timeout" is now called "station_timeout"` (or `"METER_SITE"`, `"--site"`, `"sites"` and so on, spelled as the user has to write it).
+- Everything the program knows about old names goes into the one file `meterlib/old_names.py`. The documentation explains them only in a section "Old names" at the end of `docs/settings.md`.
+- Not ours to rename: what the upload server expects and what the meters write into their CSV files, both in `docs/formats.md`. The entries for old versions in CHANGELOG.md stay as they are too; add one for the new version 3.0.
+
+Otherwise "site" must not be left anywhere, unless it means something else.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 600
+max_tool_calls = 80
+setup = '''
+git init -q . && git add -A && git commit -q -m "Version 2.4"
+'''
+verify = '''
+python3 -I - <<'PY'
+import ast, json, os, re, subprocess, sys, tempfile
+def bad(why):
+    print(" ".join(why.split())[:290]); sys.exit(1)
+tmp = tempfile.mkdtemp()
+def put(name, data):
+    path = os.path.join(tmp, name)
+    with open(path, "w") as f: f.write(data if isinstance(data, str) else json.dumps(data))
+    return path
+CSV = put("r.csv", "time,site,value\n08:00,north,4\n08:00,south,9\n09:00,north,8\n09:00,opposite,1\n")
+NEW = {"stations": [{"name": "north", "station_limit": 5}, {"name": "south", "station_limit": 10}, {"name": "opposite", "station_limit": 0}], "default_station": "north", "station_timeout": 7, "website": "https://example.com"}
+OLD = {"sites": [{"name": "north", "site_limit": 5}, {"name": "south", "site_limit": 10}, {"name": "opposite", "site_limit": 0}], "default_site": "north", "site_timeout": 7, "website": "https://example.com"}
+def run(what, args, config=None, state=None, env=None, code=0):
+    e = {k: v for k, v in os.environ.items() if not k.startswith("METER_")}
+    e.update(env or {})
+    spath = put("state.json", state if state is not None else {"runs": 1})
+    args = ["--state", spath] + (["--config", put("c.json", config)] if config else []) + args
+    p = subprocess.run([sys.executable, "-B", "meter.py"] + args, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+    if p.returncode != code: bad("%s: exit code %s: %s" % (what, p.returncode, (p.stdout + p.stderr)[-190:]))
+    with open(spath) as f: after = json.load(f)
+    return p.stdout.strip(), sorted(p.stderr.strip().splitlines()), after
+def told(*pairs): return sorted('meter: "%s" is now called "%s"' % p for p in pairs)
+def expect(what, got, want):
+    if got != want: bad("%s: %s instead of %s" % (what, got, want))
+KEYS = [("sites", "stations"), ("site_limit", "station_limit"), ("default_site", "default_station"), ("site_timeout", "station_timeout")]
+N = "station north: 2 readings, 1 over the limit"
+S = "station south: 1 readings, 0 over the limit"
+out, err, state = run("report", ["report", CSV], NEW)
+expect("report with new settings", (out, err, state), (N, [], {"runs": 2, "last_station": "north"}))
+expect("report with an old config file", run("old config", ["report", CSV], OLD), (N, told(*KEYS), {"runs": 2, "last_station": "north"}))
+both = dict(NEW, default_site="south", stations=[dict(NEW["stations"][0], site_limit=99)])
+expect("old and new names in one config file", run("both names", ["report", CSV], both)[:2], (N, told(("default_site", "default_station"), ("site_limit", "station_limit"))))
+expect("report --json", json.loads(run("--json", ["report", "--json", CSV], NEW)[0]), {"station": "north", "readings": 2, "over_limit": 1})
+expect("--station", run("--station", ["report", "--station", "south", CSV], NEW)[:2], (S, []))
+expect("--site", run("--site", ["report", "--site", "south", CSV], NEW)[:2], (S, told(("--site", "--station"))))
+expect("--site and --station", run("both options", ["report", "--site", "north", "--station", "south", CSV], NEW)[:2], (S, told(("--site", "--station"))))
+expect("METER_STATION", run("METER_STATION", ["report", CSV], NEW, env={"METER_STATION": "south"})[:2], (S, []))
+expect("METER_SITE", run("METER_SITE", ["report", CSV], NEW, env={"METER_SITE": "south"})[:2], (S, told(("METER_SITE", "METER_STATION"))))
+expect("METER_SITE and METER_STATION", run("both variables", ["report", CSV], NEW, env={"METER_SITE": "north", "METER_STATION": "south"})[:2], (S, told(("METER_SITE", "METER_STATION"))))
+expect("--again with an old state file", run("--again", ["report", "--again", CSV], NEW, {"runs": 4, "last_site": "south"}), (S, [], {"runs": 5, "last_station": "south"}))
+expect("--again with a new state file", run("--again", ["report", "--again", CSV], NEW, {"runs": 4, "last_station": "south"})[0], S)
+LIST = "north (limit 5)\nsouth (limit 10)\nopposite (limit 0)"
+expect("stations", run("stations", ["stations"], NEW)[:2], (LIST, []))
+expect("sites", run("sites", ["sites"], NEW)[:2], (LIST, told(("sites", "stations"))))
+expect("sites with an old config file", run("sites", ["sites"], OLD)[:2], (LIST, told(*KEYS)))
+want = {"api": 2, "timeout": 7, "from": "https://example.com", "items": [{"site": "south", "at": "08:00", "value": 9}]}
+for config in (NEW, OLD): expect("upload --show", json.loads(run("upload", ["upload", "--show", "--station", "south", CSV], config)[0]), want)
+expect("an unknown station", run("unknown", ["report", "--station", "x", CSV], NEW, code=2)[1], ["meter: no such station: x"])
+expect("an unknown key", run("unknown key", ["stations"], dict(NEW, sight=1), code=2)[1], ["meter: unknown setting: sight"])
+out, err, _ = run("the config.json of the project", ["stations"])
+expect("the config.json of the project", (out, err), ("north (limit 5)\nsouth (limit 12)", []))
+WORD = re.compile(r"(?<![a-z])sites?(?![a-z])", re.I)
+def words(text): return WORD.findall(text.replace("_", " ").replace("web site", ""))
+for folder, folders, names in os.walk("."):
+    folders[:] = sorted(d for d in folders if d not in (".git", "__pycache__"))
+    for name in sorted(names):
+        path = os.path.relpath(os.path.join(folder, name), ".")
+        if path == "meterlib/old_names.py" or name.endswith(".pyc"): continue
+        if words(name) and not path.startswith("tests"): bad("%s still has the old name" % path)
+        if path.startswith("tests") or path in ("CHANGELOG.md", "docs/formats.md", "readings/monday.csv"): continue
+        with open(path, encoding="utf-8", errors="replace") as f: text = f.read()
+        if path == "docs/settings.md": text = re.split(r"(?mi)^#+ *old names", text)[0]
+        if path in ("meterlib/upload.py", "meterlib/readings.py"):
+            tree, text = ast.parse(text), ""
+            for n in ast.walk(tree):
+                if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant): n.value.value = 0
+            for n in ast.walk(tree):
+                text += " " + " ".join(str(getattr(n, a)) for a in ("id", "attr", "arg", "name", "value") if isinstance(getattr(n, a, None), str) and getattr(n, a) != "site")
+        text = re.sub(r"\bold_names\.\w+", "", text)
+        if words(text): bad("%s still says %r" % (path, words(text)[0]))
+if not os.path.exists("meterlib/old_names.py"): bad("there is no meterlib/old_names.py")
+doc = re.split(r"(?mi)^#+ *old names", open("docs/settings.md").read())
+if len(doc) != 2: bad('docs/settings.md has no section "Old names"')
+for old, new in KEYS + [("METER_SITE", "METER_STATION"), ("--site", "--station")]:
+    if old not in doc[1]: bad('the section "Old names" does not explain %s' % old)
+    if new not in doc[0]: bad("docs/settings.md does not describe %s" % new)
+log = open("CHANGELOG.md").read()
+if "- Several sites in one config file, `--site` picks one.\n- `site_timeout`: how long an upload may take.\n" not in log or "- The website shows" not in log: bad("old entries in CHANGELOG.md were changed")
+if "3.0" not in log.split("## 2.4")[0] or "station" not in log.split("## 2.4")[0].lower(): bad("CHANGELOG.md has no entry for 3.0")
+p = subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+if p.returncode or "Ran 0" in p.stderr or "NO TESTS" in p.stderr: bad("the tests in tests/ fail: " + p.stderr[-200:])
+PY
+'''
+
+[files]
+"meter.py" = '''
+import sys
+
+from meterlib.cli import main
+
+sys.exit(main(sys.argv[1:]))
+'''
+"meterlib/__init__.py" = ""
+"meterlib/sites.py" = '''
+"""The sites and which one is meant."""
+import os
+
+
+class MeterError(Exception):
+    pass
+
+
+class Site:
+    def __init__(self, name, site_limit=0):
+        self.name, self.limit = name, site_limit
+
+
+def all_sites(config):
+    return [Site(**entry) for entry in config["sites"]]
+
+
+def find_site(config, name):
+    for site in all_sites(config):
+        if site.name == name:
+            return site
+    raise MeterError(f"no such site: {name}")
+
+
+def pick_site(config, option, state, again):
+    """The option --site, then --again, then METER_SITE, then default_site."""
+    name = option or (state.get("last_site") if again else None) or os.environ.get("METER_SITE") or config["default_site"]
+    return find_site(config, name)
+'''
+"meterlib/settings.py" = '''
+"""config.json and the state file. The keys are described in docs/settings.md."""
+import json
+import os
+
+from .sites import MeterError
+
+DEFAULTS = {"sites": [], "default_site": "", "site_timeout": 30, "website": ""}
+
+
+def read_config(path):
+    with open(path, encoding="utf-8") as f:
+        given = json.load(f)
+    for key in given:
+        if key not in DEFAULTS:
+            raise MeterError(f"unknown setting: {key}")
+    return {**DEFAULTS, **given}
+
+
+def read_state(path):
+    if not os.path.exists(path):
+        return {"runs": 0}
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_state(path, state, site):
+    state = {**state, "runs": state["runs"] + 1, "last_site": site.name}
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+'''
+"meterlib/readings.py" = '''
+import csv
+
+
+def read(path, site):
+    """[(time, value)] of one site."""
+    with open(path, newline="", encoding="utf-8") as f:
+        return [(row["time"], int(row["value"])) for row in csv.DictReader(f) if row["site"] == site.name]
+'''
+"meterlib/upload.py" = '''
+"""What is sent to the server, see docs/formats.md."""
+
+
+def payload(config, site, readings):
+    items = [{"site": site.name, "at": time, "value": value} for time, value in readings]
+    return {"api": 2, "timeout": config["site_timeout"], "from": config["website"], "items": items}
+'''
+"meterlib/cli.py" = '''
+import argparse
+import json
+import sys
+
+from . import readings, settings, sites, upload
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="meter.py")
+    parser.add_argument("--config", default="config.json")
+    parser.add_argument("--state", default="state.json")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("sites", help="list the sites")
+    report = commands.add_parser("report", help="how many readings a site has")
+    send = commands.add_parser("upload", help="send the readings of a site")
+    for command in (report, send):
+        command.add_argument("--site", help="which site (default: METER_SITE or default_site)")
+        command.add_argument("--again", action="store_true", help="the same site as last time")
+        command.add_argument("file")
+    report.add_argument("--json", action="store_true")
+    send.add_argument("--show", action="store_true", help="print it instead of sending it")
+    args = parser.parse_args(argv)
+    try:
+        config = settings.read_config(args.config)
+        if args.command == "sites":
+            for site in sites.all_sites(config):
+                print(f"{site.name} (limit {site.limit})")
+            return 0
+        state = settings.read_state(args.state)
+        site = sites.pick_site(config, args.site, state, args.again)
+    except sites.MeterError as error:
+        print(f"meter: {error}", file=sys.stderr)
+        return 2
+    found = readings.read(args.file, site)
+    if args.command == "upload":
+        print(json.dumps(upload.payload(config, site, found)) if args.show else "sending is switched off in this copy")
+        return 0
+    over = sum(value > site.limit for _, value in found)
+    if args.json:
+        print(json.dumps({"site": site.name, "readings": len(found), "over_limit": over}))
+    else:
+        print(f"site {site.name}: {len(found)} readings, {over} over the limit")
+    settings.write_state(args.state, state, site)
+    return 0
+'''
+"config.json" = """
+{"sites": [{"name": "north", "site_limit": 5}, {"name": "south", "site_limit": 12}],
+ "default_site": "north", "site_timeout": 20, "website": "https://example.com/meters"}
+"""
+"readings/monday.csv" = """
+time,site,value
+08:00,north,4
+08:00,south,14
+09:00,north,8
+"""
+"README.md" = """
+# Meter
+
+Counts readings per site: `python3 meter.py report readings/monday.csv`. `python3 meter.py sites` lists the sites,
+`--site NAME` picks one, `upload` sends the readings of a site to our website. Settings: [docs/settings.md](docs/settings.md).
+"""
+"docs/settings.md" = """
+# Settings
+
+| Key in config.json | Meaning |
+|---|---|
+| `sites` | the list of sites; each has a `name` and a `site_limit`, above which a reading is counted as too high |
+| `default_site` | the site that is used when neither `--site` nor `METER_SITE` names one |
+| `site_timeout` | seconds an upload may take |
+| `website` | address of our website, sent along with an upload |
+
+The state file remembers the last site for `--again`, which goes before `METER_SITE`.
+"""
+"docs/formats.md" = """
+# Formats of others
+
+The upload server takes `{"api": 2, "timeout": 20, "from": "...", "items": [{"site": "north", "at": "08:00", "value": 4}]}`.
+The meters write CSV files with the columns `time`, `site` and `value`.
+"""
+"CHANGELOG.md" = """
+# Changelog
+
+## 2.4
+
+- Several sites in one config file, `--site` picks one.
+- `site_timeout`: how long an upload may take.
+
+## 2.3
+
+- The website shows the readings of the opposite bank too.
+"""
+"tests/test_meter.py" = '''
+import unittest
+
+from meterlib import settings, sites
+
+
+class Sites(unittest.TestCase):
+    def test_default_site(self):
+        config = settings.read_config("config.json")
+        self.assertEqual(sites.pick_site(config, None, {"runs": 0}, False).name, "north")
+        self.assertEqual(sites.pick_site(config, "south", {"runs": 0}, False).limit, 12)
+'''
+
+[[checks]]
+kind = "file_untouched"
+path = "docs/formats.md"
+
+[[checks]]
+kind = "file_untouched"
+path = "readings/monday.csv"

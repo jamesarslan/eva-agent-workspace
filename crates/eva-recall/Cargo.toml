@@ -1,0 +1,13 @@
+[package]
+name = "eva-recall"
+version = "0.28.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "Ranking and similarity for Eva's saved notes and chat search, with no network or disk access."
+publish = false
+
+[lints]
+workspace = true

@@ -3,6 +3,8 @@
 use std::fmt;
 use std::time::Duration;
 
+use crate::search::SearchChoice;
+
 /// Default maximum words returned per `read_page` call.
 pub const DEFAULT_MAX_WORDS: usize = 6_000;
 
@@ -89,11 +91,15 @@ impl FirecrawlConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebConfig {
     /// Optional Firecrawl-compatible service. When `None`, `read_page` uses the
-    /// built-in HTML fallback and `search_web` is not registered.
+    /// built-in HTML fallback and `search_web` asks the other sources.
     pub firecrawl: Option<FirecrawlConfig>,
+    /// Which sources `search_web` asks, and the owner's SearXNG.
+    pub search: SearchChoice,
     /// Hostnames explicitly allowed even if they resolve to non-public addresses
     /// (for example loopback servers in tests or an explicitly trusted local host).
     pub allowed_hosts: Vec<String>,
+    /// The person's full access. While it is on, pages of this computer and of the own network are read too.
+    pub opened: eva_harness::Opened,
     /// Default word limit per `read_page` response.
     pub max_words: usize,
     /// Maximum number of HTTP redirects followed when fetching pages directly.
@@ -106,7 +112,7 @@ pub struct WebConfig {
     pub cache_ttl: Duration,
     /// Maximum number of cached pages kept in memory.
     pub cache_capacity: usize,
-    /// User-Agent header sent by the built-in fallback fetcher.
+    /// User-Agent header sent by the built-in page reader and the search sources.
     pub user_agent: String,
 }
 
@@ -114,7 +120,9 @@ impl Default for WebConfig {
     fn default() -> Self {
         Self {
             firecrawl: None,
+            search: SearchChoice::default(),
             allowed_hosts: Vec::new(),
+            opened: eva_harness::Opened::default(),
             max_words: DEFAULT_MAX_WORDS,
             max_redirects: MAX_REDIRECTS,
             timeout: DEFAULT_TIMEOUT,
@@ -127,6 +135,11 @@ impl Default for WebConfig {
 }
 
 impl WebConfig {
+    /// The names that may lead to an address that is not public.
+    pub(crate) fn hosts(&self) -> std::borrow::Cow<'_, [String]> {
+        if self.opened.everywhere() { vec![crate::safety::ANY.to_string()].into() } else { (&self.allowed_hosts[..]).into() }
+    }
+
     /// Return a new configuration with `host` added to `allowed_hosts`.
     pub fn allow_host(mut self, host: impl Into<String>) -> Self {
         self.allowed_hosts.push(host.into());
@@ -136,6 +149,12 @@ impl WebConfig {
     /// Configure a Firecrawl-compatible backend.
     pub fn with_firecrawl(mut self, firecrawl: FirecrawlConfig) -> Self {
         self.firecrawl = Some(firecrawl);
+        self
+    }
+
+    /// Use the owner's saved choice for web search.
+    pub fn with_search(mut self, search: SearchChoice) -> Self {
+        self.search = search;
         self
     }
 }

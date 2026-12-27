@@ -18,6 +18,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -42,9 +43,20 @@ pub const ABOVE_WORK_LEVEL: &str = "above_work_level";
 /// or edit the level file itself. The risky-command check also stops a run that tries.
 pub const STARTED_BY_EVA_ENV: &str = "EVA_STARTED_BY_EVA";
 
+/// The mark in a terminal of Eva's page that a phone or another computer opened. A person types
+/// there, so what they start may change Eva. It still cannot raise the level.
+pub const A_PERSON_TYPES: &str = "page";
+
 /// Put the mark on this process. Call once at start-up, before any other thread does work.
 pub fn mark_started_by_eva() {
+    called_by_eva();
     std::env::set_var(STARTED_BY_EVA_ENV, "1");
+}
+
+/// Whether this process had the mark before it put one on itself.
+fn called_by_eva() -> bool {
+    static BEFORE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BEFORE.get_or_init(started_by_eva)
 }
 
 /// Was this process started by Eva (the daemon, a chat, a worker or a check)?
@@ -52,12 +64,52 @@ pub fn started_by_eva() -> bool {
     std::env::var_os(STARTED_BY_EVA_ENV).is_some_and(|v| !v.is_empty())
 }
 
+/// Whether the program with this command line works for a model: `eva` in a folder, with or without
+/// options and a sentence, `eva run`, `eva chat`, `eva resume`, `eva home`, any `wb`, or a service
+/// of Eva. The other commands of `eva` only start what a person asked for, such as a browser.
+pub fn has_agents(words: &[String]) -> bool {
+    let Some(program) = words.first() else { return false };
+    let name = program.rsplit(['/', '\\']).next().unwrap_or_default().to_lowercase();
+    let is_command = |word: &str| !word.is_empty() && !word.starts_with('-') && word.chars().all(|c| c.is_ascii_lowercase() || c == '-');
+    match name.strip_suffix(".exe").unwrap_or(&name) {
+        "eva-d" | "wb" => true,
+        "eva" => match words.get(1..).unwrap_or_default().iter().map(String::as_str).find(|word| *word != "--json") {
+            Some("run" | "chat" | "resume" | "home") => true,
+            Some(word) => !is_command(word),
+            None => true,
+        },
+        _ => false,
+    }
+}
+
+/// The data folder that the commands in Eva's texts name, when it is not the usual one.
+static NAMED_FOLDER: OnceLock<PathBuf> = OnceLock::new();
+
+/// Name `home` in every command that changes the level. Without it, the command would change the
+/// Eva in the usual data folder. Call once at start-up, only when `home` is not that folder.
+pub fn name_data_folder(home: &Path) {
+    let _ = NAMED_FOLDER.set(home.to_path_buf());
+}
+
+/// `command` for the Eva whose data is in `home`, ready to paste into a terminal.
+fn command_for(home: Option<&Path>, command: &str, windows: bool) -> String {
+    let Some(home) = home.map(|home| home.display().to_string()) else { return command.to_string() };
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:@".contains(c);
+    if windows {
+        format!("$env:EVA_HOME='{}'; {command}", home.replace('\'', "''"))
+    } else if home.chars().all(plain) {
+        format!("EVA_HOME={home} {command}")
+    } else {
+        format!("EVA_HOME='{}' {command}", home.replace('\'', "'\\''"))
+    }
+}
+
 /// The refusal for a raise asked for by something Eva started; `None` when the change may go on
 /// (lowering and keeping are always allowed).
 pub fn worker_raise_refusal(from: WorkLevel, to: WorkLevel, started_by_eva: bool) -> Option<String> {
     if started_by_eva && to > from {
         Some(format!(
-            "The level was not changed. Only a person at this computer can raise it, and this command was started by Eva (a worker, a chat or a check). Open a terminal yourself and run: {}",
+            "The level was not changed. Only a person at this computer can raise it, and this command was started by Eva (a worker, a chat, a check, or a terminal of her page that was opened elsewhere). Open a terminal yourself, outside Eva’s page, and run: {}",
             to.raise_command()
         ))
     } else {
@@ -217,7 +269,7 @@ impl WorkLevel {
 
     /// The command that switches this level on, at the computer.
     pub fn raise_command(self) -> String {
-        format!("eva level {}", self.as_str())
+        command_for(NAMED_FOLDER.get().map(PathBuf::as_path), &format!("eva level {}", self.as_str()), cfg!(windows))
     }
 
     /// Next level up, if any.
@@ -281,6 +333,9 @@ struct StoredLevel {
     level: WorkLevel,
     set_at: String,
     set_from: SetFrom,
+    /// Eva was new on this computer when this file was first written. An older file does not say it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    new_install: bool,
 }
 
 /// The level in force now.
@@ -290,6 +345,9 @@ pub struct Current {
     /// When it was last set; `None` when it was never set (then the level is Safe).
     pub set_at: Option<String>,
     pub set_from: Option<SetFrom>,
+    /// Eva came new to this computer, so it starts at Balanced in Smart and applies new-install
+    /// safeguards when no measured judge looks. It stays when the level changes.
+    pub new_install: bool,
 }
 
 impl Current {
@@ -298,6 +356,7 @@ impl Current {
             level: WorkLevel::Safe,
             set_at: None,
             set_from: None,
+            new_install: false,
         }
     }
 }
@@ -335,6 +394,7 @@ pub fn read(home: &Path) -> Result<Current, String> {
         level: stored.level,
         set_at: Some(stored.set_at),
         set_from: Some(stored.set_from),
+        new_install: stored.new_install,
     })
 }
 
@@ -384,6 +444,64 @@ pub fn set(home: &Path, to: WorkLevel, set_from: SetFrom) -> Result<Option<Histo
     set_at_time(home, to, set_from, Utc::now())
 }
 
+/// Make the data folder when it is missing, so that no other account of this computer can read it.
+/// A folder that is there already stays as it is.
+pub fn make_data_folder(home: &Path) -> std::io::Result<()> {
+    if home.is_dir() {
+        return Ok(());
+    }
+    if let Some(above) = home.parent() {
+        fs::create_dir_all(above)?;
+    }
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut folder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+    match folder.create(home) {
+        Err(_) if home.is_dir() => Ok(()),
+        made => made,
+    }
+}
+
+/// The level of a new install: Eva works in Smart there, and Smart asks before risky steps.
+const NEW_INSTALL: WorkLevel = WorkLevel::Balanced;
+
+/// What downloads, a model server and the health check leave in the data folder before anybody has
+/// worked with Eva. Everything else counts as an Eva that was used before.
+const BEFORE_USE: &[&str] = &["engines", "engines.lock", "logs", "models", "run", "runtime"];
+const PROBE: &str = ".eva-doctor-probe-";
+
+fn used_before(home: &Path) -> bool {
+    match fs::read_dir(home) {
+        Ok(mut inside) => inside.any(|entry| {
+            entry.map_or(true, |entry| !entry.file_name().to_str().is_some_and(|name| BEFORE_USE.contains(&name) || name.starts_with(PROBE)))
+        }),
+        // Nobody knows what is in a folder that cannot be read.
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// The level for a computer where nobody chose one. An Eva that was used before keeps Safe.
+pub fn usual(home: &Path) -> WorkLevel {
+    if used_before(home) { WorkLevel::Safe } else { NEW_INSTALL }
+}
+
+/// Make the data folder when a new install writes there first, and write its usual level down. A
+/// folder that somebody made for her and left empty is new as well. A program that Eva started
+/// gives no level.
+pub fn begin(home: &Path) -> std::io::Result<()> {
+    begin_for(home, called_by_eva())
+}
+
+fn begin_for(home: &Path, by_eva: bool) -> std::io::Result<()> {
+    let write = !used_before(home) && !by_eva;
+    make_data_folder(home)?;
+    if write {
+        set(home, NEW_INSTALL, SetFrom::Setup).map_err(|e| std::io::Error::other(e.to_string()))?;
+    }
+    Ok(())
+}
+
 /// [`set`] with an explicit clock, for tests.
 pub fn set_at_time(
     home: &Path,
@@ -391,18 +509,22 @@ pub fn set_at_time(
     set_from: SetFrom,
     now: DateTime<Utc>,
 ) -> Result<Option<HistoryEntry>, ChangeError> {
-    let before = load(home);
+    let kept = read(home);
+    // What a broken file said about it is gone, and then the careful answer counts.
+    let new_install = kept.as_ref().map_or(true, |kept| kept.new_install || kept.set_at.is_none() && (set_from == SetFrom::Setup || !home.exists()));
+    let before = kept.unwrap_or_else(|_| Current::never_set());
     if before.level == to && before.set_at.is_some() {
         return Ok(None);
     }
     let at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
-    fs::create_dir_all(home).map_err(|e| {
+    make_data_folder(home).map_err(|e| {
         ChangeError::Io(format!("Could not create the folder {}: {e}.", home.display()))
     })?;
     let stored = StoredLevel {
         level: to,
         set_at: at.clone(),
         set_from,
+        new_install,
     };
     let body = serde_json::to_string_pretty(&stored)
         .map_err(|e| ChangeError::Io(format!("Could not write the safety level: {e}.")))?;
@@ -484,19 +606,21 @@ pub fn level_json(level: WorkLevel) -> Value {
     })
 }
 
+/// What to run at the computer for each level above `level`.
+pub fn raise_commands(level: WorkLevel) -> Value {
+    let command = |above: &WorkLevel| (above.as_str().to_string(), json!(above.raise_command()));
+    Value::Object(level.above().iter().map(command).collect())
+}
+
 /// The `GET /api/local/work-level` answer.
 pub fn status_json(home: &Path) -> Value {
     let current = load(home);
-    let mut raise = serde_json::Map::new();
-    for above in current.level.above() {
-        raise.insert(above.as_str().to_string(), json!(above.raise_command()));
-    }
     json!({
         "level": current.level.as_str(),
         "set_at": current.set_at,
         "set_from": current.set_from.map(SetFrom::as_str),
         "levels": WorkLevel::ALL.iter().map(|l| level_json(*l)).collect::<Vec<_>>(),
-        "raise_commands": Value::Object(raise),
+        "raise_commands": raise_commands(current.level),
         "history": history(home, HISTORY_LIMIT),
     })
 }
@@ -586,6 +710,41 @@ pub fn check_ceiling(current: WorkLevel, needs: WorkLevel, what: &str) -> Result
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_works_for_a_model_is_known_by_its_command_line() {
+        let has = |line: &[&str]| has_agents(&line.iter().map(|word| word.to_string()).collect::<Vec<_>>());
+        for line in [&["/usr/bin/eva"][..], &["eva", "run", "go"], &["eva", "repair the sum"], &["eva", "-m", "demo", "go"], &["eva", "--yolo"], &["eva", "home"], &["C:\\Eva\\EVA.EXE", "chat"], &["eva-d"], &["wb", "scan"]] {
+            assert!(has(line), "{line:?}");
+        }
+        for line in [&[][..], &["zsh"], &["eva", "open"], &["eva", "--json", "settings"], &["eva", "try"]] {
+            assert!(!has(line), "{line:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_data_folder_is_closed_to_others_and_an_old_one_stays_as_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let above = TempDir::new("closed");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let new = above.0.join("home/data");
+        make_data_folder(&new).unwrap();
+        assert_eq!(mode(&new), 0o700);
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o750)).unwrap();
+        make_data_folder(&new).unwrap();
+        assert_eq!(mode(&new), 0o750);
+    }
+
+    #[test]
+    fn a_command_names_the_data_folder_when_it_is_not_the_usual_one() {
+        let on = |home: &str, windows| command_for(Some(Path::new(home)), "eva level turbo", windows);
+        assert_eq!(command_for(None, "eva level turbo", false), "eva level turbo");
+        assert_eq!(on("/home/user/second-eva", false), "EVA_HOME=/home/user/second-eva eva level turbo");
+        assert_eq!(on("/home/user/my eva's data", false), "EVA_HOME='/home/user/my eva'\\''s data' eva level turbo");
+        assert_eq!(on("D:\\Eva $x", true), "$env:EVA_HOME='D:\\Eva $x'; eva level turbo");
+    }
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -718,5 +877,130 @@ mod tests {
         for (from, to) in [(Turbo, Balanced), (Turbo, Safe), (Balanced, Safe), (Safe, Safe), (Turbo, Turbo)] {
             assert!(worker_raise_refusal(from, to, true).is_none(), "lowering and keeping stay allowed");
         }
+    }
+}
+
+#[cfg(test)]
+mod first_start {
+    use super::*;
+
+    #[test]
+    fn a_new_install_starts_at_balanced_and_one_that_was_used_stays_safe() {
+        let home = std::env::temp_dir().join(format!("eva-first-start-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        assert_eq!(usual(&home), WorkLevel::Balanced);
+        begin(&home).unwrap();
+        let now = read(&home).unwrap();
+        assert_eq!((now.level, now.set_from, now.new_install), (WorkLevel::Balanced, Some(SetFrom::Setup), true));
+        set(&home, WorkLevel::Safe, SetFrom::App).unwrap();
+        set(&home, WorkLevel::Balanced, SetFrom::Computer).unwrap();
+        assert!(load(&home).new_install, "another level does not make it an old one");
+        fs::write(level_path(&home), r#"{"level":"balanced","set_at":"2026-12-24T10:00:00Z","set_from":"setup"}"#).unwrap();
+        set(&home, WorkLevel::Turbo, SetFrom::Computer).unwrap();
+        assert!(!load(&home).new_install, "one from before stays as it was");
+        fs::remove_file(level_path(&home)).unwrap();
+        fs::write(home.join("eva.toml"), "").unwrap();
+        begin(&home).unwrap();
+        assert_eq!((usual(&home), read(&home).unwrap().set_at), (WorkLevel::Safe, None));
+        fs::write(level_path(&home), "broken").unwrap();
+        assert_eq!(current_level(&home), WorkLevel::Safe);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "eva-worklevel-first-{tag}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn begin_and_usual_tell_a_new_folder_from_an_older_eva() {
+        // Empty existing folder is still a new install.
+        let empty = fresh_dir("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_eq!(usual(&empty), WorkLevel::Balanced);
+        begin_for(&empty, false).unwrap();
+        assert_eq!(read(&empty).unwrap().level, WorkLevel::Balanced);
+        let _ = fs::remove_dir_all(&empty);
+
+        // Folders with only engines/, runtime/, models/, logs/, run/ or doctor probe files are new.
+        let non_use: &[(&str, fn(&Path))] = &[
+            ("engines", |d| fs::create_dir_all(d.join("engines")).unwrap()),
+            ("runtime", |d| {
+                fs::create_dir_all(d.join("runtime/llama")).unwrap();
+                fs::write(d.join("engines.lock"), "1").unwrap();
+            }),
+            ("models", |d| fs::create_dir_all(d.join("models/demo")).unwrap()),
+            ("logs", |d| {
+                fs::create_dir_all(d.join("logs")).unwrap();
+                fs::write(d.join("logs/serve.log"), "ok\n").unwrap();
+            }),
+            ("doctor", |d| {
+                fs::create_dir_all(d).unwrap();
+                fs::write(d.join(".eva-doctor-probe-1-0"), "").unwrap();
+            }),
+        ];
+        for (tag, setup) in non_use {
+            let dir = fresh_dir(tag);
+            setup(&dir);
+            assert_eq!(usual(&dir), WorkLevel::Balanced, "usual({tag})");
+            begin_for(&dir, false).unwrap();
+            let cur = read(&dir).unwrap();
+            assert_eq!((cur.level, cur.set_from), (WorkLevel::Balanced, Some(SetFrom::Setup)), "begin({tag})");
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Folders with real earlier Eva state stay Safe and get no level file written.
+        let old_marks: &[(&str, fn(&Path))] = &[
+            ("db", |d| {
+                fs::create_dir_all(d).unwrap();
+                fs::write(d.join("eva.db"), "").unwrap();
+            }),
+            ("toml", |d| {
+                fs::create_dir_all(d).unwrap();
+                fs::write(d.join("eva.toml"), "").unwrap();
+            }),
+            ("sessions", |d| fs::create_dir_all(d.join("sessions")).unwrap()),
+            ("settings", |d| {
+                fs::create_dir_all(d).unwrap();
+                fs::write(d.join("settings.toml"), "").unwrap();
+            }),
+            ("work-native", |d| fs::create_dir_all(d.join("work-native")).unwrap()),
+            ("terminal", |d| fs::create_dir_all(d.join("terminal")).unwrap()),
+        ];
+        for (tag, setup) in old_marks {
+            let dir = fresh_dir(tag);
+            setup(&dir);
+            assert_eq!(usual(&dir), WorkLevel::Safe, "usual({tag})");
+            begin_for(&dir, false).unwrap();
+            assert_eq!(read(&dir).unwrap().set_at, None, "begin({tag}) must not write level");
+            assert_eq!(current_level(&dir), WorkLevel::Safe, "current_level({tag})");
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // An existing level file (valid or broken) is never touched.
+        let kept = fresh_dir("kept");
+        set(&kept, WorkLevel::Safe, SetFrom::Computer).unwrap();
+        let before = fs::read_to_string(level_path(&kept)).unwrap();
+        begin_for(&kept, false).unwrap();
+        assert_eq!(fs::read_to_string(level_path(&kept)).unwrap(), before);
+        fs::write(level_path(&kept), "{broken").unwrap();
+        begin_for(&kept, false).unwrap();
+        assert_eq!(fs::read_to_string(level_path(&kept)).unwrap(), "{broken");
+        let _ = fs::remove_dir_all(&kept);
+
+        // A program that Eva started gives no level, whether the folder is missing or only has engines/.
+        let by_eva = fresh_dir("by-eva");
+        begin_for(&by_eva, true).unwrap();
+        assert!(by_eva.is_dir());
+        assert_eq!(read(&by_eva).unwrap().set_at, None);
+        fs::create_dir_all(by_eva.join("engines")).unwrap();
+        begin_for(&by_eva, true).unwrap();
+        assert_eq!(read(&by_eva).unwrap().set_at, None);
+        let _ = fs::remove_dir_all(&by_eva);
     }
 }

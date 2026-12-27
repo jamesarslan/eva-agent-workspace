@@ -1,4 +1,4 @@
-// The saved Chat agent is gone and the first visible one is unavailable.
+// What answers new chats is chosen on the Models page. Settings never writes it.
 // Check the real settings page without writing settings to a running service.
 (async () => {
   const issues = [], writes = [];
@@ -48,39 +48,38 @@
   };
   try {
     location.hash = "#/settings";
-    await wait(() => $("#settings-chat-engine option[value='omp']"), "Chat settings");
+    // The page may have read the settings of the sample before this file answered.
+    await wait(() => document.querySelectorAll("#settings-connected-agents [data-available-agent]").length === 2, "Chat settings");
     $("#settings-level-choice-chat").click();
     check($("#settings-level-choice-chat").getAttribute("aria-pressed") === "true", "Essentials selection");
     const categories = [...document.querySelectorAll(".settings-cat-btn")];
     check(categories.length === 7 && $("#settings-cat-messaging") && categories.every(b => b.clientWidth > 0 && b.scrollWidth <= b.clientWidth + 1 &&
       b.getBoundingClientRect().right <= innerWidth + 1), "category clipped");
     if (innerWidth <= 390) check(new Set(categories.map(b => b.offsetTop)).size === 2, "phone categories need two rows");
-    search("model order");
-    check($(".settings-map-status").textContent.includes("All tools"), "no help for advanced shortcuts");
+    search("models in the settings");
+    check($(".settings-map-status").textContent.includes("All options"), "no help for advanced shortcuts");
     search("dark")("Escape");
     check($("#settings-map").hidden && !$("#settings-map-filter").value, "escape did not clear search");
     search("FreeHand")("Enter");
     check($("#settings-cat-models").getAttribute("aria-current") === "page" &&
       $("#settings-manage-models").offsetWidth && $("#settings-manage-models").hash === "#/models" &&
-      $("#settings-chat-engine").offsetWidth, "Chat defaults unavailable at Essentials");
+      $("#settings-chat-mode").offsetWidth, "Chat defaults unavailable at Essentials");
     check($("#settings-run-route-panel").hidden && $("#settings-models-order-panel").hidden, "advanced panels shown early");
     check(!$("#settings-freehand-status").textContent.includes("Not signed in") &&
       $("#settings-freehand-switch-on-limit-note").textContent.includes("immediately"),
       "misleading account status or missing live switch notice");
-    check($("#settings-chat-engine").value === "retired" && $("#settings-chat-engine option[value='pi']").disabled &&
-      $("#settings-harness-save").disabled && $("#settings-engine-hint").innerText.includes("unavailable"),
-      "missing agent silently replaced");
+    check(!$("#settings-chat-engine") && $("#settings-harness-panel").innerText.includes("Models decides what answers new chats"),
+      "a second place decides what answers");
+    check(!$("#settings-harness-panel").innerText.split("\n").includes("null"), "an empty hint is printed");
     const inventory = $("#settings-connected-agents");
     check(!inventory.open && inventory.querySelectorAll("[data-available-agent]").length === 2, "agent availability");
     inventory.open = true;
-    set("#settings-chat-engine", "omp");
     set("#settings-chat-mode", "plan");
-    check(!writes.length && $("#settings-connected-agents").open && !$("#settings-harness-save").disabled &&
-      $("#settings-engine-hint").innerText.includes("Work"), "agent draft lost or saved early");
+    check(!writes.length && $("#settings-connected-agents").open && !$("#settings-harness-save").disabled, "draft lost or saved early");
     $("#settings-harness-save").click();
     await wait(() => $("#settings-harness-panel")?.innerText.includes("Saved engine settings"), "confirmation");
     const chosen = writes[0];
-    check(writes.length === 1 && chosen.chat_engine === "omp" && chosen.chat_mode === "plan" &&
+    check(writes.length === 1 && !("chat_engine" in chosen) && chosen.chat_mode === "plan" &&
       chosen.freehand.model === "fixture-model" && !chosen.freehand.enable_thinking, "unexpected preferences written");
     check($(".settings-cat-pane").scrollWidth <= $(".settings-cat-pane").clientWidth + 1, "agent panel overflow");
     $("#settings-cat-general").click();

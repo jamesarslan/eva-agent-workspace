@@ -18,8 +18,8 @@ fn disk_skills(dirs: &[String]) -> SkillRegistry {
         };
         let mut children = entries
             .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
             .map(|e| e.path())
+            // Other agent programs link the skills they share, so a link counts as its folder.
             .filter(|p| p.join("SKILL.md").is_file())
             .collect::<Vec<_>>();
         children.sort();
@@ -28,6 +28,11 @@ fn disk_skills(dirs: &[String]) -> SkillRegistry {
         }
     }
     registry
+}
+
+/// The folder of a skill in the person's own skill folders.
+pub(crate) fn disk_skill(dirs: &[String], name: &str) -> Option<std::path::PathBuf> {
+    disk_skills(dirs).find(name).map(|meta| meta.root.clone())
 }
 
 pub(crate) fn chat_skills(
@@ -107,5 +112,23 @@ mod tests {
             .unwrap()
             .ends_with("Test instructions"));
         assert!((picked[0].read)(Some("../../standalone/SKILL.md")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_skill_folder_counts_and_a_dead_link_does_not() {
+        let root = tempfile::tempdir().unwrap();
+        let (shared, library) = (root.path().join("shared/review"), root.path().join("library"));
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(shared.join("SKILL.md"), "---\nname: review\ndescription: Check files\n---\nLook twice.").unwrap();
+        std::os::unix::fs::symlink(&shared, library.join("review")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("gone"), library.join("gone")).unwrap();
+        let mut cfg = EvaConfig::default();
+        cfg.connectors.skills_dirs = vec![library.to_string_lossy().into()];
+        let found = chat_skills(&cfg, "eva", CapabilityLevel::Orchestrator, root.path(), Some(&["review".into(), "gone".into()]));
+        assert_eq!(found.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["review"]);
+        assert!((found[0].read)(None).unwrap().ends_with("Look twice."));
+        assert!((found[0].read)(Some("../../library")).is_err());
     }
 }

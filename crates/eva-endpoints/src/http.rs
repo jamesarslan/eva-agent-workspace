@@ -6,6 +6,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use crate::address::{is_loopback, parse_url};
+use crate::proxy::Proxy;
 
 /// Maximum response body size read from any endpoint (2 MiB).
 pub const MAX_BODY_BYTES: usize = 2_097_152;
@@ -105,7 +106,9 @@ impl Transport for UreqTransport {
         body: Option<&[u8]>,
         timeout: Duration,
     ) -> HttpResponse {
-        let Some(parsed) = parse_url(url) else {
+        // Eva asks a list of models for more rows in this way. No other address has a query.
+        let plain = url.split_once('?').map_or(url, |(list, _)| if list.ends_with("/models") { list } else { url });
+        let Some(parsed) = parse_url(plain) else {
             return HttpResponse::empty();
         };
         let allowed = match parsed.scheme.as_str() {
@@ -118,12 +121,16 @@ impl Transport for UreqTransport {
         }
 
         let deadline = Instant::now() + timeout;
-        let agent = ureq::AgentBuilder::new()
+        let mut agent = ureq::AgentBuilder::new()
+            .user_agent(concat!("Eva/", env!("CARGO_PKG_VERSION")))
             .redirects(0)
             .timeout_connect(timeout)
             .timeout_read(timeout)
-            .timeout_write(timeout)
-            .build();
+            .timeout_write(timeout);
+        if let Some(proxy) = Proxy::from_env().filter(|proxy| proxy.is_for(url)) {
+            agent = agent.proxy(proxy.server);
+        }
+        let agent = agent.build();
 
         let mut req = agent.request(method, url);
         for (name, value) in headers {

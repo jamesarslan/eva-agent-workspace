@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// Which chat engine answers turns for an agent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(into = "String", try_from = "String")]
 pub enum ChatEngine {
     /// Existing router + optional subprocess tool path (default, unchanged).
     #[default]
@@ -15,7 +15,6 @@ pub enum ChatEngine {
     /// Eva's built-in Rust agent harness (`eva-turns` / `eva-harness`).
     Harness,
     /// Microsoft FreeHand interactive ACP / NDJSON agent harness.
-    #[serde(rename = "freehand")]
     Freehand,
     /// Oh-My-Pi (OMP) CLI agent (`omp -p --no-session --mode json`).
     Omp,
@@ -27,6 +26,19 @@ pub enum ChatEngine {
     Codex,
     /// Google Antigravity CLI agent (`agy -p --output-format stream-json`).
     Agy,
+    /// A coding agent that speaks the Agent Client Protocol, such as GitHub Copilot or OpenCode.
+    Acp(eva_acp::Program),
+}
+
+impl From<ChatEngine> for String {
+    fn from(engine: ChatEngine) -> Self { engine.as_str().into() }
+}
+
+impl TryFrom<String> for ChatEngine {
+    type Error = String;
+    fn try_from(name: String) -> Result<Self, String> {
+        Self::parse(&name).ok_or_else(|| format!("unknown chat engine `{name}`"))
+    }
 }
 
 impl ChatEngine {
@@ -40,6 +52,7 @@ impl ChatEngine {
             ChatEngine::Claude => "claude",
             ChatEngine::Codex => "codex",
             ChatEngine::Agy => "agy",
+            ChatEngine::Acp(program) => program.id(),
         }
     }
 
@@ -53,7 +66,7 @@ impl ChatEngine {
             "claude" => Some(ChatEngine::Claude),
             "codex" => Some(ChatEngine::Codex),
             "agy" => Some(ChatEngine::Agy),
-            _ => None,
+            other => eva_acp::Program::parse(other).map(ChatEngine::Acp),
         }
     }
 }
@@ -253,6 +266,8 @@ pub enum PluginSelection {
     CatalogOnly(Vec<String>),
     /// Custom MCP server names never collide with account IDs.
     Scoped { accounts: Vec<String>, servers: Vec<String> },
+    /// Everything in `policy`, without the accounts that are off or belong to other agents or chats.
+    Except { policy: Box<PluginSelection>, closed: Vec<String> },
     None,
 }
 
@@ -263,6 +278,7 @@ impl PluginSelection {
             Self::None => false,
             Self::Accounts(ids) | Self::CatalogOnly(ids) => ids.iter().any(|a| a == id),
             Self::Scoped { accounts, .. } => accounts.iter().any(|a|a==id),
+            Self::Except { policy, closed } => !closed.iter().any(|a| a == id) && policy.allows_account(id),
         }
     }
 
@@ -274,6 +290,7 @@ impl PluginSelection {
                 .any(|a| a == id || a.strip_prefix("custom:") == Some(id)),
             Self::CatalogOnly(_) | Self::None => false,
             Self::Scoped { servers, .. } => servers.iter().any(|s|s==id),
+            Self::Except { policy, .. } => policy.allows_custom(id),
         }
     }
 
@@ -306,6 +323,114 @@ impl Default for ChatConfig {
             fallback_to_classic: true,
         }
     }
+}
+
+/// Conversation retention settings under `[chats]`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ChatsConfig {
+    /// Days of inactivity before a conversation is put away, or `"never"`.
+    #[serde(default)]
+    pub put_away_after: Option<toml::Value>,
+}
+
+impl ChatsConfig {
+    /// Effective `chats.put_away_after` across `<data_dir>/settings.toml` and `eva.toml`.
+    pub fn effective_put_away_after(&self, data_dir: &Path) -> eva_agent::chats::PutAwayAfter {
+        let parse_val = |v: &toml::Value| match v {
+            toml::Value::Integer(n) => eva_agent::chats::PutAwayAfter::parse(&n.to_string()).ok(),
+            toml::Value::String(s) => eva_agent::chats::PutAwayAfter::parse(s).ok(),
+            _ => None,
+        };
+        let from_settings = fs::read_to_string(data_dir.join("settings.toml"))
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+            .and_then(|val| val.get("chats").and_then(|c| c.get("put_away_after")).and_then(parse_val));
+        from_settings
+            .or_else(|| self.put_away_after.as_ref().and_then(parse_val))
+            .unwrap_or_default()
+    }
+}
+
+/// Settings of Eva's built-in agent under `[harness]`, the same for Chat, Work and routines.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HarnessSettings {
+    /// The longest time in seconds that a model may ask for when it runs a command (default 600).
+    #[serde(default = "default_command_limit_secs", deserialize_with = "command_limit_at_least_one")]
+    pub command_limit_secs: u64,
+    /// Most steps in one turn of a chat or a Work session (default 200). Routines have their own.
+    #[serde(default = "default_turn_steps", deserialize_with = "steps_at_least_one")]
+    pub max_steps: usize,
+    /// Switches for parts of the harness, by the names of `eva-evals run --tuning`.
+    #[serde(default, deserialize_with = "known_tuning")]
+    pub tuning: Vec<String>,
+    /// A short clock for tests that exercise the entire retry window.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub retry_base_delay: Option<std::time::Duration>,
+}
+
+impl Default for HarnessSettings {
+    fn default() -> Self {
+        Self {
+            command_limit_secs: default_command_limit_secs(),
+            max_steps: default_turn_steps(),
+            #[cfg(test)]
+            retry_base_delay: None,
+            tuning: Vec::new(),
+        }
+    }
+}
+
+impl HarnessSettings {
+    pub fn command_limit(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.command_limit_secs)
+    }
+
+    /// What every turn of the built-in agent starts from.
+    pub fn turn_config(&self) -> eva_harness::HarnessConfig {
+        self.config_from(eva_harness::HarnessTuning::everywhere())
+    }
+
+    /// The same for a Work session, which is about its folder.
+    pub fn work_config(&self) -> eva_harness::HarnessConfig {
+        self.config_from(eva_harness::HarnessTuning::in_a_folder())
+    }
+
+    fn config_from(&self, start: eva_harness::HarnessTuning) -> eva_harness::HarnessConfig {
+        eva_harness::HarnessConfig {
+            #[cfg(test)]
+            retry_base_delay: self.retry_base_delay.unwrap_or_else(|| eva_harness::HarnessConfig::default().retry_base_delay),
+            command_timeout_max: self.command_limit(),
+            max_steps: self.max_steps,
+            // The names were checked when the file was read.
+            tuning: start.clone().with_all(self.tuning.iter().map(String::as_str)).unwrap_or(start),
+            ..Default::default()
+        }
+    }
+}
+
+fn command_limit_at_least_one<'de, D: serde::Deserializer<'de>>(from: D) -> Result<u64, D::Error> {
+    at_least_one("command_limit_secs", u64::deserialize(from)?)
+}
+
+fn steps_at_least_one<'de, D: serde::Deserializer<'de>>(from: D) -> Result<usize, D::Error> {
+    at_least_one("max_steps", usize::deserialize(from)?)
+}
+
+fn at_least_one<N: Default + PartialEq, E: serde::de::Error>(name: &str, number: N) -> Result<N, E> {
+    if number == N::default() {
+        return Err(E::custom(format!("{name} must be at least 1")));
+    }
+    Ok(number)
+}
+
+fn tuning_named(names: &[String]) -> Result<eva_harness::HarnessTuning, String> {
+    eva_harness::HarnessTuning::named(names.iter().map(String::as_str))
+}
+
+fn known_tuning<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+    let names = Vec::<String>::deserialize(from)?;
+    tuning_named(&names).map(|_| names).map_err(serde::de::Error::custom)
 }
 
 /// Web reading and search settings under `[web]` for harness turns.
@@ -460,6 +585,9 @@ pub struct EvaConfig {
     /// Interactive Web Terminal configuration (`[terminal]`).
     #[serde(default)]
     pub terminal: TerminalDaemonConfig,
+    /// Whether `eva.toml` still matches the settings Eva runs on.
+    #[serde(skip)]
+    pub settings_watch: crate::settings_health::SettingsWatch,
     /// Runtime harness/FreeHand overrides updated via `PUT /api/settings/harness` without restart.
     #[serde(skip)]
     pub harness_choice: HarnessChoiceCell,
@@ -489,7 +617,7 @@ pub struct EvaConfig {
     #[serde(default)]
     pub connectors: ConnectorsConfig,
     #[serde(default)]
-    pub recordings: crate::notes::RecordingsConfig,
+    pub recordings: crate::speech::SpeechConfig,
     /// v0.9.1: approval decisions that run a command.
     #[serde(default)]
     pub approvals: ApprovalsConfig,
@@ -502,6 +630,12 @@ pub struct EvaConfig {
     /// Harness chat settings (`[chat]`).
     #[serde(default)]
     pub chat: ChatConfig,
+    /// Conversation retention settings (`[chats]`).
+    #[serde(default)]
+    pub chats: ChatsConfig,
+    /// Settings of the built-in agent (`[harness]`).
+    #[serde(default)]
+    pub harness: HarnessSettings,
     /// Model routing settings (`[router]`).
     #[serde(default)]
     pub router: RouterConfig,
@@ -510,21 +644,97 @@ pub struct EvaConfig {
     pub evidence_gate: EvidenceGateConfig,
 }
 
+const VAULT_ABSENT: &str = "the credential vault is not available on this computer";
+const VAULT_LOCKED: &str = "the credential vault could not be opened";
+/// How long the start waits for a vault that asks for its password.
+pub(crate) const VAULT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// In-memory resolved lane keys and readiness reasons. Never serialized to disk and never prints
 /// secret values in `Debug` output.
+///
+/// Clones share the same state. Removing an older Models connection invalidates its matching
+/// configuration lane in every active view, and a key that turns up later is used in every view.
 #[derive(Clone, Default)]
-pub struct ResolvedLaneSecrets {
-    // Clones share each cached key. Removing an older Models connection
-    // invalidates its matching configuration lane across all active views.
-    keys: BTreeMap<String, Arc<RwLock<Option<String>>>>,
+pub struct ResolvedLaneSecrets(Arc<RwLock<LaneKeyState>>);
+
+#[derive(Default)]
+struct LaneKeyState {
+    /// A key by lane `id`. `None` means the owner removed it, and it stays removed.
+    keys: BTreeMap<String, Option<String>>,
+    /// Non-secret `project_id` resolved once from a `credentials_file` lane when `project_id` was
+    /// left blank in `eva.toml`, so `file_lanes()` does not re-read the file on every call.
+    sa_projects: BTreeMap<String, String>,
     not_ready: BTreeMap<String, String>,
+    /// The API key for the Google models that were saved in Models.
+    google: Option<eva_router::ApiKey>,
+    /// File-backed lanes saved through the Models page while Eva is running.
+    added_lanes: Vec<LaneConfig>,
+}
+
+impl LaneKeyState {
+    /// Apply a resolved credential for `id`, returning `true` when it cleared a prior `not_ready`.
+    fn apply(&mut self, id: &str, res: Result<ResolvedKey, String>, missing: bool, file_backed: bool) -> bool {
+        match res {
+            Ok(ResolvedKey::Secret(key)) => {
+                // Reading the vault can take long. What the owner did meanwhile stays.
+                if self.keys.get(id).is_some_and(|k| k.is_none() || missing) {
+                    return false;
+                }
+                self.keys.insert(id.to_string(), Some(key));
+            }
+            Ok(ResolvedKey::FileOk(sa_project)) => {
+                if let Some(proj) = sa_project {
+                    self.sa_projects.insert(id.to_string(), proj);
+                } else {
+                    self.sa_projects.remove(id);
+                }
+            }
+            Err(reason) if missing || file_backed => {
+                self.not_ready.insert(id.to_string(), reason);
+                if file_backed {
+                    self.keys.remove(id);
+                    self.sa_projects.remove(id);
+                }
+                return false;
+            }
+            // A key that worked stays in use when its variable is gone.
+            Err(_) => return false,
+        }
+        self.not_ready.remove(id).is_some()
+    }
+}
+
+fn merge_lanes<'a>(
+    base: &'a [LaneConfig],
+    added: &'a [LaneConfig],
+) -> impl Iterator<Item = &'a LaneConfig> {
+    base.iter()
+        .chain(added.iter().filter(move |e| !base.iter().any(|l| l.id == e.id)))
+}
+
+fn protect_raw_path(raw: &str, home: Option<&Path>) {
+    let trimmed = eva_router::clean_path_text(raw);
+    if !trimmed.is_empty() {
+        eva_approvals::protect_secret_file(&eva_router::expand_user_path(trimmed, home));
+    }
+}
+
+impl ResolvedLaneSecrets {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, LaneKeyState> {
+        self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, LaneKeyState> {
+        self.0.write().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 impl std::fmt::Debug for ResolvedLaneSecrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.read();
         f.debug_struct("ResolvedLaneSecrets")
-            .field("resolved_count", &self.keys.len())
-            .field("not_ready", &self.not_ready)
+            .field("resolved_count", &state.keys.len())
+            .field("not_ready", &state.not_ready)
             .finish()
     }
 }
@@ -536,6 +746,9 @@ pub struct LaneChoice {
     pub order: Vec<String>,
     /// Lanes the owner has switched off.
     pub off: BTreeSet<String>,
+    /// Whether the next model takes over when the first one cannot answer. Without a choice it does
+    /// for a model of the settings file and does not for a model of an account (see `stand_ins`).
+    pub takes_over: Option<bool>,
     /// When the choice was stored (RFC 3339).
     pub changed_at: Option<String>,
     /// `"app"` (token route) or `"computer"` (local socket).
@@ -757,7 +970,14 @@ pub struct RoutinesConfig {
     /// Time limit in seconds for one custom routine run (default 300).
     #[serde(default = "default_custom_run_timeout")]
     pub run_timeout_secs: u64,
-    /// Maximum harness tool/model steps per custom routine run (default 20).
+    /// When no model could answer a scheduled run, wait this long and try once more (default 60,
+    /// 0 turns it off).
+    #[serde(default = "default_custom_retry")]
+    pub retry_after_secs: u64,
+    /// Show a notification on this computer when a scheduled routine finishes or fails.
+    #[serde(default = "default_true")]
+    pub notifications: bool,
+    /// Maximum harness tool/model steps per custom routine run (default 100).
     #[serde(default = "default_custom_max_steps")]
     pub max_steps: usize,
     /// Maximum number of user-defined routines allowed (default 50).
@@ -793,10 +1013,7 @@ pub struct VertexAdcConfig {
     /// (Vertex counts thinking against `maxOutputTokens`).
     #[serde(default = "default_thinking_headroom")]
     pub thinking_headroom_tokens: u32,
-    /// v0.9.6: how hard the model thinks before it answers: "low" | "medium" | "high", or ""
-    /// for the model's own default. Measured 2026-12-03 on gemini-4-neon: at its default
-    /// (high) a hard question thinks past 16 000 tokens and never answers; "low" answered the
-    /// same questions in 30-65 s.
+    /// High for a new lane where supported. An explicit "" leaves it to the model.
     #[serde(default = "default_thinking_level")]
     pub thinking_level: String,
     #[serde(default = "default_timeout")]
@@ -828,7 +1045,7 @@ pub struct CodexWrapperConfig {
     pub omp_preset: String,
     #[serde(default = "default_codex_bin")]
     pub codex_bin: String,
-    #[serde(default = "default_timeout")]
+    #[serde(default = "legacy_wrapper_timeout")]
     pub timeout_secs: u64,
 }
 
@@ -847,7 +1064,7 @@ pub struct ModelsConfig {
 }
 
 /// Neutral lane entry in `[[lanes]]`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LaneConfig {
     pub id: String,
     #[serde(default)]
@@ -880,12 +1097,19 @@ pub struct LaneConfig {
     // OpenAI-compatible fields
     #[serde(default)]
     pub base_url: String,
-    #[serde(default)]
+    // Also for Vertex: with a key it needs neither a project nor gcloud.
+    #[serde(default, skip_serializing)]
     pub api_key: String,
     #[serde(default)]
     pub api_key_env: String,
     #[serde(default)]
     pub api_key_vault: String,
+    /// Path to a one-line Vertex API key file (read on demand; never copied or re-serialized).
+    #[serde(default, skip_serializing)]
+    pub api_key_file: String,
+    /// Path to a Google Cloud service account JSON file (`"type": "service_account"`; never re-serialized).
+    #[serde(default, skip_serializing)]
+    pub credentials_file: String,
     // CLI subprocess fields
     #[serde(default)]
     pub bin: String,
@@ -897,6 +1121,32 @@ pub struct LaneConfig {
     pub probe_bin: String,
 }
 
+impl std::fmt::Debug for LaneConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaneConfig")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("enabled", &self.enabled)
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum KeySource<'a> {
+    None,
+    Env(&'a str),
+    Vault(&'a str),
+    KeyFile(&'a str),
+    CredsFile(&'a str),
+    Conflict(bool),
+}
+
+enum ResolvedKey {
+    Secret(String),
+    FileOk(Option<String>),
+}
+
 impl LaneConfig {
     /// Convert a `[[lanes]]` entry into an [`eva_router::Lane`].
     #[allow(dead_code)]
@@ -904,41 +1154,144 @@ impl LaneConfig {
         self.to_lane_with_key(None)
     }
 
+    /// `api_key = "env:NAME"` and `"vault:NAME"` name a key, as they do for `eva run`. The text
+    /// itself is no key.
+    fn follow_key_pointer(&mut self) {
+        let Some((kind, name)) = self.api_key.trim().split_once(':') else { return };
+        let place = match kind {
+            "env" => &mut self.api_key_env,
+            "vault" => &mut self.api_key_vault,
+            _ => return,
+        };
+        if place.trim().is_empty() {
+            *place = name.trim().to_string();
+        }
+        self.api_key.clear();
+    }
+
+    fn is_vertex(&self) -> bool {
+        self.kind.trim().eq_ignore_ascii_case("vertex")
+    }
+
+    /// Whether the file gives this lane a key or names one.
+    fn wants_key(&self) -> bool {
+        [&self.api_key, &self.api_key_env, &self.api_key_vault, &self.api_key_file]
+            .iter()
+            .any(|text| !text.trim().is_empty())
+    }
+
+    fn key_source(&self) -> KeySource<'_> {
+        match (
+            self.api_key_env.trim(),
+            self.api_key_vault.trim(),
+            self.api_key_file.trim(),
+            self.credentials_file.trim(),
+        ) {
+            ("", "", "", "") => KeySource::None,
+            (e, "", "", "") => KeySource::Env(e),
+            ("", v, "", "") => KeySource::Vault(v),
+            ("", "", k, "") => KeySource::KeyFile(k),
+            ("", "", "", c) => KeySource::CredsFile(c),
+            (_, _, "", "") => KeySource::Conflict(false),
+            _ => KeySource::Conflict(true),
+        }
+    }
+
+    /// The key or file credential this lane needs, or why it is not ready. `None` when it needs
+    /// no external credential, or when the key is in the vault and no vault was given.
+    fn resolve_key<F>(&self, lookup_env: &mut F, vault: Option<&dyn eva_plugins::Vault>) -> Option<Result<ResolvedKey, String>>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        use eva_plugins::VaultError;
+        let usable = |key: Option<String>| key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+        Some(match self.key_source() {
+            KeySource::None => return None,
+            KeySource::Conflict(false) => Err("cannot use both api_key_env and api_key_vault on the same lane".into()),
+            KeySource::Conflict(true) => Err("use only one of api_key_env, api_key_vault, api_key_file or credentials_file on the same lane".into()),
+            // Validate on load without copying the secret; Vertex lanes read the file on demand.
+            KeySource::KeyFile(path) => eva_router::read_api_key_file(path, eva_router::default_home().as_deref())
+                .map(|key| if self.is_vertex() { ResolvedKey::FileOk(None) } else { ResolvedKey::Secret(key.expose().into()) }),
+            KeySource::CredsFile(_) if !self.is_vertex() => Err("credentials_file is only supported on Vertex lanes".into()),
+            KeySource::CredsFile(path) => eva_router::inspect_service_account_file(path, eva_router::default_home().as_deref())
+                .map(|meta| ResolvedKey::FileOk(self.project_id.trim().is_empty().then_some(meta.project_id).filter(|p| !p.is_empty()))),
+            KeySource::Env(name) => usable(lookup_env(name))
+                .map(ResolvedKey::Secret)
+                .ok_or_else(|| format!("the key variable {name} is not set")),
+            KeySource::Vault(name) => match vault?.get(eva_plugins::VAULT_SERVICE, name) {
+                Ok(key) => usable(key).map(ResolvedKey::Secret).ok_or_else(|| format!("the vault key '{name}' is not set")),
+                Err(VaultError::NotFound) => Err(format!("the vault key '{name}' is not set")),
+                Err(VaultError::Unavailable) => Err(VAULT_ABSENT.into()),
+                Err(VaultError::Backend(_)) => Err(VAULT_LOCKED.into()),
+            },
+        })
+    }
+
     /// Convert a `[[lanes]]` entry into an [`eva_router::Lane`], injecting an in-memory resolved
     /// secret key when present.
     pub fn to_lane_with_key(&self, resolved_key: Option<&str>) -> Option<eva_router::Lane> {
+        self.to_lane_with_resolved(resolved_key, None)
+    }
+
+    fn to_lane_with_resolved(&self, resolved_key: Option<&str>, sa_project: Option<&str>) -> Option<eva_router::Lane> {
         let kind_norm = self.kind.trim().to_ascii_lowercase();
+        let source = self.key_source();
+        let named = !matches!(source, KeySource::None | KeySource::CredsFile(_));
+        // Empty when the file only names a key that nobody found.
+        let api_key = match resolved_key {
+            Some(key) => key.to_string(),
+            None if named => String::new(),
+            None => self.api_key.clone(),
+        };
         let (kind, default_headroom, default_level) = match kind_norm.as_str() {
-            "vertex" => (
-                eva_router::LaneKind::Vertex {
-                    project_id: self.project_id.clone(),
-                    location: self.location.clone(),
-                    model: self.model.clone(),
-                    fast_model: self.fast_model.clone(),
-                },
-                default_thinking_headroom(),
-                default_thinking_level(),
-            ),
-            "openai" => {
-                let api_key = match resolved_key {
-                    Some(k) => k.to_string(),
-                    None if !self.api_key_env.trim().is_empty()
-                        || !self.api_key_vault.trim().is_empty() =>
-                    {
-                        String::new()
-                    }
-                    None => self.api_key.clone(),
+            "vertex" => {
+                let expand = |p: &str| eva_router::expand_user_path(p, eva_router::default_home().as_deref());
+                let (vertex_key, credentials_file) = match source {
+                    KeySource::KeyFile(path) => (Some(eva_router::ApiKey::from_file(expand(path))), None),
+                    KeySource::CredsFile(path) => (None, Some(expand(path))),
+                    KeySource::Conflict(_) => (Some(eva_router::ApiKey::default()), None),
+                    KeySource::Env(_) | KeySource::Vault(_) => (Some(eva_router::ApiKey::new(&api_key)), None),
+                    KeySource::None => ((!api_key.trim().is_empty()).then(|| eva_router::ApiKey::new(&api_key)), None),
                 };
+                let project_id = if !self.project_id.trim().is_empty() {
+                    self.project_id.clone()
+                } else {
+                    sa_project.unwrap_or_default().to_string()
+                };
+                (
+                    eva_router::LaneKind::Vertex {
+                        project_id,
+                        location: self.location.clone(),
+                        model: self.model.clone(),
+                        fast_model: self.fast_model.clone(),
+                        api_key: vertex_key,
+                        credentials_file,
+                    },
+                    default_thinking_headroom(),
+                    default_thinking_level(),
+                )
+            }
+            "openai" => {
                 (
                     eva_router::LaneKind::OpenAi {
                         base_url: self.base_url.clone(),
                         model: self.model.clone(),
                         api_key,
+                        service: String::new(),
                     },
                     0,
                     String::new(),
                 )
             }
+            "codex" => (
+                eva_router::LaneKind::Codex {
+                    bin: if self.bin.trim().is_empty() { "codex".into() } else { self.bin.clone() },
+                    home: String::new(),
+                    model: self.model.clone(),
+                },
+                0,
+                String::new(),
+            ),
             "cli" => (
                 eva_router::LaneKind::Cli {
                     bin: if self.bin.trim().is_empty() { default_omp_bin() } else { self.bin.clone() },
@@ -1027,6 +1380,8 @@ pub fn lanes_from_models(m: &ModelsConfig) -> Vec<eva_router::Lane> {
                 location: v.location.clone(),
                 model: v.model.clone(),
                 fast_model: v.fast_model.clone(),
+                api_key: None,
+                credentials_file: None,
             },
             purposes: Vec::new(),
             limits: eva_router::LaneLimits {
@@ -1048,6 +1403,7 @@ pub fn lanes_from_models(m: &ModelsConfig) -> Vec<eva_router::Lane> {
                 base_url: t2.base_url.clone(),
                 model: t2.model.clone(),
                 api_key: String::new(),
+                service: String::new(),
             },
             purposes: Vec::new(),
             limits: eva_router::LaneLimits {
@@ -1115,6 +1471,7 @@ pub fn lanes_from_models(m: &ModelsConfig) -> Vec<eva_router::Lane> {
                 base_url: t4_local.base_url.clone(),
                 model: t4_local.model.clone(),
                 api_key: String::new(),
+                service: String::new(),
             },
             purposes: Vec::new(),
             limits: eva_router::LaneLimits {
@@ -1140,21 +1497,22 @@ impl EvaConfig {
 
     /// The lanes exactly as the file sets them (order and `enabled`), without the owner's choice.
     pub fn file_lanes(&self) -> Vec<eva_router::Lane> {
-        let mut lanes = if !self.lanes.is_empty() {
-            self.lanes
-                .iter()
+        let state = self.lane_secrets.read();
+        let mut lanes = if !self.lanes.is_empty() || !state.added_lanes.is_empty() {
+            merge_lanes(&self.lanes, &state.added_lanes)
                 .filter_map(|l| {
-                    if let Some(key) = self.lane_secrets.keys.get(&l.id) {
-                        let current = key.read().unwrap_or_else(|e| e.into_inner());
-                        l.to_lane_with_key(Some(current.as_deref()?))
-                    } else {
-                        l.to_lane_with_key(None)
+                    let sa_proj = state.sa_projects.get(&l.id).map(String::as_str);
+                    match state.keys.get(&l.id) {
+                        Some(key) => l.to_lane_with_resolved(Some(key.as_deref()?), sa_proj),
+                        None => l.to_lane_with_resolved(None, sa_proj),
                     }
                 })
                 .collect()
         } else {
             lanes_from_models(&self.models)
         };
+        drop(state);
+        eva_router::prefer_lasting_google_lanes(&mut lanes);
         for lane in &mut lanes {
             if matches!(lane.kind, eva_router::LaneKind::Cli { .. }) {
                 lane.limits.timeout_secs = match self.router.cli_timeout_grace_secs {
@@ -1164,6 +1522,45 @@ impl EvaConfig {
             }
         }
         lanes
+    }
+
+    /// Add a newly saved file-backed lane to the running daemon without requiring a restart.
+    pub(crate) fn add_live_lane(&self, lane: LaneConfig) {
+        let home = eva_router::default_home();
+        protect_raw_path(&lane.api_key_file, home.as_deref());
+        protect_raw_path(&lane.credentials_file, home.as_deref());
+        let sa_project = match lane.key_source() {
+            KeySource::CredsFile(path) if lane.is_vertex() && lane.project_id.trim().is_empty() => {
+                eva_router::inspect_service_account_file(path, home.as_deref())
+                    .ok()
+                    .map(|meta| meta.project_id)
+                    .filter(|id| !id.is_empty())
+            }
+            _ => None,
+        };
+        let mut state = self.lane_secrets.write();
+        state.apply(&lane.id, Ok(ResolvedKey::FileOk(sa_project)), false, true);
+        state.added_lanes.retain(|existing| existing.id != lane.id);
+        state.added_lanes.push(lane);
+    }
+
+    /// Register all configured key/service-account file paths with `eva-approvals` so tools and
+    /// commands that read them always ask.
+    pub fn protect_secret_files(&self) {
+        let home = eva_router::default_home();
+        for lane in self.lanes.iter().chain(&self.lane_secrets.read().added_lanes) {
+            protect_raw_path(&lane.api_key_file, home.as_deref());
+            protect_raw_path(&lane.credentials_file, home.as_deref());
+        }
+        for var in [
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            eva_router::GCLOUD_CREDENTIAL_OVERRIDE_ENV,
+            "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
+        ] {
+            if let Ok(raw) = std::env::var(var) {
+                protect_raw_path(&raw, home.as_deref());
+            }
+        }
     }
 
     /// Owner display name when non-empty; `None` when empty/whitespace so sentences never contain
@@ -1181,10 +1578,35 @@ impl EvaConfig {
     /// Effective lanes excluding any lane marked not ready (missing env var, missing/unavailable
     /// vault key, or conflicting key sources).
     pub fn ready_lanes(&self) -> Vec<eva_router::Lane> {
+        let not_ready = self.lane_not_ready_reasons();
         self.effective_lanes()
             .into_iter()
-            .filter(|l| !self.lane_secrets.not_ready.contains_key(&l.id))
+            .filter(|l| !not_ready.contains_key(&l.id))
             .collect()
+    }
+
+    /// The lanes that may be asked without anyone naming one. When the owner switched takeover off
+    /// that is only the first of the order, and none when that one is not ready.
+    pub fn answering_lanes(&self) -> Vec<eva_router::Lane> {
+        let mut lanes = self.effective_lanes();
+        if self.only_first_answers() {
+            crate::stand_ins::only_first(&mut lanes);
+        }
+        let not_ready = self.lane_not_ready_reasons();
+        lanes.retain(|l| !not_ready.contains_key(&l.id));
+        lanes
+    }
+
+    pub(crate) fn only_first_answers(&self) -> bool {
+        self.lane_choice.get().is_some_and(|choice| choice.takes_over == Some(false))
+    }
+
+    pub(crate) fn google_key(&self) -> Option<eva_router::ApiKey> {
+        self.lane_secrets.read().google.clone()
+    }
+
+    pub(crate) fn set_google_key(&self, key: Option<eva_router::ApiKey>) {
+        self.lane_secrets.write().google = key.filter(|key| !key.is_empty());
     }
 
     pub(crate) fn forget_lane_vault_slot(&self, slot: &str) {
@@ -1192,96 +1614,104 @@ impl EvaConfig {
             return;
         }
         for lane in self.lanes.iter().filter(|l| l.api_key_vault.trim() == slot) {
-            if let Some(key) = self.lane_secrets.keys.get(&lane.id) {
-                *key.write().unwrap_or_else(|e| e.into_inner()) = None;
-            }
+            self.lane_secrets.write().keys.insert(lane.id.clone(), None);
         }
     }
 
     pub(crate) fn lane_key_forgotten(&self, id: &str) -> bool {
-        self.lane_secrets.keys.get(id)
-            .is_some_and(|k| k.read().unwrap_or_else(|e| e.into_inner()).is_none())
+        self.lane_secrets.read().keys.get(id).is_some_and(Option::is_none)
     }
 
     /// Plain not-ready reasons by lane `id`.
     pub fn lane_not_ready_reasons(&self) -> BTreeMap<String, String> {
-        self.lane_secrets.not_ready.clone()
+        self.lane_secrets.read().not_ready.clone()
     }
 
-    /// Resolve `api_key_env` and `api_key_vault` entries for all enabled lanes into in-memory
-    /// state using injected `lookup_env` and `vault` implementations.
+    /// Resolve `api_key_env`, `api_key_vault`, `api_key_file`, and `credentials_file` entries for
+    /// all enabled lanes into in-memory state using injected `lookup_env` and `vault`.
     pub fn resolve_lane_keys_with<F>(&mut self, mut lookup_env: F, vault: &dyn eva_plugins::Vault)
     where
         F: FnMut(&str) -> Option<String>,
     {
-        self.lane_secrets.keys.clear();
-        self.lane_secrets.not_ready.clear();
+        let added = self.lane_secrets.read().added_lanes.clone();
+        let mut state = LaneKeyState { google: self.google_key(), ..Default::default() };
+        self.google_key_variables().for_each(eva_harness::keep_from_commands);
+        self.protect_secret_files();
+        for lane in merge_lanes(&self.lanes, &added).filter(|l| l.enabled) {
+            if let Some(res) = lane.resolve_key(&mut lookup_env, Some(vault)) {
+                state.apply(&lane.id, res, true, false);
+            }
+        }
+        state.added_lanes = added;
+        self.lane_secrets = ResolvedLaneSecrets(Arc::new(RwLock::new(state)));
+    }
 
-        for lane in &self.lanes {
-            if !lane.enabled {
+    /// Look again for lane keys that were missing, and for changed key variables or key/credential
+    /// files, so a corrected, rotated or removed file takes effect without a restart. Pass a vault
+    /// only when the person asked for the look, because opening it can show a password window.
+    /// Returns the lanes that became ready.
+    pub fn recheck_lane_keys<F>(&self, mut lookup_env: F, vault: Option<&dyn eva_plugins::Vault>) -> Vec<String>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let mut became_ready = Vec::new();
+        let added = self.lane_secrets.read().added_lanes.clone();
+        for lane in merge_lanes(&self.lanes, &added).filter(|l| l.enabled) {
+            let missing = self.lane_secrets.read().not_ready.contains_key(&lane.id);
+            let source = lane.key_source();
+            let file_backed = matches!(source, KeySource::KeyFile(_) | KeySource::CredsFile(_) | KeySource::Conflict(true));
+            if self.lane_key_forgotten(&lane.id)
+                || (!missing && !matches!(source, KeySource::Env(_)) && !file_backed)
+            {
                 continue;
             }
-            let env_name = lane.api_key_env.trim();
-            let vault_name = lane.api_key_vault.trim();
-            let has_env = !env_name.is_empty();
-            let has_vault = !vault_name.is_empty();
-
-            if has_env && has_vault {
-                self.lane_secrets.not_ready.insert(
-                    lane.id.clone(),
-                    "cannot use both api_key_env and api_key_vault on the same lane".to_string(),
-                );
-                continue;
-            }
-            if has_env {
-                match lookup_env(env_name) {
-                    Some(val) if !val.trim().is_empty() => {
-                        self.lane_secrets
-                            .keys
-                            .insert(lane.id.clone(), Arc::new(RwLock::new(Some(val.trim().to_string()))));
-                    }
-                    _ => {
-                        self.lane_secrets.not_ready.insert(
-                            lane.id.clone(),
-                            format!("the key variable {env_name} is not set"),
-                        );
-                    }
-                }
-            } else if has_vault {
-                match vault.get(eva_plugins::VAULT_SERVICE, vault_name) {
-                    Ok(Some(val)) if !val.trim().is_empty() => {
-                        self.lane_secrets
-                            .keys
-                            .insert(lane.id.clone(), Arc::new(RwLock::new(Some(val.trim().to_string()))));
-                    }
-                    Ok(Some(_)) | Ok(None) | Err(eva_plugins::VaultError::NotFound) => {
-                        self.lane_secrets.not_ready.insert(
-                            lane.id.clone(),
-                            format!("the vault key '{vault_name}' is not set"),
-                        );
-                    }
-                    Err(eva_plugins::VaultError::Unavailable) => {
-                        self.lane_secrets.not_ready.insert(
-                            lane.id.clone(),
-                            "the credential vault is not available on this computer".to_string(),
-                        );
-                    }
-                    Err(eva_plugins::VaultError::Backend(_)) => {
-                        self.lane_secrets.not_ready.insert(
-                            lane.id.clone(),
-                            "the credential vault could not be opened".to_string(),
-                        );
-                    }
+            if let Some(res) = lane.resolve_key(&mut lookup_env, vault) {
+                if self.lane_secrets.write().apply(&lane.id, res, missing, file_backed) {
+                    became_ready.push(lane.id.clone());
                 }
             }
         }
+        became_ready
+    }
+
+    /// What to do about a lane that has no usable key.
+    pub fn lane_key_step(&self, id: &str) -> Option<String> {
+        let state = self.lane_secrets.read();
+        let lane = self.lanes.iter().chain(&state.added_lanes).find(|l| l.id == id)?;
+        let reason = state.not_ready.get(id)?.as_str();
+        Some(match lane.key_source() {
+            KeySource::Conflict(false) => "Keep only one of api_key_env and api_key_vault for this lane in eva.toml, then restart Eva.".into(),
+            KeySource::Conflict(true) => "Keep only one of api_key_env, api_key_vault, api_key_file or credentials_file for this lane in eva.toml, then restart Eva.".into(),
+            KeySource::KeyFile(_) => "Check that the api_key_file set in eva.toml exists and holds one line with your API key.".into(),
+            KeySource::CredsFile(_) => "Check that the credentials_file set in eva.toml exists and is a Google service account JSON.".into(),
+            KeySource::Env(env_name) => format!("Add {env_name} to secrets.env in Eva's data folder. Eva picks it up by herself within a minute."),
+            KeySource::Vault(_) if reason == VAULT_LOCKED => "Unlock the credential vault, then choose Check again under Settings, Health checks.".into(),
+            KeySource::Vault(_) if reason == VAULT_ABSENT => "Use a key variable for this model instead: set api_key_env in eva.toml, then restart Eva.".into(),
+            KeySource::Vault(_) => format!(
+                "Store the key again: remove this model with eva lanes remove {id}, then add it with eva lanes add {id} --key-from-vault, its {} and its model.",
+                if lane.is_vertex() { "service (vertex)" } else { "address" }
+            ),
+            KeySource::None => return None,
+        })
+    }
+
+    /// The variables that hold a key for Google, also of a lane that is switched off.
+    pub(crate) fn google_key_variables(&self) -> impl Iterator<Item = &str> {
+        self.lanes.iter().filter(|l| l.is_vertex()).map(|l| l.api_key_env.trim()).filter(|name| !name.is_empty())
     }
 
     /// Reload lane secrets from the process environment (`secrets.env` fallback) and the system
-    /// credential vault into memory.
+    /// credential vault into memory. A vault that waits for its password counts as closed.
     pub fn reload_lane_keys(&mut self) {
-        let vault = eva_plugins::SystemVault::new();
-        self.resolve_lane_keys_with(load_secret, &vault);
+        self.resolve_lane_keys_with(load_secret, &eva_plugins::PatientVault::for_dir(default_data_dir(), VAULT_PATIENCE));
+    }
+
+    /// Set the key for the saved Google models, unless there is one by now.
+    pub(crate) fn found_google_key(&self, key: eva_router::ApiKey) {
+        let mut state = self.lane_secrets.write();
+        if state.google.is_none() && !key.is_empty() {
+            state.google = Some(key);
+        }
     }
 
     /// Re-parse `eva.toml` content and re-resolve lane keys from env and vault into memory.
@@ -1301,6 +1731,18 @@ impl EvaConfig {
         next.harness_choice = self.harness_choice.clone();
         *self = next;
         Ok(())
+    }
+
+    /// The first Vertex lane that uses the Google Cloud sign-in. `None` when every one that is
+    /// switched on has an API key or a service account file: no sign-in runs out there.
+    pub fn google_sign_in_lane(&self) -> Option<eva_router::Lane> {
+        self.effective_lanes().into_iter().find(|l| {
+            l.enabled
+                && matches!(
+                    l.kind,
+                    eva_router::LaneKind::Vertex { api_key: None, credentials_file: None, .. }
+                )
+        })
     }
 
     /// First Vertex lane in [`Self::effective_lanes`], if any.
@@ -1568,6 +2010,8 @@ pub fn clean_slack_channels(raw: &[String]) -> Vec<String> {
 
 fn default_true() -> bool { true }
 fn default_approval_wait_secs() -> u64 { 180 }
+fn default_command_limit_secs() -> u64 { eva_harness::DEFAULT_COMMAND_TIMEOUT_MAX.as_secs() }
+fn default_turn_steps() -> usize { 200 }
 fn default_web_max_words() -> usize { eva_webtools::DEFAULT_MAX_WORDS }
 fn default_web_timeout_secs() -> u64 { eva_webtools::DEFAULT_TIMEOUT.as_secs() }
 fn default_web_max_response_bytes() -> usize { eva_webtools::DEFAULT_MAX_RESPONSE_BYTES }
@@ -1589,7 +2033,8 @@ fn default_command_timeout() -> u64 { 120 }
 fn default_late_window() -> u64 { 120 }
 fn default_brief_timeout() -> u64 { 900 }
 fn default_custom_run_timeout() -> u64 { 300 }
-fn default_custom_max_steps() -> usize { 20 }
+fn default_custom_retry() -> u64 { 60 }
+fn default_custom_max_steps() -> usize { 100 }
 fn default_max_custom() -> usize { 50 }
 fn default_keep_runs() -> usize { DEFAULT_KEEP_RUNS }
 fn default_probe_interval() -> u64 { 600 }
@@ -1599,8 +2044,10 @@ fn default_vertex_location() -> String { "global".into() }
 fn default_vertex_model() -> String { "gemini-4-neon".into() }
 fn default_vertex_fast_model() -> String { "gemini-4-hydrogen".into() }
 fn default_thinking_headroom() -> u32 { 6144 }
-fn default_thinking_level() -> String { "low".into() }
-fn default_timeout() -> u64 { 60 }
+fn default_thinking_level() -> String { "high".into() }
+// A command wrapper has a separate wall clock, not a model silence timer.
+fn legacy_wrapper_timeout() -> u64 { 60 }
+fn default_timeout() -> u64 { eva_router::DEFAULT_SILENCE_TIMEOUT_SECS }
 fn default_omp_bin() -> String { "omp".into() }
 fn default_codex_bin() -> String { "codex".into() }
 fn default_imap_port() -> u16 { 993 }
@@ -1618,7 +2065,7 @@ fn default_tier2_win() -> ModelEndpointConfig {
         label: "Local GPU model".into(),
         base_url: String::new(),
         model: String::new(),
-        timeout_secs: 45,
+        timeout_secs: default_timeout(),
     }
 }
 
@@ -1648,7 +2095,7 @@ fn default_tier4_local() -> ModelEndpointConfig {
         label: "Backup model on this computer".into(),
         base_url: String::new(),
         model: String::new(),
-        timeout_secs: 60,
+        timeout_secs: default_timeout(),
     }
 }
 
@@ -1704,6 +2151,8 @@ impl Default for RoutinesConfig {
             morning_brief_timeout_secs: default_brief_timeout(),
             custom_enabled: true,
             run_timeout_secs: default_custom_run_timeout(),
+            retry_after_secs: default_custom_retry(),
+            notifications: true,
             max_steps: default_custom_max_steps(),
             max_custom: default_max_custom(),
             keep_runs: default_keep_runs(),
@@ -1769,6 +2218,7 @@ impl Default for EvaConfig {
             agents: BTreeMap::new(),
             freehand: FreehandConfig::default(),
             terminal: TerminalDaemonConfig::default(),
+            settings_watch: Default::default(),
             harness_choice: HarnessChoiceCell::default(),
             server: ServerConfig::default(),
             workbench: WorkbenchPluginConfig::default(),
@@ -1780,11 +2230,13 @@ impl Default for EvaConfig {
             lane_secrets: ResolvedLaneSecrets::default(),
             lane_choice: LaneChoiceCell::default(),
             connectors: ConnectorsConfig::default(),
-            recordings: crate::notes::RecordingsConfig::default(),
+            recordings: crate::speech::SpeechConfig::default(),
             approvals: ApprovalsConfig::default(),
             runs: RunsConfig::default(),
             web: WebToolsConfig::default(),
             chat: ChatConfig::default(),
+            chats: ChatsConfig::default(),
+            harness: HarnessSettings::default(),
             router: RouterConfig::default(),
             evidence_gate: EvidenceGateConfig::default(),
         }
@@ -1829,12 +2281,17 @@ pub fn default_data_dir() -> PathBuf {
             return PathBuf::from(d);
         }
     }
+    usual_data_dir()
+}
+
+/// The data folder when neither `--home` nor `EVA_HOME` names one. `eva` without either uses it too.
+pub fn usual_data_dir() -> PathBuf {
     home_dir().join(".eva-runtime")
 }
 
 /// Load secret value from environment OR owner-only `~/.eva-runtime/secrets.env` (`KEY=VALUE`).
 pub fn load_secret(key: &str) -> Option<String> {
-    if let Ok(v) = std::env::var(key) {
+    if let Some(v) = eva_router::own_key(key) {
         if !v.trim().is_empty() {
             return Some(v.trim().to_string());
         }
@@ -1864,6 +2321,7 @@ pub fn load_config_str(txt: &str) -> Result<EvaConfig, toml::de::Error> {
     let raw: toml::Value = toml::from_str(txt)?;
     let has_models = raw.get("models").is_some();
     let mut cfg: EvaConfig = toml::from_str(txt)?;
+    cfg.lanes.iter_mut().for_each(LaneConfig::follow_key_pointer);
     cfg.lanes_override_models = !cfg.lanes.is_empty() && has_models;
     Ok(cfg)
 }
@@ -1879,27 +2337,16 @@ pub fn persist_harness_settings_to_toml(
     fs::create_dir_all(data_dir)
         .map_err(|e| format!("Could not prepare settings folder {}: {e}", data_dir.display()))?;
     let path = data_dir.join("eva.toml");
-    let mut root: toml::map::Map<String, toml::Value> = if path.is_file() {
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-        if raw.trim().is_empty() {
-            toml::map::Map::new()
-        } else {
-            let val: toml::Value = toml::from_str(&raw)
-                .map_err(|e| format_toml_parse_error(&path, &raw, &e))?;
-            match val {
-                toml::Value::Table(t) => t,
-                _ => {
-                    return Err(format!(
-                        "Settings file {} must contain a TOML table.",
-                        path.display()
-                    ));
-                }
-            }
-        }
-    } else {
-        toml::map::Map::new()
-    };
+    // `eva settings set` may change the file at the same moment.
+    let _held = eva_harness::hold_settings(&path);
+    // A file Eva cannot start with is the person's to repair. Never write over it.
+    let before = crate::settings_health::usable_text(data_dir)
+        .map_err(|e| {
+            format!("{} Eva does not change a broken settings file. Repair it first under Settings, Health checks.", e.message)
+        })?
+        .unwrap_or_default();
+    let mut root: toml::map::Map<String, toml::Value> =
+        toml::from_str(&before).map_err(|e| format_toml_parse_error(&path, &before, &e))?;
 
     root.insert(
         "chat_engine".to_string(),
@@ -1945,13 +2392,8 @@ pub fn persist_harness_settings_to_toml(
 
     let rendered = toml::to_string_pretty(&toml::Value::Table(root))
         .map_err(|e| format!("Could not format eva.toml: {e}"))?;
-    let tmp = data_dir.join(format!(".eva.toml.tmp.{}", uuid::Uuid::new_v4().simple()));
-    fs::write(&tmp, rendered.as_bytes())
-        .map_err(|e| format!("Could not write temporary settings file: {e}"))?;
-    if let Err(e) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Could not update {}: {e}", path.display()));
-    }
+    eva_harness::replace_settings(&path, &rendered).map_err(|e| format!("Could not update {}: {e}", path.display()))?;
+    crate::settings_health::follow_own_change(data_dir, &before, &rendered);
     Ok(path)
 }
 
@@ -1994,6 +2436,21 @@ pub struct LoadedConfig {
     pub source: Option<PathBuf>,
     pub unknown_keys: Vec<UnknownKey>,
     pub lane_statuses: Vec<LaneStatus>,
+    /// The exact text that was loaded, `None` when there was no file.
+    pub text: Option<String>,
+    /// Why `eva.toml` could not be used, when this is the copy of the last working settings.
+    pub instead_of: Option<SettingsError>,
+}
+
+/// Name of the settings file in the data folder.
+pub const SETTINGS_FILE: &str = "eva.toml";
+
+/// Why a settings file cannot be used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsError {
+    /// One plain sentence with the path and the reason.
+    pub message: String,
+    pub line: Option<usize>,
 }
 
 /// Convert a byte offset into 1-based `(line, column)` within `txt`.
@@ -2027,7 +2484,7 @@ pub fn format_toml_parse_error(path: &Path, txt: &str, err: &toml::de::Error) ->
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let reason = reason.trim_end_matches('.');
+    let reason = eva_doctor::settings::hide_values(reason.trim_end_matches('.'));
     format!(
         "Settings file {} could not be read at line {line}, column {col}: {reason}.",
         path.display()
@@ -2136,6 +2593,8 @@ const TOP_KEYS: &[&str] = &[
     "runs",
     "web",
     "chat",
+    "chats",
+    "harness",
     "router",
     "evidence_gate",
 ];
@@ -2161,6 +2620,7 @@ const TERMINAL_KEYS: &[&str] = &[
     "allowed_cwd_roots",
 ];
 const CHAT_KEYS: &[&str] = &["approval_wait_secs", "fallback_to_classic"];
+const HARNESS_KEYS: &[&str] = &["command_limit_secs", "max_steps", "tuning"];
 const ROUTER_KEYS: &[&str] = &["cli_timeout_grace_secs"];
 const EVIDENCE_GATE_KEYS: &[&str] = &["judges", "timeout_secs", "small_checks"];
 const WEB_KEYS: &[&str] = &[
@@ -2210,9 +2670,11 @@ const ROUTINES_KEYS: &[&str] = &[
     "morning_brief_timeout_secs",
     "custom_enabled",
     "run_timeout_secs",
+    "retry_after_secs",
     "max_steps",
     "max_custom",
     "keep_runs",
+    "notifications",
 ];
 const MODELS_KEYS: &[&str] = &[
     "tier1_vertex_adc",
@@ -2259,6 +2721,8 @@ const LANE_KEYS: &[&str] = &[
     "api_key",
     "api_key_env",
     "api_key_vault",
+    "api_key_file",
+    "credentials_file",
     "bin",
     "args",
     "preset",
@@ -2283,6 +2747,8 @@ const ACCOUNT_KEYS: &[&str] = &[
     "password_env_key",
     "enabled",
 ];
+/// All but the two of the speech server belonged to Recordings, which left Eva. An eva.toml that
+/// still has them is fine.
 const RECORDINGS_KEYS: &[&str] = &[
     "enabled",
     "speech_url",
@@ -2341,6 +2807,12 @@ pub fn find_unknown_keys(raw: &toml::Value) -> Vec<UnknownKey> {
     }
     if let Some(t) = root.get("chat").and_then(toml::Value::as_table) {
         check_table_keys(t, "chat", CHAT_KEYS, &mut out);
+    }
+    if let Some(t) = root.get("chats").and_then(toml::Value::as_table) {
+        check_table_keys(t, "chats", &["put_away_after"], &mut out);
+    }
+    if let Some(t) = root.get("harness").and_then(toml::Value::as_table) {
+        check_table_keys(t, "harness", HARNESS_KEYS, &mut out);
     }
     if let Some(t) = root.get("web").and_then(toml::Value::as_table) {
         check_table_keys(t, "web", WEB_KEYS, &mut out);
@@ -2433,6 +2905,7 @@ fn compute_lane_statuses(cfg: &EvaConfig, raw: Option<&toml::Value>) -> Vec<Lane
         let raw_lanes = raw
             .and_then(|v| v.get("lanes"))
             .and_then(toml::Value::as_array);
+        let state = cfg.lane_secrets.read();
         return cfg
             .lanes
             .iter()
@@ -2460,19 +2933,26 @@ fn compute_lane_statuses(cfg: &EvaConfig, raw: Option<&toml::Value>) -> Vec<Lane
                         };
                         bin_name_only(&bin)
                     }
+                    "codex" => "ChatGPT plan".to_string(),
                     _ => "unknown".to_string(),
                 };
                 let explicitly_disabled = raw_table_explicitly_disabled(raw_tbl);
+                let has_sa_project = !lane.credentials_file.trim().is_empty()
+                    && state.sa_projects.contains_key(&lane.id);
                 let (on, off_reason) = if !lane.enabled {
                     (false, Some("switched off in the settings file".to_string()))
-                } else if kind_norm == "vertex" && lane.project_id.trim().is_empty() {
+                } else if !matches!(kind_norm.as_str(), "vertex" | "openai" | "codex" | "cli") {
+                    (false, Some("unknown lane kind".to_string()))
+                } else if let Some(reason) = state.not_ready.get(&lane.id) {
+                    (false, Some(reason.clone()))
+                } else if kind_norm == "vertex"
+                    && lane.project_id.trim().is_empty()
+                    && !lane.wants_key()
+                    && !has_sa_project
+                {
                     (false, Some("no project id".to_string()))
                 } else if kind_norm == "openai" && lane.base_url.trim().is_empty() {
                     (false, Some("no address".to_string()))
-                } else if !matches!(kind_norm.as_str(), "vertex" | "openai" | "cli") {
-                    (false, Some("unknown lane kind".to_string()))
-                } else if let Some(reason) = cfg.lane_secrets.not_ready.get(&lane.id) {
-                    (false, Some(reason.clone()))
                 } else {
                     (true, None)
                 };
@@ -2671,18 +3151,31 @@ impl LoadedConfig {
                 None => lines.push(format!("Key '{}' is not understood.", uk.path)),
             }
         }
+        lines.extend(eva_harness::HarnessTuning::gone(self.config.harness.tuning.iter().map(String::as_str)));
         lines.join("\n")
     }
 }
 
 /// Parse `eva.toml` text with strict error reporting, unknown-key inspection, and lane statuses.
 /// Does not access the system credential vault or environment variables.
-pub fn load_config_from_str_checked(path: &Path, txt: &str) -> Result<LoadedConfig, String> {
-    let raw: toml::Value =
-        toml::from_str(txt).map_err(|e| format_toml_parse_error(path, txt, &e))?;
+pub fn parse_settings(path: &Path, txt: &str) -> Result<LoadedConfig, SettingsError> {
+    let refused = |e: toml::de::Error| SettingsError {
+        message: format_toml_parse_error(path, txt, &e),
+        line: e.span().map(|s| line_col_from_offset(txt, s.start).0),
+    };
+    let raw: toml::Value = toml::from_str(txt).map_err(refused)?;
     let has_models = raw.get("models").is_some();
-    let mut cfg: EvaConfig =
-        toml::from_str(txt).map_err(|e| format_toml_parse_error(path, txt, &e))?;
+    let mut cfg: EvaConfig = toml::from_str(txt).map_err(refused)?;
+    cfg.lanes.iter_mut().for_each(LaneConfig::follow_key_pointer);
+    if !is_host_and_port(&cfg.server.bind) {
+        return Err(SettingsError {
+            message: format!(
+                "Settings file {} could not be used: bind under [server] must be an address and a port, such as 127.0.0.1:4310.",
+                path.display()
+            ),
+            line: None,
+        });
+    }
     cfg.lanes_override_models = !cfg.lanes.is_empty() && has_models;
     let unknown_keys = find_unknown_keys(&raw);
     let lane_statuses = compute_lane_statuses(&cfg, Some(&raw));
@@ -2691,55 +3184,117 @@ pub fn load_config_from_str_checked(path: &Path, txt: &str) -> Result<LoadedConf
         source: Some(path.to_path_buf()),
         unknown_keys,
         lane_statuses,
+        text: Some(txt.to_string()),
+        instead_of: None,
     })
 }
 
-/// Load `<data_dir>/eva.toml` strictly: absent file returns defaults, parse/read error returns
-/// one plain sentence with path, line, column, and reason.
-pub fn load_config_from_dir(data_dir: &Path) -> Result<LoadedConfig, String> {
-    let p = data_dir.join("eva.toml");
-    let txt = match fs::read_to_string(&p) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let cfg = EvaConfig::default();
-            let lane_statuses = compute_lane_statuses(&cfg, None);
-            return Ok(LoadedConfig {
-                config: cfg,
-                source: None,
-                unknown_keys: Vec::new(),
-                lane_statuses,
-            });
-        }
-        Err(e) => {
-            return Err(format!(
-                "Settings file {} could not be read: {e}.",
-                p.display()
-            ));
-        }
+fn is_host_and_port(bind: &str) -> bool {
+    bind.rsplit_once(':')
+        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
+}
+
+/// [`parse_settings`] with the plain sentence as its error.
+pub fn load_config_from_str_checked(path: &Path, txt: &str) -> Result<LoadedConfig, String> {
+    parse_settings(path, txt).map_err(|e| e.message)
+}
+
+/// Text of a settings file, `None` when there is no such file.
+pub fn read_settings(path: &Path) -> Result<Option<String>, SettingsError> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(SettingsError {
+            message: format!("Settings file {} could not be read: {e}.", path.display()),
+            line: None,
+        }),
+    }
+}
+
+/// Load `<data_dir>/<name>` strictly: an absent file returns defaults, a file that cannot be used
+/// returns one plain sentence with path, line, column, and reason.
+pub fn load_config_from_dir(data_dir: &Path, name: &str) -> Result<LoadedConfig, SettingsError> {
+    let p = data_dir.join(name);
+    let Some(txt) = read_settings(&p)? else {
+        let cfg = EvaConfig::default();
+        let lane_statuses = compute_lane_statuses(&cfg, None);
+        return Ok(LoadedConfig {
+            config: cfg,
+            source: None,
+            unknown_keys: Vec::new(),
+            lane_statuses,
+            text: None,
+            instead_of: None,
+        });
     };
-    let raw: toml::Value =
-        toml::from_str(&txt).map_err(|e| format_toml_parse_error(&p, &txt, &e))?;
-    let mut loaded = load_config_from_str_checked(&p, &txt)?;
+    let mut loaded = parse_settings(&p, &txt)?;
     loaded.config.reload_lane_keys();
-    loaded.lane_statuses = compute_lane_statuses(&loaded.config, Some(&raw));
+    let raw = toml::from_str(&txt).ok();
+    loaded.lane_statuses = compute_lane_statuses(&loaded.config, raw.as_ref());
     Ok(loaded)
-}
-
-/// Load `<EVA_HOME>/eva.toml` strictly with startup diagnostics.
-pub fn load_config_checked() -> Result<LoadedConfig, String> {
-    load_config_from_dir(&default_data_dir())
-}
-
-#[allow(dead_code)]
-pub fn load_config() -> EvaConfig {
-    load_config_checked()
-        .map(|l| l.config)
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_pointer_is_followed_and_never_taken_for_the_key() {
+        let lanes = "[[lanes]]\nid = \"one\"\nkind = \"vertex\"\nmodel = \"gemini-demo\"\napi_key = \"env:DEMO_POINTED\"\n\
+                     [[lanes]]\nid = \"two\"\nkind = \"vertex\"\nmodel = \"gemini-demo\"\napi_key = \"vault:lane:two\"\n";
+        let strict = parse_settings(Path::new("eva.toml"), lanes).unwrap().config;
+        for mut cfg in [load_config_str(lanes).unwrap(), strict] {
+            use eva_plugins::Vault;
+            let vault = eva_plugins::MemoryVault::new();
+            vault.put(eva_plugins::VAULT_SERVICE, "lane:two", "demo-google-key-2").unwrap();
+            cfg.resolve_lane_keys_with(|name| (name == "DEMO_POINTED").then(|| "demo-google-key-1".to_string()), &vault);
+            let keys: Vec<_> = cfg
+                .ready_lanes()
+                .into_iter()
+                .map(|lane| match lane.kind {
+                    eva_router::LaneKind::Vertex { api_key: Some(key), .. } => key.expose().to_string(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(keys, ["demo-google-key-1", "demo-google-key-2"]);
+            assert_eq!(cfg.google_key_variables().collect::<Vec<_>>(), ["DEMO_POINTED"]);
+        }
+    }
+
+    #[test]
+    fn a_key_that_the_owner_removed_does_not_come_back_when_the_vault_opens() {
+        use eva_plugins::Vault;
+        let mut cfg = load_config_str("[[lanes]]\nid = \"one\"\nkind = \"vertex\"\nmodel = \"gemini-demo\"\napi_key_vault = \"lane:one\"\n").unwrap();
+        cfg.resolve_lane_keys_with(|_| None, &eva_plugins::MemoryVault::new());
+        cfg.forget_lane_vault_slot("lane:one");
+        let vault = eva_plugins::MemoryVault::new();
+        vault.put(eva_plugins::VAULT_SERVICE, "lane:one", "demo-google-key-1").unwrap();
+        assert!(cfg.recheck_lane_keys(|_| None, Some(&vault)).is_empty());
+        assert!(cfg.ready_lanes().is_empty());
+    }
+
+    /// The doctor cannot depend on the daemon, so it keeps its own copy of these lists. A key
+    /// missing there tells people that a setting Eva reads is a mistake.
+    #[test]
+    fn doctor_knows_the_same_settings_keys() {
+        fn lists(source: &str) -> BTreeMap<String, BTreeSet<String>> {
+            let mut out = BTreeMap::new();
+            for part in source.split("\nconst ").skip(1) {
+                let Some((name, rest)) = part.split_once(": &[&str] =") else { continue };
+                if let (true, Some((body, _))) = (name.ends_with("_KEYS"), rest.split_once("];")) {
+                    let keys = body.split('"').skip(1).step_by(2).map(String::from).collect();
+                    out.insert(name.trim_start_matches("SETTINGS_").to_owned(), keys);
+                }
+            }
+            out
+        }
+        let daemon = lists(include_str!("config.rs"));
+        let doctor = lists(include_str!("../../eva-doctor/src/checks.rs"));
+        assert!(daemon.len() > 15, "{daemon:?}");
+        for (name, keys) in &daemon {
+            assert_eq!(doctor.get(name), Some(keys), "{name} differs in crates/eva-doctor/src/checks.rs");
+        }
+    }
 
     #[test]
     fn chat_engine_defaults_to_classic_and_supports_per_agent_override() {
@@ -3103,6 +3658,58 @@ api_key_vault = "lane:vault-ok"
     }
 
     #[test]
+    fn a_lane_key_that_turns_up_later_works_without_a_restart() {
+        use eva_plugins::{MemoryVault, Vault, VAULT_SERVICE};
+        let vault = MemoryVault::new();
+        let mut cfg = load_config_str(
+            r#"
+[[lanes]]
+id = "from-env"
+kind = "openai"
+base_url = "http://127.0.0.1:9000/v1"
+model = "demo"
+api_key_env = "DEMO_LATE_KEY"
+
+[[lanes]]
+id = "from-vault"
+kind = "openai"
+base_url = "http://127.0.0.1:9001/v1"
+model = "demo"
+api_key_vault = "lane:from-vault"
+"#,
+        )
+        .unwrap();
+        cfg.resolve_lane_keys_with(|_| None, &vault);
+        let running = cfg.clone();
+        assert!(running.ready_lanes().is_empty());
+        assert!(running.lane_key_step("from-env").unwrap().contains("Add DEMO_LATE_KEY to secrets.env"));
+        assert!(running.lane_key_step("from-vault").unwrap().contains("Store the key again"));
+
+        // The regular look reads key variables only and never opens the vault.
+        vault.put(VAULT_SERVICE, "lane:from-vault", "vault-key").unwrap();
+        let env = |value: &'static str| move |_: &str| Some(value.to_string());
+        assert_eq!(cfg.recheck_lane_keys(env("first"), None), ["from-env"]);
+        assert_eq!(cfg.recheck_lane_keys(env("first"), Some(&vault)), ["from-vault"]);
+        assert_eq!(running.ready_lanes().len(), 2, "every view of the settings sees the keys");
+        assert_eq!(running.lane_key_step("from-env"), None);
+
+        // A changed key replaces the old one, a vanished one leaves it, a removed one stays away.
+        let key_of = |cfg: &EvaConfig, id: &str| {
+            cfg.file_lanes().into_iter().find(|l| l.id == id).map(|l| match l.kind {
+                eva_router::LaneKind::OpenAi { api_key, .. } => api_key,
+                other => panic!("unexpected kind: {other:?}"),
+            })
+        };
+        assert!(cfg.recheck_lane_keys(env("second"), None).is_empty());
+        assert_eq!(key_of(&running, "from-env").as_deref(), Some("second"));
+        cfg.recheck_lane_keys(|_| None, None);
+        assert_eq!(key_of(&running, "from-env").as_deref(), Some("second"));
+        cfg.forget_lane_vault_slot("lane:from-vault");
+        cfg.recheck_lane_keys(env("second"), Some(&vault));
+        assert_eq!(key_of(&running, "from-vault"), None);
+    }
+
+    #[test]
     fn unparseable_settings_file_returns_plain_sentence_with_path_line_col_reason() {
         let dir = std::env::temp_dir().join(format!(
             "eva-cfg-bad-toml-{}",
@@ -3113,7 +3720,7 @@ api_key_vault = "lane:vault-ok"
         fs::write(&cfg_path, "owner_name = \"Alex\"\n[server\nbind = \"127.0.0.1:4310\"\n")
             .unwrap();
 
-        let err = load_config_from_dir(&dir).unwrap_err();
+        let err = load_config_from_dir(&dir, SETTINGS_FILE).unwrap_err().message;
         assert!(err.contains(&cfg_path.display().to_string()), "missing path: {err}");
         assert!(err.contains("line 2"), "missing line 2: {err}");
         assert!(err.contains("column "), "missing column: {err}");
@@ -3121,6 +3728,41 @@ api_key_vault = "lane:vault-ok"
         assert!(err.ends_with('.'), "expected sentence ending with period: {err}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `eva settings set` has read the file and has not written it yet when a page saves the engine.
+    #[test]
+    fn a_page_and_a_command_that_save_settings_at_once_both_keep_their_change() {
+        let dir = std::env::temp_dir().join(format!("eva-cfg-at-once-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SETTINGS_FILE);
+        fs::write(&path, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let elsewhere = dir.join("elsewhere.toml");
+            fs::rename(&path, &elsewhere).unwrap();
+            fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o600)).unwrap();
+            symlink(&elsewhere, &path).unwrap();
+        }
+        let held = eva_harness::hold_settings(&path);
+        let from = dir.clone();
+        let page = std::thread::spawn(move || {
+            persist_harness_settings_to_toml(&from, ChatEngine::Harness, "chat", &FreehandConfig::default()).unwrap();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        eva_harness::replace_settings(&path, "owner_name = \"Alex\"\n").unwrap();
+        drop(held);
+        page.join().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("owner_name = \"Alex\"") && text.contains("chat_engine = \"harness\""), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3131,7 +3773,7 @@ api_key_vault = "lane:vault-ok"
         ));
         fs::create_dir_all(&dir).unwrap();
 
-        let loaded = load_config_from_dir(&dir).unwrap();
+        let loaded = load_config_from_dir(&dir, SETTINGS_FILE).unwrap();
         assert!(loaded.source.is_none());
         assert_eq!(loaded.config.chat_engine, ChatEngine::Classic);
         assert!(loaded.unknown_keys.is_empty());
@@ -3218,12 +3860,17 @@ id = "disabled-lane"
 kind = "openai"
 enabled = false
 base_url = "http://192.0.2.20:9000/v1"
+
+[[lanes]]
+id = "plan"
+kind = "codex"
 "#;
         let two_off = load_config_from_str_checked(&two_off_path, two_off_txt).unwrap();
         let two_off_report = two_off.startup_report();
         assert!(two_off_report.contains("cloud-vertex (vertex (us-central1)): off (no project id)"));
         assert!(two_off_report.contains("remote-openai (none): off (no address)"));
         assert!(two_off_report.contains("disabled-lane (192.0.2.20:9000): off (switched off in the settings file)"));
+        assert!(two_off_report.contains("plan (ChatGPT plan): on"));
     }
 
     #[test]
@@ -3293,6 +3940,45 @@ args = ["--token", "{secret_cli_arg}"]
         }
         assert!(report.contains("o1 (api.example.com:8443): on"));
         assert!(report.contains("c1 (omp): on"));
+    }
+
+    #[test]
+    fn harness_settings_reach_the_built_in_agent_and_wrong_names_are_refused() {
+        let start = EvaConfig::default().harness.turn_config();
+        assert_eq!(start.tuning, eva_harness::HarnessTuning::everywhere());
+        assert_eq!(EvaConfig::default().harness.work_config().tuning, eva_harness::HarnessTuning::in_a_folder());
+        assert_eq!(start.command_timeout_max, eva_harness::HarnessConfig::default().command_timeout_max);
+        assert_eq!((start.max_steps, EvaConfig::default().routines.max_steps), (200, 100));
+
+        let text = "[harness]\ncommand_limit_secs = 1800\nmax_steps = 60\ntuning = [\"work_context\", \"no_shell_line\"]\n";
+        let loaded = load_config_from_str_checked(Path::new("/tmp/demo/eva.toml"), text).unwrap();
+        assert!(loaded.unknown_keys.is_empty());
+        let set = loaded.config.harness.turn_config();
+        assert_eq!((set.command_timeout_max.as_secs(), set.max_steps), (1800, 60));
+        assert!(set.tuning.work_context && !set.tuning.shell_line && set.tuning.keep_going, "names change what is on already");
+
+        let wrong = load_config_str("[harness]\ntuning = [\"faster\"]\n").unwrap_err().to_string();
+        assert!(wrong.contains("'faster' is not known"), "{wrong}");
+        // Nobody who writes 0 wants every command or every turn to end at once.
+        for name in ["command_limit_secs", "max_steps"] {
+            let none = load_config_str(&format!("[harness]\n{name} = 0\n")).unwrap_err().to_string();
+            assert!(none.contains(&format!("{name} must be at least 1")), "{none}");
+        }
+    }
+
+    #[test]
+    fn gone_tuning_names_load_with_a_notice_and_keep_remaining_switches() {
+        let text = "[harness]\ntuning = [\"finish_check\", \"no_edit_lines\", \"no_shell_line\"]\n";
+        let loaded = load_config_from_str_checked(Path::new("/tmp/demo/eva.toml"), text).unwrap();
+        assert!(loaded.unknown_keys.is_empty());
+        let turn = loaded.config.harness.turn_config();
+        assert!(!turn.tuning.shell_line && turn.tuning.keep_going);
+        let work = loaded.config.harness.work_config();
+        assert!(!work.tuning.shell_line && work.tuning.core);
+        let report = loaded.startup_report();
+        assert!(report.contains("tuning: 'finish_check' is no longer part of Eva and is ignored."), "{report}");
+        assert!(report.contains("tuning: 'no_edit_lines' is no longer part of Eva and is ignored."), "{report}");
+        assert!(!report.contains("no_shell_line"), "{report}");
     }
 
     #[test]
@@ -3590,5 +4276,218 @@ timeout_secs = 60
         assert_eq!(loaded.config.evidence_gate.judges, 1);
         assert_eq!(loaded.config.evidence_gate.timeout_secs, Some(60));
         assert!(!loaded.config.evidence_gate.small_checks);
+    }
+
+    #[test]
+    fn lane_config_redacts_file_paths_in_debug_and_serialized_output_while_toml_persistence_works() {
+        let dir = std::env::temp_dir().join(format!(
+            "eva-cfg-file-redaction-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("private-dir").join("demo-key.txt");
+        let sa_path = dir.join("private-dir").join("demo-sa.json");
+        fs::create_dir_all(key_path.parent().unwrap()).unwrap();
+        fs::write(&key_path, "made-up-vertex-key-12345\n").unwrap();
+        fs::write(
+            &sa_path,
+            r#"{"type":"service_account","project_id":"demo-sa-proj","private_key":"made-up"}"#,
+        )
+        .unwrap();
+
+        let toml_txt = format!(
+            "[[lanes]]\nid = \"g-key\"\nkind = \"vertex\"\nmodel = \"gemini-4-neon\"\napi_key_file = {}\n\n\
+             [[lanes]]\nid = \"g-sa\"\nkind = \"vertex\"\nmodel = \"gemini-4-carbon\"\ncredentials_file = {}\n",
+            toml::Value::String(key_path.to_string_lossy().to_string()),
+            toml::Value::String(sa_path.to_string_lossy().to_string()),
+        );
+        let cfg_path = dir.join(SETTINGS_FILE);
+        fs::write(&cfg_path, &toml_txt).unwrap();
+
+        // Loading from TOML still reads the paths and knows api_key_file/credentials_file.
+        let loaded = load_config_from_dir(&dir, SETTINGS_FILE).unwrap();
+        assert!(loaded.unknown_keys.is_empty(), "{:?}", loaded.unknown_keys);
+        assert_eq!(loaded.config.lanes[0].api_key_file, key_path.to_string_lossy());
+        assert_eq!(loaded.config.lanes[1].credentials_file, sa_path.to_string_lossy());
+        assert!(loaded.lane_statuses.iter().all(|s| s.on), "{:?}", loaded.lane_statuses);
+
+        // Debug and serialized representations of LaneConfig and EvaConfig must never expose paths.
+        let forbidden = ["private-dir", "demo-key.txt", "demo-sa.json"];
+        for text in [
+            format!("{:?}", loaded.config.lanes[0]),
+            format!("{:#?}", loaded.config.lanes[1]),
+            format!("{:?}", loaded.config),
+            serde_json::to_string(&loaded.config.lanes[0]).unwrap(),
+            serde_json::to_string(&loaded.config.lanes[1]).unwrap(),
+            serde_json::to_string(&loaded.config).unwrap(),
+            toml::to_string(&loaded.config).unwrap(),
+        ] {
+            for needle in forbidden {
+                assert!(!text.contains(needle), "leaked {needle}: {text}");
+            }
+        }
+
+        // TOML persistence preserves the chosen paths when unrelated settings are updated.
+        persist_harness_settings_to_toml(&dir, ChatEngine::Harness, "chat", &FreehandConfig::default()).unwrap();
+        let persisted = fs::read_to_string(&cfg_path).unwrap();
+        assert!(persisted.contains("api_key_file =") && persisted.contains("demo-key.txt"), "{persisted}");
+        assert!(persisted.contains("credentials_file =") && persisted.contains("demo-sa.json"), "{persisted}");
+
+        // Deleting the service-account file reports the missing file instead of masking as "no project id".
+        fs::remove_file(&sa_path).unwrap();
+        let broken = load_config_from_dir(&dir, SETTINGS_FILE).unwrap();
+        let sa_status = broken.lane_statuses.iter().find(|s| s.name == "g-sa").unwrap();
+        assert!(!sa_status.on);
+        assert!(
+            sa_status.off_reason.as_deref().is_some_and(|r| r.contains("not found")),
+            "missing credentials_file was masked: {sa_status:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_added_service_account_and_key_file_lanes_recheck_and_recover() {
+        let dir = std::env::temp_dir().join(format!(
+            "eva-cfg-live-file-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let sa_path = dir.join("live-sa.json");
+        let sa_json = r#"{"type":"service_account","project_id":"demo-live-proj","private_key":"made-up"}"#;
+        fs::write(&sa_path, sa_json).unwrap();
+
+        let cfg = EvaConfig::default();
+        let live: LaneConfig = serde_json::from_value(serde_json::json!({
+            "id": "gemini-sa",
+            "kind": "vertex",
+            "enabled": true,
+            "model": "gemini-4-neon",
+            "credentials_file": sa_path.to_string_lossy(),
+        }))
+        .unwrap();
+        cfg.add_live_lane(live);
+        assert_eq!(cfg.ready_lanes().len(), 1);
+        assert_eq!(cfg.lane_key_step("gemini-sa"), None);
+
+        // Deleting the live-added SA file marks it not_ready with a missing-file reason and path-free step.
+        fs::remove_file(&sa_path).unwrap();
+        cfg.recheck_lane_keys(|_| None, None);
+        let reasons = cfg.lane_not_ready_reasons();
+        assert!(
+            reasons.get("gemini-sa").is_some_and(|r| r.contains("not found")),
+            "missing SA file not reported: {reasons:?}"
+        );
+        assert!(cfg.ready_lanes().is_empty());
+        let step = cfg.lane_key_step("gemini-sa").expect("step for live-added SA lane");
+        assert!(step.contains("credentials_file") && !step.contains("live-sa.json"), "{step}");
+
+        // Restoring the file makes the live-added lane ready again on recheck.
+        fs::write(&sa_path, sa_json).unwrap();
+        assert_eq!(cfg.recheck_lane_keys(|_| None, None), ["gemini-sa"]);
+        assert!(cfg.lane_not_ready_reasons().is_empty());
+        assert_eq!(cfg.lane_key_step("gemini-sa"), None);
+        assert_eq!(cfg.ready_lanes().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configured_openai_and_vertex_lanes_default_to_600s_and_preserve_overrides() {
+        let wrapper: CodexWrapperConfig = toml::from_str("").unwrap();
+        assert_eq!(wrapper.timeout_secs, 60, "the older command wrapper keeps its time limit");
+        let cfg: EvaConfig = toml::from_str(
+            r#"
+[[lanes]]
+id = "openai-default"
+kind = "openai"
+enabled = true
+base_url = "http://127.0.0.1:8080/v1"
+model = "demo-model"
+
+[[lanes]]
+id = "vertex-default"
+kind = "vertex"
+enabled = true
+project_id = "demo-project"
+model = "gemini-4-neon"
+
+[[lanes]]
+id = "openai-short"
+kind = "openai"
+enabled = true
+base_url = "http://127.0.0.1:8081/v1"
+model = "demo-model"
+timeout_secs = 45
+
+[[lanes]]
+id = "openai-long"
+kind = "openai"
+enabled = true
+base_url = "http://127.0.0.1:8082/v1"
+model = "demo-model"
+timeout_secs = 900
+
+[[lanes]]
+id = "vertex-short"
+kind = "vertex"
+enabled = true
+project_id = "demo-project"
+model = "gemini-4-neon"
+timeout_secs = 45
+
+[[lanes]]
+id = "vertex-long"
+kind = "vertex"
+enabled = true
+project_id = "demo-project"
+model = "gemini-4-neon"
+timeout_secs = 900
+"#,
+        )
+        .unwrap();
+        let lanes = cfg.effective_lanes();
+        let timeout_of = |id: &str| {
+            lanes
+                .iter()
+                .find(|l| l.id == id)
+                .unwrap_or_else(|| panic!("missing lane {id}"))
+                .limits
+                .timeout_secs
+        };
+        assert_eq!(timeout_of("openai-default"), 600);
+        assert_eq!(timeout_of("vertex-default"), 600);
+        assert_eq!(timeout_of("openai-short"), 45);
+        assert_eq!(timeout_of("openai-long"), 900);
+        assert_eq!(timeout_of("vertex-short"), 45);
+        assert_eq!(timeout_of("vertex-long"), 900);
+
+        let legacy: EvaConfig = toml::from_str(
+            r#"
+[models.tier1_vertex_adc]
+enabled = true
+project_id = "demo-project"
+model = "gemini-4-neon"
+
+[models.tier2_windows_gpu]
+enabled = true
+base_url = "http://127.0.0.1:8080/v1"
+model = "demo-model"
+
+[models.tier4_fedora_local]
+enabled = true
+base_url = "http://127.0.0.1:8081/v1"
+model = "demo-backup"
+"#,
+        )
+        .unwrap();
+        let legacy_lanes = legacy.effective_lanes();
+        for id in ["tier1_vertex_adc", "tier2_windows_gpu", "tier4_fedora_local"] {
+            let lane = legacy_lanes
+                .iter()
+                .find(|l| l.id == id)
+                .unwrap_or_else(|| panic!("missing legacy lane {id}"));
+            assert_eq!(lane.limits.timeout_secs, 600, "{id}");
+        }
     }
 }

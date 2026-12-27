@@ -23,6 +23,7 @@ fn check_catalog(script: &'static str) {
     };
     let deadline = Instant::now() + HEADLESS_TEST_TIMEOUT;
     let mut session = CdpSession::launch(browser, deadline).unwrap();
+    let script = &format!("{}\n{script}", include_str!("fixtures/message-box-common.js"));
     for (width, height, dark) in [(1280, 800, false), (390, 844, true), (320, 640, false)] {
         let handle = PreviewServer::bind("127.0.0.1:0").unwrap().spawn();
         session

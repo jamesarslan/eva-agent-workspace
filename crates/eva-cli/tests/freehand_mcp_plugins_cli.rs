@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{accept_with_timeout, run_eva_cmd, wait_child_with_timeout, DEFAULT_ACCEPT_TIMEOUT, DEFAULT_CMD_TIMEOUT};
+use common::{accept_model_request, run_eva_cmd, wait_child_with_timeout, DEFAULT_ACCEPT_TIMEOUT, DEFAULT_CMD_TIMEOUT};
 
 use std::fs;
 use std::io::{Read, Write};
@@ -60,7 +60,7 @@ impl Drop for ScratchDir {
 
 fn eva_command(args: &[&str], scratch: &ScratchDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eva"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("USERPROFILE", scratch.home())
         .env("HOME", scratch.home())
         .env("EVA_HOME", scratch.eva_home())
@@ -79,6 +79,7 @@ fn run_eva(args: &[&str], scratch: &ScratchDir) -> Output {
     run_eva_cmd(&mut eva_command(args, scratch))
 }
 
+#[cfg(feature = "full")]
 fn run_hook_with_stdin(
     scratch: &ScratchDir,
     payload: &Value,
@@ -105,6 +106,7 @@ fn run_hook_with_stdin(
     wait_child_with_timeout(child, DEFAULT_CMD_TIMEOUT)
 }
 
+#[cfg(feature = "full")]
 #[test]
 fn hook_freehand_pre_bash_protects_auth_json_plan_mode_and_safe_mode() {
     let scratch = ScratchDir::new("hook");
@@ -247,6 +249,7 @@ fn hook_freehand_pre_bash_protects_auth_json_plan_mode_and_safe_mode() {
     );
 }
 
+#[cfg(feature = "full")]
 #[test]
 fn freehand_setup_is_idempotent_preserves_auth_json_and_writes_local_config() {
     let scratch = ScratchDir::new("fh-setup");
@@ -418,6 +421,7 @@ fn freehand_setup_is_idempotent_preserves_auth_json_and_writes_local_config() {
     );
 }
 
+#[cfg(feature = "full")]
 #[test]
 fn mcp_serve_handles_initialize_tools_list_and_read_only_over_stdio() {
     let scratch = ScratchDir::new("mcp-serve");
@@ -600,14 +604,21 @@ fn mcp_web_reader_works_without_search_and_honors_service_settings() {
         assert_eq!(messages.len(), 2);
         messages
     };
+    // Search needs no setup.
     let default = run();
-    assert!(default[0].contains("web.reader_url") && default[0].contains("eva_web_read"));
+    assert!(default[0].contains("missing or empty 'query'"));
     assert!(default[1].contains("unsupported address scheme"));
 
     fs::write(&settings, "[web]\nreader_url = \"https://example.com\"\n").unwrap();
-    let configured = run();
-    assert!(configured[0].contains("missing or empty 'query'"));
-    assert_eq!(configured[1], default[1]);
+    assert_eq!(run(), default);
+    fs::write(&settings, "").unwrap();
+
+    // The owner can turn search off. Reading a page still works.
+    let set = run_eva(&["settings", "set", "web.search", "off"], &scratch);
+    assert!(set.status.success(), "{}", String::from_utf8_lossy(&set.stderr));
+    let off = run();
+    assert!(off[0].contains("Web search is switched off"), "{}", off[0]);
+    assert_eq!(off[1], default[1]);
 
     // Never switch to a direct page fetch if settings cannot be parsed.
     fs::write(&settings, "[web\n").unwrap();
@@ -616,6 +627,7 @@ fn mcp_web_reader_works_without_search_and_honors_service_settings() {
         .all(|message| message.contains("settings.toml")));
 }
 
+#[cfg(feature = "full")]
 #[test]
 fn plugins_enable_disable_test_and_data_dir_unification() {
     let scratch = ScratchDir::new("plugins-extra");
@@ -741,6 +753,7 @@ fn plugins_enable_disable_test_and_data_dir_unification() {
     );
 }
 
+#[cfg(feature = "full")]
 #[test]
 fn setup_supports_harness_freehand_flag_and_lists_recommended_options() {
     let scratch = ScratchDir::new("setup-fh");
@@ -917,7 +930,7 @@ fn chat_wires_interactive_question_gate_and_live_todo_events() {
 
     let handle = thread::spawn(move || {
         for resp in responses {
-            let Some(mut stream) = accept_with_timeout(&listener, DEFAULT_ACCEPT_TIMEOUT) else {
+            let Some(mut stream) = accept_model_request(&listener, DEFAULT_ACCEPT_TIMEOUT) else {
                 break;
             };
             let _ = read_http_req(&mut stream);
@@ -987,4 +1000,33 @@ fn chat_wires_interactive_question_gate_and_live_todo_events() {
         stdout.contains("Using your chosen style: done."),
         "expected final answer in stdout:\n{stdout}"
     );
+}
+
+#[test]
+fn mcp_serve_leaves_out_an_app_that_nobody_may_use_yet() {
+    use eva_plugins::{MemoryVault, PluginStore};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let scratch = ScratchDir::new("mcp-outside");
+    let store = PluginStore::with_default_catalog(scratch.eva_home(), MemoryVault::new()).unwrap();
+    let id = store.save_unassigned_account("context7", "Mine", &BTreeMap::new(), &BTreeMap::new()).unwrap().id;
+    let ask = || {
+        let mut child = eva_command(&["mcp", "serve"], &scratch)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().expect("spawn eva mcp serve");
+        let requests = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"cli-test","version":"1.0"}}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"eva_plugins_list","arguments":{}}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"eva_plugin_call","arguments":{"account":"context7","tool":"query-docs"}}}"#, "\n",
+        );
+        child.stdin.take().unwrap().write_all(requests.as_bytes()).unwrap();
+        String::from_utf8(wait_child_with_timeout(child, DEFAULT_CMD_TIMEOUT).stdout).unwrap()
+    };
+    let closed = ask();
+    assert!(!closed.contains(&id), "{closed}");
+    assert!(closed.contains("No enabled plugin"), "{closed}");
+    store.set_account_engines(&id, true, &BTreeSet::new()).unwrap();
+    // With the person's choice the app is listed. The call itself would start its program, so only the list counts.
+    let store_says = store.account(&id).unwrap().open_to_programs();
+    assert!(store_says);
 }

@@ -1,9 +1,9 @@
-// Hash router, the three spaces (Chat, Work, Build), how many tools the side bar shows,
+// Hash router, the three spaces (Chat, Work, Build), how much detail pages show,
 // aria-current sync, heading focus management, and announcements.
 
 import { $, announce } from "./dom.js";
+import { pageTitle } from "./visit.js";
 
-// Build stays available from the switcher and the Automation group.
 export const SPACES = [
   {
     id: "chat",
@@ -35,63 +35,37 @@ export function spaceForRoute(routeName) {
   return "";
 }
 
-// How many tools the side bar shows (Settings, "How much to show"). The ids are kept for saved
-// choices; the names no longer reuse the space names, so nobody mixes them up.
+// How much detail Models, Templates, Settings and Build show (Settings, "How much to show").
+// The ids are kept for saved choices. Every page stays reachable at every level.
 export const LEVELS = ["chat", "work", "build"];
 
 export const LEVEL_META = {
   chat: {
     id: "chat",
     label: "Essentials",
-    description: "Chat, Work, Models, Plugins, Machines and Settings. Build and Watch are in Automation.",
+    description: "The short version of Models, Templates and Settings.",
     next: "work",
-    nextTitle: "Show more tools?",
+    nextTitle: "Show all options?",
     nextExplanation:
-      "This adds Runs, Session history, Routines, Packs, This computer, and Terminal to Tools & System, plus the full list of available models, the order Eva tries her models in, and who does the work for new runs.",
+      "This adds the full list of models, the order Eva tries them in, who does the work for new runs, and every template.",
   },
   work: {
     id: "work",
-    label: "All tools",
-    description: "Every tool: runs, routines, plugins, packs, other computers, and the order of her models.",
+    label: "All options",
+    description: "Every model, their order, agent defaults and all templates.",
     next: "build",
     nextTitle: "Show folder details?",
     nextExplanation:
-      "This adds raw paths and folder details in Models.",
+      "This adds raw paths and folder details in Models, and the Autonomous choice in Build.",
   },
   build: {
     id: "build",
     label: "Everything",
-    description: "All tools, including raw paths and folder details.",
+    description: "All options, including raw paths and folder details.",
     next: "",
     nextTitle: "",
     nextExplanation: "",
   },
-};
-
-export const ROUTE_MIN_LEVEL = {
-  today: "chat",
-  "first-steps": "chat",
-  chat: "chat",
-  work: "chat",
-  "watch-factory": "chat",
-  factories: "chat",
-  templates: "chat",
-  models: "chat",
-  agents: "chat",
-  library: "chat",
-  connections: "chat",
-  usage: "chat",
-  market: "chat",
-  settings: "chat",
-  runs: "work",
-  "run-detail": "work",
-  sessions: "work",
-  routines: "work",
-  packs: "work",
-  plugins: "chat",
-  machines: "chat",
-  computer: "work",
-  terminal: "work",
 };
 
 export function normalizeLevel(raw) {
@@ -105,10 +79,6 @@ export function levelRank(level) {
 
 export function isLevelVisible(minLevel, currentLevel) {
   return levelRank(currentLevel) >= levelRank(minLevel);
-}
-
-export function routeMinLevel(routeName) {
-  return ROUTE_MIN_LEVEL[routeName] || "chat";
 }
 
 export function nextLevelFor(currentLevel) {
@@ -137,7 +107,8 @@ export function parseHash(rawHash) {
     }
   }
   const parts = pathPart.split("/").filter(Boolean);
-  if (!parts.length) return { name: "chat", params: queryParams };
+  const focus = queryParams.focus === "approvals" ? { focus: "approvals" } : {};
+  if (!parts.length) return { name: "chat", params: focus };
   if (parts[0] === "watch-factory") return { name: "watch-factory", params: queryParams };
   if (parts[0] === "work") {
     if (parts[1] === "s" && parts[2]) {
@@ -172,50 +143,60 @@ export function parseHash(rawHash) {
     }
     return { name: "templates", params: queryParams };
   }
+  // A page that Eva no longer has: the chats open, with this sentence.
+  if (parts[0] === "releases") {
+    return { name: "chat", params: {}, gone: "Eva no longer has release plans, and the ones you made stay in her data folder." };
+  }
+  // Only an address made of two IDs can select a conversation. A query string
+  // cannot substitute a different agent, thread or computer.
+  if (parts[0] === "chat") {
+    if (pathPart === "chat" || pathPart === "chat/") return { name: "chat", params: focus };
+    const match = /^chat\/([\w.-]+)(?:\/([\w.-]+))?$/.exec(pathPart);
+    if (!match || [match[1], match[2]].some(id => id === "." || id === "..")) {
+      return { name: "chat", params: { invalidChat: true } };
+    }
+    return { name: "chat", params: { ...focus, agent: match[1], thread: match[2] } };
+  }
+  // A chat or a session on another computer, see other-session.js.
+  if (parts[0] === "there" && parts[1]) {
+    const [there, kind = "", id = "", agent = ""] = parts.slice(1).map(decodeURIComponent);
+    return { name: "chat", params: { there, kind, id, agent } };
+  }
   const known = new Set(["today", "first-steps", "chat", "agents", "connections", "usage", "market", "library", "templates", "sessions", "routines", "computer", "models", "packs", "machines", "plugins", "settings", "terminal"]);
   if (known.has(parts[0])) {
     return { name: parts[0], params: queryParams };
   }
-  return { name: "chat", params: queryParams };
+  return { name: "chat", params: focus };
 }
 
+// The entry of the menu that a page belongs to. A page without one is reached by Search, by its old
+// address, or from the page that names it.
+const BELONGS = { usage: "settings", models: "settings", machines: "settings", computer: "settings", terminal: "settings",
+  market: "connections", plugins: "connections", packs: "connections" };
 export function navKeyForRoute(routeName) {
-  if (routeName === "run-detail") return "runs";
-  if (routeName === "usage") return "settings";
-  return routeName;
+  return BELONGS[routeName] || routeName;
 }
 
 export function syncNavCurrent(routeName) {
   const key = navKeyForRoute(routeName);
   for (const node of document.querySelectorAll("[data-route]")) {
-    if (node.dataset.route === key) {
-      const group = node.closest("details.rail-system");
-      if (!node.hasAttribute("aria-current")) {
-        if (group) group.open = true;
-        const sections = node.closest(".rail-sections");
-        if (sections) requestAnimationFrame(() => {
-          if (!node.hasAttribute("aria-current") || !node.getClientRects().length ||
-              sections.scrollHeight <= sections.clientHeight) return;
-          const rail = sections.getBoundingClientRect();
-          const item = node.getBoundingClientRect();
-          if (item.top < rail.top || item.bottom > rail.bottom) {
-            sections.scrollTop += item.top - rail.top - (rail.height - item.height) / 2;
-          }
-        });
-      }
-      node.setAttribute("aria-current", "page");
-    } else {
-      node.removeAttribute("aria-current");
-    }
+    if (node.dataset.route === key) node.setAttribute("aria-current", "page");
+    else node.removeAttribute("aria-current");
   }
 }
+
+let saidTitle = "";
 
 export function updatePageChrome(title, section = title) {
   const headerTitle = $("header-title");
   if (headerTitle) headerTitle.textContent = title;
   const headerSection = $("header-section");
   if (headerSection) headerSection.textContent = section || title;
-  document.title = title + " · Eva";
+  document.title = pageTitle(title);
+  // A page is drawn again with each answer that arrives. Saying its name each time would cut off
+  // whatever a screen reader has just begun to say.
+  if (title === saidTitle) return;
+  saidTitle = title;
   announce(title);
 }
 
@@ -227,3 +208,9 @@ export function focusHeading(container) {
     h1.focus({ preventScroll: true });
   }
 }
+
+export const agentHref = (id, section = "profile") =>
+  "#/agents?id=" + encodeURIComponent(id) + "&section=" + section;
+
+/** Whether the page shows a chat of another computer, and none of this one. */
+export const isThere = () => location.hash.startsWith("#/there/");

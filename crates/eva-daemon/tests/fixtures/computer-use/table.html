@@ -1,0 +1,16 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Orders</title>
+<style>body{font:17px system-ui;max-width:860px;margin:30px auto}table{width:100%;border-collapse:collapse}tr>*{padding:10px;text-align:left;border-bottom:1px solid #ddd}button{font:inherit}</style>
+<h1>Orders</h1>
+<table><thead><tr><th>Order</th><th>Customer</th><th>Amount</th><th>Status</th><th></th></tr></thead><tbody id="rows"></tbody></table>
+<script>
+const names = ["Harbour Foods", "North Bakery", "Hill Garden", "Harbour Fish", "Lake Studio"];
+const amounts = { 3: 1240, 11: 880, 21: 2415, 31: 2145 };
+for (let n = 1; n <= 36; n++) {
+  const harbour = amounts[n], name = harbour ? names[0] : names[1 + n % 4], amount = harbour || 300 + (n * 517) % 3100;
+  const row = rows.insertRow(), id = "A-" + (100 + n);
+  for (const text of [id, name, amount.toLocaleString("en-GB") + " EUR", "Open"]) row.insertCell().textContent = text;
+  const button = document.createElement("button"); button.textContent = "Mark as checked";
+  button.onclick = async () => { await fetch("/result/table?order=" + id); row.cells[3].textContent = "Checked"; button.disabled = true; };
+  row.insertCell().append(button);
+}
+</script></html>

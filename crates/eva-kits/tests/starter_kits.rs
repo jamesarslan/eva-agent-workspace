@@ -184,7 +184,7 @@ fn minimal_kit() -> Value {
 
 fn skill_text(name: &str, description: &str, extra: &str) -> String {
     format!(
-        "---\nname: {name}\ndescription: {description}\nlicense: LicenseRef-MITNC-1.0\n{extra}\
+        "---\nname: {name}\ndescription: {description}\nlicense: MIT\n{extra}\
          metadata:\n  source: agent-workbench\n  version: \"0.4.0\"\n---\n\n\
          ## Steps\n1. Do the thing.\n"
     )
@@ -269,12 +269,12 @@ fn selected_skills(plan: &Plan) -> BTreeSet<String> {
 #[test]
 fn test_shipped_kits_load() {
     let labels = [
-        ("general", "General software", 10u32, "0.4.0"),
-        ("web", "Web front end", 40, "0.4.0"),
+        ("general", "General software", 10u32, "0.5.0"),
+        ("web", "Web front end", 40, "0.5.0"),
         ("python-data", "Python and data", 30, "0.4.0"),
         ("3d", "3D scenes and assets", 60, "0.4.0"),
         ("research-writing", "Research and writing", 20, "0.4.0"),
-        ("devops", "DevOps and infrastructure", 50, "0.4.0"),
+        ("devops", "DevOps and infrastructure", 50, "0.5.0"),
         ("gamedev", "Game development", 70, "0.5.0"),
         ("blank", "Blank", 0, "0.4.0"),
     ];
@@ -499,6 +499,7 @@ fn test_shared_skills_and_servers_match() {
         assert!(found.iter().all(|f| f == &found[0]), "server mismatch: {name}");
     }
     assert_eq!(skills["verify-change"], vec!["general", "web"]);
+    assert_eq!(skills["release-promotion"], vec!["general", "web", "devops"]);
     for (name, users) in &skills {
         if users.len() > 1 {
             let first = load_skill(users[0], name).expect("first");
@@ -754,10 +755,10 @@ fn test_skill_file_rules() {
             &skill_text("workbench-demo", &"x".repeat(201), ""),
         );
     });
-    check_broken("licence", "workbench-demo/SKILL.md must say license: LicenseRef-MITNC-1.0", &|s| {
+    check_broken("licence", "workbench-demo/SKILL.md must say license: MIT", &|s| {
         write_file(
             &s.join("SKILL.md"),
-            &default_skill_text("workbench-demo").replace("LicenseRef-MITNC-1.0", "Apache-2.0"),
+            &default_skill_text("workbench-demo").replace("MIT", "Apache-2.0"),
         );
     });
     check_broken(
@@ -1794,7 +1795,7 @@ fn test_plan_defaults_follow_detection() {
         selected_servers(&plan),
         BTreeSet::from(["playwright".to_string(), "shadcn".to_string()])
     );
-    assert_eq!(plan.skills.len(), 5);
+    assert_eq!(plan.skills.len(), 6);
     assert_eq!(
         selected_skills(&plan),
         plan.skills.iter().map(|s| s.name.clone()).collect()
@@ -2495,7 +2496,7 @@ fn test_untrusted_kit_paths_are_refused() {
 #[test]
 fn test_list_and_load_skill_api_and_serde_roundtrip() {
     let skills = list_skills("web").unwrap();
-    assert_eq!(skills.len(), 5);
+    assert_eq!(skills.len(), 6);
     assert!(skills.iter().all(|s| !s.description.is_empty()));
 
     let loaded = load_skill("web", &skills[0].name).unwrap();

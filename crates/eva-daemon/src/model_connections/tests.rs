@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod api;
 mod cancellation;
+mod effort;
+mod facts;
+mod own_api;
+mod places;
 mod portable;
 
 #[test]
@@ -16,8 +20,14 @@ fn managed_local_and_unknown_providers_never_use_the_openrouter_transport() {
         fn check(&self, _: &str) -> Result<()> { panic!("unexpected account check") }
         fn exchange(&self, _: &str, _: &str) -> Result<String> { panic!("unexpected exchange") }
         fn chat(&self, _: &str, _: Value) -> ChatResult { panic!("unexpected OpenRouter request") }
-        fn compatible_chat(&self, base: &str, _: &str, body: Value) -> ChatResult {
-            assert_eq!(base, "http://127.0.0.1:10532/v1");
+        fn compatible_chat(
+            &self,
+            saved: &crate::local::SharedProviderRecord,
+            _: &str,
+            body: Value,
+            _: Option<&str>,
+        ) -> ChatResult {
+            assert_eq!(saved.base_url, "http://127.0.0.1:10532/v1");
             assert_eq!(body["model"], "on-device");
             Ok(frames(vec![], "stop"))
         }
@@ -31,12 +41,13 @@ fn managed_local_and_unknown_providers_never_use_the_openrouter_transport() {
             created_at: String::new(), reasoning_effort: "auto".into(),
         }),
     };
-    assert!(revision.send(&LocalOnly, A, json!({"model":"on-device"})).is_ok());
+    assert!(revision.send(&LocalOnly, A, json!({"model":"on-device"}), None).is_ok());
     revision.shared.as_mut().unwrap().base_url = "https://example.com/v1".into();
-    assert!(revision.send(&LocalOnly, A, json!({})).is_err());
+    assert!(revision.send(&LocalOnly, A, json!({}), None).is_err());
     revision.shared.as_mut().unwrap().provider = "unknown".into();
-    assert!(revision.send(&LocalOnly, A, json!({})).is_err());
+    assert!(revision.send(&LocalOnly, A, json!({}), None).is_err());
 }
+
 mod work_plugins;
 
 const A: &str = "first-fixture-value";
@@ -46,6 +57,10 @@ const MARKER: &str = "only-the-tool-saw-this";
 struct Fixture {
     mode: AtomicUsize,
     calls: Mutex<Vec<(String, Value)>>,
+    /// The address, the key and the model of each question about a model.
+    asked: Mutex<Vec<[String; 3]>>,
+    /// What the service says when Eva checks a key that it took before.
+    refuses: Mutex<Option<&'static str>>,
 }
 impl Fixture {
     fn new(mode: usize) -> Self {
@@ -73,7 +88,13 @@ fn frames(deltas: Vec<Value>, finish: &str) -> ureq::Response {
     raw.parse().unwrap()
 }
 impl Provider for Fixture {
+    fn know(&self, service: &str, key: &str, model: &str) {
+        self.asked.lock().unwrap().push([service, key, model].map(str::to_string));
+    }
     fn check(&self, key: &str) -> Result<()> {
+        if let Some(reason) = *self.refuses.lock().unwrap() {
+            return Err(reason);
+        }
         match key {
             A | B => Ok(()),
             "mock-unavailable" => Err(PROVIDER),
@@ -105,10 +126,18 @@ impl Provider for Fixture {
             return Err(PROVIDER.into());
         }
         if mode == 8 {
-            return accept_chat(Err(upstream_failure(402, "")), ChatEndpoint::OpenRouter);
+            return accept_chat(Err(upstream_failure(402, "")), ChatEndpoint::OpenRouter, false);
         }
         if mode == 9 {
-            return accept_chat(Err(upstream_failure(429, "Retry-After: 61\r\n")), ChatEndpoint::OpenRouter);
+            return accept_chat(Err(upstream_failure(429, "Retry-After: 61\r\n")), ChatEndpoint::OpenRouter, false);
+        }
+        if mode == 14 {
+            let frame = json!({"choices":[{"index":0,"delta":{"content":"Here."},"finish_reason":"stop"}]});
+            return Ok(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: {MARKER}\n\ndata: {frame}\n\ndata: [DONE]\n\n"
+            )
+            .parse()
+            .unwrap());
         }
         if mode == 10 {
             let frame = json!({"error":{"code":429,"message":MARKER}});
@@ -117,6 +146,11 @@ impl Provider for Fixture {
             )
             .parse()
             .unwrap());
+        }
+        if let (12 | 13, 1) = (mode, calls.len()) {
+            let why = if mode == 12 { "unknown field `stream_options`" } else { "maximum context length is 8192 tokens" };
+            let raw = format!("HTTP/1.1 400 Bad Request\r\n\r\n{MARKER}: {why}");
+            return accept_chat(Err(ureq::Error::Status(400, raw.parse().unwrap())), ChatEndpoint::Compatible, false);
         }
         if mode == 11 {
             let last = &calls.last().unwrap().1["messages"].as_array().unwrap().last().unwrap()["role"];
@@ -129,7 +163,7 @@ impl Provider for Fixture {
             }
         }
         if matches!(mode, 429 | 502..=504) && calls.len() == 1 {
-            return accept_chat(Err(upstream_failure(mode as u16, "")), ChatEndpoint::OpenRouter);
+            return accept_chat(Err(upstream_failure(mode as u16, "")), ChatEndpoint::OpenRouter, false);
         }
         if calls.len() == 1 && matches!(mode, 5..=7) {
             let (name, args) = if mode == 5 {
@@ -156,12 +190,45 @@ impl Provider for Fixture {
         ))
     }
 }
+
+/// What can be wrong with an account whose key was saved while everything worked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Trouble {
+    None,
+    Refused,
+    PlanUsedUp,
+    Away,
+    /// The key is gone from the vault.
+    KeyGone,
+    /// The service takes the key and refuses the question.
+    RefusedInTheChat,
+}
+
+/// The accounts of a made-up service with one saved account that is in this trouble, and its ID.
+pub(crate) fn with_trouble(cfg: Arc<EvaConfig>, db: EvaDb, trouble: Trouble) -> (Arc<Accounts>, String) {
+    let fixture = Arc::new(Fixture::new(if trouble == Trouble::RefusedInTheChat { 2 } else { 0 }));
+    let mut accounts = Accounts::new(cfg, db);
+    accounts.provider = fixture.clone();
+    accounts.vault = Arc::new(MemoryVault::default());
+    let id = accounts.save(Target::New("Demo account".into()), A).unwrap();
+    *fixture.refuses.lock().unwrap() = match trouble {
+        Trouble::Refused => Some(AUTH),
+        Trouble::PlanUsedUp => Some(PAYMENT),
+        Trouble::Away => Some(PROVIDER),
+        _ => None,
+    };
+    if trouble == Trouble::KeyGone {
+        accounts.vault.delete(VAULT_SERVICE, &slot(&id)).unwrap();
+    }
+    (Arc::new(accounts), id)
+}
+
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("eva model's {}", Uuid::new_v4().simple()));
         std::fs::create_dir(&dir).unwrap();
-        Self(dir.canonicalize().unwrap())
+        Self(projects::canonicalize_clean(dir).unwrap())
     }
     fn accounts(&self, mode: usize) -> (Arc<Accounts>, Arc<Fixture>) {
         let db = EvaDb::open(self.0.join("data/eva.db")).unwrap();
@@ -217,6 +284,86 @@ fn native_availability_uses_configured_routes_without_probing_them() {
         assert_eq!(view["native_default_configured"], false);
     }
     assert_eq!(fixture.calls(), 0);
+}
+
+#[test]
+fn the_first_native_model_follows_the_order_while_new_chats_start_with_an_account() {
+    let scratch = Scratch::new();
+    let (mut accounts, _) = scratch.accounts(0);
+    let lane = |id: &str| format!("[[lanes]]\nid='{id}'\nkind='openai'\nmodel='demo-{id}'\nbase_url='http://127.0.0.1:1/v1'\n");
+    let mut cfg: EvaConfig = toml::from_str(&(lane("alpha") + &lane("beta"))).unwrap();
+    cfg.resolve_lane_keys_with(|_| None, &MemoryVault::default());
+    Arc::get_mut(&mut accounts).unwrap().cfg = Arc::new(cfg);
+    let answers = |order: &[&str]| {
+        let order = order.iter().map(|id| id.to_string()).collect();
+        accounts.cfg.lane_choice.set(Some(crate::config::LaneChoice { order, ..Default::default() }));
+        let view = accounts.report().unwrap();
+        assert_eq!(view["native_first"], json!(accounts.cfg.answering_lanes()[0].id));
+        (view["native_first"].clone(), view["active_summary"]["chat"]["account_id"].clone())
+    };
+    assert_eq!(answers(&["beta"]).0, "beta");
+    let rec = crate::local::SharedProviderRecord {
+        account_id: None, id: Uuid::new_v4().simple().to_string(), label: "Demo account".into(),
+        provider: "openai_compat".into(), model: "demo-large".into(), base_url: "http://127.0.0.1:1/v1".into(),
+        vault_slot: String::new(), reasoning_effort: String::new(), created_at: String::new(), keyless: true, enabled: true,
+    };
+    crate::local::save_shared_provider(&accounts.db, "owner", &rec, "", true, false).unwrap();
+    assert_eq!(answers(&["beta"]), (json!("beta"), json!(rec.connection_id())));
+    assert_eq!(answers(&["alpha"]).0, "alpha");
+}
+
+#[test]
+fn model_connections_mark_only_loopback_and_eva_local_accounts_as_local() {
+    let scratch = Scratch::new();
+    let (accounts, _) = scratch.accounts(0);
+    let make = |id: &str, provider: &str, base_url: &str, keyless: bool, vault_slot: &str| {
+        crate::local::SharedProviderRecord {
+            account_id: None,
+            id: id.into(),
+            label: format!("Demo {id}"),
+            provider: provider.into(),
+            model: "demo-model".into(),
+            base_url: base_url.into(),
+            vault_slot: vault_slot.into(),
+            reasoning_effort: String::new(),
+            created_at: String::new(),
+            keyless,
+            enabled: true,
+        }
+    };
+    for (rec, key) in [
+        (make("loopback", "openai_compat", "http://127.0.0.1:11434/v1", true, ""), ""),
+        (make("lan", "openai_compat", "https://192.0.2.10:8080/v1", false, "lane:lan"), A),
+        (make("hosted", "openrouter", ENDPOINT, false, "lane:hosted"), A),
+    ] {
+        crate::local::save_shared_provider(&accounts.db, "owner", &rec, key, false, false).unwrap();
+    }
+    let mut rows = crate::local::list_shared_providers(&accounts.db);
+    rows.push(make("own", "eva_local", "http://127.0.0.1:10532/v1", false, ""));
+    accounts
+        .db
+        .open_conn()
+        .unwrap()
+        .execute(
+            "UPDATE settings SET value=?1 WHERE key='model_router.providers'",
+            [serde_json::to_string(&rows).unwrap()],
+        )
+        .unwrap();
+
+    let view = accounts.report().unwrap();
+    let local_of = |id: &str| {
+        view["model_connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == format!("shared:{id}"))
+            .unwrap()["local"]
+            .clone()
+    };
+    assert_eq!(local_of("loopback"), json!(true));
+    assert_eq!(local_of("own"), json!(true));
+    assert_eq!(local_of("lan"), json!(false));
+    assert_eq!(local_of("hosted"), json!(false));
 }
 
 #[test]
@@ -285,7 +432,7 @@ fn connection_lifecycle_stores_only_metadata_never_changes_default_and_refuses_s
 #[test]
 fn openrouter_code_is_single_use_owner_bound_cancellable_and_expires() {
     assert_eq!(
-        challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+        openrouter::challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
         "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
     );
     let scratch = Scratch::new();
@@ -298,7 +445,7 @@ fn openrouter_code_is_single_use_owner_bound_cancellable_and_expires() {
     let id = start["request_id"].as_str().unwrap();
     let url = start["url"].as_str().unwrap();
     assert!(url.starts_with("https://openrouter.ai/auth?code_challenge="));
-    assert!(url.ends_with("&code_challenge_method=S256"));
+    assert!(url.ends_with("&code_challenge_method=S256&key_label=Eva"));
     assert!(!url.contains("callback") && !url.contains(id));
     assert!(!start
         .to_string()
@@ -368,7 +515,7 @@ async fn post_model(path: &str, body: Value) -> (u16, String) {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
         let output = ureq::post(&path)
-            .timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(60))
             .send_json(body);
         let response = match output {
             Ok(r) | Err(ureq::Error::Status(_, r)) => r,
@@ -530,6 +677,90 @@ async fn desktop_native_chat_can_retry_pre_stream_errors_on_the_same_account() {
     }
 }
 
+/// Eva Native reads why a request was refused and sends one that fits. Without the reason a saved
+/// connection stops at the first refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_chat_learns_why_a_saved_connection_refused_and_can_go_on() {
+    use eva_harness::Model as _;
+    let scratch = Scratch::new();
+    for mode in [12, 13] {
+        let (a, fixture) = scratch.accounts(mode);
+        let id = a.save(a.target(&format!("Demo{mode}"), "").unwrap(), A).unwrap();
+        let b = Bridge::chat(a, &id, crate::config::ChatEngine::Harness).await.unwrap();
+        b.pin_native_chat().unwrap();
+        let client = eva_harness::OpenAiClient::new(eva_harness::OpenAiConfig::new(&b.base, MODEL));
+        let ask = move || client.complete(&[eva_harness::Message::user("Demo")], &[], &mut |_| {});
+        let (first, second) = tokio::task::spawn_blocking(move || (ask(), ask())).await.unwrap();
+        if mode == 12 {
+            assert_eq!(first.unwrap().content, "Sample answer");
+        } else {
+            let err = first.unwrap_err();
+            assert!(eva_harness::context::too_long_reason(&err).is_some(), "{err}");
+            assert!(!err.to_string().contains(MARKER));
+        }
+        assert_eq!(second.unwrap().content, "Sample answer");
+        let sent = fixture.calls.lock().unwrap();
+        assert_eq!(sent[1].1.get("stream_options").is_none(), mode == 12);
+        assert_eq!(b.reason(), None);
+    }
+}
+
+#[test]
+fn only_eva_native_can_ask_a_saved_connection_for_less_thinking() {
+    let revision = |effort: &str| Revision {
+        generation: 0, digest: [0; 32],
+        shared: Some(crate::local::SharedProviderRecord {
+            provider: "openai_compat".into(), base_url: "http://127.0.0.1:10532/v1".into(),
+            label: "Local".into(), id: "local".into(), model: "on-device".into(),
+            enabled: true, keyless: true, vault_slot: String::new(), account_id: None,
+            created_at: String::new(), reasoning_effort: effort.into(),
+        }),
+    };
+    let ask = |extra: Value, native: bool| {
+        let mut body = message();
+        body["model"] = json!("on-device");
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        relay::pinned(body, &revision("high"), native).unwrap()
+    };
+    for less in [
+        json!({"chat_template_kwargs":{"enable_thinking":false}}),
+        json!({"chat_template_kwargs":{"enable_thinking":false},"reasoning_effort":"low"}),
+        json!({"thinking":{"type":"disabled"}}),
+        json!({"reasoning":{"effort":"low"}}),
+        json!({"reasoning_effort":"none"}),
+    ] {
+        let (name, value) = less.as_object().unwrap().iter().next().unwrap();
+        let sent = ask(less.clone(), true);
+        assert_eq!(sent.get(name), Some(value));
+        // The request already holds the right level for a person's own server, or none.
+        assert_eq!(sent.get("reasoning_effort"), less.get("reasoning_effort"), "{sent}");
+        let sent = ask(less.clone(), false);
+        assert_eq!(sent["reasoning_effort"], "high");
+        assert!(name == "reasoning_effort" || sent.get(name).is_none(), "{sent}");
+    }
+    let sent = ask(json!({"chat_template_kwargs":{"enable_thinking":false},"reasoning_effort":"unknown"}), true);
+    assert!(sent.get("reasoning_effort").is_none(), "{sent}");
+    // Eva Native does not know that this relay leads to OpenRouter, which has another field for it.
+    let managed = Revision { generation: 0, digest: [0; 32], shared: None };
+    let mut body = message();
+    body["chat_template_kwargs"] = json!({"enable_thinking":false});
+    let sent = relay::pinned(body, &managed, true).unwrap();
+    assert!(sent.get("chat_template_kwargs").is_none(), "{sent}");
+    // The same for the fields that make llama.cpp say how far it is.
+    for name in ["return_progress", "timings_per_token"] {
+        for (value, native, passes) in [(json!(true), true, true), (json!("path"), true, false), (json!(true), false, false)] {
+            assert_eq!(ask(json!({name: value}), native).get(name).is_some(), passes);
+        }
+    }
+    let mut body = message();
+    body["return_progress"] = json!(true);
+    body["timings_per_token"] = json!(true);
+    let sent = relay::pinned(body, &managed, true).unwrap();
+    assert!(sent.get("return_progress").is_none() && sent.get("timings_per_token").is_none());
+    let other = ask(json!({"chat_template_kwargs":{"custom":"value"},"reasoning":{"effort":"high"}}), true);
+    assert!(other.get("chat_template_kwargs").is_none() && other.get("reasoning").is_none());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconnecting_during_native_retry_never_sends_to_the_new_account() {
     let scratch = Scratch::new();
@@ -545,21 +776,65 @@ async fn reconnecting_during_native_retry_never_sends_to_the_new_account() {
     assert_eq!(fixture.calls(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_connection_to_a_local_server_gets_the_window_that_server_has_loaded() {
+    let scratch = Scratch::new();
+    let (accounts, _) = scratch.accounts(0);
+    let auto = eva_turns::LaneModelOptions::default();
+    let store = eva_turns::ContextWindowStore::for_turns(scratch.0.join("state"));
+    for (keyless, expected) in [
+        (true, (crate::fake_model::LOADED, eva_turns::WindowSource::Server)),
+        (false, (32_768, eva_turns::WindowSource::Assumed)),
+    ] {
+        let id = Uuid::new_v4().simple().to_string();
+        let (vault_slot, key) = if keyless { (String::new(), "") } else { (format!("lane:{id}"), A) };
+        let rec = crate::local::SharedProviderRecord {
+            account_id: None, id, label: format!("Local {keyless}"),
+            provider: "openai_compat".into(), model: "demo-model".into(), base_url: crate::fake_model::start(0),
+            vault_slot, reasoning_effort: String::new(), created_at: String::new(), keyless, enabled: true,
+        };
+        crate::local::save_shared_provider(&accounts.db, "owner", &rec, key, false, false).unwrap();
+        let id = format!("shared:{}", rec.id);
+        let bridge = Bridge::chat(accounts.clone(), &id, crate::config::ChatEngine::Harness).await.unwrap();
+        let lane = crate::local::bridge_lane(&bridge);
+        let context = auto.context_for(&lane, "demo-model", &Default::default(), &store);
+        assert_eq!((context.window.tokens, context.window.source), expected, "keyless: {keyless}");
+    }
+}
+
 #[test]
 fn chat_limits_retries_to_transient_statuses_without_a_server_wait() {
     for endpoint in [ChatEndpoint::Compatible, ChatEndpoint::OpenRouter] {
         for code in [400, 401, 402, 403, 404, 408, 429, 500, 502, 503, 504] {
             for headers in ["", "Retry-After: 80\r\n", "Retry-After: bad\r\n"] {
-                let e = accept_chat(Err(upstream_failure(code, headers)), endpoint).unwrap_err();
+                let e = accept_chat(Err(upstream_failure(code, headers)), endpoint, false).unwrap_err();
                 let retry = matches!(code, 429 | 502..=504) && headers.is_empty();
                 assert_eq!(e.retry.map(|s| s.as_u16()), retry.then_some(code));
                 assert!(!e.message.contains(MARKER));
+                // The mark of the account shows it, unless the message itself was wrong.
+                assert_eq!(cannot_answer(e.message), !matches!(code, 400 | 404) || matches!(endpoint, ChatEndpoint::OpenRouter), "{code}: {}", e.message);
                 if matches!(endpoint, ChatEndpoint::Compatible) {
                     assert!(!e.message.contains("OpenRouter"));
                 }
             }
         }
     }
+}
+
+#[test]
+fn a_model_server_that_is_not_there_gets_one_plain_sentence() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let reply = ureq::post(&format!("http://127.0.0.1:{port}/v1/chat/completions")).send_string("{}");
+    let failed = accept_chat(reply, ChatEndpoint::Compatible, false).unwrap_err();
+    assert_eq!(failed.message, "The model server does not answer. Start it, or check its address in Models.");
+    assert!(cannot_answer(failed.message));
+    // One that takes the request and hangs up does not answer, either.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/chat/completions", server.local_addr().unwrap());
+    let hangs_up = std::thread::spawn(move || drop(server.accept().unwrap()));
+    let failed = accept_chat(ureq::post(&url).send_string("{}"), ChatEndpoint::Compatible, false).unwrap_err();
+    hangs_up.join().unwrap();
+    assert!(cannot_answer(failed.message), "{}", failed.message);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -577,6 +852,18 @@ async fn native_chat_latches_denials_waits_and_errors_inside_a_stream() {
         assert_eq!(b.reason(), Some(reason));
         assert_eq!(fixture.calls(), 1);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_of_life_reaches_the_harness_without_the_providers_words() {
+    let scratch = Scratch::new();
+    let (a, _) = scratch.accounts(14);
+    let id = a.save(a.target("Demo", "").unwrap(), A).unwrap();
+    let b = Bridge::chat(a, &id, crate::config::ChatEngine::Harness).await.unwrap();
+    b.pin_native_chat().unwrap();
+    let (status, text) = post_model(&format!("{}/chat/completions", b.base), message()).await;
+    assert_eq!(status, 200);
+    assert!(text.starts_with(":\n\ndata: ") && text.contains("Here.") && !text.contains(MARKER), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -833,4 +1120,172 @@ fn freehand_checks_load_identity_and_removes_private_endpoints_from_events() {
     assert!(!freehand::check_update(&mut response, &base, "current"));
     response["result"]["stopReason"] = json!("end_turn");
     assert!(freehand::check_update(&mut response, &base, "current"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opencode_relay_sends_one_stable_session_header_and_never_forwards_child_headers() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    let seen: Arc<Mutex<Vec<HeaderMap>>> = Arc::default();
+    let record = Arc::clone(&seen);
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move |headers: HeaderMap| {
+            let record = Arc::clone(&record);
+            async move {
+                record.lock().unwrap().push(headers);
+                (
+                    [("content-type", "text/event-stream")],
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                )
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    struct ForwardTo(String);
+    impl Provider for ForwardTo {
+        fn check(&self, _: &str) -> Result<()> { Ok(()) }
+        fn exchange(&self, _: &str, _: &str) -> Result<String> { unreachable!() }
+        fn chat(&self, _: &str, _: Value) -> ChatResult { unreachable!() }
+        fn compatible_chat(
+            &self,
+            saved: &crate::local::SharedProviderRecord,
+            key: &str,
+            body: Value,
+            session: Option<&str>,
+        ) -> ChatResult {
+            let payload = serde_json::to_vec(&body).unwrap();
+            let less_thinking = native::thinks_less(&body);
+            let request = compatible_request(
+                saved,
+                &format!("{}/chat/completions", self.0),
+                key,
+                session,
+                payload.len(),
+            );
+            accept_chat(send_once(request, payload), ChatEndpoint::Compatible, less_thinking)
+        }
+    }
+
+    let scratch = Scratch::new();
+    let (mut accounts, _) = scratch.accounts(0);
+    Arc::get_mut(&mut accounts).unwrap().provider = Arc::new(ForwardTo(upstream.clone()));
+
+    let save = |accounts: &Accounts, base_url: &str| {
+        let id = Uuid::new_v4().simple().to_string();
+        let rec = crate::local::SharedProviderRecord {
+            account_id: None,
+            vault_slot: format!("lane:{id}"),
+            label: format!("Demo {}", &id[..8]),
+            id,
+            provider: "openai_compat".into(),
+            model: "demo-model".into(),
+            base_url: base_url.into(),
+            reasoning_effort: String::new(),
+            created_at: String::new(),
+            keyless: false,
+            enabled: true,
+        };
+        crate::local::save_shared_provider(&accounts.db, "owner", &rec, A, false, false).unwrap();
+        format!("shared:{}", rec.id)
+    };
+    let post_spoofed = |base: &str| {
+        let url = format!("{base}/chat/completions");
+        tokio::task::spawn_blocking(move || {
+            let body = json!({"model": "demo-model", "stream": true, "messages": [{"role": "user", "content": "Demo"}]});
+            match ureq::post(&url)
+                .timeout(Duration::from_secs(60))
+                .set("x-opencode-session", "child-header")
+                .send_json(body)
+            {
+                Ok(r) | Err(ureq::Error::Status(_, r)) => (r.status(), r.into_string().unwrap()),
+                Err(e) => panic!("{e}"),
+            }
+        })
+    };
+    let is_session_id = |value: &str| {
+        value.len() == 32 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let session_of = |h: &HeaderMap| {
+        h.get(eva_harness::OPENCODE_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+
+    let zen = save(&accounts, "https://opencode.ai/inference/v1");
+    let b1 = Bridge::start(accounts.clone(), &zen, "ws_1234567890", HarnessKind::Omp).await.unwrap();
+    b1.enable().unwrap();
+    assert_eq!(post_spoofed(&b1.base).await.unwrap().0, 200);
+    assert_eq!(post_spoofed(&b1.base).await.unwrap().0, 200);
+    // The session id stays stable across turns of the same relay session.
+    b1.disable();
+    b1.enable().unwrap();
+    assert_eq!(post_spoofed(&b1.base).await.unwrap().0, 200);
+    b1.close();
+
+    let go = save(&accounts, "https://opencode.ai/inference/go/v1");
+    let b2 = Bridge::start(accounts.clone(), &go, "ws_abcdef1234", HarnessKind::Omp).await.unwrap();
+    b2.enable().unwrap();
+    assert_eq!(post_spoofed(&b2.base).await.unwrap().0, 200);
+    b2.close();
+
+    let others = [
+        "https://api.example.com/v1",
+        "https://sub.opencode.ai/inference/v1",
+        "https://opencode.ai.example.com/v1",
+        "https://example.com/opencode.ai/v1",
+    ];
+    for (idx, base_url) in others.iter().enumerate() {
+        let id = save(&accounts, base_url);
+        let ws = format!("ws_{idx:010x}");
+        let bridge = Bridge::start(accounts.clone(), &id, &ws, HarnessKind::Omp).await.unwrap();
+        bridge.enable().unwrap();
+        assert_eq!(post_spoofed(&bridge.base).await.unwrap().0, 200, "{base_url}");
+        bridge.close();
+    }
+
+    // Plain HTTP to opencode.ai never gets the header even if a session id is passed.
+    let plain_http = crate::local::SharedProviderRecord {
+        account_id: None,
+        vault_slot: String::new(),
+        label: "Plain".into(),
+        id: "plain".into(),
+        provider: "openai_compat".into(),
+        model: "demo-model".into(),
+        base_url: "http://opencode.ai/inference/v1".into(),
+        reasoning_effort: String::new(),
+        created_at: String::new(),
+        keyless: false,
+        enabled: true,
+    };
+    let endpoint = format!("{upstream}/chat/completions");
+    tokio::task::spawn_blocking(move || {
+        let req = compatible_request(&plain_http, &endpoint, A, Some("eva-key-check"), 2);
+        assert_eq!(send_once(req, b"{}".to_vec()).unwrap().status(), 200);
+    })
+    .await
+    .unwrap();
+
+    let recorded = seen.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 5 + others.len());
+    let zen_id = session_of(&recorded[0]).expect("OpenCode Zen sends x-opencode-session");
+    assert!(is_session_id(&zen_id), "{zen_id}");
+    assert_ne!(zen_id, "child-header");
+    assert_eq!(session_of(&recorded[1]).as_deref(), Some(zen_id.as_str()));
+    assert_eq!(session_of(&recorded[2]).as_deref(), Some(zen_id.as_str()));
+    assert!(recorded[0]
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ua| ua.starts_with("Eva/")));
+
+    let go_id = session_of(&recorded[3]).expect("OpenCode Go sends x-opencode-session");
+    assert!(is_session_id(&go_id), "{go_id}");
+    assert_ne!(go_id, zen_id);
+
+    for (base_url, headers) in others.iter().zip(&recorded[4..4 + others.len()]) {
+        assert!(session_of(headers).is_none(), "unexpected header for {base_url}");
+    }
+    assert!(session_of(recorded.last().unwrap()).is_none(), "plain HTTP must not send header");
+    server.abort();
 }

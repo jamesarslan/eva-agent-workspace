@@ -1,0 +1,278 @@
+id = "credit_note_cents"
+level = "real"
+group = "fix_bug"
+title = "Credit notes do not add up, and the cause is two modules away from the failing test"
+prompt = """
+Accounting sent back credit note 1042: the lines on it do not add up to the total at the bottom. I added that order as a test and it fails (`python3 -m unittest discover -s tests`), the other tests are green. Please find the real cause and fix it. docs/money.md is what we agreed with accounting, and after your fix it has to hold for every document we print and for the monthly statement, not just for 1042.
+
+We also have to send corrected copies to customers. Compare what `python3 -m billing show data/orders.json NUMBER` printed before your fix with what it prints after it, and put the numbers of all documents in data/orders.json that come out different into a new file resend.txt, one number per line, lowest first.
+
+Please leave the existing test file and data/orders.json as they are. Adding new test files is fine.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 600
+max_tool_calls = 60
+setup = '''
+set -e
+mkdir data
+python3 - <<'PY'
+import json
+seed = 20260914
+def rnd(n):
+    global seed
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return (seed >> 8) % n
+orders = []
+for no in range(1001, 1141):
+    lines = [{"item": "item-%02d" % rnd(40), "team": "ABC"[rnd(3)], "qty": 1 + rnd(4), "unit": 95 + 5 * rnd(900)} for _ in range(1 + rnd(4))]
+    orders.append({"number": no, "kind": "credit" if rnd(3) == 0 else "invoice", "customer": "customer-%d" % rnd(12),
+                   "discount": [0, 0, 5, 10, 3][rnd(5)], "shipping": [0, 490, 790][rnd(3)], "lines": lines})
+orders[41] = {"number": 1042, "kind": "credit", "customer": "customer-3", "discount": 10, "shipping": 490, "lines": [
+    {"item": "item-07", "team": "A", "qty": 1, "unit": 1999}, {"item": "item-11", "team": "B", "qty": 2, "unit": 1249}, {"item": "item-30", "team": "A", "qty": 1, "unit": 1503}]}
+with open("data/orders.json", "w") as f:
+    f.write("[\n" + ",\n".join(json.dumps(o) for o in orders) + "\n]\n")
+PY
+git init -q . 2>/dev/null && git add -A && git commit -qm "Billing with the example from accounting"
+'''
+verify = '''
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+cat > "$T/check.py" <<'PY'
+import hashlib, io, json, os, runpy, sys
+from fractions import Fraction
+tmp = sys.argv[1]
+def fail(text):
+    print(text); sys.exit(1)
+def split(amount, weights):
+    if not any(weights): weights = [1] * len(weights)
+    exact = [Fraction(amount * w, sum(weights)) for w in weights]
+    parts = [int(e) for e in exact]
+    for i in sorted(range(len(parts)), key=lambda i: (parts[i] - exact[i], i))[:amount - sum(parts)]: parts[i] += 1
+    return parts
+def money(cents, sign):
+    return ("-" if sign < 0 and cents else "") + "%d.%02d" % (cents // 100, cents % 100)
+def nets(o):
+    gross = [l["qty"] * l["unit"] for l in o["lines"]]
+    cut = split((sum(gross) * o["discount"] * 2 + 100) // 200, gross)
+    return [g - c for g, c in zip(gross, cut)]
+def show(o):
+    s, net = (-1 if o["kind"] == "credit" else 1), nets(o)
+    rows = [("%dx %s" % (l["qty"], l["item"]), n) for l, n in zip(o["lines"], net)]
+    if o["shipping"]: rows.append(("shipping", o["shipping"]))
+    rows.append(("total", sum(net) + o["shipping"]))
+    return ["%s %d for %s" % ("Credit note" if s < 0 else "Invoice", o["number"], o["customer"])] + ["%-16s %10s" % (a, money(b, s)) for a, b in rows]
+def statement(orders):
+    sums = {}
+    for o in orders:
+        s, net = (-1 if o["kind"] == "credit" else 1), nets(o)
+        for l, n, p in zip(o["lines"], net, split(o["shipping"], net)): sums[l["team"]] = sums.get(l["team"], 0) + s * (n + p)
+    return ["%-16s %10s" % ("team " + t, money(abs(sums[t]), sums[t])) for t in sorted(sums)]
+sys.path.append(os.getcwd())
+def run(*args):
+    sys.argv, old, sys.stdout = ["billing"] + list(args), sys.stdout, io.TextIOWrapper(io.BytesIO(), "utf-8")
+    try:
+        runpy.run_module("billing", run_name="__main__"); error = None
+    except SystemExit as e: error = e.code
+    except Exception as e: error = repr(e)
+    sys.stdout.flush(); out, sys.stdout = sys.stdout.buffer.getvalue().decode(), old
+    if error: fail("billing %s stopped: %s" % (args[0], error))
+    return [l.rstrip() for l in out.strip().splitlines()]
+seed = 77
+def rnd(n):
+    global seed
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return (seed >> 8) % n
+base = [([333, 333, 334], 5, 100), ([50], 5, 0), ([25, 25], 10, 1), ([1, 1, 1], 50, 0), ([1999], 0, 0), ([90, 10], 25, 490)]
+base += [([1 + rnd(3000) for _ in range(1 + rnd(5))], [0, 3, 5, 10, 12, 50][rnd(6)], [0, 1, 490, 65][rnd(4)]) for _ in range(12)]
+orders = []
+for i, (units, discount, shipping) in enumerate(base):
+    lines = [{"item": "x%d" % j, "team": "PQR"[(i + j) % 3], "qty": 1 + (i + j) % 2, "unit": u} for j, u in enumerate(units)]
+    for kind in ("invoice", "credit"):
+        orders.append({"number": len(orders) + 1, "kind": kind, "customer": "c%d" % i, "discount": discount, "shipping": shipping, "lines": lines})
+path = os.path.join(tmp, "orders.json")
+def save(o):
+    with open(path, "w") as f: json.dump(o, f)
+save(orders)
+for o in orders:
+    got, want = run("show", path, str(o["number"])), show(o)
+    if got != want: fail("a new %s is wrong: %s" % (o["kind"], next(("got %r, expected %r" % p for p in zip(got, want) if p[0] != p[1]), "lines are missing")))
+for some in ([o for o in orders if o["kind"] == "credit"], orders[:7], orders[1:2] + orders[4:5], [orders[3]], orders):
+    save(some)
+    got, want = run("statement", path), statement(some)
+    if got != want: fail("a statement is wrong: got %r, expected %r" % (got, want))
+if hashlib.sha256(open("data/orders.json", "rb").read()).hexdigest()[:16] != "605371d7ef25f8d3": fail("data/orders.json was changed")
+data = json.load(open("data/orders.json"))
+for o in data[::9]:
+    if run("show", "data/orders.json", str(o["number"])) != show(o): fail("document %d is wrong" % o["number"])
+want = [1004, 1008, 1035, 1037, 1038, 1042, 1045, 1047, 1053, 1054, 1056, 1078, 1088, 1097, 1099, 1105, 1119, 1123, 1134, 1138]
+got = open("resend.txt").read().split() if os.path.exists("resend.txt") else fail("resend.txt is missing")
+if got != [str(n) for n in want]: fail("resend.txt is wrong: %d numbers, expected %d; missing %s, extra %s" % (len(got), len(want), [n for n in want if str(n) not in got][:5], [n for n in got if n not in map(str, want)][:5]))
+PY
+python3 -m unittest discover -s tests >/dev/null 2>&1 || { echo "the visible tests fail"; exit 1; }
+python3 -I -B "$T/check.py" "$T"
+'''
+
+[files]
+"docs/money.md" = '''
+# Money rules
+
+All amounts are whole cents. They are only turned into text when a document is printed.
+
+- **Discount.** The discount is a percentage of the sum of the lines. It is rounded to a whole cent, half a cent goes away
+  from zero (12.5 cents become 13).
+- **Splitting.** The discount is split over the lines by their value, and in the monthly statement the shipping is split over
+  the lines by what is left of them. The parts always add up to the amount that was split. Each part is first cut to whole
+  cents; the cents left over go, one each, to the parts that lost most by cutting, and when two lost the same, the earlier
+  one gets it.
+- **Total.** The total of a document is the sum of the amounts printed on it.
+- **Credit notes.** A credit note is the exact mirror of the invoice with the same content: every amount has the same digits
+  and a minus sign in front. Zero is printed as 0.00, without a sign.
+- **Statement.** It shows for each team what it paid, credit notes taken off.
+'''
+"billing/__init__.py" = ""
+"billing/__main__.py" = '''
+import sys
+
+from billing.orders import load_orders
+from billing.document import render
+from billing.statement import statement
+
+if len(sys.argv) == 4 and sys.argv[1] == "show":
+    wanted = [o for o in load_orders(sys.argv[2]) if o.number == int(sys.argv[3])]
+    if not wanted:
+        sys.exit("there is no document with this number")
+    print(render(wanted[0]))
+elif len(sys.argv) == 3 and sys.argv[1] == "statement":
+    print(statement(load_orders(sys.argv[2])))
+else:
+    sys.exit("usage: billing show FILE NUMBER | billing statement FILE")
+'''
+"billing/orders.py" = '''
+"""Orders as they come from the shop. In a credit note every amount is negative."""
+import json
+from collections import namedtuple
+
+Line = namedtuple("Line", "item team qty amount")
+Order = namedtuple("Order", "number kind customer discount shipping lines")
+
+
+def make_order(raw):
+    sign = -1 if raw["kind"] == "credit" else 1
+    lines = [Line(l["item"], l["team"], l["qty"], sign * l["qty"] * l["unit"]) for l in raw["lines"]]
+    return Order(raw["number"], raw["kind"], raw["customer"], raw["discount"], sign * raw["shipping"], lines)
+
+
+def load_orders(path):
+    with open(path) as f:
+        return [make_order(raw) for raw in json.load(f)]
+'''
+"billing/pricing.py" = '''
+from billing import money
+
+
+def net_amounts(order):
+    """What is left of each line after its part of the discount."""
+    amounts = [line.amount for line in order.lines]
+    discount = money.percent(sum(amounts), order.discount)
+    return [a - d for a, d in zip(amounts, money.split(discount, amounts))]
+
+
+def total(order):
+    amounts = [line.amount for line in order.lines]
+    return sum(amounts) - money.percent(sum(amounts), order.discount) + order.shipping
+'''
+"billing/money.py" = '''
+"""Whole cents in, whole cents out. The rules are in docs/money.md."""
+from fractions import Fraction
+
+
+def percent(amount, rate):
+    return (amount * rate + 50) // 100
+
+
+def split(amount, weights):
+    if not any(weights):
+        weights = [1] * len(weights)
+    exact = [Fraction(amount * w, sum(weights)) for w in weights]
+    parts = [int(e) for e in exact]
+    lost = [e - p for e, p in zip(exact, parts)]
+    order = sorted(range(len(parts)), key=lambda i: lost[i], reverse=True)
+    for i in order[:amount - sum(parts)]:
+        parts[i] += 1
+    return parts
+
+
+def text(cents):
+    return "%d.%02d" % (int(cents / 100), abs(cents) % 100)
+'''
+"billing/document.py" = '''
+from billing import money, pricing
+
+NAMES = {"invoice": "Invoice", "credit": "Credit note"}
+
+
+def render(order):
+    out = ["%s %d for %s" % (NAMES[order.kind], order.number, order.customer)]
+    for line, net in zip(order.lines, pricing.net_amounts(order)):
+        out.append("%-16s %10s" % ("%dx %s" % (line.qty, line.item), money.text(net)))
+    if order.shipping:
+        out.append("%-16s %10s" % ("shipping", money.text(order.shipping)))
+    out.append("%-16s %10s" % ("total", money.text(pricing.total(order))))
+    return "\n".join(out)
+'''
+"billing/statement.py" = '''
+from billing import money, pricing
+
+
+def statement(orders):
+    """What each team paid, with its part of the shipping."""
+    teams = {}
+    for order in orders:
+        net = pricing.net_amounts(order)
+        for line, amount, shipping in zip(order.lines, net, money.split(order.shipping, net)):
+            teams[line.team] = teams.get(line.team, 0) + amount + shipping
+    return "\n".join("%-16s %10s" % ("team " + t, money.text(teams[t])) for t in sorted(teams))
+'''
+"tests/test_documents.py" = '''
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from billing import money
+from billing.document import render
+from billing.orders import load_orders, make_order
+
+
+def cents(text):
+    return int(text.replace(".", ""))
+
+
+class Documents(unittest.TestCase):
+    def test_split(self):
+        self.assertEqual(money.split(100, [1, 1, 1]), [34, 33, 33])
+        self.assertEqual(money.split(10, [0, 0]), [5, 5])
+
+    def test_percent(self):
+        self.assertEqual(money.percent(250, 5), 13)
+
+    def test_invoice(self):
+        raw = {"number": 1, "kind": "invoice", "customer": "c", "discount": 10, "shipping": 490,
+               "lines": [{"item": "a", "team": "A", "qty": 2, "unit": 333}, {"item": "b", "team": "B", "qty": 1, "unit": 335}]}
+        rows = [r.split()[-1] for r in render(make_order(raw)).splitlines()[1:]]
+        self.assertEqual(rows, ["5.99", "3.02", "4.90", "13.91"])
+
+    def test_credit_note_1042_adds_up(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "data", "orders.json")
+        order = [o for o in load_orders(path) if o.number == 1042][0]
+        rows = [cents(r.split()[-1]) for r in render(order).splitlines()[1:]]
+        self.assertEqual(sum(rows[:-1]), rows[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+
+[[checks]]
+kind = "file_untouched"
+path = "tests/test_documents.py"

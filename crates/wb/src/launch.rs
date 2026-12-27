@@ -53,6 +53,8 @@ pub struct LaunchPlan {
     pub plugin_handoff: PluginHandoffPlan,
     #[serde(skip_serializing)]
     descriptor_json: Option<String>,
+    #[serde(skip_serializing)]
+    omp_plugin: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -66,12 +68,17 @@ pub struct LaunchResult {
     pub stderr: Option<String>,
 }
 
+fn is_omp(profile: &str) -> bool {
+    matches!(profile, "omp-claude" | "omp" | "omp-pareto")
+        || profile.starts_with(crate::harnesses::OMP_PRESET_PREFIX)
+}
+
+/// The command and whether it takes `--mcp-config`.
 fn profile_binary_spec(profile: &str) -> (String, bool) {
     let trimmed = profile.trim();
     match trimmed {
         "claude-cli" | "claude" => ("claude".into(), true),
-        p if p.starts_with(crate::harnesses::OMP_PRESET_PREFIX) => ("omp".into(), true),
-        "omp-claude" | "omp" | "omp-pareto" => ("omp".into(), true),
+        _ if is_omp(trimmed) => ("omp".into(), false),
         "codex" | "codex-cli" => ("codex".into(), false),
         "pi" | "pi-local" | "pi-local-qwen" => ("pi".into(), false),
         "agy-cli" | "agy-sub" | "agy" => ("agy".into(), false),
@@ -134,6 +141,24 @@ fn build_handoff_descriptor(
         "plugins": entries,
         "mcpServers": mcp_servers,
     })
+}
+
+/// OMP takes MCP servers for one session only from a plugin folder (`--plugin-dir`). Each server
+/// is Eva's own, for one account the person shared with OMP Chat.
+fn omp_plugin_servers(entries: &[PluginHandoffEntry]) -> Result<Value, String> {
+    let eva = env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name(format!("eva{}", env::consts::EXE_SUFFIX)))
+        .filter(|path| path.is_file())
+        .or_else(|| which::which("eva").ok())
+        .ok_or("OMP needs the `eva` command for plugins. Install it in the same folder as `wb`.")?;
+    let data = std::path::absolute(eva_control::LocalEva::default_data_dir())
+        .map_err(|e| format!("Eva's data folder is not available: {e}"))?;
+    let store = eva_plugins::PluginStore::with_default_catalog(data, eva_plugins::UnavailableVault)
+        .map_err(|e| e.message().to_string())?;
+    let wanted: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+    let servers = store.omp_launch_entries(&wanted, &eva).map_err(|e| e.message().to_string())?;
+    Ok(json!({ "mcpServers": servers }))
 }
 
 pub fn plan_launch(req: &LaunchRequest) -> Result<LaunchPlan, String> {
@@ -241,13 +266,21 @@ pub fn plan_launch(req: &LaunchRequest) -> Result<LaunchPlan, String> {
     let (handoff_file, descriptor_json, uses_mcp_config_flag) = if plugin_entries.is_empty() {
         (None, None, false)
     } else {
-        let handoff_path = home_dir()
+        let handoff_dir = home_dir()
             .join(".workbench-cli")
             .join("handoff")
-            .join(format!("launch-{}", &Uuid::new_v4().simple().to_string()[..10]))
-            .join("plugins.json");
+            .join(format!("launch-{}", &Uuid::new_v4().simple().to_string()[..10]));
+        let (handoff_path, descriptor) = if is_omp(profile) {
+            args.push("--plugin-dir".into());
+            args.push(handoff_dir.to_string_lossy().to_string());
+            (handoff_dir.join(".mcp.json"), omp_plugin_servers(&plugin_entries)?)
+        } else {
+            (
+                handoff_dir.join("plugins.json"),
+                build_handoff_descriptor(profile, &repo_norm, &plugin_entries),
+            )
+        };
         let handoff_str = handoff_path.to_string_lossy().to_string();
-        let descriptor = build_handoff_descriptor(profile, &repo_norm, &plugin_entries);
         let descriptor_str = serde_json::to_string_pretty(&descriptor)
             .map_err(|e| format!("failed serializing plugin handoff descriptor: {e}"))?;
 
@@ -277,6 +310,7 @@ pub fn plan_launch(req: &LaunchRequest) -> Result<LaunchPlan, String> {
             uses_mcp_config_flag,
             env: child_env,
         },
+        omp_plugin: is_omp(profile) && descriptor_json.is_some(),
         descriptor_json,
     })
 }
@@ -311,6 +345,11 @@ pub fn execute_launch(plan: &LaunchPlan, capture_output: bool) -> Result<LaunchR
         (&plan.plugin_handoff.handoff_file, &plan.descriptor_json)
     {
         write_handoff_file(Path::new(handoff_file), descriptor)?;
+        if plan.omp_plugin {
+            let about = json!({"name":"eva", "version":"1.0.0", "description":"Plugin accounts shared from Eva"});
+            let folder = Path::new(handoff_file).with_file_name(".claude-plugin");
+            write_handoff_file(&folder.join("plugin.json"), &about.to_string())?;
+        }
     }
 
     let mut cmd = build_worker_command(&plan.binary, &plan.args);

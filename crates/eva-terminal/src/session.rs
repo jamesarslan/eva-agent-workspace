@@ -160,6 +160,9 @@ pub struct CreateSessionRequest {
     /// Extra validated environment variables for the session.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Variables of this service that the shell must not get. Never read from a request.
+    #[serde(skip)]
+    pub env_remove: Vec<String>,
 }
 
 /// Returned by [`TerminalManager::create_session`].
@@ -545,13 +548,19 @@ impl TerminalManager {
             args,
             cwd: cwd.clone(),
             env,
-            env_remove: Vec::new(),
+            env_remove: req.env_remove,
             size,
         };
 
         let process: Arc<dyn PtyProcess> = match self.backend.spawn(&spec) {
             Ok(proc_box) => Arc::from(proc_box),
             Err(err) => {
+                let err = match (err, preset.program_label()) {
+                    (TerminalError::CommandSpawnFailed, Some(program)) => {
+                        TerminalError::ProgramUnavailable { program }
+                    }
+                    (other, _) => other,
+                };
                 let mut ev = self.make_audit_event(
                     TerminalAuditKind::Rejected,
                     Some(session_id),
@@ -850,6 +859,13 @@ impl TerminalManager {
         );
         self.record_audit(event);
         res
+    }
+
+    /// The process of every shell that still runs.
+    pub fn shells(&self) -> Vec<u32> {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let runs = |rec: &&SessionRecord| rec.process.exit_code().is_none();
+        map.values().filter(runs).filter_map(|rec| rec.process.process_id()).collect()
     }
 
     /// List all currently tracked sessions, ordered deterministically by creation time and ID.

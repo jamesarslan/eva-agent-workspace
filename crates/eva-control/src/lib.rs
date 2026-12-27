@@ -1,12 +1,12 @@
 //! Change the Eva that runs on this computer from the command line, shared by `eva` and `wb`:
 //!
 //! ```text
-//! eva lanes order                    show the order Eva uses now, and what answers first
+//! eva lanes order                    show what new chats start with and what takes over
 //! eva lanes order <name> <name>...   set the order (no restart)
 //! eva lanes order --reset            go back to the order in the file
-//! eva lanes use <name>               this one answers first from now on
-//! eva lanes skip <name>              leave this one out for now
-//! eva lanes unskip <name>            bring it back
+//! eva lanes use <name>               make this the default for chats
+//! eva lanes skip <name>              turn this one off for now
+//! eva lanes unskip <name>            use it again
 //! eva route                          show who does the work for new runs, and the agents installed
 //! eva route default | agy-only       change it
 //! eva route --first-pick <agent>     Eva's first pick when she chooses
@@ -22,10 +22,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
+use eva_doctor::settings::{ask_eva_d, path_in_use};
+use eva_doctor::{RealEnv, SettingsCheck};
 use serde_json::{json, Value};
 
 pub const ORDER_PATH: &str = "/api/models/order";
 pub const ROUTE_PATH: &str = "/api/workbench/route";
+const DEFAULT_ADDRESS: &str = "127.0.0.1:4310";
 
 /// Exit code when no Eva is running, or the command was used the wrong way.
 pub const EXIT_USAGE: u8 = 2;
@@ -58,11 +61,24 @@ pub const NOT_RUNNING: &str = "Eva is not running on this computer. Start it wit
 /// Without an `eva.toml` the token is never sent anywhere.
 pub struct LocalEva {
     data_dir: PathBuf,
+    /// Says whether `eva-d` can use a settings file.
+    settings_reader: fn(&Path) -> SettingsCheck,
+}
+
+/// The `[server] bind` address in the text of a settings file. `None` when it has a mistake.
+fn saved_bind(raw: &str) -> Option<String> {
+    let doc = toml::from_str::<toml::Table>(raw).ok()?;
+    match doc.get("server").and_then(|server| server.get("bind")) {
+        None => Some(DEFAULT_ADDRESS.to_string()),
+        Some(toml::Value::String(bind)) if bind.trim().is_empty() => Some(DEFAULT_ADDRESS.to_string()),
+        Some(toml::Value::String(bind)) => Some(bind.trim().to_string()),
+        Some(_) => None,
+    }
 }
 
 impl LocalEva {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
-        Self { data_dir: data_dir.into() }
+        Self { data_dir: data_dir.into(), settings_reader: ask_eva_d }
     }
 
     /// `EVA_HOME`, else `<home>/.eva-runtime` (the same folder `eva` uses).
@@ -95,16 +111,9 @@ impl LocalEva {
 
     /// `host:port` to connect to, from `[server] bind` (`0.0.0.0` and `[::]` mean this computer).
     fn address(&self) -> Option<String> {
-        let raw = std::fs::read_to_string(self.data_dir.join("eva.toml")).ok()?;
-        let doc: toml::Table = toml::from_str(&raw).ok()?;
-        let bind = doc
-            .get("server")
-            .and_then(|s| s.get("bind"))
-            .and_then(|b| b.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("127.0.0.1:4310")
-            .to_string();
+        // Eva starts with her last working settings when the file is broken, so look for her there.
+        let env = RealEnv::new().at(self.data_dir.clone()).with_settings_reader(self.settings_reader);
+        let bind = saved_bind(&std::fs::read_to_string(path_in_use(&env)?).ok()?)?;
         let (host, port) = bind.rsplit_once(':')?;
         let host = match host {
             "" | "0.0.0.0" => "127.0.0.1",
@@ -157,21 +166,33 @@ fn read_json(r: ureq::Response) -> Value {
 impl Api for LocalEva {
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value), CallError> {
         if let Some(sock) = self.socket_path() {
-            if let Some((status, text)) = socket_request(&sock, method, path, body) {
-                return Ok((status, serde_json::from_str(text.trim()).unwrap_or(Value::Null)));
+            match socket_request(&sock, method, path, body) {
+                Ok((status, text)) => return Ok((status, serde_json::from_str(text.trim()).unwrap_or(Value::Null))),
+                // Asked a second time, a slow Eva would start the same run twice.
+                Err(NoAnswer { sent: true }) if method != "GET" => return Err(CallError::Failed(NO_ANSWER_TO_CHANGE.into())),
+                Err(_) => {}
             }
         }
         self.http(method, path, body)
     }
 }
 
-/// One HTTP/1.1 request over the Unix socket: (status, body), `None` when it does not answer.
+/// No answer. When the request was sent, Eva may have carried it out all the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoAnswer {
+    pub sent: bool,
+}
+
+const NO_ANSWER_TO_CHANGE: &str = "Eva got this and did not answer in time. It may be done all the same: look before you try again.";
+
+/// One HTTP/1.1 request over the Unix socket: (status, body).
 #[cfg(unix)]
-pub fn socket_request(path: &Path, method: &str, target: &str, body: Option<&Value>) -> Option<(u16, String)> {
+pub fn socket_request(path: &Path, method: &str, target: &str, body: Option<&Value>) -> Result<(u16, String), NoAnswer> {
     use std::io::Read;
     use std::os::unix::net::UnixStream;
 
-    let mut s = UnixStream::connect(path).ok()?;
+    let mut s = UnixStream::connect(path).map_err(|_| NoAnswer { sent: false })?;
+    let lost = NoAnswer { sent: true };
     let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
     let payload = body.map(Value::to_string).unwrap_or_default();
@@ -179,16 +200,16 @@ pub fn socket_request(path: &Path, method: &str, target: &str, body: Option<&Val
         "{method} {target} HTTP/1.1\r\nHost: eva\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
-    s.write_all(req.as_bytes()).ok()?;
+    s.write_all(req.as_bytes()).map_err(|_| lost)?;
     let mut raw = Vec::new();
-    s.read_to_end(&mut raw).ok()?;
-    parse_http(&raw)
+    s.read_to_end(&mut raw).map_err(|_| lost)?;
+    parse_http(&raw).ok_or(lost)
 }
 
 /// One HTTP/1.1 request over the Unix socket: there is none on this system.
 #[cfg(not(unix))]
-pub fn socket_request(_path: &Path, _method: &str, _target: &str, _body: Option<&Value>) -> Option<(u16, String)> {
-    None
+pub fn socket_request(_path: &Path, _method: &str, _target: &str, _body: Option<&Value>) -> Result<(u16, String), NoAnswer> {
+    Err(NoAnswer { sent: false })
 }
 
 /// (status, body) of a raw HTTP/1.1 answer, plain or chunked.
@@ -284,7 +305,7 @@ fn answer(api: &dyn Api, method: &str, path: &str, body: Option<&Value>) -> Resu
     match api.call(method, path, body) {
         Ok((s, v)) if (200..300).contains(&s) => Ok(v),
         Ok((404, _)) => Err((TOO_OLD.into(), None, EXIT_FAILED)),
-        Ok((401 | 403, _)) => Err((TOKEN_REFUSED.into(), None, EXIT_FAILED)),
+        Ok((401, _)) => Err((TOKEN_REFUSED.into(), None, EXIT_FAILED)),
         Ok((s, v)) => {
             let msg = v
                 .get("error")
@@ -339,17 +360,17 @@ pub struct OrderArgs {
 /// `use` / `skip` / `unskip`, as subcommands of `wb order` (and of `eva lanes`).
 #[derive(Subcommand, Debug, Clone)]
 pub enum OrderAction {
-    /// This model answers first from now on (no restart).
+    /// Make this model the default for chats (no restart).
     Use {
         /// Model name, as the order list (`eva lanes order`, `wb order`) shows it.
         name: String,
     },
-    /// Leave this model out for now (no restart; `unskip` brings it back).
+    /// Turn this model off for now (no restart; `unskip` uses it again).
     Skip {
         /// Model name, as the order list (`eva lanes order`, `wb order`) shows it.
         name: String,
     },
-    /// Bring a model you left out back (no restart).
+    /// Use a model again that you turned off (no restart).
     Unskip {
         /// Model name, as the order list (`eva lanes order`, `wb order`) shows it.
         name: String,
@@ -391,9 +412,23 @@ fn label_of(order: &Value, id: &str) -> String {
     lanes_of(order)
         .iter()
         .find(|l| str_of(l, "id") == id)
-        .map(|l| str_of(l, "label").to_string())
+        .map(|l| name_of(l).to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| id.to_string())
+}
+
+/// The name of a model as the Models page shows it. An older Eva sends only its label.
+fn name_of(lane: &Value) -> &str {
+    match str_of(lane, "name") {
+        "" => str_of(lane, "label"),
+        name => name,
+    }
+}
+
+/// What the switch of a model means when it is off. An added one only takes over in chats, while a
+/// model of the settings file also answers routines and notes.
+fn off_words(lane: &Value) -> &'static str {
+    if lane["added"] == true { "does not take over" } else { "not used anywhere" }
 }
 
 fn lanes_of(order: &Value) -> Vec<Value> {
@@ -404,10 +439,34 @@ fn owner_off(order: &Value) -> Vec<String> {
     lanes_of(order).iter().filter(|l| str_of(l, "off_by") == "owner").map(|l| str_of(l, "id").to_string()).collect()
 }
 
+/// What answers new chats, and whether another model takes over. An older Eva does not say.
+pub fn chats_line(order: &Value) -> Option<String> {
+    let chats = order.get("chats")?;
+    let label = match name_of(chats) {
+        "" => label_of(order, str_of(chats, "id")),
+        label => label.to_string(),
+    };
+    let another = lanes_of(order).iter().any(|l| l["id"] != chats["id"] && l["on"] == true && l["ready"] != false);
+    let more = match str_of(chats, "start") {
+        _ if label.is_empty() => return None,
+        "program" => "It answers by itself, so no other model can take over.",
+        _ if another && chats["takes_over"] == true => "If it does not answer, the next one takes over.",
+        _ => "Only this model answers. No other one takes over.",
+    };
+    Some(format!("New chats start with {label}. {more}"))
+}
+
 /// The numbered list of `GET /api/models/order`, with the last line saying whose order it is.
 pub fn render_order(order: &Value, prog: Prog, out: &mut dyn Write) -> io::Result<()> {
     let lanes = lanes_of(order);
-    let first = str_of(order, "answers_first");
+    let chats = chats_line(order);
+    let (first, mark) = match &chats {
+        Some(line) => {
+            writeln!(out, "{line}")?;
+            (str_of(&order["chats"], "id"), "default for chats")
+        }
+        None => (str_of(order, "answers_first"), "answers first"),
+    };
     if lanes.is_empty() {
         writeln!(out, "No models are set up yet.")?;
     } else {
@@ -415,17 +474,17 @@ pub fn render_order(order: &Value, prog: Prog, out: &mut dyn Write) -> io::Resul
     }
     for (i, l) in lanes.iter().enumerate() {
         let id = str_of(l, "id");
-        let label = str_of(l, "label");
+        let label = name_of(l);
         let mut what = vec![str_of(l, "kind_label").to_string()];
         if let Some(m) = l.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
             what.push(m.to_string());
         }
         let mut marks = Vec::new();
         if !first.is_empty() && id == first {
-            marks.push("answers first".to_string());
+            marks.push(mark.to_string());
         }
         match str_of(l, "off_by") {
-            "owner" => marks.push("left out".to_string()),
+            "owner" => marks.push(off_words(l).to_string()),
             "config" => marks.push("off in the file".to_string()),
             _ => {}
         }
@@ -502,9 +561,18 @@ pub fn run_order(api: &dyn Api, cmd: OrderCommand, prog: Prog, io: &mut Io<'_>) 
         return io.print_json(&res);
     }
     let done = done.unwrap_or_else(|| match &cmd {
-        OrderCommand::Use(n) => format!("{} answers first from now on.", label_of(&res, n.trim())),
-        OrderCommand::Skip(n) => format!("Eva leaves {} out from now on.", label_of(&res, n.trim())),
-        OrderCommand::Unskip(n) => format!("{} is back in.", label_of(&res, n.trim())),
+        // The first line of the order says what new chats start with.
+        OrderCommand::Use(_) if res.get("chats").is_some() => String::new(),
+        OrderCommand::Use(n) => format!("{} is the default for chats now.", label_of(&res, n.trim())),
+        OrderCommand::Skip(n) | OrderCommand::Unskip(n) => {
+            let lane = lanes_of(&res).into_iter().find(|l| str_of(l, "id") == n.trim()).unwrap_or_default();
+            let words = match cmd {
+                OrderCommand::Skip(_) => off_words(&lane),
+                _ if lane["added"] == true => "takes over again",
+                _ => "used again",
+            };
+            format!("{}: {words}.", label_of(&res, n.trim()))
+        }
         _ => String::new(),
     });
     if !done.is_empty() {
@@ -718,7 +786,7 @@ mod tests {
         assert_eq!((code, err.as_str()), (0, ""));
         assert_eq!(
             out,
-            "Models Eva uses, in order:\n  1. Gemini on Vertex (Google Vertex, gemini-demo): answers first\n     name: cloud\n  2. Local model (OpenAI-compatible server, demo-7b): left out\n     name: local\n  3. Demo router (OpenAI-compatible server, demo): not ready: the key variable DEMO_KEY is not set\n     name: router\n  4. cli (Command-line tool): off in the file\nThis is the order in Eva's settings file.\n"
+            "Models Eva uses, in order:\n  1. Gemini on Vertex (Google Vertex, gemini-demo): answers first\n     name: cloud\n  2. Local model (OpenAI-compatible server, demo-7b): not used anywhere\n     name: local\n  3. Demo router (OpenAI-compatible server, demo): not ready: the key variable DEMO_KEY is not set\n     name: router\n  4. cli (Command-line tool): off in the file\nThis is the order in Eva's settings file.\n"
         );
         let mut owner = order_body();
         owner["source"] = json!("owner");
@@ -730,11 +798,50 @@ mod tests {
     }
 
     #[test]
+    fn one_line_says_what_answers_and_whether_another_takes_over() {
+        let mut order = order_body();
+        order["chats"] = json!({"start": "order", "id": "cloud", "takes_over": true});
+        let alone = order.clone();
+        order["lanes"][1]["on"] = json!(true);
+        let shown = |order: &Value| {
+            let api = Canned::with(vec![Ok((200, order.clone()))]);
+            run(&api, OrderCommand::Show, false).1
+        };
+        assert!(shown(&order).starts_with(
+            "New chats start with Gemini on Vertex. If it does not answer, the next one takes over.\nModels Eva uses, in order:\n  1. Gemini on Vertex (Google Vertex, gemini-demo): default for chats\n"
+        ), "{}", shown(&order));
+        // Every other model is turned off, off in the file or not ready.
+        assert!(shown(&alone).starts_with("New chats start with Gemini on Vertex. Only this model answers. No other one takes over.\n"));
+        // A model of an account is the default. The first of the list must not look like one.
+        order["chats"] = json!({"start": "account", "id": "shared:a", "label": "Router \u{b7} demo", "takes_over": false});
+        let out = shown(&order);
+        assert!(out.starts_with("New chats start with Router \u{b7} demo. Only this model answers. No other one takes over.\n"), "{out}");
+        assert!(!out.contains("answers first") && !out.contains("default for chats"), "{out}");
+        order["chats"] = json!({"start": "program", "id": "codex", "label": "Codex", "takes_over": false});
+        assert!(shown(&order).starts_with("New chats start with Codex. It answers by itself, so no other model can take over.\n"));
+    }
+
+    #[test]
+    fn a_model_has_the_name_of_the_models_page_and_its_switch_says_what_off_means() {
+        let mut order = order_body();
+        order["chats"] = json!({"start": "order", "id": "cloud", "label": "Gemini on Vertex", "name": "Gemini Demo", "takes_over": true});
+        order["lanes"][0]["name"] = json!("Gemini Demo");
+        order["lanes"][2] = json!({"id": "shared:a", "label": "Studio", "name": "Demo Coder", "model": "demo/coder", "on": false, "off_by": "owner", "added": true});
+        let run = |cmd| run(&Canned::with(vec![Ok((200, order.clone())), Ok((200, order.clone()))]), cmd, false).1;
+        let out = run(OrderCommand::Show);
+        assert!(out.starts_with("New chats start with Gemini Demo. ") && out.contains("  1. Gemini Demo (Google Vertex, gemini-demo): default for chats\n"), "{out}");
+        assert!(out.contains("  2. Local model (OpenAI-compatible server, demo-7b): not used anywhere\n"), "{out}");
+        assert!(out.contains("  3. Demo Coder (demo/coder): does not take over\n     name: shared:a\n"), "{out}");
+        assert!(run(OrderCommand::Skip("shared:a".into())).starts_with("Demo Coder: does not take over.\n"));
+        assert!(run(OrderCommand::Unskip("local".into())).starts_with("Local model: used again.\n"));
+    }
+
+    #[test]
     fn skip_and_unskip_send_the_whole_off_set() {
         let api = Canned::with(vec![Ok((200, order_body())), Ok((200, order_body()))]);
         let (code, out, _) = run(&api, OrderCommand::Skip("router".into()), false);
         assert_eq!(code, 0);
-        assert!(out.starts_with("Eva leaves Demo router out from now on.\n"), "{out}");
+        assert!(out.starts_with("Demo router: not used anywhere.\n"), "{out}");
         assert_eq!(api.calls.borrow()[1], ("PUT".into(), ORDER_PATH.into(), Some(json!({"off": ["local", "router"]}))));
 
         let api = Canned::with(vec![Ok((200, order_body())), Ok((200, order_body()))]);
@@ -758,7 +865,7 @@ mod tests {
         let api = Canned::with(vec![Ok((200, order_body()))]);
         let (code, out, _) = run(&api, OrderCommand::Use("cloud".into()), false);
         assert_eq!(code, 0);
-        assert!(out.starts_with("Gemini on Vertex answers first from now on.\n"));
+        assert!(out.starts_with("Gemini on Vertex is the default for chats now.\n"));
         assert_eq!(api.calls.borrow()[0].2, Some(json!({"first": "cloud"})));
         let api = Canned::with(vec![Ok((200, order_body()))]);
         run(&api, OrderCommand::Set(vec!["b".into(), "a".into()]), false);
@@ -780,6 +887,10 @@ mod tests {
         assert_eq!(run(&api, OrderCommand::Show, false).2.trim(), TOO_OLD);
         let api = Canned::with(vec![Ok((401, json!({"error": "Invalid bearer token"})))]);
         assert_eq!(run(&api, OrderCommand::Show, false).2.trim(), TOKEN_REFUSED);
+        // The token is right, and Eva refuses for another reason.
+        let refused = json!({"error": "Do this yourself, in Eva's window.", "code": "started_by_an_agent"});
+        let api = Canned::with(vec![Ok((403, refused))]);
+        assert_eq!(run(&api, OrderCommand::Set(vec!["demo".into()]), false).2.trim(), "Do this yourself, in Eva's window.");
     }
 
     fn route_body(policy: &str) -> Value {
@@ -869,7 +980,48 @@ mod tests {
         std::fs::write(dir.join("eva.toml"), format!("[server]\nbind = \"0.0.0.0:{port}\"\n")).unwrap();
         assert_eq!(eva.address().as_deref(), Some(format!("127.0.0.1:{port}").as_str()));
         assert_eq!(eva.call("GET", ORDER_PATH, None), Err(CallError::NotRunning(NOT_RUNNING.into())));
+        // With a broken file Eva runs on her last working settings. Without those nothing is sent.
+        for broken in ["[server\n", "[server]\nbind = 4399\n"] {
+            std::fs::write(dir.join("eva.toml"), broken).unwrap();
+            assert_eq!(eva.address(), None, "{broken}");
+        }
+        std::fs::write(dir.join("eva.toml.last-good"), "[server]\nbind = \"127.0.0.1:4398\"\n").unwrap();
+        assert_eq!(eva.address().as_deref(), Some("127.0.0.1:4398"));
+        // An emptied file, and one that only eva-d knows is wrong, do not lead to the default address.
+        std::fs::write(dir.join("eva.toml"), "\n").unwrap();
+        assert_eq!(eva.address().as_deref(), Some("127.0.0.1:4398"));
+        std::fs::write(dir.join("eva.toml"), "[chat]\nhistory = \"wrong type\"\n").unwrap();
+        let asking = LocalEva { data_dir: dir.clone(), settings_reader: |_| SettingsCheck::Refused("wrong type".into()) };
+        assert_eq!(asking.address().as_deref(), Some("127.0.0.1:4398"));
+        std::fs::remove_file(dir.join("eva.toml")).unwrap();
+        assert_eq!(eva.address(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Eva got the request over the socket and did not answer. Over HTTP it would arrive again.
+    #[cfg(unix)]
+    #[test]
+    fn a_change_without_an_answer_is_not_sent_again() {
+        use std::io::Read;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let folder = std::env::temp_dir().join(format!("evac-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("run")).unwrap();
+        let socket = std::os::unix::net::UnixListener::bind(folder.join("run/eva.sock")).unwrap();
+        std::thread::spawn(move || for mut one in socket.incoming().flatten() { let _ = one.read(&mut [0; 4096]); });
+        let page = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std::fs::write(folder.join("eva.toml"), format!("[server]\nbind = \"{}\"\n", page.local_addr().unwrap())).unwrap();
+        let again = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&again);
+        std::thread::spawn(move || for mut one in page.incoming().flatten() {
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = one.read(&mut [0; 4096]);
+            let _ = one.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        });
+        let eva = LocalEva::new(&folder);
+        assert_eq!(eva.call("POST", "/api/wb/launch", Some(&json!({"task": "demo"}))), Err(CallError::Failed(NO_ANSWER_TO_CHANGE.into())));
+        assert_eq!(again.load(Ordering::SeqCst), 0);
+        assert_eq!(eva.call("GET", "/api/runs", None), Ok((200, json!({}))), "to look twice changes nothing");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

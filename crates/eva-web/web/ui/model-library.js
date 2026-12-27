@@ -2,6 +2,9 @@
 import { currentSessionRevision, fetchLocalPlugins, request, saveOmpWorkPreset } from "./api.js";
 import { el } from "./dom.js";
 import { icon } from "./components.js";
+import { isNitro, NITRO_WARNING, rowName, searchMenu, takeRow } from "./model-store.js";
+import { effortLabel } from "./chat-model-picker.js";
+import { openDraft, setOpener, takeDraft } from "./drafts.js";
 
 const packagePath = "/api/local/setup-package";
 let dialog = null;
@@ -26,14 +29,18 @@ function modal(title) {
   const body = el("div", { class: "dialog-body" });
   const status = el("p", { class: "library-feedback", attrs: { role: "status" } });
   const actions = el("div", { class: "actions" });
-  const close = button("Close", () => root.close(), "quiet");
+  const ui = { body, status, actions, draft: null, close: () => root.close(), show: () => root.showModal() };
+  const close = button("Close", () => { ui.draft?.park(); root.close(); }, "quiet");
   const root = el("dialog", { class: "dialog library-dialog", attrs: { "aria-labelledby": "library-title" } },
     el("div", { class: "dialog-head" }, el("h2", { id: "library-title", class: "dialog-title", text: title }), close),
     body, status, actions);
   dialog = root;
+  // A form with a draft keeps its changes when it is dismissed. See drafts.js.
+  root.addEventListener("cancel", () => ui.draft?.park());
   root.addEventListener("close", () => {
     if (dialog === root) dialog = null;
     root.remove();
+    ui.draft?.end();
   }, { once: true });
   const live = () => root.open && dialog === root && revision === currentSessionRevision();
   let busy = false;
@@ -53,7 +60,7 @@ function modal(title) {
     }
   };
   document.body.append(root);
-  return { body, status, actions, live, run, close: () => root.close(), show: () => root.showModal() };
+  return Object.assign(ui, { dialog: root, live, run });
 }
 
 function choice(values, initial, label) {
@@ -64,9 +71,10 @@ function choice(values, initial, label) {
 }
 
 function effort(levels, current) {
-  return choice([["", "Model default"], ...levels.map(level =>
-    [level, level === "xhigh" ? "Extra high" : level.charAt(0).toUpperCase() + level.slice(1)])],
-    levels.includes(current) ? current : "", "Thinking effort");
+  // On your own server an empty choice means the level Eva asks for.
+  const own = levels.includes("default");
+  return choice([["", own && current ? "Default (" + effortLabel(current) + ")" : "Model default"], ...levels.map(level => [level, effortLabel(level)])],
+    !own && levels.includes(current) ? current : "", "Thinking effort");
 }
 
 function changeRow(text) {
@@ -109,7 +117,7 @@ function showPluginSetup(ui, section, services, onSetup, canLeave) {
   }).catch(() => { /* The original review still lists each missing service. */ });
 }
 
-function review(ui, data, onSaved, preset = false, onPluginSetup) {
+function review(ui, data, onSaved, preset = false, onPluginSetup, onAdd) {
   const post = (apply, review) => request(packagePath, {
     method: "POST", redirect: "error", body: { package: data, apply, review },
   });
@@ -118,7 +126,7 @@ function review(ui, data, onSaved, preset = false, onPluginSetup) {
     if (!ui.live()) return;
     const list = (title, items) => items?.length ? el("div", { class: "library-changes" },
       el("strong", { text: title + " (" + items.length + ")" }), el("ul", {}, items.map(changeRow))) : null;
-    const reconnect = list("Review on this computer", plan.reconnect);
+    const reconnect = list("Missing or different on this computer", plan.reconnect);
     const fields = [...ui.body.childNodes];
     const controls = [...ui.actions.childNodes];
     const back = button(preset ? "Edit preset" : "Back", () => {
@@ -128,15 +136,21 @@ function review(ui, data, onSaved, preset = false, onPluginSetup) {
       (ui.body.querySelector("input:not([hidden])") || controls[0])?.focus();
     });
     ui.body.replaceChildren(...[
-      list("Add", plan.add), list("Keep unchanged", plan.keep), reconnect,
+      list("Add", plan.add), reconnect, list("Keep unchanged", plan.keep),
     ].filter(Boolean));
     let canLeave = !plan.add.length;
     showPluginSetup(ui, reconnect, data.plugins, onPluginSetup, () => canLeave);
-    ui.status.textContent = plan.add.length || reconnect ? "" : "No changes to apply.";
+    ui.status.textContent = plan.add.length ? "" : reconnect ? "Nothing is added yet." : "No changes to apply.";
     ui.actions.replaceChildren(back);
-    if (!plan.add.length) return;
+    if (!plan.add.length) {
+      if (onAdd && plan.reconnect?.some(text => text.startsWith("Account · "))) {
+        ui.actions.append(button("Add an account", () => { ui.close(); onAdd(); }, "primary"));
+      }
+      return;
+    }
     ui.actions.append(button(preset ? "Save preset" : "Apply changes", () => ui.run(async () => {
       const result = await post(true, plan.review);
+      if (result.applied) ui.draft?.done();
       if (!ui.live()) return;
       if (!result.applied) throw new Error("Review this setup again before applying.");
       ui.actions.replaceChildren();
@@ -150,7 +164,7 @@ function review(ui, data, onSaved, preset = false, onPluginSetup) {
   });
 }
 
-export function transferSetup(onSaved, onPluginSetup) {
+export function transferSetup(onSaved, onPluginSetup, onAdd) {
   const ui = modal("Transfer setup");
   const input = el("input", { type: "file", accept: "application/json,.json", hidden: true });
   input.addEventListener("change", async () => {
@@ -161,13 +175,14 @@ export function transferSetup(onSaved, onPluginSetup) {
       if (file.size > 2 * 1024 * 1024) throw new Error();
       const data = JSON.parse(await file.text());
       if (data?.format !== "eva-setup-v1") throw new Error();
-      if (ui.live()) await review(ui, data, onSaved, false, onPluginSetup);
+      if (ui.live()) await review(ui, data, onSaved, false, onPluginSetup, onAdd);
     } catch {
       ui.status.textContent = "Choose an Eva setup JSON file up to 2 MB.";
     }
   });
-  ui.body.append(el("p", { text: "Move presets and a list of connections to another Eva installation. Sign in again there. Keys and permissions stay here." }),
-    el("p", { class: "hint", text: "Import shows what will change before you apply it." }), input);
+  ui.body.append(el("p", { text: "Take your models and agent choices to Eva on another computer." }),
+    el("p", { class: "hint", text: "The file has names only: models, accounts, presets, plugins, skills and tools. It has no keys, sign-ins, server addresses, cloud projects, permissions or chats." }),
+    el("p", { class: "hint", text: "There, add the accounts first, with the same names. Import then shows what fits and what is missing before it changes anything." }), input);
   ui.actions.append(
     button("Import file", () => input.click()),
     button("Export setup", () => ui.run(async () => {
@@ -188,11 +203,13 @@ export function transferSetup(onSaved, onPluginSetup) {
   ui.show();
 }
 
-function createPreset(onSaved, selector = "", level = "") {
+function createPreset(onSaved, selector = "", level = "", draft = null) {
+  const key = draft?.key || selector || "new";
+  const kept = (draft || takeDraft("preset", key))?.data;
   const ui = modal("New OMP preset");
-  const name = el("input", { type: "text", maxLength: 96, placeholder: "Daily coding", required: true });
-  const model = el("input", { type: "text", value: selector, placeholder: "openrouter/provider/model", required: true });
-  const thinking = effort(["off", "minimal", "low", "medium", "high", "xhigh", "max"], level);
+  const name = el("input", { type: "text", maxLength: 96, placeholder: "Daily coding", required: true, value: kept?.name || "" });
+  const model = el("input", { type: "text", value: kept?.model ?? selector, placeholder: "openrouter/provider/model", required: true });
+  const thinking = effort(["off", "minimal", "low", "medium", "high", "xhigh", "max"], kept?.thinking ?? level);
   ui.body.append(field("Preset name", name), field("Model ID with provider", model), field("Thinking effort", thinking),
     el("p", { class: "hint", text: "Uses OMP’s sign-in. For a new model ID, check that your provider supports it." }));
   ui.actions.append(button("Review preset", () => {
@@ -202,6 +219,8 @@ function createPreset(onSaved, selector = "", level = "") {
     review(ui, { format: "eva-setup-v1", omp_presets: [entry] }, onSaved, true);
   }, "primary"));
   ui.show();
+  ui.draft = openDraft("preset", { key, label: "New OMP preset", root: ui.dialog, restored: Boolean(kept),
+    snapshot: () => ({ name: name.value, model: model.value, thinking: thinking.value }) });
   name.focus();
 }
 
@@ -222,6 +241,9 @@ function sourceKey(item) {
 }
 
 function subtitle(item) {
+  if (item.provider === "openrouter" && [item.raw, item.model, item.selector, item.model_label].some(id => id?.endsWith(":nitro"))) {
+    return (item.group_label || "OpenRouter") + " · " + NITRO_WARNING;
+  }
   const agent = { harness: "Eva Native", omp: "OMP", claude: "Claude Code", codex: "Codex", pi: "Pi", freehand: "FreeHand" };
   switch (sourceKey(item)) {
     case "preset": return item.ready === false && item.detail
@@ -241,12 +263,12 @@ function choose(item, { onChat, onRefresh, current }) {
   const native = item.kind === "lane";
   const omp = live || item.kind === "omp_preset";
   const account = sourceKey(item) === "account";
-  const levels = live || native ? item.thinking_levels || [] : [];
+  const levels = live || native || item.offer ? item.thinking_levels || [] : [];
   const thinking = effort(levels, item.default_thinking);
   const selector = () => item.selector + (thinking.value ? ":" + thinking.value : "");
   ui.body.append(el("p", { class: "library-model-id", text: cli
     ? item.detail || "Uses the existing sign-in on this computer."
-    : [subtitle(item), live ? item.selector : native ? item.model : null].filter(Boolean).join(" · ") }));
+    : [subtitle(item), live ? item.selector : native ? item.model : item.offer ? item.raw : null].filter(Boolean).join(" · ") }));
   const engine = account ? choice([["harness", "Eva Native"], ["omp", "OMP"], ["pi", "Pi"]]
     .filter(([id]) => !item.agents || item.agents.includes(id)), "harness", "Chat agent") : null;
   if (engine) {
@@ -269,11 +291,15 @@ function choose(item, { onChat, onRefresh, current }) {
     ui.actions.append(work);
   }
   if (item.can_use_in_chat && onChat) {
-    ui.actions.append(button("Use in Chat", () => {
-      const issue = onChat(engine?.value || item.engine, omp || native ? selector() : "", item.connection_id || "");
+    ui.actions.append(button("Use in Chat", () => ui.run(async () => {
+      const agent = engine?.value || item.engine;
+      const chat = item.offer ? (await takeRow(item.offer.account, item.offer.row, thinking.value, agent)).chat
+        : { engine: agent, model: omp || native ? selector() : "", profile: item.connection_id || "" };
+      if (!ui.live()) return;
+      const issue = onChat(chat.engine, chat.model, chat.profile);
       if (issue) ui.status.textContent = issue;
       else ui.close();
-    }, "primary"));
+    }), "primary"));
   }
   ui.show();
 }
@@ -306,7 +332,8 @@ export function modelLibrary({ catalog, connections, filters, onChat, onRefresh,
       .join(" ").toLowerCase();
     return { item, key, detail, rank, text };
   }).sort((a,b) => a.rank - b.rank || Number(!a.item.ready) - Number(!b.item.ready));
-  if (source.selectedIndex < 0) filters.source = source.value = "";
+  // A source can be missing while accounts still load. Remember the filter until the person changes it.
+  if (source.selectedIndex < 0) source.value = "";
   const search = el("input", { id: "models-search", type: "search", placeholder: "Search models",
     value: filters.query, attrs: { "aria-label": "Search models, presets and providers" } });
   const count = el("span", { class: "library-count", attrs: { role: "status" } });
@@ -316,21 +343,43 @@ export function modelLibrary({ catalog, connections, filters, onChat, onRefresh,
       button("New preset", () => createPreset(onRefresh))),
     el("div", { class: "library-tools" }, el("div", { class: "library-search" }, icon("search"), search), source),
     results);
+  // The catalog contains saved routes. Ask the same menu as Chat for unsaved Nitro routes.
+  let stopSearch, offers = [];
+  function findOffers() {
+    stopSearch?.();
+    offers = [];
+    if (!/nitro/i.test(filters.query) || (source.value && source.value !== "account")) return;
+    stopSearch = searchMenu(filters.query, accounts => {
+      if (!root.isConnected) return;
+      for (const account of accounts) {
+        for (const row of account.models) {
+          if (!isNitro(account, row) || row.route || row.custom) continue;
+          const item = { kind: "shared_provider", engine: account.engine, agents: row.engines, provider: "openrouter",
+            group_label: account.name, selector: row.id, raw: row.id, model_label: rowName(row), connection_id: account.id,
+            ready: account.state === "ready", can_use_in_chat: true, thinking_levels: row.efforts,
+            default_thinking: row.default_effort, offer: { account, row } };
+          offers.push({ item, detail: subtitle(item) });
+        }
+      }
+      paint();
+    });
+  }
   function paint() {
     const terms = filters.query.trim().toLowerCase().split(/\s+/);
     const matches = index.filter(({key, text}) =>
-      (!filters.source || filters.source === key) && terms.every(t => text.includes(t)));
+      (!source.value || source.value === key) && terms.every(t => text.includes(t)));
+    matches.push(...offers);
     count.textContent = String(matches.length);
     results.replaceChildren();
     if (!matches.length) {
-      const filtered = filters.source || filters.query;
+      const filtered = source.value || filters.query;
       results.append(el("div", { class: "library-empty" },
         el("p", { text: filtered ? "No matching models." : "No models found on this computer." }),
         filtered ? button("Clear filters", () => {
           search.value = source.value = "";
           reset();
           search.focus();
-        }) : button("Connect a provider", onAdd)));
+        }) : button("Add an account", onAdd)));
       return;
     }
     const limit = filters.limit;
@@ -361,6 +410,7 @@ export function modelLibrary({ catalog, connections, filters, onChat, onRefresh,
     filters.query = search.value;
     filters.source = source.value;
     filters.limit = 8;
+    findOffers();
     paint();
   }
   search.addEventListener("input", reset);
@@ -371,6 +421,8 @@ export function modelLibrary({ catalog, connections, filters, onChat, onRefresh,
     }
   });
   source.addEventListener("change", reset);
+  findOffers();
   paint();
+  setOpener("preset", (draft) => createPreset(onRefresh, "", "", draft), { owner: root });
   return root;
 }

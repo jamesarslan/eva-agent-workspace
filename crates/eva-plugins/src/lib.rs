@@ -3,22 +3,31 @@
 
 use std::fmt;
 
+pub mod access;
 mod adapter;
 pub mod catalog;
+pub mod connect;
 pub mod firecrawl_local;
 pub mod github;
+pub mod known;
 pub mod launch;
 pub mod mcp;
+pub mod my_chrome;
 pub mod neptune;
 pub mod notion;
+mod own_services;
 pub mod profiles;
+pub mod openrouter;
+pub mod sign_ins;
 pub mod skill_check;
+pub mod sort;
 pub mod store;
 pub mod vault;
 pub mod vendor_cli;
 
 pub use adapter::AdapterState;
-pub use adapter::desktop;
+pub use adapter::{desktop, headless, sign_in_browser};
+pub use adapter::{stop_installations, Installing, Progress, Step};
 pub use adapter::browser::{BrowserAction, BrowserSetup};
 pub use catalog::{
     expand_local_path, harnesses, is_local_path, AuthKind, Catalog, FieldKind, FieldSpec, Harness,
@@ -32,16 +41,17 @@ pub use launch::{
     RowStatus, SecretString, ServerSpec, SkippedServer,
 };
 pub use mcp::{
-    freehand_acp_entry_from_config, model_catalogue_line, read_only_tool_names, tool_reads_only,
+    freehand_acp_entry_from_config, model_catalogue_line,
     FakeProgramLookup, PathLookup, ProgramLookup,
 };
+pub use own_services::{is_own_service, OWN_SERVICES_FILE};
 pub use store::{
     AccountEnabled, AccountReadiness, AccountRecord, AccountView, CopyResult, DeleteResult,
-    PluginStore, PluginSummary, ProjectStatus, SkippedAccount, TestedInfo, ToolSharing,
+    OnlyFor, PluginStore, PluginSummary, Program, ProjectStatus, SkippedAccount, TestedInfo,
 };
 pub use vault::{
-    is_headless_vault_error, split_chunks, ChainedVault, FileVault, MemoryVault, SystemVault,
-    UnavailableVault, Vault, VaultError, FILE_VAULT_NAME,
+    is_headless_vault_error, split_chunks, ChainedVault, FileVault, HostVault, MemoryVault, PatientVault,
+    SystemVault, UnavailableVault, Vault, VaultError, WithFile, FILE_VAULT_NAME,
 };
 pub use skill_check::{validate_skill_dir, SkillValidationReport};
 
@@ -76,11 +86,11 @@ pub const BAD_AGENT: &str = "Choose a supported agent.";
 pub const DAMAGED: &str = "The Plugins list in the data folder (integrations.json) cannot be read. \
     Move that file aside, then add your accounts again.";
 pub const BAD_CATALOG: &str =
-    "The Plugins catalogue of this build cannot be read. Reinstall Agent Workbench.";
+    "The Plugins catalogue of this build cannot be read. Install Eva again.";
 pub const NO_VAULT: &str = "This computer has no usable system credential vault, so Workbench will not keep the secret. \
     Turn on the system vault, then save the account again.";
 pub const VAULT_FAILED: &str = "The system credential vault refused the request. \
-    Unlock it or restart Agent Workbench, then try again.";
+    Unlock it or restart Eva, then try again.";
 
 /// Machine-readable category for [`Error`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +143,16 @@ impl Error {
         Self {
             kind: ErrorKind::NoAccount,
             message: NO_ACCOUNT.to_string(),
+        }
+    }
+
+    pub(crate) fn not_shared(name: &str) -> Self {
+        Self {
+            kind: ErrorKind::NoAccount,
+            message: format!(
+                "No '{}' account is shared with OMP. In Plugins, open the account, select the tools in the OMP column of Choose Chat tools, save, then try again.",
+                name.trim()
+            ),
         }
     }
 

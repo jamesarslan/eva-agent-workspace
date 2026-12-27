@@ -11,6 +11,7 @@ use crate::catalog::{
     bearer_slot, clean_text, expand_local_path, is_native_script, placeholder_slot, FieldKind,
     FieldSpec, Harness, ServerTemplate, ServiceEntry, Transport,
 };
+use crate::own_services;
 use crate::store::{canonical_dir, find_account, missing_slots, on_project, AccountRecord, PluginStore};
 use crate::vault::Vault;
 use crate::Error;
@@ -302,7 +303,7 @@ fn build_server_spec(
     entry: &ServiceEntry,
     native_root: Option<&Path>,
 ) -> ServerSpec {
-    let option = entry.active_option(record.read_only);
+    let option = entry.active_option(record.reads_only_elsewhere());
     let fields: BTreeMap<&str, &FieldSpec> = entry
         .fields
         .iter()
@@ -348,7 +349,7 @@ fn build_server_spec(
         env_ref: BTreeMap::new(),
         account: record.id.clone(),
         service: entry.id.clone(),
-        read_only: record.read_only,
+        read_only: record.reads_only_elsewhere(),
         needs: BTreeMap::new(),
     };
 
@@ -447,6 +448,13 @@ fn build_server_spec(
         None => {}
     }
 
+    if own_services::is_own_service(&entry.id) {
+        let plain = |text: &str| {
+            own_services::fill(text, |slot| fields.get(slot).filter(|f| !f.secret).map(|_| field_value(slot).into()))
+        };
+        spec.args = spec.args.iter().map(|arg| plain(arg)).collect();
+        spec.url = plain(&spec.url);
+    }
     spec.needs = needs;
     spec
 }
@@ -951,7 +959,7 @@ impl<V: Vault> PluginStore<V> {
         let mut out_rows = Vec::new();
         let mut all_secrets = LaunchSecrets::new();
         for record in records {
-            let Some(entry) = self.catalog().get(&record.service) else {
+            let Some(entry) = record.entry(self.catalog()) else {
                 continue;
             };
             if entry.transport == Transport::None || !on_project(record, &root) {
@@ -968,7 +976,7 @@ impl<V: Vault> PluginStore<V> {
             };
             let missing = missing_slots(record, entry);
             let name = &record.name;
-            if record.enabled.harnesses.get(harness.id()).copied() != Some(true) {
+            if record.enabled.harnesses.get(harness.id()).copied() != Some(true) || !record.enabled.open_to_all() {
                 row.status = RowStatus::Off;
             } else if taken.contains(name) {
                 row.status = RowStatus::Skipped;
@@ -978,6 +986,9 @@ impl<V: Vault> PluginStore<V> {
             } else if let Some(issue) = adapter.issue().or_else(|| configured.err().map(|e| e.to_string())) {
                 row.status = RowStatus::Skipped;
                 row.reason = issue;
+            } else if own_services::key_in_text(entry) {
+                row.status = RowStatus::Skipped;
+                row.reason = format!("{name} takes its key as part of its command or address. Eva does not write a key there for another program, so use it in Eva's chats.");
             } else if !missing.is_empty() {
                 let label = entry
                     .fields
@@ -1039,7 +1050,7 @@ impl<V: Vault> PluginStore<V> {
         let mut env = LaunchSecrets::new();
         for server in servers {
             let record = find_account(&accounts, &server.account)?;
-            let entry = self.catalog().get(&record.service);
+            let entry = record.entry(self.catalog());
             let fields: BTreeMap<&str, &FieldSpec> = entry
                 .map(|e| e.fields.iter().map(|f| (f.slot.as_str(), f)).collect())
                 .unwrap_or_default();
@@ -1057,19 +1068,55 @@ impl<V: Vault> PluginStore<V> {
         Ok(env)
     }
 
-    /// Build `mcpServers` entries for an OMP profile without reading the vault.
-    pub fn omp_entries(
+    /// `mcpServers` entries for an OMP session that `wb launch` starts. Each entry runs Eva's own
+    /// server for one account, which offers only the tools shared with OMP Chat and checks them
+    /// again on every call. The entries hold no key. `wanted` names accounts by ID, name or service.
+    pub fn omp_launch_entries(
         &self,
-        project: &Path,
-        taken: &BTreeSet<String>,
+        wanted: &[String],
+        eva: &Path,
     ) -> Result<BTreeMap<String, McpServerEntry>, Error> {
-        let rows = self.rows(project, Harness::Omp, taken)?;
-        let sent: Vec<ServerSpec> = rows
-            .into_iter()
-            .filter(|r| r.status == RowStatus::Sent)
-            .map(|r| r.server)
-            .collect();
-        Ok(render_mcp_json(&sent, McpDialect::Omp).0)
+        let shared = self.omp_chat_accounts()?;
+        let mut entries = BTreeMap::new();
+        let mut added = BTreeSet::new();
+        for name in wanted {
+            let same = |value: &str| value.eq_ignore_ascii_case(name.trim());
+            let matches: Vec<&AccountRecord> = shared
+                .iter()
+                .filter(|a| a.id == name.trim() || same(&a.name) || same(&a.label) || same(&a.service))
+                .collect();
+            if matches.is_empty() {
+                return Err(Error::not_shared(name));
+            }
+            for account in matches.into_iter().filter(|a| added.insert(a.id.clone())) {
+                let mut key = account.service.clone();
+                let mut number = 2;
+                while entries.contains_key(&key) {
+                    key = format!("{}_{number}", account.service);
+                    number += 1;
+                }
+                // OMP can keep an old tool list for the same command and settings.
+                let run = format!("{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros());
+                let mut env = BTreeMap::from([
+                    ("EVA_HOME".to_string(), self.data_dir().to_string_lossy().into_owned()),
+                    ("EVA_OMP_CHAT_RUN".to_string(), run),
+                ]);
+                env.extend(crate::vendor_cli::helper_profile(&account.service).map(|(k, v)| (k.to_string(), v)));
+                entries.insert(
+                    key,
+                    McpServerEntry {
+                        transport: Some(Transport::Stdio),
+                        command: Some(eva.to_string_lossy().into_owned()),
+                        args: ["mcp", "serve", "--plugins-only", &account.id].map(str::to_string).to_vec(),
+                        env,
+                        cwd: None,
+                        url: None,
+                        headers: BTreeMap::new(),
+                    },
+                );
+            }
+        }
+        Ok(entries)
     }
 
     /// Build `mcp_servers` entries for FreeHand's `config.json` without reading the vault.

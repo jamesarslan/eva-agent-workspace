@@ -1,3 +1,4 @@
+#![cfg(feature = "full")]
 #![forbid(unsafe_code)]
 
 mod common;
@@ -79,7 +80,7 @@ fn unused_loopback_port() -> u16 {
 
 fn eva_command_with_home(args: &[&str], scratch: &ScratchDir, eva_home: Option<&Path>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eva"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("USERPROFILE", scratch.home())
         .env("HOME", scratch.home())
         .env("EVA_NO_FIXED_PATHS", "1")
@@ -189,8 +190,8 @@ impl Drop for FakeHealthDaemon {
 
 fn expected_start_hint(data_dir: &Path) -> String {
     if !cfg!(windows) {
-        return "start it with `eva-d`, or run `eva setup` to have it start with this computer."
-            .into();
+        // The `eva` under test is not on the PATH, so it names itself with its whole path.
+        return format!("Start her with `eva-d`, or run `{} setup` so that she starts with this computer.", env!("CARGO_BIN_EXE_eva"));
     }
     let exe = Path::new(env!("CARGO_BIN_EXE_eva"));
     let sibling = exe.with_file_name("eva-d.exe");
@@ -202,7 +203,7 @@ fn expected_start_hint(data_dir: &Path) -> String {
     let quote = |p: &Path| eva_machines::win_quote(&p.to_string_lossy()).unwrap();
     let prefix = format!("$env:EVA_HOME={}; ", quote(data_dir));
     format!(
-        "start it in a separate PowerShell window with `{prefix}& {}`, or run `{prefix}& {} setup` to have it start with this computer.",
+        "Start her in a separate PowerShell window with `{prefix}& {}`, or run `{prefix}& {} setup` so that she starts with this computer.",
         quote(daemon), quote(exe)
     )
 }
@@ -230,7 +231,7 @@ fn not_answering_hint_without_unit_covers_home_and_path_variants() {
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     assert_eq!(
         stderr,
-        format!("Eva's daemon is not answering at http://127.0.0.1:{unused_port}; {hint}")
+        format!("Eva is not running at http://127.0.0.1:{unused_port}. {hint}")
     );
 
     // 2. Non-default EVA_HOME + eva-d on PATH
@@ -254,7 +255,7 @@ fn not_answering_hint_without_unit_covers_home_and_path_variants() {
             "expected bare eva-d on PATH:\n{stderr}"
         );
         assert!(
-            stderr.contains("or run `eva setup` to have it start with this computer."),
+            stderr.ends_with(&format!("or run `EVA_HOME={} {} setup` so that she starts with this computer.", custom_dir.display(), env!("CARGO_BIN_EXE_eva"))),
             "stderr:\n{stderr}"
         );
     }
@@ -276,7 +277,7 @@ fn not_answering_hint_without_unit_covers_home_and_path_variants() {
             "expected EVA_HOME prefix in stderr:\n{stderr}"
         );
         assert!(
-            stderr.contains("or run `eva setup` to have it start with this computer."),
+            stderr.ends_with(&format!("or run `EVA_HOME={} {} setup` so that she starts with this computer.", custom_dir.display(), env!("CARGO_BIN_EXE_eva"))),
             "stderr:\n{stderr}"
         );
     }
@@ -305,7 +306,7 @@ fn not_answering_hint_without_unit_covers_home_and_path_variants() {
     let open_err = String::from_utf8_lossy(&open_out.stderr).trim().to_string();
     assert_eq!(
         open_err,
-        format!("Eva's daemon is not answering at http://127.0.0.1:{unused_port}/app/; {hint}")
+        format!("Eva is not running at http://127.0.0.1:{unused_port}/app/. {hint}")
     );
 }
 
@@ -341,7 +342,8 @@ fn not_answering_hint_with_registered_unit_keeps_eva_service_start() {
     assert_eq!(
         stderr,
         format!(
-            "Eva's daemon is not answering at http://127.0.0.1:{unused_port}; start it with `eva service start`."
+            "Eva is not running at http://127.0.0.1:{unused_port}. Start her with `{} service start`.",
+            env!("CARGO_BIN_EXE_eva")
         )
     );
 }
@@ -362,7 +364,7 @@ fn service_start_without_unit_explains_manual_start_and_setup() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     let hint = expected_start_hint(&default_dir);
-    let expected_msg = format!("No start-up unit is registered for this install; {hint}");
+    let expected_msg = format!("This Eva was not set up to start with the computer. {hint}");
     assert_eq!(stderr, expected_msg);
 
     let mut json_cmd = eva_command_with_home(&["service", "start", "--json"], &scratch, None);

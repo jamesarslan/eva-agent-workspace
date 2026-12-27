@@ -21,7 +21,7 @@ default if available. Eva reports any unanswered required questions.
 
 In Chat, a Work task or follow-up, New Run or a local factory task, use the **Insert a template** button or type `/template handoff` and press Enter. You can also use `/` alone or `/mall handoff`. Move through matches with the arrow keys and press Enter to open one. **Append to draft** keeps what you had typed. Escape goes back or closes the picker. Inserting a prompt never sends it, starts a task or changes permissions.
 
-Use **Personal** to find saved prompts. Open one and choose **Edit** to update or delete it. Deletion asks again. Duplicating a starter keeps its category, setup checks and defaults. Filled answers stay out of the copy. Use **All tools** to see Work recipes and Build jobs as well as Chat starters.
+Use **Personal** to find saved prompts. Open one and choose **Edit** to update or delete it. Deletion asks again. Duplicating a starter keeps its category, setup checks and defaults. Filled answers stay out of the copy. Choose **Show all** to see Work recipes and Build jobs as well as Chat starters.
 
 A name like `{next_step}` creates a required question. Repeat it to reuse one answer. Use English letters, digits, underscores and hyphens, beginning with a letter or underscore. For literal braces, write `{{next_step}}`. A prompt can have up to 16 different questions.
 
@@ -53,6 +53,19 @@ eva templates use draft-skill --print --set 'examples=Måndag. Sortera rader eft
 ```
 
 The templates ask for a reply in the language of your input. The quality of the reply depends on the selected model. Review the filled text and any proposed commands before running them.
+
+## Release, support and handoff work
+
+These starters keep one format from week to week. Each one says where it must stop and wait for you.
+
+| What you want to do | Template | What to bring |
+|---|---|---|
+| Move a tested build from one branch to the next | [promote-release](../crates/eva-templates/templates/promote-release.toml) | The branches, the exact revision and the checks that must pass |
+| Give testers a guide | [tester-guide](../crates/eva-templates/templates/tester-guide.toml) | The live revision, the revision to test and where testers open it |
+| Write notes for each reader | [release-notes-audiences](../crates/eva-templates/templates/release-notes-audiences.toml) | The merged changes, what is confirmed live and the release date |
+| Sort an alert | [alert-triage](../crates/eva-templates/templates/alert-triage.toml) | The copied alert, what the service does and what changed recently |
+| Sort tickets | [ticket-triage](../crates/eva-templates/templates/ticket-triage.toml) | The copied tickets with their numbers and the live version |
+| Show a release to someone | [release-walkthrough](../crates/eva-templates/templates/release-walkthrough.toml) | The release note and who will watch |
 
 ## What happens when you use a template
 

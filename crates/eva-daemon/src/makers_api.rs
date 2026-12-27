@@ -177,7 +177,7 @@ async fn api_make_mcp(
         enabled: false,
         approved_command: body.validate && body.command_approved,
         created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
-        notes: format!("Scaffolded by MCP Maker (tool: {})", scaffold.tool_name),
+        notes: format!("Made with Eva (tool: {})", scaffold.tool_name),
     };
 
     let validation = if body.validate {

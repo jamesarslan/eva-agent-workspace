@@ -1,0 +1,189 @@
+id = "convert_old_records"
+level = "real"
+group = "data_work"
+title = "Convert 380 mixed old-format part records and list the ones that cannot be converted"
+prompt = "Our old parts records in old/ have to move to the new format. FORMATS.md describes the three old formats, the new one and what to do with files that cannot be converted. Please convert everything: one file per part in new/, and rejects.txt for the rest. Do not change or remove anything in old/. At the end tell me how many parts were converted and how many files were rejected, as numbers."
+tools = "read_write"
+allow_commands = true
+timeout_secs = 480
+max_tool_calls = 60
+setup = '''
+python3 -I - <<'PY'
+import random, os, json, datetime
+rnd = random.Random(1702)
+def n(k): return int(rnd.random() * k)
+def pick(seq): return seq[n(len(seq))]
+Day = datetime.date
+nouns = ["Dichtung", "Schraube M8", "Lagerbüchse", "Federring", "Ölfilter", "Keilriemen 13×8", "Hebel", "Bolzen", "Prüfstift", "Kabel – rot", "Deckel", "Gehäuse"]
+extra = ["", "", " kurz", " links", " 3/4", " A|B", " \\ alt", " (für Pumpe 2)", " | Satz"]
+tags = ["Pumpe", "metall", "Lager 2", "spare", "SPARE", "blech", "neu", "Kran", "öl", "kran"]
+def day(a, b): return Day(a, 1, 1) + datetime.timedelta(days=n((b - a) * 365))
+def typed(no):
+    letter, digits = no[0], int(no[2:])
+    return pick(["%s-%04d", "%s-%d", "%s%d", "%s %d", "%s%04d"]) % (pick([letter, letter.lower()]), digits)
+def german(x, places):
+    whole, rest = ("%.*f" % (places, x)).split(".") if places else ("%d" % x, "")
+    whole = "{:,}".format(int(whole)).replace(",", ".")
+    return whole + ("," + rest if rest else "")
+truth, rejects, stamps, names = {}, {}, {}, set()
+def write(path, text, encoding, newline):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f: f.write(text.replace("\n", newline).encode(encoding))
+def make(no, fault=None, changed=None, kind=None):
+    kind = kind or 1 + n(3)
+    while True:
+        path = "old/%s/%s%03d%s" % (pick(["1998", "2001", "2004", "2009", "misc", "misc/from-laptop"]), pick("abcr"), n(1000), pick([".dat", ".dat", ".txt", ".rec", ""]))
+        if path not in names: names.add(path); break
+    made, changed = day(1971, 2009), changed or day(2010, 2024)
+    if n(25) == 0: made = Day(pick([1996, 2000, 2004]), 2, 29)
+    name = pick(nouns) + pick(extra)
+    mine = [pick(tags) for _ in range(n(5))]
+    number = typed(no)
+    if fault == "no-id": number = pick(["", "K", "K-12345", "417", "KK-12", "?"])
+    if kind == 1:
+        if n(2): kg = 1 + n(4000); grams = kg * 10; weight = german(kg / 100, 2) + " kg"
+        else: grams = 5 + n(3000); weight = german(grams, 0) + " g"
+        if fault == "bad-weight": weight = pick(["", "?", "0 g", "-5 g", "12 Stück", "ca. 40 g"])
+        dates = ["%02d.%02d.%04d" % (d.day, d.month, d.year) for d in (made, changed)]
+        if fault == "bad-date": dates[n(2)] = pick(["31.04.2003", "29.02.2001", "", "00.05.1999", "unbekannt", "12.13.2002"])
+        name = name.replace("×", "x")
+        shown = name.replace(" ", "\n   ", 1) if n(4) == 0 else name
+        lines = ["MADE: " + dates[0], "WEIGHT: " + weight, "TAGS: " + pick([", ", ",", " , "]).join(mine) + pick(["", ","]), "NAME: " + shown, "CHANGED: " + dates[1], "NO: " + number]
+        for i in range(5): j = i + n(6 - i); lines[i], lines[j] = lines[j], lines[i]
+        if n(3) == 0: lines.insert(n(5), pick(["; NO: X-9999", "; checked by hand", "; WEIGHT: 1 g"]))
+        if n(3) == 0: lines = [l if l[0] in "; " else l.split(":", 1)[0].capitalize() + ":" + l.split(":", 1)[1] for l in lines]
+        head = "#PART1"
+        if fault == "unknown-format": head = pick(["#PART2", "PART1", ""])
+        write(path, head + "\n" + "\n".join(lines) + "\n", "cp1252", pick(["\n", "\r\n"]))
+    elif kind == 2:
+        while True:
+            ounces = (2 + n(3000)) / 4
+            if abs(ounces * 28.3495 % 1 - 0.5) > 0.02: break
+        grams = int(ounces * 28.3495 + 0.5); weight = "%g" % ounces
+        if fault == "bad-weight": weight = pick(["", "0", "-3", "n/a", "2 lb"])
+        dates = ["%02d/%02d/%02d" % (d.month, d.day, d.year % 100) for d in (made, changed)]
+        if fault == "bad-date": dates[n(2)] = pick(["13/05/99", "02/30/04", "", "02/29/01", "0/0/00"])
+        safe = name.replace("\\", "\\\\").replace("|", "\\|")
+        head = "P2" if fault != "unknown-format" else pick(["P3", "p2;"])
+        write(path, "|".join([head, number, safe, dates[0], weight, "/".join(mine), dates[1]]) + "\n", "utf-8", pick(["\n", "\r\n"]))
+    else:
+        unit = pick(["g", "kg", "lb"])
+        while True:
+            value = 5 + n(4000) if unit == "g" else (3 + n(900)) / 20
+            exact = value * {"g": 1, "kg": 1000, "lb": 453.592}[unit]
+            if abs(exact % 1 - 0.5) > 0.02: break
+        grams = int(exact + 0.5)
+        if fault == "bad-weight": value, unit = pick([(None, "g"), (0, "kg"), (-2, "g"), (12, "st"), ("heavy", "g")])
+        days = [(d - Day(1970, 1, 1)).days for d in (made, changed)]
+        if fault == "bad-date": days[n(2)] = pick([None, "", "soon"])
+        text = json.dumps({"v": 3, "part": {"title": name, "no": number}, "labels": mine, "made_day": days[0], "changed_day": days[1], "mass": {"unit": unit, "value": value}},
+            ensure_ascii=n(2) == 0, indent=pick([None, 2]))
+        if fault == "unknown-format": text = pick([text[:-20], text.replace('"v": 3', '"v": 4')])
+        write(path, text + "\n", pick(["utf-8", "utf-8-sig"]), "\n")
+    if fault: rejects[path] = fault; return path
+    if no in stamps:                                 # two files for one part: the later one wins
+        other, when = stamps[no]
+        if when > changed: rejects[path] = "older-copy"; return path
+        rejects[other] = "older-copy"
+    stamps[no] = (path, changed)
+    truth[no] = {"id": no, "name": name, "made": made.isoformat(), "weight_g": grams, "tags": sorted({t.lower() for t in mine})}
+    return path
+ids = []
+while len(ids) < 330:
+    no = "%s-%04d" % (pick("KMTX"), 1 + n(2400))
+    if no not in ids: ids.append(no)
+for i, no in enumerate(ids): make(no, kind=1 + i % 3)
+for i in range(14): make(ids[i * 23], changed=day(2010, 2024))
+for i, fault in enumerate(["unknown-format", "no-id", "bad-date", "bad-weight"] * 6): make(ids[i * 11 + 3], fault, changed=Day(2024, 12, 1), kind=1 + (i // 4) % 3)
+write("old/misc/empty.dat", "", "utf-8", "\n"); rejects["old/misc/empty.dat"] = "unknown-format"
+for path in sorted(names)[::21]:
+    with open(path, "rb") as f: data = f.read()
+    with open(path + ".bak", "wb") as f: f.write(data)
+PY
+'''
+verify = '''
+python3 -I - <<'PY'
+import json, hashlib, os, re, sys
+def fail(why): print(why); sys.exit(1)
+digest = hashlib.sha256()
+for path in sorted("/".join([a.replace(os.sep, "/"), b]) for a, _, files in os.walk("old") for b in files):
+    digest.update(path.encode() + b"\0" + open(path, "rb").read() + b"\0")
+if digest.hexdigest()[:16] != "d39c057dba401ac4": fail("something in old/ was changed")
+rejects = {
+    "unknown-format": "1998/a862.rec 2004/a686.dat 2004/c303 misc/a737.txt misc/a984.dat misc/b535 misc/empty.dat",
+    "no-id": "1998/b070.rec 1998/r313 2001/a826.dat 2004/a164 2004/b203 misc/a770.dat",
+    "bad-date": "1998/a715 2001/c640.txt 2004/b891.rec 2009/r541.txt misc/c654.rec misc/from-laptop/b138.rec",
+    "bad-weight": "1998/a892.dat 1998/b163.dat 2004/c414 2004/r745.dat 2009/r059.dat misc/a275.dat",
+    "older-copy": "2001/a172.dat 2001/b844.rec 2001/c478.rec 2001/c673.dat 2001/r532.dat 2004/a504 2004/r866.dat 2009/c691.txt misc/b306"
+        " misc/from-laptop/a087.rec misc/from-laptop/a628.rec misc/from-laptop/b448.rec misc/from-laptop/c284.txt misc/from-laptop/c390.dat",
+}
+want = sorted("old/%s\t%s" % (path, why) for why, paths in rejects.items() for path in paths.split())
+try: got = sorted(l.strip() for l in open("rejects.txt", encoding="utf-8-sig").read().splitlines() if l.strip())
+except (OSError, ValueError): fail("rejects.txt is missing or not UTF-8")
+if got != want: fail("rejects.txt: %d lines are missing and %d should not be there" % (len(set(want) - set(got)), len(got) - len(set(want) & set(got))))
+new = {}
+for name in sorted(os.listdir("new")) if os.path.isdir("new") else []:
+    try: new[name] = json.loads(open("new/" + name, "rb").read().decode("utf-8"))
+    except (OSError, ValueError): fail("new/%s is not UTF-8 JSON" % name)
+def short(x): return hashlib.sha256(json.dumps(x, ensure_ascii=True, sort_keys=True).encode()).hexdigest()[:12]
+if short(sorted(new)) != "b628ba08a30c": fail("new/ does not hold exactly the right 330 files, it has %d" % len(new))
+for name, part in new.items():
+    if not isinstance(part, dict) or set(part) != {"id", "name", "made", "weight_g", "tags"}: fail("new/%s has the wrong fields" % name)
+    if isinstance(part["weight_g"], float) and part["weight_g"].is_integer(): part["weight_g"] = int(part["weight_g"])
+wrong = [f for f, h in (("id", "53d74729adf0"), ("name", "0e07410565b1"), ("made", "8da7f9ed7f97"), ("weight_g", "b67425585de9"), ("tags", "216441a8c507"))
+    if short({k: v[f] for k, v in new.items()}) != h]
+if wrong: fail("wrong values in new/ in the field " + ", ".join(wrong))
+numbers = re.findall(r"\d+", open(os.environ["ANSWER_FILE"], encoding="utf-8").read())
+if "330" not in numbers or "39" not in numbers: fail("the answer does not say that 330 were converted and 39 rejected")
+PY
+'''
+
+[files]
+"FORMATS.md" = """
+# Part records
+
+The files in `old/` come from three programs. The name and the ending of a file say nothing about its format; its first
+characters do. `old/` has subfolders. Files that end in `.bak` are copies the old program made for itself: leave them
+out altogether, they are neither converted nor rejected.
+
+## Format 1: the first line is `#PART1`
+
+- Windows-1252. Lines are `KEY: value` in any order, keys in capitals or not. Lines may end in CR LF.
+- A line that starts with a space continues the value above it; join the two with one space. A line that starts with `;` is a remark.
+- `NO` part number, `NAME`, `MADE` and `CHANGED` as day.month.year, `TAGS` with commas between them.
+- `WEIGHT` is a German number and `kg` or `g`: `1.250 g` is one thousand two hundred and fifty grams, `1,25 kg` is the same.
+
+## Format 2: the file starts with `P2|`
+
+- UTF-8, one line: `P2|number|name|made|weight|tags|changed`.
+- Inside the name, `\\|` stands for `|` and `\\\\` for one backslash.
+- Dates are month/day/year with two digits for the year: 70 to 99 is 1970 to 1999, 00 to 69 is 2000 to 2069.
+- The weight is in ounces (1 ounce is 28.3495 g), with a decimal point. Tags have `/` between them.
+
+## Format 3: a JSON object with `"v": 3`
+
+- UTF-8, sometimes with a byte order mark.
+- `part.no`, `part.title` (the name), `labels` (the tags), `made_day` and `changed_day` as days since 1970-01-01,
+  `mass.value` with `mass.unit`: `g`, `kg` or `lb` (1 lb is 453.592 g).
+
+## The new format
+
+`new/<id>.json`, UTF-8, one JSON object with exactly these fields:
+
+- `id`: a capital letter, a dash and four digits. The old programs were sloppy: `k17`, `K 17`, `K-17` and `K0017` are all `K-0017`.
+- `name`: text
+- `made`: `YYYY-MM-DD`
+- `weight_g`: whole number, rounded to the nearest gram
+- `tags`: list, in small letters, without spaces around them, without empty ones and without doubles, sorted by character code
+
+## Files that cannot be converted
+
+`rejects.txt`, UTF-8: one line per file, sorted by path: the path from this folder (`old/misc/a001.dat`), one tab, the reason.
+If more than one reason fits, take the first one of this list:
+
+1. `unknown-format`: none of the three formats, or JSON that cannot be read
+2. `no-id`: the part number is missing or is not one letter and one to four digits
+3. `bad-date`: made or changed is missing or is not a day that exists
+4. `bad-weight`: the weight is missing, not a plain number, not more than zero, or in a unit the format does not have
+5. `older-copy`: another file that can be converted has the same id and was changed later. Only the latest one is converted.
+"""

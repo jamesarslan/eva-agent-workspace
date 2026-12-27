@@ -215,6 +215,7 @@ mod tests {
             policy_file: None,
             arch_file: None,
             model_override: String::new(),
+            effort: String::new(),
             local_url: String::new(),
             claude_config_dir: String::new(),
             min_free_ram_gb: 0.1,

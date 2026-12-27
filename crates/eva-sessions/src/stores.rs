@@ -2,10 +2,11 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::running::Program;
 use crate::types::{StoreKind, StoreLocation};
 
 /// Canonical list of all readable agent tools in order.
-pub const READABLE_HARNESSES: &[&str] = &["OMP", "Pi", "Claude Code", "Codex", "opencode"];
+pub const READABLE_HARNESSES: &[&str] = &["OMP", "Pi", "Claude Code", "Codex", "opencode", "Hermes"];
 
 /// Environment and home-directory abstraction so callers and tests can inject isolated paths.
 pub trait Env {
@@ -14,6 +15,10 @@ pub trait Env {
     fn var(&self, name: &str) -> Option<String>;
     fn is_windows(&self) -> bool {
         cfg!(windows)
+    }
+    /// The programs of this user that run now, as far as the system tells.
+    fn programs(&self) -> Vec<Program> {
+        Vec::new()
     }
 }
 
@@ -46,6 +51,10 @@ impl Env for OsEnv {
 
     fn var(&self, name: &str) -> Option<String> {
         env::var(name).ok()
+    }
+
+    fn programs(&self) -> Vec<Program> {
+        crate::running::programs()
     }
 }
 
@@ -167,6 +176,19 @@ pub fn stores(env: &dyn Env, harness: &str) -> Vec<StoreLocation> {
                 home: oc_home,
                 store: StoreKind::Account,
             }]
+        }
+        "Hermes" => {
+            let own = match env.var("LOCALAPPDATA").filter(|v| env.is_windows() && !v.is_empty()) {
+                Some(local) => PathBuf::from(local).join("hermes"),
+                None => home.join(".hermes"),
+            };
+            let main = env.var("HERMES_HOME").filter(|v| !v.is_empty()).map_or(own, |v| make_absolute(v.into()));
+            let mut homes = sorted_subdirs(&main.join("profiles"));
+            homes.insert(0, main);
+            homes
+                .into_iter()
+                .map(|home| StoreLocation { root: home.join("state.db"), home, store: StoreKind::Account })
+                .collect()
         }
         _ => Vec::new(),
     }

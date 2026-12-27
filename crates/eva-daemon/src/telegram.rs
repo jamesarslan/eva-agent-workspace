@@ -14,7 +14,8 @@
 //!   button naming the exact command. Stale or already-decided cards say so and never act twice.
 //! - The Bot API base URL is configurable (`[telegram] api_base`) so tests can use a local fake.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -271,9 +272,17 @@ impl Tg {
     /// plain text. Returns the message ids.
     pub fn send_markdown(&self, chat_id: i64, md: &str) -> Result<Vec<i64>, String> {
         let mut ids = Vec::new();
+        self.send_parts(chat_id, md, &mut ids)?;
+        Ok(ids)
+    }
+
+    /// The same, but `ids` also has the parts that arrived when a later one did not. A part without
+    /// any answer may have arrived, so only one that Telegram refused goes out again as plain text.
+    pub(crate) fn send_parts(&self, chat_id: i64, md: &str, ids: &mut Vec<i64>) -> Result<(), String> {
         for chunk in render_chunks(md) {
             match self.send_html(chat_id, &chunk.html, None) {
                 Ok(id) => ids.push(id),
+                Err(e) if !was_refused(&e) => return Err(e),
                 Err(e) => {
                     eprintln!("telegram: HTML message rejected ({e}); resending as plain text");
                     let plain: String = chunk.plain.chars().take(tg_format::CHUNK_TARGET).collect();
@@ -281,8 +290,13 @@ impl Tg {
                 }
             }
         }
-        Ok(ids)
+        Ok(())
     }
+}
+
+/// Whether an error of [`Tg::call`] says that Telegram answered and did not take the message.
+pub(crate) fn was_refused(error: &str) -> bool {
+    error.contains(": HTTP 4")
 }
 
 /// Sends a Markdown message to `chat_id` (formatted, split, plain-text fallback).
@@ -448,27 +462,52 @@ fn no_keyboard() -> Value {
     json!({ "inline_keyboard": [] })
 }
 
+/// How much of a card one message holds.
+const CARD_TITLE: usize = 200;
+const CARD_TEXT: usize = 3000;
+/// How much of it stays after the answer.
+const DECIDED_TEXT: usize = 600;
+/// Said where a card does not fit. Nobody approves here what they cannot read here.
+const TOO_LONG: &str = "Only the start of this step fits here. Open Eva to read all of it and approve it there.";
+
+/// Everything a card says: its text, and for a file the lines that change.
+fn card_text(card: &ApprovalCard) -> String {
+    let payload = serde_json::from_str::<Value>(&card.action_payload_json).unwrap_or_default();
+    let change = payload["change"].as_str().filter(|_| card.kind == "harness_tool").unwrap_or_default();
+    eva_approvals::visible(&[card.body.trim(), change].into_iter().filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n"))
+}
+
+fn card_title(card: &ApprovalCard) -> String {
+    eva_approvals::visible(card.title.trim())
+}
+
+/// Whether one message holds all of it.
+fn fits(card: &ApprovalCard) -> bool {
+    tg_format::tg_len(&card_title(card)) <= CARD_TITLE && tg_format::tg_len(card_text(card).trim()) <= CARD_TEXT
+}
+
 fn card_head(card: &ApprovalCard) -> String {
-    let title = tg_format::shorten_text(&card.title, 200);
-    let body = card.body.trim();
-    let body = if body.is_empty() {
-        String::new()
-    } else {
-        format!("\n{}", tg_format::esc(&tg_format::shorten_text(body, 600)))
-    };
-    format!("<b>{}</b>{body}", tg_format::esc(&title))
+    let title = tg_format::shorten_text(&card_title(card), CARD_TITLE);
+    let room = if card.status == "pending" { CARD_TEXT } else { DECIDED_TEXT };
+    let text = tg_format::shorten_text(&card_text(card), room);
+    let text = if text.is_empty() { text } else { format!("\n{}", tg_format::esc(&text)) };
+    format!("<b>{}</b>{text}", tg_format::esc(&title))
 }
 
 /// A pending card: the question and its outcome-named buttons (plus an optional
 /// "Allow in this chat" button when the card carries a `session_allow_key`).
 pub fn card_view(card: &ApprovalCard) -> (String, Value) {
     let fx = card_effect(card);
+    if !fits(card) {
+        let html = format!("{}\n\n{TOO_LONG}", card_head(card));
+        return (html, keyboard(vec![vec![(fx.decline_label, callback_data(&card.id, &CardAction::Decline))]]));
+    }
     let html = format!("{}\n\n{}", card_head(card), fx.question);
     let mut rows = vec![vec![
         (fx.approve_label, callback_data(&card.id, &CardAction::Approve)),
         (fx.decline_label, callback_data(&card.id, &CardAction::Decline)),
     ]];
-    if crate::approvals_exec::session_allow_target(card).is_some() {
+    if !crate::approvals_exec::offers_connected_reads(card) && crate::approvals_exec::session_allow_target(card).is_some() {
         rows.push(vec![(
             "Allow in this chat".to_string(),
             callback_data(&card.id, &CardAction::ApproveSession),
@@ -622,7 +661,7 @@ fn decide_card_with_session(
     let note = if approve && allow_session && crate::approvals_exec::session_allow_target(card).is_some() {
         None
     } else {
-        Some("via Telegram")
+        Some(crate::approvals_exec::VIA_TELEGRAM)
     };
     match crate::approvals_exec::decide_with_session(
         cfg,
@@ -807,6 +846,13 @@ pub(crate) fn handle_callback(cfg: &Arc<EvaConfig>, db: &EvaDb, tg: &Arc<Tg>, cq
     }
     let approve = matches!(action, CardAction::Approve | CardAction::ApproveSession | CardAction::ConfirmApprove(_));
     let allow_session = matches!(action, CardAction::ApproveSession);
+    // A message from an older Eva can still have the button.
+    if approve && !fits(&card) {
+        let (html, kb) = card_view(&card);
+        let _ = tg.edit_html(chat_id, msg_id, &html, Some(&kb));
+        tg.answer_callback(cb_id, TOO_LONG, true);
+        return;
+    }
     match action {
         CardAction::Back => {
             let (html, kb) = card_view(&card);
@@ -1191,7 +1237,7 @@ struct Active {
     chat_id: i64,
     /// Only chat turns can be cancelled; briefs, compaction, checks and hand-offs run to the end.
     stoppable: bool,
-    cancel: Arc<AtomicBool>,
+    cancel: eva_harness::Cancel,
     board: Arc<Mutex<Board>>,
 }
 
@@ -1223,7 +1269,7 @@ fn start_job(cfg: &Arc<EvaConfig>, db: &EvaDb, tg: Arc<Tg>, chat_id: i64, job: J
         );
         return;
     }
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = eva_harness::Cancel::new();
     let board = Arc::new(Mutex::new(Board {
         snap: None,
         label: job.label(),
@@ -1269,7 +1315,7 @@ impl Drop for ActiveSlot {
 
 /// [`run_job`] that answers in plain words when the job panics (a chat turn already answers for
 /// itself; this covers the other jobs and anything around them).
-fn run_job_guarded(cfg: &EvaConfig, db: &EvaDb, chat_id: i64, job: &Job, board: &Arc<Mutex<Board>>, cancel: &Arc<AtomicBool>) -> String {
+fn run_job_guarded(cfg: &EvaConfig, db: &EvaDb, chat_id: i64, job: &Job, board: &Arc<Mutex<Board>>, cancel: &eva_harness::Cancel) -> String {
     // Unwind safety: the job shares the read-only config, the database and two poison-tolerant locks.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(cfg, db, chat_id, job, board, cancel))) {
         Ok(reply) => reply,
@@ -1280,9 +1326,27 @@ fn run_job_guarded(cfg: &EvaConfig, db: &EvaDb, chat_id: i64, job: &Job, board: 
     }
 }
 
-/// Footer added to a Telegram reply when the Google Vertex sign-in expired.
+/// The answer to `/auth` about Google, or `None` when the sign-in needs work and the brief says so.
+fn google_auth_text(cfg: &EvaConfig, signed_in: bool) -> Option<String> {
+    let signs_in = match cfg.google_sign_in_lane().map(|l| l.kind) {
+        Some(LaneKind::Vertex { project_id, model, .. }) if signed_in => Some(format!(
+            "Google Vertex sign-in is active (project: {project_id}, model: {model}).\nWhen it expires, refresh it on this server with:\n`gcloud auth application-default login --no-launch-browser`"
+        )),
+        Some(_) => return None,
+        None => None,
+    };
+    let keyed = cfg.effective_lanes().into_iter().filter(|l| l.enabled).filter_map(|lane| match lane.kind {
+        LaneKind::Vertex { api_key: Some(key), model, .. } if key.is_empty() => Some(format!("{model}: {}", eva_router::GOOGLE_KEY_MISSING)),
+        LaneKind::Vertex { api_key: Some(_), model, .. } => Some(format!("Google Vertex signs in with an API key (model: {model}). It does not expire by itself.")),
+        _ => None,
+    });
+    let lines: Vec<String> = signs_in.into_iter().chain(keyed).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Footer added to a Telegram reply when Google needs a sign-in for the Vertex model.
 pub const ADC_EXPIRED_FOOTER: &str =
-    "_Your Google Vertex sign-in expired, so a backup model answered this. Refresh it on the server with `gcloud auth application-default login --no-launch-browser`._";
+    "_Google needs a sign-in for your Vertex model, so a backup model answered this. Sign in on the computer that runs Eva with `gcloud auth application-default login --no-launch-browser`._";
 
 /// Plain Telegram reply for `/verify`.
 pub fn format_verify_reply(v: &crate::evidence_gate::EvidenceVerdict) -> String {
@@ -1307,12 +1371,12 @@ pub fn format_verify_reply(v: &crate::evidence_gate::EvidenceVerdict) -> String 
     )
 }
 
-fn run_job(cfg: &EvaConfig, db: &EvaDb, chat_id: i64, job: &Job, board: &Arc<Mutex<Board>>, cancel: &Arc<AtomicBool>) -> String {
+fn run_job(cfg: &EvaConfig, db: &EvaDb, chat_id: i64, job: &Job, board: &Arc<Mutex<Board>>, cancel: &eva_harness::Cancel) -> String {
     let actor = format!("tg:{chat_id}");
     match job {
         Job::Turn(text) => {
             let sink_board = board.clone();
-            let rec = TurnRecorder::start_with_cancel(
+            let rec = TurnRecorder::start_with_stop(
                 db,
                 "eva",
                 "",
@@ -1329,13 +1393,13 @@ fn run_job(cfg: &EvaConfig, db: &EvaDb, chat_id: i64, job: &Job, board: &Arc<Mut
             }
         }
         Job::Brief => build_morning_brief(cfg, db),
-        Job::Compact => match crate::memory::compact_dot_history_lanes(&cfg.ready_lanes(), db, "eva") {
+        Job::Compact => match crate::agent_spaces::routes::of(cfg, db, "eva").and_then(|lanes| crate::memory::compact_dot_history_lanes(&lanes, db, "eva")) {
             Ok(s) => format!("Compaction done:\n{s}"),
             Err(e) => format!("Compaction failed: {e}"),
         },
         Job::Verify(payload) => {
             let v = crate::evidence_gate::run_evidence_gate_lanes(
-                &cfg.ready_lanes(),
+                &cfg.answering_lanes(),
                 &crate::evidence_gate::EvidenceCheckInput {
                     title: "Telegram /verify Check".into(),
                     diff_or_artifact: payload.clone(),
@@ -1404,7 +1468,7 @@ fn handle_message(cfg: &Arc<EvaConfig>, db: &EvaDb, tg: &Arc<Tg>, msg: &Value) {
                     return reply("This one can't be stopped mid-way (it may already have changed something); it will finish on its own.");
                 }
                 Some(a) if a.chat_id == chat_id => {
-                    a.cancel.store(true, Ordering::Relaxed);
+                    a.cancel.stop_by_person();
                     let label = a.board.lock().map(|b| b.label.clone()).unwrap_or_default();
                     drop(guard);
                     db.append_audit(&format!("tg:{chat_id}"), "tg_stop", &label);
@@ -1440,15 +1504,8 @@ fn handle_message(cfg: &Arc<EvaConfig>, db: &EvaDb, tg: &Arc<Tg>, msg: &Value) {
                     None => "**Now:** idle.\n\n".into(),
                 };
                 let adc = probe_vertex_for_config(&cfg);
-                let (v_project, v_model) = match cfg.first_vertex_lane().map(|l| l.kind) {
-                    Some(LaneKind::Vertex { project_id, model, .. }) => (project_id, model),
-                    _ => (String::new(), String::new()),
-                };
-                let body = if auth && adc.reachable {
-                    format!(
-                        "Google Vertex sign-in is active (project: {}, model: {}).\nWhen it expires, refresh it on this server with:\n`gcloud auth application-default login --no-launch-browser`",
-                        v_project, v_model
-                    )
+                let body = if let Some(text) = auth.then(|| google_auth_text(&cfg, adc.reachable)).flatten() {
+                    text
                 } else {
                     build_quick_brief(&cfg, &db)
                 };
@@ -1490,6 +1547,11 @@ fn handle_message(cfg: &Arc<EvaConfig>, db: &EvaDb, tg: &Arc<Tg>, msg: &Value) {
         };
         if card.status != "pending" {
             return reply(&format!("Card `{}` is already {} — nothing was done.", id8(&card.id), status_word(&card.status).to_lowercase()));
+        }
+        if approve && !fits(&card) {
+            let (html, kb) = card_view(&card);
+            let _ = tg.send_html(chat_id, &html, Some(&kb));
+            return;
         }
         // A decision that runs a command gets the same confirm step as the buttons.
         if let Some((html, kb)) = confirm_view(&card, approve, now_minute()) {
@@ -1583,8 +1645,32 @@ fn poll_updates_once(cfg: &Arc<EvaConfig>, db: &EvaDb, offset: i64, hub: &crate:
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_with_an_api_key_is_never_sent_to_gcloud() {
+        let keyed = |key: &str| format!("[[lanes]]\nid = \"keyed\"\nkind = \"vertex\"\nmodel = \"gemini-demo\"\n{key}\n");
+        let cloud = "[[lanes]]\nid = \"cloud\"\nkind = \"vertex\"\nmodel = \"gemini-cloud\"\nproject_id = \"demo-project\"\n";
+        let cfg = |text: &str| {
+            let mut cfg = crate::config::load_config_str(text).unwrap();
+            cfg.resolve_lane_keys_with(|_| None, &eva_plugins::MemoryVault::new());
+            cfg
+        };
+        let only_key = cfg(&keyed("api_key = \"demo-google-key-1\""));
+        // Nothing to ask gcloud about, so neither the brief nor the watchdog tells of a sign-in.
+        assert!(!probe_vertex_for_config(&only_key).enabled);
+        let text = google_auth_text(&only_key, false).unwrap();
+        assert!(text.contains("API key") && text.contains("gemini-demo") && !text.contains("gcloud"), "{text}");
+        let missing = google_auth_text(&cfg(&keyed("api_key_env = \"DEMO_NOT_SET\"")), false).unwrap();
+        assert!(missing.contains(eva_router::GOOGLE_KEY_MISSING) && !missing.contains("gcloud"), "{missing}");
+        // The sign-in of the second model counts, although a model with a key stands first.
+        let both = cfg(&format!("{}{cloud}", keyed("api_key = \"demo-google-key-1\"")));
+        assert_eq!(both.google_sign_in_lane().unwrap().id, "cloud");
+        assert!(google_auth_text(&both, false).is_none(), "the brief says what to do");
+        let fine = google_auth_text(&both, true).unwrap();
+        assert!(fine.contains("demo-project") && fine.contains("API key"), "{fine}");
+    }
 
     #[test]
     fn a_telegram_turn_that_panics_answers_and_frees_the_bot() {
@@ -1603,14 +1689,14 @@ mod tests {
         }));
         let crash = format!("crash this telegram turn {}", uuid::Uuid::new_v4().simple());
         activity::test_hooks::panic_on_message(&crash);
-        let reply = run_job_guarded(&cfg, &db, 777, &Job::Turn(crash.clone()), &board, &Arc::new(AtomicBool::new(false)));
+        let reply = run_job_guarded(&cfg, &db, 777, &Job::Turn(crash.clone()), &board, &eva_harness::Cancel::new());
         assert_eq!(reply, activity::TURN_CRASHED_TEXT);
         let msgs = db.list_messages_for_thread("eva", "", 20).unwrap();
         assert!(msgs.iter().any(|m| m.sender == "assistant" && m.content == activity::TURN_CRASHED_TEXT), "{msgs:?}");
 
         // A job thread that dies still frees the bot for the next message.
         *active().lock().unwrap_or_else(|p| p.into_inner()) =
-            Some(Active { chat_id: 777, stoppable: true, cancel: Arc::new(AtomicBool::new(false)), board: board.clone() });
+            Some(Active { chat_id: 777, stoppable: true, cancel: eva_harness::Cancel::new(), board: board.clone() });
         let died = std::thread::spawn(|| {
             let _free = ActiveSlot;
             panic!("job thread died (test)");
@@ -1648,6 +1734,56 @@ mod tests {
             decided_at: None,
             decision_note: None,
         }
+    }
+
+    #[test]
+    fn a_step_can_only_be_approved_here_when_all_of_it_is_shown() {
+        let view = |card: &ApprovalCard| {
+            let (html, keys) = card_view(card);
+            (html.contains("the end"), keys["inline_keyboard"][0].as_array().unwrap().len(), html.contains(TOO_LONG))
+        };
+        for tool in ["my-chrome__type_text", "run_command", "start_workbench_run"] {
+            let mut step = card("harness_tool", &json!({"tool": tool}).to_string(), "pending");
+            step.body = format!("{} the end", "a".repeat(2_000));
+            assert_eq!(view(&step), (true, 2, false), "{tool}");
+            step.body = format!("{} the end", "a".repeat(4_000));
+            assert_eq!(view(&step), (false, 1, true), "{tool}: only Decline is left");
+        }
+        // The card of a file has its lines, and the title can hold a long folder.
+        let write = |lines: usize| card("harness_tool", &json!({"tool": "write_file", "change": format!("{}+ the end", "+ KEY=1\n".repeat(lines))}).to_string(), "pending");
+        assert_eq!(view(&write(10)), (true, 2, false));
+        assert_eq!(view(&write(600)), (false, 1, true));
+        let mut folder = write(1);
+        folder.title = format!("Run a command in demo-repo/{}", "sub/".repeat(60));
+        assert_eq!(view(&folder), (true, 1, true));
+        // After the answer a short text is enough.
+        folder.status = "approved".into();
+        folder.body = "a".repeat(2_000);
+        assert!(tg_format::tg_len(&card_head(&folder)) < 900);
+    }
+
+    #[test]
+    fn a_card_writes_out_what_the_phone_would_hide() {
+        for kind in ["wb_approval", "harness_tool"] {
+            let mut step = card(kind, &json!({"tool": "write_file", "change": "+ a\u{202e}b"}).to_string(), "pending");
+            (step.title, step.body) = ("Run\u{2060} it".into(), "echo safe\u{200b}\rrm x".into());
+            let html = card_view(&step).0;
+            assert!(html.starts_with("<b>Run&lt;U+2060&gt; it</b>\necho safe&lt;U+200B&gt;\\x0drm x"), "{html}");
+            assert_eq!(html.contains("+ a&lt;U+202E&gt;b"), kind == "harness_tool", "{html}");
+        }
+    }
+
+    #[test]
+    fn an_edit_can_only_be_approved_here_when_every_change_is_shown() {
+        let edit = |changes: usize| {
+            let mut card = card("harness_tool", r#"{"tool":"edit_file","session_allow_key":"edit"}"#, "pending");
+            card.body = format!("File: a.txt{}\nReplace 7 B with 9 B.", "\nReplace 12 B with 14 B.".repeat(changes - 1));
+            let (html, keys) = card_view(&card);
+            (html.contains("Replace 7 B with 9 B."), keys["inline_keyboard"].to_string().contains(&callback_data(&card.id, &CardAction::Approve)))
+        };
+        assert_eq!(edit(1), (true, true));
+        assert_eq!(edit(60), (true, true));
+        assert_eq!(edit(200), (false, false), "only Decline is left");
     }
 
     #[test]
@@ -1713,6 +1849,7 @@ mod tests {
             ],
             approval_id: None,
             pending_questions: Vec::new(),
+            tokens: None,
             todos: Vec::new(),
         };
         let now = activity::parse_ms(&snap.quiet_since).unwrap() + 5_000;
@@ -1723,9 +1860,9 @@ mod tests {
         assert_eq!(render_progress(None, "Compacting memory", 125, now), "<i>Compacting memory</i> · 2:05");
     }
 
-    struct FakeTelegramGuard {
+    pub(crate) struct FakeTelegramGuard {
         child: std::process::Child,
-        base_url: String,
+        pub(crate) base_url: String,
     }
 
     impl FakeTelegramGuard {
@@ -1733,7 +1870,7 @@ mod tests {
         /// letting go again, so another test (or program) can take one before the stand-in binds
         /// it; then the stand-in exits or never answers. Each try uses fresh ports, and a try ends
         /// as soon as the stand-in has exited.
-        fn spawn() -> Self {
+        pub(crate) fn spawn() -> Self {
             let mut last = String::new();
             for _ in 0..3 {
                 match Self::try_spawn() {
@@ -1787,7 +1924,7 @@ mod tests {
             Err(format!("no answer on {base_url} within 30s"))
         }
 
-        fn calls(&self) -> Vec<Value> {
+        pub(crate) fn calls(&self) -> Vec<Value> {
             let v: Value = ureq::get(&format!("{}/_calls", self.base_url))
                 .call()
                 .unwrap()
@@ -1796,7 +1933,7 @@ mod tests {
             v.as_array().cloned().unwrap_or_default()
         }
 
-        fn reset(&self) {
+        pub(crate) fn reset(&self) {
             let _ = ureq::post(&format!("{}/_reset", self.base_url)).send_json(json!({}));
         }
     }
@@ -2081,6 +2218,12 @@ mod tests {
         let plain_card = card("harness_tool", r#"{"dot_id":"forge","thread_id":"th-1"}"#, "pending");
         let (_, plain_kb) = card_view(&plain_card);
         assert_eq!(plain_kb["inline_keyboard"].as_array().unwrap().len(), 1);
+        // A button here does not display the full set of connected methods.
+        let reads = card("harness_tool", &json!({
+            "dot_id":"eva","thread_id":"one","session_allow_key":"scoped",
+            "session_allow_label":"reads from Demo","app":{"read_scope":"reads from Demo"}
+        }).to_string(), "pending");
+        assert_eq!(card_view(&reads).1["inline_keyboard"].as_array().unwrap().len(), 1);
 
         // With session_allow_key -> 2nd row has "Allow in this chat".
         let payload = json!({

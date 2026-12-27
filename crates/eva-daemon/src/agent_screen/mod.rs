@@ -3,18 +3,47 @@
 //! operator's browser, a shared debugging server or a physical screen.
 mod browser;
 mod controller;
+pub(crate) mod ended;
+mod events;
+mod live;
 pub(crate) mod setup;
-pub(crate) use controller::{explanation, handle, remote_command, Control, Hub};
+pub(crate) use controller::{explanation, handle, remote_command, Control, Hub, Lease};
+pub(crate) use live::problem_text;
 #[cfg(target_os = "linux")]
 mod desktop;
 mod pipe;
+#[cfg(target_os = "macos")]
+mod shown;
+mod signin;
+pub(crate) use signin::{clear_all as clear_windows, keep_window};
+pub(crate) mod sites;
+pub(crate) use sites::{init as init_sites, seen_at_work, sign_in_host};
+#[cfg(test)]
+mod walk;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+
+/// The port this Eva answers on. An agent's browser must not reach it, or a
+/// page could press the owner's own buttons.
+static OWN_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+const OWN_PORT_KEY: &str = "EVA_SCREEN_KEEP_OUT";
+pub(crate) fn serving(port: u16) {
+    let _ = OWN_PORT.set(port);
+}
+/// The longest text for one field, and the longest choice of a list, in bytes.
+pub(crate) const MAX_TEXT: usize = 4096;
+pub(crate) const MAX_CHOICE: usize = 400;
+/// Eva's port, also in the helper process that starts the browser.
+fn kept_out() -> Option<u16> {
+    let told = || std::env::var(OWN_PORT_KEY).ok()?.parse().ok();
+    OWN_PORT.get().copied().or_else(told)
+}
 
 fn can_execute(path: &Path) -> bool {
     let Ok(meta) = path.metadata() else {
@@ -33,8 +62,28 @@ fn can_execute(path: &Path) -> bool {
     true
 }
 
+/// What has to be fetched before a browser can start on this computer: on a Mac the small browser
+/// of the agents, with a `text` for the card of the one press. Null when nothing is missing.
+fn first_needed(home: &Path) -> Result<Value> {
+    needed(crate::local::small_browser::state(home), || browser::hidden().is_some())
+}
+
+fn needed(mut small: Value, browser: impl Fn() -> bool) -> Result<Value> {
+    if small.is_null() || small["installed"] == true {
+        return if browser() { Ok(Value::Null) } else { Err("chrome") };
+    }
+    small["text"] = json!("On a Mac this needs a small browser from Google. It leaves your own Chrome alone.");
+    Ok(small)
+}
+
+/// The browser of a sign-in window here: whether links that the person clicks elsewhere stay out of
+/// it. None when this computer has no browser with a window.
+pub(crate) fn shows_sign_ins(home: &Path) -> Option<bool> {
+    browser::for_signing_in(home).map(|program| browser::apart(&program))
+}
+
 pub(crate) fn prerequisites() -> Value {
-    let browser = browser::executable().is_some();
+    let browser = browser::hidden().is_some();
     let linux = cfg!(target_os = "linux");
     let found = |name: &str| linux && can_execute(&Path::new("/usr/bin").join(name));
     let mut missing = Vec::new();
@@ -58,41 +107,86 @@ const HEIGHT: u16 = 900;
 // A full RGB frame is 3,888,000 bytes before compression and base64.
 const MAX_REPLY: u64 = 6 * 1024 * 1024;
 type Result<T> = std::result::Result<T, &'static str>;
+/// Takes one line for the daemon. False means nobody reads them any more.
+type Sink = Arc<dyn Fn(Value) -> bool + Send + Sync>;
+
+/// Something for the thread that owns the browser.
+enum Job {
+    Line(Vec<u8>),
+    Page(events::Event),
+    End,
+}
+
+/// Characters a page can use to hide or reorder text.
+pub(crate) fn hidden(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
 
 struct ChildGuard(Child);
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
+        eva_web::lifeline::end(&mut self.0);
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct Action {
     pub op: String,
-    frame_id: String,
+    pub frame_id: String,
     pub surface: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub y: Option<u16>,
-    dy: i16,
-    right: bool,
-    double: bool,
-    held: bool,
-    ctrl: bool,
-    shift: bool,
-    alt: bool,
-    meta: bool,
+    pub dy: i16,
+    pub right: bool,
+    pub double: bool,
+    pub held: bool,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub meta: bool,
     pub text: String,
     pub key: String,
     pub tab: String,
     pub url: String,
+    /// The number of an item from the last look at the page.
+    #[serde(skip_serializing_if = "unset")]
+    pub element: u32,
+    /// Press Enter after typing.
+    #[serde(skip_serializing_if = "unset")]
+    pub enter: bool,
+    /// Live pictures: whether somebody looks, and at twice the size.
+    #[serde(skip_serializing_if = "unset")]
+    pub on: bool,
+    #[serde(skip_serializing_if = "unset")]
+    pub sharp: bool,
+    /// The most characters one look may return.
+    #[serde(skip_serializing_if = "unset")]
+    pub size: u16,
+}
+fn unset<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 impl Action {
+    fn press(key: &str) -> Self {
+        Self {
+            op: "key".into(),
+            key: key.into(),
+            ..Default::default()
+        }
+    }
+    /// One browser step without a pointer or keyboard.
+    pub(crate) fn browser(op: &str, url: &str) -> Self {
+        Self {
+            op: op.into(),
+            surface: "browser".into(),
+            url: url.into(),
+            ..Default::default()
+        }
+    }
     fn point(&self) -> Result<(u16, u16)> {
         match (self.x, self.y) {
             (Some(x), Some(y)) if x < WIDTH && y < HEIGHT => Ok((x, y)),
@@ -104,10 +198,14 @@ impl Action {
             return Err("request");
         }
         match self.op.as_str() {
+            "click" | "move" | "scroll" if self.element > 0 => (),
             "click" | "move" | "up" | "down" | "scroll" => {
                 self.point()?;
             }
-            "type" if !self.text.is_empty() && self.text.len() <= 4096 => (),
+            // No text empties a field.
+            "type"
+                if (self.element > 0 || !self.text.is_empty()) && self.text.len() <= MAX_TEXT => (),
+            "pick" if self.element > 0 && !self.text.is_empty() && self.text.len() <= MAX_CHOICE => (),
             "key"
                 if self.key.chars().count() == 1 && !self.key.contains(char::is_control)
                     || matches!(
@@ -142,8 +240,9 @@ impl Action {
                 }
             }
             "close" | "tab" if self.tab.len() <= 64 && !self.tab.is_empty() => (),
-            "frame" | "observe" | "tabs" | "new" | "back" | "forward" | "reload" | "files"
-            | "terminal" | "windows" | "stop" => (),
+            "addresses" | "frame" | "observe" | "more" | "changed" | "aim" | "pulse" | "read" | "tabs" | "new"
+            | "back" | "past" | "forward" | "reload" | "files" | "terminal" | "windows" | "cast"
+            | "accept" | "dismiss" | "stop" => (),
             _ => return Err("request"),
         }
         Ok(())
@@ -155,6 +254,24 @@ impl Action {
 struct Start {
     id: String,
     desktop: bool,
+    /// Keep cookies between sessions where the browser is otherwise temporary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keep: bool,
+    /// Pages to open right away, the one in front first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pages: Vec<String>,
+}
+
+/// Counts up whenever this Eva and an older helper would misunderstand each other about screens.
+/// The setup asks a helper for it, because an Eva that is not published yet has the version
+/// number of the last one that was.
+pub(super) const LANGUAGE: u32 = 2;
+
+/// Asked instead of a start. A helper from before this question refuses it and ends.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ask {
+    ask: String,
 }
 
 fn private_dir(dir: PathBuf) -> Result<PathBuf> {
@@ -338,17 +455,26 @@ struct Host {
     // Drop after Chrome has closed. A remote Mac login need not have
     // access to a GUI session, login keychain or a personal browser.
     #[cfg(target_os = "macos")]
-    _scratch: tempfile::TempDir,
+    _scratch: Option<tempfile::TempDir>,
 }
 impl Host {
-    fn launch(start: Start) -> Result<Self> {
+    fn launch(start: Start, jobs: mpsc::Sender<Job>, sink: Sink) -> Result<Self> {
         #[cfg(target_os = "macos")]
-        let scratch = tempfile::Builder::new()
-            .prefix("eva-screen-")
-            .tempdir()
-            .map_err(|_| "folder")?;
+        let scratch = if start.keep {
+            None
+        } else {
+            Some(
+                tempfile::Builder::new()
+                    .prefix("eva-screen-")
+                    .tempdir()
+                    .map_err(|_| "folder")?,
+            )
+        };
         #[cfg(target_os = "macos")]
-        let home = Home::new(scratch.path(), &start.id)?;
+        let home = match &scratch {
+            Some(dir) => Home::new(dir.path(), &start.id)?,
+            None => Home::new(&crate::config::default_data_dir(), &start.id)?,
+        };
         #[cfg(not(target_os = "macos"))]
         let home = Home::new(&crate::config::default_data_dir(), &start.id)?;
         let command = browser::command(&home, start.desktop)?;
@@ -365,9 +491,12 @@ impl Host {
         if start.desktop {
             return Err("display");
         }
+        let temporary = cfg!(target_os = "macos") && !start.keep;
+        let mut browser = browser::Browser::new(command, start.desktop, temporary, jobs, sink)?;
+        browser.bring_back(&start.pages);
         Ok(Self {
             frame: FrameCache::default(),
-            browser: browser::Browser::new(command, start.desktop)?,
+            browser,
             #[cfg(target_os = "macos")]
             _scratch: scratch,
             #[cfg(target_os = "linux")]
@@ -380,12 +509,14 @@ impl Host {
         if let Some(d) = &mut self.desktop {
             match a.op.as_str() {
                 "frame" => {
-                    let mut status = self.browser.info()?;
+                    let mut status = self.browser.info();
                     self.frame
                         .attach(&mut status, &a.frame_id, d.frame()?, desktop::encode)?;
                     status["format"] = json!("png");
                     return Ok(status);
                 }
+                // Other windows go on when the browser of the desktop is closed.
+                "tabs" => return Ok(self.browser.info()),
                 "windows" => return d.windows(),
                 "terminal" | "files" => return d.launch(&a.op),
                 "type" | "key" | "click" | "move" | "down" | "up" | "scroll"
@@ -401,6 +532,9 @@ impl Host {
         #[cfg(not(target_os = "linux"))]
         if a.surface == "desktop" {
             return Err("display");
+        }
+        if a.op == "cast" {
+            return self.browser.cast(a.on, a.sharp);
         }
         if a.op != "frame" {
             return self.browser.handle(a);
@@ -423,7 +557,11 @@ impl Host {
 }
 impl Drop for Host {
     fn drop(&mut self) {
-        let _ = self.browser.pipe.send("Browser.close", json!({}), None);
+        self.browser.watch.close();
+        let _ = self
+            .browser
+            .pipe
+            .send("Browser.close", json!({}), None, || None);
         let until = Instant::now() + Duration::from_millis(1200);
         while Instant::now() < until && matches!(self.browser.pipe.browser.0.try_wait(), Ok(None)) {
             std::thread::sleep(Duration::from_millis(25));
@@ -432,17 +570,63 @@ impl Drop for Host {
 }
 
 pub(super) fn serve() {
-    let mut stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
+    let (jobs, work) = mpsc::channel();
+    let lines = jobs.clone();
+    let reader = move || {
+        let mut stdin = std::io::stdin().lock();
+        loop {
+            let mut line = Vec::new();
+            let read = (&mut stdin)
+                .take(64 * 1024)
+                .read_until(b'\n', &mut line);
+            let whole = read.is_ok() && line.last() == Some(&b'\n');
+            let job = if whole { Job::Line(line) } else { Job::End };
+            if lines.send(job).is_err() || !whole {
+                break;
+            }
+        }
+    };
+    if std::thread::Builder::new()
+        .name("screen-requests".into())
+        .spawn(reader)
+        .is_ok()
+    {
+        // One whole line at a time. Pictures and answers share this pipe.
+        let sink = |line: Value| {
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "{line}").and_then(|_| out.flush()).is_ok()
+        };
+        serve_jobs(&work, jobs, Arc::new(sink));
+    }
+}
+
+/// The first request opens the browser. Every later one is a single action.
+fn serve_jobs(work: &mpsc::Receiver<Job>, jobs: mpsc::Sender<Job>, sink: Sink) {
     let mut host: Option<Host> = None;
     loop {
-        let mut line = Vec::new();
-        if (&mut stdin)
-            .take(64 * 1024)
-            .read_until(b'\n', &mut line)
-            .is_err()
-            || line.last() != Some(&b'\n')
-        {
+        // A page can change its title at any time without a word from Chrome.
+        let unsure = host.as_ref().is_some_and(|h| h.browser.unsure());
+        let patience = if unsure { Duration::from_secs(1) } else { Duration::MAX };
+        let job = match work.recv_timeout(patience) {
+            Ok(job) => job,
+            Err(mpsc::RecvTimeoutError::Timeout) => Job::Page(events::Event::Loaded),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let line = match job {
+            Job::Line(line) => line,
+            Job::Page(event) => {
+                let lost = host
+                    .as_mut()
+                    .is_some_and(|h| h.browser.event(event) == Err("closed"));
+                if lost {
+                    break;
+                }
+                continue;
+            }
+            Job::End => break,
+        };
+        if host.is_none() && serde_json::from_slice::<Ask>(&line).is_ok_and(|a| a.ask == "language") {
+            sink(json!({"language": LANGUAGE}));
             break;
         }
         let mut closing = false;
@@ -460,11 +644,14 @@ pub(super) fn serve() {
         } else {
             serde_json::from_slice(&line)
                 .map_err(|_| "request")
-                .and_then(Host::launch)
-                .and_then(|mut h| {
-                    let info = h.browser.info()?;
+                .and_then(|start| Host::launch(start, jobs.clone(), sink.clone()))
+                .map(|mut h| {
+                    let mut info = h.browser.info();
+                    // A desktop has its own pictures. They are asked for one by one.
+                    info["live"] = json!(info["desktop"] == false);
+                    info["language"] = json!(LANGUAGE);
                     host = Some(h);
-                    Ok(info)
+                    info
                 })
         };
         let response = match result {
@@ -477,7 +664,7 @@ pub(super) fn serve() {
                 json!({"ok":false,"error":code})
             }
         };
-        if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() || closing {
+        if !sink(response) || closing {
             break;
         }
     }

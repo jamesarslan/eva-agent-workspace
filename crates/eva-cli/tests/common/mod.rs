@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
 use std::fs;
-use std::io::{self, Read};
-use std::net::{TcpListener, TcpStream};
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
@@ -39,6 +39,21 @@ pub fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> Option<
             }
             Err(_) => return None,
         }
+    }
+}
+
+/// [`accept_with_timeout`] for a stand-in model server that answers from a list. `eva run` and
+/// `eva chat` first ask a server on this computer which window it has loaded. This one does not
+/// say, and the question does not use up an answer.
+pub fn accept_model_request(listener: &TcpListener, timeout: Duration) -> Option<TcpStream> {
+    loop {
+        let mut stream = accept_with_timeout(listener, timeout)?;
+        let mut start = [0u8; 4];
+        if !stream.peek(&mut start).is_ok_and(|n| start[..n] == *b"GET ") {
+            return Some(stream);
+        }
+        read_http_request(&mut stream);
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     }
 }
 
@@ -82,12 +97,18 @@ pub fn read_http_request(stream: &mut TcpStream) -> String {
 /// If the child does not exit within `timeout`, kills and reaps it and panics with
 /// whatever stdout and stderr it printed so far.
 pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Output {
-    let child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn command");
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let begun = Instant::now();
+    let child = loop {
+        match cmd.spawn() {
+            // A test that starts a program at this moment can hold a new copy of one open for a
+            // blink, and Linux does not start a file that somebody writes.
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && begun.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            child => break child.expect("spawn command"),
+        }
+    };
     wait_child_with_timeout(child, timeout)
 }
 
@@ -285,7 +306,7 @@ pub fn prepend_path(dir: &Path) -> std::ffi::OsString {
     std::env::join_paths(paths).expect("join PATH entries")
 }
 
-/// Compile a small stand-in Windows `.exe` once per `(key)` via `rustc` and copy it into
+/// Compile a small stand-in Windows `.exe` once per source via `rustc` and copy it into
 /// `dir/<name>.exe`. Using a real `.exe` ensures `Command::new(name)` finds it first on `PATH`
 /// on Windows (where `CreateProcessW` ignores `.cmd` wrappers) without depending on `System32`.
 #[cfg(windows)]
@@ -293,37 +314,22 @@ pub fn write_rust_fake_exe(dir: &Path, name: &str, key: &str, rust_source: &str)
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
-    static CACHE: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+    // Cache the small binaries in this process only. Rust test statics never drop, so a
+    // path cache left the source, executable and linker output behind at every test run.
+    static CACHE: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
     fs::create_dir_all(dir).expect("create fake exe dir");
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let built = {
-        let mut map = cache.lock().unwrap();
-        if let Some(existing) = map.get(key) {
-            if existing.is_file() {
-                existing.clone()
-            } else {
-                map.remove(key);
-                compile_fake_win_exe(key, rust_source, &mut map)
-            }
-        } else {
-            compile_fake_win_exe(key, rust_source, &mut map)
-        }
-    };
     let dest = dir.join(format!("{name}.exe"));
-    fs::copy(&built, &dest).expect("copy fake exe into test bin dir");
+    let mut map = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    let bytes = map.entry(rust_source.to_owned()).or_insert_with(|| compile_fake_win_exe(key, rust_source));
+    fs::write(&dest, bytes.as_slice()).expect("write fake exe into test bin dir");
     dest
 }
 
 #[cfg(windows)]
-fn compile_fake_win_exe(
-    key: &str,
-    rust_source: &str,
-    map: &mut std::collections::HashMap<String, PathBuf>,
-) -> PathBuf {
-    let cache_dir = std::env::temp_dir().join(format!("eva-test-fake-exes-{}", std::process::id()));
-    fs::create_dir_all(&cache_dir).expect("create fake exe cache dir");
-    let src_path = cache_dir.join(format!("{key}.rs"));
-    let exe_path = cache_dir.join(format!("{key}.exe"));
+fn compile_fake_win_exe(key: &str, rust_source: &str) -> Vec<u8> {
+    let scratch = tempfile::tempdir().expect("create temporary compiler directory");
+    let src_path = scratch.path().join("stand_in.rs");
+    let exe_path = scratch.path().join("stand_in.exe");
     fs::write(&src_path, rust_source).expect("write fake exe source");
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| std::ffi::OsString::from("rustc"));
     let out = Command::new(rustc)
@@ -337,6 +343,46 @@ fn compile_fake_win_exe(
         "rustc failed building fake exe `{key}`:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    map.insert(key.to_string(), exe_path.clone());
-    exe_path
+    fs::read(&exe_path).expect("read compiled fake exe")
+}
+
+/// A port for a program that a test starts, kept for this test until it is dropped.
+///
+/// The system gives a port that nobody holds to the next one who asks, so another test could get
+/// the same number before the program listens. This one lies below the ports that the system gives
+/// out by itself, and a UDP socket with the same number tells every other test that it is taken.
+pub struct KeptPort {
+    pub number: u16,
+    _kept: UdpSocket,
+}
+
+pub fn keep_a_port() -> KeptPort {
+    const FIRST: u32 = 25_000;
+    const COUNT: u32 = 5_000;
+    let start = std::process::id() % COUNT;
+    for step in 0..COUNT {
+        let number = u16::try_from(FIRST + (start + step) % COUNT).unwrap();
+        let Ok(kept) = UdpSocket::bind(("127.0.0.1", number)) else { continue };
+        if TcpListener::bind(("127.0.0.1", number)).is_ok() {
+            return KeptPort { number, _kept: kept };
+        }
+    }
+    panic!("every port from {FIRST} on is taken");
+}
+
+/// The folders of the system's own programs. The programs of the person who runs the tests, in
+/// which they may be signed in, are in none of them.
+#[allow(dead_code)]
+pub fn system_path() -> std::ffi::OsString {
+    #[cfg(unix)]
+    {
+        "/usr/bin:/bin:/usr/sbin:/sbin".into()
+    }
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        std::env::join_paths([root.join("System32"), root]).unwrap_or_default()
+    }
 }

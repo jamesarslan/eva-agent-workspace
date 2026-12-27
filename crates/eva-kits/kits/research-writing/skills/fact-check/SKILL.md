@@ -1,7 +1,7 @@
 ---
 name: fact-check
 description: "Fact-check a text. Use before delivering writing that holds numbers, dates, names or quotations: list each checkable claim, verify it against a source, report verified, corrected and unverifiable."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.4.0"

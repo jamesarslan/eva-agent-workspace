@@ -4,7 +4,10 @@
   const $ = selector => document.querySelector(selector);
   const card = () => $("#agent-profiles");
   const modal = () => $("#agent-profile-dialog[open]");
-  const row = name => [...card().querySelectorAll(".row")].find(node => node.querySelector(".row-title").textContent === name);
+  // Accounts that need a sign-in have their own group above the working ones.
+  const waiting = () => $("#models-needs-sign-in");
+  const row = name => [...document.querySelectorAll("#models-needs-sign-in .row, #agent-profiles .row")]
+    .find(node => node.querySelector(".row-title").textContent === name);
   const btn = (root, text) => [...root.querySelectorAll("button")].find(b => b.textContent === text);
   const click = text => btn(modal(), text).click();
   const check = (ok, message) => { if (!ok) throw new Error(message); };
@@ -16,6 +19,11 @@
     }
   };
   const settled = () => card() && !card().inert && !modal();
+  const add = async engine => {
+    $("#models-add-provider-btn").click();
+    $('#models-add-wizard [data-provider="' + engine + '"]').click();
+    await wait(modal, "the provider did not open its sign-in form");
+  };
   const noOverflow = () => {
     for (const n of [document.documentElement, card(), modal()?.querySelector(".dialog-body")]) {
       if (n) check(n.scrollWidth <= n.clientWidth + 1, "horizontal overflow");
@@ -133,10 +141,13 @@
     check(row("Active").innerText.includes("In use") && row("Updating").innerText.includes("Busy") &&
       !btn(row("Updating"), "Sign in") && btn(row("Updating"), "Check").disabled &&
       btn(row("Updating"), "Remove").disabled, "account changes looked like an active session");
+    check(waiting().contains(row("Studio")) && waiting().contains(row("Notes")) && btn(row("Studio"), "Recheck") &&
+      !waiting().contains(row("Active")) && !waiting().contains(row("Older")), "wrong accounts in Needs sign-in");
     check(!btn(row("Older"), "Sign in") && !btn(row("Older"), "Check").disabled &&
       row("Older").innerText.includes("Check version") && row("Older").innerText.includes("2.1.268"),
       "older Claude Code sent the user back to sign-in");
-    check(card().innerText.includes("OpenRouter") && card().innerText.includes("limits"), "missing plan guidance");
+    const accounts = $(".models-accounts");
+    check(accounts.innerText.includes("OpenRouter") && accounts.innerText.includes("limits"), "missing plan guidance");
     noOverflow();
     for (const engine of ["claude", "omp", "codex", "freehand"]) {
       await wait(() => $("#models-add-provider-btn"), "provider wizard missing");
@@ -155,22 +166,22 @@
       click("Cancel");
       check(!modal() && sent.length === 0, "picker started a sign-in without consent");
     }
-    $("#agent-profile-add").click();
+    await add("codex");
     $("#agent-profile-label").value = "Unsaved";
     click("Cancel");
     check(!modal() && sent.length === 0, "cancel saved a draft");
-    $("#agent-profile-add").click();
+    await add("codex");
     check(!$("#agent-profile-label").value, "reopened a private draft");
-    const agent = modal().querySelector("select");
-    agent.value = "freehand";
-    agent.dispatchEvent(new Event("change"));
+    click("Cancel");
+    await add("freehand");
     check(btn(modal(), "New profile").getAttribute("aria-pressed") === "true" &&
       !btn(modal(), "Terminal command").disabled && modal().innerText.includes("Confirm the right account"),
       "adding a second account led to a disabled link");
     click("Existing sign-in");
     check(btn(modal(), "Link and check").disabled && modal().innerText.includes("already linked"), "duplicate native account");
-    agent.value = "omp";
-    agent.dispatchEvent(new Event("change"));
+    click("Cancel");
+    await add("omp");
+    click("Existing sign-in");
     check(modal().innerText.includes("Vertex") && modal().innerText.includes("Agent default"),
       "existing OMP setup did not distinguish Vertex");
     $("#agent-profile-label").value = "Personal";
@@ -194,14 +205,16 @@
     click("Link and check");
     await wait(() => settled() && row("Personal"), "saved existing OMP");
     check(sent[0].existing && sent[0].profile === "daily" && row("Personal").innerText.includes("daily") &&
-      !btn(row("Personal"), "Sign in"),
-      "changed existing sign-in");
+      waiting().contains(row("Personal")), "changed existing sign-in");
+    const before = sent.length;
+    btn(row("Personal"), "Sign in").click();
+    check(modal().querySelector(".cmd-row").innerText.includes("omp login") && !modal().querySelector("a, input"),
+      "an existing sign-in did not show the agent's own command");
+    click("Close");
+    check(sent.length === before, "showing the agent's command changed the account");
     check(sent[1].action === "check" && sent[1].id === rows.at(-1).id, "existing account was not checked directly");
     await wait(() => settled() && row("Personal").textContent.includes("Account changed"), "changed identity");
-    $("#agent-profile-add").click();
-    const field = modal().querySelector("select");
-    field.value = "omp";
-    field.dispatchEvent(new Event("change"));
+    await add("omp");
     $("#agent-omp-profile").value = "daily";
     click("New profile");
     $("#agent-profile-label").value = "Separate";
@@ -216,7 +229,7 @@
     click("Copy");
     check(copied === "eva accounts login " + rows[1].id && !modal().querySelector("a"), "wrong agent login command");
     click("Check");
-    await wait(() => settled() && row("Notes").textContent.includes("Checked"), "CLI sign-in check");
+    await wait(() => settled() && card().contains(row("Notes")), "CLI sign-in check");
     btn(row("Notes"), "Remove").click();
     click("Cancel");
     check(row("Notes") && !sent.some(b => b.action === "remove"), "removed without confirmation");
@@ -252,10 +265,10 @@
     noOverflow();
     check(sent.at(-1).method === "device" && !JSON.stringify(localStorage).includes(code) &&
       !JSON.stringify(sessionStorage).includes(code), "persisted a device code");
-    await wait(() => settled() && row("Studio").innerText.includes("Checked"), "poll and finish");
+    await wait(() => settled() && card().contains(row("Studio")), "poll and finish");
     check(polls === 2 && !cancelled.includes(requestId()), "wrong poll or completion");
     noChallenge();
-    const before = sent.length;
+    const writes = sent.length;
     for (const [label, engine] of [["OMP · Chat and Work", "omp"], ["Pi · Chat only", "pi"]]) {
       btn(card(), label).click();
       check(modal().querySelector("select").value === engine && !$("#agent-profile-label").value &&
@@ -263,7 +276,7 @@
       if (engine === "omp") check(modal().innerText.includes("OpenAI Codex"), "missing OMP login instructions");
       noOverflow();
       click("Cancel");
-      check(!modal() && sent.length === before, "setup shortcut wrote to the account");
+      check(!modal() && sent.length === writes, "setup shortcut wrote to the account");
     }
     const empty = rows.find(p => p.label === "Personal");
     Object.assign(empty, { state: "omp_no_oauth", detail: "For Vertex use OMP with Agent default." });
@@ -273,36 +286,25 @@
     click("Check");
     await wait(() => settled() && row("Separate").innerText.includes("ChatGPT via OMP"), "verified OMP billing");
     check(!btn(card(), "OMP · Chat and Work") && btn(card(), "Pi · Chat only") &&
-      row("Personal").innerText.includes("No OAuth account") && row("Personal").innerText.includes("Agent default") &&
-      !btn(row("Personal"), "Make default"), "wrong OMP profile readiness");
+      row("Personal").innerText.includes("No OAuth account") && row("Personal").innerText.includes("Agent default"),
+      "wrong OMP profile readiness");
     const omp = rows.find(p => p.label === "Separate");
     for (const [state, label] of [["omp_unverified", "Cannot verify"], ["multiple", "Multiple sign-ins"]]) {
       Object.assign(omp, {state, ready: false});
       card().querySelector('[aria-label="Refresh agent sign-ins"]').click();
       await wait(() => settled() && row("Separate").innerText.includes(label), "missing OMP status");
-      check(!row("Separate").innerText.includes("ChatGPT via OMP") && !btn(row("Separate"), "Sign in") &&
-        !btn(row("Separate"), "Make default"), "unverified OMP profile kept its status or offered a duplicate login");
+      check(!row("Separate").innerText.includes("ChatGPT via OMP") && !btn(row("Separate"), "Sign in"), "unverified OMP profile kept its status or offered a duplicate login");
     }
     btn(row("Separate"), "Check").click();
     await wait(() => settled() && row("Separate").innerText.includes("ChatGPT via OMP"), "OMP check recovery");
     noOverflow();
-    btn(row("Studio"), "Choose model").click();
+    btn(row("Studio"), "Change main model").click();
     await wait(() => row("Studio").querySelector("select"), "catalog");
     const picker = row("Studio").querySelector("select");
     picker.value = "sample-model";
     noOverflow();
     btn(row("Studio"), "Save").click();
     await wait(() => settled() && row("Studio").innerText.includes("sample-model"), "saved model");
-    const preferredBefore = sent.length;
-    btn(row("Studio"), "Make default").click();
-    check(modal()?.textContent.includes("separate defaults"), "conflicting default not explained");
-    click("Cancel");
-    check(sent.length === preferredBefore && !modal(), "cancel changed a default");
-    btn(row("Studio"), "Make default").click();
-    click("Use Studio");
-    await wait(() => settled() && btn(row("Studio"), "Clear default"), "preferred account");
-    btn(row("Studio"), "Clear default").click();
-    await wait(() => settled() && btn(row("Studio"), "Make default"), "restore default");
     $("#models-add-provider-btn").click();
     const piWizard = $("#models-add-wizard");
     piWizard.querySelector('[data-provider="pi"]').click();
@@ -315,7 +317,7 @@
     await wait(() => modal()?.innerText.includes(code), "direct Pi device challenge");
     click("Cancel sign-in");
     await wait(() => settled() && row("Reading"), "saved new Pi");
-    check(btn(row("Reading"), "Check").disabled && !btn(row("Reading"),"Make default"),"unverified Pi action");
+    check(btn(row("Reading"), "Recheck").disabled,"unverified Pi action");
     btn(row("Reading"),"Sign in").click();
     check(!btn(modal(),"Browser") && !modal().innerText.includes("eva accounts"),"Pi only uses device login");
     click("Device code");
@@ -324,7 +326,7 @@
     await wait(() => settled() && btn(row("Reading"),"Choose model"), "Pi signed in");
     check(!btn(card(), "Pi · Chat only"), "duplicate Pi setup shortcut");
     noChallenge();
-    check(!btn(row("Reading"),"Make default") && row("Reading").innerText.includes("Chat only"),"Pi requires an explicit model");
+    check(row("Reading").innerText.includes("Chat only"),"Pi requires an explicit model");
     btn(row("Reading"), "Choose model").click();
     await wait(() => row("Reading").querySelector("select"), "Pi catalog");
     const piPicker = row("Reading").querySelector("select");
@@ -333,7 +335,7 @@
     piPicker.value = "sample-model";
     piPicker.dispatchEvent(new Event("change",{bubbles:true}));
     btn(row("Reading"),"Save").click();
-    await wait(() => settled() && btn(row("Reading"),"Make default"),"Pi model saved");
+    await wait(() => settled() && !row("Reading").querySelector("select"),"Pi model saved");
     check(row("Reading").innerText.includes("sample-model") && !btn(row("Reading"),"Sign in"), "Pi model missing or sign-in repeated");
     noOverflow();
     codex.ready = false;
@@ -343,8 +345,11 @@
     gate = new Promise(resolve => { release = resolve; });
     start("Device code");
     click("Cancel sign-in");
-    $("#agent-profile-add").click();
+    $("#models-add-provider-btn").click();
+    $('#models-add-wizard [data-provider="codex"]').click();
+    await wait(() => $("#provider-selection-error").textContent, "second action was not refused");
     check(card().inert && !modal(), "second action overlapped cancellation");
+    $("#models-add-wizard .dialog-head button").click();
     gate = null;
     release();
     await wait(() => settled() && cancelled.includes(requestId()), "could not cancel pending challenge");

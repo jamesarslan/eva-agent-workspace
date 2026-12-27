@@ -120,7 +120,20 @@ const backendName = b => ({ cpu: "CPU", cuda: "CUDA", metal: "Metal", vulkan: "V
 
 let install = null;
 
-export function localModels({ hardware, recommendation, models, loading, onChat, onLibraryChange, onAdd }) {
+// Chats, Work and routines each need a default model, so the first one becomes it. A later model
+// never replaces what the person chose.
+export function firstDefault(router) {
+  return router && !router.active_default && !router.has_agent_defaults && router.defaults_revision
+    ? { set_default: true, apply_to_all_agents: true, expected_defaults: router.defaults_revision }
+    : { set_default: false, apply_to_all_agents: false };
+}
+
+export const defaultNow = isDefault => isDefault ? "It is your default model now." : "Your default model stays the same.";
+
+export const localModelName = id =>
+  id.split("/").pop().replace(/[^a-zA-Z0-9 ._-]/g, " ").trim().slice(0, 48) || "Local model";
+
+export function localModels({ hardware, recommendation, models, loading, onChat, onLibraryChange, onAdd, onConnected }) {
   const revision = currentSessionRevision();
   let stopped = false, timer = 0, version = 0, serverVersion = 0;
   let engine = null, engineError = "", router = null, detected = null, jobs = {}, busy = "";
@@ -160,17 +173,18 @@ export function localModels({ hardware, recommendation, models, loading, onChat,
   };
   async function connect(base, model, name, managed) {
     const existing = saved(base, model, managed);
-    if (existing) return existing.connection_id;
+    if (existing) return { id: existing.connection_id };
     const res = await addModelRouterProvider({
       label: name.trim(), model, provider: managed ? "eva_local" : "openai_compat",
       base_url: base, keyless: !managed, reasoning_effort: "auto",
-      set_default: false, apply_to_all_agents: false,
+      ...firstDefault(await fetchModelRouter().catch(() => null)),
     });
+    onConnected?.();
     if (live()) {
       show(name + " added.");
       if (busy !== "start") reloadAccounts();
     }
-    return "shared:" + res.id;
+    return { id: "shared:" + res.id, isDefault: res.set_default };
   }
 
   function add(initial = "") {
@@ -184,7 +198,7 @@ export function localModels({ hardware, recommendation, models, loading, onChat,
         result = await checkLocalServer(address.value.trim());
       } catch (error) {
         if (ui.live() && error?.message?.includes("needs a key")) {
-          ui.actions.replaceChildren(btn("Add provider", () => { ui.close(); onAdd(); }), checkButton);
+          ui.actions.replaceChildren(btn("Add an account", () => { ui.close(); onAdd(); }), checkButton);
         }
         throw error;
       }
@@ -198,7 +212,7 @@ export function localModels({ hardware, recommendation, models, loading, onChat,
         const id = choice.value;
         const existing = saved(base, id);
         const item = items.find(m => m.id === id);
-        name.value = existing?.label || id.split("/").pop().replace(/[^a-zA-Z0-9 ._-]/g, " ").trim().slice(0, 48) || "Local model";
+        name.value = existing?.label || localModelName(id);
         name.disabled = !!existing;
         ui.status.textContent = existing ? "Already connected." : contextLabel(item?.context);
         const next = existing ? btn("Use in Chat", () => { ui.close(); chat(existing.connection_id); }, "primary")
@@ -207,8 +221,8 @@ export function localModels({ hardware, recommendation, models, loading, onChat,
             const connection = await connect(base, id, name.value, !!managed);
             if (!ui.live()) return;
             ui.status.textContent = "";
-            ui.body.replaceChildren(summary(name.value, join(id, shortBase(base))), hint("Ready in Chat and Work. Defaults are unchanged."));
-            ui.actions.replaceChildren(btn("Done", ui.close), btn("Use in Chat", () => { ui.close(); chat(connection); }, "primary"));
+            ui.body.replaceChildren(summary(name.value, join(id, shortBase(base))), hint("Ready in Chat and Work. " + defaultNow(connection.isDefault)));
+            ui.actions.replaceChildren(btn("Done", ui.close), btn("Use in Chat", () => { ui.close(); chat(connection.id); }, "primary"));
           }), "primary");
         ui.actions.replaceChildren(back, next);
       };
@@ -341,7 +355,7 @@ export function localModels({ hardware, recommendation, models, loading, onChat,
         Number(new URL(r.host).port || 80) === port.valueAsNumber);
       name.disabled = !!prior;
       if (prior) name.value = prior.label;
-      note.textContent = prior ? "Uses the saved connection." : "Adds a connection for Chat and Work. Defaults stay the same.";
+      note.textContent = prior ? "Uses the saved connection." : "Adds a connection for Chat and Work.";
     };
     port.addEventListener("input", update);
     update();

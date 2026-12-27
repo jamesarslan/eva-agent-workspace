@@ -116,11 +116,8 @@ pub(crate) fn text_turn(
         return Err("Chat changed. Start a new conversation.".into());
     }
     let project = context(db, thread, route)?;
-    let history = db
-        .turn_history(&dot.id, thread, user_text, 12, false)?
-        .into_iter()
-        .map(|m| (m.sender, m.content))
-        .collect::<Vec<_>>();
+    let history_rows = db.turn_history(&dot.id, thread, user_text, 12, false)?;
+    let history = EvaDb::history_for_model(&history_rows);
     let system=format!(
         "You are {} ({}). Reply in plain text, in the user's language. This is Plan mode. \
         You can discuss what to do, but have no tools, shell, files, plugin access, or ability to change settings. \
@@ -135,10 +132,9 @@ pub(crate) fn text_turn(
             if let Some(bridge) = db.chat_bridge() {
                 shared_text(bridge, &system, &history, user_text, cancel)?
             } else {
-                let lanes = crate::local::native_lanes(cfg, db)
-                    .into_iter()
-                    .filter(|lane| !matches!(lane.kind, eva_router::LaneKind::Cli { .. }))
-                    .collect::<Vec<_>>();
+                let mut lanes = crate::agent_spaces::routes::without_chat(cfg, db, db.agent.as_ref())?;
+                lanes.retain(|lane| !matches!(lane.kind, eva_router::LaneKind::Cli { .. }));
+                crate::agent_profiles::lent::check_accounts(db, &mut lanes)?;
                 let reply = router::chat_with_lanes_detailed(
                     &lanes,
                     &dot.name,
@@ -148,6 +144,7 @@ pub(crate) fn text_turn(
                     user_text,
                     progress,
                     router::DEFAULT_MAX_OUTPUT_TOKENS,
+                    None,
                 )
                 .reply;
                 if reply.tier_used == "offline" {

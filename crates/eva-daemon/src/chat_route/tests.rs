@@ -1,5 +1,5 @@
 use super::*;
-use crate::db::EvaDb;
+use crate::db::{EvaDb, CHAT_BUSY};
 use std::path::PathBuf;
 
 struct Fixture {
@@ -45,7 +45,7 @@ fn host(confirm_history: bool) -> Route {
     Route {
         selected: None,
         api: None,
-        messenger: false, implicit: false, plugins: None,
+        messenger: false, implicit: false, plugins: None, lent: None, absent: None,
         expected_project_id: None, project_tools: false,
         confirm_history,
     }
@@ -164,7 +164,7 @@ fn handoff_quotes_the_whole_conversation_only_after_confirmation() {
     let id = f.latest();
     assert_eq!(
         f.claim(engine, Some(&host(true)), id).err().as_deref(),
-        Some(CHAT_CHANGED)
+        Some(CHAT_BUSY)
     );
     turn.finish_question("stopped").unwrap();
     assert_eq!(
@@ -265,7 +265,7 @@ fn competing_tabs_cannot_claim_two_different_agents_for_one_review() {
             .filter_map(|r| r.as_ref().err())
             .next()
             .map(String::as_str),
-        Some(CHAT_CHANGED)
+        Some(CHAT_BUSY)
     );
     assert_eq!(f.db.list_messages("eva", 10).unwrap().len(), 2);
 }
@@ -386,7 +386,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
         let select = |id: &'static str| {
             let result = agent_profiles::acquire(&cfg, db, id, "pi", Some(bin.clone()));
             async move {
-                Route { expected_project_id: None, project_tools: false, api: None, messenger: false, implicit: false, plugins: None, selected: Some(result.await.unwrap()), confirm_history: false }
+                Route { expected_project_id: None, project_tools: false, api: None, messenger: false, implicit: false, plugins: None, lent: None, absent: None, selected: Some(result.await.unwrap()), confirm_history: false }
             }
         };
         let initial = select(first).await;
@@ -423,6 +423,41 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
         assert!(messages.iter().all(|m| !m.content.contains("unverified draft")));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn eva_native_answers_with_a_chatgpt_sign_in_and_the_model_can_change_in_the_chat() {
+        use agent_profiles::lent::{made_up, Lent};
+        let f = Fixture::new();
+        let saved = "vp_77777777777777777777777777777777";
+        agent_profiles::seed_test(&f.db, saved, "codex", "chatgpt", "subject");
+        let dir = made_up::install(&f.db, "subject");
+        for (model, asked) in [("demo-small:high", ("demo-small", "low")), ("demo-large:high", ("demo-large", "high"))] {
+            let lent = Lent::take(&EvaConfig::default(), &f.db, saved).await.unwrap();
+            let route = Route { lent: Some(Arc::new(lent)), ..host(false) };
+            assert_eq!(route.profile(), Some(saved));
+            let (db, latest) = (f.db.clone(), f.latest());
+            let reply = tokio::task::spawn_blocking(move || {
+                let rec = activity::TurnRecorder::pending_chat(&db, "eva", "", Box::new(|_| {}));
+                activity::run_turn_recorded_with_options(
+                    &EvaConfig::default(), &db, "eva", "", "local-owner", "Say hello", &|_, _, _| {},
+                    &crate::harness_chat::no_delta, &rec,
+                    agent::TurnRunOptions {
+                        chat_engine: Some(ChatEngine::Harness),
+                        chat_model: Some(model.into()),
+                        latest_message_id: Some(latest),
+                        route: Some(route),
+                        ..Default::default()
+                    },
+                )
+                .map(|(reply, _)| reply.content)
+            });
+            assert_eq!(reply.await.unwrap().unwrap(), "A made-up answer.");
+            // A level that the model does not have becomes the nearest one.
+            assert!(made_up::asked(&dir).contains(&(asked.0.into(), asked.1.into())), "{:?}", made_up::asked(&dir));
+        }
+        let started = fs::read_to_string(dir.join("started")).unwrap();
+        assert_eq!(started.trim(), f.db.data_dir().join("agent-profiles").join(saved).to_str().unwrap());
+    }
+
     #[tokio::test]
     async fn pi_plan_chat_requires_the_pinned_provider_even_when_model_names_match() {
         for provider in ["xai", "kimi-coding"] {
@@ -442,7 +477,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
                 let selected = agent_profiles::acquire(&cfg, db, id, "pi", Some(helper(&f,"pi",&cli))).await.unwrap();
                 let route = Route {
                     expected_project_id: None, project_tools: false, api: None, messenger: false, implicit: false,
-                    plugins: None, selected: Some(selected), confirm_history: false,
+                    plugins: None, lent: None, absent: None, selected: Some(selected), confirm_history: false,
                 };
                 let result = turn(&f, ChatEngine::Pi, route, "Test prompt").await;
                 if matched {
@@ -466,7 +501,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
         ).await.unwrap();
         let route = Route {
             expected_project_id: None, project_tools: false,
-            api: None, messenger: false, implicit: false, plugins: None, selected: Some(selected), confirm_history: false,
+            api: None, messenger: false, implicit: false, plugins: None, lent: None, absent: None, selected: Some(selected), confirm_history: false,
         };
         let conn = db.open_conn().unwrap();
         for i in 0..=MAX_MESSAGES / 2 {
@@ -533,7 +568,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
         let initial = Route {
             expected_project_id: None, project_tools: false,
             api: None,
-            messenger: false, implicit: false, plugins: None,
+            messenger: false, implicit: false, plugins: None, lent: None, absent: None,
             selected: Some(
                 agent_profiles::acquire(&cfg, db, first, "omp", Some(omp.clone()))
                     .await
@@ -544,7 +579,7 @@ echo '{"type":"agent_end","messages":[{"role":"assistant","provider":"openai-cod
         let mut next = Route {
             expected_project_id: None, project_tools: false,
             api: None,
-            messenger: false, implicit: false, plugins: None,
+            messenger: false, implicit: false, plugins: None, lent: None, absent: None,
             selected: Some(
                 agent_profiles::acquire(&cfg, db, second, "codex", Some(codex))
                     .await
@@ -763,7 +798,7 @@ async fn vendor_plugin_turn_checks_the_reviewed_project_before_saving() {
             "agent":engine.as_str(), "profile_id":"default", "confirm_history":false,
             "plugins":{"accounts":["d000000000000001"]}, "expected_project_id":"studio"
         })).unwrap();
-        let mut route = prepare(&st, &HeaderMap::new(), true, Some(choice), Some(engine), Some(0))
+        let mut route = prepare(&st, &HeaderMap::new(), true, Some(choice), Some(engine), Some(0), None)
             .await.unwrap().unwrap();
         let claim = |route: &Route| db.claim_turn("eva", &thread.id, "turn", "Read", Some(0), engine, Some(route));
         // Another tab moves a previously empty thread. The latest message ID is still zero.
@@ -882,3 +917,98 @@ fn literal_lane_names_win_over_thinking_suffixes() {
     assert_eq!(target("lane:tool:low"), Some("lane:tool"));
     assert_eq!(target("thinking:low"), None);
 }
+
+#[test]
+fn routine_chat_continues_on_the_same_route_without_review_and_still_reviews_a_switch() {
+    let f = Fixture::new();
+    let routine = f.db.create_thread("eva", "Morning brief").unwrap();
+    let saved = f.db.append_message_with_route(
+        "eva",
+        &routine.id,
+        "assistant",
+        "demo-model",
+        "All checks passed.",
+        &[],
+        &[],
+        0,
+        crate::db::MessageRoute {
+            engine: "harness",
+            profile: None,
+            model: Some("lane:desk"),
+            target: Some("lane:desk"),
+        },
+    ).unwrap();
+    assert_eq!(saved.route_engine.as_deref(), Some("harness"));
+    assert_eq!(saved.route_model.as_deref(), Some("lane:desk"));
+
+    let claim = |engine: ChatEngine, raw: Option<&str>, confirm: bool| {
+        let route = host(confirm);
+        let choice = ModelChoice::for_turn(&[], engine, Some(&route), raw);
+        let latest = f.db.list_messages_for_thread("eva", &routine.id, 1).unwrap().last().map_or(0, |r| r.id);
+        f.db.claim_turn_with_model(
+            "eva", &routine.id, &uuid::Uuid::new_v4().simple().to_string(),
+            "Tell me more", Some(latest), engine, Some(&route), choice,
+        )
+    };
+    let same = claim(ChatEngine::Harness, Some("lane:desk:high"), false).unwrap();
+    assert!(same.handoff().is_none());
+    assert_eq!(same.native_epoch(), None);
+    same.finish_question("done").unwrap();
+
+    assert_eq!(claim(ChatEngine::Harness, Some("lane:other"), false).err().as_deref(), Some(REVIEW));
+    assert_eq!(claim(ChatEngine::Omp, None, false).err().as_deref(), Some(REVIEW));
+    let moved = claim(ChatEngine::Omp, None, true).unwrap();
+    assert!(moved.handoff().unwrap().contains("All checks passed."));
+    moved.finish_question("done").unwrap();
+
+    // A routine answered by a saved account lets the chat go on with that same account without review.
+    let shared_thread = f.db.create_thread("eva", "Account brief").unwrap();
+    let shared_msg = f.db.append_message_with_route(
+        "eva", &shared_thread.id, "assistant", "demo/writer", "Summary ready.", &[], &[], 0,
+        crate::db::MessageRoute {
+            engine: "harness",
+            profile: Some("shared:studio"),
+            model: None,
+            target: None,
+        },
+    ).unwrap();
+    let mut same_account = host(false);
+    same_account.absent = Some(Arc::new(Absent { id: "shared:studio".into(), why: String::new() }));
+    let continued = f.db.claim_turn(
+        "eva", &shared_thread.id, "t-same", "Expand", Some(shared_msg.id),
+        ChatEngine::Harness, Some(&same_account),
+    ).unwrap();
+    assert!(continued.handoff().is_none());
+    continued.finish_question("done").unwrap();
+    let mut other_account = host(false);
+    other_account.absent = Some(Arc::new(Absent { id: "shared:other".into(), why: String::new() }));
+    let latest = f.db.list_messages_for_thread("eva", &shared_thread.id, 1).unwrap().last().unwrap().id;
+    assert_eq!(
+        f.db.claim_turn(
+            "eva", &shared_thread.id, "t-other", "Switch", Some(latest),
+            ChatEngine::Harness, Some(&other_account),
+        ).err().as_deref(),
+        Some(REVIEW)
+    );
+
+    // A later routine answer never masks a plugin restriction from an earlier user message.
+    let limited_thread = f.db.create_thread("eva", "Scoped routine").unwrap();
+    let mut scoped = host(false);
+    scoped.plugins = Some(ChatPlugins::Accounts(vec!["d000000000000001".into()]));
+    let first = f.db.claim_turn(
+        "eva", &limited_thread.id, "t-limit", "Check", Some(0), ChatEngine::Harness, Some(&scoped),
+    ).unwrap();
+    first.finish_question("done").unwrap();
+    let routine_reply = f.db.append_message_with_route(
+        "eva", &limited_thread.id, "assistant", "demo-model", "Scheduled update.", &[], &[], 0,
+        crate::db::MessageRoute { engine: "harness", profile: None, model: None, target: None },
+    ).unwrap();
+    assert_eq!(
+        f.db.claim_turn(
+            "eva", &limited_thread.id, "t-old", "Go on", Some(routine_reply.id),
+            ChatEngine::Harness, Some(&host(false)),
+        ).err().as_deref(),
+        Some(PLUGIN_REVIEW)
+    );
+}
+

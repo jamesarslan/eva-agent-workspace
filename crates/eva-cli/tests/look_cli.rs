@@ -1,3 +1,4 @@
+#![cfg(feature = "full")]
 #![forbid(unsafe_code)]
 
 mod common;
@@ -51,7 +52,7 @@ fn eva_command(args: &[&str], scratch: &ScratchDir) -> Command {
     fs::create_dir_all(&eva_home).expect("create temp eva_home");
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eva"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("EVA_NO_FIXED_PATHS", "1")
         .env("EVA_HOME", &eva_home)
         .env("HOME", &home)

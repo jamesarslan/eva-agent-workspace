@@ -7,7 +7,7 @@ use std::process::Command;
 
 fn offline_cli(root: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eva-evals"));
-    cmd.current_dir(root)
+    cmd.env_remove("EVA_STARTED_BY_EVA").current_dir(root)
         .env_clear()
         .env("HOME", root)
         .env("USERPROFILE", root)
@@ -85,4 +85,46 @@ fn offline_smoke_rejects_external_inputs_and_fails_if_workspace_creation_fails()
     assert!(!blocked.status.success());
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("cannot create temporary folder"));
     assert!(blocked.stdout.is_empty());
+}
+
+/// The measured programs have groups of their own, so the terminal ends only `eva-evals` itself.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_ends_the_measured_programs_too_and_leaves_no_files() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let until = |what: &str, seen: &mut dyn FnMut() -> bool| {
+        let began = Instant::now();
+        while !seen() {
+            assert!(began.elapsed() < Duration::from_secs(60), "never: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (program, number, files) = (root.join("eva-d"), root.join("number"), root.join("tmp"));
+    fs::create_dir(&files).unwrap();
+    // It never answers, and it would be there for a minute.
+    fs::write(&program, format!("#!/bin/sh\necho $$ >'{0}.new'\nmv '{0}.new' '{0}'\nexec sleep 60\n", number.display())).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut measure = Command::new(env!("CARGO_BIN_EXE_eva-evals"))
+        .args(["memory", "--counts", "1", "--eva-d"])
+        .arg(&program)
+        .env("TMPDIR", &files)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    until("the program is measured", &mut || number.exists());
+    let number = fs::read_to_string(&number).unwrap();
+    let kill = |signal: &str, process: &str| Command::new("/bin/kill").args([signal, process]).stderr(std::process::Stdio::null()).status().unwrap();
+    assert!(kill("-0", number.trim()).success());
+
+    assert!(kill("-INT", &measure.id().to_string()).success());
+    until("eva-evals ends", &mut || measure.try_wait().unwrap().is_some());
+    let output = measure.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && said.contains("stopped, and the programs that were measured are ended"), "{said}");
+    assert!(!kill("-0", number.trim()).success(), "the measured program is still there");
+    assert_eq!(fs::read_dir(&files).unwrap().count(), 0);
 }

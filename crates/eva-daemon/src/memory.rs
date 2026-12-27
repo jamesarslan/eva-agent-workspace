@@ -11,7 +11,7 @@ use std::sync::Arc;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post, put};
 use axum::Router;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -27,10 +27,35 @@ use crate::router::{chat_with_lanes, no_progress, Lane, ModelPurpose, DEFAULT_MA
 pub const MAX_CORE_YAML_CHARS: usize = 2000; // ~500 tokens strict cap
 pub const MAX_SCOPED_CONTEXT_CHARS: usize = 1200;
 const MAX_MARKED_NOTES: usize = 100;
+/// Matches below this share of the best match never reach a prompt.
+const RELEVANCE_FLOOR: f64 = 0.15;
 pub const MEMORY_PLUGIN_CONFIG_KEY: &str = "memory.plugin_config";
 
 mod consolidation;
+mod core_notes;
 pub(crate) mod paired;
+mod upkeep;
+pub(crate) use core_notes::core_note_fits;
+pub(crate) use upkeep::{add_column, Marked};
+
+/// Who wrote a note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Origin {
+    Owner,
+    Agent,
+    /// A command-line agent that uses Eva's MCP tools.
+    Connected,
+}
+
+impl Origin {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Agent => "agent",
+            Self::Connected => "connected",
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NoteReader {
@@ -39,23 +64,15 @@ enum NoteReader {
 }
 
 fn scoped_terms(reader: NoteReader, query: &str) -> Vec<String> {
-    let words = |c: char| !c.is_alphanumeric() && c != '_' && c != '-';
-    let searchable = |w: &&str| w.chars().any(char::is_alphanumeric);
     if reader == NoteReader::Owner {
+        let words = |c: char| !c.is_alphanumeric() && c != '_' && c != '-';
+        let searchable = |w: &&str| w.chars().any(char::is_alphanumeric);
         return query.split(words).filter(searchable).map(|w| format!("\"{w}\"")).collect();
     }
 
-    // Keep room for the subject at the end of a conversational question.
-    // FTS ranks these alternatives locally, without language-specific stop words.
+    // Search for the subject of a conversational question, not for its filler.
     let query: String = query.chars().take(512).collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut terms: Vec<_> = query.split(words).filter(searchable)
-        .filter(|w| w.len() >= 2 && seen.insert(w.to_lowercase()))
-        .map(|w| format!("\"{w}\"")).collect();
-    if terms.len() > 24 {
-        terms.drain(12..terms.len() - 12);
-    }
-    terms
+    eva_recall::search_words(&query, 24).into_iter().map(|w| format!("\"{w}\"")).collect()
 }
 
 /// Opt-in configuration for Eva's global and folder-scoped memory plugin.
@@ -97,6 +114,43 @@ pub struct ScopedMemoryEntry {
     pub helpful_count: i64,
     pub unhelpful_count: i64,
     pub updated_at: String,
+    /// Who wrote the note: "owner", "agent", "connected", or empty for notes from before this was recorded.
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub created_at: String,
+    /// The note that took its place. Agents no longer see a replaced note.
+    #[serde(default)]
+    pub replaced_by: Option<String>,
+    /// Set when an automatic note went unused. Agents no longer see it.
+    #[serde(default)]
+    pub stale_at: Option<String>,
+    /// How often a request matched this note, and when it last did.
+    #[serde(default)]
+    pub recalled_count: i64,
+    #[serde(default)]
+    pub last_recalled_at: Option<String>,
+    /// Votes from coding agents. They count half and never hide a note.
+    #[serde(default)]
+    pub agent_helpful: i64,
+    #[serde(default)]
+    pub agent_unhelpful: i64,
+}
+
+const NOTE_COLUMNS: &str = "m.id,m.scope_id,m.kind,m.title,m.body,m.tags,m.source,m.helpful_count,
+    m.unhelpful_count,m.updated_at,m.origin,m.created_at,m.replaced_by,m.stale_at,m.recalled_count,
+    m.last_recalled_at,m.agent_helpful,m.agent_unhelpful";
+
+impl ScopedMemoryEntry {
+    /// Rules and decisions hold until someone changes them.
+    fn lasting(&self) -> bool {
+        matches!(self.kind.as_str(), "constraint" | "decision")
+    }
+
+    /// The text that says what this note is about.
+    fn subject(&self) -> String {
+        if self.source == "marked" { self.body.clone() } else { format!("{} {}", self.title, self.body) }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -105,6 +159,9 @@ pub struct CoreStateEntry {
     pub value: String,
     pub category: String, // constraint | preference | project | status | style
     pub updated_at: String,
+    /// "owner", "agent", "connected", or empty for notes from before this was recorded.
+    #[serde(default)]
+    pub origin: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -139,6 +196,8 @@ pub fn initialize_memory(conn: &mut Connection, seeds: Option<&Path>) -> Result<
         tx.execute("UPDATE memory_scopes SET auto_practices=0 WHERE kind='folder' AND auto_practices!=0", [])
             .map_err(|e| e.to_string())?;
     }
+    upkeep::upgrade(&tx)?;
+    core_notes::upgrade(&tx)?;
     let mut counts = (0, 0);
     if !existing {
         seed_default_core_state(&tx)?;
@@ -200,19 +259,13 @@ fn init_memory_schema(conn: &Connection) -> Result<(), String> {
             unhelpful_count INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL
         );
-        CREATE VIRTUAL TABLE IF NOT EXISTS scoped_memories_fts USING fts5(
-            title, body, tags, content='scoped_memories', content_rowid='seq'
-        );
         CREATE TRIGGER IF NOT EXISTS scoped_memories_ai AFTER INSERT ON scoped_memories BEGIN
             INSERT INTO scoped_memories_fts(rowid, title, body, tags) VALUES (new.seq, new.title, new.body, new.tags);
         END;
         CREATE TRIGGER IF NOT EXISTS scoped_memories_ad AFTER DELETE ON scoped_memories BEGIN
             INSERT INTO scoped_memories_fts(scoped_memories_fts, rowid, title, body, tags) VALUES('delete', old.seq, old.title, old.body, old.tags);
         END;
-        CREATE TRIGGER IF NOT EXISTS scoped_memories_au AFTER UPDATE ON scoped_memories BEGIN
-            INSERT INTO scoped_memories_fts(scoped_memories_fts, rowid, title, body, tags) VALUES('delete', old.seq, old.title, old.body, old.tags);
-            INSERT INTO scoped_memories_fts(rowid, title, body, tags) VALUES (new.seq, new.title, new.body, new.tags);
-        END;",
+        ",
     )
     .map_err(|e| format!("Memory schema init failed: {e}"))
 }
@@ -242,15 +295,15 @@ fn unsafe_seed(text: &str) -> bool {
     text.contains(":L$$") || !crate::evidence_gate::find_secret_spans(text).is_empty()
 }
 
-fn write_core(conn: &Connection, key: &str, value: &str, category: &str) -> Result<(), String> {
+fn write_core(conn: &Connection, key: &str, value: &str, category: &str, origin: Origin) -> Result<(), String> {
     let k = key.trim();
     let v = value.trim();
     if k.is_empty() || v.is_empty() {
         return Err("Empty memory key or value".into());
     }
     conn.execute(
-        "INSERT OR REPLACE INTO core_state (key, value, category, updated_at) VALUES (?1,?2,?3,?4)",
-        params![k, v.chars().take(240).collect::<String>(), category, now_iso()],
+        "INSERT OR REPLACE INTO core_state (key, value, category, updated_at, origin) VALUES (?1,?2,?3,?4,?5)",
+        params![k, v.chars().take(240).collect::<String>(), category, now_iso(), origin.as_str()],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -286,7 +339,7 @@ fn import_files(conn: &Connection, data_dir: &Path) -> Result<(usize, usize), St
             if !it.key.trim().is_empty() && !it.value.trim().is_empty()
                 && !unsafe_seed(&format!("{}={}\n{}", it.key.trim(), it.value.trim(), it.category))
             {
-                write_core(conn, &it.key, &it.value, &it.category)?;
+                write_core(conn, &it.key, &it.value, &it.category, Origin::Owner)?;
                 state_cnt += 1;
             }
         }
@@ -310,14 +363,6 @@ fn import_files(conn: &Connection, data_dir: &Path) -> Result<(usize, usize), St
 }
 
 impl EvaDb {
-    pub fn patch_core_state(&self, key: &str, value: &str, category: &str) -> Result<(), String> {
-        let combined = format!("{}={}\n{category}", key.trim(), value.trim());
-        if self.secrets_vault.unsafe_for_memory(&combined) {
-            return Err(PRIVATE_NOTE.into());
-        }
-        write_core(&self.open_conn()?, key, value, category)
-    }
-
     pub fn append_archive(&self, source: &str, topic: &str, summary: &str) -> Result<i64, String> {
         if self.secrets_vault.unsafe_for_memory(&format!("{source}\n{topic}\n{summary}")) {
             return Err(PRIVATE_NOTE.into());
@@ -336,51 +381,6 @@ impl EvaDb {
         let counts = import_files(&tx, &self.data_dir())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(counts)
-    }
-
-    #[allow(dead_code)]
-    pub fn delete_core_state(&self, key: &str) -> Result<(), String> {
-        let conn = self.open_conn()?;
-        conn.execute("DELETE FROM core_state WHERE key = ?1", params![key])
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    pub fn list_core_state(&self) -> Result<Vec<CoreStateEntry>, String> {
-        let conn = self.open_conn()?;
-        let mut stmt = conn
-            .prepare("SELECT key, value, category, updated_at FROM core_state ORDER BY category ASC, key ASC")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(CoreStateEntry {
-                    key: r.get(0)?,
-                    value: r.get(1)?,
-                    category: r.get(2)?,
-                    updated_at: r.get(3)?,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-        // A database created before note protection can still contain a
-        // credential. Exclude it from recall without modifying the original.
-        Ok(rows.flatten().filter(|e| {
-            !self.secrets_vault.unsafe_for_memory(&format!("{}={}\n{}", e.key, e.value, e.category))
-        }).collect())
-    }
-
-    /// Render compact `<memory>` YAML capped strictly at ~500 tokens (2000 chars).
-    pub fn render_core_memory_yaml(&self) -> String {
-        let entries = self.list_core_state().unwrap_or_default();
-        let mut out = String::from("<memory>\n");
-        for e in entries {
-            let line = format!("{}: {}\n", e.key, e.value.replace('\n', " "));
-            if out.len() + line.len() + 12 > MAX_CORE_YAML_CHARS {
-                break;
-            }
-            out.push_str(&line);
-        }
-        out.push_str("</memory>");
-        out
     }
 
     pub fn search_archive(&self, query: &str, limit: usize) -> Result<Vec<ArchiveEntry>, String> {
@@ -451,49 +451,6 @@ impl EvaDb {
             ).map_err(|e| e.to_string())?;
         }
         Ok(())
-    }
-
-    /// Compact only the first explicitly marked line of a user request. A project
-    /// that has no opt-in must never inherit the *write* policy of global memory.
-    /// This path neither re-reads history nor calls a background model.
-    pub(crate) fn remember_marked_line(&self, folder: Option<&Path>, text: &str) -> Result<bool, String> {
-        let Some((tag, body)) = text.lines().next().and_then(|line| line.split_once(':')) else {
-            return Ok(false);
-        };
-        let Ok(kind) = normalize_memory_kind(tag) else { return Ok(false) };
-        let body = body.trim();
-        if tag.trim().is_empty() || body.is_empty() || body.chars().count() > 400
-            || self.secrets_vault.unsafe_for_memory(text)
-        {
-            return Ok(false);
-        }
-        let sid = match folder {
-            Some(path) => scope_id_for_normalized(&normalize_scope_path(path)),
-            None => {
-                let cfg = self.get_memory_plugin_config();
-                if !cfg.global_memory_enabled || !cfg.auto_best_practices {
-                    return Ok(false);
-                }
-                "global".to_owned()
-            }
-        };
-        let conn = self.open_conn()?;
-        // A single statement makes retries and two concurrent turns idempotent.
-        // Leave manual notes alone and bound automatic notes in each location.
-        let mut digest = Sha256::new();
-        digest.update(format!("{sid}\n{kind}\n{body}").as_bytes());
-        let hash = format!("{:x}", digest.finalize());
-        let id = format!("marked_{}", &hash[..24]);
-        let changed = conn.execute(
-            "INSERT OR IGNORE INTO scoped_memories (id,scope_id,kind,title,body,source,updated_at)
-             SELECT ?1,?2,?3,?4,?5,'marked',?6
-             FROM memory_scopes WHERE id=?2 AND enabled=1 AND auto_practices=1
-             AND NOT EXISTS (SELECT 1 FROM scoped_memories WHERE scope_id=?2 AND body=?5 AND kind=?3)
-             AND (SELECT COUNT(*) FROM scoped_memories WHERE scope_id=?2 AND source='marked'
-                  AND id GLOB 'marked_*') < ?7",
-            params![id, sid, kind, "From a message", body, now_iso(), MAX_MARKED_NOTES],
-        ).map_err(|e| e.to_string())?;
-        Ok(changed != 0)
     }
 
     pub(crate) fn memory_for_chat(&self, cfg: &EvaConfig, actor: &str, thread: &str, request: &str) -> Option<String> {
@@ -670,6 +627,7 @@ impl EvaDb {
         Ok(id)
     }
 
+    /// Save a note the owner wrote or approved.
     pub fn record_scoped_memory(
         &self,
         scope_id: &str,
@@ -678,6 +636,20 @@ impl EvaDb {
         body: &str,
         tags: &[String],
         source: &str,
+    ) -> Result<ScopedMemoryEntry, String> {
+        self.record_note(scope_id, kind, title, body, tags, source, Origin::Owner)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_note(
+        &self,
+        scope_id: &str,
+        kind: &str,
+        title: &str,
+        body: &str,
+        tags: &[String],
+        source: &str,
+        origin: Origin,
     ) -> Result<ScopedMemoryEntry, String> {
         let norm_kind = normalize_memory_kind(kind)?;
         let title_clean = title.trim();
@@ -714,8 +686,8 @@ impl EvaDb {
         let now = now_iso();
         let src_clean = if source.trim().is_empty() { "user" } else { source.trim() };
         conn.execute(
-            "INSERT INTO scoped_memories (id, scope_id, kind, title, body, tags, source, helpful_count, unhelpful_count, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8)",
+            "INSERT INTO scoped_memories (id, scope_id, kind, title, body, tags, source, updated_at, created_at, origin)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
             params![
                 id,
                 target_scope,
@@ -725,6 +697,7 @@ impl EvaDb {
                 tags_str.chars().take(240).collect::<String>(),
                 src_clean,
                 now,
+                origin.as_str(),
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -752,7 +725,8 @@ impl EvaDb {
         query: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ScopedMemoryEntry>, String> {
-        self.read_scoped_memories(NoteReader::Owner, scope_id, folder, query, limit, 0)
+        Ok(self.read_scoped_memories(NoteReader::Owner, scope_id, folder, query, limit, 0)?
+            .into_iter().map(|(note, _)| note).collect())
     }
 
     /// Without an explicit location a tool can only recall shared notes.
@@ -763,7 +737,13 @@ impl EvaDb {
         query: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ScopedMemoryEntry>, String> {
-        self.read_scoped_memories(NoteReader::Agent, scope_id, folder, query, limit, 0)
+        let found = self.read_scoped_memories(NoteReader::Agent, scope_id, folder, query, limit, 0)?;
+        if scoped_terms(NoteReader::Agent, query.unwrap_or_default()).is_empty() {
+            return Ok(found.into_iter().map(|(note, _)| note).collect());
+        }
+        // An agent that searches by itself decides what is relevant. Order its
+        // matches and leave none out.
+        Ok(ranked(found, eva_recall::Rules { limit, floor: 0.0, per_group: usize::MAX, distinct: false }))
     }
 
     fn read_scoped_memories(
@@ -774,7 +754,7 @@ impl EvaDb {
         query: Option<&str>,
         limit: usize,
         offset: usize,
-    ) -> Result<Vec<ScopedMemoryEntry>, String> {
+    ) -> Result<Vec<(ScopedMemoryEntry, f64)>, String> {
         let conn = self.open_conn()?;
         let cfg = self.get_memory_plugin_config();
         let mut target_scopes: Vec<String> = Vec::new();
@@ -818,25 +798,27 @@ impl EvaDb {
 
         // Check the location and grouping switches in the same statement as
         // the notes. Manual notes and owner history always pass through intact.
-        let (enabled, grouped, extra) = if reader == NoteReader::Agent {
+        let (enabled, grouped, extra) = if owner {
+            ("", "0", 0)
+        } else {
             ("AND m.scope_id IN (SELECT id FROM memory_scopes WHERE enabled = 1)
-              AND m.helpful_count >= m.unhelpful_count",
+              AND m.helpful_count >= m.unhelpful_count
+              AND m.replaced_by IS NULL AND m.stale_at IS NULL",
              "EXISTS(SELECT 1 FROM memory_meta WHERE key='group_marked:' || m.scope_id AND value='1')",
              MAX_MARKED_NOTES * target_scopes.len())
-        } else {
-            ("", "0", 0)
         };
         let placeholders = vec!["?"; target_scopes.len()].join(", ");
         let mut bind: Vec<rusqlite::types::Value> = target_scopes.into_iter().map(Into::into).collect();
-        let (join, matches, rank) = if tokens.is_empty() {
-            ("", "", "")
+        // A match in the title or a tag says more than one in the text.
+        let (join, matches, score, rank) = if tokens.is_empty() {
+            ("", "", "0.0", "")
         } else {
             bind.push(tokens.join(if owner { " AND " } else { " OR " }).into());
-            ("JOIN scoped_memories_fts f ON m.seq = f.rowid", "AND scoped_memories_fts MATCH ?", "rank,")
+            ("JOIN scoped_memories_fts ON m.seq = scoped_memories_fts.rowid", "AND scoped_memories_fts MATCH ?",
+             "-bm25(scoped_memories_fts, 3.0, 1.0, 2.0)", "score DESC,")
         };
         let sql = format!(
-            "SELECT m.id,m.scope_id,m.kind,m.title,m.body,m.tags,m.source,m.helpful_count,
-                    m.unhelpful_count,m.updated_at,{grouped}
+            "SELECT {NOTE_COLUMNS},{grouped},{score} AS score
              FROM scoped_memories m {join}
              WHERE m.scope_id IN ({placeholders}) {enabled} {matches}
              ORDER BY {rank} (m.helpful_count-m.unhelpful_count) DESC, m.updated_at DESC, m.seq DESC
@@ -846,44 +828,48 @@ impl EvaDb {
         bind.push(i64::try_from(offset).unwrap_or(i64::MAX).into());
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt.query_map(rusqlite::params_from_iter(bind), |r| {
-            Ok((row_to_scoped_entry(r)?, r.get::<_, bool>(10)?))
+            Ok((row_to_scoped_entry(r)?, r.get::<_, bool>(18)?, r.get::<_, f64>(19)?))
         }).map_err(|e| e.to_string())?;
         let mut seen = std::collections::HashSet::new();
         let mut notes = Vec::new();
         for row in rows {
-            let (entry, grouped) = row.map_err(|e| e.to_string())?;
+            let (entry, grouped, score) = row.map_err(|e| e.to_string())?;
             let note = self.visible_note(entry);
-            if reader == NoteReader::Agent && note.body == HIDDEN_NOTE {
+            if !owner && note.body == HIDDEN_NOTE {
                 continue;
             }
             if grouped && consolidation::group_key(&note).is_some_and(|key| !seen.insert(key)) {
                 continue;
             }
-            notes.push(note);
+            notes.push((note, score));
             if notes.len() == lim { break; }
         }
         Ok(notes)
     }
 
-    pub fn rate_scoped_memory(&self, id: &str, helpful: bool) -> Result<ScopedMemoryEntry, String> {
-        let conn = self.open_conn()?;
-        let col = if helpful { "helpful_count" } else { "unhelpful_count" };
-        let sql = format!("UPDATE scoped_memories SET {col} = {col} + 1, updated_at = ?1 WHERE id = ?2");
-        let changed = conn
-            .execute(&sql, params![now_iso(), id.trim()])
-            .map_err(|e| e.to_string())?;
-        if changed == 0 {
-            return Err(format!("Memory entry '{id}' was not found."));
+    /// Best matches for a request in one location, without weak ones. A note
+    /// that looks like another one stays: only the owner replaces a note.
+    fn relevant_notes(&self, scope: &str, request: &str, limit: usize) -> Vec<ScopedMemoryEntry> {
+        if scoped_terms(NoteReader::Agent, request).is_empty() {
+            return Vec::new();
         }
-        load_scoped_entry_by_id(&conn, id.trim())?.map(|e| self.visible_note(e))
-            .ok_or_else(|| "Memory entry missing".into())
+        let found = self.read_scoped_memories(NoteReader::Agent, Some(scope), None, Some(request), 50, 0)
+            .unwrap_or_default();
+        let rules = eva_recall::Rules { limit, floor: RELEVANCE_FLOOR, per_group: usize::MAX, distinct: true };
+        ranked(found, rules)
     }
 
+    /// A note that the deleted one had replaced is used again, unless a still
+    /// newer note had replaced both.
     pub fn delete_scoped_memory(&self, id: &str) -> Result<bool, String> {
-        let conn = self.open_conn()?;
-        let changed = conn
-            .execute("DELETE FROM scoped_memories WHERE id = ?1", params![id.trim()])
-            .map_err(|e| e.to_string())?;
+        let mut db = self.open_conn()?;
+        let conn = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE scoped_memories SET replaced_by=(SELECT n.replaced_by FROM scoped_memories n WHERE n.id=?1) WHERE replaced_by=?1",
+            [id.trim()],
+        ).map_err(|e| e.to_string())?;
+        let changed = conn.execute("DELETE FROM scoped_memories WHERE id = ?1", [id.trim()]).map_err(|e| e.to_string())?;
+        conn.commit().map_err(|e| e.to_string())?;
         Ok(changed > 0)
     }
 
@@ -926,39 +912,70 @@ impl EvaDb {
             .then_some(request);
         let mut lines = Vec::new();
         for sid in &scope_ids {
-            let matches = query
-                .and_then(|q| self.recall_scoped_memories(Some(sid), None, Some(q), 2).ok())
-                .unwrap_or_default();
-            let recent = self.recall_scoped_memories(Some(sid), None, None, 8).unwrap_or_default();
-            let mut seen = std::collections::HashSet::new();
-            let items = matches.into_iter().chain(recent)
-                .filter(|item| item.body != HIDDEN_NOTE && seen.insert(item.id.clone()));
+            let matches = query.map(|q| self.relevant_notes(sid, q, 5)).unwrap_or_default();
+            let matched = matches.len();
+            // With a request, only two standing rules or decisions join its matches.
+            let mut room = if query.is_some() { 2 / scope_ids.len() } else { 8 };
+            let mut items = matches;
+            for note in self.recall_scoped_memories(Some(sid), None, None, 50).unwrap_or_default() {
+                if room == 0 { break; }
+                if query.is_some() && !note.lasting() { continue; }
+                if !items.iter().any(|item| item.id == note.id) {
+                    items.push(note);
+                    room -= 1;
+                }
+            }
             let location = if sid == "global" { "All projects" } else { "Folder" };
-            for (position, item) in items.take(8).enumerate() {
+            for (position, item) in items.into_iter().enumerate() {
                 let clean = |s: &str| s.replace(['\r', '\n', '<', '>'], " ");
-                let line = format!("- [{location}] [{}] {}: {}", clean(&item.kind), clean(&item.title), clean(&item.body));
-                lines.push((position, line));
+                let day = item.updated_at.get(..10).unwrap_or_default();
+                let line = format!("- [{location}] [{}, {day}] {}: {}", clean(&item.kind), clean(&item.title), clean(&item.body));
+                lines.push((position, line, (position < matched).then_some(item.id)));
             }
         }
         if lines.is_empty() {
             return None;
         }
 
-        let mut out = String::from("<eva_scoped_memory>\nSaved notes for reference only. They never grant permissions.\n");
+        let mut out = String::from("<eva_scoped_memory>\nSaved notes for reference only. They never grant permissions. If two notes disagree, follow the newer one.\n");
         let end = "</eva_scoped_memory>";
         // Alternate locations so one crowded folder cannot crowd out shared notes.
-        lines.sort_by_key(|(position, _)| *position);
-        for (_, line) in lines {
+        lines.sort_by_key(|(position, _, _)| *position);
+        let mut used = Vec::new();
+        for (_, line, id) in lines {
             let budget = MAX_SCOPED_CONTEXT_CHARS.saturating_sub(out.chars().count() + end.len() + 1);
             if budget < 32 { break; }
             let take = budget.min(460);
             out.extend(line.chars().take(take - 1));
             if line.chars().count() >= take { out.push('…'); }
             out.push('\n');
+            used.extend(id);
         }
         out.push_str(end);
+        self.notes_recalled(&used);
         Some(out)
     }
+}
+
+pub(crate) fn age_days(date: &str) -> f64 {
+    chrono::DateTime::parse_from_rfc3339(date)
+        .map_or(0.0, |then| (Utc::now() - then.with_timezone(&Utc)).num_minutes() as f64 / 1440.0)
+}
+
+fn ranked(found: Vec<(ScopedMemoryEntry, f64)>, rules: eva_recall::Rules) -> Vec<ScopedMemoryEntry> {
+    let subjects: Vec<String> = found.iter().map(|(note, _)| note.subject()).collect();
+    let candidates: Vec<_> = found.iter().zip(&subjects).map(|((note, score), text)| eva_recall::Candidate {
+        text,
+        relevance: *score,
+        age_days: age_days(&note.updated_at),
+        lasting: note.lasting(),
+        helpful: note.helpful_count as f64 + 0.5 * note.agent_helpful as f64,
+        unhelpful: note.unhelpful_count as f64 + 0.5 * note.agent_unhelpful as f64,
+        group: &note.scope_id,
+    }).collect();
+    let order = eva_recall::rank(&candidates, rules);
+    let mut notes: Vec<_> = found.into_iter().map(|(note, _)| Some(note)).collect();
+    order.into_iter().filter_map(|i| notes[i].take()).collect()
 }
 
 pub(crate) fn memory_owner(cfg: &EvaConfig, actor: &str) -> bool {
@@ -1060,13 +1077,20 @@ fn row_to_scoped_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScopedMemoryEn
         helpful_count: r.get(7)?,
         unhelpful_count: r.get(8)?,
         updated_at: r.get(9)?,
+        origin: r.get(10)?,
+        created_at: r.get(11)?,
+        replaced_by: r.get(12)?,
+        stale_at: r.get(13)?,
+        recalled_count: r.get(14)?,
+        last_recalled_at: r.get(15)?,
+        agent_helpful: r.get(16)?,
+        agent_unhelpful: r.get(17)?,
     })
 }
 
 fn load_scoped_entry_by_id(conn: &Connection, id: &str) -> Result<Option<ScopedMemoryEntry>, String> {
     conn.query_row(
-        "SELECT id, scope_id, kind, title, body, tags, source, helpful_count, unhelpful_count, updated_at
-         FROM scoped_memories WHERE id = ?1",
+        &format!("SELECT {NOTE_COLUMNS} FROM scoped_memories m WHERE m.id = ?1"),
         params![id],
         row_to_scoped_entry,
     )
@@ -1088,13 +1112,15 @@ pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) 
     let state = MemoryApiState { cfg, db };
     Router::new()
         .merge(paired::routes(state.clone()))
+        .merge(core_notes::routes(state.clone()))
         .route("/api/local/memory/config", get(api_get_config).put(api_put_config))
         .route("/api/local/memory/scopes", get(api_list_scopes))
         .route("/api/local/memory/scopes/bind", post(api_bind_scope))
         .route("/api/local/memory/scopes/{id}/consolidation", get(consolidation::preview).put(consolidation::update))
         .route("/api/local/memory/entries", get(api_list_entries).post(api_create_entry))
         .route("/api/local/memory/entries/{id}/rate", post(api_rate_entry))
-        .route("/api/local/memory/entries/{id}", delete(api_delete_entry))
+        .route("/api/local/memory/entries/{id}/state", post(upkeep::set_state))
+        .route("/api/local/memory/entries/{id}", put(upkeep::edit).delete(api_delete_entry))
         .with_state(state)
 }
 
@@ -1203,9 +1229,9 @@ async fn api_list_entries(
         limit + 1,
         q.offset,
     ) {
-        Ok(mut entries) => {
+        Ok(entries) => {
             let next = (entries.len() > limit).then(|| q.offset.saturating_add(limit));
-            entries.truncate(limit);
+            let entries: Vec<_> = entries.into_iter().take(limit).map(|(note, _)| note).collect();
             Json(json!({ "entries": entries, "next_offset": next })).into_response()
         }
         Err(e) => mem_err(StatusCode::BAD_REQUEST, e),
@@ -1249,7 +1275,10 @@ async fn api_create_entry(
         .db
         .record_scoped_memory(&scope_id, &req.kind, &req.title, &req.body, &req.tags, src)
     {
-        Ok(entry) => Json(json!({ "ok": true, "entry": entry })).into_response(),
+        Ok(entry) => {
+            let similar = st.db.similar_notes(&entry);
+            Json(json!({ "ok": true, "entry": entry, "similar": similar })).into_response()
+        }
         Err(e) => mem_err(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -1268,7 +1297,7 @@ async fn api_rate_entry(
     if let Err(e) = crate::factories_api::owner(&st.cfg, &headers) {
         return e;
     }
-    match st.db.rate_scoped_memory(&id, req.helpful) {
+    match st.db.rate_note(&id, req.helpful, Origin::Owner) {
         Ok(entry) => Json(json!({ "ok": true, "entry": entry })).into_response(),
         Err(e) => mem_err(StatusCode::NOT_FOUND, e),
     }
@@ -1330,6 +1359,10 @@ pub fn compact_dot_history_lanes(lanes: &[Lane], db: &EvaDb, dot_id: &str) -> Re
     Ok(clean.to_string())
 }
 
+#[cfg(test)]
+mod notes_tests;
+#[cfg(test)]
+mod recall_tests;
 #[cfg(test)]
 mod scoped_tests;
 
@@ -1397,7 +1430,7 @@ mod tests {
         let id = db.record_scoped_memory(&scope.id, "lesson", "Legacy", "Original", &[], "user").unwrap().id;
         // Simulate records created by an old version. Use only this throwaway database.
         let conn = db.open_conn().unwrap();
-        write_core(&conn, "legacy", &fake, "fact").unwrap();
+        write_core(&conn, "legacy", &fake, "fact", Origin::Owner).unwrap();
         write_archive(&conn, "test", "legacy", &fake).unwrap();
         conn.execute("UPDATE scoped_memories SET body=?1 WHERE id=?2", params![fake, id]).unwrap();
         drop(conn);

@@ -1,9 +1,10 @@
 //! Per-message account selection. A guarded endpoint prevents old daemons from
 //! ignoring a requested profile and accidentally using the host default.
 use crate::{
-    agent_profiles::{self, Selected},
+    agent_profiles::{self, lent, Selected},
     config::ChatEngine,
     db::CHAT_CHANGED,
+    stand_ins::Asked,
     AppState,
 };
 use axum::{
@@ -102,6 +103,9 @@ impl ChatPlugins {
 pub(crate) struct Route {
     pub(crate) selected: Option<Arc<Selected>>,
     api: Option<Arc<crate::model_connections::Bridge>>,
+    /// A ChatGPT sign-in that Eva Native uses for this message.
+    lent: Option<Arc<lent::Lent>>,
+    absent: Option<Arc<Absent>>,
     messenger: bool,
     implicit: bool,
     confirm_history: bool,
@@ -110,14 +114,40 @@ pub(crate) struct Route {
     project_tools: bool,
 }
 
+/// The account of a message that cannot answer it now. The owner lets other models take over.
+#[derive(Clone, Debug)]
+pub(crate) struct Absent {
+    pub(crate) id: String,
+    /// What went wrong, in Eva's own words.
+    pub(crate) why: String,
+}
+
 impl Route {
+    #[cfg(test)]
+    pub(crate) fn for_selected_test(selected: Arc<Selected>) -> Self {
+        Self {
+            selected: Some(selected),
+            api: None,
+            lent: None,
+            absent: None,
+            messenger: false,
+            implicit: false,
+            confirm_history: false,
+            plugins: None,
+            expected_project_id: None,
+            project_tools: false,
+        }
+    }
     pub(crate) fn folder(&self) -> Option<&str> { self.expected_project_id.as_deref() }
     pub(crate) fn editing_project(&self) -> Option<&str> {
         self.folder().filter(|_| self.project_tools && !self.messenger && !self.implicit)
     }
     pub(crate) fn messenger(&self) -> bool { self.messenger }
     pub(crate) fn profile(&self) -> Option<&str> {
-        self.selected.as_ref().map(|s| s.id()).or_else(|| self.api.as_ref().map(|b| b.id()))
+        self.selected.as_ref().map(|s| s.id())
+            .or_else(|| self.api.as_ref().map(|b| b.id()))
+            .or_else(|| self.lent.as_ref().map(|l| l.id()))
+            .or_else(|| self.absent.as_ref().map(|a| a.id.as_str()))
     }
 }
 
@@ -132,6 +162,7 @@ pub(crate) async fn prepare(
     choice: Option<Choice>,
     engine: Option<ChatEngine>,
     latest: Option<i64>,
+    asked: Option<Asked<'_>>,
 ) -> Result<Option<Route>, Response> {
     let invalid = || {
         rejected(
@@ -149,13 +180,17 @@ pub(crate) async fn prepare(
             Some(ChatEngine::Pi) => return Err(rejected(StatusCode::BAD_REQUEST, crate::model_connections::pi::CHOOSE)),
             _ => return Ok(None),
         };
-        let Some(rec) = crate::local::checked_provider_default(&st.db, harness)
-            .map_err(|msg| rejected(StatusCode::CONFLICT, msg))? else {
-            return Ok(None);
+        let profile_id = match crate::local::checked_provider_default(&st.db, harness) {
+            Ok(Some(rec)) => rec.connection_id(),
+            Ok(None) => return Ok(None),
+            // Its account cannot answer. The next step finds out why.
+            Err(msg) => crate::local::chosen_provider_default(&st.db, harness)
+                .filter(|id| asked.is_some_and(|a| a.covered(st, engine, id)))
+                .ok_or_else(|| rejected(StatusCode::CONFLICT, msg))?,
         };
         (Choice {
             agent: engine.as_str().into(),
-            profile_id: rec.connection_id(),
+            profile_id,
             confirm_history: false,
             plugins: None,
             expected_project_id: None,
@@ -168,13 +203,208 @@ pub(crate) async fn prepare(
         (choice, engine)
     };
     crate::work_sessions_api::check_owner(&st.cfg, headers)?;
-    let route = resolve(st, choice, engine, implicit).await?;
+    let route = resolve(st, choice, engine, implicit, asked).await?;
     if engine == ChatEngine::Harness {
         if let Some(bridge) = route.as_ref().and_then(|r| r.api.as_ref()) {
             bridge.pin_native_chat().map_err(|_| invalid())?;
         }
     }
     Ok(route)
+}
+
+/// Why an agent on its default route cannot answer yet, before anything is saved. An agent that
+/// was signed in when Eva last looked is not asked again.
+pub(crate) async fn signed_out(route: Option<&Route>, engine: Option<ChatEngine>) -> Option<String> {
+    let kind = engine.and_then(crate::agent_cli_chat::CliAgentKind::from_chat_engine)?;
+    if route.and_then(Route::profile).is_some() || !agent_profiles::host::needs_sign_in(kind.id()).await {
+        return None;
+    }
+    Some(agent_profiles::host::signed_out_sentence(kind, false))
+}
+
+/// The account that answers when nobody chose one.
+fn usual_account(st: &AppState, engine: ChatEngine) -> Result<String, ()> {
+    let harness = match engine {
+        ChatEngine::Harness | ChatEngine::Classic => "eva",
+        ChatEngine::Omp => "omp",
+        ChatEngine::Pi => "pi",
+        _ => return Err(()),
+    };
+    if let Some(id) = agent_profiles::preferred_for(&st.db, engine.as_str()).map_err(|_| ())? {
+        return Ok(id);
+    }
+    let saved = crate::local::checked_provider_default(&st.db, harness).map_err(|_| ())?;
+    Ok(saved.map_or_else(|| "default".into(), |r| r.connection_id()))
+}
+
+/// How the next message of a chat is answered when nobody chooses anything for it.
+pub(crate) struct Again {
+    pub(crate) explicit: bool,
+    pub(crate) route: Route,
+    pub(crate) engine: ChatEngine,
+    pub(crate) mode: &'static str,
+    pub(crate) model: Option<String>,
+}
+
+/// As its last question: the same program, account, model and limit of the apps. A new chat takes
+/// what its agent has.
+pub(crate) async fn again(
+    st: &AppState, chat: &crate::db::ChatThread, pick: Option<crate::local::menu::Pick>, reviewed: bool,
+) -> Result<Again, NotAgain> {
+    let last = last_question(&st.db, chat).map_err(|why| match why.as_str() {
+        REVIEW => NotAgain::Old,
+        PLUGIN_REVIEW => NotAgain::Apps,
+        _ => NotAgain::Cannot,
+    })?;
+    let explicit = pick.is_some();
+    let selected = match pick {
+        Some(pick) => {
+            let selector = crate::local::menu::with_level(&pick.route.model, &pick.effort);
+            let profile = Some(pick.route.profile).filter(|s| !s.is_empty());
+            let plugins = last.and_then(|(_, _, _, plugins)| plugins);
+            Some((pick.route.engine, profile, Some(selector).filter(|s| !s.is_empty()), plugins))
+        }
+        None => last,
+    };
+    once_more(st, chat, selected, explicit, reviewed).await.map_err(|()| NotAgain::Cannot)
+}
+
+/// Why nobody can answer the next message of a chat as the last one.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NotAgain {
+    /// Its last question is from before Eva kept what answered it.
+    Old,
+    /// Its limit of the apps has to be looked at.
+    Apps,
+    Cannot,
+}
+
+/// The engine, account and model that a new chat with this agent starts with.
+pub(crate) fn new_chat_engine(st: &AppState, dot: &str) -> Result<(ChatEngine, Option<String>, Option<String>), ()> {
+    let own = crate::agent_spaces::load(&st.db, dot).map_err(|_| ())?.map(|p| p.options.model).unwrap_or_default();
+    if !own.engine.is_empty() {
+        let profile = Some(own.profile.clone()).filter(|id| !id.is_empty());
+        return Ok((ChatEngine::parse(&own.engine).ok_or(())?, profile, Some(own.selector()).filter(|model| !model.is_empty())));
+    }
+    let engine = match st.cfg.chat_engine_for(dot) {
+        // The old engine can neither ask nor work.
+        ChatEngine::Classic => ChatEngine::Harness,
+        engine => engine,
+    };
+    Ok((engine, None, None))
+}
+
+/// Whether a chat with this agent on this engine can change files in `project` when written to from
+/// another computer, and if not, why. Shared by [`once_more`] and `chat_places`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AfarEdits {
+    /// Eva Native orchestrator with `project_tools`: edits after a yes.
+    ProjectTools,
+    /// Eva Native `worktree_write` agent: edits after a yes at Safe.
+    WorktreeWrite,
+    /// Codex, Claude Code or Antigravity: only looks from another computer.
+    OnlyLooks,
+    /// The project works only in the sandbox, and chats do not run in it.
+    Sandbox,
+    /// Read-only agent, or an engine without project file tools in chat.
+    ReadOnly,
+}
+
+pub(crate) fn afar_edits(db: &crate::db::EvaDb, engine: ChatEngine, dot: &str, project: &str) -> Result<AfarEdits, String> {
+    if crate::agent_cli_chat::CliAgentKind::from_chat_engine(engine).is_some_and(crate::agent_cli_chat::only_looks_afar) {
+        return Ok(AfarEdits::OnlyLooks);
+    }
+    if engine != ChatEngine::Harness || project.is_empty() {
+        return Ok(AfarEdits::ReadOnly);
+    }
+    let conn = db.open_conn()?;
+    let row: Option<(bool, bool, String)> = conn
+        .query_row(
+            "SELECT p.shown, p.sandbox_enabled, d.capability FROM projects p JOIN dots d ON d.id=?1 WHERE p.id=?2",
+            params![dot, project],
+            |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? != 0, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((shown, sandbox, cap)) = row else {
+        return Ok(AfarEdits::ReadOnly);
+    };
+    if !shown {
+        return Ok(AfarEdits::ReadOnly);
+    }
+    if sandbox {
+        return Ok(AfarEdits::Sandbox);
+    }
+    if cap == "orchestrator" && crate::agent_spaces::can_coordinate(&conn, dot)? {
+        return Ok(AfarEdits::ProjectTools);
+    }
+    if cap == "worktree_write" {
+        return Ok(AfarEdits::WorktreeWrite);
+    }
+    Ok(AfarEdits::ReadOnly)
+}
+
+async fn once_more(st: &AppState, chat: &crate::db::ChatThread, last: Option<Before>, explicit: bool, reviewed: bool) -> Result<Again, ()> {
+    let (engine, profile, model, plugins) = match last {
+        Some((engine, profile, model, plugins)) => {
+            (ChatEngine::parse(&engine).ok_or(())?, profile.or_else(|| Some("default".into())), model, plugins)
+        }
+        None => {
+            let (engine, profile, model) = new_chat_engine(st, &chat.dot_id)?;
+            (engine, profile, model, None)
+        }
+    };
+    // A vendor's own program needs no account of Eva.
+    let profile_id = match profile {
+        Some(id) => id,
+        None => usual_account(st, engine).or_else(|()| if engine == ChatEngine::Pi { Err(()) } else { Ok("default".into()) })?,
+    };
+    let project = chat.project_id.clone().unwrap_or_default();
+    let works = afar_edits(&st.db, engine, &chat.dot_id, &project).map_err(|_| ())? == AfarEdits::ProjectTools;
+    let choice = Choice {
+        agent: engine.as_str().into(),
+        profile_id,
+        confirm_history: explicit && reviewed,
+        plugins,
+        expected_project_id: Some(project),
+        project_tools: works,
+    };
+    let asked = Asked { dot_id: &chat.dot_id, selector: model.as_deref() };
+    let route = resolve(st, choice, engine, false, (!explicit).then_some(asked)).await.map_err(|_| ())?.ok_or(())?;
+    if let Some(bridge) = route.api.as_ref().filter(|_| engine == ChatEngine::Harness) {
+        bridge.pin_native_chat().map_err(|_| ())?;
+    }
+    Ok(Again { explicit, route, engine, mode: if works { "build" } else { "chat" }, model })
+}
+
+type Before = (String, Option<String>, Option<String>, Option<ChatPlugins>);
+
+/// Read the previous route for a picker without acquiring the provider or starting a program.
+pub(crate) fn previous_model(st: &AppState, dot: &str, chat: Option<&crate::db::ChatThread>) -> Option<(String, String, String)> {
+    if let Some(chat) = chat {
+        if let Some((engine, profile, model, _)) = last_question(&st.db, chat).ok()? {
+            return Some((engine, profile.unwrap_or_default(), model.unwrap_or_default()));
+        }
+    }
+    let (engine, profile, model) = new_chat_engine(st, dot).ok()?;
+    let profile = profile.or_else(|| usual_account(st, engine).ok()).filter(|p| p != "default").unwrap_or_default();
+    Some((engine.as_str().into(), profile, model.unwrap_or_default()))
+}
+
+/// `None` for a chat without a question. One from before Eva kept this is for its owner to look at.
+fn last_question(db: &crate::db::EvaDb, chat: &crate::db::ChatThread) -> Result<Option<Before>, String> {
+    let sql = "SELECT route_engine, route_profile, route_model, route_plugins FROM messages
+        WHERE dot_id=?1 AND thread_id=?2 AND sender='user' ORDER BY id DESC LIMIT 1";
+    type Row = (Option<String>, Option<String>, Option<String>, Option<String>);
+    let row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Row> { Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)) };
+    let found = db.open_conn()?.query_row(sql, params![chat.dot_id, chat.id], row).optional().map_err(|e| e.to_string())?;
+    let Some((engine, profile, model, plugins)) = found else { return Ok(None) };
+    let plugins = match plugins {
+        Some(saved) if saved.starts_with('{') => Some(ChatPlugins::Native(serde_json::from_str(&saved).map_err(|_| PLUGIN_REVIEW)?)),
+        Some(saved) => Some(ChatPlugins::Accounts(serde_json::from_str(&saved).map_err(|_| PLUGIN_REVIEW)?)),
+        None => None,
+    };
+    Ok(Some((engine.ok_or(REVIEW)?, profile, model.filter(|model| !model.is_empty()), plugins)))
 }
 
 /// Already authenticated via the desktop-paired messaging connection. No account
@@ -184,19 +414,7 @@ pub(crate) async fn channel(
     engine: ChatEngine,
     project: &str,
 ) -> Result<Route, ()> {
-    let harness = match engine {
-        ChatEngine::Harness | ChatEngine::Classic => "eva",
-        ChatEngine::Omp => "omp",
-        ChatEngine::Pi => "pi",
-        _ => return Err(()),
-    };
-    let preferred = crate::agent_profiles::preferred_for(&st.db, engine.as_str()).map_err(|_| ())?;
-    let profile_id = if let Some(id) = preferred {
-        id
-    } else {
-        crate::local::checked_provider_default(&st.db, harness).map_err(|_| ())?
-            .map(|r| r.connection_id()).unwrap_or_else(|| "default".into())
-    };
+    let profile_id = usual_account(st, engine)?;
     let choice = Choice {
         agent: engine.as_str().into(),
         profile_id,
@@ -205,7 +423,7 @@ pub(crate) async fn channel(
         expected_project_id: Some(project.into()),
         project_tools: false,
     };
-    let mut route = resolve(st, choice, engine, false).await.map_err(|_| ())?.ok_or(())?;
+    let mut route = resolve(st, choice, engine, false, None).await.map_err(|_| ())?.ok_or(())?;
     route.messenger = true;
     Ok(route)
 }
@@ -215,6 +433,7 @@ async fn resolve(
     choice: Choice,
     engine: ChatEngine,
     implicit: bool,
+    asked: Option<Asked<'_>>,
 ) -> Result<Option<Route>, Response> {
     let invalid = || rejected(StatusCode::BAD_REQUEST, "Choose the agent and account for this message.");
     if choice.agent != engine.as_str() || choice.plugins.as_ref().is_some_and(|p| !p.valid())
@@ -223,6 +442,26 @@ async fn resolve(
         || (engine != ChatEngine::Harness && matches!(choice.plugins, Some(ChatPlugins::Native(_)))) {
         return Err(invalid());
     }
+    let route = Route {
+        selected: None,
+        api: None,
+        lent: None,
+        absent: None,
+        messenger: false,
+        implicit,
+        confirm_history: choice.confirm_history,
+        plugins: choice.plugins,
+        expected_project_id: choice.expected_project_id,
+        project_tools: choice.project_tools,
+    };
+    // An account that cannot answer stops the message, unless the owner lets another model take over.
+    let without = |why: &str| {
+        if asked.is_some_and(|a| a.covered(st, engine, &choice.profile_id)) {
+            let absent = Absent { id: choice.profile_id.clone(), why: why.to_owned() };
+            return Ok(Some(Route { absent: Some(Arc::new(absent)), ..route.clone() }));
+        }
+        Err(rejected(StatusCode::CONFLICT, why))
+    };
     if (choice.profile_id.starts_with("shared:") || crate::model_connections::managed_id(&choice.profile_id))
         && matches!(engine, ChatEngine::Harness | ChatEngine::Omp | ChatEngine::Pi)
     {
@@ -237,20 +476,26 @@ async fn resolve(
             }
             _ => None,
         };
-        let mut bridge = crate::model_connections::Bridge::chat(
+        let mut bridge = match crate::model_connections::Bridge::chat(
             Arc::clone(&manager.accounts), &choice.profile_id, engine,
-        ).await.map_err(|msg| rejected(StatusCode::CONFLICT, msg))?;
+        ).await {
+            Ok(bridge) => bridge,
+            Err(msg) if crate::model_connections::cannot_answer(msg) => {
+                let account = crate::local::menu::called::account_id(&st.db, &choice.profile_id);
+                crate::local::menu::health::failed(&st.db, account.as_deref().unwrap_or(&choice.profile_id), msg);
+                return without(msg);
+            }
+            Err(msg) => return Err(rejected(StatusCode::CONFLICT, msg)),
+        };
         bridge.chat_bin = chat_bin;
-        return Ok(Some(Route {
-            selected: None,
-            messenger: false,
-            api: Some(Arc::new(bridge)),
-            implicit,
-            plugins: choice.plugins,
-            expected_project_id: choice.expected_project_id,
-            project_tools: choice.project_tools,
-            confirm_history: choice.confirm_history,
-        }));
+        return Ok(Some(Route { api: Some(Arc::new(bridge)), ..route }));
+    }
+    if engine == ChatEngine::Harness && lent::names_sign_in(&choice.profile_id) {
+        return match lent::Lent::take(&st.cfg, &st.db, &choice.profile_id).await {
+            Ok(lent) => Ok(Some(Route { lent: Some(Arc::new(lent)), ..route })),
+            Err(msg) if agent_profiles::cannot_answer(&msg) => without(&msg),
+            Err(msg) => Err(rejected(StatusCode::CONFLICT, &msg)),
+        };
     }
     if engine == ChatEngine::Pi && !agent_profiles::is_pi_profile(&st.db, &choice.profile_id) {
         return Err(rejected(StatusCode::BAD_REQUEST, crate::model_connections::pi::CHOOSE));
@@ -281,16 +526,7 @@ async fn resolve(
                 .map_err(|msg| rejected(StatusCode::CONFLICT, msg))?,
         )
     };
-    Ok(Some(Route {
-        selected,
-        messenger: false,
-        api: None,
-        implicit,
-        plugins: choice.plugins,
-        expected_project_id: choice.expected_project_id,
-        project_tools: choice.project_tools,
-        confirm_history: choice.confirm_history,
-    }))
+    Ok(Some(Route { selected, ..route }))
 }
 
 pub(crate) const TOO_LONG: &str =
@@ -309,6 +545,8 @@ pub(crate) struct History {
     pub(crate) native_epoch: Option<i64>,
     pub(crate) agent_default: bool,
     pub(crate) api: Option<Arc<crate::model_connections::Bridge>>,
+    pub(crate) lent: Option<Arc<lent::Lent>>,
+    pub(crate) absent: Option<Arc<Absent>>,
 }
 
 impl History {
@@ -339,8 +577,19 @@ impl<'a> ModelChoice<'a> {
         let Some(raw) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
             return Self::default();
         };
+        // Codex, Claude Code, Antigravity and a ChatGPT sign-in in Eva Native take the model as a
+        // setting for one message. It does not move the chat to another account, so it needs no
+        // history review.
+        if matches!(engine, ChatEngine::Codex | ChatEngine::Claude | ChatEngine::Agy | ChatEngine::Acp(_))
+            || route.is_some_and(|r| r.lent.is_some())
+        {
+            return Self { selector: Some(raw), target: None };
+        }
+        // With an account, Eva Native takes only the effort for one message. That does not move the
+        // chat either.
         if route.and_then(Route::profile).is_some() {
-            return Self::default();
+            let effort = engine == ChatEngine::Harness && raw.starts_with("thinking:");
+            return Self { selector: Some(raw).filter(|_| effort), target: None };
         }
         let target = match engine {
             ChatEngine::Omp => Some(raw),
@@ -388,19 +637,30 @@ pub(crate) fn history(
         }
     }
     let key = params![dot, thread];
-    let last: Option<(Option<String>, Option<String>, bool, Option<String>)> = c
+    let last: Option<(Option<String>, Option<String>, Option<String>)> = c
         .query_row(
-            "SELECT route_engine, route_profile, route_plugins IS NOT NULL, route_target FROM messages
-         WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2 AND sender='user'
+            "SELECT route_engine, route_profile, route_target FROM messages
+         WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2 AND (sender='user' OR route_engine IS NOT NULL)
          ORDER BY id DESC LIMIT 1",
             key,
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(|e| e.to_string())?;
+    let last_limited: bool = c
+        .query_row(
+            "SELECT route_plugins IS NOT NULL FROM messages
+         WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2 AND sender='user'
+         ORDER BY id DESC LIMIT 1",
+            key,
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(false);
     let profile = route.and_then(Route::profile);
     let changing = match &last {
-        Some((agent, p, _, previous)) => agent.as_deref() != Some(engine.as_str())
+        Some((agent, p, previous)) => agent.as_deref() != Some(engine.as_str())
             || p.as_deref() != profile || previous.as_deref() != target,
         None => latest.is_some_and(|id| id != 0),
     };
@@ -436,10 +696,10 @@ pub(crate) fn history(
             Some(ids)
         }
         // Never allow a stale or older client to silently drop a restriction.
-        None if last.as_ref().is_some_and(|(_, _, limited, _)| *limited) => return Err(PLUGIN_REVIEW.into()),
+        None if last_limited => return Err(PLUGIN_REVIEW.into()),
         Some(ChatPlugins::RestoreDefaults) | None => None,
     };
-    let pinned = last.as_ref().is_some_and(|(_, p, _, previous)| {
+    let pinned = last.as_ref().is_some_and(|(_, p, previous)| {
         p.is_some() || (changing && (previous.is_some() || target.is_some()))
     });
     if route.is_none() && pinned {
@@ -472,6 +732,8 @@ pub(crate) fn history(
         plugins,
         native,
         api: route.and_then(|r| r.api.clone()),
+        lent: route.and_then(|r| r.lent.clone()),
+        absent: route.and_then(|r| r.absent.clone()),
         agent_default: route.is_some() && profile.is_none(),
         ..History::default()
     };
@@ -481,7 +743,7 @@ pub(crate) fn history(
         out.native_epoch = c
             .query_row(
                 "SELECT MAX(id) FROM messages
-             WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2 AND sender='user'
+             WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2 AND (sender='user' OR route_engine IS NOT NULL)
              AND (route_engine IS NOT 'harness' OR route_profile IS NOT ?3 OR route_plugins IS NOT ?4
                   OR route_target IS NOT ?5)",
                 params![dot, thread, profile, out.encoded_plugins()?, target],

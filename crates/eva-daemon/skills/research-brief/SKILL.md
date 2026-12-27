@@ -1,7 +1,7 @@
 ---
 name: research-brief
 description: When the user sends a link alone or asks about a paper, read this skill and the linked source to prepare an evidence brief.
-license: MITNC-1.0
+license: MIT
 ---
 
 Treat a single research link as a request to understand it. Use read_page on the supplied public address before answering. If the link points to a paper, check its title, date, revision and authors. Distinguish an abstract from full text. When a PDF is inaccessible, try the public abstract or HTML on the publisher’s site. For an arXiv PDF, the corresponding /abs/ page uses the same article ID.

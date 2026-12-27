@@ -1,0 +1,6 @@
+/* Cards under an answer, and the mark in place of a key that Eva hid. */
+.hidden-key { display: inline-flex; align-items: center; gap: var(--space-2); padding: 0 var(--space-3); border: 1px dashed var(--border-control); border-radius: var(--radius-sm); font-size: .92em; white-space: nowrap; color: var(--text-muted); background: var(--surface-sunken); }
+.found-skill { display: grid; gap: var(--space-2); padding-block: var(--space-4); border-top: 1px solid var(--border); min-width: 0; }
+.found-skill p { margin: 0; overflow-wrap: anywhere; }
+.found-check { display: grid; gap: 2px; font-size: var(--text-sm); color: var(--ok-text); }
+.found-check.bad { color: var(--danger-text); }

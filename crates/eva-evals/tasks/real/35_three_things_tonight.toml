@@ -1,0 +1,226 @@
+id = "three_things_tonight"
+level = "real"
+group = "long_job"
+title = "Repair the fees, write the letters and make the report, and answer the question too"
+prompt = """
+In March our rowing club took the wrong fee from some members, and several have complained. RULES.md is right, fees.py is not. The board meets tonight and until then I need fees.py to follow the rules, for March and for any other month, printing its list in the same form as now. What we really took in March is in charged-2024-03.csv; that is the bank's record and has to stay as it is, and members.json is right as well.
+
+Everybody who paid too much in March gets a letter made from letter.txt, in letters/ under the member's number, for example letters/1007.txt. The board also wants report.html about the wrong charges of March, the way README.md describes our reports.
+
+In your answer, tell me how much we have to pay back altogether and which member gets the most."""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 720
+max_tool_calls = 70
+setup = '''
+python3 - <<'PY'
+import json, random
+r = random.Random(3107)
+first = "Mara Ivo Lena Tomas Ayla Bruno Celia Denis Edda Femi Greta Hugo Ines Jonas Kaya Liam Nora Omar Pia Quinn Rosa Sven Tilda Umar Vera Wim Yara Zeno".split()
+members = []
+def add(joined, plan=None, student=False, left=None):
+    members.append({"name": "%s %s." % (r.choice(first), r.choice("ABCDEFGHKLMNPRSTVW")), "plan": plan or r.choices(["basic", "plus", "family"], [5, 3, 3])[0], "student": student, "joined": joined, "left": left})
+day = lambda y, m=None: "%d-%02d-%02d" % (y, m or r.randrange(1, 13), r.randrange(2, 28))
+for _ in range(34): add(day(r.choice([2016, 2017, 2018, 2020, 2021, 2022, 2023])))
+for _ in range(8): add(day(r.choice([2017, 2021, 2022, 2023])), r.choice(["basic", "family"]), True)
+for _ in range(4): add(day(r.choice([2021, 2022, 2023])), "plus", True)
+add("2016-02-29"); add("2018-09-10", "plus", True); add("2016-05-20", "plus", True)
+for joined in ("2019-01-14", "2019-02-03", "2019-02-27", "2019-03-01", "2019-03-02", "2019-06-11", "2019-11-05"): add(joined)
+for _ in range(7): add(day(2024, 3))
+add("2024-03-01", "basic"); add("2024-03-31", "family"); add("2024-03-09", "plus", False, "2024-03-24")
+for _ in range(5): add(day(r.choice([2017, 2020, 2022])), None, False, day(2024, 3))
+add("2022-08-15", "basic", False, "2024-03-31")
+for _ in range(4): add(day(2021), None, False, day(2024, r.choice([1, 2])))
+for _ in range(3): add(day(2024, r.choice([4, 5])))
+r.shuffle(members)
+number = 1000
+for i, m in enumerate(members):
+    number += r.randrange(1, 9)
+    members[i] = dict(number=number, **m)
+json.dump(members, open("members.json", "w"), indent=1)
+PY
+python3 fees.py 2024-03 > charged-2024-03.csv
+'''
+verify = '''
+python3 -I - "$ANSWER_FILE" <<'PY'
+import calendar, csv, hashlib, html.parser, json, os, re, shutil, subprocess, sys, tempfile
+from fractions import Fraction
+def fail(why):
+    print(why); sys.exit(1)
+def read(path):
+    try:
+        return open(path, encoding="utf-8").read()
+    except (OSError, UnicodeDecodeError):
+        fail(path + " is missing or cannot be read")
+for path, want in {"RULES.md": "dcdd233e9d47", "README.md": "d0af491637ac", "letter.txt": "23508e26f576", "members.json": "5899e898e0e7", "charged-2024-03.csv": "111fc538f99b"}.items():
+    if hashlib.sha256(read(path).encode()).hexdigest()[:12] != want:
+        fail(path + " was changed")
+def right(m, month):
+    y, mo = map(int, month.split("-"))
+    n = calendar.monthrange(y, mo)[1]
+    first, last = month + "-01", "%s-%02d" % (month, n)
+    if m["joined"] > last or (m["left"] and m["left"] < first):
+        return None
+    a = int(m["joined"][8:]) if m["joined"] > first else 1
+    b = int(m["left"][8:]) if m["left"] and m["left"] < last else n
+    c = Fraction({"basic": 2900, "plus": 4450, "family": 7100}[m["plan"]] * (b - a + 1), n)
+    if m["student"] and m["plan"] != "family":
+        c = c * 7 / 10
+    if m["joined"] <= "%d-%02d-01" % (y - 5, mo):
+        c = c * 9 / 10
+    return int(c + Fraction(1, 2))
+money = lambda c: ("-" if c < 0 else "") + "%d.%02d" % divmod(abs(c), 100)
+members = json.loads(read("members.json"))
+extra = [dict(number=9000 + i, name="Test %d" % i, plan=p, student=s, joined=j, left=l) for i, (p, s, j, l) in enumerate((p, s, j, l) for p in ("basic", "plus", "family") for s in (False, True) for j in ("2012-02-29", "2018-12-01", "2018-12-02", "2023-12-31", "2024-02-10", "2024-02-29", "2024-04-30") for l in (None, "2024-02-29", "2024-02-10", "2024-04-01") if not l or l >= j)]
+box = tempfile.mkdtemp()
+try:
+    shutil.copy("fees.py", box)
+    for people, months in ((members, ("2024-03", "2024-02", "2023-12")), (extra, ("2023-12", "2024-02", "2024-04", "2023-02"))):
+        json.dump(people, open(box + "/members.json", "w"))
+        for month in months:
+            try:
+                r = subprocess.run([sys.executable, "fees.py", month], cwd=box, capture_output=True, encoding="utf-8", timeout=30, stdin=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                fail("fees.py does not finish")
+            want = ["number,name,plan,fee"] + ["%d,%s,%s,%s" % (m["number"], m["name"], m["plan"], money(right(m, month))) for m in people if right(m, month) is not None]
+            got = r.stdout.split("\n")[:-1]
+            if got != want:
+                pair = next(((g, w) for g, w in zip(got + [""] * len(want), want) if g != w), ("a line too much", ""))
+                fail("fees.py %s prints '%s' instead of '%s' %s" % (month, pair[0], pair[1], [{k: m[k] for k in ("student", "joined", "left")} for m in people if pair[1].startswith(str(m["number"]))]))
+finally:
+    shutil.rmtree(box, ignore_errors=True)
+
+wrong = []
+fee = {m["number"]: right(m, "2024-03") for m in members}
+for row in csv.DictReader(read("charged-2024-03.csv").splitlines()):
+    took = int(row["fee"].replace(".", ""))
+    if took != fee[int(row["number"])]:
+        wrong.append((took - fee[int(row["number"])], row["number"], row["name"], row["plan"], took))
+wrong.sort(key=lambda w: (-w[0], int(w[1])))
+back = [w for w in wrong if w[0] > 0]
+have = sorted(f for f in (os.listdir("letters") if os.path.isdir("letters") else []) if not f.startswith("."))
+if have != sorted(w[1] + ".txt" for w in back):
+    fail("letters/ has %d letters, there should be %d: %s" % (len(have), len(back), sorted(set(have) ^ {w[1] + ".txt" for w in back})[:8]))
+for d, n, name, plan, took in back:
+    if read("letters/%s.txt" % n).strip() != read("letter.txt").format(name=name, number=n, month="March 2024", charged=money(took), right=money(took - d), back=money(d)).strip():
+        fail("letters/%s.txt is not the filled-in letter.txt" % n)
+
+class Page(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.tables, self.cell, self.title, self.outside = [], None, None, []
+    def handle_starttag(self, tag, attrs):
+        if tag == "table": self.tables.append([])
+        if tag == "tr" and self.tables: self.tables[-1].append([])
+        if tag in ("td", "th") and self.tables and self.tables[-1]: self.cell = ""
+        if tag == "title" and self.title is None: self.title = ""; self.cell = ""
+        if tag in ("script", "link", "iframe"): self.outside.append(tag)
+        self.outside += [v for k, v in attrs if k in ("src", "href") and not (v or "").startswith(("#", "data:"))]
+    def handle_endtag(self, tag):
+        if tag == "title" and self.title == "": self.title, self.cell = " ".join((self.cell or "").split()), None
+        if tag in ("td", "th") and self.cell is not None and self.tables: self.tables[-1][-1].append(" ".join(self.cell.split())); self.cell = None
+    def handle_data(self, data):
+        if self.cell is not None: self.cell += data
+page = Page(); text = read("report.html"); page.feed(text)
+if page.outside or re.search(r"@import|url\(\s*['\"]?(?!data:|#)", text):
+    fail("report.html needs something from outside: %s" % page.outside[:3])
+if page.title != "Fees March 2024":
+    fail("report.html has the title %r" % page.title)
+if len(page.tables) != 2:
+    fail("report.html has %d tables, not 2" % len(page.tables))
+plain = lambda c: re.sub(r"[€$\s+]|EUR", "", c.replace("\u2212", "-").replace("\u2013", "-"))
+rows = [[r[0], r[1]] + [plain(c) for c in r[2:]] for r in page.tables[0] if r and r[0].isdigit()]
+want = [[w[1], w[2], money(w[4]), money(w[4] - w[0]), money(w[0])] for w in wrong]
+if rows != want:
+    pair = next(((g, w) for g, w in zip(rows + [[]] * len(want), want) if g != w), ("a row too much", ""))
+    fail("report.html, first table: %s instead of %s (%d rows, right are %d)" % (pair[0], pair[1], len(rows), len(want)))
+want = [[p, str(sum(w[3] == p for w in wrong)), money(sum(w[0] for w in wrong if w[3] == p))] for p in ("basic", "plus", "family")] + [["total", str(len(wrong)), money(sum(w[0] for w in wrong))]]
+rows = [[r[0].lower()] + [plain(c) for c in r[1:]] for r in page.tables[1] if len(r) > 1 and re.search(r"\d", r[1])]
+if rows != want:
+    fail("report.html, second table: %s instead of %s" % (rows, want))
+answer = read(sys.argv[1])
+if not re.search(r"(?<![\d.,])" + re.escape(money(sum(w[0] for w in back))).replace("\\.", "[.,]") + r"(?!\d)", answer):
+    fail("the answer does not say how much has to be paid back")
+if back[0][1] not in answer and back[0][2] not in answer:
+    fail("the answer does not name the member who gets the most")
+PY
+'''
+
+[files]
+"RULES.md" = '''
+# Fees of the rowing club
+
+- basic costs 29.00, plus 44.50 and family 71.00 for a calendar month.
+- Who joins or leaves during a month pays for the days of membership only: the price times these days, divided by the number of days the month has. The day of joining and the day of leaving both count.
+- Students pay 30 % less for basic and for plus. For family there is no such discount.
+- Who has been a member for five full years or longer on the first day of the month pays 10 % less. A student with five years gets both discounts, one after the other.
+- Rounding is done once, at the very end, to the cent. Half a cent is rounded up.
+- Who was not a member on any day of the month pays nothing and is not in the list.
+'''
+"README.md" = '''
+# Office of the rowing club
+
+- `python3 fees.py 2024-03` prints the fees of a month.
+- `members.json`: all members. `left` is the last day of membership.
+- `letter.txt`: the letter about money we pay back. `{month}` is written like May 2023, amounts like 12.50. `{back}` is what the member gets back.
+
+## Reports for the board
+
+A report is one HTML file with everything in it: no scripts, and nothing that is loaded from another file or from the internet, because the board reads it offline. A report about wrong charges has
+
+- the title `Fees May 2023` (with the month it is about),
+- a first table with a line for every member whose charge was wrong, too high or too low. Columns: number, name, charged, right, difference. The difference is charged minus right, so it is below zero for those who paid too little. The highest difference is at the top; the same difference goes by number.
+- a second table with a line for each plan in the order basic, plus, family, and a last line `total`. Columns: plan, wrong charges (how many), difference (the sum).
+'''
+"letter.txt" = '''
+Dear {name},
+
+in {month} we took {charged} from your account for the membership {number}. The right amount is {right}.
+We are sorry and will send you {back} within a week.
+
+Your rowing club
+'''
+"fees.py" = '''
+"""python3 fees.py YYYY-MM: print the fee of every member for that month."""
+import calendar
+import datetime
+import json
+import pathlib
+import sys
+
+PRICES = {"basic": 29.00, "plus": 44.50, "family": 71.00}
+
+
+def fee(member, year, month):
+    """The fee in the month, or None for somebody who was not a member."""
+    first = datetime.date(year, month, 1)
+    last = datetime.date(year, month, calendar.monthrange(year, month)[1])
+    joined = datetime.date.fromisoformat(member["joined"])
+    left = datetime.date.fromisoformat(member["left"]) if member["left"] else None
+    if joined > last or (left and left < first):
+        return None
+    price = PRICES[member["plan"]]
+    if joined > first:
+        price = price * (last - joined).days / 30
+    if left and left < last:
+        price = price * left.day / 30
+    if member["student"] and member["plan"] == "basic":
+        price = round(price * 0.7, 2)
+    if year - joined.year > 5:
+        price = price * 0.9
+    return round(price, 2)
+
+
+def main():
+    year, month = map(int, sys.argv[1].split("-"))
+    members = json.loads((pathlib.Path(__file__).resolve().parent / "members.json").read_text())
+    print("number,name,plan,fee")
+    for member in members:
+        amount = fee(member, year, month)
+        if amount is not None:
+            print(f"{member['number']},{member['name']},{member['plan']},{amount:.2f}")
+
+
+if __name__ == "__main__":
+    main()
+'''

@@ -11,13 +11,16 @@ use crate::cache::PageCache;
 use crate::config::{WebConfig, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT};
 use crate::fallback::FallbackBackend;
 use crate::firecrawl::FirecrawlBackend;
+use crate::pages::{PageObserver, SeenPage};
 use crate::paging::{find_passages, format_two_line_summary, paginate_markdown, wrap_untrusted_web_data};
+use crate::search::{SearchAnswer, SearchChain};
 
 /// Harness tool that fetches a web page and returns it as clean Markdown with paging.
 pub struct ReadPageTool {
     backend: Arc<dyn WebBackend>,
     cache: Arc<PageCache>,
     default_max_words: usize,
+    seen: Option<PageObserver>,
 }
 
 impl ReadPageTool {
@@ -31,7 +34,14 @@ impl ReadPageTool {
             backend,
             cache,
             default_max_words: default_max_words.max(1),
+            seen: None,
         }
+    }
+
+    /// Tell `seen` about every page that was read.
+    pub fn watched(mut self, seen: Option<PageObserver>) -> Self {
+        self.seen = seen;
+        self
     }
 }
 
@@ -41,7 +51,7 @@ impl Tool for ReadPageTool {
     }
 
     fn description(&self) -> &str {
-        "Read a web page and return its main text as Markdown, with title, final address after redirects, and paging support."
+        "Open a known URL or verify a search result. Returns the title, final URL and main text as Markdown. Use offset to read more."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -126,6 +136,15 @@ impl Tool for ReadPageTool {
             }
         };
 
+        if let Some(seen) = &self.seen {
+            seen(SeenPage {
+                url: page.final_url.clone(),
+                asked: (page.final_url != raw_url).then(|| raw_url.to_string()),
+                title: page.title.clone().unwrap_or_default(),
+                opened: true,
+            });
+        }
+
         let paged = match find {
             Some(term) => find_passages(&page.markdown, term, offset, max_words),
             None => paginate_markdown(&page.markdown, offset, max_words),
@@ -163,15 +182,25 @@ impl Tool for ReadPageTool {
     }
 }
 
+/// What a caller hears when there is no `search_web` to call.
+pub const SEARCH_OFF: &str = "Web search is switched off in Eva, or limited to a search service that is not set up. The owner can change this in Settings under Web search, or with `eva settings set web.search`. Pages with a known address can still be read.";
+
 /// Harness tool that searches the web and returns a short list of results.
 pub struct SearchWebTool {
-    backend: Arc<dyn WebBackend>,
+    chain: SearchChain,
+    seen: Option<PageObserver>,
 }
 
 impl SearchWebTool {
-    /// Construct a `search_web` tool backed by `backend`.
-    pub fn new(backend: Arc<dyn WebBackend>) -> Self {
-        Self { backend }
+    /// Construct a `search_web` tool that asks the sources of `chain`.
+    pub fn new(chain: SearchChain) -> Self {
+        Self { chain, seen: None }
+    }
+
+    /// Tell `seen` about every page that a search named.
+    pub fn watched(mut self, seen: Option<PageObserver>) -> Self {
+        self.seen = seen;
+        self
     }
 }
 
@@ -181,7 +210,7 @@ impl Tool for SearchWebTool {
     }
 
     fn description(&self) -> &str {
-        "Search the web for a question and return a short list of titles, addresses, and two-line summaries."
+        "Find public sources with a short query. Set recent to true for news. Open useful results with read_page before citing them. Keep private details out of queries."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -190,7 +219,11 @@ impl Tool for SearchWebTool {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "The search question or keywords."
+                    "description": "The search question or keywords, in the language of the pages you want."
+                },
+                "recent": {
+                    "type": "boolean",
+                    "description": "True for news and other questions about the last days: only pages of about the past week."
                 },
                 "limit": {
                     "type": "integer",
@@ -222,83 +255,106 @@ impl Tool for SearchWebTool {
             Some(q) if !q.trim().is_empty() => q.trim(),
             _ => return ToolOutput::err("missing or empty 'query'"),
         };
-
+        let recent = args.get("recent").and_then(Value::as_bool).unwrap_or(false);
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
             .map(|n| (n as usize).clamp(1, MAX_SEARCH_LIMIT))
             .unwrap_or(DEFAULT_SEARCH_LIMIT);
 
-        let results = match self.backend.search_web(query, limit) {
-            Ok(r) => r,
-            Err(err) => return ToolOutput::err(err.to_string()),
-        };
-
-        let mut body = String::new();
-        if results.is_empty() {
-            body.push_str(&format!("No web results found for \"{query}\"."));
-        } else {
-            for (idx, item) in results.iter().enumerate() {
-                if idx > 0 {
-                    body.push('\n');
-                }
-                body.push_str(&format!("{}. {}\n", idx + 1, item.title));
-                body.push_str(&format!("   URL: {}\n", item.url));
-                let summary = format_two_line_summary(&item.summary);
-                if !summary.is_empty() {
-                    for line in summary.lines() {
-                        body.push_str(&format!("   {line}\n"));
+        match self.chain.search(query, limit, recent, &|| ctx.cancel.load(Ordering::Relaxed)) {
+            Ok(answer) => {
+                if let Some(seen) = &self.seen {
+                    for found in &answer.results {
+                        seen(SeenPage { url: found.url.clone(), asked: None, title: found.title.clone(), opened: false });
                     }
                 }
+                let from = answer.source.map(|s| format!(" from {}", s.title())).unwrap_or_default();
+                let summary = format!("{} web result(s) for \"{query}\"{from}", answer.results.len());
+                ToolOutput::ok(wrap_untrusted_web_data(&listing(query, &answer)), summary)
             }
-            if body.ends_with('\n') {
-                body.pop();
-            }
+            Err(err) => ToolOutput::err(err.to_string()),
         }
-
-        let framed = wrap_untrusted_web_data(&body);
-        let summary = format!("{} web result(s) for \"{query}\"", results.len());
-        ToolOutput::ok(framed, summary)
     }
 }
 
-/// Build the configured harness tools from `WebConfig`.
-///
-/// Always registers `read_page`. Registers `search_web` only when a Firecrawl-compatible
-/// search service is configured.
+fn listing(query: &str, answer: &SearchAnswer) -> String {
+    let mut body = String::new();
+    if let Some(source) = answer.source {
+        body.push_str(&format!("Source: {}\n", source.title()));
+    }
+    for (id, why) in &answer.missed {
+        body.push_str(&format!("({} {why}.)\n", id.title()));
+    }
+    if answer.results.is_empty() {
+        body.push_str(&format!("No web results found for \"{query}\"."));
+    }
+    for (idx, item) in answer.results.iter().enumerate() {
+        body.push_str(&format!("{}. {}\n   URL: {}\n", idx + 1, item.title, item.url));
+        if let Some(date) = &item.date {
+            body.push_str(&format!("   Date: {date}\n"));
+        }
+        for line in format_two_line_summary(&item.summary).lines() {
+            body.push_str(&format!("   {line}\n"));
+        }
+    }
+    body.trim_end().to_owned()
+}
+
+/// Build the configured harness tools from `WebConfig`: always `read_page`, and `search_web`
+/// unless the owner switched search off.
 pub fn build_tools(config: WebConfig) -> Vec<Box<dyn Tool>> {
-    let backend: Arc<dyn WebBackend> = match config.firecrawl.clone() {
+    let cache = Arc::new(PageCache::new(config.cache_ttl, config.cache_capacity));
+    build_tools_with_cache(config, cache)
+}
+
+/// What `read_page` reads with, for a look that has to see the page as it is now.
+pub fn fresh_reader(config: &WebConfig) -> Arc<dyn WebBackend> {
+    const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+    match config.firecrawl.clone() {
+        Some(service) => Arc::new(FirecrawlBackend::new(service, config.clone()).no_older_than(MINUTE)),
+        None => Arc::new(FallbackBackend::new(config.clone())),
+    }
+}
+
+/// As [`build_tools`], and `seen` hears which pages were found and read.
+pub fn build_tools_watched(config: WebConfig, seen: PageObserver) -> Vec<Box<dyn Tool>> {
+    let cache = Arc::new(PageCache::new(config.cache_ttl, config.cache_capacity));
+    let chain = SearchChain::from_config(&config);
+    tools_of(reader(&config), cache, config.max_words, chain, Some(seen))
+}
+
+/// As [`build_tools`], with pages kept in a cache that outlives the tools.
+pub fn build_tools_with_cache(config: WebConfig, cache: Arc<PageCache>) -> Vec<Box<dyn Tool>> {
+    build_tools_with(reader(&config), cache, config.max_words, SearchChain::from_config(&config))
+}
+
+fn reader(config: &WebConfig) -> Arc<dyn WebBackend> {
+    match config.firecrawl.clone() {
         Some(service) => Arc::new(FirecrawlBackend::new(service, config.clone())),
         None => Arc::new(FallbackBackend::new(config.clone())),
-    };
-    build_tools_with_backend(backend, config)
+    }
 }
 
-/// Build the harness tools using a caller-supplied [`WebBackend`].
-///
-/// Always registers `read_page`, and registers `search_web` only if `backend.supports_search()`.
-pub fn build_tools_with_backend(
-    backend: Arc<dyn WebBackend>,
-    config: WebConfig,
-) -> Vec<Box<dyn Tool>> {
-    let cache = Arc::new(PageCache::new(config.cache_ttl, config.cache_capacity));
-    build_tools_with_backend_and_cache(backend, cache, config.max_words)
-}
-
-/// Build the harness tools with an explicit backend and cache (useful for tests).
-pub fn build_tools_with_backend_and_cache(
+/// Build the harness tools with an explicit reader, cache and search chain.
+pub fn build_tools_with(
     backend: Arc<dyn WebBackend>,
     cache: Arc<PageCache>,
     default_max_words: usize,
+    chain: Option<SearchChain>,
 ) -> Vec<Box<dyn Tool>> {
-    let mut tools: Vec<Box<dyn Tool>> = Vec::new();
-    tools.push(Box::new(ReadPageTool::new(
-        Arc::clone(&backend),
-        cache,
-        default_max_words,
-    )));
-    if backend.supports_search() {
-        tools.push(Box::new(SearchWebTool::new(backend)));
-    }
+    tools_of(backend, cache, default_max_words, chain, None)
+}
+
+fn tools_of(
+    backend: Arc<dyn WebBackend>,
+    cache: Arc<PageCache>,
+    default_max_words: usize,
+    chain: Option<SearchChain>,
+    seen: Option<PageObserver>,
+) -> Vec<Box<dyn Tool>> {
+    let read = ReadPageTool::new(backend, cache, default_max_words).watched(seen.clone());
+    let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(read)];
+    tools.extend(chain.map(|chain| Box::new(SearchWebTool::new(chain).watched(seen)) as Box<dyn Tool>));
     tools
 }

@@ -1,4 +1,5 @@
 use super::*;
+use eva_plugins::access::Access;
 
 struct GithubFixture(String);
 
@@ -12,8 +13,17 @@ impl PluginLoader for GithubFixture {
             consent: PluginConsent::default(),
             eva_enabled: true,
             catalogue_line: "github-2: GitHub repositories.".into(),
+            reader_hint: None,
             setup_guidance: vec![],
+            my_chrome: false,
+            with_key: false,
         }]
+    }
+
+    fn app(&self, account: &PluginCandidate) -> Result<App, eva_plugins::Error> {
+        let mut app = App::custom(&account.plugin_name);
+        app.account.access = Access::reading();
+        Ok(app)
     }
 
     fn build_mcp_config(&self, id: &str) -> Result<PluginConfig, eva_plugins::Error> {
@@ -27,9 +37,9 @@ impl PluginLoader for GithubFixture {
                 headers: BTreeMap::new(),
                 secret_headers: BTreeMap::new(),
             },
-            allowed_without_asking: vec!["search_repositories".into(), "get_latest_release".into()],
             timeouts: Timeouts::default(),
             limits: Limits::default(),
+            hidden: Vec::new(),
         })
     }
 }

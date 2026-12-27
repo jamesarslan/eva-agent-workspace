@@ -38,41 +38,24 @@ use uuid::Uuid;
 use crate::config::EvaConfig;
 use crate::db::{now_iso, EvaDb};
 
+mod computers;
+pub(crate) use computers::keep_looking as keep_looking_for_computers;
+mod doctor_repair;
 mod offline;
 pub(crate) mod omp_work;
 mod openrouter_catalog;
+pub(crate) mod menu;
 mod setup_package;
+mod sign_ins;
 mod plugin_sharing;
 mod plugin_sources;
 mod downloads;
 mod plugin_browser;
+mod sign_in_browser;
+pub(crate) mod small_browser;
+mod chatgpt;
+pub(crate) mod plugin_connect;
 pub(crate) mod plugin_desktop;
-
-/// One tool advertised by a plugin account, together with whether the user has allowed it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginToolItem {
-    pub name: String,
-    pub title: String,
-    pub summary: String,
-    pub reads_only: bool,
-    pub allowed: bool,
-}
-
-/// Report returned by `GET /api/local/plugins/{account}/tools` and
-/// `POST /api/local/plugins/{account}/tools`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginToolsReport {
-    pub checked_at: String,
-    pub account_id: String,
-    pub plugin_name: String,
-    pub reachable: bool,
-    /// A server can list its tools before it asks the user to sign in.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sign_in_verified: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    pub tools: Vec<PluginToolItem>,
-}
 
 /// Strictly local maintenance and version status returned by `GET /api/local/update-status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +72,9 @@ pub struct UpdateStatusReport {
 /// or reading any secrets.
 pub fn build_update_status(data_dir: &Path, exe_path: Option<&Path>) -> UpdateStatusReport {
     let install_mode = match exe_path {
+        // The Windows installer leaves its uninstaller here, and the Linux packages use /usr/bin.
+        Some(exe) if exe.with_file_name("unins000.exe").is_file() => "installer",
+        Some(exe) if exe.parent() == Some(Path::new("/usr/bin")) => "package",
         Some(exe)
             if exe
                 .parent()
@@ -108,7 +94,9 @@ pub fn build_update_status(data_dir: &Path, exe_path: Option<&Path>) -> UpdateSt
         None => "cargo",
     };
 
-    let backup_hint = if cfg!(windows) {
+    let backup_hint = if matches!(install_mode, "installer" | "package") {
+        "Run 'eva update --check' for the latest release and how to install it."
+    } else if cfg!(windows) {
         "Run 'eva update --check' for the latest release. install.ps1 keeps *.previous backups beside each binary for instant rollback."
     } else {
         "Run 'eva update --check' for the latest release. install.sh keeps *.previous backups beside each binary for instant rollback."
@@ -132,7 +120,7 @@ pub struct CreatePluginAccountInput {
     /// Only the owner's explicit Install & connect action requests a download.
     #[serde(default)]
     pub install_adapter: bool,
-    /// Multi-service setup never writes into an existing account or assigns grants.
+    /// Adding several at once never writes into an existing account.
     #[serde(default)]
     pub first_connection: bool,
     #[serde(default)]
@@ -141,20 +129,18 @@ pub struct CreatePluginAccountInput {
     pub secrets: BTreeMap<String, String>,
     #[serde(default)]
     pub read_only: Option<bool>,
+    /// Who gets it. Without a list all of Eva's agents do.
     #[serde(default)]
     pub enabled_harnesses: Option<Vec<String>>,
-    #[serde(default)]
-    pub allow_read_only_tools: Option<bool>,
 }
 
 #[cfg(test)]
 #[test]
-fn first_plugin_setup_never_enables_accounts_or_replaces_a_saved_service() {
+fn first_plugin_setup_opens_to_eva_only_and_replaces_no_saved_service() {
     let dir = tempfile::tempdir().unwrap();
     let setup = |body| create_plugin_account_in_dir(dir.path(), serde_json::from_value(body).unwrap());
     for unsupported in [
         serde_json::json!({"service":"slack"}),
-        serde_json::json!({"allow_read_only_tools":true}),
         serde_json::json!({"read_only":false}),
         serde_json::json!({"fields":{"base_url":"unused"}}),
         serde_json::json!({"secrets":{"unused":"example"}}),
@@ -165,7 +151,7 @@ fn first_plugin_setup_never_enables_accounts_or_replaces_a_saved_service() {
         assert!(matches!(setup(body), Err(eva_local::LocalError::BadRequest(_))));
     }
     let row = setup(serde_json::json!({"service":"playwright","label":"Browser","first_connection":true})).unwrap();
-    assert!(row.allowed_tools.is_empty() && row.enabled_harnesses.is_empty() && !row.freehand_chat_only);
+    assert_eq!(row.enabled_harnesses, ["eva"], "Eva's agents may use it, no other program");
     assert!(row.omp_chat_tools.is_empty() && row.pi_chat_tools.is_empty());
     assert!(row.codex_chat_tools.is_empty() && row.claude_chat_tools.is_empty());
     assert!(matches!(setup(serde_json::json!({
@@ -190,12 +176,6 @@ pub struct UpdatePluginAccountInput {
     pub enabled_harnesses: Option<Vec<String>>,
     #[serde(default)]
     pub enabled_projects: Option<Vec<String>>,
-    #[serde(default)]
-    pub allowed_tools: Option<Vec<String>>,
-    #[serde(default)]
-    pub omp_chat_tools: Option<Vec<String>>,
-    #[serde(default)]
-    pub pi_chat_tools: Option<Vec<String>>,
 }
 
 /// Response body for `POST /api/local/plugins/accounts/{account}/test`.
@@ -232,134 +212,63 @@ fn set_plugin_probe_timeouts(cfg: &mut eva_mcp::PluginConfig) {
     cfg.timeouts.shutdown = Duration::from_secs(3);
 }
 
-/// Probe one plugin account's tools using an injected [`eva_plugins::PluginStore`] and
-/// [`eva_plugins::ProgramLookup`], closing the MCP server immediately after listing tools.
-pub fn probe_plugin_tools_with_store<V: eva_plugins::Vault>(
+/// What an app said when Eva asked it for its tools.
+pub struct PluginProbe {
+    /// How many it has, or why it gave none.
+    pub tools: Result<usize, String>,
+    /// A server can list its tools before it asks the user to sign in.
+    pub sign_in_verified: Option<bool>,
+    /// The app said no to its key.
+    pub refused_key: bool,
+}
+
+/// Ask an app for its tools, keep the list, and close it again.
+pub fn probe_plugin_tools<V: eva_plugins::Vault>(
     store: &eva_plugins::PluginStore<V>,
     account_id: &str,
     programs: &dyn eva_plugins::ProgramLookup,
-) -> Result<PluginToolsReport, eva_local::LocalError> {
+) -> Result<PluginProbe, eva_local::LocalError> {
     let acct = store.find_account_any(account_id).map_err(map_plugin_err)?;
+    let failed = |error: String, refused_key| Ok(PluginProbe { tools: Err(error), sign_in_verified: None, refused_key });
 
-    let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let plugin_name = acct.service_label.clone();
-    let allowed_set: BTreeSet<String> = acct.allowed_tools.iter().cloned().collect();
-
-    let mut cfg = match store.mcp_config(&acct.id, programs) {
+    // Only lists tools and closes. The signed-in Chrome is not contacted by that.
+    let mut cfg = match store.attended_mcp_config(&acct.id, programs) {
         Ok(c) => c,
-        Err(e) => {
-            return Ok(PluginToolsReport {
-                checked_at,
-                account_id: acct.id,
-                plugin_name,
-                reachable: false,
-                sign_in_verified: None,
-                error: Some(e.to_string()),
-                tools: Vec::new(),
-            });
-        }
+        Err(e) => return failed(e.to_string(), false),
     };
-
     set_plugin_probe_timeouts(&mut cfg);
 
     // Managed launch errors can contain private absolute paths or package diagnostics.
-    let entry = store.catalog().get(&acct.service);
+    let entry = acct.entry(store.catalog());
     let managed = entry.is_some_and(|entry| store.adapter_state(entry).installed());
     let probe_error = |error: eva_mcp::McpError| {
         if managed {
             "The installed adapter did not answer. Check its runtime and try Repair installation in Plugins.".to_owned()
         } else {
-            error.to_string()
+            crate::secrets::without_keys(&error.about(&acct.service_label))
         }
     };
-    let client = match eva_mcp::McpClient::connect(&cfg) {
-        Ok(c) => c,
-        Err(e) => {
-            return Ok(PluginToolsReport {
-                checked_at,
-                account_id: acct.id,
-                plugin_name,
-                reachable: false,
-                sign_in_verified: None,
-                error: Some(probe_error(e)),
-                tools: Vec::new(),
-            });
+    let has_key = acct.has.values().any(|has| *has);
+    let refused_key = |error: &eva_mcp::McpError| match error {
+        eva_mcp::McpError::Ended(ended) => ended.why == eva_mcp::Why::RefusedKey,
+        eva_mcp::McpError::SignInNeeded { .. } => has_key,
+        _ => false,
+    };
+    let listed = eva_mcp::McpClient::connect(&cfg).and_then(|client| {
+        let listed = client.list_tools();
+        let _ = client.shutdown();
+        listed
+    });
+    let defs = match listed {
+        Ok(defs) => defs,
+        Err(error) => {
+            let refused = refused_key(&error);
+            return failed(probe_error(error), refused);
         }
     };
-
-    let list_res = client.list_tools();
-    let _ = client.shutdown();
-
-    let defs = match list_res {
-        Ok(d) => d,
-        Err(e) => {
-            return Ok(PluginToolsReport {
-                checked_at,
-                account_id: acct.id,
-                plugin_name,
-                reachable: false,
-                sign_in_verified: None,
-                error: Some(probe_error(e)),
-                tools: Vec::new(),
-            });
-        }
-    };
-
-    let tools = defs
-        .into_iter()
-        .map(|def| {
-            let title = def
-                .title
-                .as_deref()
-                .or_else(|| def.annotations.as_ref().and_then(|a| a.title.as_deref()))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&def.name)
-                .to_string();
-            let summary = def
-                .description
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .to_string();
-            let reads_only = eva_plugins::tool_reads_only(&def);
-            let allowed = allowed_set.contains(&def.name);
-            PluginToolItem {
-                name: def.name,
-                title,
-                summary,
-                reads_only,
-                allowed,
-            }
-        })
-        .collect();
-
-    Ok(PluginToolsReport {
-        checked_at,
-        account_id: acct.id,
-        plugin_name,
-        reachable: true,
-        sign_in_verified: entry
-            .filter(|entry| entry.auth == eva_plugins::AuthKind::ServerLogin)
-            .map(|_| false),
-        error: None,
-        tools,
-    })
-}
-
-/// Persist the user's allowed tool list for `account_id` and return the fresh [`PluginToolsReport`].
-pub fn set_plugin_allowed_tools_with_store<V: eva_plugins::Vault>(
-    store: &eva_plugins::PluginStore<V>,
-    account_id: &str,
-    allowed: &[String],
-    programs: &dyn eva_plugins::ProgramLookup,
-) -> Result<PluginToolsReport, eva_local::LocalError> {
-    let acct = store.find_account_any(account_id).map_err(map_plugin_err)?;
-    let refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
-    store
-        .set_allowed_tools(&acct.id, &refs)
-        .map_err(map_plugin_err)?;
-    probe_plugin_tools_with_store(store, &acct.id, programs)
+    store.saw_tools(&acct.id, &defs).map_err(map_plugin_err)?;
+    let unverified = entry.is_some_and(|entry| entry.auth == eva_plugins::AuthKind::ServerLogin);
+    Ok(PluginProbe { tools: Ok(defs.len()), sign_in_verified: unverified.then_some(false), refused_key: false })
 }
 
 fn find_local_account_in_report(
@@ -403,9 +312,8 @@ pub fn create_plugin_account_in_dir(
     if input.first_connection {
         if !matches!(
             input.service.as_str(),
-            "playwright" | "chrome-devtools" | "blender" | "free-search" | "firecrawl-local" | "github-cli"
+            "playwright" | "chrome-devtools" | "my-chrome" | "blender" | "free-search" | "firecrawl-local" | "github-cli"
         ) || !input.secrets.is_empty()
-            || input.allow_read_only_tools == Some(true)
             || input.enabled_harnesses.as_ref().is_some_and(|h| !h.is_empty())
             || input.read_only.is_some()
             || (!input.fields.is_empty() && input.service != "github-cli")
@@ -432,24 +340,11 @@ pub fn create_plugin_account_in_dir(
         if let Some(ro) = input.read_only {
             store.set_read_only(&saved.id, ro).map_err(map_plugin_err)?;
         }
-        apply_harnesses(&store, &saved.id, &input.enabled_harnesses.unwrap_or_default())?;
         saved
     };
-
-    if input.allow_read_only_tools == Some(true) {
-        if let Ok(mut cfg) = store.mcp_config_system(&created.id) {
-            set_plugin_probe_timeouts(&mut cfg);
-            if let Ok(client) = eva_mcp::McpClient::connect(&cfg) {
-                if let Ok(defs) = client.list_tools() {
-                    let ro_names = eva_plugins::read_only_tool_names(&defs);
-                    if !ro_names.is_empty() {
-                        let refs: Vec<&str> = ro_names.iter().map(String::as_str).collect();
-                        let _ = store.set_allowed_tools(&created.id, &refs);
-                    }
-                }
-                let _ = client.shutdown();
-            }
-        }
+    store.open_connection(&created.id).map_err(map_plugin_err)?;
+    if let Some(harnesses) = &input.enabled_harnesses {
+        apply_harnesses(&store, &created.id, harnesses)?;
     }
 
     let report = eva_local::plugins_with_vault(data_dir, eva_plugins::ChainedVault::for_dir(data_dir))?;
@@ -489,10 +384,9 @@ pub fn update_plugin_account_in_dir(
             .map_err(map_plugin_err)?;
     }
 
-    if let Some(ro) = input.read_only {
-        store
-            .set_read_only(&existing.id, ro)
-            .map_err(map_plugin_err)?;
+    // A form that only repeats the saved switch is no new choice.
+    if let Some(ro) = input.read_only.filter(|ro| *ro != existing.read_only) {
+        store.set_read_only(&existing.id, ro).map_err(map_plugin_err)?;
     }
 
     if let Some(harnesses) = input.enabled_harnesses {
@@ -519,19 +413,6 @@ pub fn update_plugin_account_in_dir(
                 }
             }
         }
-    }
-
-    if let Some(tools) = input.allowed_tools {
-        let refs: Vec<&str> = tools.iter().map(String::as_str).collect();
-        store
-            .set_allowed_tools(&existing.id, &refs)
-            .map_err(map_plugin_err)?;
-    }
-    if let Some(names) = input.omp_chat_tools {
-        store.set_omp_chat_tools(&existing.id, &names).map_err(map_plugin_err)?;
-    }
-    if let Some(names) = input.pi_chat_tools {
-        store.set_pi_chat_tools(&existing.id, &names).map_err(map_plugin_err)?;
     }
 
     let report = eva_local::plugins_with_vault(data_dir, eva_plugins::ChainedVault::for_dir(data_dir))?;
@@ -565,9 +446,34 @@ fn test_plugin_account_with_store<V: eva_plugins::Vault>(
     store: &eva_plugins::PluginStore<V>,
     account_query: &str,
 ) -> Result<PluginAccountTestReport, eva_local::LocalError> {
+    test_plugin_account_with_chrome(store, account_query, &eva_plugins::my_chrome::ThisComputer)
+}
+
+fn test_plugin_account_with_chrome<V: eva_plugins::Vault>(
+    store: &eva_plugins::PluginStore<V>,
+    account_query: &str,
+    chrome: &dyn eva_plugins::my_chrome::ChromeHost,
+) -> Result<PluginAccountTestReport, eva_local::LocalError> {
     let readiness = store
         .test_account_ready_system(account_query)
         .map_err(map_plugin_err)?;
+    let service = store.account(&readiness.account_id).map_err(map_plugin_err)?.service;
+    if readiness.ready && service == eva_plugins::my_chrome::SERVICE {
+        // Looks at Chrome's status files and whether its port answers. A session would make
+        // Chrome ask the person about something no chat has requested.
+        let found = eva_plugins::my_chrome::check(chrome);
+        let _ = store.record_tested(&readiness.account_id, found.is_ok(), 0);
+        return Ok(PluginAccountTestReport {
+            ok: found.is_ok(),
+            ready: true,
+            sign_in_verified: None,
+            detail: found.map_or_else(
+                |problem| problem.message(),
+                |_| "Chrome is ready. It asks you to allow the connection each time Chrome or Eva was started again.".into(),
+            ),
+            tools_count: None,
+        });
+    }
 
     if !readiness.ready {
         let _ = store.record_tested(&readiness.account_id, false, 0);
@@ -591,40 +497,28 @@ fn test_plugin_account_with_store<V: eva_plugins::Vault>(
         });
     }
 
-    let probe = probe_plugin_tools_with_store(store, &readiness.account_id, &eva_plugins::PathLookup)?;
-    if probe.reachable {
-        let count = probe.tools.len();
-        let _ = store.record_tested(&readiness.account_id, true, count as u64);
-        Ok(PluginAccountTestReport {
-            ok: true,
-            ready: true,
-            sign_in_verified: probe.sign_in_verified,
-            detail: if probe.sign_in_verified == Some(false) {
-                format!(
-                    "{} listed {count} tool{}. This check did not verify your sign-in.",
-                    readiness.service_label,
-                    if count == 1 { "" } else { "s" }
-                )
-            } else {
-                format!(
-                    "{} connected cleanly ({count} tool{} available).",
-                    readiness.service_label,
-                    if count == 1 { "" } else { "s" }
-                )
-            },
-            tools_count: Some(count),
-        })
-    } else {
-        let _ = store.record_tested(&readiness.account_id, false, 0);
-        Ok(PluginAccountTestReport {
-            ok: false,
-            ready: true,
-            sign_in_verified: None,
-            detail: probe
-                .error
-                .unwrap_or_else(|| format!("{} did not answer the connection test.", readiness.service_label)),
-            tools_count: Some(0),
-        })
+    let probe = probe_plugin_tools(store, &readiness.account_id, &eva_plugins::PathLookup)?;
+    match probe.tools {
+        Ok(count) => {
+            let _ = store.record_tested(&readiness.account_id, true, count as u64);
+            let (service, many) = (&readiness.service_label, if count == 1 { "" } else { "s" });
+            Ok(PluginAccountTestReport {
+                ok: true,
+                ready: true,
+                sign_in_verified: probe.sign_in_verified,
+                detail: if probe.sign_in_verified == Some(false) {
+                    format!("{service} listed {count} tool{many}. This check did not verify your sign-in.")
+                } else {
+                    format!("{service} connected cleanly ({count} tool{many} available).")
+                },
+                tools_count: Some(count),
+            })
+        }
+        Err(detail) => {
+            let _ = store.record_tested(&readiness.account_id, false, 0);
+            let _ = store.record_trouble(&readiness.account_id, &detail, probe.refused_key);
+            Ok(PluginAccountTestReport { ok: false, ready: true, sign_in_verified: None, detail, tools_count: Some(0) })
+        }
     }
 }
 
@@ -633,6 +527,12 @@ fn test_plugin_account_with_store<V: eva_plugins::Vault>(
 pub trait LocalProvider: Send + Sync + 'static {
     /// Only the host chooses which OMP config to read or extend.
     fn omp_config_path(&self) -> Option<PathBuf> { None }
+    /// Providers the installed OMP lists models for. Names only.
+    fn omp_providers(&self) -> setup_package::OmpProviders { setup_package::OmpProviders::Unknown }
+    /// Ask servers on this computer which effort levels their models take, before a list shows them.
+    fn learn_efforts(&self, _places: Vec<crate::server_effort::Place>) {}
+    /// Forget the saved list of plugins, because an account changed.
+    fn plugins_changed(&self) {}
     fn doctor(&self, fresh: bool) -> Result<eva_local::DoctorReport, eva_local::LocalError>;
     fn hardware(&self, fresh: bool) -> eva_local::HardwareReport;
     fn servers(&self, fresh: bool) -> eva_local::ServersReport;
@@ -649,8 +549,29 @@ pub trait LocalProvider: Send + Sync + 'static {
         &self,
         name: &str,
     ) -> Result<eva_local::MachineCheckReport, eva_local::LocalError>;
+    fn connect_computer(
+        &self,
+        _request: eva_machines::signin::Request<'_>,
+    ) -> Result<eva_machines::signin::Outcome, eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest("Adding computers is unavailable.".into()))
+    }
+    fn look_for_computers(&self) -> Vec<eva_machines::find::Found> {
+        Vec::new()
+    }
+    /// Which computers can sign in to each other. Changes nothing.
+    fn computers_together(&self, _here: &str) -> eva_machines::signin::introduce::Plan {
+        eva_machines::signin::introduce::Plan { computers: Vec::new(), links: Vec::new() }
+    }
+    /// Make what is missing in that plan.
+    fn introduce_computers(&self, _plan: &mut eva_machines::signin::introduce::Plan) {}
+    fn rename_computer(&self, _target: &str, _name: &str) -> Result<(), eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest("Changing computers is unavailable.".into()))
+    }
+    /// Gives a note when Eva's key had to stay on that computer.
+    fn remove_computer(&self, _target: &str, _key: bool) -> Result<Option<String>, eva_local::LocalError> {
+        Err(eva_local::LocalError::BadRequest("Changing computers is unavailable.".into()))
+    }
     fn plugins(&self, fresh: bool) -> Result<eva_local::PluginsReport, eva_local::LocalError>;
-    fn plugin_tools(&self, account_id: &str) -> Result<PluginToolsReport, eva_local::LocalError>;
     fn github_login(&self) -> Result<String, eva_local::LocalError> {
         Err(eva_local::LocalError::BadRequest("GitHub CLI discovery is unavailable.".into()))
     }
@@ -673,21 +594,6 @@ pub trait LocalProvider: Send + Sync + 'static {
         _action: eva_plugins::BrowserAction,
     ) -> Result<bool, eva_local::LocalError> {
         Err(eva_local::LocalError::BadRequest("Browser installation is unavailable.".into()))
-    }
-    fn set_plugin_allowed_tools(
-        &self,
-        account_id: &str,
-        allowed: Vec<String>,
-    ) -> Result<PluginToolsReport, eva_local::LocalError>;
-    fn set_plugin_sharing(
-        &self,
-        _account_id: &str,
-        _expected: eva_plugins::ToolSharing,
-        _next: eva_plugins::ToolSharing,
-    ) -> Result<eva_local::LocalPluginAccount, eva_local::LocalError> {
-        Err(eva_local::LocalError::BadRequest(
-            "This provider does not support saving plugin permissions together.".into(),
-        ))
     }
     fn create_plugin_account(
         &self,
@@ -836,9 +742,25 @@ fn url_host_is_this_computer(base_url: &str) -> bool {
     )
 }
 
+/// Where a lane's own server on this computer listens, so Models does not offer it as a new one.
+/// Empty for any other lane. Never carries a user name, a password or a path.
+fn server_here(lane: &eva_router::Lane) -> String {
+    let eva_router::LaneKind::OpenAi { base_url, .. } = &lane.kind else { return String::new() };
+    let Some(url) = url::Url::parse(base_url.trim()).ok().filter(|_| url_host_is_this_computer(base_url)) else {
+        return String::new();
+    };
+    match (url.host_str(), url.port_or_known_default()) {
+        (Some(host), Some(port)) => format!("{}://{host}:{port}", url.scheme()),
+        _ => String::new(),
+    }
+}
+
 fn is_paid_lane_kind(kind: &eva_router::LaneKind) -> bool {
     match kind {
-        eva_router::LaneKind::Vertex { .. } | eva_router::LaneKind::Cli { .. } => true,
+        eva_router::LaneKind::Vertex { .. }
+        | eva_router::LaneKind::Codex { .. }
+        | eva_router::LaneKind::ChatGpt { .. }
+        | eva_router::LaneKind::Cli { .. } => true,
         eva_router::LaneKind::OpenAi {
             base_url, api_key, ..
         } => !url_host_is_this_computer(base_url) || !api_key.trim().is_empty(),
@@ -935,6 +857,23 @@ impl RealLocalProvider {
         Self::with_data_dir(cfg, crate::config::default_data_dir())
     }
 
+    fn saved_computers(&self) -> eva_machines::Machines {
+        eva_machines::Machines::new(self.data_dir.clone(), eva_machines::SystemHost::new())
+    }
+
+    fn remove_computer_with<H: eva_machines::MachineHost>(
+        &self,
+        mgr: &eva_machines::Machines<H>,
+        target: &str,
+        key: bool,
+    ) -> Result<Option<String>, eva_local::LocalError> {
+        let failed = |e: eva_machines::MachineError| eva_local::LocalError::BadRequest(e.to_string());
+        let (_, left) = mgr.remove_and_revoke(target, key).map_err(failed)?;
+        eva_local::invalidate_machines_cache();
+        self.cache.machines_with(mgr, true);
+        Ok(left)
+    }
+
     pub fn with_data_dir(cfg: Arc<EvaConfig>, data_dir: PathBuf) -> Self {
         let models_dir = eva_local::default_models_dir();
         let packs = Arc::new(eva_local::PackJobManager::new(
@@ -1029,9 +968,29 @@ impl RealLocalProvider {
 }
 
 impl LocalProvider for RealLocalProvider {
+    fn plugins_changed(&self) {
+        self.cache.invalidate_plugins();
+        eva_local::invalidate_plugins_cache();
+    }
     fn omp_config_path(&self) -> Option<PathBuf> { self.omp_config.clone() }
+    fn learn_efforts(&self, places: Vec<crate::server_effort::Place>) {
+        crate::server_effort::refresh(places);
+    }
+    fn omp_providers(&self) -> setup_package::OmpProviders {
+        let default = eva_local::presets::default_omp_config_path();
+        // The installed OMP knows nothing about a separate profile folder.
+        if self.omp_config.is_none() || self.omp_config != default {
+            return setup_package::OmpProviders::Unknown;
+        }
+        let env = crate::route::BinEnv::from_process();
+        let Ok(bin) = crate::model_connections::omp::resolve_bin(&env, None) else {
+            return setup_package::OmpProviders::NotInstalled;
+        };
+        let found = eva_local::presets::probe_omp_capabilities_cached(Some(&bin), default.as_deref(), false);
+        setup_package::OmpProviders::Listed(found.models.into_iter().map(|m| m.provider).collect())
+    }
     fn doctor(&self, fresh: bool) -> Result<eva_local::DoctorReport, eva_local::LocalError> {
-        eva_local::doctor(fresh)
+        crate::self_check::report(&self.cfg, &self.data_dir, fresh)
     }
 
     fn hardware(&self, fresh: bool) -> eva_local::HardwareReport {
@@ -1081,13 +1040,45 @@ impl LocalProvider for RealLocalProvider {
         res
     }
 
-    fn plugins(&self, fresh: bool) -> Result<eva_local::PluginsReport, eva_local::LocalError> {
-        self.cache.plugins_with(&self.data_dir, fresh)
+    fn connect_computer(
+        &self,
+        request: eva_machines::signin::Request<'_>,
+    ) -> Result<eva_machines::signin::Outcome, eva_local::LocalError> {
+        self.saved_computers()
+            .connect(request)
+            .map_err(|e| eva_local::LocalError::BadRequest(e.to_string()))
     }
 
-    fn plugin_tools(&self, account_id: &str) -> Result<PluginToolsReport, eva_local::LocalError> {
-        let store = eva_plugins::PluginStore::open_default(&self.data_dir).map_err(map_plugin_err)?;
-        probe_plugin_tools_with_store(&store, account_id, &eva_plugins::PathLookup)
+    fn look_for_computers(&self) -> Vec<eva_machines::find::Found> {
+        self.saved_computers().look(&crate::config::home_dir())
+    }
+
+    fn computers_together(&self, here: &str) -> eva_machines::signin::introduce::Plan {
+        let plan = self.saved_computers().together(here);
+        eva_local::invalidate_machines_cache();
+        plan
+    }
+
+    fn introduce_computers(&self, plan: &mut eva_machines::signin::introduce::Plan) {
+        self.saved_computers().introduce(plan, |_| {});
+    }
+
+    fn rename_computer(&self, target: &str, name: &str) -> Result<(), eva_local::LocalError> {
+        let mgr = self.saved_computers();
+        mgr.rename(target, name)
+            .map_err(|e| eva_local::LocalError::BadRequest(e.to_string()))?;
+        eva_local::invalidate_machines_cache();
+        self.cache.machines_with(&mgr, true);
+        Ok(())
+    }
+
+    fn remove_computer(&self, target: &str, key: bool) -> Result<Option<String>, eva_local::LocalError> {
+        let mgr = self.saved_computers();
+        self.remove_computer_with(&mgr, target, key)
+    }
+
+    fn plugins(&self, fresh: bool) -> Result<eva_local::PluginsReport, eva_local::LocalError> {
+        self.cache.plugins_with(&self.data_dir, fresh)
     }
 
     fn github_login(&self) -> Result<String, eva_local::LocalError> {
@@ -1123,30 +1114,6 @@ impl LocalProvider for RealLocalProvider {
         self.cache.invalidate_plugins();
         eva_local::invalidate_plugins_cache();
         Ok(installed)
-    }
-
-    fn set_plugin_allowed_tools(
-        &self,
-        account_id: &str,
-        allowed: Vec<String>,
-    ) -> Result<PluginToolsReport, eva_local::LocalError> {
-        let store = eva_plugins::PluginStore::open_default(&self.data_dir).map_err(map_plugin_err)?;
-        let res = set_plugin_allowed_tools_with_store(&store, account_id, &allowed, &eva_plugins::PathLookup);
-        self.cache.invalidate_plugins();
-        eva_local::invalidate_plugins_cache();
-        res
-    }
-
-    fn set_plugin_sharing(
-        &self,
-        account_id: &str,
-        expected: eva_plugins::ToolSharing,
-        next: eva_plugins::ToolSharing,
-    ) -> Result<eva_local::LocalPluginAccount, eva_local::LocalError> {
-        let res = plugin_sharing::save_in_dir(&self.data_dir, account_id, expected, next);
-        self.cache.invalidate_plugins();
-        eva_local::invalidate_plugins_cache();
-        res
     }
 
     fn create_plugin_account(
@@ -1518,6 +1485,9 @@ struct CarrySessionInput {
     folder: String,
     #[serde(default)]
     id: String,
+    /// The agent that gets the chat. Without it only the terminal session is made.
+    #[serde(default)]
+    agent: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1550,12 +1520,6 @@ struct PackSetupInput {
     without_local_model: bool,
     #[serde(default)]
     download_own_model: bool,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct SetAllowedToolsInput {
-    #[serde(default)]
-    allowed: Vec<String>,
 }
 
 fn parse_bool_flag(raw: Option<&str>) -> bool {
@@ -1610,7 +1574,13 @@ async fn api_doctor(
     }
     let fresh = q.is_fresh();
     let provider = Arc::clone(&s.provider);
-    match tokio::task::spawn_blocking(move || provider.doctor(fresh)).await {
+    let look = move || {
+        if let Some(db) = s.db.as_ref().filter(|_| fresh) {
+            crate::vertex_accounts::load_key(&s.cfg, db, &eva_plugins::PatientVault::for_dir(db.data_dir(), crate::vertex_accounts::PAGE_PATIENCE));
+        }
+        provider.doctor(fresh)
+    };
+    match tokio::task::spawn_blocking(look).await {
         Ok(Ok(report)) => Json(report).into_response(),
         Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
         Err(_) => err(
@@ -1834,10 +1804,11 @@ fn plugin_agent_access(
     agents: Vec<crate::db::DotProfile>,
     level: eva_worklevel::WorkLevel,
     settings: &std::collections::BTreeMap<String, crate::agent_spaces::Preferences>,
+    data_dir: &Path,
 ) -> Vec<eva_local::PluginAgentAccess> {
     agents.into_iter().map(|agent| {
         let cap = crate::policy::CapabilityLevel::from_str_lossy(&agent.capability);
-        let policy = crate::agent_spaces::plugin_policy(cfg, &agent.id, cap, settings.get(&agent.id));
+        let policy = crate::agent_spaces::plugin_policy(cfg, &agent.id, cap, settings.get(&agent.id), data_dir, None);
         let policy_accounts = report.plugins.iter()
             .filter(|plugin| plugin.transport != "none")
             .flat_map(|plugin| &plugin.accounts)
@@ -1875,72 +1846,33 @@ async fn api_plugins(
     let cfg = Arc::clone(&s.cfg);
     match tokio::task::spawn_blocking(move || {
         let mut report = provider.plugins(fresh)?;
+        let mut desktop = Value::Null;
         if let Some(db) = db {
+            desktop = plugin_desktop::setup::now(&db.data_dir());
             if let (Ok(agents),Ok(settings)) = (db.list_dots(), crate::agent_spaces::overview(&db)) {
-                report.agents = plugin_agent_access(&cfg, &report, agents, eva_worklevel::current_level(&db.data_dir()), &settings);
+                report.agents = plugin_agent_access(&cfg, &report, agents, eva_worklevel::current_level(&db.data_dir()), &settings, &db.data_dir());
             }
         }
-        Ok(report)
+        Ok((report, desktop))
     }).await {
-        Ok(Ok(mut report)) => {
+        Ok(Ok((mut report, desktop))) => {
             let policy = s
                 .cfg
                 .plugins_for_agent("eva", crate::policy::CapabilityLevel::Orchestrator);
             for account in report.plugins.iter_mut().flat_map(|p| &mut p.accounts) {
                 account.eva_allowed_by_config = Some(policy.allows_account(&account.id));
             }
-            Json(report).into_response()
+            let mut body = json!(report);
+            if !desktop.is_null() {
+                body["desktop"] = desktop;
+            }
+            Json(body).into_response()
         }
         Ok(Err(e)) => local_err(e),
         Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
             "Listing plugins failed.",
-        ),
-    }
-}
-
-async fn api_plugin_tools(
-    State(s): State<LocalState>,
-    headers: HeaderMap,
-    AxumPath(account): AxumPath<String>,
-) -> Response {
-    if let Err(e) = owner(&s.cfg, &headers) {
-        return e;
-    }
-    let provider = Arc::clone(&s.provider);
-    match tokio::task::spawn_blocking(move || provider.plugin_tools(&account)).await {
-        Ok(Ok(report)) => Json(report).into_response(),
-        Ok(Err(e)) => local_err(e),
-        Err(_) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "Checking plugin tools failed.",
-        ),
-    }
-}
-
-async fn api_plugin_tools_set(
-    State(s): State<LocalState>,
-    headers: HeaderMap,
-    AxumPath(account): AxumPath<String>,
-    Json(body): Json<SetAllowedToolsInput>,
-) -> Response {
-    if let Err(e) = owner(&s.cfg, &headers) {
-        return e;
-    }
-    let provider = Arc::clone(&s.provider);
-    match tokio::task::spawn_blocking(move || {
-        provider.set_plugin_allowed_tools(&account, body.allowed)
-    })
-    .await
-    {
-        Ok(Ok(report)) => Json(report).into_response(),
-        Ok(Err(e)) => local_err(e),
-        Err(_) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "Updating allowed plugin tools failed.",
         ),
     }
 }
@@ -1953,8 +1885,13 @@ async fn api_plugin_account_create(
     if let Err(e) = owner(&s.cfg, &headers) {
         return e;
     }
-    let provider = Arc::clone(&s.provider);
-    match tokio::task::spawn_blocking(move || provider.create_plugin_account(body)).await {
+    match tokio::task::spawn_blocking(move || {
+        let account = s.provider.create_plugin_account(body)?;
+        if let Some(db) = s.db.as_ref().filter(|_| account.enabled_harnesses.iter().any(|id| id == "eva")) {
+            plugin_connect::give_to_all(&s, db, &account.id);
+        }
+        Ok(account)
+    }).await {
         Ok(Ok(account)) => (StatusCode::OK, Json(json!({ "ok": true, "account": account }))).into_response(),
         Ok(Err(e)) => local_err(e),
         Err(_) => err(
@@ -1995,7 +1932,16 @@ async fn api_plugin_account_delete(
         return e;
     }
     let provider = Arc::clone(&s.provider);
-    match tokio::task::spawn_blocking(move || provider.delete_plugin_account(&account)).await {
+    let db = s.db.clone();
+    let remove = move || {
+        provider.delete_plugin_account(&account)?;
+        // The app is gone either way. An agent that still names it only shows an unknown entry.
+        if let Some(db) = db {
+            let _ = crate::agent_spaces::apps::forget(&db, &account);
+        }
+        Ok(())
+    };
+    match tokio::task::spawn_blocking(remove).await {
         Ok(Ok(())) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
         Ok(Err(e)) => local_err(e),
         Err(_) => err(
@@ -2092,7 +2038,21 @@ async fn api_sessions_carry(
         );
     }
     let provider = Arc::clone(&s.provider);
-    match tokio::task::spawn_blocking(move || provider.carry_session(&folder, &id)).await {
+    let (db, agent) = (s.db.clone(), body.agent.trim().to_string());
+    let carry = move || {
+        let report = provider.carry_session(&folder, &id)?;
+        let mut value = json!(report);
+        if let Some(db) = db.filter(|_| !agent.is_empty()) {
+            let failed = |e: String| eva_local::LocalError::Sessions(eva_sessions::SessionError::Io(e));
+            if crate::agent_spaces::load(&db, &agent).map_err(failed)?.is_some_and(|a| a.archived) {
+                return Err(eva_local::LocalError::Conflict("Restore this agent first.".into()));
+            }
+            let session = eva_harness::Session::load_file(&report.file).map_err(|e| failed(e.to_string()))?;
+            value["thread"] = json!(db.bring_thread(&agent, &report, session.messages()).map_err(failed)?);
+        }
+        Ok(value)
+    };
+    match tokio::task::spawn_blocking(carry).await {
         Ok(Ok(report)) => Json(report).into_response(),
         Ok(Err(e)) => local_err(e),
         Err(_) => err(
@@ -2352,8 +2312,8 @@ const HARNESS_DEFAULTS_KEY: &str = "harness.defaults";
 const MODEL_ROUTER_PROVIDERS_KEY: &str = "model_router.providers";
 const MODEL_ROUTER_DEFAULT_PROVIDER_KEY: &str = "model_router.default_provider";
 mod shared;
-pub(crate) use shared::{checked_provider_default, clear_shared_default, is_free_model};
-pub(crate) use shared::{unique_connection_name, new_openrouter_sign_in, save_reviewed_provider, DefaultsRevision, clear_provider_defaults, default_harnesses, native_agent_lanes, native_lanes, native_lanes_for_chat, named_native_lane, bridge_lane, provider_default, shareable_providers};
+pub(crate) use shared::{checked_provider_default, chosen_provider_default, clear_shared_default, is_free_model, missing_key_ids};
+pub(crate) use shared::{unique_connection_name, new_openrouter_sign_in, save_reviewed_provider, DefaultsRevision, clear_provider_defaults, default_harnesses, native_agent_lanes, native_lane_default, native_lanes, native_lanes_for_chat, at_level, named_native_lane, bridge_lane, provider_default, shareable_providers};
 use shared::{provider_vault, set_provider_default, SHARED_HARNESSES};
 
 #[cfg(test)]
@@ -2398,6 +2358,9 @@ struct AddSharedProviderInput {
     base_url: String,
     #[serde(default)]
     api_key: String,
+    /// Name of a known environment variable to take the key from, instead of saving a key.
+    #[serde(default)]
+    api_key_env: String,
     #[serde(default)]
     keyless: bool,
     model: String,
@@ -2490,7 +2453,6 @@ pub(crate) fn shared_provider_to_lane(
         return None;
     }
     let key = rec.resolve_key(db)?;
-    let effort = rec.reasoning_effort.trim();
     Some(eva_router::Lane {
         id: rec.id.clone(),
         label: rec.label.clone(),
@@ -2499,17 +2461,12 @@ pub(crate) fn shared_provider_to_lane(
             base_url: rec.api_base(),
             model: rec.model.clone(),
             api_key: key,
+            service: String::new(),
         },
         purposes: Vec::new(),
         limits: eva_router::LaneLimits {
-            timeout_secs: 180,
-            max_output_tokens: Some(8192),
-            thinking_headroom_tokens: 0,
-            thinking_level: if effort.eq_ignore_ascii_case("auto") {
-                String::new()
-            } else {
-                effort.to_string()
-            },
+            thinking_level: rec.lane_effort().to_string(),
+            ..shared::connection_limits()
         },
         read_only: false,
     })
@@ -2760,13 +2717,18 @@ async fn api_model_delete(
 
 // A provider shortcut uses the same vault and request path as other
 // compatible accounts. The client cannot override its destination.
+const OPENROUTER_API_BASE: &str = "https://openrouter.ai/api/v1";
 const XAI_API_BASE: &str = "https://api.x.ai/v1";
 const DEEPSEEK_API_BASE: &str = "https://api.deepseek.com/v1";
 
 // Keep "openai" as the legacy manual-server alias. Only these distinct IDs
-// select fixed API destinations. None supplies a model or a subscription.
-const HOSTED_APIS: [(&str, &str, &str); 4] = [
+// select fixed API destinations. None supplies a subscription. Eva Native asks
+// Anthropic and OpenAI in their own way, see `own_api`. Everybody else, and
+// everything for Gemini, uses the OpenAI-compatible addresses they publish.
+const HOSTED_APIS: [(&str, &str, &str); 6] = [
     ("openai_api", "OpenAI", "https://api.openai.com/v1"),
+    ("anthropic", "Anthropic", "https://api.anthropic.com/v1"),
+    ("gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai"),
     ("groq", "Groq", "https://api.groq.com/openai/v1"),
     ("mistral", "Mistral", "https://api.mistral.ai/v1"),
     ("together", "Together", "https://api.together.ai/v1"),
@@ -2774,13 +2736,24 @@ const HOSTED_APIS: [(&str, &str, &str); 4] = [
 
 /// Static public choices only. Never include a configured account or destination.
 pub(super) fn provider_presets() -> Value {
+    let efforts = eva_router::account_effort_levels;
     json!({
-        "xai":{"base_url":XAI_API_BASE, "model":"grok-4.7"},
-        "deepseek":{"base_url":DEEPSEEK_API_BASE, "model":"deepseek-flash"},
+        "openrouter":{"efforts":efforts(OPENROUTER_API_BASE)},
+        "xai":{"base_url":XAI_API_BASE, "model":"grok-4.7", "efforts":efforts(XAI_API_BASE)},
+        "deepseek":{"base_url":DEEPSEEK_API_BASE, "model":"deepseek-flash", "efforts":efforts(DEEPSEEK_API_BASE)},
         "compatible": HOSTED_APIS.map(|(id, name, base_url)| json!({
-            "id": id, "name": name, "base_url": base_url
+            "id": id, "name": name, "base_url": base_url, "model": suggested_model(id)
         }))
     })
+}
+
+/// A model from the service's own documentation, as an editable starting point.
+fn suggested_model(id: &str) -> &'static str {
+    match id {
+        "anthropic" => "claude-opus-5-6",
+        "gemini" => "gemini-helium",
+        _ => "",
+    }
 }
 
 async fn api_model_router(
@@ -2800,7 +2773,7 @@ async fn api_model_router(
     let include_servers = !headers.get("x-eva-model-view").is_some_and(|v| v == "library");
     match tokio::task::spawn_blocking(move || {
         let lanes_report = provider.lanes(fresh);
-        let order = crate::model_order::order_json(&cfg);
+        let order = db.as_ref().map(|db| crate::model_order::order_json(&cfg, db)).unwrap_or_default();
         let (defaults_revision, has_agent_defaults) = db.as_ref().and_then(|db| {
             DefaultsRevision::read(&db.open_conn().ok()?).ok()
         }).unzip();
@@ -2860,13 +2833,16 @@ async fn api_model_router(
             .cloned();
 
         let cfg_lanes = cfg.effective_lanes();
+        provider.learn_efforts(crate::server_effort::places(&cfg_lanes, &shared_providers));
         let lane_model = |id: &str| -> String {
             cfg_lanes
                 .iter()
                 .find(|l| l.id == id)
                 .map(|l| match &l.kind {
                     eva_router::LaneKind::OpenAi { model, .. } => model.clone(),
-                    eva_router::LaneKind::Vertex { model, .. } => model.clone(),
+                    eva_router::LaneKind::Vertex { model, .. }
+                    | eva_router::LaneKind::Codex { model, .. }
+                    | eva_router::LaneKind::ChatGpt { model, .. } => model.clone(),
                     eva_router::LaneKind::Cli { .. } => "Command-line tool".to_string(),
                 })
                 .unwrap_or_default()
@@ -2881,12 +2857,11 @@ async fn api_model_router(
                 crate::model_catalog::classify_shared_provider(sp);
             let thinking_levels = crate::model_catalog::shared_provider_thinking_levels(sp);
             let free_only = sp.provider == "openrouter" && is_free_model(&sp.model);
-            let effort_note = if sp.reasoning_effort.trim().is_empty()
-                || sp.reasoning_effort.eq_ignore_ascii_case("auto")
-            {
-                String::new()
-            } else {
-                format!("reasoning: {}", sp.reasoning_effort)
+            let ready = sp.supported() && sp.key_present();
+            let effort_note = match sp.lane_effort() {
+                "" => String::new(),
+                crate::server_effort::MODELS_OWN => "reasoning: the model's own level".into(),
+                level => format!("reasoning: {level}"),
             };
             routes.push(json!({
                 "id": sp.id,
@@ -2901,7 +2876,8 @@ async fn api_model_router(
                 "category_label": category_label,
                 "auth_source": auth_source,
                 "thinking_levels": thinking_levels,
-                "default_thinking": if sp.reasoning_effort.eq_ignore_ascii_case("auto") { "" } else { sp.reasoning_effort.as_str() },
+                "effort_choices": sp.effort_choices(),
+                "default_thinking": crate::model_catalog::shared_provider_default_thinking(sp),
                 "provider": sp.provider_name(),
                 "provider_id": sp.provider,
                 "keyless": sp.keyless,
@@ -2910,16 +2886,19 @@ async fn api_model_router(
                 "reasoning_effort": sp.reasoning_effort,
                 "preset_id": preset_id,
                 "host": sp.base_url,
-                "detail": if effort_note.is_empty() {
+                "key_env": sp.key_variable(),
+                "detail": if let Some(problem) = sp.missing_key() {
+                    problem
+                } else if effort_note.is_empty() {
                     "Eva Native and OMP, Pi Chat, and supported FreeHand Work sessions.".to_string()
                 } else {
                     format!("Eva Native and OMP, Pi Chat, and supported FreeHand Work sessions · {effort_note}")
                 },
-                "ready": sp.supported(),
+                "ready": ready,
                 "connection_id": sp.connection_id(),
                 "active": is_default,
                 "is_default": is_default,
-                "can_set_default": sp.supported(),
+                "can_set_default": ready,
                 "can_reorder": false,
                 "compatible_harnesses": SHARED_HARNESSES,
             }));
@@ -2971,7 +2950,7 @@ async fn api_model_router(
                 if let Some(l) = cfg_lane {
                     let (cat, cat_label, auth, _, m) = crate::model_catalog::classify_lane(l);
                     let lvls = crate::model_catalog::lane_thinking_levels(l);
-                    let dt = l.limits.thinking_level.clone();
+                    let dt = crate::model_catalog::lane_default_thinking(l);
                     let fo = cat == crate::model_catalog::CATEGORY_FEDERATED && is_free_model(&m);
                     (cat, cat_label, auth, lvls, dt, fo)
                 } else {
@@ -2995,9 +2974,11 @@ async fn api_model_router(
                 "free_only": free_only,
                 "thinking_levels": thinking_levels,
                 "default_thinking": default_thinking,
+                "own_thinking": cfg_lane.map(crate::model_catalog::lane_own_thinking).unwrap_or_default(),
                 "provider": lane.kind,
                 "model": lane_model(&lane.id),
                 "host": lane.host,
+                "server": cfg_lane.map(server_here).unwrap_or_default(),
                 "detail": lane.detail,
                 "enabled": lane.enabled,
                 "reachable": lane.reachable,
@@ -3121,7 +3102,7 @@ async fn api_model_router(
             .is_some_and(|d| {
                 eva_worklevel::current_level(&d.data_dir()) == eva_worklevel::WorkLevel::Turbo
             });
-        let unavailable_empty = std::collections::HashSet::new();
+        let missing_keys = shared::missing_key_ids(&shared_providers);
         let bundle = crate::model_catalog::build(crate::model_catalog::CatalogInput {
             cfg: &cfg,
             db: db.as_ref(),
@@ -3131,8 +3112,9 @@ async fn api_model_router(
             default_harnesses: &default_harnesses_val,
             sign_in_options: &sign_in_options,
             omp_caps: &omp_caps,
+            omp_pending: false,
             omp_work_preset: &omp_work_preset,
-            unavailable_ids: &unavailable_empty,
+            unavailable_ids: &missing_keys,
             lane_reachability: Some(&lane_reachability),
             freehand_turbo,
         });
@@ -3148,6 +3130,7 @@ async fn api_model_router(
             "defaults_revision": defaults_revision,
             "has_agent_defaults": has_agent_defaults,
             "provider_presets": provider_presets(),
+            "env_keys": shared::found_keys(&shared_providers, shared::key_is_set),
             "routes": routes,
             "shared_providers": shared_providers,
             "lanes": lanes_report.lanes,
@@ -3285,6 +3268,16 @@ async fn api_model_router_provider_add(
     let api_key = input.api_key.trim().to_string();
     let kind = input.provider.trim().to_ascii_lowercase();
     let hosted = HOSTED_APIS.iter().find(|(id, _, _)| *id == kind);
+    let key_variable = input.api_key_env.trim();
+    let service = if kind.is_empty() { "openrouter" } else { kind.as_str() };
+    let key_reference = shared::key_reference(key_variable, service);
+    if !key_variable.is_empty()
+        && (key_reference.is_none() || !api_key.is_empty() || input.keyless || !input.base_url.is_empty())
+    {
+        return err(StatusCode::BAD_REQUEST, "bad_request",
+            "Choose a key listed under Found on this computer. It works only with its own service.");
+    }
+    let has_key = !api_key.is_empty() || key_reference.is_some();
     let provider = match kind.as_str() {
         "" | "openrouter" => "openrouter".to_string(),
         "xai" | "deepseek" => "openai_compat".to_string(),
@@ -3301,33 +3294,28 @@ async fn api_model_router_provider_add(
         }
     };
     let base_url = if let Some((_, _, base)) = hosted {
-        let effort = input.reasoning_effort.trim();
-        if !input.base_url.is_empty() || input.keyless || api_key.is_empty()
-            || !(effort.is_empty() || effort.eq_ignore_ascii_case("auto"))
-        {
+        if !input.base_url.is_empty() || input.keyless || !has_key {
             return err(StatusCode::BAD_REQUEST, "bad_request",
-                "This API requires its own key, a fixed destination and automatic reasoning effort.");
+                "This API requires its own key and a fixed destination.");
         }
         (*base).to_string()
     } else if kind == "xai" {
-        if !input.base_url.is_empty() || input.keyless || input.reasoning_effort.trim().eq_ignore_ascii_case("max") {
+        if !input.base_url.is_empty() || input.keyless {
             return err(StatusCode::BAD_REQUEST, "bad_request",
-                "The Grok shortcut uses the xAI API endpoint and needs a key. Choose Auto or an effort up to XHigh.");
+                "The Grok shortcut uses the xAI API endpoint and needs a key.");
         }
         XAI_API_BASE.to_string()
     } else if kind == "deepseek" {
-        let effort = input.reasoning_effort.trim().to_ascii_lowercase();
         if !input.base_url.is_empty() || input.keyless
             || !matches!(model.as_str(), "deepseek-flash" | "deepseek-v4-pro")
-            || !matches!(effort.as_str(), "" | "auto" | "low" | "high" | "max")
         {
             return err(StatusCode::BAD_REQUEST, "bad_request",
-                "Choose a listed DeepSeek model and effort. This shortcut requires a DeepSeek API key and a fixed destination.");
+                "Choose a listed DeepSeek model. This shortcut requires a DeepSeek API key and a fixed destination.");
         }
         DEEPSEEK_API_BASE.to_string()
     } else if input.base_url.trim().is_empty() {
         if provider == "openrouter" {
-            "https://openrouter.ai/api/v1".to_string()
+            OPENROUTER_API_BASE.to_string()
         } else {
             return err(
                 StatusCode::BAD_REQUEST,
@@ -3338,10 +3326,13 @@ async fn api_model_router_provider_add(
     } else {
         input.base_url.trim().trim_end_matches('/').to_string()
     };
+    if let Some(why) = eva_plugins::sign_ins::why_closed(&base_url) {
+        return err(StatusCode::BAD_REQUEST, "bad_request", why);
+    }
     if input.keyless && (provider != "openai_compat" || !api_key.is_empty()) {
         return err(StatusCode::BAD_REQUEST, "bad_request", "Only a server on this computer can be saved without a key. Leave its key field empty.");
     }
-    if label.is_empty() || model.is_empty() || (provider != "eva_local" && !input.keyless && api_key.is_empty()) {
+    if label.is_empty() || model.is_empty() || (provider != "eva_local" && !input.keyless && !has_key) {
         return err(
             StatusCode::BAD_REQUEST,
             "bad_request",
@@ -3356,7 +3347,11 @@ async fn api_model_router_provider_add(
     }
     // A replacement with the same label must never inherit an old session.
     let id = format!("{}-{}", sanitize_provider_slug(&label), Uuid::new_v4().simple());
-    let vault_slot = if input.keyless || provider == "eva_local" { String::new() } else { format!("lane:{id}") };
+    let vault_slot = if input.keyless || provider == "eva_local" {
+        String::new()
+    } else {
+        key_reference.unwrap_or_else(|| format!("lane:{id}"))
+    };
     let rec = SharedProviderRecord {
         account_id: None,
         id: id.clone(),
@@ -3370,6 +3365,9 @@ async fn api_model_router_provider_add(
         enabled: true,
         created_at: now_iso(),
     };
+    if !rec.takes_effort(&rec.reasoning_effort) {
+        return shared::effort_unavailable();
+    }
     if !rec.supported() {
         return err(StatusCode::BAD_REQUEST, "bad_request", "Check the model ID, reasoning effort and URL. Use HTTPS or a local server on this computer.");
     }
@@ -3391,6 +3389,7 @@ async fn api_model_router_provider_add(
             "preset_id": preset_id,
             "has_key": !rec.keyless,
             "keyless": rec.keyless,
+            "key_env": rec.key_variable(),
             "set_default": set_default,
             "defaults_changed": input.set_default && !set_default,
             "applied_to_all_agents": false,
@@ -3409,10 +3408,18 @@ async fn api_model_router_provider_add(
     }
 }
 
+#[derive(Default, Deserialize)]
+struct RemoveAccount {
+    /// Remove the saved models of the account with it. Without this, an account that has some stays.
+    #[serde(default)]
+    models: bool,
+}
+
 async fn api_model_router_provider_delete(
     State(s): State<LocalState>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    Query(RemoveAccount { models: with_models }): Query<RemoveAccount>,
 ) -> Response {
     let actor = match owner(&s.cfg, &headers) {
         Ok(a) => a,
@@ -3429,6 +3436,11 @@ async fn api_model_router_provider_delete(
     match tokio::task::spawn_blocking(move || {
         let mut conn = db.open_conn().map_err(eva_local::LocalError::Conflict)?;
         let tx = shared::begin_edit(&mut conn)?;
+        if with_models {
+            for model in shared::remove_models_of(&tx, &target, &actor)? {
+                shared::remove_default(&tx, Some(&model), &actor)?;
+            }
+        }
         if let Some(model) = shared::remove_model(&tx, &target, &actor)? {
             shared::remove_default(&tx, Some(&model), &actor)?;
             tx.commit().map_err(shared::conflict)?;
@@ -3444,7 +3456,8 @@ async fn api_model_router_provider_delete(
         let removed = providers.remove(pos);
         shared::write_setting(&tx, MODEL_ROUTER_PROVIDERS_KEY, &providers, &actor)?;
         shared::remove_default(&tx, Some(&removed), &actor)?;
-        if !removed.keyless && !removed.eva_local() && removed.stored_slot_valid() {
+        menu::forget(&tx, &removed.connection_id())?;
+        if removed.key_in_vault() && removed.stored_slot_valid() {
             let vault = provider_vault(&db, false);
             match vault.delete(eva_plugins::VAULT_SERVICE, &removed.vault_slot) {
                 Ok(()) | Err(eva_plugins::VaultError::NotFound) => {
@@ -3597,6 +3610,7 @@ async fn api_harness_defaults_put(
                     .chain(crate::vertex_accounts::choices(&s.cfg, &db))
                     .any(|l| l.id == lane && l.enabled
                     && !matches!(l.kind, eva_router::LaneKind::Cli { .. }))
+                    || crate::agent_profiles::lent::lane(&s.cfg, &db, lane).is_ok()
             });
             if (!native && !matches!(preset, "" | "default")) || (!model.is_empty() && model != preset) {
                 return Err(eva_local::LocalError::BadRequest(
@@ -3633,6 +3647,7 @@ async fn api_harness_defaults_put(
             per_machine.insert(harness.clone(), entry);
         }
         shared::write_setting(&tx, HARNESS_DEFAULTS_KEY, &map, &actor)?;
+        menu::release_work(&tx, Some(&harness), &actor)?;
         tx.commit().map_err(shared::conflict)?;
         db.append_audit(
             &actor,
@@ -3710,6 +3725,19 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
     Router::new()
         .route("/api/local/doctor", get(api_doctor))
         .route(
+            "/api/local/doctor/repair",
+            // The sentence about the repair names whole paths.
+            post(doctor_repair::run).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/local/small-browser",
+            post(small_browser::handle).layer(axum::extract::DefaultBodyLimit::max(64)),
+        )
+        .route(
+            "/api/local/sign-in-browser",
+            post(sign_in_browser::handle).layer(axum::extract::DefaultBodyLimit::max(64)),
+        )
+        .route(
             "/api/local/offline-checks",
             post(offline::run).layer(axum::extract::DefaultBodyLimit::max(64)),
         )
@@ -3736,6 +3764,15 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
             get(setup_package::export).post(setup_package::import)
                 .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024 + 256)),
         )
+        .route(
+            "/api/local/model-menu",
+            get(menu::get).post(menu::post).layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route("/api/local/sign-ins", get(sign_ins::list))
+        .route(
+            "/api/local/sign-ins/check",
+            post(sign_ins::check).layer(axum::extract::DefaultBodyLimit::max(4 * 1024)),
+        )
         .route("/api/local/model-router/default", put(api_model_router_default))
         .route(
             "/api/local/model-router/provider",
@@ -3745,6 +3782,7 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
             "/api/local/model-router/provider/{id}/models",
             post(shared::add_model),
         )
+        .route("/api/local/model-router/provider/{id}/key", put(shared::put_key))
         .route(
             "/api/local/model-router/provider/{id}",
             delete(api_model_router_provider_delete).patch(shared::update_provider),
@@ -3761,6 +3799,14 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
         .route("/api/local/recommendation", get(api_recommendation))
         .route("/api/local/machines", get(api_machines).post(api_machine_add))
         .route("/api/local/machines/{name}/check", post(api_machine_check))
+        .route(
+            "/api/local/computers/connect",
+            post(computers::connect).layer(axum::extract::DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route("/api/local/computers/look", post(computers::look))
+        .route("/api/local/computers/together", post(computers::together))
+        .route("/api/local/computers/rename", post(computers::rename))
+        .route("/api/local/computers/remove", post(computers::remove))
         .route("/api/local/plugins", get(api_plugins))
         .route("/api/local/plugins/native-sources", get(plugin_sources::list))
         .route(
@@ -3775,6 +3821,8 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
             "/api/local/plugins/notion-cli/login",
             post(plugin_sharing::notion_login).layer(axum::extract::DefaultBodyLimit::max(128)),
         )
+        .merge(chatgpt::routes())
+        .merge(plugin_connect::routes())
         .route("/api/local/plugins/accounts", post(api_plugin_account_create))
         .route(
             "/api/local/plugins/accounts/{account}",
@@ -3784,11 +3832,6 @@ pub fn routes_with_provider_and_db<S: Clone + Send + Sync + 'static>(
             "/api/local/plugins/accounts/{account}/test",
             post(api_plugin_account_test),
         )
-        .route(
-            "/api/local/plugins/{account}/tools",
-            get(api_plugin_tools).post(api_plugin_tools_set),
-        )
-        .route("/api/local/plugins/{account}/sharing", post(plugin_sharing::save))
         .route(
             "/api/local/plugins/{account}/browser",
             post(plugin_browser::choose).layer(axum::extract::DefaultBodyLimit::max(256)),
@@ -3825,6 +3868,45 @@ mod tests {
     use serde_json::Value;
 
     #[test]
+    fn checking_my_chrome_reads_its_state_without_starting_the_server() {
+        struct Fake(PathBuf);
+        impl eva_plugins::my_chrome::ChromeHost for Fake {
+            fn data_dir(&self) -> Option<PathBuf> { Some(self.0.clone()) }
+            fn is_chrome(&self, _pid: u32) -> bool { false }
+            fn answers(&self, port: u16) -> bool { port == 45678 }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let chrome = tempfile::tempdir().unwrap();
+        // Nothing listens at this address, so any contact would fail the check.
+        let catalog = json!({"schema":1,"services":[{
+            "id":"my-chrome","label":"My Chrome (signed in)","category":"browser","publisher":"Demo",
+            "summary":"Local fixture.","transport":"http","auth":"none",
+            "server":{"url":"http://127.0.0.1:9/"},"fields":[],"setup":["No setup."],
+            "scopes_note":"","read_only_option":null,"docs_url":"https://example.com",
+            "licence":"MIT","version":"hosted","requires":[],"network":"Loopback.",
+            "warning":"","triggers":false
+        }]});
+        let store = eva_plugins::PluginStore::new(
+            home.path(),
+            eva_plugins::Catalog::from_json_str(&catalog.to_string()).unwrap(),
+            eva_plugins::MemoryVault::new(),
+        );
+        let id = store
+            .save_unassigned_account("my-chrome", "Mine", &Default::default(), &Default::default())
+            .unwrap().id;
+        let check = || test_plugin_account_with_chrome(&store, &id, &Fake(chrome.path().into())).unwrap();
+        let closed = check();
+        assert!(!closed.ok && closed.detail.starts_with("Chrome is not running"), "{}", closed.detail);
+        // Windows keeps this file only while Chrome is open.
+        std::fs::write(chrome.path().join("lockfile"), "").unwrap();
+        assert!(check().detail.contains("chrome://inspect/#remote-debugging"));
+        std::fs::write(chrome.path().join("DevToolsActivePort"), "45678\n/devtools/browser/demo").unwrap();
+        let ready = check();
+        assert!(ready.ok && ready.detail.starts_with("Chrome is ready."), "{}", ready.detail);
+        assert!(probe_plugin_tools(&store, &id, &eva_plugins::PathLookup).is_ok_and(|r| r.tools.is_err()));
+    }
+
+    #[test]
     fn server_login_plugin_discovery_reports_unverified_sign_in_without_calling_tools() {
         let (url, requests) = crate::connectors::tests::fake_mcp("ok");
         for auth in ["server-login", "none"] {
@@ -3845,17 +3927,12 @@ mod tests {
             let id = store
                 .save_unassigned_account("demo", "Demo", &Default::default(), &Default::default())
                 .unwrap().id;
-            let tools = probe_plugin_tools_with_store(&store, &id, &eva_plugins::PathLookup).unwrap();
             let test = test_plugin_account_with_store(&store, &id).unwrap();
-            assert!(tools.reachable && test.ok && test.ready, "{}", test.detail);
+            assert!(test.ok && test.ready, "{}", test.detail);
             assert_eq!(test.tools_count, Some(2));
+            assert_eq!(store.app(&id).unwrap().known.tools.len(), 2, "a test keeps the list");
             let unverified = auth == "server-login";
-            for response in [json!(tools), json!(test)] {
-                assert_eq!(
-                    response.get("sign_in_verified"),
-                    unverified.then_some(&Value::Bool(false))
-                );
-            }
+            assert_eq!(json!(test).get("sign_in_verified"), unverified.then_some(&Value::Bool(false)));
             assert_eq!(test.detail.contains("did not verify your sign-in"), unverified);
             assert_eq!(test.detail.contains("connected cleanly"), !unverified);
         }
@@ -4231,7 +4308,13 @@ mod tests {
                             kex_algorithm: None,
                             pq_kex: None,
                             error: Some("Connection refused".to_string()),
+                            cause: Some(eva_machines::Cause::SshOff),
                         }),
+                        system: None,
+                        os: None,
+                        eva_version: None,
+                        now_at: None,
+                        repair: None,
                     },
                 }),
                 other => Err(eva_local::LocalError::NotFound(format!(
@@ -4245,25 +4328,6 @@ mod tests {
                 self.plugins_fresh_calls.fetch_add(1, Ordering::SeqCst);
             }
             Ok(Self::sample_plugins())
-        }
-
-        fn plugin_tools(
-            &self,
-            account_id: &str,
-        ) -> Result<PluginToolsReport, eva_local::LocalError> {
-            Err(eva_local::LocalError::NotFound(format!(
-                "Unknown plugin account '{account_id}'."
-            )))
-        }
-
-        fn set_plugin_allowed_tools(
-            &self,
-            account_id: &str,
-            _allowed: Vec<String>,
-        ) -> Result<PluginToolsReport, eva_local::LocalError> {
-            Err(eva_local::LocalError::NotFound(format!(
-                "Unknown plugin account '{account_id}'."
-            )))
         }
 
         fn kits(&self, fresh: bool) -> eva_local::KitsReport {
@@ -4296,6 +4360,7 @@ mod tests {
                     source_title: "Fix build script".to_string(),
                     folder: folder.to_string_lossy().into_owned(),
                     message_count: 5,
+                    file: std::path::PathBuf::new(),
                 })
             } else if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
                 Err(eva_local::LocalError::NotFound(
@@ -4613,6 +4678,41 @@ mod tests {
         }
     }
 
+    /// The fixed services save every account with automatic effort, so no form offers a level.
+    #[test]
+    fn a_fixed_service_offers_no_effort() {
+        for (id, _, base) in HOSTED_APIS {
+            assert!(eva_router::account_effort_levels(base).is_empty(), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_lane_of_a_service_that_eva_knows_has_its_name() {
+        let named = |base: &str| {
+            let text = format!("[[lanes]]\nid = \"box\"\nkind = \"openai\"\nbase_url = {base:?}\nmodel = \"demo\"\n");
+            let lane = crate::config::load_config_str(&text).unwrap().effective_lanes().remove(0);
+            (crate::model_catalog::classify_lane(&lane).3, eva_local::lane_kind_plain(&lane.kind))
+        };
+        for (_, name, base) in HOSTED_APIS {
+            assert_eq!(named(base), (name, name));
+        }
+        assert_eq!((named(DEEPSEEK_API_BASE).0, named(XAI_API_BASE).0), ("DeepSeek", "xAI"));
+        assert_eq!(named("https://example.com/v1"), ("OpenAI-compatible", "OpenAI-compatible server"));
+    }
+
+    #[test]
+    fn a_lane_names_its_server_only_on_this_computer_and_without_a_sign_in() {
+        let server = |base: &str| {
+            let text = format!("[[lanes]]\nid = \"box\"\nkind = \"openai\"\nbase_url = {base:?}\nmodel = \"demo\"\n");
+            server_here(&crate::config::load_config_str(&text).unwrap().effective_lanes()[0])
+        };
+        assert_eq!(server("http://localhost:8080/v1/chat/completions"), "http://localhost:8080");
+        assert_eq!(server("http://demo:made-up@127.0.0.1:8080/v1?key=made-up"), "http://127.0.0.1:8080");
+        assert_eq!(server("http://[::1]:8080/v1"), "http://[::1]:8080");
+        assert_eq!(server("http://192.0.2.10:8080/v1"), "");
+        assert_eq!(server("https://example.com/v1"), "");
+    }
+
     #[test]
     fn plugin_agent_access_reports_only_allowed_accounts_and_read_only_limits() {
         let temp = TempDir::new("plugin-access");
@@ -4629,7 +4729,7 @@ mod tests {
         });
         let report = eva_local::plugins_with_vault(temp.path(), eva_plugins::MemoryVault::new()).unwrap();
         for level in [eva_worklevel::WorkLevel::Safe, eva_worklevel::WorkLevel::Balanced] {
-            let rows = plugin_agent_access(&cfg, &report, db.list_dots().unwrap(), level, &Default::default());
+            let rows = plugin_agent_access(&cfg, &report, db.list_dots().unwrap(), level, &Default::default(), temp.path());
             let main = rows.iter().find(|row| row.id == "eva").unwrap();
             assert_eq!(main.engine, "omp");
             assert_eq!(main.policy_accounts.as_slice(), [first.clone()]);
@@ -4913,23 +5013,6 @@ mod tests {
             }
             fn plugins(&self, _fresh: bool) -> Result<eva_local::PluginsReport, eva_local::LocalError> {
                 eva_local::plugins_with_vault(&self.data_dir, eva_local::UnavailablePluginsVault)
-            }
-            fn plugin_tools(
-                &self,
-                account_id: &str,
-            ) -> Result<PluginToolsReport, eva_local::LocalError> {
-                Err(eva_local::LocalError::NotFound(format!(
-                    "Unknown plugin account '{account_id}'."
-                )))
-            }
-            fn set_plugin_allowed_tools(
-                &self,
-                account_id: &str,
-                _allowed: Vec<String>,
-            ) -> Result<PluginToolsReport, eva_local::LocalError> {
-                Err(eva_local::LocalError::NotFound(format!(
-                    "Unknown plugin account '{account_id}'."
-                )))
             }
             fn kits(&self, _fresh: bool) -> eva_local::KitsReport {
                 FakeProvider::sample_kits()
@@ -6495,6 +6578,11 @@ api_key_vault = "lane:present"
         std::fs::write(dir.join(".eva-installed-files"), b"eva\neva-d\n").unwrap();
         let bundle_report = build_update_status(&dir, Some(&fake_bin));
         assert_eq!(bundle_report.install_mode, "bundle");
+        std::fs::write(dir.join("unins000.exe"), b"").unwrap();
+        assert_eq!(build_update_status(&dir, Some(&fake_bin)).install_mode, "installer");
+        let package = build_update_status(&dir, Some(Path::new("/usr/bin/eva-d")));
+        assert_eq!(package.install_mode, "package");
+        assert!(!package.backup_hint.contains("install.sh"));
 
         let mut cfg = EvaConfig::default();
         cfg.server.cf_access_allowed_emails = vec!["owner@example.com".to_string()];
@@ -6608,13 +6696,9 @@ api_key_vault = "lane:present"
             );
             assert_eq!(gh_after["accounts"][0]["eva_allowed_by_config"], true);
 
-            // Lookup via service slug ("github") on /tools does NOT 404 (find_account_any fix).
-            let tools_by_slug = ureq::get(&format!("{base}/api/local/plugins/github/tools"))
-                .call()
-                .unwrap();
-            assert_eq!(tools_by_slug.status(), 200);
-            let tools_json: Value = tools_by_slug.into_json().unwrap();
-            assert_eq!(tools_json["account_id"], account_id);
+            // The service names the account while there is one of it.
+            let store = eva_plugins::PluginStore::open_default(&dir_check).unwrap();
+            assert_eq!(store.find_account_any("github").unwrap().id, account_id);
 
             // An empty selection turns all engines off. A later update can opt in again.
             let disabled: Value =
@@ -6718,12 +6802,6 @@ api_key_vault = "lane:present"
         }
         fn plugins(&self, fresh: bool) -> Result<eva_local::PluginsReport, eva_local::LocalError> {
             self.base.plugins(fresh)
-        }
-        fn plugin_tools(&self, account_id: &str) -> Result<PluginToolsReport, eva_local::LocalError> {
-            self.base.plugin_tools(account_id)
-        }
-        fn set_plugin_allowed_tools(&self, account_id: &str, allowed: Vec<String>) -> Result<PluginToolsReport, eva_local::LocalError> {
-            self.base.set_plugin_allowed_tools(account_id, allowed)
         }
         fn kits(&self, fresh: bool) -> eva_local::KitsReport {
             self.base.kits(fresh)
@@ -6839,7 +6917,7 @@ api_key_vault = "lane:present"
         shared::write_setting(&conn, HARNESS_DEFAULTS_KEY, &defaults, "test").unwrap();
         for engine in [crate::config::ChatEngine::Omp, crate::config::ChatEngine::Harness] {
             let result = crate::chat_route::prepare(
-                &state, &HeaderMap::new(), false, None, Some(engine), None,
+                &state, &HeaderMap::new(), false, None, Some(engine), None, None,
             ).await;
             assert_eq!(result.err().map(|r| r.status()), Some(StatusCode::CONFLICT));
         }
@@ -6858,7 +6936,7 @@ api_key_vault = "lane:present"
         }
         write_harness_defaults_map(&state.db, &HarnessDefaults::new(), "test").unwrap();
         assert!(crate::chat_route::prepare(&state, &HeaderMap::new(), false, None,
-            Some(crate::config::ChatEngine::Omp), None).await.unwrap().is_none());
+            Some(crate::config::ChatEngine::Omp), None, None).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -6913,8 +6991,13 @@ api_key_vault = "lane:present"
         let put = |body: Value| api_harness_defaults_put(
             State(state.clone()), HeaderMap::new(), Bytes::from(body.to_string()),
         );
+        let work = |program: &str| shared::write_setting(&conn, "model_menu.defaults",
+            &json!({"work":{"route":{"engine":program, "work":{"harness":program}}}}), "test").unwrap();
+        work("omp");
         let choice = json!({"harness":"omp", "default_account_id":rec.connection_id()});
         assert_eq!(put(choice).await.status(), StatusCode::OK);
+        assert!(menu::work_default(&db).is_none(), "the newer default of the program did not count");
+        work("claude");
         for bad in [
             json!({"harness":"omp", "default_account_id":codex}),
             json!({"harness":"omp", "default_preset":format!("vendor_profile:{codex}")}),
@@ -6929,6 +7012,7 @@ api_key_vault = "lane:present"
             assert_eq!(put(bad).await.status(), StatusCode::BAD_REQUEST);
             assert_eq!(provider_default(&db, "omp").as_ref(), Some(&rec));
         }
+        assert!(menu::work_default(&db).is_some());
 
         let omp = "vp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         crate::agent_profiles::seed_test(&db, omp, "omp", "openai-codex", "other");
@@ -7071,7 +7155,8 @@ api_key_vault = "lane:present"
             assert_eq!(row["is_first"], true);
             assert!(read_default_provider_id(&db).is_none());
             let defaults = read_harness_defaults_map(&db).unwrap();
-            assert!(!defaults["local"].contains_key("eva"));
+            // Eva Native follows the order again, without an account of its own.
+            assert!(provider_default(&db, "eva").is_none() && defaults["local"]["eva"].default_preset == "default");
             assert_eq!(defaults["local"]["omp"].default_account_id, other.connection_id());
             assert_eq!(defaults["remote"]["eva"].default_account_id, first.connection_id());
         }).await.unwrap();
@@ -7099,7 +7184,8 @@ api_key_vault = "lane:present"
         #[cfg(unix)]
         crate::agent_profiles::seed_test(&db, "vp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "pi", "openai-codex", "profile");
         let provider = Arc::new(LocalManageFakeProvider { base: FakeProvider::new() });
-        let app = routes_with_provider_and_db(Arc::clone(&cfg), provider, Some(db));
+        let app = routes_with_provider_and_db(Arc::clone(&cfg), provider, Some(db))
+            .layer(axum::middleware::from_fn(crate::whole_body::take));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7182,5 +7268,76 @@ api_key_vault = "lane:present"
         .unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_computer_offline_note_names_key_tail_not_shared_eva_id() {
+        use eva_machines::{ChildHandle, CommandError, CommandOutput, MachineHost, Machines, ProcessInfo};
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct OfflineHost {
+            files: Mutex<HashMap<PathBuf, Vec<u8>>>,
+        }
+
+        impl MachineHost for OfflineHost {
+            fn run_command(&self, _argv: &[String], _stdin: Option<&[u8]>, _timeout: Duration) -> Result<CommandOutput, CommandError> {
+                Ok(CommandOutput {
+                    exit_code: 255,
+                    stdout: Vec::new(),
+                    stderr: b"ssh: connect to host 192.0.2.10 port 22: Connection timed out".to_vec(),
+                })
+            }
+            fn spawn_forward(&self, _argv: &[String], _log_path: &Path) -> Result<ChildHandle, CommandError> {
+                Err(CommandError::Io("unused".into()))
+            }
+            fn poll_child(&self, _child: &ChildHandle) -> Option<i32> { None }
+            fn end_child(&self, _child: &ChildHandle, _grace: Duration) {}
+            fn inspect_process(&self, _pid: u32) -> Option<ProcessInfo> { None }
+            fn end_pid(&self, _pid: u32, _grace: Duration) {}
+            fn bind_free_port(&self, _preferred: Option<u16>) -> Result<u16, String> { Ok(41000) }
+            fn port_accepts(&self, _port: u16) -> bool { false }
+            fn pid_listening_on_port(&self, _pid: u32, _port: u16) -> Option<bool> { Some(false) }
+            fn read_file(&self, path: &Path) -> Result<Vec<u8>, std::io::Error> {
+                self.files.lock().unwrap().get(path).cloned()
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "not found"))
+            }
+            fn write_file_atomic(&self, path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+                self.files.lock().unwrap().insert(path.to_path_buf(), bytes.to_vec());
+                Ok(())
+            }
+            fn remove_file(&self, path: &Path) -> Result<(), std::io::Error> {
+                self.files.lock().unwrap().remove(path);
+                Ok(())
+            }
+            fn ensure_private_dir(&self, _path: &Path) -> Result<(), std::io::Error> { Ok(()) }
+            fn file_exists(&self, path: &Path) -> bool {
+                self.files.lock().unwrap().contains_key(path)
+            }
+            fn list_tunnel_files(&self, _dir: &Path) -> Result<Vec<PathBuf>, std::io::Error> { Ok(Vec::new()) }
+            fn now_unix_secs(&self) -> u64 { 1_700_000_000 }
+            fn sleep_ms(&self, _millis: u64) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(crate::config::EvaConfig::default());
+        let provider = RealLocalProvider::with_data_dir(cfg, dir.path().to_path_buf());
+        let mgr = Machines::new(dir.path(), OfflineHost::default());
+        mgr.save("gpu-box", "user@192.0.2.10").unwrap();
+        let id = eva_machines::identifier("user@192.0.2.10").unwrap();
+        let key = mgr.identity("user@192.0.2.10").unwrap();
+        mgr.host().files.lock().unwrap().insert(key.clone(), b"priv".to_vec());
+        mgr.host().files.lock().unwrap().insert(
+            key.with_extension("pub"),
+            format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPageKeyTail123456 eva-{id}\n").into_bytes(),
+        );
+
+        let note = provider
+            .remove_computer_with(&mgr, "user@192.0.2.10", true)
+            .unwrap()
+            .expect("offline remove should return a left-key note");
+        assert!(note.contains("eyTail123456"), "should name the key tail: {note}");
+        assert!(!note.contains(&format!("eva-{id}")), "must not name shared eva-<id>: {note}");
     }
 }

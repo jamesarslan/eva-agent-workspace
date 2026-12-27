@@ -10,6 +10,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Subcommand;
 use serde_json::{json, Value};
@@ -475,11 +476,15 @@ pub(crate) enum SocketError {
 /// `<EVA_HOME>/run/eva.sock`, following its `.path` pointer file when the daemon had to put the
 /// socket somewhere shorter. `None` when there is no socket (or on Windows).
 pub(crate) fn local_socket_path() -> Option<PathBuf> {
+    let host = eva_setup::RealHost::new();
+    socket_of(&crate::setup_cmd::daemon_data_dir(&eva_setup::SetupHost::home_dir(&host)))
+}
+
+/// The socket of the Eva with this data folder, when she has one.
+pub(crate) fn socket_of(data_dir: &Path) -> Option<PathBuf> {
     if cfg!(not(unix)) {
         return None;
     }
-    let host = eva_setup::RealHost::new();
-    let data_dir = crate::setup_cmd::daemon_data_dir(&eva_setup::SetupHost::home_dir(&host));
     let requested = data_dir.join("run").join("eva.sock");
     let pointer = data_dir.join("run").join("eva.sock.path");
     let actual = std::fs::read_to_string(&pointer)
@@ -493,27 +498,76 @@ pub(crate) fn local_socket_path() -> Option<PathBuf> {
 
 #[cfg(unix)]
 pub(crate) fn socket_request(path: &Path, method: &str, target: &str, body: Option<&Value>) -> Result<(u16, String), SocketError> {
+    socket_request_within(path, method, target, body, Duration::from_secs(15)).map_err(|_| SocketError::NotReachable)
+}
+
+/// No answer. When the request was sent, the daemon may have carried it out all the same.
+pub(crate) struct NoAnswer {
+    pub sent: bool,
+}
+
+/// For requests that wait for another computer.
+#[cfg(unix)]
+pub(crate) fn socket_request_within(path: &Path, method: &str, target: &str, body: Option<&Value>, wait: Duration) -> Result<(u16, String), NoAnswer> {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
-    use std::time::Duration;
 
-    let mut s = UnixStream::connect(path).map_err(|_| SocketError::NotReachable)?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
+    let mut s = UnixStream::connect(path).map_err(|_| NoAnswer { sent: false })?;
+    let _ = s.set_read_timeout(Some(wait));
     let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
     let payload = body.map(Value::to_string).unwrap_or_default();
     let req = format!(
         "{method} {target} HTTP/1.1\r\nHost: eva\r\nUser-Agent: eva-project\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
-    s.write_all(req.as_bytes()).map_err(|_| SocketError::NotReachable)?;
+    s.write_all(req.as_bytes()).map_err(|_| NoAnswer { sent: true })?;
     let mut raw = Vec::new();
-    s.read_to_end(&mut raw).map_err(|_| SocketError::NotReachable)?;
-    parse_http(&raw).ok_or(SocketError::NotReachable)
+    s.read_to_end(&mut raw).map_err(|_| NoAnswer { sent: true })?;
+    parse_http(&raw).ok_or(NoAnswer { sent: true })
 }
 
 #[cfg(not(unix))]
 pub(crate) fn socket_request(_path: &Path, _method: &str, _target: &str, _body: Option<&Value>) -> Result<(u16, String), SocketError> {
     Err(SocketError::NotReachable)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn socket_request_within(_path: &Path, _method: &str, _target: &str, _body: Option<&Value>, _wait: Duration) -> Result<(u16, String), NoAnswer> {
+    Err(NoAnswer { sent: false })
+}
+
+/// What the running Eva sees of this program: the answer to `GET /api/local/caller`.
+#[cfg(unix)]
+pub(crate) fn who_asks(wait: Duration) -> Result<(u16, String), NoAnswer> {
+    let socket = local_socket_path().ok_or(NoAnswer { sent: false })?;
+    socket_request_within(&socket, "GET", "/api/local/caller", None, wait)
+}
+
+/// On Windows Eva has no socket, so the question goes to her address. A file that Windows takes away
+/// when she ends says whether she runs, because a closed port answers only after two seconds.
+#[cfg(windows)]
+pub(crate) fn who_asks(wait: Duration) -> Result<(u16, String), NoAnswer> {
+    let data = crate::setup_cmd::daemon_data_dir(&eva_setup::SetupHost::home_dir(&eva_setup::RealHost::new()));
+    if !data.join(eva_local::windows_projects::LOCATOR).exists() {
+        return Err(NoAnswer { sent: false });
+    }
+    // Finding her and asking her each have a time of their own, and together they may take longer.
+    let (says, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || says.send(ask_until(&data, std::time::Instant::now() + wait)));
+    heard.recv_timeout(wait).unwrap_or(Err(NoAnswer { sent: true }))
+}
+
+#[cfg(windows)]
+fn ask_until(data: &Path, until: std::time::Instant) -> Result<(u16, String), NoAnswer> {
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        match crate::daemon_client::DaemonClient::connect_to(data) {
+            Ok(eva) => return eva.get_within("/api/local/caller", left.max(Duration::from_secs(1))).map(|(status, body)| (status, body.to_string())).map_err(|_| NoAnswer { sent: true }),
+            Err(DaemonError::NotRunning(_)) if !left.is_zero() => std::thread::sleep(Duration::from_millis(100)),
+            Err(DaemonError::NotRunning(_)) => return Err(NoAnswer { sent: true }),
+            Err(_) => return Err(NoAnswer { sent: false }),
+        }
+    }
 }
 
 /// (status, body) of a raw HTTP/1.1 answer, plain or chunked.

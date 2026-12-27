@@ -108,6 +108,31 @@ pub enum QuickCommand {
     OmpLoginGoogle,
     /// Log in to OMP with GitHub Copilot (`omp login github-copilot`).
     OmpLoginCopilot,
+    /// Sign in to Codex (`codex login`).
+    CodexLogin,
+    /// Sign in to Claude Code (`claude auth login`).
+    ClaudeLogin,
+    /// Sign in to Antigravity (`agy login --no-browser`).
+    AgyLogin,
+    /// Sign in to a coding agent that speaks the Agent Client Protocol, with its own command.
+    CopilotLogin,
+    GrokLogin,
+    CursorLogin,
+    KimiLogin,
+    QwenLogin,
+    OpencodeLogin,
+    GooseLogin,
+    GeminiLogin,
+}
+
+/// The sign-in of such an agent.
+struct AgentLogin {
+    id: &'static str,
+    label: &'static str,
+    about: &'static str,
+    preview: &'static str,
+    program: &'static str,
+    args: &'static [&'static str],
 }
 
 /// User-facing metadata describing a [`QuickCommand`] for the Web Terminal toolbar.
@@ -136,7 +161,67 @@ impl QuickCommand {
         QuickCommand::OmpLoginAnthropic,
         QuickCommand::OmpLoginGoogle,
         QuickCommand::OmpLoginCopilot,
+        QuickCommand::CodexLogin,
+        QuickCommand::ClaudeLogin,
+        QuickCommand::AgyLogin,
+        QuickCommand::CopilotLogin,
+        QuickCommand::GrokLogin,
+        QuickCommand::CursorLogin,
+        QuickCommand::KimiLogin,
+        QuickCommand::QwenLogin,
+        QuickCommand::OpencodeLogin,
+        QuickCommand::GooseLogin,
+        QuickCommand::GeminiLogin,
     ];
+
+    const fn agent(self) -> Option<AgentLogin> {
+        const fn of(id: &'static str, label: &'static str, about: &'static str, preview: &'static str, program: &'static str, args: &'static [&'static str]) -> Option<AgentLogin> {
+            Some(AgentLogin { id, label, about, preview, program, args })
+        }
+        const OWN: &str = "Sign in with the agent's own login command.";
+        match self {
+            QuickCommand::CopilotLogin => of("copilot-login", "GitHub Copilot Login", OWN, "copilot login", "copilot", &["login"]),
+            QuickCommand::GrokLogin => of("grok-login", "Grok Build Login", OWN, "grok login --device-code", "grok", &["login", "--device-code"]),
+            QuickCommand::CursorLogin => of("cursor-login", "Cursor Login", OWN, "cursor-agent login", "cursor-agent", &["login"]),
+            QuickCommand::KimiLogin => of("kimi-login", "Kimi Code Login", OWN, "kimi login", "kimi", &["login"]),
+            QuickCommand::QwenLogin => of("qwen-login", "Qwen Code Login", "Opens Qwen Code. Type /auth in it to sign in.", "qwen", "qwen", &[]),
+            QuickCommand::OpencodeLogin => of("opencode-login", "OpenCode Login", OWN, "opencode auth login", "opencode", &["auth", "login"]),
+            QuickCommand::GooseLogin => of("goose-login", "Goose Setup", "Choose a provider in Goose's own setup.", "goose configure", "goose", &["configure"]),
+            QuickCommand::GeminiLogin => of("gemini-login", "Gemini CLI Login", "Opens Gemini CLI. Type /auth in it to sign in.", "gemini", "gemini", &[]),
+            _ => None,
+        }
+    }
+
+    /// Static user-facing name of the helper program launched by this preset, or `None` for the
+    /// interactive shell preset.
+    pub const fn program_label(self) -> Option<&'static str> {
+        match self {
+            QuickCommand::Shell => None,
+            QuickCommand::FreehandLoginChatgpt
+            | QuickCommand::FreehandLoginAnthropic
+            | QuickCommand::FreehandLoginOpenai
+            | QuickCommand::FreehandLoginCopilot
+            | QuickCommand::FreehandLoginVertex
+            | QuickCommand::FreehandStatus
+            | QuickCommand::FreehandDoctor => Some("FreeHand"),
+            QuickCommand::EvaPluginsList | QuickCommand::EvaDoctor => Some("Eva CLI"),
+            QuickCommand::OmpLoginCodex
+            | QuickCommand::OmpLoginAnthropic
+            | QuickCommand::OmpLoginGoogle
+            | QuickCommand::OmpLoginCopilot => Some("OMP"),
+            QuickCommand::CodexLogin => Some("Codex"),
+            QuickCommand::ClaudeLogin => Some("Claude Code"),
+            QuickCommand::AgyLogin => Some("Antigravity"),
+            QuickCommand::CopilotLogin => Some("GitHub Copilot"),
+            QuickCommand::GrokLogin => Some("Grok Build"),
+            QuickCommand::CursorLogin => Some("Cursor"),
+            QuickCommand::KimiLogin => Some("Kimi Code"),
+            QuickCommand::QwenLogin => Some("Qwen Code"),
+            QuickCommand::OpencodeLogin => Some("OpenCode"),
+            QuickCommand::GooseLogin => Some("Goose"),
+            QuickCommand::GeminiLogin => Some("Gemini CLI"),
+        }
+    }
 
     /// Parse a preset identifier (kebab-case or snake_case, case-insensitive).
     pub fn parse(raw: &str) -> Result<Self, TerminalError> {
@@ -156,12 +241,19 @@ impl QuickCommand {
             "omp-login-anthropic" => Ok(QuickCommand::OmpLoginAnthropic),
             "omp-login-google" => Ok(QuickCommand::OmpLoginGoogle),
             "omp-login-copilot" => Ok(QuickCommand::OmpLoginCopilot),
-            _ => Err(TerminalError::UnknownQuickCommand(raw.trim().to_string())),
+            "codex-login" => Ok(QuickCommand::CodexLogin),
+            "claude-login" => Ok(QuickCommand::ClaudeLogin),
+            "agy-login" => Ok(QuickCommand::AgyLogin),
+            other => Self::ALL.iter().copied().find(|one| one.agent().is_some_and(|agent| agent.id == other))
+                .ok_or_else(|| TerminalError::UnknownQuickCommand(raw.trim().to_string())),
         }
     }
 
     /// Stable kebab-case identifier used in API requests and audit logs.
     pub fn id(self) -> &'static str {
+        if let Some(agent) = self.agent() {
+            return agent.id;
+        }
         match self {
             QuickCommand::Shell => "shell",
             QuickCommand::FreehandLoginChatgpt => "freehand-login-chatgpt",
@@ -177,11 +269,18 @@ impl QuickCommand {
             QuickCommand::OmpLoginAnthropic => "omp-login-anthropic",
             QuickCommand::OmpLoginGoogle => "omp-login-google",
             QuickCommand::OmpLoginCopilot => "omp-login-copilot",
+            QuickCommand::CodexLogin => "codex-login",
+            QuickCommand::ClaudeLogin => "claude-login",
+            QuickCommand::AgyLogin => "agy-login",
+            _ => "",
         }
     }
 
     /// Plain-word button label for the Web Terminal UI.
     pub fn label(self) -> &'static str {
+        if let Some(agent) = self.agent() {
+            return agent.label;
+        }
         match self {
             QuickCommand::Shell => "Shell",
             QuickCommand::FreehandLoginChatgpt => "FreeHand Login (ChatGPT)",
@@ -197,11 +296,18 @@ impl QuickCommand {
             QuickCommand::OmpLoginAnthropic => "OMP Login (Anthropic)",
             QuickCommand::OmpLoginGoogle => "OMP Login (Google/Vertex)",
             QuickCommand::OmpLoginCopilot => "OMP Login (GitHub Copilot)",
+            QuickCommand::CodexLogin => "Codex Login",
+            QuickCommand::ClaudeLogin => "Claude Code Login",
+            QuickCommand::AgyLogin => "Antigravity Login",
+            _ => "",
         }
     }
 
     /// Short plain-word explanation of what this preset runs.
     pub fn description(self) -> &'static str {
+        if let Some(agent) = self.agent() {
+            return agent.about;
+        }
         match self {
             QuickCommand::Shell => "Open an interactive shell session.",
             QuickCommand::FreehandLoginChatgpt => {
@@ -223,11 +329,18 @@ impl QuickCommand {
             QuickCommand::OmpLoginAnthropic => "Sign in to OMP using Anthropic OAuth.",
             QuickCommand::OmpLoginGoogle => "Sign in to OMP using Google Gemini CLI OAuth.",
             QuickCommand::OmpLoginCopilot => "Sign in to OMP using GitHub Copilot device/OAuth.",
+            QuickCommand::CodexLogin => "Sign in to Codex with its own login command.",
+            QuickCommand::ClaudeLogin => "Sign in to Claude Code with its own login command.",
+            QuickCommand::AgyLogin => "Sign in to Antigravity. It shows a link and asks for the code.",
+            _ => "",
         }
     }
 
     /// Safe human-readable preview of the command that will be executed.
     pub fn command_preview(self) -> &'static str {
+        if let Some(agent) = self.agent() {
+            return agent.preview;
+        }
         match self {
             QuickCommand::Shell => "<shell>",
             QuickCommand::FreehandLoginChatgpt => "freehand login --no-browser",
@@ -243,6 +356,10 @@ impl QuickCommand {
             QuickCommand::OmpLoginAnthropic => "omp login anthropic",
             QuickCommand::OmpLoginGoogle => "omp login google-gemini-cli",
             QuickCommand::OmpLoginCopilot => "omp login github-copilot",
+            QuickCommand::CodexLogin => "codex login",
+            QuickCommand::ClaudeLogin => "claude auth login",
+            QuickCommand::AgyLogin => "agy login --no-browser",
+            _ => "",
         }
     }
 
@@ -272,6 +389,9 @@ impl QuickCommand {
         shell: &str,
         probe: &dyn EnvProbe,
     ) -> (String, Vec<String>) {
+        if let Some(agent) = self.agent() {
+            return (resolve_helper_binary(agent.program, probe), agent.args.iter().map(|arg| arg.to_string()).collect());
+        }
         match self {
             QuickCommand::Shell => (shell.to_string(), Vec::new()),
             QuickCommand::FreehandLoginChatgpt => (
@@ -323,6 +443,16 @@ impl QuickCommand {
                 resolve_helper_binary("omp", probe),
                 vec!["login".into(), "github-copilot".into()],
             ),
+            QuickCommand::CodexLogin => (resolve_helper_binary("codex", probe), vec!["login".into()]),
+            QuickCommand::ClaudeLogin => (
+                resolve_helper_binary("claude", probe),
+                vec!["auth".into(), "login".into()],
+            ),
+            QuickCommand::AgyLogin => (
+                resolve_helper_binary("agy", probe),
+                vec!["login".into(), "--no-browser".into()],
+            ),
+            _ => (shell.to_string(), Vec::new()),
         }
     }
 }

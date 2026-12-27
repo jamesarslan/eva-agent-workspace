@@ -198,14 +198,29 @@ pub fn gather_known(cfg: &EvaConfig, data_dir: &Path, sessions_folder: &Path, en
     known
 }
 
-async fn api_list_projects(State(st): State<ProjectsState>, headers: HeaderMap) -> Response {
-    if let Err(r) = owner(&st.cfg, &headers) {
+#[derive(Debug, Default, Deserialize)]
+struct ListQuery {
+    suggestions: Option<String>,
+}
+
+/// `GET /api/local/projects`: the saved projects, plus folders worth adding. Looking for those
+/// reads the disk, so a page that only needs the projects asks with `?suggestions=0`.
+async fn api_list_projects(
+    State(st): State<ProjectsState>,
+    headers: HeaderMap,
+    Query(q): Query<ListQuery>,
+) -> Response {
+    // On the local socket nobody has a Cloudflare header. Its file permission is the check.
+    if let Err(r) = owner(&st.cfg, &headers).or_else(|r| if st.on_computer { Ok(String::new()) } else { Err(r) }) {
         return r;
     }
     let list = match projects::list_projects(&st.db) {
         Ok(l) => l,
         Err(e) => return internal(e),
     };
+    if q.suggestions.as_deref() == Some("0") {
+        return Json(json!({ "projects": list })).into_response();
+    }
     let existing: std::collections::HashSet<PathBuf> =
         list.iter().map(|p| PathBuf::from(&p.folder)).collect();
     let st2 = st.clone();
@@ -383,7 +398,7 @@ async fn api_remove_project(
         Ok(Some(chats)) => {
             let data_dir = st.db.data_dir();
             for (dot_id, thread_id) in &chats {
-                projects::forget_chat_session(&data_dir, dot_id, thread_id);
+                crate::chat_history::forget_sessions(&data_dir, dot_id, thread_id);
             }
             st.db.append_audit(&actor, "project_remove", &format!("project={id} chats_kept={}", chats.len()));
             Json(json!({ "removed": true, "chats_kept": chats.len() })).into_response()
@@ -487,8 +502,13 @@ async fn api_patch_thread(
         },
         Some(_) => return err(StatusCode::BAD_REQUEST, "bad_request", "project_id must be a project id or null."),
     };
-    if title.is_none() && project_change.is_none() {
-        return err(StatusCode::BAD_REQUEST, "bad_request", "Send a new title, or a project_id (null for no project).");
+    let archived = match obj.get("archived") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return err(StatusCode::BAD_REQUEST, "bad_request", "archived must be true or false."),
+    };
+    if title.is_none() && project_change.is_none() && archived.is_none() {
+        return err(StatusCode::BAD_REQUEST, "bad_request", "Send a new title, a project_id (null for no project), or archived.");
     }
     if let Some(next) = &project_change {
         if *next != thread.project_id {
@@ -502,7 +522,7 @@ async fn api_patch_thread(
                 return internal(e);
             }
             // The next turn starts fresh from the saved messages, told about its new folder.
-            projects::forget_chat_session(&st.db.data_dir(), &dot_id, &thread_id);
+            crate::chat_history::forget_sessions(&st.db.data_dir(), &dot_id, &thread_id);
         }
     }
     if let Some(t) = &title {
@@ -510,12 +530,18 @@ async fn api_patch_thread(
             return internal(e);
         }
     }
+    if let Some(archived) = archived {
+        if let Err(e) = st.db.archive_thread(&dot_id, &thread_id, archived) {
+            return internal(e);
+        }
+    }
     st.db.append_audit(
         &actor,
         "thread_update",
         &format!(
-            "dot={dot_id} thread={thread_id} renamed={} project={}",
+            "dot={dot_id} thread={thread_id} renamed={} archived={} project={}",
             title.is_some(),
+            archived.map_or("unchanged".to_string(), |a| a.to_string()),
             match &project_change {
                 None => "unchanged".to_string(),
                 Some(None) => "none".to_string(),
@@ -772,19 +798,20 @@ mod tests {
     async fn windows_local_add_uses_the_owner_pipe_and_keeps_http_inside_home() {
         use eva_local::windows_projects::{add, LOCATOR};
 
+        let door = || crate::caller::Door::new(Arc::new(eva_terminal::TerminalManager::new(eva_terminal::TerminalConfig::default())));
         let f = fixture("project-pipe");
         let data = f.db.data_dir();
         let outside = f.tmp.0.join("outside").join("local demo");
         fs::create_dir(&outside).unwrap();
         let request = json!({"folder": outside, "name": "Local demo"});
         assert!(add(&data, &request).unwrap().is_none());
-        assert!(windows_pipe::start(state(&f, false)).is_err());
+        assert!(windows_pipe::start(state(&f, false), door()).is_err());
         let mut disabled = state(&f, true);
         Arc::make_mut(&mut disabled.cfg).server.local_socket = false;
-        assert!(windows_pipe::start(disabled).is_err());
+        assert!(windows_pipe::start(disabled, door()).is_err());
         let mut gated = state(&f, true);
         Arc::make_mut(&mut gated.cfg).server.cf_access_allowed_emails = vec!["owner@example.com".into()];
-        assert!(windows_pipe::start(gated).is_err());
+        assert!(windows_pipe::start(gated, door()).is_err());
         assert!(!data.join(LOCATOR).exists());
 
         let web = spawn(state(&f, false), false).await;
@@ -794,7 +821,7 @@ mod tests {
         assert_eq!((status, error["code"].as_str()), (400, Some("outside_home")));
         assert!(error["error"].as_str().unwrap().contains("unavailable"));
 
-        let service = windows_pipe::start(state(&f, true)).unwrap();
+        let service = windows_pipe::start(state(&f, true), door()).unwrap();
         let (_, folders) = call("GET", format!("{web}/api/local/folders"), None).await;
         assert_eq!(folders["windows_project_add"], true);
         let (status, error) = call("POST", format!("{web}/api/local/projects"), Some(request.clone())).await;

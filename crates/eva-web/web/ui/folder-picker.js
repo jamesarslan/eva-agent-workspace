@@ -5,6 +5,7 @@
 import { fetchFolders, fetchLocalMachines } from "./api.js";
 import { announce, clear, el } from "./dom.js";
 import { chip, icon } from "./components.js";
+import { openDraft, restoreScroll, setOpener, takeDraft } from "./drafts.js";
 
 const PICKER_ID = "folder-picker-dialog";
 
@@ -211,6 +212,9 @@ export function createFolderBrowser({ idPrefix = "proj", machine = "local", onCh
 
 let pickerReturnFocus = null;
 let pickerGeneration = 0;
+let pickerDraft = null;
+
+const closePicker = () => document.getElementById(PICKER_ID)?.close();
 
 function pickerDialog() {
   let dlg = document.getElementById(PICKER_ID);
@@ -221,7 +225,7 @@ function pickerDialog() {
       class: "btn icon sm quiet",
       type: "button",
       attrs: { "aria-label": "Close" },
-      on: { click: () => dlg.close() },
+      on: { click: () => leavePicker() },
     },
     icon("close"),
   );
@@ -236,9 +240,18 @@ function pickerDialog() {
     el("div", { class: "dialog-body", id: PICKER_ID + "-body" }),
   );
   dlg.addEventListener("click", (event) => {
-    if (event.target === dlg && dlg.open) dlg.close();
+    if (event.target === dlg && dlg.open) leavePicker();
   });
+  dlg.addEventListener("cancel", () => pickerDraft?.park());
+  const leavePicker = () => {
+    pickerDraft?.park();
+    dlg.close();
+  };
   dlg.addEventListener("close", () => {
+    if (!dlg.open) {
+      window.removeEventListener("hashchange", closePicker);
+      pickerDraft?.end();
+    }
     const target = pickerReturnFocus;
     pickerReturnFocus = null;
     if (target && target.isConnected && typeof target.focus === "function") target.focus();
@@ -255,8 +268,16 @@ function looksLikePath(text) {
 /**
  * Open a dialog to choose a folder on the computer Eva runs on. Registered projects are offered
  * first (one tap each), then a folder browser. `onPick(path)` runs with the chosen folder.
+ * `purpose` names the form it belongs to, and `draft` continues at the folder that was open there.
  */
-export function openFolderPickerDialog({
+export function openFolderPickerDialog(options) {
+  const kind = "folder-" + options.purpose;
+  setOpener(kind, (draft) => openFolderPicker(kind, { ...options, draft }), { owner: options.owner });
+  // Without a folder to start from, continue where the person left off.
+  openFolderPicker(kind, { ...options, draft: options.draft || (looksLikePath(options.startPath) ? null : takeDraft(kind)) });
+}
+
+function openFolderPicker(kind, {
   title = "Choose a folder",
   startPath = "",
   confirmLabel = "Use this folder",
@@ -266,8 +287,10 @@ export function openFolderPickerDialog({
   loadProjects,
   onPick,
   projects = [],
-} = {}) {
+  draft = null,
+}) {
   const dlg = pickerDialog();
+  pickerDraft?.end();
   const request = ++pickerGeneration;
   pickerReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   document.getElementById(PICKER_ID + "-title").textContent = title;
@@ -295,6 +318,7 @@ export function openFolderPickerDialog({
     const clean = String(path || "");
     if (!clean.trim()) return;
     const machine = browser.state.machine || "local";
+    unfinished.done();
     dlg.close();
     announce("Chose the folder " + clean + ".");
     if (handler) handler(clean, machine);
@@ -377,7 +401,7 @@ export function openFolderPickerDialog({
       body.append(el("h3", { class: "proj-section-title", text: "Device" }), mBar);
       if (machineError || availableMachines.length < 2) {
         body.append(el("p", { class: "hint" }, machineError || "Looking for another device? ",
-          el("a", { class: "link", href: "#/machines", text: "Manage SSH connections", on: { click: () => dlg.close() } })));
+          el("a", { class: "link", href: "#/machines", text: "Manage SSH connections" })));
       }
     }
     if (browser.state.error) {
@@ -441,7 +465,10 @@ export function openFolderPickerDialog({
           attrs: listing ? { "data-path": listing.path } : {},
           on: { click: () => canChoose() && jump.isConnected && pick(listing.path) },
         }),
-        el("button", { class: "btn quiet", type: "button", id: "fpick-cancel", text: "Cancel", on: { click: () => dlg.close() } }),
+        el("button", { class: "btn quiet", type: "button", id: "fpick-cancel", text: "Cancel", on: { click: () => {
+          dlg.close();
+          unfinished.discard();
+        } } }),
       ),
     );
     syncChoice();
@@ -454,7 +481,32 @@ export function openFolderPickerDialog({
   }
 
   if (!dlg.open) dlg.showModal();
+  // Listen from here, so the page change that brings a draft back does not close it again.
+  window.addEventListener("hashchange", closePicker);
   render();
   focusFirst(body, ".proj-folder-item, .folder-pick-chip, button");
-  browser.load(looksLikePath(startPath) ? String(startPath).trim() : "", { focusList: true, quiet: true });
+  const place = () => ({
+    machine: browser.state.machine || "local",
+    path: browser.state.listing?.path || "",
+    typed: body.querySelector("#fpick-address")?.value || "",
+  });
+  let settled = false;
+  const unfinished = pickerDraft = openDraft(kind, {
+    label: title, root: dlg, restored: Boolean(draft),
+    snapshot: () => settled || !draft ? { ...place(), scroll: body.scrollTop } : draft.data,
+    compare: place,
+  });
+  const start = draft ? draft.data.path : looksLikePath(startPath) ? String(startPath).trim() : "";
+  browser.load(start, { machine: draft?.data.machine, focusList: true, quiet: !draft }).then(() => {
+    if (request !== pickerGeneration || !dlg.open) return;
+    settled = true;
+    if (!draft) return unfinished.rebase();
+    const { typed, scroll, path } = draft.data;
+    const address = body.querySelector("#fpick-address");
+    if (typed && typed !== path && address) {
+      address.value = typed;
+      address.dispatchEvent(new Event("input"));
+    }
+    restoreScroll(body, scroll);
+  });
 }

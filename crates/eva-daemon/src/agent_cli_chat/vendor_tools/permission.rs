@@ -2,10 +2,14 @@
 //! dynamically supplied Eva servers. Never create a persistent permission rule.
 use super::{Turn, FAILED};
 use crate::approvals_exec::{
-    register_harness_waiter, unregister_harness_waiter, wait_for_harness_decision_handle,
+    ask_and_wait, unregister_harness_waiter, wait_for_harness_decision_handle,
     HarnessWaitOutcome,
 };
+use crate::asking_off::Scope;
 use crate::router::Progress;
+use eva_approvals::{decide, Boxes, Mode, Verdict};
+use eva_plugins::access::{Caller, Says, Who};
+use eva_plugins::{PluginStore, UnavailableVault};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -214,10 +218,30 @@ impl<'a> Claude<'a> {
         {
             return false;
         }
+        // The person reads all of it, and Claude Code gets its own input back.
+        let details = eva_approvals::visible_command(&details);
         let title = format!("Allow Claude Code to use {tool} once?");
         let account = db.secrets_vault.scrub_output(&row.label);
         let summary = format!("{} · {account} · {tool}", row.service);
         let body = format!("{summary}\nArguments\n{details}");
+        let scope = Scope::chat(self.turn.dot, self.turn.thread);
+        // Off holds here too. What runs without a question elsewhere still asks here.
+        let caller = Caller { who: Who::Helper, only_reads: self.turn.read_only };
+        let judged = PluginStore::with_default_catalog(db.data_dir(), UnavailableVault).and_then(|store| store.app(&row.id));
+        let Ok(answer) = judged.map(|app| app.decide_named(tool, input, &db.data_dir(), &caller)) else {
+            return false;
+        };
+        if answer.says == Says::Off {
+            return false;
+        }
+        let step = answer.step;
+        let runs = |boxes| decide(Mode::Everything(boxes), &step) == Verdict::Run;
+        let covered = db.direct_chat && runs(Boxes::default());
+        if db.chat_goes_on(self.turn.dot, self.turn.thread).is_some_and(runs) {
+            db.note_auto_allowed(&scope, "local-owner", tool, &format!("{summary} {details}"));
+            progress("tools", &summary, None);
+            return true;
+        }
         let timeout = self
             .turn
             .timeout
@@ -226,16 +250,22 @@ impl<'a> Claude<'a> {
             return false;
         }
         let expires = chrono::Utc::now() + chrono::Duration::from_std(timeout).unwrap_or_default();
-        let payload = json!({"tool":tool,"summary":summary,"detail":details,
-            "plugin_engine":"claude","plugin_account":account,"plugin_service":row.service,
+        let mut payload = json!({"tool":tool,"summary":summary,"detail":details,
+            "plugin_engine":"claude","plugin_account":account,"plugin_service":row.service,"covered":covered,
             "dot_id":self.turn.dot,"thread_id":self.turn.thread,"turn_id":self.turn.id,
             "expires_at":expires.to_rfc3339_opts(chrono::SecondsFormat::Secs,true)});
-        let Ok(card) =
-            db.create_harness_approval(self.turn.dot, &title, &body, &payload.to_string())
+        if db.direct_chat {
+            payload["step"] = step.saved();
+        }
+        let Ok((card, waiter)) =
+            ask_and_wait(db, (self.turn.dot, &title, &body, &payload.to_string()), self.turn.id, id)
         else {
             return false;
         };
-        let waiter = register_harness_waiter(&card, self.turn.id, id);
+        if let Some(boxes) = db.chat_goes_on(self.turn.dot, self.turn.thread) {
+            // Everything may have been allowed while this card was being made.
+            crate::approvals_exec::answer_waiting(db, &scope, Mode::Everything(boxes));
+        }
         let started = Instant::now();
         progress("approval", "Claude Code needs your approval", Some(&card));
         let decision =

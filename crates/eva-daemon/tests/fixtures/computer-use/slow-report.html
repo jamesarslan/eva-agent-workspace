@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Report</title>
+<style>body{font:17px system-ui;max-width:640px;margin:40px auto}input,button{font:inherit;padding:8px}</style>
+<h1>Report</h1><div id="report" aria-busy="true"><p>Loading the report…</p></div>
+<script>
+fetch("/slow-data").then((r) => r.text()).then((code) => {
+  report.removeAttribute("aria-busy");
+  report.innerHTML = '<p>42 boats arrived. The check code of this report is <b></b>.</p><form action="/result/slow"><label>Check code <input name="code" autocomplete="off"></label> <button>Confirm</button></form>';
+  report.querySelector("b").textContent = new URLSearchParams(location.search).get("day") === "today" ? code : "11990";
+});
+</script></html>

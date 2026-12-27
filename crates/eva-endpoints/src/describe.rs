@@ -184,7 +184,7 @@ pub fn warnings(record: &EndpointRecord, model: &str, assumed: bool) -> Vec<Stri
             }
         } else if assumed {
             notes.push(format!(
-                "{label} did not report a context size for {ident}, so 32,768 tokens is assumed; set the context size on the connection if the server uses another value."
+                "{label} did not report a context size for {ident}, so 32,768 tokens is assumed; set the context size yourself if the server uses another value."
             ));
         }
     }

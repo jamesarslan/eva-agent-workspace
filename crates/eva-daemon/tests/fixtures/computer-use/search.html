@@ -1,0 +1,28 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Craft library</title>
+<style>body{font:17px system-ui;max-width:720px;margin:40px auto}input{font:inherit;padding:10px;width:70%}button{font:inherit;padding:10px}article{border-bottom:1px solid #ccc}</style>
+<h1>Craft library</h1>
+<form id="seek" role="search"><input id="q" type="search" placeholder="Search 400 guides"> <button aria-label="Search">Go</button></form>
+<div id="found"></div>
+<script>
+const guides = ["Paper lantern, small", "Paper lantern, large", "Paper boat", "Felt lantern", "Willow lantern, large", "Wool hat"];
+seek.onsubmit = (event) => {
+  event.preventDefault(); found.textContent = "Searching…";
+  const word = q.value.trim().toLowerCase();
+  setTimeout(() => {
+    const hits = guides.filter((name) => word && word.split(/\s+/).every((part) => name.toLowerCase().includes(part)));
+    found.replaceChildren(...hits.map((name) => {
+      const box = document.createElement("article"), title = document.createElement("h3"), link = document.createElement("a");
+      link.href = "#"; link.textContent = name;
+      link.onclick = (event) => { event.preventDefault(); show(name); };
+      title.append(link); box.append(title, "A guide in ten steps."); return box;
+    }));
+    if (!hits.length) found.textContent = "No guides found.";
+  }, 900);
+};
+function show(name) {
+  const title = document.createElement("h2"), save = document.createElement("button");
+  title.textContent = name; save.textContent = "Save to favourites";
+  save.onclick = async () => { await fetch("/result/search?guide=" + encodeURIComponent(name)); save.textContent = "Saved"; save.disabled = true; };
+  found.replaceChildren(title, save);
+}
+</script></html>

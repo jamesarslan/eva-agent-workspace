@@ -2,15 +2,17 @@
 // Model-written names can suggest a choice. Only reviewed local IDs go to Work.
 import { el } from "./dom.js";
 import { currentSessionRevision, fetchProjects, fetchLocalPresets, fetchWorkSessions, request } from "./api.js";
-import { action, chip, failure, field, head, link, loading, note, row, select, send, sheet, stack, sub } from "./studio.js";
+import { action, chip, failure, field, flash, head, link, loading, note, row, select, send, sheet, stack, sub } from "./studio.js";
 import { folderCheck } from "./device-checks.js";
 import { openAddProjectDialog } from "./view-projects.js";
 import { protectedDraftText, attachPastedSecretGuard } from "./secrets.js";
-import { checkedSignIn, modelConnectionInfo, signIns, usesSignIns } from "./model-connections.js";
+import { checkedSignIn, formatOmpProviderLabel, modelConnectionInfo, signIns, usesSignIns } from "./model-connections.js";
 import { workPluginPicker } from "./work-plugins.js";
 import { remoteSessions } from "./remote-watch.js";
 import { engineLabel } from "./agent-model.js";
+import { customSelect } from "./components.js";
 import { connectPlanner, readWorkBrief, importWorkBrief, exportWorkBrief } from "./work-brief.js";
+import { onResume, openDraft, restoreScroll, takeDraft } from "./drafts.js";
 
 const engines = {eva:"Eva Native",omp:"OMP",codex:"Codex",claude:"Claude Code",freehand:"FreeHand"};
 const engineId = value => value === "harness" ? "eva" : value;
@@ -42,7 +44,8 @@ function available(report,engine) {
         ok:true,preset:"default",model:report.omp_default_model||"",effort:report.omp_default_thinking||"",account:""});
     }
     for(const m of report.omp_models||report.omp?.models||[]) {
-      if(m.selector && !presets.has(m.selector)) items.push({key:m.selector,label:m.selector,ok:m.ready!==false,model:m.selector,preset:m.selector,account:""});
+      if(m.selector && !presets.has(m.selector)) items.push({key:m.selector,label:m.name||m.selector,sub:m.name?m.selector:"",
+        group:formatOmpProviderLabel(m.selector.split("/")[0]),ok:m.ready!==false,model:m.selector,preset:m.selector,account:""});
     }
   }
   if(usesSignIns(engine)){
@@ -94,15 +97,27 @@ function inferJob(d,agent,people,prefs,report,folders,scope,manual){
 const assignmentURL=id=>"#/work/s/"+encodeURIComponent(id);
 const ticketBase=()=>crypto.randomUUID().replaceAll("-","");
 
-export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarted=null,onChange=null}={}) {
+// `draft` is an unfinished plan to continue, with the answers its first opener gave.
+export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarted=null,onChange=null,draft=null}={}) {
+  const draftKey=draft?.key || item?.id || (task ? "chat" : "new");
+  if(!draft) {
+    const kept=takeDraft("plan",draftKey);
+    if(kept?.data.task===task) draft=kept;
+  }
+  let saved=draft?.data || null;
+  if(draft) {
+    ({agent,item,task,project}=structuredClone(saved));
+    onStarted ||= draft.held?.onStarted;
+    onChange ||= draft.held?.onChange;
+  }
   const session=currentSessionRevision();
-  const panel=sheet(item?.draft?.title||"Plan Work", {size:"wide",onClose:()=>{
-    for(const j of jobs) j.plugins.dispose();
+  const panel=sheet(item?.draft?.title||"Plan work", {size:"wide",onClose:()=>{
+    for(const j of jobs) { j.picked=j.plugins.draft();j.plugins.dispose(); }
   }});
   panel.dialog.classList.add("work-plan");
   const active=()=>panel.dialog.open && session===currentSessionRevision();
   let folders=[],people=[],report,indexForEditor,prefs={},jobs=[],busy=false;
-  let imported=false,title=item?.draft?.title||"Plan Work";
+  let imported=!!saved?.imported,title=saved?.title||item?.draft?.title||"Plan work";
   const seed=item?.id||ticketBase();
   const notice=stack(),board=el("div",{class:"work-plan-grid"});
   const isPending=j=>!j.result;
@@ -113,8 +128,8 @@ export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarte
   const personLabel=j=>owner(j)?.name || engines[runner(j)] || "Choose an agent";
   const options=j=>prefs[owner(j)?.id]?.options;
   function accessModes(j){
-    return report.trust_modes.filter(m=>m.allowed && ["strict","ask","experienced_engineer"].includes(m.id)
-      && !(m.id==="experienced_engineer" && options(j)?.ask_changes)
+    return (report.agent_access?.[runner(j)] || report.trust_modes).filter(m=>m.allowed && ["strict","ask","edits","experienced_engineer"].includes(m.id)
+      && !(["edits","experienced_engineer"].includes(m.id) && options(j)?.ask_changes)
       && !(runner(j)==="freehand" && m.id!=="experienced_engineer"));
   }
   function defaultAccess(j){
@@ -128,6 +143,22 @@ export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarte
     plugins.box.removeAttribute("id");
     return Object.assign(j,{ticket,plugins,trust:defaultAccess(j),error:""});
   }
+  // Tickets and results come back too, so a job that already started is never started again.
+  function savedJob({plugins,...values}) {
+    const j=Object.assign(newJob(),structuredClone(values));
+    j.plugins.restore(plugins);
+    return j;
+  }
+  const jobValues=j=>({actor:j.actor,project:j.project,model:j.model,origin:j.origin,task:j.task,purpose:j.purpose,
+    ticket:j.ticket,trust:j.trust,plugins:j.picked || j.plugins.draft(),existing:!!j.existing,
+    result:j.result ? {id:j.result.id,title:j.result.title,project_name:j.result.project_name,harness:j.result.harness,preset:j.result.preset} : null});
+  const form=panel.draft=openDraft("plan",{
+    key:draftKey,label:"Plan work",root:panel.dialog,restored:!!draft,
+    snapshot:()=>({agent:agent && {id:agent.id,name:agent.name},item,task,project,title,imported,
+      jobs:saved ? saved.jobs : jobs.map(jobValues),scroll:saved ? saved.scroll : panel.body.scrollTop}),
+    compare:()=>jobs.map(j=>{const {ticket,origin,...choices}=jobValues(j);return choices;}),
+    held:()=>({onStarted,onChange}),
+  });
   function syncPlugins(j) {
     const model=choice(j);
     j.plugins.sync({enabled:report.omp_preset_tools===true,project:target(j),agent:runner(j),account:model?.account,
@@ -142,11 +173,42 @@ export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarte
     field.addEventListener("input",()=>change(field.value));
     return field;
   }
+  async function createAgent(j,draft=null){
+    try{
+      const {openAgentEditor}=await import("./view-agents.js");
+      if(!active())return;
+      openAgentEditor({record:indexForEditor,projects:folders,projectsOk:true,startProject:j.project,draft,parent:form.id,
+        context:jobs.indexOf(j),done:async(id)=>{
+          try {
+            const latest=await request("/api/agents");
+            if(!active())return;
+            const person=latest.dots.find(d=>d.id===id);
+            if(!person||!latest.agent_settings[id]) throw Error("Could not verify the new agent. Refresh Work to see it.");
+            prefs[id]=latest.agent_settings[id];people.push(person);
+            const o=prefs[id].options;
+            j.actor=namedActor(person,prefs,report,o.model.engine);
+            j.project=o.project||j.project;
+            j.model=savedChoice(runner(j),o.model,report);
+            j.trust=defaultAccess(j);
+            draw();
+          } catch(e) {notice.replaceChildren(note(failure(e),"error"));}
+        }});
+    } catch(e) {notice.replaceChildren(note(failure(e),"error"));}
+  }
+  function openRemote(draft=null){
+    const o=prefs[agent?.id]?.options;
+    remoteSessions({target:o?.remote_computer,folder:o?.remote_folder,index:indexForEditor,
+      brief:jobs.length===1 ? jobs[0].task : "",draft,parent:form.id});
+  }
+  function startedWith({project_name,harness,preset}){
+    const model=available(report,harness).find(m=>!m.account && m.preset===preset);
+    return [project_name,engines[harness]||harness,model?.label].filter(Boolean).join(" · ");
+  }
   function card(j,n){
     const area=el("section",{class:"work-plan-job",attrs:{"aria-label":"Job "+(n+1)}});
     if (j.result) {
       area.append(row(chip("Job "+(n+1)),chip(j.existing?"Already started":"Started","ok")),
-        head(j.result.title || j.purpose),sub([j.result.project_name,j.result.harness,j.result.preset].filter(Boolean).join(" · ")),
+        head(j.result.title || j.purpose),sub(startedWith(j.result)),
         row(link("Open session",assignmentURL(j.result.id),"primary")));
       return area;
     }
@@ -156,15 +218,23 @@ export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarte
       if (canRunOmp(p,prefs,report))actors.push(["omp-role:"+p.id,p.name+" · OMP"]);
     }
     actors.push(...Object.entries(engines).map(([id,name])=>[id,name]));
+    if(j.actor && !actors.some(([id])=>id===j.actor))actors.push([j.actor,"Agent · Unavailable",true]);
     const actor=select("Agent",actors,j.actor,v=>{
       j.actor=v;
       j.model=savedChoice(runner(j),options(j)?.model,report);
       j.trust=defaultAccess(j);
       update();
     });
-    const projectSelect=select("Project",[["","Choose a project folder"],...folders.map(p=>[p.id,folders.some(f=>f.id!==p.id && f.name===p.name) ? p.name+" · "+p.folder : p.name])],j.project,v=>{j.project=v;update();});
+    // A draft can name something that has since gone. Show it instead of silently clearing it.
+    const missing=(rows,value,text)=>value && !rows.some(([key])=>key===value) ? [...rows,[value,text+" · Unavailable",true]] : rows;
+    const projectSelect=select("Project",missing([["","Choose a project folder"],...folders.map(p=>[p.id,folders.some(f=>f.id!==p.id && f.name===p.name) ? p.name+" · "+p.folder : p.name])],j.project,"Project"),j.project,v=>{j.project=v;update();});
     const modelList=available(report,runner(j));
-    const preset=select("Model or preset",[["","Choose a model or preset"],...modelList.map(m=>[m.key,m.label+(m.ok?"":" · Unavailable"),!m.ok])],j.model,v=>{j.model=v;update();});
+    const modelRows=[{value:"",label:"Choose a model or preset"},...modelList.map(m=>({value:m.key,label:m.label+(m.ok?"":" · Unavailable"),
+      subtitle:m.sub||"",group:m.group||"",disabled:!m.ok}))];
+    if(j.model && !modelList.some(m=>m.key===j.model))
+      modelRows.push({value:j.model,label:j.model.replace(/^account:/,"Account ")+" · Unavailable",disabled:true});
+    const preset=customSelect({ariaLabel:"Model or preset",value:j.model,options:modelRows,searchable:true,filterGroups:true,
+      wideMenu:true,onChange:v=>{j.model=v;update();}});
     const modes=accessModes(j);
     const trust=select("Access",modes.map(m=>[m.id,m.label]),j.trust,v=>{j.trust=v;update();});
     const addFolder=()=>openAddProjectDialog({projects:folders,allowExisting:true,onAdded:p=>{
@@ -178,7 +248,7 @@ export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarte
       const selection=area.contains(document.activeElement)?document.activeElement?.getAttribute("aria-label"):"";
       const next=card(j,n);
       area.replaceWith(next);
-      if(selection) Array.from(next.querySelectorAll("select")).find(x=>x.getAttribute("aria-label")===selection)?.focus({preventScroll:true});
+      if(selection) Array.from(next.querySelectorAll("select,.custom-select-trigger")).find(x=>x.getAttribute("aria-label")===selection)?.focus({preventScroll:true});
     };
     const mode=modes.find(m=>m.id===j.trust);
     const model=choice(j);
@@ -191,28 +261,7 @@ export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarte
     };
     updateError();
     const message=input("Task",j.task,"What should this agent deliver and verify?",v=>{j.task=v;updateError();},4);
-    const create=async()=>{
-      try{
-        const {openAgentEditor}=await import("./view-agents.js");
-        if(!active())return;
-        openAgentEditor({record:indexForEditor,projects:folders,projectsOk:true,startProject:j.project,done:async(id)=>{
-          try {
-            const saved=await request("/api/agents");
-            if(!active())return;
-            const person=saved.dots.find(d=>d.id===id);
-            if(!person||!saved.agent_settings[id]) throw Error("Could not verify the new agent. Refresh Work to see it.");
-            prefs[id]=saved.agent_settings[id];people.push(person);
-            const o=prefs[id].options;
-            j.actor=namedActor(person,prefs,report,o.model.engine);
-            j.project=o.project||j.project;
-            j.model=savedChoice(runner(j),o.model,report);
-            j.trust=defaultAccess(j);
-            draw();
-          } catch(e) {notice.replaceChildren(note(failure(e),"error"));}
-        }});
-      } catch(e) {notice.replaceChildren(note(failure(e),"error"));}
-    };
-    area.append(row(chip("Job "+(n+1)), action("New agent",create,"quiet","plus"), jobs.length>1 ? action("Remove",()=>{
+    area.append(row(chip("Job "+(n+1)), action("New agent",()=>createAgent(j),"quiet","plus"), jobs.length>1 ? action("Remove",()=>{
       j.plugins.dispose();jobs=jobs.filter(a=>a!==j);draw();
     },"quiet") : null));
     const requested=[j.origin.agent,j.origin.runner==="omp" && "OMP",j.origin.project,j.origin.preset].filter(Boolean).join(" · ");
@@ -222,7 +271,7 @@ export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarte
       el("div",{class:"work-plan-folder"},field("Project",projectSelect),action("Add project",addFolder,"quiet","plus")),
       el("div",{class:"studio-sub"},target(j)?.folder||"Select a registered folder on this computer.", " ",folderCheck(report,target(j))),
       el("div",{class:"work-plan-pair"},field("Agent",actor),field("Access",trust)),
-      field("Model or preset",preset));
+      el("div",{class:"studio-field"},el("span",{text:"Model or preset"}),preset));
     if (owner(j)) {
       const o=options(j);
       const access={orchestrator:"Project tools",read_only:"Read only",worktree_write:"Project files",draft_only:"Read only"}[owner(j).capability]||"Read only";
@@ -243,7 +292,7 @@ export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarte
     else if(runner(j)==="freehand")area.append(note("FreeHand can run commands without asking. Use only in a trusted folder.","warn"));
     else area.append(sub(runner(j)==="eva" && mode.id==="experienced_engineer" ?
       "Smart allows routine edits and checks in this folder. Sensitive or risky actions need approval." :
-      ["claude","codex"].includes(runner(j))?"The external agent controls its own tools and permission prompts.":mode.description));
+      mode.description));
     if(model?.detail && runner(j)!=="eva" && !model.detail.startsWith("Ready ("))area.append(sub(model.detail));
     syncPlugins(j);
     area.append(j.plugins.box);
@@ -261,7 +310,7 @@ export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarte
     if(!choice(j))return "Choose an available model or preset.";
     if(runner(j)==="eva" && target(j).sandbox_enabled)return "Native project tools need a local checkout. Choose another folder or a sandbox-compatible agent.";
     if(!accessModes(j).some(m=>m.id===j.trust))return "Choose an available access level.";
-    return "";
+    return j.plugins.waiting();
   }
   function payload(j) {
     const model=choice(j);
@@ -329,9 +378,7 @@ export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarte
       sub("Each job starts a separate Work session. The previous chat stays here. Folder defaults stay unchanged."),
       notice,board);
     if(indexForEditor.machines?.length){
-      const o=prefs[agent?.id]?.options;
-      panel.body.insertBefore(row(action("Remote sessions",()=>remoteSessions({target:o?.remote_computer,folder:o?.remote_folder,
-        index:indexForEditor,brief:jobs.length===1 ? jobs[0].task : ""})),sub("Inspect or start a separate pane over SSH.")),notice);
+      panel.body.insertBefore(row(action("Remote sessions",()=>openRemote()),sub("Inspect or start a separate pane over SSH.")),notice);
     }
     notice.replaceChildren();
     board.replaceChildren(...jobs.map(card));
@@ -351,7 +398,7 @@ export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarte
       board.lastElementChild.querySelector("input").focus();
     },"","plus");
     if(jobs.length<4)panel.foot.append(add);
-    panel.foot.append(action("Cancel",panel.close,"quiet"),action("Review "+pending.length+(pending.length===1?" job":" jobs"),review,"primary"));
+    panel.foot.append(action("Cancel",panel.cancel,"quiet"),action("Review "+pending.length+(pending.length===1?" job":" jobs"),review,"primary"));
   }
   function review() {
     if(busy||!active())return;
@@ -387,7 +434,9 @@ export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarte
     summary.append(sub("Each session can use the tools allowed by its agent and access setting. The selected providers may charge for model use."));
     panel.body.replaceChildren(summary);
     panel.body.scrollTop=0;
-    panel.foot.replaceChildren(action("Back",draw),action(entries.length===1?"Start job":"Start "+entries.length+" jobs",()=>start(entries),"primary"));
+    panel.foot.replaceChildren(action("Back",draw),action(entries.length===1?"Start job":"Start "+entries.length+" jobs",()=>{
+      if(!busy)void form.submit(()=>start(entries),()=>jobs.every(j=>j.result));
+    },"primary"));
   }
   async function start(entries) {
     if(!active() || busy)return;
@@ -401,7 +450,7 @@ export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarte
         const match=distinct(available(latest,body.harness),p=>p.ok && p.key===model.key);
         const folder=projects.projects.find(p=>p.id===j.project && p.shown!==false);
         if (!match || match.label!==model.label || match.model!==model.model || match.effort!==model.effort ||
-            !latest.trust_modes.some(m=>m.id===j.trust && m.allowed) ||
+            !(latest.agent_access?.[runner(j)] || latest.trust_modes).some(m=>m.id===j.trust && m.allowed) ||
             !folder || folder.folder!==target(j).folder || !!folder.sandbox_enabled!==!!target(j).sandbox_enabled ||
             (body.assignment.agent_id && current.agent_settings[body.assignment.agent_id]?.revision!==body.assignment.revision)){
           j.error="Folder, agent or model settings changed. Close this plan and review the new choices.";
@@ -422,7 +471,10 @@ export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarte
           onChange?.(result.session);
         } catch(e) { j.error=failure(e); }
       }
-      if(jobs.every(j=>j.result))await onStarted?.();
+      if(jobs.every(j=>j.result)) {
+        await onStarted?.();
+        if(!panel.dialog.open)flash("Your planned jobs started. Open Work to follow them.");
+      }
       draw();
     } catch(e){
       draw();
@@ -432,7 +484,7 @@ export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarte
   async function init(){
     panel.body.replaceChildren(loading("Loading local agents and projects…"));
     try {
-      const [index,projects,presets,sessions]=await Promise.all([request("/api/agents"),fetchProjects(),fetchLocalPresets(),item ? fetchWorkSessions() : null]);
+      const [index,projects,presets,sessions]=await Promise.all([request("/api/agents"),fetchProjects(),fetchLocalPresets(),item || saved ? fetchWorkSessions() : null]);
       if(!active())return;
       if(!presets.work_assignments) throw Error("Update the local Eva service to start a Work plan.");
       report=presets;
@@ -440,6 +492,25 @@ export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarte
       folders=projects.projects.filter(p=>p.shown!==false && p.folder_exists!==false);
       prefs=index.agent_settings;
       people=index.dots.filter(p=>p.enabled!==false && prefs[p.id] && !prefs[p.id].archived);
+      const markStarted=()=>{
+        for(const j of jobs) {
+          const existing=sessions?.sessions?.find(s=>s.assignment?.ticket===j.ticket);
+          if(existing){j.result=existing;j.existing=true;}
+        }
+      };
+      if(saved?.jobs.length) {
+        jobs=saved.jobs.map(savedJob);
+        const {scroll}=saved;
+        saved=null;
+        markStarted();
+        panel.name.textContent=title;
+        draw();
+        restoreScroll(panel.body,scroll);
+        onResume("agent",d=>createAgent(jobs[d.data.context]||jobs[0],d),{owner:panel.dialog,parent:form.id});
+        onResume("remote",openRemote,{owner:panel.dialog,parent:form.id});
+        return;
+      }
+      saved=null;
       if(!item && task.trimStart().startsWith("{")) {
         try {loadImported(readWorkBrief(task));}
         catch(e){
@@ -450,11 +521,9 @@ export function reviewWorkPlan({agent=null,item=null,task="",project="",onStarte
       }
       const briefs=item?.draft.jobs || [{task}];
       jobs=briefs.map((d,i)=>newJob(d,i));
-      for(const j of jobs) {
-        const existing=sessions?.sessions?.find(s=>s.assignment?.ticket===j.ticket);
-        if(existing){j.result=existing;j.existing=true;}
-      }
+      markStarted();
       draw();
+      form.rebase();
     } catch(e) {
       if(active())panel.body.replaceChildren(note(failure(e),"error"),row(action("Try again",init)));
     }

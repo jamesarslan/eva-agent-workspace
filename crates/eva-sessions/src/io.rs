@@ -1,12 +1,12 @@
 use std::fs::{self, File};
-use std::io::{self, BufRead, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
 use ring::digest::{digest, SHA256};
 use serde_json::{Map, Value};
 
-/// Reads up to `limit` bytes from a regular file, transparently streaming `.zst` decompression.
-pub fn head(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+/// Opens a regular file, transparently streaming `.zst` decompression.
+fn open(path: &Path) -> io::Result<Box<dyn Read>> {
     let meta = fs::metadata(path)?;
     if !meta.file_type().is_file() {
         return Err(io::Error::new(
@@ -15,21 +15,41 @@ pub fn head(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
         ));
     }
     let file = File::open(path)?;
-    let mut out = Vec::new();
     if path.extension().and_then(|e| e.to_str()) == Some("zst") {
-        let decoder = zstd::stream::read::Decoder::new(file)?;
-        decoder.take(limit as u64).read_to_end(&mut out)?;
+        Ok(Box::new(zstd::stream::read::Decoder::new(file)?))
     } else {
-        file.take(limit as u64).read_to_end(&mut out)?;
+        Ok(Box::new(file))
     }
+}
+
+/// Reads up to `limit` bytes from a regular file, transparently streaming `.zst` decompression.
+pub fn head(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    open(path)?.take(limit as u64).read_to_end(&mut out)?;
     Ok(out)
 }
 
-/// Reads a single line up to `cap` bytes (matching Python `stream.readline(cap)`).
-pub(crate) fn read_bounded_line(reader: &mut impl BufRead, cap: usize) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    reader.take(cap as u64).read_until(b'\n', &mut buf)?;
-    Ok(buf)
+/// The lines of a file, one after the other in the same buffer.
+pub(crate) struct Lines {
+    reader: BufReader<io::Take<Box<dyn Read>>>,
+    line: Vec<u8>,
+}
+
+/// Longest line that is read whole. A longer one arrives in pieces, which are no records.
+const LONGEST_LINE: u64 = 32 * 1024 * 1024;
+
+impl Lines {
+    /// Those within the first `limit` bytes.
+    pub fn open(path: &Path, limit: u64) -> io::Result<Self> {
+        let reader = BufReader::with_capacity(64 * 1024, open(path)?.take(limit));
+        Ok(Self { reader, line: Vec::new() })
+    }
+
+    pub fn next(&mut self) -> Option<&[u8]> {
+        self.line.clear();
+        let read = (&mut self.reader).take(LONGEST_LINE).read_until(b'\n', &mut self.line).ok()?;
+        (read > 0).then_some(self.line.as_slice())
+    }
 }
 
 /// Parses a JSON byte slice, returning `None` on malformed or deeply nested input.
@@ -37,24 +57,12 @@ pub fn parse(raw: &[u8]) -> Option<Value> {
     serde_json::from_slice(raw).ok()
 }
 
-/// Parses JSON object records from newline-delimited bytes, dropping an incomplete trailing line.
-pub fn records(data: &[u8]) -> Vec<Map<String, Value>> {
-    let pieces: Vec<&[u8]> = data.split(|&b| b == b'\n').collect();
-    let slice = if pieces.len() > 1 {
-        &pieces[..pieces.len() - 1]
-    } else {
-        &pieces[..]
-    };
-    let mut out = Vec::new();
-    for raw in slice {
-        if raw.is_empty() {
-            continue;
-        }
-        if let Some(Value::Object(map)) = parse(raw) {
-            out.push(map);
-        }
+/// Parses one line of a file whose lines are JSON objects.
+pub(crate) fn record(line: &[u8]) -> Option<Map<String, Value>> {
+    match parse(line) {
+        Some(Value::Object(map)) => Some(map),
+        _ => None,
     }
-    out
 }
 
 /// Returns the lowercase hexadecimal SHA-256 digest of `bytes`.

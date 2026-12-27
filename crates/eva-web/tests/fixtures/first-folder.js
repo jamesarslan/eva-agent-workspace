@@ -11,12 +11,6 @@
       await new Promise(resolve => requestAnimationFrame(resolve));
     }
   };
-  const choose = (sel, next) => {
-    const node = $(sel);
-    check(node && !node.disabled, sel + " unavailable");
-    node.value = next;
-    node.dispatchEvent(new Event("change", { bubbles:true }));
-  };
   let release, waiting = false, presets = 0;
   const hold = new Promise(resolve => { release = resolve; });
   const projects = [
@@ -83,18 +77,18 @@
     const text = "Describe my draft";
     $("#chat-input").value = text;
     $("#chat-input").dispatchEvent(new Event("input", { bubbles:true }));
-    const project = "#chat-composer-project";
-    choose(project, projects[0].id);
-    check($(project).value === projects[0].id && $("#chat-input").value === text, "first folder dropped");
-    const pill = () => $(".chat-plugins-pill");
-    pill().click();
+    const project = "chat-composer-project";
+    await boxKit.pick(project, projects[0].id);
+    check(boxKit.value(project) === projects[0].id && $("#chat-input").value === text, "first folder dropped");
+    await boxKit.pick("chat-plus", "apps", "all-tools");
     await wait(() => $('[data-chat-plugin]:enabled'), "vendor picker");
     $('[data-chat-plugin]').click();
     $("#chat-plugins .primary").click();
-    await wait(() => !$("#chat-plugins") && pill().textContent.includes("1"), "tools not applied");
-    choose(project, projects[1].id);
-    check($(project).value === projects[1].id && !pill().textContent.includes("1") &&
-      $("#chat-model-connection").value === profile.id && $("#chat-input").value === text, "tool or destination drift");
+    await wait(() => !$("#chat-plugins"), "the choice of tools stays open");
+    check((await boxKit.note("chat-plus", "apps")).startsWith("1 of"), "tools not applied");
+    await boxKit.pick(project, projects[1].id);
+    check(boxKit.value(project) === projects[1].id && await boxKit.note("chat-plus", "apps") === "Off" &&
+      boxKit.account() === profile.id && $("#chat-input").value === text, "tool or destination drift");
     $("#chat-input").form.requestSubmit();
     await wait(() => document.body.textContent.includes("Could not verify the new chat and folder"), "did not block a wrong folder");
     check(posts.length === 1 && posts[0].path.endsWith("/threads") && posts[0].body.project_id === projects[1].id &&

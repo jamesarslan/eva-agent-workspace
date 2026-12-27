@@ -8,12 +8,12 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
 use clap::Args;
-use eva_setup::{Platform, RealHost, SetupHost, CONFIG_FILE_NAME};
+use eva_setup::{Platform, RealHost, SetupHost};
 use serde::{Deserialize, Serialize};
 
-use crate::program_lookup;
-use crate::service_cmd::{daemon_not_answering_message, daemon_on_path};
-use crate::setup_cmd::{daemon_data_dir, resolve_daemon_bin};
+use crate::{first_start, program_lookup};
+use crate::service_cmd::{daemon_not_answering_message, daemon_on_path, PID_FILE_NAME};
+use crate::setup_cmd::{daemon_data_dir, is_custom_data_dir, resolve_daemon_bin};
 use crate::{emit_error, out_line, print_json, Style};
 
 pub(crate) const DEFAULT_BIND: &str = "127.0.0.1:4310";
@@ -32,6 +32,10 @@ pub(crate) struct OpenArgs {
     /// Start the daemon in the background if it is not already answering.
     #[arg(long)]
     pub(crate) start: bool,
+
+    /// Open this page of Eva, for example "#/routines".
+    #[arg(long, value_name = "PAGE")]
+    pub(crate) page: Option<String>,
 
     /// Use a specific Eva data folder instead of the default EVA_HOME.
     #[arg(long, value_name = "DIR")]
@@ -176,7 +180,8 @@ impl OpenHost for SystemOpenHost {
 
     fn start_daemon(&self, daemon_bin: &Path, data_dir: &Path) -> Result<(), String> {
         let mut cmd = Command::new(daemon_bin);
-        cmd.arg("--home")
+        eva_router::with_own_keys(&mut cmd)
+            .arg("--home")
             .arg(data_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -192,45 +197,17 @@ impl OpenHost for SystemOpenHost {
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
             cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         }
-        cmd.spawn().map(|_| ()).map_err(|e| {
-            format!(
-                "Could not start Eva daemon '{}': {e}",
-                daemon_bin.display()
-            )
-        })
+        // Eva goes on when the terminal that started her is closed or gets a Ctrl+C.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let child = cmd.spawn().map_err(|e| format!("Could not start Eva daemon '{}': {e}", daemon_bin.display()))?;
+        // `eva service stop` and `restart` find her by this.
+        let _ = std::fs::write(data_dir.join(PID_FILE_NAME), format!("{}\n", child.id()));
+        Ok(())
     }
 
     fn open_browser(&self, url: &str) -> Result<(), String> {
-        let (program, args): (&str, Vec<&str>) = match self.platform {
-            Platform::Linux => ("xdg-open", vec![url]),
-            Platform::MacOs => ("open", vec![url]),
-            Platform::Windows => ("cmd", vec!["/C", "start", "", url]),
-        };
-        let exe = program_lookup::find_program(program).ok_or_else(|| {
-            format!("Could not find browser launcher '{program}' on PATH. Open {url} manually.")
-        })?;
-        let mut cmd = Command::new(&exe);
-        cmd.args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let status = cmd
-            .status()
-            .map_err(|e| format!("Could not launch default browser via '{program}': {e}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "Browser launcher '{program}' exited with status {:?}. Open {url} manually.",
-                status.code()
-            ))
-        }
+        crate::browser::show(url)
     }
 
     fn open_app_window(&self, url: &str) -> Result<Option<String>, String> {
@@ -262,11 +239,65 @@ impl OpenHost for SystemOpenHost {
     }
 }
 
+/// Open a page of the running Eva in the person's browser.
+pub(crate) fn show_page(url: &str) -> Result<(), String> {
+    crate::browser::show(url)
+}
+
+/// Start this install's Eva and wait until it answers.
+pub(crate) fn start_eva() -> Result<(), String> {
+    let setup = RealHost::new();
+    let data_dir = daemon_data_dir(&setup.home_dir());
+    let (host, port, url) = resolve_app_address(&read_configured_bind(&data_dir)?)?;
+    let program = resolve_daemon_bin(setup.platform());
+    let open_host = SystemOpenHost::new(setup.platform());
+    if start_and_wait(&open_host, &program, &data_dir, &host, port)? {
+        return Ok(());
+    }
+    let on_path = daemon_on_path(setup.platform());
+    Err(daemon_not_answering_message(&url, &setup, &data_dir, &program, on_path))
+}
+
+/// Whether Eva answered within a few seconds.
+fn start_and_wait(host: &dyn OpenHost, program: &Path, data_dir: &Path, address: &str, port: u16) -> Result<bool, String> {
+    host.start_daemon(program, data_dir)?;
+    if host.check_health(address, port).is_ok() {
+        return Ok(true);
+    }
+    // The very first start also makes the database.
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(150));
+        if host.check_health(address, port).is_ok() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn run_open(args: OpenArgs, json: bool, style: &Style) -> io::Result<ExitCode> {
     let setup_host = RealHost::new();
-    let data_dir = args
-        .home
-        .unwrap_or_else(|| daemon_data_dir(&setup_host.home_dir()));
+    if let Some(home) = &args.home {
+        // Setup and the question for the sign-in link look for the folder there.
+        std::env::set_var("EVA_HOME", home);
+    }
+    let data_dir = daemon_data_dir(&setup_host.home_dir());
+    let page = match args.page.as_deref().map(|page| eva_setup::own_page(page).ok_or(page)) {
+        Some(Err(page)) => {
+            let message = format!("\"{page}\" is not a page of Eva. A page looks like \"#/routines\".");
+            return emit_error(&message, json, 2);
+        }
+        Some(Ok(page)) => page,
+        None => "",
+    };
+    if args.start && !args.print && eva_setup::is_new(&data_dir) {
+        let usual_folder = !is_custom_data_dir(&setup_host.home_dir(), &data_dir);
+        if let Err(msg) = first_start::set_up(&data_dir, usual_folder) {
+            return emit_error(&msg, json, 1);
+        }
+        if eva_setup::is_autostart_registered_for(&setup_host, &data_dir) {
+            wait_for_answer(&data_dir);
+        }
+    }
     let daemon_bin = resolve_daemon_bin(setup_host.platform());
     let on_path = daemon_on_path(setup_host.platform());
     let open_host = SystemOpenHost::new(setup_host.platform());
@@ -279,9 +310,21 @@ pub(crate) fn run_open(args: OpenArgs, json: bool, style: &Style) -> io::Result<
         args.app,
         args.start,
         &open_host,
+        &|start| first_start::address(&data_dir, start, page),
         json,
         style,
     )
+}
+
+/// The service manager just started Eva. A second one beside her would only be in the way.
+fn wait_for_answer(data_dir: &Path) {
+    let Ok((host, port, _)) = read_configured_bind(data_dir).and_then(|bind| resolve_app_address(&bind)) else { return };
+    for _ in 0..40 {
+        if probe_daemon_health(&host, port).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 #[cfg(test)]
@@ -305,6 +348,7 @@ pub(crate) fn run_open_with(
         app_mode,
         false,
         host,
+        &str::to_owned,
         json,
         style,
     )
@@ -320,6 +364,7 @@ pub(crate) fn run_open_with_host(
     app_mode: bool,
     start_if_stopped: bool,
     host: &dyn OpenHost,
+    address: &dyn Fn(&str) -> String,
     json: bool,
     style: &Style,
 ) -> io::Result<ExitCode> {
@@ -349,20 +394,10 @@ pub(crate) fn run_open_with_host(
     if host.check_health(&connect_host, port).is_err() {
         let mut ready = false;
         if start_if_stopped {
-            if let Err(err) = host.start_daemon(daemon_bin, data_dir) {
-                return emit_error(&err, json, 1);
-            }
-            if host.check_health(&connect_host, port).is_ok() {
-                ready = true;
-            } else {
-                for _ in 0..20 {
-                    std::thread::sleep(Duration::from_millis(150));
-                    if host.check_health(&connect_host, port).is_ok() {
-                        ready = true;
-                        break;
-                    }
-                }
-            }
+            ready = match start_and_wait(host, daemon_bin, data_dir, &connect_host, port) {
+                Ok(ready) => ready,
+                Err(err) => return emit_error(&err, json, 1),
+            };
         }
         if !ready {
             let msg = daemon_not_answering_message(&url, setup_host, data_dir, daemon_bin, on_path);
@@ -370,8 +405,9 @@ pub(crate) fn run_open_with_host(
         }
     }
 
+    let address = address(&url);
     if app_mode {
-        match host.open_app_window(&url) {
+        match host.open_app_window(&address) {
             Ok(Some(browser)) => {
                 if json {
                     return print_json(&OpenOutput {
@@ -388,7 +424,7 @@ pub(crate) fn run_open_with_host(
                 return Ok(ExitCode::SUCCESS);
             }
             Ok(None) => {
-                if let Err(err) = host.open_browser(&url) {
+                if let Err(err) = host.open_browser(&address) {
                     return emit_error(&err, json, 1);
                 }
                 if json {
@@ -409,7 +445,7 @@ pub(crate) fn run_open_with_host(
         }
     }
 
-    if let Err(err) = host.open_browser(&url) {
+    if let Err(err) = host.open_browser(&address) {
         return emit_error(&err, json, 1);
     }
 
@@ -427,15 +463,18 @@ pub(crate) fn run_open_with_host(
     Ok(ExitCode::SUCCESS)
 }
 
+fn read_partial_config(path: &Path) -> Result<PartialEvaConfig, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Could not read config file '{}': {e}", path.display()))?;
+    toml::from_str(&raw).map_err(|e| crate::settings_cmd::format_toml_parse_error(path, &raw, &e))
+}
+
 pub(crate) fn read_configured_bind_if_present(data_dir: &Path) -> Result<Option<String>, String> {
-    let config_path = data_dir.join(CONFIG_FILE_NAME);
-    if !config_path.is_file() {
+    // Eva starts with her last working settings when the file is broken, so look for her there.
+    let Some(in_use) = eva_doctor::settings::path_in_use(&crate::doctor_repair::host(data_dir)) else {
         return Ok(None);
-    }
-    let raw = fs::read_to_string(&config_path)
-        .map_err(|e| format!("Could not read config file '{}': {e}", config_path.display()))?;
-    let parsed = toml::from_str::<PartialEvaConfig>(&raw)
-        .map_err(|e| crate::settings_cmd::format_toml_parse_error(&config_path, &raw, &e))?;
+    };
+    let parsed = read_partial_config(&in_use)?;
     Ok(Some(
         parsed
             .server
@@ -445,6 +484,8 @@ pub(crate) fn read_configured_bind_if_present(data_dir: &Path) -> Result<Option<
             .unwrap_or_else(|| DEFAULT_BIND.to_string()),
     ))
 }
+
+pub(crate) use crate::base::written_port;
 
 pub(crate) fn read_configured_bind(data_dir: &Path) -> Result<String, String> {
     Ok(read_configured_bind_if_present(data_dir)?.unwrap_or_else(|| DEFAULT_BIND.to_string()))
@@ -540,6 +581,7 @@ fn resolve_socket_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eva_setup::CONFIG_FILE_NAME;
     use std::cell::RefCell;
     use std::net::TcpListener;
     use std::path::PathBuf;
@@ -621,6 +663,45 @@ mod tests {
                 Ok(None)
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eva_outlives_the_terminal_that_started_her() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (program, group) = (tmp.path().join("eva-d"), tmp.path().join("group"));
+        std::fs::write(&program, format!("#!/bin/sh\nps -o pgid= -p $$ > '{0}.new' && mv '{0}.new' '{0}'\n", group.display())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        SystemOpenHost::new(Platform::Linux).start_daemon(&program, tmp.path()).unwrap();
+        for _ in 0..200 {
+            if group.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let own = Command::new("ps").args(["-o", "pgid=", "-p", &std::process::id().to_string()]).output().unwrap();
+        let theirs = std::fs::read_to_string(&group).unwrap();
+        assert!(!theirs.trim().is_empty());
+        assert!(std::fs::read_to_string(tmp.path().join(PID_FILE_NAME)).unwrap().trim().parse::<u32>().is_ok(), "`eva service stop` finds her");
+        assert_ne!(theirs.trim(), String::from_utf8_lossy(&own.stdout).trim(), "a terminal signals its whole group");
+    }
+
+    #[test]
+    fn a_lost_settings_file_leads_to_the_address_eva_runs_on() {
+        let dir = TempDir::new("lost-settings");
+        let settings = dir.0.join(CONFIG_FILE_NAME);
+        assert_eq!(read_configured_bind_if_present(&dir.0), Ok(None));
+        fs::write(&settings, "[server\n").unwrap();
+        assert!(read_configured_bind_if_present(&dir.0).unwrap_err().contains("line 1"));
+        fs::write(dir.0.join(eva_doctor::LAST_GOOD_SETTINGS_FILE), "[server]\nbind = \"127.0.0.1:4398\"\n").unwrap();
+        assert_eq!(written_port(&dir.0), 4398);
+        for lost in ["", "[server\n", "[server]\nbind = 4399\n"] {
+            fs::write(&settings, lost).unwrap();
+            assert_eq!(read_configured_bind(&dir.0).as_deref(), Ok("127.0.0.1:4398"), "{lost:?}");
+        }
+        fs::write(&settings, "[server]\nbind = \"127.0.0.1:4397\"\n").unwrap();
+        assert_eq!(read_configured_bind(&dir.0).as_deref(), Ok("127.0.0.1:4397"));
     }
 
     #[test]
@@ -775,6 +856,7 @@ mod tests {
             true,
             true,
             &host,
+            &|start| format!("{start}#/routines"),
             false,
             &style,
         )
@@ -786,7 +868,54 @@ mod tests {
         );
         assert_eq!(
             host.app_opened.borrow().as_deref(),
-            Some("http://127.0.0.1:4323/app/")
+            Some("http://127.0.0.1:4323/app/#/routines")
+        );
+    }
+
+    #[test]
+    fn open_print_never_asks_for_a_sign_in_code() {
+        let dir = TempDir::new("print-no-code");
+        fs::write(
+            dir.0.join(CONFIG_FILE_NAME),
+            "[server]\nbind = \"127.0.0.1:4324\"\n",
+        )
+        .unwrap();
+        let style = Style { color: false };
+        let setup_host = RealHost::new();
+        let daemon_bin = PathBuf::from("eva-d");
+        let host = FakeOpenHost::new(false);
+        let asked = std::cell::Cell::new(false);
+
+        let code = run_open_with_host(
+            &setup_host,
+            &dir.0,
+            &daemon_bin,
+            true,
+            true,
+            false,
+            false,
+            &host,
+            &|start| {
+                asked.set(true);
+                format!("{start}#pair=0123456789abcdef0123456789abcdef")
+            },
+            false,
+            &style,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!asked.get(), "--print must never ask for a sign-in code");
+        assert!(host.opened.borrow().is_none());
+
+        assert_eq!(
+            crate::browser::plain(
+                "http://127.0.0.1:4310/app/#pair=0123456789abcdef0123456789abcdef&go=%23%2Froutines"
+            ),
+            "http://127.0.0.1:4310/app/"
+        );
+        assert_eq!(
+            crate::browser::plain("http://127.0.0.1:4310/app/#/routines"),
+            "http://127.0.0.1:4310/app/#/routines"
         );
     }
 }

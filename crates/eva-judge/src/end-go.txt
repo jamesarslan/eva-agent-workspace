@@ -1,0 +1,1 @@
+The message only announces work ("I will now ..."), asks leave for what the request already asked for, hands the person steps that the agent could do itself, gives up without having tried, or leaves a part open without naming what blocks it.

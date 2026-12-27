@@ -18,8 +18,12 @@ pub(super) fn headers() -> HeaderMap {
     h
 }
 
+/// Desktop work and installations share one lock in this process, so these tests take turns.
+static TURN: Mutex<()> = Mutex::const_new(());
+
 #[tokio::test]
 async fn desktop_endpoint_checks_owner_query_and_app_input_before_starting_any_server() {
+    let _turn = TURN.lock().await;
     use crate::{config::EvaConfig, db::EvaDb, local::RealLocalProvider};
     use std::sync::Arc;
     let temp = tempfile::tempdir().unwrap();
@@ -200,10 +204,13 @@ pub(super) enum Scenario {
     Waiting,
     InvalidText,
     NoProvider,
+    /// The package answers with an error.
+    Fails(&'static str),
 }
 
 pub(super) struct Fixture {
     scenario: Scenario,
+    apps: Option<Vec<apps::App>>,
     prompts: AtomicUsize,
     decisions: std::sync::Mutex<Vec<bool>>,
     servers: std::sync::Mutex<Vec<JoinHandle<Vec<Value>>>>,
@@ -214,13 +221,14 @@ impl Fixture {
     pub(super) fn new(scenario: Scenario, allow: Vec<bool>) -> Self {
         Self {
             scenario,
+            apps: None,
             prompts: AtomicUsize::new(0),
             decisions: std::sync::Mutex::new(allow),
             servers: std::sync::Mutex::new(vec![]),
             open: Notify::new(),
         }
     }
-    async fn run(&self) -> Result<Value, &'static str> {
+    async fn run(&self) -> Result<Value, Cause> {
         let action = match self.scenario {
             Scenario::Check | Scenario::NoProvider => None,
             Scenario::Activate => Some(Action::Activate("Calculator")),
@@ -239,6 +247,9 @@ impl Fixture {
 }
 
 impl Device for Fixture {
+    async fn apps(&self) -> Option<Vec<apps::App>> {
+        self.apps.clone()
+    }
     async fn start(&self, _: &Path) -> Result<Server, &'static str> {
         let (client, server) = tokio::io::duplex(8192);
         let (reader, writer) = tokio::io::split(client);
@@ -362,6 +373,11 @@ async fn simulate(socket: DuplexStream, scenario: Scenario) -> Vec<Value> {
                 return answers;
             }
         }
+        if let Scenario::Fails(said) = scenario {
+            let failed = json!({"content":[{"type":"text","text":said}],"isError":true});
+            write(&mut io, json!({"id":3,"result":failed})).await;
+            return answers;
+        }
         match scenario {
             Scenario::InvalidText => "eva-result=4\nprivate window title",
             Scenario::Activate => "eva-result=1\n",
@@ -391,7 +407,7 @@ async fn desktop_check_never_runs_code_and_missing_native_provider_fails() {
     );
     assert!(check.responses().await.is_empty());
     let missing = Fixture::new(Scenario::NoProvider, vec![]);
-    assert_eq!(missing.run().await, Err(BROKEN));
+    assert_eq!(missing.run().await, Err(BROKEN.into()));
     assert!(missing.responses().await.is_empty());
 }
 
@@ -399,7 +415,7 @@ async fn desktop_check_never_runs_code_and_missing_native_provider_fails() {
 async fn desktop_requires_fresh_user_decision_per_action_and_no_persistent_grant() {
     let count = Fixture::new(Scenario::Count, vec![true, false]);
     assert_eq!(count.run().await.unwrap()["windows"], 4);
-    assert_eq!(count.run().await, Err(DENIED));
+    assert_eq!(count.run().await, Err(DENIED.into()));
     let accept = json!({"action":"accept","content":{"decision":"Allow for this session"}});
     assert_eq!(
         count.responses().await,
@@ -420,7 +436,7 @@ async fn desktop_declines_mismatches_extra_and_repeated_prompts_and_rejects_raw_
         Scenario::SecondPrompt,
     ] {
         let fake = Fixture::new(scenario, vec![true]);
-        assert_eq!(fake.run().await, Err(UNEXPECTED));
+        assert_eq!(fake.run().await, Err(UNEXPECTED.into()));
         let answers = fake.responses().await;
         assert_eq!(
             fake.prompts.load(Ordering::SeqCst),
@@ -431,7 +447,7 @@ async fn desktop_declines_mismatches_extra_and_repeated_prompts_and_rejects_raw_
         }
     }
     let invalid = Fixture::new(Scenario::InvalidText, vec![true]);
-    assert_eq!(invalid.run().await, Err(FAILED));
+    assert_eq!(invalid.run().await, Err(UNREADABLE.into()));
     assert_eq!(invalid.responses().await.len(), 1);
 }
 
@@ -443,4 +459,138 @@ async fn desktop_cancel_drops_pending_prompt_and_closes_stdio_without_grant() {
         _=fake.run()=>panic!("the prompt was waiting for a decision"),
     }
     assert!(fake.responses().await.is_empty());
+}
+
+#[tokio::test]
+async fn desktop_names_each_cause_and_the_next_step() {
+    let failure = |said| async move {
+        let fake = Fixture::new(Scenario::Fails(said), vec![true]);
+        let cause = fake.run().await.unwrap_err();
+        (cause.code(), cause.text())
+    };
+    let (code, text) = failure("ToolCallError: PERMISSION_DENIED: Accessibility permission is required\n    at run (/Users/demo/x.js:1:2)").await;
+    assert_eq!(code, "desktop_accessibility");
+    assert!(text.contains("DSH Computer Use") && text.contains("that Eva installed") && text.contains("Switch it on under Accessibility"), "{text}");
+    let (code, text) = failure("ToolCallError: PERMISSION_DENIED: Screen Recording permission is required").await;
+    assert_eq!(code, "desktop_screen_recording");
+    assert!(text.contains("see the screen") && text.contains("Screen Recording"), "{text}");
+    assert_eq!(failure("ToolCallError: SESSION_LOCKED: The session is locked").await, ("desktop_request", LOCKED.into()));
+    assert_eq!(failure("ToolCallError: APP_ACCESS_DENIED: denied").await, ("desktop_request", DENIED.into()));
+    let (code, text) = failure("ToolCallError: APP_UNAVAILABLE: No running or installed application matches selector").await;
+    assert_eq!((code, text.as_str()), ("desktop_no_app", "There is no app called Calculator on this Mac. Choose one from the list."));
+    let (code, text) = failure("ToolCallError: NATIVE_STARTUP_TIMEOUT: no answer from helper").await;
+    assert_eq!(code, "desktop_repair");
+    assert!(text.contains("the helper program that Eva installed, did not answer"), "{text}");
+}
+
+#[tokio::test]
+async fn desktop_keeps_the_words_of_an_unknown_error_without_keys_and_folders() {
+    let key = format!("sk-{}", "Ab12Cd34".repeat(5));
+    let said: &'static str = format!("ToolCallError: NEW_CODE: Could not read /Users/demo/private/notes with {key}\n    at open (/Users/demo/x.js:1:2)").leak();
+    let fake = Fixture::new(Scenario::Fails(said), vec![true]);
+    let cause = fake.run().await.unwrap_err();
+    let text = cause.text();
+    assert!(text.starts_with("Computer Use stopped. It said: Could not read"), "{text}");
+    for private in [key.as_str(), "demo", "NEW_CODE", "x.js"] {
+        assert!(!text.contains(private), "{private}: {text}");
+    }
+    assert_eq!(cause.for_model(), "Computer Use stopped.");
+}
+
+fn app(name: &str, path: &str) -> apps::App {
+    apps::App { name: name.into(), running: false, path: path.into(), shown: None }
+}
+
+#[tokio::test]
+async fn desktop_says_at_once_when_an_app_is_not_there() {
+    let mut fake = Fixture::new(Scenario::Count, vec![]);
+    fake.apps = Some(vec![app("Notes", "/Applications/Notes.app")]);
+    assert_eq!(fake.run().await, Err(Cause::NoApp("Calculator".into())));
+    assert!(fake.responses().await.is_empty(), "nothing was started");
+}
+
+#[test]
+fn desktop_settings_opens_only_two_fixed_pages() {
+    for (page, end) in [("accessibility", "?Privacy_Accessibility"), ("screen_recording", "?Privacy_ScreenCapture")] {
+        let Input::OpenSettings { page } = serde_json::from_value::<Named<Input>>(json!({"action":"open_settings","page":page})).unwrap().0 else { panic!() };
+        let Some(cmd) = process::settings(page) else { continue };
+        assert_eq!(cmd.as_std().get_program(), "/usr/bin/open");
+        let args: Vec<_> = cmd.as_std().get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args, [format!("x-apple.systempreferences:com.apple.preference.security{end}")]);
+    }
+    assert!(serde_json::from_value::<Named<Input>>(json!({"action":"open_settings","page":"x-apple:other"})).is_err());
+}
+
+mod installation {
+    use super::*;
+    use crate::{config::EvaConfig, db::EvaDb, local::RealLocalProvider};
+    use std::sync::{mpsc, Arc};
+
+    async fn ask(db: &EvaDb, action: Input) -> (StatusCode, Value) {
+        let cfg = Arc::new(EvaConfig::default());
+        let provider = Arc::new(RealLocalProvider::with_data_dir(cfg.clone(), db.data_dir()));
+        let state = LocalState { cfg, db: Some(db.clone()), provider };
+        let peer = Some(Extension(ConnectInfo("127.0.0.1:1234".parse().unwrap())));
+        let answer = handle(State(state), peer, headers(), RawQuery(None), Ok(Json(Named(action)))).await;
+        let status = answer.status();
+        let body = axum::body::to_bytes(answer.into_body(), 4096).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    async fn ended(db: &EvaDb) -> Value {
+        while setup::running(&db.data_dir()) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // The lock is free a moment after the state is known.
+        drop(ACTIVE.lock().await);
+        ask(db, Input::Status {}).await.1
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn desktop_installation_goes_on_alone_and_says_how_far_it_is() {
+        let _turn = TURN.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(temp.path().join("eva.db")).unwrap();
+        assert_eq!(ask(&db, Input::Status {}).await.1["job"], Value::Null);
+        let (finish, wait) = mpsc::channel::<Result<(), String>>();
+        setup::start(db.data_dir(), ACTIVE.try_lock().unwrap(), move |_, _| wait.recv().unwrap());
+
+        // Closing the page changes nothing: every new question gets the same answer at once.
+        for _ in 0..2 {
+            let (status, now) = ask(&db, Input::Status {}).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(now["job"]["installing"]["step"], "getting", "{now}");
+        }
+        // A second press starts nothing, and other actions say why they wait.
+        assert_eq!(ask(&db, Input::Install {}).await.1["job"]["installing"]["stopping"], false);
+        let (status, busy) = ask(&db, Input::Check {}).await;
+        assert_eq!((status, &busy["error"]), (StatusCode::CONFLICT, &json!(INSTALLING)));
+
+        finish.send(Ok(())).unwrap();
+        assert_eq!(ended(&db).await["job"], json!({"ready": true}));
+        assert!(!temp.path().join("plugin-adapters").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn desktop_installation_can_be_stopped_and_a_failure_is_kept() {
+        let _turn = TURN.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(temp.path().join("eva.db")).unwrap();
+        let until_stopped = |_: &Path, progress: &eva_plugins::Progress| {
+            while !progress.cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err("stopped".to_string())
+        };
+        setup::start(db.data_dir(), ACTIVE.try_lock().unwrap(), until_stopped);
+        assert_eq!(ask(&db, Input::Cancel {}).await.0, StatusCode::OK);
+        assert_eq!(ended(&db).await["job"], Value::Null, "a stopped installation is no failure");
+
+        let fails = |_: &Path, _: &eva_plugins::Progress| Err("The disk is full.".to_string());
+        setup::start(db.data_dir(), ACTIVE.try_lock().unwrap(), fails);
+        assert_eq!(ended(&db).await["job"], json!({"problem": "The disk is full."}));
+        setup::start(db.data_dir(), ACTIVE.try_lock().unwrap(), |_, _| panic!("demo"));
+        assert_eq!(ended(&db).await["job"], json!({"problem": BROKEN}));
+        assert_eq!(ask(&db, Input::Remove {}).await.1["job"], Value::Null);
+    }
 }

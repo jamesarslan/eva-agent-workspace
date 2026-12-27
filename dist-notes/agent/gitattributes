@@ -1,0 +1,3 @@
+# The scripts need these line ends on every system.
+* text=auto eol=lf
+*.png binary

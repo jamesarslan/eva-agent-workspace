@@ -39,6 +39,10 @@
     const u = new URL(url, location.href);
     if (u.origin === location.origin && opts.method === "GET") {
       if (u.pathname === "/api/health") return Response.json(health);
+      // The start page of a chat that has a model looks for things to go on with.
+      if (["/api/today", "/api/local/work-sessions", "/api/routines/custom"].includes(u.pathname)) return Response.json({});
+      // The message box asks whether anybody can write speech down. Here nobody can.
+      if (u.pathname === "/api/voice") return Response.json({ ready: false });
       if (u.pathname === "/api/local/projects") { reads++; return Response.json({ projects: saved }); }
       if (u.pathname === "/api/local/folders" && u.searchParams.get("path") === project.folder &&
           !u.searchParams.has("machine")) return Response.json({ path: actual, parent: "/home/user/work" });

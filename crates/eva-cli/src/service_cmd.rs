@@ -30,6 +30,8 @@ use crate::setup_cmd::{
 use crate::{emit_error, out_line, out_str, print_json, Style};
 
 pub(crate) const PID_FILE_NAME: &str = "eva-d.pid";
+/// No start-up unit and no `eva` started this Eva, so only her own terminal ends her.
+const RUNS_IN_A_TERMINAL: &str = "This Eva was started by hand in a terminal. Press Ctrl+C there to stop her.";
 pub(crate) const LOG_FILE_NAME: &str = "eva-d.log";
 pub(crate) const OTHER_COPY_MESSAGE: &str =
     "Another copy of Eva is running on this computer with a different data folder";
@@ -147,8 +149,21 @@ struct ServiceLogsOutput {
 /// Runtime operations for detached daemon management, health probes, and log streaming.
 pub(crate) trait ServiceRuntime {
     fn probe_health(&self, host: &str, port: u16) -> HealthStatus;
+    /// Lane readiness reported by the running daemon (`id -> not_ready_reason`), when reachable.
+    fn daemon_lane_readiness(
+        &self,
+        _data_dir: &Path,
+    ) -> Option<std::collections::BTreeMap<String, Option<String>>> {
+        None
+    }
     fn verify_eva_d_pid(&self, pid: u32) -> ProcessIdentity;
+    /// Whether Windows itself starts this Eva at sign-in, without the scheduled task.
+    fn starts_at_sign_in(&self, _data_dir: &Path, _home: &Path) -> bool {
+        false
+    }
     fn terminate_pid(&self, pid: u32) -> Result<(), String>;
+    /// Start an Eva without a start-up unit again, once the one with this PID has ended.
+    fn start_again(&self, stopped: u32) -> Result<(), String>;
     fn follow_system_logs(
         &self,
         platform: Platform,
@@ -165,8 +180,51 @@ impl ServiceRuntime for RealServiceRuntime {
         probe_health_http(host, port)
     }
 
+    fn daemon_lane_readiness(
+        &self,
+        data_dir: &Path,
+    ) -> Option<std::collections::BTreeMap<String, Option<String>>> {
+        let client = crate::daemon_client::DaemonClient::connect_to(data_dir).ok()?;
+        let doc: Value = client.get_json("/api/models/order").ok()?;
+        let rows = doc.get("lanes")?.as_array()?;
+        let mut out = std::collections::BTreeMap::new();
+        for row in rows {
+            let Some(id) = row.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let ready = row.get("ready").and_then(Value::as_bool).unwrap_or(true);
+            let reason = if ready {
+                None
+            } else {
+                Some(
+                    row.get("not_ready_reason")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("API key missing")
+                        .to_string(),
+                )
+            };
+            out.insert(id.to_string(), reason);
+        }
+        Some(out)
+    }
+
     fn verify_eva_d_pid(&self, pid: u32) -> ProcessIdentity {
         inspect_pid(pid)
+    }
+
+    fn starts_at_sign_in(&self, data_dir: &Path, home: &Path) -> bool {
+        eva_setup::windows_app::starts_at_sign_in(data_dir, home)
+    }
+
+    fn start_again(&self, stopped: u32) -> Result<(), String> {
+        for _ in 0..100 {
+            if !matches!(inspect_pid(stopped), ProcessIdentity::EvaDaemon) {
+                return crate::open_cmd::start_eva();
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Err("Eva has not stopped yet. Try again in a moment.".into())
     }
 
     fn terminate_pid(&self, pid: u32) -> Result<(), String> {
@@ -354,7 +412,7 @@ fn manual_start_clause(
         ""
     };
     format!(
-        "start it{where_to_run} with `{cmd}`, or run `{setup}` to have it start with this computer"
+        "Start her{where_to_run} with `{cmd}`, or run `{setup}` so that she starts with this computer"
     )
 }
 
@@ -369,7 +427,7 @@ pub(crate) fn daemon_start_clause(
         AutostartStatus::Owned { .. }
     ) {
         let start = eva_cli_command(host.platform(), &host.home_dir(), data_dir, "service start");
-        format!("start it with `{start}`")
+        format!("Start her with `{start}`")
     } else {
         manual_start_clause(host, data_dir, daemon_bin, on_path)
     }
@@ -383,7 +441,7 @@ pub(crate) fn daemon_not_answering_message(
     on_path: bool,
 ) -> String {
     let clause = daemon_start_clause(host, data_dir, daemon_bin, on_path);
-    format!("Eva's daemon is not answering at {base_url}; {clause}.")
+    format!("Eva is not running at {base_url}. {clause}.")
 }
 
 pub(crate) fn no_unit_start_message(
@@ -393,7 +451,7 @@ pub(crate) fn no_unit_start_message(
     on_path: bool,
 ) -> String {
     let clause = manual_start_clause(host, data_dir, daemon_bin, on_path);
-    format!("No start-up unit is registered for this install; {clause}.")
+    format!("This Eva was not set up to start with the computer. {clause}.")
 }
 
 fn parse_semver_core(version: &str) -> Option<(u64, u64, u64)> {
@@ -488,6 +546,12 @@ pub(crate) fn probe_daemon_identity(
     })
 }
 
+/// The port this install's Eva listens on, whether it runs or not.
+pub(crate) fn own_port(data_dir: &Path) -> u16 {
+    let bind = read_configured_bind_if_present(data_dir).ok().flatten().unwrap_or_else(|| DEFAULT_BIND.to_string());
+    resolve_app_address(&bind).map_or(0, |(_, port, _)| port)
+}
+
 pub(crate) fn detect_other_running_copy_for(
     runtime: &dyn ServiceRuntime,
     data_dir: &Path,
@@ -555,6 +619,15 @@ pub(crate) fn run_service_with(
     }
 }
 
+/// What starts this Eva when the person signs in. The setup file for Windows adds her to the startup
+/// apps instead of making a task.
+fn started_by(host: &dyn SetupHost, runtime: &dyn ServiceRuntime, data_dir: &Path, unit: &AutostartStatus) -> Option<&'static str> {
+    if matches!(unit, AutostartStatus::Owned { .. }) {
+        return Some(autostart_kind(host.platform()));
+    }
+    runtime.starts_at_sign_in(data_dir, &host.home_dir()).then_some("Windows startup apps")
+}
+
 fn run_status(
     host: &dyn SetupHost,
     runtime: &dyn ServiceRuntime,
@@ -570,9 +643,10 @@ fn run_status(
     let url = probe.url;
     let config_present = probe.config_present;
     let autostart_status = autostart_status_for(host, data_dir);
-    let autostart = matches!(autostart_status, AutostartStatus::Owned { .. });
+    let started_by = started_by(host, runtime, data_dir, &autostart_status);
+    let autostart = started_by.is_some();
     let other_copy_unit = matches!(autostart_status, AutostartStatus::OtherCopy { .. });
-    let kind = autostart_kind(host.platform());
+    let kind = started_by.unwrap_or_else(|| autostart_kind(host.platform()));
     let pid = read_pid_file(&data_dir.join(PID_FILE_NAME));
 
     let (running, other_copy, other_data_dir, version, started_at, detail) =
@@ -602,7 +676,12 @@ fn run_status(
         Ok(lanes) => lanes,
         Err(msg) => return emit_error(&msg, json, 1),
     };
-    let lanes = collect_lane_statuses(data_dir, &configured_lanes);
+    let daemon_lanes = if running && !configured_lanes.is_empty() {
+        runtime.daemon_lane_readiness(data_dir)
+    } else {
+        None
+    };
+    let lanes = collect_lane_statuses(data_dir, &configured_lanes, running, daemon_lanes.as_ref());
     let version_mismatch = version
         .as_deref()
         .is_some_and(|v| v.trim() != CLI_VERSION);
@@ -649,7 +728,7 @@ fn run_status(
         }
     } else {
         out_line(&style.yellow(&format!(
-            "Eva's background service is not answering at {url}."
+            "Eva is not running at {url}."
         )))?;
         if let Some(reason) = detail {
             out_line(&format!("Reason:         {reason}"))?;
@@ -668,7 +747,7 @@ fn run_status(
         out_line(&format!("Recorded PID:   {pid_val}"))?;
     }
     if !lanes.is_empty() {
-        out_line("Model lanes:")?;
+        out_line("Models:")?;
         for lane in &lanes {
             let summary = match lane.note.as_deref() {
                 Some(note) if lane.status == "fail" => style.red(note),
@@ -685,6 +764,8 @@ fn run_status(
 fn collect_lane_statuses(
     data_dir: &Path,
     configured_lanes: &[crate::ConfiguredLane],
+    running: bool,
+    daemon_lanes: Option<&std::collections::BTreeMap<String, Option<String>>>,
 ) -> Vec<LaneStatusOutput> {
     if configured_lanes.is_empty() {
         return Vec::new();
@@ -695,7 +776,7 @@ fn collect_lane_statuses(
     configured_lanes
         .iter()
         .map(|lane| {
-            if lane.kind == "vertex" {
+            if lane.kind == "vertex" && lane.key_spec.is_none() {
                 let state = *vertex_state
                     .get_or_insert_with(|| eva_doctor::probe_google_signin(&doctor_env));
                 let (status, note) = match state {
@@ -734,17 +815,36 @@ fn collect_lane_statuses(
                 };
             }
             if let Some(spec) = &lane.key_spec {
+                if let Some(reason_opt) = daemon_lanes.and_then(|map| map.get(&lane.id)) {
+                    let (status, note) = match reason_opt {
+                        None => ("ok", None),
+                        Some(reason) if reason.contains("both ") => (
+                            "fail",
+                            Some("API key missing (run `eva doctor`)".to_string()),
+                        ),
+                        Some(_) => (
+                            "warn",
+                            Some("API key missing (run `eva doctor`)".to_string()),
+                        ),
+                    };
+                    return LaneStatusOutput {
+                        id: lane.id.clone(),
+                        label: lane.label.clone(),
+                        kind: lane.kind.clone(),
+                        status,
+                        note,
+                    };
+                }
                 let row = eva_doctor::check_lane_key(&doctor_env, spec);
+                let missing_msg = if running {
+                    "API key missing in this terminal (run `eva doctor`)"
+                } else {
+                    "API key missing (run `eva doctor`)"
+                };
                 let (status, note) = match row.status {
                     eva_doctor::Status::Ok => ("ok", None),
-                    eva_doctor::Status::Fail => (
-                        "fail",
-                        Some("API key missing (run `eva doctor`)".to_string()),
-                    ),
-                    _ => (
-                        "warn",
-                        Some("API key missing (run `eva doctor`)".to_string()),
-                    ),
+                    eva_doctor::Status::Fail => ("fail", Some(missing_msg.to_string())),
+                    _ => ("warn", Some(missing_msg.to_string())),
                 };
                 return LaneStatusOutput {
                     id: lane.id.clone(),
@@ -883,12 +983,10 @@ fn run_stop(
     }
 
     if !data_dir.join(PID_FILE_NAME).is_file() {
-        if let DaemonIdentity::OtherCopy { .. } = check_daemon_identity(
-            runtime.probe_health(&connect_host, port),
-            data_dir,
-            config_present,
-        ) {
-            return emit_error(OTHER_COPY_MESSAGE, json, 1);
+        match check_daemon_identity(runtime.probe_health(&connect_host, port), data_dir, config_present) {
+            DaemonIdentity::OtherCopy { .. } => return emit_error(OTHER_COPY_MESSAGE, json, 1),
+            DaemonIdentity::ThisCopy(_) => return emit_error(RUNS_IN_A_TERMINAL, json, 1),
+            DaemonIdentity::NotRunning(_) => {}
         }
     }
 
@@ -972,20 +1070,28 @@ fn run_restart(
     }
 
     if !data_dir.join(PID_FILE_NAME).is_file() {
-        if let DaemonIdentity::OtherCopy { .. } = check_daemon_identity(
-            runtime.probe_health(&connect_host, port),
-            data_dir,
-            config_present,
-        ) {
-            return emit_error(OTHER_COPY_MESSAGE, json, 1);
+        match check_daemon_identity(runtime.probe_health(&connect_host, port), data_dir, config_present) {
+            DaemonIdentity::OtherCopy { .. } => return emit_error(OTHER_COPY_MESSAGE, json, 1),
+            DaemonIdentity::ThisCopy(_) => return emit_error(RUNS_IN_A_TERMINAL, json, 1),
+            DaemonIdentity::NotRunning(_) => {}
         }
     }
 
-    if let DetachedStopOutcome::Error(err) = stop_detached(runtime, data_dir, &url)? {
+    let stopped = match stop_detached(runtime, data_dir, &url)? {
+        DetachedStopOutcome::Error(err) => return emit_error(&err, json, 1),
+        DetachedStopOutcome::AlreadyStopped(_) => return run_start(host, runtime, data_dir, daemon_bin, json, style),
+        DetachedStopOutcome::Stopped(pid) => pid,
+    };
+    if let Err(err) = runtime.start_again(stopped) {
         return emit_error(&err, json, 1);
     }
-
-    run_start(host, runtime, data_dir, daemon_bin, json, style)
+    let message = "Eva has started again.".to_string();
+    if json {
+        return print_json(&ServiceActionOutput { action: "restart", ok: true, managed_by_system: false, message,
+            pid: read_pid_file(&data_dir.join(PID_FILE_NAME)), address });
+    }
+    out_line(&style.green(&message))?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_logs(
@@ -1019,7 +1125,7 @@ fn run_logs(
                 daemon_start_clause(host, data_dir, daemon_bin, daemon_on_path(host.platform()));
             return emit_error(
                 &format!(
-                    "No service log file found at {} yet; {clause}.",
+                    "There is no log yet at {}. {clause}.",
                     log_path.display()
                 ),
                 false,
@@ -1106,10 +1212,7 @@ fn stop_detached(
 ) -> io::Result<DetachedStopOutcome> {
     let pid_path = data_dir.join(PID_FILE_NAME);
     let Some(pid) = read_pid_file(&pid_path) else {
-        return Ok(DetachedStopOutcome::AlreadyStopped(format!(
-            "No recorded background service PID found in {} (checked {url}).",
-            data_dir.display()
-        )));
+        return Ok(DetachedStopOutcome::AlreadyStopped(format!("Eva is not running at {url}.")));
     };
 
     match runtime.verify_eva_d_pid(pid) {
@@ -1500,6 +1603,8 @@ mod tests {
         default_health: HealthStatus,
         pid_identity: ProcessIdentity,
         terminated: RefCell<Vec<u32>>,
+        started_after: RefCell<Vec<u32>>,
+        startup_app: bool,
     }
 
     impl FakeRuntime {
@@ -1509,6 +1614,8 @@ mod tests {
                 default_health,
                 pid_identity: ProcessIdentity::EvaDaemon,
                 terminated: RefCell::new(Vec::new()),
+                started_after: RefCell::new(Vec::new()),
+                startup_app: false,
             }
         }
     }
@@ -1525,8 +1632,16 @@ mod tests {
             self.pid_identity.clone()
         }
 
+        fn starts_at_sign_in(&self, _data_dir: &Path, _home: &Path) -> bool {
+            self.startup_app
+        }
+
         fn terminate_pid(&self, pid: u32) -> Result<(), String> {
             self.terminated.borrow_mut().push(pid);
+            Ok(())
+        }
+        fn start_again(&self, stopped: u32) -> Result<(), String> {
+            self.started_after.borrow_mut().push(stopped);
             Ok(())
         }
         fn follow_system_logs(
@@ -1583,6 +1698,18 @@ mod tests {
     }
 
     #[test]
+    fn status_names_what_starts_eva_at_sign_in() {
+        let host = FakeHost::new("startup-app", Platform::Windows);
+        let mut runtime = FakeRuntime::new(HealthStatus::NotAnswering("connection refused".into()));
+        let by = |runtime: &FakeRuntime, unit: AutostartStatus| started_by(&host, runtime, Path::new("eva-home"), &unit);
+        assert_eq!(by(&runtime, AutostartStatus::NotRegistered), None);
+        runtime.startup_app = true;
+        assert_eq!(by(&runtime, AutostartStatus::NotRegistered), Some("Windows startup apps"));
+        let task = AutostartStatus::Owned { unit_name: "EvaDaemon".into(), unit_path: None, daemon_bin: None };
+        assert_eq!(by(&runtime, task), Some("Windows sign-in scheduled task"));
+    }
+
+    #[test]
     fn windows_start_hint_prefers_bundled_daemon_even_with_another_on_path() {
         let host = FakeHost::new("windows-hint", Platform::Windows);
         let bin = Path::new(r"C:\Program Files\Eva's tools\eva-d.exe");
@@ -1606,19 +1733,20 @@ mod tests {
         let custom_dir = host.home.join("custom-eva");
         let daemon_bin = Path::new("/opt/eva/bin/eva-d");
         let url = "http://127.0.0.1:4311";
+        let setup = |dir: &Path| eva_cli_command(Platform::Linux, &host.home_dir(), dir, "setup");
 
         // No unit, default home, eva-d on PATH
         let msg = daemon_not_answering_message(url, &host, &default_dir, daemon_bin, true);
         assert_eq!(
             msg,
-            "Eva's daemon is not answering at http://127.0.0.1:4311; start it with `eva-d`, or run `eva setup` to have it start with this computer."
+            format!("Eva is not running at http://127.0.0.1:4311. Start her with `eva-d`, or run `{}` so that she starts with this computer.", setup(&default_dir))
         );
 
         // No unit, default home, eva-d not on PATH
         let msg = daemon_not_answering_message(url, &host, &default_dir, daemon_bin, false);
         assert_eq!(
             msg,
-            "Eva's daemon is not answering at http://127.0.0.1:4311; start it with `/opt/eva/bin/eva-d`, or run `eva setup` to have it start with this computer."
+            format!("Eva is not running at http://127.0.0.1:4311. Start her with `/opt/eva/bin/eva-d`, or run `{}` so that she starts with this computer.", setup(&default_dir))
         );
 
         // The folder is quoted the way the message quotes it (a Windows temp path has `\` and `~`).
@@ -1629,8 +1757,9 @@ mod tests {
         assert_eq!(
             msg,
             format!(
-                "Eva's daemon is not answering at http://127.0.0.1:4311; start it with `EVA_HOME={} eva-d`, or run `eva setup` to have it start with this computer.",
-                quoted_custom
+                "Eva is not running at http://127.0.0.1:4311. Start her with `EVA_HOME={} eva-d`, or run `{}` so that she starts with this computer.",
+                quoted_custom,
+                setup(&custom_dir)
             )
         );
 
@@ -1639,8 +1768,9 @@ mod tests {
         assert_eq!(
             msg,
             format!(
-                "Eva's daemon is not answering at http://127.0.0.1:4311; start it with `EVA_HOME={} /opt/eva/bin/eva-d`, or run `eva setup` to have it start with this computer.",
-                quoted_custom
+                "Eva is not running at http://127.0.0.1:4311. Start her with `EVA_HOME={} /opt/eva/bin/eva-d`, or run `{}` so that she starts with this computer.",
+                quoted_custom,
+                setup(&custom_dir)
             )
         );
 
@@ -1651,7 +1781,7 @@ mod tests {
         let msg = daemon_not_answering_message(url, &host, &default_dir, daemon_bin, false);
         assert_eq!(
             msg,
-            "Eva's daemon is not answering at http://127.0.0.1:4311; start it with `eva service start`."
+            format!("Eva is not running at http://127.0.0.1:4311. Start her with `{}`.", eva_cli_command(Platform::Linux, &host.home_dir(), &default_dir, "service start"))
         );
     }
 
@@ -1706,6 +1836,40 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(*right.terminated.borrow(), vec![9999]);
         assert!(!data_dir.join(PID_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn an_eva_without_a_start_up_unit_restarts_and_one_in_a_terminal_is_left_to_it() {
+        let host = FakeHost::new("detached-restart", Platform::Linux);
+        let data_dir = host.home.join(".eva-runtime");
+        fs::create_dir_all(&data_dir).unwrap();
+        let style = Style { color: false };
+        let run = |runtime: &FakeRuntime, action| {
+            run_service_with(&host, runtime, &data_dir, Path::new("/usr/local/bin/eva-d"), action, false, &style).unwrap()
+        };
+        let up = || {
+            FakeRuntime::new(HealthStatus::Answering(HealthInfo {
+                version: Some(CLI_VERSION.into()),
+                started_at: None,
+                status: Some("ok".into()),
+                data_dir: Some(data_dir.display().to_string()),
+            }))
+        };
+
+        // Started by `eva open --start` or the menu of `eva`: those leave the PID.
+        fs::write(data_dir.join(PID_FILE_NAME), "9999\n").unwrap();
+        let ours = up();
+        assert_eq!(run(&ours, ServiceAction::Restart), ExitCode::SUCCESS);
+        assert_eq!((ours.terminated.take(), ours.started_after.take()), (vec![9999], vec![9999]));
+
+        // Started as `eva-d` in a terminal: it runs, so "stopped" would be wrong.
+        let by_hand = up();
+        for action in [ServiceAction::Stop, ServiceAction::Restart] {
+            assert_eq!(run(&by_hand, action), ExitCode::from(1));
+        }
+        assert!(by_hand.terminated.borrow().is_empty() && by_hand.started_after.borrow().is_empty());
+        // Nothing runs, nothing to stop.
+        assert_eq!(run(&FakeRuntime::new(HealthStatus::NotAnswering("down".into())), ServiceAction::Stop), ExitCode::SUCCESS);
     }
 
     #[test]
@@ -1887,5 +2051,46 @@ mod tests {
         let other = detect_other_running_copy_for(&runtime, &my_dir).unwrap();
         assert_eq!(other.url, probe.url);
         assert_eq!(other.reported_dir, None);
+    }
+
+    #[test]
+    fn collect_lane_statuses_reports_vertex_key_lane_without_gcloud() {
+        let host = FakeHost::new("vertex-key-status", Platform::Linux);
+        let data_dir = host.home.join(".eva-runtime");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(
+            data_dir.join("eva.toml"),
+            "\
+[[lanes]]
+id = \"g-key\"
+label = \"Vertex Key\"
+kind = \"vertex\"
+enabled = true
+model = \"gemini-4-neon\"
+api_key_env = \"DEMO_VERTEX_STATUS_KEY\"
+",
+        )
+        .unwrap();
+        let configured = crate::try_load_configured_lanes(&data_dir, false).unwrap();
+        assert!(configured[0].key_spec.is_some());
+
+        // Missing key: warns about missing API key (never asks gcloud).
+        let missing = collect_lane_statuses(&data_dir, &configured, false, None);
+        assert_eq!(missing[0].status, "warn");
+        assert!(
+            missing[0].note.as_deref().unwrap_or("").contains("API key missing"),
+            "{:?}",
+            missing[0].note
+        );
+
+        // Present in secrets.env: ok.
+        fs::write(
+            data_dir.join("secrets.env"),
+            "DEMO_VERTEX_STATUS_KEY=demo-google-key-1\n",
+        )
+        .unwrap();
+        let ready = collect_lane_statuses(&data_dir, &configured, false, None);
+        assert_eq!(ready[0].status, "ok");
+        assert_eq!(ready[0].note, None);
     }
 }

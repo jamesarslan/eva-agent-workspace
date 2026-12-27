@@ -2,42 +2,116 @@
 //! `eva-hardware`, `eva-catalog`, `eva-recommend`, `eva-machines`, and `eva-harness`.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "full")]
+mod agents_cmd;
+mod asking_off;
+mod base;
+mod changes;
+mod chat;
+mod chatgpt_cmd;
+mod clipboard;
+#[cfg(feature = "full")]
 mod connect_cmd;
+#[cfg(feature = "full")]
 mod daemon_client;
+mod doctor_repair;
+#[cfg(feature = "full")]
 mod engines_cmd;
+#[cfg(feature = "full")]
 mod factory_cmd;
+#[cfg(feature = "full")]
+mod first_start;
+#[cfg(feature = "full")]
+mod free_work_cmd;
+#[cfg(feature = "full")]
 mod freehand_cmd;
+#[cfg(not(feature = "full"))]
+mod forget_cmd;
+mod front;
+mod google_signin;
+mod own_programs;
+mod full_access;
 mod vendor_mcp;
 mod harness_cmd;
 mod history_cmd;
+#[cfg(feature = "full")]
+mod home;
 mod import_cmd;
+mod judge_cmd;
 mod kits_cmd;
 mod lanes_cmd;
+mod login;
 mod level_cmd;
+#[cfg(feature = "full")]
 mod look_cmd;
+#[cfg(feature = "full")]
 mod machines_cmd;
+#[cfg(feature = "full")]
+mod pair_cmd;
+mod batteries;
+mod browser;
+#[cfg(feature = "full")]
 mod browser_mcp;
+mod by_window;
 mod mcp_cmd;
+#[cfg(feature = "full")]
+mod memory_tools;
+#[cfg(feature = "full")]
 mod models_cmd;
+#[cfg(feature = "full")]
+mod models_menu_cmd;
+#[cfg(feature = "full")]
 mod open_cmd;
+#[cfg(feature = "full")]
+mod open_machine_cmd;
+#[cfg(feature = "full")]
+mod other_evas_cmd;
+#[cfg(feature = "full")]
+mod overview_cmd;
+#[cfg(feature = "full")]
 mod packs_cmd;
+#[cfg(feature = "full")]
+mod messaging_cmd;
+#[cfg(feature = "full")]
 mod phone_cmd;
 mod plugin_bridge;
 mod plugins_cmd;
+#[cfg(feature = "full")]
 mod preset_cmd;
 mod program_lookup;
+#[cfg(feature = "full")]
 mod project_cmd;
+#[cfg(feature = "full")]
 mod route_cmd;
+#[cfg(feature = "full")]
 mod routines_cmd;
+mod sculta_cmd;
+#[cfg(feature = "full")]
 mod serve_cmd;
+mod sessions_cmd;
+#[cfg(feature = "full")]
 mod service_cmd;
 mod settings_cmd;
+#[cfg(feature = "full")]
 mod setup_cmd;
+#[cfg(feature = "full")]
 mod shortcut_cmd;
+#[cfg(feature = "full")]
 mod templates_cmd;
+mod terminal;
+#[cfg(feature = "full")]
 mod today_cmd;
+mod trust_cmd;
+#[cfg(feature = "full")]
 mod try_cmd;
+#[cfg(feature = "full")]
+mod tune_cmd;
 mod update_cmd;
+mod usage_cmd;
+#[cfg(feature = "full")]
+mod voice_cmd;
+mod web_search_cmd;
+#[cfg(feature = "full")]
 mod work_cmd;
 
 use std::env;
@@ -46,22 +120,31 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+#[cfg(feature = "full")]
+use clap::ValueEnum;
+use clap::{CommandFactory, Parser, Subcommand};
+#[cfg(feature = "full")]
 use eva_catalog::{CatalogMeta, EngineArgsPolicy, Status as CatalogStatus};
+#[cfg(test)]
+use eva_doctor::check_google_signin;
 use eva_doctor::{
-    check_google_signin, check_lane_key, Counts as DoctorCounts, LaneKeySource, LaneKeySpec,
+    check_google_signin_for, check_lane_key, Counts as DoctorCounts, LaneKeySource, LaneKeySpec,
     Row as DoctorRow, Status as DoctorStatus,
 };
 use eva_endpoints::{AuthState, DescribedEndpoint, ModelInfo};
+#[cfg(feature = "full")]
 use eva_hardware::{
     Backend as HardwareBackend, GpuSource, GpuVendor as HardwareGpuVendor, WorkingSetSource,
 };
+#[cfg(feature = "full")]
 use eva_machines::{LastCheck, Machines, RemoteOs, SystemHost};
+#[cfg(feature = "full")]
 use eva_recommend::{Backend, CatalogEntry, Fit, Hardware, MemoryKind, Recommendation};
-use harness_cmd::HarnessCommonArgs;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "full")]
 use serde_json::Value;
 
+#[cfg(feature = "full")]
 const DEFAULT_RAM_GIB: f64 = 16.0;
 pub(crate) const ENDPOINT_KEY_ENV: &str = "EVA_ENDPOINT_KEY";
 
@@ -81,31 +164,86 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
         commands: &[
             HelpCommandEntry {
                 name: "chat",
-                summary: "Start an interactive chat with Eva",
+                summary: "Talk with Eva in this folder. eva alone does the same",
             },
+            #[cfg(feature = "full")]
+            HelpCommandEntry {
+                name: "home",
+                summary: "Look at everything at once: work, questions and earlier chats",
+            },
+            #[cfg(feature = "full")]
+            HelpCommandEntry {
+                name: "agents",
+                summary: "List your agents, show one, or chat with it",
+            },
+            #[cfg(feature = "full")]
+            HelpCommandEntry {
+                name: "sessions",
+                summary: "List chats and Work sessions, the newest first",
+            },
+            #[cfg(not(feature = "full"))]
+            HelpCommandEntry {
+                name: "sessions",
+                summary: "List earlier chats, the newest first",
+            },
+            #[cfg(feature = "full")]
+            HelpCommandEntry {
+                name: "resume",
+                summary: "Go on with an earlier chat or Work session",
+            },
+            #[cfg(not(feature = "full"))]
+            HelpCommandEntry {
+                name: "resume",
+                summary: "Go on with an earlier chat",
+            },
+            HelpCommandEntry {
+                name: "stop",
+                summary: "End a conversation working in the background",
+            },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "today",
                 summary: "Check pending requests, live sessions, recent runs, proofs, and routines",
             },
+            #[cfg(feature = "full")]
+            HelpCommandEntry {
+                name: "overview",
+                summary: "List the agents, routines and live sessions of this Eva",
+            },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "try",
                 summary: "Try Eva locally with fresh data and no installation",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "setup",
                 summary: "Set up Eva on this computer, remove it, or copy the sign-in token",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "open",
                 summary: "Open Eva's web interface in your default browser",
             },
+            #[cfg(feature = "full")]
+            HelpCommandEntry {
+                name: "messaging",
+                summary: "Connect Telegram or WhatsApp Business to a private agent chat",
+            },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "phone",
                 summary: "Connect the iPhone app to this computer",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "connect",
                 summary: "Connect a browser on another computer",
+            },
+            #[cfg(feature = "full")]
+            HelpCommandEntry {
+                name: "voice",
+                summary: "Set up speaking into the message box, and measure it",
             },
             HelpCommandEntry {
                 name: "doctor",
@@ -116,6 +254,15 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
                 summary: "Show or change how much Eva may do on this computer without asking",
             },
             HelpCommandEntry {
+                name: "judge",
+                summary: "Show or choose the judge, a small second model that looks at commands in Smart",
+            },
+            HelpCommandEntry {
+                name: "trust",
+                summary: "Show or say whether you trust a folder, so that the hooks and servers it brings may run by themselves",
+            },
+            #[cfg(feature = "full")]
+            HelpCommandEntry {
                 name: "templates",
                 summary: "Browse starter templates for chat, work, and code factories",
             },
@@ -124,22 +271,27 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
     HelpCommandGroup {
         heading: "More (work and automation):",
         commands: &[
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "work",
-                summary: "See active work sessions and start a new one in a project",
+                summary: "Start, follow, answer or stop Work sessions in a project",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "accounts",
                 summary: "Manage local agent sign-ins for Chat and Work",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "session",
-                summary: "Inspect, attach to, steer, or answer a live work session",
+                summary: "Older name for the session commands of eva work",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "preset",
                 summary: "List or add model presets, export or import your setup",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "packs",
                 summary: "List, inspect, plan, set up, or remove use-case packs",
@@ -149,37 +301,52 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
                 summary: "List plugin services and manage saved accounts",
             },
             HelpCommandEntry {
+                name: "batteries",
+                summary: "Show what Eva can use here, and get, try or remove it in one step",
+            },
+            HelpCommandEntry {
+                name: "sculta",
+                summary: "Build and check a local 3D model and render a preview",
+            },
+            #[cfg(feature = "full")]
+            HelpCommandEntry {
                 name: "freehand",
                 summary: "Set up or check Microsoft FreeHand skills, safety hooks, and Eva tools",
             },
             HelpCommandEntry {
                 name: "mcp",
-                summary: "Serve Eva workspace tools and connected plugins over MCP",
+                summary: "Add tool servers (MCP), or give Eva's tools to another program",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "project",
                 summary: "Add folders as projects that chats belong to; list, switch off, or remove them",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "routines",
                 summary: "List, add, run, enable, disable, or remove scheduled routines",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "route",
                 summary: "Show or change who does the work for new runs, and Eva's first pick",
             },
             HelpCommandEntry {
                 name: "run",
-                summary: "Run a single task with a worker",
+                summary: "Do one task without a screen",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "factory",
                 summary: "Manage saved code factories and run tasks through wb",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "machines",
-                summary: "Manage saved remote machines over SSH",
+                summary: "Manage saved computers over SSH",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "look",
                 summary: "Inspect a code folder read-only and propose how to check changes",
@@ -187,10 +354,6 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
             HelpCommandEntry {
                 name: "kits",
                 summary: "List, suggest, inspect, and plan starter kits for a project folder",
-            },
-            HelpCommandEntry {
-                name: "sessions",
-                summary: "List saved chat and worker sessions",
             },
             HelpCommandEntry {
                 name: "history",
@@ -206,13 +369,37 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
         heading: "Build (tune and manage):",
         commands: &[
             HelpCommandEntry {
+                name: "login",
+                summary: "Sign in to a plan or a service, or see what is ready",
+            },
+            HelpCommandEntry {
+                name: "logout",
+                summary: "Sign out of a plan or a service",
+            },
+            HelpCommandEntry {
+                name: "chatgpt",
+                summary: "Sign in to ChatGPT with Eva's own sign-in, see its models, or sign out",
+            },
+            HelpCommandEntry {
+                name: "usage",
+                summary: "Show how much of each plan is left, and tokens and worth by model and account",
+            },
+            #[cfg(feature = "full")]
+            HelpCommandEntry {
                 name: "lanes",
                 summary: "List, add, enable, disable, reorder, or remove models; change the order Eva uses now",
             },
+            #[cfg(not(feature = "full"))]
+            HelpCommandEntry {
+                name: "lanes",
+                summary: "List, add, enable, disable, reorder, or remove models",
+            },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "serve",
                 summary: "Start, inspect, read logs for, or stop a local model server",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "service",
                 summary: "Start, stop, restart, or inspect Eva's background service",
@@ -221,6 +408,7 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
                 name: "settings",
                 summary: "Show, set, or unset Eva's model and provider settings",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "models",
                 summary: "List models in the built-in catalog, or fetch one to disk",
@@ -229,14 +417,17 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
                 name: "endpoints",
                 summary: "Find running model servers on this computer, or check one address",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "recommend",
                 summary: "Recommend what local model this computer can run",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "engines",
                 summary: "Inspect, plan, install, or check updates for local model engines",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "hardware",
                 summary: "Show this computer's processor, memory, and GPUs",
@@ -245,10 +436,17 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
                 name: "update",
                 summary: "Check installed version, install mode, and safe upgrade instructions",
             },
+            #[cfg(not(feature = "full"))]
+            HelpCommandEntry {
+                name: "forget",
+                summary: "Delete all chats, settings and saved keys of Eva on this computer",
+            },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "shortcut",
                 summary: "Create, preview, or remove a desktop shortcut for Eva",
             },
+            #[cfg(feature = "full")]
             HelpCommandEntry {
                 name: "hook",
                 summary: "Run fast safety checks for coding agent tool calls",
@@ -265,41 +463,67 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
     },
 ];
 
+#[cfg(feature = "full")]
 const GROUPED_COMMANDS_HELP: &str = "\
+Start:
+  eva                Talk with Eva in this folder
+  eva \"TASK\"         Send this at once
+  eva -c             Go on with the last chat of this folder
+  eva -r             Choose an earlier chat
+  eva -p \"TASK\"      Do it without a screen
+  eva -m MODEL       Use this model
+  eva --yolo         Full access: Eva asks nothing
+  eva --add-dir DIR  Open another folder too
+
 Chat (start here):
-  chat        Start an interactive chat with Eva
+  chat        Talk with Eva in this folder. eva alone does the same
+  home        Look at everything at once: work, questions and earlier chats
+  agents      List your agents, show one, or chat with it
+  sessions    List chats and Work sessions, the newest first
+  resume      Go on with an earlier chat or Work session
+  stop        End a conversation working in the background
   today       Check pending requests, live sessions, recent runs, proofs, and routines
+  overview    List the agents, routines and live sessions of this Eva
   try         Try Eva locally with fresh data and no installation
   setup       Set up Eva on this computer, remove it, or copy the sign-in token
   open        Open Eva's web interface in your default browser
+  messaging   Connect Telegram or WhatsApp Business to a private agent chat
   phone       Connect the iPhone app to this computer
   connect     Connect a browser on another computer
+  voice       Set up speaking into the message box, and measure it
   doctor      Run health checks on this computer
   level       Show or change how much Eva may do on this computer without asking
+  judge       Show or choose the judge, a small second model for commands in Smart
+  trust       Show or say whether you trust a folder and the programs it brings
   templates   Browse starter templates for chat, work, and code factories
 
 More (work and automation):
-  work        See active work sessions and start a new one in a project
+  work        Start, follow, answer or stop Work sessions in a project
   accounts    Manage local agent sign-ins for Chat and Work
-  session     Inspect, attach to, steer, or answer a live work session
+  session     Older name for the session commands of eva work
   preset      List or add model presets, export or import your setup
   packs       List, inspect, plan, set up, or remove use-case packs
   plugins     List plugin services and manage saved accounts
+  batteries   Show what Eva can use here, and get, try or remove it in one step
+  sculta      Build and check a local 3D model and render a preview
   freehand    Set up or check Microsoft FreeHand skills, safety hooks, and Eva tools
-  mcp         Serve Eva workspace tools and connected plugins over MCP
+  mcp         Add tool servers (MCP), or give Eva's tools to another program
   project     Add folders as projects that chats belong to; list, switch off, or remove them
   routines    List, add, run, enable, disable, or remove scheduled routines
   route       Show or change who does the work for new runs, and Eva's first pick
-  run         Run a single task with a worker
+  run         Do one task without a screen
   factory     Manage saved code factories and run tasks through wb
-  machines    Manage saved remote machines over SSH
+  machines    Manage saved computers over SSH
   look        Inspect a code folder read-only and propose how to check changes
   kits        List, suggest, inspect, and plan starter kits for a project folder
-  sessions    List saved chat and worker sessions
   history     Read earlier sessions kept by other agent tools on this computer
   import      Import earlier conversations from ChatGPT or Claude data exports
 
 Build (tune and manage):
+  login       Sign in to a plan or a service, or see what is ready
+  logout      Sign out of a plan or a service
+  chatgpt     Sign in to ChatGPT with Eva's own sign-in, see its models, or sign out
+  usage       Show how much of each plan is left, and tokens and worth by model and account
   lanes       List, add, enable, disable, reorder, or remove models; change the order Eva uses now
   serve       Start, inspect, read logs for, or stop a local model server
   service     Start, stop, restart, or inspect Eva's background service
@@ -317,11 +541,64 @@ Build (tune and manage):
 
 Run 'eva help all' for the complete command reference.";
 
+#[cfg(not(feature = "full"))]
+const GROUPED_COMMANDS_HELP: &str = "\
+Start:
+  eva                Talk with Eva in this folder
+  eva \"TASK\"         Send this at once
+  eva -c             Go on with the last chat of this folder
+  eva -r             Choose an earlier chat
+  eva -p \"TASK\"      Do it without a screen
+  eva -m MODEL       Use this model
+  eva --yolo         Full access: Eva asks nothing
+  eva --add-dir DIR  Open another folder too
+
+Chat (start here):
+  chat        Talk with Eva in this folder. eva alone does the same
+  sessions    List earlier chats, the newest first
+  resume      Go on with an earlier chat
+  stop        End a conversation working in the background
+  doctor      Run health checks on this computer
+  level       Show or change how much Eva may do on this computer without asking
+  judge       Show or choose the judge, a small second model for commands in Smart
+  trust       Show or say whether you trust a folder and the programs it brings
+
+More (work and automation):
+  plugins     List plugin services and manage saved accounts
+  batteries   Show what Eva can use here, and get, try or remove it in one step
+  sculta      Build and check a local 3D model and render a preview
+  mcp         Add tool servers (MCP), or give Eva's tools to another program
+  run         Do one task without a screen
+  kits        List, suggest, inspect, and plan starter kits for a project folder
+  history     Read earlier sessions kept by other agent tools on this computer
+  import      Import earlier conversations from ChatGPT or Claude data exports
+
+Build (tune and manage):
+  login       Sign in to a plan or a service, or see what is ready
+  logout      Sign out of a plan or a service
+  chatgpt     Sign in to ChatGPT with Eva's own sign-in, see its models, or sign out
+  usage       Show how much of each plan is left, and tokens and worth by model and account
+  lanes       List, add, enable, disable, reorder, or remove models
+  settings    Show, set, or unset Eva's model and provider settings
+  endpoints   Find running model servers on this computer, or check one address
+  update      Check installed version, install mode, and safe upgrade instructions
+  forget      Delete all chats, settings and saved keys of Eva on this computer
+  version     Print the version of eva
+  help        Print this message or the help of the given subcommand(s)
+
+Run 'eva help all' for the complete command reference.";
+
+#[cfg(feature = "full")]
+const ABOUT: &str = "Eva is a local-first personal AI assistant that runs models on your computer or remote machines.";
+#[cfg(not(feature = "full"))]
+const ABOUT: &str = "Eva is a coding agent for your terminal. Type eva in a folder to start.";
+
 #[derive(Parser)]
 #[command(
     name = "eva",
-    about = "Eva is a local-first personal AI assistant that runs models on your computer or remote machines.",
+    about = ABOUT,
     version,
+    override_usage = "eva [OPTIONS] [COMMAND | TASK]",
     help_template = "{before-help}{about-with-newline}\n{usage-heading} {usage}{after-help}\n\nOptions:\n{options}",
     after_help = GROUPED_COMMANDS_HELP
 )]
@@ -339,35 +616,53 @@ pub(crate) struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(feature = "full")]
     /// Try Eva locally with fresh data and no installation. Press Ctrl+C to stop.
     Try(try_cmd::TryArgs),
 
+    #[cfg(feature = "full")]
     /// Set up Eva on this computer, remove it, or copy the sign-in token.
     Setup(setup_cmd::SetupArgs),
 
+    #[cfg(feature = "full")]
     /// List, inspect, plan, set up, or remove use-case packs.
     Packs {
         #[command(subcommand)]
         action: Option<packs_cmd::PacksAction>,
     },
 
+    #[cfg(feature = "full")]
     /// Start, stop, restart, or inspect Eva's background service.
     Service(service_cmd::ServiceArgs),
 
+    #[cfg(feature = "full")]
     /// Open Eva's web interface in your default browser.
     Open(open_cmd::OpenArgs),
 
+    #[cfg(feature = "full")]
     /// Connect the iPhone app to this computer: show a code to scan, then wait for the phone.
     Phone(phone_cmd::PhoneArgs),
 
+    #[cfg(feature = "full")]
+    /// Pair Telegram or WhatsApp Business with an agent. Start with no project access.
+    Messaging(messaging_cmd::Args),
+
+    #[cfg(feature = "full")]
     /// Connect a browser on another computer: show a one-time link, then wait for the browser.
     Connect(connect_cmd::ConnectArgs),
 
+    #[cfg(feature = "full")]
     /// Show or change who does the work for new runs, and Eva's first pick.
     Route(eva_control::RouteArgs),
 
     /// Show or change how much Eva may do on this computer without asking (safe, balanced, turbo).
     Level(level_cmd::LevelArgs),
+
+    /// Show or choose the judge, a small second model that looks at commands in Smart.
+    Judge(judge_cmd::JudgeArgs),
+
+    /// Show or say whether you trust a folder, so that the hooks and servers it brings may run.
+    Trust(trust_cmd::TrustArgs),
 
     /// Run health checks on this machine.
     Doctor {
@@ -377,16 +672,27 @@ enum Command {
         /// Also run active checks that may prompt for permission.
         #[arg(long)]
         active: bool,
+
+        /// Repair what Eva can repair safely, keep a copy of every file it replaces, and check again.
+        #[arg(long)]
+        fix: bool,
+
+        /// Show what --fix would do without changing anything.
+        #[arg(long)]
+        dry_run: bool,
     },
 
+    #[cfg(feature = "full")]
     /// Show this machine's processor, memory, and GPUs.
     Hardware,
 
+    #[cfg(feature = "full")]
     /// Inspect, plan, install, or check updates for local model engines.
     Engines {
         #[command(subcommand)]
         action: Option<engines_cmd::EnginesAction>,
     },
+    #[cfg(feature = "full")]
     /// Manage saved code factories and run tasks through wb.
     Factory {
         #[command(subcommand)]
@@ -399,6 +705,7 @@ enum Command {
         action: import_cmd::ImportAction,
     },
 
+    #[cfg(feature = "full")]
     /// List models in the built-in catalog, or fetch one to disk.
     Models {
         /// Folder where downloaded model files are stored.
@@ -409,12 +716,29 @@ enum Command {
         #[arg(long)]
         catalog: Option<PathBuf>,
 
+        /// Also list the models that need other hardware or more memory.
+        #[arg(long)]
+        all: bool,
+
         #[command(subcommand)]
         action: Option<models_cmd::ModelsAction>,
     },
 
+    #[cfg(feature = "full")]
     /// Start, inspect, read logs for, or stop a local model server.
     Serve(serve_cmd::ServeArgs),
+
+    /// Sign in to a plan or a service, and choose a model of it.
+    Login(login::shell::LoginArgs),
+
+    /// Sign out of a plan or a service.
+    Logout(login::shell::LogoutArgs),
+
+    /// Sign in to ChatGPT with Eva's own sign-in, see its models, or sign out.
+    Chatgpt {
+        #[command(subcommand)]
+        action: Option<chatgpt_cmd::Action>,
+    },
 
     /// List, add, enable, disable, reorder, or remove models; change the order Eva uses now.
     Lanes {
@@ -427,6 +751,7 @@ enum Command {
         #[command(subcommand)]
         action: Option<kits_cmd::KitsAction>,
     },
+    #[cfg(feature = "full")]
     /// Browse starter templates for chat, work, and code factories.
     Templates {
         #[command(subcommand)]
@@ -439,18 +764,30 @@ enum Command {
         action: Option<plugins_cmd::PluginsAction>,
     },
 
+    /// Show what Eva can use here, and get, try or remove it in one step.
+    Batteries {
+        #[command(subcommand)]
+        action: Option<batteries::BatteriesAction>,
+    },
+    /// Build, render, and verify one `.sculta` 3D scene in this folder.
+    Sculta {
+        #[command(subcommand)]
+        action: sculta_cmd::ScultaAction,
+    },
+    #[cfg(feature = "full")]
     /// Set up or check Microsoft FreeHand skills, safety hooks, and Eva tools.
     Freehand {
         #[command(subcommand)]
         action: freehand_cmd::FreehandAction,
     },
 
-    /// Serve Eva workspace tools and connected plugins over MCP.
+    /// Add tool servers (MCP), or give Eva's tools to another program.
     Mcp {
         #[command(subcommand)]
         action: mcp_cmd::McpAction,
     },
 
+    #[cfg(feature = "full")]
     /// Run fast safety checks for coding agent tool calls.
     Hook {
         #[command(subcommand)]
@@ -458,23 +795,10 @@ enum Command {
     },
 
     /// Read earlier sessions kept by other agent tools on this computer.
-    History {
-        /// Project folder to list sessions for (defaults to the current folder).
-        folder: Option<PathBuf>,
+    History(history_cmd::HistoryArgs),
 
-        /// Filter by agent tool name (for example: OMP, Pi, "Claude Code", Codex, opencode).
-        #[arg(long)]
-        harness: Option<String>,
-
-        /// Maximum number of sessions to show.
-        #[arg(long)]
-        limit: Option<usize>,
-
-        #[command(subcommand)]
-        action: Option<history_cmd::HistoryAction>,
-    },
-
-    /// Manage saved remote machines over SSH.
+    #[cfg(feature = "full")]
+    /// Manage saved computers over SSH.
     Machines {
         #[command(subcommand)]
         action: Option<MachinesAction>,
@@ -493,6 +817,7 @@ enum Command {
         skip_port: Option<u16>,
     },
 
+    #[cfg(feature = "full")]
     /// Recommend what local model this machine can run.
     Recommend {
         /// Installed system memory in GiB.
@@ -528,102 +853,167 @@ enum Command {
         catalog: Option<PathBuf>,
     },
 
-    /// Run a single task with a worker.
-    #[command(
-        after_help = "Environment:\n  EVA_ENDPOINT_KEY  API key sent when contacting a model server that requires one."
-    )]
-    Run {
-        /// Task for the model to work on.
-        task: String,
+    /// Do one task without a screen.
+    #[command(after_help = harness_cmd::told::short(), after_long_help = harness_cmd::told::long())]
+    Run(harness_cmd::run::RunArgs),
 
-        #[command(flatten)]
-        common: HarnessCommonArgs,
-    },
+    #[cfg(feature = "full")]
+    /// Look at everything at once: what Eva works on, what waits for you, and earlier chats.
+    Home,
 
-    /// Start an interactive chat with Eva.
+    /// Talk with Eva in this folder, the same as eva alone.
     #[command(
         after_help = "Environment:\n  EVA_ENDPOINT_KEY  API key sent when contacting a model server that requires one."
     )]
     Chat {
         #[command(flatten)]
-        common: HarnessCommonArgs,
+        args: chat::ChatArgs,
     },
 
+    #[cfg(feature = "full")]
     /// Check pending requests, live sessions, recent runs, proofs, and routines.
     ///
     /// Show counts and suggested commands from the local Eva daemon.
     /// This read-only summary leaves all decisions to you.
     Today,
 
+    #[cfg(feature = "full")]
+    /// List the agents, routines and live sessions of this Eva, and what needs you.
+    ///
+    /// Names and states only. With --json another Eva of yours can read it over SSH.
+    Overview,
+
+    #[cfg(feature = "full")]
+    /// Carry out one request of another Eva that came over SSH.
+    #[command(hide = true)]
+    OtherEva {
+        /// Make a code that signs one page in.
+        #[arg(long)]
+        open: bool,
+        /// Do one step of connecting computers with each other.
+        #[arg(long, conflicts_with = "open")]
+        introduce: bool,
+        /// Take many requests, one on each line, until the other side is gone.
+        #[arg(long, conflicts_with_all = ["open", "introduce"])]
+        line: bool,
+    },
+
+    #[cfg(feature = "full")]
     /// List, add, run, enable, disable, or remove scheduled routines.
     Routines {
         #[command(subcommand)]
         action: Option<routines_cmd::RoutinesAction>,
     },
 
-    /// See active work sessions and start a new one in a project.
+    #[cfg(feature = "full")]
+    /// Start, follow, answer or stop Work sessions in a project.
     Work {
         #[command(subcommand)]
         action: Option<work_cmd::WorkAction>,
     },
 
+    #[cfg(feature = "full")]
     /// Manage local agent sign-ins for Chat and Work.
     Accounts {
         #[command(subcommand)]
         action: Option<work_cmd::profiles::Action>,
     },
 
-    /// Inspect, attach to, steer, or answer a live work session.
+    #[cfg(feature = "full")]
+    /// Older name for the session commands of `eva work`.
     Session {
         #[command(subcommand)]
         action: Option<work_cmd::SessionAction>,
     },
 
+    #[cfg(feature = "full")]
     /// List or add model presets, export or import your setup.
     Preset {
         #[command(subcommand)]
         action: Option<preset_cmd::PresetAction>,
     },
 
+    #[cfg(feature = "full")]
     /// Add folders as projects that chats belong to; list, switch off, or remove them.
     Project {
         #[command(subcommand)]
         action: Option<project_cmd::ProjectAction>,
     },
 
-    /// List saved chat and worker sessions.
+    #[cfg(feature = "full")]
+    /// List your agents, show one, or chat with it.
+    Agents {
+        #[command(subcommand)]
+        action: Option<agents_cmd::AgentsAction>,
+    },
+
+    /// List your sessions, the newest first.
     Sessions {
         #[command(subcommand)]
-        action: Option<harness_cmd::SessionsAction>,
+        action: Option<sessions_cmd::SessionsAction>,
+        /// Delete old saved conversations after asking once.
+        #[arg(long)]
+        clean: bool,
+        /// Only conversations unused for at least this long (for example 30d, 14d, 12h). Defaults to 30d with --clean.
+        #[arg(long, value_name = "AGE")]
+        older_than: Option<String>,
+        /// Include runs and put-away conversations in the printed list.
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Go on with an earlier session.
+    Resume {
+        /// Its ID, short ID, or words of its name. Without one you choose from a list.
+        words: Vec<String>,
+    },
+
+    /// Stop a conversation that is working in the background.
+    Stop {
+        /// Its ID or short ID. Optional when only one works on.
+        id: Option<String>,
     },
 
     /// Show, set, or unset Eva's model and provider settings.
     Settings {
         #[command(subcommand)]
-        action: settings_cmd::SettingsAction,
+        action: Option<settings_cmd::SettingsAction>,
     },
 
+    #[cfg(feature = "full")]
     /// Inspect a code folder read-only and propose how to check changes.
     Look(look_cmd::LookArgs),
 
+    #[cfg(feature = "full")]
+    /// Speech for the message box: whether it works here, its setup, languages and speed.
+    Voice(voice_cmd::VoiceArgs),
+
     /// Check installed version, install mode, and safe upgrade instructions.
     Update(update_cmd::UpdateArgs),
+    /// Delete all chats, settings and saved keys of Eva on this computer.
+    #[cfg(not(feature = "full"))]
+    Forget(forget_cmd::ForgetArgs),
 
+    #[cfg(feature = "full")]
     /// Create, preview, or remove a desktop shortcut for Eva.
     Shortcut(shortcut_cmd::ShortcutArgs),
+
+    /// Show how much of each plan is left, and tokens and worth by model and account.
+    Usage(usage_cmd::UsageArgs),
 
     /// Print the version of eva.
     Version,
 }
 
+#[cfg(feature = "full")]
 #[derive(Subcommand)]
 enum MachinesAction {
-    /// List saved machines.
+    /// List saved computers.
     List,
 
-    /// Save a machine under a short name.
+    /// Save a computer under a short name.
     Add {
-        /// Short name for this machine.
+        /// Short name for this computer.
         name: String,
         /// SSH target such as user@host or an SSH config alias.
         target: String,
@@ -632,30 +1022,44 @@ enum MachinesAction {
         port: Option<u16>,
     },
 
-    /// Connect once with ssh and report the machine and key exchange.
+    /// Connect once with ssh and report the computer and key exchange.
     Check {
-        /// Saved machine name or target address.
+        /// Saved computer name or target address.
         name: String,
     },
 
-    /// Print the command to accept a machine's host key and pair it over SSH.
+    /// Let this computer sign in to a saved computer, or repair that, step by step.
+    ///
+    /// Eva first uses what works already: your own ssh keys and settings, or another saved
+    /// computer. Then one yes is enough. If nothing works she shows one line and says on which
+    /// computer to paste it.
     Pair {
-        /// Saved machine name or target address.
+        /// Saved computer name or target address.
         name: String,
+        /// Let Eva add her key without asking. A new host key is still yours to compare.
+        #[arg(long)]
+        yes: bool,
     },
 
-    /// Turn required post-quantum key exchange on or off for a saved machine.
+    /// Connect all your computers with each other, after one yes.
+    ConnectAll {
+        /// Connect them without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+
+    /// Turn required post-quantum key exchange on or off for a saved computer.
     RequirePq {
-        /// Saved machine name or target address.
+        /// Saved computer name or target address.
         name: String,
         /// Whether post-quantum key exchange is required.
         #[arg(value_enum)]
         state: ToggleArg,
     },
 
-    /// Remove a saved machine and end any Eva-started forwards for it.
+    /// Remove a saved computer and end any Eva-started forwards for it.
     Remove {
-        /// Saved machine name or target address.
+        /// Saved computer name or target address.
         name: String,
         /// Remove without asking for confirmation.
         #[arg(long)]
@@ -664,9 +1068,9 @@ enum MachinesAction {
 
     /// Forward a remote model server port to 127.0.0.1 on this computer over SSH.
     Forward {
-        /// Saved machine name or target address.
+        /// Saved computer name or target address.
         name: String,
-        /// Port on the remote machine to forward (1 to 65535).
+        /// Port on the remote computer to forward (1 to 65535).
         remote_port: u16,
         /// Specific local port on 127.0.0.1 (1024 to 65535); refuses if taken.
         #[arg(long)]
@@ -679,21 +1083,57 @@ enum MachinesAction {
     /// List port forwards started by Eva.
     Forwards,
 
-    /// End a port forward started by Eva for a saved machine.
+    /// End a port forward started by Eva for a saved computer.
     Unforward {
-        /// Saved machine name or target address.
+        /// Saved computer name or target address.
         name: String,
         /// Remote port of the forward to end (1 to 65535).
         remote_port: u16,
     },
+
+    /// Open the whole Eva of a saved computer in your browser: her chats, agents, models and Work.
+    Open {
+        /// Saved computer name or target address.
+        name: String,
+    },
+
+    /// Ask the Eva on a saved computer for its agents, routines and live sessions.
+    Agents {
+        /// Saved computer name or target address.
+        name: String,
+        /// Show what the terminal of one agent shows now: its tmux session from the list, or its id.
+        #[arg(long, value_name = "SESSION")]
+        screen: Option<String>,
+    },
+
+    /// Copy one agent to the Eva on a saved computer, or from it.
+    ///
+    /// Shows everything that is copied and what changes there, then asks once. Copied routines
+    /// arrive switched off. Chats, notes, keys, sign-ins and accounts are never copied.
+    CopyAgent {
+        /// Name or id of the agent.
+        agent: String,
+        /// Saved computer name or target address.
+        name: String,
+        /// Copy from that computer to this computer.
+        #[arg(long)]
+        from_there: bool,
+        /// Copy without asking for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+
+    FreeWork(free_work_cmd::FreeWorkArgs),
 }
 
+#[cfg(feature = "full")]
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub(crate) enum ToggleArg {
     On,
     Off,
 }
 
+#[cfg(feature = "full")]
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum BackendArg {
     Cuda,
@@ -701,6 +1141,7 @@ enum BackendArg {
     Metal,
     Cpu,
 }
+#[cfg(feature = "full")]
 impl From<BackendArg> for Backend {
     fn from(value: BackendArg) -> Self {
         match value {
@@ -717,8 +1158,18 @@ struct DoctorOutput {
     checks: Vec<DoctorRow>,
     counts: DoctorCounts,
     ok: bool,
+    /// Only with `--fix` or `--dry-run`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repairs: Option<Vec<eva_doctor::Repair>>,
 }
 
+/// `eva doctor --fix`, or `--dry-run` to only show what it would do.
+#[derive(Clone, Copy)]
+struct DoctorRepair {
+    dry_run: bool,
+}
+
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 struct RecommendOutput {
     hardware: Hardware,
@@ -729,6 +1180,7 @@ struct RecommendOutput {
     recommendation: Recommendation,
 }
 
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 struct ModelListItem {
     id: String,
@@ -744,6 +1196,7 @@ struct ModelListItem {
     model_path: String,
 }
 
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 struct ModelsOutput {
     library: String,
@@ -751,6 +1204,7 @@ struct ModelsOutput {
     models: Vec<ModelListItem>,
 }
 
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 struct LastCheckOutput {
     reachable: bool,
@@ -764,6 +1218,7 @@ struct LastCheckOutput {
     checked_when: String,
 }
 
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 struct MachineListItem {
     name: String,
@@ -776,13 +1231,21 @@ struct MachineListItem {
     checked: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_check: Option<LastCheckOutput>,
+    /// Where it answers now, when that is not where it was saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    now_at: Option<String>,
+    /// What is wrong with it, and what to do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repair: Option<eva_machines::Repair>,
 }
 
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 struct MachinesListOutput {
     machines: Vec<MachineListItem>,
 }
 
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 struct MachineAddOutput {
     name: String,
@@ -791,6 +1254,7 @@ struct MachineAddOutput {
     port: Option<u16>,
 }
 
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 struct MachineRequirePqOutput {
     name: String,
@@ -798,6 +1262,7 @@ struct MachineRequirePqOutput {
     require_pq_kex: bool,
 }
 
+#[cfg(feature = "full")]
 #[derive(Serialize)]
 struct MachineCheckOutput {
     name: String,
@@ -814,12 +1279,6 @@ struct MachineCheckOutput {
 }
 
 #[derive(Serialize)]
-struct MachinePairOutput {
-    name: String,
-    target: String,
-    command: String,
-}
-#[derive(Serialize)]
 struct VersionOutput<'a> {
     name: &'a str,
     version: &'a str,
@@ -834,6 +1293,7 @@ struct ErrorOutput<'a> {
     error: &'a str,
 }
 
+#[cfg(feature = "full")]
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum CatalogFile {
@@ -848,9 +1308,16 @@ pub(crate) struct Style {
 
 impl Style {
     fn detect(json: bool) -> Self {
-        let no_color = env::var_os("NO_COLOR").is_some();
-        let color = !json && !no_color && io::stdout().is_terminal();
-        Self { color }
+        Self { color: !json && eva_tui::colour_on(io::stdout().is_terminal()) }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn detect_term() -> Self {
+        Self { color: eva_tui::colour_on(io::stdout().is_terminal()) }
+    }
+
+    pub(crate) fn for_stderr() -> Self {
+        Self { color: eva_tui::colour_on(io::stderr().is_terminal()) }
     }
 
     #[cfg(test)]
@@ -881,6 +1348,10 @@ impl Style {
     pub(crate) fn dim(&self, text: &str) -> String {
         self.paint("2", text)
     }
+
+    pub(crate) fn accent(&self, text: &str) -> String {
+        self.paint("36", text)
+    }
 }
 
 fn main() -> ExitCode {
@@ -902,32 +1373,51 @@ fn is_help_all_invocation(args: &[String]) -> bool {
     filtered.as_slice() == ["help", "all"]
 }
 
+fn render_subcommands(out: &mut String, cmd: &clap::Command, indent: usize) {
+    let pad = " ".repeat(indent);
+    for sub in cmd.get_subcommands() {
+        if sub.is_hide_set() || sub.get_name() == "help" {
+            continue;
+        }
+        let aliases: Vec<&str> = sub.get_all_aliases().collect();
+        let alias_suffix = if aliases.is_empty() {
+            String::new()
+        } else {
+            format!(" [aliases: {}]", aliases.join(", "))
+        };
+        let summary = sub.get_about().map(|a| a.to_string()).unwrap_or_default();
+        let first_line = summary.lines().next().unwrap_or("").trim_end_matches('.');
+        out.push_str(&format!("{pad}{:<15} {first_line}{alias_suffix}\n", sub.get_name()));
+        render_subcommands(out, sub, indent + 2);
+    }
+}
+
 fn render_help_all() -> String {
     let cmd = Cli::command();
-    let mut aliases_by_name: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    for sub in cmd.get_subcommands() {
-        let aliases: Vec<String> = sub.get_all_aliases().map(ToOwned::to_owned).collect();
-        if !aliases.is_empty() {
-            aliases_by_name.insert(sub.get_name().to_string(), aliases);
-        }
-    }
-
     let mut out = String::new();
-    out.push_str("Eva command reference\n\nUsage: eva [OPTIONS] <COMMAND>\n");
+    out.push_str("Eva command reference\n\nUsage: eva [OPTIONS] [COMMAND | TASK]\n");
+    out.push_str("\nStart (options of eva alone):\n");
+    for (flag, summary) in front::HELP_OPTIONS {
+        out.push_str(&format!("  {flag:<30} {summary}\n"));
+    }
     for group in COMMAND_GROUPS {
         out.push('\n');
         out.push_str(group.heading);
         out.push('\n');
         for entry in group.commands {
-            let alias_suffix = aliases_by_name
-                .get(entry.name)
+            let sub = cmd.find_subcommand(entry.name);
+            let alias_suffix = sub
+                .map(|s| s.get_all_aliases().collect::<Vec<_>>())
+                .filter(|list| !list.is_empty())
                 .map(|list| format!(" [aliases: {}]", list.join(", ")))
                 .unwrap_or_default();
             out.push_str(&format!(
                 "  {:<11} {}{}\n",
                 entry.name, entry.summary, alias_suffix
             ));
+            if let Some(sub) = sub {
+                render_subcommands(&mut out, sub, 4);
+            }
         }
     }
     out.push_str("\nOptions:\n");
@@ -944,59 +1434,155 @@ fn run_help_all() -> io::Result<ExitCode> {
 }
 
 
+/// Read a command. When it was refused because of words that belong to no command, the way to say
+/// them to Eva comes with the error.
+fn parse(args: &[String]) -> Cli {
+    use clap::error::ErrorKind::{InvalidSubcommand, UnknownArgument};
+    Cli::try_parse().unwrap_or_else(|error| {
+        let words = args.len() > 1 && !args.iter().any(|arg| arg.starts_with('-'));
+        if words && matches!(error.kind(), UnknownArgument | InvalidSubcommand) && chat::at_terminal() {
+            let _ = error.print();
+            eprintln!("\nTo say this to Eva, put it in quotes: eva \"{}\"", args.join(" "));
+            std::process::exit(error.exit_code());
+        }
+        error.exit()
+    })
+}
+
+/// Make the folder of a settings file. When that is the first thing in a new data folder, Eva starts
+/// there like every new install.
+pub(crate) fn make_folder_of_settings(folder: &Path) -> io::Result<()> {
+    if folder == eva_data_dir() { eva_worklevel::begin(folder) } else { eva_worklevel::make_data_folder(folder) }
+}
+
 fn run_main() -> io::Result<ExitCode> {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     if is_help_all_invocation(&raw_args) {
         return run_help_all();
     }
-    let cli = Cli::parse();
+    // Before anything is started: no agent, command, editor or Git filter inherits them.
+    eva_router::take_own_keys(google_key_variables(&base::resolve_eva_home()));
+    let cli = match front::door(&raw_args, || front::known(&Cli::command())) {
+        front::Door::Command => parse(&raw_args),
+        front::Door::No(why) => return emit_error(&why, false, 2),
+        front::Door::Front(asked) if chat::at_terminal() && !asked.print => {
+            // Whether Eva is behind this is found out beside the start, see `person::begin`.
+            asking_off::mark_for_children();
+            let args = match chat::ChatArgs::typed(&asked.options) {
+                Ok(args) => args.common,
+                Err(why) => why.exit(),
+            };
+            let ask = front::Ask { args, which: asked.which, first: asked.first, model: asked.model };
+            return front::run(ask, &Style::detect(false));
+        }
+        front::Door::Front(mut asked) => {
+            let wanted = asked.model.take();
+            match front::to_run(&asked) {
+                Some(args) => {
+                    let mut cli = Cli::parse_from(args);
+                    if let (Some(wanted), Command::Run(run_args)) = (wanted, &mut cli.command) {
+                        match front::models::find(&eva_data_dir(), &wanted) {
+                            Ok(chosen) => chosen.apply_to(&mut run_args.common),
+                            Err(why) => return emit_error(&why, cli.json, 2),
+                        }
+                    }
+                    cli
+                }
+                None if raw_args.is_empty() => Cli::parse(),
+                None => return emit_error("A conversation needs a terminal. For a script there is eva run.", false, 2),
+            }
+        }
+    };
     if cli.no_fixed_program_paths {
         program_lookup::disable_fixed_paths();
     }
     let style = Style::detect(cli.json);
-    // Account changes and trial clipboard access must distinguish the caller from our children.
-    let started_by_eva = eva_worklevel::started_by_eva();
-
     // Everything except the two commands that may raise the safety level marks itself, so whatever
     // it starts (chat commands, workers, checks) cannot raise the level through `eva level`.
-    // `eva phone` and `eva connect` do not mark themselves either: they check the mark, because
+    // Phone, messaging and browser pairing check the caller mark before continuing because
     // handing a phone or a browser the sign-in token needs a person at the computer. They start
     // nothing. `eva setup --server` checks the mark for the same reason.
     // `eva route` does not mark itself either: it checks the mark, because changing who does the
     // work (for instance away from Antigravity only) needs a person at the computer.
-    if !matches!(
+    #[cfg(feature = "full")]
+    let keeps_caller_mark = matches!(
         cli.command,
         Command::Level(_)
             | Command::Setup(_)
             | Command::Phone(_)
+            | Command::Messaging(_)
             | Command::Connect(_)
             | Command::Route(_)
-    ) {
-        eva_worklevel::mark_started_by_eva();
+    );
+    #[cfg(not(feature = "full"))]
+    let keeps_caller_mark = matches!(cli.command, Command::Level(_));
+    if !keeps_caller_mark {
+        asking_off::mark_for_children();
+    }
+    // This one is asked by another Eva, who reads its own refusal.
+    #[cfg(feature = "full")]
+    let says_no_itself = matches!(cli.command, Command::OtherEva { .. });
+    #[cfg(not(feature = "full"))]
+    let says_no_itself = false;
+    if !says_no_itself && changes::changes_eva(&cli.command, false) && asking_off::an_agent_asks() {
+        // Asked last, because it reads the data folder.
+        #[cfg(feature = "full")]
+        let new_here = matches!(cli.command, Command::Setup(_)) && eva_setup::is_new(&factory_cmd::resolve_eva_home());
+        #[cfg(not(feature = "full"))]
+        let new_here = false;
+        if changes::changes_eva(&cli.command, new_here) {
+            return emit_error(changes::REFUSED, cli.json, 2);
+        }
+    }
+    // These write into the data folder through another crate, which knows no levels.
+    let keeps_an_app = matches!(cli.command, Command::Mcp { .. } | Command::Plugins { .. } | Command::Batteries { .. });
+    if keeps_an_app && changes::changes_eva(&cli.command, false) {
+        // When the folder cannot be made, the command itself says so.
+        let _ = eva_worklevel::begin(&eva_data_dir());
     }
     match cli.command {
-        Command::Try(args) => try_cmd::run_try(args, cli.json, started_by_eva),
+        #[cfg(feature = "full")]
+        Command::Try(args) => try_cmd::run_try(args, cli.json, asking_off::started_by_eva()),
+        #[cfg(feature = "full")]
         Command::Setup(args) => setup_cmd::run_setup(args, cli.json, &style),
+        #[cfg(feature = "full")]
         Command::Packs { action } => packs_cmd::run_packs(action, cli.json, &style),
+        #[cfg(feature = "full")]
         Command::Service(args) => service_cmd::run_service(args, cli.json, &style),
+        #[cfg(feature = "full")]
         Command::Open(args) => open_cmd::run_open(args, cli.json, &style),
+        #[cfg(feature = "full")]
         Command::Phone(args) => phone_cmd::run_phone(args, cli.json),
+        #[cfg(feature = "full")]
+        Command::Messaging(args) => messaging_cmd::run(args, cli.json),
+        #[cfg(feature = "full")]
         Command::Connect(args) => connect_cmd::run_connect(args, cli.json),
+        #[cfg(feature = "full")]
         Command::Route(args) => {
-            route_cmd::run_route(args, cli.json, eva_worklevel::started_by_eva())
+            route_cmd::run_route(args, cli.json, asking_off::started_by_eva())
         }
-        Command::Doctor { ids, active } => run_doctor(&ids, active, cli.json, &style),
+        Command::Doctor { ids, active, fix, dry_run } => {
+            let repair = (fix || dry_run).then_some(DoctorRepair { dry_run });
+            run_doctor(&ids, active, repair, cli.json, &style)
+        }
+        Command::Trust(args) => trust_cmd::run_trust(args, cli.json),
+        Command::Judge(args) => judge_cmd::run_judge(args, cli.json),
         Command::Level(args) => level_cmd::run_level(args, cli.json, &style),
+        #[cfg(feature = "full")]
         Command::Hardware => run_hardware(cli.json, &style),
+        #[cfg(feature = "full")]
         Command::Engines { action } => engines_cmd::run_engines(action, cli.json, &style),
+        #[cfg(feature = "full")]
         Command::Factory { action } => factory_cmd::run_factory(action, cli.json, &style),
         Command::Import { action } => import_cmd::run_import(action, cli.json, &style),
+        #[cfg(feature = "full")]
         Command::Models {
             library,
             catalog,
+            all,
             action,
         } => match action {
-            None => run_models(library.as_deref(), catalog.as_deref(), cli.json, &style),
+            None => run_models(library.as_deref(), catalog.as_deref(), all, cli.json, &style),
             Some(sub) => models_cmd::run_models_action(
                 sub,
                 library.as_deref(),
@@ -1005,31 +1591,30 @@ fn run_main() -> io::Result<ExitCode> {
                 &style,
             ),
         },
+        #[cfg(feature = "full")]
         Command::Serve(args) => serve_cmd::run_serve(args, cli.json, &style),
         Command::Kits { action } => kits_cmd::run_kits(action, cli.json, &style),
+        #[cfg(feature = "full")]
         Command::Templates { action } => templates_cmd::run_templates(action, cli.json, &style),
+        #[cfg(feature = "full")]
         Command::Look(args) => look_cmd::run_look(args, cli.json, &style),
+        #[cfg(feature = "full")]
+        Command::Voice(args) => voice_cmd::run(&args, cli.json, &style),
         Command::Plugins { action } => plugins_cmd::run_plugins(action, cli.json, &style),
+        Command::Batteries { action } => batteries::run(action, cli.json, &style),
+        Command::Sculta { action } => sculta_cmd::run(action, cli.json),
+        #[cfg(feature = "full")]
         Command::Freehand { action } => freehand_cmd::run_freehand(action, cli.json, &style),
-        Command::Mcp { action } => mcp_cmd::run_mcp(action),
+        Command::Mcp { action } => mcp_cmd::run_mcp(action, cli.json),
+        #[cfg(feature = "full")]
         Command::Hook { action } => freehand_cmd::run_hook(action),
-        Command::History {
-            folder,
-            harness,
-            limit,
-            action,
-        } => history_cmd::run_history(
-            folder.as_deref(),
-            harness.as_deref(),
-            limit,
-            action,
-            cli.json,
-            &style,
-        ),
+        Command::History(args) => history_cmd::run_history(args, cli.json, &style),
+        #[cfg(feature = "full")]
         Command::Machines { action } => run_machines(action, cli.json, &style),
         Command::Endpoints { address, skip_port } => {
             run_endpoints(address.as_deref(), skip_port, cli.json, &style)
         }
+        #[cfg(feature = "full")]
         Command::Recommend {
             ram_gib,
             vram_gib,
@@ -1053,28 +1638,61 @@ fn run_main() -> io::Result<ExitCode> {
             cli.json,
             &style,
         ),
-        Command::Run { task, common } => harness_cmd::run_task(&task, &common, cli.json, &style),
-        Command::Chat { common } => harness_cmd::run_chat(&common, cli.json, &style),
+        Command::Run(args) => {
+            // It keeps a chat there. When the folder cannot be made, keeping the chat says so.
+            let _ = eva_worklevel::begin(&eva_data_dir());
+            harness_cmd::run::run(&args, cli.json)
+        }
+        #[cfg(feature = "full")]
+        Command::Home => home::run(!asking_off::started_by_eva(), &style),
+        Command::Chat { args } => chat::run(&args, cli.json, &style),
+        #[cfg(feature = "full")]
         Command::Today => today_cmd::run_today(cli.json, &style),
+        #[cfg(feature = "full")]
+        Command::Overview => overview_cmd::run_overview(cli.json, &style),
+        #[cfg(feature = "full")]
+        Command::OtherEva { introduce: true, .. } => pair_cmd::run_introduced(),
+        #[cfg(feature = "full")]
+        Command::OtherEva { open, line, .. } => overview_cmd::run_other_eva(open, line),
+        #[cfg(feature = "full")]
         Command::Routines { action } => routines_cmd::run_routines(action, cli.json, &style),
+        #[cfg(feature = "full")]
         Command::Work { action } => work_cmd::run_work(action, cli.json, &style),
-        Command::Accounts { action } => work_cmd::profiles::run(action, cli.json, started_by_eva),
+        #[cfg(feature = "full")]
+        Command::Accounts { action } => work_cmd::profiles::run(action, cli.json, asking_off::started_by_eva()),
+        #[cfg(feature = "full")]
         Command::Session { action } => work_cmd::run_session(action, cli.json, &style),
+        #[cfg(feature = "full")]
         Command::Preset { action } => preset_cmd::run_preset(action, cli.json, &style),
+        #[cfg(feature = "full")]
         Command::Project { action } => project_cmd::run_project(action, cli.json, &style),
-        Command::Sessions { action } => match action {
-            None | Some(harness_cmd::SessionsAction::List) => {
-                harness_cmd::run_sessions(cli.json, &style)
-            }
-        },
-        Command::Settings { action } => settings_cmd::run_settings(action, cli.json, &style),
+        #[cfg(feature = "full")]
+        Command::Agents { action } => agents_cmd::run_agents(action, cli.json, &style),
+        Command::Sessions { action: None | Some(sessions_cmd::SessionsAction::List), clean, older_than, all } => {
+            sessions_cmd::run_sessions(clean, older_than.as_deref(), all, cli.json, &style)
+        }
+        Command::Resume { words } => {
+            let query = words.join(" ");
+            let query = (!query.trim().is_empty()).then_some(query.as_str());
+            sessions_cmd::run_resume(query, cli.json, &style)
+        }
+        Command::Stop { id } => front::going_on::run_stop(id.as_deref(), cli.json, &style),
+        Command::Settings { action } => settings_cmd::run_settings(action.unwrap_or(settings_cmd::SettingsAction::Show), cli.json, &style),
+        Command::Login(args) => login::shell::login(&args, cli.json, &style),
+        Command::Logout(args) => login::shell::logout(&args, cli.json),
+        Command::Chatgpt { action } => chatgpt_cmd::run(action, cli.json),
         Command::Lanes { action } => lanes_cmd::run_lanes(action, cli.json, &style),
         Command::Update(args) => update_cmd::run_update(&args, cli.json, &style),
+        #[cfg(not(feature = "full"))]
+        Command::Forget(args) => forget_cmd::run(&args, cli.json, asking_off::started_by_eva()),
+        #[cfg(feature = "full")]
         Command::Shortcut(args) => shortcut_cmd::run_shortcut(&args, cli.json, &style),
+        Command::Usage(args) => usage_cmd::run_usage(&args, cli.json, &style),
         Command::Version => run_version(cli.json),
     }
 }
 
+#[cfg(feature = "full")]
 pub(crate) fn out_str(text: &str) -> io::Result<()> {
     let mut out = io::stdout().lock();
     out.write_all(text.as_bytes())?;
@@ -1105,18 +1723,36 @@ pub(crate) fn emit_error(message: &str, json: bool, code: u8) -> io::Result<Exit
     if json {
         let _ = print_json(&ErrorOutput { error: message })?;
     } else {
-        let _ = writeln!(io::stderr(), "{message}");
+        let _ = writeln!(io::stderr(), "{}", eva_tui::clean(message));
     }
     Ok(ExitCode::from(code))
 }
 
+#[cfg(feature = "full")]
 fn run_version(json: bool) -> io::Result<ExitCode> {
-    let host = eva_setup::RealHost::new();
-    let data_dir = setup_cmd::daemon_data_dir(&eva_setup::SetupHost::home_dir(&host));
+    let data_dir = base::resolve_eva_home();
     let runtime = service_cmd::RealServiceRuntime;
     run_version_with(&runtime, &data_dir, json)
 }
 
+#[cfg(not(feature = "full"))]
+fn run_version(json: bool) -> io::Result<ExitCode> {
+    let version = env!("CARGO_PKG_VERSION");
+    let data_dir = base::resolve_eva_home();
+    if json {
+        return print_json(&VersionOutput {
+            name: "eva",
+            version,
+            home: data_dir.display().to_string(),
+            daemon_running: false,
+            daemon_version: None,
+        });
+    }
+    out_line(&format!("eva {version}"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(feature = "full")]
 fn run_version_with(
     runtime: &dyn service_cmd::ServiceRuntime,
     data_dir: &Path,
@@ -1171,18 +1807,26 @@ fn check_work_level(data_dir: &Path) -> DoctorRow {
             WORK_LEVEL_CHECK_ID,
             title,
             DoctorStatus::Warn,
-            format!("Turbo: {}", c.level.tagline()),
+            format!("Turbo: {}", level_cmd::tagline(c.level)),
             "Use Turbo only on a spare machine or a container. To lower it, run eva level balanced.",
         ),
+        Ok(c) if c.set_at.is_none() && eva_worklevel::usual(data_dir) != c.level => {
+            let level = eva_worklevel::usual(data_dir);
+            DoctorRow::ok(WORK_LEVEL_CHECK_ID, title, format!("A new Eva starts at {}: {}", level.title(), level_cmd::tagline(level)))
+        }
         Ok(c) => DoctorRow::ok(
             WORK_LEVEL_CHECK_ID,
             title,
-            format!("{}: {}", c.level.title(), c.level.tagline()),
+            format!("{}: {}", c.level.title(), level_cmd::tagline(c.level)),
         ),
     }
 }
+#[cfg(feature = "full")]
 const CHAT_ENGINE_CHECK_ID: &str = "chat-engine";
+#[cfg(feature = "full")]
 const OTHER_EVA_COPY_CHECK_ID: &str = "other-eva-copy";
+#[cfg(not(feature = "full"))]
+const AGENT_DOCTOR_CHECKS: &[&str] = &["data-dir", "settings-file", "clis", "local-model"];
 
 const LOCAL_PAGE_READER_URL: &str = "http://127.0.0.1:3002";
 
@@ -1242,7 +1886,7 @@ impl ReaderProbe {
 fn probe_page_reader(url: &str, key_env: Option<&str>) -> ReaderProbe {
     let mut headers = Vec::new();
     if let Some(env_name) = key_env {
-        if let Ok(key) = env::var(env_name) {
+        if let Some(key) = eva_router::own_key(env_name) {
             if !key.trim().is_empty() {
                 headers.push(("Authorization".to_string(), format!("Bearer {}", key.trim())));
             }
@@ -1268,11 +1912,13 @@ fn probe_page_reader(url: &str, key_env: Option<&str>) -> ReaderProbe {
     }
 }
 
+#[cfg(feature = "full")]
 /// Two reader addresses are the same service when they differ only by a closing slash.
 fn same_reader_address(a: &str, b: &str) -> bool {
     a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/')
 }
 
+#[cfg(feature = "full")]
 /// What the doctor knows about the page reader of Eva's own chat (`eva-d`): the `eva.toml` it
 /// was read from, and `[web]` in that file or the reason the file could not be read.
 struct PageReadingDaemon<'a> {
@@ -1280,6 +1926,59 @@ struct PageReadingDaemon<'a> {
     reader: Result<&'a settings_cmd::DaemonWebReader, &'a str>,
 }
 
+#[cfg(not(feature = "full"))]
+/// The "Page reading" row for `eva chat` and `eva run`.
+fn check_page_reading_agent(
+    settings: Option<&settings_cmd::EffectiveSettings>,
+    local_reader_url: Option<&str>,
+) -> DoctorRow {
+    let cli_url = settings.and_then(|s| s.web_reader_url.value.as_deref());
+    let cli_key_env = settings.and_then(|s| s.web_reader_key_env.value.as_deref());
+    let settings_file = settings
+        .map(|s| s.settings_path.display().to_string())
+        .unwrap_or_else(|| settings_cmd::SETTINGS_FILE_NAME.to_string());
+
+    if let Some(url) = cli_url {
+        let probe = probe_page_reader(url, cli_key_env);
+        let detail = format!(
+            "`eva chat` and `eva run` use the page-reading service at {url} ({settings_file}); it {}.",
+            probe.says()
+        );
+        if probe.is_answering() {
+            return DoctorRow::ok(PAGE_READING_CHECK_ID, "Page reading", detail);
+        }
+        let fix = match probe {
+            ReaderProbe::Rejected(_) => {
+                "Check the API key environment variable configured in web.reader_key_env."
+            }
+            _ => "Start the page-reading service or run `eva settings unset web.reader_url` to use the built-in reader.",
+        };
+        return DoctorRow::new(
+            PAGE_READING_CHECK_ID,
+            "Page reading",
+            DoctorStatus::Warn,
+            detail,
+            fix,
+        );
+    }
+
+    if let Some(detected) = local_reader_url {
+        return DoctorRow::ok(
+            PAGE_READING_CHECK_ID,
+            "Page reading",
+            format!(
+                "A page-reading service is answering on this computer at {detected}, but `eva chat`/`eva run` is not set to use it (pages are read with the built-in page reader). To use it: eva settings set web.reader_url {detected}"
+            ),
+        );
+    }
+    DoctorRow::ok(
+        PAGE_READING_CHECK_ID,
+        "Page reading",
+        "Using the built-in page reader: no page-reading service is set. To set one for `eva chat` and `eva run`: eva settings set web.reader_url <url>.",
+    )
+}
+
+#[cfg(feature = "full")]
 /// The "Page reading" row. Two programs read pages and each has its own setting:
 /// `eva chat` and `eva run` read `web.reader_url` from `settings.toml` (`settings`), and Eva's
 /// own chat (`eva-d`) reads `reader_url` under `[web]` in `eva.toml` (`daemon`). The row names
@@ -1494,7 +2193,7 @@ impl eva_doctor::HostEnv for CliDoctorEnv {
     }
 
     fn env_var(&self, name: &str) -> Option<String> {
-        self.inner.env_var(name)
+        self.inner.env_var(name).or_else(|| eva_router::own_key(name))
     }
 
     fn home_dir(&self) -> Option<PathBuf> {
@@ -1511,6 +2210,10 @@ impl eva_doctor::HostEnv for CliDoctorEnv {
         self.inner.ensure_writable(dir)
     }
 
+    fn is_kept_out(&self, dir: &Path) -> bool {
+        self.inner.is_kept_out(dir)
+    }
+
     fn dir_mode(&self, dir: &Path) -> Option<u32> {
         self.inner.dir_mode(dir)
     }
@@ -1523,13 +2226,17 @@ impl eva_doctor::HostEnv for CliDoctorEnv {
         self.inner.free_bytes(dir)
     }
 
+    fn folder_total(&self, dir: &Path) -> eva_doctor::FolderTotal {
+        self.inner.folder_total(dir)
+    }
+
     fn probe_vault(&self) -> eva_doctor::VaultInfo {
         self.inner.probe_vault()
     }
 
     fn vault_has_secret(&self, key: &str) -> Option<bool> {
         use eva_plugins::Vault;
-        serve_cmd::CliVault::open(&self.data_dir())
+        base::CliVault::open(&self.data_dir())
             .has(eva_plugins::VAULT_SERVICE, key)
             .ok()
     }
@@ -1541,6 +2248,34 @@ pub(crate) struct ConfiguredLane {
     pub(crate) label: String,
     pub(crate) kind: String,
     pub(crate) key_spec: Option<LaneKeySpec>,
+    pub(crate) reach: LaneReach,
+}
+
+/// Where a configured lane answers. Empty fields are not set.
+#[derive(Clone, Default)]
+pub(crate) struct LaneReach {
+    /// An older daemon endpoint can be named in the terminal, never tried by default.
+    pub(crate) legacy_local: bool,
+    pub(crate) base_url: String,
+    pub(crate) model: String,
+    pub(crate) project_id: String,
+    pub(crate) location: String,
+    pub(crate) thinking_level: String,
+    /// A key written into eva.toml itself.
+    pub(crate) inline_key: String,
+    /// The program of a lane that uses the ChatGPT sign-in.
+    pub(crate) bin: String,
+    /// User-configured silence timeout override in seconds (`None` uses the default).
+    pub(crate) timeout_secs: Option<u64>,
+}
+
+impl std::fmt::Debug for LaneReach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaneReach")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
 }
 
 fn default_true_bool() -> bool {
@@ -1550,37 +2285,18 @@ fn default_true_bool() -> bool {
 #[derive(Debug, Default, Deserialize)]
 struct DaemonLanesFile {
     #[serde(default)]
-    lanes: Vec<DaemonLaneEntry>,
+    lanes: Vec<lanes_cmd::RawLaneEntry>,
     #[serde(default)]
     models: Option<DaemonModelsSection>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DaemonLaneEntry {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    label: String,
-    #[serde(default)]
-    kind: String,
-    #[serde(default = "default_true_bool")]
-    enabled: bool,
-    #[serde(default)]
-    base_url: String,
-    #[serde(default)]
-    api_key: String,
-    #[serde(default)]
-    api_key_env: String,
-    #[serde(default)]
-    vault_key: String,
-    #[serde(default)]
-    api_key_vault: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct DaemonModelsSection {
     #[serde(default)]
     tier1_vertex_adc: Option<DaemonLegacyVertex>,
+    // Unknown or malformed old endpoints must not break other configured lanes.
+    tier2_windows_gpu: Option<toml::Value>,
+    tier4_fedora_local: Option<toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1591,6 +2307,12 @@ struct DaemonLegacyVertex {
     label: String,
     #[serde(default)]
     model: String,
+    #[serde(default)]
+    project_id: String,
+    #[serde(default)]
+    location: String,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1624,52 +2346,119 @@ fn is_loopback_url(url: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
 }
 
-fn lane_key_spec_for(entry: &DaemonLaneEntry, id: &str, label: &str) -> Option<LaneKeySpec> {
-    let env_name = entry.api_key_env.trim();
-    if !env_name.is_empty() {
-        return Some(LaneKeySpec {
-            lane_id: id.to_string(),
-            label: label.to_string(),
-            source: LaneKeySource::EnvVar(env_name.to_string()),
-        });
-    }
-    let vault_name = if !entry.vault_key.trim().is_empty() {
-        entry.vault_key.trim()
+fn lane_key_spec_for(entry: &lanes_cmd::RawLaneEntry, id: &str, label: &str) -> Option<LaneKeySpec> {
+    let source = entry.key_source(!is_loopback_url(&entry.base_url))?;
+    Some(LaneKeySpec { lane_id: id.to_string(), label: label.to_string(), source })
+}
+
+/// A key written into eva.toml itself, not a pointer to one.
+fn inline_key(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.starts_with("env:") || raw.starts_with("vault:") {
+        String::new()
     } else {
-        entry.api_key_vault.trim()
+        raw.to_string()
+    }
+}
+
+/// Whether a configured lane signs in with a Vertex API key (not a service account file or bare ADC).
+pub(crate) fn lane_uses_api_key(lane: &ConfiguredLane) -> bool {
+    lane.kind == "vertex" && lane.key_spec.is_some() && lane_credentials_file(lane).is_none()
+}
+
+/// The service account JSON file path of a configured Vertex lane, if any.
+pub(crate) fn lane_credentials_file(lane: &ConfiguredLane) -> Option<&str> {
+    if lane.kind != "vertex" {
+        return None;
+    }
+    match lane.key_spec.as_ref().map(|s| &s.source) {
+        Some(LaneKeySource::CredentialsFile(path)) => Some(path.as_str()),
+        _ => None,
+    }
+}
+
+/// Put lasting Google lanes (API key or service account file) ahead of bare Google sign-in lanes,
+/// leaving non-Vertex lanes at their exact positions.
+pub(crate) fn prefer_lasting_configured_google_lanes(lanes: &mut [ConfiguredLane]) {
+    let mut write = 0;
+    for read in 0..lanes.len() {
+        if lanes[read].kind != "vertex" || lanes[read].key_spec.is_none() {
+            continue;
+        }
+        while write < read && lanes[write].kind != "vertex" {
+            write += 1;
+        }
+        let mut dst = read;
+        for prev in (write..read).rev() {
+            if lanes[prev].kind == "vertex" {
+                lanes.swap(prev, dst);
+                dst = prev;
+            }
+        }
+        write += 1;
+    }
+}
+
+/// Register all configured key/service-account file paths (including disabled lanes,
+/// `GOOGLE_APPLICATION_CREDENTIALS`, and `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`) with
+/// `eva-approvals` so commands and tools that read or change them ask.
+pub(crate) fn protect_google_secret_files(data_dir: &Path) {
+    let home = base::home_dir();
+    let protect = |raw: &str| {
+        eva_approvals::protect_secret_file(&eva_router::expand_user_path(raw, Some(&home)));
     };
-    if !vault_name.is_empty() {
-        return Some(LaneKeySpec {
-            lane_id: id.to_string(),
-            label: label.to_string(),
-            source: LaneKeySource::Vault(vault_name.to_string()),
-        });
+    let text = fs::read_to_string(data_dir.join(base::CONFIG_FILE_NAME)).unwrap_or_default();
+    for lane in &toml::from_str::<DaemonLanesFile>(&text).unwrap_or_default().lanes {
+        protect(&lane.api_key_file);
+        protect(&lane.credentials_file);
     }
-    let raw_key = entry.api_key.trim();
-    if let Some(var) = raw_key.strip_prefix("env:").map(str::trim) {
-        if !var.is_empty() {
-            return Some(LaneKeySpec {
-                lane_id: id.to_string(),
-                label: label.to_string(),
-                source: LaneKeySource::EnvVar(var.to_string()),
-            });
+    for var in ["GOOGLE_APPLICATION_CREDENTIALS", eva_router::GCLOUD_CREDENTIAL_OVERRIDE_ENV] {
+        if let Ok(raw) = env::var(var) {
+            protect(&raw);
         }
     }
-    if let Some(key) = raw_key.strip_prefix("vault:").map(str::trim) {
-        if !key.is_empty() {
-            return Some(LaneKeySpec {
-                lane_id: id.to_string(),
-                label: label.to_string(),
-                source: LaneKeySource::Vault(key.to_string()),
-            });
+}
+
+/// The variables that hold a key for Google, of every lane of the file, also of one that is
+/// switched off. A file that cannot be read has none: the command itself says what is wrong.
+fn google_key_variables(data_dir: &Path) -> Vec<String> {
+    let text = fs::read_to_string(data_dir.join(base::CONFIG_FILE_NAME)).unwrap_or_default();
+    let file = toml::from_str::<DaemonLanesFile>(&text).unwrap_or_default();
+    let google = file.lanes.iter().filter(|lane| lane.kind.trim().eq_ignore_ascii_case("vertex"));
+    google
+        .filter_map(|lane| match lane_key_spec_for(lane, "", "")?.source {
+            LaneKeySource::EnvVar(name) => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Look up a key variable in the environment, then in `<data_dir>/secrets.env`.
+pub(crate) fn env_or_secret(data_dir: &Path, name: &str) -> Option<String> {
+    if let Some(value) = eva_router::own_key(name) {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
         }
     }
-    if !raw_key.is_empty() && !is_loopback_url(&entry.base_url) {
-        return Some(LaneKeySpec {
-            lane_id: id.to_string(),
-            label: label.to_string(),
-            source: LaneKeySource::InlinePresent,
-        });
+    secret_from_file(&data_dir.join("secrets.env"), name)
+}
+
+fn secret_from_file(path: &Path, name: &str) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            if key.trim() == name {
+                let clean = value.trim().trim_matches('"').trim_matches('\'').trim();
+                if !clean.is_empty() {
+                    return Some(clean.to_string());
+                }
+            }
+        }
     }
     None
 }
@@ -1678,8 +2467,21 @@ pub(crate) fn try_load_configured_lanes(
     data_dir: &Path,
     settings_vertex: bool,
 ) -> Result<Vec<ConfiguredLane>, String> {
+    read_configured_lanes(data_dir, settings_vertex, false)
+}
+
+/// Include explicit terminal choices without changing service or doctor discovery.
+fn terminal_lanes(data_dir: &Path) -> Result<Vec<ConfiguredLane>, String> {
+    read_configured_lanes(data_dir, false, true)
+}
+
+fn read_configured_lanes(
+    data_dir: &Path,
+    settings_vertex: bool,
+    terminal: bool,
+) -> Result<Vec<ConfiguredLane>, String> {
     let mut lanes = Vec::new();
-    let config_path = data_dir.join(eva_setup::CONFIG_FILE_NAME);
+    let config_path = data_dir.join(base::CONFIG_FILE_NAME);
     if config_path.is_file() {
         let raw = fs::read_to_string(&config_path)
             .map_err(|e| format!("Could not read config file '{}': {e}", config_path.display()))?;
@@ -1704,19 +2506,37 @@ pub(crate) fn try_load_configured_lanes(
                     } else {
                         entry.label.trim().to_string()
                     };
-                    let key_spec = if kind == "vertex" {
+                    let key_spec = if kind == "codex" {
                         None
                     } else {
                         lane_key_spec_for(entry, &id, &label)
                     };
+                    let mut project_id = entry.project_id.trim().to_string();
+                    if kind == "vertex" && project_id.is_empty() {
+                        if let Some(LaneKeySource::CredentialsFile(p)) = key_spec.as_ref().map(|s| &s.source) {
+                            project_id = eva_router::inspect_service_account_file(p, Some(&base::home_dir()))
+                                .map_or_else(|_| String::new(), |m| m.project_id);
+                        }
+                    }
                     lanes.push(ConfiguredLane {
                         id,
                         label,
                         kind,
                         key_spec,
+                        reach: LaneReach {
+                            legacy_local: false,
+                            base_url: entry.base_url.trim().to_string(),
+                            model: entry.model.trim().to_string(),
+                            project_id,
+                            location: entry.location.trim().to_string(),
+                            thinking_level: entry.thinking_level.clone().unwrap_or_default(),
+                            inline_key: inline_key(&entry.api_key),
+                            bin: entry.bin.trim().to_string(),
+                            timeout_secs: entry.timeout_secs.filter(|&secs| secs > 0),
+                        },
                     });
                 }
-            } else if let Some(v) = parsed.models.and_then(|m| m.tier1_vertex_adc) {
+            } else if let Some(v) = parsed.models.as_ref().and_then(|m| m.tier1_vertex_adc.as_ref()) {
                 if v.enabled {
                     let label = if !v.label.trim().is_empty() {
                         v.label.trim().to_string()
@@ -1730,9 +2550,21 @@ pub(crate) fn try_load_configured_lanes(
                         label,
                         kind: "vertex".to_string(),
                         key_spec: None,
+                        reach: LaneReach {
+                            model: v.model.trim().to_string(),
+                            project_id: v.project_id.trim().to_string(),
+                            location: v.location.trim().to_string(),
+                            timeout_secs: v.timeout_secs.filter(|&secs| secs > 0),
+                            ..LaneReach::default()
+                        },
                     });
                 }
             }
+        if terminal && parsed.lanes.is_empty() {
+            if let Some(m) = parsed.models {
+                lanes.extend(front::preference::legacy(data_dir, m));
+            }
+        }
     }
 
     let settings_path = data_dir.join(settings_cmd::SETTINGS_FILE_NAME);
@@ -1757,9 +2589,11 @@ pub(crate) fn try_load_configured_lanes(
             label: "Google Vertex AI".to_string(),
             kind: "vertex".to_string(),
             key_spec: None,
+            reach: LaneReach::default(),
         });
     }
 
+    prefer_lasting_configured_google_lanes(&mut lanes);
     Ok(lanes)
 }
 
@@ -1770,6 +2604,7 @@ pub(crate) fn load_configured_lanes(
     try_load_configured_lanes(data_dir, settings_vertex).unwrap_or_default()
 }
 
+#[cfg(feature = "full")]
 fn check_chat_engine(config_path: &Path) -> DoctorRow {
     match settings_cmd::read_chat_engine_from_config(config_path) {
         Ok(sourced) => {
@@ -1791,11 +2626,22 @@ fn check_chat_engine(config_path: &Path) -> DoctorRow {
             "Chat engine",
             DoctorStatus::Warn,
             err,
-            "Run: eva settings set chat_engine harness",
+            if settings_file_is_broken(config_path) {
+                "Repair the settings file first: eva doctor settings-file --fix"
+            } else {
+                "Run: eva settings set chat_engine harness"
+            },
         ),
     }
 }
 
+#[cfg(feature = "full")]
+/// Nothing can be saved in a settings file that cannot be read.
+fn settings_file_is_broken(config_path: &Path) -> bool {
+    fs::read_to_string(config_path).map_or(true, |raw| toml::from_str::<toml::Table>(&raw).is_err())
+}
+
+#[cfg(feature = "full")]
 fn check_other_eva_copy() -> Option<DoctorRow> {
     let other = service_cmd::detect_other_running_copy()?;
     let detail = match other.reported_dir {
@@ -1812,17 +2658,47 @@ fn check_other_eva_copy() -> Option<DoctorRow> {
     ))
 }
 
-fn run_doctor(ids: &[String], active: bool, json: bool, style: &Style) -> io::Result<ExitCode> {
-    let settings = settings_cmd::load_settings(&settings_cmd::SettingsOverrides::default()).ok();
+fn doctor_data_dir() -> PathBuf {
+    settings_cmd::daemon_config_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(eva_data_dir)
+}
+
+/// The rows as they are for the agent alone. It does the work itself, so programs of other agents are
+/// not missing, and it keeps its settings in a file of its own.
+#[cfg(not(feature = "full"))]
+fn only_of_the_agent(rows: &mut Vec<DoctorRow>) {
+    rows.retain(|row| row.id != "agents" && !row.id.starts_with("cli-"));
+    // The whole Eva starts a model server herself. This program finds the person's own.
+    for row in rows.iter_mut().filter(|row| row.id.starts_with("local-model") && row.fix.contains("eva serve")) {
+        row.fix = "Start your model server again. eva endpoints shows which ones answer on this computer.".into();
+    }
+    let settings = settings_cmd::settings_path();
+    if let Some(row) = rows.iter_mut().find(|row| row.id == "settings-file" && row.status == DoctorStatus::Ok) {
+        if settings.is_file() {
+            row.detail = settings.display().to_string();
+        }
+    }
+}
+
+/// Every row the doctor shows for `ids` (all checks when empty).
+fn doctor_rows(ids: &[String], active: bool) -> Result<Vec<DoctorRow>, eva_doctor::DoctorError> {
+    let settings = settings_cmd::load_settings(&settings_cmd::SettingsOverrides::default());
+    let settings_trouble = settings.as_ref().err().cloned();
+    let settings = settings.ok();
     let settings_vertex = settings
         .as_ref()
         .is_some_and(|s| s.provider.value == settings_cmd::Provider::Vertex);
-    let data_dir = settings_cmd::daemon_config_path()
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(eva_data_dir);
+    let data_dir = doctor_data_dir();
+    let host = doctor_repair::host(&data_dir);
     let configured_lanes = load_configured_lanes(&data_dir, settings_vertex);
-    let has_vertex_lane = configured_lanes.iter().any(|l| l.kind == "vertex");
+    let has_vertex_lane = configured_lanes
+        .iter()
+        .any(|l| l.kind == "vertex" && l.key_spec.is_none())
+        || front::google::saved(&data_dir)
+            .iter()
+            .any(|l| l.key_spec.is_none());
     let lane_key_specs: Vec<LaneKeySpec> = configured_lanes
         .iter()
         .filter_map(|l| l.key_spec.clone())
@@ -1856,13 +2732,21 @@ fn run_doctor(ids: &[String], active: bool, json: bool, style: &Style) -> io::Re
                 .any(|id| id == "lane-keys" || lane_key_ids.iter().any(|k| k == id)));
     let want_page_reading =
         ids.is_empty() || ids.iter().any(|id| id == PAGE_READING_CHECK_ID);
+    #[cfg(feature = "full")]
     let want_chat_engine =
         ids.is_empty() || ids.iter().any(|id| id == CHAT_ENGINE_CHECK_ID);
+    #[cfg(feature = "full")]
     let want_other_copy =
         ids.is_empty() || ids.iter().any(|id| id == OTHER_EVA_COPY_CHECK_ID);
+    #[cfg(feature = "full")]
+    let want_computers = ids.is_empty() || ids.iter().any(|id| id == eva_machines::heal::DOCTOR);
+    #[cfg(feature = "full")]
     let explicit_other_copy = ids.iter().any(|id| id == OTHER_EVA_COPY_CHECK_ID);
     let want_work_level = ids.is_empty() || ids.iter().any(|id| id == WORK_LEVEL_CHECK_ID);
+    let asked_small_browser = cfg!(target_os = "macos") && ids.iter().any(|id| id == eva_plugins::headless::ROW);
+    let want_small_browser = cfg!(target_os = "macos") && ids.is_empty() || asked_small_browser;
 
+    #[cfg(feature = "full")]
     let other_ids: Vec<&str> = ids
         .iter()
         .map(String::as_str)
@@ -1870,40 +2754,96 @@ fn run_doctor(ids: &[String], active: bool, json: bool, style: &Style) -> io::Re
             *id != PAGE_READING_CHECK_ID
                 && *id != CHAT_ENGINE_CHECK_ID
                 && *id != OTHER_EVA_COPY_CHECK_ID
+                && *id != eva_machines::heal::DOCTOR
                 && *id != WORK_LEVEL_CHECK_ID
+                && !(asked_small_browser && *id == eva_plugins::headless::ROW)
+                && !(has_vertex_lane && *id == GOOGLE_SIGNIN_CHECK_ID)
+                && !(!lane_key_specs.is_empty()
+                    && (*id == "lane-keys" || lane_key_ids.iter().any(|k| k == id)))
+        })
+        .collect();
+    #[cfg(not(feature = "full"))]
+    let other_ids: Vec<&str> = ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| {
+            *id != PAGE_READING_CHECK_ID
+                && *id != WORK_LEVEL_CHECK_ID
+                && !(asked_small_browser && *id == eva_plugins::headless::ROW)
                 && !(has_vertex_lane && *id == GOOGLE_SIGNIN_CHECK_ID)
                 && !(!lane_key_specs.is_empty()
                     && (*id == "lane-keys" || lane_key_ids.iter().any(|k| k == id)))
         })
         .collect();
 
+    #[cfg(feature = "full")]
     let mut rows = if ids.is_empty() {
-        match eva_doctor::run_local(None, active) {
-            Ok(rows) => rows,
-            Err(err) => return emit_error(&err.to_string(), json, 2),
-        }
+        eva_doctor::run(&host, None, active)?
     } else if other_ids.is_empty()
         && (want_google_signin
             || want_lane_keys
             || want_page_reading
             || want_chat_engine
             || want_other_copy
-            || want_work_level)
+            || want_computers
+            || want_work_level
+            || want_small_browser)
     {
         Vec::new()
     } else {
-        match eva_doctor::run_local(Some(other_ids.as_slice()), active) {
-            Ok(rows) => rows,
-            Err(err) => return emit_error(&err.to_string(), json, 2),
+        eva_doctor::run(&host, Some(other_ids.as_slice()), active)?
+    };
+    #[cfg(not(feature = "full"))]
+    let mut rows = if ids.is_empty() {
+        eva_doctor::run(&host, Some(AGENT_DOCTOR_CHECKS), active)?
+    } else if other_ids.is_empty()
+        && (want_google_signin
+            || want_lane_keys
+            || want_page_reading
+            || want_work_level
+            || want_small_browser)
+    {
+        Vec::new()
+    } else {
+        let unknown: Vec<String> = other_ids
+            .iter()
+            .filter(|id| !AGENT_DOCTOR_CHECKS.contains(id))
+            .map(|id| (*id).to_string())
+            .collect();
+        if !unknown.is_empty() {
+            return Err(eva_doctor::DoctorError {
+                unknown,
+                known: AGENT_DOCTOR_CHECKS.to_vec(),
+            });
         }
+        eva_doctor::run(&host, Some(other_ids.as_slice()), active)?
     };
 
+    #[cfg(not(feature = "full"))]
+    only_of_the_agent(&mut rows);
+    // `eva` and `eva run` read a second file, `settings.toml`, and stop when they cannot.
+    if let (Some(why), Some(row)) = (settings_trouble, rows.iter_mut().find(|row| row.id == "settings-file" && row.status != DoctorStatus::Fail)) {
+        *row = DoctorRow::new("settings-file", "Settings file", DoctorStatus::Fail, why, "Correct that file by hand, or delete it to go back to the usual settings.");
+    }
     refine_local_model_doctor_rows(&data_dir, &mut rows);
+    if want_small_browser {
+        rows.extend(doctor_repair::small_browser(&eva_plugins::headless::setup(&data_dir), asked_small_browser));
+    }
 
     let data_dir_for_level = data_dir.clone();
     let doctor_env = CliDoctorEnv::with_data_dir(data_dir);
     if want_google_signin {
-        rows.push(check_google_signin(&doctor_env));
+        let first_model = google_signin::first_model_needing_google_signin(
+            &data_dir_for_level,
+            settings.as_ref(),
+            &configured_lanes,
+            &doctor_env,
+        );
+        let mut row = check_google_signin_for(&doctor_env, first_model.as_deref());
+        record_doctor_google_signin_state(&data_dir_for_level, &row);
+        let env_raw = env::var("GOOGLE_APPLICATION_CREDENTIALS").ok();
+        redact_google_signin_row(&mut row, env_raw.as_deref(), &base::home_dir());
+        rows.push(row);
     }
     if want_lane_keys {
         for (spec, row_id) in lane_key_specs.iter().zip(lane_key_ids.iter()) {
@@ -1922,8 +2862,11 @@ fn run_doctor(ids: &[String], active: bool, json: bool, style: &Style) -> io::Re
         } else {
             local_page_reader_on_this_computer(&rows)
         };
+        #[cfg(feature = "full")]
         let daemon_config = settings_cmd::daemon_config_path();
+        #[cfg(feature = "full")]
         let daemon_reader = settings_cmd::read_web_reader_from_config(&daemon_config);
+        #[cfg(feature = "full")]
         rows.push(check_page_reading(
             settings.as_ref(),
             local_reader,
@@ -1932,10 +2875,14 @@ fn run_doctor(ids: &[String], active: bool, json: bool, style: &Style) -> io::Re
                 reader: daemon_reader.as_ref().map_err(String::as_str),
             },
         ));
+        #[cfg(not(feature = "full"))]
+        rows.push(check_page_reading_agent(settings.as_ref(), local_reader));
     }
+    #[cfg(feature = "full")]
     if want_chat_engine {
         rows.push(check_chat_engine(&settings_cmd::daemon_config_path()));
     }
+    #[cfg(feature = "full")]
     if want_other_copy {
         if let Some(row) = check_other_eva_copy() {
             rows.push(row);
@@ -1948,18 +2895,123 @@ fn run_doctor(ids: &[String], active: bool, json: bool, style: &Style) -> io::Re
         }
     }
 
+    #[cfg(feature = "full")]
+    if want_computers {
+        rows.push(Machines::new(data_dir_for_level.clone(), SystemHost::new()).doctor_row());
+    }
+
     if want_work_level {
         rows.push(check_work_level(&data_dir_for_level));
     }
+    Ok(rows)
+}
+
+fn is_google_signin_expired(row: &DoctorRow) -> bool {
+    row.id == GOOGLE_SIGNIN_CHECK_ID && matches!(row.status, DoctorStatus::Warn | DoctorStatus::Fail) && row.detail.contains("has run out")
+}
+
+/// Record only whether `eva doctor` proved personal Google sign-in ran out (never paths or secrets),
+/// and clear the marker when doctor confirms sign-in works again.
+fn record_doctor_google_signin_state(data_dir: &Path, row: &DoctorRow) {
+    if is_google_signin_expired(row) {
+        front::models::note_google_signin_expired(data_dir);
+    } else if row.id == GOOGLE_SIGNIN_CHECK_ID && row.status == DoctorStatus::Ok {
+        front::models::clear_google_signin_expired(data_dir);
+    }
+}
+
+/// Scrub any raw or expanded `GOOGLE_APPLICATION_CREDENTIALS` path from a doctor row as defense in depth.
+fn redact_google_signin_row(row: &mut DoctorRow, env_path: Option<&str>, home: &Path) {
+    let Some(raw) = env_path.map(eva_router::clean_path_text).filter(|s| !s.is_empty()) else { return };
+    let expanded = eva_router::expand_user_path(raw, Some(home));
+    for field in [&mut row.detail, &mut row.fix] {
+        *field = lanes_cmd::redact_file_path(std::mem::take(field), raw, &expanded);
+    }
+}
+
+/// When Google sign-in has run out and `GOOGLE_APPLICATION_CREDENTIALS` holds a valid service
+/// account file (and no working lasting Vertex lane exists yet), offer to use it with one yes.
+/// Verifies the service account only after user confirmation, and never saves an unverified or
+/// projectless service account.
+fn offer_doctor_service_account<R: BufRead, W: Write>(
+    data_dir: &Path, rows: &[DoctorRow], env_path: Option<&str>, home: &Path, reader: &mut R, out: &mut W,
+) -> io::Result<bool> {
+    offer_doctor_service_account_with(data_dir, rows, env_path, home, reader, out, &lanes_cmd::verify_service_account_file)
+}
+
+fn offer_doctor_service_account_with<R: BufRead, W: Write>(
+    data_dir: &Path,
+    rows: &[DoctorRow],
+    env_path: Option<&str>,
+    home: &Path,
+    reader: &mut R,
+    out: &mut W,
+    verify_sa: &dyn Fn(&Path) -> Result<(), String>,
+) -> io::Result<bool> {
+    if !rows.iter().any(is_google_signin_expired) {
+        return Ok(false);
+    }
+    Ok(lanes_cmd::run_env_service_account_offer(
+        data_dir,
+        env_path,
+        home,
+        &mut (&mut *reader, &mut *out),
+        |(reader, out)| {
+            write!(out, "\nGoogle sign-in has run out. Use the service account file in GOOGLE_APPLICATION_CREDENTIALS? [y/N]: ")?;
+            out.flush()?;
+            let mut line = String::new();
+            Ok(reader.read_line(&mut line)? > 0 && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+        },
+        |_, path| Ok(Some(verify_sa(&path))),
+        |(_, out), msg, _| writeln!(out, "{msg}"),
+        "saved",
+    )?
+    .is_some())
+}
+
+/// Title, what was found, and what helps. A model server or another program can have written these
+/// words, and they must not steer the terminal.
+fn doctor_words(row: &eva_doctor::Row) -> [String; 3] {
+    [&row.title, &row.detail, &row.fix].map(|words| eva_tui::clean(words))
+}
+
+fn run_doctor(
+    ids: &[String],
+    active: bool,
+    repair: Option<DoctorRepair>,
+    json: bool,
+    style: &Style,
+) -> io::Result<ExitCode> {
+    let mut rows = match doctor_rows(ids, active) {
+        Ok(rows) => rows,
+        Err(err) => return emit_error(&err.to_string(), json, 2),
+    };
+    let mut repairs = None;
+    if let Some(DoctorRepair { dry_run }) = repair {
+        let results = doctor_repair::repair_rows(&doctor_data_dir(), &rows, ids, dry_run, asking_off::started_by_eva());
+        if results.iter().any(|r| r.outcome == eva_doctor::Outcome::Repaired) {
+            // One repair can also solve what another check reported.
+            rows = doctor_rows(ids, active).unwrap_or(rows);
+        }
+        if !json {
+            doctor_repair::print_repairs(&results, dry_run, style)?;
+        }
+        repairs = Some(results);
+    }
 
     let counts = eva_doctor::counts(&rows);
-    let ok = counts.fail == 0;
+    let repair_failed = repairs
+        .iter()
+        .flatten()
+        .any(|r| r.outcome == eva_doctor::Outcome::Failed);
+    let ok = counts.fail == 0 && !repair_failed;
 
     if json {
         let out = DoctorOutput {
             checks: rows,
             counts,
             ok,
+            repairs,
         };
         if print_json(&out)? != ExitCode::SUCCESS {
             return Ok(ExitCode::from(1));
@@ -1971,7 +3023,18 @@ fn run_doctor(ids: &[String], active: bool, json: bool, style: &Style) -> io::Re
         });
     }
 
+    if ids.is_empty() {
+        by_window::out_row("Public beta: Eva works every day for her author, and things still change. Keep your work in Git and tell us what breaks.")?;
+    }
+    // Programs that are not here are one line together, unless the person asked for a check.
+    let missing: Vec<_> = rows.iter().filter(|r| ids.is_empty() && r.id.starts_with("cli-") && r.status == DoctorStatus::Skip).map(|r| r.title.as_str()).collect();
     for row in &rows {
+        if row.id.starts_with("cli-") && missing.contains(&row.title.as_str()) {
+            if missing.first() == Some(&row.title.as_str()) {
+                by_window::out_row(&format!("{} {:<20} {}", style.dim("[skip]"), "Not installed", missing.join(", ")))?;
+            }
+            continue;
+        }
         let raw_mark = match row.status {
             DoctorStatus::Ok => "[ok]  ",
             DoctorStatus::Warn => "[warn]",
@@ -1984,10 +3047,20 @@ fn run_doctor(ids: &[String], active: bool, json: bool, style: &Style) -> io::Re
             DoctorStatus::Fail => style.red(raw_mark),
             DoctorStatus::Skip => style.dim(raw_mark),
         };
-        out_line(&format!("{mark} {:<20} {}", row.title, row.detail))?;
-        if !row.fix.is_empty() {
-            out_line(&format!("       fix: {}", row.fix))?;
+        let [title, detail, fix] = doctor_words(row);
+        by_window::out_row(&format!("{mark} {title:<20} {detail}"))?;
+        if !fix.is_empty() {
+            by_window::out_row(&format!("       fix: {fix}"))?;
         }
+        if row.repair.is_some() && repair.is_none() && !row.fix.contains("--fix") {
+            let check = eva_doctor::repair::group_of(&row.id).unwrap_or(&row.id);
+            by_window::out_row(&format!("       Eva can repair this: eva doctor {check} --fix"))?;
+        }
+    }
+
+    if io::stdin().is_terminal() && repair.is_none() {
+        let env_path = env::var("GOOGLE_APPLICATION_CREDENTIALS").ok();
+        offer_doctor_service_account(&doctor_data_dir(), &rows, env_path.as_deref(), &base::home_dir(), &mut io::stdin().lock(), &mut io::stdout().lock())?;
     }
 
     out_line("")?;
@@ -2011,7 +3084,7 @@ fn run_doctor(ids: &[String], active: bool, json: bool, style: &Style) -> io::Re
             plural(counts.fail, "broken check", "broken checks")
         ))
     };
-    out_line(&verdict)?;
+    by_window::out_row(&verdict)?;
     Ok(if ok {
         ExitCode::SUCCESS
     } else {
@@ -2022,7 +3095,7 @@ fn run_doctor(ids: &[String], active: bool, json: bool, style: &Style) -> io::Re
 fn refine_local_model_doctor_rows(data_dir: &Path, rows: &mut [DoctorRow]) {
     use eva_plugins::{Vault, VAULT_SERVICE};
 
-    let config_path = data_dir.join(eva_setup::CONFIG_FILE_NAME);
+    let config_path = data_dir.join(base::CONFIG_FILE_NAME);
     let Ok(raw) = fs::read_to_string(&config_path) else {
         return;
     };
@@ -2031,7 +3104,7 @@ fn refine_local_model_doctor_rows(data_dir: &Path, rows: &mut [DoctorRow]) {
     };
 
     let mut targets: Vec<(String, String, Option<String>)> = Vec::new();
-    let vault = serve_cmd::CliVault::open(data_dir);
+    let vault = base::CliVault::open(data_dir);
     for lane in &parsed.lanes {
         if !lane.enabled {
             continue;
@@ -2129,12 +3202,22 @@ fn refine_local_model_doctor_rows(data_dir: &Path, rows: &mut [DoctorRow]) {
                 *row = DoctorRow::ok(row.id.clone(), row.title.clone(), detail);
             }
             Err(ureq::Error::Status(401 | 403, _)) => {
+                #[cfg(feature = "full")]
+                let (msg, fix) = (
+                    serve_cmd::SERVER_KEY_REQUIRED_MSG,
+                    "Run `eva serve key` to see the key, or configure the lane with `eva lanes add`.",
+                );
+                #[cfg(not(feature = "full"))]
+                let (msg, fix) = (
+                    base::SERVER_KEY_REQUIRED_MSG,
+                    "Set EVA_ENDPOINT_KEY or configure the lane with `eva lanes add`.",
+                );
                 *row = DoctorRow::new(
                     row.id.clone(),
                     row.title.clone(),
                     DoctorStatus::Warn,
-                    serve_cmd::SERVER_KEY_REQUIRED_MSG,
-                    "Run `eva serve key` to see the key, or configure the lane with `eva lanes add`.",
+                    msg,
+                    fix,
                 );
             }
             Err(_) => {}
@@ -2149,13 +3232,17 @@ fn run_endpoints(
     style: &Style,
 ) -> io::Result<ExitCode> {
     let api_key = env::var(ENDPOINT_KEY_ENV).unwrap_or_default();
+    #[cfg(feature = "full")]
     let data_dir = eva_data_dir();
     if let Some(addr) = address {
+        #[cfg(feature = "full")]
         let effective_key = if api_key.trim().is_empty() {
             serve_cmd::managed_server_key_for_url(&data_dir, addr).unwrap_or_default()
         } else {
             api_key
         };
+        #[cfg(not(feature = "full"))]
+        let effective_key = api_key;
         match eva_endpoints::probe(addr, &effective_key) {
             Ok(endpoint) => {
                 if json {
@@ -2167,8 +3254,12 @@ fn run_endpoints(
             Err(err) => emit_error(&err.to_string(), json, 1),
         }
     } else {
+        #[cfg(feature = "full")]
         let mut result = eva_endpoints::scan(skip_port);
+        #[cfg(feature = "full")]
         serve_cmd::enrich_scan_with_managed_server(&data_dir, &mut result);
+        #[cfg(not(feature = "full"))]
+        let result = eva_endpoints::scan(skip_port);
         if json {
             return print_json(&result);
         }
@@ -2208,7 +3299,7 @@ fn print_endpoint_line(endpoint: &DescribedEndpoint, style: &Style) -> io::Resul
 pub(crate) fn format_models(models: &[ModelInfo], auth: AuthState) -> String {
     if models.is_empty() {
         return match auth {
-            AuthState::Required => serve_cmd::SERVER_KEY_REQUIRED_MSG.to_string(),
+            AuthState::Required => base::SERVER_KEY_REQUIRED_MSG.to_string(),
             AuthState::Rejected => "none (API key rejected)".to_string(),
             AuthState::None | AuthState::Accepted => "none".to_string(),
         };
@@ -2242,7 +3333,7 @@ fn format_context_window(models: &[ModelInfo]) -> String {
     }
 }
 
-fn format_commas(n: u64) -> String {
+pub(crate) fn format_commas(n: u64) -> String {
     let s = n.to_string();
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
@@ -2255,6 +3346,7 @@ fn format_commas(n: u64) -> String {
     out
 }
 
+#[cfg(feature = "full")]
 struct RecommendArgs {
     ram_gib: Option<f64>,
     vram_gib: Option<f64>,
@@ -2266,6 +3358,7 @@ struct RecommendArgs {
     catalog: Option<PathBuf>,
 }
 
+#[cfg(feature = "full")]
 fn validate_non_negative(name: &str, value: Option<f64>) -> Result<(), String> {
     if let Some(v) = value {
         if !v.is_finite() || v < 0.0 {
@@ -2275,6 +3368,7 @@ fn validate_non_negative(name: &str, value: Option<f64>) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "full")]
 fn load_catalog_override(path: &Path) -> Result<Vec<CatalogEntry>, String> {
     if let Ok(catalog) =
         eva_catalog::load_catalog_from_path(path, None, EngineArgsPolicy::AcceptAll)
@@ -2295,6 +3389,7 @@ fn load_catalog_override(path: &Path) -> Result<Vec<CatalogEntry>, String> {
     })
 }
 
+#[cfg(feature = "full")]
 fn map_backend(backend: HardwareBackend) -> Backend {
     match backend {
         HardwareBackend::Cuda => Backend::Cuda,
@@ -2304,6 +3399,7 @@ fn map_backend(backend: HardwareBackend) -> Backend {
     }
 }
 
+#[cfg(feature = "full")]
 fn run_hardware(json: bool, style: &Style) -> io::Result<ExitCode> {
     let info = eva_hardware::hardware_info(true);
     if json {
@@ -2387,9 +3483,11 @@ fn run_hardware(json: bool, style: &Style) -> io::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[cfg(feature = "full")]
 pub(crate) fn run_models(
     library_override: Option<&Path>,
     catalog_override: Option<&Path>,
+    all: bool,
     json: bool,
     style: &Style,
 ) -> io::Result<ExitCode> {
@@ -2440,8 +3538,35 @@ pub(crate) fn run_models(
         return Ok(ExitCode::SUCCESS);
     }
 
-    let id_width = items.iter().map(|m| m.id.len()).max().unwrap_or(0);
-    for item in &items {
+    let here = eva_hardware::hardware_info(false);
+    let backend = map_backend(here.backend);
+    let memory = if backend == Backend::Cpu { Some(here.ram_gib) } else { here.memory_gib };
+    let (fitting, others): (Vec<_>, Vec<_>) = items.iter().partition(|m| fits(m, backend, memory));
+    let left_out = if all || fitting.is_empty() { 0 } else { others.len() };
+    let others = if left_out > 0 { Vec::new() } else { others };
+    let id_width = fitting.iter().chain(&others).map(|m| m.id.len()).max().unwrap_or(0);
+    for (heading, list) in [("Files to download that fit this computer:", fitting), ("Need other hardware or more memory:", others)] {
+        if !list.is_empty() {
+            out_line(heading)?;
+            print_models(&list, id_width, style)?;
+        }
+    }
+    if left_out > 0 {
+        out_line(&style.dim(&format!("{left_out} more need other hardware or more memory: eva models --all")))?;
+    }
+    out_line(&style.dim("Download one with eva models get ID. The models you can chat with: eva models menu"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(feature = "full")]
+/// Whether a model has enough memory on this computer's own kind of processor.
+fn fits(model: &ModelListItem, backend: Backend, memory_gib: Option<f64>) -> bool {
+    model.backends.contains(&backend) && matches!((model.min_memory_gib, memory_gib), (Some(need), Some(have)) if need <= have)
+}
+
+#[cfg(feature = "full")]
+fn print_models(list: &[&ModelListItem], id_width: usize, style: &Style) -> io::Result<()> {
+    for item in list {
         let size = format_bytes(item.download_bytes);
         let backends: Vec<&str> = item.backends.iter().map(|b| backend_label(*b)).collect();
         let memory_text = format_model_memory(item.min_memory_gib, &backends);
@@ -2457,14 +3582,14 @@ pub(crate) fn run_models(
             style.dim("not on disk")
         };
         out_line(&format!(
-            "{:<id_width$}  {:>8}  {:<40}  {}  ({})",
+            "  {:<id_width$}  {:>8}  {:<40}  {}  ({})",
             item.id, size, memory_text, disk_text, item.label
         ))?;
     }
-
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
+#[cfg(feature = "full")]
 fn resolve_model_memory_gib(entry: &eva_catalog::CatalogEntry) -> Option<f64> {
     if entry.min_memory_gib > 0.0 {
         return Some(entry.min_memory_gib);
@@ -2476,6 +3601,7 @@ fn resolve_model_memory_gib(entry: &eva_catalog::CatalogEntry) -> Option<f64> {
         .filter(|&v| v > 0.0)
 }
 
+#[cfg(feature = "full")]
 fn format_model_memory(min_memory_gib: Option<f64>, backends: &[&str]) -> String {
     let backend_text = backends.join("/");
     match min_memory_gib {
@@ -2592,10 +3718,12 @@ pub(crate) fn eva_data_dir() -> PathBuf {
     resolve_eva_data_dir(eva_home.as_deref(), home.as_deref())
 }
 
+#[cfg(feature = "full")]
 pub(crate) fn default_models_dir() -> PathBuf {
     eva_data_dir().join("models")
 }
 
+#[cfg(feature = "full")]
 pub(crate) fn resolve_saved_machine<H: eva_machines::MachineHost>(
     machines: &Machines<H>,
     name_or_target: &str,
@@ -2612,20 +3740,22 @@ pub(crate) fn resolve_saved_machine<H: eva_machines::MachineHost>(
     }
     if by_label.len() > 1 {
         return Err(format!(
-            "More than one saved machine is named '{needle}'. Use the target address instead."
+            "More than one computer is named '{needle}'. Use the target address instead."
         ));
     }
     if let Some(label) = labels.get(needle) {
         return Ok((label.clone(), needle.to_string()));
     }
+    let quoted = eva_machines::shlex_quote(needle);
     Err(format!(
-        "No saved machine named '{needle}'. Run `eva machines` to see saved machines."
+        "No computer named '{needle}' is saved. Save it with: eva machines add {quoted} <user@address>. `eva machines` lists the saved ones."
     ))
 }
 
+#[cfg(feature = "full")]
 fn describe_remote_machine(info: &Value) -> String {
     let Some(obj) = info.as_object() else {
-        return "remote machine".to_string();
+        return "remote computer".to_string();
     };
     let mut parts = Vec::new();
     for key in ["hostname", "host", "name"] {
@@ -2680,16 +3810,17 @@ fn describe_remote_machine(info: &Value) -> String {
         }
     }
     if parts.is_empty() {
-        "remote machine".to_string()
+        "remote computer".to_string()
     } else {
         parts.join(", ")
     }
 }
 
+#[cfg(feature = "full")]
 pub(crate) fn cli_machine_error(message: &str, name: &str) -> String {
     message
         .replace(
-            "use Pair through SSH once, then retry.",
+            "choose Sign in again under Computers, then retry.",
             &format!("run `eva machines pair {name}` once, then retry."),
         )
         .replace(
@@ -2698,26 +3829,7 @@ pub(crate) fn cli_machine_error(message: &str, name: &str) -> String {
         )
 }
 
-fn build_local_pair_command(
-    machines: &Machines<SystemHost>,
-    target: &str,
-    remote_line: &str,
-) -> String {
-    let quoted = eva_machines::shlex_quote(remote_line);
-    let mut parts = vec!["ssh".to_string()];
-    if machines.require_pq_kex(target) {
-        parts.push("-o".to_string());
-        parts.push(eva_machines::PQ_KEX_OPTION.to_string());
-    }
-    if let Some(port) = machines.port(target) {
-        parts.push("-p".to_string());
-        parts.push(port.to_string());
-    }
-    parts.push(target.to_string());
-    parts.push(quoted);
-    parts.join(" ")
-}
-
+#[cfg(feature = "full")]
 pub(crate) fn format_unix_utc(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
@@ -2737,6 +3849,7 @@ pub(crate) fn format_unix_utc(secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02} UTC")
 }
 
+#[cfg(feature = "full")]
 fn plain_kex_description(kex_algorithm: Option<&str>, pq_kex: bool) -> String {
     match (kex_algorithm, pq_kex) {
         (Some(alg), true) => format!("post-quantum ({alg})"),
@@ -2746,6 +3859,7 @@ fn plain_kex_description(kex_algorithm: Option<&str>, pq_kex: bool) -> String {
     }
 }
 
+#[cfg(feature = "full")]
 fn to_last_check_output(lc: LastCheck) -> LastCheckOutput {
     let kex_plain = plain_kex_description(lc.kex_algorithm.as_deref(), lc.pq_kex);
     let checked_when = format_unix_utc(lc.checked);
@@ -2760,6 +3874,7 @@ fn to_last_check_output(lc: LastCheck) -> LastCheckOutput {
     }
 }
 
+#[cfg(feature = "full")]
 fn format_last_check_plain(lc: Option<&LastCheckOutput>, style: &Style) -> String {
     let Some(lc) = lc else {
         return style.dim("never checked");
@@ -2782,6 +3897,25 @@ fn format_last_check_plain(lc: Option<&LastCheckOutput>, style: &Style) -> Strin
     )
 }
 
+#[cfg(feature = "full")]
+fn format_duplicate_name_error(
+    existing_name: &str,
+    existing_target: &str,
+    new_target: &str,
+    port: Option<u16>,
+) -> String {
+    let quoted_name = eva_machines::shlex_quote(existing_name);
+    let quoted_target = eva_machines::shlex_quote(new_target);
+    let add_command = match port {
+        Some(p) => format!("eva machines add {quoted_name} {quoted_target} --port {p}"),
+        None => format!("eva machines add {quoted_name} {quoted_target}"),
+    };
+    format!(
+        "{existing_name} is saved already, as {existing_target}. If this is its new address, run these one after the other:\n  eva machines remove {quoted_name} --yes\n  {add_command}\n  eva machines pair {quoted_name}\nOtherwise choose another name."
+    )
+}
+
+#[cfg(feature = "full")]
 fn run_machines(action: Option<MachinesAction>, json: bool, style: &Style) -> io::Result<ExitCode> {
     let machines = Machines::new(eva_data_dir(), SystemHost::new());
     match action {
@@ -2792,6 +3926,8 @@ fn run_machines(action: Option<MachinesAction>, json: bool, style: &Style) -> io
                 .map(|m| {
                     let open_forwards = machines.open_forward_count(&m.target);
                     MachineListItem {
+                        now_at: machines.now_at(&m.target),
+                        repair: machines.repair(&m.target),
                         name: m.label,
                         target: m.target,
                         port: m.port,
@@ -2809,7 +3945,7 @@ fn run_machines(action: Option<MachinesAction>, json: bool, style: &Style) -> io
             }
 
             if items.is_empty() {
-                out_line("No saved machines. Add one with: eva machines add <name> <user@host>")?;
+                out_line("No saved computers. Add one with: eva machines add <name> <user@host>")?;
                 return Ok(ExitCode::SUCCESS);
             }
 
@@ -2831,10 +3967,45 @@ fn run_machines(action: Option<MachinesAction>, json: bool, style: &Style) -> io
                     "{:<name_w$}  {:<target_w$}  port: {:<7}  os: {:<9}  require-pq: {:<3}  forwards: {:<2}  last check: {}",
                     item.name, item.target, port_label, os_label, pq_label, item.open_forwards, last_check_label
                 ))?;
+                if let Some(at) = &item.now_at {
+                    out_line(&format!("{:<name_w$}  answers at {at} now", ""))?;
+                }
+                if let Some(repair) = &item.repair {
+                    out_line(&format!("{:<name_w$}  {}", "", repair.text))?;
+                    if let Some(command) = &repair.command {
+                        out_line(&format!("{:<name_w$}  Run: {command}", ""))?;
+                    }
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
         Some(MachinesAction::Add { name, target, port }) => {
+            if let Some(p) = port {
+                if let Err(err) = eva_machines::validate_port(p) {
+                    return emit_error(&err.to_string(), json, 1);
+                }
+            }
+            let clean_target = match eva_machines::target(target.trim()) {
+                Ok(clean) => clean,
+                Err(err) => return emit_error(&err.to_string(), json, 1),
+            };
+            let trimmed_name = name.trim();
+            let wanted_name: String = if trimmed_name.is_empty() {
+                clean_target.to_string()
+            } else {
+                trimmed_name.chars().take(80).collect()
+            };
+            let existing = machines.labels();
+            let wanted_lower = wanted_name.to_lowercase();
+            if let Some((existing_target, existing_name)) = existing
+                .iter()
+                .find(|(host, label)| host.as_str() != clean_target && label.to_lowercase() == wanted_lower)
+            {
+                let msg = format_duplicate_name_error(existing_name, existing_target, clean_target, port);
+                return emit_error(&msg, json, 1);
+            }
+            let previous_name = existing.get(clean_target).cloned();
+
             match machines.save_with_port(&name, &target, port) {
                 Ok(clean_target) => {
                     let saved_name = machines
@@ -2849,13 +4020,23 @@ fn run_machines(action: Option<MachinesAction>, json: bool, style: &Style) -> io
                             port: saved_port,
                         });
                     }
+                    if let Some(old_name) = previous_name.filter(|old| old.as_str() != saved_name.as_str()) {
+                        out_line(&format!(
+                            "Renamed {old_name} to {saved_name}. The address {clean_target} was saved already."
+                        ))?;
+                        return Ok(ExitCode::SUCCESS);
+                    }
                     if let Some(p) = saved_port {
                         out_line(&format!(
-                            "Saved machine {saved_name} ({clean_target}, port {p})."
+                            "Saved computer {saved_name} ({clean_target}, port {p})."
                         ))?;
                     } else {
-                        out_line(&format!("Saved machine {saved_name} ({clean_target})."))?;
+                        out_line(&format!("Saved computer {saved_name} ({clean_target})."))?;
                     }
+                    out_line(&format!(
+                        "Next: eva machines pair {}",
+                        eva_machines::shlex_quote(&saved_name)
+                    ))?;
                     Ok(ExitCode::SUCCESS)
                 }
                 Err(err) => emit_error(&err.to_string(), json, 1),
@@ -2893,7 +4074,7 @@ fn run_machines(action: Option<MachinesAction>, json: bool, style: &Style) -> io
                     }
 
                     let summary = describe_remote_machine(&result.info);
-                    out_line(&format!("Machine:      {label} ({target}) — {summary}"))?;
+                    out_line(&format!("Computer:     {label} ({target}) — {summary}"))?;
                     if let Some(p) = saved_port {
                         out_line(&format!("Port:         {p}"))?;
                     }
@@ -2914,33 +4095,17 @@ fn run_machines(action: Option<MachinesAction>, json: bool, style: &Style) -> io
                     out_line(&sentence)?;
                     Ok(ExitCode::SUCCESS)
                 }
-                Err(err) => emit_error(&cli_machine_error(&err.to_string(), &label), json, 1),
-            }
-        }
-        Some(MachinesAction::Pair { name }) => {
-            let (label, target) = match resolve_saved_machine(&machines, &name) {
-                Ok(pair) => pair,
-                Err(msg) => return emit_error(&msg, json, 1),
-            };
-            match machines.pairing_line(&target) {
-                Ok(remote_line) => {
-                    let command = build_local_pair_command(&machines, &target, &remote_line);
-                    if json {
-                        return print_json(&MachinePairOutput {
-                            name: label,
-                            target,
-                            command,
-                        });
-                    }
-                    out_line(&format!(
-                        "Run this command on this computer to accept the host key and pair {label} ({target}):"
-                    ))?;
-                    out_line(&command)?;
-                    Ok(ExitCode::SUCCESS)
+                Err(err) => {
+                    let said = match machines.repair(&target) {
+                        Some(r) => r.command.map_or(r.text.clone(), |run| format!("{}\nRun: {run}", r.text)),
+                        None => cli_machine_error(&err.to_string(), &label),
+                    };
+                    emit_error(&said, json, 1)
                 }
-                Err(err) => emit_error(&cli_machine_error(&err.to_string(), &label), json, 1),
             }
         }
+        Some(MachinesAction::Pair { name, yes }) => pair_cmd::run_pair(&machines, &name, yes, json),
+        Some(MachinesAction::ConnectAll { yes }) => pair_cmd::run_connect_all(&machines, yes, json),
         Some(MachinesAction::RequirePq { name, state }) => {
             let (label, target) = match resolve_saved_machine(&machines, &name) {
                 Ok(pair) => pair,
@@ -2976,9 +4141,17 @@ fn run_machines(action: Option<MachinesAction>, json: bool, style: &Style) -> io
         Some(MachinesAction::Unforward { name, remote_port }) => {
             machines_cmd::run_unforward(name, remote_port, json)
         }
+        Some(MachinesAction::Open { name }) => open_machine_cmd::run(&name, json, style),
+        Some(MachinesAction::Agents { name, screen: Some(screen) }) => other_evas_cmd::run_screen(&name, &screen, json),
+        Some(MachinesAction::Agents { name, screen: None }) => other_evas_cmd::run_agents(&name, json, style),
+        Some(MachinesAction::CopyAgent { agent, name, from_there, yes }) => {
+            other_evas_cmd::run_copy_agent(&other_evas_cmd::CopyAgent { agent, name, from_there, yes }, json)
+        }
+        Some(MachinesAction::FreeWork(args)) => free_work_cmd::run(&args, json, style),
     }
 }
 
+#[cfg(feature = "full")]
 fn run_recommend(args: RecommendArgs, json: bool, style: &Style) -> io::Result<ExitCode> {
     for (flag, val) in [
         ("--ram-gib", args.ram_gib),
@@ -3243,6 +4416,7 @@ fn run_recommend(args: RecommendArgs, json: bool, style: &Style) -> io::Result<E
 
     Ok(ExitCode::SUCCESS)
 }
+#[cfg(feature = "full")]
 fn backend_label(backend: Backend) -> &'static str {
     match backend {
         Backend::Cuda => "cuda",
@@ -3252,6 +4426,7 @@ fn backend_label(backend: Backend) -> &'static str {
     }
 }
 
+#[cfg(feature = "full")]
 fn memory_kind_label(kind: MemoryKind) -> &'static str {
     match kind {
         MemoryKind::Vram => "GPU memory",
@@ -3260,6 +4435,7 @@ fn memory_kind_label(kind: MemoryKind) -> &'static str {
     }
 }
 
+#[cfg(feature = "full")]
 fn fit_label(fit: Fit) -> &'static str {
     match fit {
         Fit::Comfortable => "comfortable",
@@ -3271,6 +4447,7 @@ fn fit_label(fit: Fit) -> &'static str {
     }
 }
 
+#[cfg(feature = "full")]
 fn format_gib(value: f64) -> String {
     if (value - value.round()).abs() < 1e-6 {
         format!("{value:.0}")
@@ -3279,6 +4456,7 @@ fn format_gib(value: f64) -> String {
     }
 }
 
+#[cfg(feature = "full")]
 pub(crate) fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1_000.0;
     const MB: f64 = 1_000_000.0;
@@ -3366,6 +4544,12 @@ mod tests {
     }
 
     #[test]
+    fn what_a_model_server_calls_itself_does_not_steer_the_terminal() {
+        let row = eva_doctor::Row::new("models", "Models", DoctorStatus::Ok, "demo\x1b[2J\x1b]0;TAKEN\x07-32b", "eva\x1b[1A lanes");
+        assert_eq!(doctor_words(&row), ["Models", "demo-32b", "eva lanes"]);
+    }
+
+    #[test]
     fn google_signin_check_reports_signed_in_without_leaking_token() {
         let secret = "ya29.fake-sentinel-token-never-print";
         let env = FakeDoctorEnv {
@@ -3405,12 +4589,13 @@ mod tests {
         assert!(row.fix.contains("gcloud auth application-default login"));
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn page_reading_check_surfaces_detected_local_service_command() {
         let rows = vec![DoctorRow::ok(
             "port-firecrawl",
-            "Page-crawling port",
-            "The page-crawling stack is running on port 3002.",
+            "Firecrawl port",
+            "Firecrawl is running on port 3002.",
         )];
         let detected = detected_local_page_reader(&rows);
         assert_eq!(detected, Some("http://127.0.0.1:3002"));
@@ -3438,6 +4623,7 @@ mod tests {
         assert_eq!(fallback.status, DoctorStatus::Ok);
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn page_reading_check_names_both_places_when_no_service_is_set() {
         // Nothing set in settings.toml or in eva.toml.
@@ -3488,6 +4674,7 @@ mod tests {
         let _ = fs::remove_file(settings_file);
     }
 
+    #[cfg(feature = "full")]
     /// A loopback page-reading service for one test. It answers every request with the same
     /// status line and counts the requests.
     struct FakeReader {
@@ -3497,6 +4684,7 @@ mod tests {
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
+    #[cfg(feature = "full")]
     impl FakeReader {
         fn start(status_line: &'static str) -> Self {
             use std::io::{Read, Write};
@@ -3545,6 +4733,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "full")]
     impl Drop for FakeReader {
         fn drop(&mut self) {
             self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3554,6 +4743,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "full")]
     /// Settings as `eva chat` and `eva run` load them, from a scratch settings.toml that sets
     /// `web.reader_url` when `reader_url` is given. Returns the settings and the scratch file.
     fn scratch_settings(
@@ -3579,6 +4769,7 @@ mod tests {
         (settings, path)
     }
 
+    #[cfg(feature = "full")]
     fn daemon_reader(url: Option<&str>) -> settings_cmd::DaemonWebReader {
         settings_cmd::DaemonWebReader {
             reader_url: url.map(str::to_string),
@@ -3586,8 +4777,10 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "full")]
     const DEMO_EVA_TOML: &str = "/home/user/.eva-runtime/eva.toml";
 
+    #[cfg(feature = "full")]
     #[test]
     fn page_reading_check_same_address_in_both_files_is_asked_once() {
         let service = FakeReader::start("200 OK");
@@ -3614,6 +4807,7 @@ mod tests {
         let _ = fs::remove_file(settings_file);
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn page_reading_check_reports_a_service_set_only_in_eva_toml() {
         let service = FakeReader::start("200 OK");
@@ -3649,6 +4843,7 @@ mod tests {
         let _ = fs::remove_file(settings_file);
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn page_reading_check_reports_a_service_set_only_in_settings_toml() {
         let service = FakeReader::start("200 OK");
@@ -3675,6 +4870,7 @@ mod tests {
         let _ = fs::remove_file(settings_file);
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn page_reading_check_names_both_services_when_the_files_differ() {
         let for_daemon = FakeReader::start("200 OK");
@@ -3704,6 +4900,7 @@ mod tests {
         let _ = fs::remove_file(settings_file);
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn page_reading_check_warns_when_one_of_two_services_does_not_answer() {
         let for_daemon = FakeReader::start("500 Internal Server Error");
@@ -3760,6 +4957,7 @@ mod tests {
         let _ = fs::remove_file(settings_file);
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn page_reading_check_warns_when_the_only_service_does_not_answer() {
         // Set in eva.toml only: the fix names that file, and no "use it there too" advice.
@@ -3808,6 +5006,7 @@ mod tests {
         let _ = fs::remove_file(settings_file);
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn page_reading_check_warns_when_eva_toml_cannot_be_read() {
         let row = check_page_reading(
@@ -3829,6 +5028,23 @@ mod tests {
         assert!(row.fix.contains(DEMO_EVA_TOML), "{}", row.fix);
     }
 
+    #[cfg(not(feature = "full"))]
+    #[test]
+    fn agent_page_reading_check_uses_cli_wording() {
+        let detected = check_page_reading_agent(None, Some(LOCAL_PAGE_READER_URL));
+        assert_eq!(detected.id, PAGE_READING_CHECK_ID);
+        assert_eq!(detected.status, DoctorStatus::Ok);
+        assert!(detected.detail.contains("eva settings set web.reader_url"));
+        assert!(!detected.detail.contains("eva-d"));
+        assert!(!detected.detail.contains("eva service restart"));
+
+        let fallback = check_page_reading_agent(None, None);
+        assert_eq!(fallback.status, DoctorStatus::Ok);
+        assert!(fallback.detail.contains("built-in page reader"));
+        assert!(!fallback.detail.contains("eva-d"));
+    }
+
+    #[cfg(feature = "full")]
     #[test]
     fn format_bytes_uses_decimal_units_with_one_decimal_place() {
         assert_eq!(format_bytes(0), "0 B");
@@ -3928,5 +5144,363 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn docs_commands_matches_cli_help_run_mcp_and_settings() {
+        let docs = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/commands.md"))
+            .unwrap()
+            .replace("\r\n", "\n");
+
+        // 1. Top-level `eva --help` block matches verbatim.
+        let expected_help = Cli::command().render_help().to_string();
+        let help_block = docs
+            .split_once("```text\n")
+            .and_then(|(_, rest)| rest.split_once("\n```"))
+            .map(|(block, _)| block)
+            .expect("top-level help block in docs/commands.md");
+        assert_eq!(
+            help_block.trim_end(),
+            expected_help.trim_end(),
+            "top-level help block in docs/commands.md differs from `eva --help`"
+        );
+
+        let section = |heading: &str| -> &str {
+            let start = docs.find(heading).unwrap_or_else(|| panic!("missing heading {heading} in docs/commands.md"));
+            let rest = &docs[start + heading.len()..];
+            let end = rest.find("\n### `").unwrap_or(rest.len());
+            &rest[..end]
+        };
+
+        // 2. Every non-hidden long flag and visible alias of `eva run` is documented.
+        let run_section = section("### `eva run`");
+        let cmd = Cli::command();
+        let run_cmd = cmd.find_subcommand("run").unwrap();
+        for arg in run_cmd.get_arguments() {
+            if arg.is_hide_set() {
+                continue;
+            }
+            for long in arg.get_long_and_visible_aliases().into_iter().flatten() {
+                if long == "help" {
+                    continue;
+                }
+                let flag = format!("--{long}");
+                assert!(
+                    run_section.contains(&flag),
+                    "`eva run` flag `{flag}` is missing from ### `eva run` in docs/commands.md"
+                );
+            }
+        }
+
+        // 3. Every non-hidden subcommand of `eva mcp` is documented.
+        let mcp_section = section("### `eva mcp`");
+        let mcp_cmd = cmd.find_subcommand("mcp").unwrap();
+        for sub in mcp_cmd.get_subcommands() {
+            if sub.is_hide_set() || sub.get_name() == "help" {
+                continue;
+            }
+            let phrase = format!("eva mcp {}", sub.get_name());
+            assert!(
+                mcp_section.contains(&phrase),
+                "`{phrase}` is missing from ### `eva mcp` in docs/commands.md"
+            );
+        }
+
+        // 4. Every known setting is shown in `### eva settings`, and every `terminal.*` setting is in its table.
+        let settings_section = section("### `eva settings`");
+        let example_block = settings_section
+            .split_once("```text\n")
+            .and_then(|(_, rest)| rest.split_once("\n```"))
+            .map(|(block, _)| block)
+            .expect("settings example block in docs/commands.md");
+        for name in settings_cmd::KNOWN_SETTING_NAMES {
+            assert!(
+                example_block.contains(name),
+                "setting `{name}` is missing from `eva settings` example in docs/commands.md"
+            );
+        }
+        let terminal_section = settings_section
+            .split_once("#### How Eva looks in the terminal")
+            .map(|(_, rest)| rest)
+            .expect("terminal settings table in docs/commands.md");
+        for name in terminal::NAMES {
+            assert!(
+                terminal_section.contains(&format!("| `{name}` |")),
+                "setting `{name}` is missing from terminal settings table in docs/commands.md"
+            );
+        }
+    }
+
+    #[test]
+    fn configured_lanes_populate_key_spec_for_vertex_not_codex_and_read_secrets_env() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("eva.toml"),
+            "\
+[[lanes]]
+id = \"g-key\"
+kind = \"vertex\"
+enabled = true
+model = \"gemini-4-neon\"
+api_key_env = \"DEMO_UNIT_VERTEX_KEY\"
+
+[[lanes]]
+id = \"g-adc\"
+kind = \"vertex\"
+enabled = true
+project_id = \"demo-project\"
+model = \"gemini-demo\"
+
+[[lanes]]
+id = \"cx\"
+kind = \"codex\"
+enabled = true
+model = \"codex-demo\"
+api_key_env = \"IGNORED_CODEX_KEY\"
+",
+        )
+        .unwrap();
+        let lanes = try_load_configured_lanes(dir.path(), false).unwrap();
+        assert_eq!(lanes.len(), 3);
+        assert!(matches!(
+            lanes[0].key_spec.as_ref().map(|s| &s.source),
+            Some(LaneKeySource::EnvVar(v)) if v == "DEMO_UNIT_VERTEX_KEY"
+        ));
+        assert!(lanes[1].key_spec.is_none());
+        assert!(lanes[2].key_spec.is_none());
+
+        fs::write(
+            dir.path().join("secrets.env"),
+            "# comment\nDEMO_UNIT_SECRET='demo-google-key-1'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            env_or_secret(dir.path(), "DEMO_UNIT_SECRET").as_deref(),
+            Some("demo-google-key-1")
+        );
+        assert_eq!(env_or_secret(dir.path(), "DEMO_UNIT_ABSENT"), None);
+    }
+
+    #[test]
+    fn doctor_env_service_account_offer_only_prompts_on_expired_signin_and_hides_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let sa_dir = home.join("my keys");
+        fs::create_dir_all(&sa_dir).unwrap();
+        let sa_email = "demo-sa@demo-doc-proj.iam.gserviceaccount.com";
+        fs::write(
+            sa_dir.join("sa file.json"),
+            format!(r#"{{"type":"service_account","project_id":"demo-doc-proj","client_email":"{sa_email}","token_uri":"https://oauth2.googleapis.com/token"}}"#),
+        )
+        .unwrap();
+        let tilde_path = "~/my keys/sa file.json";
+
+        let ok_rows = vec![DoctorRow::ok(GOOGLE_SIGNIN_CHECK_ID, "Google sign-in", "Working.")];
+        let expired_rows = vec![DoctorRow::new(
+            GOOGLE_SIGNIN_CHECK_ID,
+            "Google sign-in",
+            DoctorStatus::Warn,
+            "Google sign-in has run out.",
+            "Sign in again.",
+        )];
+
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Not expired -> no prompt and verifier is never called.
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let mut out = Vec::new();
+        let checked = AtomicBool::new(false);
+        assert!(!offer_doctor_service_account_with(&data, &ok_rows, Some(tilde_path), &home, &mut io::Cursor::new("y\n"), &mut out, &|_| {
+            checked.store(true, Ordering::SeqCst);
+            Ok(())
+        }).unwrap());
+        assert!(out.is_empty() && !checked.load(Ordering::SeqCst));
+
+        // 2. Non-Google token_uri -> never offered and verifier is never called.
+        let bad_sa = sa_dir.join("bad-uri.json");
+        fs::write(&bad_sa, r#"{"type":"service_account","project_id":"demo-doc-proj","token_uri":"https://example.com/token"}"#).unwrap();
+        let mut out = Vec::new();
+        assert!(!offer_doctor_service_account_with(&data, &expired_rows, Some("~/my keys/bad-uri.json"), &home, &mut io::Cursor::new("y\n"), &mut out, &|_| {
+            checked.store(true, Ordering::SeqCst);
+            Ok(())
+        }).unwrap());
+        assert!(out.is_empty() && !checked.load(Ordering::SeqCst));
+
+        // 3. Expired + default/skip (empty Enter) -> does not run verifier, does not save, and hides path in prompt.
+        let mut out = Vec::new();
+        assert!(!offer_doctor_service_account_with(&data, &expired_rows, Some(tilde_path), &home, &mut io::Cursor::new("\n"), &mut out, &|_| {
+            checked.store(true, Ordering::SeqCst);
+            Ok(())
+        }).unwrap());
+        let prompt = String::from_utf8(out).unwrap();
+        assert!(prompt.contains("GOOGLE_APPLICATION_CREDENTIALS") && !prompt.contains("sa file.json") && !prompt.contains("my keys"), "{prompt}");
+        assert!(!checked.load(Ordering::SeqCst), "must not verify service account before confirmation");
+        assert!(!data.join("eva.toml").exists());
+
+        // 4. Expired + yes with missing gcloud or invalid SA -> refuses before saving anything and hides path.
+        for err_msg in [
+            eva_router::GCLOUD_MISSING_FOR_SERVICE_ACCOUNT.to_string(),
+            format!("invalid service account at {}", sa_dir.join("sa file.json").display()),
+        ] {
+            let mut out = Vec::new();
+            let err_called = AtomicBool::new(false);
+            assert!(!offer_doctor_service_account_with(&data, &expired_rows, Some(tilde_path), &home, &mut io::Cursor::new("y\n"), &mut out, &|_| {
+                err_called.store(true, Ordering::SeqCst);
+                Err(err_msg.clone())
+            }).unwrap());
+            let err_out = String::from_utf8(out).unwrap();
+            assert!(err_called.load(Ordering::SeqCst));
+            assert!(err_out.contains("Nothing was saved") && !err_out.contains("sa file.json") && !err_out.contains("my keys"), "{err_out}");
+            assert!(!data.join("eva.toml").exists(), "failed check must not write eva.toml");
+        }
+
+        // 5. Expired + yes with passing verifier -> verifies then saves lane with tilde path and project_id, never leaks path or file metadata.
+        let mut out = Vec::new();
+        assert!(offer_doctor_service_account_with(&data, &expired_rows, Some(tilde_path), &home, &mut io::Cursor::new("y\n"), &mut out, &|p| {
+            assert_eq!(p, sa_dir.join("sa file.json"));
+            checked.store(true, Ordering::SeqCst);
+            Ok(())
+        }).unwrap());
+        assert!(checked.load(Ordering::SeqCst));
+        let saved_out = String::from_utf8(out).unwrap();
+        assert!(!saved_out.contains("sa file.json") && !saved_out.contains("my keys") && !saved_out.contains(sa_email), "{saved_out}");
+        let toml = fs::read_to_string(data.join("eva.toml")).unwrap();
+        assert!(toml.contains("credentials_file = \"~/my keys/sa file.json\"") && toml.contains("demo-doc-proj") && !toml.contains(sa_email), "{toml}");
+
+        // 6. Already has an enabled lasting lane -> does not prompt again.
+        let mut out = Vec::new();
+        assert!(!offer_doctor_service_account_with(&data, &expired_rows, Some(tilde_path), &home, &mut io::Cursor::new("y\n"), &mut out, &|_| unreachable!()).unwrap());
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn doctor_google_signin_records_only_expiry_redacts_path_and_coordinates_with_first_screen() {
+        struct EnvSaDoctorEnv {
+            home: PathBuf,
+            data: PathBuf,
+            gac: String,
+        }
+        impl eva_doctor::HostEnv for EnvSaDoctorEnv {
+            fn os(&self) -> eva_doctor::Os { eva_doctor::Os::Linux }
+            fn arch(&self) -> &str { "x86_64" }
+            fn run(&self, _argv: &[&str], _timeout: Duration) -> (Option<i32>, String) { (Some(1), "invalid_grant".into()) }
+            fn which(&self, name: &str) -> Option<String> { (name == "gcloud").then(|| "/usr/bin/gcloud".into()) }
+            fn read_file(&self, path: &Path) -> Option<String> { fs::read_to_string(path).ok() }
+            fn is_file(&self, path: &Path) -> bool { path.is_file() }
+            fn listening(&self, _port: u16) -> bool { false }
+            fn local_text(&self, _port: u16, _path: &str) -> String { String::new() }
+            fn env_var(&self, name: &str) -> Option<String> { (name == "GOOGLE_APPLICATION_CREDENTIALS").then(|| self.gac.clone()) }
+            fn home_dir(&self) -> Option<PathBuf> { Some(self.home.clone()) }
+            fn data_dir(&self) -> PathBuf { self.data.clone() }
+            fn ensure_writable(&self, _dir: &Path) -> bool { true }
+            fn dir_mode(&self, _dir: &Path) -> Option<u32> { Some(0o700) }
+            fn free_bytes(&self, _dir: &Path) -> Option<u64> { Some(10 * 1024 * 1024 * 1024) }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(home.join("my keys")).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let sa_email = "demo-sa@demo-doc-state.iam.gserviceaccount.com";
+        let sa_file = home.join("my keys").join("sa file.json");
+        fs::write(
+            &sa_file,
+            format!(r#"{{"type":"service_account","project_id":"demo-doc-state","client_email":"{sa_email}","token_uri":"https://oauth2.googleapis.com/token"}}"#),
+        )
+        .unwrap();
+        let tilde_path = "~/my keys/sa file.json";
+        let expanded_str = sa_file.to_string_lossy().into_owned();
+
+        // 1. Not-saved / timeout rows never record expiration.
+        for detail in [
+            "No Google sign-in is saved on this computer.",
+            "Timed out after 10 seconds; could not tell whether Google sign-in is working.",
+        ] {
+            record_doctor_google_signin_state(&data, &DoctorRow::new(GOOGLE_SIGNIN_CHECK_ID, "Google sign-in", DoctorStatus::Warn, detail, "Fix."));
+        }
+        assert!(!front::models::google_signin_expired_unoffered(&data));
+
+        // 2. Real check_google_signin output uses clean env names only (never raw/expanded path or file metadata),
+        //    and redact_google_signin_row still scrubs any unredacted path passed in.
+        let fake_env = EnvSaDoctorEnv { home: home.clone(), data: data.clone(), gac: tilde_path.into() };
+        let mut expired = check_google_signin(&fake_env);
+        record_doctor_google_signin_state(&data, &expired);
+        assert!(front::models::google_signin_expired_unoffered(&data));
+        let real_json = serde_json::to_string(&expired).unwrap();
+        assert!(
+            expired.detail.contains("has run out")
+                && expired.detail.contains("GOOGLE_APPLICATION_CREDENTIALS")
+                && expired.fix.contains("--credentials-file"),
+            "{real_json}"
+        );
+        for forbidden in [tilde_path, expanded_str.as_str(), "sa file.json", "my keys", "demo-doc-state", sa_email] {
+            assert!(!real_json.contains(forbidden), "real check leaked {forbidden}: {real_json}");
+        }
+        redact_google_signin_row(&mut expired, Some(tilde_path), &home);
+        assert_eq!(serde_json::to_string(&expired).unwrap(), real_json);
+
+        let mut unredacted = DoctorRow::new(
+            GOOGLE_SIGNIN_CHECK_ID,
+            "Google sign-in",
+            DoctorStatus::Warn,
+            format!("Google sign-in has run out ({tilde_path})."),
+            format!("Use {expanded_str}"),
+        );
+        redact_google_signin_row(&mut unredacted, Some(tilde_path), &home);
+        let redacted_json = serde_json::to_string(&unredacted).unwrap();
+        for forbidden in [tilde_path, expanded_str.as_str(), "sa file.json", "my keys"] {
+            assert!(!redacted_json.contains(forbidden), "redaction leaked {forbidden}: {redacted_json}");
+        }
+
+        // 3. Declining in doctor suppresses the first-screen prompt even after another expired check.
+        let mut out = Vec::new();
+        assert!(!offer_doctor_service_account(&data, &[expired.clone()], Some(tilde_path), &home, &mut io::Cursor::new("n\n"), &mut out).unwrap());
+        assert!(!front::models::google_signin_expired_unoffered(&data));
+        record_doctor_google_signin_state(&data, &expired);
+        assert!(!front::models::google_signin_expired_unoffered(&data));
+
+        // 4. Doctor Ok clears the recorded state so a future expiration can arm again.
+        record_doctor_google_signin_state(&data, &DoctorRow::ok(GOOGLE_SIGNIN_CHECK_ID, "Google sign-in", "Working."));
+        record_doctor_google_signin_state(&data, &expired);
+        assert!(front::models::google_signin_expired_unoffered(&data));
+    }
+
+    #[test]
+    fn doctor_env_service_account_offer_refuses_unverified_projectless_service_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&data).unwrap();
+
+        let incomplete_sa = home.join("no-project-sa.json");
+        fs::write(
+            &incomplete_sa,
+            r#"{"type":"service_account","private_key":"made-up-unverified-key"}"#,
+        )
+        .unwrap();
+        let expired_rows = vec![DoctorRow::new(
+            GOOGLE_SIGNIN_CHECK_ID,
+            "Google sign-in",
+            DoctorStatus::Warn,
+            "Google sign-in has run out.",
+            "Sign in again.",
+        )];
+
+        let mut out = Vec::new();
+        let saved = offer_doctor_service_account(
+            &data,
+            &expired_rows,
+            Some("~/no-project-sa.json"),
+            &home,
+            &mut io::Cursor::new("y\n"),
+            &mut out,
+        )
+        .unwrap();
+        assert!(!saved, "expiry offer must not save an unverified/projectless service account");
+        assert!(!data.join("eva.toml").exists(), "eva.toml must not be written with unverified data");
     }
 }

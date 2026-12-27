@@ -14,6 +14,7 @@ const questions = [
   { request_id: "detail", method: "form", title: "Gallery", text: "Which width? Choose the smallest supported view.",
     fields: [width, name] },
   { request_id: "plain", method: "input", text: "Which folder?" },
+  { request_id: "hidden", method: "select", text: "Go on?", options: ["Keep\u202e it", "Family \ud83d\udc69\u200d\ud83d\udd27 \u0645\u06cc\u200c\u062e e\u0301"] },
 ];
 window.fetch = async (target, options = {}) => {
   const url = new URL(target, location.href);
@@ -47,6 +48,8 @@ for (const f of [width, extra, name]) once("several", f.label);
 check(card("detail").textContent.includes(questions[4].text) && card("detail").textContent.includes("Gallery") &&
   card("detail").querySelector("legend").textContent.includes(width.label), "removed distinct details");
 check(card("several").querySelectorAll("fieldset legend").length === 2, "lost group labels");
+const choices = card("hidden").querySelectorAll("[data-question-option]");
+check(choices[0].textContent === "Keep<U+202E> it" && choices[1].textContent === questions[6].options[1], "a sign of a choice is hidden: " + choices[0].textContent + choices[1].textContent);
 const typed = card("typed").querySelector("input");
 check(typed.labels.length === 1 && typed.labels[0].textContent === name.label, "lost input label");
 const one = card("one");
@@ -65,3 +68,6 @@ box.value = "Demo folder";
 box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", cancelable: true }));
 await waitForState(() => !card("plain"), "keyboard answer");
 check(answers.length === 2 && answers[1].request_id === "plain" && answers[1].answer === "Demo folder", "changed Enter answer");
+choices[0].click();
+await waitForState(() => !card("hidden"), "answer with a hidden sign");
+check(answers[2].answer === questions[6].options[0], "the answer is what the agent asked");

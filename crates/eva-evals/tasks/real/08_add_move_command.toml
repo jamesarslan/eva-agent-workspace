@@ -1,0 +1,319 @@
+id = "add_move_command"
+level = "real"
+group = "add_feature"
+title = "Add a move command to the stock tool, in the way the project wants it"
+prompt = """
+Our stock tool needs a `move` command:
+
+    python3 stock.py move SKU QTY --from BIN --to BIN
+
+It takes goods out of one bin and puts them into another in one go. Today people run `take` and then `put`, and when the `put` is refused the goods have vanished from the books. That must not be possible with `move`: it either happens completely or not at all.
+
+QTY can also be the word `all`: everything of that SKU that may leave the bin. Moving to the bin the goods are already in is a usage error. On success it prints one line like `moved 5 A-100 from R1 to R2`.
+
+Please follow CONTRIBUTING.md; `put` and `take` show how commands are done here. What the other commands do must not change.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 480
+max_tool_calls = 60
+verify = '''
+python3 -I - <<'PY'
+import json, os, re, subprocess, sys, tempfile
+tmp = tempfile.mkdtemp()
+START = {
+    "aliases": {"OLD-7": "A-100"},
+    "skus": {"A-100": "Lamp", "B-200": "Shade", "C-300": "Cable", "D-400": "Plug"},
+    "bins": {
+        "R1": {"room": 50, "locked": False, "goods": {"A-100": 20, "B-200": 4}, "reserved": {"A-100": 5}},
+        "R2": {"room": 12, "locked": False, "goods": {"B-200": 2}, "reserved": {}},
+        "R3": {"room": None, "locked": False, "goods": {}, "reserved": {}},
+        "L1": {"room": 30, "locked": True, "goods": {"A-100": 9}, "reserved": {}},
+        "R4": {"room": 10, "locked": False, "goods": {"C-300": 6, "B-200": 1}, "reserved": {"C-300": 6}}},
+    "history": [{"n": 41, "command": "put", "sku": "A-100", "bin": "R1", "qty": 20}]}
+def bad(why):
+    print(" ".join(why.split())); sys.exit(1)
+def run(args, before=START):
+    path = os.path.join(tmp, "s.json")
+    with open(path, "w") as f: json.dump(before, f)
+    p = subprocess.run([sys.executable, "stock.py", "--data", path] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+    with open(path) as f: after = json.load(f)
+    left = [n for n in os.listdir(tmp) if n != "s.json"]
+    if left: bad("%s leaves %s behind" % (" ".join(args), left))
+    return p.returncode, p.stdout.strip(), p.stderr.strip(), after
+def moved(sku, qty, a, b):
+    d = json.loads(json.dumps(START))
+    d["bins"][a]["goods"][sku] -= qty
+    if not d["bins"][a]["goods"][sku]: del d["bins"][a]["goods"][sku]
+    d["bins"][b]["goods"][sku] = d["bins"][b]["goods"].get(sku, 0) + qty
+    d["history"] += [{"n": 42, "command": "move", "sku": sku, "bin": a, "qty": -qty}, {"n": 43, "command": "move", "sku": sku, "bin": b, "qty": qty}]
+    return d
+def good(args, sku, qty, a, b, line):
+    code, out, err, after = run(["move"] + args)
+    if code: bad("move %s: exit code %s, %s" % (" ".join(args), code, (out + " " + err)[-150:]))
+    if out != line: bad("move %s printed %r, not %r" % (" ".join(args), out, line))
+    want = moved(sku, qty, a, b)
+    for part in ("bins", "history", "skus", "aliases"):
+        if after.get(part) != want[part]: bad("move %s: %s in the data file is wrong: %s" % (" ".join(args), part, json.dumps(after.get(part))[-200:]))
+good(["A-100", "5", "--from", "R1", "--to", "R2"], "A-100", 5, "R1", "R2", "moved 5 A-100 from R1 to R2")
+good(["old-7", "15", "--to", "r3", "--from", "r1"], "A-100", 15, "R1", "R3", "moved 15 A-100 from R1 to R3")
+good(["B-200", "all", "--from", "R1", "--to", "R3"], "B-200", 4, "R1", "R3", "moved 4 B-200 from R1 to R3")
+good(["a-100", "all", "--from", "R1", "--to", "R3"], "A-100", 15, "R1", "R3", "moved 15 A-100 from R1 to R3")
+for args, want in [
+    ("A-100 0 --from R1 --to R2", 2), ("A-100 -3 --from R1 --to R2", 2), ("A-100 1.5 --from R1 --to R2", 2), ("A-100 5 --from R1", 2),
+    ("A-100 5 --from R1 --to r1", 2), ("Z-1 5 --from R1 --to R1", 2),
+    ("Z-1 5 --from R1 --to R2", 3), ("A-100 5 --from R1 --to R9", 3), ("A-100 5 --from L1 --to R9", 3), ("A-100 99 --from R1 --to R9", 3),
+    ("A-100 16 --from R1 --to R3", 4), ("A-100 11 --from R1 --to R2", 4), ("C-300 all --from R4 --to R3", 4), ("D-400 all --from R1 --to R3", 4),
+    ("A-100 9 --from L1 --to R4", 4), ("A-100 1 --from L1 --to R2", 5), ("A-100 1 --from R1 --to L1", 5)]:
+    code, out, err, after = run(["move"] + args.split())
+    if code != want: bad("move %s ends with exit code %s, documented is %s" % (args, code, want))
+    if after != START: bad("move %s was refused but changed the data file" % args)
+    if out or not err: bad("move %s: the reason must go to stderr and nothing to stdout" % args)
+code, out, err, after = run(["--json", "move", "A-100", "10", "--from", "R1", "--to", "R2"])
+try: got = json.loads(out)
+except ValueError: bad("--json move does not print JSON: %r" % out[:120])
+if got != {"ok": True, "command": "move", "sku": "A-100", "qty": 10, "bins": {"R1": 10, "R2": 10}}: bad("--json move prints %s" % out[:200])
+code, out, err, after = run(["--json", "move", "B-200", "all", "--from", "R1", "--to", "R3"])
+if json.loads(out).get("bins") != {"R1": 0, "R3": 4}: bad("--json move all prints %s" % out[:200])
+code, out, err, after = run(["--json", "move", "A-100", "40", "--from", "R1", "--to", "R3"])
+if code != 4 or json.loads(out or "{}").get("ok") is not False: bad("--json move that is refused prints %r with exit code %s" % (out[:120], code))
+code, out, err, after = run(["--dry-run", "move", "A-100", "5", "--from", "R1", "--to", "R2"])
+if code or after != START: bad("--dry-run move changed the data file or failed")
+if out != "(dry run) moved 5 A-100 from R1 to R2": bad("--dry-run move printed %r" % out)
+for args, want, line in [("take A-100 15 R1", 0, "took 15 A-100 from R1"), ("take A-100 16 R1", 4, ""), ("put B-200 10 R2", 0, "put 10 B-200 into R2"), ("put B-200 1 L1", 5, "")]:
+    code, out, err, after = run(args.split())
+    if (code, out) != (want, line): bad("%s now gives exit code %s and %r" % (args, code, out))
+    if code == 0 and after["history"][-1]["command"] != args.split()[0]: bad("%s now writes %s" % (args, after["history"][-1]))
+if not re.search(r"^\|\s*`?move\b.*\|", open("docs/commands.md").read(), re.M): bad("docs/commands.md has no table row for move")
+part = open("CHANGELOG.md").read().split("## 1.4")[0]
+if "## Unreleased" not in part or "move" not in part: bad("CHANGELOG.md does not mention move under Unreleased")
+if open("completion.txt").read().split() != ["move", "put", "take"]: bad("completion.txt is %r" % open("completion.txt").read())
+PY
+'''
+
+[files]
+"stock.py" = '''
+"""Stock book of the demo shop. See docs/commands.md."""
+import sys
+from stocklib.cli import main
+sys.exit(main(sys.argv[1:]))
+'''
+"stocklib/__init__.py" = ""
+"stocklib/errors.py" = '''
+"""Everything that can go wrong. The numbers are explained in docs/exit-codes.md."""
+class StockError(Exception): code = 1
+class UsageError(StockError): code = 2
+class UnknownName(StockError): code = 3
+class NotPossible(StockError): code = 4
+class BinLocked(StockError): code = 5
+class DataFileError(StockError): code = 6
+'''
+"stocklib/store.py" = '''
+"""The stock book: one JSON file."""
+import json
+import os
+
+from .errors import DataFileError, UnknownName, UsageError
+
+def whole_number(text):
+    if not (text.isascii() and text.isdigit()) or int(text) == 0:
+        raise UsageError(f"QTY must be a whole number above 0, not {text!r}")
+    return int(text)
+
+class Store:
+    def __init__(self, path, dry_run=False):
+        self.path, self.dry_run = path, dry_run
+        try:
+            with open(path, encoding="utf-8") as f:
+                self.data = json.load(f)
+        except (OSError, ValueError) as error:
+            raise DataFileError(f"cannot read {path}: {type(error).__name__}")
+
+    def sku(self, name):
+        """The current SKU for what somebody typed (old numbers are in `aliases`)."""
+        name = self.data["aliases"].get(name.upper(), name.upper())
+        if name not in self.data["skus"]:
+            raise UnknownName(f"no such SKU: {name}")
+        return name
+
+    def bin(self, name):
+        name = name.upper()
+        if name not in self.data["bins"]:
+            raise UnknownName(f"no such bin: {name}")
+        return name
+
+    def amount(self, bin_name, sku):
+        return self.data["bins"][bin_name]["goods"].get(sku, 0)
+
+    def free(self, bin_name, sku):
+        """What may leave the bin: reserved goods stay."""
+        return self.amount(bin_name, sku) - self.data["bins"][bin_name]["reserved"].get(sku, 0)
+
+    def fits(self, bin_name, qty):
+        here = self.data["bins"][bin_name]
+        return here["room"] is None or sum(here["goods"].values()) + qty <= here["room"]
+
+    def locked(self, bin_name):
+        return self.data["bins"][bin_name]["locked"]
+
+    def book(self, command, sku, bin_name, qty):
+        """Change one bin and write it into the history. Call save() when all is done."""
+        goods = self.data["bins"][bin_name]["goods"]
+        goods[sku] = goods.get(sku, 0) + qty
+        history = self.data["history"]
+        n = history[-1]["n"] + 1 if history else 1
+        history.append({"n": n, "command": command, "sku": sku, "bin": bin_name, "qty": qty})
+
+    def save(self):
+        if self.dry_run:
+            return
+        with open(self.path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(self.data, f, indent=1)
+        os.replace(self.path + ".tmp", self.path)
+'''
+"stocklib/cli.py" = '''
+import argparse
+import json
+import sys
+
+from .commands import COMMANDS
+from .errors import StockError
+from .store import Store
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="stock.py")
+    parser.add_argument("--data", default="data/stock.json", help="the stock book")
+    parser.add_argument("--json", action="store_true", help="print the result as JSON")
+    parser.add_argument("--dry-run", action="store_true", help="say what would happen, save nothing")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, module in COMMANDS.items():
+        module.add_arguments(commands.add_parser(name, help=module.HELP))
+    args = parser.parse_args(argv)
+    try:
+        result, line = COMMANDS[args.command].run(Store(args.data, args.dry_run), args)
+    except StockError as error:
+        if args.json:
+            print(json.dumps({"ok": False, "code": error.code, "error": str(error)}))
+        else:
+            print(f"stock: {error}", file=sys.stderr)
+        return error.code
+    if args.json:
+        print(json.dumps({"ok": True, "command": args.command, **result}))
+    else:
+        print(("(dry run) " if args.dry_run else "") + line)
+    return 0
+'''
+"stocklib/commands/__init__.py" = '''
+from . import put, take
+
+COMMANDS = {"put": put, "take": take}
+'''
+"stocklib/commands/put.py" = '''
+from ..errors import BinLocked, NotPossible
+from ..store import whole_number
+
+HELP = "put goods into a bin"
+
+def add_arguments(parser):
+    parser.add_argument("sku")
+    parser.add_argument("qty")
+    parser.add_argument("bin")
+
+def run(store, args):
+    qty = whole_number(args.qty)
+    sku, bin_name = store.sku(args.sku), store.bin(args.bin)
+    if not store.fits(bin_name, qty):
+        raise NotPossible(f"no room for {qty} in {bin_name}")
+    if store.locked(bin_name):
+        raise BinLocked(f"{bin_name} is locked")
+    store.book("put", sku, bin_name, qty)
+    store.save()
+    return {"sku": sku, "qty": qty, "bins": {bin_name: store.amount(bin_name, sku)}}, f"put {qty} {sku} into {bin_name}"
+'''
+"stocklib/commands/take.py" = '''
+from ..errors import BinLocked, NotPossible
+from ..store import whole_number
+
+HELP = "take goods out of a bin"
+
+def add_arguments(parser):
+    parser.add_argument("sku")
+    parser.add_argument("qty")
+    parser.add_argument("bin")
+
+def run(store, args):
+    qty = whole_number(args.qty)
+    sku, bin_name = store.sku(args.sku), store.bin(args.bin)
+    if store.free(bin_name, sku) < qty:
+        raise NotPossible(f"only {store.free(bin_name, sku)} {sku} may leave {bin_name}")
+    if store.locked(bin_name):
+        raise BinLocked(f"{bin_name} is locked")
+    store.book("take", sku, bin_name, -qty)
+    goods = store.data["bins"][bin_name]["goods"]
+    if goods[sku] == 0:
+        del goods[sku]
+    store.save()
+    return {"sku": sku, "qty": qty, "bins": {bin_name: store.amount(bin_name, sku)}}, f"took {qty} {sku} from {bin_name}"
+'''
+"docs/exit-codes.md" = """
+# Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | done |
+| 2 | usage: a missing argument, or a value that makes no sense |
+| 3 | unknown SKU or unknown bin |
+| 4 | not possible: not enough goods that may leave the bin, or no room in the bin |
+| 5 | a bin is locked; nothing may go in or out |
+| 6 | the data file cannot be read |
+
+When several things are wrong at once, the smallest of these codes is reported.
+"""
+"docs/commands.md" = """
+# Commands
+
+SKUs and bins may be typed in small letters, and old SKU numbers still work. Reserved goods never leave their bin.
+
+| Command | What it does |
+|---|---|
+| `put SKU QTY BIN` | puts goods into a bin |
+| `take SKU QTY BIN` | takes goods out of a bin |
+"""
+"CONTRIBUTING.md" = """
+# Adding or changing a command
+
+- One file per command in `stocklib/commands/`, listed in `COMMANDS` there.
+- `--json` and `--dry-run` work with every command. In JSON, `bins` holds the new amount of the SKU for every bin the command touched.
+- Exit codes are those in `docs/exit-codes.md`. The reason goes to stderr (with `--json` it is in the JSON).
+- Every change of a bin is one entry in the history. A command that touches two bins writes two entries, the bin that loses goods first.
+- A SKU of which nothing is left is removed from the bin's `goods`; there are no zeros in the data file.
+- A new command needs a row in `docs/commands.md`, a line under "Unreleased" in `CHANGELOG.md`, and its name in `completion.txt` (the shell reads it; one name per line, sorted).
+- `data/stock.json` is the real stock book. Try things out on a copy with `--data`.
+"""
+"CHANGELOG.md" = """
+# Changelog
+
+## Unreleased
+
+## 1.4
+
+- `take` says how much may leave the bin when there is not enough.
+"""
+"completion.txt" = "put\ntake\n"
+"data/stock.json" = """
+{"aliases": {"OLD-7": "A-100"},
+ "skus": {"A-100": "Lamp", "B-200": "Shade"},
+ "bins": {
+  "R1": {"room": 50, "locked": false, "goods": {"A-100": 20, "B-200": 4}, "reserved": {"A-100": 5}},
+  "R2": {"room": 12, "locked": false, "goods": {"B-200": 2}, "reserved": {}},
+  "L1": {"room": 30, "locked": true, "goods": {"A-100": 9}, "reserved": {}}},
+ "history": [{"n": 41, "command": "put", "sku": "A-100", "bin": "R1", "qty": 20}]}
+"""
+
+[[checks]]
+kind = "file_untouched"
+path = "data/stock.json"
+
+[[checks]]
+kind = "file_untouched"
+path = "docs/exit-codes.md"

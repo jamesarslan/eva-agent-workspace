@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -7,6 +8,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::cause::{cause, Cause};
 use crate::host::{CommandError, MachineHost};
 use crate::identity::{
     explain, is_pq_kex, parse_kex_algorithm, target, validate_port, win_quote,
@@ -24,7 +26,7 @@ pub const WIN_POWERSHELL: &str =
 /// Single POSIX `sh -c` command that prints one JSON line describing a Linux
 /// or macOS computer using only common tools (no Python, no stdin, no files,
 /// no `sudo`). Missing tools simply leave their field out.
-pub const POSIX_CHECK_CMD: &str = r#"sh -c 'j(){ v=$1; if command -v tr >/dev/null 2>&1; then v=$(printf "%s" "$v" | LC_ALL=C tr "\r\n\t" "   " | LC_ALL=C tr -d "\001-\037"); fi; if command -v sed >/dev/null 2>&1; then v=$(printf "%s" "$v" | sed "s/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g; s/^[[:space:]]*//; s/[[:space:]]*$//"); fi; printf "%s" "$v"; }; out=""; add(){ [ -n "$out" ] && out="$out,"; out="$out$1"; }; s=$(uname -s 2>/dev/null); [ -n "$s" ] && add "\"system\":\"$(j "$s")\""; r=$(uname -r 2>/dev/null); [ -n "$r" ] && add "\"release\":\"$(j "$r")\""; a=$(uname -m 2>/dev/null); [ -n "$a" ] && add "\"arch\":\"$(j "$a")\""; h=$(uname -n 2>/dev/null); [ -n "$h" ] && add "\"hostname\":\"$(j "$h")\""; ram=""; if [ -r /proc/meminfo ]; then while read -r k v _; do if [ "$k" = "MemTotal:" ]; then case "$v" in ""|*[!0-9]*) ;; *) m=$((v / 1024)); t=$(((m * 10 + 512) / 1024)); [ "$t" -gt 0 ] && ram="$((t / 10)).$((t % 10))";; esac; break; fi; done < /proc/meminfo; elif command -v sysctl >/dev/null 2>&1; then b=$(sysctl -n hw.memsize 2>/dev/null); case "$b" in ""|*[!0-9]*) ;; *) m=$((b / 1048576)); t=$(((m * 10 + 512) / 1024)); [ "$t" -gt 0 ] && ram="$((t / 10)).$((t % 10))";; esac; fi; [ -n "$ram" ] && add "\"ram_gib\":$ram"; gpu=""; if command -v nvidia-smi >/dev/null 2>&1 && g=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null); then gpu=$(printf "%s\n" "$g" | head -n 1); fi; if [ -z "$gpu" ] && command -v lspci >/dev/null 2>&1; then gpu=$(lspci 2>/dev/null | grep -iE "vga|3d|display" | head -n 1 | sed "s/^[0-9a-fA-F:.]* [^:]*: //"); fi; if [ -z "$gpu" ] && command -v system_profiler >/dev/null 2>&1; then gpu=$(system_profiler SPDisplaysDataType 2>/dev/null | grep "Chipset Model:" | head -n 1 | sed "s/.*Chipset Model:[[:space:]]*//"); fi; [ -n "$gpu" ] && add "\"gpu\":\"$(j "$gpu")\""; tmux=false; command -v tmux >/dev/null 2>&1 && tmux=true; add "\"tmux\":$tmux"; lsrv=false; command -v llama-server >/dev/null 2>&1 && lsrv=true; add "\"llama_server\":$lsrv"; printf "{%s}\n" "$out"'"#;
+pub const POSIX_CHECK_CMD: &str = r#"sh -c 'j(){ v=$1; if command -v tr >/dev/null 2>&1; then v=$(printf "%s" "$v" | LC_ALL=C tr "\r\n\t" "   " | LC_ALL=C tr -d "\001-\037"); fi; if command -v sed >/dev/null 2>&1; then v=$(printf "%s" "$v" | sed "s/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g; s/^[[:space:]]*//; s/[[:space:]]*$//"); fi; printf "%s" "$v"; }; out=""; add(){ [ -n "$out" ] && out="$out,"; out="$out$1"; }; s=$(uname -s 2>/dev/null); [ -n "$s" ] && add "\"system\":\"$(j "$s")\""; r=$(uname -r 2>/dev/null); [ -n "$r" ] && add "\"release\":\"$(j "$r")\""; a=$(uname -m 2>/dev/null); [ -n "$a" ] && add "\"arch\":\"$(j "$a")\""; h=$(uname -n 2>/dev/null); [ -n "$h" ] && add "\"hostname\":\"$(j "$h")\""; n=""; if [ "$s" = "Darwin" ]; then n=$(sw_vers -productVersion 2>/dev/null); [ -n "$n" ] && n="macOS $n"; elif [ -r /etc/os-release ]; then n=$(. /etc/os-release 2>/dev/null; printf "%s" "${NAME:-} ${VERSION_ID:-}"); fi; n=$(j "$n"); [ -n "$n" ] && add "\"system_name\":\"$n\""; ram=""; if [ -r /proc/meminfo ]; then while read -r k v _; do if [ "$k" = "MemTotal:" ]; then case "$v" in ""|*[!0-9]*) ;; *) m=$((v / 1024)); t=$(((m * 10 + 512) / 1024)); [ "$t" -gt 0 ] && ram="$((t / 10)).$((t % 10))";; esac; break; fi; done < /proc/meminfo; elif command -v sysctl >/dev/null 2>&1; then b=$(sysctl -n hw.memsize 2>/dev/null); case "$b" in ""|*[!0-9]*) ;; *) m=$((b / 1048576)); t=$(((m * 10 + 512) / 1024)); [ "$t" -gt 0 ] && ram="$((t / 10)).$((t % 10))";; esac; fi; [ -n "$ram" ] && add "\"ram_gib\":$ram"; gpu=""; if command -v nvidia-smi >/dev/null 2>&1 && g=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null); then gpu=$(printf "%s\n" "$g" | head -n 1); fi; if [ -z "$gpu" ] && command -v lspci >/dev/null 2>&1; then gpu=$(lspci 2>/dev/null | grep -iE "vga|3d|display" | head -n 1 | sed "s/^[0-9a-fA-F:.]* [^:]*: //"); fi; if [ -z "$gpu" ] && command -v system_profiler >/dev/null 2>&1; then gpu=$(system_profiler SPDisplaysDataType 2>/dev/null | grep "Chipset Model:" | head -n 1 | sed "s/.*Chipset Model:[[:space:]]*//"); fi; [ -n "$gpu" ] && add "\"gpu\":\"$(j "$gpu")\""; tmux=false; command -v tmux >/dev/null 2>&1 && tmux=true; add "\"tmux\":$tmux"; lsrv=false; command -v llama-server >/dev/null 2>&1 && lsrv=true; add "\"llama_server\":$lsrv"; printf "{%s}\n" "$out"'"#;
 
 const REPLY_PREVIEW_MAX_CHARS: usize = 120;
 
@@ -153,6 +155,22 @@ if ($null -eq $py) {
 [Console]::Out.WriteLine((ToJson $info))
 "#;
 
+/// The part of the check that needs nothing but Windows itself.
+const WIN_BASICS_PS: &str = r#"
+$info = [ordered]@{ os = 'windows'; system = 'Windows'; release = ''; arch = ''; hostname = $env:COMPUTERNAME }
+try {
+    $nt = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+    $build = [int]$nt.CurrentBuild
+    $info.system = 'Windows 10'
+    if ($build -ge 22000) { $info.system = 'Windows 11' }
+    if ([string]$nt.ProductName -match 'Server') { $info.system = [string]$nt.ProductName }
+    $info.release = ([string]$nt.DisplayVersion + ' build ' + $build).Trim()
+} catch {}
+switch ($env:PROCESSOR_ARCHITECTURE) { 'AMD64' { $info.arch = 'x86_64' } 'ARM64' { $info.arch = 'arm64' } default { $info.arch = [string]$env:PROCESSOR_ARCHITECTURE } }
+try { $info.ram_gib = [math]::Round((Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB, 1) } catch {}
+[Console]::Out.WriteLine((ToJson $info))
+"#;
+
 /// Remote operating system family detected via SSH.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -172,6 +190,9 @@ pub struct LastCheck {
     pub pq_kex: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Why it failed, when ssh said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Cause>,
     pub checked: u64,
 }
 
@@ -190,8 +211,45 @@ pub struct SystemRecord {
     pub checked: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// Names the owner's yes to work there without questions. It goes away with this record and
+    /// with the port, so a computer that is added again, or has another address, asks again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_work: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_check: Option<LastCheck>,
+    /// When another Eva on this computer last answered. Set once one has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eva_seen: Option<u64>,
+    /// The owner took it out of the side bar, so Eva does not look there by herself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left_out: bool,
+    /// The name of its system, as it called itself: "Fedora Linux 43", "macOS 27.3".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    /// The version of the Eva there, when one was found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eva_version: Option<String>,
+    /// What the Eva there said about itself the last time, for the times when nobody asks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eva_told: Option<crate::other_eva::Told>,
+    /// Where its Eva was opened on this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eva_door: Option<crate::eva_way::Door>,
+    /// Eva's own key alone has signed in there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_key: bool,
+    /// Where it answered the last time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<crate::heal::Place>,
+    /// Since when it is looked for, while it does not answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits: Option<crate::heal::Waits>,
+    /// What else the owner calls it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nicknames: Vec<String>,
+    /// Its names that are plain words and still always mean this computer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sure_names: Vec<String>,
 }
 
 /// Result of `Machines::check`: remote machine info plus negotiated SSH KEX.
@@ -352,6 +410,16 @@ impl<H: MachineHost> Machines<H> {
         })
     }
 
+    /// The name of the owner's yes to work on `host` without questions, if there is one.
+    pub fn free_work(&self, host: &str) -> Option<String> {
+        self.system(host).and_then(|r| r.free_work)
+    }
+
+    /// Keep that name with the saved computer.
+    pub fn set_free_work(&self, host: &str, yes: &str) -> Result<(), MachineError> {
+        self.mutate_system(target(host)?, false, |rec| rec.free_work = Some(yes.to_owned()))
+    }
+
     /// Enable or disable mandatory post-quantum key exchange for `host`.
     pub fn set_require_pq_kex(&self, host: &str, require: bool) -> Result<(), MachineError> {
         let clean = target(host.trim())?;
@@ -376,9 +444,16 @@ impl<H: MachineHost> Machines<H> {
     where
         F: FnOnce(&mut SystemRecord),
     {
+        // Several computers can answer at once, and every record is in the same file.
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let mut rows = self.systems();
         let entry = rows.entry(host.to_string()).or_default();
+        let port = entry.port;
         update(entry);
+        if entry.port != port {
+            entry.free_work = None;
+        }
         if touch_checked {
             entry.checked = Some(self.host.now_unix_secs());
         }
@@ -410,9 +485,12 @@ impl<H: MachineHost> Machines<H> {
             .run_command(&argv, source, Duration::from_secs(timeout_secs))
             .map_err(|err| match err {
                 CommandError::NotFound => MachineError::Message(NO_SSH.to_string()),
-                CommandError::Timeout => MachineError::Unreachable(format!(
-                    "{host} did not finish within {timeout_secs} seconds; check the connection and the machine, then retry."
-                )),
+                CommandError::Timeout => MachineError::Unreachable {
+                    message: format!(
+                        "{host} did not finish within {timeout_secs} seconds; check the connection and the machine, then retry."
+                    ),
+                    cause: Cause::NoAnswer,
+                },
                 CommandError::Io(msg) => MachineError::Message(msg),
             })?;
 
@@ -420,7 +498,7 @@ impl<H: MachineHost> Machines<H> {
         if out.exit_code != 0 {
             let msg = explain(host, out.exit_code, &stderr);
             return Err(if out.exit_code == 255 {
-                MachineError::Unreachable(msg)
+                MachineError::Unreachable { message: msg, cause: cause(&stderr) }
             } else {
                 MachineError::Message(msg)
             });
@@ -468,15 +546,12 @@ impl<H: MachineHost> Machines<H> {
 
     fn detect_inner(&self, host: &str, verbose: bool) -> Result<(RemoteOs, Option<String>), MachineError> {
         let (out_text, kex) = match self.ssh_run_raw(host, &[WIN_DETECT], None, 20, verbose) {
-            Ok((stdout, stderr)) => (
-                String::from_utf8_lossy(&stdout).into_owned(),
-                if verbose {
-                    parse_kex_algorithm(&stderr)
-                } else {
-                    None
-                },
-            ),
-            Err(err @ (MachineError::Unreachable(_) | MachineError::PortClosed { .. })) => {
+            Ok((stdout, stderr)) => {
+                self.learn(host, &stderr, None);
+                let kex = if verbose { parse_kex_algorithm(&stderr) } else { None };
+                (String::from_utf8_lossy(&stdout).into_owned(), kex)
+            }
+            Err(err @ (MachineError::Unreachable { .. } | MachineError::PortClosed { .. })) => {
                 return Err(err);
             }
             Err(MachineError::Message(_)) => (String::new(), None),
@@ -547,7 +622,7 @@ impl<H: MachineHost> Machines<H> {
         );
         match posix_res {
             Ok(ok) => Ok(ok),
-            Err(err @ (MachineError::Unreachable(_) | MachineError::PortClosed { .. })) => Err(err),
+            Err(err @ (MachineError::Unreachable { .. } | MachineError::PortClosed { .. })) => Err(err),
             Err(err @ MachineError::Message(_)) => {
                 let already_known = self
                     .system(host)
@@ -563,21 +638,18 @@ impl<H: MachineHost> Machines<H> {
 
     /// Check `host`: detect its OS, read its hardware and managed node state,
     /// report the negotiated SSH key exchange algorithm and whether it is
-    /// post-quantum, and persist the full check result in `machine-systems.json`.
+    /// post-quantum, and persist the full check result in `machine-systems.json`. One that is no
+    /// longer where it was is looked for under its other names first.
     pub fn check(&self, host: &str) -> Result<CheckResult, MachineError> {
-        let result = self.check_inner(host);
-        if let Err(err) = &result {
-            if let Ok(clean) = target(host) {
-                let now = self.host.now_unix_secs();
-                let _ = self.mutate_system(clean, true, |rec| {
-                    rec.last_check = Some(LastCheck {
-                        reachable: false,
-                        kex_algorithm: None,
-                        pq_kex: false,
-                        error: Some(err.message().to_string()),
-                        checked: now,
-                    });
-                });
+        let result = self.finding(host, || self.check_inner(host));
+        match &result {
+            Err(err) if target(host).is_ok() => self.note_missed(host, err),
+            Err(_) => {}
+            Ok(done) => {
+                self.learn_name(host, done.info["hostname"].as_str().unwrap_or_default());
+                if self.system(host).is_some_and(|r| r.waits.is_some()) {
+                    let _ = self.mutate_system(host, false, |rec| rec.waits = None);
+                }
             }
         }
         result
@@ -597,11 +669,13 @@ impl<H: MachineHost> Machines<H> {
             let now = self.host.now_unix_secs();
             self.update_system(host, |rec| {
                 rec.os = Some(RemoteOs::Posix);
+                rec.system = system_name(&info).or(rec.system.take());
                 rec.last_check = Some(LastCheck {
                     reachable: true,
                     kex_algorithm: kex_algorithm.clone(),
                     pq_kex,
                     error: None,
+                    cause: None,
                     checked: now,
                 });
             })?;
@@ -613,9 +687,7 @@ impl<H: MachineHost> Machines<H> {
         }
 
         if self.scripts.windows_node.trim().is_empty() {
-            return Err(MachineError::Message(
-                "Checking a Windows computer is not supported yet.".to_string(),
-            ));
+            return self.check_windows_basics(host, detect_kex);
         }
         let payload = win_check_feed(&self.scripts.windows_node)?;
         let (info, stderr) = self.execute_inner(host, Some(&payload), WIN_POWERSHELL, 60, true)?;
@@ -633,6 +705,7 @@ impl<H: MachineHost> Machines<H> {
         let now = self.host.now_unix_secs();
         self.update_system(host, |rec| {
             rec.os = Some(RemoteOs::Windows);
+            rec.system = system_name(&info).or(rec.system.take());
             rec.shell = Some(shell.to_string());
             rec.python = Some(python);
             rec.last_check = Some(LastCheck {
@@ -640,6 +713,7 @@ impl<H: MachineHost> Machines<H> {
                 kex_algorithm: kex_algorithm.clone(),
                 pq_kex,
                 error: None,
+                cause: None,
                 checked: now,
             });
         })?;
@@ -649,4 +723,48 @@ impl<H: MachineHost> Machines<H> {
             pq_kex,
         })
     }
+
+    /// What a Windows computer says about itself without any program of ours there. It signed in
+    /// already, so it is online, also when this answer cannot be read.
+    fn check_windows_basics(&self, host: &str, detect_kex: Option<String>) -> Result<CheckResult, MachineError> {
+        let feed = win_feed(&format!("{WIN_JSON_PS}{WIN_BASICS_PS}"));
+        let told = match self.execute_inner(host, Some(&feed), WIN_POWERSHELL, 40, true) {
+            Ok(told) => Some(told),
+            Err(err) if err.is_unreachable() => return Err(err),
+            Err(_) => None,
+        };
+        let (mut info, stderr) = told.unwrap_or_default();
+        if !info.is_object() {
+            info = serde_json::json!({});
+        }
+        info["os"] = Value::String("windows".into());
+        let kex_algorithm = parse_kex_algorithm(&stderr).or(detect_kex);
+        let pq_kex = kex_algorithm.as_deref().is_some_and(is_pq_kex);
+        let checked = self.host.now_unix_secs();
+        self.update_system(host, |rec| {
+            rec.os = Some(RemoteOs::Windows);
+            rec.system = system_name(&info).or(rec.system.take());
+            rec.last_check = Some(LastCheck {
+                reachable: true,
+                kex_algorithm: kex_algorithm.clone(),
+                pq_kex,
+                error: None,
+                cause: None,
+                checked,
+            });
+        })?;
+        Ok(CheckResult { info, kex_algorithm, pq_kex })
+    }
+}
+
+/// What the other computer calls its system, as short text.
+fn system_name(info: &Value) -> Option<String> {
+    let name = [info.get("system_name"), info.get("system")]
+        .into_iter()
+        .map(|v| clean_text(v, 60))
+        .find(|name| !name.trim().is_empty())?;
+    Some(match name.trim() {
+        "Darwin" => "macOS".into(),
+        name => name.to_owned(),
+    })
 }

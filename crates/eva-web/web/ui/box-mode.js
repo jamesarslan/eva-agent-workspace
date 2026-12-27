@@ -1,0 +1,108 @@
+// The mode of a chat or a Work session: how much Eva does without asking, as the control of the
+// message box shows it.
+import { ALLOW_ALL_LABEL, boxesFor, confirmAllowAll } from "./approval-session.js";
+
+// The same words as in Eva's own rules; a test compares them.
+const LINES = {
+  strict: ["Ask for everything", "Asks before each change, command and web page."],
+  ask: ["Ask for changes", "Looks and tests alone. Asks before changes and other commands."],
+  edits: ["Accept edits", "Edits files in the project and tests alone. Asks before other commands."],
+  smart: ["Smart", "Works in the project alone. Asks before risky steps and what leaves this computer."],
+};
+const EVERYTHING = "Asks only about the groups you leave ticked.";
+const NAME = "What the agent does without asking";
+const clock = (at) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+export const modeLabel = (id) => LINES[id]?.[0] || "";
+
+const LAST_MODE_KEY = "eva.mode.last";
+const FOUR_MODES = new Set(["strict", "ask", "edits", "smart"]);
+
+export const toChatMode = (id) => {
+  const key = String(id || "").trim().toLowerCase();
+  const mapped = key === "experienced_engineer" || key === "auto" ? "smart" : key;
+  return FOUR_MODES.has(mapped) ? mapped : "";
+};
+export const toWorkTrust = (id) => {
+  const mode = toChatMode(id);
+  return mode === "smart" ? "experienced_engineer" : mode;
+};
+export function lastChosenMode() {
+  try { return toChatMode(localStorage.getItem(LAST_MODE_KEY)); } catch { return ""; }
+}
+export function rememberMode(id) {
+  const mode = toChatMode(id);
+  if (!mode) return;
+  try { localStorage.setItem(LAST_MODE_KEY, mode); } catch { /* Optional browser choice */ }
+}
+
+// The modes of a chat with Eva Native. `reason` says why only the first one is there.
+export const chatModes = (reason) => Object.entries(LINES).map(([id, [label, description]]) =>
+  ({ id, label, description, allowed: !reason || id === "strict", reason }));
+
+// The mode when nobody chose one: Smart when allowed, else the highest allowed mode.
+export const usualMode = (options) => options.findLast((option) => option.allowed).id;
+
+/**
+ * The button and its list, for `listButton`.
+ *
+ * `options`: { id, label, description, allowed, reason }, `value` the one that counts and `onPick(id)`.
+ * `watch` follows "Allow everything" of this chat or session, see `followAskingOff`, and `saved` says
+ * that the settings of the agent or session allow everything. `usual`: nobody chose `value`. `plan`: "Plan first" is on, and
+ * `onPlan(false)` ends it. `note` says from when a change counts.
+ */
+export function modeButton({ id, options, value, watch = null, saved = false, usual = false, plan = false, onPick, onPlan, note = "", saving = false, disabled = false }) {
+  const all = saved || Boolean(watch?.isOff());
+  const state = watch?.state;
+  const unplanned = (go) => async (...args) => {
+    if (await go?.(...args) !== false && plan) onPlan(false);
+  };
+  const entries = () => {
+    const busy = saving || Boolean(watch?.busy);
+    const row = (option) => ({
+      id: option.id, icon: "shield", text: option.label, line: option.description, checked: !plan && !all && option.id === value,
+      disabled: !option.allowed || busy, reason: option.reason,
+      pick: unplanned(all || (usual && options.length > 1) || option.id !== value ? () => onPick(option.id) : null),
+    });
+    // Smart and Accept edits come first. What asks more is under More, unless it is the one that counts.
+    const short = options.some((option) => option.id === "edits");
+    const [others, first] = [true, false].map((asksMore) => options.filter((option) =>
+      (short && ["strict", "ask"].includes(option.id) && (all || option.id !== value)) === asksMore));
+    const rest = (short ? first.reverse() : first).map(row);
+    const more = others.length > 0 && { id: "more-modes", icon: "list", text: "More", line: "Modes that ask more often",
+      more: { title: "Modes that ask more often", entries: () => others.map(row) } };
+    // An agent that never asks Eva has nothing to allow.
+    const everything = (all || (options.length > 2 && (state?.offered || state?.reason))) && {
+      id: "everything", icon: "shield", text: ALLOW_ALL_LABEL, tone: "warning", checked: !plan && all, line: EVERYTHING, title: state?.never,
+      disabled: !(all || state.offered) || busy, reason: state?.reason,
+      pick: all ? unplanned(null) : state.confirmed ? unplanned(() => watch.start(boxesFor(state)))
+        : () => confirmAllowAll(watch, unplanned(watch.start)),
+      boxes: all && state?.boxes?.map((box) => ({ id: "box-" + box.id, text: box.label, on: box.ticked, disabled: busy,
+        pick: (on) => watch.start({ ...boxesFor(state), [box.id]: on }) })),
+    };
+    const count = state?.allowed_count || 0;
+    const desktopGrant = !all && state?.chat_mode_here === false && state.asking_off;
+    const ran = count > 0 && {
+      id: "ran", icon: "list", text: "Ran without a question", note: String(count),
+      more: { title: "Ran without a question", entries: () => [
+        ...state.allowed.map((row, index) => ({ id: "step-" + index, text: row.what || row.tool, note: clock(row.at), stay: true, pick() {} })),
+        count > state.allowed.length && { id: "earlier", text: "And " + (count - state.allowed.length) + " earlier ones", line: "The audit log has them all", stay: true, pick() {} },
+      ] },
+    };
+    return [
+      plan && { id: "plan", icon: "list", text: "Plan first", line: "Reads and makes a plan. Changes nothing.", checked: true },
+      ...rest, everything, more, "-",
+      desktopGrant && { id: "turn-off", icon: "reset", text: "Turn off desktop allowance", line: "Eva asks again on the computer running this chat.", disabled: busy, pick: watch.end },
+      all && { id: "turn-off", icon: "reset", text: "Turn off", line: "Eva asks again", disabled: busy, pick: saved ? () => onPick(options.at(-1).id) : watch.end }, ran,
+    ];
+  };
+  const chosen = plan ? "Plan first" : all ? ALLOW_ALL_LABEL : options.find((option) => option.id === value)?.label || "Mode";
+  const failed = watch?.error || "";
+  return {
+    id, kind: "is-mode", icon: plan ? "list" : "shield", text: chosen, value: plan ? "plan" : all ? "everything" : value, disabled,
+    // Until Eva has said whether everything is allowed here, no other mode is shown.
+    tone: failed ? "problem" : watch?.loading ? "loading" : all && !plan ? "warning" : "",
+    name: "Mode: " + chosen + (failed ? ". " + failed : ""), title: [failed, chosen, note].filter(Boolean).join(". "),
+    list: { label: NAME, side: "trigger", entries, onOpen: watch && ((redraw) => watch.refresh().then(redraw)) },
+  };
+}

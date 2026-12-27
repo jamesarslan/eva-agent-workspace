@@ -29,9 +29,19 @@ export function handleTemplateCommand(input, destination) {
   return true;
 }
 
-export function withTemplates(input, destination, scope) {
+// The templates as they were read last, so that the list of the message box shows them at once.
+let known = null;
+/** The second list "Templates" of a message box. One press opens the template with its questions. */
+export const templateList = (input, destination) => ({
+  title: "Templates", empty: "No templates yet.",
+  load: () => fetchLocalTemplates().then(({ templates }) => { known = templates || []; }),
+  entries: () => known && known.map(t => ({ id: "template-" + t.id, text: t.title || t.id, line: t.summary || "",
+    pick: () => showPicker(document.getElementById(input.id) || input, destination, t.id) })),
+});
+
+/** "/template" and Enter open the picker in a message box, where the list behind "+" holds the templates. */
+export function templateCommand(input, destination, scope) {
   if (scope) scopes.set(input, scope);
-  const label = "Insert a template";
   // Some task fields use Enter for a new line. A complete slash command can
   // open the picker there too, without invoking the enclosing form.
   input.addEventListener("keydown", event => {
@@ -42,6 +52,12 @@ export function withTemplates(input, destination, scope) {
       event.stopImmediatePropagation();
     }
   }, true);
+  return input;
+}
+
+export function withTemplates(input, destination) {
+  templateCommand(input, destination);
+  const label = "Insert a template";
   const button = el("button", {
     id: input.id + "-templates", class: "btn icon sm quiet template-trigger", type: "button",
     attrs: { title: label + " (/template)", "aria-label": label, "aria-haspopup": "dialog" },
@@ -50,7 +66,7 @@ export function withTemplates(input, destination, scope) {
   return el("div", { class: "template-composer" }, input, button);
 }
 
-function showPicker(input, destination) {
+function showPicker(input, destination, first = "") {
   if (picker || !input.isConnected || input.disabled || input.readOnly) return;
   const session = currentSessionRevision();
   const draft = input.value;
@@ -110,6 +126,7 @@ function showPicker(input, destination) {
     }
     props.loading = false;
     draw();
+    if (first && !props.error) return select(first);
     if (current()) body.querySelector("#templates-search")?.focus();
   }
   async function select(id) {

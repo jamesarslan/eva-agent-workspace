@@ -35,15 +35,16 @@ textarea:focus-visible {
   outline-offset: 2px;
 }
 
+/* One colour means "this is the next step" on every page. */
 .btn.primary {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--on-ink);
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
 }
 
 .btn.primary:hover {
-  background: var(--ink-hover);
-  border-color: var(--ink-hover);
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 
 .btn.quiet {
@@ -1147,54 +1148,6 @@ progress::-moz-progress-bar {
   margin-top: var(--space-4);
 }
 
-/* Painless plugin accounts & inline setup form */
-.plugin-accounts-list {
-  display: grid;
-  gap: var(--space-4);
-  margin-bottom: var(--space-4);
-}
-
-.plugin-account-card {
-  display: grid;
-  gap: var(--space-3);
-  padding: var(--space-4) var(--space-5);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface-control);
-}
-
-.plugin-account-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: var(--space-3);
-}
-
-.plugin-account-title-wrap {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.plugin-account-title {
-  font-weight: var(--weight-strong);
-  color: var(--text);
-}
-
-.plugin-account-id {
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  color: var(--text-muted);
-  padding: 1px 6px;
-  border-radius: var(--radius-xs);
-  background: var(--surface-sunken);
-}
-
-.plugin-account-badges,
-.plugin-account-actions,
 .plugin-add-bar,
 .plugin-setup-actions {
   display: flex;
@@ -1261,41 +1214,6 @@ progress::-moz-progress-bar {
   font-size: var(--text-md);
   color: var(--text);
   cursor: pointer;
-}
-
-.plugin-harnesses-block {
-  display: grid;
-  gap: var(--space-2);
-}
-
-.plugin-harness-pills {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.plugin-harness-caption {
-  font-size: var(--text-xs);
-  color: var(--text-muted);
-  font-weight: var(--weight-medium);
-}
-
-.plugin-harness-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: 3px 9px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-pill);
-  background: var(--surface);
-  font-size: var(--text-xs);
-  color: var(--text);
-  cursor: pointer;
-}
-
-.plugin-harness-pill:hover {
-  background: var(--surface-hover);
 }
 
 .plugin-delete-confirm {
@@ -1881,54 +1799,30 @@ progress::-moz-progress-bar {
 /* Plugin account access, setup and per-tool sharing. */
 #plugin-access .panel-body,
 .plugin-guide,
-.plugin-permission-options,
-.plugin-chat-sharing-options,
-.plugin-access-main {
+.plugin-permission-options {
   display: grid;
   gap: var(--space-3);
   min-width: 0;
   overflow-wrap: anywhere;
 }
 .plugin-guide,
-.plugin-permission-options,
-.plugin-chat-sharing-options {
+.plugin-permission-options {
   padding: var(--space-3) 0;
   font-size: var(--text-sm);
   line-height: 1.5;
 }
-.plugin-guide-meta,
-.plugin-access-picker,
-.plugin-access-row,
-.plugin-access-names {
+.plugin-guide-meta {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space-2) var(--space-3);
   min-width: 0;
 }
-.plugin-guide-meta,
-.plugin-access-picker {
+.plugin-guide-meta {
   color: var(--text-muted);
   font-size: var(--text-sm);
 }
-.plugin-access-picker select {
-  max-width: 100%;
-  min-width: 0;
-  width: auto;
-}
-.plugin-access-row {
-  justify-content: space-between;
-  padding: var(--space-3) 0;
-  border-top: 1px solid var(--border);
-}
-.plugin-access-main {
-  flex: 1 1 14rem;
-  gap: var(--space-1);
-  font-size: var(--text-sm);
-}
-.plugin-chat-sharing summary,
-.plugin-setup-more summary,
-.plugin-access-main summary {
+.plugin-setup-more summary {
   cursor: pointer;
   font-weight: var(--weight-medium);
   font-size: var(--text-sm);
@@ -1938,89 +1832,14 @@ progress::-moz-progress-bar {
   padding-left: var(--space-5);
 }
 @media (pointer: coarse) {
-  .plugin-setup-more summary,
-  .plugin-chat-sharing summary {
+  .plugin-setup-more summary {
     padding-block: var(--space-3);
   }
 }
-.plugin-access-names {
-  padding-top: var(--space-2);
-}
-.plugin-access-names code,
-.plugin-chat-sharing-options code {
-  max-width: 100%;
-  overflow-wrap: anywhere;
-  font-size: var(--text-xs);
-}
-.plugin-chat-sharing-options .plugin-check-label {
-  min-width: 0;
-  flex-wrap: wrap;
-}
 .plugin-guide,
-.plugin-account-card,
 [data-plugin-id] {
   scroll-margin-top: var(--space-5);
 }
-
-/* Smaller dialogs keep Allow visible while switching the pair of agents. */
-.sharing-tabs { display: none; }
-@media (min-width: 880px) {
-  .dialog.sharing-dialog.extended { width: min(94vw, 990px); }
-  .sharing-dialog.extended .sharing-grid { grid-template-columns: minmax(0, 1fr) repeat(5, 104px); }
-}
-@media (max-width: 879px) {
-  .sharing-tabs { display: flex; padding: 0 12px 10px; gap: 5px; }
-  .sharing-tabs button { flex: 1; }
-  .sharing-tabs [aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
-  .extended:not(.show-vendor) .sharing-grid > :nth-child(n+5),
-  .extended.show-vendor .sharing-grid > :is(:nth-child(3), :nth-child(4)) { display: none; }
-  .extended .sharing-controls { min-height: 258px; }
-}
-/* The tool list scrolls independently of the selection summary and Save. */
-.dialog.sharing-dialog { width: min(94vw, 840px); max-height: min(92dvh, 810px); overflow: auto; }
-.sharing-top, .sharing-actions { padding: 18px 22px; display: flex; gap: 8px; }
-.sharing-top { flex-direction: column; overflow-wrap: anywhere; }
-.sharing-top :is(p,h2) { margin: 0; }
-.sharing-top summary, .sharing-row summary { cursor: pointer; }
-.sharing-controls { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 166px; }
-.sharing-list { flex: 1 1 auto; min-height: 78px; overflow: auto; overscroll-behavior: contain; }
-.sharing-list > p { padding: 12px 22px; }
-.sharing-grid { display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) repeat(3, 104px); gap: 6px; padding: 7px 22px; }
-.sharing-head { flex: none; border-block: 1px solid var(--border); background: var(--surface-sunken); }
-.sharing-head select, .sharing-head input { width: 100%; min-width: 0; height: 36px; font-size: 13px; padding-inline-start: 8px; }
-.sharing-row { border-bottom: 1px solid var(--border); font-size: 14px; padding-block: 2px; overflow-wrap: anywhere; }
-.sharing-row:hover { background: var(--surface-control); }
-.sharing-row > label { display: flex; align-items: center; justify-content: center; gap: 2px; min-height: 44px; cursor: pointer; }
-.sharing-row input { height: 18px; width: 18px; margin: 0; accent-color: var(--accent); cursor: pointer; }
-.sharing-row code { white-space: normal; font-size: 12px; }
-.sharing-row summary { display: flex; align-items: center; gap: 8px; list-style: none; padding-block: 6px; }
-.sharing-row summary::before { content: "›"; font-size: 17px; color: var(--text-muted); }
-.sharing-row details[open] > summary::before { transform: rotate(90deg); }
-.sharing-title { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 10px; }
-.sharing-title strong { font-weight: var(--weight-medium, 500); }
-.sharing-title span { white-space: nowrap; font-size: 12px; color: var(--text-muted); }
-.sharing-title .write { color: var(--warn-text); }
-.sharing-actions { flex: none; border-top: 1px solid var(--border); align-items: center; justify-content: flex-end; flex-wrap: wrap; }
-.sharing-actions .hint { margin-right: auto; }
-.sharing-dialog > [role=alert] { padding: 10px 20px; margin: 0; color: var(--warn-text); background: var(--warn-soft); }
-@media (max-width: 660px) {
-  .dialog.sharing-dialog { width: 97vw; max-width: 97vw; max-height: 96dvh; }
-  .sharing-top, .sharing-actions { padding: 12px; }
-  .sharing-grid { grid-template-columns: minmax(0, 1fr) repeat(3, 51px); padding-inline: 8px; gap: 2px; }
-  .sharing-head { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
-  .sharing-head input { grid-column: 1 / -1; }
-  .sharing-head select { padding-inline: 4px; font-size: 12px; }
-  .sharing-row { font-size: 13px; }
-  .sharing-row > label { flex-direction: column; }
-  .sharing-row label::after { font-size: 11px; color: var(--text-muted); }
-  .sharing-row label:nth-of-type(1)::after { content: "Allow"; }
-  .sharing-row label:nth-of-type(2)::after { content: "OMP"; }
-  .sharing-row label:nth-of-type(3)::after { content: "Pi"; }
-  .sharing-row label:nth-of-type(4)::after { content: "Codex"; }
-  .sharing-row label:nth-of-type(5)::after { content: "Claude"; }
-}
-.plugin-individual > summary { cursor: pointer; color: var(--text-muted); font-size: 13px; padding-block: 4px; }
-.plugin-individual[open] { display: grid; gap: 12px; }
 
 /* Plugins: one quick setup list, and one account's project choices. */
 .view .plugins-search-bar {
@@ -2038,7 +1857,6 @@ progress::-moz-progress-bar {
 .plugin-quick,
 .plugin-quick-tasks { display: grid; min-width: 0; gap: var(--space-4); }
 .plugin-quick .hint { margin: 0; }
-.plugin-access-rows + .plugin-quick { border-top: 1px solid var(--border); padding-top: var(--space-5); }
 .plugin-quick-tasks { grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr)); }
 .plugin-quick-task {
   display: grid;
@@ -2077,17 +1895,13 @@ progress::-moz-progress-bar {
 .plugin-project-row code,
 .plugin-setup-grid .hint code { display: block; color: var(--text-muted); font-size: var(--text-sm); white-space: normal; overflow-wrap: anywhere; }
 .plugin-project-confirm { grid-column: 1 / -1; display: grid; gap: var(--space-4); }
-.sharing-controls [data-sharing-first] { margin: 0 22px 12px; align-self: flex-start; flex: none; }
 @media (max-width: 660px) {
   .plugins-search-bar .plugins-search-input { flex-basis: 10rem; }
   [data-plugin-id] > .disclosure-body { padding-inline: 0; }
-  [data-plugin-id] :is(.btn.sm, .plugin-harness-pill),
-  .plugin-project-dialog .btn.sm,
-  .sharing-dialog .btn.sm { min-height: 38px; }
+  .plugin-project-dialog .btn.sm { min-height: 38px; }
   .plugin-quick-tasks { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .plugin-quick-task { padding: var(--space-4); }
   .plugin-quick-task:only-child { grid-column: 1 / -1; }
-  .sharing-controls [data-sharing-first] { margin-inline: var(--space-5); }
   .plugin-project-dialog .dialog-body { padding-inline: var(--space-5); }
 }
 
@@ -2096,19 +1910,7 @@ progress::-moz-progress-bar {
   width: min(620px, 96vw);
   max-height: min(90dvh, 760px);
 }
-.plugin-start :is(.dialog-body, .plugin-start-grid, .plugin-start-names) {
-  display: grid;
-  align-content: start;
-  gap: var(--space-3);
-}
 .plugin-start .dialog-body { grid-template-columns: minmax(0, 1fr); }
-.plugin-start :is(.plugin-start-option, .plugin-start-task, .plugin-start-browser),
-.plugin-start-agents label {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-3);
-  cursor: pointer;
-}
 .plugin-start-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .plugin-start :is(.plugin-start-option, .plugin-start-result, .plugin-start-scope) {
   padding: var(--space-3);
@@ -2135,14 +1937,6 @@ progress::-moz-progress-bar {
 }
 .plugin-start-scope input { min-width: 0; }
 .plugin-start-scope .hint { grid-column: 1 / -1; }
-.plugin-start :is(.plugin-start-agents, .plugin-start-names, .plugin-start-actions) {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-}
-.plugin-start .plugin-start-agents { gap: var(--space-4); font-size: var(--text-sm); }
-.plugin-start .plugin-start-names { margin-top: var(--space-1); }
-.plugin-start-names code { font-size: var(--text-xs); white-space: normal; }
 .plugin-start-actions {
   align-items: center;
   justify-content: space-between;
@@ -2155,5 +1949,34 @@ progress::-moz-progress-bar {
   .plugin-start-grid, .plugin-start-scope:not([hidden]) { grid-template-columns: minmax(0, 1fr); }
   .plugin-start :is(.dialog-head, .dialog-body, .plugin-start-actions) { padding: var(--space-3); }
   .plugin-start .dialog-head { flex-wrap: wrap; gap: var(--space-2); }
-  .plugin-start .plugin-start-agents { gap: var(--space-2) var(--space-3); }
 }
+
+/* Day choices for a weekly schedule. */
+.schedule-days { display: flex; flex-wrap: wrap; gap: 6px; }
+.schedule-days button {
+  min-width: 44px;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border-control);
+  border-radius: 999px;
+  background: var(--surface-control);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+.schedule-days button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 600;
+}
+@media (pointer: coarse) { .schedule-days button { min-height: 44px; } }
+/* The other fields for the day and the time, in the routine editor and on the setup card. */
+.schedule-when { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-weight: 440; }
+.schedule-several { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.schedule-one { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.schedule-from { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-sm); color: var(--text-muted); }
+:is(.schedule-when, .routine-schedule-row) :is(.schedule-one, .schedule-days, .schedule-from) :is(select, input).studio-input,
+:is(.schedule-when, .routine-schedule-row) > .studio-input { width: auto; min-width: 0; flex: none; }
+.schedule-next { flex-basis: 100%; }

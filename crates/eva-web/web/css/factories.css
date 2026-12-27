@@ -266,7 +266,7 @@
   .factory-activity { padding: var(--space-2) var(--space-4); }
   .factory-run-target { gap: var(--space-1); }
   form.factory-subpanel .field { margin-bottom: 0; }
-  form.factory-subpanel { scroll-margin-block: var(--space-6) calc(var(--bottom-bar-h) + var(--space-4)); }
+  form.factory-subpanel { scroll-margin-block: var(--space-6) calc(var(--space-4)); }
 }
 .factory-task-meta, .factory-active-list code { font-size: var(--text-sm); color: var(--text-muted); }
 

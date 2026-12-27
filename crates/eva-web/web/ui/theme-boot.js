@@ -34,6 +34,8 @@
     if (storedLevel === "chat" || storedLevel === "work" || storedLevel === "build") {
       level = storedLevel;
       root.dataset.levelExplicit = "1";
+    } else if (localStorage.getItem("eva.level.auto") === "work") {
+      level = "work";
     }
   } catch (_err) {
     level = "chat";

@@ -8,18 +8,84 @@ use eva_web::preview::{PreviewScenario, PreviewServer};
 use std::time::Instant;
 
 #[test]
-fn plugin_access_reviews_agents_and_omp_grants_without_automatic_sharing() {
+fn tools_guide_previews_the_terminal_batteries_without_installing() {
+    // Keep the full workspace list and Balanced in sync without starting Eva,
+    // running a setup check or relying on what happens to be installed here.
+    let source = include_str!("../../eva-cli/src/batteries.rs");
+    let entries = |start: &str| source.split_once(start).unwrap().1.split_once("];").unwrap().0;
+    let all: Vec<_> = entries("const ALL:")
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("(\""))
+        .map(|line| {
+            let mut fields = line.split('"');
+            [fields.next().unwrap(), fields.nth(1).unwrap()]
+        })
+        .collect();
+    let balanced: Vec<_> = entries("const BALANCED_IDS:")
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .collect();
+    assert!(!all.is_empty() && !balanced.is_empty());
+    let expected = serde_json::json!({"all":all,"balanced":balanced});
+    let script = include_str!("fixtures/tools-guide.js")
+        .replace("EXPECTED_BATTERIES", &expected.to_string());
+    check_plugins(&script, PreviewScenario::NothingSetUp);
+}
+
+#[test]
+fn the_catalogue_connects_an_app_and_a_project_only_with_a_press() {
     check_plugins(
-        include_str!("fixtures/plugin-access.js"),
+        include_str!("fixtures/plugin-catalogue.js"),
         PreviewScenario::NothingSetUp,
     );
 }
 
 #[test]
-fn undoing_chat_tool_choices_restores_automatic_approvals() {
+fn the_page_of_an_app_has_three_rows_and_saves_each_press() {
     check_plugins(
-        include_str!("fixtures/plugin-sharing-undo.js"),
-        PreviewScenario::Default,
+        include_str!("fixtures/app-page.js"),
+        PreviewScenario::NothingSetUp,
+    );
+}
+
+#[test]
+fn the_question_of_an_app_names_it_and_never_lasts_for_deleting() {
+    check_plugins(
+        include_str!("fixtures/app-question.js"),
+        PreviewScenario::NothingSetUp,
+    );
+}
+
+#[test]
+fn the_question_about_a_folder_has_two_answers_and_leaving_is_neither() {
+    check_plugins(
+        include_str!("fixtures/folder-question.js"),
+        PreviewScenario::NothingSetUp,
+    );
+}
+
+#[test]
+fn my_chrome_is_added_unshared_and_stops_with_one_click() {
+    check_plugins(
+        include_str!("fixtures/my-chrome.js"),
+        PreviewScenario::NothingSetUp,
+    );
+}
+
+#[test]
+fn an_app_of_the_catalogue_offers_a_sign_in_before_a_key() {
+    check_plugins(
+        include_str!("fixtures/plugin-sign-in.js"),
+        PreviewScenario::NothingSetUp,
+    );
+}
+
+#[test]
+fn an_app_that_failed_says_why_with_the_button_that_helps() {
+    check_plugins(
+        include_str!("fixtures/plugin-trouble.js"),
+        PreviewScenario::NothingSetUp,
     );
 }
 
@@ -39,11 +105,12 @@ fn desktop_native_offer_is_local_for_one_turn_with_two_explicit_reviews() {
     );
 }
 
-fn check_plugins(script: &'static str, scenario: PreviewScenario) {
+fn check_plugins(script: &str, scenario: PreviewScenario) {
     let Some(browser) = find_headless_browser() else {
         eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
         return;
     };
+    let script = &format!("{}\n{script}", include_str!("fixtures/message-box-common.js"));
     let deadline = Instant::now() + HEADLESS_TEST_TIMEOUT;
     let mut session = CdpSession::launch(browser, deadline).expect("launch isolated browser");
     for (width, height, dark) in [(1280, 800, false), (320, 740, true)] {

@@ -1,0 +1,25 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:05.000
+[Instrumental musik] Tre tester går igenom.
+Ändå är det en cent fel på kvittot.
+
+00:00:05.000 --> 00:00:11.000
+En lokal modell rättar till rabatten.
+Alla tre tester i projektet går igenom.
+
+00:00:11.000 --> 00:00:16.000
+Eva kör ett separat test.
+Förväntat pris är 959 cent. Svaret är 960.
+
+00:00:16.000 --> 00:00:24.000
+Med 5 % rabatt blir priset 959,5 cent.
+Butiken avrundar en halv cent nedåt.
+
+00:00:24.000 --> 00:00:30.000
+Eva rättar avrundningen.
+Testet går igenom på andra försöket.
+
+00:00:30.000 --> 00:00:36.000
+Låt ditt test avgöra. Eva har öppen källkod
+med MIT-licens. [Musiken tonar ut]

@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 const FAKE_SERVER_ENV: &str = "EVA_MCP_FAKE_STDIO_SERVER";
 const PID_FILE_ENV: &str = "EVA_MCP_FAKE_PID_FILE";
 const HANG_ON_EOF_ENV: &str = "EVA_MCP_FAKE_HANG_ON_EOF";
+const REFUSES_KEY_ENV: &str = "EVA_MCP_FAKE_REFUSES_KEY";
 
 fn main() {
     if std::env::var(FAKE_SERVER_ENV).as_deref() == Ok("1") {
@@ -32,8 +33,9 @@ fn main() {
     test_stdio_lifecycle_paging_env_isolation_and_stderr();
     test_stdio_cancel_timeout_and_crash_mid_call();
     test_stdio_shutdown_and_drop_never_leave_subprocess_behind();
+    test_stdio_tells_why_a_program_ended_without_its_key();
 
-    println!("test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+    println!("test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
 }
 
 fn run_fake_stdio_server() {
@@ -45,6 +47,16 @@ fn run_fake_stdio_server() {
     // Write a diagnostic line to stderr containing the secret; the client must scrub it and never show stderr to the model.
     let _ = writeln!(io::stderr(), "server boot diagnostic secret={secret_val}");
     let _ = io::stderr().flush();
+    if std::env::var(REFUSES_KEY_ENV).is_ok() {
+        // The key arrives in two parts, as from a slow program.
+        let (start, end) = secret_val.split_at(secret_val.len() / 2);
+        for part in ["Authentication failed - check your tokens: ", start, end, "\n    at start (/home/user/app/index.js:3:1)\n"] {
+            let _ = io::stderr().write_all(part.as_bytes());
+            let _ = io::stderr().flush();
+            thread::sleep(Duration::from_millis(30));
+        }
+        return;
+    }
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -212,7 +224,6 @@ fn stdio_config(pid_file: Option<PathBuf>, hang_on_eof: bool) -> PluginConfig {
             env,
             secret_env,
         },
-        allowed_without_asking: vec!["env_check".to_string()],
         timeouts: Timeouts {
             initialize: Duration::from_secs(5),
             list_tools: Duration::from_secs(5),
@@ -220,6 +231,7 @@ fn stdio_config(pid_file: Option<PathBuf>, hang_on_eof: bool) -> PluginConfig {
             shutdown: Duration::from_millis(150),
         },
         limits: Limits::default(),
+        hidden: Vec::new(),
     }
 }
 
@@ -241,12 +253,7 @@ fn test_stdio_lifecycle_paging_env_isolation_and_stderr() {
     let _ = std::fs::create_dir_all(&tmp);
     let ws = Workspace::new(&tmp).expect("workspace");
     let cancel = AtomicBool::new(false);
-    let ctx = ToolContext {
-        workspace: &ws,
-        cancel: &cancel,
-        command_timeout: Duration::from_secs(5),
-        output_limit: 4096,
-    };
+    let ctx = ToolContext { command_timeout_max: Duration::from_secs(5), output_limit: 4096, ..ToolContext::new(&ws, &cancel) };
 
     let out = env_tool.run(json!({}), &ctx);
     assert!(!out.is_error, "env_check failed: {}", out.content);
@@ -301,8 +308,20 @@ fn test_stdio_cancel_timeout_and_crash_mid_call() {
     let err = client
         .call_tool("crash", json!({}), Some(Duration::from_secs(5)), None)
         .expect_err("expected transport error on crash");
-    assert!(matches!(err, McpError::Transport(_)));
+    assert!(matches!(err, McpError::Ended(_)));
     client.shutdown().expect("shutdown");
+}
+
+fn test_stdio_tells_why_a_program_ended_without_its_key() {
+    let mut cfg = stdio_config(None, false);
+    let TransportConfig::Stdio { env, .. } = &mut cfg.transport else { unreachable!() };
+    env.insert(REFUSES_KEY_ENV.into(), "1".into());
+    let error = McpClient::connect(&cfg).expect_err("the program ends at once");
+    assert_eq!(
+        error.about("Slack"),
+        "Slack did not accept this key. It said: Authentication failed - check your tokens: [redacted]."
+    );
+    assert!(error.to_string().starts_with("this app did not accept"));
 }
 
 fn test_stdio_shutdown_and_drop_never_leave_subprocess_behind() {

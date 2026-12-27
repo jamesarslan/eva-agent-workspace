@@ -183,9 +183,9 @@ mod tests {
                 headers: BTreeMap::new(),
                 secret_headers: BTreeMap::new(),
             },
-            allowed_without_asking: Vec::new(),
             timeouts: Timeouts::default(),
             limits: Limits::default(),
+            hidden: Vec::new(),
         }
     }
 

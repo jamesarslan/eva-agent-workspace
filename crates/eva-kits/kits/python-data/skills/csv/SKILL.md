@@ -1,7 +1,7 @@
 ---
 name: csv
 description: "CSV and TSV files. Use to inspect, clean or convert one: find encoding, delimiter, header and row shape from a sample, keep identifiers as text, write a new file and verify the counts."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.4.0"
@@ -22,9 +22,10 @@ Rules that hold for every step:
 
 1. Measure the file: `wc -c <file>` gives bytes, `wc -l <file>` gives lines. Lines are not records: a quoted field can hold a line break.
 
-2. Save this script outside the data folder, for example as `/tmp/csv_check.py` (PowerShell: `$env:TEMP\csv_check.py`). It needs only the standard library and reads the file without changing it.
+2. Check the file with this one command. It needs only the standard library, writes no file and reads `<file>` without changing it. On Windows, save the Python lines as `$env:TEMP\csv_check.py` and run them with the `python` of the project environment.
 
-   ```python
+   ```sh
+   python3 -c '
    import codecs, collections, csv, io, sys
 
    path = sys.argv[1]
@@ -68,9 +69,10 @@ Rules that hold for every step:
    print("fields per record:", dict(widths))
    print("first odd records as (file line, fields):", odd)
    print("records with undecodable bytes:", bad)
+   ' <file>
    ```
 
-3. Run it: `python3 /tmp/csv_check.py <file>` (on Windows, use the `python` of the project environment). Read each line of the result:
+3. Read each line of the result:
 
    | Line | Good | If not |
    | --- | --- | --- |
@@ -82,7 +84,7 @@ Rules that hold for every step:
 
    Write down the three facts you will reuse: encoding, delimiter, number of data records (records minus the header).
 
-4. Ragged file (records with different field counts). Print one odd record with the line number the script gave: `sed -n '<line>p' <file>`.
+4. Ragged file (records with different field counts). Print one odd record with the line number from step 2: `sed -n '<line>p' <file>`.
    - Too many fields: usually an unquoted delimiter inside a value.
    - Too few: usually a cut-off record or a line break inside an unquoted value.
    - Do not guess a repair. Report the count and two examples, and ask whether to drop, repair or keep those records.
@@ -158,7 +160,7 @@ Not done: <what needs a decision>
 
 ## Gotchas
 
-- `csv.Sniffer` picks `,` for a `;` file that has no header row and numbers with a decimal comma (`13,44`). Use the script in step 2 instead.
+- `csv.Sniffer` picks `,` for a `;` file that has no header row and numbers with a decimal comma (`13,44`). Use the command in step 2 instead.
 - Encoding `utf-8-sig` reads UTF-8 with or without a byte order mark. Plain `utf-8` leaves the mark stuck to the first column name.
 - Without `dtype=str`, pandas and Polars turn `00123` into `123`. In pandas, a whole-number column with one missing value becomes decimal (`1` becomes `1.0`).
 - Without `keep_default_na=False`, pandas reads the texts `NA`, `null` and the empty string as missing.

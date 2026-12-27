@@ -21,6 +21,7 @@ pub(crate) mod remote;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use machine::sample_test_child;
 pub(crate) use machine::WorkProcess;
+pub(crate) use machine::{others, screen_of};
 use machine::{Host, Machine, Target};
 
 #[derive(Clone)]
