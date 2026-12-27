@@ -114,9 +114,42 @@ jobs:
         with:
           key: ${{ matrix.suite }}
 
+      # who_asks opens 17,000 files before opening a socket. On a small Mac
+      # the kernel can cap the process even if the hard limit says unlimited.
+      - name: Check file capacity for the Mac daemon tests
+        if: runner.os == 'macOS' && matrix.suite == 'eva-runtime'
+        shell: bash
+        run: |
+          sysctl kern.maxfiles kern.maxfilesperproc kern.num_files
+          ulimit -Sn
+          ulimit -Hn
+          if [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]; then
+            if (( $(sysctl -n kern.maxfiles) < 65536 )); then
+              sudo -n sysctl -w kern.maxfiles=65536
+            fi
+            if (( $(sysctl -n kern.maxfilesperproc) < 17500 )); then
+              sudo -n sysctl -w kern.maxfilesperproc=24576
+            fi
+          fi
+          ulimit -S -n 17500
+          perl -MIO::Socket::INET -e '
+            for (1..17000) { open(my $f, "<", "/dev/null") or die "open $_: $!"; push @files, $f }
+            IO::Socket::INET->new(Proto => "tcp") or die "socket: $!";
+          '
+
       - name: Build workspace
         if: matrix.suite == 'workspace'
         run: cargo build --workspace --locked
+
+      # Some integration tests start a second program from target/debug.
+      # Build it on the runner that exercises it, before any offline checks.
+      - name: Build the daemon for Unix terminal tests
+        if: matrix.suite == 'eva-cli' && runner.os != 'Windows'
+        run: cargo build --workspace --locked --bin eva-d
+
+      - name: Build the CLI for web help checks
+        if: matrix.suite == 'eva-web'
+        run: cargo build --locked -p eva-cli --bin eva
 
       - name: Check Linux browser dependencies
         if: runner.os == 'Linux' && matrix.suite == 'eva-web'
