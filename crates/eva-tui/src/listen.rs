@@ -267,6 +267,8 @@ impl Reader {
         let most = match &self.bytes[..] {
             [] => return answers,
             [0x1b] | [0x1b, 0x1b] => apart.esc,
+            // A terminal can split the opening marker too. Keep Esc and Alt+[ fast.
+            bytes if bytes.len() >= 3 && PASTE.starts_with(bytes) => LONG,
             bytes if self.pastes() || is_reply(bytes) => LONG,
             _ => apart.key,
         };
@@ -355,6 +357,17 @@ mod tests {
             let known = reader.said.unwrap();
             assert_eq!((known.dark, known.keys, known.together, known.done), (Some(true), true, true, true), "cut at {cut}");
         }
+    }
+
+    #[test]
+    fn a_slow_opening_marker_still_starts_one_paste() {
+        let open = "\x1b[200~";
+        for at in 3..open.len() {
+            let rest = format!("{}hé日x\x1b[2", &open[at..]);
+            let (_, typed) = hear(false, &[(0, &open[..at]), (250, &rest), (250, "01~!")]);
+            assert_eq!(typed, [Event::Paste("hé日x".into()), key('!')], "cut at {at}");
+        }
+        assert_eq!(hear(false, &[(0, "\x1b[20"), (1_001, "z")]).1, [key('z')]);
     }
 
     #[test]
