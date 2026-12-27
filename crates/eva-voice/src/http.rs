@@ -59,11 +59,29 @@ fn over_tcp(host: &str, path: &str, request: &Request<'_>, until: Instant, stop:
     }
     let mut said = Vec::new();
     let mut piece = [0; 16 * 1024];
+    // On Windows, shutdown on another handle closes our end for the server but
+    // a receive already in progress can still wait for the server to close.
+    #[cfg(windows)]
+    connection.set_nonblocking(true).map_err(trouble)?;
     loop {
+        #[cfg(windows)]
+        if stop.is_stopped() {
+            return Err(Trouble::Stopped);
+        }
+        #[cfg(not(windows))]
         connection.set_read_timeout(Some(left())).map_err(trouble)?;
         match connection.read(&mut piece) {
             Ok(0) => break,
             Ok(n) => said.extend_from_slice(&piece[..n]),
+            #[cfg(windows)]
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(Trouble::Slow);
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(20)));
+                continue;
+            }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => return Err(trouble(e)),
         }
@@ -181,5 +199,24 @@ mod tests {
         assert_eq!(send(&Request { url, body: None }, LONG, &stop).err(), Some(Trouble::Stopped));
         assert!(start.elapsed() < Duration::from_secs(5));
         assert_eq!(seen.recv_timeout(Duration::from_secs(5)), Ok(0), "the connection is closed");
+    }
+
+    #[test]
+    fn stopping_does_not_wait_for_the_server_to_close() {
+        let (accepted, ready) = std::sync::mpsc::channel();
+        let url = server(move |connection| accepted.send(connection).unwrap());
+        let stop = Arc::new(Stop::default());
+        let other = Arc::clone(&stop);
+        let (finished, result) = std::sync::mpsc::channel();
+        let client = std::thread::spawn(move || {
+            let _ = finished.send(send(&Request { url, body: None }, LONG, &other).err());
+        });
+        let peer = ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        stop.stop();
+        // Keep the connection open until the client has returned on its own.
+        let answer = result.recv_timeout(Duration::from_secs(5));
+        drop(peer);
+        client.join().unwrap();
+        assert_eq!(answer, Ok(Some(Trouble::Stopped)));
     }
 }

@@ -216,15 +216,19 @@ async fn the_end_does_not_wait_for_a_look_and_trouble_can_be_tried_again() {
     let eva = Eva::start(&server.url(), Desk::default()).await;
     let take = eva.begin().await;
     server.slow(Duration::from_secs(30));
-    eva.speak(&take, 0, 1800).await;
+    eva.speak(&take, 0, 1500).await;
     assert!(soon(|| !server.asked().is_empty()).await, "a look is on its way");
+    // The last word comes after the server has the preview. It must be replaced.
+    eva.speak(&take, 48_000, 300).await;
     server.away(true);
-    let gone = eva.page("POST", &format!("{take}/end"), "{}").await;
+    let gone = tokio::time::timeout(Duration::from_secs(10), eva.page("POST", &format!("{take}/end"), "{}"))
+        .await.expect("the end waited for the preview");
     assert_eq!((code(&gone), gone.1["error"].as_str()), ((502, "away"), Some("The speech engine does not answer.")));
     assert!(soon(|| server.left() == 1).await, "the server heard that nobody waits");
     server.away(false);
     server.slow(Duration::ZERO);
-    assert_eq!(eva.page("POST", &format!("{take}/end"), "{}").await.1["text"], "one two three four");
+    let (status, said) = eva.page("POST", &format!("{take}/end"), "{}").await;
+    assert_eq!((status, &said["text"], &said["sound_ms"]), (200, &json!("one two three four"), &json!(1800)));
 }
 
 #[tokio::test]
