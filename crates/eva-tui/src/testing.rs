@@ -137,19 +137,30 @@ impl Term {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
-        let text = String::from_utf8(bytes.to_vec()).expect("text");
-        let mut chars = text.chars().peekable();
-        while let Some(c) = chars.next() {
+        assert_eq!(self.feed_prefix(bytes), bytes.len(), "incomplete terminal output");
+    }
+
+    /// Read complete characters and escape sequences. A terminal read can end in
+    /// either one, so keep the bytes after the returned offset for the next read.
+    pub fn feed_prefix(&mut self, bytes: &[u8]) -> usize {
+        let text = match std::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap(),
+            Err(e) => panic!("invalid terminal text: {e}"),
+        };
+        let mut chars = text.char_indices().peekable();
+        while let Some((at, c)) = chars.next() {
             match c {
                 '\r' => (self.col, self.full) = (0, false),
                 '\x08' => (self.col, self.full) = (self.col.saturating_sub(1), false),
                 '\n' => self.down(),
                 '\x07' => self.told.push("bell".into()),
-                '\x1b' => match chars.next() {
+                '\x1b' => match chars.next().map(|(_, c)| c) {
+                    None => return at,
                     Some('[') => {
                         let mut arg = String::new();
                         let end = loop {
-                            let c = chars.next().expect("the end of a sequence");
+                            let Some((_, c)) = chars.next() else { return at };
                             if ('@'..='~').contains(&c) {
                                 break c;
                             }
@@ -157,27 +168,17 @@ impl Term {
                         };
                         self.sequence(&arg, end);
                     }
-                    Some(']') => {
+                    Some(kind @ (']' | '_')) => {
                         let mut words = String::new();
-                        while let Some(c) = chars.next() {
-                            if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                        loop {
+                            let Some((_, c)) = chars.next() else { return at };
+                            if (kind == ']' && c == '\x07')
+                                || (c == '\x1b' && chars.next_if(|&(_, c)| c == '\\').is_some())
+                            {
                                 break;
                             }
                             words.push(c);
                         }
-                        self.told.push(words);
-                    }
-                    Some('_') => {
-                        let mut words = String::new();
-                        let mut ended = false;
-                        while let Some(c) = chars.next() {
-                            if c == '\x1b' && chars.next_if_eq(&'\\').is_some() {
-                                ended = true;
-                                break;
-                            }
-                            words.push(c);
-                        }
-                        assert!(ended, "unterminated APC sequence");
                         self.told.push(words);
                     }
                     Some('7') => self.saved = Some((self.row, self.col, self.style)),
@@ -193,6 +194,7 @@ impl Term {
                 c => self.write(c),
             }
         }
+        text.len()
     }
 
     fn sequence(&mut self, arg: &str, end: char) {

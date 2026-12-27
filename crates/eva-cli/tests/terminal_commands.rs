@@ -283,6 +283,23 @@ impl Place {
     }
 }
 
+#[test]
+fn a_terminal_read_can_end_inside_a_character_or_escape_sequence() {
+    let output = "› a\x1b[31m界\x1b[0m\x1b7\x1b[?25l\x1b]0;title\x07\x1b]2;other\x1b\\\x1b_Gdemo\x1b\\\x1b8!".as_bytes();
+    let mut whole = Term::new(30, 5);
+    whole.feed(output);
+    let mut split = Term::new(30, 5);
+    let mut fed = 0;
+    for end in 1..=output.len() {
+        fed += split.feed_prefix(&output[fed..end]);
+    }
+    assert_eq!(fed, output.len());
+    assert_eq!(split.styled(), whole.styled());
+    assert_eq!(split.cursor(), whole.cursor());
+    assert_eq!(split.visible(), whole.visible());
+    assert_eq!(split.told(), whole.told());
+}
+
 struct Window {
     _master: Box<dyn MasterPty + Send>,
     program: Box<dyn Child + Send + Sync>,
@@ -303,8 +320,7 @@ impl Window {
     /// What stands in the window now, and above it.
     fn rows(&mut self) -> Vec<String> {
         let out = self.out.lock().unwrap().clone();
-        self.term.feed(&out[self.fed..]);
-        self.fed = out.len();
+        self.fed += self.term.feed_prefix(&out[self.fed..]);
         self.term.all()
     }
 
