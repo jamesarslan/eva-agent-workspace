@@ -102,9 +102,18 @@ impl Folder {
     }
 }
 
+fn new_temp(temp: &Path) -> io::Result<File> {
+    let mut options = open_options(false, true);
+    // Keep other data handles out until the new file is private, written and
+    // synced. Windows still allows the system tool to set the access rules.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    options.create_new(true).open(temp)
+}
+
 fn write_temp(temp: &Path, target: &Path, text: &str) -> io::Result<()> {
     // If creating the temp file fails (for example AlreadyExists), we do not own it and must not remove it.
-    let mut file = open_options(false, true).create_new(true).open(temp)?;
+    let mut file = new_temp(temp)?;
     let written = (|| -> io::Result<()> {
         ensure_private_file(&file, temp)?;
         file.write_all(text.as_bytes())?;
@@ -297,12 +306,20 @@ fn protect_windows_path(path: &Path, directory: bool) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
 
     let sid = current_windows_sid()?;
-    let output = Command::new(system_tool("icacls.exe")?)
-        .args(icacls_args(path, sid, directory))
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::new(ErrorKind::PermissionDenied, "could not set private permissions"));
+    let tool = system_tool("icacls.exe")?;
+    // A new object can have explicit grants, including a logon SID, even if
+    // its parent passes on no rules. Removing inheritance alone keeps them.
+    // Only freshly created, empty paths come here. Reset their explicit
+    // entries, then replace inherited access before writing any account data.
+    let mut reset = Command::new(&tool);
+    reset.arg(path).args(["/reset", "/L", "/Q"]);
+    let mut grant = Command::new(&tool);
+    grant.args(icacls_args(path, sid, directory));
+    for command in [&mut reset, &mut grant] {
+        let output = command.creation_flags(CREATE_NO_WINDOW).output()?;
+        if !output.status.success() {
+            return Err(io::Error::new(ErrorKind::PermissionDenied, "could not set private permissions"));
+        }
     }
     Ok(())
 }
@@ -634,11 +651,53 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn only_the_current_user_can_read_new_sign_in_files_on_windows() {
-        use std::os::windows::process::CommandExt;
-
         let dir = tempfile::tempdir().unwrap();
         let login = dir.path().join("account folder");
         let account = Folder::new(&login);
+        for value in ["first", "replacement"] {
+            account.write("test.json", value).unwrap();
+            assert_eq!(account.read("test.json").unwrap().as_deref(), Some(value));
+            check_private_access(&login, &login.join("test.json"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn new_sign_in_paths_drop_explicit_grants_before_the_first_write() {
+        use std::os::windows::process::CommandExt;
+
+        let parent = tempfile::tempdir().unwrap();
+        let login = parent.path().join("account folder");
+        let temp = login.join("empty.tmp");
+        let tool = system_tool("icacls.exe").unwrap();
+        let add_rule = |path: &Path| {
+            let result = Command::new(&tool)
+                .arg(path)
+                .args(["/grant", "*S-1-5-18:R", "/L", "/Q"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+        };
+        // Simulate explicit entries on a new directory and on an empty
+        // account file, independent of the permissions on the test runner.
+        fs::create_dir(&login).unwrap();
+        add_rule(&login);
+        ensure_private_folder(&login, true).unwrap();
+        let file = new_temp(&temp).unwrap();
+        add_rule(&temp);
+        assert!(File::open(&temp).is_err());
+        ensure_private_file(&file, &temp).unwrap();
+        assert!(File::open(&temp).is_err());
+        drop(file);
+        check_private_access(&login, &temp);
+        assert!(fs::read(&temp).unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    fn check_private_access(folder: &Path, file: &Path) {
+        use std::os::windows::process::CommandExt;
+
         let powershell = system_tool(r"WindowsPowerShell\v1.0\powershell.exe").unwrap();
         // Inspect the effective entries by SID, independent of the display language.
         let check = r#"
@@ -655,21 +714,17 @@ mod tests {
                 }
             }
         "#;
-        for value in ["first", "replacement"] {
-            account.write("test.json", value).unwrap();
-            assert_eq!(account.read("test.json").unwrap().as_deref(), Some(value));
-            let result = Command::new(&powershell)
-                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", check])
-                // Windows PowerShell must load its own Get-Acl, even when
-                // PowerShell 7 started the test with its module search path.
-                .env_remove("PSModulePath")
-                .env("CHECK_FOLDER", &login)
-                .env("CHECK_FILE", login.join("test.json"))
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .unwrap();
-            assert!(result.status.success(), "private access check failed ({})", result.status);
-        }
+        let result = Command::new(&powershell)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", check])
+            // Windows PowerShell must load its own Get-Acl, even when
+            // PowerShell 7 started the test with its module search path.
+            .env_remove("PSModulePath")
+            .env("CHECK_FOLDER", folder)
+            .env("CHECK_FILE", file)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "private access check failed ({})", result.status);
     }
 
     #[test]
