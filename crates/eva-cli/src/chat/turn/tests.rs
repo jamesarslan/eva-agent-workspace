@@ -807,12 +807,9 @@ fn background_blocker_warns_without_stopping_or_showing_hint() {
     assert!(rendered.contains("Cannot move into the background"), "{rendered}");
 }
 
-#[test]
-fn still_waiting_for_model_keeps_waiting_for_google_and_its_time() {
-    let (mut screen, _paper) = Reader::sit((80, 24), Vec::new());
-    let mut facts = Facts::default();
+fn test_view<'a, K: Keys, W: Write>(screen: &Screen<K, W>, facts: &'a mut Facts) -> View<'a> {
     let now = Instant::now();
-    let mut view = View {
+    View {
         paint: screen.paint(),
         markdown: Markdown::new(screen.columns(), screen.paint()),
         images: InlineImages::Off,
@@ -835,13 +832,20 @@ fn still_waiting_for_model_keeps_waiting_for_google_and_its_time() {
         mode: Allowed::default(),
         said_end: false,
         planned: None,
-        helpers: super::super::helpers_window::TurnHelpers::begin(&facts),
+        helpers: super::super::helpers_window::TurnHelpers::begin(facts),
         seen: HashSet::new(),
         above: Above::Other,
         cost: facts.gauges.cost,
-        facts: &mut facts,
+        facts,
         waiting: Waiting::with(false, Vec::new()),
-    };
+    }
+}
+
+#[test]
+fn still_waiting_for_model_keeps_waiting_for_google_and_its_time() {
+    let (mut screen, _paper) = Reader::sit((80, 24), Vec::new());
+    let mut facts = Facts::default();
+    let mut view = test_view(&screen, &mut facts);
     view.doing("Waiting for Google");
     let started = Instant::now() - Duration::from_secs(12);
     view.work.since = started;
@@ -993,35 +997,44 @@ fn note_before_answer_leaves_exactly_one_empty_line_and_no_doubles() {
 
 #[test]
 fn working_row_timer_counts_from_helper_call_and_does_not_reset_between_helpers() {
-    let (send, events) = channel();
-    let (mut screen, paper) = Reader::sit((80, 24), Vec::new());
-    let producer = std::thread::spawn(move || {
-        let task = Step { kind: StepKind::Helper, ..Step::said("t1", StepState::Running, "Starting 2 helpers") };
-        let _ = send.send(TurnEvent::Step(task.clone()));
-        let _ = send.send(TurnEvent::Helper(HelperRow { id: "h1".into(), name: "First".into(), state: StepState::Running, doing: "works".into(), ..HelperRow::default() }));
-        let _ = send.send(TurnEvent::Helper(HelperRow { id: "h2".into(), name: "Second".into(), state: StepState::Waiting, doing: "waits for its turn".into(), ..HelperRow::default() }));
-        std::thread::sleep(Duration::from_millis(1_100));
-        // First finishes, second starts: working row timer must keep counting past 2 s without resetting to 0.
-        let _ = send.send(TurnEvent::Helper(HelperRow { id: "h1".into(), name: "First".into(), state: StepState::Done, ..HelperRow::default() }));
-        let _ = send.send(TurnEvent::Helper(HelperRow { id: "h2".into(), name: "Second".into(), state: StepState::Running, doing: "works".into(), ..HelperRow::default() }));
-        std::thread::sleep(Duration::from_millis(1_150));
-        let _ = send.send(TurnEvent::Helper(HelperRow { id: "h2".into(), name: "Second".into(), state: StepState::Done, ..HelperRow::default() }));
-        let _ = send.send(TurnEvent::Step(Step { state: StepState::Done, ..task }));
-        let _ = send.send(TurnEvent::Done(None));
-    });
-    watch(&mut screen, &events, false, &mut Facts::default(), &mut || {}).unwrap();
-    producer.join().unwrap();
+    let (mut screen, _) = Reader::sit((80, 24), Vec::new());
+    let mut facts = Facts::default();
+    let mut view = test_view(&screen, &mut facts);
+    let task = Step { kind: StepKind::Helper, ..Step::said("t1", StepState::Running, "Starting 2 helpers") };
+    let before = Instant::now();
+    view.show(&mut screen, TurnEvent::Step(task.clone()), &mut || {}).unwrap();
+    let started = view.work.since;
+    assert_eq!(view.work.doing, Doing::Helpers);
+    assert!(started >= before && started <= Instant::now(), "the timer starts with the helper call");
+
+    // A redraw after the second helper starts can still show 1 s. Sample whole
+    // frames at known times instead of searching a stream of partial redraws.
+    let helper = |name: &str, state, doing: &str| HelperRow {
+        id: name.into(), name: name.into(), state, doing: doing.into(), ..HelperRow::default()
+    };
+    let mut frame = |rows: [HelperRow; 2], ms| {
+        for row in rows {
+            view.show(&mut screen, TurnEvent::Helper(row), &mut || {}).unwrap();
+            assert_eq!(view.work.since, started, "a helper update restarted the timer");
+        }
+        view.status(&mut screen, &mut || {});
+        let zone = screen.zone_now();
+        assert_eq!(zone.work.as_ref().unwrap().since, started);
+        let rows = zone.around(started + Duration::from_millis(ms), eva_tui::Motion::Full, 80, 24, 1);
+        rows.above.iter().map(Line::plain).collect::<Vec<_>>().join("\n")
+    };
+    let one = frame([helper("First", StepState::Running, "works"), helper("Second", StepState::Waiting, "waits for its turn")], 1_100);
+    assert!(one.lines().any(|line| line.contains("First") && line.contains("works")), "{one}");
+    assert!(one.contains("Second waits for its turn") && one.contains("Waiting for the helpers · 1 s"), "{one}");
+
+    let two = frame([helper("First", StepState::Done, ""), helper("Second", StepState::Running, "works")], 2_250);
+    assert!(two.contains("Second works") && two.contains("Waiting for the helpers · 2 s"), "{two}");
+    assert!(!two.contains("Waiting for the helpers · 1 s"), "timer reset between helpers:\n{two}");
+
+    view.show(&mut screen, TurnEvent::Helper(helper("Second", StepState::Done, "")), &mut || {}).unwrap();
+    view.show(&mut screen, TurnEvent::Step(Step { state: StepState::Done, ..task }), &mut || {}).unwrap();
+    assert_ne!(view.work.doing, Doing::Helpers);
     screen.close().unwrap();
-    let raw = paper.text();
-    let (_, after_second) = raw.split_once("Second works").expect(&raw);
-    assert!(
-        after_second.contains("Waiting for the helpers · 2"),
-        "timer reset between helpers:\n{raw}"
-    );
-    assert!(
-        !after_second.contains("Waiting for the helpers · 1 s"),
-        "timer restarted at 1 s after second helper started:\n{raw}"
-    );
 }
 
 #[test]
