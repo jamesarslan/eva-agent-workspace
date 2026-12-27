@@ -103,9 +103,12 @@ Set-Location .\eva-0.28.0-windows-x86_64
 .\install.ps1 -DryRun</code></pre>
             <p>Check where Eva will go, then install it for your Windows account.</p>
             <pre class="copyable"><code>.\install.ps1</code></pre>
-            <p>Then run the setup command that the installer prints. For the default folder it is this one.</p>
-            <pre class="copyable"><code>&amp; "$env:LOCALAPPDATA\Programs\Eva\eva.exe" setup</code></pre>
-            <a class="more" href="#setup">Start the service →</a>
+            <p>Set up Eva once. These commands use the default folder. If you chose another folder, use the path the installer printed.</p>
+            <pre class="copyable"><code>&amp; "$env:LOCALAPPDATA\<wbr>Programs\Eva\eva.exe" setup</code></pre>
+            <p>When setup finishes, open Eva.</p>
+            <pre class="copyable"><code>&amp; "$env:LOCALAPPDATA\<wbr>Programs\Eva\eva.exe" open</code></pre>
+            <p>In later commands, replace <code>eva</code> with <code>&amp; "$env:LOCALAPPDATA\<wbr>Programs\Eva\eva.exe"</code> or your own path. Keep the <code>&amp;</code> before the quoted path.</p>
+            <a class="more" href="#model">Connect a model →</a>
           </details>
           <details name="platform" id="docker">
             <summary>Docker <span>Linux AMD64 or ARM64</span></summary>
@@ -122,17 +125,23 @@ Set-Location .\eva-0.28.0-windows-x86_64
             <pre class="copyable"><code>git clone --depth 1 --branch v0.28.0 https://github.com/jamesarslan/eva-agent-workspace.git
 cd eva-agent-workspace
 cargo build --workspace --locked</code></pre>
-            <p>For the commands below, use <code>./target/debug/eva</code> in place of <code>eva</code> or add the build folder to your PATH.</p>
-            <a class="more" href="#setup">Start the service →</a>
+            <p>From the same folder, set up the copy you just built.</p>
+            <pre class="copyable"><code>./target/debug/eva setup</code></pre>
+            <p>When setup finishes, open Eva.</p>
+            <pre class="copyable"><code>./target/debug/eva open</code></pre>
+            <p>In later commands, replace <code>eva</code> with the full path to this build or add its <code>target/debug</code> folder to your PATH.</p>
+            <a class="more" href="#model">Connect a model →</a>
           </details>
         </div>
         <p class="subtle">The install scripts in the archives check the included file hashes and install in your personal bin folder. <a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.28.0">All downloads ↗</a> <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/maintenance.md#windows-installer-and-linux-packages">Remove Eva ↗</a></p>
       </section>
       <section id="setup">
-        <h2>Start the service</h2>
-        <p>Only for an archive or a build from source. The app, the setup file and the packages do this for you.</p>
-        <pre class="copyable"><code>eva setup
-eva open</code></pre>
+        <h2>Start Eva from a Mac or Linux archive</h2>
+        <p>After <code>./install.sh</code>, set up Eva once. If you chose another folder, use the path the installer printed.</p>
+        <pre class="copyable"><code>"$HOME/.local/bin/eva" setup</code></pre>
+        <p>When setup finishes, open Eva.</p>
+        <pre class="copyable"><code>"$HOME/.local/bin/eva" open</code></pre>
+        <p>In later commands, replace <code>eva</code> with <code>"$HOME/.local/bin/eva"</code> or the path you chose.</p>
         <p>Something is wrong? Try <code>eva doctor</code>, or see <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/setup-and-service.md">setup and service</a>.</p>
       </section>
       <section id="model">
