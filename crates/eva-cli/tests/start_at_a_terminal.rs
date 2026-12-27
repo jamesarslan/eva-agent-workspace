@@ -533,16 +533,21 @@ fn the_question_about_a_folder_comes_at_the_door_and_words_typed_ahead_never_ans
     assert!(kept().is_empty(), "Not now keeps nothing");
 
     // A message that was typed before the program listened is no answer. Ctrl+C gives it back.
-    let before = model.messages();
+    // The first chat's background title request can still be in the first server's queue
+    // after the terminal exits. Count every request to a fresh server for the next chat.
+    let model = Model::start();
+    place.write("data/eva.toml", &lane("demo", "Demo 32B", &model.url));
     let second = Seat::with(&place, &[], Terminal::Near, "yes run the tests\r", &[]);
     second.until_all(&[ASKED, "Not now"]);
     thread::sleep(Duration::from_millis(700));
-    assert!(model.messages() == before && kept().is_empty());
+    assert_eq!(model.messages(), 0, "typing ahead sent a message");
+    assert!(kept().is_empty(), "typing ahead saved a folder decision");
     second.send("\x03");
     second.until_all(&["Nothing was sent", "› yes run the tests"]);
     thread::sleep(Duration::from_millis(500));
     assert_eq!(second.text().matches(ASKED).count(), 1, "it waits for the next message:\n{}", second.text());
-    assert!(model.messages() == before && kept().is_empty());
+    assert_eq!(model.messages(), 0, "cancelling the question sent a message");
+    assert!(kept().is_empty(), "cancelling saved a folder decision");
     second.send("\r");
     let end = Instant::now() + Duration::from_secs(20);
     while second.text().matches(ASKED).count() < 2 {
@@ -552,6 +557,7 @@ fn the_question_about_a_folder_comes_at_the_door_and_words_typed_ahead_never_ans
     thread::sleep(Duration::from_millis(700));
     second.send("3");
     second.until("You said: yes run the tests");
+    assert!(model.messages() > 0, "the fresh server must see the confirmed message");
     assert!(kept().contains("demo-repo"), "a no is kept: {}", kept());
     second.leave();
 
@@ -1113,7 +1119,10 @@ fn effort_rejects_bad_levels_understands_off_and_recovers_from_saved_garbage() {
     seat.send("local after off\r");
     seat.until("You said: local after off");
     seat.leave();
-    assert!(local.asked.lock().unwrap().iter().any(|r| r.contains("\"reasoning_effort\":\"low\"")));
+    // A background request for the chat title also uses low effort.
+    let requests = local.asked.lock().unwrap();
+    let turn = requests.iter().find(|r| r.contains("local after off")).expect("the second local message");
+    assert!(turn.contains("\"reasoning_effort\":\"low\""), "the second message did not use low effort");
 }
 
 /// A made-up llama.cpp server that answers `/props` with `reasoning_effort_levels` (or `false`).
