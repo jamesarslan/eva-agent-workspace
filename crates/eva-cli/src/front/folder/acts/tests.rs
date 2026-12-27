@@ -76,6 +76,41 @@ fn append_turn(side: &mut FolderSide, user: &str, assistant: &str) -> usize {
 }
 
 #[test]
+fn a_settled_folder_waits_for_input_and_still_collects_background_replies() {
+    use crate::front::behind::Behind;
+    use std::time::Duration;
+
+    fn wait<K: eva_tui::Keys, W: std::io::Write>(side: &FolderSide, _: &eva_tui::Screen<K, W>) -> Duration {
+        <FolderSide as Side<K, W>>::tick(side)
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut side, data, root) = make_side(tmp.path());
+    stub_ready(&mut side, &data, &root);
+    side.head = None;
+    side.reaching = false;
+    side.looked = true;
+    let (mut screen, paper) = Reader::sit((100, 24), vec![]);
+    let second = Duration::from_secs(1);
+
+    side.hear(&mut screen).unwrap();
+    assert!(wait(&side, &screen) >= Duration::from_secs(60));
+    let worker = side.tell.clone();
+    side.hear(&mut screen).unwrap();
+    assert!(wait(&side, &screen) <= second);
+    // Finish between checking the mailbox and waiting for input.
+    worker.send(Behind::PlanWarnings(vec!["A plan warning".into()])).unwrap();
+    drop(worker);
+    assert!(!paper.text().contains("A plan warning"));
+    assert!(wait(&side, &screen) <= second);
+    side.hear(&mut screen).unwrap();
+    assert!(wait(&side, &screen) >= Duration::from_secs(60));
+    assert!(paper.text().contains("A plan warning"));
+    side.reaching = true;
+    assert!(wait(&side, &screen) < second);
+}
+
+#[test]
 fn only_the_last_line_says_that_a_goal_is_reached() {
     assert_eq!(says("All tests pass.\n\n**GOAL REACHED**\n"), Says::Reached);
     assert_eq!(says("I need the address.\nGOAL WAITS."), Says::Waits);

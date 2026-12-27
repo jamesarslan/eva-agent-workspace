@@ -76,7 +76,8 @@ pub(crate) enum Which {
     Named(String),
 }
 
-pub(crate) type Tell = Sender<Behind>;
+/// Only the folder and workers that may still deliver news hold a sender.
+pub(crate) type Tell = Arc<Sender<Behind>>;
 
 /// The branch of the folder.
 pub(crate) fn place(tell: &Tell, folder: &Path) {

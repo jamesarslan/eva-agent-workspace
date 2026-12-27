@@ -123,6 +123,7 @@ pub(crate) struct FolderSide {
     send: Sender<TurnEvent>,
     events: Receiver<TurnEvent>,
     tell: Tell,
+    waiting_for_news: bool,
     behind: Receiver<Behind>,
     cancel: eva_harness::Cancel,
     meter: LiveMeter,
@@ -221,7 +222,8 @@ impl FolderSide {
             one_question: Arc::default(),
             send,
             events,
-            tell,
+            tell: Arc::new(tell),
+            waiting_for_news: true,
             behind,
             cancel: eva_harness::Cancel::new(),
             said: false,
@@ -517,7 +519,11 @@ impl FolderSide {
                 self.last = last::keep(&self.data, |last| last.seen(looks));
             }
         }
-        while let Ok(news) = self.behind.try_recv() {
+        loop {
+            // Check for producers *before* checking the queue. The final worker can send
+            // and exit in between. A reply is then either here or due on the next tick.
+            self.waiting_for_news = Arc::get_mut(&mut self.tell).is_none();
+            let Ok(news) = self.behind.try_recv() else { break };
             self.found(screen, news)?;
         }
         if self.head.as_ref().is_some_and(|head| head.found.is_some()) && self.looked && self.decided && !self.reaching && !self.offers() {
@@ -2311,7 +2317,15 @@ impl<K: Keys, W: Write> Side<K, W> for FolderSide {
             || self.engine.is_none()
             || !starter_is_known()
             || self.naming.is_running();
-        if open { LOOK } else { Duration::from_secs(1) }
+        if open {
+            LOOK
+        } else if self.waiting_for_news || Arc::strong_count(&self.tell) != 1 {
+            Duration::from_secs(1)
+        } else {
+            // Only a maintenance check remains. Keys, resizes and the screen's own
+            // deadlines still wake it directly. Avoid rebuilding an idle menu every second.
+            Duration::from_secs(60)
+        }
     }
 
     fn turn(&mut self, screen: &mut Screen<K, W>, message: &Message, waiting: &mut VecDeque<Message>) -> io::Result<bool> {

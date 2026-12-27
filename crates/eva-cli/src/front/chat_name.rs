@@ -350,6 +350,7 @@ mod tests {
 
         let meter = LiveMeter::default();
         let (tx, rx) = channel();
+        let tx = Arc::new(tx);
         let slow = Arc::new(FakeModel {
             reply: "Repair the shop tests".into(),
             delay: Duration::from_millis(250),
@@ -397,6 +398,7 @@ mod tests {
 
         let meter = LiveMeter::default();
         let (tx, _rx) = channel();
+        let tx = Arc::new(tx);
         let model = Arc::new(FakeModel {
             reply: "Fix bug".into(),
             delay: Duration::ZERO,
