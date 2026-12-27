@@ -4,7 +4,7 @@
 {"id": "in-paste-blank-line-unmarked", "do": ["if x:\r\r\tgo()\r\tstop()"], "want": {"left": "if x:\n\n\tgo()\n\tstop()", "sent": []}}
 {"id": "in-paste-pieces-unmarked", "do": ["first line\r", 60, "second line\r", 60, "third"], "want": {"left": "first line\nsecond line\nthird", "sent": []}}
 {"id": "in-paste-ends-with-newline", "do": ["one\rtwo\r"], "want": {"left": "one\ntwo\n", "sent": []}}
-{"id": "in-shift-enter", "do": ["a\u001b[13;2ub", 300, "\r", 300, "a\u001b\rb", 300, "\r", 300, "a\nb", 300, "\r"], "want": {"left": "", "sent": ["a\nb", "a\nb", "a\nb"]}}
+{"id": "in-shift-enter", "do": ["a\u001b[13;2ub", 300, "\r", 300, "a\u001b\rb", 300, "\r", 300, {"until": "Write to Eva"}, "a\nb", {"gone": "Write to Eva"}, 300, "\r"], "want": {"left": "", "sent": ["a\nb", "a\nb", "a\nb"]}}
 {"id": "in-tmux-shift-enter", "do": ["a\u001b[27;2;13~b\u001b[13;2~c"], "want": {"left": "a\nb\nc", "sent": []}}
 {"id": "in-esc-split-from-key", "today": "an arrow key whose bytes come apart counts as Esc and letters", "env": {"SSH_CONNECTION": "192.0.2.10 50000 192.0.2.20 22"}, "do": ["wait", 300, "\u001b", 20, "\r", 300, "\u001b", 20, "[A"], "want": {"left": "wait\n", "sent": []}}
 {"id": "in-termius-syllable-and-key", "do": ["안", 50, "\u001b[200~녕\u001b[201~ ", 100, "\u001b[200~하\u001b[201~\u001b[200~세\u001b[201~\u001b[200~요\u001b[201~ "], "want": {"left": "안녕 하세요 ", "sent": []}}
