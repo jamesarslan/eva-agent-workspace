@@ -294,7 +294,16 @@ fn this_computer_names_the_program_behind_a_connection() {
     let (_kept, peer) = listener.accept().unwrap();
     assert_eq!(ThisComputer.behind(peer, hers), [me]);
     assert!(ThisComputer.behind(peer, hers.wrapping_add(1)).is_empty());
-    assert_eq!(ThisComputer.her_ends(peer, hers), [true]);
+    // Linux can repeat a row when listeners open between reads of /proc/net/tcp.
+    // Only this test knows it holds both ends. Eva still treats two matches as hidden.
+    let mut ends = ThisComputer.her_ends(peer, hers);
+    for _ in 0..2 {
+        if !cfg!(target_os = "linux") || ends != [true, true] {
+            break;
+        }
+        ends = ThisComputer.her_ends(peer, hers);
+    }
+    assert_eq!(ends, [true]);
     let same_port = |ip: IpAddr| SocketAddr::new(ip, peer.port());
     assert!(ThisComputer.behind(same_port([192, 0, 2, 10].into()), hers).is_empty(), "the same port at another address");
     assert!(ThisComputer.is_here(peer) && !ThisComputer.is_here(same_port([192, 0, 2, 10].into())));
