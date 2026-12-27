@@ -171,6 +171,141 @@ fn main() {
     }
 }
 
+fn parse_help_commands(help_output: &str) -> std::collections::BTreeSet<String> {
+    let mut cmds = std::collections::BTreeSet::new();
+    for line in help_output.lines() {
+        if line.trim_end() == "Options:" {
+            break;
+        }
+        // Indented command lines look like: "  lanes       List, add, ..."
+        if !line.starts_with("  ") || line.starts_with("   ") {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('-') || trimmed.is_empty() {
+            continue;
+        }
+        let Some(first) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        if first
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            cmds.insert(first.to_string());
+        }
+    }
+    cmds
+}
+
+fn parse_subcommand_help_commands(help_output: &str) -> std::collections::BTreeSet<String> {
+    let mut cmds = std::collections::BTreeSet::new();
+    let mut in_commands = false;
+    for line in help_output.lines() {
+        let trimmed_end = line.trim_end();
+        if trimmed_end == "Commands:" {
+            in_commands = true;
+            continue;
+        }
+        if in_commands {
+            if !line.starts_with("  ") {
+                if !trimmed_end.is_empty() {
+                    in_commands = false;
+                }
+                continue;
+            }
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('-') || trimmed.is_empty() {
+                continue;
+            }
+            if let Some(first) = trimmed.split_whitespace().next() {
+                if first
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                {
+                    cmds.insert(first.to_string());
+                }
+            }
+        }
+    }
+    cmds
+}
+
+fn extract_first_steps_copy_commands(js: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    for line in js.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("command:") {
+            let rest = rest.trim();
+            if let Some(quoted) = rest.strip_prefix('"') {
+                if let Some(end) = quoted.find('"') {
+                    commands.push(quoted[..end].to_string());
+                }
+            }
+        }
+        if let Some(idx) = trimmed.find("commandBox(\"") {
+            let after = &trimmed[idx + "commandBox(\"".len()..];
+            if let Some(end) = after.find('"') {
+                commands.push(after[..end].to_string());
+            }
+        }
+    }
+    commands
+}
+
+#[test]
+fn first_steps_copy_commands_match_eva_help() {
+    let scratch = ScratchDir::new("first-steps-help");
+    let out = run_eva(&["--help"], &scratch);
+    assert!(
+        out.status.success(),
+        "eva --help failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let help_text = String::from_utf8_lossy(&out.stdout);
+    let top_commands = parse_help_commands(&help_text);
+    assert!(
+        !top_commands.is_empty(),
+        "failed to parse top-level commands from eva --help:\n{help_text}"
+    );
+
+    let js = include_str!("../../eva-web/web/ui/view-first-steps.js");
+    let offered = extract_first_steps_copy_commands(js);
+    assert!(
+        !offered.is_empty(),
+        "expected at least one copyable command in view-first-steps.js"
+    );
+
+    for cmd_line in &offered {
+        let tokens: Vec<&str> = cmd_line.split_whitespace().collect();
+        assert!(
+            tokens.len() >= 2 && tokens[0] == "eva",
+            "First steps copy command `{cmd_line}` must start with `eva <command>`"
+        );
+        let top = tokens[1];
+        assert!(
+            top_commands.contains(top),
+            "First steps copy command `{cmd_line}` uses unknown eva command `{top}`; real commands from `eva --help`: {top_commands:?}"
+        );
+        if let Some(&sub) = tokens.get(2) {
+            if !sub.starts_with('-') && !sub.starts_with('<') {
+                let sub_out = run_eva(&[top, "--help"], &scratch);
+                assert!(
+                    sub_out.status.success(),
+                    "eva {top} --help failed: {}",
+                    String::from_utf8_lossy(&sub_out.stderr)
+                );
+                let sub_help = String::from_utf8_lossy(&sub_out.stdout);
+                let sub_commands = parse_subcommand_help_commands(&sub_help);
+                assert!(
+                    sub_commands.contains(sub),
+                    "First steps copy command `{cmd_line}` uses unknown subcommand `{sub}` for `eva {top}`; real subcommands: {sub_commands:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn top_level_help_has_one_sentence_about_and_three_level_headings() {
     let scratch = ScratchDir::new("help-grouped");
