@@ -569,7 +569,7 @@ Open **Review** beside the allowed tool count and choose **Ask again** for one e
 
 - **Offered for**:
   - One tool of a connected app that reads or changes something, until the app changes that tool.
-  - Reversible writes and edits to ordinary files in the folder named on the card. Eva checks the folder and the target file again for each change.
+  - Reversible writes and edits to ordinary files in the folder named on the card. Eva checks the folder and the target file again for each change. If the folder is replaced, approve the new folder separately. On macOS and Linux, Eva keeps a reference to each of the 64 most recently checked folders. If the reference expires or Eva restarts, it asks again.
   - Opening a supported local app, such as Calculator on macOS, with a simple launch command.
 - **Never offered for**:
   - All commands of a program, sending files, deleting files, changing protected settings or working with secrets.

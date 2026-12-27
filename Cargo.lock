@@ -1025,6 +1025,8 @@ name = "eva-approvals"
 version = "0.28.0"
 dependencies = [
  "cap-fs-ext",
+ "getrandom 0.2.17",
+ "rustix",
  "serde_json",
  "tempfile",
  "unicode-width",

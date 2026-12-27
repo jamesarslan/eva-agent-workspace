@@ -111,6 +111,9 @@ pub fn plugin_tool_deletes(tool: &str) -> bool {
 
 type DirId = [u8; 16];
 
+#[cfg(unix)]
+mod unix_directory;
+
 #[derive(Clone, Hash, PartialEq, Eq)]
 enum Scope {
     /// Directory pinned by canonical path and filesystem identity so a later swap or link never matches.
@@ -172,7 +175,7 @@ impl ScopedGrant {
         }
     }
 
-    /// Stable opaque key for local DB storage only; encodes verified identity + path or app.
+    /// Opaque key for local DB storage. Unix folder keys expire with their directory handles.
     /// Never display or export.
     pub fn session_key(&self) -> String {
         let mut key = String::from("scoped:v1:");
@@ -208,7 +211,7 @@ const SENSITIVE_DIRS: &[&str] = &[
 
 const MAX_DIR_ENTRIES: usize = 10_000;
 
-#[cfg(any(unix, windows))]
+#[cfg(windows)]
 fn pack_id(dev: u64, ino: u64) -> DirId {
     let mut id = [0u8; 16];
     id[..8].copy_from_slice(&dev.to_be_bytes());
@@ -219,9 +222,7 @@ fn pack_id(dev: u64, ino: u64) -> DirId {
 fn dir_id(path: &Path, meta: &std::fs::Metadata) -> Option<DirId> {
     #[cfg(unix)]
     {
-        let _ = path;
-        use std::os::unix::fs::MetadataExt;
-        Some(pack_id(meta.dev(), meta.ino()))
+        unix_directory::pin(path, meta)
     }
     #[cfg(windows)]
     {
@@ -586,7 +587,6 @@ fn folder_write_grant(tool: &str, arguments: &Value, step: &Step, project: &Path
     {
         return None;
     }
-    let id = dir_id(&root_path, &root_meta)?;
     if rel.components().any(|c| match c {
         Component::Normal(p) => p.to_str().is_none_or(|s| {
             s.starts_with('.') || s.eq_ignore_ascii_case("config.fish") || s != crate::own::plain_name(s) || is_windows_special_name(s)
@@ -627,6 +627,7 @@ fn folder_write_grant(tool: &str, arguments: &Value, step: &Step, project: &Path
         None if matches!(edit, FileEdit::Write(_)) => {}
         _ => return None,
     }
+    let id = dir_id(&root_path, &root_meta)?;
     Some(Scope::FolderWrite { path: root_path, id })
 }
 
@@ -928,6 +929,25 @@ mod tests {
             assert_ne!(before, after);
             assert_ne!(before.session_key(), after.session_key());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chat_with_only_a_stored_folder_key_rejects_reuse_after_recreation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("project");
+        let key = || {
+            let args = json!({"path": "note.txt", "content": "new"});
+            let step = judge_call("write_file", &args, &root);
+            scoped_grant("write_file", &args, &step, &root, &[]).unwrap().session_key()
+        };
+        std::fs::create_dir(&root).unwrap();
+        let stored = key();
+        std::fs::write(root.join("note.txt"), "old").unwrap();
+        assert_eq!(stored, key(), "ordinary edits keep the approved folder");
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        assert_ne!(stored, key(), "a new directory needs its own approval");
     }
 
     #[test]
