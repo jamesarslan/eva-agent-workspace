@@ -46,6 +46,11 @@ fn model() -> String {
                     let _ = write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                     return;
                 };
+                // Endpoint discovery asks about this route with an empty object.
+                if body == "{}" {
+                    let _ = sock.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return;
+                }
                 let Ok(body) = serde_json::from_str::<Value>(body) else { return };
                 if body["stream"] != true {
                     let said = answer(&body)[0]["choices"][0]["delta"]["content"].clone();
