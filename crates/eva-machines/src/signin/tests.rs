@@ -1064,7 +1064,10 @@ fn the_script_for_windows_keeps_every_other_key_and_the_rights_of_the_file() {
     #[track_caller]
     fn powershell(script: &str) -> String {
         let line = crate::identity::win_encoded_command(script);
-        let out = std::process::Command::new("cmd").arg("/c").args(line.split(' ')).output().unwrap();
+        // Windows PowerShell must load its own Get-Acl module even when the test runs under PowerShell 7.
+        let out = std::process::Command::new("cmd")
+            .env_remove("PSModulePath")
+            .arg("/c").args(line.split(' ')).output().unwrap();
         assert!(out.status.success(), "PowerShell returned {} for {} characters. {} {}",
             out.status, line.len(), String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_owned()

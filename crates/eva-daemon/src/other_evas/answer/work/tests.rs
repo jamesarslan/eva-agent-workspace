@@ -563,8 +563,8 @@ async fn a_command_ends_after_its_time_and_hides_known_secrets() {
 async fn wiping_and_evas_own_settings_are_refused_and_the_home_folder_is_no_project() {
     let there = there(Vec::new());
     let here = crate::other_evas::here::Here::of(&there.st, false).unwrap();
-    let home = std::env::var("HOME").unwrap();
-    let judged = |command: &str| super::run::judge(&here, command, std::path::Path::new(&home), false);
+    let home = eva_router::default_home().expect("HOME or USERPROFILE");
+    let judged = |command: &str| super::run::judge(&here, command, &home, false);
     for command in ["rm -rf ~", "rm -rf /", "eva level turbo", "eva machines free-work on", "sh -c 'rm -rf ~/'"] {
         assert!(judged(command).refused().is_some(), "{command}");
     }
