@@ -199,7 +199,41 @@ impl Connection {
 impl Read for Connection {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.used();
+        // On Windows a receive already in progress can outlive shutdown on a
+        // cloned socket. The clone can even report that it isn't connected.
+        // Let the reader end the request itself, under TLS as well as plain
+        // HTTP. Keep the socket blocking for writes and its original deadline.
+        #[cfg(windows)]
+        if let (Some(line), Some(socket)) = (CURRENT.with_borrow(Clone::clone), self.io.socket()) {
+            let limit = socket.read_timeout()?;
+            socket.set_nonblocking(true)?;
+            let result = read_until_stopped(&mut self.io, buf, &line, limit);
+            if let Some(socket) = self.io.socket() {
+                socket.set_nonblocking(false)?;
+            }
+            return result;
+        }
         self.io.read(buf)
+    }
+}
+
+#[cfg(windows)]
+fn read_until_stopped(input: &mut dyn Read, buf: &mut [u8], line: &Line, limit: Option<Duration>) -> io::Result<usize> {
+    let start = std::time::Instant::now();
+    loop {
+        if line.is_stopped() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        match input.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let left = limit.map_or(Duration::MAX, |t| t.saturating_sub(start.elapsed()));
+                if left.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(left.min(Duration::from_millis(10)));
+            }
+            result => return result,
+        }
     }
 }
 
@@ -271,6 +305,36 @@ mod tests {
         }
         assert_eq!(asked("https://example.com/v1"), None);
         assert_eq!(asked("http"), None);
+    }
+
+    #[test]
+    fn stop_frees_the_reading_thread_while_the_server_keeps_the_connection_open() {
+        use std::sync::mpsc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let here = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        here.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (mut there, _) = listener.accept().unwrap();
+        let line = Line::default();
+        let reading = line.clone();
+        let (finished, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            reading.during(|| {
+                let mut connection = Connection::over(Box::new(here));
+                connection.write_all(b"?").unwrap();
+                finished.send(connection.read(&mut [0])).unwrap();
+            })
+        });
+        there.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        there.read_exact(&mut [0]).unwrap();
+        // Wait for a read that actually needs a reply. The peer sends none,
+        // even after it sees the end of our request.
+        assert!(matches!(result.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout)));
+        line.stop();
+        let ended = result.recv_timeout(Duration::from_secs(2));
+        drop(there);
+        worker.join().unwrap();
+        assert!(matches!(ended, Ok(Ok(0) | Err(_))), "the worker still needed a reply: {ended:?}");
     }
 
     #[test]
