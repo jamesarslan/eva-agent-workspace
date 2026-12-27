@@ -215,11 +215,6 @@ impl Browser {
         let pipe = Pipe::start(cmd, move |sender| {
             Box::new(move |message| seen.note(message, &sender, &jobs))
         })?;
-        let (painter, sender) = (watch.clone(), pipe.sender.clone());
-        std::thread::Builder::new()
-            .name("screen-pictures".into())
-            .spawn(move || painter.paint(&sender, &sink))
-            .map_err(|_| "chrome")?;
         let mut b = Self {
             pipe,
             watch,
@@ -252,6 +247,17 @@ impl Browser {
             Some(id) => b.focus(&id)?,
             None => b.new_tab()?,
         }
+        #[cfg(test)]
+        {
+            b.pipe.starting_browser = false;
+        }
+        // A failed handshake never reaches Host::drop to wake a waiting painter.
+        // Start it only once the browser has answered and a page is attached.
+        let (painter, sender) = (b.watch.clone(), b.pipe.sender.clone());
+        std::thread::Builder::new()
+            .name("screen-pictures".into())
+            .spawn(move || painter.paint(&sender, &sink))
+            .map_err(|_| "chrome")?;
         Ok(b)
     }
     fn send(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -750,4 +756,21 @@ impl Browser {
         self.watch.set(|seen| seen.dialog = None);
         Ok(())
     }
+}
+
+#[test]
+fn a_browser_that_exits_before_attaching_a_page_releases_the_viewer() {
+    // This program exits without answering a single browser command.
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--list", "--exact", "no_such_test"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let (jobs, _events) = mpsc::channel();
+    let (send, viewer) = mpsc::channel();
+    let sink = Arc::new(move |line| send.send(line).is_ok());
+    assert!(matches!(Browser::new(cmd, false, false, jobs, sink), Err("closed")));
+    assert_eq!(
+        viewer.recv_timeout(Duration::from_secs(2)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
 }

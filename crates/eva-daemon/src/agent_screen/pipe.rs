@@ -36,6 +36,8 @@ pub(super) struct Pipe {
     pub(super) browser: ChildGuard,
     pub(super) sender: Sender,
     replies: Receiver<Value>,
+    #[cfg(test)]
+    pub(super) starting_browser: bool,
 }
 
 fn read_message(reader: &mut impl BufRead) -> Option<Value> {
@@ -56,7 +58,14 @@ impl Pipe {
         mut cmd: Command,
         note: impl FnOnce(Sender) -> Box<dyn FnMut(&mut Value) + Send>,
     ) -> Result<Self> {
-        let (browser, line) = eva_web::lifeline::spawn(&mut cmd).map_err(|_| "chrome")?;
+        // The child-exit tests deliberately start a program that never speaks this protocol.
+        #[cfg(test)]
+        let starting_browser = cmd.get_args().any(|arg| arg == "--remote-debugging-pipe");
+        let (browser, line) = eva_web::lifeline::spawn(&mut cmd).map_err(|_err| {
+            #[cfg(test)]
+            let _ = writeln!(std::io::stderr(), "Could not start the agent browser ({:?}).", _err.kind());
+            "chrome"
+        })?;
         let browser = ChildGuard(browser);
         let sender = Sender {
             input: Arc::new(Mutex::new(line.commands)),
@@ -80,6 +89,8 @@ impl Pipe {
             browser,
             sender,
             replies,
+            #[cfg(test)]
+            starting_browser,
         })
     }
 
@@ -95,6 +106,31 @@ impl Pipe {
     /// Send a command and wait for its answer. `stop` ends the wait early,
     /// for example when the page opens a question that blocks it.
     pub fn send(
+        &mut self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+        stop: impl Fn() -> Option<&'static str>,
+    ) -> Result<Value> {
+        let reply = self.exchange(method, params, session, stop);
+        // Report just the startup command and child status, even if the CI job ends
+        // before the test harness prints its captured output. Never log the arguments.
+        #[cfg(test)]
+        if self.starting_browser {
+            if let Err(code @ ("closed" | "slow")) = &reply {
+                self.starting_browser = false;
+                let state = match self.browser.0.try_wait() {
+                    Ok(Some(status)) => status.to_string(),
+                    Ok(None) => "running".into(),
+                    Err(_) => "unknown".into(),
+                };
+                let _ = writeln!(std::io::stderr(), "Agent browser startup failed at {method} ({code}). Child status: {state}.");
+            }
+        }
+        reply
+    }
+
+    fn exchange(
         &mut self,
         method: &str,
         params: Value,
