@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,11 +21,67 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  source:
+    # On a PR the runner checks out a merge commit. Record its SHA so a manual
+    # rehearsal can compare the actual tree before relying on this result.
+    name: Source ${{ github.sha }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      verified: ${{ steps.prior.outputs.verified }}
+    steps:
+      - name: Identify the commit
+        run: echo "Checking $GITHUB_SHA"
+      - name: Check for a recent full CI run on this commit
+        if: inputs.release
+        id: prior
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A published tag requires a successful push to main. A manual rehearsal
+          # may also use a PR from this repository with an identical checkout.
+          # An unknown result, missing job or API error runs all checks here.
+          set -euo pipefail
+          fresh() { echo "Running all checks on this commit."; exit 0; }
+          api="repos/$GITHUB_REPOSITORY"
+          run=$(gh api "$api/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=50" |
+            jq -er 'first(.workflow_runs[] | select(
+              .head_sha == env.GITHUB_SHA and .head_repository.full_name == env.GITHUB_REPOSITORY and
+              .path == ".github/workflows/ci.yml" and .status == "completed" and .conclusion == "success" and
+              (.created_at | fromdateiso8601) >= (now - 86400) and
+              ((.event == "push" and .head_branch == "main") or
+               (env.GITHUB_EVENT_NAME == "workflow_dispatch" and .event == "pull_request" and
+                .head_branch == env.GITHUB_REF_NAME and any(.pull_requests[]; .base.ref == "main")))
+            ) | .id)') || fresh
+          [[ $run =~ ^[0-9]+$ ]] || fresh
+          tested=$(gh api "$api/actions/runs/$run/jobs?per_page=100" |
+            jq -er 'select(.total_count == (.jobs | length) and .total_count >= 16 and
+              all(.jobs[]; .status == "completed" and .conclusion == "success")) |
+              [.jobs[].name | select(test("^Source [0-9a-f]{40}$"))] |
+              select(length == 1) | .[0] | split(" ")[1]') || fresh
+          if [[ $tested != "$GITHUB_SHA" ]]; then
+            [[ $GITHUB_EVENT_NAME == workflow_dispatch ]] || fresh
+            tree=$(gh api "$api/git/commits/$tested" --jq .tree.sha) || fresh
+            head=$(gh api "$api/git/commits/$GITHUB_SHA" --jq .tree.sha) || fresh
+            [[ $tree =~ ^[0-9a-f]{40}$ && $tree == "$head" ]] || fresh
+          fi
+          echo "Verified $GITHUB_SHA in [full CI]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run)." >> "$GITHUB_STEP_SUMMARY"
+          echo "verified=true" >> "$GITHUB_OUTPUT"
+
   build-and-test:
-    name: Build & Test (${{ matrix.os }})
+    needs: source
+    if: needs.source.outputs.verified != 'true'
+    name: ${{ matrix.suite }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 90 || 60 }}
     env:
+      SUITE: ${{ matrix.suite }}
+      # The terminal cases spend most of their time waiting for keystrokes.
+      EVA_RIG_JOBS: 4
       # Retain source lines for backtraces without linking full debug data
       # into every test binary. Release artifacts use their own profiles.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -32,6 +92,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        # All three named crates also appear as exclusions in the workspace
+        # group. New workspace members go into that group automatically.
+        suite: [workspace, eva-runtime, eva-cli, eva-web]
+        include:
+          - os: ubuntu-latest
+            suite: standalone
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -45,12 +111,24 @@ jobs:
 
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.suite }}
 
       - name: Build workspace
+        if: matrix.suite == 'workspace'
         run: cargo build --workspace --locked
 
-      - name: Test workspace (Unix)
-        if: runner.os != 'Windows'
+      - name: Check Linux browser dependencies
+        if: runner.os == 'Linux' && matrix.suite == 'eva-web'
+        shell: bash
+        run: |
+          browser=$(command -v google-chrome)
+          "$browser" --version
+          node --version
+          echo "EVA_TEST_BROWSER=$browser" >> "$GITHUB_ENV"
+
+      - name: Test ${{ matrix.suite }} (Unix)
+        if: runner.os != 'Windows' && matrix.suite != 'standalone'
         shell: bash
         run: |
           SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/eva-ci.XXXXXX")"
@@ -58,9 +136,13 @@ jobs:
           export USERPROFILE="$SCRATCH/home"
           export EVA_HOME="$SCRATCH/eva-home"
           mkdir -p "$USERPROFILE" "$EVA_HOME"
-          cargo test --workspace --locked --no-fail-fast
+          case "$SUITE" in
+            workspace) cargo test --workspace --locked --no-fail-fast --exclude eva-cli --exclude eva-runtime --exclude eva-web ;;
+            eva-cli|eva-runtime|eva-web) cargo test --locked --no-fail-fast -p "$SUITE" ;;
+            *) exit 1 ;;
+          esac
 
-      - name: Test workspace (Windows)
+      - name: Test ${{ matrix.suite }} (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         # Parallel test daemons compete for disk on hosted Windows runners. Keep the
@@ -75,9 +157,25 @@ jobs:
           if (-not $env:RUSTUP_HOME) { $env:RUSTUP_HOME = Join-Path $env:USERPROFILE ".rustup" }
           if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $env:USERPROFILE ".cargo" }
           $env:USERPROFILE = "$scratch\home"
+          $env:HOME = $env:USERPROFILE
           $env:EVA_HOME = "$scratch\eva-home"
           try {
-            cargo test --workspace --locked --no-fail-fast
+            # Use the installed Edge on Windows Server for the screen tests.
+            # Check its path up front so they cannot silently skip a missing browser.
+            if ($env:SUITE -eq 'eva-runtime') {
+              $env:EVA_TEST_BROWSER = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+              if (-not (Test-Path -LiteralPath $env:EVA_TEST_BROWSER -PathType Leaf)) {
+                throw 'The Windows screen tests need Microsoft Edge'
+              }
+              (Get-Item -LiteralPath $env:EVA_TEST_BROWSER).VersionInfo.ProductVersion
+            }
+            if ($env:SUITE -eq 'workspace') {
+              cargo test --workspace --locked --no-fail-fast --exclude eva-cli --exclude eva-runtime --exclude eva-web
+            } elseif ($env:SUITE -in 'eva-cli', 'eva-runtime', 'eva-web') {
+              cargo test --locked --no-fail-fast -p $env:SUITE
+            } else {
+              throw 'Unknown test group'
+            }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $scratch
@@ -86,7 +184,7 @@ jobs:
       # The agent of the terminal has a repository of its own, made from this one
       # (docs/release-bundles.md). It is this program without the feature "full".
       - name: Test the agent alone, and make its repository
-        if: runner.os == 'Linux'
+        if: matrix.suite == 'standalone'
         shell: bash
         run: |
           SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/eva-ci.XXXXXX")"
@@ -99,18 +197,20 @@ jobs:
           cd "$SCRATCH/agent" && cargo check --workspace --all-targets --locked
 
       - name: Secret scan (Unix)
-        if: runner.os != 'Windows'
+        if: matrix.suite == 'workspace' && runner.os != 'Windows'
         shell: bash
         run: ./target/debug/wb scan .
 
       - name: Secret scan (Windows)
-        if: runner.os == 'Windows'
+        if: matrix.suite == 'workspace' && runner.os == 'Windows'
         shell: pwsh
         run: .\target\debug\wb.exe scan .
 
   # Builds and checks a release bundle the way the release workflow does, so a change that
   # breaks the bundle is caught before a version tag is pushed.
   dist:
+    needs: source
+    if: needs.source.outputs.verified != 'true'
     name: Release bundle (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -143,6 +243,8 @@ jobs:
           cargo run -p xtask --locked -- dist --check "${bundles[0]}"
 
   container:
+    needs: source
+    if: needs.source.outputs.verified != 'true'
     name: Container health and isolation
     runs-on: ubuntu-latest
     timeout-minutes: 45

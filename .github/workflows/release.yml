@@ -38,8 +38,11 @@ jobs:
   checks:
     name: Verify the release commit
     uses: ./.github/workflows/ci.yml
+    with:
+      release: true
     permissions:
       contents: read
+      actions: read
 
   prepare:
     name: Version and release notes

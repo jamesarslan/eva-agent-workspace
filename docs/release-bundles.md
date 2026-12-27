@@ -69,6 +69,18 @@ docker run --rm -v "$PWD:/eva:ro" debian:12 sh /eva/deploy/packaging/linux/check
 
 To build and try everything without publishing, start the **Release** workflow by hand on GitHub.
 
+### Which checks run
+
+Every pull request and push to `main` runs the full CI suite. The terminal, daemon, web interface
+and remaining workspace tests run in parallel on each system. A new workspace member joins the
+last group automatically. Linux also checks the terminal agent on its own.
+
+The release workflow can use a successful run from the past 24 hours. Open the **Source** job
+summary to see the link. A published tag needs a successful push to `main` at that exact commit.
+A manual rehearsal can also use a pull request from the same repository when its tested source
+tree matches the requested commit. If a job failed or was skipped, or GitHub cannot confirm the
+match, the workflow runs CI again. It always builds and checks the release files.
+
 ### Signing
 
 The Windows and Mac installers are signed as soon as the repository has these secrets. Without them they are built all the same, and people have to confirm the first start:

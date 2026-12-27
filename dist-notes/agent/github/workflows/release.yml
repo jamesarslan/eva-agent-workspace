@@ -19,8 +19,11 @@ jobs:
   checks:
     name: Checks
     uses: ./.github/workflows/ci.yml
+    with:
+      release: true
     permissions:
       contents: read
+      actions: read
 
   build:
     name: Program (${{ matrix.name }})
