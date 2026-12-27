@@ -59,7 +59,7 @@ jobs:
             ) | .id)') || fresh
           [[ $run =~ ^[0-9]+$ ]] || fresh
           tested=$(gh api "$api/actions/runs/$run/jobs?per_page=100" |
-            jq -er 'select(.total_count == (.jobs | length) and .total_count >= 17 and
+            jq -er 'select(.total_count == (.jobs | length) and .total_count >= 18 and
               all(.jobs[]; .status == "completed" and .conclusion == "success")) |
               [.jobs[].name | select(test("^Source [0-9a-f]{40}$"))] |
               select(length == 1) | .[0] | split(" ")[1]') || fresh
@@ -100,6 +100,8 @@ jobs:
             suite: standalone
           - os: windows-latest
             suite: runtime-connections
+          - os: windows-latest
+            suite: runtime-peers
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -177,6 +179,29 @@ jobs:
             *) exit 1 ;;
           esac
 
+      # Use the same headless executable on every server. A desktop browser
+      # can keep running without ever answering the first pipe command.
+      - name: Prepare the browser for the Windows screen tests
+        if: runner.os == 'Windows' && matrix.suite == 'eva-runtime'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $version = '159.0.8154.112'
+          $digest = '7ad3b156ffc0c19e6cb6ecb2767c00b4d97496425d1792688e1a98bed58e8ccd'
+          $url = "https://storage.googleapis.com/chrome-for-testing-public/$version/win64/chrome-headless-shell-win64.zip"
+          $archive = Join-Path $env:RUNNER_TEMP 'browser.zip'
+          $root = Join-Path $env:RUNNER_TEMP 'browser'
+          curl.exe --fail --silent --show-error --retry 2 --max-time 80 --output $archive $url
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $digest) {
+            throw 'The test browser archive did not match its SHA-256 checksum'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $root
+          $browser = Join-Path $root 'chrome-headless-shell-win64\chrome-headless-shell.exe'
+          if (-not (Test-Path -LiteralPath $browser -PathType Leaf)) { throw 'Test browser missing' }
+          "EVA_TEST_BROWSER=$browser" >> $env:GITHUB_ENV
+          Write-Host "Using Chrome Headless Shell $version for the screen tests"
+
       - name: Test ${{ matrix.suite }} (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -195,24 +220,23 @@ jobs:
           $env:HOME = $env:USERPROFILE
           $env:EVA_HOME = "$scratch\eva-home"
           try {
-            # Use the installed Edge on Windows Server for the screen tests.
-            # Check its path up front so they cannot silently skip a missing browser.
-            if ($env:SUITE -in 'eva-runtime', 'runtime-connections') {
-              $env:EVA_TEST_BROWSER = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-              if (-not (Test-Path -LiteralPath $env:EVA_TEST_BROWSER -PathType Leaf)) {
-                throw 'The Windows screen tests need Microsoft Edge'
-              }
-              (Get-Item -LiteralPath $env:EVA_TEST_BROWSER).VersionInfo.ProductVersion
-            }
             if ($env:SUITE -eq 'workspace') {
               cargo test --workspace --locked --no-fail-fast --exclude eva-cli --exclude eva-runtime --exclude eva-web
-            } elseif ($env:SUITE -in 'eva-runtime', 'runtime-connections') {
-              # Keep the disk-heavy groups on their own runner. Both jobs use
-              # the same list. Every new test belongs to one or the other.
-              $connections = 'agent_spaces::', 'custom_routines::', 'harness_chat::', 'model_connections::', 'other_evas::'
-              $filters = if ($env:SUITE -eq 'runtime-connections') {
+            } elseif ($env:SUITE -in 'eva-runtime', 'runtime-connections', 'runtime-peers') {
+              # One serial run took 57 minutes. The three groups accounted for
+              # about 19 minutes each. Give a test matching both lists to peers only.
+              $peers = 'other_evas::'
+              $connections = 'agent_spaces::', 'custom_routines::', 'harness_chat::', 'model_connections::', 'work_sessions::'
+              [string[]]$filters = if ($env:SUITE -eq 'runtime-peers') {
+                $peers
+              } elseif ($env:SUITE -eq 'runtime-connections') {
+                "--skip=$peers"
                 $connections
               } else {
+                if (-not $env:EVA_TEST_BROWSER -or -not (Test-Path -LiteralPath $env:EVA_TEST_BROWSER -PathType Leaf)) {
+                  throw 'The Windows screen tests need the prepared browser'
+                }
+                "--skip=$peers"
                 $connections | ForEach-Object { "--skip=$_" }
               }
               cargo test --locked --no-fail-fast -p eva-runtime -- @filters
