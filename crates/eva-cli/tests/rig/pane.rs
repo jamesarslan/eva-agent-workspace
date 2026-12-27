@@ -102,8 +102,11 @@ impl Pane {
     }
 
     pub fn resize(&self, columns: usize, height: usize) {
-        self.paper.lock().unwrap().term.resize(columns, height);
-        let _ = self.master.resize(PtySize { rows: height as u16, cols: columns as u16, pixel_width: 0, pixel_height: 0 });
+        // A repaint for the new size must see a reflowed screen, even if it arrives during the ioctl.
+        let mut paper = self.paper.lock().unwrap();
+        let size = PtySize { rows: height as u16, cols: columns as u16, pixel_width: 0, pixel_height: 0 };
+        self.master.resize(size).expect("resize the pseudo-terminal");
+        paper.term.resize(columns, height);
     }
 
     /// Keys come one by one and are not shown by the terminal itself.

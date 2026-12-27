@@ -313,7 +313,11 @@ impl Term {
         if self.wide_dots && AMBIGUOUS.contains(c) {
             wide = 2;
         }
-        // Nothing here is narrower than a wide sign, but a window can be.
+        // With autowrap off, overwrite the margin. A wide sign needs two cells.
+        let wrap = self.modes.get("7") != Some(&false);
+        if !wrap && self.col + wide > self.columns {
+            return;
+        }
         wide = wide.min(self.columns);
         if wide == 0 {
             let at = if self.full { self.col } else { self.col.saturating_sub(1) };
@@ -322,7 +326,7 @@ impl Term {
             }
             return;
         }
-        if self.full || self.col + wide > self.columns {
+        if wrap && (self.full || self.col + wide > self.columns) {
             self.down(true);
             self.col = 0;
         }
@@ -330,6 +334,13 @@ impl Term {
         let line = &mut self.rows[self.row].cells;
         while line.len() < at + wide {
             line.push(Cell { sign: " ".into() });
+        }
+        // Overwriting either half of a wide sign clears its other half.
+        if at > 0 && line[at].sign.is_empty() {
+            line[at - 1].sign = " ".into();
+        }
+        if line.get(at + wide).is_some_and(|cell| cell.sign.is_empty()) {
+            line[at + wide].sign = " ".into();
         }
         line[at].sign = c.into();
         if wide == 2 {
@@ -427,4 +438,13 @@ impl Term {
         }
         lines
     }
+}
+
+#[test]
+fn the_right_edge_only_wraps_when_enabled() {
+    let mut term = Term::new(4, 6);
+    term.feed(b"abcde\r\x1b[?7");
+    term.feed("labcdef\r\nabc界\r\nab界f\r\n".as_bytes());
+    term.feed(b"\x1b[?7habcde");
+    assert_eq!(term.screen(), ["abcd", "abcf", "abc", "ab f", "abcd", "e"]);
 }
