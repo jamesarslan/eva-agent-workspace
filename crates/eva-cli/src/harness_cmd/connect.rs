@@ -48,12 +48,13 @@ pub(super) type Notice = Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) struct Listens {
     pub(super) notice: Notice,
     pub(super) progress: Option<Arc<dyn Fn(ModelProgress) + Send + Sync>>,
+    pub(super) gcloud_run: Option<eva_model_vertex::auth::GcloudRun>,
 }
 
 impl Listens {
     /// `notice` gets plain messages about the model, such as a retry or that it cannot use tools.
     pub(crate) fn new(notice: impl Fn(&str) + Send + Sync + 'static) -> Self {
-        Self { notice: Arc::new(notice), progress: None }
+        Self { notice: Arc::new(notice), progress: None, gcloud_run: None }
     }
 
     /// `meter` counts how far the model is with its answers.
@@ -408,7 +409,7 @@ pub(crate) fn connect(
                 key_lane,
                 sa_lane,
                 stand_in_key,
-                &listens.notice,
+                listens,
             )
         }
         Provider::ChatGpt => {
@@ -1005,8 +1006,13 @@ fn on_vertex(
     key_lane: Option<&ConfiguredLane>,
     sa_lane: Option<&ConfiguredLane>,
     stand_in_key: Option<ConfiguredLane>,
-    on_notice: &Notice,
+    listens: &Listens,
 ) -> Result<Connection, Failure> {
+    let on_notice = &listens.notice;
+    let for_run = |source: Arc<eva_model_vertex::GcloudTokenSource>| match &listens.gcloud_run {
+        Some(run) => run.source(&source),
+        None => source,
+    };
     let project = settings.vertex_project.value.clone().unwrap_or_default();
     let model = settings.vertex_model.value.clone().unwrap_or_default();
     let location = settings.vertex_location.value.clone();
@@ -1038,7 +1044,7 @@ fn on_vertex(
         let expanded = crate::lanes_cmd::prepare_google_file(crate::lanes_cmd::GoogleFileKind::ServiceAccount, sa_path, &home)
             .map_err(|why| Failure::new(EXIT_AUTH_ERROR, why))?
             .expanded;
-        let client = VertexClient::new(config, eva_model_vertex::shared_gcloud_for_file(&expanded)).map_err(vertex_failure)?;
+        let client = VertexClient::new(config, for_run(eva_model_vertex::shared_gcloud_for_file(&expanded))).map_err(vertex_failure)?;
         (None, Some(expanded), client)
     } else {
         let client = match RelayKeyTokenSource::from_env().map_err(|e| e.to_string())? {
@@ -1047,9 +1053,11 @@ fn on_vertex(
                 VertexClient::new(config, Arc::new(relay_key))
             }
             None => {
-                let client = VertexClient::with_default_gcloud(config);
-                if client.is_ok() {
-                    eva_model_vertex::shared_gcloud().fetch_ahead();
+                let source = eva_model_vertex::shared_gcloud();
+                let client = VertexClient::new(config, for_run(source.clone()));
+                // A run starts its turn immediately, after installing its signal handlers.
+                if client.is_ok() && listens.gcloud_run.is_none() {
+                    source.fetch_ahead();
                 }
                 client
             }

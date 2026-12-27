@@ -635,6 +635,7 @@ struct PlainRun {
     helpers: Arc<crate::front::helpers::FolderHelpers>,
     folder: PathBuf,
     ctrlc: CtrlcState,
+    _gcloud_run: Option<eva_model_vertex::auth::GcloudRun>,
     /// The run is shown like a chat: who counts for it, what is allowed, and what to stop at the end.
     drawn: Option<(LiveMeter, crate::asking_off::Allowed)>,
     taken: shown::Taken,
@@ -710,6 +711,7 @@ impl PlainRun {
             }));
         }
         let connection = if mode == ApprovalMode::Run {
+            listens.gcloud_run = Some(Default::default());
             connect_run(args, saved.current(), &listens, view).map_err(room::explained)?
         } else {
             connect(args, saved.current(), &listens)?
@@ -749,7 +751,18 @@ impl PlainRun {
             )));
         }
         saved.notes.extend(note);
-        let ctrlc = CtrlcState::install(plugins.cleanup());
+        let mut cleanup = plugins.cleanup();
+        if let Some(run) = &listens.gcloud_run {
+            let stop = run.on_exit();
+            let plugins = cleanup.take();
+            cleanup = Some(Arc::new(move || {
+                stop();
+                if let Some(close) = &plugins {
+                    close();
+                }
+            }));
+        }
+        let ctrlc = CtrlcState::install(cleanup);
         // A chat that is told to end still ends at once.
         #[cfg(unix)]
         if mode == ApprovalMode::Run {
@@ -773,6 +786,7 @@ impl PlainRun {
             nobody,
             extra_usage,
             connection,
+            _gcloud_run: listens.gcloud_run,
             saved,
             harness,
             approval,

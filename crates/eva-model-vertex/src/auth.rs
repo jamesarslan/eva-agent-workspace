@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, TryLockError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -284,6 +284,44 @@ fn adc_stamp() -> Option<(u64, SystemTime)> {
     Some((meta.len(), meta.modified().ok()?))
 }
 
+/// A terminal run may finish while its network thread is still signing in.
+/// Only the commands of this run must finish before the process exits.
+#[derive(Default)]
+pub struct GcloudRun(Arc<RunState>);
+
+#[derive(Default)]
+struct RunState {
+    stopped: AtomicBool,
+    children: RwLock<()>,
+}
+
+impl GcloudRun {
+    /// Keep the shared cache and give this run ownership of its own subprocesses.
+    pub fn source(&self, shared: &GcloudTokenSource) -> Arc<GcloudTokenSource> {
+        Arc::new(GcloudTokenSource { run: Some(self.0.clone()), ..shared.same_source() })
+    }
+
+    /// Also used before an immediate exit, which does not drop the run.
+    pub fn on_exit(&self) -> impl Fn() + Send + Sync + 'static {
+        let state = self.0.clone();
+        move || state.stop()
+    }
+}
+
+impl RunState {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        // Each reader releases its place only after reaping its own child.
+        drop(self.children.write().unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+impl Drop for GcloudRun {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
 /// Fetches Google Application Default Credentials access tokens by invoking
 /// `gcloud auth application-default print-access-token` directly (no shell).
 ///
@@ -300,6 +338,7 @@ pub struct GcloudTokenSource {
     dead: Arc<Mutex<Option<DeadSignIn>>>,
     refreshing: Arc<AtomicBool>,
     asking: Arc<Mutex<()>>,
+    run: Option<Arc<RunState>>,
 }
 
 /// The one token source of this process. `gcloud` needs seconds to start, so chats, runs and
@@ -352,6 +391,7 @@ impl GcloudTokenSource {
             dead: Arc::default(),
             refreshing: Arc::default(),
             asking: Arc::default(),
+            run: None,
         }
     }
 
@@ -391,18 +431,22 @@ impl GcloudTokenSource {
         self
     }
 
+    fn same_source(&self) -> Self {
+        Self {
+            program: self.program.clone(), credentials_file: self.credentials_file.clone(),
+            timeout: self.timeout, wait_notice: self.wait_notice,
+            ttl: self.ttl, cache: Arc::clone(&self.cache), refreshing: Arc::clone(&self.refreshing),
+            asking: Arc::clone(&self.asking), dead: Arc::clone(&self.dead), run: self.run.clone(),
+        }
+    }
+
     /// Fetch a token in the background while the person still types, so the first message does not
     /// wait for `gcloud`. Says nothing, also when it fails; the next real request asks again.
     pub fn fetch_ahead(&self) {
         if self.ttl.is_zero() || self.has_cached_token() || self.asking.try_lock().is_err() {
             return;
         }
-        let source = Self {
-            program: self.program.clone(), credentials_file: self.credentials_file.clone(),
-            timeout: self.timeout, wait_notice: self.wait_notice,
-            ttl: self.ttl, cache: Arc::clone(&self.cache), refreshing: Arc::clone(&self.refreshing),
-            asking: Arc::clone(&self.asking), dead: Arc::clone(&self.dead),
-        };
+        let source = self.same_source();
         let _ = thread::Builder::new().name("gcloud-ahead".into()).spawn(move || {
             let Ok(_asking) = source.asking.try_lock() else { return };
             let _ = source.fetch_locked(None, false, true);
@@ -418,10 +462,11 @@ impl GcloudTokenSource {
         let (program, credentials_file, timeout) =
             (self.program.clone(), self.credentials_file.clone(), self.timeout);
         let (cache, refreshing) = (self.cache.clone(), self.refreshing.clone());
+        let run = self.run.clone();
         thread::spawn(move || {
             if let Ok(before) = credentials_file.as_deref().map(validated_credentials).transpose() {
                 let (path, before_meta) = before.map_or((None, None), |(p, m)| (Some(p), Some(m)));
-                if let Ok(token) = fetch_fresh(&program, path.as_deref(), timeout, None) {
+                if let Ok(token) = fetch_fresh(&program, path.as_deref(), timeout, None, run.as_deref()) {
                     let still_same = credentials_file.as_deref().is_none_or(|raw| {
                         validated_credentials(raw).is_ok_and(|(_, after)| before_meta.as_ref() == Some(&after))
                     });
@@ -524,7 +569,7 @@ impl GcloudTokenSource {
         let (result, fetched_meta) = loop {
             let (path, mut meta) = validated.take().map_or((None, None), |(p, m)| (Some(p), Some(m)));
             let first_notice = (!noted && !retried_swap).then_some(say).flatten().map(|cb| (self.wait_notice, cb));
-            let res = match fetch_fresh(&self.program, path.as_deref(), self.timeout, first_notice) {
+            let res = match fetch_fresh(&self.program, path.as_deref(), self.timeout, first_notice, self.run.as_deref()) {
                 Err(TokenError::Timeout(_)) => {
                     if let Some(cb) = say {
                         cb(GCLOUD_RETRY_NOTICE);
@@ -535,7 +580,7 @@ impl GcloudTokenSource {
                     };
                     let (retry_path, retry_meta) = retry.map_or((None, None), |(p, m)| (Some(p), Some(m)));
                     meta = retry_meta;
-                    match fetch_fresh(&self.program, retry_path.as_deref(), self.timeout, None) {
+                    match fetch_fresh(&self.program, retry_path.as_deref(), self.timeout, None, self.run.as_deref()) {
                         Err(TokenError::Timeout(_)) => Err(TokenError::Timeout(started.elapsed())),
                         other => other,
                     }
@@ -663,7 +708,13 @@ fn fetch_fresh(
     credentials_file: Option<&Path>,
     timeout: Duration,
     wait_notice: Option<(Duration, &dyn Fn(&str))>,
+    run: Option<&RunState>,
 ) -> Result<AccessToken, TokenError> {
+    let active = run.map(|state| state.children.read().unwrap_or_else(|e| e.into_inner()));
+    let stopped = || run.is_some_and(|state| state.stopped.load(Ordering::SeqCst));
+    if stopped() {
+        return Err(TokenError::Failed("The run ended.".into()));
+    }
     let mut cmd = build_gcloud_command(program);
     cmd.env(eva_router::GCLOUD_KEEPS_NO_LOG.0, eva_router::GCLOUD_KEEPS_NO_LOG.1);
     if let Some(path) = credentials_file {
@@ -699,9 +750,12 @@ fn fetch_fresh(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 let now = Instant::now();
-                if now >= deadline {
+                if now >= deadline || stopped() {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if stopped() {
+                        return Err(TokenError::Failed("The run ended.".into()));
+                    }
                     if credentials_file.is_none()
                         && eva_router::google_needs_sign_in(&output_of(stderr, Duration::from_millis(50)))
                     {
@@ -728,6 +782,7 @@ fn fetch_fresh(
         }
     };
 
+    drop(active);
     if status.success() {
         let token = output_of(stdout, OUTPUT_LIMIT);
         if !token.is_empty() {
@@ -1158,6 +1213,31 @@ mod tests {
         assert_eq!(token, AccessToken::new("tok-quick"));
         assert_eq!(fake.calls(), 1);
         assert!(notices.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_one_run_reaps_its_sign_in_and_leaves_the_shared_source_available() {
+        let fake = FakeGcloud::new("one-run", "if [ \"$c\" = 1 ]; then exec sleep 45; fi\necho demo");
+        let shared = fake.source(Duration::from_secs(30), Duration::from_secs(5));
+        let run = GcloudRun::default();
+        let owned = run.source(&shared);
+        let other = GcloudRun::default();
+        let worker = std::thread::spawn({
+            let owned = owned.clone();
+            move || owned.access_token()
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        while fake.calls() == 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fake.calls(), 1);
+        drop(run);
+        assert!(worker.join().unwrap().is_err());
+        assert!(owned.access_token().is_err(), "a late retry started a new command");
+        assert_eq!(other.source(&shared).access_token().unwrap(), AccessToken::new("demo"));
+        assert!(shared.has_cached_token());
+        assert_eq!(fake.calls(), 2);
     }
 
     #[cfg(unix)]

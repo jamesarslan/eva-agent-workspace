@@ -1138,7 +1138,7 @@ fn vertex_run_ends_at_once_on_sigterm_while_gcloud_hangs() {
     let pid = pid_file.display();
     write_fake_gcloud(&bin, &format!("#!/bin/sh\necho $$ > '{pid}.new'; /bin/mv '{pid}.new' '{pid}'\nexec /bin/sleep 60\n"));
 
-    let child = eva_command(
+    let mut child = eva_command(
         &[
             "run",
             "--output-format",
@@ -1161,19 +1161,35 @@ fn vertex_run_ends_at_once_on_sigterm_while_gcloud_hangs() {
     .stderr(Stdio::piped())
     .spawn()
     .unwrap();
+    // Prefetch can start gcloud before Eva installs its signal handlers.
+    // The first user message is saved only once the run has entered its turn.
+    let sessions = scratch.eva_home().join("work-native");
+    let ready = || {
+        pid_file.is_file()
+            && eva_harness::find_latest_session(&sessions, &ws)
+                .is_ok_and(|session| session.is_some_and(|s| s.title.as_deref() == Some("Say hi")))
+    };
     let until = std::time::Instant::now() + DEFAULT_CMD_TIMEOUT;
-    while !pid_file.exists() && std::time::Instant::now() < until {
+    while !ready() && child.try_wait().unwrap().is_none() && std::time::Instant::now() < until {
         thread::sleep(std::time::Duration::from_millis(20));
     }
-    let gcloud = fs::read_to_string(&pid_file).expect("gcloud was started");
 
-    let kill = |signal: &str, pid: &str| Command::new("/bin/kill").args([signal, pid]).status().unwrap();
-    assert!(kill("-TERM", &child.id().to_string()).success());
+    let kill = |signal: &str, pid: &str| Command::new("/bin/kill").args([signal, pid]).stderr(Stdio::null()).status().unwrap();
+    let sent = child.try_wait().unwrap().is_none() && ready() && kill("-TERM", &child.id().to_string()).success();
+    if !sent {
+        let _ = child.kill();
+    }
     // Far less than the 45 seconds that one try of gcloud may take.
     let out = wait_child_with_timeout(child, std::time::Duration::from_secs(20));
-    kill("-KILL", gcloud.trim());
+    if let Ok(gcloud) = fs::read_to_string(&pid_file) {
+        if kill("-0", gcloud.trim()).success() {
+            kill("-KILL", gcloud.trim());
+            panic!("the sign-in process was left running");
+        }
+    }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(sent, "could not signal a running turn with gcloud waiting: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.status.code(), Some(130), "stdout:\n{stdout}\nstderr:\n{}", String::from_utf8_lossy(&out.stderr));
     let last: Value = serde_json::from_str(stdout.lines().last().expect("a last line")).expect("valid JSON");
     assert_eq!((&last["type"], &last["stop_reason"]), (&json!("result"), &json!("cancelled")), "{last}");
