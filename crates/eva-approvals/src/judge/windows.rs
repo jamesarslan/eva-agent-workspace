@@ -11,6 +11,9 @@ use super::{
 mod cmd_line;
 mod powershell;
 
+#[cfg(windows)]
+use std::path::{Component, Path, PathBuf};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shell {
     Cmd,
@@ -440,6 +443,37 @@ fn has_short_name(text: &str) -> bool {
         stem.len() <= 8 && stem.rsplit_once('~').is_some_and(|(name, number)| !name.is_empty() && !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
     };
     text.split(['/', '\\']).any(short)
+}
+
+/// A project opened by its long name can be reached through a Windows short name, including
+/// one in a parent folder. Check every folder without following links. The file may be new.
+#[cfg(windows)]
+pub(super) fn below_short_name(path: &Path, project: &Path) -> Option<PathBuf> {
+    let mut parts = path.components();
+    for wanted in project.components() {
+        let given = parts.next()?;
+        if given == wanted {
+            continue;
+        }
+        let (Component::Normal(a), Component::Normal(b)) = (given, wanted) else { return None };
+        if !a.eq_ignore_ascii_case(b) && !has_short_name(a.to_str()?) && !has_short_name(b.to_str()?) {
+            return None;
+        }
+    }
+
+    let (mut given, mut wanted) = (PathBuf::new(), PathBuf::new());
+    for (a, b) in path.components().zip(project.components()) {
+        given.push(a);
+        wanted.push(b);
+        if matches!(a, Component::Normal(_)) {
+            let id = own::windows_file_identity(&wanted)?;
+            if !id.is_dir || given != wanted && own::windows_file_identity(&given)? != id {
+                return None;
+            }
+        }
+    }
+    let rest = parts.as_path();
+    rest.components().all(|c| matches!(c, Component::Normal(_))).then(|| rest.to_path_buf())
 }
 
 /// Whether a short name stands for something that Eva cannot look up, or for a file with passwords.

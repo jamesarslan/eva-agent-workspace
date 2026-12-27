@@ -2079,7 +2079,10 @@ impl Ctx {
                 None => return Place::Unknown,
             }
         };
-        match self.relative(&abs) {
+        let rest = self.relative(&abs);
+        #[cfg(windows)]
+        let rest = rest.or_else(|| windows::below_short_name(&abs, project));
+        match rest {
             // Windows does not tell `A` from `a`, so the project keeps the spelling it has here.
             Some(rest) if rest.as_os_str().is_empty() => Place::Inside(project.clone()),
             Some(rest) => Place::Inside(project.join(rest)),

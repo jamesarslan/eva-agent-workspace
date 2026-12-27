@@ -452,6 +452,22 @@ mod on_windows {
     }
 
     #[test]
+    fn a_short_looking_name_is_no_proof_of_a_project() {
+        let long = project().canonicalize().unwrap();
+        let sibling = project().with_file_name("DEMO-R~9");
+        std::fs::create_dir(&sibling).unwrap();
+        let link = project().with_file_name("DEMO-R~7");
+        let mut folders = vec![sibling, project().with_file_name("DEMO-R~8")];
+        if std::os::windows::fs::symlink_dir(project(), &link).is_ok() {
+            folders.push(link);
+        }
+        for folder in folders {
+            let step = judge_call("write_file", &json!({"path": folder.join("new.rs"), "content": "x"}), &long);
+            assert!(step.findings.iter().any(|f| f.reason == reason::CHANGE_OUTSIDE), "{:?}", step.findings);
+        }
+    }
+
+    #[test]
     fn a_file_on_another_computer_asks_before_anybody_looks_there() {
         let started = std::time::Instant::now();
         for line in ["cat //192.0.2.10/share/a.txt", "cp a.txt //192.0.2.10/share/", "cat < //192.0.2.10/share/a.txt"] {
