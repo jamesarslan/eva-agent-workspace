@@ -59,7 +59,7 @@ jobs:
             ) | .id)') || fresh
           [[ $run =~ ^[0-9]+$ ]] || fresh
           tested=$(gh api "$api/actions/runs/$run/jobs?per_page=100" |
-            jq -er 'select(.total_count == (.jobs | length) and .total_count >= 16 and
+            jq -er 'select(.total_count == (.jobs | length) and .total_count >= 17 and
               all(.jobs[]; .status == "completed" and .conclusion == "success")) |
               [.jobs[].name | select(test("^Source [0-9a-f]{40}$"))] |
               select(length == 1) | .[0] | split(" ")[1]') || fresh
@@ -98,6 +98,8 @@ jobs:
         include:
           - os: ubuntu-latest
             suite: standalone
+          - os: windows-latest
+            suite: runtime-connections
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -195,7 +197,7 @@ jobs:
           try {
             # Use the installed Edge on Windows Server for the screen tests.
             # Check its path up front so they cannot silently skip a missing browser.
-            if ($env:SUITE -eq 'eva-runtime') {
+            if ($env:SUITE -in 'eva-runtime', 'runtime-connections') {
               $env:EVA_TEST_BROWSER = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
               if (-not (Test-Path -LiteralPath $env:EVA_TEST_BROWSER -PathType Leaf)) {
                 throw 'The Windows screen tests need Microsoft Edge'
@@ -204,7 +206,17 @@ jobs:
             }
             if ($env:SUITE -eq 'workspace') {
               cargo test --workspace --locked --no-fail-fast --exclude eva-cli --exclude eva-runtime --exclude eva-web
-            } elseif ($env:SUITE -in 'eva-cli', 'eva-runtime', 'eva-web') {
+            } elseif ($env:SUITE -in 'eva-runtime', 'runtime-connections') {
+              # Keep the disk-heavy groups on their own runner. Both jobs use
+              # the same list. Every new test belongs to one or the other.
+              $connections = 'agent_spaces::', 'custom_routines::', 'harness_chat::', 'model_connections::', 'other_evas::'
+              $filters = if ($env:SUITE -eq 'runtime-connections') {
+                $connections
+              } else {
+                $connections | ForEach-Object { "--skip=$_" }
+              }
+              cargo test --locked --no-fail-fast -p eva-runtime -- @filters
+            } elseif ($env:SUITE -in 'eva-cli', 'eva-web') {
               cargo test --locked --no-fail-fast -p $env:SUITE
             } else {
               throw 'Unknown test group'
