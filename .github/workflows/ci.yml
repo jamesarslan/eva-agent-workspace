@@ -151,17 +151,25 @@ jobs:
         if: matrix.suite == 'eva-cli' && runner.os != 'Windows'
         run: cargo build --workspace --locked --bin eva-d
 
-      - name: Build the CLI for web help checks
-        if: matrix.suite == 'eva-web'
-        run: cargo build --locked -p eva-cli --bin eva
-
-      - name: Check Linux browser dependencies
-        if: runner.os == 'Linux' && matrix.suite == 'eva-web'
+      # Start one isolated browser before the parallel tests. On a cold
+      # runner several concurrent first launches can all miss the initial
+      # DevTools handshake. Keep the product and test deadlines unchanged.
+      - name: Check the Linux browser before running the suite
+        if: runner.os == 'Linux' && (matrix.suite == 'eva-runtime' || matrix.suite == 'eva-web')
         shell: bash
         run: |
           browser=$(command -v google-chrome)
           "$browser" --version
-          node --version
+          if [[ "$SUITE" == eva-web ]]; then node --version; fi
+          scratch=$(mktemp -d "$RUNNER_TEMP/chrome.XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          mkdir -m 700 "$scratch/runtime"
+          env -i PATH="$PATH" HOME="$scratch" XDG_RUNTIME_DIR="$scratch/runtime" \
+            timeout -k 5s 45s "$browser" --headless=new --disable-gpu --no-first-run \
+              --user-data-dir="$scratch/profile" --disable-background-networking \
+              --disable-extensions --disable-sync --no-default-browser-check \
+              --dump-dom 'data:text/html,<body>ready</body>' > "$scratch/page"
+          grep -Fq '<body>ready</body>' "$scratch/page"
           echo "EVA_TEST_BROWSER=$browser" >> "$GITHUB_ENV"
 
       - name: Test ${{ matrix.suite }} (Unix)
@@ -175,7 +183,19 @@ jobs:
           mkdir -p "$USERPROFILE" "$EVA_HOME"
           case "$SUITE" in
             workspace) cargo test --workspace --locked --no-fail-fast --exclude eva-cli --exclude eva-runtime --exclude eva-web ;;
-            eva-cli|eva-runtime|eva-web) cargo test --locked --no-fail-fast -p "$SUITE" ;;
+            eva-runtime)
+              if [[ "$RUNNER_OS" == Linux ]]; then
+                # Only the real browser walks need a launch to themselves.
+                # Use the same filter on both halves and report either failure.
+                walks=agent_screen::walk::
+                result=0
+                cargo test --locked --no-fail-fast -p "$SUITE" -- "$walks" --test-threads=1 || result=$?
+                cargo test --locked --no-fail-fast -p "$SUITE" -- --skip "$walks" || result=$?
+                exit "$result"
+              fi
+              cargo test --locked --no-fail-fast -p "$SUITE"
+              ;;
+            eva-cli|eva-web) cargo test --locked --no-fail-fast -p "$SUITE" ;;
             *) exit 1 ;;
           esac
 
@@ -223,21 +243,20 @@ jobs:
             if ($env:SUITE -eq 'workspace') {
               cargo test --workspace --locked --no-fail-fast --exclude eva-cli --exclude eva-runtime --exclude eva-web
             } elseif ($env:SUITE -in 'eva-runtime', 'runtime-connections', 'runtime-peers') {
-              # One serial run took 57 minutes. The three groups accounted for
-              # about 19 minutes each. Give a test matching both lists to peers only.
-              $peers = 'other_evas::'
-              $connections = 'agent_spaces::', 'custom_routines::', 'harness_chat::', 'model_connections::', 'work_sessions::'
+              # Balance by measured duration, not test count. A test matching
+              # both lists belongs to peers. New modules run in the main group.
+              $peers = 'other_evas::', 'harness_chat::', 'work_policy::', 'memory::'
+              $connections = 'agent_spaces::', 'custom_routines::', 'model_connections::', 'work_sessions::'
               [string[]]$filters = if ($env:SUITE -eq 'runtime-peers') {
                 $peers
               } elseif ($env:SUITE -eq 'runtime-connections') {
-                "--skip=$peers"
+                $peers | ForEach-Object { "--skip=$_" }
                 $connections
               } else {
                 if (-not $env:EVA_TEST_BROWSER -or -not (Test-Path -LiteralPath $env:EVA_TEST_BROWSER -PathType Leaf)) {
                   throw 'The Windows screen tests need the prepared browser'
                 }
-                "--skip=$peers"
-                $connections | ForEach-Object { "--skip=$_" }
+                ($peers + $connections) | ForEach-Object { "--skip=$_" }
               }
               cargo test --locked --no-fail-fast -p eva-runtime -- @filters
             } elseif ($env:SUITE -in 'eva-cli', 'eva-web') {
