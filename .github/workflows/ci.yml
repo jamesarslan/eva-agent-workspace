@@ -21,6 +21,11 @@ jobs:
     name: Build & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      # Retain source lines for backtraces without linking full debug data
+      # into every test binary. Release artifacts use their own profiles.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     permissions:
       contents: read
     strategy:
@@ -53,7 +58,7 @@ jobs:
           export USERPROFILE="$SCRATCH/home"
           export EVA_HOME="$SCRATCH/eva-home"
           mkdir -p "$USERPROFILE" "$EVA_HOME"
-          cargo test --workspace --locked
+          cargo test --workspace --locked --no-fail-fast
 
       - name: Test workspace (Windows)
         if: runner.os == 'Windows'
@@ -72,7 +77,8 @@ jobs:
           $env:USERPROFILE = "$scratch\home"
           $env:EVA_HOME = "$scratch\eva-home"
           try {
-            cargo test --workspace --locked
+            cargo test --workspace --locked --no-fail-fast
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $scratch
           }
@@ -88,7 +94,7 @@ jobs:
           export USERPROFILE="$SCRATCH/home"
           export EVA_HOME="$SCRATCH/eva-home"
           mkdir -p "$USERPROFILE" "$EVA_HOME"
-          cargo test -p eva-cli --no-default-features --locked
+          cargo test -p eva-cli --no-default-features --locked --no-fail-fast
           cargo run -p xtask --locked -- agent-repo example/eva-agent-cli "$SCRATCH/agent"
           cd "$SCRATCH/agent" && cargo check --workspace --all-targets --locked
 

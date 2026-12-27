@@ -21,6 +21,10 @@ jobs:
     name: Build, test, install, remove (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      # Retain source lines for backtraces without linking full debug data.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     strategy:
       fail-fast: false
       matrix:
@@ -49,7 +53,7 @@ jobs:
           SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/eva-ci.XXXXXX")"
           export USERPROFILE="$SCRATCH/home" EVA_HOME="$SCRATCH/eva-home"
           mkdir -p "$USERPROFILE" "$EVA_HOME"
-          cargo test --workspace --locked
+          cargo test --workspace --locked --no-fail-fast
 
       - name: Test (Windows)
         if: runner.os == 'Windows'
@@ -63,7 +67,8 @@ jobs:
           if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $env:USERPROFILE ".cargo" }
           $env:USERPROFILE = "$scratch\home"
           $env:EVA_HOME = "$scratch\eva-home"
-          cargo test --workspace --locked
+          cargo test --workspace --locked --no-fail-fast
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install and remove (Unix)
         if: runner.os != 'Windows'
