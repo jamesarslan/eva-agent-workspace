@@ -13,6 +13,7 @@ use unicode_segmentation::UnicodeSegmentation;
 /// Rows that are held back until the column widths are fixed: enough for most tables, and a slow
 /// model still shows a long one while it writes.
 const SAMPLE: usize = 12;
+const LIVE_SAMPLE: usize = 6;
 /// Keep at most 40 plain rows readable for `markdown/chart.rs`.
 const MAX_KEPT_ROWS: usize = 40;
 
@@ -58,14 +59,16 @@ pub(super) struct Table {
     rows: Vec<Vec<String>>,
     head_cells: Vec<Cell>,
     spec_aligns: Vec<Align>,
+    sample: usize,
     mode: Mode,
 }
 
 impl Table {
-    pub(super) fn new(head_raw: Vec<String>, aligns: Vec<Align>, paint: Paint) -> Self {
+    pub(super) fn new(head_raw: Vec<String>, aligns: Vec<Align>, paint: Paint, live: bool) -> Self {
         let head_cells: Vec<Cell> = head_raw.iter().map(|raw| Cell::parse(raw, paint)).collect();
         let head: Vec<String> = head_cells.iter().map(|c| c.plain.clone()).collect();
-        Self { head, rows: Vec::new(), head_cells, spec_aligns: aligns, mode: Mode::Open(Vec::new()) }
+        let sample = if live { LIVE_SAMPLE } else { SAMPLE };
+        Self { head, rows: Vec::new(), head_cells, spec_aligns: aligns, sample, mode: Mode::Open(Vec::new()) }
     }
 
     /// Plain header texts, kept readable for `markdown/chart.rs`.
@@ -86,7 +89,7 @@ impl Table {
         match &mut self.mode {
             Mode::Open(pending) => {
                 pending.push(row_cells);
-                if pending.len() == SAMPLE {
+                if pending.len() == self.sample {
                     self.commit(columns, paint, out);
                 }
             }

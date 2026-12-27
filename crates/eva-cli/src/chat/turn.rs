@@ -210,6 +210,7 @@ fn watch_with<K: Keys, W: Write>(
     let mut view = View {
         paint: screen.paint(),
         markdown: Markdown::new(screen.columns(), screen.paint())
+            .live_tables()
             .charts(crate::terminal::shows_charts() && screen.motion() != eva_tui::Motion::Words)
             .images(matches!(images, InlineImages::On(_))),
         images,
@@ -219,7 +220,7 @@ fn watch_with<K: Keys, W: Write>(
         shown_images: HashSet::new(),
         pending_tool_image: None,
         tool_image_shown: false,
-        thought: Markdown::new(screen.columns(), Paint::PLAIN),
+        thought: Markdown::new(screen.columns(), Paint::PLAIN).live_tables(),
         thinking: false,
         show_thinking: show_thinking || crate::terminal::shows_thinking(),
         work: Work { doing: Doing::Thinking, since: now, heard: now, stop: "" },

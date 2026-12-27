@@ -86,6 +86,7 @@ pub struct Markdown {
     fence: Option<Fence>,
     pending_head: Option<String>,
     table: Option<Table>,
+    live_tables: bool,
     charts: bool,
     images: bool,
     images_left: usize,
@@ -120,6 +121,7 @@ impl Markdown {
             fence: None,
             pending_head: None,
             table: None,
+            live_tables: false,
             charts: true,
             images: false,
             images_left: MAX_INLINE_IMAGES,
@@ -127,6 +129,13 @@ impl Markdown {
             blank: true,
             after_heading: false,
         }
+    }
+
+    /// Show the first rows sooner when waiting for a model. Replaying a complete
+    /// answer can use a larger sample to give long cells more room.
+    pub fn live_tables(mut self) -> Self {
+        self.live_tables = true;
+        self
     }
 
     pub fn charts(mut self, on: bool) -> Self {
@@ -322,7 +331,7 @@ impl Markdown {
             if let Some(aligns) = parse_separator(text) {
                 let head = cells(&head_line);
                 if head.len() == aligns.len() {
-                    self.table = Some(Table::new(head, aligns, self.paint));
+                    self.table = Some(Table::new(head, aligns, self.paint, self.live_tables));
                     self.blank = false;
                     self.after_heading = false;
                     return;
@@ -1427,6 +1436,22 @@ mod tests {
                 "+--------+-------+\n",
             )
         );
+    }
+
+    #[test]
+    fn live_tables_show_the_first_six_rows_then_stream_without_repeating_them() {
+        let mut md = Markdown::new(60, Paint::PLAIN).live_tables().charts(false);
+        assert_eq!(md.push("| Name | Note |\n|---|---|\n"), "");
+        for i in 1..=5 {
+            assert_eq!(md.push(&format!("| r{i} | ok |\n")), "");
+        }
+        let first = md.push("| r6 | ready |\n");
+        assert!(first.contains("r1") && first.contains("r6"), "{first}");
+        let last = md.push("| r7 | a much longer note |\n") + &md.finish();
+        assert!(!last.contains("r6") && last.contains("r7"), "{last}");
+        let all = first + &last;
+        let frame = width(all.lines().next().unwrap());
+        assert!(all.lines().all(|line| width(line) == frame), "{all}");
     }
 
     #[test]
