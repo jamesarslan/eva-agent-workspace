@@ -25,13 +25,12 @@
       ...(hostCodex ? [{ id: "", label: "Codex", ready: true }] : []),
       ...profiles.filter(p => p.agent === "codex" && !p.existing).map(p => ({ id: p.id, label: p.label, ready: p.ready })),
     ];
-    const ownReady = ownAccounts.some(a => a.ready);
-    const codexReady = codexAccounts.some(a => a.ready);
-    const chatGptReady = ownReady || codexReady;
+    const count = [...codexAccounts, ...ownAccounts].filter(a => a.ready).length;
+    const state = count > 1 ? "signed in · " + count + " accounts" : count ? "signed in" : "sign in";
     const groqReady = saved.some(r => r.provider === "Groq");
     return [
-      row("chatgpt", "ChatGPT", "chatgpt", chatGptReady ? "signed in" : "sign in", {
-        agent: "codex", ready: chatGptReady, words: ["codex", "plus"], accounts: codexAccounts, own: ownAccounts,
+      row("chatgpt", "ChatGPT", "chatgpt", state, {
+        agent: "codex", ready: count > 0, words: ["codex", "plus"], accounts: codexAccounts, own: ownAccounts,
       }),
       row("claude", "Claude Code", "program", "sign in", {
         agent: "claude", accounts: [], note: "A Claude plan answers only through Claude Code, Anthropic's own program.",
@@ -478,14 +477,16 @@
     location.hash = "#/first-steps";
     await wait(() => $(".setup-path #models-sign-in:not([hidden])") && at("chatgpt")?.querySelector(".mark.ok"), "First steps still shows ChatGPT signed out");
     location.hash = "#/models";
-    await wait(() => $(".models-page") && at("chatgpt")?.querySelector(".mark.ok") && !$("#agent-profiles").inert, "no way back to Models");
+    await wait(() => $(".models-page") && at("chatgpt")?.querySelector(".mark.ok") && !$("#agent-profiles").inert && $("#models-refresh:enabled"), "no way back to Models");
 
     // Multi-account sign-out (host + separate) + confirmation sentence + Accounts Manage Sign out & Remove.
     hostCodex = true;
     const loadsBeforeMulti = signInLoads;
     $('#agent-profiles [aria-label="Refresh agent sign-ins"]').click();
     $("#models-refresh").click();
-    await wait(() => signInLoads > loadsBeforeMulti && !$("#agent-profiles").inert, "multi-account refresh");
+    // Both the cached row and the refreshed row are signed in. Wait for the new account count.
+    await wait(() => signInLoads > loadsBeforeMulti && !$("#agent-profiles").inert &&
+      at("chatgpt")?.textContent.includes("signed in · 2 accounts"), "multi-account refresh");
     at("chatgpt").click();
     await wait(() => dialog() && dialog().querySelectorAll(".sign-in-ready-row").length === 2, "multi-account sign-out rows missing");
     checkFit();

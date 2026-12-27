@@ -248,7 +248,7 @@
   .box-pick, .message-box .model-trigger, .box-word { min-height: 44px; }
   .box-pick.is-plus { min-width: 44px; }
   .box-send { width: 44px; height: 44px; }
-  .box-send.has-word { width: auto; }
+  .box-send.has-word { width: auto; min-height: 45px; }
   .box-file-remove { width: 44px; height: 44px; }
 }
 @media (max-width: 640px) {

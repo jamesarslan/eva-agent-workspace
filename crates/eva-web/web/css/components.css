@@ -1975,7 +1975,7 @@ progress::-moz-progress-bar {
 /* The other fields for the day and the time, in the routine editor and on the setup card. */
 .schedule-when { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-weight: 440; }
 .schedule-several { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.schedule-one { display: inline-flex; align-items: center; gap: 6px; }
+.schedule-one { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .schedule-from { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-sm); color: var(--text-muted); }
 :is(.schedule-when, .routine-schedule-row) :is(.schedule-one, .schedule-days, .schedule-from) :is(select, input).studio-input,
 :is(.schedule-when, .routine-schedule-row) > .studio-input { width: auto; min-width: 0; flex: none; }
