@@ -8,7 +8,7 @@ $data = Join-Path $env:USERPROFILE '.eva-runtime'
 $link = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Eva.lnk'
 $classes = 'HKCU:\Software\Classes'
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$health = 'http://127.0.0.1:4310/api/health'
+$health = [uri]'http://127.0.0.1:4310/api/health'
 
 if ($env:CI -ne 'true' -or (Test-Path $app) -or (Test-Path $data)) {
     throw 'This check installs and removes Eva. It runs only on a build runner without Eva.'
@@ -36,7 +36,18 @@ function Wait-Until([scriptblock]$Holds, [string]$What) {
 }
 
 function Answers {
-    try { (Invoke-RestMethod -Uri $health -TimeoutSec 2).data_dir -eq $data } catch { $false }
+    # Health keeps the data path private. The tray records its child in that folder.
+    # Match the child to both the installed program and the socket we actually check.
+    try {
+        $daemonId = [int](Get-Content -Raw -LiteralPath "$data\eva-d.pid")
+        if ($daemonId -le 0 -or (Get-Process -Id $daemonId).Path -ne "$app\eva-d.exe") { return $false }
+        $reply = Invoke-RestMethod -Uri $health -TimeoutSec 2 -NoProxy -MaximumRedirection 0
+        if ($reply.service -cne 'eva-d' -or $reply.status -cne 'ok' -or
+            $reply.bind -ne $health.Authority -or $reply.bearer_auth_enforced -isnot [bool] -or
+            !$reply.bearer_auth_enforced) { return $false }
+        $listener = Get-NetTCPConnection -LocalAddress $health.Host -LocalPort $health.Port -State Listen
+        return $listener.OwningProcess -contains $daemonId
+    } catch { return $false }
 }
 
 function Eva-Processes {
