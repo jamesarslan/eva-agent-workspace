@@ -96,7 +96,12 @@ fn sessions(st: &AppState) -> Result<Vec<SessionLine>, String> {
 /// The same things the Today page lists under "Needs you".
 pub(super) fn needs_you(st: &AppState) -> Option<u32> {
     let (approvals, _) = st.db.pending_approval_summary().ok()?;
-    let questions: u64 = st.questions.pending_threads().iter().filter_map(|t| t["count"].as_u64()).sum();
+    needs_you_with_chats(st, approvals, &st.questions.pending_threads())
+}
+
+/// A chat list must count the same approvals and questions that gave its rows their state.
+pub(super) fn needs_you_with_chats(st: &AppState, approvals: u64, pending: &[Value]) -> Option<u32> {
+    let questions: u64 = pending.iter().filter_map(|t| t["count"].as_u64()).sum();
     let work = st
         .work_sessions
         .as_ref()

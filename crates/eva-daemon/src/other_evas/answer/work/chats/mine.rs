@@ -114,10 +114,10 @@ fn refreshed(here: &Here) -> Option<std::time::Instant> {
 fn read(here: &Here, every: bool) -> Result<Mine, No> {
     let st = app(here)?;
     let conn = here.db.open_conn().map_err(failed)?;
-    let (mut rows, pending_approvals) = all_rows(here, &conn, (!every).then_some(LOOKED_AT))?;
+    let ChatRows { mut rows, approvals, questions } = all_rows(here, &conn, (!every).then_some(LOOKED_AT))?;
     rows.sort_by(|a, b| b.0.said.cmp(&a.0.said));
     rows.extend(before_chats(&conn, &rows)?.into_iter().map(|row| (row, None)));
-    let mut asks = asks(here, &rows, pending_approvals)?;
+    let mut asks = asks(here, &rows, approvals, &questions)?;
     asks.sort_by_key(|ask| {
         rows.iter()
             .position(|(row, _)| match ask.kind {
@@ -203,7 +203,7 @@ fn short(here: &Here, text: &str) -> String {
     if text.chars().count() <= MOST { text } else { text.chars().take(MOST - 1).chain(['…']).collect() }
 }
 
-fn asks(here: &Here, rows: &[(Row, Option<String>)], pending_approvals: u64) -> Result<Vec<Ask>, No> {
+fn asks(here: &Here, rows: &[(Row, Option<String>)], pending_approvals: u64, questions: &[Value]) -> Result<Vec<Ask>, No> {
     let st = app(here)?;
     let title = |agent: &str, id: &str| {
         rows.iter()
@@ -234,7 +234,7 @@ fn asks(here: &Here, rows: &[(Row, Option<String>)], pending_approvals: u64) -> 
             });
         }
     }
-    for chat in st.questions.pending_threads() {
+    for chat in questions {
         let (agent, id) = (chat["dot_id"].as_str().unwrap_or_default(), chat["thread_id"].as_str().unwrap_or_default());
         let first = st.questions.list_pending(Some(agent), Some(id)).into_iter().next();
         let text = first.and_then(|batch| batch.questions.first().map(|question| question.prompt.clone())).unwrap_or_default();

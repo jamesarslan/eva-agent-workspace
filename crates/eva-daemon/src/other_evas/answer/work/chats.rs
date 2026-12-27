@@ -119,11 +119,12 @@ async fn list(here: &Here, seen: Option<String>, wait: u32) -> Result<Chats, No>
     }
 }
 
-/// The pending approval count and the chats in which somebody has to answer, as agent and chat.
-fn waiting_chats(conn: &Connection, st: &AppState) -> Result<(u64, HashSet<(String, String)>), No> {
-    let (pending, steps) = EvaDb::pending_approval_summary_in(conn).map_err(failed)?;
-    let of = |all: Vec<Value>| all.into_iter().filter_map(|t| Some((t["dot_id"].as_str()?.to_string(), t["thread_id"].as_str()?.to_string())));
-    Ok((pending, of(steps).chain(of(st.questions.pending_threads())).collect()))
+/// Keep the inputs to the badge with the rows. Reading them again could give an idle
+/// row a new mark while the caller waits for the question that changed it.
+struct ChatRows {
+    rows: Vec<(Row, Option<String>)>,
+    approvals: u64,
+    questions: Vec<Value>,
 }
 
 fn scrub(db: &EvaDb, text: &str) -> String {
@@ -142,9 +143,13 @@ fn hidden_projects(conn: &Connection) -> Result<HashSet<String>, No> {
 
 /// Every chat and session that somebody may see, with its state and project id.
 /// Callers scrub the rows they keep.
-fn all_rows(here: &Here, conn: &Connection, limit: Option<usize>) -> Result<(Vec<(Row, Option<String>)>, u64), No> {
+fn all_rows(here: &Here, conn: &Connection, limit: Option<usize>) -> Result<ChatRows, No> {
     let st = app(here)?;
-    let (pending, waits) = waiting_chats(conn, st)?;
+    let (approvals, steps) = EvaDb::pending_approval_summary_in(conn).map_err(failed)?;
+    let questions = st.questions.pending_threads();
+    let waits: HashSet<_> = steps.iter().chain(&questions)
+        .filter_map(|t| Some((t["dot_id"].as_str()?.to_string(), t["thread_id"].as_str()?.to_string())))
+        .collect();
     let running = activity::all_running_threads();
     let mut rows = chats(conn, limit, &waits, &running)?;
     if !waits.is_empty() || !running.is_empty() {
@@ -181,12 +186,15 @@ fn all_rows(here: &Here, conn: &Connection, limit: Option<usize>) -> Result<(Vec
         };
         (row, project_id)
     }));
-    Ok((rows, pending))
+    Ok(ChatRows { rows, approvals, questions })
 }
 
 fn all(here: &Here) -> Result<Chats, No> {
     let conn = here.db.open_conn().map_err(failed)?;
-    let (rows, _) = all_rows(here, &conn, Some(LOOKED_AT))?;
+    peer_list(here, all_rows(here, &conn, Some(LOOKED_AT))?)
+}
+
+fn peer_list(here: &Here, ChatRows { rows, approvals, questions }: ChatRows) -> Result<Chats, No> {
     let mut rows: Vec<Row> = rows.into_iter().map(|(row, _)| row).collect();
     let mut more = rows.len().saturating_sub(MAX_ROWS) as u32;
     // What waits for somebody is never the part that is left out.
@@ -199,7 +207,7 @@ fn all(here: &Here) -> Result<Chats, No> {
     for row in &mut rows {
         scrub_row(&here.db, row);
     }
-    let needs_you = overview::needs_you(app(here)?).unwrap_or_default();
+    let needs_you = overview::needs_you_with_chats(app(here)?, approvals, &questions).unwrap_or_default();
     let mut hash = DefaultHasher::new();
     (serde_json::to_string(&rows).map_err(failed)?, needs_you, more).hash(&mut hash);
     Ok(Chats { mark: format!("{:016x}", hash.finish()), needs_you, rows, more })

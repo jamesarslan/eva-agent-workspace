@@ -40,6 +40,46 @@ fn days_ago(days: i64) -> String {
 }
 
 #[tokio::test]
+async fn a_question_arriving_between_rows_and_badges_waits_for_the_next_list() {
+    let there = there(vec![]);
+    let chat = there.chat_of("eva", "A choice", Some(&there.project), "Choose a color.");
+    let here = Here::of(&there.st, false).unwrap();
+    let conn = here.db.open_conn().unwrap();
+    let previous = all(&here).unwrap();
+    let snapshot = all_rows(&here, &conn, Some(LOOKED_AT)).unwrap();
+    there.question(&chat, "Which color?");
+    assert!(asks(&here, &snapshot.rows, snapshot.approvals, &snapshot.questions).unwrap().is_empty());
+    let idle = peer_list(&here, snapshot).unwrap();
+    assert_eq!((idle.rows[0].state, idle.needs_you), (State::Idle, 0));
+    assert_eq!(idle.mark, previous.mark);
+    let current = all(&here).unwrap();
+    assert_eq!((current.rows[0].state, current.needs_you), (State::NeedsYou, 1));
+    assert_ne!(current.mark, previous.mark);
+    let mine = read(&here, false).unwrap();
+    assert_eq!(mine.asks[0].text, "Which color?");
+    assert_eq!(mine.rows[0].row.state, State::NeedsYou);
+
+    // Two questions in one chat count twice. Clearing them mid-read must not
+    // produce the opposite mismatch, a waiting row and a zero badge.
+    there.question(&chat, "Which size?");
+    let waiting = all_rows(&here, &conn, Some(LOOKED_AT)).unwrap();
+    for batch in there.st.questions.list_pending(Some("eva"), Some(&chat)) {
+        there.st.questions.cancel_pending(&batch.id);
+    }
+    let captured = peer_list(&here, waiting).unwrap();
+    assert_eq!((captured.rows[0].state, captured.needs_you), (State::NeedsYou, 2));
+    assert_eq!(all(&here).unwrap().mark, previous.mark);
+
+    // Approval totals also belong to the same read as their thread addresses.
+    let before = all_rows(&here, &conn, Some(LOOKED_AT)).unwrap();
+    there.sql(&format!(r#"INSERT INTO approvals (id,dedupe_key,source_dot,kind,title,body,action_payload_json,status,created_at)
+        VALUES ('ap1','k1','eva','harness_tool','Review','','{{"thread_id":"{chat}"}}','pending','2026-12-01T09:00:00Z')"#));
+    assert_eq!(peer_list(&here, before).unwrap().mark, previous.mark);
+    let approval = all(&here).unwrap();
+    assert_eq!((approval.rows[0].state, approval.needs_you), (State::NeedsYou, 1));
+}
+
+#[tokio::test]
 async fn chats_of_all_agents_and_work_are_one_list_by_the_last_message_of_the_person() {
     let there = there(vec![sse_text("Hello.")]);
     let old = there.chat_of("eva", "Trip by train", None, "Plan a trip.");
