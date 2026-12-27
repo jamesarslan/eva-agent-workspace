@@ -616,8 +616,10 @@ impl<K: Keys, W: Write> Screen<K, W> {
     /// Bring these live rows to the screen, with the text that was printed since the last frame.
     fn show(&mut self, rows: &[Line], cursor: Option<(usize, usize)>) -> io::Result<()> {
         let frames = self.live.written().0;
-        self.live.frame(Frame { print: "", rows, cursor })?;
-        self.due = false;
+        // The costly part of a frame includes painting and reflow, after layout.
+        let current = || self.keys.size() == self.size;
+        let check = self.streaming().then_some(&current as &dyn Fn() -> bool);
+        self.due = !self.live.frame_checked(Frame { print: "", rows, cursor }, check)?;
         self.paced(frames);
         Ok(())
     }
@@ -1427,6 +1429,58 @@ mod tests {
         s.poll(Duration::ZERO, false).unwrap();
         assert!(s.written().1 > before);
         assert_eq!(s.shown(), ["Text", "› k"]);
+    }
+
+    #[test]
+    fn a_stream_resized_while_rendering_keeps_the_pending_word_and_draft() {
+        for plain in [false, true] {
+            let mut s = screen(Script::new().sized(146, 24));
+            if !plain {
+                s.set_paint(Paint::basic(true));
+            }
+            s.live.plain = plain;
+            s.live.together = !plain;
+            let draft = "a message of some length that is typed and not sent yet";
+            s.editor.set(draft);
+            s.zone.status = status();
+            let now = Keys::now(&s.keys);
+            s.work(Some(busy(crate::Doing::Writing, &s)));
+            let line = "word0070 word0071 word0072 word0073 word0074 word0075 word0076 word0077";
+            s.live.hold(line);
+            s.draw().unwrap();
+            let mut term = crate::testing::Term::new(146, 24);
+            term.feed(s.live.out());
+            let before = s.written();
+
+            // The input cursor reflows one more row just as the 60-column frame is being made.
+            term.resize(90);
+            term.resize(60);
+            s.keys.size = (60, 24);
+            s.window().unwrap();
+            s.live.resize(60, 24);
+            // Exercise both extending an open line and finishing one.
+            s.live.hold(if plain { " word0078\n" } else { " word0078" });
+            let (rows, cursor, _) = s.live_rows(now, 60, 24, true);
+            s.keys.size = (41, 24);
+            term.resize(41);
+            s.show(&rows, cursor).unwrap();
+            assert_eq!(s.written(), before, "the stale 60-column frame would overwrite the work row");
+            assert!(s.due && s.live.holds());
+
+            s.live.hold(if plain { "word0079\n" } else { "\nword0079\n" });
+            s.draw().unwrap();
+            term.feed(&s.live.out()[before.1 as usize..]);
+            assert_eq!(term.all().join("").matches("Writing").count(), 1);
+            let fed = s.live.out().len();
+            s.work(None);
+            s.draw().unwrap();
+            term.feed(&s.live.out()[fed..]);
+            let text = term.all().join("").replace(' ', "");
+            assert!(text.starts_with(&format!("{}word0078word0079", line.replace(' ', ""))), "{text}");
+            assert_eq!(text.matches("word").count(), 10);
+            assert_eq!(text.matches(&draft.replace(' ', "")).count(), 1);
+            assert!(!text.contains("Writing") && !text.contains("Escstops"), "{text}");
+        }
     }
 
     #[test]

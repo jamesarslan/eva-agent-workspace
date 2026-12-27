@@ -79,9 +79,17 @@ struct Pen {
     col: Option<usize>,
     /// How many rows it moved over at most.
     moved: i64,
+    /// Treat the previous live rows as cleared without forgetting them until commit.
+    redraw: bool,
+    /// Widths to discard when the new frame starts a fresh line.
+    cut: usize,
 }
 
 impl Pen {
+    fn new((row, col): (i64, usize)) -> Self {
+        Self { out: String::new(), row, col: Some(col), moved: 0, redraw: false, cut: 0 }
+    }
+
     fn to(&mut self, row: i64, col: usize) {
         let by = row - self.row;
         // A move by 0 would move by 1.
@@ -288,11 +296,11 @@ impl<W: Write> Live<W> {
         }
     }
 
-    /// The next sign begins a row.
-    fn clear_open(&mut self) {
+    /// Return the number of old widths, to be dropped only after writing.
+    fn clear_open(&mut self) -> usize {
         (self.tail, self.long, self.unsure) = (0, 0, false);
         self.open = Some(String::new());
-        self.widths.clear();
+        self.widths.len()
     }
 
     pub fn resize(&mut self, columns: usize, height: usize) {
@@ -334,6 +342,7 @@ impl<W: Write> Live<W> {
         self.at = (0, 0);
         (self.col, self.drawn_columns) = (0, self.columns);
         self.clear_open();
+        self.widths.clear();
         self.visible = true;
     }
 
@@ -380,6 +389,12 @@ impl<W: Write> Live<W> {
     /// Bring the screen to this state with as little as can be written, in one write. Nothing is
     /// written when nothing changed.
     pub fn frame(&mut self, frame: Frame<'_>) -> io::Result<()> {
+        self.frame_checked(frame, None).map(|_| ())
+    }
+
+    /// The window can change while a frame is being made. In that case leave the
+    /// previous display and the pending text intact for a redraw at the new size.
+    pub(crate) fn frame_checked(&mut self, frame: Frame<'_>, current: Option<&dyn Fn() -> bool>) -> io::Result<bool> {
         self.hold(frame.print);
         let text = std::mem::take(&mut self.held);
         // A row as wide as the window would break when the window gets one column narrower.
@@ -389,15 +404,24 @@ impl<W: Write> Live<W> {
         let rows: Vec<Line> = frame.rows.iter().take(most).map(|row| row.shown(self.paint, room)).collect();
         let cursor = frame.cursor.map(|(row, col)| (row.min(rows.len().saturating_sub(1)), col.min(room)));
         if text.is_empty() && !self.resized && rows == self.below && self.cursor_is(cursor) {
-            return Ok(());
+            return Ok(true);
         }
-        let mut pen = Pen { out: String::new(), row: self.at.0, col: Some(self.at.1), moved: 0 };
+        // Only the open row changes during painting. Its text is bounded by OPEN_BYTES.
+        let before = current.map(|_| (self.tail, self.long, self.unsure, self.open.clone(), self.widths.len()));
+        let mut pen = Pen::new(self.at);
         if self.resized || (self.plain && (!text.is_empty() || rows != self.below)) || !self.insert(&mut pen, &text) {
             self.again(&mut pen, &text);
         }
-        self.resized = false;
         self.change(&mut pen, &rows);
-        self.finish_frame(pen, rows, cursor)
+        let written = self.finish_frame(pen, rows, cursor, current)?;
+        if !written {
+            if let Some((tail, long, unsure, open, widths)) = before {
+                (self.tail, self.long, self.unsure, self.open) = (tail, long, unsure, open);
+                self.widths.truncate(widths);
+            }
+            self.held = text;
+        }
+        Ok(written)
     }
 
     /// Settle pending output, reserve `image_rows` rows with real line breaks, emit an inline
@@ -413,7 +437,7 @@ impl<W: Write> Live<W> {
         let most = self.height.saturating_sub(1).max(1);
         let rows: Vec<Line> = frame.rows.iter().take(most).map(|row| row.shown(self.paint, room)).collect();
         let cursor = frame.cursor.map(|(row, col)| (row.min(rows.len().saturating_sub(1)), col.min(room)));
-        let mut pen = Pen { out: String::new(), row: self.at.0, col: Some(self.at.1), moved: 0 };
+        let mut pen = Pen::new(self.at);
         self.again(&mut pen, &text);
         // Reset graphic state before scrolling so reserved rows never inherit a background colour.
         pen.out.push_str("\x1b[0m");
@@ -428,28 +452,31 @@ impl<W: Write> Live<W> {
         pen.out.push_str(&format!("\x1b[{image_rows}A\r"));
         pen.out.push_str(sequence);
         pen.out.push_str("\x1b8\r\x1b[0m");
-        self.clear_open();
+        pen.cut = self.clear_open();
         self.col = 0;
         self.blank = false;
-        self.resized = false;
         (pen.row, pen.col) = (0, Some(0));
         pen.moved = pen.moved.max(image_rows as i64 + 1);
         self.change(&mut pen, &rows);
-        self.finish_frame(pen, rows, cursor)
+        self.finish_frame(pen, rows, cursor, None).map(|_| ())
     }
 
-    fn finish_frame(&mut self, mut pen: Pen, rows: Vec<Line>, cursor: Option<(usize, usize)>) -> io::Result<()> {
-        self.below = rows;
-        let shown = self.below.is_empty() || cursor.is_some();
-        if let Some((row, col)) = cursor.filter(|_| !self.below.is_empty()) {
+    fn finish_frame(
+        &mut self,
+        mut pen: Pen,
+        rows: Vec<Line>,
+        cursor: Option<(usize, usize)>,
+        current: Option<&dyn Fn() -> bool>,
+    ) -> io::Result<bool> {
+        let shown = rows.is_empty() || cursor.is_some();
+        if let Some((row, col)) = cursor.filter(|_| !rows.is_empty()) {
             pen.to(row as i64, col);
-        } else if !self.below.is_empty() && pen.row < 0 {
+        } else if !rows.is_empty() && pen.row < 0 {
             // The next frame may have to start from here.
             pen.to(0, 0);
         }
         // A cursor that jumps over the rows while they are written flickers.
         let hide = self.visible && (!shown || (!self.together && pen.moved > 1));
-        self.at = (pen.row, pen.col.unwrap_or(0));
         if pen.col.is_none() {
             pen.out.push('\r');
         }
@@ -460,15 +487,23 @@ impl<W: Write> Live<W> {
         if shown && (hide || !self.visible) {
             out.push_str("\x1b[?25h");
         }
-        self.visible = shown;
-        if out.is_empty() {
-            return Ok(());
-        }
         // A few signs in one row arrive in one go by themselves.
         if self.together && out.len() > FEW_BYTES {
             out = format!("\x1b[?2026h{out}\x1b[?2026l");
         }
-        self.write(&out)
+        if current.is_some_and(|check| !check()) {
+            return Ok(false);
+        }
+        if !out.is_empty() {
+            self.write(&out)?;
+        }
+        self.below = rows;
+        self.at = (pen.row, pen.col.unwrap_or(0));
+        self.visible = shown;
+        self.drawn_columns = self.columns;
+        self.resized = false;
+        self.widths.drain(..pen.cut);
+        Ok(true)
     }
 
     fn cursor_is(&self, cursor: Option<(usize, usize)>) -> bool {
@@ -485,10 +520,10 @@ impl<W: Write> Live<W> {
         if text.is_empty() {
             return true;
         }
-        let below = self.below.len();
+        let below = if pen.redraw { 0 } else { self.below.len() };
         if below == 0 {
             pen.out.push_str(&text.replace('\n', "\r\n"));
-            self.printed(text, false);
+            self.printed(pen, text, false);
             (pen.row, pen.col) = (0, Some(self.tail));
             return true;
         }
@@ -578,7 +613,7 @@ impl<W: Write> Live<W> {
             pen.out.push_str(body);
             pen.out.push_str(trail);
         }
-        self.printed(text, broke);
+        self.printed(pen, text, broke);
     }
 
     /// Go to where the open row ends.
@@ -593,10 +628,10 @@ impl<W: Write> Live<W> {
     }
 
     /// This text is on the screen now. `broke`: it began a new row.
-    fn printed(&mut self, text: &str, broke: bool) {
+    fn printed(&mut self, pen: &mut Pen, text: &str, broke: bool) {
         let last = text.rsplit_once('\n').map(|(_, last)| last);
         if broke || last.is_some() {
-            self.clear_open();
+            pen.cut = self.clear_open();
         }
         let last = last.unwrap_or(text);
         let mut walk = Walk { columns: self.columns, rows: 0, col: self.tail };
@@ -633,16 +668,15 @@ impl<W: Write> Live<W> {
             }
             pen.out.push_str("\x1b[J");
             pen.moved = pen.moved.max(up as i64 + 1);
-            self.below.clear();
             (pen.row, pen.col) = (0, Some(0));
         }
         if other_width {
             self.tail = self.tail_now();
-            self.drawn_columns = self.columns;
         }
         if had_rows {
             self.back(pen);
         }
+        pen.redraw = true;
         self.insert(pen, text);
     }
 
@@ -657,7 +691,7 @@ impl<W: Write> Live<W> {
     fn back(&mut self, pen: &mut Pen) {
         if self.tail == self.columns {
             // The next letter begins a new row there, and this is it.
-            self.clear_open();
+            pen.cut = self.clear_open();
         } else if self.tail > 0 {
             self.behind(pen, -1);
             pen.row = 0;
@@ -666,7 +700,7 @@ impl<W: Write> Live<W> {
 
     /// Write what is different in the rows below.
     fn change(&mut self, pen: &mut Pen, rows: &[Line]) {
-        let old = std::mem::take(&mut self.below);
+        let old = if pen.redraw { &[][..] } else { &self.below };
         // Live rows never wrap: keep auto-wrap off while writing them so an in-flight frame
         // cannot wrap onto another row when the terminal already became narrower.
         let no_wrap = rows.iter().enumerate().any(|(n, row)| may_wrap(old.get(n), row));
