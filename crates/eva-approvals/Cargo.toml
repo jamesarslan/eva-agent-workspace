@@ -16,6 +16,7 @@ unicode-width = "0.2"
 [target.'cfg(unix)'.dependencies]
 getrandom = "0.2"
 rustix = { version = "1", features = ["fs"] }
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 cap-fs-ext = "4.0.3"

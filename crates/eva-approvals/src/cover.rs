@@ -136,6 +136,17 @@ impl std::fmt::Debug for ScopedGrant {
 }
 
 impl ScopedGrant {
+    /// Return only the requested review tags whose folders are still pinned.
+    /// A caller must never receive other folders' session keys or paths.
+    #[cfg(unix)]
+    pub fn live_folder_tags(wanted: &std::collections::BTreeSet<&str>) -> Vec<String> {
+        use sha2::{Digest, Sha256};
+        unix_directory::review(|key| {
+            let tag = format!("{:x}", Sha256::digest(key.as_bytes()));
+            wanted.contains(tag.as_str()).then_some(tag)
+        })
+    }
+
     /// A connected app can issue a scope only for a separately checked read.
     /// Recheck the settled findings too: the caller may have added a secret or refusal.
     pub fn plugin_reads(key: String, label: String, step: &Step) -> Option<Self> {

@@ -962,6 +962,33 @@ fn scoped_allow_key_from(
     format!("{}{:x}", scoped_allow_prefix(work_level, mode), Sha256::digest(grant_key.as_bytes()))
 }
 
+/// A Unix folder handle can expire before its row does. Filter the review
+/// response only. Authorization still compares a fresh grant with its exact key.
+pub(crate) fn session_allows_for_review(
+    db: &EvaDb, dot: &str, thread: &str,
+) -> Result<Vec<crate::db::ChatSessionAllow>, String> {
+    let rows = db.list_chat_session_allows(dot, thread)?;
+    #[cfg(unix)]
+    let rows = {
+        fn folder_tag(row: &crate::db::ChatSessionAllow) -> Option<&str> {
+            if !row.label.starts_with("file changes in ") || !row.allow_key.starts_with(SCOPED_ALLOW_PREFIX) {
+                return None;
+            }
+            let (_, tag) = row.allow_key.rsplit_once(':')?;
+            (tag.len() == 64 && tag.bytes().all(|b| b.is_ascii_hexdigit())).then_some(tag)
+        }
+        let wanted: BTreeSet<_> = rows.iter().filter_map(folder_tag).collect();
+        if wanted.is_empty() {
+            return Ok(rows);
+        }
+        let live = eva_approvals::ScopedGrant::live_folder_tags(&wanted);
+        rows.into_iter().filter(|row| {
+            folder_tag(row).is_none_or(|tag| live.iter().any(|key| key == tag))
+        }).collect()
+    };
+    Ok(rows)
+}
+
 #[cfg(test)]
 pub(crate) fn scoped_allow_key(
     work_level: eva_worklevel::WorkLevel,
@@ -9984,6 +10011,50 @@ pub(crate) mod tests {
         assert_eq!(one.body, "File: web/a.txt\nReplace 3 B with 1 B.");
         let all = prompt(json!({ "path": "web/a.txt", "old_text": "three", "new_text": "", "replace_all": true }));
         assert_eq!(all.detail, "Edit web/a.txt (replace 5 B with 0 B everywhere in the file)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_review_hides_only_expired_folder_grants_with_matching_display_labels() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let a = root.join("first");
+        let b = root.join("second");
+        let db = EvaDb::for_test();
+        let write_key = |path: &Path| {
+            let args = json!({ "path": "notes.txt", "content": "hello" });
+            let step = eva_approvals::judge_call("write_file", &args, path);
+            let grant = eva_approvals::scoped_grant("write_file", &args, &step, path, &[]).unwrap();
+            scoped_allow_key(db.work_level(), Mode::Strict, &grant)
+        };
+        let save = |key: &str, label: &str| db.add_chat_session_allow("forge", "one", key, label).unwrap();
+        let list = || session_allows_for_review(&db, "forge", "one").unwrap();
+        let label = "file changes in [hidden]";
+        std::fs::create_dir(&a).unwrap();
+        let original = write_key(&a);
+        save(&original, label);
+        let expired = scoped_allow_key_from(db.work_level(), Mode::Strict, "prior process");
+        save(&expired, label);
+        assert_eq!(list().len(), 1);
+        std::fs::rename(&a, &b).unwrap();
+        let moved = write_key(&b);
+        save(&moved, label);
+        assert_eq!(list()[0].allow_key, moved);
+        std::fs::create_dir(&a).unwrap();
+        let next = write_key(&a);
+        save(&next, label);
+        for other in ["reads from Demo", "opening Calculator", "web searches and public pages"] {
+            save(&scoped_allow_key_from(db.work_level(), Mode::Strict, other), other);
+        }
+        save("cmd:cargo", label);
+        let raw = db.list_chat_session_allows("forge", "one").unwrap();
+        let visible: Vec<_> = raw.iter().filter(|row| row.allow_key != original && row.allow_key != expired).cloned().collect();
+        assert_eq!(visible.len(), 6);
+        assert_eq!(list(), visible);
+        assert_eq!(db.list_chat_session_allows("forge", "one").unwrap(), raw);
+        std::fs::remove_dir(&a).unwrap();
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        assert_eq!(list(), visible.into_iter().filter(|row| row.allow_key != next).collect::<Vec<_>>());
     }
 
     #[test]

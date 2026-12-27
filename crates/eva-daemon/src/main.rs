@@ -1526,7 +1526,7 @@ async fn api_list_session_allows(
     if let Err(e) = check_cf_access(&st.cfg, &headers) {
         return e.into_response();
     }
-    match st.db.list_chat_session_allows(&dot_id, &q.thread_id) {
+    match harness_chat::session_allows_for_review(&st.db, &dot_id, &q.thread_id) {
         Ok(allows) => Json(json!({
             "dot_id": dot_id,
             "thread_id": q.thread_id,
@@ -1563,9 +1563,7 @@ async fn api_clear_session_allows(
                     key_opt.unwrap_or("*"),
                 ),
             );
-            let allows = st
-                .db
-                .list_chat_session_allows(&dot_id, &q.thread_id)
+            let allows = harness_chat::session_allows_for_review(&st.db, &dot_id, &q.thread_id)
                 .unwrap_or_default();
             Json(json!({
                 "ok": true,
