@@ -161,6 +161,32 @@ async fn a_plan_is_shown_whole_and_only_the_approve_answer_starts_the_work() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_omp_settlement_cannot_end_the_next_prompt_or_skip_its_approval() {
+    let lab = Lab::full(true);
+    let mgr = &lab.mgr;
+    let id = lab.start(&lab.full_body()).await.unwrap();
+    // The peer sends agent_end now and its two confirmations only when it
+    // receives the next prompt. Eva has already told the person it is idle.
+    mgr.send_input("owner", &id, "send", "Late", None).await.unwrap();
+    lab.idle(&id).await;
+    mgr.send_input("owner", &id, "send", "Inspect", None).await.unwrap();
+    lab.until("the end or approval of the next prompt", || {
+        mgr.get_session(&id).unwrap().status != "running"
+    }).await;
+    let events = mgr.list_events(&id, 0, 500).unwrap();
+    let sent = events.iter().rposition(|e| e.kind == "user_message").unwrap();
+    let next = &events[sent + 1..];
+    assert!(next.iter().any(|e| e.kind == "turn_end" && e.payload["event"] == "session_settled"));
+    assert!(!next.iter().any(|e| e.kind == "session_status" && e.payload["status"] == "idle"));
+    let item = lab.pending(&id).await;
+    assert_eq!((item.tool_name.as_str(), lab.calls()), (NAME, 0));
+    mgr.decide_approval("owner", &id, &item.request_id, "allow").await.unwrap();
+    lab.idle(&id).await;
+    assert_eq!(lab.calls(), 1);
+    mgr.end_session("owner", &id).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn images_helpers_commands_and_a_shorter_history_work_in_one_session() {
     for newer in [false, true] {
         let lab = Lab::full(newer);

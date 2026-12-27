@@ -4637,6 +4637,7 @@ impl WorkSessionManager {
             // Both files go when the session ends.
             let (mut settings, _skills) = files;
             let mut calls = omp_calls::Calls::default();
+            let mut completion = OmpCompletion::Open;
             let _process = live.process.track(client.watch_child());
             while let Some(mut ev) = ev_rx.recv().await {
                 calls.note(&ev);
@@ -5090,6 +5091,7 @@ impl WorkSessionManager {
                                 live.refresh_status_from_pending();
                             }
                         } else if state == Some("running") {
+                            completion = OmpCompletion::Open;
                             if let Ok(mut g) = live.inner.lock() {
                                 g.running_turn = true;
                             }
@@ -5108,7 +5110,7 @@ impl WorkSessionManager {
                             .lock()
                             .map(|g| !g.has_waiting())
                             .unwrap_or(true);
-                        let terminal = omp_turn_end_is_terminal(&ev.payload, queue_empty);
+                        let terminal = completion.ends_turn(&ev.payload, queue_empty);
                         // The turn_end row compacts this step's streamed text first.
                         live.append_event("turn_end", ev.payload);
                         if terminal {
@@ -7067,6 +7069,37 @@ pub(crate) fn omp_turn_end_is_terminal(payload: &Value, queue_empty: bool) -> bo
     queue_empty
 }
 
+// Some OMP peers follow a terminal agent_end with a successful prompt_result
+// and session_settled. The person already saw idle and may have sent the next
+// prompt. Record both confirmations without revoking that prompt's tools.
+// A new agent_start or turn_start opens a fresh turn in the event pump.
+enum OmpCompletion {
+    Open,
+    AgentEnded,
+    ResultConfirmed,
+}
+
+impl OmpCompletion {
+    fn ends_turn(&mut self, payload: &Value, queue_empty: bool) -> bool {
+        let previous = std::mem::replace(self, Self::Open);
+        if payload["status"] == "completed" && payload["session_settled"] == true {
+            match previous {
+                Self::AgentEnded if payload["agent_invoked"] == true => {
+                    *self = Self::ResultConfirmed;
+                    return false;
+                }
+                Self::ResultConfirmed if payload["event"] == "session_settled" => return false,
+                _ => {}
+            }
+        }
+        let terminal = omp_turn_end_is_terminal(payload, queue_empty);
+        if terminal && payload["event"] == "agent_end" {
+            *self = Self::AgentEnded;
+        }
+        terminal
+    }
+}
+
 fn is_inside_git_repo(dir: &Path) -> bool {
     dir.ancestors().any(|p| p.join(".git").exists())
 }
@@ -7074,6 +7107,31 @@ fn is_inside_git_repo(dir: &Path) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn omp_turn_end_filters_only_the_ordered_confirmations_of_a_finished_agent() {
+        let end = json!({"status":"completed", "event":"agent_end", "session_settled":false});
+        let result = json!({"status":"completed", "agent_invoked":true, "session_settled":true});
+        let settled = json!({"status":"completed", "event":"session_settled", "session_settled":true});
+        let mut state = OmpCompletion::Open;
+        assert!(state.ends_turn(&end, true));
+        assert!(!state.ends_turn(&result, true));
+        assert!(!state.ends_turn(&settled, true));
+        assert!(state.ends_turn(&result, true));
+        assert!(state.ends_turn(&settled, true));
+
+        // Older peers can end with agent_end alone. Commands can finish without agent_start.
+        assert!(state.ends_turn(&end, true));
+        assert!(state.ends_turn(&end, true));
+        let command = json!({"status":"completed", "agent_invoked":false, "session_settled":true});
+        assert!(state.ends_turn(&command, true));
+        for status in ["error", "cancelled", "aborted"] {
+            assert!(state.ends_turn(&end, true));
+            assert!(state.ends_turn(&json!({"status":status, "agent_invoked":true, "session_settled":true}), true));
+        }
+        assert!(!state.ends_turn(&end, false));
+        assert!(state.ends_turn(&result, true));
+    }
 
     #[test]
     fn omp_turn_end_keeps_session_running_across_tool_steps_and_queued_followups() {

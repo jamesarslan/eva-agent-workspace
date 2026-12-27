@@ -14,9 +14,13 @@ fn settle(id: &str) {
     emit(r#"{"type":"message_update","messageId":"m","assistantMessageEvent":{"type":"text_delta","delta":"Sample answer"}}"#);
     emit(r#"{"type":"agent_end","isTerminal":true}"#);
     if is_19_8_7() {
-        emit(&format!(r#"{{"type":"prompt_result","id":"{id}","agentInvoked":true,"status":"completed","sessionSettled":true}}"#));
-        emit(r#"{"type":"session_settled"}"#);
+        confirm(id);
     }
+}
+
+fn confirm(id: &str) {
+    emit(&format!(r#"{{"type":"prompt_result","id":"{id}","agentInvoked":true,"status":"completed","sessionSettled":true}}"#));
+    emit(r#"{"type":"session_settled"}"#);
 }
 
 fn helper(status: &str) {
@@ -39,6 +43,7 @@ pub(super) fn peer(args: &[String]) {
     let record: PathBuf = root.join(format!("{sid}.jsonl"));
     let plan = record.with_extension("").join("local/plan.md");
     let mut planning = false;
+    let mut late = None::<String>;
     let mut tools = Peer::default();
     emit(r#"{"type":"ready","supportedProtocolVersions":[1,2]}"#);
     for line in std::io::stdin().lock().lines() {
@@ -53,7 +58,19 @@ pub(super) fn peer(args: &[String]) {
         ));
         let reply = |data: &str| respond(true, "data", data);
         let message = if command == "prompt" { super::field(&line, "message") } else { "" };
+        if command == "prompt" {
+            if let Some(previous) = late.take() {
+                confirm(&previous);
+            }
+        }
         match (command, message) {
+            ("prompt", "Late") => {
+                assert!(is_19_8_7());
+                reply("{}");
+                emit(r#"{"type":"agent_start"}"#);
+                emit(r#"{"type":"agent_end","isTerminal":true}"#);
+                late = Some(id);
+            }
             ("prompt", "/plan") => {
                 planning = !planning;
                 emit(r#"{"type":"command_output","text":"Plan mode on."}"#);
