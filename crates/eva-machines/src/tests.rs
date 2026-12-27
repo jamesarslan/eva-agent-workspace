@@ -8,6 +8,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde_json::{json, Value};
 
+use crate::identity::posix_pairing_line;
 use crate::forward::{link_id, record_name, LinkRecord, TunnelRecord};
 use crate::host::{ChildHandle, CommandError, CommandOutput, MachineHost, ProcessInfo};
 use crate::identity::{
@@ -23,13 +24,22 @@ use crate::{Machines, NODE_PORT, NO_SSH, PQ_KEX_OPTION};
 type RunHandler = Box<
     dyn Fn(&[String], Option<&[u8]>, Duration) -> Result<CommandOutput, CommandError> + Send + Sync,
 >;
+/// What a command leaves behind on this computer.
+type Leaves = Box<dyn Fn(&[String], &mut HashMap<PathBuf, Vec<u8>>) + Send + Sync>;
+/// The questions of one ssh, and how it ends when each of them is answered.
+pub(crate) struct Asks {
+    pub(crate) prompts: Vec<String>,
+    pub(crate) end: Result<CommandOutput, CommandError>,
+    /// What has changed on the other computer when it ended well.
+    pub(crate) then: Box<dyn FnOnce() + Send>,
+}
 type SpawnHandler =
     Box<dyn Fn(&[String], &Path, &FakeState) -> Result<ChildHandle, CommandError> + Send + Sync>;
 
 #[derive(Debug, Clone)]
-struct RecordedCommand {
-    argv: Vec<String>,
-    stdin: Option<Vec<u8>>,
+pub(crate) struct RecordedCommand {
+    pub(crate) argv: Vec<String>,
+    pub(crate) stdin: Option<Vec<u8>>,
     timeout: Duration,
 }
 
@@ -41,6 +51,10 @@ struct FakeState {
     spawns: Vec<(Vec<String>, PathBuf)>,
     run_queue: VecDeque<Result<CommandOutput, CommandError>>,
     run_handler: Option<RunHandler>,
+    leaves: Option<Leaves>,
+    asks: VecDeque<Asks>,
+    /// Each password that was given out, and the program that carried it.
+    given: Vec<(String, PathBuf)>,
     spawn_handler: Option<SpawnHandler>,
     next_child_id: u64,
     poll_queues: HashMap<u64, VecDeque<Option<i32>>>,
@@ -55,14 +69,19 @@ struct FakeState {
     port_exhausted: bool,
     sleep_calls: Vec<u64>,
     now_secs: u64,
+    computer_name: Option<String>,
 }
 
-struct FakeHost {
+thread_local! {
+    static STDIN: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct FakeHost {
     state: Mutex<FakeState>,
 }
 
 impl FakeHost {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(FakeState {
                 ephemeral_port: 41000,
@@ -76,11 +95,34 @@ impl FakeHost {
         f(&mut self.state.lock().unwrap())
     }
 
-    fn push_run(&self, res: Result<CommandOutput, CommandError>) {
+    pub(crate) fn push_run(&self, res: Result<CommandOutput, CommandError>) {
         self.with_state(|s| s.run_queue.push_back(res));
     }
 
-    fn write_raw(&self, path: &Path, bytes: &[u8]) {
+    pub(crate) fn on_run(
+        &self,
+        run: impl Fn(&[String]) -> Result<CommandOutput, CommandError> + Send + Sync + 'static,
+        leaves: impl Fn(&[String], &mut HashMap<PathBuf, Vec<u8>>) + Send + Sync + 'static,
+    ) {
+        self.with_state(|s| {
+            s.run_handler = Some(Box::new(move |argv, _, _| run(argv)));
+            s.leaves = Some(Box::new(leaves));
+        });
+    }
+
+    pub(crate) fn push_asks(&self, asks: Asks) {
+        self.with_state(|s| s.asks.push_back(asks));
+    }
+
+    pub(crate) fn given(&self) -> Vec<(String, PathBuf)> {
+        self.with_state(|s| s.given.clone())
+    }
+
+    pub(crate) fn files(&self) -> HashMap<PathBuf, Vec<u8>> {
+        self.with_state(|s| s.files.clone())
+    }
+
+    pub(crate) fn write_raw(&self, path: &Path, bytes: &[u8]) {
         self.with_state(|s| {
             s.files.insert(path.to_path_buf(), bytes.to_vec());
         });
@@ -95,8 +137,17 @@ impl FakeHost {
         })
     }
 
-    fn commands(&self) -> Vec<RecordedCommand> {
+    /// What the command that runs now got on standard input. For a handler, which holds the lock.
+    pub(crate) fn last_stdin(&self) -> Option<Vec<u8>> {
+        STDIN.with(|s| s.borrow().clone())
+    }
+
+    pub(crate) fn commands(&self) -> Vec<RecordedCommand> {
         self.with_state(|s| s.commands.clone())
+    }
+
+    pub(crate) fn set_computer_name(&self, name: Option<&str>) {
+        self.with_state(|s| s.computer_name = name.map(str::to_owned));
     }
 }
 
@@ -116,10 +167,42 @@ impl MachineHost for FakeHost {
         if let Some(res) = s.run_queue.pop_front() {
             return res;
         }
-        if let Some(handler) = s.run_handler.as_ref() {
+        let FakeState { run_handler, leaves, files, .. } = &mut *s;
+        if let Some(handler) = run_handler.as_ref() {
+            STDIN.with(|s| *s.borrow_mut() = stdin.map(<[u8]>::to_vec));
+            if let Some(leaves) = leaves {
+                leaves(argv, files);
+            }
             return handler(argv, stdin, timeout);
         }
         panic!("unexpected run_command: {argv:?}");
+    }
+
+    fn can_ask(&self) -> bool {
+        true
+    }
+
+    fn run_asking(
+        &self,
+        argv: &[String],
+        helper: &Path,
+        timeout: Duration,
+        answer: &mut dyn FnMut(&str) -> Option<crate::Secret>,
+    ) -> Result<CommandOutput, CommandError> {
+        let mut s = self.state.lock().unwrap();
+        s.commands.push(RecordedCommand { argv: argv.to_vec(), stdin: None, timeout });
+        let asks = s.asks.pop_front().expect("unexpected run_asking");
+        for prompt in asks.prompts {
+            match answer(&prompt) {
+                Some(secret) => {
+                    let given = String::from_utf8(secret.bytes().to_vec()).unwrap();
+                    s.given.push((given, helper.to_owned()));
+                }
+                None => return asks.end.map(|out| CommandOutput { exit_code: -1, ..out }),
+            }
+        }
+        (asks.then)();
+        asks.end
     }
 
     fn spawn_forward(
@@ -271,6 +354,10 @@ impl MachineHost for FakeHost {
     fn sleep_ms(&self, millis: u64) {
         self.state.lock().unwrap().sleep_calls.push(millis);
     }
+
+    fn computer_name(&self) -> Option<String> {
+        self.state.lock().unwrap().computer_name.clone()
+    }
 }
 
 fn batch_args() -> Vec<String> {
@@ -323,7 +410,7 @@ fn decode_feed(data: &[u8]) -> String {
     String::from_utf8(B64.decode(payload).unwrap()).unwrap()
 }
 
-fn decode_encoded(command: &str) -> String {
+pub(crate) fn decode_encoded(command: &str) -> String {
     let b64 = command.rsplit_once(' ').unwrap().1;
     let raw = B64.decode(b64).unwrap();
     let units: Vec<u16> = raw
@@ -444,10 +531,10 @@ fn test_explain_maps_failures() {
     let old = "  File \"<stdin>\", line 230\n    if p := pid():\nSyntaxError: invalid syntax";
 
     let cases = [
-        (255, changed, "The host key of box has changed; if that machine"),
-        (255, "Host key verification failed.", "use Pair through SSH once"),
-        (255, "Received disconnect: Too many authentication failures", "add IdentitiesOnly yes"),
-        (255, "user@box: Permission denied (publickey,password).", "box refused the login; pair"),
+        (255, changed, "box shows another key than before"),
+        (255, "Host key verification failed.", "choose Sign in again under Computers"),
+        (255, "Received disconnect: Too many authentication failures", "after too many keys; choose Sign in again"),
+        (255, "user@box: Permission denied (publickey,password).", "box refused the sign-in; choose Sign in again under Computers"),
         (255, "ssh: Could not resolve hostname box: nodename nor servname", "The name box could not be found"),
         (255, "ssh: connect to host box port 22: Connection refused", "refused the SSH connection"),
         (255, busy, "SSH could not open the local forward for box"),
@@ -455,8 +542,8 @@ fn test_explain_maps_failures() {
         (255, "ssh: connect to host box port 22: Operation timed out", "box did not answer"),
         (255, "ssh: connect to host box port 22: No route to host", "box did not answer"),
         (255, "connect: Network is unreachable", "box did not answer"),
-        (255, "first\nkex_exchange_identification: read: reset", "SSH to box failed (kex_exchange_identification: read: reset); check pairing"),
-        (255, "", "SSH to box failed; check pairing, the host key and the SSH port, then retry."),
+        (255, "first\nkex_exchange_identification: read: reset", "SSH to box failed (kex_exchange_identification: read: reset); check the address"),
+        (255, "", "SSH to box failed; check the address, the SSH port and the sign-in, then retry."),
         (127, "bash: line 1: python3: command not found", "python3 was not found on box; install Python 3.8"),
         (1, "zsh:1: command not found: python3", "python3 was not found on box"),
         (1, "sh: 1: python3: not found", "python3 was not found on box"),
@@ -480,7 +567,7 @@ fn test_explain_maps_failures() {
     assert!(explain("box", 1, notice).contains("failed without a message"));
     assert_eq!(
         explain("box", 255, notice),
-        "SSH to box failed; check pairing, the host key and the SSH port, then retry."
+        "SSH to box failed; check the address, the SSH port and the sign-in, then retry."
     );
     assert!(explain(
         "box",
@@ -519,7 +606,7 @@ fn test_execute_parses_last_line_and_maps_errors() {
         .push_run(done(255, b"", b"Host key verification failed."));
     let err = m.run("box", "probe", 20, "").unwrap_err();
     assert!(err.is_unreachable());
-    assert!(err.message().contains("Pair through SSH"));
+    assert!(err.message().contains("Sign in again under Computers"));
 
     // Exit 1 -> Message (not Unreachable); mark host posix so _either does not re-detect
     m.update_system("box", |r| r.os = Some(RemoteOs::Posix))
@@ -668,6 +755,35 @@ fn test_forward_uses_one_record_per_attached_port() {
 }
 
 #[test]
+fn the_way_to_another_eva_has_its_own_record_and_is_nobodys_forward() {
+    let m = make_machines();
+    m.save("gpu-box", "box").unwrap();
+    m.host().with_state(|s| {
+        s.listening_queue.push_back(Some(true));
+        s.listening_queue.push_back(Some(true));
+        s.spawn_handler = Some(Box::new(|_, _, _| Ok(ChildHandle { id: 1, pid: 71 })));
+        s.processes.insert(71, ProcessInfo { pid: 71, name: "ssh".into(), create_time_secs: 2.0, is_zombie: false });
+    });
+    let near = m.open_eva_way("box", 4310, 24320).unwrap();
+    assert_eq!(near, 24320, "the wished port is used when it is free");
+    assert!(m.eva_way_holds("box", near) && !m.eva_way_holds("box", near + 1));
+    assert_eq!(m.open_eva_way("box", 4310, 24320).unwrap(), near, "what runs is used again");
+    // A person's own forward to the same port there is another ssh.
+    assert_ne!(m.forward("box", 4310, None).unwrap(), near);
+    assert_eq!(m.forwards_for("box").len(), 1);
+
+    m.close_eva_way("box").unwrap();
+    assert_eq!(m.host().with_state(|s| s.ended_pids.clone()), vec![(71, Duration::from_secs(3))]);
+    m.host().with_state(|s| s.processes.clear());
+    assert!(!m.eva_way_holds("box", near));
+    m.close_eva_way("box").unwrap();
+
+    let folder = m.identity("box").unwrap().parent().unwrap().to_path_buf();
+    m.remove("box").unwrap();
+    assert!(!m.host().file_exists(&folder.join("tunnel-eva.json")));
+}
+
+#[test]
 fn test_forward_reports_reason_when_ssh_exits() {
     let m = make_machines();
     let folder = m.identity("box").unwrap().parent().unwrap().to_path_buf();
@@ -680,7 +796,7 @@ fn test_forward_reports_reason_when_ssh_exits() {
         .forward("box", 11434, Some("tunnel-11434.json"))
         .unwrap_err();
     assert!(err.is_unreachable());
-    assert!(err.message().contains("refused the login"));
+    assert!(err.message().contains("refused the sign-in"));
 
     let rec = m.host().read_json(&folder.join("tunnel-11434.json"));
     assert!(rec.get("pid").is_none());
@@ -989,24 +1105,26 @@ fn test_pairing_line_creates_the_key_without_a_terminal() {
     // Pre-populate the .pub file as if ssh-keygen created it, and trigger keygen once
     let line = {
         m.host().write_raw(&pub_key, b"ssh-ed25519 AAAAnew c\n");
-        let l = m.pairing_line("box").unwrap();
+        let l = posix_pairing_line(&m.own_public_key("box").unwrap().0).unwrap();
         // Mark private key created so second call does not re-run ssh-keygen
         m.host().write_raw(&key, b"private");
         l
     };
-    assert_eq!(m.pairing_line("box").unwrap(), line);
+    assert_eq!(posix_pairing_line(&m.own_public_key("box").unwrap().0).unwrap(), line);
     assert_eq!(m.host().commands().len(), 1);
-    assert_eq!(
-        line,
-        "umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && \
-(grep -qxF 'ssh-ed25519 AAAAnew c' ~/.ssh/authorized_keys || \
-{ [ -z \"$(tail -c1 ~/.ssh/authorized_keys)\" ] || echo >> ~/.ssh/authorized_keys; \
-printf '%s\\n' 'ssh-ed25519 AAAAnew c' >> ~/.ssh/authorized_keys; })"
+    // What the line does is tried with real shells in `signin/tests.rs`.
+    assert!(line.starts_with("(umask 077; dir=\"$HOME/.ssh\"; [ -L \"$dir\" ] && exit 1;"), "{line}");
+    assert!(line.contains("EVA_K='ssh-ed25519 AAAAnew' awk "), "{line}");
+    assert!(line.contains("mktemp \"$dir/authorized_keys.before-eva.XXXXXX\""), "{line}");
+    assert!(line.contains("printf '%s\\n' 'ssh-ed25519 AAAAnew c' >> \"$ak\""), "{line}");
+    assert!(
+        !line.contains("touch ") && !line.contains("grep ") && !line.contains(".$$") && !line.contains('!'),
+        "{line}"
     );
 
     // Missing ssh-keygen -> NO_SSH
     m.host().push_run(Err(CommandError::NotFound));
-    let err = m.pairing_line("other").unwrap_err();
+    let err = m.own_public_key("other").unwrap_err();
     assert_eq!(err.message(), NO_SSH);
 }
 
@@ -1049,7 +1167,7 @@ fn test_win_pairing_line_quotes_key() {
     let line = win_pairing_line(key).unwrap();
     assert!(line.starts_with("powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand "));
     let script = decode_encoded(&line);
-    let first = script.lines().next().unwrap();
+    let first = script.lines().find(|l| l.starts_with("$key = ")).unwrap();
     assert_eq!(unquote_ps(first.split_once(" = ").unwrap().1), key);
     assert!(script.contains("administrators_authorized_keys"));
 }
@@ -1358,6 +1476,7 @@ fn test_check_persists_last_check_on_success_and_failure_and_list_shows_it() {
             kex_algorithm: Some("mlkem768x25519-sha256".to_string()),
             pq_kex: true,
             error: None,
+            cause: None,
             checked: 1_700_000_100,
         }
     );
@@ -1383,6 +1502,7 @@ fn test_check_persists_last_check_on_success_and_failure_and_list_shows_it() {
             kex_algorithm: Some("curve25519-sha256".to_string()),
             pq_kex: false,
             error: None,
+            cause: None,
             checked: 1_700_000_200,
         }
     );
@@ -1543,7 +1663,7 @@ fn test_new_key_uses_eva_label_and_existing_legacy_key_is_preserved() {
         .write_raw(&pub_new, format!("ssh-ed25519 AAAAnew eva-{id_new}\n").as_bytes());
     m.host().push_run(done(0, b"", b""));
 
-    let line_new = m.pairing_line("user@newbox").unwrap();
+    let line_new = posix_pairing_line(&m.own_public_key("user@newbox").unwrap().0).unwrap();
     assert!(line_new.contains(&format!("eva-{id_new}")));
     let cmds = m.host().commands();
     assert_eq!(cmds.len(), 1);
@@ -1558,7 +1678,7 @@ fn test_new_key_uses_eva_label_and_existing_legacy_key_is_preserved() {
     m.host().write_raw(&key_old, b"existing-private-key");
     m.host().write_raw(&pub_old, legacy_pub.as_bytes());
 
-    let line_old = m.pairing_line("user@legacy").unwrap();
+    let line_old = posix_pairing_line(&m.own_public_key("user@legacy").unwrap().0).unwrap();
     // No new ssh-keygen command was run
     assert_eq!(m.host().commands().len(), 1);
     assert!(line_old.contains(&format!("agent-workbench-{id_old}")));
@@ -1929,19 +2049,55 @@ fn test_posix_check_unreadable_reply_shows_first_120_sanitized_chars() {
 }
 
 #[test]
-fn test_windows_check_with_empty_script_says_not_supported_yet() {
+fn a_windows_computer_is_online_and_tells_its_name_without_a_program_there() {
     let m = Machines::new(PathBuf::from("/fake-data"), FakeHost::new());
-    m.host()
-        .push_run(done(0, b"Windows_NT $env:OS\r\n", b""));
+    m.host().push_run(done(0, b"Windows_NT $env:OS\r\n", b"debug1: kex: algorithm: curve25519-sha256"));
+    m.host().push_run(done(0, br#"{"os":"windows","system":"Windows 11","hostname":"STUDIO"}"#, b""));
+    let told = m.check("mila@studio").unwrap();
+    assert_eq!(told.info["hostname"], "STUDIO");
+    let record = m.system("mila@studio").unwrap();
+    assert_eq!(record.system.as_deref(), Some("Windows 11"));
+    assert!(record.last_check.unwrap().reachable);
+    let script = decode_feed(m.host().commands()[1].stdin.as_deref().unwrap());
+    assert!(script.contains("COMPUTERNAME") && !script.contains("python"));
 
-    let err = m.check("user@win-box").unwrap_err();
-    assert_eq!(
-        err.message(),
-        "Checking a Windows computer is not supported yet."
-    );
-    // Only WIN_DETECT ran; PowerShell was never invoked with an empty script.
-    assert_eq!(m.host().commands().len(), 1);
-    assert_eq!(m.host().commands()[0].argv.last().unwrap(), WIN_DETECT);
+    // It signed in, so an answer nobody can read does not make it offline.
+    m.host().push_run(done(0, b"Windows_NT\r\n", b""));
+    m.host().push_run(done(1, b"", b"powershell is not allowed here"));
+    assert_eq!(m.check("mila@studio").unwrap().info["os"], "windows");
+    let record = m.system("mila@studio").unwrap();
+    assert_eq!(record.system.as_deref(), Some("Windows 11"), "what was known stays");
+    assert!(record.last_check.unwrap().reachable);
+}
+
+#[test]
+fn a_check_keeps_the_reason_and_the_name_of_the_system() {
+    let m = make_machines();
+    m.host().push_run(done(0, b"$env:OS\n", b""));
+    m.host().push_run(done(0, br#"{"system":"Linux","system_name":"Fedora Linux 43","hostname":"gpu"}"#, b""));
+    m.check("mila@gpu-box").unwrap();
+    m.host().push_run(done(255, b"", b"mila@gpu-box: Permission denied (publickey,password)."));
+    assert_eq!(m.check("mila@gpu-box").unwrap_err().cause(), Some(crate::Cause::SignIn));
+    let record = m.system("mila@gpu-box").unwrap();
+    assert_eq!(record.system.as_deref(), Some("Fedora Linux 43"));
+    assert_eq!(record.last_check.unwrap().cause, Some(crate::Cause::SignIn));
+    // What an older Eva wrote still loads.
+    let old: LastCheck = serde_json::from_str(r#"{"reachable":false,"error":"x","checked":1}"#).unwrap();
+    assert_eq!(old.cause, None);
+}
+
+#[test]
+fn a_computer_gets_another_name_and_never_the_name_of_a_second_one() {
+    let m = make_machines();
+    m.add_new("gpu-box", "mila@192.0.2.10").unwrap();
+    m.add_new("studio", "travel").unwrap();
+    m.rename("mila@192.0.2.10", " attic ").unwrap();
+    assert_eq!(m.labels()["mila@192.0.2.10"], "attic");
+    m.rename("mila@192.0.2.10", "Attic").unwrap();
+    for (host, name) in [("mila@192.0.2.10", "STUDIO"), ("mila@192.0.2.10", "travel"), ("mila@192.0.2.10", "two words"), ("gone", "new")] {
+        assert!(m.rename(host, name).is_err(), "{host} {name}");
+    }
+    assert_eq!(m.labels()["mila@192.0.2.10"], "Attic");
 }
 
 #[test]
@@ -2125,18 +2281,24 @@ fn remove_machine_revokes_tagged_ssh_key_and_reports_offline_warning() {
     use crate::{machine_key_tag, posix_revoke_key_command, tag_public_key};
 
     let m = make_machines();
+    m.host().set_computer_name(Some("studio"));
 
-    // 1) Online host: revokes only Eva's tagged key over SSH, then cleans up local state.
+    // 1) Online host: revokes only this computer's key over SSH, then cleans up local state.
     m.save_with_port("gpu-box", "user@192.0.2.10", Some(2222))
         .unwrap();
     let id = identifier("user@192.0.2.10").unwrap();
-    let tag = machine_key_tag(&id);
-    assert_eq!(tag, format!("eva-machine:{id}"));
+    let tag = machine_key_tag(&id, Some("studio"));
+    assert_eq!(tag, format!("eva-{id}-studio"));
+    assert_eq!(machine_key_tag(&id, None), format!("eva-{id}"));
 
-    let tagged_pub = tag_public_key("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey old-comment", &id);
+    let tagged_pub = tag_public_key(
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey old-comment",
+        &id,
+        Some("studio"),
+    );
     assert_eq!(
         tagged_pub,
-        format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey eva-machine:{id}")
+        format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey eva-{id}-studio")
     );
 
     let key = m.identity("user@192.0.2.10").unwrap();
@@ -2166,15 +2328,24 @@ fn remove_machine_revokes_tagged_ssh_key_and_reports_offline_warning() {
     assert!(remote_cmd.contains("mktemp"));
     assert!(remote_cmd.contains("chmod 600"));
     assert!(remote_cmd.contains("mv -f"));
-    assert!(remote_cmd.contains("grep -vF"));
-    assert!(remote_cmd.contains(&tag));
-    assert!(remote_cmd.contains(&tagged_pub));
+    assert!(remote_cmd.contains("awk"));
+    // When the own public key is known, only the key itself decides (not any tag).
+    let key_only = tagged_pub.rsplit_once(' ').unwrap().0;
+    assert!(remote_cmd.contains(key_only) && !remote_cmd.contains(&tagged_pub));
+    assert!(!remote_cmd.contains(&tag));
+    assert!(!remote_cmd.contains(&format!("eva-machine:{id}")));
 
-    let tag_only_cmd = posix_revoke_key_command(None, &id);
+    // When no public key is known, only this computer's own tag decides.
+    let tag_only_cmd = posix_revoke_key_command(None, &id, Some("studio"));
     assert!(tag_only_cmd.contains(&tag));
+    assert!(!tag_only_cmd.contains(&format!("eva-machine:{id}")));
     assert!(tag_only_cmd.contains("chmod 600"));
 
-    // Verify the generated POSIX command removes only the tagged key and preserves other keys.
+    // Without either a public key or a computer name, no key line is filtered out.
+    let unknown_cmd = posix_revoke_key_command(None, &id, None);
+    assert!(!unknown_cmd.contains("mktemp"));
+
+    // Verify the generated POSIX command removes only this computer's key and preserves others.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2186,9 +2357,10 @@ fn remove_machine_revokes_tagged_ssh_key_and_reports_offline_warning() {
         let ak = ssh_dir.join("authorized_keys");
         let other_a = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherKeyA user@example.com";
         let other_b = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgOtherKeyB admin@example.com";
-        std::fs::write(&ak, format!("{other_a}\n{tagged_pub}\n{other_b}\n")).unwrap();
+        let other_eva = format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAnotherEva eva-machine:{id}");
+        std::fs::write(&ak, format!("{other_a}\n{tagged_pub}\n{other_eva}\n{other_b}\n")).unwrap();
 
-        let script = posix_revoke_key_command(Some(&tagged_pub), &id);
+        let script = posix_revoke_key_command(Some(&tagged_pub), &id, Some("studio"));
         let status = Command::new("sh")
             .arg("-c")
             .arg(&script)
@@ -2200,6 +2372,7 @@ fn remove_machine_revokes_tagged_ssh_key_and_reports_offline_warning() {
         let remaining = std::fs::read_to_string(&ak).unwrap();
         assert!(remaining.contains(other_a));
         assert!(remaining.contains(other_b));
+        assert!(remaining.contains(&other_eva), "another computer's legacy key must stay: {remaining}");
         assert!(!remaining.contains(&tagged_pub));
         assert!(!remaining.contains(&tag));
         let mode = std::fs::metadata(&ak).unwrap().permissions().mode() & 0o777;
@@ -2212,7 +2385,11 @@ fn remove_machine_revokes_tagged_ssh_key_and_reports_offline_warning() {
     m.save("offline-box", "user@192.0.2.11").unwrap();
     let offline_id = identifier("user@192.0.2.11").unwrap();
     let offline_key = m.identity("user@192.0.2.11").unwrap();
-    let offline_pub = tag_public_key("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOffline", &offline_id);
+    let offline_pub = tag_public_key(
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOffline",
+        &offline_id,
+        Some("studio"),
+    );
     m.host().write_raw(&offline_key, b"offline-private-key");
     m.host().write_raw(
         &offline_key.with_extension("pub"),
@@ -2251,8 +2428,172 @@ fn add_computer_never_replaces_existing_or_unreadable_entries() {
     ] {
         assert!(m.add_new(name, host).is_err());
     }
+    // It says what to do when the computer has a new address.
+    let told = m.add_new("Build", "user@192.0.2.10").unwrap_err().to_string();
+    assert!(told.starts_with("build is saved already, as user@example.com.") && told.contains("remove build first"), "{told}");
     assert_eq!(m.labels(), before);
     m.host.write_file_atomic(&m.hosts_path(), b"broken").unwrap();
     assert!(m.add_new("new", "alias").is_err());
     assert_eq!(m.host.read_file(&m.hosts_path()).unwrap(), b"broken");
+}
+
+#[test]
+fn a_yes_to_work_freely_goes_with_the_computer_it_was_given_for() {
+    let m = make_machines();
+    let target = "demo@192.0.2.10";
+    let allowed = || m.free_work(target).is_some();
+    m.save_with_port("gpu-box", target, Some(2222)).unwrap();
+    assert!(!allowed());
+    m.set_free_work(target, "one").unwrap();
+    m.rename(target, "big-box").unwrap();
+    m.save_with_port("gpu-box", target, Some(2222)).unwrap();
+    m.set_eva_seen(target, true).unwrap();
+    assert_eq!(m.free_work(target).as_deref(), Some("one"), "a new name or a new look changes nothing");
+    assert!(m.free_work("demo@192.0.2.11").is_none());
+
+    m.set_port(target, Some(2200)).unwrap();
+    assert!(!allowed(), "another port is another address");
+    m.set_free_work(target, "two").unwrap();
+    m.save_with_port("gpu-box", target, None).unwrap();
+    assert!(!allowed());
+
+    m.set_free_work(target, "three").unwrap();
+    m.remove(target).unwrap();
+    m.save("gpu-box", target).unwrap();
+    assert!(!allowed(), "a computer that is added again asks again");
+}
+
+#[test]
+fn remove_and_revoke_uses_key_tail_and_skips_unpaired_computers() {
+    let m = make_machines();
+
+    // Unpaired computer (no Eva key generated): does not run SSH and returns no left-key note.
+    m.save("unpaired", "user@192.0.2.10").unwrap();
+    let (report, left) = m.remove_and_revoke("user@192.0.2.10", true).unwrap();
+    assert_eq!(report.label, "unpaired");
+    assert!(left.is_none(), "{left:?}");
+    assert!(m.host().commands().is_empty());
+
+    // Offline Linux computer with Eva key: names the key's last 12 signs before the comment, not eva-<id>.
+    m.save("linux-box", "user@192.0.2.11").unwrap();
+    let id = identifier("user@192.0.2.11").unwrap();
+    let key = m.identity("user@192.0.2.11").unwrap();
+    m.host().write_raw(&key, b"priv");
+    m.host().write_raw(
+        &key.with_extension("pub"),
+        format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILinuxKeyTail5566 eva-{id}\n").as_bytes(),
+    );
+    m.host().push_run(done(255, b"", b"Connection timed out"));
+    let (_, left) = m.remove_and_revoke("user@192.0.2.11", true).unwrap();
+    let msg = left.expect("offline note");
+    assert!(msg.contains("xKeyTail5566"), "{msg}");
+    assert!(msg.contains(".ssh/authorized_keys"), "{msg}");
+    assert!(!msg.contains(&format!("eva-{id}")), "{msg}");
+
+    // Offline Windows computer with Eva key: names the Windows key files and the key tail.
+    m.save("win-box", "user@192.0.2.12").unwrap();
+    m.mutate_system("user@192.0.2.12", false, |rec| rec.os = Some(RemoteOs::Windows))
+        .unwrap();
+    let win_id = identifier("user@192.0.2.12").unwrap();
+    let win_key = m.identity("user@192.0.2.12").unwrap();
+    m.host().write_raw(&win_key, b"priv");
+    m.host().write_raw(
+        &win_key.with_extension("pub"),
+        format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIWinKeyTail778899 eva-{win_id}\n").as_bytes(),
+    );
+    m.host().push_run(done(255, b"", b"Connection timed out"));
+    let (_, left_win) = m.remove_and_revoke("user@192.0.2.12", true).unwrap();
+    let msg_win = left_win.expect("offline windows note");
+    assert!(msg_win.contains("eyTail778899"), "{msg_win}");
+    assert!(msg_win.contains("administrators_authorized_keys"), "{msg_win}");
+    assert!(!msg_win.contains(&format!("eva-{win_id}")), "{msg_win}");
+
+    // Online computer with revoke_key = false: skips SSH and leaves no note.
+    m.save("keep-key", "user@192.0.2.13").unwrap();
+    let keep = m.identity("user@192.0.2.13").unwrap();
+    m.host().write_raw(&keep, b"priv");
+    m.host().write_raw(&keep.with_extension("pub"), b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKeepKey123456\n");
+    let before = m.host().commands().len();
+    let (_, left_keep) = m.remove_and_revoke("user@192.0.2.13", false).unwrap();
+    assert!(left_keep.is_none());
+    assert_eq!(m.host().commands().len(), before);
+}
+
+#[test]
+fn computer_name_in_key_remark_is_cleaned_capped_and_applied_to_existing_keys() {
+    use crate::clean_key_name;
+
+    assert_eq!(clean_key_name("studio"), Some("studio".into()));
+    assert_eq!(clean_key_name("gpu-box.example.com"), Some("gpu-box".into()));
+    assert_eq!(clean_key_name("My_Workstation 2!"), Some("My-Workstation-2".into()));
+    assert_eq!(clean_key_name("---..."), None);
+    assert_eq!(clean_key_name(""), None);
+    let long = "a".repeat(40);
+    assert_eq!(clean_key_name(&long), Some("a".repeat(32)));
+    let dash_at_32 = format!("{}-end", "a".repeat(31));
+    assert_eq!(clean_key_name(&dash_at_32), Some("a".repeat(31)));
+
+    let m = make_machines();
+    m.host().set_computer_name(Some("My_Studio.local"));
+    let id = identifier("user@gpu-box").unwrap();
+    let key = m.identity("user@gpu-box").unwrap();
+    let pub_path = key.with_extension("pub");
+    m.host().write_raw(&pub_path, format!("ssh-ed25519 AAAAnew eva-{id}-My-Studio\n").as_bytes());
+    m.host().push_run(done(0, b"", b""));
+
+    let (offered, made) = m.own_public_key("user@gpu-box").unwrap();
+    assert!(made);
+    assert_eq!(offered, format!("ssh-ed25519 AAAAnew eva-{id}-My-Studio"));
+    let cmds = m.host().commands();
+    let c_pos = cmds[0].argv.iter().position(|a| a == "-C").unwrap();
+    assert_eq!(cmds[0].argv[c_pos + 1], format!("eva-{id}-My-Studio"));
+
+    // Existing key with older remark is offered with the new remark without making a new key.
+    let old_id = identifier("user@older").unwrap();
+    let old_key = m.identity("user@older").unwrap();
+    let old_pub = old_key.with_extension("pub");
+    let old_text = format!("ssh-ed25519 AAAAold eva-{old_id}\n");
+    m.host().write_raw(&old_key, b"existing-private");
+    m.host().write_raw(&old_pub, old_text.as_bytes());
+    let (offered_old, made_old) = m.own_public_key("user@older").unwrap();
+    assert!(!made_old);
+    assert_eq!(m.host().commands().len(), 1, "no new ssh-keygen run");
+    assert_eq!(offered_old, format!("ssh-ed25519 AAAAold eva-{old_id}-My-Studio"));
+    assert_eq!(m.host().read_file(&old_pub).unwrap(), old_text.as_bytes(), "on-disk .pub stays");
+
+    // Offline remove without .pub names the computer-specific remark (and older fallback).
+    m.save("missing-pub", "user@192.0.2.20").unwrap();
+    let miss_id = identifier("user@192.0.2.20").unwrap();
+    let miss_key = m.identity("user@192.0.2.20").unwrap();
+    m.host().write_raw(&miss_key, b"priv-only");
+    m.host().push_run(done(255, b"", b"Connection timed out"));
+    let (_, left) = m.remove_and_revoke("user@192.0.2.20", true).unwrap();
+    let msg = left.expect("note when offline without .pub");
+    assert!(msg.contains(&format!("eva-{miss_id}-My-Studio")), "{msg}");
+    assert!(msg.contains(&format!("eva-{miss_id}")), "{msg}");
+
+    // Without .pub AND without computer name, revoke refuses to guess a shared tag and tells the user.
+    m.host().set_computer_name(None);
+    m.save("no-name", "user@192.0.2.21").unwrap();
+    let nn_id = identifier("user@192.0.2.21").unwrap();
+    let nn_key = m.identity("user@192.0.2.21").unwrap();
+    m.host().write_raw(&nn_key, b"priv-only");
+    let before = m.host().commands().len();
+    let (_, left_nn) = m.remove_and_revoke("user@192.0.2.21", true).unwrap();
+    assert_eq!(m.host().commands().len(), before, "does not run SSH with a shared tag");
+    let msg_nn = left_nn.expect("note when key cannot be identified");
+    assert!(msg_nn.contains(&format!("the line that ends in eva-{nn_id}")), "{msg_nn}");
+
+    // A malformed saved .pub file fails closed instead of falling back to a tag or partial word.
+    m.host().set_computer_name(Some("My_Studio"));
+    for raw in [b"ssh-ed25519\n".as_slice(), b"broken line", b"ssh-ed25519 AAAAone\nssh-ed25519 AAAAtwo", b""] {
+        m.save("bad-pub", "user@192.0.2.22").unwrap();
+        let bad_key = m.identity("user@192.0.2.22").unwrap();
+        m.host().write_raw(&bad_key, b"priv-only");
+        m.host().write_raw(&bad_key.with_extension("pub"), raw);
+        let before = m.host().commands().len();
+        let (_, left_bad) = m.remove_and_revoke("user@192.0.2.22", true).unwrap();
+        assert_eq!(m.host().commands().len(), before, "does not run SSH when .pub is malformed");
+        assert!(left_bad.is_some(), "reports manual cleanup when .pub is malformed");
+    }
 }

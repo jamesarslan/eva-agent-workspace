@@ -1,3 +1,4 @@
+#![cfg(feature = "full")]
 #![forbid(unsafe_code)]
 
 mod common;
@@ -18,6 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
+#[cfg(unix)]
+use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -58,7 +61,7 @@ fn eva_command(args: &[&str], scratch: &ScratchDir) -> Command {
     fs::create_dir_all(&eva_home).expect("create scratch eva-home");
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eva"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("USERPROFILE", &home)
         .env("HOME", &home)
         .env("EVA_HOME", &eva_home)
@@ -694,7 +697,7 @@ fn models_get_ctrl_c_stops_cleanly_and_resumes_with_range() {
         let _ = s1.write_all(&payload_srv[..half]);
         let _ = s1.flush();
         let _ = half_sent_tx.send(());
-        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        let _ = release_rx.recv_timeout(DEFAULT_ACCEPT_TIMEOUT);
         // Send one more byte so the reader wakes up and observes the cancel token.
         let _ = s1.write_all(&payload_srv[half..half + 1]);
         let _ = s1.flush();
@@ -758,11 +761,16 @@ fn models_get_ctrl_c_stops_cleanly_and_resumes_with_range() {
     .spawn()
     .expect("spawn eva models get");
 
-    half_sent_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("server sent first half");
-    // Give the child a moment to write the first half to the .part file before SIGINT.
-    thread::sleep(Duration::from_millis(100));
+    let part_file = library
+        .join("demo-org--demo-tiny-gguf")
+        .join("demo-tiny.gguf.part");
+    half_sent_rx.recv_timeout(DEFAULT_ACCEPT_TIMEOUT).expect("server sent first half");
+    // The child listens to Ctrl-C before it writes to the .part file.
+    let until = Instant::now() + DEFAULT_ACCEPT_TIMEOUT;
+    while fs::metadata(&part_file).map_or(0, |m| m.len()) < half as u64 {
+        assert!(Instant::now() < until, "the first half is not in the .part file");
+        thread::sleep(Duration::from_millis(20));
+    }
 
     let pid = child.id().to_string();
     let kill_status = Command::new("kill")
@@ -785,9 +793,6 @@ fn models_get_ctrl_c_stops_cleanly_and_resumes_with_range() {
         "expected resume hint on Ctrl-C:\n{first_stderr}"
     );
 
-    let part_file = library
-        .join("demo-org--demo-tiny-gguf")
-        .join("demo-tiny.gguf.part");
     assert!(part_file.exists(), "expected .part file after Ctrl-C stop");
 
     // Second run resumes from the .part file and finishes cleanly.

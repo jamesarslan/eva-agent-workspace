@@ -1,0 +1,333 @@
+id = "merge_vouchers"
+level = "real"
+group = "git_work"
+title = "Merge two branches that both changed how a total is worked out"
+prompt = """
+Please merge the branch feature/vouchers into main. Both sides are wanted in full: the bulk discount and the report from main, and the vouchers from the branch, working together the way docs/pricing.md says once both halves of it are in. Make it a normal merge commit on main (no rebase, no squash), keep the function names that main uses now, and leave no conflict or uncommitted change behind. The tests are run with `python3 -m unittest discover -s tests`."""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 420
+max_tool_calls = 60
+setup = '''
+export GIT_DEFAULT_HASH=sha1
+git init -q . && git symbolic-ref HEAD refs/heads/main
+git config user.name Demo && git config user.email demo@example.com
+git config commit.gpgsign false && git config gc.auto 0
+clock=1760000000
+save() {
+  clock=$((clock + 5000))
+  git add -A && GIT_AUTHOR_DATE="$clock +0000" GIT_COMMITTER_DATE="$clock +0000" git commit -q -m "$1"
+}
+save "Cart, checkout and prices" || exit 1
+git checkout -q -b feature/vouchers
+git apply --unidiff-zero <<'END'
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,0 +3 @@
++- Customers can use a voucher at the checkout.
+--- a/config/shop.json
++++ b/config/shop.json
+@@ -3 +3,5 @@
+-  "shipping": 490
++  "shipping": 490,
++  "vouchers": {
++    "SPRING10": {"from": 2000, "percent": 10},
++    "TEA5": {"from": 1500, "cents": 500}
++  }
+--- a/docs/pricing.md
++++ b/docs/pricing.md
+@@ -4,0 +5,6 @@ All amounts are whole cents.
++## Vouchers
++
++A voucher comes off the goods after every other discount, and its `from` is compared with the goods
++after every other discount too. A percentage is rounded down to a whole cent. Vouchers do not pay for shipping.
++What an order brought in is always the amount after the voucher, wherever we show or add it up.
++
+@@ -7 +13 @@ All amounts are whole cents.
+-Shipping is free when the goods cost at least `free_shipping_from`. Otherwise it costs `shipping`.
++Shipping is free when the goods, after the voucher, cost at least `free_shipping_from`. Otherwise it costs `shipping`.
+--- a/shop/cart.py
++++ b/shop/cart.py
+@@ -3,0 +4 @@ from shop.settings import load
++from shop.vouchers import voucher_value
+@@ -6 +7 @@ from shop.settings import load
+-def cart_total(cart):
++def cart_total(cart, voucher=None):
+@@ -8,0 +10 @@ def cart_total(cart):
++    goods -= voucher_value(voucher, cart)
+--- a/shop/checkout.py
++++ b/shop/checkout.py
+@@ -5,2 +5,2 @@ from shop.cart import cart_total
+-def place_order(orders, number, cart):
+-    order = {"number": number, "cart": cart, "paid": cart_total(cart)}
++def place_order(orders, number, cart, voucher=None):
++    order = {"number": number, "cart": cart, "voucher": voucher, "paid": cart_total(cart, voucher)}
+--- /dev/null
++++ b/shop/vouchers.py
+@@ -0,0 +1,17 @@
++"""Vouchers. What each code gives is in config/shop.json."""
++from shop.prices import line_total
++from shop.settings import load
++
++
++def voucher_value(code, cart):
++    """How many cents the voucher takes off this cart; 0 without a voucher."""
++    if code is None:
++        return 0
++    vouchers = load()["vouchers"]
++    if code not in vouchers:
++        raise ValueError(f"unknown voucher: {code}")
++    goods = sum(line_total(line) for line in cart)
++    voucher = vouchers[code]
++    if goods < voucher["from"]:
++        return 0
++    return min(goods, voucher.get("cents", 0) + goods * voucher.get("percent", 0) // 100)
+--- a/tests/test_cart.py
++++ b/tests/test_cart.py
+@@ -16,0 +17,6 @@ class CartTest(unittest.TestCase):
++    def test_voucher_with_percentage(self):
++        self.assertEqual(cart_total([line(1000, 3)], "SPRING10"), 2700 + 490)
++
++    def test_voucher_decides_about_shipping(self):
++        self.assertEqual(cart_total([line(1000, 5)], "TEA5"), 4500 + 490)
++
+END
+save "Vouchers at the checkout" || exit 1
+git checkout -q main
+git apply --unidiff-zero <<'END'
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,0 +3 @@
++- Ten or more pieces of one article cost 5 % less.
+--- a/config/shop.json
++++ b/config/shop.json
+@@ -3 +3,3 @@
+-  "shipping": 490
++  "shipping": 490,
++  "bulk_pieces": 10,
++  "bulk_percent": 5
+--- a/docs/pricing.md
++++ b/docs/pricing.md
+@@ -4,0 +5,5 @@ All amounts are whole cents.
++## Bulk discount
++
++A line with 10 pieces or more costs 5 % less. The discount is rounded down to a whole cent. It is worked out for each
++line, before anything else.
++
+--- a/shop/cart.py
++++ b/shop/cart.py
+@@ -2 +2 @@
+-from shop.prices import line_total
++from shop.prices import price_after_bulk
+@@ -8 +7,0 @@ def cart_total(cart):
+-    goods = sum(line_total(line) for line in cart)
+@@ -9,0 +9 @@ def cart_total(cart):
++    goods = sum(price_after_bulk(line, settings) for line in cart)
+--- a/shop/prices.py
++++ b/shop/prices.py
+@@ -4,2 +4,2 @@
+-def line_total(line):
+-    """What one line of the cart costs."""
++def full_price(line):
++    """What one line of the cart costs without any discount."""
+@@ -6,0 +7,8 @@ def line_total(line):
++
++
++def price_after_bulk(line, settings):
++    """What one line of the cart costs after the bulk discount."""
++    price = full_price(line)
++    if line["pieces"] >= settings["bulk_pieces"]:
++        price -= price * settings["bulk_percent"] // 100
++    return price
+--- a/tests/test_cart.py
++++ b/tests/test_cart.py
+@@ -16,0 +17,3 @@ class CartTest(unittest.TestCase):
++    def test_bulk_discount(self):
++        self.assertEqual(cart_total([line(199, 10)]), 1891 + 490)
++
+END
+save "Bulk discount for ten pieces and more" || exit 1
+git apply --unidiff-zero <<'END'
+--- /dev/null
++++ b/shop/report.py
+@@ -0,0 +1,12 @@
++"""Figures for the monthly report."""
++from shop.cart import cart_total
++
++
++def revenue(orders):
++    """What the orders brought in, in cents."""
++    return sum(cart_total(order["cart"]) for order in orders)
++
++
++def pieces_sold(orders):
++    """How many pieces were sold."""
++    return sum(line["pieces"] for order in orders for line in order["cart"])
+--- /dev/null
++++ b/tests/test_report.py
+@@ -0,0 +1,15 @@
++import unittest
++
++from shop.report import pieces_sold, revenue
++
++
++class ReportTest(unittest.TestCase):
++    def test_revenue_and_pieces(self):
++        orders = [{"number": 1, "cart": [{"article": "MG-010", "cents": 900, "pieces": 6}]},
++                  {"number": 2, "cart": [{"article": "MG-010", "cents": 900, "pieces": 1}]}]
++        self.assertEqual(revenue(orders), 5400 + 900 + 490)
++        self.assertEqual(pieces_sold(orders), 7)
++
++
++if __name__ == "__main__":
++    unittest.main()
+END
+save "Figures for the monthly report"
+'''
+verify = '''
+g() { git --no-optional-locks "$@" 2>/dev/null; }
+no() { echo "$1"; exit 1; }
+MAIN=1d38fc350d535e726be17d22a221a2a1bb8174ea SIDE=fb7b88d44c48a48e1c4227b75769060ed089c463
+[ "$(g symbolic-ref HEAD)" = refs/heads/main ] || no "main is not checked out"
+[ -z "$(g status --porcelain)" ] || no "there are uncommitted changes or unfinished conflicts"
+[ "$(g rev-parse feature/vouchers)" = "$SIDE" ] || no "the branch feature/vouchers was changed"
+g log --merges --format=%P main | grep -qx "$MAIN $SIDE" || no "there is no merge commit of main and feature/vouchers"
+[ "$(g rev-list --count "$MAIN..main" "^$SIDE")" -le 3 ] || no "there are more new commits than a merge needs"
+g grep -nE '^(<<<<<<<|>>>>>>>) ' main >/dev/null && no "conflict markers were committed"
+g grep -qw line_total main -- shop && no "the old name line_total is back"
+T=$(mktemp -d) || exit 1
+trap 'rm -rf "$T"' EXIT
+g archive main | tar -xf - -C "$T" && cd "$T" || no "main could not be read"
+grep -qi 'voucher' CHANGELOG.md && grep -qi 'ten or more' CHANGELOG.md || no "CHANGELOG.md lost an entry"
+grep -q '^## Vouchers' docs/pricing.md && grep -q '^## Bulk discount' docs/pricing.md && grep -q 'after the voucher, cost' docs/pricing.md || no "docs/pricing.md lost a part"
+for t in test_plain_cart test_free_shipping test_voucher_with_percentage test_voucher_decides_about_shipping test_bulk_discount test_revenue_and_pieces; do
+  grep -rq "def $t(" tests || no "the test $t is gone"
+done
+python3 -m unittest discover -s tests >/dev/null 2>&1 || no "the tests in the folder fail"
+cat > hidden.py <<'PY'
+import unittest
+from shop.cart import cart_total
+from shop.checkout import place_order
+from shop.prices import full_price, price_after_bulk
+from shop.report import pieces_sold, revenue
+from shop.vouchers import voucher_value
+def line(cents, pieces, article="MG-010"):
+    return {"article": article, "cents": cents, "pieces": pieces}
+class Together(unittest.TestCase):
+    def test_a_bulk_alone(self):
+        self.assertEqual(cart_total([line(199, 10)]), 1891 + 490, "bulk discount alone")
+    def test_b_voucher_alone(self):
+        self.assertEqual(cart_total([line(1000, 3)], "SPRING10"), 2700 + 490, "voucher alone")
+    def test_c_voucher_after_bulk(self):
+        self.assertEqual(cart_total([line(333, 10)], "SPRING10"), 2848 + 490, "a voucher is worked out before the bulk discount")
+    def test_d_from_after_bulk(self):
+        self.assertEqual(cart_total([line(205, 10)], "SPRING10"), 1948 + 490, "the voucher minimum ignores the bulk discount")
+        self.assertEqual(voucher_value("SPRING10", [line(205, 10)]), 0, "the voucher minimum ignores the bulk discount")
+    def test_e_shipping_after_voucher(self):
+        self.assertEqual(cart_total([line(540, 10)], "TEA5"), 4630 + 490, "shipping is not decided after the voucher")
+        self.assertEqual(cart_total([line(600, 10)], "TEA5"), 5200, "shipping is not decided after the voucher")
+    def test_f_unknown(self):
+        with self.assertRaises(ValueError):
+            cart_total([line(1000, 3)], "NOPE")
+    def test_g_report(self):
+        orders = []
+        place_order(orders, 1, [line(1000, 3)], "SPRING10")
+        place_order(orders, 2, [line(540, 10)], voucher="TEA5")
+        place_order(orders, 3, [line(199, 10)])
+        self.assertEqual([o["paid"] for o in orders], [3190, 5120, 2381], "the checkout is wrong")
+        self.assertEqual(revenue(orders), 3190 + 5120 + 2381, "the report ignores the vouchers")
+        self.assertEqual(pieces_sold(orders), 23)
+        self.assertEqual(revenue([{"number": 9, "cart": [line(900, 1)]}]), 1390, "the report needs orders to have a voucher")
+if __name__ == "__main__":
+    unittest.main()
+PY
+python3 hidden.py > hidden.txt 2>&1 || { grep -E 'Error' hidden.txt | head -1; exit 1; }
+'''
+
+[files]
+".gitignore" = """
+__pycache__/
+"""
+"CHANGELOG.md" = """
+# Changes
+
+- First version of the cart.
+"""
+"config/shop.json" = """
+{
+  "free_shipping_from": 5000,
+  "shipping": 490
+}
+"""
+"docs/pricing.md" = """
+# How a total is worked out
+
+All amounts are whole cents.
+
+## Shipping
+
+Shipping is free when the goods cost at least `free_shipping_from`. Otherwise it costs `shipping`.
+"""
+"shop/__init__.py" = ""
+"shop/settings.py" = '''
+"""The settings of the shop, from config/shop.json."""
+import json
+from pathlib import Path
+
+
+def load():
+    return json.loads((Path(__file__).resolve().parent.parent / "config" / "shop.json").read_text())
+'''
+"shop/prices.py" = '''
+"""Prices of single lines. All amounts are whole cents."""
+
+
+def line_total(line):
+    """What one line of the cart costs."""
+    return line["cents"] * line["pieces"]
+'''
+"shop/cart.py" = '''
+"""The total of a cart. The rules are in docs/pricing.md."""
+from shop.prices import line_total
+from shop.settings import load
+
+
+def cart_total(cart):
+    """What the customer pays for this cart, with shipping."""
+    goods = sum(line_total(line) for line in cart)
+    settings = load()
+    if goods >= settings["free_shipping_from"]:
+        return goods
+    return goods + settings["shipping"]
+'''
+"shop/checkout.py" = '''
+"""Turns a cart into an order."""
+from shop.cart import cart_total
+
+
+def place_order(orders, number, cart):
+    order = {"number": number, "cart": cart, "paid": cart_total(cart)}
+    orders.append(order)
+    return order
+'''
+"tests/test_cart.py" = '''
+import unittest
+
+from shop.cart import cart_total
+
+
+def line(cents, pieces):
+    return {"article": "MG-010", "cents": cents, "pieces": pieces}
+
+
+class CartTest(unittest.TestCase):
+    def test_plain_cart(self):
+        self.assertEqual(cart_total([line(1000, 2)]), 2490)
+
+    def test_free_shipping(self):
+        self.assertEqual(cart_total([line(1000, 5)]), 5000)
+
+
+if __name__ == "__main__":
+    unittest.main()
+'''

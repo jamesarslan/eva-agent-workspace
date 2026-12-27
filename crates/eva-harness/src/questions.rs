@@ -254,6 +254,8 @@ pub fn normalize_structured_questions(args: &Value) -> Option<QuestionBatch> {
                     .map(slugify)
                     .filter(|s| !s.is_empty())
             })
+            // Two questions under one heading are still two.
+            .filter(|id| questions.iter().all(|other: &QuestionItem| other.id != *id))
             .unwrap_or_else(|| format!("q{}", idx + 1));
 
         let multi_select = bool_field(q, &["multi_select", "multiSelect", "multi"], false);

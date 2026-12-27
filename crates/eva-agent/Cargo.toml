@@ -1,0 +1,22 @@
+[package]
+name = "eva-agent"
+version = "0.28.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "One conversation with Eva in one folder: what the terminal and the running Eva share."
+publish = false
+
+[dependencies]
+eva-harness = { path = "../eva-harness" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

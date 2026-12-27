@@ -1,8 +1,9 @@
 //! Explicit alternate models for one named agent's direct Native Chat turn.
 //! There is no global registration, fuzzy model match, or automatic opt-in.
 use super::{AppState, EvaDb, Model, Options};
-use crate::{local, model_connections::Bridge};
+use crate::{agent_profiles::lent, config::EvaConfig, local, model_connections::Bridge};
 use eva_router::{Lane, ModelPurpose};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 const REFRESH: &str =
@@ -11,41 +12,110 @@ const UNAVAILABLE: &str =
     "A selected backup or worker model is unavailable. Check this agent’s models in Agents.";
 
 impl Model {
-    fn native_id(&self) -> Option<&str> {
+    /// Whether Eva Native asks the ChatGPT sign-in in `profile`, which can have a model of its own.
+    pub(super) fn uses_sign_in(&self) -> bool {
+        self.engine == "harness" && lent::names_sign_in(&self.profile)
+    }
+
+    /// The name of the lane that answers.
+    fn native_id(&self) -> Option<Cow<'_, str>> {
         if self.engine != "harness" {
             return None;
         }
-        if self.profile.is_empty() {
+        if self.uses_sign_in() {
+            lent::target(&self.profile, &self.selector()).ok().map(|(lane, _)| lane.into())
+        } else if self.profile.is_empty() {
             self.model
                 .strip_prefix("lane:")
                 .filter(|id| !id.is_empty() && !id.contains(':'))
+                .map(Cow::from)
         } else if self.model.is_empty()
-            && self.effort.is_empty()
             && (self.profile.starts_with("shared:")
                 || crate::model_connections::managed_id(&self.profile))
         {
-            Some(&self.profile)
+            Some(self.profile.as_str().into())
         } else {
             None
         }
     }
 
-    fn selector(&self) -> String {
-        if self.effort.is_empty() {
-            self.model.clone()
-        } else {
-            format!("{}:{}", self.model, self.effort)
-        }
+    pub(crate) fn selector(&self) -> String {
+        crate::agent_profiles::choice::join(&self.model, &self.effort)
     }
 }
 
 impl super::Preferences {
+    pub(crate) fn has_own_model(&self) -> bool {
+        self.options.model != Model::default()
+    }
+
     pub(crate) fn context_window(&self) -> Option<(String, usize)> {
         let n = self.options.context_window;
         (!self.archived && n > 0)
-            .then(|| self.options.model.native_id().map(|id| (id.to_owned(), n)))
+            .then(|| self.options.model.native_id().map(|id| (id.into_owned(), n)))
             .flatten()
     }
+}
+
+/// The model that `m` names outright, for a turn without a chat around it. An API account is none:
+/// it answers through a relay that only a chat opens.
+fn direct(cfg: &EvaConfig, db: &EvaDb, m: &Model) -> Option<Result<Lane, &'static str>> {
+    if m.native_id().is_none() || !(m.profile.is_empty() || m.uses_sign_in()) {
+        return None;
+    }
+    let lane = if m.uses_sign_in() {
+        lent::chosen(cfg, db, &m.profile, &m.selector()).ok()
+    } else {
+        local::named_native_lane(cfg, db, &m.selector()).ok()
+    };
+    Some(lane.ok_or(GONE))
+}
+const GONE: &str = "The model of this agent is not available. Choose another one in Agents.";
+
+/// The saved API account that `m` names, as Eva uses the default one.
+fn account(db: &EvaDb, m: &Model) -> Option<Lane> {
+    let saved = local::shareable_providers(db).into_iter().find(|p| p.connection_id() == m.profile)?;
+    let mut lane = local::shared_provider_to_lane(db, &saved).filter(|lane| lane.enabled)?;
+    if !m.effort.is_empty() {
+        crate::server_effort::choose(&mut lane, &m.effort);
+    }
+    Some(lane)
+}
+
+/// The models that may answer for an agent with a model of its own in Eva Native: that one and the
+/// backups chosen with it, never another one. `None` when Eva's order answers for this agent.
+pub(crate) fn own(cfg: &EvaConfig, db: &EvaDb, prefs: Option<&super::Preferences>) -> Option<Result<Vec<Lane>, String>> {
+    let options = &prefs?.options;
+    let find = |m: &Model| {
+        m.native_id()?;
+        Some(direct(cfg, db, m).unwrap_or_else(|| account(db, m).ok_or(GONE)))
+    };
+    let main = match find(&options.model)? {
+        Ok(lane) => lane,
+        Err(gone) => return Some(Err(gone.into())),
+    };
+    let backups = options.fallbacks.iter().filter_map(|m| find(m)?.ok());
+    Some(Ok(std::iter::once(main).chain(backups).collect()))
+}
+
+/// The models that answer without a chat around it, such as in a routine: the agent's own, or
+/// Eva's order.
+pub(crate) fn without_chat(cfg: &EvaConfig, db: &EvaDb, prefs: Option<&super::Preferences>) -> Result<Vec<Lane>, String> {
+    own(cfg, db, prefs).unwrap_or_else(|| Ok(local::native_lanes(cfg, db)))
+}
+
+/// The models that may read the chats of this agent, such as to shorten them.
+pub(crate) fn of(cfg: &EvaConfig, db: &EvaDb, id: &str) -> Result<Vec<Lane>, String> {
+    own(cfg, db, super::load(db, id)?.as_ref()).unwrap_or_else(|| Ok(cfg.answering_lanes()))
+}
+
+/// The worker model of this agent for a Work session. Without one, or when it cannot answer without
+/// a chat around it, helpers use the model of the session.
+pub(crate) fn work_helper(cfg: &EvaConfig, db: &EvaDb, prefs: Option<&super::Preferences>) -> Option<Lane> {
+    let own = prefs.filter(|p| !p.archived).map(|p| &p.options.worker_model).filter(|m| **m != Model::default())?;
+    let mut lane = vec![direct(cfg, db, own)?.ok().filter(|lane| lane.enabled)?];
+    lent::check_accounts(db, &mut lane).ok()?;
+    lane.pop()
 }
 
 pub(super) fn validate(db: &EvaDb, opt: &Options) -> Result<(), String> {
@@ -93,19 +163,25 @@ impl Plan {
         let id = m.native_id().ok_or(REFRESH)?;
         let lane = if m.profile.is_empty() {
             local::named_native_lane(&st.cfg, &st.db, &m.selector()).map_err(|_| UNAVAILABLE)?
+        } else if m.uses_sign_in() {
+            lent::chosen(&st.cfg, &st.db, &m.profile, &m.selector()).map_err(|_| UNAVAILABLE)?
         } else {
-            if let Some(b) = self.relays.iter().find(|b| b.id() == id) {
+            // The level of an account's model comes with the message, so a stand-in has none.
+            if !m.effort.is_empty() {
+                return Err(UNAVAILABLE);
+            }
+            if let Some(b) = self.relays.iter().find(|b| b.id() == id.as_ref()) {
                 return Ok(local::bridge_lane(b));
             }
             let manager = st.work_sessions.as_ref().ok_or(UNAVAILABLE)?;
-            let bridge = Bridge::native_alternate(manager.accounts.clone(), id)
+            let bridge = Bridge::native_alternate(manager.accounts.clone(), &id)
                 .await
                 .map_err(|_| UNAVAILABLE)?;
             let lane = local::bridge_lane(&bridge);
             self.relays.push(bridge);
             lane
         };
-        if lane.id != id || !lane.enabled {
+        if lane.id != id.as_ref() || !lane.enabled {
             return Err(UNAVAILABLE);
         }
         Ok(lane)
@@ -181,7 +257,7 @@ pub(crate) async fn prepare(
 ) -> Result<Plan, &'static str> {
     let p = reviewed(db, id, profile, selector)?;
     let mut plan = Plan {
-        primary: p.options.model.native_id().ok_or(REFRESH)?.to_owned(),
+        primary: p.options.model.native_id().ok_or(REFRESH)?.into_owned(),
         revision: p.revision,
         backups: Vec::new(),
         worker: None,
@@ -211,6 +287,7 @@ mod tests {
                 base_url: "https://example.com/v1".into(),
                 model: id.into(),
                 api_key: String::new(),
+                service: String::new(),
             },
             purposes: Vec::new(),
             limits: Default::default(),
@@ -276,6 +353,44 @@ mod tests {
             ..Default::default()
         };
         assert!(validate(&db, &borrowed).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_routine_is_answered_by_the_model_of_its_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
+        lent::made_up::install(&db, "subject");
+        let lane = |id: &str| format!("[[lanes]]\nid = \"{id}\"\nkind = \"openai\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"demo\"\n");
+        let cfg: EvaConfig = toml::from_str(&(lane("first") + &lane("secondary"))).unwrap();
+        let answers = |model: serde_json::Value| {
+            let mut edit = item();
+            edit.name = uuid::Uuid::new_v4().to_string();
+            edit.options.worker_model = Model::default();
+            edit.options.model = serde_json::from_value(model).unwrap();
+            if edit.options.model == Model::default() {
+                edit.options.fallbacks.clear();
+            }
+            let id = apply(&db, edit).unwrap();
+            let lanes = without_chat(&cfg, &db, super::super::load(&db, &id).unwrap().as_ref());
+            lanes.map(|lanes| lanes.into_iter().map(|l| (l.id, l.limits.thinking_level)).collect::<Vec<_>>())
+        };
+        let on = |id: &str, level: &str| (id.to_string(), level.to_string());
+        let plan = json!({"engine":"harness","profile":"codex","model":"demo-small","effort":"low"});
+        assert_eq!(answers(plan).unwrap(), [on("codex/demo-small", "low"), on("secondary", "")]);
+        let own = json!({"engine":"harness","model":"lane:first"});
+        assert_eq!(answers(own).unwrap(), [on("first", ""), on("secondary", "")]);
+        assert_eq!(answers(json!({})).unwrap(), [on("first", ""), on("secondary", "")], "Eva's order");
+        assert!(answers(json!({"engine":"harness","model":"lane:gone"})).unwrap_err().contains("in Agents"));
+        // A saved API account answers itself. When it is gone, nothing takes its place.
+        let account = json!({"engine":"harness","profile":"shared:one"});
+        assert!(answers(account.clone()).unwrap_err().contains("in Agents"));
+        let saved = local::SharedProviderRecord {
+            account_id: None, id: "one".into(), label: "Demo".into(), provider: "openai_compat".into(), model: "demo".into(),
+            base_url: "http://127.0.0.1:9/v1".into(), vault_slot: String::new(), reasoning_effort: String::new(),
+            created_at: String::new(), keyless: true, enabled: true,
+        };
+        local::save_shared_provider(&db, "owner", &saved, "", false, false).unwrap();
+        assert_eq!(answers(account).unwrap(), [on("one", ""), on("secondary", "")]);
     }
     #[test]
     fn alternate_routes_require_current_desktop_revision_and_exact_main_model_or_account() {

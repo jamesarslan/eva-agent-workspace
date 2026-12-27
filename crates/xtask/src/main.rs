@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use xtask::check::check_bundle;
+use xtask::linux_packages::build_linux_packages;
 use xtask::notices::generate_notices;
 use xtask::runner::RealRunner;
 use xtask::scan::HostPrivacyInfo;
@@ -70,6 +71,51 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             fs::write(out, text).map_err(|e| format!("could not write `{out}`: {e}"))?;
             Ok(())
         }
+        [cmd, bundle] if cmd == "linux-packages" => {
+            let root = workspace_root()?;
+            let bundle = PathBuf::from(bundle);
+            for package in build_linux_packages(&root, &bundle, &root.join("target/dist"))? {
+                println!("Built {}", package.display());
+            }
+            Ok(())
+        }
+        [cmd, rest @ ..] if cmd == "mac-app" => {
+            let image = xtask::mac_app::command(&workspace_root()?, rest)?;
+            println!("Built {}", image.display());
+            Ok(())
+        }
+        [cmd, repository, out] if cmd == "agent-repo" => {
+            let out = PathBuf::from(out);
+            let crates = xtask::agent_repo::make(&workspace_root()?, &RealRunner, repository, &out)?;
+            println!("Wrote {} with {} crates: {}", out.display(), crates.len(), crates.join(", "));
+            Ok(())
+        }
+        [cmd, repository, out] if cmd == "package-manifests" => {
+            use std::io::Write;
+            let folder = PathBuf::from(out);
+            let sums = fs::read_to_string(folder.join("SHA256SUMS")).map_err(|e| format!("Cannot read SHA256SUMS: {e}"))?;
+            let manifests = xtask::manifests::render(&sums, repository)?;
+            for (file, _) in &manifests {
+                if folder.join(file).exists() {
+                    return Err(format!("A file named {file} already exists. Choose a clean output folder."));
+                }
+            }
+            for (file, contents) in manifests {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(folder.join(file))
+                    .and_then(|mut output| output.write_all(contents.as_bytes()))
+                    .map_err(|e| format!("Cannot write {file}: {e}"))?;
+                println!("Wrote {file}");
+            }
+            Ok(())
+        }
+        [cmd] if cmd == "docs-site" => {
+            let (out, pages) = xtask::docs_site::write(&workspace_root()?)?;
+            println!("Wrote {pages} pages to {}", out.display());
+            Ok(())
+        }
         [cmd] if cmd == "sizes" => {
             let root = workspace_root()?;
             let runner = RealRunner;
@@ -78,7 +124,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "Usage: cargo run -p xtask -- <dist | dist --check [<bundle>] | notices [--out <file>] | sizes>."
+            "Usage: cargo run -p xtask -- <dist | dist --check [<bundle>] | linux-packages <bundle> | notices [--out <file>] | mac-app <programs> <out> | agent-repo <owner/name> <folder> | package-manifests <owner/name> <folder> | docs-site | sizes>."
                 .to_string(),
         ),
     }

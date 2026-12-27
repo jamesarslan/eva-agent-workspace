@@ -18,7 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 type Result<T> = std::result::Result<T, &'static str>;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const SSH:&str="Check the SSH connection and install the matching Eva helper in Machines. Refresh the session list before trying an action again.";
+const SSH:&str="Check the SSH connection and install the matching Eva helper under Computers. Refresh the session list before trying an action again.";
 const CHECK: &str = "Check the remote folder and action.";
 const FOLDER:&str="Choose a project folder below the SSH home directory. Use a real path without links, hidden folders or parent steps.";
 const STALE: &str = "The folder or session changed. Check the folder again.";

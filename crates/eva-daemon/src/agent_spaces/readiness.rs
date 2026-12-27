@@ -94,13 +94,18 @@ fn folder_check(db: &EvaDb, id: &str, write: bool) -> Result<Value, &'static str
     Ok(json!({"read":true, "write":created, "problem":problem}))
 }
 
+/// What agent screens find on this computer.
+fn screens(db: &EvaDb) -> Value {
+    let mut data = crate::agent_screen::prerequisites();
+    // On a Mac the small browser is the browser. Only the sign-in window needs an ordinary one.
+    data["small"] = crate::local::small_browser::state(&db.data_dir());
+    data["platform"] = json!(std::env::consts::OS);
+    data
+}
+
 fn run(db: &EvaDb, check: Check) -> Result<Value, &'static str> {
     match check {
-        Check::Screen {} => {
-            let mut data = crate::agent_screen::prerequisites();
-            data["platform"] = json!(std::env::consts::OS);
-            Ok(data)
-        }
+        Check::Screen {} => Ok(screens(db)),
         Check::Status {} => {
             // Fixed program paths and Eva’s own files only. No shell, window,
             // SSH connection, project access or credential lookup here.
@@ -109,8 +114,7 @@ fn run(db: &EvaDb, check: Check) -> Result<Value, &'static str> {
             let storage = Dir::open_ambient_dir(&home, cap_std::ambient_authority())
                 .and_then(|dir| cap_tempfile::TempFile::new_anonymous(&dir))
                 .is_ok();
-            let mut data = crate::agent_screen::prerequisites();
-            data["platform"] = json!(std::env::consts::OS);
+            let mut data = screens(db);
             data["version"] = json!(env!("CARGO_PKG_VERSION"));
             data["data"] = json!(storage);
             data["ssh"] = json!(which::which("ssh").is_ok());
@@ -229,6 +233,9 @@ mod tests {
         let info = run(&db, Check::Status {}).unwrap();
         assert_eq!(info["data"], true);
         assert!(info["browser"].is_boolean());
+        let small = &info["small"];
+        assert_eq!(small.is_object(), cfg!(target_os = "macos"));
+        assert!(small.is_null() || small["installed"] == false && small["megabytes"].as_u64() > Some(90), "{small}");
         assert_eq!(info["platform"], std::env::consts::OS);
         assert_eq!(info["projects"][0]["id"], id);
         assert!(run(&db, Check::Screen {})

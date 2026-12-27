@@ -20,7 +20,8 @@ The mark is an open "e" drawn with one stroke, and a dot for the answer.
 | [`brand/eva-app-light.svg`](../brand/eva-app-light.svg) | Square icon, light background | App icons on a dark surface |
 | [`brand/eva-tile-dark.svg`](../brand/eva-tile-dark.svg) | Rounded tile, dark background | Places that do not round icon corners themselves |
 | [`brand/png/eva-180.png`](../brand/png/eva-180.png), [`brand/png/eva-192.png`](../brand/png/eva-192.png), [`brand/png/eva-512.png`](../brand/png/eva-512.png) | Dark square icon as PNG (`180×180`, `192×192`, `512×512`) | Phone home screens and the web app manifest |
-| [`brand/social-preview.png`](../brand/social-preview.png) | Wide card showing the code change and review in the sample workflow (`1280×640`) | The picture shown when a link to Eva is shared |
+| [`brand/mac/Eva.icns`](../brand/mac/Eva.icns) and its folder | The icon of the Mac app, light and dark: the Icon Composer source and the files made from it | The Eva app |
+| [`brand/social-preview.png`](../brand/social-preview.png) | Wide card: what Eva does, and a real run in which the check fails once and then passes (`1280×640`) | The picture shown when a link to Eva is shared |
 
 ## Colours
 

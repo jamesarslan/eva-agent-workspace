@@ -92,24 +92,25 @@ impl Desktop {
         getrandom::getrandom(&mut cookie).map_err(|_| "display")?;
         // Xvfb loads the cookie before publishing its chosen display.
         auth(&home, authority.path(), ":0", &cookie)?;
-        let mut server = ChildGuard(
-            home.program("/usr/bin/Xvfb")
-                .args([
-                    "-displayfd",
-                    "1",
-                    "-screen",
-                    "0",
-                    &format!("{WIDTH}x{HEIGHT}x24"),
-                    "-nolisten",
-                    "tcp",
-                    "-noreset",
-                    "-auth",
-                ])
-                .arg(authority.path())
-                .stdout(Stdio::piped())
-                .spawn()
-                .map_err(|_| "display")?,
-        );
+        let mut screen = home.program("/usr/bin/Xvfb");
+        screen
+            .args([
+                "-displayfd",
+                "1",
+                "-screen",
+                "0",
+                &format!("{WIDTH}x{HEIGHT}x24"),
+                "-nolisten",
+                "tcp",
+                "-noreset",
+                "-auth",
+            ])
+            .arg(authority.path())
+            .stdout(Stdio::piped());
+        // The programs on this screen end with it. When this helper is killed, nothing below runs,
+        // so the system ends the screen.
+        eva_web::lifeline::tie(&mut screen, libc::SIGTERM);
+        let mut server = ChildGuard(screen.spawn().map_err(|_| "display")?);
         let mut number = String::new();
         BufReader::new(server.0.stdout.take().ok_or("display")?)
             .read_line(&mut number)

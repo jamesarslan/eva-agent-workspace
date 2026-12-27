@@ -11,9 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use eva_sessions::same_folder;
 use eva_sessions::{
-    claude_folders, find_with_env, harnesses, harnesses_from, head, posix_line, project_dir,
+    claude_folders, find_with_env, harnesses, harnesses_from, head, list, posix_line, project_dir,
     read_session_turns, recent_with_env, resume_args, stamp, stores,
-    strip_verbatim_path, strip_verbatim_prefix, windows_line, Env, SessionError, SessionSummary,
+    strip_verbatim_path, strip_verbatim_prefix, windows_line, Env, Find, SessionError, SessionSummary,
     StoreKind, StoreLocation, Turn, TurnSpeaker, HEAD,
 };
 use ring::digest::{digest, SHA256};
@@ -887,7 +887,15 @@ fn test_account_home_ignores_a_relocated_home() {
         stores(&env, "Pi")[1].root,
         slot.parent().unwrap().join("pi/sessions")
     );
-    assert!(stores(&env, "Hermes").is_empty());
+    fs::create_dir_all(s.home.join(".hermes/profiles/work")).unwrap();
+    let hermes: Vec<_> = stores(&env, "Hermes").into_iter().map(|place| place.root).collect();
+    assert_eq!(
+        hermes,
+        [s.home.join(".hermes/state.db"), s.home.join(".hermes/profiles/work/state.db")]
+    );
+    let moved = s.env().with_var("HERMES_HOME", s.other.to_string_lossy());
+    assert_eq!(stores(&moved, "Hermes")[0].root, s.other.join("state.db"));
+    assert!(stores(&env, "Aider").is_empty());
 }
 
 // --- Translated FolderTests (5 tests) ---
@@ -985,14 +993,14 @@ fn test_same_folder_resolves_symlinks() {
 fn test_harnesses_are_the_readable_ones() {
     assert_eq!(
         harnesses(),
-        vec!["OMP", "Pi", "Claude Code", "Codex", "opencode"]
+        vec!["OMP", "Pi", "Claude Code", "Codex", "opencode", "Hermes"]
     );
-    let known = ["OMP", "Pi", "Claude Code", "Codex", "Hermes", "opencode"];
+    let known = ["OMP", "Pi", "Claude Code", "Codex", "Aider", "opencode"];
     assert_eq!(
         harnesses_from(&known),
         vec!["OMP", "Pi", "Claude Code", "Codex", "opencode"]
     );
-    let without_oc = ["OMP", "Pi", "Claude Code", "Codex", "Hermes"];
+    let without_oc = ["OMP", "Pi", "Claude Code", "Codex", "Aider"];
     assert_eq!(
         harnesses_from(&without_oc),
         vec!["OMP", "Pi", "Claude Code", "Codex"]
@@ -1031,6 +1039,7 @@ fn test_resume_args_table() {
         ("Claude Code", vec!["--resume", ONE]),
         ("Codex", vec!["resume", ONE]),
         ("opencode", vec!["--session", ONE]),
+        ("Hermes", vec!["--resume", ONE]),
     ] {
         assert_eq!(
             resume_args(harness, Some(&make_row(harness))).unwrap(),
@@ -1038,8 +1047,8 @@ fn test_resume_args_table() {
         );
     }
 
-    let err = resume_args("Hermes", Some(&make_row("Hermes"))).unwrap_err();
-    assert!(err.to_string().contains("cannot be resumed one by one"));
+    let profile = SessionSummary { home: "/h/.hermes/profiles/work".into(), ..make_row("Hermes") };
+    assert_eq!(resume_args("Hermes", Some(&profile)).unwrap(), ["-p", "work", "--resume", ONE]);
 
     let err = resume_args("Aider", None).unwrap_err();
     assert!(err
@@ -1264,8 +1273,17 @@ fn test_full_turns_claude() {
 fn test_full_turns_codex_plain_and_zst() {
     let s = Scratch::new();
     let env = s.env();
+    // What Codex itself writes in between is nobody's turn.
+    let from_codex = |role: &str, text: &str| json!({
+        "timestamp": "2026-11-22T09:00:00.000Z",
+        "type": "response_item",
+        "payload": {"type": "message", "role": role, "content": [{"type": "input_text", "text": text}]}
+    });
     let records = vec![
         s.codex_meta(ONE, None, None),
+        from_codex("developer", "You are Codex."),
+        from_codex("user", "<environment_context>\n  <cwd>/demo-repo</cwd>\n</environment_context>"),
+        from_codex("user", "# AGENTS.md instructions for /demo-repo"),
         json!({
             "timestamp": "2026-11-22T09:00:01.000Z",
             "type": "response_item",
@@ -1411,7 +1429,7 @@ fn test_full_turns_unsupported_harness() {
     let s = Scratch::new();
     let summary = SessionSummary {
         id: "0".repeat(64),
-        harness: "Hermes".to_string(),
+        harness: "Aider".to_string(),
         store: StoreKind::Account,
         home: String::new(),
         session: "h1".to_string(),
@@ -1482,4 +1500,34 @@ fn test_windows_resume_strips_verbatim_prefix() {
         windows_line(&cmd),
         r"omp --resume C:\Users\user\.omp\agent\sessions\a.jsonl"
     );
+}
+
+#[test]
+fn the_list_goes_on_page_by_page_without_gaps_or_doubles() {
+    let s = Scratch::new();
+    let env = s.env();
+    let said = |text: &str| json!({"type": "user", "message": {"role": "user", "content": text}, "cwd": s.project});
+    for (id, text, at) in [(ONE, "Fix the build", 10), (TWO, "Write the notes", 20), (THREE, "Fix the tests", 20), (FOUR, "fix the page", 30)] {
+        s.claude(id, &[said(text)], None, Some(1_795_000_000 + at));
+    }
+    let find = |words: Option<&str>, before: Option<String>| Find {
+        folder: Some(s.project.clone()), project: None, words: words.map(Into::into), harness: Some("Claude Code".into()), before, limit: 2,
+    };
+    let first = list(&env, &find(None, None));
+    let second = list(&env, &find(None, first.next.clone()));
+    assert_eq!((first.sessions.len(), second.sessions.len(), second.next), (2, 2, None));
+    let mut seen: Vec<_> = first.sessions.iter().chain(&second.sessions).map(|found| found.session.session.as_str()).collect();
+    assert_eq!((seen[0], seen[3]), (FOUR, ONE));
+    seen.sort_unstable();
+    assert_eq!(seen, [ONE, TWO, THREE, FOUR]);
+    assert!(first.sessions.iter().all(|found| found.folder == s.project && !found.running));
+
+    let fixes = list(&env, &find(Some(" FIX "), None));
+    assert_eq!((fixes.sessions.len(), fixes.next.is_some()), (2, true));
+    assert_eq!(list(&env, &find(Some("fix"), fixes.next)).sessions.len(), 1);
+    assert!(list(&env, &find(None, Some("gone".into()))).sessions.is_empty(), "what no page gave starts no page");
+    let named = |project: &str| list(&env, &Find { project: Some(project.into()), ..find(None, None) }).sessions.len();
+    let name = std::path::Path::new(&s.project).file_name().unwrap().to_str().unwrap();
+    assert_eq!((named(name), named("another-repo")), (2, 0));
+    assert_eq!(list(&env, &Find { limit: 5, ..Find::default() }).sessions.len(), 4, "no folder means every folder");
 }

@@ -1,17 +1,54 @@
 // Work space: live project sessions hub (#/work, #/work/p/:project) and session screen (#/work/s/:id).
 
-import { workPluginLaunch, workPluginPicker } from "./work-plugins.js";
+import { workPluginLaunch, workPluginPicker, workPluginTool } from "./work-plugins.js";
+import { keptImages, ompSession, planCard, workSkillPicker } from "./work-omp.js";
+import { draftHere, keepMessage, keptMessage, onResume, openDraft, restoreScroll, takeDraft } from "./drafts.js";
 import { handoff, relayCard } from "./watch-sources.js";
+import { boxIsOpen } from "./message-box.js";
+import { chatModes, lastChosenMode, rememberMode, toWorkTrust } from "./box-mode.js";
+import { filesWent, goodFiles, sendWithSession, sentFiles, workFiles } from "./chat-attachments.js";
+import { takeFiles } from "./file-drop.js";
+import { fileLinks } from "./work-links.js";
+import { handleArtifactClick, hydrateArtifactImages } from "./view-chat.js";
+import { workBox } from "./work-box.js";
+import { ALLOW_ALL_LABEL, ALLOW_KIND, ALLOW_ONCE, LEFT_OUT, allowAllButton, allowedMark, answerKey, isLong, isQuestion, keysHint, wholeText, whyNotAll, writtenFile, writeOut } from "./approval-session.js";
+import { appQuestion } from "./app-question.js";
+import { folderQuestion } from "./folder-question.js";
+import { sessionAsking } from "./work-asking.js";
+import { learnedLine } from "./own-skills.js";
 import { announce, clear, el, formatDateTime, shortRunTitle } from "./dom.js";
-import { chip, commandBox, customSelect, empty, icon, kv, mark, notice, skeleton, tabBar } from "./components.js";
+import { chip, commandBox, customSelect, empty, icon, kv, mark, notice, skeleton, tabBar, workLevelRaiseCommand } from "./components.js";
 import { mountEmbeddedWatch, stopWatch } from "./view-watch.js";
 import { openAddProjectDialog } from "./view-projects.js";
 import { folderCheck } from "./device-checks.js";
 import { reviewWorkPlan } from "./work-plan.js";
+import { chatHref } from "./chat-references.js";
+import { NEW_FOLDER, everythingChoice, newFolder, newFolderOption } from "./work-launch.js";
+import { createHandover, leftCard, leftLines } from "./work-tidy.js";
+import { copiesButton } from "./work-copies.js";
+import {
+  archivedSessions, changeReview, diffLines, endSession, renameSession, sendHeldMessage, sessionActions,
+  canSteerQueued, sessionPanels, waitingMessages, waitingWord,
+} from "./work-session.js";
+import { sessionApps } from "./session-apps.js";
+import { saysRefused } from "./plugin-key.js";
 import { remoteSessions } from "./remote-watch.js";
+import { sessionMenuButton, wireWorkMenus } from "./work-menus.js";
 import { renderMarkdown } from "./markdown.js";
-import { attachPastedSecretGuard, protectedDraftText } from "./secrets.js";
-import { handleTemplateCommand, withTemplates } from "./template-picker.js";
+import { ownWords } from "./own-words.js";
+import { lastChange, refresh as refreshLastChange, workChangePlace, workChangeTracker } from "./last-change.js";
+import { sourceList } from "./sources.js";
+import { attachPastedSecretGuard, keepDraftSecrets, protectedDraftText, withHiddenKeys } from "./secrets.js";
+import { hasCard, messageCard } from "./message-cards.js";
+import { cliEfforts, effortLabel as formatEffortLabel, hostSignIn, joinCliModel, modelAndLevel, signInText, splitCliModel } from "./chat-model-picker.js";
+import { modelMenu } from "./model-menu.js";
+import { menuView, routeIn, rowName } from "./model-store.js";
+import { workModelView } from "./work-model-button.js";
+import { goalReport, nextSteps, persistence } from "./persistent.js";
+import { foldSteps, groupTime, groupWords, helperProgress, MODEL_WAIT } from "./step-groups.js";
+import { handleTemplateCommand, templateCommand, withTemplates } from "./template-picker.js";
+import { voiceLine, voiceListens, voiceSends } from "./voice.js";
+import { joinWords } from "./voice-line.js";
 import {
   directChatAccounts, formatOmpProviderLabel, hasModelConnections, hasSignIns, manageAccountsLink, modelConnectionInfo,
   modelConnectionPicker, ompModelOptions, shortModelDisplay, signIns, usesSignIns,
@@ -19,9 +56,12 @@ import {
 import {
   answerWorkSessionQuestion,
   bindMemoryScope,
+  changeWorkGoal,
+  checkAgentSignIn,
   createWorkSession,
   decideWorkSessionApproval,
   endWorkSession,
+  fetchEarlierTurns,
   fetchLocalPresets,
   fetchMemoryScopes,
   fetchModelConnections,
@@ -35,8 +75,10 @@ import {
   removeWorkSessionQueueItem,
   resumeWorkSession,
   sendWorkSessionInput,
+  chooseWorkSessionModel,
   switchWorkSessionModel,
   streamWorkSessionEvents,
+  workPlace,
   trialPage,
 } from "./api.js";
 
@@ -57,9 +99,8 @@ const RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10000];
 // A stream that stayed open this long counts as healthy, so the next pause starts short again.
 const HEALTHY_STREAM_MS = 15000;
 const OMP_PLUGIN_STOP = "omp_plugins_unavailable";
+const OMP_MODEL_MISSING = "omp_model_missing";
 // Commands longer than this many lines start folded on approval cards.
-const COMMAND_PREVIEW_LINES = 4;
-const COMMAND_PREVIEW_CHARS = 360;
 // Tool output longer than this shows only its end.
 const OUTPUT_MAX_CHARS = 6000;
 
@@ -72,47 +113,9 @@ const HARNESS_CHOICES = [
 ];
 
 // Used only when the server does not list its trust modes.
-const TRUST_FALLBACK = [
-  {
-    id: "strict",
-    label: "Ask for everything",
-    description: "Asks before every change and command.",
-    allowed: true,
-    dangerous: false,
-  },
-  {
-    id: "ask",
-    label: "Ask for changes",
-    description: "Runs tests and reads on its own. Asks before edits and other commands.",
-    allowed: true,
-    dangerous: false,
-  },
-  {
-    id: "experienced_engineer",
-    label: "Smart",
-    description:
-      "Works on its own inside the project. Asks before pushing, deleting, installing, network writes, secrets, or anything outside the project.",
-    allowed: true,
-    dangerous: false,
-  },
-  {
-    id: "turbo",
-    label: "Bypass all permissions (Turbo)",
-    description:
-      "Bypasses all Eva permission prompts, including pushes, deletes, installs, network writes, secrets, and paths outside the project. External CLIs keep their own settings.",
-    allowed: false,
-    dangerous: true,
-  },
-];
+const TRUST_FALLBACK = chatModes("").map((mode) => ({ ...mode, id: mode.id === "smart" ? "experienced_engineer" : mode.id }));
 
 const OMP_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
-
-function formatEffortLabel(level) {
-  const key = String(level || "").trim().toLowerCase();
-  if (!key) return "Default";
-  if (key === "xhigh") return "XHigh";
-  return key.charAt(0).toUpperCase() + key.slice(1);
-}
 
 function evaPresetCategory(p) {
   if (!p) return { group: "", badge: "", badgeKind: "" };
@@ -182,6 +185,8 @@ const state = {
   eventsBySeq: new Map(),
   lastSeq: 0,
   hasMoreBefore: false,
+  // The turns of a conversation from before it came into Work, as far as they were loaded.
+  before: null,
   loadingEarlier: false,
   earlierError: "",
   pendingApprovals: [],
@@ -195,8 +200,9 @@ const state = {
   reconnectTimer: null,
   drawerOpen: false,
   openDetails: new Set(),
-  expandedCommands: new Set(),
   questionDrafts: new Map(),
+  secretAnswers: new Map(),
+  answerForm: null,
   questionBusy: new Map(),
   questionError: new Map(),
   approvalBusy: new Map(),
@@ -210,6 +216,8 @@ const state = {
   headerError: "",
   resumeBusy: false,
   resumeError: "",
+  resumeModel: "",
+  modelMissing: false,
   hubSlots: null,
   sessionSlots: null,
   lastPendingSig: "",
@@ -245,11 +253,6 @@ function plural(n, one, many) {
   return n + " " + (n === 1 ? one : many);
 }
 
-function joinWords(list) {
-  if (list.length <= 1) return list.join("");
-  return list.slice(0, -1).join(", ") + " and " + list[list.length - 1];
-}
-
 function harnessLabel(raw) {
   const key = String(raw || "").trim().toLowerCase();
   switch (key) {
@@ -274,7 +277,9 @@ function trustLabel(raw) {
   const key = String(raw || "").trim().toLowerCase();
   const id = key === "auto" || key === "smart" ? "experienced_engineer"
     : key === "bypass" || key === "bypass_all" || key === "full_auto" ? "turbo"
-    : key === "strict" || key === "experienced_engineer" || key === "turbo" ? key : "ask";
+    : key === "strict" || key === "ask" || key === "edits" || key === "experienced_engineer" || key === "turbo" ? key
+    : defaultTrust("", "eva") || "ask";
+  if (id === "turbo") return ALLOW_ALL_LABEL;
   const list = state.presets && Array.isArray(state.presets.trust_modes) ? state.presets.trust_modes : [];
   const named = list.find((m) => m && String(m.id || "") === id && m.label);
   if (named) return String(named.label);
@@ -282,10 +287,23 @@ function trustLabel(raw) {
   return fallback ? fallback.label : "Ask for changes";
 }
 
-function sessionAccess(s) {
+// What this agent may do. Codex, Claude Code and FreeHand cannot ask Eva before a step, so the
+// server names their access separately (`agent_access`).
+function accessLabel(harness, raw) {
+  const own = state.presets?.agent_access?.[harness];
+  if (!Array.isArray(own)) return trustLabel(raw);
+  const key = String(raw || "").trim().toLowerCase();
+  const id = key === "accept_edits" ? "edits" : key;
+  return (own.find((m) => m.id === id) || own[own.length - 1])?.label || trustLabel(raw);
+}
+
+function sessionAccess(s, mode = "") {
+  if (s.kept_by === "terminal" && !s.native_tools) return "As set in the terminal";
+  const named = mode || s.access;
+  if (named) return s.native_tools ? "Project tools · " + named : named;
   if (s.native_tools) return "Project tools · " + trustLabel(s.trust_mode);
   if (s.harness === "eva" && String(s.preset || "").startsWith("lane:")) return "Messages only";
-  return trustLabel(s.trust_mode);
+  return accessLabel(s.harness, s.trust_mode);
 }
 
 function statusInfo(raw) {
@@ -299,6 +317,8 @@ function statusInfo(raw) {
       return { key, label: "Starting", chipKind: "accent", markState: "busy" };
     case "idle":
       return { key, label: "Ready", chipKind: "ok", markState: "ok" };
+    case "done":
+      return { key, label: "Done", chipKind: "", markState: "idle" };
     case "interrupted":
       return { key, label: "Interrupted", chipKind: "warn", markState: "idle" };
     case "failed":
@@ -311,16 +331,28 @@ function statusInfo(raw) {
   }
 }
 
-function isSessionBusyStatus(status) {
+function isSessionBusyStatus(status, session = null) {
   const key = String(status || "").trim().toLowerCase();
-  return key === "running" || key === "starting" || key === "needs_you";
+  if (key === "running" || key === "starting") return true;
+  if (key !== "needs_you") return false;
+  // Agents without interactive approval dialogs use `needs_you` after a turn finishes with refused steps.
+  const caps = session?.capabilities;
+  if (caps && !caps.native_approvals && !caps.native_questions) return false;
+  // A repair-needed `needs_you` has no pending approval or question card, so the turn is over.
+  if (session && session === state.session) {
+    return state.pendingApprovals.length + state.pendingQuestions.length > 0;
+  }
+  if (session && (typeof session.pending_approvals_count === "number" || typeof session.pending_questions_count === "number")) {
+    return Number(session.pending_approvals_count || 0) + Number(session.pending_questions_count || 0) > 0;
+  }
+  return true;
 }
 
 function isLiveSession(s) {
   if (!s) return false;
   if (typeof s.live === "boolean") return s.live;
   const key = String(s.status || "").toLowerCase();
-  return key !== "ended" && key !== "interrupted" && key !== "failed" && key !== "error";
+  return key !== "ended" && key !== "interrupted" && key !== "failed" && key !== "error" && key !== "done";
 }
 
 function isResumable(s) {
@@ -328,7 +360,7 @@ function isResumable(s) {
 }
 
 function sandboxBadge(enabled) {
-  return el("span", { class: "work-project-scope", text: enabled ? "Sandboxed" : "Host" });
+  return el("span", { class: "work-project-scope", text: enabled ? "Sandboxed" : "No sandbox" });
 }
 
 function sandboxBackendLine(sandbox) {
@@ -348,11 +380,24 @@ function sandboxBackendLine(sandbox) {
 function sessionAgentLabel(s) {
   return [s.assignment_name,harnessLabel(s.harness)].filter(Boolean).join(" · ");
 }
+// The server lists a model as "Name (id)". The name alone is enough in a line of text.
+function shortLabel(preset) {
+  return String(preset.label || "").replace(" (" + preset.model + ")", "").replace(" · " + preset.model, "");
+}
 function workPresetLabel(session) {
   const preset = session.preset || "";
   if (session.harness === "freehand" && preset && preset !== "default") return "Saved FreeHand preset";
   if (session.harness !== "eva") return preset;
-  return presetsForHarness("eva").find((p) => p.name === preset)?.label || (preset.startsWith("lane:") ? "Saved model" : preset);
+  const listed = presetsForHarness("eva").find((p) => p.name === preset);
+  return listed ? shortLabel(listed) : (preset.startsWith("lane:") ? session.current_model || "Saved model" : preset);
+}
+
+// The trust mode a profile actually runs with: its saved choice, else the remembered or usual mode.
+function effectiveTrust(profile) {
+  if (!profile) return "";
+  const saved = String(profile.trust_mode || "").trim().toLowerCase();
+  if (saved === "turbo") return "turbo";
+  return defaultTrust(saved, profile.harness);
 }
 
 function profileSummary(profile) {
@@ -360,7 +405,9 @@ function profileSummary(profile) {
   const parts = [harnessLabel(profile.harness)];
   if (profile.preset) parts.push(workPresetLabel(profile));
   if (profile.model_connection) parts.push(workConnectionInfo(state.presets, profile.harness, profile.model_connection).label);
-  if (profile.trust_mode) parts.push(profile.native_tools ? "Project tools · " + trustLabel(profile.trust_mode) : trustLabel(profile.trust_mode));
+  if (profile.agent_model) parts.push(modelAndLevel(profile.agent_model));
+  const mode = profile.trust_mode || ("trust_mode" in profile || profile.native_tools ? effectiveTrust(profile) : "");
+  if (mode) parts.push(profile.native_tools ? "Project tools · " + trustLabel(mode) : accessLabel(profile.harness, mode));
   return parts.join(" · ");
 }
 
@@ -375,37 +422,30 @@ function currentWorkLevel(report = state.hub?.work_level) {
   return ["safe", "balanced", "turbo"].includes(val) ? val : "";
 }
 
-function trustModes() {
-  const list = state.presets && Array.isArray(state.presets.trust_modes) ? state.presets.trust_modes : null;
+function trustModes(harness = "") {
+  const list = [state.presets?.agent_access?.[harness], state.presets?.trust_modes].find(Array.isArray);
   const level = currentWorkLevel();
   const safe = level === "safe";
-  const turbo = level === "turbo";
   if (list && list.length) {
     return list
       .filter((m) => m && m.id)
       .map((m) => {
         const id = String(m.id);
-        const allowedByLevel = id === "strict" ? true : id === "turbo" ? turbo : !safe;
         return {
           id,
           label: m.label || trustLabel(id),
           description: m.description || "",
-          allowed: m.allowed !== false && allowedByLevel,
-          dangerous: Boolean(m.dangerous) || id === "turbo",
+          allowed: m.allowed !== false && (id === "strict" || !safe),
           reason: m.reason || "",
           isDefault: Boolean(m.default),
         };
       });
   }
-  // Older servers: the safety level decides (Safe allows only Strict, Turbo unlocks Bypass all).
+  // Older servers: the safety level decides (Safe allows only the first).
   return TRUST_FALLBACK.map((m) => ({
     ...m,
-    allowed: m.id === "strict" ? true : m.id === "turbo" ? turbo : !safe,
-    reason: m.id === "turbo" && !turbo
-      ? "Needs the Turbo safety level. Raise it at the computer with: eva level turbo --confirm turbo"
-      : safe && m.id !== "strict"
-        ? "Needs the Balanced safety level. Raise it at the computer with: eva level balanced"
-        : "",
+    allowed: m.id === "strict" || !safe,
+    reason: safe && m.id !== "strict" ? "Needs the Balanced safety level. Raise it at the computer with: eva level balanced" : "",
     isDefault: false,
   }));
 }
@@ -413,16 +453,21 @@ function trustModes() {
 // The trust mode a new session starts with: the project's saved choice when it is still allowed,
 // then the server's default, then the most capable allowed mode (Smart from the
 // Balanced level up, Ask for everything at Safe).
-function defaultTrust(profileTrust) {
-  const modes = trustModes();
+function defaultTrust(profileTrust, harness = "") {
+  const modes = trustModes(harness);
   const allowed = (id) => modes.some((m) => m.id === id && m.allowed);
   const saved = String(profileTrust || "").toLowerCase();
   if (saved && allowed(saved)) return saved;
+  // This agent cannot ask first. Keep to reading for someone who wanted to be asked. When it
+  // cannot be held to reading either, the person has to choose.
+  if (["strict", "ask", "edits"].includes(saved) && !modes.some((m) => m.id === saved)) return allowed("strict") ? "strict" : "";
+  const remembered = harness === "eva" ? toWorkTrust(lastChosenMode()) : "";
+  if (remembered && allowed(remembered)) return remembered;
   const marked = modes.find((m) => m.isDefault && m.allowed);
   if (marked) return marked.id;
   if (allowed("experienced_engineer")) return "experienced_engineer";
   if (allowed("ask")) return "ask";
-  return "strict";
+  return allowed("strict") ? "strict" : "";
 }
 
 function presetsForHarness(harness) {
@@ -433,7 +478,17 @@ function presetsForHarness(harness) {
     harness, name: "default", label: "FreeHand default",
     detail: "FreeHand chooses the model. Change the active connection in FreeHand.",
   }];
-  return list.filter((p) => p && String(p.harness || "").toLowerCase() === harness);
+  const known = list.filter((p) => p && String(p.harness || "").toLowerCase() === harness);
+  return harness === "eva" ? known.concat(lentPresets(known)) : known;
+}
+
+// A model that a person typed in for a sign-in that Eva Native uses itself is only in the menu.
+function lentPresets(known) {
+  const names = new Set(known.map((p) => p.name));
+  return (menuView()?.accounts || []).flatMap((account) => account.models
+    .filter((row) => row.own && !names.has(row.route.work.preset))
+    .map((row) => ({ harness: "eva", name: row.route.work.preset, label: account.name + " · " + rowName(row),
+      ready: account.state !== "sign_in", thinking_level: row.default_effort, thinking_levels: row.efforts })));
 }
 
 function missingWorkPreset(harness, preset, connection) {
@@ -468,8 +523,17 @@ function missingAgent(harness, connection) {
     presetsForHarness(harness).some(p => p.name === "default" && p.source === "builtin" && p.ready === false);
 }
 
+// A conversation of `eva` in a folder. A terminal keeps it, and this page reads along.
+function fromTerminal(s) {
+  return Boolean(s && !isLiveSession(s) && (s.open_in_terminal || s.kept_by === "terminal"));
+}
+
 function sessionStatus(s, report = state.presets) {
   const status = statusInfo(s.status);
+  if (s.open_in_terminal) return { key: "terminal", label: "In a terminal", chipKind: "accent", markState: "ok" };
+  if (status.key === "done") return status;
+  if (fromTerminal(s) && status.key === "interrupted") return status;
+  if (fromTerminal(s)) return { key: "terminal", label: "Terminal chat", chipKind: "", markState: "idle" };
   return status.key === "idle" && needsNativeModel(s.harness, s.preset, report)
     ? { key: "needs_you", label: "Needs model", chipKind: "warn", markState: "warn" }
     : status;
@@ -557,17 +621,43 @@ function stopStreamOnly() {
 
 function teardownRuntime() {
   state.startingProjectId = "";
+  access.follow(null, false);
   state.hubSlots?.narrow.removeEventListener("change", adaptWorkPreview);
   state.hubSlots?.request?.abort();
   document.removeEventListener("visibilitychange", handleWorkVisibility);
   state.sessionSlots?.removeScrollListener();
+  state.sessionSlots?.left.stop();
+  state.sessionSlots?.panels.dispose();
+  state.sessionSlots?.omp.stop();
   stopStreamOnly();
   closeOpenDialog();
 }
 
+// Half-finished answers belong to their session. A password typed into a question is never kept.
+function followAnswers(sessionId) {
+  const answers = new Map();
+  state.answerForm?.park();
+  const kept = takeDraft("answers", sessionId)?.data.answers || {};
+  const given = ([, value]) => value !== "" && !(Array.isArray(value) && !value.length);
+  state.answerForm = openDraft("answers", {
+    key: sessionId, label: "your answer", root: state.root,
+    snapshot: () => ({ answers: Object.fromEntries(answers) }),
+    compare: () => [...answers].map(([id, values]) => [id, Object.entries(values).filter(given)]).filter(([, values]) => values.length),
+  });
+  for (const [id, values] of Object.entries(kept)) answers.set(id, values);
+  state.questionDrafts = answers;
+  state.secretAnswers = new Map();
+}
+
+function forgetAnswer(requestId, answers = state.questionDrafts, form = state.answerForm) {
+  answers.delete(requestId);
+  state.secretAnswers.delete(requestId);
+  form?.update();
+}
+
 function resetSessionState(sessionId) {
-  // Going to Models and back keeps only this session's unsent draft, in
-  // memory. Never carry it to another conversation or replay a send in flight.
+  // The unsent text stays with its own session, also after a reload. Never carry it to
+  // another conversation or replay a send in flight.
   const sameDraft = !state.composerBusy && (state.sessionId || state.session?.id) === sessionId;
   state.sessionId = sessionId;
   state.session = null;
@@ -576,6 +666,7 @@ function resetSessionState(sessionId) {
   state.eventsBySeq = new Map();
   state.lastSeq = 0;
   state.hasMoreBefore = false;
+  state.before = null;
   state.loadingEarlier = false;
   state.earlierError = "";
   state.pendingApprovals = [];
@@ -585,23 +676,26 @@ function resetSessionState(sessionId) {
   state.reconnecting = false;
   state.drawerOpen = false;
   state.openDetails = new Set();
-  state.expandedCommands = new Set();
-  state.questionDrafts = new Map();
+  followAnswers(sessionId);
   state.questionBusy = new Map();
   state.questionError = new Map();
   state.approvalBusy = new Map();
   state.approvalError = new Map();
   state.approvalConfirm = new Set();
   state.composerBusy = false;
-  state.composerError = "";
+  // The first message of a new session did not go out with its files, and the box says why.
+  state.composerError = state.unsentReason?.session === sessionId ? state.unsentReason.text : "";
+  state.unsentReason = null;
   if (!sameDraft) {
-    state.composerDraft = "";
+    state.composerDraft = keptMessage(sessionId);
     state.pendingSubmissionId = "";
   }
   state.headerActionBusy = "";
   state.headerError = "";
   state.resumeBusy = false;
   state.resumeError = "";
+  state.resumeModel = "";
+  state.modelMissing = false;
   state.lastPendingSig = "";
   state.dirty = new Set();
   state.scrolledInitially = false;
@@ -613,12 +707,22 @@ function resetSessionState(sessionId) {
   state.connected = false;
 }
 
+function hubNeedsYouCount(hub) {
+  const items = Array.isArray(hub?.needs_you) ? hub.needs_you.length : 0;
+  const repairs = Array.isArray(hub?.sessions)
+    ? hub.sessions.filter(
+        (s) => s.live && s.status === "needs_you" && s.needs_you_text && !s.pending_approvals_count && !s.pending_questions_count,
+      ).length
+    : 0;
+  return items + repairs;
+}
+
 async function refreshNeedsYouCountQuietly() {
   const slots = state.sessionSlots;
   try {
     const hub = await fetchWorkSessions({ activity: true });
     if (slots && slots === state.sessionSlots && hub && Array.isArray(hub.needs_you)) {
-      reportNeedsYou(hub.needs_you.length);
+      reportNeedsYou(hubNeedsYouCount(hub));
     }
   } catch (_err) {
     // Keep existing badge count on background failure.
@@ -632,7 +736,7 @@ function scrollHost() {
 function isNearBottom() {
   const host = scrollHost();
   if (!host) return false;
-  return host.scrollHeight - host.scrollTop - host.clientHeight < 160;
+  return host.scrollHeight - host.scrollTop - host.clientHeight <= 2;
 }
 
 function scrollToBottom() {
@@ -650,7 +754,7 @@ let preparedLaunch = null;
 
 // Chat may select a shared account, a managed API account, or an agent's
 // own sign-in. Never use a matching display name or another agent's default.
-export function routeFromChat(agent, profile, accountReport) {
+export function routeFromChat(agent, profile, accountReport, mode = "") {
   const harness = agent === "harness" ? "eva" : agent;
   if ((harness !== "eva" && !usesSignIns(harness)) || typeof profile !== "string") return null;
   let preset = harness === "eva" ? NATIVE_CHAT_DEFAULT : "default";
@@ -668,9 +772,10 @@ export function routeFromChat(agent, profile, accountReport) {
       model_connection = "";
     } else if (harness !== "omp" && harness !== "freehand") return null;
   }
+  const trust_mode = toWorkTrust(mode) || "strict";
   return {
     harness, model_connection, chatSource: harnessLabel(harness),
-    sourceProfile: { harness, preset, model_connection, trust_mode: "strict" },
+    sourceProfile: { harness, preset, model_connection, trust_mode },
   };
 }
 
@@ -689,23 +794,21 @@ function nativeChatPresetAvailable(report, preset) {
   const row = directChatAccounts(report, "harness").find(account => account.id === id);
   return row?.ready === true && choices[0].source === "shared_provider" && choices[0].model === row.model;
 }
-let pausedLauncher = null;
 export function prepareWorkLaunch(projectId, prompt, choice = null) {
   preparedLaunch = { projectId: String(projectId || ""), prompt: String(prompt || ""), choice };
 }
 
 export function discardWorkLaunch() {
   preparedLaunch = null;
-  pausedLauncher = null;
   state.composerDraft = "";
   state.pendingSubmissionId = "";
 }
 
 function watchLink(session, preview = false) {
-  const project = session.project_id ? "project=" + encodeURIComponent(session.project_id) + "&" : "";
   return el("a", {
     class: preview ? "work-peek-watch" : "btn quiet sm",
-    href: "#/watch-factory?" + project + "session=" + encodeURIComponent(session.id),
+    href: "#/work" + (session.project_id ? "/p/" + encodeURIComponent(session.project_id) : "") +
+      "?watch=" + encodeURIComponent(session.id),
     text: preview ? "Live stats" : "Session activity",
     title: "Open this session’s activity and available resource readings",
   });
@@ -741,18 +844,21 @@ function mountHubShell(host) {
     attrs: { "data-work-new-session": "true" },
     on: {
       click: () => {
-        const projects = orderedProjects();
-        const preferred = state.projectFilter || (projects[0] ? projects[0].id : "");
-        openLauncherDialog(preferred);
+        if (!state.hub) {
+          // The projects are still on their way. loadHubData opens the dialog when they are here.
+          state.hubSlots.launch ??= { projectId: state.projectFilter, prompt: "" };
+          startBtn.setAttribute("aria-busy", "true");
+          return;
+        }
+        openLauncherDialog(state.projectFilter || orderedProjects()[0]?.id || "");
       },
     },
   });
 
   startBtn.append(icon("plus"), "Start session");
-  const planBtn = el("button",{class:"btn",type:"button",text:"Plan Work",attrs:{title:"Review up to four jobs in separate folders"},on:{click:()=>{
-    const here=state.hubSlots;
+  const planBtn = el("button",{class:"btn",type:"button",text:"Plan work",attrs:{title:"Review up to four jobs in separate folders"},on:{click:()=>{
     reviewWorkPlan({project:state.projectFilter || "",onChange:()=>{
-      if(here && here===state.hubSlots && state.mode==="hub")loadHubData({silent:true});
+      if(state.mode==="hub")loadHubData({silent:true});
     }});
   }}});
   const bannerSlot = el("div", { class: "work-banner-slot" });
@@ -783,8 +889,12 @@ function mountHubShell(host) {
   const inspection = el("aside", {
     class: "work-inspection", hidden: true, attrs: { "aria-label": "Session preview" },
   });
+  const tidy = el("p", { class: "work-tidy" },
+    copiesButton(),
+    el("button", { class: "btn sm quiet", type: "button", text: "Archived sessions",
+      on: { click: () => archivedSessions(sessionTitle, () => loadHubData({ silent: true })) } }));
   const board = el("div", { class: "work-board" },
-    el("div", { class: "work-project-column" }, needsSlot, toolbar, groupsSlot),
+    el("div", { class: "work-project-column" }, needsSlot, toolbar, groupsSlot, tidy),
     inspection);
 
   const watchHost = el("div", { class: "work-watch-host", hidden: true });
@@ -800,13 +910,15 @@ function mountHubShell(host) {
     onSelect: (nextTab) => {
       hubViewMode = nextTab;
       if (nextTab === "watch") {
+        const asked = state.hubSlots.watch;
+        state.hubSlots.watch = "";
         board.hidden = true;
         watchHost.hidden = false;
         const slots = state.hubSlots;
         const selected = slots.pinned && slots.available.find(s => s.id === slots.selected);
         mountEmbeddedWatch(watchHost, {
           projectId: state.projectFilter || (selected ? selected.project_id || "" : orderedProjects()[0]?.id || ""),
-          sessionId: selected?.id,
+          sessionId: asked || selected?.id,
           onTerminal: () => navigateTo("#/terminal"),
         });
       } else {
@@ -839,6 +951,8 @@ function mountHubShell(host) {
   state.hubSlots = {
     backSlot, heading, lede, summary, startBtn, addFolder, bannerSlot, needsSlot, groupsSlot,
     search, toolbar, filters, compact, status: "all", overview, board, inspection, watchHost,
+    // What is of no use before the first project or session.
+    later: [modeTabs, planBtn, tidy],
     getViewMode: () => hubViewMode,
     selected: "", expanded: new Set(), snapshot: "", request: null, refreshPending: false,
     visible: [], available: [], history: [], preferred: "", pinned: false, dismissed: false,
@@ -893,6 +1007,8 @@ function sessionGroup(session) {
     case "starting":
     case "running": return "working";
     case "needs_you": return "waiting";
+    case "terminal":
+    case "done":
     case "idle": return "ready";
     case "interrupted":
     case "failed": return "stopped";
@@ -946,6 +1062,7 @@ function updateSessionFilters(slots, sessions) {
     btn.querySelector(".filter-count").textContent = id === "all" ? String(sessions.length) : String(count);
   }
   slots.compact.value = slots.status;
+  slots.filters.hidden = slots.compact.hidden = !getHubSessions().length;
   const text = summary.join(" · ");
   if (slots.summary.textContent !== text) slots.summary.textContent = text;
 }
@@ -954,7 +1071,7 @@ function updateSessionFilters(slots, sessions) {
 // a row must not fetch a transcript, take a decision, start or resume an agent.
 function activityFor(s) {
   const snapshot = state.hub?.progress?.[s.id];
-  if (!s.live || !isSessionBusyStatus(s.status) || !snapshot) return null;
+  if (!s.live || !isSessionBusyStatus(s.status, s) || !snapshot) return null;
   const { current, done, total } = snapshot;
   if (!Number.isSafeInteger(done) || !Number.isSafeInteger(total) || total < 1 || done < 0 || done > total) return null;
   return { done, total, current: typeof current === "string" ? current.trim() : "" };
@@ -979,7 +1096,7 @@ function sessionPreview(slots, s) {
   if (s.preset && s.preset !== "default") fact("Preset", workPresetLabel(s));
   if (s.model_connection) fact("Connection", workConnectionInfo(state.presets, s.harness, s.model_connection).label);
   if (s.trust_mode) fact("Access", sessionAccess(s));
-  fact("Location", s.sandbox_enabled ? "Sandboxed" : s.worktree ? "Host · worktree" : "Host");
+  fact("Works in", [s.worktree ? "Its own work copy" : "The project folder", s.sandbox_enabled && "sandboxed"].filter(Boolean).join(", "));
   if (queue) fact("Queued", plural(queue, "message", "messages"));
   if (requests.length) fact("Waiting", plural(requests.length, "request", "requests"));
   fact("Updated", formatDateTime(s.updated_at || s.created_at));
@@ -999,6 +1116,11 @@ function sessionPreview(slots, s) {
       current ? el("p", { text: current }) : null));
   }
   box.append(details, s.live ? el("div", { class: "work-peek-links" }, open, watchLink(s, true)) : open);
+  const reload = () => { if (state.hubSlots === slots) loadHubData({ silent: true }); };
+  box.append(el("div", { class: "work-peek-manage studio" }, ...sessionActions(s, title, { onRename: reload, onGone: reload })));
+  // After the links, so they stay in reach on a small phone.
+  const left = state.hub?.left?.[s.id];
+  if (left) box.append(leftLines(left));
 }
 
 function showPreview(slots, id) {
@@ -1051,7 +1173,7 @@ function buildSessionRow(s) {
         if (!chosen && slots.narrow.matches) slots.inspection.scrollIntoView({ block: "nearest", behavior: "instant" });
       },
     },
-  }, icon("inspect")));
+  }, icon("inspect")), sessionMenuButton(title));
   return line;
 }
 
@@ -1078,27 +1200,27 @@ function buildProjectRow(project, sessions, filterId) {
       ),
     );
   }
-  metaBits.push(sandboxBadge(Boolean(project.sandbox_enabled)));
   const active = getHubSessions().filter((s) => s.project_id === project.id && s.live).length;
   if (active) metaBits.push(el("span", { text: plural(active, "active session", "active sessions") }));
   if (!sessions.length) metaBits.push(el("span", {
     class: "work-project-empty",
-    text: state.hub?.has_more ? "No recent sessions" : "No sessions yet.",
+    text: state.hub?.has_more ? "No recent sessions" : "No sessions yet",
   }));
+  metaBits.push(sandboxBadge(Boolean(project.sandbox_enabled)));
 
-  const profile = project.last_profile || (state.presets && workDefault(state.presets));
+  const profile = quickProfile(project);
   const lastProfile = profileSummary(profile);
   const needsModel = needsNativeModel(profile?.harness, profile?.preset);
   const needsAgent = missingAgent(profile?.harness, profile?.model_connection);
   const unavailable = state.presets && missingWorkPreset(profile?.harness, profile?.preset, profile?.model_connection);
   const choose = needsAgent ? "Choose agent" : needsModel || unavailable ? "Choose model" : "";
-  // Start always opens the editor. Quick start explicitly reuses the saved choices.
+  // Options always opens the editor. Start now explicitly reuses the saved choices.
   let access = "";
   if (needsAgent) {
     metaBits.push(el("span", { text: harnessLabel(profile.harness) + " is not installed." }));
   } else if (profile?.harness === "eva") {
     access = needsModel ? "Choose a model to start." :
-      profile.native_tools ? "Project tools · " + trustLabel(profile.trust_mode) :
+      profile.native_tools ? "Project tools · " + trustLabel(effectiveTrust(profile)) :
       state.presets?.native_work_tools && String(profile.preset || "").startsWith("lane:") ? "Messages only" :
       String(profile.preset || "").startsWith("lane:") ? NATIVE_DIRECT_ACCESS : NATIVE_AUTO_ACCESS;
     metaBits.push(el("span", { text: "Eva Native · " + access }));
@@ -1106,11 +1228,13 @@ function buildProjectRow(project, sessions, filterId) {
     const info = workConnectionInfo(state.presets, profile.harness, profile.model_connection, profile.trust_mode);
     access = info.tools;
     metaBits.push(el("span", {
-      class: "work-project-account",
-      text: [harnessLabel(profile.harness), info.label, access].filter(Boolean).join(" · "),
+      class: "work-project-account", title: access,
+      text: [harnessLabel(profile.harness), info.label].filter(Boolean).join(" · "),
     }));
   } else if (profile?.harness === "omp" && profile.preset && profile.preset !== "default") {
     metaBits.push(el("span", { text: "OMP · " + workPresetLabel(profile) }));
+  } else if (profile?.agent_model) {
+    metaBits.push(el("span", { text: harnessLabel(profile.harness) + " · " + modelAndLevel(profile.agent_model) }));
   }
   const split = el(
     "div",
@@ -1119,7 +1243,7 @@ function buildProjectRow(project, sessions, filterId) {
       class: "btn sm work-split-main",
       type: "button",
       disabled: isStarting,
-      text: choose || "Start",
+      text: choose || "Options…",
       title: "Choose model, access and task",
       attrs: {
         "data-work-launcher": project.id,
@@ -1133,14 +1257,14 @@ function buildProjectRow(project, sessions, filterId) {
       class: "btn sm work-split-caret",
       type: "button",
       disabled: isStarting,
-      title: lastProfile ? "Quick start with " + lastProfile : "Quick start",
+      title: lastProfile ? "Start now with " + lastProfile : "Start now",
       attrs: {
         "data-work-start": project.id,
-        "aria-label": "Quick start a session in " + project.name + (lastProfile ? " with " + lastProfile : "") +
+        "aria-label": "Start a session now in " + project.name + (lastProfile ? " with " + lastProfile : "") +
           (access ? ". " + access : ""),
       },
       on: { click: () => handleQuickStart(project) },
-    }, el("span", { class: "work-quick-label", text: isStarting ? "Starting…" : "Quick start" }), icon("forward")) : null,
+    }, el("span", { class: "work-quick-label", text: isStarting ? "Starting…" : "Start now" })) : null,
   );
 
   const memoryOn = Boolean(folderMemoryScope(project)?.enabled);
@@ -1269,9 +1393,13 @@ function renderHubIntoSlots() {
 
   slots.lede.hidden = !filterId && state.hub?.sessions?.length > 0;
 
-  slots.startBtn.disabled = projects.length === 0;
-  slots.startBtn.hidden = !projects.length;
-  slots.addFolder.classList.toggle("primary", !projects.length);
+  // While the projects load, a press is kept, so the button stands there from the beginning.
+  const nowhere = state.hub ? !projects.length : Boolean(state.hubError);
+  slots.startBtn.disabled = slots.startBtn.hidden = nowhere;
+  if (state.hub) slots.startBtn.removeAttribute("aria-busy");
+  slots.addFolder.classList.toggle("primary", nowhere);
+  const isEmpty = Boolean(state.hub) && nowhere && !getHubSessions().length && slots.getViewMode() === "sessions";
+  for (const node of slots.later) node.hidden = isEmpty;
 
   // Banner / error slot
   clear(slots.bannerSlot);
@@ -1393,7 +1521,7 @@ function renderHubProjects() {
   const liveCount = sessions.filter((s) => s.live).length;
   const folders = plural(visibleProjects.length, "project", "projects");
   const subset = state.hub?.has_more ? " in recent sessions" : "";
-  slots.overview.textContent = state.hub && (!filterId || filteredProject)
+  slots.overview.textContent = state.hub && (filterId ? filteredProject : visibleProjects.length || sessions.length)
     ? [filterId ? "" : folders, liveCount + " live" + subset].filter(Boolean).join(" · ") : "";
   slots.toolbar.hidden = !visibleProjects.length && (!sessions.length || Boolean(filterId));
   const previewFocus = slots.inspection.contains(document.activeElement) && document.activeElement.getAttribute("href");
@@ -1427,9 +1555,7 @@ function renderHubProjects() {
   if (!visibleProjects.length && !sessions.length) {
     slots.groupsSlot.append(
       empty("Start with a folder", {
-        detail: "Open an existing project or create a new folder. Choose your agent and permissions before work starts.",
-        actions: [el("button", { class: "btn sm", type: "button", text: "Choose folder",
-          on: { click: () => slots.addFolder.click() } })],
+        detail: "Add a project you have, or make a new folder. You choose the agent before work starts.",
       }),
     );
     return;
@@ -1528,8 +1654,8 @@ function workInventory(slots, { signal, fresh = false, launching = false } = {})
       // Older versions return a complete report. Never inherit a capability
       // missing from the new response, even within the same visit.
       if (!report?.launch_access) return report;
-      const { trust_modes, omp_session_trust, omp_primary, session_only_launch, omp_preset_tools, native_work_tools, device_readiness } = report.launch_access;
-      return { ...cached, trust_modes, omp_session_trust, omp_primary, session_only_launch, omp_preset_tools, native_work_tools, device_readiness };
+      const { trust_modes, agent_access, omp_session_trust, omp_primary, agent_model, session_only_launch, omp_preset_tools, omp_full_tools, omp_skills, native_work_tools, device_readiness } = report.launch_access;
+      return { ...cached, trust_modes, agent_access, omp_session_trust, omp_primary, agent_model, session_only_launch, omp_preset_tools, omp_full_tools, omp_skills, native_work_tools, device_readiness };
     });
   }
   const request = fetchLocalPresets({ signal }).then(report => {
@@ -1577,7 +1703,7 @@ async function loadHubData({ silent = false, activity = false } = {}) {
     slots.snapshot = nextHubJson;
     state.hubError = "";
     state.hubLoading = false;
-    reportNeedsYou(Array.isArray(hubRes && hubRes.needs_you) ? hubRes.needs_you.length : 0);
+    reportNeedsYou(hubNeedsYouCount(hubRes));
     if (!silent || changed) renderHubIntoSlots();
     if (!compact) {
       const displayed = state.presets;
@@ -1601,8 +1727,8 @@ async function loadHubData({ silent = false, activity = false } = {}) {
       state.hubSlots.launch = null;
       const needsProject = launch.choice?.fromChat || launch.choice?.fromSession;
       if ((!needsProject || launch.projectId) && orderedProjects().some((p) => !launch.projectId || p.id === launch.projectId)) {
-        openLauncherDialog(launch.projectId, launch.prompt, launch.choice, launch.options);
-      } else if (launch.choice?.fromSession || launch.choice?.setup || launch.options) {
+        openLauncherDialog(launch.projectId, launch.prompt, launch.choice);
+      } else if (launch.choice?.fromSession || launch.choice?.setup) {
         state.hubBanner = {
           kind: "warn", title: "Project unavailable",
           text: "The original project is unavailable. No new session was started.",
@@ -1615,6 +1741,10 @@ async function loadHubData({ silent = false, activity = false } = {}) {
         };
         renderHubIntoSlots();
       }
+    }
+    if (!compact && !slots.resumes) {
+      slots.resumes = true;
+      onResume("launcher", resumeLauncher, { owner: state.root });
     }
   } catch (err) {
     if (state.hubSlots !== slots || signal.aborted) return;
@@ -1652,7 +1782,9 @@ function signInTools(agent, trust) {
   if (agent === "omp") tools = "OMP uses Eva’s approval rules. Extensions are off.";
   else if (agent === "freehand") tools = "FreeHand runs commands without asking.";
   else if (agent === "claude" && trust === "strict") tools = "Claude Code runs in plan mode.";
+  else if (agent === "claude" && trust === "edits") tools = "Claude Code may change files in the project.";
   else if (agent === "codex" && trust === "strict") tools = "Codex runs in a read-only sandbox.";
+  else if (agent === "codex" && trust === "edits") tools = "Codex may change files and run commands in the project sandbox.";
   else tools = harnessLabel(agent) + " manages tools and permissions.";
   return tools;
 }
@@ -1738,11 +1870,14 @@ function connectionConflict(project, { harness, preset, advisor, trust_mode }) {
   const changes = [];
   if (preset && preset !== "default") changes.push("select the Default preset");
   if (advisor) changes.push("turn off Advisor");
-  if (harness === "freehand" && !["experienced_engineer", "turbo"].includes(trust_mode)) changes.push("select Smart");
+  if (harness === "freehand" && !["experienced_engineer", "turbo"].includes(trust_mode)) changes.push("choose “" + accessLabel(harness, "experienced_engineer") + "” under Access");
   return changes.length ? "Please " + changes.join(" and ") + " or use Agent default." : "";
 }
 
 function workDefault(report, selected = "") {
+  // The model that the owner chose for Work goes before everything that follows from an account.
+  const chosen = report?.work_default;
+  if (chosen && (!selected || selected === chosen.harness)) return chosen;
   const profile = signIns(report).find((row) => row.preferred && usesSignIns(row.agent));
   const harness = selected || profile?.agent ||
     (report?.preferred_harness === "eva" || report?.omp?.installed === false ? "eva" : "omp");
@@ -1764,6 +1899,17 @@ function workDefault(report, selected = "") {
   return { harness, model_connection: shared?.model_connection || "", preset: shared?.preset || "" };
 }
 
+/** What Start now uses: the settings of the project, else the usual model. Eva Native then works in the folder like in the
+ *  launcher, and the level of this computer says what it asks about. */
+function quickProfile(project) {
+  if (project.last_profile || !state.presets) return project.last_profile;
+  const profile = workDefault(state.presets);
+  const tools = profile?.harness === "eva" && !profile.model_connection && state.presets.native_work_tools === true &&
+    !project.sandbox_enabled && (String(profile.preset || "").startsWith("lane:") ||
+      (profile.preset === NATIVE_CHAT_DEFAULT && state.presets.native_default_tools === true));
+  return tools ? { ...profile, native_tools: true, trust_mode: effectiveTrust({ ...profile, native_tools: true, trust_mode: "" }) } : profile;
+}
+
 async function handleQuickStart(project) {
   if (!project || state.startingProjectId) return;
   const slots = state.hubSlots;
@@ -1772,9 +1918,10 @@ async function handleQuickStart(project) {
   renderHubIntoSlots();
   try {
     const payload = { project_id: project.id };
-    const profile = project.last_profile || workDefault(state.presets);
+    const profile = quickProfile(project) || workDefault(state.presets);
     if ((profile.native_tools && (!state.presets?.native_work_tools || project.sandbox_enabled ||
         (profile.preset === NATIVE_CHAT_DEFAULT && !state.presets.native_default_tools))) ||
+        !defaultTrust(profile.trust_mode, profile.harness) ||
         needsNativeModel(profile.harness, profile.preset) || missingAgent(profile.harness, profile.model_connection) ||
         missingWorkPreset(profile.harness, profile.preset, profile.model_connection)) {
       state.startingProjectId = "";
@@ -1784,7 +1931,8 @@ async function handleQuickStart(project) {
     }
     if (profile.native_tools) {
       payload.native_tools = true;
-      payload.trust_mode = profile.trust_mode;
+      const chosen = profile.trust_mode || (toWorkTrust(lastChosenMode()) ? effectiveTrust(profile) : "");
+      if (chosen) payload.trust_mode = chosen;
       payload.harness = "eva";
       payload.preset = profile.preset;
     }
@@ -1810,6 +1958,9 @@ async function handleQuickStart(project) {
       }
       payload.harness = profile.harness;
       payload.model_connection = profile.model_connection;
+    }
+    if (profile.agent_model) {
+      Object.assign(payload, { harness: profile.harness, preset: profile.preset || "", agent_model: profile.agent_model });
     }
     const res = await createWorkSession(payload);
     if (state.hubSlots !== slots || state.mode !== "hub") return;
@@ -1845,7 +1996,7 @@ async function handleQuickStart(project) {
 // Dialogs: Launcher & Project options
 // ---------------------------------------------------------------------------
 
-function mountDialog(dialog) {
+function mountDialog(dialog, park = () => {}) {
   closeOpenDialog();
   document.body.append(dialog);
   state.openDialog = dialog;
@@ -1853,8 +2004,11 @@ function mountDialog(dialog) {
     if (state.openDialog === dialog) state.openDialog = null;
     dialog.remove();
   });
+  dialog.addEventListener("cancel", (ev) => { if (ev.target === dialog) park(); });
   dialog.addEventListener("click", (ev) => {
-    if (ev.target === dialog) dialog.close();
+    if (ev.target !== dialog) return;
+    park();
+    dialog.close();
   });
   if (typeof dialog.showModal === "function") {
     dialog.showModal();
@@ -1863,8 +2017,55 @@ function mountDialog(dialog) {
   }
 }
 
-function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = null, options = null) {
+// The same review from Chat, or the same project, finds its unfinished launcher again.
+function launcherKey(projectId, prompt, choice) {
+  return choice?.fromChat ? "chat" : choice?.fromSession ? "session" : prompt ? "handoff" : "project " + projectId;
+}
+
+function resumeLauncher(draft) {
+  if (state.openDialog?.open) return;
+  const { projectId, prompt, choice } = draft.data;
+  const gone = projectId && !orderedProjects().some((p) => p.id === projectId);
+  if (gone && (choice?.fromChat || choice?.fromSession)) {
+    state.hubBanner = {
+      kind: "warn", title: "Project unavailable",
+      text: "The original project is unavailable. No new session was started.",
+    };
+    renderHubIntoSlots();
+    return;
+  }
+  openLauncherDialog(projectId, prompt, choice && { ...choice, onStarted: draft.held?.onStarted }, draft);
+}
+
+// The first message of a new session with its files. When that fails, the session opens with the text
+// and the files still in its box.
+async function firstMessage(session, message, typed, files, persistent) {
+  try {
+    await sendWorkSessionInput(session, { message, files: await sendWithSession(session, files), persistent });
+    filesWent(session);
+  } catch (err) {
+    keepMessage(session, typed);
+    state.unsentReason = { session, text: err?.message || "The files could not be sent. Send the message again." };
+  }
+}
+
+function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = null, draft = null) {
   const projects = orderedProjects();
+  const passed = choice ? JSON.parse(JSON.stringify({ ...choice, files: undefined })) : null;
+  const draftKey = draft?.key || launcherKey(initialProjectId, initialPrompt, choice);
+  const draftSource = draft?.held?.source || JSON.stringify([initialProjectId, initialPrompt, passed]);
+  const resumed = Boolean(draft);
+  // A new handoff starts from what it brings. The earlier review of the same text is one click away.
+  let earlier = null;
+  if (!draft) {
+    const kept = takeDraft("launcher", draftKey);
+    if (kept && !choice && !initialPrompt) {
+      draft = kept;
+      ({ projectId: initialProjectId, prompt: initialPrompt } = kept.data);
+    } else if (kept?.held?.source === draftSource) earlier = { ...kept };
+  }
+  const saved = draft?.data || null;
+  const options = saved?.options || null;
   let selectedProjectId =
     initialProjectId && projects.some((p) => p.id === initialProjectId)
       ? initialProjectId
@@ -1888,6 +2089,17 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   let selectedPreset = "";
   let selectedThinking = "";
   let selectedPrimary = "";
+  // Codex and Claude Code take a model and effort for this session through their own options.
+  let cliModel = options?.cliModel || { model: "", effort: "" };
+  let accountModels = {};
+  let checkingAgent = false;
+  // The model of a saved choice beside its preset: for Eva Native a level, for the others a model.
+  function loadAgentModel(raw) {
+    const { model, effort } = splitCliModel(raw);
+    const native = selectedHarness === "eva" && !connection;
+    cliModel = native ? { model: "", effort: "" } : { model, effort };
+    if (native) selectedThinking = effort;
+  }
   function loadPresetValue(raw) {
     selectedPrimary = "";
     if (selectedHarness === "omp") {
@@ -1907,6 +2119,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   }
   let connection = options?.model_connection ?? choice?.model_connection ?? initProf?.model_connection ??
     (!initProf?.harness && !choice ? defaults(selectedHarness).model_connection : "");
+  if (!options && !choice) loadAgentModel((initProf?.harness ? initProf : defaults(selectedHarness)).agent_model);
   function ompDefaultPresetMeta() {
     const def = presetsForHarness("omp").find((p) => p && String(p.name || "").toLowerCase() === "default");
     const sum = state.presets?.active_summary?.work;
@@ -1951,15 +2164,16 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   let refreshing = true;
   let launchCheckFailed = false;
   let savedTrust = initProf && initProf.trust_mode ? String(initProf.trust_mode).toLowerCase() : "";
+  let selectedTrust = "";
   function initialTrust() {
-    if (!choice?.fromChat) return defaultTrust(savedTrust);
-    // Chat grants never carry over. Only restore an explicit Work draft choice.
-    const modes = trustModes();
+    if (!choice?.fromChat) return defaultTrust(selectedTrust || savedTrust, selectedHarness);
+    const modes = trustModes(selectedHarness);
     const allowed = id => modes.some(m => m.id === id && m.allowed);
     if (options?.trust_mode && allowed(options.trust_mode)) return options.trust_mode;
+    if (savedTrust && allowed(savedTrust)) return savedTrust;
     return allowed("strict") ? "strict" : "";
   }
-  let selectedTrust = initialTrust();
+  selectedTrust = initialTrust();
   let trustTouched = false;
   let canUseOnce = false;
   // Keeping a project profile is independent of permission levels. A handoff
@@ -1974,17 +2188,35 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   const rememberRow = el("label", {
     class: "work-check-row work-launch-remember", htmlFor: rememberInput.id, hidden: true,
     attrs: { title: "Keep the agent, account, preset and access for this project. Main model overrides and tool selections stay in this session." },
-  }, rememberInput, el("span", { text: "Remember settings for Quick start" }));
+  }, rememberInput, el("span", { text: "Remember these settings for Start now" }));
   let once = null;
   let advisor = Boolean(initProf && initProf.advisor);
+  const hasGit = (p) => Boolean(p?.git_branch);
   const savedTree = initProf?.worktree ?? (reviewedProfile ? initProj?.last_profile?.worktree : undefined);
-  let worktree = typeof savedTree === "boolean" ? savedTree : Boolean(initProj?.active_sessions > 0);
+  let worktree = hasGit(initProj) && (typeof savedTree === "boolean" ? savedTree : Boolean(initProj?.active_sessions > 0));
   let submitting = false;
+  let launchBlocked = false;
 
   const dialog = el("dialog", {
     class: "dialog work-dialog",
     attrs: { "aria-labelledby": "work-launcher-title", "data-work-dialog": "launcher" },
   });
+  let unfinished;
+  const park = () => unfinished.park();
+  const draftNote = el("div", { class: "work-draft-note" });
+  if (saved) {
+    const lines = [
+      !resumed && "Your unfinished draft is back. Cancel discards it.",
+      saved.fullAccess && "“Allow everything” is off again. Turn it on here if you still want it.",
+      saved.projectId && initProj?.id !== saved.projectId && "The project in your draft is unavailable. Check the project below.",
+    ].filter(Boolean);
+    draftNote.append(...lines.map((text) => notice("warn", text)));
+  } else if (earlier) {
+    draftNote.append(notice("info", "You changed this review before.", { actions: [el("button", {
+      class: "btn sm", type: "button", text: "Continue the earlier review",
+      on: { click: () => openLauncherDialog(earlier.data.projectId, earlier.data.prompt, choice, earlier) },
+    })] }));
+  }
 
   const pinnedProject = Boolean(choice?.fromSession || choice?.fromChat);
   const source = choice?.fromChat && typeof choice.chatSource === "string" ? choice.chatSource.trim() : "";
@@ -1995,37 +2227,61 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   ) : null;
   const projectBadgeSlot = el("span", { class: "work-launcher-sandbox-slot" });
   const projectPath = el("span", { class: "work-launch-path hint", hidden: true });
+  const projectOptions = () => [...projects.map((p) => ({ value: p.id, label: p.name, subtitle: p.folder || "" })), newFolderOption];
+  const folderRow = newFolder({
+    onMade: (project) => {
+      projects.unshift(project);
+      projectSelectControl.setOptions(projectOptions(), project.id);
+      chooseProject(project.id);
+    },
+    onCancel: () => {
+      projectSelectControl.setOptions(projectOptions(), selectedProjectId);
+      syncProjectWarnings();
+      syncSubmit();
+    },
+  });
+  function chooseProject(nextVal) {
+    if (pinnedProject) return;
+    if (nextVal === NEW_FOLDER) {
+      // Nothing starts in the project that was chosen before.
+      folderRow.open();
+      projectPath.hidden = true;
+      return syncSubmit();
+    }
+    folderRow.close();
+    once = null;
+    if (nextVal !== selectedProjectId) everything.reset();
+    selectedProjectId = nextVal;
+    const p = findProject();
+    const profile = p?.last_profile || {};
+    modelTouched = Boolean(choice);
+    selectedHarness = String(choice?.harness || profile.harness || setupAgent || defaultHarness()).toLowerCase();
+    loadPresetValue(profile.harness === selectedHarness ? String(profile.preset || "")
+      : choice ? "" : defaults(selectedHarness).preset);
+    connection = choice?.model_connection ?? profile.model_connection ??
+      (!profile.harness && !choice ? defaults(selectedHarness).model_connection : "");
+    if (!choice) loadAgentModel((profile.harness ? profile : defaults(selectedHarness)).agent_model);
+    inheritedConnection = choice ? null : connection;
+    explicitDefault = false;
+    nativeTools = profile.harness !== "eva" || profile.native_tools !== false;
+    savedTrust = String(profile.trust_mode || "").toLowerCase();
+    advisorCheck.checked = advisor = Boolean(profile.advisor);
+    worktreeCheck.checked = worktree = hasGit(p) && (profile.worktree ?? Boolean(p?.active_sessions));
+    trustTouched = false;
+    selectedTrust = defaultTrust(savedTrust, selectedHarness);
+    buildTrustOptions();
+    syncHarnessButtons();
+    syncPresets();
+    syncTrust();
+    syncProjectWarnings();
+  }
   const projectSelectControl = customSelect({
     id: "work-launch-project",
     ariaLabel: pinnedProject && initProj ? "Project · " + initProj.name : "Project",
     disabled: pinnedProject,
     value: selectedProjectId,
-    options: projects.map((p) => ({ value: p.id, label: p.name, subtitle: p.folder || "" })),
-    onChange: (nextVal) => {
-      if (pinnedProject) return;
-      once = null;
-      selectedProjectId = nextVal;
-      const p = findProject();
-      const profile = p?.last_profile || {};
-      modelTouched = Boolean(choice);
-      selectedHarness = String(choice?.harness || profile.harness || setupAgent || defaultHarness()).toLowerCase();
-      loadPresetValue(profile.harness === selectedHarness ? String(profile.preset || "")
-        : choice ? "" : defaults(selectedHarness).preset);
-      connection = choice?.model_connection ?? profile.model_connection ??
-        (!profile.harness && !choice ? defaults(selectedHarness).model_connection : "");
-      inheritedConnection = choice ? null : connection;
-      explicitDefault = false;
-      nativeTools = profile.harness !== "eva" || profile.native_tools !== false;
-      savedTrust = String(profile.trust_mode || "").toLowerCase();
-      advisorCheck.checked = advisor = Boolean(profile.advisor);
-      worktreeCheck.checked = worktree = profile.worktree ?? Boolean(p?.active_sessions);
-      trustTouched = false;
-      selectedTrust = defaultTrust(savedTrust);
-      syncHarnessButtons();
-      syncPresets();
-      syncTrust();
-      syncProjectWarnings();
-    },
+    options: projectOptions(),
+    onChange: chooseProject,
   });
   const projectSelect = projectSelectControl;
 
@@ -2078,11 +2334,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
             : "Messages only. Each question goes to the model on its own.";
     }
     accessDetails.hidden = nativeMessagesOnly() && state.presets?.native_work_tools === true;
-    if (usingNativeTools() && selectedTrust === "turbo" && !trustTouched &&
-        !(initProf?.native_tools && initProf.harness === "eva" && findProject()?.id === initProj?.id)) {
-      selectedTrust = defaultTrust("");
-      paintTrust();
-    }
+    goalField.hidden = !usingNativeTools();
+    modelButton.update({ persistent: usingNativeTools() ? goal.panel : null });
   }
   // A Chat account is a provider preset in Native and an account ID in OMP.
   // Carry the ID through unsupported agents too, so the picker blocks launch
@@ -2126,12 +2379,17 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
             connection = saved ? profile.model_connection || "" : preferred.model_connection;
             inheritedConnection = connection;
           }
+          cliModel = { model: "", effort: "" };
           loadPresetValue(reviewedProfile && connection ? "default"
             : selectedHarness === "eva" && reviewedNative ? reviewedNative
             : reviewedProfile?.harness === selectedHarness ? reviewedProfile.preset
             : saved ? String(profile.preset || "") : connection ? "default" : preferred.preset);
+          const usual = saved ? profile : preferred;
+          if (!choice && (usual.model_connection || "") === connection && usual.preset === selectedPreset) loadAgentModel(usual.agent_model);
+          buildTrustOptions();
           syncHarnessButtons();
           syncPresets();
+          checkCliAgent();
         },
       },
     }, short === h.label ? h.label : [
@@ -2164,7 +2422,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       else harnessHint.append(
         NATIVE_DIRECT_ACCESS + " " + NATIVE_AUTO_ACCESS,
         el("br"),
-        el("a", { class: "link", href: "#/", text: "Open Chat for Eva’s project tools →", on: { click: () => dialog.close() } }),
+        el("a", { class: "link", href: "#/", text: "Open Chat for Eva’s project tools →" }),
       );
     }
     harnessHint.hidden = !harnessHint.textContent || missingAgent(selectedHarness, connection);
@@ -2207,6 +2465,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   });
   const presetSelect = presetSelectControl;
   const presetLabel = el("label", { class: "field-label", htmlFor: "work-launch-preset", text: "Model / preset" });
+  const presetField = el("div", { class: "field work-preset-field" }, presetLabel, presetSelect);
   // This overrides only OMP's primary. A preset can still route its planner,
   // reviewer and other roles independently.
   function supportsPrimary() {
@@ -2236,11 +2495,44 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     const model = ompAvailableModels().find(m => m.selector === target);
     return !model || Boolean(selectedThinking && !model.thinking?.includes(selectedThinking));
   }
+  // The levels a model on your own server takes. The preset names the model.
+  const nativeLevels = () => selectedHarness === "eva" && !connection && selectedPreset.startsWith("lane:") &&
+    presetsForHarness("eva").find(p => p.name === selectedPreset)?.thinking_levels || [];
+  const choosesCliModel = () => ["codex", "claude"].includes(selectedHarness) &&
+    state.presets?.agent_model === true && !missingAgent(selectedHarness, connection);
+  const cliModels = () => connection ? accountModels[connection] || []
+    : hostSignIn(connectionReport, selectedHarness)?.models || [];
+  // Runs only after the owner picks the agent or opens its model list, never when the page loads.
+  async function checkCliAgent() {
+    if (!choosesCliModel() || checkingAgent) return;
+    const agent = selectedHarness, account = connection;
+    const known = hostSignIn(connectionReport, agent);
+    if (account ? accountModels[account] : !known || (known.state === "signed_in" && known.models.length)) return;
+    // The owner may have signed in since the last look.
+    const recheck = known?.state === "signed_out";
+    checkingAgent = true;
+    const found = await checkAgentSignIn(account ? { action: "models", id: account } : { action: "host", agent, recheck }).catch(() => null);
+    checkingAgent = false;
+    if (!found || state.openDialog !== dialog) return;
+    if (account) accountModels = { ...accountModels, [account]: found.choices || [] };
+    else if (connectionReport?.agent_sign_in) {
+      connectionReport = { ...connectionReport, agent_sign_in: { ...connectionReport.agent_sign_in,
+        [agent]: { ...connectionReport.agent_sign_in[agent], ...found } } };
+    }
+    syncThinkingField();
+    syncPresetDetail();
+  }
   const mainSelect = customSelect({
     id: "work-launch-model", ariaLabel: "Main model", searchable: true, searchThreshold: 1,
-    filterGroups: true, wideMenu: true,
+    filterGroups: true, wideMenu: true, onOpen: () => checkCliAgent(),
     onChange: value => {
       modelTouched = true;
+      if (choosesCliModel()) {
+        cliModel = { model: value, effort: cliEfforts(cliModels(), value).includes(cliModel.effort) ? cliModel.effort : "" };
+        syncThinkingField();
+        syncModelButton();
+        return;
+      }
       if (selectedPreset.includes("/")) selectedPreset = value;
       else selectedPrimary = value;
       selectedThinking = "";
@@ -2258,6 +2550,15 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   let primaryReport;
   let primaryOptions;
   function syncPrimary() {
+    presetField.hidden = choosesCliModel();
+    if (choosesCliModel()) {
+      const rows = cliModels().map(m => ({ value: m.id, label: m.label, subtitle: m.id === m.label ? "" : m.id }));
+      if (cliModel.model && !rows.some(row => row.value === cliModel.model)) rows.push({ value: cliModel.model, label: cliModel.model });
+      mainModelField.hidden = false;
+      primaryReset.hidden = true;
+      mainSelect.setOptions([{ value: "", label: harnessLabel(selectedHarness) + " default", subtitle: "The model this agent is set to use" }, ...rows], cliModel.model);
+      return;
+    }
     const direct = selectedPreset.includes("/");
     const available = supportsPrimary() && !missingAgent("omp", "") && (selectedPrimary ||
       (state.presets.omp?.models?.length && (direct || !missingWorkPreset("omp", selectedPreset, ""))));
@@ -2290,6 +2591,11 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     options: [{ value: "", label: "Model default" }],
     onChange: (nextVal) => {
       modelTouched = true;
+      if (choosesCliModel()) {
+        cliModel = { ...cliModel, effort: nextVal };
+        syncModelButton();
+        return;
+      }
       selectedThinking = nextVal;
       primaryReset.hidden = !sessionPrimary();
       syncPresetDetail();
@@ -2306,45 +2612,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   const connectionHint = el("div", { class: "work-connection-summary" });
   const quickSwitchBar = el("div", { class: "work-quick-switch", hidden: true });
   const accessValue = el("span", { class: "work-setting-value" });
-  const fullAccess = el("span", {
-    class: "work-setting-value", id: "work-turbo-status-pill", text: "Full access", hidden: true,
-  });
-  let previousNonTurboTrust = selectedTrust === "turbo" ? "experienced_engineer" : selectedTrust;
-  const turboBypassTitle = el("strong", { class: "work-turbo-bypass-title" });
-  const turboBypassHint = el("span", { id: "work-turbo-bypass-hint", class: "hint" });
-  const turboBypassBtn = el("button", {
-    class: "btn sm danger",
-    type: "button",
-    id: "work-turbo-bypass-btn",
-    attrs: { "aria-describedby": "work-turbo-bypass-hint", "aria-pressed": "false" },
-    on: {
-      click: () => {
-        if (submitting || turboBypassBtn.disabled || turboBypassBox.hidden) return;
-        once = null;
-        if (selectedTrust === "turbo") {
-          const modes = trustModes();
-          selectedTrust = previousNonTurboTrust && previousNonTurboTrust !== "turbo" &&
-            modes.some((m) => m.id === previousNonTurboTrust && m.allowed)
-            ? previousNonTurboTrust
-            : "experienced_engineer";
-        } else {
-          previousNonTurboTrust = selectedTrust || "experienced_engineer";
-          selectedTrust = "turbo";
-        }
-        trustTouched = true;
-        syncTrust();
-        syncProjectWarnings();
-        announce(selectedTrust === "turbo"
-          ? "Bypass all permissions enabled for this session."
-          : "Bypass all permissions turned off.");
-      },
-    },
-  });
-  const turboBypassBox = el("div", { class: "work-turbo-bypass", id: "work-turbo-bypass", hidden: true },
-    el("div", { class: "work-turbo-bypass-copy" },
-      turboBypassTitle,
-      turboBypassHint),
-    turboBypassBtn);
+  const initEverything = !saved && choice?.fromChat ? choice.allowEverything || null : null;
+  const everything = everythingChoice(() => { syncTrust(); syncProjectWarnings(); }, initEverything);
   const onceTitle = el("strong");
   const onceHint = el("span", { id: "work-once-hint", class: "hint" });
   const onceButton = el("button", {
@@ -2369,28 +2638,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     el("div", {}, onceTitle, onceHint), onceButton);
   const launchScope = () => JSON.stringify([selectedProjectId, selectedHarness, effectiveWorkPreset(), sessionPrimary(), connection, worktree, advisor]);
 
-  function syncTurboBypass() {
-    const turboAllowed = !accessDetails.hidden && currentWorkLevel() === "turbo" &&
-      trustModes().some((m) => m.id === "turbo" && m.allowed);
-    const armed = turboAllowed && selectedTrust === "turbo";
-    fullAccess.hidden = !armed;
-    accessValue.hidden = armed;
-    turboBypassBox.hidden = !turboAllowed;
-    accessDetails?.classList.toggle("is-turbo-armed", armed);
-    if (!turboAllowed) return;
-    turboBypassBox.classList.toggle("is-armed", armed);
-    turboBypassTitle.hidden = armed;
-    turboBypassTitle.textContent = "Full access available";
-    turboBypassHint.textContent = armed
-      ? "Eva won’t ask. External agents keep their own rules."
-      : "Skip all Eva approvals, including risky actions outside this project.";
-    turboBypassBtn.textContent = armed ? "Disable bypass" : "Bypass all permissions";
-    turboBypassBtn.setAttribute("aria-pressed", armed ? "true" : "false");
-    turboBypassBtn.disabled = submitting;
-  }
-
   function syncSessionAccess() {
-    syncTurboBypass();
+    everything.sync((usingNativeTools() || selectedHarness === "omp") && Boolean(findProject()));
     const show = canUseOnce && selectedHarness === "omp" && Boolean(findProject()) &&
       Array.isArray(state.presets?.trust_modes);
     const allowed = show && ["balanced", "turbo"].includes(currentWorkLevel()) &&
@@ -2411,13 +2660,11 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     const active = !once && selectedTrust === "experienced_engineer";
     onceButton.hidden = active && canKeepProfile;
     onceTitle.textContent = once ? "Hands-free this session"
-      : selectedTrust === "turbo" ? "Limit access for one session"
       : active && !canKeepProfile ? "Keep project defaults" : "Hands-free edits and tests";
     onceHint.textContent = !allowed ? "Requires at least Balanced on the computer running Eva."
       : once ? "OMP still asks before pushes, installs and secrets. Project settings stay unchanged."
-      : selectedTrust === "turbo" ? "Ask before pushes, installs and secrets."
       : active && canKeepProfile ? "Pushes, installs and secrets still need approval."
-      : active ? "Try these settings without changing Quick start."
+      : active ? "Try these settings without changing what Start now uses."
       : "Let OMP make routine changes here without asking. Pushes, installs and secrets still need approval.";
     onceButton.disabled = !allowed || refreshing;
     onceButton.textContent = once ? "Undo" : "Use once";
@@ -2426,7 +2673,10 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   }
   const optionsValue = el("span", { class: "work-setting-value" });
   const optionsPanel = el("details", { class: "work-advanced" });
-  const pluginPicker = workPluginPicker();
+  const pluginPicker = workPluginPicker({ onChange: () => syncSubmit() });
+  if (saved) pluginPicker.restore(saved.plugins);
+  const skillPicker = workSkillPicker({ onChange: () => syncSubmit() });
+  if (saved?.skills) skillPicker.restore(saved.skills);
   dialog.addEventListener("close", pluginPicker.dispose, { once: true });
   if (choice?.fromChat) {
     // Closing a review with Escape, the backdrop or the close button should
@@ -2473,15 +2723,22 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     });
   }
 
-  function rememberDraft(ev) {
-    if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || submitting) return;
-    pausedLauncher = {
-      routeKey: state.routeKey, launch: state.launch, projectId: selectedProjectId,
-      prompt: promptInput.value, choice,
-      options: {
-        harness: selectedHarness, preset: effectiveWorkPreset(), omp_primary: sessionPrimary(), model_connection: connection,
-        trust_mode: once?.previous ?? selectedTrust, advisor, worktree, rememberLaunch, reviewedNative, native_tools: nativeTools,
+  // Everything the person chose here. "Use once" and "Allow everything" are confirmations, so a draft
+  // keeps the access that was chosen before them.
+  function draftValues() {
+    return {
+      projectId: selectedProjectId, prompt: promptInput.value, choice: passed,
+      fullAccess: everything.chosen(),
+      // Until the models arrive, the agent shown is only a guess.
+      options: refreshing && !modelTouched ? null : {
+        harness: selectedHarness, preset: effectiveWorkPreset(), omp_primary: sessionPrimary(), cliModel, model_connection: connection,
+        trust_mode: once?.previous ?? selectedTrust,
+        advisor, worktree, rememberLaunch, reviewedNative, native_tools: nativeTools,
       },
+      plugins: pluginPicker.draft(),
+      skills: skillPicker.draft(),
+      open: [optionsPanel, accessDetails].map((section) => section.open),
+      scroll: dialog.querySelector(".dialog-body").scrollTop,
     };
   }
 
@@ -2522,7 +2779,6 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         picker.select,
       );
       connectionHint.append(picker.hint);
-      picker.hint.querySelector("a").addEventListener("click", rememberDraft);
       if (focused) picker.select.focus({ preventScroll: true });
       if (selectedHarness === "omp" && connection && !picker.blocked) {
         const hasOmpModels = ompAvailableModels().length > 0;
@@ -2566,8 +2822,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     }
     // Describe the flags actually used by each CLI. OMP alone uses Eva's
     // per-tool approval policy for external agents.
-    const modes = trustModes();
-    accessValue.textContent = once ? "Smart · once" : selectedTrust
+    const modes = trustModes(selectedHarness);
+    accessValue.textContent = everything.chosen() ? ALLOW_ALL_LABEL : once ? "Smart · once" : selectedTrust
       ? modes.find(m => m.id === selectedTrust)?.label || trustLabel(selectedTrust)
       : "Choose access";
     optionsValue.textContent = [
@@ -2580,10 +2836,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       if (!mode?.allowed) continue;
       const copy = input.closest(".work-trust-option").querySelector(".work-trust-desc");
       const native = isSignIn(connection) && picker.row?.agent === selectedHarness;
-      copy.textContent = usingNativeTools() && mode.id === "experienced_engineer"
-        ? "Allow project edits and familiar checks. Ask about risky commands and sensitive files."
-        : native && selectedHarness !== "omp"
-        ? (selectedHarness === "freehand" && !["experienced_engineer", "turbo"].includes(input.value)
+      copy.textContent = native && selectedHarness !== "omp" && !state.presets?.agent_access
+        ? (selectedHarness === "freehand" && input.value !== "experienced_engineer"
           ? "This sign-in needs Smart." : signInTools(selectedHarness, input.value))
         : mode.description;
     }
@@ -2591,32 +2845,87 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       enabled: state.ctx.ompWorkPlugins && !absent, project: findProject(), agent: selectedHarness, account: connection,
       preset: effectiveWorkPreset(), target: presetToolTarget(), effort: selectedThinking,
       trust: selectedTrust, worktree, advisor, unavailable: refreshing || picker.blocked,
+      full: state.presets?.omp_full_tools,
     });
-    // Let people type as soon as the dialog opens. Wait for the model and
-    // access checks before a click or Enter can submit an older selection.
-    submitBtn.disabled = submitting || refreshing || launchCheckFailed || !state.presets || picker.blocked || absent ||
+    skillPicker.sync({ enabled: Boolean(state.presets?.omp_skills) && !absent && selectedHarness === "omp", projectId: selectedProjectId });
+    launchBlocked = picker.blocked || absent;
+    syncSubmit();
+  }
+
+  // Let people type as soon as the dialog opens. Wait for the model, access and
+  // plugin checks before a click or Enter can submit an older selection.
+  function syncSubmit() {
+    submitBtn.disabled = submitting || refreshing || everything.pending() || files.reading() || launchCheckFailed || !folderRow.box.hidden || !state.presets || launchBlocked ||
       !selectedTrust || primaryUnavailable() || presetUnavailable() ||
-      needsNativeModel(selectedHarness, selectedPreset) || Boolean(conflict());
+      needsNativeModel(selectedHarness, selectedPreset) || Boolean(conflict()) || Boolean(pluginPicker.waiting()) ||
+      skillPicker.waiting();
     syncLaunchLabel();
+    syncModelButton();
+  }
+
+  // One menu sets the agent, the account, the model and the level together.
+  const modelButton = modelMenu({ id: "work-launch-pick", place: "work", wide: true, label: "Model and effort", onPick: applyPick });
+  const goal = persistence({ changed: () => modelButton.update({}) });
+  const { button: goalButton, line: goalLine } = goal.panel();
+  const goalField = el("div", { class: "work-launch-goal", hidden: true }, goalButton, goalLine);
+  const programValue = el("span", { class: "work-setting-value" });
+  const program = el("details", { class: "work-program" });
+  function syncModelButton() {
+    const view = workModelView({
+      harness: selectedHarness, label: harnessLabel(selectedHarness), preset: selectedPreset, connection, primary: sessionPrimary(),
+      effort: selectedThinking, cliModel, omp: ompDefaultPresetMeta(), presets: presetsForHarness(selectedHarness).filter(p => p.ready !== false),
+      account: connection ? workConnectionInfo(connectionReport, selectedHarness, connection)?.row : null,
+      onPreset: name => {
+        modelTouched = true;
+        connection = "";
+        inheritedConnection = null;
+        explicitDefault = true;
+        loadPresetValue(name);
+        syncPresets();
+      },
+    });
+    modelButton.update({ ...view, disabled: submitting || !state.presets });
+    programValue.textContent = harnessLabel(selectedHarness);
+    // What needs an answer is never folded away.
+    if (state.presets && (launchBlocked || presetUnavailable() || primaryUnavailable() || conflict())) program.open = true;
+  }
+  async function applyPick({ work, fresh }) {
+    modelTouched = true;
+    // Eva saved this model for its account a moment ago.
+    if (fresh) {
+      const report = await workInventory(state.hubSlots, { fresh: true }).catch(() => null);
+      if (state.openDialog !== dialog || !dialog.open) return;
+      if (report) connectionReport = state.presets = report;
+    }
+    selectedHarness = work.harness;
+    connection = work.model_connection;
+    inheritedConnection = null;
+    explicitDefault = !connection;
+    loadPresetValue(work.preset);
+    loadAgentModel(work.agent_model);
+    buildTrustOptions();
+    syncHarnessButtons();
+    syncPresets();
+    syncTrust();
   }
 
   function syncPresetDetail() {
     syncNativeTools();
     syncProjectWarnings();
     const list = presetsForHarness(selectedHarness);
-    const cur = list.find((p) => p.name === selectedPreset) || (selectedHarness === "omp" ? null : list[0]);
+    const cur = list.find((p) => p.name === selectedPreset) || (selectedHarness === "omp" || selectedPreset.startsWith("lane:") ? null : list[0]);
     if (missingAgent(selectedHarness, connection)) {
       presetHint.hidden = false;
       presetHint.replaceChildren(harnessLabel(selectedHarness) + " is not installed. Choose another agent or ",
-        el("a", { class: "link", href: "#/models?tab=agents", text: "open agent setup", on: { click: rememberDraft } }), ".");
+        el("a", { class: "link", href: "#/models?tab=agents", text: "open agent setup" }), ".");
       return;
     }
     if (needsNativeModel(selectedHarness, selectedPreset)) {
       const options = list.some(p => p.ready && p.name !== "local");
       presetHint.hidden = false;
       presetHint.replaceChildren(options ? "Choose a saved preset above or " : "",
-        el("a", { class: "link", href: "#/models", text: options ? "connect a model" : "Connect a model",
-          on: { click: rememberDraft } }), " to start. Your draft stays here.");
+        el("a", { class: "link", href: "#/models", text: options ? "connect a model" : "Connect a model" }),
+        " to start. Your draft stays here.");
       return;
     }
     if (primaryUnavailable()) {
@@ -2640,6 +2949,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       return;
     }
     let line = !connection && cur ? presetUsesLine(cur) : "";
+    const hostState = choosesCliModel() && !connection ? hostSignIn(connectionReport, selectedHarness)?.state : "";
+    if (hostState) line = signInText(hostState);
     if ((!state.presets?.native_work_tools || (!usingNativeTools() && !nativeMessagesOnly())) && !connection && selectedHarness === "eva" && cur?.ready !== false) {
       const access = selectedPreset.startsWith("lane:")
         ? "Text replies only, one message at a time."
@@ -2647,11 +2958,31 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       line = [line, access].filter(Boolean).join(" ");
     }
     presetHint.textContent = line;
+    if (hostState === "signed_out") {
+      presetHint.append(" · ", el("a", { class: "link", href: "#/terminal?preset=" + selectedHarness + "-login", text: "Sign in" }));
+    }
     presetHint.hidden = !line;
   }
 
   function syncThinkingField() {
     syncPrimary();
+    if (choosesCliModel()) {
+      const levels = cliEfforts(cliModels(), cliModel.model);
+      const usual = cliModels().find(m => m.id === cliModel.model)?.default_effort;
+      thinkingField.hidden = !levels.length;
+      thinkingSelectControl.setOptions([{ value: "", label: usual ? "Default (" + formatEffortLabel(usual) + ")" : "Model default" },
+        ...levels.map(level => ({ value: level, label: formatEffortLabel(level) }))], cliModel.effort);
+      return;
+    }
+    const own = nativeLevels();
+    if (own.length) {
+      if (!own.includes(selectedThinking)) selectedThinking = "";
+      const usual = presetsForHarness("eva").find(p => p.name === selectedPreset).thinking_level;
+      thinkingField.hidden = false;
+      thinkingSelectControl.setOptions([{ value: "", label: usual ? "Default (" + formatEffortLabel(usual) + ")" : "Default" },
+        ...own.map(level => ({ value: level, label: formatEffortLabel(level) }))], selectedThinking);
+      return;
+    }
     const ompModels = selectedHarness === "omp" && !connection ? ompAvailableModels() : [];
     const defMeta = selectedHarness === "omp" && !connection ? basePrimary() : null;
     const targetSelector = selectedHarness === "omp" && !connection
@@ -2835,16 +3166,20 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   function buildTrustOptions() {
     clear(trustList);
     trustInputs = [];
-    const modes = trustModes();
+    const modes = trustModes(selectedHarness);
     const locked = modes.filter((m) => !m.allowed);
     // Both Balanced-gated modes share the same requirement. Show it once and keep
-    // their descriptions while letting Turbo show its own Turbo-level requirement.
+    // their descriptions.
     const balancedLocked = locked.filter((m) => m.reason.includes("eva level balanced"));
     const sameLimit = balancedLocked.length > 1;
     trustHint.hidden = !locked.length || (!trialPage && !sameLimit);
+    const lockedLabels = balancedLocked.map((m) => m.label);
+    const unlock = lockedLabels.length > 1
+      ? lockedLabels.slice(0, -1).join(", ") + " and " + lockedLabels.at(-1)
+      : lockedLabels[0] || "these choices";
     trustHint.textContent = trustHint.hidden ? "" : trialPage
       ? "If your launcher offers Trial safety, choose Balanced there and reopen Work."
-      : "To unlock Ask for changes and Smart, run eva level balanced once on the computer running Eva.";
+      : "To unlock " + unlock + ", run " + workLevelRaiseCommand(state.hub?.work_level, "balanced") + " once on the computer running Eva.";
     for (const m of modes) {
       const inputId = "work-trust-" + safeId(m.id);
       const usesSharedHint = !m.allowed && !trustHint.hidden && (trialPage || m.reason.includes("eva level balanced"));
@@ -2863,9 +3198,9 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
           change: () => {
             if (!m.allowed) return;
             once = null;
-            if (m.id !== "turbo") previousNonTurboTrust = m.id;
-            selectedTrust = m.id;
+            selectedTrust = savedTrust = m.id;
             trustTouched = true;
+            if (selectedHarness === "eva") rememberMode(m.id);
             syncTrust();
             syncProjectWarnings();
           },
@@ -2876,7 +3211,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         el(
           "label",
           {
-            class: "work-trust-option" + (m.dangerous ? " is-danger" : ""),
+            class: "work-trust-option",
             htmlFor: inputId,
             attrs: { "data-allowed": m.allowed ? "true" : "false", "data-trust-option": m.id },
           },
@@ -2886,7 +3221,6 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
             { class: "work-trust-copy" },
             el("span", { class: "work-trust-head" },
               el("span", { class: "work-trust-title", text: m.label }),
-              m.dangerous ? chip("Dangerous", "danger") : null,
             ),
             el("span", {
               class: "work-trust-desc",
@@ -2897,10 +3231,19 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         ),
       );
     }
+    paintTrust();
   }
 
+  // Nobody chose a mode for this project, so Eva uses the usual mode.
+  const usesUsualTrust = () => {
+    if (!["eva", "omp"].includes(selectedHarness) || once || savedTrust || choice?.fromChat ||
+        selectedTrust !== "experienced_engineer") return false;
+    const remembered = selectedHarness === "eva" ? toWorkTrust(lastChosenMode()) : "";
+    return !(remembered && trustModes(selectedHarness).some((m) => m.id === remembered && m.allowed));
+  };
+
   function paintTrust() {
-    const modes = trustModes();
+    const modes = trustModes(selectedHarness);
     if (!modes.some((m) => m.id === selectedTrust && m.allowed)) {
       selectedTrust = initialTrust();
     }
@@ -2921,11 +3264,9 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   const worktreeHint = el("span", { class: "work-check-desc" });
 
   function syncLaunchLabel() {
-    const direct = nativeMessagesOnly();
-    const turbo = selectedTrust === "turbo" && !direct;
-    submitBtn.setAttribute("aria-busy", String(submitting || refreshing));
-    submitBtn.textContent = submitting ? "Starting…" : refreshing ? "Checking setup…"
-      : turbo ? "Start with full access" : "Start session";
+    submitBtn.setAttribute("aria-busy", String(submitting || refreshing || files.reading()));
+    submitBtn.textContent = submitting ? "Starting…" : refreshing ? "Checking setup…" : files.reading() ? "Reading files…"
+      : everything.chosen() ? "Start with everything allowed" : "Start session";
   }
 
   function syncProjectWarnings() {
@@ -2938,25 +3279,20 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     projectPath.replaceChildren(p.folder || "");
     const check = folderCheck(state.presets, p);
     if (check) projectPath.append(" ", check);
-    projectBadgeSlot.textContent = p.sandbox_enabled ? "Sandboxed" : "Host";
+    projectBadgeSlot.textContent = p.sandbox_enabled ? "Sandboxed" : "No sandbox";
     projectBadgeSlot.classList.toggle("is-sandboxed", Boolean(p.sandbox_enabled));
-    worktreeHint.textContent =
-      p.active_sessions > 0
+    worktreeHint.textContent = !hasGit(p)
+      ? "This folder has no Git, so sessions share it."
+      : p.active_sessions > 0
         ? "Another session is already working in this folder."
         : "Work in a separate git worktree so your main checkout stays clean.";
     const direct = nativeMessagesOnly();
-    const turboArmed = selectedTrust === "turbo" && !direct;
-    submitBtn.classList.toggle("danger", turboArmed);
-    submitBtn.classList.toggle("primary", !turboArmed);
+    const allOff = everything.chosen();
+    submitBtn.classList.toggle("danger", allOff);
+    submitBtn.classList.toggle("primary", !allOff);
     syncLaunchLabel();
-    if (turboArmed) {
-      warningsSlot.append(
-        notice(
-          "danger",
-          "Pushes, deletes, installs, secrets and files outside the project are allowed without asking.",
-          { title: "Bypass all permissions active" },
-        ),
-      );
+    if (allOff) {
+      warningsSlot.append(everything.warning());
     } else if (selectedTrust === "experienced_engineer" && !p.sandbox_enabled && !direct) {
       warningsSlot.append(
         notice(
@@ -2999,6 +3335,17 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     },
   });
 
+  const files = workFiles({ id: "work-launch-files", changed: () => {
+    addFiles.disabled = submitting;
+    if (files.list().length) clear(errorSlot);
+    syncSubmit();
+  } });
+  const addFiles = el("button", { class: "btn sm quiet", type: "button", id: "work-launch-add", on: { click: files.chooser.choose } },
+    icon("attach"), "Add files, pictures or a video");
+  // Only Eva Native with project tools takes files. The box says so before anything is sent.
+  const noFiles = () => (usingNativeTools() ? "" : (selectedHarness === "eva" ? "This session takes only text." :
+    harnessLabel(selectedHarness) + " takes no files with its first message.") + " To send files, choose Eva Native with project tools.");
+
   const promptSecrets = el("div", { id: "work-launch-secret-bar", class: "secret-paste-bar", hidden: true });
   attachPastedSecretGuard({ inputEl: promptInput, barEl: promptSecrets });
 
@@ -3029,7 +3376,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
 
   const accessDetails = el("details", { class: "work-access" },
     el("summary", {},
-      el("span", { id: "work-launch-trust-label", text: "Access" }), accessValue, fullAccess, icon("chevron")),
+      el("span", { id: "work-launch-trust-label", text: "Access" }), accessValue, icon("chevron")),
     trustList, trustHint, accessGuide);
 
   const form = el(
@@ -3048,6 +3395,12 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
             errorSlot.append(notice("danger", "Choose a project first."));
             return;
           }
+          const sending = goodFiles(files.list());
+          if (sending.length && noFiles()) {
+            clear(errorSlot);
+            errorSlot.append(notice("danger", noFiles()));
+            return;
+          }
           submitting = true;
           form.inert = true;
           submitBtn.disabled = true;
@@ -3062,12 +3415,23 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
               advisor: !advisorCheck.disabled && advisor,
               worktree,
             };
+            // Nobody chose it, so Eva takes the one that goes with the model.
+            if (usesUsualTrust()) delete payload.trust_mode;
             if (usingNativeTools()) payload.native_tools = true;
+            const persistent = usingNativeTools() && goal.armed() ? goal.limits() : null;
+            if (persistent && !promptInput.value.trim()) throw new Error("Write the goal first.");
+            if (everything.chosen()) payload.allow_everything = everything.boxes();
             const tools = pluginPicker.accounts();
             if (canKeepProfile && !rememberLaunch && !once) payload.session_only = true;
             if (sessionPrimary()) payload.omp_primary = sessionPrimary();
+            const agentModel = choosesCliModel() || (selectedHarness === "eva" && connection) ? joinCliModel(cliModel.model, cliModel.effort)
+              : nativeLevels().includes(selectedThinking) && joinCliModel("", selectedThinking);
+            if (agentModel) payload.agent_model = agentModel;
+            const skills = skillPicker.names();
+            if (skills.length) payload.omp_skills = skills;
             if (tools.length) {
               payload.omp_plugins = tools;
+              if (pluginPicker.reach() === "full") payload.omp_tools = "full";
               if (!connection) {
                 const target = presetToolTarget();
                 if (!target) throw new Error("Review the model and tools again.");
@@ -3079,7 +3443,12 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
               }
             }
             const promptText = protectedDraftText(promptInput.value.trim());
-            if (promptText) payload.prompt = promptText;
+            const message = promptText ? await keepDraftSecrets(promptText) ?? promptText : "";
+            // The files need the session first. Then the task goes out with them.
+            if (message && !sending.length) {
+              payload.prompt = message;
+              if (persistent) payload.persistent = persistent;
+            }
             if (connection || explicitDefault || reviewedProfile || supportsAccounts(connectionReport) || p.last_profile?.model_connection) {
               payload.model_connection = connection;
             }
@@ -3099,7 +3468,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
               const info = workConnectionInfo(connectionReport, selectedHarness, connection);
               if (info.blocked) throw new Error(info.reason);
             }
-            const res = await createWorkSession(payload);
+            const res = await unfinished.submit(() => createWorkSession(payload));
+            if (sending.length && res?.session?.id) await firstMessage(res.session.id, message, promptText, sending, persistent);
             if (state.openDialog !== dialog) return;
             dialog.close();
             if (res && res.session && res.session.id) {
@@ -3126,42 +3496,32 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       },
     },
     el("div", { class: "dialog-body work-launcher-grid" },
+      draftNote.childElementCount ? draftNote : null,
       chatReview,
       el("div", { class: "work-launch-main" },
         el("div", { class: "field work-dialog-project-bar" },
           el("label", { class: "field-label", htmlFor: "work-launch-project" }, icon("folder"), "Project"),
           projectSelect,
           el("div", { class: "work-launch-scope" }, levelBadge, projectBadgeSlot),
+          folderRow.box,
           projectPath,
         ),
         el("div", { class: "field work-launch-task" },
           el("label", { class: "field-label", htmlFor: "work-launch-prompt" },
             "Task", el("span", { class: "work-task-optional", text: "Optional" })),
+          files.row,
           withTemplates(promptInput, "Work"),
           promptSecrets,
+          el("div", {}, addFiles, files.chooser),
         ),
-        el("div", { class: "work-launch-settings" }, optionsPanel, pluginPicker.box, rememberRow),
+        el("div", { class: "work-launch-settings" }, optionsPanel, pluginPicker.box, skillPicker.box, rememberRow),
       ),
       el("div", { class: "work-launch-config" },
-        el("div", { class: "field work-launch-agent" },
-          el("span", { class: "field-label", text: "Agent" }), harnessGroup, agentGuide),
-        el("div", { class: "work-model-fields" },
-          el("div", { class: "work-model-pair" },
-            el("div", { class: "field work-preset-field" },
-              presetLabel,
-              presetSelect),
-            mainModelField,
-          ),
-          connectionField,
-          thinkingField,
-          presetHint,
-          connectionHint,
-          quickSwitchBar,
-          nativeRow,
-        ),
+        el("div", { class: "field work-pick-field" }, el("span", { class: "field-label", text: "Model" }), modelButton, presetHint, connectionHint, agentGuide, nativeRow, goalField),
         el("div", { class: "work-launch-settings" },
+          program,
           accessDetails,
-          turboBypassBox,
+          everything.box,
           onceBox,
         ),
       ),
@@ -3171,12 +3531,20 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       errorSlot,
       el("div", { class: "work-dialog-actions" },
         choice?.fromChat
-          ? el("a", { class: "btn quiet", href: "#/", text: "Back to Chat", on: { click: () => dialog.close() } })
-          : el("button", { class: "btn quiet", type: "button", text: "Cancel", on: { click: () => dialog.close() } }),
+          ? el("a", { class: "btn quiet", href: "#/", text: "Back to Chat", on: { click: () => { park(); dialog.close(); } } })
+          : el("button", { class: "btn quiet", type: "button", text: "Cancel",
+            on: { click: () => { dialog.close(); unfinished.discard(); } } }),
         submitBtn,
       ),
     ),
   );
+
+  // Eva takes the program that fits the model. A person can fix another one here.
+  program.append(
+    el("summary", {}, el("span", { text: "Agent program" }), programValue, icon("chevron")),
+    el("div", { class: "field work-launch-agent" }, harnessGroup),
+    el("div", { class: "work-model-fields" },
+      el("div", { class: "work-model-pair" }, presetField, mainModelField), connectionField, thinkingField, quickSwitchBar));
 
   // Reveal controls below the fold only after the user expands a section.
   // Background checks can open Session options without moving the editor.
@@ -3201,7 +3569,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       }),
       el("button", {
         class: "btn quiet icon", type: "button", attrs: { "aria-label": "Close" },
-        on: { click: () => dialog.close() },
+        on: { click: () => { park(); dialog.close(); } },
       }, icon("close")),
     ),
     form,
@@ -3212,8 +3580,30 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   buildTrustOptions();
   syncTrust();
   syncProjectWarnings();
-  mountDialog(dialog);
+  mountDialog(dialog, park);
+  unfinished = openDraft("launcher", {
+    key: draftKey, root: dialog, restored: Boolean(saved),
+    label: choice?.fromSession ? "Review a new session" : "Start a Work session",
+    snapshot: draftValues,
+    // Models and access can change while they load. Only a choice made here counts.
+    compare: () => { const { open, scroll, ...values } = draftValues(); return { ...values, files: files.list().map((file) => file.name) }; },
+    held: () => ({ onStarted: choice?.onStarted, source: draftSource, files: files.list() }),
+  });
+  dialog.addEventListener("close", unfinished.end, { once: true });
+  if (saved) {
+    [optionsPanel.open, accessDetails.open] = saved.open;
+    restoreScroll(dialog.querySelector(".dialog-body"), saved.scroll);
+  }
 
+  takeFiles("launcher", { area: dialog, input: promptInput, onFiles: files.add, why: noFiles,
+    onRefused: (why) => { clear(errorSlot); errorSlot.append(notice("warn", why)); } });
+  const brought = draft?.held?.files || choice?.files || [];
+  if (brought.length) {
+    // What Chat could not use is looked at again, because Work takes more.
+    files.set(goodFiles(brought).filter((file) => file.blob).map((file) => ({ ...file, id: "" })));
+    const again = brought.filter((file) => file.problem && file.source).map((file) => file.source);
+    if (again.length) files.add(again);
+  }
   promptInput.focus({ preventScroll: true });
 
   // Ask again each time: the safety level may have changed at the computer since the page loaded.
@@ -3234,6 +3624,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     checkLaunchOptions(fresh)
     .then(([res, level]) => {
       if (state.openDialog !== dialog || !dialog.open || submitting) return;
+      const untouched = !unfinished.dirty();
       refreshing = false;
       clear(errorSlot);
       const liveLevel = currentWorkLevel(level);
@@ -3254,6 +3645,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
         connection = resolved.model_connection;
         inheritedConnection = connection;
         loadPresetValue(resolved.preset);
+        loadAgentModel(resolved.agent_model);
         syncHarnessButtons();
       }
       syncPresets();
@@ -3262,14 +3654,17 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       syncTrust();
       syncProjectWarnings();
       pendingConfig.replaceWith(config);
+      if (untouched) unfinished.rebase();
     })
     .catch(() => {
       if (state.openDialog !== dialog || submitting) return;
       pendingConfig.textContent = "Models unavailable.";
+      const untouched = !unfinished.dirty();
       refreshing = false;
       launchCheckFailed = true;
       connectionReport = null;
       syncPresets();
+      if (untouched) unfinished.rebase();
       clear(errorSlot);
       errorSlot.append(notice("warn", state.presets ? "Could not check access." : "Could not load models."), el("button", {
         type: "button", class: "btn sm", text: "Try again",
@@ -3337,6 +3732,25 @@ function projectMemoryControl(project) {
       error,
     ));
 }
+
+wireWorkMenus({
+  session: (id) => id ? getHubSessions().find((s) => s.id === id) : state.session,
+  title: (s) => sessionTitle(s, state.session?.id === s.id ? sortedEvents() : null),
+  agent: sessionAgentLabel,
+  preview: (id) => {
+    state.hubSlots.pinned = true;
+    showPreview(state.hubSlots, id);
+  },
+  saved: (saved) => {
+    if (state.sessionSlots && state.session?.id === saved.id) {
+      state.session = { ...state.session, title: saved.title };
+      renderSessionHeader();
+    } else void loadHubData({ silent: true });
+  },
+  gone: () => state.hubSlots ? void loadHubData({ silent: true }) : navigateTo("#/work"),
+  project: (id) => getHubProjects().find((p) => p.id === id),
+  projectOptions: openProjectOptionsDialog,
+});
 
 function openProjectOptionsDialog(project) {
   let sandboxOn = Boolean(project.sandbox_enabled);
@@ -3496,6 +3910,8 @@ function mountSessionShell(host) {
   });
   const nextSlot = el("div", { class: "work-next-session" });
 
+  const manageSlot = el("div", { class: "work-session-manage studio" });
+  const nowEl = el("p", { class: "work-session-now", attrs: { "data-work-now": "true" } });
   const interruptBtn = el("button", {
     class: "btn sm work-stop-turn",
     type: "button",
@@ -3508,9 +3924,14 @@ function mountSessionShell(host) {
     class: "btn sm quiet",
     type: "button",
     text: "End session",
-    title: "Close this session and clear its queue.",
+    title: "Close this session for good. Its history stays readable.",
     attrs: { "data-session-end": "true" },
     on: { click: () => handleEndSession() },
+  });
+  const handoverBtn = el("button", {
+    class: "btn sm quiet", type: "button", text: "Create handover",
+    title: "Write down where this work stands so another agent can continue.",
+    on: { click: () => handleHandover() },
   });
   const drawerBtn = el("button", {
     class: "btn sm work-drawer-toggle",
@@ -3533,6 +3954,7 @@ function mountSessionShell(host) {
   const timelineSlot = el("div", {
     class: "work-timeline",
     attrs: { "data-work-timeline": "true", "aria-live": "off" },
+    on: { click: handleArtifactClick },
   });
   const pendingSlot = el("div", { class: "work-pending-cards", attrs: { "data-work-pending": "true" } });
 
@@ -3542,6 +3964,7 @@ function mountSessionShell(host) {
     hidden: true,
     attrs: { "aria-label": "Queued messages", "data-work-queue-bar": "true" },
   });
+  let composing = false;
   const composerInput = el("textarea", {
     id: "work-composer-input",
     class: "work-composer-input",
@@ -3550,25 +3973,37 @@ function mountSessionShell(host) {
     placeholder: "Message the agent…",
     attrs: { "aria-label": "Message to the agent", "aria-describedby": metaSlot.id },
     on: {
+      compositionstart: () => { composing = true; },
+      compositionend: () => { composing = false; },
       input: (ev) => {
         state.composerDraft = ev.target.value;
+        keepMessage(state.sessionId, state.composerDraft);
         state.pendingSubmissionId = "";
         syncComposerButtons();
       },
       keydown: (ev) => {
-        if (ev.isComposing || ev.keyCode === 229) return;
+        if (ev.defaultPrevented || composing || ev.isComposing || ev.keyCode === 229) return;
         if (ev.repeat && (ev.key === "Escape" || ev.key === "Enter")) {
           ev.preventDefault();
           return;
         }
         if (ev.key === "Escape") {
-          if (state.session && isSessionBusyStatus(state.session.status) && isLiveSession(state.session)) {
+          if (state.session && isSessionBusyStatus(state.session.status, state.session) && isLiveSession(state.session)) {
             ev.preventDefault();
             handleInterruptSession();
           }
           return;
         }
         if (ev.key === "Enter" && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
+          const pending = state.sessionSlots?.queueing;
+          if (pending) {
+            ev.preventDefault();
+            if (!ev.altKey && !pending.stopped && queueShortcut(state.sessionSlots)) {
+              pending.guide = true;
+              composerInput.placeholder = "Sending guidance…";
+            }
+            return;
+          }
           if (ev.altKey && composerMode() === "queue") {
             ev.preventDefault();
             const canSteer = Boolean(state.session && state.session.capabilities && state.session.capabilities.steer);
@@ -3581,35 +4016,39 @@ function mountSessionShell(host) {
             return;
           }
           ev.preventDefault();
+          if (!ev.altKey && canSteerWorkQueue() && queueShortcut(state.sessionSlots)) {
+            const first = state.queue.find(canSteerQueued);
+            if (first) return handleSendHeld(first);
+          }
           handleComposerSubmit(composerMode());
         }
       },
     },
   });
+  const omp = ompSession({
+    id: state.sessionId, input: composerInput, refresh: () => syncComposerButtons(),
+    read: () => ({ session: state.session, events: sortedEvents(), busy: isSessionBusyStatus(state.session?.status, state.session) }),
+    openSession: (id) => navigateTo("#/work/s/" + encodeURIComponent(id)),
+    openDetails: () => { if (drawerBtn.getClientRects().length && !state.drawerOpen) drawerBtn.click(); else sidePane.focus(); },
+  });
   const composerHint = el("div", { class: "work-composer-hint" });
-  const modelSlot = el("div", { class: "work-session-model" });
-  const stopBtn = el("button", {
-    class: "btn sm work-stop-turn",
-    type: "button",
-    text: "Stop",
-    title: "Interrupt the current turn and keep this session open (Esc).",
-    hidden: true,
-    attrs: { "data-composer-stop": "true" },
-    on: { click: () => handleInterruptSession() },
-  });
-  const steerBtn = el("button", {
-    class: "btn sm",
-    type: "button",
-    text: "Steer",
-    attrs: { "data-composer-steer": "true" },
-    on: { click: () => handleComposerSubmit("steer") },
-  });
-  const sendBtn = el("button", {
-    class: "btn sm primary",
-    type: "button",
-    text: "Send",
-    attrs: { "data-composer-send": "true" },
-    on: { click: () => handleComposerSubmit(composerMode()) },
+  const files = workFiles({ key: state.sessionId, id: "work-files", changed: (edited) => {
+    if (state.sessionSlots?.files !== files) return;
+    if (edited) state.pendingSubmissionId = state.composerError = "";
+    syncComposerButtons();
+    // The box grew. Someone at the end of the conversation stays there.
+    if (latestBtn.hidden) scrollToBottom();
+  } });
+  const box = workBox({ input: composerInput, access, omp,
+    files: () => ({ why: noFilesHere(), pick: noFilesHere() ? null : state.session?.harness === "omp" ? omp.addImages() : files.chooser.choose }),
+    send: (mode) => handleComposerSubmit(mode || composerMode()), stop: () => handleInterruptSession(),
+    voice: { draft: () => state.sessionId, late: keepSpoken, changed: () => syncComposerButtons(),
+      send: (mode) => handleComposerSubmit(mode === "steer" ? mode : composerMode()),
+      hints: () => [state.session?.project_name, harnessLabel(state.session?.harness), box.model.querySelector(".model-trigger-name")?.textContent,
+        ...getHubProjects().map((project) => project.name)] } });
+  const goal = persistence({
+    act: (action, limits) => changeGoal(state.sessionSlots, action, limits),
+    changed: () => { box.model.querySelector(".model-trigger")?.update({}); syncComposerButtons(); },
   });
   const composerErrorEl = el("div", {
     class: "work-composer-error",
@@ -3620,7 +4059,6 @@ function mountSessionShell(host) {
     class: "work-stage",
     attrs: { role: "status", "aria-atomic": "true", "data-work-stage": "" },
   });
-  const destination = el("span", { class: "work-destination" });
   const latestBtn = el("button", {
     type: "button", class: "btn sm quiet", text: "Latest ↓", hidden: true,
     on: { click: scrollToBottom },
@@ -3642,40 +4080,45 @@ function mountSessionShell(host) {
     type: "button", class: "btn sm", text: "Reconnect", hidden: true,
     on: { click: () => startSessionStream(state.sessionId) },
   });
-  const composerActions = el(
-    "div",
-    { class: "work-composer-actions" },
-    modelSlot,
-    composerHint,
-    el("div", { class: "work-composer-btns" }, stopBtn, steerBtn, sendBtn),
-  );
   const workSecretBar = el("div", { id: "work-secret-paste-bar", class: "secret-paste-bar", hidden: true });
   attachPastedSecretGuard({
     inputEl: composerInput,
     barEl: workSecretBar,
     onValueChange: (val) => {
       state.composerDraft = val;
+      keepMessage(state.sessionId, val);
       state.pendingSubmissionId = "";
       syncComposerButtons();
     },
   });
+  const monitor = el("div", { class: "work-monitor" }, stage, omp.meter, reviewBtn, retryBtn, latestBtn);
   const composer = el(
     "div",
-    { class: "work-composer", attrs: { "data-work-composer": "true" } },
-    el("div", { class: "work-monitor" }, stage, destination, reviewBtn, retryBtn, latestBtn),
+    { class: "work-composer message-box", attrs: { "data-work-composer": "true" } },
+    goal.bar,
+    monitor,
     queueBar,
     workSecretBar,
-    withTemplates(composerInput, "Work"),
-    composerActions,
+    omp.menu,
+    omp.row,
+    files.row,
+    files.chooser,
+    voiceLine("work-voice"),
+    templateCommand(composerInput, "Work"),
+    box.row,
+    composerHint,
     nextSlot,
     composerErrorEl,
   );
 
   // Side pane / drawer
+  const leftSlot = el("div", { class: "work-side-section", hidden: true, attrs: { "data-side-section": "left" } });
   const tasksSlot = el("div", { class: "work-side-section", attrs: { "data-side-section": "tasks" } });
   const sideQueueSlot = el("div", { class: "work-side-section", attrs: { "data-side-section": "queue" } });
   const proofsSlot = el("div", { class: "work-side-section", attrs: { "data-side-section": "proofs" } });
   const infoSlot = el("div", { class: "work-side-section", attrs: { "data-side-section": "info" } });
+  const folderSlot = el("div", { class: "work-side-section studio", hidden: true, attrs: { "data-side-section": "folder" } });
+  const panels = sessionPanels(folderSlot, state.ctx.openTerminal);
 
   const closeDetails = () => {
     state.drawerOpen = false;
@@ -3704,9 +4147,13 @@ function mountSessionShell(host) {
         on: { click: closeDetails },
       }),
     ),
+    leftSlot,
     tasksSlot,
+    omp.helperSide,
+    omp.side,
     sideQueueSlot,
     proofsSlot,
+    folderSlot,
     infoSlot,
   );
 
@@ -3731,9 +4178,10 @@ function mountSessionShell(host) {
         "div",
         { class: "work-session-head-top" },
         el("a", { class: "back-link", href: "#/work", text: "‹ Work" }),
-        el("div", { class: "work-session-head-actions" }, drawerBtn, interruptBtn, endBtn),
+        el("div", { class: "work-session-head-actions" }, drawerBtn, interruptBtn, handoverBtn, endBtn),
       ),
-      titleEl,
+      el("div", { class: "work-session-title-line" }, titleEl, manageSlot),
+      nowEl,
       metaSlot,
       headErrorSlot,
     ),
@@ -3743,46 +4191,80 @@ function mountSessionShell(host) {
   host.append(root);
   state.root = root;
   state.hubSlots = null;
+  // A picture takes its place late. Someone at the end of the conversation stays there.
+  timelineSlot.addEventListener("load", () => { if (latestBtn.hidden) scrollToBottom(); }, true);
+  takeFiles("work", { area: root, input: composerInput, why: noFilesHere,
+    onFiles: (list) => (state.session?.harness === "omp" ? omp.take(list) : files.add(list)),
+    onRefused: (why) => {
+      if (state.session?.harness === "omp") return omp.refuse(why);
+      state.composerError = why;
+      syncComposerButtons();
+    } });
   const scroller = scrollHost();
-  const onScroll = () => { latestBtn.hidden = isNearBottom(); };
+  const onScroll = () => {
+    if (latestBtn.hidden === isNearBottom()) return;
+    latestBtn.hidden = !latestBtn.hidden;
+    syncMonitor();
+  };
   scroller?.addEventListener("scroll", onScroll, { passive: true });
   state.sessionSlots = {
     removeScrollListener: () => scroller?.removeEventListener("scroll", onScroll),
     stage,
-    destination,
     reviewBtn,
     retryBtn,
     timelineRows: new Map(),
     titleEl,
+    manageSlot,
+    manageKey: "",
+    nowEl,
     metaSlot,
     headErrorSlot,
     bannerSlot,
     nextSlot,
     interruptBtn,
     endBtn,
+    handoverBtn,
     drawerBtn,
+    left: leftCard(leftSlot, state.sessionId, () => fromTerminal(state.session) || ["starting", "running", "needs_you"].includes(state.session?.status) || state.pendingApprovals.length > 0 || state.pendingQuestions.length > 0),
+    panels,
+    links: fileLinks({ where: panels.where, open: (path) => {
+      if (!state.drawerOpen && drawerBtn.getClientRects().length) drawerBtn.click();
+      panels.open(path);
+    } }),
+    files,
+    omp,
     layout,
     earlierSlot,
     timelineSlot,
     pendingSlot,
     queueBar,
     composerInput,
-    composerActions,
-    modelSlot,
+    box,
+    goal,
+    monitor,
     composerHint,
-    stopBtn,
-    steerBtn,
-    sendBtn,
     composerErrorEl,
     tasksSlot,
     sideQueueSlot,
     proofsSlot,
     infoSlot,
   };
+  files.draw();
+}
+
+/** Why nothing can be added to the message of this session, or nothing. */
+function noFilesHere() {
+  const s = state.session;
+  if (!s) return "Wait until the session is here.";
+  if (s.status === "ended") return "This session has ended.";
+  if (state.composerBusy) return "Files can be added when this message is sent.";
+  if (s.harness === "omp") return state.sessionSlots?.omp.noImages() || "";
+  if (s.harness !== "eva") return harnessLabel(s.harness) + " takes only text here. To send files, choose Eva Native.";
+  return s.native_tools ? "" : "This session takes only text. To send files, start a session with project tools.";
 }
 
 function composerMode() {
-  return state.session && isLiveSession(state.session) && isSessionBusyStatus(state.session.status) ? "queue" : "send";
+  return state.session && isLiveSession(state.session) && isSessionBusyStatus(state.session.status, state.session) ? "queue" : "send";
 }
 
 function syncDrawerState() {
@@ -3794,7 +4276,8 @@ function syncDrawerState() {
 }
 
 function sortedEvents() {
-  return Array.from(state.eventsBySeq.values()).sort((a, b) => (a.seq || 0) - (b.seq || 0));
+  return Array.from(state.eventsBySeq.values()).filter(ev => !ev.session_id || ev.session_id === state.sessionId)
+    .sort((a, b) => (a.seq || 0) - (b.seq || 0));
 }
 
 function firstLoadedSeq() {
@@ -3914,14 +4397,27 @@ function toolPath(args) {
   const a = argsObject(args);
   const direct = pickString(a, ["path", "file_path", "file", "filename", "target", "notebook_path"]);
   if (direct) return direct;
-  // OMP hash-anchored edits start with "[file#HASH]".
+  // An OMP edit starts with "[file#HASH]" or "@@:open file".
   const input = typeof a.input === "string" ? a.input : typeof args === "string" ? args : "";
-  const m = /^\s*\[([^\]#\n]+)#?[^\]\n]*\]/.exec(input);
-  return m ? m[1].trim() : "";
+  const m = /^\s*(?:\[([^\]#\n]+)#?[^\]\n]*\]|@@:open[ \t]+([^\n]+))/.exec(input);
+  return m ? (m[1] || m[2]).trim() : "";
+}
+
+// Text to compare line by line. OMP works it out while it prepares an edit.
+function editDiff(item) {
+  if (!item.files) return editText(item.args);
+  return item.files.map((f) => (item.files.length > 1 ? f.path + "\n" : "") + f.diff).join("\n");
+}
+
+// Files inside the session's folder are named from there.
+function projectPath(path) {
+  const clean = String(path || "");
+  const root = String(state.session?.cwd || "").replace(/\/+$/, "");
+  return root && clean.startsWith(root + "/") ? clean.slice(root.length + 1) : clean;
 }
 
 function shortPath(path) {
-  const clean = String(path || "");
+  const clean = projectPath(path);
   const parts = clean.split("/").filter(Boolean);
   if (parts.length <= 3) return clean;
   return "…/" + parts.slice(-2).join("/");
@@ -3935,13 +4431,14 @@ function toolKind(name) {
   const n = String(name || "").toLowerCase();
   if (["bash", "shell", "exec", "run", "run_command", "terminal", "command", "sh"].includes(n)) return "command";
   if (["read", "read_file", "view", "cat", "open_file"].includes(n)) return "read";
-  if (["edit", "edit_file", "str_replace", "str_replace_editor", "apply_patch", "patch", "multi_edit", "multiedit"].includes(n)) return "edit";
+  if (["edit", "edit_file", "str_replace", "str_replace_editor", "apply_patch", "patch", "multi_edit", "multiedit", "notebookedit"].includes(n)) return "edit";
+  if (n === "file_change") return "files";
   if (["write", "write_file", "create", "create_file"].includes(n)) return "write";
   if (["grep", "search", "rg", "ripgrep", "search_files"].includes(n)) return "search";
   if (["find", "glob", "ls", "list", "list_dir", "list_files"].includes(n)) return "list";
   if (["fetch", "web_fetch", "webfetch", "browse", "open_url"].includes(n)) return "fetch";
   if (["web_search", "websearch", "search_web"].includes(n)) return "websearch";
-  if (["todo", "todowrite", "todo_write", "todos", "update_plan"].includes(n)) return "todo";
+  if (["todo", "todowrite", "todo_write", "todos", "update_plan", "update_todo"].includes(n)) return "todo";
   if (["eval", "python", "run_code", "notebook"].includes(n)) return "script";
   if (["commit", "git_commit"].includes(n)) return "commit";
   if (["task", "agent", "subagent", "spawn"].includes(n)) return "helper";
@@ -3950,8 +4447,20 @@ function toolKind(name) {
 }
 
 function humanToolName(name) {
-  const clean = String(name || "a tool").replace(/[_-]+/g, " ").trim();
+  const clean = String(name || "a tool").replace(/[_-]+/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2").trim();
   return clean || "a tool";
+}
+
+// What Codex reports for a step that touches one or more files.
+function changedFiles(args) {
+  const list = argsObject(args).changes;
+  return Array.isArray(list) ? list.filter((c) => c && typeof c.path === "string") : [];
+}
+
+// "Ran cargo test" reads as a sentence with the command in code type.
+function titleParts(title) {
+  const m = /^(Ran|Running|Command failed:|Stopped:|Stopped after \d+ seconds?:) (\S[\s\S]*)$/.exec(title);
+  return m ? { lead: m[1], code: firstLine(m[2], 80) } : { lead: firstLine(title, 110) };
 }
 
 // Returns { lead, code, rest } so commands can be shown in code type: "Ran `npm test`".
@@ -3959,13 +4468,29 @@ function describeTool(item) {
   const a = argsObject(item.args);
   const done = item.done;
   const kind = toolKind(item.toolName);
-  const path = toolPath(item.args);
+  const path = toolPath(item.args) || item.files?.[0]?.path || "";
   const intent = typeof item.intent === "string" ? item.intent.trim() : "";
+  // Eva Native sends its own line instead of the arguments.
+  if (item.title && !Object.keys(a).length) {
+    const own = titleParts(item.title);
+    return item.outcome && own.lead === "Running" ? { ...own, lead: "Run" } : own;
+  }
+  const pluginTool = workPluginTool(state.session, item.toolName);
+  const toolName = pluginTool || humanToolName(item.toolName);
   if (item.unconfirmed || item.isError) {
     const cmd = kind === "command" ? pickString(a, ["command", "cmd", "script"]) : "";
-    return { lead: humanToolName(item.toolName), code: firstLine(cmd || path || intent, 80) };
+    const verb = kind === "command" ? "Run" : kind === "write" ? "Write" : kind === "edit" ? "Edit" : kind === "read" ? "Read" : "";
+    if (verb && path) return { lead: verb + " " + shortPath(path) };
+    return { lead: pluginTool || verb || toolName, code: firstLine(cmd || shortPath(path) || intent, 80) };
   }
   switch (kind) {
+    case "files": {
+      const files = changedFiles(item.args);
+      const one = files.length === 1 ? files[0] : null;
+      const word = one?.kind === "add" ? ["Wrote ", "Writing "] : one?.kind === "delete" ? ["Deleted ", "Deleting "] : ["Edited ", "Editing "];
+      const what = one ? shortPath(one.path) : files.length ? plural(files.length, "file", "files") : "a file";
+      return { lead: word[done ? 0 : 1] + what };
+    }
     case "command": {
       const cmd = pickString(a, ["command", "cmd", "script"]) || (typeof item.args === "string" ? item.args : "");
       if (!cmd) return { lead: done ? "Ran a command" : "Running a command" };
@@ -4019,7 +4544,7 @@ function describeTool(item) {
       return { lead: "Asked you a question" };
     default:
       if (intent) return { lead: intent };
-      return { lead: (done ? "Used " : "Using ") + humanToolName(item.toolName) };
+      return { lead: (done ? "Used " : "Using ") + toolName };
   }
 }
 
@@ -4082,6 +4607,22 @@ function argsListNode(args) {
   return pairs.length ? kv(pairs) : null;
 }
 
+// The edit a step asks for, as text.
+function editText(args) {
+  const a = argsObject(args);
+  const patch = pickString(a, ["patch", "diff"]);
+  if (typeof a.input === "string" && a.input) return a.input.replace(/^\s*\[[^\]\n]*\]\s*\n?/, "");
+  if (patch) return patch;
+  const marked = (text, sign) => text.split("\n").map((l) => sign + " " + l).join("\n");
+  // Some tools take several edits of one file in a list.
+  const edits = Array.isArray(a.edits) ? a.edits.map(argsObject) : [a];
+  return edits.map((edit) => {
+    const oldText = pickString(edit, ["old_text", "old_string", "oldText", "old"]);
+    const newText = pickString(edit, ["new_text", "new_string", "newText", "new"]);
+    return oldText || newText ? marked(oldText, "-") + "\n" + marked(newText, "+") : "";
+  }).filter(Boolean).join("\n");
+}
+
 function toolBodyNodes(item) {
   const a = argsObject(item.args);
   const kind = toolKind(item.toolName);
@@ -4090,20 +4631,8 @@ function toolBodyNodes(item) {
     const cmd = pickString(a, ["command", "cmd", "script"]) || (typeof item.args === "string" ? item.args : "");
     if (cmd) nodes.push(el("pre", { class: "work-code-pre work-code-cmd", text: "$ " + cmd }));
   } else if (kind === "edit") {
-    const input = typeof a.input === "string" ? a.input : "";
-    const oldText = pickString(a, ["old_text", "old_string", "old"]);
-    const newText = pickString(a, ["new_text", "new_string", "new"]);
-    const patch = pickString(a, ["patch", "diff"]);
-    let diff = "";
-    if (input) diff = input.replace(/^\s*\[[^\]\n]*\]\s*\n?/, "");
-    else if (patch) diff = patch;
-    else if (oldText || newText) {
-      diff =
-        oldText.split("\n").map((l) => "- " + l).join("\n") +
-        "\n" +
-        newText.split("\n").map((l) => "+ " + l).join("\n");
-    }
-    if (diff.trim()) nodes.push(el("pre", { class: "work-code-pre work-code-diff", text: diff }));
+    const diff = editDiff(item);
+    if (diff.trim()) nodes.push(el("pre", { class: "work-code-pre work-code-diff" }, diffLines(diff)));
   } else if (kind === "write") {
     const content = pickString(a, ["content", "text", "data"]);
     if (content) {
@@ -4111,6 +4640,10 @@ function toolBodyNodes(item) {
       const shown = lines.length > 40 ? lines.slice(0, 40).join("\n") + "\n…" : content;
       nodes.push(el("pre", { class: "work-code-pre", text: shown }));
     }
+  } else if (kind === "files") {
+    const list = el("ul", { class: "work-read-list" });
+    for (const c of changedFiles(item.args)) list.append(el("li", { class: "mono", text: projectPath(c.path) }));
+    if (list.childNodes.length > 1) nodes.push(list);
   } else if (!["read", "todo", "list", "search", "fetch", "websearch"].includes(kind)) {
     const list = argsListNode(item.args);
     if (list) nodes.push(list);
@@ -4120,7 +4653,7 @@ function toolBodyNodes(item) {
     if (out) nodes.push(out);
   } else {
     if (item.partial) nodes.push(outputNode(item.partial));
-    if (item.unconfirmed || !item.partial) {
+    if (!item.outcome && (item.unconfirmed || !item.partial)) {
       nodes.push(el("p", { class: "work-tool-note", text: item.unconfirmed ? "No result was reported." : "Still running…" }));
     }
   }
@@ -4137,8 +4670,10 @@ function toolLineNode(desc) {
   );
 }
 
+const OUTCOMES = { stopped: "Stopped", denied: "Denied", no: "You said no", refused: "Not allowed in any mode", later: "Asked you and went on" };
+
 function toolStateText(item) {
-  return item.unconfirmed ? "No result" : !item.done ? "Running" : item.isError ? "Failed" : "Done";
+  return OUTCOMES[item.outcome] ?? (item.unconfirmed ? "No result" : !item.done ? "Running" : item.isError ? "Failed" : "Done");
 }
 
 function buildDisclosure(key, summaryChildren, bodyNodes, attrs = {}) {
@@ -4166,18 +4701,20 @@ function buildDisclosure(key, summaryChildren, bodyNodes, attrs = {}) {
 }
 
 function buildToolRow(item) {
-  const stateKey = item.unconfirmed ? "unknown" : !item.done ? "running" : item.isError ? "error" : "ok";
+  const stateKey = item.outcome || (item.unconfirmed ? "unknown" : !item.done ? "running" : item.isError ? "error" : "ok");
+  const failed = stateKey === "error" && !saysRefused(item.title);
   const summaryChildren = [
     el("span", { class: "work-tool-dot", attrs: { "aria-hidden": "true", "data-state": stateKey } }),
     toolLineNode(describeTool(item)),
-    el("span", { class: "sr-only", text: " (" + toolStateText(item) + ")" }),
-    item.isError ? el("span", { class: "work-tool-failed", text: "Failed" }) : null,
-    item.unconfirmed ? el("span", { class: "work-tool-note", text: "No result" }) : null,
+    stateKey === "error" && !failed ? null : el("span", { class: "sr-only", text: " (" + toolStateText(item) + ")" }),
+    failed ? el("span", { class: "work-tool-failed", text: "Failed" }) : null,
+    item.outcome || stateKey === "unknown" ? el("span", { class: "work-tool-note", text: toolStateText(item) }) : null,
+    item.allowed ? allowedMark() : null,
   ];
   const body = toolKind(item.toolName) === "todo" && item.done && !item.isError ? [] : toolBodyNodes(item);
   return buildDisclosure(item.key, summaryChildren, body, {
     "data-tool-call-id": item.callId,
-    "data-tool-error": item.isError ? "true" : "false",
+    "data-tool-error": stateKey === "error" ? "true" : "false",
     "data-tool-state": stateKey,
     "data-tool-kind": toolKind(item.toolName),
   });
@@ -4191,7 +4728,7 @@ function buildReadGroupRow(items) {
   ];
   const list = el("ul", { class: "work-read-list" });
   for (const it of items) {
-    list.append(el("li", { class: "mono", text: toolPath(it.args) || humanToolName(it.toolName) }));
+    list.append(el("li", { class: "mono", text: projectPath(toolPath(it.args)) || it.title.replace(/^Read(ing)? /, "") || humanToolName(it.toolName) }));
   }
   return buildDisclosure(key, summaryChildren, [list], {
     "data-tool-call-id": items[0].callId,
@@ -4201,80 +4738,144 @@ function buildReadGroupRow(items) {
   });
 }
 
-function autoNoun(tool) {
-  const kind = toolKind(tool);
-  if (kind === "command" || kind === "script") return ["command", "commands"];
-  if (kind === "edit" || kind === "write") return ["file change", "file changes"];
-  if (kind === "commit") return ["commit", "commits"];
-  return ["step", "steps"];
-}
-
-function autoApprovalText(tools) {
-  const counts = new Map();
-  const order = [];
-  for (const t of tools) {
-    const [one, many] = autoNoun(t);
-    if (!counts.has(one)) {
-      counts.set(one, { n: 0, many });
-      order.push(one);
-    }
-    counts.get(one).n += 1;
-  }
-  const words = order.map((one) => {
-    const c = counts.get(one);
-    return plural(c.n, one, c.many);
-  });
-  return "Approved automatically: " + joinWords(words) + ".";
-}
-
-function buildActivity(block) {
-  const box = el("div", { class: "work-activity", attrs: { "data-work-activity": "true" } });
+function buildStepRows(items) {
+  const rows = [];
   let readRun = [];
   const flushReads = () => {
     if (!readRun.length) return;
-    box.append(readRun.length === 1 ? buildToolRow(readRun[0]) : buildReadGroupRow(readRun));
+    rows.push(readRun.length === 1 ? buildToolRow(readRun[0]) : buildReadGroupRow(readRun));
     readRun = [];
   };
-  for (const item of block.items) {
-    if (toolKind(item.toolName) === "read" && item.done && !item.isError) {
+  for (const item of items) {
+    if (toolKind(item.toolName) === "read" && item.done && !item.isError && !item.allowed) {
       readRun.push(item);
       continue;
     }
     flushReads();
-    box.append(buildToolRow(item));
+    rows.push(buildToolRow(item));
   }
   flushReads();
-  const nodes = [];
-  if (box.childNodes.length) nodes.push(box);
-  if (block.autos.length) {
-    nodes.push(el("p", { class: "work-auto-note", attrs: { "data-work-auto-approved": String(block.autos.length) }, text: autoApprovalText(block.autos) }));
+  return rows;
+}
+
+// Several finished steps in one line. Each of them is one press away.
+function buildStepGroup(items) {
+  const time = groupTime(items);
+  return buildDisclosure("steps-" + items[0].callId, [
+    el("span", { class: "work-tool-dot", attrs: { "aria-hidden": "true", "data-state": "ok" } }),
+    el("span", { class: "work-tool-line", text: groupWords(items, (item) => toolKind(item.toolName), (item) => toolPath(item.args) || item.title.replace(/^\S+ /, "")) }),
+    time ? el("span", { class: "work-steps-time", text: time }) : null,
+  ], buildStepRows(items), { "data-step-group": String(items.length) });
+}
+
+// Native Work emits one scrubbed summary per helper. Only its generated step IDs
+// identify a group. A normal task call, tool argument or result cannot create one.
+function helperSteps(steps) {
+  const rows = [];
+  for (const step of steps) {
+    const id = step.toolName === "task" && /^helper_([0-9a-f]{32})_([1-9]\d?)$/.exec(step.callId);
+    const label = id && /^Helper (\d+)([^:]*): (.*)$/s.exec(step.title);
+    if (!label || label[1] !== id[2]) {
+      rows.push(step);
+      continue;
+    }
+    let group = rows.at(-1);
+    if (group?.turn !== id[1]) {
+      group = { turn: id[1], helpers: [] };
+      rows.push(group);
+    }
+    const state = step.outcome === "stopped" ? "stopped" : step.unconfirmed ? "unknown"
+      : step.isError ? "missing" : step.incomplete ? "incomplete" : step.done ? "done"
+      : label[2].trim() === MODEL_WAIT ? "waiting" : "working";
+    group.helpers.push({ number: Number(id[2]), state, task: label[3], callId: step.callId });
   }
-  return nodes;
+  // The launch line is redundant once each assignment has its own row. Keep
+  // refusals, errors and partial histories where only some helpers are known.
+  return rows.filter((item, index) => {
+    const next = rows[index + 1]?.helpers;
+    if (!next || item.toolName !== "task" || item.isError || item.allowed || item.unconfirmed) return true;
+    const count = /^Starting (one|\d+) helpers?$/.exec(item.title) || /^\d+ of (\d+) helpers? finished$/.exec(item.title);
+    return !count || next.length !== (count[1] === "one" ? 1 : Number(count[1]));
+  });
+}
+
+function buildActivity(block) {
+  const fine = (item) => item.done && !item.isError && !item.unconfirmed;
+  // The line of Eva's own list says less than the list beside it.
+  const steps = block.items.filter((item) => !fine(item) || !(item.toolName === "update_todo" || item.askedBefore));
+  const shown = state.session?.harness === "eva" ? helperSteps(steps) : steps;
+  const rows = foldSteps(shown, fine, block.more).flatMap((items) => {
+    const helpers = items[0].helpers;
+    if (helpers) {
+      const key = "helpers-" + helpers[0].callId;
+      const old = state.sessionSlots?.timelineRows.get(block.key)?.nodes[0];
+      const held = old?.querySelector('[data-detail-key="' + key + '"]');
+      const group = helperProgress(helpers, { open: held?.open });
+      group.dataset.detailKey = key;
+      return [group];
+    }
+    const plain = buildStepRows(items);
+    return plain.length > 1 ? [buildStepGroup(items)] : plain;
+  });
+  return rows.length ? [el("div", { class: "work-activity", attrs: { "data-work-activity": "true" } }, rows)] : [];
 }
 
 // ---------------------------------------------------------------------------
 // Timeline: blocks from events
 // ---------------------------------------------------------------------------
 
+const STOPPED_TURN = "You stopped this turn.";
+/** The end of the line of a step whose question stays open while a goal goes on. */
+const STAYS_OPEN = ": nobody answered (the question stays open)";
+// How Eva's own agent ends the step of a question that stood already. The person was asked nothing.
+const ASKED_BEFORE = ["Your answer to a question is still open", "Looked up your earlier answer"];
+
 function buildTimelineBlocks(events, session) {
   const blocks = [];
   const toolByCallId = new Map();
+  const finished = new Set();
+  // How a step was answered, until the step itself names its end.
+  const saidNo = new Set();
+  const refused = new Set();
+  const allowedNext = [];
   const approvalInfo = new Map();
+  // Questions that stay open while a goal goes on, each with the step that asked.
+  const stillAsked = new Map();
   const questionInfo = new Map();
   let activity = null;
   let prevStatus = "";
+  // The row for a Stop in this turn, once the owner asked for it.
+  let stop = null;
+  // Some agents end the turn to change course. That is not a Stop.
+  let steered = false;
+  let resuming = false;
+  let thinks = false;
+  // What a model server nearby does before its first word.
+  let server = "";
+  let next = null;
+  const changeTrack = workChangeTracker(events, session);
 
-  const finishTools = () => {
-    for (const item of toolByCallId.values()) item.unconfirmed = true;
+  const finishTools = (outcome = "") => {
+    for (const [id, item] of toolByCallId) {
+      item.unconfirmed = true;
+      item.outcome = outcome;
+      finished.add(id);
+    }
     toolByCallId.clear();
+    allowedNext.length = 0;
     closeActivity();
+  };
+  const stopped = (seq, text) => {
+    if (stop) stop.text = text;
+    // Pause and Stop of a goal say it themselves.
+    else if (blocks.at(-1)?.note !== "goal") push((stop = { type: "milestone", key: "m-" + seq, note: "stopped", text }));
   };
   const closeActivity = () => {
     activity = null;
   };
   const ensureActivity = (seq) => {
     if (!activity) {
-      activity = { type: "activity", key: "act-" + seq, items: [], autos: [] };
+      activity = { type: "activity", key: "act-" + seq, items: [] };
       blocks.push(activity);
     }
     return activity;
@@ -4291,7 +4892,10 @@ function buildTimelineBlocks(events, session) {
     const prev = blocks.length ? blocks[blocks.length - 1] : null;
 
     if (kind === "user_message") {
-      push({ type: "user", key: "user-" + seq, mode: p.mode || "send", message: p.message || "" });
+      next = null;
+      if ((p.mode || "send") === "send") stop = null;
+      steered = p.mode === "steer";
+      push({ type: "user", key: "user-" + seq, mode: p.mode || "send", message: p.message || "", images: p.images, files: p.files });
     } else if (kind === "thinking_text") {
       const text = typeof p.text === "string" ? p.text : "";
       if (text.trim()) push({ type: "thinking", key: "thinking-" + seq, text, live: false });
@@ -4317,30 +4921,59 @@ function buildTimelineBlocks(events, session) {
     } else if (kind === "tool_start" || kind === "tool_update" || kind === "tool_end") {
       const callId = String(p.tool_call_id || "seq-" + seq);
       let item = toolByCallId.get(callId);
+      // OMP can still send output for a step that has already ended.
+      if (!item && kind !== "tool_start" && finished.has(callId)) continue;
       // The first event in a tail may already be a partial or final output.
-      if (!item || kind === "tool_start") {
+      if (!item) {
         item = {
           key: "tool-" + callId,
           callId,
           toolName: p.tool_name || "tool",
           args: p.args,
           intent: p.intent || "",
+          title: "",
+          startedAt: ev.created_at,
         };
+        finished.delete(callId);
+        const allowed = allowedNext.indexOf(item.toolName);
+        if (allowed >= 0) item.allowed = Boolean(allowedNext.splice(allowed, 1));
         toolByCallId.set(callId, item);
         ensureActivity(seq).items.push(item);
+      } else if (kind === "tool_start") {
+        // OMP can show a step before it says what the step gets.
+        Object.assign(item, { args: p.args, intent: p.intent || "" });
       }
       item.version = seq;
+      if (typeof p.summary === "string" && p.summary.trim()) item.title = p.summary.trim();
       if (kind === "tool_update") {
         // OMP sends snapshots. FreeHand sends ACP content blocks, including nested text.
         const value = p.partial_result;
+        const files = Array.isArray(value?.files) ? value.files.filter((f) => typeof f?.diff === "string" && typeof f.path === "string") : [];
+        if (files.length) item.files = files;
         const text = typeof value === "string" ? value : contentText(value?.content || value)
           || pickString(value || {}, ["text", "output", "stdout", "message", "delta"]);
         if (text) item.partial = text;
       } else if (kind === "tool_end") {
         item.result = p.result;
         item.isError = Boolean(p.is_error);
+        item.incomplete = p.incomplete === true;
         item.done = true;
+        item.endedAt = ev.created_at;
+        item.askedBefore = ASKED_BEFORE.includes(p.summary);
+        if (item.isError) {
+          item.outcome = saidNo.delete(item.toolName) ? "no" : refused.delete(item.toolName) ? "refused"
+            : p.denied ? "denied" : stop ? "stopped" : "";
+          // The mark beside the step says it already.
+          if (item.outcome === "no") item.title = item.title.replace(/: The user declined this action$/, "");
+          if (item.title?.endsWith(STAYS_OPEN)) {
+            item.title = item.title.slice(0, -STAYS_OPEN.length);
+            item.outcome = "later";
+            const asked = [...approvalInfo].findLast(([id, info]) => info.tool_name === item.toolName && !stillAsked.has(id));
+            if (asked) stillAsked.set(asked[0], item);
+          }
+        }
         toolByCallId.delete(callId);
+        finished.add(callId);
       }
     } else if (kind === "approval_request") {
       approvalInfo.set(String(p.request_id || ""), p);
@@ -4351,19 +4984,25 @@ function buildTimelineBlocks(events, session) {
       const relay = handoff(p);
       if (relay) {
         push({ type: "relay", key: "relay-" + seq, relay });
-      } else if (st === "policy_auto_approved") {
-        ensureActivity(seq).autos.push(p.tool_name || "");
+      } else if (st === "refused") {
+        refused.add(String(p.tool_name || ""));
       } else if (st === "approval_decided") {
+        // The step itself carries the answer. All of them stay in Session activity.
         const info = approvalInfo.get(String(p.request_id || "")) || {};
-        const what = info.summary || info.title || "a " + humanToolName(p.tool_name || info.tool_name) + " step";
-        const decision = String(p.decision || "").toLowerCase();
-        const text =
-          decision === "deny"
-            ? "You denied: " + what
-            : decision === "allow_session"
-              ? "You approved for this session: " + what
-              : "You approved: " + what;
-        push({ type: "milestone", key: "m-" + seq, text });
+        const tool = String(p.tool_name || info.tool_name || "");
+        const no = String(p.decision || "").toLowerCase() === "deny", asked = stillAsked.get(String(p.request_id || ""));
+        // A late answer belongs to the step that asked, not to what runs now.
+        if (asked) {
+          if (no) asked.outcome = "no";
+          else if (!p.by_mode) asked.allowed = true;
+        } else if (no) saidNo.add(tool);
+        else if (!p.by_mode) {
+          const waiting = [...toolByCallId.values()].filter((item) => item.toolName === tool && !item.allowed);
+          const command = approvalCommand(info);
+          const step = waiting.find((item) => command && pickString(item.args || {}, ["command", "cmd"]) === command) || waiting[0];
+          if (step) step.allowed = true;
+          else allowedNext.push(tool);
+        }
       } else if (st === "question_answered") {
         const q = questionInfo.get(String(p.request_id || "")) || {};
         const raw = String(p.text || "");
@@ -4386,6 +5025,10 @@ function buildTimelineBlocks(events, session) {
           note: st,
           text: p.text || "The agent could not find its earlier conversation, so it starts fresh.",
         });
+      } else if (st === "learned") {
+        push({ type: "milestone", key: "m-" + seq, note: st, text: p.text || "", learned: p.change });
+      } else if (st === "work_copy") {
+        push({ type: "milestone", key: "m-" + seq, note: st, text: p.text || "" });
       } else if (st === "handled_without_turn") {
         push({
           type: "milestone",
@@ -4394,8 +5037,36 @@ function buildTimelineBlocks(events, session) {
           text: p.text || "The agent handled this command without starting a turn.",
         });
       } else if (st === "interrupt_requested") {
-        push({ type: "milestone", key: "m-" + seq, text: "Stop requested" });
+        if (!stop && p.running !== false) stopped(seq, "Stop requested");
+      } else if (st === "held_sent") {
+        push({ type: "milestone", key: "m-" + seq, text: "Sent now: “" + firstLine(p.message, 90) + "”" });
+      } else if (st === "model_named" || st === "level_unknown") {
+        push({ type: "milestone", key: "m-" + seq, note: st, text: p.text || "", switchTo: p.switch_to });
+      } else if (st === "next_steps") {
+        next = { type: "next", key: "next-" + seq, steps: p.steps || [] };
+      } else if (st === "goal" || st === "going_on") {
+        // The newer line says it all.
+        if (p.text && prev?.note === (st === "goal" ? "resumed" : st)) blocks.pop();
+        if (p.text) push({ type: "milestone", key: "m-" + seq, note: st, text: p.text });
+        if (p.goal?.report) {
+          // The look at the end is over, and the report says how it went.
+          if (blocks.at(-1)?.note === "going_on") blocks.pop();
+          push({ type: "report", key: "report-" + seq, report: p.goal.report });
+        }
+      } else if (["thinking", "thought", "routing", "round", "server"].includes(st)) {
+        thinks = st === "thinking";
+        server = st === "server" || thinks ? p.text || "" : "";
+      } else if (st === "adding_sources") {
+        push({ type: "milestone", key: "m-" + seq, note: st, text: p.text || "" });
+      } else if (st === "sources") {
+        push({ type: "sources", key: "sources-" + seq, text: p.text || "Sources", pages: p.pages, rest: p.rest, unseen: p.unseen });
       } else if (st === "model_selected" || st === "model_changed" || st === "thinking_level_changed") {
+        // The choice moved on, so the buttons of earlier lines would change something else.
+        if (st === "model_selected") for (const block of blocks) block.undo = block.switchTo = null;
+        if (p.as_written) {
+          push({ type: "milestone", key: "m-" + seq, note: "as_written", text: p.text || "", undo: p.before });
+          continue;
+        }
         const name = typeof p.model === "string" ? p.model : p.model?.id || p.model?.name;
         const level = p.effort || p.thinking_level;
         if (!name && !level) continue;
@@ -4404,9 +5075,17 @@ function buildTimelineBlocks(events, session) {
         if (prev?.note === "selection") blocks.pop();
         const text = [name, level && formatEffortLabel(level) + " thinking"].filter(Boolean).join(" · ");
         push({ type: "milestone", key: "m-" + seq, note: "selection", text });
+      } else if ((["retrying", "compacting"].includes(st) && p.text) || st === "setstatus") {
+        // The agent's own status line. Only its latest text is worth keeping, and none once it is cleared.
+        const note = st + ":" + (p.key || "");
+        const shown = st === "setstatus" ? blocks.findIndex((block) => block.note === note) : prev?.note === note ? blocks.length - 1 : -1;
+        if (shown >= 0) blocks.splice(shown, 1);
+        if (p.text) push({ type: "milestone", key: "m-" + seq, note, text: p.text, tone: st === "retrying" && !p.done ? "warn" : "" });
       } else if (["info", "warn", "warning", "error"].includes(st) && p.text) {
         const tone = st === "error" ? "danger" : st.startsWith("warn") ? "warn" : "";
         const fixed = String(p.text).startsWith("Compaction cannot create headroom");
+        // An agent may repeat a warning about its own settings in every turn.
+        if (tone === "warn" && blocks.some((b) => b.tone === tone && b.text === p.text)) continue;
         const text = fixed
           ? "OMP paused automatic summaries. For longer tasks, choose a larger context window or load fewer tools."
           : p.text;
@@ -4417,29 +5096,44 @@ function buildTimelineBlocks(events, session) {
       }
     } else if (kind === "session_status") {
       const st = String(p.status || "").toLowerCase();
-      if (["idle", "ended", "interrupted", "failed"].includes(st)) finishTools();
+      if (["idle", "ended", "interrupted", "failed"].includes(st)) finishTools(stop ? "stopped" : "");
+      if (st === "running" && stop?.text === STOPPED_TURN) stop = null;
       if (st === "interrupted") {
         push({ type: "milestone", key: "m-" + seq, tone: "warn", text: "Eva restarted here, so the session stopped." });
       } else if (st === "failed" && p.last_error_code === OMP_PLUGIN_STOP) {
         if (prev?.type === "error" && prev.message === p.last_error) blocks.pop();
         push({ type: "milestone", key: "m-" + seq, tone: "warn", text: "Eva stopped this session because plugin access changed." });
+      } else if (st === "failed" && p.last_error_code === OMP_MODEL_MISSING) {
+        // The notice with the list of models gives the reason. Trying again adds no second line.
+        if (prev?.type === "error" && prev.message === p.last_error) blocks.pop();
+        if (blocks.at(-1)?.note !== OMP_MODEL_MISSING) {
+          push({ type: "milestone", key: "m-" + seq, note: OMP_MODEL_MISSING, tone: "warn", text: "The session stopped because its model is not available in OMP." });
+        }
       } else if (st === "failed") {
-        push({ type: "milestone", key: "m-" + seq, tone: "danger", text: "The agent stopped unexpectedly." });
+        push({ type: "milestone", key: "m-" + seq, tone: "danger", text: resuming ? "The agent could not start again." : "The agent stopped unexpectedly." });
       } else if (st === "ended") {
         push({ type: "milestone", key: "m-" + seq, text: "Session ended." });
       } else if (st === "starting" && (prevStatus === "interrupted" || prevStatus === "failed")) {
-        push({ type: "milestone", key: "m-" + seq, text: "Resumed." });
+        resuming = true;
+      } else if (st !== "starting" && resuming) {
+        push({ type: "milestone", key: "m-" + seq, note: "resumed", text: "Resumed." });
       }
+      if (st !== "starting") resuming = false;
       if (st) prevStatus = st;
+    } else if (kind === "card") {
+      // What a tool of Eva Native left under this answer: a card, or one sentence.
+      if (hasCard(p)) push({ type: "card", key: "card-" + seq, notice: p });
+      else if (p.text) push({ type: "milestone", key: "m-" + seq, note: p.kind, text: p.text });
     } else if (kind === "proof") {
       push({ type: "proof", key: "proof-" + seq, proof: { ...p, created_at: ev.created_at } });
     } else if (kind === "error") {
       push({ type: "error", key: "error-" + seq, message: p.message || "Something went wrong." });
     } else if (kind === "turn_end") {
-      if (["aborted", "cancelled", "error"].includes(p.status)) finishTools();
-      if (p.status === "aborted") {
-        push({ type: "milestone", key: "m-" + seq, text: "You stopped this turn." });
-      }
+      thinks = false;
+      server = "";
+      if (["aborted", "cancelled", "error"].includes(p.status)) finishTools(p.status === "error" && !stop ? "" : "stopped");
+      else if (session?.harness === "eva" && [...toolByCallId.values()].some(item => item.toolName === "task")) finishTools();
+      if (["aborted", "cancelled"].includes(p.status) && (stop || !steered)) stopped(seq, STOPPED_TURN);
       for (let i = blocks.length - 1; i >= 0; i -= 1) {
         const b = blocks[i];
         if (b.type === "user") break;
@@ -4449,11 +5143,15 @@ function buildTimelineBlocks(events, session) {
         }
       }
     }
+    changeTrack?.onEvent(ev, blocks);
   }
 
   // The newest unfinished text is the message being typed while the agent works.
-  const typing = Boolean(session && isLiveSession(session) && isSessionBusyStatus(session.status));
+  const typing = Boolean(session && isLiveSession(session) && isSessionBusyStatus(session.status, session));
   if (!typing) finishTools();
+  if (typing && activity) activity.more = true;
+  changeTrack?.finish(blocks);
+  if (next && !typing) blocks.push(next);
   for (let i = blocks.length - 1; i >= 0; i -= 1) {
     const b = blocks[i];
     if (b.type === "user") break;
@@ -4462,18 +5160,22 @@ function buildTimelineBlocks(events, session) {
       break;
     }
   }
-  const active = [...toolByCallId.values()].pop();
+  const open = [...toolByCallId.values()];
+  const active = open[open.length - 1];
   const current = active && describeTool(active);
-  return { blocks, activeTool: current ? [current.lead, current.code].filter(Boolean).join(" ") : "" };
+  const model = !typing ? "" : server || (thinks ? "Thinking" : "");
+  return { blocks, open, activeTool: current ? [current.lead, current.code].filter(Boolean).join(" ") : model, waits: !current && model.startsWith("Waiting for ") };
 }
 
 function buildUserBlock(block) {
-  const modeText = block.mode === "steer" ? "Changed course" : block.mode === "queue" ? "Queued" : "";
+  const modeText = block.mode === "steer" ? "Changed course" : block.mode === "guide" ? "Guidance" : block.mode === "queue" ? "Queued" : "";
   return el(
     "article",
     { class: "work-user-msg", attrs: { "data-event-kind": "user_message" } },
     modeText ? el("div", { class: "work-msg-head", text: modeText }) : null,
-    el("div", { class: "work-user-text", text: block.message }),
+    keptImages(block.images),
+    sentFiles(workPlace(state.sessionId), block.files),
+    block.message ? el("div", { class: "work-user-text" }, ...withHiddenKeys(block.message)) : null,
   );
 }
 
@@ -4504,7 +5206,7 @@ function buildThinkingBlock(block) {
 
 function buildAssistantBlock(block) {
   const mdWrap = el("div", { class: "md-body" });
-  mdWrap.append(renderMarkdown(block.text));
+  mdWrap.append(renderMarkdown(block.text, { breaks: true, charts: !block.typing }));
   const article = el(
     "article",
     {
@@ -4522,14 +5224,44 @@ function buildAssistantBlock(block) {
   return article;
 }
 
+const isMoreBefore = () => state.hasMoreBefore || state.before?.first > 0;
+
+// The first event of a session that goes on with one of another program says what was there.
+function rememberBefore(events) {
+  const before = events.find((ev) => ev.payload?.before?.turns)?.payload.before;
+  if (before && !state.before) state.before = { id: before.id, first: before.turns, turns: [] };
+}
+
+// The history names each step of an agent in a line of its own. Here they are only counted.
+const STEPS_BEFORE = /^\[tool(: .*)?\]$/gm;
+
+function blocksBefore() {
+  const { first, turns } = state.before || { turns: [] };
+  const blocks = [];
+  turns.forEach((turn, i) => {
+    const key = "before-" + (first + i);
+    if (turn.speaker === "user") return void blocks.push({ type: "user", key, message: turn.text });
+    // What the program told its agent is nobody's message.
+    if (turn.speaker !== "assistant") return;
+    const text = turn.text.replace(STEPS_BEFORE, "").trim(), steps = turn.text.match(STEPS_BEFORE)?.length || 0;
+    if (text) blocks.push({ type: "assistant", key, text });
+    if (!steps) return;
+    if (!blocks.at(-1)?.steps) blocks.push({ type: "milestone", key: key + "-steps", steps: 0 });
+    const line = blocks.at(-1);
+    line.steps += steps;
+    line.text = line.steps + (line.steps === 1 ? " step" : " steps");
+  });
+  return blocks;
+}
+
 function renderEarlierControl() {
   const slots = state.sessionSlots;
   if (!slots) return;
-  const key = [Boolean(state.session), state.hasMoreBefore, state.loadingEarlier, state.earlierError].join("/");
+  const key = [Boolean(state.session), isMoreBefore(), state.loadingEarlier, state.earlierError].join("/");
   if (slots.earlierKey === key) return;
   slots.earlierKey = key;
   clear(slots.earlierSlot);
-  if (!state.session || !state.hasMoreBefore) return;
+  if (!state.session || !isMoreBefore()) return;
   slots.earlierSlot.append(
     el("button", {
       class: "btn sm work-earlier-btn",
@@ -4572,9 +5304,11 @@ function renderTimeline() {
     return;
   }
 
-  const { blocks, activeTool } = buildTimelineBlocks(sortedEvents(), state.session);
+  const { blocks, open, activeTool, waits } = buildTimelineBlocks(sortedEvents(), state.session);
   slots.activeTool = activeTool;
-  const visible = blocks.filter((b) => b.type !== "activity" || b.items.length || b.autos.length);
+  slots.waits = waits;
+  slots.openSteps = open;
+  const visible = [...blocksBefore(), ...blocks.filter((b) => b.type !== "activity" || b.items.length)];
   if (!visible.length) {
     slots.timelineRows.clear();
     slots.timelineSlot.replaceChildren();
@@ -4584,15 +5318,27 @@ function renderTimeline() {
     return;
   }
 
+  const changeBlock = visible.find((b) => b.type === "change");
+  if (changeBlock && state.session?.harness === "eva") {
+    lastChange(workChangePlace(state.sessionId), {
+      busy: Boolean(isLiveSession(state.session) && isSessionBusyStatus(state.session.status)),
+      outcome: changeBlock.outcome || "",
+    });
+  }
+
   // Keep earlier Markdown, focus, selection and expanded tools mounted as tokens arrive.
+  const held = document.activeElement;
+  const groupKey = held?.closest(".helper-progress")?.dataset.detailKey;
   const next = new Map();
   for (const block of visible) {
     // Events are immutable by sequence, except merged text. Never serialise large tool bodies.
-    const signature = block.type === "activity"
-      ? block.items.map((it) => it.version + (it.unconfirmed ? "?" : "")).join(",") + ":" + block.autos.length
+    const signature = block.type === "change"
+      ? "change"
+      : block.type === "activity"
+      ? block.items.map((it) => it.version + (it.unconfirmed ? "?" : "") + (it.outcome || "") + (it.allowed ? "+" : "")).join(",") + (block.more ? "…" : "")
       : block.type === "assistant" || block.type === "thinking"
         ? (block.typing || block.live ? "+" : "-") + block.text
-        : block.text || "";
+        : (block.text || "") + (block.undo || block.switchTo ? "+" : "");
     const old = slots.timelineRows.get(block.key);
     if (old && old.signature === signature) next.set(block.key, old);
     else {
@@ -4618,6 +5364,24 @@ function renderTimeline() {
     }
   }
   slots.timelineRows = next;
+  if (groupKey && !held.isConnected) {
+    slots.timelineSlot.querySelector('[data-detail-key="' + CSS.escape(groupKey) + '"] > summary')?.focus({ preventScroll: true });
+  }
+  hydrateArtifactImages(slots.timelineSlot);
+  linkFiles();
+}
+
+// Once a turn is over, the files that its answer names are there to be opened.
+function linkFiles() {
+  const slots = state.sessionSlots;
+  if (!state.session || isSessionBusyStatus(state.session.status, state.session)) return;
+  slots.timelineSlot.querySelectorAll('[data-event-kind="assistant"]').forEach((answer) => slots.links.mark(answer));
+}
+
+/** The agent wrote or ran something, so what the page knows about the folder may be old. */
+function folderChanged() {
+  state.sessionSlots?.links.changed();
+  state.sessionSlots?.panels.changed();
 }
 
 function renderBlock(block) {
@@ -4632,6 +5396,12 @@ function renderBlock(block) {
     fragment.append(...buildActivity(block));
   } else if (block.type === "proof") {
     fragment.append(buildProofCard(block.proof));
+  } else if (block.type === "card") {
+    fragment.append(messageCard(block.notice, { key: state.sessionId + "/" + block.key, agent: "eva", name: "Eva", project: state.session?.project_id || "" }));
+  } else if (block.type === "report") {
+    fragment.append(goalReport(block.report));
+  } else if (block.type === "next") {
+    fragment.append(nextSteps(block.steps, sendNextStep));
   } else if (block.type === "error") {
     fragment.append(notice("danger", block.message));
   } else if (block.type === "relay") {
@@ -4644,23 +5414,119 @@ function renderBlock(block) {
       el("p", {
         class: "work-milestone",
         attrs: { "data-tone": block.tone || "", "data-note": block.note || null },
-        text: block.text,
-      }),
+      }, block.learned ? learnedLine(block.text, { change: block.learned }) : ownWords(block.text, choiceButtons(block))),
     );
+  } else if (block.type === "sources") {
+    fragment.append(sourceList(block, {
+      open: state.openDetails.has(block.key),
+      on: { toggle: ({ target }) => target.isConnected && state.openDetails[target.open ? "add" : "delete"](block.key) },
+    }));
   } else if (block.type === "output") {
     // What a command such as /model printed: a quiet note, kept as it was written.
     fragment.append(el("pre", { class: "work-command-output", attrs: { "data-note": "command_output" }, text: block.text }));
+  } else if (block.type === "change") {
+    fragment.append(lastChange(workChangePlace(state.sessionId), {
+      busy: Boolean(state.session && isLiveSession(state.session) && isSessionBusyStatus(state.session.status)),
+      outcome: block.outcome || "",
+    }));
   }
   return Array.from(fragment.childNodes);
+}
+
+// What the buttons of a line about the person's own words do, while the session can take a choice.
+function choiceButtons({ undo, switchTo }) {
+  const s = state.session, slots = state.sessionSlots;
+  if (!s || !(isLiveSession(s) || isResumable(s))) return {};
+  return {
+    undo: undo && (() => pickSessionModel(slots, s, { harness: s.harness, model_connection: "", ...undo })),
+    switchTo, onPick: ({ work, fresh }) => pickSessionModel(slots, s, work, fresh),
+  };
 }
 
 // ---------------------------------------------------------------------------
 // Header, banners, cards
 // ---------------------------------------------------------------------------
 
-function sessionPrimaryLabel(s) {
-  if (!s?.model_override) return "";
-  return [s.model_override, s.model_effort && formatEffortLabel(s.model_effort)].filter(Boolean).join(" · ");
+// The model and thinking level in use now, in the names the launcher shows.
+function sessionModelLabel(s) {
+  const model = s?.current_model || s?.model_override || "";
+  const effort = s?.current_effort || s?.model_effort || "";
+  if (!model && !effort) return "";
+  return [model && modelName(s, model), effort && formatEffortLabel(effort)].filter(Boolean).join(" · ");
+}
+
+function modelName(s, id) {
+  if (s.harness === "omp") {
+    const listed = ompAvailableModels().find((m) => m.selector === id)?.name;
+    return listed || shortModelDisplay(id);
+  }
+  const lane = s.harness === "eva" && presetsForHarness("eva").find((p) => p.model === id);
+  // Claude Code reports ids such as claude-haiku-5-5.
+  const claude = s.harness === "claude" && /^claude-([a-z]+)-(\d+(?:-\d{1,2})*)(?:-\d{8})?(?:\[1m\])?$/.exec(id);
+  if (claude) return claude[1][0].toUpperCase() + claude[1].slice(1) + " " + claude[2].replaceAll("-", ".");
+  return lane ? shortLabel(lane) : shortModelDisplay(id);
+}
+
+// One line: what is happening, and what the person can do about it.
+function renderSessionNow() {
+  const slots = state.sessionSlots;
+  const s = state.session;
+  if (!slots) return;
+  const waiting = state.pendingApprovals.length + state.pendingQuestions.length;
+  // The question stands below. Only that the work goes on beside it is news.
+  slots.nowEl.hidden = !s || (isLiveSession(s) && waiting > 0 && statusInfo(s.status).key !== "running");
+  if (!s || slots.nowEl.hidden) return;
+  const st = sessionStatus(s, slots.connections ?? state.presets);
+  const text = nowText(s, statusInfo(s.status).key, slots.activeTool, slots.waits);
+  const shown = [st.key, st.label, text].join("/");
+  if (slots.nowShown === shown) return;
+  slots.nowShown = shown;
+  slots.nowEl.replaceChildren(
+    el("span", { class: "work-status-pill", attrs: { "data-tone": st.chipKind || "idle", "data-status": st.key } },
+      mark(st.markState), el("span", { text: st.label })),
+    el("span", { attrs: { "data-work-now-text": "true" }, text }));
+}
+
+function nowText(s, key, step, waits) {
+  const waiting = state.pendingApprovals.length + state.pendingQuestions.length;
+  const held = state.queue.filter((item) => item.held).length;
+  if (s.open_in_terminal) return "What is said there appears here.";
+  if (key === "done" || (fromTerminal(s) && key !== "interrupted")) {
+    return isResumable(s) ? "Send a message to go on here, or type eva -c in the folder." : "Type eva -c in the folder to go on.";
+  }
+  if (fromTerminal(s) && key === "interrupted") {
+    return isResumable(s) ? "This run stopped before it finished. Send a message to go on here, or type eva -c in the folder." : "This run stopped before it finished. Type eva -c in the folder to go on.";
+  }
+  if (key === "ended") return "You can read, archive or delete this session.";
+  if (!isLiveSession(s)) return isResumable(s) ? "Send a message to continue from here." : "This conversation cannot continue. Start a new session.";
+  // Eva Native goes on beside a question.
+  if (waiting && key === "running") return "The work goes on. " + plural(waiting, "request waits", "requests wait") + " for your answer.";
+  if (waiting) return harnessLabel(s.harness) + " waits for your answer to " + plural(waiting, "request", "requests") + ".";
+  if (key === "needs_you") {
+    const note = sortedEvents().findLast((e) => e.kind === "session_status" && String(e.payload?.status || "").toLowerCase() === "needs_you")?.payload?.text;
+    return String(note || "").trim() || "Look at what happened before sending the next message.";
+  }
+  if (key === "starting") return harnessLabel(s.harness) + " is starting.";
+  if (key === "running") return waits ? step : step ? "Now: " + step : "You can leave this page. The work goes on.";
+  if (held) return plural(held, "message waits", "messages wait") + " below. Send or remove " + (held === 1 ? "it." : "them.");
+  return "Send the next message.";
+}
+
+// The model OMP moved to by itself after errors. A new choice or a new start ends that.
+function movedToModel() {
+  let model = "";
+  for (const { kind, payload: p = {} } of sortedEvents()) {
+    const st = String(p.state || "");
+    if (kind === "session_status" ? p.status === "starting" : st === "model_selected") model = "";
+    else if (typeof p.model === "string" && (p.fallback_model || (model && st === "model_changed"))) model = p.model;
+  }
+  return model;
+}
+
+/** The start of Eva Native's last answer. `context` is how much text the model gets, `thinking`
+ * the level and who chose it. */
+function lastRouting() {
+  return sortedEvents().findLast(({ kind, payload: p }) => kind === "status" && p?.state === "routing" && p.context)?.payload || {};
 }
 
 function renderSessionHeader() {
@@ -4676,17 +5542,7 @@ function renderSessionHeader() {
   if (s && s.title) slots.titleEl.title = s.title;
 
   clear(slots.metaSlot);
-  slots.destination.textContent = "";
   if (s) {
-    const st = sessionStatus(s, slots.connections ?? state.presets);
-    slots.metaSlot.append(
-      el(
-        "span",
-        { class: "work-status-pill", attrs: { "data-tone": st.chipKind || "idle", "data-status": st.key } },
-        mark(st.markState),
-        el("span", { text: st.label }),
-      ),
-    );
     if (s.project_id) {
       slots.metaSlot.append(
         el("a", {
@@ -4700,32 +5556,47 @@ function renderSessionHeader() {
     }
     const agent = sessionAgentLabel(s);
     const account = s.model_connection ? sessionConnection().label : "";
-    const preset = s.preset && !(account && s.preset === "default") ? workPresetLabel(s) : "";
-    const scope = [sessionAccess(s), s.sandbox_enabled ? "Sandboxed" : "Host"].join(" · ");
-    const target = [agent, account || sessionPrimaryLabel(s) || (s.preset !== "default" && preset), s.project_name].filter(Boolean).join(" · ");
-    // The composer may remain visible after the session heading scrolls away.
-    slots.destination.textContent = target;
-    slots.destination.title = [target, scope].filter(Boolean).join(" · ");
+    const listed = s.harness === "eva" && presetsForHarness("eva").find((p) => p.name === s.preset);
+    const preset = listed ? shortLabel(listed) : s.preset && !(account && s.preset === "default") ? workPresetLabel(s) : "";
+    const model = sessionModelLabel(s);
+    // The account behind a sign-in is in the preset's name, so one of the two is enough.
+    const bare = (name) => name.replace(/ \([^()]*\)$/, "");
+    const known = [!model.startsWith(preset) && preset, preset && bare(model) === bare(preset) && model !== preset ? "" : model]
+      .filter(Boolean).join(" · ");
     slots.metaSlot.append(
-      el("span", { class: "work-session-agent" },
+      el("span", { class: "work-session-agent", title: s.current_model || s.model_override || "" },
         el("strong", { text: agent }),
-        preset ? " " + preset : "",
-        s.model_override ? " · " + sessionPrimaryLabel(s) : "",
+        known ? " · " + known : "",
         account ? [" · ", manageAccountsLink(account)] : null),
-      el("span", { class: "work-session-scope", text: scope }),
+      s.sandbox_enabled ? el("span", { class: "work-session-scope", text: "Sandboxed" }) : "",
       watchLink(s),
     );
     if (state.reconnecting) slots.metaSlot.append(chip("Reconnecting…", "warn"));
   }
 
+  access.follow(s, isLiveSession(s));
+  renderSessionNow();
+  const manageKey = s ? [s.live, s.archived, s.title].join("/") : "";
+  if (slots.manageKey !== manageKey) {
+    slots.manageKey = manageKey;
+    slots.manageSlot.replaceChildren(...(s ? [...sessionActions(s, sessionTitle(s, sortedEvents()), {
+      onRename: (saved) => {
+        if (state.sessionSlots !== slots) return;
+        state.session = { ...state.session, title: saved.title };
+        renderSessionHeader();
+      },
+      onGone: () => navigateTo("#/work"),
+    }), sessionMenuButton(sessionTitle(s, sortedEvents()))] : []));
+  }
   const live = isLiveSession(s);
   const ended = !s || s.status === "ended";
-  const busy = Boolean(s && live && isSessionBusyStatus(s.status));
+  const busy = Boolean(s && live && isSessionBusyStatus(s.status, s));
   const canInterrupt = Boolean(s && (!s.capabilities || s.capabilities.interrupt !== false) && busy);
   slots.interruptBtn.hidden = !canInterrupt && state.headerActionBusy !== "interrupt";
   slots.interruptBtn.disabled = Boolean(state.headerActionBusy);
   slots.interruptBtn.textContent = state.headerActionBusy === "interrupt" ? "Stopping…" : "Stop turn";
   slots.endBtn.hidden = ended;
+  slots.handoverBtn.hidden = !s;
   slots.endBtn.disabled = Boolean(state.headerActionBusy);
   slots.endBtn.textContent = state.headerActionBusy === "end" ? "Ending…" : "End session";
 
@@ -4739,13 +5610,14 @@ function sessionConnection() {
   const slots = state.sessionSlots;
   const session = state.session;
   if (followsNativeOrder(session?.harness, session?.preset)) {
-    if (slots?.connections === undefined) return { blocked: true, reason: "" };
+    if (slots?.connections === undefined) return { blocked: true, checking: true, reason: "" };
     if (needsNativeModel(session.harness, session.preset, slots.connections ?? state.presets)) {
       return { blocked: true, needsModel: true, reason: "Connect a model to keep working in this session." };
     }
   }
   const info = workConnectionInfo(slots?.connections, session?.harness, session?.model_connection, session?.trust_mode);
   if (info.blocked && slots?.connections === undefined) {
+    info.checking = true;
     info.label = "Checking account…";
     info.reason = "";
   }
@@ -4811,8 +5683,9 @@ function reviewModelSwitch(slots, expected, target, thinking = null) {
       if (state.sessionSlots !== slots) return;
       if (result?.current !== target) throw new Error("Could not confirm the selected model.");
       if (thinking?.effort && result.effort !== thinking.effort) throw new Error("Could not confirm the thinking level.");
-      state.session.model_override = target;
+      state.session.model_override = state.session.current_model = target;
       state.session.model_effort = thinking?.effort || "";
+      state.session.current_effort = typeof result.effort === "string" ? result.effort : state.session.model_effort;
       renderSessionHeader();
       renderSidePane();
       announce(effortOnly ? "Thinking level changed to " + formatEffortLabel(result.effort) : "Model changed to " + target);
@@ -4842,121 +5715,117 @@ function reviewModelSwitch(slots, expected, target, thinking = null) {
   mountDialog(dialog);
 }
 
-// Fetch the live process's catalog on demand. A saved API or vendor account
-// stays pinned, and changing the whole agent always starts a separate thread.
+// The model menu of a session. Eva Native, Codex and Claude Code take another model or level from
+// the next message on. OMP changes between two turns. The agent and its account stay, because
+// another one starts a separate conversation.
 function syncSessionModel(slots, s) {
-  const eligible = s?.harness === "omp" && !s.model_connection && s.status === "idle" &&
-    isLiveSession(s) && !state.queue.length && !state.pendingQuestions.length && !state.pendingApprovals.length;
+  const omp = s?.harness === "omp";
+  const live = isLiveSession(s);
+  const eligible = omp ? live && !s.model_connection
+    : ["eva", "codex", "claude"].includes(s?.harness) && (live || isResumable(s)) && state.presets?.session_choice === true;
+  // A message on hold does not keep the agent busy.
+  const free = !omp || (s?.status === "idle" && state.queue.every((item) => item.held) &&
+    !state.pendingQuestions.length && !state.pendingApprovals.length);
   const canStart = Boolean(s?.project_id);
   const disabled = Boolean(state.composerBusy || state.resumeBusy || slots.switching);
-  const supportsThinking = state.presets?.omp_primary === true;
-  const key = JSON.stringify([s?.id, eligible, canStart, disabled, s?.model_override, s?.model_effort, slots.switching, supportsThinking]);
+  const using = movedToModel() || s?.current_model || s?.model_override;
+  // Without a choice, the start of the last answer says which level the model took by itself.
+  const told = s?.model_effort ? "" : lastRouting().thinking || "";
+  const used = /model's own$/.test(told) ? told : "";
+  const key = JSON.stringify([s?.id, eligible, free, canStart, disabled, s?.preset, s?.model_override, s?.model_effort, s?.current_effort,
+    using, used, slots.switching, live]);
   if (slots.modelKey === key) return;
   slots.modelKey = key;
-  const slot = slots.modelSlot;
+  const slot = slots.box.model;
   clear(slot);
+  slot.title = eligible && !free ? "Available when this turn ends" : "";
   if (!eligible) {
-    if (canStart && isLiveSession(s)) slot.append(el("button", {
-      class: "btn sm quiet", type: "button", text: "New session…", disabled,
+    if (canStart && live) slot.append(el("button", {
+      class: "box-pick", type: "button", text: "New session…", disabled,
       title: "Choose an agent or preset in this project. Only your draft carries over.",
       on: { click: () => reviewNewSession(slots) },
     }));
     return;
   }
-  const label = slots.switching ? "Switching…" : shortModelDisplay(s.model_override) || "Switch model";
-  const launch = canStart ? [{ value: "new", label: "New session…", subtitle: "Change agent or preset. Only your draft carries over." }] : [];
-  let current = "";
-  let observed = null;
-  let request = 0;
-  const control = customSelect({
-    id: "work-session-model", ariaLabel: "Switch session model", disabled, compact: true, dropUp: true,
-    searchable: true, filterGroups: true, searchThreshold: 1, wideMenu: true,
-    options: [{ value: "", label }],
-    onOpen: async () => {
-      const token = ++request;
-      current = "";
-      control.setOptions([{ value: "", label: "Loading models…", shortLabel: label, disabled: true }, ...launch], "");
-      try {
-        const data = await fetchWorkSessionModels(s.id, supportsThinking);
-        if (!control.isConnected || token !== request) return;
-        if (!data?.current || !Array.isArray(data.models)) throw new Error();
-        current = data.current;
-        if (data.tools_pinned) {
-          control.setOptions([{ value: current, label: current, shortLabel: shortModelDisplay(current),
-            subtitle: "Project tools are pinned to this model. Start a new session to change it." }, ...launch], current);
-          return;
-        }
-        observed = typeof data.effort === "string" ? { expected_effort: data.effort, effort: "" } : null;
-        const catalog = data.models.map(selector => ({ selector }));
-        const rows = ompModelOptions(catalog, shortModelDisplay, new Set([current]));
-        // A preset can change multiple roles. Offer its main model here and
-        // leave application of the complete preset to the launcher.
-        const aliases = new Map();
-        for (const preset of presetsForHarness("omp")) {
-          if (!preset.model || !preset.name || preset.name === "default" || preset.ready === false) continue;
-          const model = splitOmpModelSelector(preset.model, catalog).base;
-          if (!aliases.has(model)) aliases.set(model, []);
-          aliases.get(model).push(preset.name);
-        }
-        for (const row of rows) {
-          if (aliases.has(row.value)) row.subtitle = "Main model for " + aliases.get(row.value).join(", ");
-        }
-        control.setOptions([
-          { value: current, label: current, shortLabel: shortModelDisplay(current) },
-          ...launch, ...rows,
-        ], current);
-      } catch (error) {
-        if (!control.isConnected || token !== request) return;
-        control.setOptions([{ value: "", label: "Models unavailable", shortLabel: label, disabled: true,
-          subtitle: error?.message || "Open the picker again to retry." }, ...launch], "");
+  const effort = omp ? s.current_effort || s.model_effort || "" : s.model_effort || "";
+  const own = s.harness === "eva" && !s.model_connection;
+  const button = modelMenu({
+    id: "work-session-model", place: "work", label: "Model and effort of this session", disabled: disabled || !free,
+    levels: true, late: omp,
+    // Eva Native works on a goal by itself. The jobs of a Work plan have their own order.
+    persistent: s.harness === "eva" && s.native_tools && !s.assignment_name ? slots.goal.panel : null,
+    value: {
+      harness: s.harness, model_connection: s.model_connection || "",
+      preset: omp ? joinCliModel(using || "", effort) : s.preset || "",
+      agent_model: omp ? "" : joinCliModel(own ? "" : s.model_override || "", effort),
+    },
+    fallback: { name: slots.switching ? "Switching…" : using ? modelName(s, using) : harnessLabel(s.harness) + " default", title: using, effort: s.current_effort || effort },
+    used,
+    program: { id: own ? "harness" : s.harness, label: harnessLabel(s.harness) },
+    allow: (account, row) => row?.route
+      ? routeIn(row, s.harness).work.harness === s.harness && routeIn(row, s.harness).work.model_connection === (s.model_connection || "")
+      : account.engine === (own ? "harness" : s.harness) && (!s.model_connection || account.id === s.model_connection),
+    note: omp ? row => presetsOfModel(row.id) : null,
+    // OMP can have changed the model by itself, and names it only when asked.
+    onOpen: omp ? async () => {
+      const data = await fetchWorkSessionModels(s.id, true).catch(() => null);
+      if (state.sessionSlots === slots && data?.current) {
+        button.update({ value: { harness: "omp", model_connection: "", preset: joinCliModel(data.current, data.effort || ""), agent_model: "" } });
       }
-    },
-    onChange: value => {
-      control.setValue(current);
-      if (value === "new") reviewNewSession(slots);
-      else if (current && value && value !== current && control.isConnected) reviewModelSwitch(slots, current, value, observed);
-    },
+    } : null,
+    extra: canStart && live ? [{ name: "New session…", detail: "Another agent or account. Only your draft carries over.", onPick: () => reviewNewSession(slots) }] : [],
+    onPick: ({ work, fresh }) => (omp ? pickOmpModel(slots, s, work.preset) : pickSessionModel(slots, s, work, fresh)),
   });
-  slot.append(control);
-  if (supportsThinking) slot.append(sessionThinkingControl(slots, s, disabled));
+  slot.append(button);
 }
 
-// Query OMP when the menu opens. A preset can change on disk while this
-// conversation is still using the previous model or thinking level.
-function sessionThinkingControl(slots, s, disabled) {
-  const label = s.model_effort ? formatEffortLabel(s.model_effort) : "Thinking";
-  let request = 0;
-  let selection = null;
-  const control = customSelect({
-    id: "work-session-thinking", ariaLabel: "Thinking level for this session", compact: true, dropUp: true, disabled,
-    options: [{ value: "", label }],
-    onOpen: async () => {
-      selection = null;
-      const token = ++request;
-      control.setOptions([{ value: "", label: "Checking OMP…", shortLabel: label, disabled: true }], "");
-      try {
-        const data = await fetchWorkSessionModels(s.id, true);
-        if (!control.isConnected || token !== request) return;
-        if (!data?.current || typeof data.effort !== "string") throw new Error("Could not check the current level.");
-        const levels = ompAvailableModels().find(m => m.selector === data.current)?.thinking;
-        if (!levels?.length) throw new Error("No levels listed for this model.");
-        selection = data;
-        control.setOptions([...new Set([data.effort, ...levels])].map(value => ({
-          value, label: formatEffortLabel(value), subtitle: value === data.effort ? "Current" : "",
-        })), data.effort);
-      } catch (error) {
-        if (!control.isConnected || token !== request) return;
-        control.setOptions([{ value: "", label: "Thinking unavailable", shortLabel: label, disabled: true,
-          subtitle: error?.message || "Open the picker again to retry." }], "");
-      }
-    },
-    onChange: effort => {
-      if (!selection || !control.isConnected || !effort || effort === selection.effort) return;
-      control.setValue(selection.effort);
-      reviewModelSwitch(slots, selection.current, selection.current, { expected_effort: selection.effort, effort });
-    },
-  });
-  return control;
+// The presets that start with a model. A preset can set more roles, so the menu only names it. The
+// launcher applies the whole preset.
+function presetsOfModel(model) {
+  const names = presetsForHarness("omp").filter(p => p.model && p.name && p.name !== "default" && p.ready !== false &&
+    splitOmpModelSelector(p.model, [{ selector: model }]).base === model).map(p => p.name);
+  return names.length ? "Main model for " + names.join(", ") : "";
+}
+
+// The answer of OMP counts, not what the page showed, so ask again before the change.
+async function pickOmpModel(slots, s, preset) {
+  try {
+    const data = await fetchWorkSessionModels(s.id, true);
+    if (state.sessionSlots !== slots) return;
+    if (!data?.current) throw new Error("Could not check the current model.");
+    const { base, thinking } = splitOmpModelSelector(preset, data.models.map(selector => ({ selector })));
+    if (data.tools_pinned && base !== data.current) throw new Error("Project tools are pinned to this model. Start a new session to change it.");
+    if (base === data.current && (!thinking || thinking === data.effort)) return;
+    reviewModelSwitch(slots, data.current, base, thinking ? { expected_effort: data.effort || "", effort: thinking } : null);
+  } catch (error) {
+    if (state.sessionSlots !== slots) return;
+    state.composerError = error?.message || "Could not check the current model.";
+    syncComposerButtons();
+  }
+}
+
+async function pickSessionModel(slots, s, work, fresh) {
+  if (slots.switching) return;
+  slots.switching = true;
+  state.composerError = "";
+  syncComposerButtons();
+  try {
+    const { session } = await chooseWorkSessionModel(s.id, work);
+    if (fresh) await workInventory(state.hubSlots, { fresh: true }).then(report => { state.presets = report; }).catch(() => {});
+    if (state.sessionSlots !== slots) return;
+    for (const key of ["preset", "model_override", "model_effort", "current_model", "current_effort"]) state.session[key] = session[key];
+    renderSessionHeader();
+    renderSidePane();
+    announce("Changed from the next message on: " + (sessionModelLabel(state.session) || harnessLabel(s.harness) + " default"));
+  } catch (error) {
+    if (state.sessionSlots === slots) state.composerError = error?.message || "Could not change the model.";
+  } finally {
+    if (state.sessionSlots === slots) {
+      slots.switching = false;
+      syncComposerButtons();
+      if (!boxIsOpen("work-session-model")) slots.composerInput.focus({ preventScroll: true });
+    }
+  }
 }
 
 function renderSessionBanner() {
@@ -4994,7 +5863,7 @@ function renderSessionBanner() {
     if (resumable) actions.push(el("button", {
       class: "btn sm primary", type: "button", disabled: info.blocked || state.resumeBusy || state.composerBusy,
       text: state.resumeBusy || state.composerBusy ? "Resuming…" : "Resume",
-      attrs: { "data-session-resume": "true" }, on: { click: handleResumeSession },
+      attrs: { "data-session-resume": "true" }, on: { click: () => handleResumeSession() },
     }));
     if (info.blocked) actions.push(el("button", {
       class: "btn sm", type: "button", text: "Refresh", on: { click: () => refreshSessionConnection(slots) },
@@ -5031,9 +5900,20 @@ function renderSessionBanner() {
       ],
     }));
   }
+  if (fromTerminal(s) || s.open_in_terminal || key === "done") {
+    const text = s.open_in_terminal
+      ? "This chat is open in a terminal. To write here, close it there first."
+      : isResumable(s) ? "" : "This folder is not a project yet. Add it as a project to go on here.";
+    if (text) slots.bannerSlot.append(notice("info", text));
+    return;
+  }
   if (key !== "interrupted" && key !== "failed") return;
   const pluginStop = key === "failed" && s.last_error_code === OMP_PLUGIN_STOP;
   const resumable = isResumable(s);
+  if (resumable && ompModelMissing(s)) {
+    slots.bannerSlot.append(buildModelMissingNotice(s, key));
+    return;
+  }
   const actions = [];
   if (resumable) {
     actions.push(
@@ -5088,6 +5968,59 @@ function renderSessionBanner() {
   slots.bannerSlot.append(box);
 }
 
+function ompModelMissing(s) {
+  return s.harness === "omp" && !s.model_connection &&
+    (state.modelMissing || (s.status === "failed" && s.last_error_code === OMP_MODEL_MISSING));
+}
+
+// OMP no longer lists the session's model, so trying again needs another one.
+function buildModelMissingNotice(s, key) {
+  loadTrustNamesQuietly();
+  const models = ompModelOptions(ompAvailableModels(), shortModelDisplay);
+  const busy = Boolean(state.resumeBusy || state.composerBusy);
+  const resume = el("button", {
+    class: "btn sm primary", type: "button", disabled: busy || !state.resumeModel,
+    text: busy ? "Resuming…" : "Resume with this model",
+    attrs: { "data-session-resume": "true" }, on: { click: () => handleResumeSession(state.resumeModel) },
+  });
+  const picker = customSelect({
+    id: "work-resume-model", ariaLabel: "Model to continue with", value: state.resumeModel, disabled: busy || !models.length,
+    searchable: true, filterGroups: true, searchThreshold: 1, wideMenu: true,
+    options: [{ value: "", label: models.length ? "Choose a model" : state.presets ? "OMP lists no models" : "Loading models…" }, ...models],
+    onChange: (value) => {
+      state.resumeModel = value;
+      resume.disabled = !value;
+    },
+  });
+  const text = state.resumeError || s.last_error || "OMP no longer lists this session's model.";
+  const box = notice("warn", text, { title: "Choose another model", actions: [picker, resume] });
+  box.setAttribute("data-banner-kind", key);
+  box.append(el("p", { class: "work-banner-hint", text: "The conversation stays. Only the model that answers next changes." }));
+  return box;
+}
+
+// Whether Eva asks in the session on screen, and how much it does alone.
+let answered = false;
+const access = sessionAsking(() => {
+  if (!state.sessionSlots) return;
+  // Eva answered the questions that the mode covers. They leave also when the live view is behind.
+  const on = access.asking.isOff();
+  if (on && !answered && state.pendingApprovals.some((item) => item.covered)) loadSessionData(state.sessionId, { quiet: true });
+  answered = on;
+  renderSessionHeader();
+  renderPendingCards();
+  syncComposerButtons();
+});
+
+// Several steps that wait at once. One that cannot be undone, or is always asked, stays.
+async function allowWaiting(ids) {
+  const slots = state.sessionSlots;
+  for (const id of ids) {
+    if (state.sessionSlots !== slots) return;
+    if (state.pendingApprovals.some((a) => a.request_id === id)) await handleDecideApproval(id, "allow");
+  }
+}
+
 function approvalCommand(a) {
   if (typeof a.command === "string" && a.command.trim()) return a.command;
   if (a.path) return "";
@@ -5096,99 +6029,134 @@ function approvalCommand(a) {
   return "";
 }
 
-function buildCommandBlock(reqId, command) {
-  const lines = command.replace(/\s+$/, "").split("\n");
-  const long = lines.length > COMMAND_PREVIEW_LINES + 1 || command.length > COMMAND_PREVIEW_CHARS;
-  const expanded = state.expandedCommands.has(reqId);
-  let shown = command;
-  if (long && !expanded) {
-    shown =
-      lines.length > COMMAND_PREVIEW_LINES + 1
-        ? lines.slice(0, COMMAND_PREVIEW_LINES).join("\n")
-        : command.slice(0, COMMAND_PREVIEW_CHARS - 40);
-    shown = shown.replace(/\s+$/, "") + "\n…";
-  }
-  const wrap = el(
+// The command stands in full below, so the headline does not repeat it.
+function approvalHeadline(a) {
+  const said = String(a.summary || a.title || "The agent wants to continue");
+  const command = approvalCommand(a).trim();
+  if (!command) return said;
+  const repeated = said.replace(/^run(ning)?:? +`?((ba|z)?sh -c +)?/i, "");
+  if (repeated === said || !repeated.startsWith(command.slice(0, 20))) return said;
+  const time = said.match(/,?\s*(for up to \d+ \w+)$/)?.[1] || "";
+  return "Run a command" + (time && " " + time) + "?";
+}
+
+function buildCommandBlock(reqId, command, folder = "") {
+  return el(
     "div",
     { class: "work-approval-cmd-wrap" },
     el("pre", {
       class: "work-approval-cmd",
-      text: shown,
-      attrs: { "data-approval-command": reqId, "data-collapsed": long && !expanded ? "true" : "false" },
+      tabIndex: 0,
+      text: command,
+      attrs: { "data-approval-command": reqId, ...(folder ? { title: folder } : {}) },
     }),
   );
-  if (long) {
-    wrap.append(
-      el("button", {
-        class: "btn link sm work-show-all",
-        type: "button",
-        text: expanded ? "Show less" : lines.length > 1 ? "Show all " + lines.length + " lines" : "Show all",
-        attrs: { "aria-expanded": expanded ? "true" : "false", "data-approval-show-all": reqId },
-        on: {
-          click: () => {
-            if (state.expandedCommands.has(reqId)) state.expandedCommands.delete(reqId);
-            else state.expandedCommands.add(reqId);
-            renderPendingCards({ force: true });
-            const again = state.sessionSlots && state.sessionSlots.pendingSlot.querySelector('[data-approval-show-all="' + cssEscape(reqId) + '"]');
-            if (again) {
-              again.focus({ preventScroll: true });
-              (again.closest(".work-approval-card") || again).scrollIntoView({ block: "nearest" });
-            }
-          },
-        },
-      }),
-    );
-  }
-  return wrap;
 }
 
-// Request the proposed text only while reviewing a live Native change.
-// A replay contains the filename and decision, never the proposed contents.
-function nativeChangeReview(approval) {
-  const box = el("details", { class: "work-change-review" });
-  const preview = el("pre", { class: "work-approval-cmd", tabIndex: 0 });
-  const sessionId = state.sessionId;
-  let fetching = false;
-  box.append(el("summary", { text: "Review change" }), preview);
-  box.addEventListener("toggle", async () => {
-    if (!box.open || fetching) return;
-    if (approval.detail && approval.detail !== approval.summary) {
-      preview.textContent = approval.detail;
-      return;
-    }
-    fetching = true;
-    preview.textContent = "Loading change…";
-    try {
-      const current = await fetchWorkSession(sessionId, { after: state.lastSeq });
-      if (!box.isConnected || state.sessionId !== sessionId) return;
-      const match = current.pending_approvals?.find(a => a.request_id === approval.request_id);
-      preview.textContent = match?.detail || "This request is no longer waiting.";
-    } catch {
-      preview.textContent = "Couldn’t load the change. Close and reopen this preview to retry.";
-    } finally {
-      fetching = false;
-    }
-  });
-  return box;
+// The change that a step asks for. OMP names the file of an edit but leaves out the text. Eva adds
+// it from the call, and the step that waits knows the lines that differ.
+function changeNodes(approval) {
+  const detail = String(approval.detail || "");
+  const written = (!state.session?.native_tools || approval.tool_name === "write_file") && writtenFile(detail);
+  // The path is already in the headline.
+  if (written) return [...written.head.filter((line) => line !== "Path: " + approval.path).map((line) => el("p", { class: "ask-line", text: line })), changeReview(written.file)];
+  if (state.session?.native_tools) return [changeReview(detail)];
+  const steps = (state.sessionSlots?.openSteps || []).filter((step) => step.toolName === approval.tool_name &&
+    (step.files ? step.files.some((f) => f.path === approval.path) : toolPath(step.args) === approval.path));
+  const diff = steps.length === 1 && toolKind(approval.tool_name) === "edit" ? editDiff(steps[0]) : "";
+  // Eva writes out every hidden sign in the detail. The step has the text as the agent sent it.
+  if (!diff || writeOut(diff) !== diff) return detail ? [changeReview(detail)] : [];
+  return [changeReview(diff, { diff: true }),
+    el("details", { class: "work-change-review" }, el("summary", { text: "The exact call" }),
+      el("pre", { class: "work-approval-cmd", tabIndex: 0, text: detail }))];
+}
+
+// The event of a step has only its first words. The question itself has all of it, and it can be
+// allowed only then.
+async function loadWholeStep(approval) {
+  if (approval.loading) return;
+  approval.loading = true;
+  approval.failed = false;
+  const { sessionId } = state;
+  let whole = null;
+  try {
+    const now = await fetchWorkSession(sessionId, { after: state.lastSeq });
+    whole = now.pending_approvals?.find((a) => a.request_id === approval.request_id);
+  } catch { /* It says so below. */ }
+  approval.loading = false;
+  approval.failed = !whole;
+  if (state.sessionId !== sessionId || !state.pendingApprovals.includes(approval)) return;
+  if (whole) state.pendingApprovals = state.pendingApprovals.map((a) => (a === approval ? whole : a));
+  renderPendingCards({ force: true });
+}
+
+/** Whether the card has all of the step, so that a person can say yes to it. */
+const isShown = (approval) => !approval.partial && !approval.cut;
+
+const WORK_SESSION_ALLOW_KEYS = new Set(["file", "app", "read_web", "new_packages", "read_outside", "tool"]);
+
+function workSessionAllowKey(approval) {
+  const key = typeof approval?.session_allow_key === "string" ? approval.session_allow_key.trim() : "";
+  if (key === "plugin_reads" && approval?.app?.read_scope && !approval.partial) return key;
+  return WORK_SESSION_ALLOW_KEYS.has(key) ? key : "";
+}
+
+function workSessionAllowTitle(key) {
+  switch (key) {
+    case "file":
+      return "Allow reversible file changes in this same folder for this live session (clears if the session ends or the mode, safety level, or folder changes).";
+    case "app":
+      return "Allow opening only this app for this live session (other apps and commands still ask; clears if the session ends or the mode or safety level changes).";
+    case "read_outside":
+      return "Allow reading ordinary files directly in the same folder for this live session (subfolders and sensitive files still ask).";
+    case "read_web":
+      return "Allow opening web pages and searching the web for this live session. Files are not included.";
+    case "new_packages":
+      return "Allow fetching new packages for this live session.";
+    default:
+      return "Allow routine calls to this tool for this live session.";
+  }
 }
 
 function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
   const reqId = approval.request_id;
   const busy = Boolean(state.approvalBusy.get(reqId));
   const errText = state.approvalError.get(reqId) || "";
+  if (approval.trust) {
+    return folderQuestion(approval.trust, {
+      id: reqId, cls: "work-approval-card", error: errText, busy,
+      answer: (pick) => handleDecideApproval(reqId, { yes: "allow", no: "deny" }[pick] || pick),
+    });
+  }
   const irreversible = Boolean(approval.irreversible);
+  const allowKey = !irreversible && !approval.cut ? workSessionAllowKey(approval) : "";
+  if (approval.app) {
+    const all = approval.covered;
+    return appQuestion(approval.app, {
+      id: reqId, cls: "work-approval-card", why: approval.reason, error: errText, busy, kind: allowKey,
+      everything: all && allowAllButton(access.asking, { disabled: busy }), notAll: all && whyNotAll(access.asking),
+      answer: (pick) => handleDecideApproval(reqId, { once: "allow", kind: "allow_session", reads: "allow_reads" }[pick] || pick),
+    });
+  }
   const confirming = state.approvalConfirm.has(reqId);
-  const headline = String(approval.summary || approval.title || "The agent wants to continue");
+  const headline = approvalHeadline(approval);
   const headId = "work-approval-" + safeId(reqId);
   const contextId = headId + "-context";
+  const isOutsideFolder = Boolean(
+    approval.outside_folder ||
+      approval.reason === "read_outside" ||
+      allowKey === "read_outside",
+  );
+  // Only offer a repeat choice when the daemon supplies a valid scoped/safe session_allow_key.
+  const canRemember = Boolean(allowKey);
 
   const card = el("section", {
     class: "work-approval-card",
     tabIndex: -1,
     attrs: {
       "aria-labelledby": headId,
-      "aria-describedby": contextId,
-      "aria-keyshortcuts": "Enter Escape",
+      ...(irreversible || isOutsideFolder ? { "aria-describedby": contextId } : {}),
+      "aria-keyshortcuts": "Enter A S D Escape",
       "data-approval-id": reqId,
       "data-irreversible": irreversible ? "true" : "false",
     },
@@ -5211,7 +6179,14 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
           }
           return;
         }
-        if (ev.key === "Enter" && ev.target === card) {
+        const pick = answerKey(ev);
+        if (pick && pick !== "deny" && !isShown(approval)) return;
+        if (pick === "deny" || (pick === "kind" && canRemember && !confirming)) {
+          ev.preventDefault();
+          handleDecideApproval(reqId, pick === "deny" ? "deny" : "allow_session");
+          return;
+        }
+        if (pick === "once") {
           ev.preventDefault();
           if (irreversible && !confirming) {
             state.approvalConfirm.add(reqId);
@@ -5224,43 +6199,43 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
     },
   });
 
-  const isOutsideFolder = Boolean(
-    approval.outside_folder ||
-      approval.reason === "read_outside" ||
-      approval.session_allow_key === "read_outside" ||
-      approval.session_allow_key === "write_outside",
-  );
-  // Keep the session identity separate from the tool's summary and command.
   const session = state.session;
-  const origin = [session?.harness && harnessLabel(session.harness), session?.project_name || session?.project_id];
-  card.append(
-    el("p", {
-      class: "work-card-eyebrow", id: contextId,
-      attrs: { "data-tone": irreversible ? "danger" : "warn" },
-    },
-      el("span", { text: irreversible
-        ? "Needs your OK · Cannot be undone"
-        : isOutsideFolder
-          ? "Needs your OK · Outside project folder"
-          : "Needs your OK" }),
-      el("bdi", { class: "work-approval-context", text: origin.filter(Boolean).join(" · ") }),
-    ),
-    el("h2", { class: "work-card-title", id: headId, text: headline }),
-  );
+  if (irreversible || isOutsideFolder) {
+    card.append(
+      el("p", {
+        class: "work-card-eyebrow", id: contextId,
+        attrs: { "data-tone": irreversible ? "danger" : "warn" },
+      },
+        el("span", { text: irreversible ? "Cannot be undone" : "Outside project folder" }),
+      ),
+    );
+  }
+  const folder = String(approval.folder || "").trim();
+  card.append(el("h2", { class: "work-card-title", id: headId, text: headline, attrs: folder ? { title: folder } : {} }));
 
   const command = approvalCommand(approval);
   if (command) {
-    card.append(buildCommandBlock(reqId, command));
-  } else if (approval.path) {
+    card.append(buildCommandBlock(reqId, command, folder));
+  } else if (approval.path && !/ and \d+ more( files?)?$/.test(headline)) {
     if (!headline.endsWith(" " + approval.path) && headline !== approval.path) {
       card.append(el("p", { class: "work-approval-path mono", text: approval.path }));
     }
-    if (session?.native_tools && ["edit_file", "write_file"].includes(approval.tool_name)) {
-      card.append(nativeChangeReview(approval));
-    }
-  } else if (approval.detail && approval.detail !== headline) {
-    card.append(el("p", { class: "work-approval-detail", text: approval.detail }));
+    if (!approval.partial) card.append(...changeNodes(approval));
+  } else if (session?.native_tools && approval.tool_name === "manage_skill") {
+    if (!approval.partial) card.append(...changeNodes(approval));
+  } else if (!approval.partial && approval.detail && approval.detail !== headline) {
+    card.append(...(isLong(approval.detail) ? wholeText(approval.detail, { class: "work-approval-cmd" })
+      : [el("p", { class: "work-approval-detail", tabIndex: 0, text: approval.detail })]));
   }
+  if (approval.partial) {
+    card.append(approval.failed
+      ? el("p", { class: "ask-line" }, "Eva could not read all of this step. ",
+        el("button", { class: "btn link sm", type: "button", text: "Try again", on: { click: () => { void loadWholeStep(approval); renderPendingCards({ force: true }); } } }))
+      : el("p", { class: "ask-line", text: "Reading all of this step…" }));
+    if (!approval.failed) void loadWholeStep(approval);
+  }
+  if (approval.cut) card.append(notice("warn", LEFT_OUT));
+  if (command && approval.also) card.append(...wholeText(approval.also, { class: "work-approval-cmd" }));
   if (approval.reason) {
     card.append(el("p", { class: "work-approval-reason", text: approval.reason }));
   }
@@ -5271,7 +6246,7 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
       el(
         "div",
         { class: "work-approval-confirm", attrs: { "data-approval-confirm-step": reqId } },
-        el("p", { text: "This cannot be undone. Approve it once?" }),
+        el("p", { text: "This cannot be undone. Allow it once?" }),
         el(
           "div",
           { class: "work-approval-actions" },
@@ -5279,7 +6254,7 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
             class: "btn sm danger",
             type: "button",
             disabled: busy,
-            text: busy ? "Sending…" : "Yes, approve once",
+            text: busy ? "Sending…" : "Yes, allow once",
             attrs: { "data-approval-action": "confirm-allow", "data-approval-id": reqId },
             on: { click: () => handleDecideApproval(reqId, "allow") },
           }),
@@ -5302,11 +6277,11 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
     return card;
   }
 
-  const allowBtn = el("button", {
+  const allowBtn = !approval.cut && el("button", {
     class: "btn sm" + (isPrimaryAction && !irreversible ? " primary" : ""),
     type: "button",
-    disabled: busy,
-    text: busy ? "Sending…" : irreversible ? "Approve…" : isOutsideFolder || session?.native_tools ? "Approve once" : "Approve",
+    disabled: busy || approval.partial,
+    text: busy ? "Sending…" : irreversible ? "Allow…" : isQuestion(approval.tool_name) ? "Yes" : ALLOW_ONCE,
     attrs: { "data-approval-action": "allow", "data-approval-id": reqId },
     on: {
       click: () => {
@@ -5319,18 +6294,13 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
       },
     },
   });
-  // Current servers send null when this request can only be decided once.
-  const canRemember = !irreversible && (approval.session_allow_key ||
-    (!isOutsideFolder && !Object.prototype.hasOwnProperty.call(approval, "session_allow_key")));
   const allowSessionBtn = canRemember
     ? el("button", {
-        class: "btn sm",
+        class: "btn sm quiet",
         type: "button",
-        disabled: busy,
-        text: isOutsideFolder ? "Allow for this session" : "Approve for this session",
-        title: isOutsideFolder || approval.session_allow_key === "file"
-          ? "Allow this tool on ordinary files in the same folder for this live session."
-          : "Allow routine calls to this tool for this live session.",
+        disabled: busy || approval.partial,
+        text: allowKey === "read_web" ? "Allow web reads in this session" : ALLOW_KIND,
+        title: workSessionAllowTitle(allowKey),
         attrs: { "data-approval-action": "allow_session", "data-approval-id": reqId },
         on: { click: () => handleDecideApproval(reqId, "allow_session") },
       })
@@ -5339,11 +6309,14 @@ function buildApprovalCard(approval, { isPrimaryAction = false } = {}) {
     class: "btn sm quiet",
     type: "button",
     disabled: busy,
-    text: isOutsideFolder ? "Skip" : "Deny",
+    text: isQuestion(approval.tool_name) ? "No" : "Deny",
     attrs: { "data-approval-action": "deny", "data-approval-id": reqId },
     on: { click: () => handleDecideApproval(reqId, "deny") },
   });
-  card.append(el("div", { class: "work-approval-actions" }, allowBtn, allowSessionBtn, denyBtn));
+  const everything = approval.covered && !approval.cut ? allowAllButton(access.asking, { disabled: busy }) : null;
+  card.append(el("div", { class: "work-approval-actions" }, allowBtn, allowSessionBtn, everything, denyBtn, !approval.cut && keysHint(canRemember)));
+  const notAll = approval.covered && !approval.cut ? whyNotAll(access.asking) : null;
+  if (notAll) card.append(notAll);
   return card;
 }
 
@@ -5352,20 +6325,23 @@ function questionText(q) {
   return text || "The agent has a question.";
 }
 
-function fieldDraft(reqId) {
-  if (!state.questionDrafts.has(reqId)) state.questionDrafts.set(reqId, {});
-  return state.questionDrafts.get(reqId);
+const answerStore = (kind) => (kind === "password" ? state.secretAnswers : state.questionDrafts);
+
+function fieldDraft(reqId, kind = "text") {
+  const store = answerStore(kind);
+  if (!store.has(reqId)) store.set(reqId, {});
+  return store.get(reqId);
 }
 
-function fieldInitial(reqId, field) {
-  const draft = state.questionDrafts.get(reqId);
+function fieldInitial(reqId, field, kind) {
+  const draft = answerStore(kind).get(reqId);
   if (draft && Object.prototype.hasOwnProperty.call(draft, field.name)) return draft[field.name];
   return field.value === undefined ? null : field.value;
 }
 
 function fieldOptions(field) {
   return (Array.isArray(field.options) ? field.options : [])
-    .map((o) => (o && typeof o === "object" ? { value: String(o.value ?? o.label ?? ""), label: String(o.label ?? o.value ?? "") } : { value: String(o), label: String(o) }))
+    .map((o) => (o && typeof o === "object" ? { value: String(o.value ?? o.label ?? ""), label: writeOut(o.label ?? o.value ?? "") } : { value: String(o), label: writeOut(o) }))
     .filter((o) => o.label || o.value);
 }
 
@@ -5374,10 +6350,10 @@ function buildFormField(reqId, field, busy, headingId = "") {
   const kind = String(field.kind || "text").toLowerCase();
   const baseId = "wq-" + safeId(reqId) + "-" + safeId(name);
   const required = Boolean(field.required);
-  const label = String(field.label || name || "Answer");
-  const initial = fieldInitial(reqId, field);
+  const label = writeOut(field.label || name || "Answer");
+  const initial = fieldInitial(reqId, field, kind);
   const setDraft = (val) => {
-    fieldDraft(reqId)[name] = val;
+    fieldDraft(reqId, kind)[name] = val;
   };
   // A single prompt can name the card from inside its native label or legend.
   const prompt = headingId ? el("span", {
@@ -5517,11 +6493,28 @@ function buildQuestionCard(q) {
   const reqId = q.request_id;
   const busy = Boolean(state.questionBusy.get(reqId));
   const errText = state.questionError.get(reqId) || "";
+  if (q.plan && q.options?.length === 2) {
+    return planCard(q, {
+      sessionId: state.sessionId, busy, error: errText, draft: fieldDraft(reqId),
+      answer: async (option) => {
+        await handleAnswerQuestion(reqId, { answer: option });
+        return !state.questionError.get(reqId);
+      },
+      unsent: (note, why) => {
+        const box = state.sessionSlots?.composerInput;
+        if (!box) return;
+        box.value = [box.value, note].filter(Boolean).join("\n\n");
+        box.dispatchEvent(new Event("input"));
+        state.composerError = why;
+        syncComposerButtons();
+      },
+    });
+  }
   const fields = Array.isArray(q.fields) ? q.fields.filter((f) => f && f.name) : [];
   const method = String(q.method || "").toLowerCase();
   // OMP ask supplies the labels joined by newlines when it has no separate
   // message. Drop only the exact list, preserving any additional instructions.
-  const fieldList = fields.map(f => String(f.label || f.name).trim()).join("\n");
+  const fieldList = fields.map(f => writeOut(f.label || f.name).trim()).join("\n");
   const text = fields.length ? String(q.text || q.message || "").trim() : questionText(q);
   const [title, description] = [String(q.title || "").trim(), text]
     .filter((line, i, all) => line && line !== fieldList && all.indexOf(line) === i);
@@ -5605,7 +6598,7 @@ function buildQuestionCard(q) {
   }
 
   if (method === "confirm" || method === "select" || options.length) {
-    const choices = method === "confirm" && !options.length ? [{ label: "Yes", answer: "yes" }, { label: "No", answer: "no" }] : options.map((o) => ({ label: o, answer: method === "confirm" ? o.toLowerCase() : o }));
+    const choices = method === "confirm" && !options.length ? [{ label: "Yes", answer: "yes" }, { label: "No", answer: "no" }] : options.map((o) => ({ label: writeOut(o), answer: method === "confirm" ? o.toLowerCase() : o }));
     const row = el("div", {
       class: "work-question-options",
       attrs: { role: "group", "aria-labelledby": headId, "aria-keyshortcuts": "1 2 3 4 5 6 7 8 9" },
@@ -5696,18 +6689,30 @@ function pendingSignature() {
       (a) =>
         a.request_id +
         ":" +
-        a.session_allow_key +
+        workSessionAllowKey(a) +
         ":" +
         (state.approvalBusy.get(a.request_id) ? "1" : "0") +
         ":" +
         (state.approvalConfirm.has(a.request_id) ? "1" : "0") +
         ":" +
-        (state.expandedCommands.has(a.request_id) ? "1" : "0") +
         ":" +
         (state.approvalError.get(a.request_id) || ""),
     )
     .join("|");
-  return qPart + "##" + aPart;
+  const { state: asking, busy } = access.asking;
+  return [qPart, aPart, busy, asking?.asking_off, asking?.offered, asking?.reason].join("##");
+}
+
+// Drawing the cards again keeps the focus on the same card or button.
+function keepCardFocus(draw) {
+  const active = document.activeElement;
+  const id = state.sessionSlots.pendingSlot.contains(active) ? active.closest("[data-approval-id]")?.dataset.approvalId : "";
+  const action = id ? active.dataset.approvalAction || active.dataset.action || "" : "";
+  draw();
+  if (!id || document.activeElement !== document.body) return;
+  const card = [...state.sessionSlots.pendingSlot.querySelectorAll(".work-approval-card")].find((c) => c.dataset.approvalId === id);
+  const button = action && card?.querySelector('[data-approval-action="' + action + '"], [data-action="' + action + '"]');
+  (button || card)?.focus({ preventScroll: true });
 }
 
 function renderPendingCards({ force = false } = {}) {
@@ -5716,16 +6721,44 @@ function renderPendingCards({ force = false } = {}) {
   const sig = pendingSignature();
   if (!force && sig === state.lastPendingSig) return;
   state.lastPendingSig = sig;
+  keepCardFocus(drawPendingCards);
+  renderQueueChips();
+  syncComposerButtons();
+}
 
+function drawPendingCards() {
+  const slots = state.sessionSlots;
   clear(slots.pendingSlot);
   const hasQuestions = state.pendingQuestions.length > 0;
+  access.follow(state.session, isLiveSession(state.session));
+  const plain = state.pendingApprovals.filter((a) => a.covered && !a.irreversible && isShown(a)).map((a) => a.request_id);
+  if (plain.length > 1) {
+    slots.pendingSlot.append(el("button", { class: "btn sm work-allow-waiting", type: "button", text: "Allow all " + plain.length,
+      disabled: plain.some((id) => state.approvalBusy.get(id)), attrs: { "data-approval-action": "allow-waiting" }, on: { click: () => allowWaiting(plain) } }));
+  }
   state.pendingApprovals.forEach((a, idx) => {
     slots.pendingSlot.append(buildApprovalCard(a, { isPrimaryAction: !hasQuestions && idx === 0 }));
   });
   for (const q of state.pendingQuestions) {
     slots.pendingSlot.append(buildQuestionCard(q));
   }
-  syncComposerButtons();
+}
+
+const nativeGuidance = session => session?.harness === "eva" && session.native_tools;
+
+function canSteerWorkQueue(checking = false) {
+  const session = state.session;
+  return Boolean(session?.capabilities?.steer && composerMode() === "queue" &&
+    (session.harness === "omp" || nativeGuidance(session)) &&
+    !session.open_in_terminal && (checking || !sessionConnection().blocked) && !state.composerBusy &&
+    !state.resumeBusy && !state.headerActionBusy && !state.sessionSlots?.switching &&
+    !state.pendingApprovals.length && !state.pendingQuestions.length &&
+    !state.queue.some(item => item.mode === "next" && !item.held));
+}
+
+function queueShortcut(slots) {
+  return !slots.composerInput.value && !voiceListens("work-voice") && !slots.files.list().length &&
+    !slots.omp.images().length && !slots.files.reading() && !slots.omp.reading();
 }
 
 function renderQueueChips() {
@@ -5737,62 +6770,53 @@ function renderQueueChips() {
     return;
   }
   slots.queueBar.hidden = false;
-  state.queue.forEach((item, index) => {
-    const modeLabel = item.mode === "steer" ? "Next" : "Queued";
-    slots.queueBar.append(
-      el(
-        "span",
-        {
-          class: "work-queue-chip",
-          attrs: { "data-queue-index": String(index), "data-queue-mode": item.mode || "queue" },
-        },
-        el("span", { class: "work-queue-chip-mode", text: modeLabel }),
-        el("span", { class: "work-queue-chip-text", text: item.message || "" }),
-        el("button", {
-          class: "work-queue-chip-remove",
-          type: "button",
-          text: "×",
-          attrs: {
-            "aria-label": "Remove queued message: " + (item.message || ""),
-            "data-queue-remove": String(index),
-          },
-          on: { click: () => handleRemoveQueueItem(index) },
-        }),
-      ),
-    );
-  });
+  slots.canSteerQueue = canSteerWorkQueue();
+  slots.queueBar.append(...waitingMessages(state.queue, {
+    folder: state.pendingApprovals.some((approval) => approval.trust),
+    disabled: state.composerBusy,
+    onSteer: slots.canSteerQueue ? handleSendHeld : null,
+    shortcut: queueShortcut(slots),
+    onSend: (item) => handleSendHeld(item),
+    onRemove: (item, index) => handleRemoveQueueItem(index, item.id),
+  }));
 }
 
 function syncMonitor() {
   const slots = state.sessionSlots;
   if (!slots) return;
+  renderSessionNow();
   const s = state.session;
   const pending = state.pendingApprovals.length + state.pendingQuestions.length;
-  const busy = s && isLiveSession(s) && isSessionBusyStatus(s.status);
+  const busy = s && isLiveSession(s) && isSessionBusyStatus(s.status, s);
   const active = state.todos.find((t) => todoStatusLabel(t.status).key === "in_progress");
   const completed = state.todos.filter((t) => todoStatusLabel(t.status).key === "completed").length;
   const progress = state.todos.length ? completed + "/" + state.todos.length + " done" : "";
   const task = active && [active.phase, active.title].filter(Boolean).join(" › ");
-  const activity = busy && (task || slots.activeTool);
+  const activity = busy && (slots.waits ? slots.activeTool : task || slots.activeTool);
   let status = "Unavailable";
   if (!s && state.sessionLoading) status = "Loading…";
-  else if (s && !isLiveSession(s)) status = statusInfo(s.status).label;
+  else if (s && !isLiveSession(s)) status = (fromTerminal(s) ? sessionStatus(s, state.presets) : statusInfo(s.status)).label;
   else if (state.streamError) status = state.streamError;
   else if (state.reconnecting) status = "Reconnecting…";
   else if (s && !state.connected) status = "Connecting…";
-  else if (pending) status = "Needs you";
+  else if (pending) status = "";
   else if (s) status = activity || sessionStatus(s, slots.connections ?? state.presets).label;
-  const label = [status, progress].filter(Boolean).join(" · ");
+  const label = [status, status && progress].filter(Boolean).join(" · ");
   if (slots.stage.textContent !== label) {
     slots.stage.textContent = label;
     slots.stage.title = label;
   }
-  slots.stage.dataset.tone = pending || state.streamError || state.reconnecting ? "warn"
+  slots.stage.dataset.tone = !pending && s?.status === "needs_you" || state.streamError || state.reconnecting ? "warn"
     : state.connected && isLiveSession(s) ? "live" : "idle";
-  slots.reviewBtn.hidden = !pending && !slots.bannerSlot.childElementCount;
-  const review = pending ? "Review (" + pending + ")" : "See issue";
+  slots.reviewBtn.hidden = fromTerminal(s) || !slots.bannerSlot.childElementCount;
+  const review = "See issue";
   if (slots.reviewBtn.textContent !== review) slots.reviewBtn.textContent = review;
   slots.retryBtn.hidden = !state.streamError;
+  // Nothing runs or failed: the waiting card or heading says enough, so keep the box compact.
+  const quiet = Boolean(s && isLiveSession(s) && state.connected && (!busy || pending)
+    && !state.streamError && !state.reconnecting && [...slots.monitor.querySelectorAll("button")].every((button) => button.hidden));
+  slots.monitor.hidden = quiet && !slots.omp.meter.textContent.trim();
+  slots.monitor.classList.toggle("sr-only", quiet && Boolean(slots.omp.meter.textContent.trim()));
 }
 
 function syncComposerButtons() {
@@ -5802,87 +6826,88 @@ function syncComposerButtons() {
   const live = isLiveSession(s);
   const resumable = isResumable(s);
   const ended = !s || s.status === "ended";
-  const closed = ended || (!live && !resumable);
-  const busy = Boolean(s && live && isSessionBusyStatus(s.status));
+  const closed = ended || (!live && !resumable) || Boolean(s?.open_in_terminal);
+  const busy = Boolean(s && live && isSessionBusyStatus(s.status, s));
   const canSteer = Boolean(s && live && s.capabilities && s.capabilities.steer);
   syncMonitor();
   syncSessionModel(slots, s);
   const freehand = s?.harness === "freehand";
   const canQueue = s?.capabilities?.queue !== false;
   const canInterrupt = s?.capabilities?.interrupt !== false;
-  const hasText = Boolean(slots.composerInput.value.trim());
-  const pendingHoldsPrimary =
-    state.pendingQuestions.length > 0 || state.pendingApprovals.some((a) => !a.irreversible);
+  // Files alone are a message too, and so is what somebody is saying now.
+  const hasText = Boolean(slots.composerInput.value.trim()) || slots.files.ready() > 0 || voiceListens("work-voice");
 
-  slots.composerInput.disabled = closed || state.composerBusy || state.resumeBusy;
+  // Keep focus while the first queue request is in flight so a distinct second Enter is heard.
+  slots.composerInput.readOnly = Boolean(slots.queueing);
+  slots.composerInput.disabled = closed || (state.composerBusy && !slots.queueing) || state.resumeBusy;
+  if (state.queue.length) {
+    if (slots.canSteerQueue !== canSteerWorkQueue()) renderQueueChips();
+    const shortcut = slots.queueBar.querySelector("[data-queue-shortcut]");
+    if (shortcut) shortcut.hidden = !queueShortcut(slots);
+  }
   slots.composerInput.hidden = ended && !hasText;
-  slots.composerActions.hidden = ended;
+  slots.box.row.hidden = ended;
   slots.composerInput.placeholder = ended
     ? "This session has ended."
     : closed
-      ? "This session stopped. Start a new one to keep working."
+      ? (s.open_in_terminal ? "This chat is open in a terminal." : fromTerminal(s) ? "Go on in the terminal with eva -c." : "This session stopped. Start a new one to keep working.")
       : resumable
-        ? "Message the agent to resume where it left off…"
+        ? (fromTerminal(s) ? "Go on with this chat here…" : "Message the agent to resume where it left off…")
         : busy
           ? (canQueue ? "Queue a follow-up…" : "Draft your next message…")
-          : slots.timelineRows.size
-            ? "Message the agent…"
-            : "What should the agent do in this project?";
-
-  slots.sendBtn.textContent = state.composerBusy ? (resumable ? "Resuming…" : "Sending…") : busy ? "Queue" : "Send";
-  slots.sendBtn.className = "btn sm" + (pendingHoldsPrimary ? "" : " primary");
-  const blocked = sessionConnection().blocked;
-  slots.sendBtn.disabled = blocked || closed || state.composerBusy || state.resumeBusy || slots.switching || !hasText || (busy && !canQueue);
-  slots.steerBtn.textContent = freehand ? "Interrupt & send" : "Steer";
-
-  slots.steerBtn.hidden = !busy;
-  slots.steerBtn.disabled = blocked || closed || state.composerBusy || !canSteer || !hasText;
-  if (!canSteer && s) {
-    const reason = harnessLabel(s.harness) + " cannot change course in the middle of a turn.";
-    slots.steerBtn.title = reason;
-    slots.steerBtn.setAttribute("aria-disabled", "true");
-    slots.steerBtn.setAttribute("data-steer-disabled-reason", reason);
-  } else {
-    slots.steerBtn.title = freehand
-      ? "Cancel the current turn and send this next (Alt+Enter)"
-      : "Change direction during this turn (Alt+Enter)";
-    slots.steerBtn.removeAttribute("aria-disabled");
-    slots.steerBtn.removeAttribute("data-steer-disabled-reason");
+          : slots.goal.armed()
+            ? "Write the goal…"
+            : slots.timelineRows.size
+              ? "Message the agent…"
+              : "What should the agent do in this project?";
+  if (slots.queueing && !slots.queueing.stopped) {
+    slots.composerInput.placeholder = slots.queueing.guide ? "Sending guidance…" : "Queuing… Enter to guide the next step";
   }
 
-  slots.stopBtn.hidden = !busy || !canInterrupt;
-  slots.stopBtn.disabled = Boolean(state.headerActionBusy);
-  slots.stopBtn.textContent = state.headerActionBusy === "interrupt" ? "Stopping…" : "Stop";
+  const connection = sessionConnection();
+  const blocked = connection.blocked && !connection.checking;
+  slots.box.sync({ session: s, live, own: s ? sessionAccess(s) : "", closed: closed || state.composerBusy || state.resumeBusy });
+  slots.box.buttons({
+    busy, hasText,
+    sendWord: state.composerBusy ? (resumable ? "Resuming…" : "Sending…") : busy ? "Queue" : "",
+    sendTitle: busy ? "Send this when the turn ends (Enter)" : "Send (Enter)",
+    sendDisabled: blocked || closed || state.composerBusy || state.resumeBusy || slots.switching || !hasText || slots.omp.reading() || slots.files.reading() || (busy && !canQueue),
+    steerWord: freehand ? "Interrupt & send" : "Steer",
+    steerTitle: freehand ? "Cancel the current turn and send this next (Alt+Enter)"
+      : !nativeGuidance(s) ? "Change direction during this turn (Alt+Enter)"
+        : slots.files.ready() ? "Queue the message with its files for the next turn (Alt+Enter)"
+          : "Guide the next step without stopping this one (Alt+Enter)",
+    steerOff: s && !canSteer ? harnessLabel(s.harness) + " cannot change course in the middle of a turn." : "",
+    steerDisabled: blocked || closed || state.composerBusy || !canSteer || !hasText,
+    canStop: canInterrupt, stopping: state.headerActionBusy === "interrupt",
+  });
 
   if (closed) {
     slots.composerHint.textContent = "";
+  } else if (connection.checking) {
+    slots.composerHint.textContent = "Checking the model connection before sending…";
   } else if (blocked && isSignIn(s.model_connection)) {
     slots.composerHint.textContent = "Check your sign-in in Models before sending.";
+  } else if (blocked) {
+    slots.composerHint.textContent = "Check the model connection before sending.";
   } else if (resumable) {
-    slots.composerHint.textContent = "Sending a message resumes the session first.";
-  } else if (busy) {
-    slots.composerHint.textContent = [
-      canQueue && "Enter queues",
-      canSteer && (freehand ? "Alt+Enter interrupts & sends" : "Alt+Enter steers"),
-      canInterrupt && "Esc stops",
-    ].filter(Boolean).join(" · ");
+    slots.composerHint.textContent = fromTerminal(s) ? "" : "Sending a message resumes the session first.";
+  } else if (slots.omp.images().length && !hasText) {
+    slots.composerHint.textContent = "Write a few words about the image to send it.";
   } else {
-    slots.composerHint.textContent = "Enter sends · Shift+Enter for a new line";
+    slots.composerHint.textContent = !busy && state.queue.some((item) => item.held) ? "The waiting messages go first, then this one." : "";
   }
 
-  if (state.composerError) {
-    slots.composerErrorEl.textContent = state.composerError;
-    slots.composerErrorEl.hidden = false;
-  } else {
-    slots.composerErrorEl.textContent = "";
-    slots.composerErrorEl.hidden = true;
-  }
+  const problem = state.composerError || access.asking.error;
+  slots.composerErrorEl.textContent = problem;
+  slots.composerErrorEl.hidden = !problem;
 }
 
 function todoStatusLabel(raw) {
   const s = String(raw || "pending").toLowerCase();
   if (s === "completed" || s === "done") return { key: "completed", text: "Done" };
   if (s === "in_progress" || s === "active") return { key: "in_progress", text: "In progress" };
+  if (s === "skipped") return { key: "skipped", text: "Skipped" };
   return { key: "pending", text: "To do" };
 }
 
@@ -5898,6 +6923,7 @@ function sideHead(title, count) {
 function renderSidePane() {
   const slots = state.sessionSlots;
   if (!slots) return;
+  slots.omp.render();
 
   // 1. Tasks. A phase name is shown only when the list really has more than one phase.
   clear(slots.tasksSlot);
@@ -5943,7 +6969,7 @@ function renderSidePane() {
           el(
             "div",
             { class: "work-side-queue-copy" },
-            el("span", { class: "work-side-queue-mode", text: item.mode === "steer" ? "Next" : "Queued" }),
+            el("span", { class: "work-side-queue-mode", text: waitingWord(item) }),
             el("span", { class: "work-side-queue-text", text: item.message || "" }),
           ),
           el("button", {
@@ -5951,7 +6977,7 @@ function renderSidePane() {
             type: "button",
             text: "×",
             attrs: { "aria-label": "Remove queued message " + (index + 1), "data-side-queue-remove": String(index) },
-            on: { click: () => handleRemoveQueueItem(index) },
+            on: { click: () => handleRemoveQueueItem(index, item.id) },
           }),
         ),
       );
@@ -5990,6 +7016,9 @@ function renderSidePane() {
   clear(slots.infoSlot);
   slots.infoSlot.append(sideHead("About this session"));
   const s = state.session;
+  slots.panels.sync(s, s?.project_id ? { id: s.project_id, name: s.project_name || "Project" } : null);
+  linkFiles();
+  slots.infoSlot.hidden = !s && Boolean(state.sessionError);
   if (!s) {
     slots.infoSlot.append(el("p", { class: "work-side-empty", text: "Loading…" }));
   } else {
@@ -6004,14 +7033,19 @@ function renderSidePane() {
         ["Folder", el("span", { class: "mono", text: s.cwd || "—" })],
         ["Agent", sessionAgentLabel(s)],
         ["Preset", workPresetLabel(s) || "Default"],
-        ...(s.model_override ? [["Main model", s.model_override]] : []),
-        ...(s.model_effort ? [["Thinking", formatEffortLabel(s.model_effort)]] : []),
+        ...(s.current_model || s.model_override ? [["Main model", modelName(s, s.current_model || s.model_override)]] : []),
+        ...(movedToModel() && movedToModel() !== s.current_model ? [["Answers now", modelName(s, movedToModel())]] : []),
+        ...(lastRouting().thinking ? [["Thinking", lastRouting().thinking]]
+          : s.current_effort || s.model_effort ? [["Thinking", formatEffortLabel(s.current_effort || s.model_effort)]] : []),
+        ...(lastRouting().context ? [["Working context", lastRouting().context]] : []),
         ...(connection ? [["Model connection", connection.label],
           ["Tools", launch ? connection.detail : connection.tools]] : []),
-        ["Trust", sessionAccess(s)],
+        ["Access", sessionAccess(s, access.name())],
+        ["Apps", sessionApps(s)],
         ["Sandbox", sandboxText],
         ["Advisor", s.advisor ? "On" : "Off"],
-        ["Worktree", s.worktree ? "Separate worktree" : "Main checkout"],
+        ["Works in", s.worktree ? "Its own work copy" : "The project folder"],
+        ...(s.chat ? [["Started from", el("a", { href: chatHref(s.chat.agent, s.chat.thread), text: "Chat" })]] : []),
       ]),
     );
     if (launch) slots.infoSlot.append(launch);
@@ -6026,6 +7060,7 @@ function renderSessionAll({ forcePending = false } = {}) {
   renderQueueChips();
   syncComposerButtons();
   renderSidePane();
+  state.sessionSlots?.left.refresh();
 }
 
 // Many live events can arrive at once; draw at most once per frame.
@@ -6050,13 +7085,14 @@ function flushSessionRender() {
   }
   const dirty = state.dirty;
   state.dirty = new Set();
-  const pin = dirty.has("timeline") && isNearBottom();
+  const pin = (dirty.has("timeline") || dirty.has("pending")) && isNearBottom();
   if (dirty.has("header")) renderSessionHeader();
   if (dirty.has("timeline")) renderTimeline();
   if (dirty.has("pending")) renderPendingCards();
   if (dirty.has("queue")) renderQueueChips();
   if (dirty.has("header") || dirty.has("pending") || dirty.has("composer")) syncComposerButtons();
   if (dirty.has("side")) renderSidePane();
+  if (["header", "pending", "queue", "side"].some((part) => dirty.has(part))) state.sessionSlots.left.refresh();
   syncMonitor();
   if (pin) scrollToBottom();
 }
@@ -6088,7 +7124,7 @@ function isMergeOf(next, existing) {
 }
 
 function applyIncomingEvent(ev) {
-  if (!ev || typeof ev !== "object") return;
+  if (!ev || typeof ev !== "object" || (ev.session_id && ev.session_id !== state.sessionId)) return;
   const seq = Number(ev.seq) || 0;
   if (seq > 0) {
     const existing = state.eventsBySeq.get(seq);
@@ -6110,11 +7146,14 @@ function applyIncomingEvent(ev) {
     const next = String(p.status || "").toLowerCase();
     if (next) {
       const wasLive = isLiveSession(state.session);
+      const wasBusy = isSessionBusyStatus(state.session.status, state.session);
       state.session.status = next;
       state.session.live = ["starting", "running", "needs_you", "idle"].includes(next);
       if (Object.prototype.hasOwnProperty.call(p, "last_error")) state.session.last_error = p.last_error;
       state.session.last_error_code = p.last_error_code || "";
-      parts.push("header", "composer");
+      const turnDone = next === "idle" || (next === "needs_you" && !isSessionBusyStatus(next, state.session));
+      if (turnDone) folderChanged();
+      parts.push("header", "composer", "side");
       needsYouChanged = true;
       if (!state.session.live) {
         state.pendingApprovals = [];
@@ -6125,28 +7164,41 @@ function applyIncomingEvent(ev) {
           // Fetch the tail once more: the turn's text is merged now, and it says whether the
           // session can be resumed.
           refreshTailQuietly();
+          readLateLesson();
         }
-      } else if (next === "idle") {
+      } else if (turnDone) {
         // The turn ended. Eva merged its deltas into finished messages that are not sent over
         // the stream, so read the tail again instead of trusting the pieces held here.
         refreshTailQuietly();
       }
+      if (wasBusy && !isSessionBusyStatus(next, state.session) && state.session.harness === "eva") {
+        refreshWorkChange(state.sessionId);
+      }
     }
   } else if (kind === "status") {
     const st = String(p.state || "").toLowerCase();
-    if (st === "model_selected" && state.session && typeof p.model === "string") {
-      state.session.model_override = p.model;
-      state.session.model_effort = typeof p.effort === "string" ? p.effort : "";
+    access.heard(st);
+    if (st === "access_changed" && state.session) {
+      Object.assign(state.session, { trust_mode: p.trust_mode, access: p.access });
+      parts.push("header", "side");
+    } else if (st === "model_selected" && state.session && typeof p.model === "string") {
+      state.session.model_override = state.session.current_model = p.model;
+      state.session.model_effort = state.session.current_effort = typeof p.effort === "string" ? p.effort : "";
+      if (typeof p.preset === "string") state.session.preset = p.preset;
+      state.sessionSlots?.files.forget();
       parts.push("header", "side", "composer");
+    } else if (/^(omp_|helper_|routing$)/.test(st)) {
+      parts.push("side");
     } else if (st === "ui_cancelled" && p.target_id) {
       state.pendingQuestions = state.pendingQuestions.filter((q) => q.request_id !== p.target_id);
       state.pendingApprovals = state.pendingApprovals.filter((a) => a.request_id !== p.target_id);
-      state.questionDrafts.delete(p.target_id);
+      forgetAnswer(p.target_id);
       state.approvalConfirm.delete(p.target_id);
       parts.push("pending");
       needsYouChanged = true;
     } else if (st === "question_answered" && p.request_id) {
       const before = state.pendingQuestions.length;
+      forgetAnswer(p.request_id);
       state.pendingQuestions = state.pendingQuestions.filter((q) => q.request_id !== p.request_id);
       if (state.pendingQuestions.length !== before) {
         parts.push("pending");
@@ -6159,12 +7211,22 @@ function applyIncomingEvent(ev) {
         parts.push("pending");
         needsYouChanged = true;
       }
+    } else if (st === "goal") {
+      state.sessionSlots?.goal.follow(p.goal);
+      state.sessionSlots?.box.model.querySelector(".model-trigger")?.update({});
+      parts.push("composer");
     } else if (st === "expired") {
-      state.pendingApprovals = [];
-      state.pendingQuestions = [];
+      // Eva Native keeps its question when only an approval expired.
+      const gone = (item) => !Array.isArray(p.request_ids) || p.request_ids.includes(item.request_id);
+      state.pendingApprovals = state.pendingApprovals.filter((item) => !gone(item));
+      state.pendingQuestions = state.pendingQuestions.filter((item) => !gone(item));
       parts.push("pending");
       needsYouChanged = true;
+    } else if (st === "files" && state.session?.harness === "eva") {
+      refreshWorkChange(state.sessionId);
     }
+  } else if (kind === "tool_end") {
+    if (!["read", "search", "list", "fetch", "websearch", "todo", "ask"].includes(toolKind(p.tool_name))) folderChanged();
   } else if (kind === "assistant_text") {
     dropMergedRun(seq, "text_delta");
   } else if (kind === "thinking_text") {
@@ -6200,6 +7262,8 @@ function applyIncomingEvent(ev) {
     parts.push("side");
   } else if (kind === "error" && state.session) {
     state.session.last_error = p.message || "Error";
+  } else if (kind === "turn_end" && state.session?.harness === "eva") {
+    refreshWorkChange(state.sessionId);
   }
 
   scheduleSessionRender(parts);
@@ -6210,14 +7274,20 @@ function applyDetail(detail, { replaceEvents = false } = {}) {
   if (!detail) return;
   if (detail.session) state.session = detail.session;
   if (Array.isArray(detail.pending_approvals)) state.pendingApprovals = detail.pending_approvals;
-  if (Array.isArray(detail.pending_questions)) state.pendingQuestions = detail.pending_questions;
+  if (Array.isArray(detail.pending_questions)) {
+    state.pendingQuestions = detail.pending_questions;
+    const waiting = new Set(state.pendingQuestions.map((q) => q.request_id));
+    for (const id of [...state.questionDrafts.keys()]) if (!waiting.has(id)) forgetAnswer(id);
+  }
   if (Array.isArray(detail.queue)) state.queue = detail.queue;
   if (Array.isArray(detail.todos)) state.todos = detail.todos;
+  state.sessionSlots?.goal.follow(detail.goal);
   const events = Array.isArray(detail.events) ? detail.events : [];
   if (replaceEvents) {
     state.eventsBySeq = new Map();
     state.lastSeq = 0;
     state.hasMoreBefore = Boolean(detail.events_has_more_before);
+    rememberBefore(events);
     for (const ev of events) {
       const seq = Number(ev.seq) || 0;
       if (seq > 0) {
@@ -6234,6 +7304,27 @@ function applyDetail(detail, { replaceEvents = false } = {}) {
 
 // Re-reads the latest events and puts them in place of what is held for the same seq range.
 // Older pages loaded with "Show earlier" and newer events that arrived meanwhile are kept.
+// Eva Native looks back once a session has ended. Its line comes after the stream has closed.
+function readLateLesson() {
+  const slots = state.sessionSlots;
+  if (state.session?.harness !== "eva") return;
+  for (const seconds of [15, 45, 120]) setTimeout(() => {
+    if (state.sessionSlots === slots && !isLiveSession(state.session)) refreshTailQuietly();
+  }, seconds * 1000);
+}
+
+// A terminal writes into its own file and sends nothing, so the page looks for what is new there.
+function readAlong(slots) {
+  clearTimeout(slots.readAlong);
+  slots.readAlong = setTimeout(async () => {
+    if (state.sessionSlots !== slots) return;
+    const s = state.session;
+    // A terminal can also take over a chat that rests here.
+    if (!document.hidden && s?.harness === "eva" && !(isLiveSession(s) && isSessionBusyStatus(s.status))) await refreshTailQuietly();
+    if (state.sessionSlots === slots) readAlong(slots);
+  }, state.session?.open_in_terminal ? 2000 : 8000);
+}
+
 async function refreshTailQuietly() {
   const id = state.sessionId;
   if (!id) return;
@@ -6396,6 +7487,7 @@ function loadTrustNamesQuietly() {
       state.presets = res;
       if (state.mode === "session" && state.sessionSlots) {
         renderSessionHeader();
+        renderSessionBanner();
         renderSidePane();
         syncComposerButtons();
       }
@@ -6403,6 +7495,20 @@ function loadTrustNamesQuietly() {
     .catch(() => {
       state.trustNamesLoading = false;
     });
+}
+
+function refreshWorkChange(sessionId) {
+  if (state.mode !== "session" || state.sessionId !== sessionId || state.session?.harness !== "eva") {
+    void refreshLastChange(null);
+    return;
+  }
+  const place = workChangePlace(sessionId);
+  void refreshLastChange(place, {
+    canRefresh: () => state.mode === "session" && state.sessionId === sessionId && state.session?.harness === "eva",
+    onUpdate: () => {
+      if (state.mode === "session" && state.sessionId === sessionId) renderTimeline();
+    },
+  });
 }
 
 async function loadSessionData(sessionId, { quiet = false } = {}) {
@@ -6425,9 +7531,14 @@ async function loadSessionData(sessionId, { quiet = false } = {}) {
     if (!state.scrolledInitially) {
       state.scrolledInitially = true;
       scrollToBottom();
+      requestAnimationFrame(() => {
+        if (state.sessionSlots === slots) scrollToBottom();
+      });
     }
     stopStreamOnly();
     if (isLiveSession(state.session)) startSessionStream(sessionId);
+    readAlong(slots);
+    refreshWorkChange(sessionId);
     refreshNeedsYouCountQuietly();
     loadTrustNamesQuietly();
   } catch (err) {
@@ -6438,12 +7549,31 @@ async function loadSessionData(sessionId, { quiet = false } = {}) {
   }
 }
 
+// Eva's own events first. Before the first of them come the turns from before Work.
+async function readBefore() {
+  if (!state.hasMoreBefore) {
+    const part = await fetchEarlierTurns(state.before.id, state.before.first);
+    return () => {
+      state.before = { ...state.before, first: part.first, turns: [...part.turns, ...state.before.turns] };
+      return part.turns.length;
+    };
+  }
+  const res = await fetchWorkSessionHistory(state.sessionId, { before: firstLoadedSeq(), limit: HISTORY_PAGE });
+  const events = Array.isArray(res?.events) ? res.events : [];
+  return () => {
+    for (const ev of events) {
+      const seq = Number(ev.seq) || 0;
+      if (seq > 0 && !state.eventsBySeq.has(seq)) state.eventsBySeq.set(seq, ev);
+    }
+    state.hasMoreBefore = Boolean(res?.has_more_before) && events.length > 0;
+    rememberBefore(events);
+    return events.length;
+  };
+}
+
 async function loadEarlier() {
   const slots = state.sessionSlots;
-  if (state.loadingEarlier || !state.hasMoreBefore || !state.session) return;
-  const id = state.sessionId;
-  const before = firstLoadedSeq();
-  if (!before) return;
+  if (state.loadingEarlier || !isMoreBefore() || !state.session) return;
   state.loadingEarlier = true;
   state.earlierError = "";
   renderEarlierControl();
@@ -6451,20 +7581,15 @@ async function loadEarlier() {
   const prevHeight = host ? host.scrollHeight : 0;
   const prevTop = host ? host.scrollTop : 0;
   try {
-    const res = await fetchWorkSessionHistory(id, { before, limit: HISTORY_PAGE });
+    const add = await readBefore();
     if (state.sessionSlots !== slots) return;
-    const events = res && Array.isArray(res.events) ? res.events : [];
-    for (const ev of events) {
-      const seq = Number(ev.seq) || 0;
-      if (seq > 0 && !state.eventsBySeq.has(seq)) state.eventsBySeq.set(seq, ev);
-    }
-    state.hasMoreBefore = Boolean(res && res.has_more_before) && events.length > 0;
+    const found = add();
     state.loadingEarlier = false;
     renderTimeline();
     renderSessionHeader();
     // Keep the reader's place: the new messages appear above what they were reading.
     if (host) host.scrollTop = prevTop + (host.scrollHeight - prevHeight);
-    announce(events.length ? "Showing earlier messages" : "This is the start of the session");
+    announce(found ? "Showing earlier messages" : "This is the start of the session");
     const btn = state.sessionSlots && state.sessionSlots.earlierSlot.querySelector("[data-work-show-earlier]");
     if (btn) btn.focus({ preventScroll: true });
   } catch (err) {
@@ -6480,15 +7605,19 @@ async function loadEarlier() {
 // ---------------------------------------------------------------------------
 
 async function handleComposerSubmit(mode) {
+  if (voiceSends("work-voice", mode)) return;
   const slots = state.sessionSlots;
   if (!slots || slots.switching || state.composerBusy || state.resumeBusy || !state.session) return;
   if (handleTemplateCommand(slots.composerInput, "Work")) return;
   const before = state.lastSeq;
   const text = protectedDraftText(slots.composerInput.value.trim());
-  if (!text) return;
+  if ((!text && !slots.files.ready()) || slots.omp.reading() || slots.files.reading()) return;
   const s = state.session;
   const resuming = isResumable(s);
-  if (sessionConnection().blocked) return;
+  // A first keystroke can beat the account lookup on a deep link. Let the
+  // send-time check supersede that lookup, keeping the draft until delivery.
+  const connection = sessionConnection();
+  if (connection.blocked && !connection.checking) return;
   if (!isLiveSession(s) && !resuming) return;
   if (mode === "steer" && (!s.capabilities?.steer || !isSessionBusyStatus(s.status))) return;
   if (mode === "queue" && s.capabilities?.queue === false) {
@@ -6499,6 +7628,15 @@ async function handleComposerSubmit(mode) {
 
   if (!state.pendingSubmissionId) state.pendingSubmissionId = freshSubmissionId();
   const submissionId = state.pendingSubmissionId;
+  const sessionId = state.sessionId;
+  const typed = state.composerDraft;
+  // Keep the draft saved until the receipt. An attachment always needs its own turn.
+  const queueing = mode === "queue" && nativeGuidance(s) && canSteerWorkQueue(connection.checking) && !state.queue.length &&
+    text && !slots.files.list().length && !voiceListens("work-voice") ? { guide: false } : null;
+  if (queueing) {
+    slots.queueing = queueing;
+    slots.composerInput.value = "";
+  }
   state.composerBusy = true;
   state.composerError = "";
   syncComposerButtons();
@@ -6507,14 +7645,28 @@ async function handleComposerSubmit(mode) {
   try {
     if (s.model_connection || followsNativeOrder(s.harness, s.preset)) {
       if (!await refreshSessionConnection(slots)) throw new Error("The connection changed. Review it before sending.");
-      if (sessionConnection().blocked) throw new Error("Check the model connection before sending.");
+      if (sessionConnection().blocked || (connection.checking && !slots.connections)) {
+        throw new Error("Check the model connection before sending.");
+      }
     }
-    const res = await sendWorkSessionInput(state.sessionId, {
-      mode: resuming ? "send" : mode,
-      message: text,
+    const files = await slots.files.send();
+    if (!text && !files.length) throw new Error("The files were taken out, so nothing was sent.");
+    const guide = mode === "steer" && nativeGuidance(s);
+    const message = await keepDraftSecrets(text) ?? text;
+    if (queueing?.stopped) throw new Error("Stopped before queuing. Your message is still here.");
+    const res = await sendWorkSessionInput(sessionId, {
+      mode: resuming ? "send" : guide ? (files.length ? "queue" : "guide") : mode,
+      message,
       submissionId,
+      images: slots.omp.images(),
+      files,
+      persistent: slots.goal.armed() ? slots.goal.limits() : null,
     });
-    if (state.sessionSlots !== slots) return;
+    slots.goal.sent();
+    slots.files.sent(files);
+    if (state.sessionSlots !== slots) return forgetSent(sessionId, typed);
+    slots.omp.sent();
+    slots.queueing = null;
     state.composerBusy = false;
     state.pendingSubmissionId = "";
     state.composerDraft = "";
@@ -6536,19 +7688,83 @@ async function handleComposerSubmit(mode) {
     renderSidePane();
     if (isLiveSession(state.session) && !state.streamAbort) startSessionStream(state.sessionId);
     slots.composerInput.focus({ preventScroll: true });
+    if (queueing?.guide && !queueing.stopped && canSteerWorkQueue()) {
+      // The queue event and the POST may arrive in either order. Never pick a different row.
+      const item = res?.queue?.find(row => row.submission_id === submissionId);
+      if (item && canSteerQueued(item)) await handleSendHeld(item, true);
+    }
   } catch (err) {
     const blocked = await refreshRejectedSignIn(slots, err);
     if (state.sessionSlots !== slots) return;
+    if (slots.queueing) {
+      slots.queueing = null;
+      slots.composerInput.value = typed;
+    }
     state.composerBusy = false;
     const pluginStop = err?.code === OMP_PLUGIN_STOP;
-    state.composerError = blocked ? "" : pluginStop ? "Your message wasn’t sent." : (err && err.message) || "Could not send the message.";
+    const modelMissing = err?.code === OMP_MODEL_MISSING;
+    state.modelMissing ||= modelMissing;
+    if (modelMissing) state.resumeError = err.message || "";
+    state.composerError = blocked ? "" : pluginStop || modelMissing ? "Your message wasn’t sent." : (err && err.message) || "Could not send the message.";
     syncComposerButtons();
+    renderQueueChips();
     if (resuming || blocked || pluginStop) renderSessionBanner();
     if (pluginStop && isLiveSession(state.session)) refreshTailQuietly();
   }
 }
 
-async function handleResumeSession() {
+// One of the steps under an answer. Its words go out as they stand on the button.
+async function sendNextStep(message) {
+  const slots = state.sessionSlots;
+  if (state.composerBusy || state.resumeBusy) return;
+  const resuming = isResumable(state.session);
+  state.composerBusy = true;
+  state.composerError = "";
+  syncComposerButtons();
+  try {
+    await sendWorkSessionInput(state.sessionId, { mode: "next_step", message });
+    if (state.sessionSlots === slots && resuming) await loadSessionData(state.sessionId, { quiet: true });
+  } catch (err) {
+    if (state.sessionSlots === slots) state.composerError = err?.message || "Could not send the message.";
+  }
+  if (state.sessionSlots !== slots) return;
+  state.composerBusy = false;
+  syncComposerButtons();
+}
+
+async function changeGoal(slots, action, limits) {
+  if (action === "stop") return handleInterruptSession();
+  try {
+    const { goal } = await changeWorkGoal(state.sessionId, action, limits);
+    if (state.sessionSlots !== slots) return;
+    slots.goal.follow(goal);
+    slots.box.model.querySelector(".model-trigger")?.update({});
+    if (isResumable(state.session)) await loadSessionData(state.sessionId, { quiet: true });
+  } catch (err) {
+    if (state.sessionSlots === slots) slots.goal.failed(err?.message || "Could not change this.");
+  }
+}
+
+// Words that were spoken in a session which is no longer on the screen. They wait in its message.
+function keepSpoken(sessionId, words) {
+  const text = joinWords(keptMessage(sessionId), words);
+  keepMessage(sessionId, text);
+  if (state.sessionId === sessionId) state.composerDraft = text;
+}
+
+// The person left while this message was sent. Do not offer the same words again.
+function forgetSent(sessionId, typed) {
+  if (!state.sessionSlots || state.sessionId !== sessionId) {
+    if (keptMessage(sessionId) === typed) keepMessage(sessionId, "");
+    return;
+  }
+  if (state.composerDraft !== typed) return;
+  const { composerInput } = state.sessionSlots;
+  composerInput.value = "";
+  composerInput.dispatchEvent(new Event("input"));
+}
+
+async function handleResumeSession(model = "") {
   const slots = state.sessionSlots;
   if (!state.session || state.resumeBusy || state.composerBusy || !isResumable(state.session)) return;
   if (sessionConnection().blocked) return;
@@ -6561,9 +7777,11 @@ async function handleResumeSession() {
       if (!await refreshSessionConnection(slots)) throw new Error("The connection changed. Review it before resuming.");
       if (sessionConnection().blocked) throw new Error("Check the model connection before resuming.");
     }
-    await resumeWorkSession(state.sessionId);
+    await resumeWorkSession(state.sessionId, model);
     if (state.sessionSlots !== slots) return;
     state.resumeBusy = false;
+    state.resumeModel = "";
+    state.modelMissing = false;
     state.composerError = "";
     announce("Session resumed");
     await loadSessionData(state.sessionId, { quiet: true });
@@ -6573,6 +7791,7 @@ async function handleResumeSession() {
     if (state.sessionSlots !== slots) return;
     state.resumeBusy = false;
     state.resumeError = blocked ? "" : (err && err.message) || "Could not resume the session.";
+    state.modelMissing ||= err?.code === OMP_MODEL_MISSING;
     if (err && (err.code === "not_resumable" || err.code === "session_ended")) {
       await loadSessionData(state.sessionId, { quiet: true });
       if (slots !== state.sessionSlots) return;
@@ -6582,13 +7801,41 @@ async function handleResumeSession() {
   }
 }
 
-async function handleRemoveQueueItem(index) {
+async function handleSendHeld(item, fromReceipt = false) {
+  const slots = state.sessionSlots;
+  if (!slots || !state.session || state.composerBusy || (!fromReceipt && !state.queue.includes(item)) ||
+      (!item.held && !canSteerWorkQueue())) return;
+  const before = state.lastSeq;
+  const resuming = !isLiveSession(state.session);
+  state.composerError = "";
+  state.composerBusy = true;
+  renderQueueChips();
+  syncComposerButtons();
+  try {
+    const res = await sendHeldMessage(state.sessionId, item.id, !item.held && nativeGuidance(state.session));
+    if (state.sessionSlots !== slots) return;
+    if (before === state.lastSeq && Array.isArray(res?.queue)) state.queue = res.queue;
+    announce(item.held ? "Sent the waiting message" : "This message goes next.");
+  } catch (err) {
+    if (state.sessionSlots !== slots) return;
+    state.composerError = (err && err.message) || "Could not send the waiting message.";
+  }
+  state.composerBusy = false;
+  renderQueueChips();
+  renderSidePane();
+  syncComposerButtons();
+  // Eva resumed the session first; load it fresh and follow it live again.
+  if (resuming && !state.composerError) await loadSessionData(state.sessionId, { quiet: true });
+  else refreshTailQuietly();
+}
+
+async function handleRemoveQueueItem(index, id = "") {
   const slots = state.sessionSlots;
   const before = state.lastSeq;
   if (!state.session) return;
   state.composerError = "";
   try {
-    const res = await removeWorkSessionQueueItem(state.sessionId, index);
+    const res = await removeWorkSessionQueueItem(state.sessionId, id || index);
     if (state.sessionSlots !== slots) return;
     if (before !== state.lastSeq) {
       refreshTailQuietly();
@@ -6622,10 +7869,11 @@ async function handleAnswerQuestion(requestId, answer) {
     if (answer && answer.cancelled) payload.cancelled = true;
     else if (answer && answer.data) payload.data = answer.data;
     else payload.answer = answer && typeof answer.answer === "string" ? answer.answer : "";
+    const { questionDrafts, answerForm } = state;
     const res = await answerWorkSessionQuestion(state.sessionId, payload);
+    forgetAnswer(requestId, questionDrafts, answerForm);
     if (state.sessionSlots !== slots) return;
     state.questionBusy.delete(requestId);
-    state.questionDrafts.delete(requestId);
     if (answer && answer.cancelled) state.skippedQuestions.add(String(requestId));
     state.pendingQuestions = state.pendingQuestions.filter((q) => q.request_id !== requestId);
     if (before === state.lastSeq && res?.session) state.session = { ...state.session, ...res.session };
@@ -6646,6 +7894,7 @@ async function handleDecideApproval(requestId, decision) {
   const slots = state.sessionSlots;
   const before = state.lastSeq;
   if (!state.session || state.approvalBusy.get(requestId)) return;
+  const folder = state.pendingApprovals.some((a) => a.request_id === requestId && a.trust);
   state.approvalBusy.set(requestId, true);
   state.approvalError.delete(requestId);
   renderPendingCards();
@@ -6654,13 +7903,12 @@ async function handleDecideApproval(requestId, decision) {
     if (state.sessionSlots !== slots) return;
     state.approvalBusy.delete(requestId);
     state.approvalConfirm.delete(requestId);
-    state.expandedCommands.delete(requestId);
     state.pendingApprovals = state.pendingApprovals.filter((a) => a.request_id !== requestId);
     if (before === state.lastSeq && res?.session) state.session = { ...state.session, ...res.session };
     renderSessionHeader();
     renderPendingCards();
     syncComposerButtons();
-    announce(decision === "deny" ? "Denied" : "Approved");
+    announce(folder ? (decision === "later" ? "Nothing was kept" : "Your answer is saved") : decision === "deny" ? "Denied" : "Approved");
     refreshNeedsYouCountQuietly();
   } catch (err) {
     if (state.sessionSlots !== slots) return;
@@ -6676,6 +7924,7 @@ async function handleInterruptSession() {
   if (!state.session || state.headerActionBusy || !isLiveSession(state.session)
       || !isSessionBusyStatus(state.session.status) || state.session.capabilities?.interrupt === false) return;
   state.headerActionBusy = "interrupt";
+  if (slots?.queueing) slots.queueing.stopped = true;
   state.headerError = "";
   renderSessionHeader();
   syncComposerButtons();
@@ -6698,9 +7947,29 @@ async function handleInterruptSession() {
   }
 }
 
-async function handleEndSession() {
-  const slots = state.sessionSlots;
+function handleHandover() {
+  const s = state.session;
+  if (!s) return;
+  createHandover(s, {
+    canAsk: isLiveSession(s),
+    onAsk: (message) => sendWorkSessionInput(s.id, { mode: composerMode(), message }),
+    onContinue: (prompt) => {
+      prepareWorkLaunch(s.project_id, prompt);
+      window.location.hash = "#/work/p/" + encodeURIComponent(s.project_id) + "?launch=1";
+    },
+  });
+}
+
+function handleEndSession() {
   if (!state.session || state.headerActionBusy || state.session.status === "ended") return;
+  const slots = state.sessionSlots;
+  const talked = sortedEvents().some((ev) => ev.kind === "user_message") || state.hasMoreBefore;
+  if (!talked) return void endNow();
+  endSession(async () => { if (state.sessionSlots === slots) await endNow(); });
+}
+
+async function endNow() {
+  const slots = state.sessionSlots;
   state.headerActionBusy = "end";
   state.headerError = "";
   renderSessionHeader();
@@ -6742,7 +8011,7 @@ export function renderWork(host, ctx = {}) {
   const nextRouteKey = nextSessionId ? "session:" + nextSessionId : nextProjectId ? "project:" + nextProjectId : "hub";
 
   const launch = nextMode === "hub" && (params.launch === "1" || params.launch === "review");
-  const alreadyMounted = state.routeKey === nextRouteKey && state.launch === launch && Boolean(state.root) && host.contains(state.root);
+  const alreadyMounted = state.routeKey === nextRouteKey && state.launch === launch && !params.watch && Boolean(state.root) && host.contains(state.root);
 
   if (alreadyMounted) {
     if (nextMode === "hub") {
@@ -6760,6 +8029,7 @@ export function renderWork(host, ctx = {}) {
   state.projectFilter = nextProjectId;
 
   if (nextMode === "hub") {
+    void refreshLastChange(null);
     state.sessionId = "";
     // A session just started in this tab may have changed a project's
     // saved account. Only mount launch controls from this visit's read.
@@ -6768,8 +8038,8 @@ export function renderWork(host, ctx = {}) {
     state.memoryScopes = null;
     state.hubBanner = null;
     mountHubShell(host);
-    if (pausedLauncher?.routeKey === nextRouteKey && pausedLauncher.launch === launch && !preparedLaunch) {
-      state.hubSlots.launch = pausedLauncher;
+    if (!preparedLaunch && draftHere("launcher")) {
+      // loadHubData reopens the launcher the person left here.
     } else if (!launch && !nextProjectId && preparedLaunch?.choice?.setup) {
       // First steps has no Chat draft. Reloading after Cancel should show Work.
       state.hubSlots.launch = preparedLaunch;
@@ -6782,10 +8052,11 @@ export function renderWork(host, ctx = {}) {
       state.hubSlots.launch = { projectId: nextProjectId, prompt };
     }
     preparedLaunch = null;
-    pausedLauncher = null;
+    // "Session activity" opens the Watch tab on that session.
+    state.hubSlots.watch = typeof params.watch === "string" ? params.watch : "";
     loadHubData();
+    if (state.hubSlots.watch) state.root.querySelector('#work-mode-tabs [data-tab="watch"]')?.click();
   } else {
-    pausedLauncher = null;
     resetSessionState(nextSessionId);
     mountSessionShell(host);
     loadSessionData(nextSessionId);
@@ -6794,13 +8065,7 @@ export function renderWork(host, ctx = {}) {
 }
 
 export function stopWork() {
-  if (
-    location.hash !== "#/models" &&
-    !location.hash.startsWith("#/models?") &&
-    !location.hash.startsWith("#/work")
-  ) {
-    pausedLauncher = null;
-  }
+  if (state.mode === "session") void refreshLastChange(null);
   stopWatch();
   teardownRuntime();
   state.root = null;

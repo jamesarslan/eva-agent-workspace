@@ -26,7 +26,7 @@ fn inventory(cfg: &EvaConfig, db: &EvaDb, query: Sources) -> Option<Value> {
     if query.manage {
         if let Some(p) = prefs.as_mut() { p.options.tools = None; }
     }
-    let policy = agent_spaces::plugin_policy(cfg,&agent.id,cap,prefs.as_ref());
+    let policy = agent_spaces::agent_policy(cfg,&agent.id,cap,prefs.as_ref());
     let folder = if query.project_id.is_empty() {
         cfg.agent_workspace_path(&agent.id, &db.data_dir()).ok()?
     } else {
@@ -39,7 +39,7 @@ fn inventory(cfg: &EvaConfig, db: &EvaDb, query: Sources) -> Option<Value> {
         path
     };
     let allowed = prefs.as_ref().and_then(|p|p.options.tools.as_ref()).map(|scope|scope.skills.as_slice());
-    let skills = market::available_skills(cfg, db, &agent.id, cap, &folder, allowed, prefs.as_ref(), query.manage).into_iter()
+    let skills = market::available_skills(cfg, db, &agent.id, cap, &folder, allowed, prefs.as_ref(), Some(&query.project_id), query.manage).into_iter()
         .map(|s| json!({"name":s.name, "description":s.description.chars().take(180).collect::<String>()}))
         .collect::<Vec<_>>();
     let servers = eva_mcp::CustomMcpStore::new(db.data_dir())

@@ -6,19 +6,17 @@
 
 Keep the programs from the same download together. Use a separate terminal window from any other foreground Eva. From the unpacked folder, run `./bin/eva try` on macOS or Linux, or `.\bin\eva.exe try` in Windows PowerShell. If Eva is already on your path, `eva try` runs the matching installed programs with fresh trial data.
 
-Eva opens the real web interface on a free port at `127.0.0.1`. Leave the terminal open. Choose **Sign in with trial file**, then select `secrets.env` at the **Trial sign-in file** path in that terminal. You can paste the path into the file chooser. On a Mac, press **Command+Shift+G** first.
+Eva opens the real web interface on a free port at `127.0.0.1`, with a link that signs in one browser. Press **Connect this browser**. Leave the terminal open. The link works once, within 10 minutes. Eva keeps the trial sign-in in page memory, so after a reload or a sign-out press **Enter** in that terminal for a new link. Your regular Eva sign-in stays separate.
 
-The browser checks that the file belongs to this trial before using its token to sign in. The file stays on this computer. If the file option is unavailable, open it privately and paste only the value after the equals sign on the first line. Keep the file private.
+Without the link, choose **Sign in with trial file** and select `secrets.env` at the **Trial sign-in file** path in that terminal. On a Mac, press **Command+Shift+G** in the file chooser to paste the path. The browser checks that the file belongs to this trial before it uses its token. The file stays on this computer. Keep it private.
 
-The `?trial=1` in the printed address tells the page to show trial instructions. It contains no credentials. Eva keeps the trial sign-in in page memory. After reloading or signing out, use the same file while the trial is running. Your regular Eva sign-in stays separate.
-
-- **Choose your own browser** with `eva try --no-open`. Open the printed address, for example in a private window.
+- **Choose your own browser** with `eva try --no-open`. It prints the link instead. Open it, for example in a private window.
 - **Copy the token** with `eva try --copy-token` if you are at the computer and want to use the clipboard. Clipboard history and sync can keep a copy. Clear them after pasting. Eva never prints the token.
 - **Stop the trial** with **Ctrl+C** in that terminal. Close the browser tab when done. You can leave any other Eva running.
 
 **Try a project.** On Windows, macOS and Linux, each launch creates a separate temporary home and prints a work folder inside it. Put a practice project in that folder, then add it under **Projects**. The browser accepts paths inside the trial home. Use a disposable copy because approved tools can change files and run with your computer user's permissions.
 
-**Explore before connecting a model.** In a new trial Chat, choose a project below the message box and select **Inspect project**. Eva checks the selected folder locally, identifies file types and may suggest a test command. It flags partial scans and leaves the command for you to review. With no project selected, **Run offline checks** exercises the file tools and folder memory in temporary folders. Neither action sends a message or calls a model. Choose **Connect a model** for a conversation.
+**Explore before connecting a model.** In a new trial Chat, choose a project in the message box and select **Inspect project**. Eva checks the selected folder locally, identifies file types and may suggest a test command. It flags partial scans and leaves the command for you to review. With no project selected, **Run offline checks** exercises the file tools and folder memory in temporary folders. Neither action sends a message or calls a model. Choose **Connect a model** for a conversation.
 
 If you already have accounts in this Eva, select one in Chat. With no configured model, Eva Native lets you draft a message and keeps **Send** off. Use **Connect a model**, then **Back to Chat** in the same tab to return to your folder and draft. Review the account before sending. A command-line agent may use its own sign-in and billing.
 
@@ -47,11 +45,20 @@ eva setup
 `eva setup` plans and runs six steps in order:
 
 1. **Data folder (`DataDir`)**: Creates the data folder if needed (`~/.eva-runtime` by default, or `EVA_HOME` when set) and tightens its permissions to owner-only (`mode 700` on Unix).
-2. **Configuration file (`ConfigFile`)**: Writes a default loopback-only `<EVA_HOME>/eva.toml` with `chat_engine = "harness"` if one does not exist yet. If port `4310` is already in use, setup picks the next free loopback port automatically. If a healthy local model server is already running on loopback, setup offers it as the initial `[[lanes]]` entry. Existing `eva.toml` files are never overwritten (older configs without `chat_engine` stay on `"classic"` until you switch with `eva settings set chat_engine harness`).
+2. **Configuration file (`ConfigFile`)**: Writes a default loopback-only `<EVA_HOME>/eva.toml` with `chat_engine = "harness"` if one does not exist yet. If port `4310` is already in use, setup picks the next free loopback port automatically. If a healthy local model server is already running on loopback, setup offers it as the initial `[[lanes]]` entry. When another command wrote `eva.toml` first and Eva never ran in that folder, setup adds the port and `chat_engine` where they are missing and keeps the rest. An Eva that already ran keeps her file, and stays on `"classic"` until you switch with `eva settings set chat_engine harness`.
 3. **Sign-in token (`AuthToken`)**: Generates a random sign-in token using the operating system's random number generator and writes `EVA_API_BEARER_TOKEN=...` to `<EVA_HOME>/secrets.env` with owner-only permissions (`mode 600` on Unix). Existing tokens are kept.
 4. **Start-up unit (`AutoStart`)**: Unless `--no-autostart` is passed, registers a per-user start-up unit pointing at `eva-d` and `EVA_HOME` so Eva starts automatically when you sign in.
 5. **Local model scan (`LocalModelScan`)**: Scans loopback ports for a running OpenAI-compatible model server and records what it finds.
 6. **Health checks (`DoctorCheck`)**: Runs `eva doctor` and reports anything that needs attention.
+
+After successful interactive setup you can choose [optional batteries](commands.md#eva-batteries). Press Enter for **Manual** to leave them alone. **Balanced** includes SearXNG in local Docker and the Rust Firecrawl Local page reader when their prerequisites are available. **All** adds the other eligible downloads. The preview shows what can be installed and what Eva will skip. Neither choice changes your safety level.
+
+```sh
+eva setup --dry-run --batteries balanced
+eva setup --yes --batteries balanced
+```
+
+Use `--batteries manual` or `--batteries all` for the other choices. `--yes` alone leaves optional tools alone. Setup skips the interactive battery question during recovery. Use `eva batteries` later to review the available tools.
 
 Setup also sets the [safety level](safety.md#the-safety-level): how much Eva may do on this computer without asking. At a terminal it asks first, with the three levels explained in two lines each:
 
@@ -100,7 +107,7 @@ The sign-in token is stored in `<EVA_HOME>/secrets.env` under the key `EVA_API_B
 eva setup token
 ```
 
-To copy the token directly to your clipboard without showing it on screen:
+`eva open` signs your browser in on this computer without it. To copy the token to your clipboard without showing it on screen:
 
 ```sh
 eva setup token --copy
@@ -118,6 +125,8 @@ When `--no-autostart` is not passed, `eva setup` installs a per-user start-up un
 | macOS | `launchd` user agent | `~/Library/LaunchAgents/dev.eva.daemon.plist` (`dev.eva.daemon`) |
 | Windows | Task Scheduler (per-user at sign-in) | `EvaDaemon` |
 
+The [Windows setup file](getting-started.md#on-windows-the-setup-file) needs no task: it adds the program beside the clock, `eva-tray.exe`, to the programs that start when you sign in, and that program starts Eva. `eva service status` names which of the two starts her.
+
 The unit sets `EVA_HOME` to your data folder and launches `eva-d`. Once it is running, open the web interface with:
 
 ```sh
@@ -125,6 +134,24 @@ eva open
 ```
 
 If you skipped autostart with `--no-autostart`, start `eva-d` directly in a terminal (with `EVA_HOME` set if you use a custom data folder) and then run `eva open` in another terminal.
+
+## The Eva app on a Mac
+
+The app is a window for the same service. It makes the same plan as `eva setup` and shows it as a page.
+
+- **Window**: Eva's own pages, already signed in. Other links open in your browser. Closing the window leaves Eva running.
+- **Menu bar**: Eva's state, what waits for you, **Open Eva**, **Pause notifications for an hour** and **Quit Eva**. Quitting also stops an `eva-d` that the app itself started. One that starts when you sign in goes on.
+- **Permissions**: **Settings → This computer** shows each permission with its state now and one button. The first steps show the same list.
+
+| Permission | What for | Whom macOS counts it to |
+|---|---|---|
+| Notifications | Something waits for you or is done | Eva |
+| Start when you sign in | Routines and messages from your phone work without opening Eva first | `eva-d` in **Login Items** |
+| Accessibility, only with [Computer Use](plugins.md#set-up-computer-use) | Bringing another app to the front | DSH Computer Use |
+
+macOS asks by itself the first time Eva opens a folder such as Documents, or another computer in your network. Eva cannot press any of these questions for you, and she can only open the page of System Settings for something you once refused. A phone or another computer sees the states without buttons.
+
+**Start when you sign in** writes the same start-up entry as `eva setup`. When you turn it on in Settings, it counts from your next sign-in. From the disk image Eva refuses it, because macOS would not find her there after a restart.
 
 ## Managing the background service (`eva service`)
 
@@ -137,6 +164,8 @@ eva service stop
 eva service restart
 eva service logs [-n 50] [-f]
 ```
+
+`stop` and `restart` also work for an Eva that `eva open --start` or the menu of `eva` started, without a start-up unit. She goes on when you close that terminal. An `eva-d` that you started by hand ends with Ctrl+C in its own terminal.
 
 ## Installing next to an Eva that already runs on this computer
 
@@ -151,11 +180,11 @@ When another Eva is already using port `4310`, `eva setup --dry-run --no-autosta
 ```text
 Setup plan (dry run — no changes will be made):
 1. [will do]      The data folder at /home/user/eva-second will be tightened so it is private to you (mode 700).
-2. [will do]      Port 4310 is in use, so Eva will listen on 4311. Eva will write a default configuration at /home/user/eva-second/eva.toml (listening on 127.0.0.1:4311) with the local model lane (llama.cpp server: Qwen3.5-9B).
+2. [will do]      Port 4310 is in use, so Eva will listen on 4311. Eva will write her settings to /home/user/eva-second/eva.toml (listening on 127.0.0.1:4311) with the model server found here (llama.cpp server: Qwen3.5-9B).
 3. [will do]      Eva will create a random sign-in token at /home/user/eva-second/secrets.env, private to you (mode 600).
 4. [left out]     Starting Eva with this computer was not requested (--no-autostart).
 5. [note]         Eva will use the model server found on this computer: llama.cpp server (Qwen3.5-9B at http://127.0.0.1:8081/v1).
-6. [will do]      Eva will check this computer's health with eva-doctor and report anything that needs attention.
+6. [will do]      Eva will check this computer and say what needs attention.
 ```
 
 What happens step by step:

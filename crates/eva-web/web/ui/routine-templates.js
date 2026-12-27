@@ -1,5 +1,6 @@
 // Local, editable starting points. Opening one does not contact a model,
 // connect an account, save a schedule, or start a run.
+import { dayWords } from "./schedule-days.js";
 import { el } from "./dom.js";
 import { icon } from "./components.js";
 import { action, chip, field, head, note, row, select, sheet, stack, sub } from "./studio.js";
@@ -38,6 +39,7 @@ const examples = [
 function frequency(schedule){
   if (schedule.kind==="after_run") return schedule.when==="done"?"After success":"After failure";
   if (schedule.kind==="every_hours") return "Every "+schedule.hours+" hours";
+  if (schedule.on) return dayWords(schedule.kind,schedule.on)+" · "+schedule.time;
   if (schedule.time) return (schedule.kind==="daily"?"Daily":"Weekdays")+" · "+schedule.time;
   return "Manual";
 }

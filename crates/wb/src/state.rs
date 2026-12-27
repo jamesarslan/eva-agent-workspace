@@ -144,7 +144,6 @@ pub struct App {
     pub last_mem_poll: Instant,
     pub mem: MemorySnapshot,
     pub status_note: String,
-    pub speed_history: Vec<u64>,
 }
 
 impl App {
@@ -165,8 +164,7 @@ impl App {
             last_poll: Instant::now() - Duration::from_secs(10),
             last_mem_poll: Instant::now(),
             mem: snapshot_memory(),
-            status_note: "Pure Rust · RAM Guard active".into(),
-            speed_history: vec![42, 54, 58, 63, 71, 68, 74, 82, 79, 88, 92, 85, 76, 89, 94, 86, 78, 91, 96, 88],
+            status_note: String::new(),
         };
         if app.db_path.exists() {
             if let Ok(db) = crate::registry_db::RegistryDb::open(app.db_path.clone()) {
@@ -273,6 +271,12 @@ impl App {
             .collect()
     }
 
+    /// Tokens per second that were measured in the loaded runs, oldest first. Runs without a
+    /// measurement are left out.
+    pub fn measured_speeds(&self) -> Vec<f64> {
+        self.instances.iter().rev().map(|i| i.tok_per_s).filter(|s| *s > 0.0).collect()
+    }
+
     pub fn focused_instance(&self) -> Option<&LiveInstance> {
         let vis = self.visible_instances();
         vis.get(self.selected_instance.min(vis.len().saturating_sub(1))).copied()
@@ -322,7 +326,7 @@ impl App {
             self.demo_mode = false;
             self.instances.clear();
             self.events.clear();
-            self.status_note = "Exited demo simulation".into();
+            self.status_note = "Left the example runs".into();
             return;
         }
         if let Ok(conn) = Connection::open(&self.db_path) {
@@ -467,13 +471,6 @@ impl App {
         self.tick = self.tick.wrapping_add(1);
         if self.boot_frames > 0 {
             self.boot_frames -= 1;
-        }
-        if self.tick % 8 == 0 {
-            let next_val = 62 + ((self.tick * 13 + 7) % 36);
-            self.speed_history.push(next_val);
-            if self.speed_history.len() > 36 {
-                self.speed_history.remove(0);
-            }
         }
         if self.last_mem_poll.elapsed() >= Duration::from_secs(2) {
             self.mem = snapshot_memory();

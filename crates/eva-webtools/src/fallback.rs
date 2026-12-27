@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::backend::{PageContent, SearchResult, WebBackend};
+use crate::backend::{PageContent, WebBackend};
 use crate::config::WebConfig;
 use crate::error::WebError;
 use crate::html::html_to_markdown;
@@ -11,8 +11,6 @@ use crate::net::{
 };
 
 /// Direct HTTP fetcher that reduces HTML pages to Markdown locally.
-///
-/// Does not support `search_web` (`supports_search() == false`).
 pub struct FallbackBackend {
     config: WebConfig,
     resolver: Arc<dyn HostResolver>,
@@ -43,7 +41,7 @@ impl WebBackend for FallbackBackend {
     fn read_page(&self, url: &str) -> Result<PageContent, WebError> {
         let fetched = fetch_with_redirects(
             url,
-            &self.config.allowed_hosts,
+            &self.config.hosts(),
             self.config.max_redirects,
             self.config.timeout,
             self.config.max_response_bytes,
@@ -80,13 +78,5 @@ impl WebBackend for FallbackBackend {
             final_url: fetched.final_url,
             markdown: reduced.markdown,
         })
-    }
-
-    fn search_web(&self, _query: &str, _limit: usize) -> Result<Vec<SearchResult>, WebError> {
-        Err(WebError::SearchUnsupported)
-    }
-
-    fn supports_search(&self) -> bool {
-        false
     }
 }

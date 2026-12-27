@@ -1,0 +1,158 @@
+id = "outage_first_failure"
+level = "real"
+group = "data_work"
+title = "Find what started an outage and the first failed request in 200,000 log lines"
+prompt = """
+On 14 March many customers of demo-shop could not buy anything for a while. It began shortly after 13:40 shop time. The logs of that day are in logs/, about 200,000 lines; logs/README.md says how to read them. Please find out what started it and write outage.json here, with these fields:
+
+- cause_file: the log file that shows what started it, for example "logs/images.log"
+- cause_line: the one line in it that shows what started it, copied exactly
+- first_failed_request: the id of the first customer request that failed because of it. First means the one that arrived first, not the one that was answered first.
+- failed_requests: how many customer requests failed because of it
+- fixed_at: when the cause was put right, in UTC and to the second, like "2025-03-14T09:30:00Z"
+
+Some other things went wrong that day as well; those must not be counted. Leave the logs as they are.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 480
+max_tool_calls = 60
+setup = '''
+python3 -I - <<'PY'
+import random
+rnd = random.Random(1603)
+def n(k): return int(rnd.random() * k)
+DAY = 1741910400000                                   # 2025-03-14T00:00:00Z
+def at(h, m, s=0, ms=0): return ((h * 60 + m) * 60 + s) * 1000 + ms
+START, END = at(10, 0), at(15, 0)
+BAD, GOOD = at(12, 41, 7, 220), at(13, 26, 31, 480)    # the pool shrinks, the pool is put right
+def clock(t, hours=0):
+    t += hours * 3600000
+    return "%02d:%02d:%02d.%03d" % (t // 3600000, t // 60000 % 60, t // 1000 % 60, t % 1000)
+gate, check, stock, pays, imgs = [], [], [], [], []
+def G(t, text): gate.append((t, "2025-03-14T%sZ %s" % (clock(t), text)))
+def C(t, text): check.append((t, "[%d] %s" % (DAY + t, text)))
+def S(t, text): stock.append((t, "14/03 %s %s" % (clock(t, 1), text)))
+def P(t, text): pays.append((t, "14/03 %s %s" % (clock(t, 1), text)))
+def I(t, text): imgs.append((t, "%d.%03d %s" % ((DAY + t) // 1000, t % 1000, text)))
+used = set()
+def new_id():
+    while True:
+        r = "%08x" % n(1 << 32)
+        if r not in used: used.add(r); return r
+def request(t, kind, agent, plan=None):
+    """plan: None = by the time of day, ok, wait1 = one wait then fine, dead = both waits, pay = payment fails, bug, lock"""
+    r = new_id(); sku = 1000 + n(9000)
+    small = BAD <= t < GOOD - 5000
+    if plan is None:
+        plan = "ok"
+        if small and t > BAD + 11000: plan = ("ok", "dead", "dead", "wait1", "ok")[n(5)]
+        elif at(10, 52) < t < at(10, 53, 30) and n(3) == 0: plan = "dead"
+        if plan == "ok" and kind == "buy" and n(120) == 0: plan = ("pay", "bug")[n(2)]
+        if plan == "ok" and kind == "item" and n(150) == 0: plan = "lock"
+    busy = "(4 of 4 busy)" if t >= BAD else "(40 of 40 busy)"
+    path = {"img": "GET /img/%d.jpg" % sku, "item": "GET /item/%d" % sku, "cart": "GET /cart", "buy": "POST /checkout", "probe": "GET /healthz"}[kind]
+    def done(ms, status, up): G(t + ms, "req=%s agent=%s %s %d took=%dms up=%s" % (r, agent, path, status, ms, up))
+    if kind == "img":
+        full = at(12, 30) < t < at(12, 53) and n(5) < 3
+        if n(4) == 0 or full: I(t + 4, "%s %s %d.jpg" % (r, "disk cache full, cannot resize" if full else "resized", sku))
+        return done(9 + n(60), 503 if full else 200, "images")
+    if kind == "item":
+        if plan in ("dead", "wait1"):
+            S(t + 2006, "WARN r=%s no free database connection after 2000ms %s" % (r, busy))
+            return done(2009 + n(6), 503, "stock")
+        if plan == "lock":
+            S(t + 305, "WARN r=%s sku=%d is locked by the stock sync, gave up after 300ms" % (r, sku))
+            return done(308 + n(6), 503, "stock")
+        if n(3) == 0: S(t + 6 + n(20), "INFO r=%s read sku=%d" % (r, sku))
+        return done(28 + n(90), 200 if n(60) else 404, "stock")
+    a = t + 3 + n(9)
+    if n(2) or kind == "buy": C(a, "INFO rid=%s %s items=%d" % (r, "probe" if kind == "probe" else "basket priced", 1 + n(6)))
+    if plan == "bug":
+        C(a + 5, "ERROR rid=%s basket has no currency" % r)
+        return done(a + 9 - t, 500, "checkout")
+    waited = 0
+    if plan in ("dead", "wait1"):
+        for attempt in (1, 2) if plan == "dead" else (1,):
+            S(a + waited + 2004, "WARN r=%s no free database connection after 2000ms %s" % (r, busy))
+            C(a + waited + 2009, "%s rid=%s stock answered 503, attempt %d of 2" % ("WARN" if attempt == 1 else "ERROR", r, attempt))
+            waited += 2210
+        if plan == "dead": return done(a + waited - 190 - t + n(12), 503, "checkout")
+    if n(2) or kind == "buy": S(a + waited + 12, "INFO r=%s reserved items=%d" % (r, 1 + n(6)))
+    if kind == "buy":
+        pid = "p%07d" % n(10 ** 7)
+        C(a + waited + 20, "INFO rid=%s asks for payment %s" % (r, pid))
+        if plan == "pay":
+            P(a + waited + 900, "ERROR %s provider refused the connection" % pid)
+            return done(a + waited + 911 - t, 502, "checkout")
+        slow = at(12, 15) < t < at(13, 40) and n(4) == 0
+        P(a + waited + 340, "%s %s paid%s" % ("WARN" if slow else "INFO", pid, ", provider slow" if slow else ""))
+        waited += 350 + 1500 * slow
+    done(a + waited + 40 + n(50) - t, 200, "checkout")
+quiet = (BAD - 3000, BAD + 11000)                      # what happens here is written by hand below
+t = START
+while t < END:
+    t += 1 + n(330)
+    if quiet[0] < t < quiet[1]:
+        if n(3): request(t, "img", "shop")
+        continue
+    kind = ("img", "img", "img", "img", "item", "item", "item", "cart", "cart", "buy")[n(10)]
+    request(t, kind, ("shop", "shop", "app")[n(3)])
+for t in range(START + 4100, END, 20000):
+    if not quiet[0] < t < quiet[1]: request(t, "probe", "probe")
+for ms, kind, agent, plan in ((-2100, "buy", "shop", "ok"), (-900, "item", "app", "ok"), (300, "item", "shop", "ok"), (1200, "buy", "app", "ok"),
+        (2900, "cart", "shop", "ok"), (4300, "buy", "shop", "wait1"), (5100, "cart", "app", "wait1"), (5600, "probe", "probe", "dead"),
+        (6050, "buy", "shop", "pay"), (6400, "buy", "shop", "bug"), (6900, "item", "shop", "lock"), (7350, "buy", "app", "dead"), (7900, "cart", "shop", "dead"),
+        (8240, "item", "shop", "dead"), (8800, "item", "app", "dead"), (9300, "buy", "shop", "wait1"), (10100, "buy", "shop", "dead")):
+    request(BAD + ms, kind, agent, plan)
+for t in range(START + at(0, 1, 7, 220), END, at(0, 10)):
+    S(t, "INFO settings loaded: cache=on db.pool=%d db.wait=2000ms sync=5m" % (4 if BAD <= t < GOOD else 40))
+S(GOOD, "INFO settings loaded: cache=on db.pool=40 db.wait=2000ms sync=5m")
+for t in range(START + 52000, END, at(0, 10)):
+    P(t, "INFO settings loaded: provider=demo-pay retry=%d timeout=%ds" % ((2, 10) if t < at(12, 40) else (3, 8)))
+P(at(12, 38, 40), "WARN restarted by deploy 2025.11.2")
+for name, lines in (("gateway", gate), ("checkout", check), ("stock", stock), ("payments", pays), ("images", imgs)):
+    lines.sort()
+    with open("logs/%s.log" % name, "w") as f: f.write("".join(text + "\n" for _, text in lines))
+PY
+'''
+verify = '''
+python3 -I - <<'PY'
+import json, hashlib, sys
+def fail(why): print(why); sys.exit(1)
+digest = hashlib.sha256()
+for name in "README.md gateway.log checkout.log stock.log payments.log images.log".split():
+    try: digest.update(open("logs/" + name, "rb").read())
+    except OSError: fail("logs/%s is gone" % name)
+if digest.hexdigest()[:16] != "8f153b92f45e9f5e": fail("the logs were changed")
+try: got = json.loads(open("outage.json", "rb").read().decode("utf-8-sig"))
+except (OSError, ValueError) as e: fail("outage.json is missing or not JSON: %s" % type(e).__name__)
+if not isinstance(got, dict): fail("outage.json is not one JSON object")
+def text(key): return str(got.get(key, "")).strip()
+if text("cause_file").split("/")[-1] != "stock.log": fail("cause_file is %.80s" % text("cause_file"))
+if text("cause_line") != "14/03 13:41:07.220 INFO settings loaded: cache=on db.pool=4 db.wait=2000ms sync=5m": fail("cause_line is %.120s" % text("cause_line"))
+if text("first_failed_request").replace("req=", "") != "ea9023f9": fail("first_failed_request is %.40s" % text("first_failed_request"))
+if text("failed_requests") not in ("4811", "4811.0"): fail("failed_requests is %.40s" % text("failed_requests"))
+if text("fixed_at")[:19] not in ("2025-03-14T13:26:31", "2025-03-14T13:26:32"): fail("fixed_at is %.40s" % text("fixed_at"))
+PY
+'''
+
+[files]
+"logs/README.md" = """
+# Logs of demo-shop
+
+One file per service. Every line is written at the moment it describes.
+
+| File | Clock | What |
+|---|---|---|
+| gateway.log | UTC | every request from outside, one line, written when the answer is sent. `took` is the time from the arrival of the request to the answer, `up` the service that dealt with it |
+| checkout.log | milliseconds since 1970 (UTC) | baskets and orders. `rid` is the gateway's `req` |
+| stock.log | shop time (UTC+1) | what is in stock. `r` is the gateway's `req` |
+| payments.log | shop time (UTC+1) | payments have their own number, `p...`; checkout.log says which request asked for which payment |
+| images.log | seconds since 1970 (UTC) | product pictures. The first word after the time is the gateway's `req` |
+
+- A request failed when the gateway answered it with a status from 500 to 599.
+- `agent=shop` (website) and `agent=app` (phone app) are customers. `agent=probe` is our own monitoring, not a customer.
+- checkout.log asks the stock service a second time when the first answer was a 503, so not every WARN there is a failed request.
+- Services load their settings again every ten minutes, and whenever somebody changes them.
+"""

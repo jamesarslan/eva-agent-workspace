@@ -27,7 +27,7 @@ fn configure(dir: &PathBuf, port: u16) {
 
 fn wb(dir: &PathBuf, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wb"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("USERPROFILE", dir)
         .env("HOME", dir)
         .env("EVA_HOME", dir.join("eva-home"))

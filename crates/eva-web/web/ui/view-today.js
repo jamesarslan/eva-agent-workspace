@@ -2,6 +2,11 @@
 import { el, announce, friendlyWorkerName, formatDateTime } from "./dom.js";
 import { icon } from "./components.js";
 import { request } from "./api.js";
+import { leftLines } from "./work-tidy.js";
+import { byAttention, lifeFacts } from "./agent-life.js";
+import { avatar } from "./companions.js";
+import { otherEvaRequests, view } from "./other-evas.js";
+import { hrefOf, worksHere } from "./one-list.js";
 
 let mounted;
 export function stopToday() {
@@ -149,8 +154,20 @@ function waitingRuns(s) {
   });
 }
 
+// Sessions that still have open tasks or wait for an answer, from what the agents reported.
+function openWork(data) {
+  return (list(data?.open_work, w => isText(w.session_id) && w.left && isText(w.left.next)) || []).map(w =>
+    el("section", { class: "td-left", attrs: { "data-item": "left-" + w.session_id } },
+      group("left-head", el("a", { class: "td-link", href: workLink(w.session_id), text: w.project_name || "Work session" }),
+        line(context(worker(w.harness), w.left.reported_at && "Tasks reported " + dateTime(w.left.reported_at)), "td-sub")),
+      leftLines(w.left)));
+}
+
+const chatsAtWork = () => worksHere().filter(one => one.kind === "chat");
+
 function activity(s) {
-  const items = [];
+  const items = chatsAtWork().map(one => row("chat-" + one.agent + one.id, "chat", one.title || "Conversation", "Chat",
+    "Working", hrefOf(one), "ok", when(one.updated, "Since")));
   for (const w of s.live) {
     const status = new Map([["starting", "Starting"], ["running", "Working"], ["idle", "Idle"],
       ["needs_you", "Needs you"]]).get(w.status);
@@ -193,18 +210,45 @@ function routineRows(routines) {
   return [...routines].sort((a, b) => order(a) - order(b)).map((r, index) => {
     const outcome = r.last_run?.outcome;
     const problem = ["failed", "interrupted", "missed"].includes(outcome);
-    const status = !r.enabled ? "Paused" : problem ? "Check" : outcome === "running" ? "Running" : "On";
+    const status = !r.enabled ? "Paused" : problem ? (outcome === "failed" ? "Failed" : "Check") : outcome === "running" ? "Running" : "On";
     const when = r.enabled && dateTime(r.next_run_at);
     const context = problem ? "Last run " + outcome : when || "No next run scheduled";
     return row("routine-" + (r.id || index), "routines", r.name, context, status,
       r.id ? "#/routines?routine=" + encodeURIComponent(r.id) : "#/routines",
-      !r.enabled ? "quiet" : problem ? "failed" : "ok");
+      !r.enabled ? "quiet" : problem ? "failed" : outcome === "running" ? "ok" : "quiet");
   });
 }
 
-function starters() {
+function greeting(hour) {
+  return hour < 5 ? "Hello" : hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
+}
+
+// One true sentence about now. Empty while a source is missing, because then Eva cannot know.
+function headline(waiting, live, elsewhere) {
+  const working = live ? plural(live, "job") + (live === 1 ? " is" : " are") + " running." : "Nothing else is running.";
+  if (waiting) return (waiting === 1 ? "One thing needs you. " : waiting + " things need you. ") + working;
+  if (elsewhere) return "Nothing here needs you." + (live ? " " + working : "");
+  return live ? "Nothing needs you. " + working : "All quiet. Nothing needs you.";
+}
+
+// Every single request, also when one row stands for several of them.
+function requestCount(s) {
+  const work = [...s.tasks.values()].reduce((n, t) => n + t.approval + t.question, 0);
+  const questions = (s.chats || []).reduce((n, q) => n + q.count, 0);
+  return (s.pending || 0) + work + questions + (s.runs || []).filter(direct).length;
+}
+
+function agentRow(agent, prefs, life, open) {
+  const [fact] = lifeFacts(agent, life);
+  return el("button", { class: "td-row td-agent", type: "button", attrs: { "data-item": "agent-" + agent.id }, on: { click: open } },
+    avatar(agent, prefs, "sm"),
+    el("span", { class: "td-copy" }, line(agent.name, "td-name"), el("span", { class: "td-sub" }, line(fact.text), fact.when && line(fact.when, "td-when"))),
+    icon("forward"));
+}
+
+function starters(team) {
   const starter = (id, name, mark) => row(id, mark, name, "", "", "#/templates/" + id);
-  return el("aside", { class: "td-rail", attrs: { "aria-label": "Start here" } },
+  return el("aside", { class: "td-rail", attrs: { "aria-label": "Agents and starting points" } }, team,
     el("section", { class: "td-card td-starters" },
       group("section", title("Start a task"), link("All templates", "#/templates")),
       starter("meeting-actions", "Turn notes into actions", "chat"),
@@ -213,15 +257,15 @@ function starters() {
     el("section", { class: "td-watch" },
       group("track", ...["Plan", "Build", "Check"].map((item, i) =>
         el("div", {}, icon(["notice-draft", "work", "notice-task"][i]), line(item)))),
-      title("Watch factory"),
-      el("p", { text: "Follow a run or try a sample with no setup." }),
-      group("actions", link("Open live", "#/watch-factory"), link("Play demo", "#/watch-factory?demo=1"))));
+      title("Watch your agents work"),
+      el("p", { text: "See each step of a run as it happens, or play an example first." }),
+      group("actions", link("Open live view", "#/watch-factory"), link("Play an example", "#/watch-factory?demo=1"))));
 }
 
-function mount(page, { onOpenThread, onRequests, onPending, onRuns, onSessions, pinned, onPin }) {
+function mount(page, { onOpenThread, onRequests, onPending, onSessions, pinned, onPin }) {
   const status = line("Checking…", "td-status");
-  const pin = el("button", { class: "btn sm quiet td-pin", type: "button", text: "Start here",
-    attrs: { "aria-pressed": pinned, title: "Open Today first in this browser" },
+  const pin = el("button", { class: "btn sm quiet td-pin", type: "button", text: "Open Eva on this page",
+    attrs: { "aria-pressed": pinned, title: "Show Today first in this browser. Otherwise Eva opens Chat." },
     on: { click: () => {
       const was = pin.getAttribute("aria-pressed") === "true";
       const next = onPin(!was);
@@ -240,8 +284,12 @@ function mount(page, { onOpenThread, onRequests, onPending, onRuns, onSessions, 
   const notice = group("notice");
   notice.hidden = true;
   notice.setAttribute("role", "status");
+  const others = otherEvaRequests(row);
   const inbox = el("div", { class: "td-card td-needs" },
-    group("section", el("h2", { id: "td-needs-title", text: "Needs you" }), status), notice, queue);
+    group("section", el("h2", { id: "td-needs-title", text: "Needs you" }), status), notice, queue, others);
+  const leftList = group("left-list");
+  const leftCard = el("section", { class: "td-card", hidden: true, attrs: { "aria-labelledby": "td-left-title" } },
+    group("section", el("h2", { id: "td-left-title", text: "What is left" }), link("Open Work", "#/work")), leftList);
   const tabs = group("tabs");
   tabs.setAttribute("role", "group");
   tabs.setAttribute("aria-label", "Show activity");
@@ -251,8 +299,13 @@ function mount(page, { onOpenThread, onRequests, onPending, onRuns, onSessions, 
     tabs, feed, footer);
   const sample = tag("Sample data", "attention");
   sample.hidden = true;
-  page.append(group("head", group("heading", date, el("h1", { text: "Today", tabIndex: -1 }), sample), pin),
-    group("grid", group("primary", inbox, workspace), starters()));
+  const hello = el("h1", { text: "Today", tabIndex: -1 });
+  const now = line("", "td-now");
+  const teamList = group("team");
+  const team = el("section", { class: "td-card", hidden: true, attrs: { "aria-labelledby": "td-team-title" } },
+    group("section", el("h2", { id: "td-team-title", text: "Your agents" }), link("All agents", "#/agents")), teamList);
+  page.append(group("head", group("heading", date, hello, sample, now), pin),
+    group("grid", group("primary", inbox, leftCard, workspace), starters(team)));
 
   let dead = false, snapshot, details, checkedAt = 0, checkedDetails = 0;
   const expanded = new Set();
@@ -275,7 +328,7 @@ function mount(page, { onOpenThread, onRequests, onPending, onRuns, onSessions, 
   function show(container, items, empty, max = 6) {
     const open = expanded.has(container);
     const nodes = items.length ? items.slice(0, open ? items.length : max)
-      : [el("p", { class: "td-empty", text: empty })];
+      : empty ? [el("p", { class: "td-empty", text: empty })] : [];
     if (items.length > max) {
       nodes.push(el("button", { class: "td-expand", type: "button",
         attrs: { "data-item": "more", "aria-expanded": open },
@@ -299,6 +352,7 @@ function mount(page, { onOpenThread, onRequests, onPending, onRuns, onSessions, 
     const s = summary(snapshot);
     const loading = snapshot === undefined;
     sample.hidden = !snapshot?.preview;
+    hello.textContent = greeting(new Date().getHours());
     date.textContent = new Date().toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" });
     status.textContent = loading ? "Checking…" : !snapshot ? "Unavailable" : "Checked " +
       new Date(checkedAt).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
@@ -318,21 +372,28 @@ function mount(page, { onOpenThread, onRequests, onPending, onRuns, onSessions, 
       recent.removeAttribute("title");
     }
     const waitingRows = waitingRuns(s);
-    show(requests, decisions(s, onOpenThread), loading ? "Looking for requests…"
-      : warning ? "No requests in the available sources." : waitingRows.length
-        ? "No direct requests for you." : "Nothing needs your approval or an answer.", 5);
+    const working = s.live.filter(w => w.status === "running").length + (s.runs || []).filter(r => r.state === "running" && !queued(r)).length + chatsAtWork().length;
+    now.textContent = loading || !snapshot || s.missing.length ? "" : headline(requestCount(s), working, !others.hidden);
+    const asked = decisions(s, onOpenThread);
+    show(requests, asked, loading ? "Looking for requests…" : warning && others.hidden ? "No requests in the available sources." : "", 5);
     show(waitingList, waitingRows, "", 3);
     waitingGroup.hidden = !waitingRows.length;
     waitingCount.textContent = plural(waitingRows.length, "local run");
+    // The line under the greeting says already that nothing waits.
+    inbox.hidden = !loading && !warning && !asked.length && !waitingRows.length && others.hidden;
+
+    const open = openWork(snapshot);
+    leftCard.hidden = !open.length;
+    if (open.length) show(leftList, open, "", 2);
 
     const waiting = details === undefined ? "Checking…" : "Unavailable. Try Refresh.";
     let rows = [], empty, action, note;
     if (section === "Live") {
       rows = activity(s);
       empty = loading ? "Checking active work…" : !s.sessions || !s.runs ? "No other live work to show."
-        : "No other sessions or runs are active.";
+        : waitingRows.length || s.tasks.size ? "Nothing else is running." : "Nothing is running.";
       action = link("Open Work", "#/work");
-      note = s.tasks.size || waitingRows.length || s.runs?.some(direct) ? "Other live work" : "Sessions and local runs";
+      note = s.tasks.size || waitingRows.length || s.runs?.some(direct) ? "Other live work" : "Chats, sessions and local runs";
     } else if (section === "Recent") {
       rows = history(s);
       empty = loading ? "Checking runs…" : s.runs ? "No finished local runs." : "Local runs unavailable.";
@@ -358,6 +419,17 @@ function mount(page, { onOpenThread, onRequests, onPending, onRuns, onSessions, 
     if (restore) action.focus({ preventScroll: true });
   }
 
+  // The team changes slowly, so it is read when the page opens or Refresh is pressed.
+  async function loadTeam() {
+    const data = await request("/api/agents").catch(() => null);
+    if (dead || !Array.isArray(data?.dots)) return;
+    const settings = data.agent_settings || {}, life = data.life || {};
+    const known = data.dots.filter(d => isText(d?.id) && d.enabled !== false && !settings[d.id]?.archived).sort(byAttention(life)).slice(0, 4);
+    team.hidden = !known.length;
+    teamList.replaceChildren(...known.map(d => agentRow(d, settings[d.id], life[d.id],
+      () => onOpenThread(d.id, life[d.id]?.chat?.thread_id || ""))));
+  }
+
   function schedule() {
     clearTimeout(timer);
     if (!dead && !document.hidden) timer = setTimeout(() => refresh(false), 20000);
@@ -373,6 +445,7 @@ function mount(page, { onOpenThread, onRequests, onPending, onRuns, onSessions, 
     const signal = controller.signal;
     const timeout = setTimeout(() => controller.abort(), 9000);
     page.setAttribute("aria-busy", "true");
+    if (force) void loadTeam();
     const needsDetails = () => section === "Proofs" || section === "Routines";
     try {
       if (force || Date.now() - checkedAt >= 18000) {
@@ -387,7 +460,6 @@ function mount(page, { onOpenThread, onRequests, onPending, onRuns, onSessions, 
         const s = summary(data);
         onRequests(s.requests?.length ?? 0);
         onPending(s.pending ?? 0);
-        onRuns(s.runs);
         onSessions(s.sessions || []);
         paint();
       }
@@ -415,7 +487,8 @@ function mount(page, { onOpenThread, onRequests, onPending, onRuns, onSessions, 
       current = null;
     } else refresh();
   }
-  paint();
+  // Drawn again with every news of the list, so both say the same.
+  view(page, paint);
   document.addEventListener("visibilitychange", visibility);
   return { page, refresh, stop() {
     dead = true;

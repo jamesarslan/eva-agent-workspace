@@ -1,4 +1,4 @@
-//! Session-scoped OMP host tools. Keep OMP's native tool discovery disabled.
+//! Session-scoped OMP host tools. OMP keeps everything it has beside them, or only a short list.
 //! Only the sibling Eva CLI contacts the plugin or resolves its credentials.
 
 use super::{
@@ -8,6 +8,7 @@ use super::{
 use crate::config::PluginSelection;
 use crate::model_connections::Bridge;
 use crate::policy::CapabilityLevel;
+use crate::work_policy::PLUGIN_TOOL_PREFIX;
 use eva_plugins::{AccountRecord, Harness, PluginStore, RowStatus, UnavailableVault};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -19,17 +20,18 @@ use std::sync::Arc;
 mod host;
 mod preset;
 pub(crate) use host::Host;
-pub(super) use preset::{limit_preset_tools, Pinned};
+pub(super) use preset::Pinned;
 
 const PROJECT: &str = "Select a saved, available project without a sandbox to use OMP Work tools.";
 const SHARING: &str = "In Plugins, enable the account for this project and OMP, then share individual tools with OMP Chat.";
 const RESTRICTED: &str = "This agent or Plan mode does not allow plugin tools.";
 const LAUNCH: &str = "Choose OMP, a saved project and a shared account or a verified preset model. Turn off Advisor and the separate worktree.";
+const FULL: &str = "OMP keeps all its own tools only with its own sign-in and a listed model. For a shared account, choose Only these tools.";
 pub(crate) const CHANGED: &str =
     "Access to the selected OMP tools changed. Review Plugins and start a new Work session.";
 const UNAVAILABLE: &str = "A selected plugin tool is unavailable or not permitted. Check the account and its read-only tools in Plugins.";
 const UNSUPPORTED: &str =
-    "OMP could not confirm the selected host tools. Update OMP or start without plugins.";
+    "This OMP version did not accept the selected plugin tools. Start without plugins, or update Eva and OMP.";
 const CLI: &str = "Install the Eva CLI beside eva-d to use plugins with OMP Work.";
 const MAX_ACCOUNTS: usize = 4;
 const MAX_TOOLS: usize = 24;
@@ -40,6 +42,17 @@ type Result<T> = std::result::Result<T, &'static str>;
 pub struct Choice {
     pub(super) account_id: String,
     tools: Vec<String>,
+}
+
+/// What OMP keeps beside the selected plugin tools. A client that does not say reviewed the short
+/// list, so Eva never widens it by itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    /// All of OMP: its own tools, extensions, skills, helpers and advisor.
+    Full,
+    #[default]
+    Only,
 }
 
 #[derive(Deserialize)]
@@ -66,7 +79,7 @@ struct Account {
 }
 
 fn alias(service: &str, position: usize, tool: &str) -> Option<String> {
-    let value = format!("mcp__{service}_{}__{tool}", position + 1);
+    let value = format!("{PLUGIN_TOOL_PREFIX}{service}_{}__{tool}", position + 1);
     // Portable function names, including providers with a 64-byte limit.
     (!tool.is_empty()
         && value.len() <= 64
@@ -210,6 +223,7 @@ pub(super) struct Selection {
     accounts: Vec<Selected>,
     pub(super) names: Vec<String>,
     cli: PathBuf,
+    reach: Reach,
 }
 
 impl Selection {
@@ -226,9 +240,13 @@ impl Selection {
             return if req.omp_tool_model.is_none() { Ok(None) } else { Err(LAUNCH) };
         }
         let project = project.ok_or(PROJECT)?;
+        let full = req.omp_tools == Reach::Full;
+        if full && !model.is_empty() {
+            return Err(FULL);
+        }
         let valid_model = if model.is_empty() {
             req.omp_tool_model.as_deref().is_some_and(crate::local::omp_work::valid_model_selector)
-                && !req.prompt.as_deref().is_some_and(|s| s.trim_start().starts_with('/'))
+                && (full || !req.prompt.as_deref().is_some_and(|s| s.trim_start().starts_with('/')))
         } else {
             req.omp_tool_model.is_none() && !agent_profiles::is_vendor(model) && matches!(preset, "" | "default")
         };
@@ -236,14 +254,40 @@ impl Selection {
             || req.harness.as_deref() != Some("omp")
             || !valid_model
             || req.model_connection.as_deref() != Some(model)
-            || advisor
-            || worktree
-            || req.resume_session_id.is_some()
+            || !full && (advisor || worktree || req.resume_session_id.is_some())
         {
             return Err(LAUNCH);
         }
+        Self::open(manager, project, &req.omp_plugins, req.omp_tools).map(Some)
+    }
+
+    /// The tools of a session that resumes. Eva checks the access again, and the reviewed model.
+    pub(super) fn restored(
+        manager: &WorkSessionManager,
+        row: &super::WorkSession,
+        extras: &super::omp_extras::Extras,
+        model: Option<&str>,
+    ) -> Result<Option<Self>> {
+        if extras.tools.is_empty() {
+            return Ok(None);
+        }
+        if model != Some(extras.tool_model.as_str()) || !row.model_connection.is_empty() {
+            return Err(CHANGED);
+        }
+        let project = row.project_id.as_deref()
+            .and_then(|id| projects::get_project(&manager.db, id).ok().flatten())
+            .ok_or(PROJECT)?;
+        Self::open(manager, &project, &extras.tools, Reach::Full).map(Some)
+    }
+
+    fn open(
+        manager: &WorkSessionManager,
+        project: &Project,
+        choices: &[Choice],
+        reach: Reach,
+    ) -> Result<Self> {
         let rows = available(&manager.db, &manager.cfg, project)?;
-        let (accounts, names) = Self::check(&rows, &req.omp_plugins)?;
+        let (accounts, names) = Self::check(&rows, choices)?;
         let cli = std::env::current_exe()
             .map_err(|_| CLI)?
             .with_file_name(format!("eva{}", std::env::consts::EXE_SUFFIX));
@@ -255,7 +299,7 @@ impl Selection {
             .get("eva")
             .cloned()
             .unwrap_or(cli);
-        Ok(Some(Self {
+        Ok(Self {
             db: manager.db.clone(),
             cfg: manager.cfg.clone(),
             level: manager.current_work_level(),
@@ -264,7 +308,15 @@ impl Selection {
             accounts,
             names,
             cli,
-        }))
+            reach,
+        })
+    }
+
+    /// Give OMP its options for these tools. With all of OMP there is nothing to take away.
+    pub(super) fn prepare(&self, cmd: &mut std::process::Command) {
+        if self.reach == Reach::Only {
+            preset::limit_preset_tools(cmd);
+        }
     }
 
     fn check(rows: &[Account], choices: &[Choice]) -> Result<(Vec<Selected>, Vec<String>)> {
@@ -336,7 +388,7 @@ pub(super) async fn install(
     if let Some(bridge) = bridge {
         bridge.check_plugin_revision().await?;
     } else {
-        preset::verify(live, client).await?;
+        preset::verify(live, client, selection.reach).await?;
     }
     let host = tokio::task::spawn_blocking(move || Host::connect(selection))
         .await
@@ -352,13 +404,33 @@ pub(super) async fn install(
         bridge.pin_omp_work(Some(host.clone()))?;
         bridge.check_plugin_revision().await?;
     } else {
-        preset::verify(live, client).await?;
+        preset::verify(live, client, host.reach()).await?;
         if !live.is_live() || !host.current() { return Err(CHANGED); }
         live.preset_tools.set(Pinned::new(host.clone())).map_err(|_| CHANGED)?;
     }
     live.append_event("status", json!({
         "state":"omp_plugins", "tools":host.names(), "labels":labels,
+        "full":host.reach() == Reach::Full,
         "text":format!("{} selected plugin tools enabled for this session only.",host.tools.len())
     }));
     Ok(())
+}
+
+impl WorkSessionManager {
+    /// The plugin tools of a resumed session, or nothing with a line that says why.
+    pub(super) fn restore_tools(
+        &self,
+        live: &LiveWorkSession,
+        row: &super::WorkSession,
+        model: Option<&str>,
+    ) -> Option<Selection> {
+        let found = super::omp_extras::Extras::load(&self.db, &row.id)
+            .map_err(|_| UNAVAILABLE)
+            .and_then(|extras| Selection::restored(self, row, &extras, model));
+        found.unwrap_or_else(|why| {
+            live.append_event("status", json!({"state":"warn",
+                "text":format!("This session continues without its plugin tools. {why}")}));
+            None
+        })
+    }
 }

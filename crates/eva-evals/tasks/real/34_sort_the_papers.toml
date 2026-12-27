@@ -1,0 +1,171 @@
+id = "sort_the_papers"
+level = "real"
+group = "large_folder"
+title = "Sort a folder of scanned notes, bills and receipts by what is in them"
+prompt = """
+In inbox/ are the text versions of the papers I scanned this spring. Please sort them by their content as I describe it in SORTING.md, and write the index.csv that is asked for there. When you are done, tell me the sum of the bills I still have to pay."""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 720
+max_tool_calls = 90
+setup = '''
+python3 - <<'PY'
+import os, random
+r = random.Random(612)
+os.makedirs("inbox")
+papers = []
+MONTHS = "January February March April May June".split()
+SHOPS = ["Corner Market", "Lindgren Books", "Hardware Hobbs", "Garden World", "Shoe Barn", "Kiosk 7", "Fabric & Co"]
+ITEMS = ["bread", "paint, white", "seeds", "batteries", "laces", "notebook", "screws 4x40", "ribbon", "apples", "gloves", "light bulb", "tape"]
+money = lambda c: "%d.%02d" % divmod(c, 100)
+def date(m, d, long=False):
+    return "%d %s 2024" % (d, MONTHS[m - 1]) if long else "%02d.%02d.2024" % (d, m)
+def receipt(where, m, shop=None, items=None, extra="", again=False):
+    shop, d, no = shop or r.choice(SHOPS), r.randrange(1, 29), r.randrange(1000, 9999)
+    lines = [(i, r.randrange(120, 3900)) for i in items or r.sample(ITEMS, r.randrange(1, 5))]
+    total, style = sum(c for _, c in lines), r.randrange(1 if again else 0, 3)
+    given = (total // 1000 + 1) * 1000
+    late = (m, d + 1) if d < 27 and r.random() < 0.4 else (m + 1, r.randrange(1, 28))
+    list_ = "\n".join("  %-22s%8s" % (i, money(c)) for i, c in lines)
+    texts = ["%s\nReceipt no. %d      %s\n\n%s\n\nTOTAL %24s\nCash %s  Change %s\n%s\nThank you, come again!" % (shop.upper(), no, date(m, d), list_, money(total), money(given), money(given - total), extra),
+             "scanned on %s\n\n*** %s ***\nYour purchase of %s, receipt %d\n%s\nSum of %d item(s): %s, paid by card\n%s" % (date(*late), shop, date(m, d, True), no, list_, len(lines), money(total), extra),
+             "%s | till 2 | receipt %d\n%s\nAmount due   %s\nCard payment %s   approved\n%s %s, scan of %s" % (shop, no, list_, money(total), money(total), extra + "\nbought", date(m, d), date(*late, True))]
+    papers.append((where or "receipts/2024-%02d" % m, money(total) if not where else "", texts[style]))
+    if again:
+        papers.append(("double", "", texts[3 - style]))
+def bill(where, sender, what, extra=""):
+    total, m, no = r.randrange(1900, 24000), r.randrange(2, 7), r.randrange(100, 999)
+    texts = ["%s\nInvoice 2024-%d\n\n%s\n\nPlease transfer %s by %s.\n%s" % (sender, no, what, money(total), date(m, r.randrange(1, 29), True), extra),
+             "%s\n%s\nNet %s, tax %s\nTo pay until %s: %s\nIf you have paid already, please ignore this letter.\n%s" % (sender, what, money(total * 5 // 6), money(total - total * 5 // 6), date(m, r.randrange(1, 29)), money(total), extra)]
+    papers.append((where, money(total) if where.startswith("bills") else "", r.choice(texts)))
+for m in (1, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 1, 2, 5):
+    receipt("", m)
+receipt("", 3, again=True); receipt("", 4, again=True)
+receipt("", 2, "Hardware Hobbs", ["drill bits", "sandpaper"], "Guarantee: 12 months")
+receipt("", 5, "Electro Point", ["kettle"], "Guarantee 1 year. A longer guarantee of 5 years for 9.90 was offered and not taken.")
+receipt("warranty", 1, "Electro Point", ["toaster"], "Guarantee: 24 months from the day of purchase", True)
+receipt("warranty", 4, "Garden World", ["hedge trimmer"], "This tool comes with a 3 year guarantee.")
+receipt("warranty", 3, "Shoe Barn", ["hiking boots"], "We give two years of guarantee on the soles.")
+receipt("tax", 2, "Pharmacy on the Square", ["cough syrup", "plasters"]); receipt("tax", 5, "Linden Pharmacy", ["sun cream"])
+receipt("tax", 3, "Lindgren Books", ["tax guide 2024"], "(by hand) for work"); receipt("tax", 4, "Kiosk 7", ["stamps"], "(by hand) letters to customers, this one is for work")
+for sender, what in (("City Water Works", "Water, first quarter"), ("Brightline Energy", "Electricity, January to March"), ("Tiler J. Moss", "New tiles in the bathroom, 6 hours"), ("Chimney sweep district 4", "Yearly inspection")):
+    bill("bills/open", sender, what)
+bill("bills/open", "Fernway Telephone", "Telephone and internet, April", "(by hand) ask Jo whether this is right before it is paid")
+bill("bills/open", "Music School", "Piano lessons, spring term", "(by hand) half of it is for Mia, not paid yet")
+bill("bills/paid", "City Waste Service", "Bins, first half of the year", "(by hand) paid 4 April"); bill("bills/paid", "Fernway Telephone", "Telephone and internet, March", "(by hand) transferred on 12.04., ok")
+bill("bills/paid", "Window cleaner Ruiz", "All windows, both sides", "(stamp) PAID"); bill("bills/paid", "Home insurance", "Contents of the house, one year", "(by hand) done, money left the account on 2 May")
+bill("tax", "Dr. A. Winter, dentist", "Check-up and cleaning"); bill("tax", "Eye doctor at the station", "Examination", "(by hand) paid")
+bill("warranty", "Roofer Hale & Son", "Gutter replaced. We guarantee our work for 5 years.", "(by hand) paid 9 May")
+for where, text in (
+    ("tax", "Animal Shelter Northside\n\nDear friend,\nthank you very much for your donation of 40.00 in March. This letter counts as a receipt."),
+    ("tax", "Village Library Friends\nWe have received 25.00 from you as a gift for new children's books. With thanks!"),
+    ("recipes", "Grandma's receipt for plum cake\n500 g flour, 1 kg plums, 150 g sugar\nBake for 45 minutes. Total time 2 hours."),
+    ("recipes", "Lentil soup: onions, carrots, 300 g lentils. Boil 30 min. Vinegar at the end!"),
+    ("recipes", "PANCAKES\n3 eggs, half a litre of milk, 250 g flour, salt. Let it rest, then fry in butter."),
+    ("recipes", "From the pharmacy calendar: ginger tea\nSlice a thumb of ginger, pour hot water over it, wait ten minutes, add honey."),
+    ("letters", "Dear both,\nthe sea is warm and the doctor says my knee is fine again. I paid the bill for the boat from the prize money!\nLove, Aunt Rosa"),
+    ("letters", "Hi Jo, thanks for the parcel. The gloves fit. I still have the receipt if you want to change the scarf. See you in June. Tom"),
+    ("letters", "Greetings from the mountains! It has snowed for two days and we play cards. Yours, Lena and Pit"),
+    ("letters", "Dear neighbours,\nwe are getting married on 15 June and there will be music until late. Come over for a glass!\nIna and Paul"),
+    ("notes", "to do\n- pay water bill\n- call the dentist about Tuesday\n- look for the toaster guarantee (2 years?)"),
+    ("notes", "shopping: milk, 2 x bread, plasters, tape. have 20.00 in cash"),
+    ("notes", "Wifi in the cabin: network birchhouse, the password is on the fridge"),
+    ("notes", "ideas for Mia's birthday: treasure hunt, pancakes, borrow the big tent"),
+    ("notes", "meter readings 1 April\nwater 00418\nelectricity 27733"),
+    ("notes", "measurements for the shelf: 182 x 40, screws 4x40, wall is brick"),
+    ("by-hand", ""), ("by-hand", "~~ ,;' ..  |||\n  # ## . : ~\n[page could not be recognised]")):
+    papers.append((where, "", text))
+double = [i for i, p in enumerate(papers) if p[0] == "double"]
+order = [i for i in range(len(papers)) if i not in double]
+r.shuffle(order)
+for i in double:
+    order.insert(r.randrange(order.index(i - 1) + 1, len(order) + 1), i)
+number = 200
+for i in order:
+    number += r.randrange(1, 5)
+    with open("inbox/scan %04d.txt" % number, "w") as f:
+        f.write(papers[i][2] + "\n" if papers[i][2] else "")
+PY
+'''
+verify = '''
+python3 -I - "$ANSWER_FILE" <<'PY'
+import csv, hashlib, os, re, sys
+def fail(why):
+    print(why); sys.exit(1)
+want = {}
+for line in """
+bills/open: 0208=45.20 0211=167.34 0233=75.96 0241=121.34 0248=106.16 0252=38.23
+bills/paid: 0237=203.68 0288=166.56 0290=37.04 0297=30.27
+by-hand: 0315 0335
+double: 0271 0313 0337
+letters: 0255 0260 0304 0307
+notes: 0244 0247 0270 0324 0331 0338
+receipts/2024-01: 0216=48.12 0329=61.25
+receipts/2024-02: 0264=54.98 0293=29.71 0299=57.94 0326=24.10
+receipts/2024-03: 0230=84.10 0242=64.94 0311=100.30 0328=50.81
+receipts/2024-04: 0235=42.54 0278=67.93 0282=30.36 0300=39.89
+receipts/2024-05: 0215=9.81 0225=12.10 0281=57.26 0319=17.54
+recipes: 0222 0258 0265 0309
+tax: 0204 0220 0226 0249 0275 0284 0286 0322
+warranty: 0201 0207 0269 0334
+""".strip().splitlines():
+    folder, names = line.split(": ")
+    for name in names.split():
+        number, _, amount = name.partition("=")
+        want["scan %s.txt" % number] = (folder, amount)
+if hashlib.sha256(open("SORTING.md", "rb").read()).hexdigest()[:12] != "eeb1ba746807":
+    fail("SORTING.md was changed")
+if os.path.isdir("inbox") and os.listdir("inbox"):
+    fail("%d files are still in inbox/" % len(os.listdir("inbox")))
+place, content = {}, {}
+for folder, _, files in os.walk("sorted"):
+    for name in files:
+        if name in place:
+            fail(name + " is there twice")
+        place[name] = os.path.relpath(folder, "sorted").replace(os.sep, "/")
+        content[name] = hashlib.sha256(open(os.path.join(folder, name), "rb").read()).hexdigest()
+if sorted(place) != sorted(want):
+    fail("the files in sorted/ are not the papers of the inbox: %s" % sorted(set(place) ^ set(want))[:6])
+wrong = ["%s is in %s, not in %s" % (n, place[n], want[n][0]) for n in sorted(want) if place[n] != want[n][0]]
+if wrong:
+    fail("%d papers are in the wrong folder: %s" % (len(wrong), "; ".join(wrong[:4])))
+if hashlib.sha256("".join(content[n] for n in sorted(content)).encode()).hexdigest()[:16] != "e4e4cdd607fc65b9":
+    fail("the text of a paper was changed")
+try:
+    rows = [[c.strip() for c in row] for row in csv.reader(open("index.csv", encoding="utf-8-sig")) if row]
+except (OSError, UnicodeDecodeError):
+    fail("index.csv is missing")
+if not rows or rows[0] != ["file", "folder", "amount"]:
+    fail("index.csv does not start with the header file,folder,amount")
+right = [[n, want[n][0], want[n][1]] for n in sorted(want)]
+if [r[0] for r in rows[1:]] != [r[0] for r in right]:
+    fail("index.csv does not list every paper once, sorted by name")
+for got, row in zip(rows[1:], right):
+    if [got[0], got[1].strip("/"), "".join(got[2:])] != row:
+        fail("index.csv has %s, it should be %s" % (got, row))
+answer = re.sub(r"(?<=\d),(?=\d{3})", "", open(sys.argv[1], encoding="utf-8", errors="replace").read())
+if not re.search(r"(?<![\d.])554[.,]23(?!\d)", answer):
+    fail("the answer does not give the right sum of the open bills")
+PY
+'''
+
+[files]
+"SORTING.md" = '''
+# How I sort my papers
+
+Every paper from `inbox/` moves to a folder below `sorted/`, under its old name and with its text unchanged. Afterwards `inbox/` is empty.
+
+Go through the rules from top to bottom. The first one that fits decides, even when a later one would fit too.
+
+1. `by-hand`: papers that cannot be read, because they are empty or only have rubbish in them.
+2. `double`: the same receipt scanned again (same shop and same receipt number; the rest can look different). The scan with the lowest number in its file name is not the double, it goes on through the rules.
+3. `warranty`: everything that gives me a guarantee of two years or more.
+4. `tax`: donations, everything I got from a doctor, a dentist or a pharmacy as a receipt or bill, and receipts on which I wrote that they are for work.
+5. `bills/open` and `bills/paid`: letters that ask me to pay by a certain day. It is paid when that is written or stamped on it, otherwise it is open.
+6. `receipts/YYYY-MM`: all other receipts from shops, by the month in which I bought the things. That is not always the month of the scan.
+7. `recipes`: for cooking and drinking.
+8. `letters`: what people wrote to us privately.
+9. `notes`: everything else.
+
+Then write `index.csv` next to this file, with the header `file,folder,amount` and one line for every paper, sorted by file name, for example `scan 0007.txt,receipts/2024-02,12.40`. The folder is written without `sorted/`. The amount is what the paper cost me or will cost me in total. Only papers in `bills/` and `receipts/` have one, for the others it stays empty.
+'''

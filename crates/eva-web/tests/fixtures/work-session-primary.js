@@ -98,8 +98,11 @@
   };
   await apply();
   select("thinking", "high");
-  expect(!plugins.open && !plugins.querySelector("input[type=checkbox]"), "changed effort retained tools");
-  await apply();
+  // The pick stays, but it cannot be used or left out before Eva checks it for the new choice.
+  expect(!plugins.open && !plugins.querySelector("input[type=checkbox]") && submit.disabled, "changed effort used old tools");
+  submit.click();
+  await wait(() => plugins.querySelector('input[value="inspect_4"]')?.checked && !submit.disabled, "tools checked again");
+  expect(creates.length === 1, "started without the picked tool");
   submit.click();
   await wait(() => creates.length === 2, "launch with tools missing");
   const pinned = creates[1];

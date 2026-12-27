@@ -12,9 +12,11 @@ use tokio::{
 };
 
 use super::{Project, Result, STALE, UNAVAILABLE};
+mod outside;
 mod resources;
 #[cfg(any(test, windows))]
 mod windows;
+pub(crate) use outside::{others, screen_of};
 pub(crate) use resources::WorkProcess;
 
 pub(super) const OUTSIDE_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
@@ -55,7 +57,7 @@ pub(super) struct Target {
     binding: Option<Pane>,
 }
 
-#[derive(Clone, Debug, Hash)]
+#[derive(Clone, Debug, Hash, PartialEq)]
 struct Pane {
     server: u32,
     id: u32,
@@ -149,6 +151,7 @@ pub(super) fn harness(exe: &str) -> Option<&'static str> {
         "freehand" => Some("freehand"),
         "gemini" => Some("gemini"),
         "opencode" => Some("opencode"),
+        "agy" => Some("agy"),
         _ => None,
     }
 }
@@ -223,6 +226,17 @@ fn ancestor(table: &Table, p: &Process, check: impl Fn(&Process) -> bool) -> boo
     false
 }
 
+/// The tmux pane in which this program is the one in front.
+fn pane_of(table: &Table, p: &Process, panes: &[Pane]) -> Option<Pane> {
+    let mine = |pane: &&Pane| {
+        p.foreground()
+            && pane.tty == p.tty
+            && pane.command == p.exe
+            && (pane.pid == p.pid || ancestor(table, p, |row| row.pid == pane.pid))
+    };
+    panes.iter().find(mine).cloned()
+}
+
 fn target(
     project: &Project,
     table: &Table,
@@ -239,15 +253,7 @@ fn target(
     {
         return None;
     }
-    let binding = panes
-        .iter()
-        .find(|pane| {
-            p.foreground()
-                && pane.tty == p.tty
-                && pane.command == p.exe
-                && (pane.pid == p.pid || ancestor(table, p, |row| row.pid == pane.pid))
-        })
-        .cloned();
+    let binding = pane_of(table, p, panes);
     // Only the pane's original program can receive input. A shell waiting behind
     // an interactive agent must never inherit bytes if the foreground agent exits.
     let can_control = !project.sandbox
@@ -290,6 +296,12 @@ pub(super) fn tmux() -> Option<&'static str> {
 }
 
 pub(super) async fn command(tool: &str, args: &[&str], input: Option<&str>, limit: usize) -> Result<Vec<u8>> {
+    let (data, fine) = finished(tool, args, input, limit).await?;
+    if fine { Ok(data) } else { Err(UNAVAILABLE) }
+}
+
+/// The output of a command that ended in time, and whether it calls itself successful.
+async fn finished(tool: &str, args: &[&str], input: Option<&str>, limit: usize) -> Result<(Vec<u8>, bool)> {
     let run = async {
         let mut cmd = Command::new(tool);
         crate::hide_console_window_tokio(&mut cmd);
@@ -321,10 +333,11 @@ pub(super) async fn command(tool: &str, args: &[&str], input: Option<&str>, limi
             .read_to_end(&mut buf)
             .await
             .map_err(|_| UNAVAILABLE)?;
-        if buf.len() > limit || !child.wait().await.map_err(|_| UNAVAILABLE)?.success() {
+        if buf.len() > limit {
             return Err(UNAVAILABLE);
         }
-        Ok(buf)
+        let fine = child.wait().await.map_err(|_| UNAVAILABLE)?.success();
+        Ok((buf, fine))
     };
     tokio::time::timeout(Duration::from_secs(3), run)
         .await
@@ -514,6 +527,30 @@ fn scrub(text: &str) -> String {
     rows.join("\n").trim_end().chars().take(18000).collect()
 }
 
+/// The text of a pane, as long as it is still the one that was found.
+async fn capture(pane: &Pane) -> Result<String> {
+    let output = command(
+        tmux().ok_or(STALE)?,
+        &[
+            "if-shell",
+            "-F",
+            "-t",
+            &format!("%{}", pane.id),
+            &pane.guard(),
+            &format!("capture-pane -p -t %{}", pane.id),
+            "display-message -p changed",
+        ],
+        None,
+        96 * 1024,
+    )
+    .await
+    .map_err(|_| STALE)?;
+    if output == b"changed\n" {
+        return Err(STALE);
+    }
+    Ok(scrub(&String::from_utf8_lossy(&output)))
+}
+
 impl Machine for Host {
     async fn discover(&self, project: &Project, outside: bool) -> Result<Snapshot> {
         if !OUTSIDE_SUPPORTED {
@@ -604,27 +641,7 @@ impl Machine for Host {
         resources::gpu_usage(&String::from_utf8_lossy(&output))
     }
     async fn preview(&self, target: &Target) -> Result<String> {
-        let pane = target.binding.as_ref().ok_or(STALE)?;
-        let output = command(
-            tmux().ok_or(STALE)?,
-            &[
-                "if-shell",
-                "-F",
-                "-t",
-                &format!("%{}", pane.id),
-                &pane.guard(),
-                &format!("capture-pane -p -t %{}", pane.id),
-                "display-message -p changed",
-            ],
-            None,
-            96 * 1024,
-        )
-        .await
-        .map_err(|_| STALE)?;
-        if output == b"changed\n" {
-            return Err(STALE);
-        }
-        Ok(scrub(&String::from_utf8_lossy(&output)))
+        capture(target.binding.as_ref().ok_or(STALE)?).await
     }
     async fn input(&self, target: &Target, text: Option<&str>) -> Result<()> {
         let pane = target

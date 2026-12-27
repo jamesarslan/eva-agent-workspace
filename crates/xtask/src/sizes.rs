@@ -12,9 +12,14 @@ pub struct BinarySize {
     pub bytes: u64,
 }
 
+/// The system whose programs end like this.
+pub(crate) fn os_of(exe_suffix: &str) -> &'static str {
+    if exe_suffix.eq_ignore_ascii_case(".exe") { "windows" } else { std::env::consts::OS }
+}
+
 /// Read the sizes of the release binaries in `release_dir`.
 pub fn collect_binary_sizes(release_dir: &Path, exe_suffix: &str) -> Result<Vec<BinarySize>, String> {
-    let bins = shipped_bins_for_os(exe_suffix.eq_ignore_ascii_case(".exe"));
+    let bins = shipped_bins_for_os(os_of(exe_suffix));
     let mut results = Vec::with_capacity(bins.len());
     for bin in bins {
         let file_name = format!("{bin}{exe_suffix}");

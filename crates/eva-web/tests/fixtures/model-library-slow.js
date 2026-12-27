@@ -27,7 +27,7 @@
     report.catalog.push({ ...example, model_label: "Late result", selector: "demo/late" });
     return json(report);
   };
-  location.hash = "#/models";
+  location.hash = "#/models?tab=library";
   const search = await wait(() => q("#models-search"), "slow account lookup blocked search");
   search.focus();
   search.value = "Late result";

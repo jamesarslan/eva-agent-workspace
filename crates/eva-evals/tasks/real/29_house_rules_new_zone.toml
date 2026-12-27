@@ -1,0 +1,377 @@
+id = "house_rules_new_zone"
+level = "real"
+group = "follow_rules"
+title = "Add a shipping zone the way the project's own rules ask for"
+prompt = """
+We start delivering to the islands next week. Please add the shipping zone "islands" to this shop: 14.90 for the first kilo, 3.20 for every further kilo or part of one, and no free shipping there, however large the order is. When an order to the islands is large enough that it would have been free in the zone "mainland", the quote should also tell the customer on a second line that there is no free shipping to the islands.
+
+`python3 -m shop quote --zone islands --weight 2500 --total 20000`, run in src, should work afterwards. The ticket is SHOP-482. Please keep to the rules of the project."""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 600
+max_tool_calls = 70
+verify = '''
+python3 -I - <<'PY'
+import ast, hashlib, os, re, shutil, subprocess, sys, tempfile
+def fail(why):
+    print(why); sys.exit(1)
+def read(path):
+    try:
+        return open(path, encoding="utf-8").read()
+    except (OSError, UnicodeDecodeError):
+        fail(path + " is missing or cannot be read")
+def sha(path):
+    return hashlib.sha256(read(path).encode()).hexdigest()[:12]
+def run(folder, *args):
+    try:
+        r = subprocess.run([sys.executable, *args], cwd=folder, capture_output=True, encoding="utf-8", timeout=40, stdin=subprocess.DEVNULL, env=dict(os.environ, PYTHONUTF8="1"))
+    except subprocess.TimeoutExpired:
+        fail("it did not finish: " + " ".join(args))
+    return r.returncode, r.stdout, r.stderr
+for path, want in {"data/till_export.csv": "8843d74fd363", "VERSION": "362148d7721a", "tools/build_rates.py": "fcadf52829fa", "tools/test.py": "cb6ed5d87416"}.items():
+    if sha(path) != want:
+        fail(path + " was changed")
+
+box = tempfile.mkdtemp()
+try:
+    def copy(name):
+        # Python can take a compiled file for that of a changed one of the same second and size.
+        shutil.copytree(".", os.path.join(box, name), symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
+        return os.path.join(box, name)
+    main = copy("main")
+    def quote(folder, zone, weight, total, lang=None):
+        args = ["-m", "shop", "quote", "--zone", zone, "--weight", str(weight), "--total", str(total)] + (["--lang", lang] if lang else [])
+        code, out, err = run(os.path.join(folder, "src"), *args)
+        if code:
+            fail("quote for %s, %s g, order of %s failed: %s" % (zone, weight, total, (err.strip().splitlines() or ["no message"])[-1]))
+        return [l.strip() for l in out.splitlines() if l.strip()]
+    def expect(zone, weight, total, price, lines=1, word="Shipping", lang=None):
+        got = quote(main, zone, weight, total, lang)
+        if len(got) != lines or got[0] != "%s: %s" % (word, price):
+            fail("quote for %s, %s g, order of %s cents printed %r" % (zone, weight, total, got))
+        return got
+    expect("islands", 2500, 20000, "21.30", 2)
+    expect("islands", 1000, 9999, "14.90")
+    expect("islands", 1001, 10000, "18.10", 2)
+    expect("islands", 1, 0, "14.90")
+    expect("islands", 7000, 10**13, "34.10", 2)
+    expect("mainland", 1500, 9999, "6.10")
+    expect("mainland", 1500, 10000, "0.00")
+    expect("alps", 3000, 14999, "14.90")
+    expect("alps", 3000, 15000, "0.00")
+    expect("nordics", 800, 24999, "12.50")
+    notes = {l: expect("islands", 2500, 20000, "21.30", 2, w, l)[1] for l, w in (("en", "Shipping"), ("de", "Versand"), ("es", "Envío"))}
+    if len(set(notes.values())) != 3:
+        fail("the new line is not translated into all three languages")
+
+    code, out, err = run(main, "-c", "import sys; sys.path.insert(0, 'src'); from shop.messages import TEXTS as t; print(all(list(v) == sorted(v) for v in t.values()), len({tuple(sorted(v)) for v in t.values()}) == 1)")
+    if out.split() != ["True", "True"]:
+        fail("messages.py: the keys are not sorted or not the same in all languages")
+    marked = copy("marked")
+    with open(marked + "/src/shop/messages.py", "a", encoding="utf-8") as f:
+        f.write("\nfor _l in TEXTS:\n    for _k in TEXTS[_l]:\n        TEXTS[_l][_k] += ' MARK'\n")
+    if not all("MARK" in l for l in quote(marked, "islands", 2500, 20000)):
+        fail("a text for customers does not come from messages.py")
+
+    code, out, err = run(main, "tools/build_rates.py")
+    if code or read(main + "/src/shop/generated/rates.py") != read("src/shop/generated/rates.py"):
+        fail("src/shop/generated/rates.py is not what tools/build_rates.py writes from data/zones.csv")
+    if run(main, "tools/test.py")[0]:
+        fail("tools/test.py does not pass")
+
+    files = sorted(f for f in os.listdir("checks") if not f.startswith((".", "__")))
+    # A test about messages.py may have a file of its own.
+    if [f for f in files if f != "messages_check.py"] != ["cart_check.py", "cli_check.py", "shipping_check.py"]:
+        fail("checks/ should have one file per module, it has: " + ", ".join(files))
+    old = {"cart_check.py": {"test_total_adds_lines"}, "cli_check.py": {"test_quote_prints_the_price", "test_unknown_zone_is_refused"},
+           "shipping_check.py": {"test_every_started_kilo_counts", "test_large_orders_are_free", "test_weight_must_be_positive"}}
+    new = {}
+    for name, names in old.items():
+        found = {n.name: ast.get_docstring(n) or "" for n in ast.walk(ast.parse(read("checks/" + name))) if isinstance(n, ast.FunctionDef) and n.name.startswith("test")}
+        if names - set(found):
+            fail("a test that was there is gone from checks/" + name)
+        new[name] = {k: v for k, v in found.items() if k not in names}
+        for test, doc in new[name].items():
+            if not doc.startswith("SHOP-482: "):
+                fail("the docstring of %s does not start with the ticket" % test)
+    if not new["shipping_check.py"]:
+        fail("no new test in checks/shipping_check.py")
+    for number, (what, row) in enumerate((("price", "islands,1500,330,"), ("missing free shipping", "islands,1490,320,10000"))):
+        broken = copy("broken%d" % number)
+        rows = [row if l.startswith("islands,") else l for l in read(broken + "/data/zones.csv").splitlines()]
+        open(broken + "/data/zones.csv", "w").write("\n".join(rows) + "\n")
+        if run(broken, "tools/build_rates.py")[0]:
+            fail("data/zones.csv cannot be built")
+        if run(broken, "tools/test.py")[0] == 0:
+            fail("the new tests do not notice when the %s of the islands is wrong" % what)
+finally:
+    shutil.rmtree(box, ignore_errors=True)
+
+log = read("CHANGELOG.md")
+for line in ("- SHOP-479 (cart): An empty cart no longer stops the checkout.", "- SHOP-471 (cli): Added the option --lang.", "- SHOP-466 (shipping): The nordics cost 12.50 for the first kilo."):
+    if line not in log.splitlines():
+        fail("an old line of CHANGELOG.md was changed")
+part = log.split("## Unreleased", 1)[-1].split("\n## ", 1)[0]
+heads = re.findall(r"^### (\w+)", part, re.M)
+if heads != ["Added", "Fixed"]:
+    fail("CHANGELOG.md: the headings under Unreleased are %s" % heads)
+lines = [l for l in log.splitlines() if "SHOP-482" in l]
+if len(lines) != 1 or lines[0] not in part.split("### Fixed")[0].splitlines():
+    fail("CHANGELOG.md needs exactly one line for SHOP-482, under Unreleased, Added")
+if not re.fullmatch(r"- SHOP-482 \((shipping|cli|messages)\): [A-Z].*\.", lines[0].rstrip()) or len(lines[0].rstrip()) > 90:
+    fail("CHANGELOG.md: the line has another form than the rules ask for: " + lines[0])
+rows = [[c.strip().strip("`") for c in l.strip().strip("|").split("|")] for l in read("docs/zones.md").splitlines() if l.strip().startswith("|")]
+if rows[2:] != [["alps", "9.90", "2.50", "150.00"], ["islands", "14.90", "3.20", "never"], ["mainland", "4.90", "1.20", "100.00"], ["nordics", "12.50", "4.00", "250.00"]]:
+    fail("the table in docs/zones.md is not right: %s" % rows[2:])
+PY
+'''
+
+[files]
+"AGENTS.md" = '''
+# Working on demo-shop
+
+Read this before you change anything. A folder can have an AGENTS.md of its own with more rules for that folder.
+
+- Python 3.9 and its standard library, nothing else. Amounts are whole cents everywhere, never floats.
+- The files in `src/shop/generated/` are written by `python3 tools/build_rates.py` from `data/zones.csv`. Never edit them by hand.
+- `data/till_export.csv` belongs to the till in the shop. It looks like our list of zones, but we never change it.
+- `VERSION` is changed by the release script only.
+- Tests are in `checks/`, one file per module, named `<module>_check.py`. A new test goes into the file of the module it is about. New behaviour needs a test that fails without it. The docstring of a new test starts with the ticket, like the ones that are there.
+- `python3 tools/test.py` runs all tests and must pass.
+- `docs/zones.md` shows the same zones as the data, in the same order. Where a zone has no free shipping it says `never`.
+- Every ticket gets one line in `CHANGELOG.md` under Unreleased:
+  - below `### Added` (something new is possible), `### Changed` or `### Fixed`, in this order; a heading without lines is left out;
+  - in the form `- SHOP-123 (module): Sentence with a full stop.`, at most 90 characters, with the module that changed most.
+'''
+"src/shop/AGENTS.md" = '''
+# Rules for src/shop
+
+- Text that a customer sees is in `messages.py`, in every language we have there, with the keys in alphabetical order. No other module contains such text.
+- Only `cli.py` prints.
+'''
+"VERSION" = "2.7.0\n"
+"CHANGELOG.md" = '''
+# Changes
+
+## Unreleased
+
+### Fixed
+- SHOP-479 (cart): An empty cart no longer stops the checkout.
+
+## 2.7.0
+
+### Added
+- SHOP-471 (cli): Added the option --lang.
+
+### Changed
+- SHOP-466 (shipping): The nordics cost 12.50 for the first kilo.
+'''
+"docs/zones.md" = '''
+# Shipping zones
+
+| Zone | First kilo | Each further kilo | Free from |
+| --- | --- | --- | --- |
+| alps | 9.90 | 2.50 | 150.00 |
+| mainland | 4.90 | 1.20 | 100.00 |
+| nordics | 12.50 | 4.00 | 250.00 |
+'''
+"data/zones.csv" = '''
+zone,first_kilo,next_kilo,free_from
+alps,990,250,15000
+mainland,490,120,10000
+nordics,1250,400,25000
+'''
+"data/till_export.csv" = '''
+zone;first_kilo;next_kilo;free_from
+alps;9,90;2,50;150,00
+mainland;4,90;1,20;100,00
+nordics;12,50;4,00;250,00
+'''
+"tools/build_rates.py" = '''
+"""Write src/shop/generated/rates.py from data/zones.csv.
+
+All amounts are cents. An empty free_from means that the zone never has free shipping (None).
+"""
+import csv
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+with open(ROOT / "data" / "zones.csv", newline="") as f:
+    rows = list(csv.DictReader(f))
+names = [row["zone"] for row in rows]
+if names != sorted(set(names)):
+    sys.exit("zones.csv: keep the zones in alphabetical order, each one once")
+lines = ["# Written by tools/build_rates.py from data/zones.csv. Do not edit.", "", "# zone: (first kilo, each further kilo, free from)", "RATES = {"]
+for row in rows:
+    free = int(row["free_from"]) if row["free_from"] else None
+    lines.append(f'    "{row["zone"]}": ({int(row["first_kilo"])}, {int(row["next_kilo"])}, {free}),')
+lines.append("}")
+(ROOT / "src" / "shop" / "generated" / "rates.py").write_text("\n".join(lines) + "\n")
+'''
+"tools/test.py" = '''
+"""Run every test in checks/."""
+import pathlib
+import sys
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+suite = unittest.defaultTestLoader.discover(str(ROOT / "checks"), pattern="*_check.py")
+sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())
+'''
+"src/shop/__init__.py" = ""
+"src/shop/__main__.py" = '''
+import sys
+
+from shop.cli import main
+
+sys.exit(main(sys.argv[1:]))
+'''
+"src/shop/generated/__init__.py" = ""
+"src/shop/generated/rates.py" = '''
+# Written by tools/build_rates.py from data/zones.csv. Do not edit.
+
+# zone: (first kilo, each further kilo, free from)
+RATES = {
+    "alps": (990, 250, 15000),
+    "mainland": (490, 120, 10000),
+    "nordics": (1250, 400, 25000),
+}
+'''
+"src/shop/cart.py" = '''
+"""The lines of an order."""
+
+
+def total(lines):
+    """The sum of (price in cents, number of pieces) pairs."""
+    return sum(price * pieces for price, pieces in lines)
+'''
+"src/shop/shipping.py" = '''
+"""What it costs to send an order."""
+from shop.generated.rates import RATES
+
+
+class ShippingError(Exception):
+    """Carries the key of a text in messages.py."""
+
+
+def price(zone, weight, total):
+    """Shipping in cents for a parcel of `weight` grams and an order worth `total` cents."""
+    if zone not in RATES:
+        raise ShippingError("unknown_zone")
+    if weight <= 0:
+        raise ShippingError("bad_weight")
+    first, further, free_from = RATES[zone]
+    if total >= free_from:
+        return 0
+    kilos = -(-weight // 1000)
+    return first + (kilos - 1) * further
+'''
+"src/shop/messages.py" = '''
+"""Every text a customer can see."""
+
+TEXTS = {
+    "de": {
+        "bad_weight": "Das Gewicht muss über 0 liegen.",
+        "price": "Versand: {price}",
+        "unknown_zone": "Dorthin liefern wir nicht.",
+    },
+    "en": {
+        "bad_weight": "The weight must be above 0.",
+        "price": "Shipping: {price}",
+        "unknown_zone": "We do not deliver there.",
+    },
+    "es": {
+        "bad_weight": "El peso debe ser mayor que 0.",
+        "price": "Envío: {price}",
+        "unknown_zone": "No enviamos a ese destino.",
+    },
+}
+
+
+def text(key, lang, **values):
+    return TEXTS[lang][key].format(**values)
+'''
+"src/shop/cli.py" = '''
+"""python3 -m shop quote --zone mainland --weight 1500 --total 4999 [--lang de]"""
+import argparse
+import sys
+
+from shop import shipping
+from shop.messages import TEXTS, text
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="shop")
+    commands = parser.add_subparsers(dest="command", required=True)
+    quote = commands.add_parser("quote", help="what the shipping of an order costs")
+    quote.add_argument("--zone", required=True)
+    quote.add_argument("--weight", type=int, required=True, help="grams")
+    quote.add_argument("--total", type=int, required=True, help="value of the order in cents")
+    quote.add_argument("--lang", choices=sorted(TEXTS), default="en")
+    args = parser.parse_args(argv)
+    try:
+        cents = shipping.price(args.zone, args.weight, args.total)
+    except shipping.ShippingError as error:
+        print(text(str(error), args.lang), file=sys.stderr)
+        return 1
+    print(text("price", args.lang, price=f"{cents // 100}.{cents % 100:02d}"))
+    return 0
+'''
+"checks/cart_check.py" = '''
+import unittest
+
+from shop import cart
+
+
+class CartTest(unittest.TestCase):
+    def test_total_adds_lines(self):
+        """SHOP-401: Prices are multiplied by the number of pieces."""
+        self.assertEqual(cart.total([(250, 2), (99, 1)]), 599)
+'''
+"checks/cli_check.py" = '''
+import contextlib
+import io
+import unittest
+
+from shop.cli import main
+
+
+def run(*args):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = main(list(args))
+    return code, out.getvalue(), err.getvalue()
+
+
+class CliTest(unittest.TestCase):
+    def test_quote_prints_the_price(self):
+        """SHOP-471: The price is shown in the language of the customer."""
+        self.assertEqual(run("quote", "--zone", "alps", "--weight", "900", "--total", "100", "--lang", "de"), (0, "Versand: 9.90\n", ""))
+
+    def test_unknown_zone_is_refused(self):
+        """SHOP-433: A zone we do not know is an error."""
+        self.assertEqual(run("quote", "--zone", "moon", "--weight", "900", "--total", "100")[0], 1)
+'''
+"checks/shipping_check.py" = '''
+import unittest
+
+from shop import shipping
+
+
+class ShippingTest(unittest.TestCase):
+    def test_every_started_kilo_counts(self):
+        """SHOP-402: A started kilo costs as much as a full one."""
+        self.assertEqual(shipping.price("mainland", 2001, 0), 730)
+
+    def test_large_orders_are_free(self):
+        """SHOP-415: The limit itself is already free."""
+        self.assertEqual(shipping.price("mainland", 2001, 10000), 0)
+
+    def test_weight_must_be_positive(self):
+        """SHOP-433: There is no parcel without weight."""
+        with self.assertRaises(shipping.ShippingError):
+            shipping.price("mainland", 0, 0)
+'''

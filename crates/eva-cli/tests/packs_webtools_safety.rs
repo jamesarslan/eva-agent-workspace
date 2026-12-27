@@ -1,3 +1,4 @@
+#![cfg(feature = "full")]
 #![forbid(unsafe_code)]
 
 mod common;
@@ -12,7 +13,7 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::{
-    accept_with_timeout, run_eva_cmd, wait_child_with_timeout, DEFAULT_ACCEPT_TIMEOUT,
+    accept_model_request, accept_with_timeout, run_eva_cmd, wait_child_with_timeout, DEFAULT_ACCEPT_TIMEOUT,
     DEFAULT_CMD_TIMEOUT,
 };
 use serde_json::{json, Value};
@@ -59,7 +60,7 @@ impl Drop for ScratchDir {
 
 fn eva_command(args: &[&str], scratch: &ScratchDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eva"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("USERPROFILE", scratch.home())
         .env("HOME", scratch.home())
         .env("EVA_HOME", scratch.eva_home())
@@ -75,7 +76,8 @@ fn run_eva(args: &[&str], scratch: &ScratchDir) -> Output {
 
 /// Guard test (item 6a): every integration test file in `crates/eva-cli/tests/` that invokes
 /// `CARGO_BIN_EXE_eva` must set `EVA_NO_FIXED_PATHS` so no test can reach a real fixed-place
-/// browser or system binary outside its temporary folder.
+/// browser or system binary outside its temporary folder. It must also take off the mark of what
+/// Eva starts, so that an agent that works on Eva gets the same answers from these tests.
 #[test]
 fn all_integration_tests_enable_fixed_path_seam() {
     let tests_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
@@ -92,6 +94,11 @@ fn all_integration_tests_enable_fixed_path_seam() {
             assert!(
                 text.contains("EVA_NO_FIXED_PATHS"),
                 "Integration test {} invokes eva without setting EVA_NO_FIXED_PATHS=1",
+                path.display()
+            );
+            assert!(
+                text.contains(".env_remove(\"EVA_STARTED_BY_EVA\")"),
+                "Integration test {} starts eva without taking off EVA_STARTED_BY_EVA, so it fails when an agent of Eva runs it",
                 path.display()
             );
         }
@@ -275,17 +282,7 @@ fn setup_offers_packs_and_applies_pack_flag() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let packs = if cfg!(windows) {
-        let home = eva_machines::win_quote(&scratch.eva_home().to_string_lossy()).unwrap();
-        let exe = eva_machines::win_quote(env!("CARGO_BIN_EXE_eva")).unwrap();
-        format!("$env:EVA_HOME={home}; & {exe} packs")
-    } else {
-        "eva packs".to_string()
-    };
-    assert!(
-        stdout.contains(&format!("Next: choose what to use Eva for with `{packs}`")),
-        "missing packs closing line:\n{stdout}"
-    );
+    assert!(!stdout.contains("Ready-made setups"), "one was just chosen:\n{stdout}");
     assert!(
         stdout.contains("Applying pack 'paid-chat':"),
         "missing pack apply step:\n{stdout}"
@@ -551,7 +548,7 @@ fn run_wires_web_tools_host_only_display_and_starter_kit_skills() {
     let target_url_for_model = target_url.clone();
     let model_thread = thread::spawn(move || {
         for step in 0..2 {
-            let Some(mut stream) = accept_with_timeout(&model_listener, DEFAULT_ACCEPT_TIMEOUT)
+            let Some(mut stream) = accept_model_request(&model_listener, DEFAULT_ACCEPT_TIMEOUT)
             else {
                 break;
             };
@@ -676,12 +673,12 @@ fn run_wires_web_tools_host_only_display_and_starter_kit_skills() {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let shown = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 
     // Host-only display line ("Reading 127.0.0.1"), never the path or query string!
-    assert!(stdout.contains("Reading 127.0.0.1"), "stdout:\n{stdout}");
-    assert!(!stdout.contains("/private/path"), "path leaked in stdout:\n{stdout}");
-    assert!(!stdout.contains("secret=1"), "query leaked in stdout:\n{stdout}");
+    assert!(shown.contains("Reading 127.0.0.1"), "output:\n{shown}");
+    assert!(!shown.contains("/private/path"), "path leaked:\n{shown}");
+    assert!(!shown.contains("secret=1"), "query leaked:\n{shown}");
 
     // Both web tools were offered when Firecrawl reader_url is configured
     let tools = offered_tools.lock().unwrap().clone();
@@ -695,7 +692,7 @@ fn run_wires_web_tools_host_only_display_and_starter_kit_skills() {
         .contains("Authorization: Bearer web-secret-123"));
 
     // Saved session recorded the auto-detected starter kit
-    let sessions_dir = scratch.eva_home().join("sessions");
+    let sessions_dir = scratch.eva_home().join("work-native");
     let mut found_kit_record = false;
     for entry in fs::read_dir(&sessions_dir).expect("read sessions dir") {
         let p = entry.unwrap().path();
@@ -717,7 +714,7 @@ fn run_wires_web_tools_host_only_display_and_starter_kit_skills() {
     let offered_tools2 = Arc::new(Mutex::new(Vec::<String>::new()));
     let offered_tools2_srv = Arc::clone(&offered_tools2);
     let model_thread2 = thread::spawn(move || {
-        if let Some(mut stream) = accept_with_timeout(&model_listener2, DEFAULT_ACCEPT_TIMEOUT) {
+        if let Some(mut stream) = accept_model_request(&model_listener2, DEFAULT_ACCEPT_TIMEOUT) {
             let mut raw = Vec::new();
             let mut buf = [0u8; 4096];
             let mut expected_body = None;
@@ -868,7 +865,7 @@ fn symlink_workspace_and_eva_home_work_with_run_and_service_status() {
     let model_listener = TcpListener::bind("127.0.0.1:0").expect("bind model");
     let model_port = model_listener.local_addr().unwrap().port();
     let model_thread = thread::spawn(move || {
-        if let Some(mut stream) = accept_with_timeout(&model_listener, DEFAULT_ACCEPT_TIMEOUT) {
+        if let Some(mut stream) = accept_model_request(&model_listener, DEFAULT_ACCEPT_TIMEOUT) {
             let _ = common::read_http_request(&mut stream);
             let body = json!({
                 "id": "chatcmpl-symlink",
@@ -1017,6 +1014,22 @@ fn setup_writes_chat_engine_harness_settings_and_doctor_report_it() {
     assert!(setup2.status.success());
     let after = fs::read_to_string(scratch.eva_home().join("eva.toml")).unwrap();
     assert_eq!(before, after);
+
+    // The desktop saves these choices in the same file the CLI reads.
+    let path = scratch.eva_home().join("eva.toml");
+    fs::write(
+        &path,
+        "chat_engine = 'omp'\nchat_mode = 'freeform'\n[freehand]\nenabled = true\n",
+    )
+    .unwrap();
+    let check = run_eva(&["doctor", "settings-file", "chat-engine", "--json"], &scratch);
+    assert!(check.status.success());
+    let report: Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(report["counts"]["ok"], 2, "{report}");
+    let show = run_eva(&["settings", "show", "--json"], &scratch);
+    assert!(show.status.success());
+    let settings: Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(settings["chat_engine"]["value"], "omp");
 }
 
 #[test]

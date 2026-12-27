@@ -26,6 +26,12 @@ mod ui;
 mod vault;
 mod watcher;
 
+/// Prints what a person decides about, with every sign written out that a terminal would hide or
+/// obey: plans, commands and findings come from a model.
+macro_rules! show {
+    ($($text:tt)*) => { println!("{}", eva_approvals::visible(&format!($($text)*))) };
+}
+
 /// Suppress spawning a console or Windows Terminal window for background subprocesses on Windows.
 pub(crate) fn hide_console_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
     #[cfg(windows)]
@@ -42,6 +48,16 @@ pub(crate) fn background_command<S: AsRef<std::ffi::OsStr>>(program: S) -> std::
     let mut cmd = std::process::Command::new(program);
     hide_console_window(&mut cmd);
     cmd
+}
+
+/// Process exit code for a foreground `wb run` summary: 0 when the run finished as planned or
+/// paused for the person's review, 1 when it failed, was stopped, or was held back (blocked).
+fn run_exit_code(status: &str) -> i32 {
+    match status {
+        "completed" | "merged" | "awaiting_approval" | "needs_input" => 0,
+        "failed" | "stopped" | "blocked" => 1,
+        _ => 1,
+    }
 }
 
 use std::env;
@@ -187,6 +203,10 @@ enum Commands {
         /// Optional explicit model override passed to the harness
         #[arg(long, default_value = "")]
         model: String,
+
+        /// How hard the model works: low, medium, high, xhigh or max. For Claude Code, Antigravity and FreeHand profiles
+        #[arg(long, default_value = "")]
+        effort: String,
 
         /// Optional OpenAI-compatible local LLM base URL (e.g. http://127.0.0.1:8081/v1)
         #[arg(long, default_value = "")]
@@ -1200,7 +1220,7 @@ fn run_tui(start_demo: bool, skip_splash: bool) -> io::Result<()> {
                             app.reload_proof();
                         }
                         (KeyCode::Char('4'), _) => app.tab = 3,
-                        (KeyCode::Char('5'), _) => app.tab = 4,
+                        (KeyCode::Char('5' | '?'), _) => app.tab = 4,
                         (KeyCode::Up, _) | (KeyCode::Char('k'), _) => {
                             if app.tab == 2 {
                                 app.selected_proof_cell = app.selected_proof_cell.saturating_sub(1);
@@ -1233,9 +1253,9 @@ fn run_tui(start_demo: bool, skip_splash: bool) -> io::Result<()> {
                         (KeyCode::Char('d'), _) | (KeyCode::Char('D'), _) => {
                             app.demo_mode = !app.demo_mode;
                             app.status_note = if app.demo_mode {
-                                "Interactive 4-harness simulation".into()
+                                "Example runs, not real ones".into()
                             } else {
-                                "Pure Rust · RAM Guard active".into()
+                                String::new()
                             };
                             app.poll_db();
                         }
@@ -1260,7 +1280,7 @@ fn run_tui(start_demo: bool, skip_splash: bool) -> io::Result<()> {
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
-    println!("Detached from Workbench CLI Mission Control. Background factories keep running.");
+    println!("Left wb. Runs in the background go on.");
     Ok(())
 }
 
@@ -1327,16 +1347,26 @@ fn send_reply(target: &str, execute: bool, text: &str, detached: bool) -> Result
     checked_reply::Request::follow_up(version, false).send(id, approve, text, detached)
 }
 
+/// Says so where a plan that waits for a yes is shown only up to where the summary cuts it, after
+/// 400 or 600 characters.
+fn cut_note(summary: &engine::RunSummary) -> String {
+    if !matches!(summary.plan_preview.chars().count(), 400 | 600) {
+        return String::new();
+    }
+    format!("\n[This is only its start. `wb status {}` shows all of it.]", short_suffix(&summary.run_id))
+}
+
 fn print_reply(summary: &engine::RunSummary, as_json: bool) {
     if as_json {
         println!("{}", serde_json::to_string_pretty(summary).unwrap_or_default());
     } else {
-        println!(
-            "[{}] {} | Estimated cost {}\n\n--- Output ---\n{}\n\nContinue with `wb attach {}` or `wb approve {} --bg`.",
+        show!(
+            "[{}] {} | Estimated cost {}\n\n--- Output ---\n{}{}\n\nContinue with `wb attach {}` or `wb approve {} --bg`.",
             summary.status.to_uppercase(),
             summary.run_id,
             run_cost_text(summary.cost_usd),
             summary.plan_preview,
+            cut_note(summary),
             short_suffix(&summary.run_id),
             short_suffix(&summary.run_id),
         );
@@ -1477,7 +1507,7 @@ fn interactive_attach(target: Option<String>) -> Result<(), String> {
         } else if waiting.len() > 1 {
             println!("Multiple instances are waiting for your answer:");
             for (i, r) in waiting.iter().enumerate() {
-                println!(
+                show!(
                     "  [{}] {} ({}) [{}] — {}",
                     i + 1,
                     r.instance_id,
@@ -1524,7 +1554,7 @@ fn interactive_attach(target: Option<String>) -> Result<(), String> {
         run_id = rec.instance_id.clone();
 
         if rec.status == "running" {
-            println!(
+            show!(
                 "Attached to RUNNING {} ({}, [{}]) — live tailing (Ctrl+C to detach without stopping)...",
                 rec.instance_id, rec.harness, rec.repo
             );
@@ -1533,7 +1563,7 @@ fn interactive_attach(target: Option<String>) -> Result<(), String> {
                 let events = db.list_events_for(&run_id, 50).unwrap_or_default();
                 for ev in events {
                     if ev.id > last_ev_id {
-                        println!("  ▸ {}", ev.message);
+                        show!("  ▸ {}", ev.message);
                         last_ev_id = ev.id;
                     }
                 }
@@ -1549,7 +1579,7 @@ fn interactive_attach(target: Option<String>) -> Result<(), String> {
         }
 
         println!("\n================================================================");
-        println!(
+        show!(
             "  {}  |  {}  |  {}  |  [{}]  |  Estimated cost {}",
             rec.instance_id,
             rec.harness,
@@ -1558,37 +1588,37 @@ fn interactive_attach(target: Option<String>) -> Result<(), String> {
             run_cost_text(rec.cost_usd)
         );
         if !rec.branch.is_empty() {
-            println!("  Branch: {}", rec.branch);
+            show!("  Branch: {}", rec.branch);
         }
         let tokens = |n: i64| if n > 0 { n.to_string() } else { "unavailable".into() };
-        println!(
+        show!(
             "  Tokens: {} in / {} out  |  Stage: {} ({}%)",
             tokens(rec.prompt_tokens), tokens(rec.completion_tokens), rec.stage_label, rec.progress_pct
         );
-        println!("  Task  : {}", rec.task);
+        show!("  Task  : {}", rec.task);
         println!("================================================================");
 
         let events = db.list_events_for(&run_id, 14).unwrap_or_default();
         if !events.is_empty() {
             println!("\n--- Summary of Actions Taken ---");
             for ev in &events {
-                println!("  ▸ {}", ev.message);
+                show!("  ▸ {}", ev.message);
             }
         }
 
         let cp_opt = serde_json::from_str::<CheckpointData>(&rec.checkpoint_json).ok();
         if let Some(cp) = &cp_opt {
             if let Some(c) = &cp.critic_report {
-                println!("  Plan Risk : {} (critic verdict: {}, model: {})", c.risk, c.verdict, c.model);
+                show!("  Plan Risk : {} (critic verdict: {}, model: {})", c.risk, c.verdict, c.model);
                 if !c.findings.is_empty() {
                     println!("  Critic Findings:");
                     for f in &c.findings {
-                        println!("    - {f}");
+                        show!("    - {f}");
                     }
                 }
             }
             if !cp.plan_text.is_empty() {
-                println!(
+                show!(
                     "\n--- Agent Reasoning & Proposed Plan (Iteration #{}) ---\n{}\n",
                     cp.iteration, cp.plan_text
                 );
@@ -1596,13 +1626,13 @@ fn interactive_attach(target: Option<String>) -> Result<(), String> {
             if !cp.guard_findings.is_empty() {
                 println!("  Safety findings:");
                 for f in &cp.guard_findings {
-                    println!("    - [{}] {}", f.kind, f.detail);
+                    show!("    - [{}] {}", f.kind, f.detail);
                 }
             }
         }
         let safety_next = engine::guard_next_step(&rec);
         if let Some(next) = &safety_next {
-            println!("  Safety: {next}");
+            show!("  Safety: {next}");
         }
 
         let is_waiting = matches!(rec.status.as_str(), "awaiting_approval" | "needs_input");
@@ -1651,7 +1681,7 @@ fn interactive_attach(target: Option<String>) -> Result<(), String> {
         }
         if matches!(low.as_str(), "n" | "no" | "reject" | "cancel") {
             let done = resume_run(&run_id, false, true, None)?;
-            println!("[{}] {} — {}", done.status.to_uppercase(), done.run_id, done.summary);
+            show!("[{}] {} — {}", done.status.to_uppercase(), done.run_id, done.summary);
             return Ok(());
         }
         let approve_with_note: Option<Option<String>> = if matches!(low.as_str(), "y" | "yes" | "approve" | "approved" | "ok" | "go") {
@@ -1670,7 +1700,7 @@ fn interactive_attach(target: Option<String>) -> Result<(), String> {
             if rec.profile_id == "replay" {
                 println!("Approving `{run_id}` and executing build + verification gates...");
                 let done = resume_run(&run_id, true, false, note_opt.as_deref())?;
-                println!(
+                show!(
                     "\n[{}] {} | branch={} | diff_sha={} | Estimated cost {} | {:.1}s\n  {}",
                     done.status.to_uppercase(),
                     done.run_id,
@@ -1687,7 +1717,7 @@ fn interactive_attach(target: Option<String>) -> Result<(), String> {
                     fwd.push(note_txt.clone());
                 }
                 let pid = spawn_detached_self(&fwd)?;
-                println!(
+                show!(
                     "\n✓ Approved `{run_id}`! Executing in background (pid={pid}).\n  Watch live in `wb` or wait for completion email; run `wb inbox` for other sessions."
                 );
             }
@@ -1704,7 +1734,7 @@ fn interactive_attach(target: Option<String>) -> Result<(), String> {
                 input.to_string(),
             ];
             let pid = spawn_detached_self(&fwd)?;
-            println!(
+            show!(
                 "\n✓ Follow-up launched on `{run_id}` in background (pid={pid}).\n  Watch live in `wb` or wait for the HTML email answer."
             );
             return Ok(());
@@ -2000,6 +2030,7 @@ fn run_interactive_wizard(initial_repo: Option<PathBuf>) -> Result<(), String> {
         policy_file: None,
         arch_file,
         model_override,
+        effort: String::new(),
         local_url,
         claude_config_dir: String::new(),
         min_free_ram_gb: default_ram_guard,
@@ -2127,7 +2158,7 @@ fn run_inbox(as_json: bool) -> Result<(), String> {
             .map(|e| e.message.as_str())
             .unwrap_or("Paused for review");
 
-        println!(
+        show!(
             "  [{}] {}  ·  {}  ·  [{}]  ·  pass #{iter_n}  ·  Estimated cost {}",
             i + 1,
             r.instance_id,
@@ -2135,20 +2166,20 @@ fn run_inbox(as_json: bool) -> Result<(), String> {
             r.repo,
             run_cost_text(r.cost_usd)
         );
-        println!("      Task     : {}", r.task.chars().take(90).collect::<String>());
+        show!("      Task     : {}", r.task.chars().take(90).collect::<String>());
         if let Some(cr) = cp.as_ref().and_then(|c| c.critic_report.as_ref()) {
-            println!("      Plan Risk: {} (critic: {})", cr.risk, cr.verdict);
+            show!("      Plan Risk: {} (critic: {})", cr.risk, cr.verdict);
         }
-        println!("      Action   : {}", last_action.chars().take(95).collect::<String>());
+        show!("      Action   : {}", last_action.chars().take(95).collect::<String>());
         // The note for a plan pause names its commands itself; a finding after the build is
         // listed here.
         for f in cp.iter().filter(|c| c.awaiting_guard_approval).flat_map(|c| c.guard_findings.iter()) {
-            println!("      Safety   : [{}] {}", f.kind, f.detail);
+            show!("      Safety   : [{}] {}", f.kind, f.detail);
         }
         if let Some(next) = engine::guard_next_step(r) {
-            println!("      Safety   : {next}");
+            show!("      Safety   : {next}");
         }
-        println!("      Reasoning: {reasoning_snippet}");
+        show!("      Reasoning: {reasoning_snippet}");
         println!();
     }
 
@@ -2571,20 +2602,20 @@ fn env_flag_enabled(name: &str) -> bool {
 
 fn print_optional_check_reports(cp: &CheckpointData) {
     if let Some(c) = &cp.critic_report {
-        println!("Plan Risk: {} (critic={}, model={}, {:.2}s)", c.risk, c.verdict, c.model, c.elapsed_s);
+        show!("Plan Risk: {} (critic={}, model={}, {:.2}s)", c.risk, c.verdict, c.model, c.elapsed_s);
         if !c.findings.is_empty() {
             for f in &c.findings {
-                println!("  critic finding: {f}");
+                show!("  critic finding: {f}");
             }
         }
     }
     if let Some(nt) = &cp.negative_test_report {
-        println!("Negative Test: {} ({:.2}s) — {}", nt.status, nt.elapsed_s, nt.summary);
+        show!("Negative Test: {} ({:.2}s) — {}", nt.status, nt.elapsed_s, nt.summary);
     }
     if !cp.reviewer_reports.is_empty() {
         println!("Reviewers:");
         for r in &cp.reviewer_reports {
-            println!(
+            show!(
                 "  - {}: {} (severity={}, model={}, {:.2}s) — {}",
                 r.lens, r.verdict, r.severity, r.model, r.elapsed_s, r.summary
             );
@@ -2593,7 +2624,7 @@ fn print_optional_check_reports(cp: &CheckpointData) {
     if !cp.guard_findings.is_empty() {
         println!("Guard Findings:");
         for f in &cp.guard_findings {
-            println!("  - [{}] {}", f.kind, f.detail);
+            show!("  - [{}] {}", f.kind, f.detail);
         }
     }
 }
@@ -2759,6 +2790,7 @@ fn print_run_preview(p: &RunPreview) {
             safety,
             arch,
             model,
+            effort,
             local_url,
             claude_config_dir,
             min_free_ram_gb,
@@ -2836,7 +2868,9 @@ fn print_run_preview(p: &RunPreview) {
             let reviewers = reviewers || env_flag_enabled("WB_REVIEWERS");
             let negative_test = negative_test || env_flag_enabled("WB_NEGATIVE_TEST");
             // before anything detaches or a registry record is written.
-            if let Err(e) = preflight_route(&policy, &profile, &model, false) {
+            let checked = preflight_route(&policy, &profile, &model, false)
+                .and_then(|mut route| harnesses::apply_effort(&mut route, &effort));
+            if let Err(e) = checked {
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&json!({"error": e})).unwrap_or_default());
                 } else {
@@ -2877,6 +2911,7 @@ fn print_run_preview(p: &RunPreview) {
                     policy_file,
                     arch_file: arch,
                     model_override: model,
+                    effort,
                     local_url,
                     claude_config_dir,
                     min_free_ram_gb,
@@ -2969,6 +3004,10 @@ fn print_run_preview(p: &RunPreview) {
                 if !model.is_empty() {
                     fwd.push("--model".into());
                     fwd.push(model.clone());
+                }
+                if !effort.is_empty() {
+                    fwd.push("--effort".into());
+                    fwd.push(effort.clone());
                 }
                 if !local_url.is_empty() {
                     fwd.push("--local-url".into());
@@ -3102,6 +3141,7 @@ fn print_run_preview(p: &RunPreview) {
                 policy_file,
                 arch_file: arch,
                 model_override: model,
+                effort,
                 local_url,
                 claude_config_dir,
                 min_free_ram_gb,
@@ -3147,7 +3187,7 @@ fn print_run_preview(p: &RunPreview) {
                             run_cost_text(summary.cost_usd),
                             summary.duration_s
                         );
-                        println!("  {}", summary.summary);
+                        show!("  {}", summary.summary);
                         if let Some(c) = &summary.critic_report {
                             println!("  Plan risk: {} (critic: {})", c.risk, c.verdict);
                         }
@@ -3160,12 +3200,16 @@ fn print_run_preview(p: &RunPreview) {
                             );
                         }
                         if summary.status == "awaiting_approval" {
-                            println!("\n--- Plan Preview ---\n{}\n", summary.plan_preview);
+                            show!("\n--- Plan Preview ---\n{}{}\n", summary.plan_preview, cut_note(&summary));
                             println!("Next steps:");
                             println!("  wb resume {} --approve", summary.run_id);
                             println!("  wb resume {} --reply \"your feedback\"", summary.run_id);
                             println!("  wb resume {} --reject", summary.run_id);
                         }
+                    }
+                    let code = run_exit_code(&summary.status);
+                    if code != 0 {
+                        std::process::exit(code);
                     }
                 }
                 Err(e) => {
@@ -3334,7 +3378,7 @@ fn print_run_preview(p: &RunPreview) {
                             );
                         }
                         if summary.status == "awaiting_approval" && !summary.plan_preview.is_empty() {
-                            println!("\n--- Revised Plan Preview ---\n{}", summary.plan_preview);
+                            show!("\n--- Revised Plan Preview ---\n{}{}", summary.plan_preview, cut_note(&summary));
                         }
                     }
                 }
@@ -3444,6 +3488,7 @@ fn print_run_preview(p: &RunPreview) {
                 policy_file: None,
                 arch_file: None,
                 model_override: String::new(),
+                effort: String::new(),
                 local_url: String::new(),
                 claude_config_dir: String::new(),
                 min_free_ram_gb,
@@ -3694,7 +3739,7 @@ fn print_run_preview(p: &RunPreview) {
                 std::process::exit(1);
             }
             let was_running = rec.status == "running";
-            if was_running && rec.pid > 0 {
+            if was_running && rec.pid > 0 && crate::system::is_wb_process(rec.pid as u32, &rec.pid_ns) {
                 terminate_pid(rec.pid as u32);
                 let _ = db.append_event(
                     &id,
@@ -3882,6 +3927,7 @@ fn print_run_preview(p: &RunPreview) {
                     policy_file: cp.as_ref().and_then(|c| c.config.policy_file.clone()),
                     arch_file: arch,
                     model_override: String::new(),
+                    effort: String::new(),
                     local_url: String::new(),
                     claude_config_dir: String::new(),
                     min_free_ram_gb: 2.0,
@@ -4012,21 +4058,21 @@ fn print_run_preview(p: &RunPreview) {
                         "{} | {} | status={} | stage={} ({}%) | Estimated cost {}",
                         r.instance_id, r.harness, r.status, r.stage_label, r.progress_pct, run_cost_text(r.cost_usd)
                     );
-                    println!("Task: {}", r.task);
+                    show!("Task: {}", r.task);
                     if r.status == "running" && !r.bubble.is_empty() {
-                        println!("Progress: {}", r.bubble);
+                        show!("Progress: {}", r.bubble);
                     }
                     if let Some(cp) = &cp_opt {
                         print_optional_check_reports(cp);
                     }
                     if let Some(next) = engine::guard_next_step(&r) {
-                        println!("Safety: {next}");
+                        show!("Safety: {next}");
                     }
                     if !plan_preview.is_empty() {
-                        println!("\n--- Latest Output / Plan ---\n{plan_preview}\n");
+                        show!("\n--- Latest Output / Plan ---\n{plan_preview}\n");
                     }
                     for ev in events {
-                        println!("  [{}] {}", ev.instance_id, ev.message);
+                        show!("  [{}] {}", ev.instance_id, ev.message);
                     }
                 }
                 return;
@@ -4081,18 +4127,18 @@ fn print_run_preview(p: &RunPreview) {
                         "{} | {} | status={} | stage={} ({}%) | Estimated cost {}",
                         r.instance_id, r.harness, r.status, r.stage_label, r.progress_pct, run_cost_text(r.cost_usd)
                     );
-                    println!("Task: {}", r.task);
+                    show!("Task: {}", r.task);
                     if let Some(cp) = &cp_opt {
                         print_optional_check_reports(cp);
                     }
                     if !plan_preview.is_empty() {
-                        println!("\n--- Latest Output / Plan ---\n{plan_preview}\n");
+                        show!("\n--- Latest Output / Plan ---\n{plan_preview}\n");
                     }
                 } else {
                     println!("Instance `{resolved_id}` not found in registry.");
                 }
                 for ev in events {
-                    println!("  [{}] {}", ev.instance_id, ev.message);
+                    show!("  [{}] {}", ev.instance_id, ev.message);
                 }
             }
         }
@@ -4100,7 +4146,10 @@ fn print_run_preview(p: &RunPreview) {
             let db = RegistryDb::open_default().expect("registry open");
             let resolved_id = resolve_target_id(&db, &id).unwrap_or(id);
             if let Ok(Some(rec)) = db.get(&resolved_id) {
-                if rec.status == "running" && rec.pid > 0 && rec.pid as u32 != std::process::id() {
+                if rec.status == "running"
+                    && rec.pid > 0
+                    && crate::system::is_wb_process(rec.pid as u32, &rec.pid_ns)
+                {
                     terminate_pid(rec.pid as u32);
                 }
                 if let Ok(cp) = serde_json::from_str::<CheckpointData>(&rec.checkpoint_json) {
@@ -4772,6 +4821,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn foreground_run_exit_code_reflects_run_outcome() {
+        for ok in ["completed", "merged", "awaiting_approval", "needs_input"] {
+            assert_eq!(run_exit_code(ok), 0, "expected exit 0 for `{ok}`");
+        }
+        for bad in ["failed", "stopped", "blocked", "rejected", "unknown"] {
+            assert_eq!(run_exit_code(bad), 1, "expected exit 1 for `{bad}`");
+        }
+    }
+
+    #[test]
     fn report_estimates_distinguish_missing_and_subcent_prices_in_text_and_html() {
         for (price, expected) in [
             (0.0, "Estimated cost unavailable"),
@@ -4900,6 +4959,7 @@ mod tests {
             policy_file: None,
             arch_file: None,
             model_override: String::new(),
+            effort: String::new(),
             local_url: String::new(),
             claude_config_dir: String::new(),
             min_free_ram_gb: 0.05,

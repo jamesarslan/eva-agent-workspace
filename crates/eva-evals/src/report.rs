@@ -2,7 +2,8 @@
 
 use std::fmt::Write as _;
 
-use crate::runner::{EvalReport, TaskResult, WindowSweepReport};
+use crate::chance::format_likely_range;
+use crate::runner::{EvalReport, SolvedCost, TaskResult, WindowSweepReport};
 
 /// Format an [`EvalReport`] in plain words:
 /// one line per task, totals overall and by group, top three failure reasons, and averages.
@@ -27,6 +28,9 @@ pub fn format_report_plain_with_failures(report: &EvalReport, show_failures: boo
             "Model: {} (level: {}, window: {} tokens)",
             report.model, level, report.window_tokens
         );
+    }
+    if let Some(thinking) = &report.thinking {
+        let _ = writeln!(out, "Thinking: {thinking}");
     }
     let _ = writeln!(out);
 
@@ -57,10 +61,10 @@ pub fn format_report_plain_with_failures(report: &EvalReport, show_failures: boo
             task.id,
             task.group.as_str(),
             repeat_col,
-            task.model_requests,
-            task.tool_calls,
-            task.tokens_in,
-            task.tokens_out,
+            known(task.model_requests),
+            known(task.tool_calls),
+            known(task.tokens_in),
+            known(task.tokens_out),
             task.first_request_tokens,
             task.wall_ms,
             detail
@@ -106,6 +110,23 @@ pub fn format_report_plain_with_failures(report: &EvalReport, show_failures: boo
         );
     }
 
+    if repeats > 1 {
+        let (passed, runs) = report.single_runs();
+        let share = 100.0 * passed as f64 / runs.max(1) as f64;
+        let _ = writeln!(
+            out,
+            "Single runs: {passed} of {runs} passed ({share:.1}%, likely range {} after very many runs of the same tasks)",
+            format_likely_range(passed, runs)
+        );
+    }
+    let server_errors = report.tasks.iter().filter(|t| t.server_error).count();
+    if server_errors > 0 {
+        let _ = writeln!(
+            out,
+            "The model server failed in {server_errors} of these tasks. That says nothing about the model, so run them again."
+        );
+    }
+
     if !report.by_group.is_empty() {
         let _ = writeln!(out, "By group:");
         for g in &report.by_group {
@@ -140,8 +161,16 @@ pub fn format_report_plain_with_failures(report: &EvalReport, show_failures: boo
 
     let _ = writeln!(
         out,
-        "Averages per task: {:.2} requests, {:.2} tool calls, {:.1} tokens in, {:.1} tokens out",
-        report.avg_requests, report.avg_tool_calls, report.avg_tokens_in, report.avg_tokens_out
+        "Averages per task: {} requests, {} tool calls, {} tokens in, {} tokens out",
+        mean(report.avg_requests, 2),
+        mean(report.avg_tool_calls, 2),
+        mean(report.avg_tokens_in, 1),
+        mean(report.avg_tokens_out, 1)
+    );
+    let _ = writeln!(
+        out,
+        "Tokens per solved task: {} (in and out, with those of failed tries)",
+        per_solved(SolvedCost::of(&report.tasks), report.single_runs().0)
     );
 
     if show_failures {
@@ -157,6 +186,25 @@ pub fn format_report_plain_with_failures(report: &EvalReport, show_failures: boo
     }
 
     out
+}
+
+/// A number that an agent may not have reported.
+fn known(number: Option<u64>) -> String {
+    number.map_or("unknown".into(), |number| number.to_string())
+}
+
+/// The tokens of one solved task. `solved` is how many runs solved theirs.
+pub(crate) fn per_solved(cost: Option<SolvedCost>, solved: usize) -> String {
+    match cost {
+        Some(cost) if cost.runs_without_tokens > 0 => format!("over {:.0}", cost.tokens),
+        Some(cost) => format!("{:.0}", cost.tokens),
+        None if solved == 0 => "none solved".into(),
+        None => "unknown".into(),
+    }
+}
+
+fn mean(number: Option<f64>, digits: usize) -> String {
+    number.map_or("unknown".into(), |number| format!("{number:.digits$}"))
 }
 
 /// Format one task's saved answer, ordered steps, and check outcomes in plain words.
@@ -185,23 +233,16 @@ pub fn format_task_detail_plain(task: &TaskResult) -> String {
         let _ = writeln!(out, "Failure: {reason}");
     }
     if task.timed_out {
-        let step_word = if task.tool_calls == 1 { "step" } else { "steps" };
-        match task.timed_out_waiting_for.as_deref() {
-            Some(phase) => {
-                let _ = writeln!(
-                    out,
-                    "Timed out: {} {} taken, waiting for {} when time ran out",
-                    task.tool_calls, step_word, phase
-                );
-            }
-            None => {
-                let _ = writeln!(
-                    out,
-                    "Timed out: {} {} taken when time ran out",
-                    task.tool_calls, step_word
-                );
-            }
-        }
+        let waiting = task.timed_out_waiting_for.as_deref().map(|phase| format!(", waiting for {phase}"));
+        let steps = match task.tool_calls {
+            Some(1) => "1 step".to_string(),
+            steps => format!("{} steps", known(steps)),
+        };
+        let _ = writeln!(
+            out,
+            "Timed out: {steps} taken{} when time ran out",
+            waiting.unwrap_or_default()
+        );
     }
 
     let _ = writeln!(out, "Final answer:");
@@ -213,6 +254,9 @@ pub fn format_task_detail_plain(task: &TaskResult) -> String {
         }
     }
 
+    for note in &task.notes {
+        let _ = writeln!(out, "Note: {note}");
+    }
     let _ = writeln!(out, "Steps ({}):", task.steps.len());
     if task.steps.is_empty() {
         let _ = writeln!(out, "  (no tool calls)");
@@ -273,6 +317,9 @@ pub fn format_window_sweep_plain(sweep: &WindowSweepReport, show_failures: bool)
         );
     } else {
         let _ = writeln!(out, "Model: {} (level: {})", sweep.model, level);
+    }
+    if let Some(thinking) = sweep.windows.first().and_then(|report| report.thinking.as_ref()) {
+        let _ = writeln!(out, "Thinking: {thinking}");
     }
     let _ = writeln!(out);
 
@@ -341,6 +388,18 @@ pub fn format_window_sweep_plain(sweep: &WindowSweepReport, show_failures: bool)
                 report.max_passed.unwrap_or(report.passed)
             );
             let _ = write!(out, " | {:>9}", cell);
+        }
+        let _ = writeln!(out);
+        let _ = write!(out, "{:<26} {:<16}", "Share of single runs", "");
+        for report in &sweep.windows {
+            let (passed, runs) = report.single_runs();
+            let _ = write!(out, " | {:>9}", format!("{:.1}%", 100.0 * passed as f64 / runs.max(1) as f64));
+        }
+        let _ = writeln!(out);
+        let _ = write!(out, "{:<26} {:<16}", "Likely range", "");
+        for report in &sweep.windows {
+            let (passed, runs) = report.single_runs();
+            let _ = write!(out, " | {:>9}", format_likely_range(passed, runs));
         }
         let _ = writeln!(out);
     }

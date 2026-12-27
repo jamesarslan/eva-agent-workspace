@@ -1,7 +1,7 @@
 ---
 name: iac-plan-review
 description: "Review a Terraform or OpenTofu plan before anything is applied. Use when .tf or .tofu files change: run plan, never apply, list destroys, replacements and drift, state the risk, then ask."
-license: LicenseRef-MITNC-1.0
+license: MIT
 compatibility: Terraform, OpenTofu. Plan commands checked with Terraform 1.17 and OpenTofu 1.13.
 metadata:
   source: eva
@@ -31,7 +31,7 @@ The commands below say `terraform`. With OpenTofu type `tofu` instead; every fla
 
    Run every later command inside that folder.
 2. Pick the tool, first rule that matches:
-   - `AGENTS.md` or the README gives a plan command or a wrapper script: use it as written, save its output to `/tmp/plan.log`, and go to step 7.
+   - `AGENTS.md` or the README gives a plan command or a wrapper script: use it as written, save its output with `d=$(mktemp -d); <command> > "$d/plan.log" 2>&1; echo "exit=$? folder=$d"`, and go to step 7.
    - The folder has `*.tofu` files, or `grep -c "registry.opentofu.org" .terraform.lock.hcl` prints 1 or more: `tofu`.
    - Otherwise: `terraform`.
 
@@ -57,9 +57,10 @@ The commands below say `terraform`. With OpenTofu type `tofu` instead; every fla
 
    ```
    terraform workspace show
-   terraform plan -input=false -no-color -detailed-exitcode -out=/tmp/tfplan > /tmp/plan.log 2>&1; echo "exit=$?"; tail -n 30 /tmp/plan.log
+   d=$(mktemp -d); terraform plan -input=false -no-color -detailed-exitcode -out="$d/tfplan" > "$d/plan.log" 2>&1; echo "exit=$? folder=$d"; tail -n 30 "$d/plan.log"
    ```
 
+   `folder=` names the folder with the plan and its log. Write it in place of `<folder>` in the commands below.
    `workspace show` prints `default` when the project does not use workspaces. If `AGENTS.md` names a different workspace for this environment, stop and ask before the second command. Do not switch workspaces yourself.
    Add `-var-file=<file>` only when the README or `AGENTS.md` names that file for this environment.
 
@@ -70,7 +71,7 @@ The commands below say `terraform`. With OpenTofu type `tofu` instead; every fla
    | 1 | The plan failed | Find the first error with the command below, then use the list |
 
    ```
-   grep -n -A6 "Error:" /tmp/plan.log | head -n 40
+   grep -n -A6 "Error:" <folder>/plan.log | head -n 40
    ```
 
    - `Error acquiring the state lock`: the state is locked, usually because someone else is running a plan or an apply. Stop and report. Never use `-lock=false` or `force-unlock`.
@@ -80,15 +81,15 @@ The commands below say `terraform`. With OpenTofu type `tofu` instead; every fla
 7. Read the plan:
 
    ```
-   grep -n -E "^Plan:|^No changes" /tmp/plan.log
-   grep -n -E "will be destroyed|must be replaced|will be replaced|forces replacement|will no longer be managed|will be removed from|has been deleted|has changed" /tmp/plan.log
+   grep -n -E "^Plan:|^No changes" <folder>/plan.log
+   grep -n -E "will be destroyed|must be replaced|will be replaced|forces replacement|will no longer be managed|will be removed from|has been deleted|has changed" <folder>/plan.log
    ```
 
    When `jq` is installed, get the exact list from the plan file. This prints one line for each changed object: action, address and reason code, never a value:
 
    ```
-   terraform show -json /tmp/tfplan | jq -r '.resource_changes[]? | select(.change.actions != ["no-op"] and .change.actions != ["read"]) | "\(.change.actions | join("+"))\t\(.address)\t\(.action_reason // "")"'
-   terraform show -json /tmp/tfplan | jq -r '.resource_drift[]? | "\(.change.actions | join("+"))\t\(.address)"'
+   terraform show -json <folder>/tfplan | jq -r '.resource_changes[]? | select(.change.actions != ["no-op"] and .change.actions != ["read"]) | "\(.change.actions | join("+"))\t\(.address)\t\(.action_reason // "")"'
+   terraform show -json <folder>/tfplan | jq -r '.resource_drift[]? | "\(.change.actions | join("+"))\t\(.address)"'
    ```
 
    The second command lists drift: objects that were changed outside the tool since the last apply. In the log the same thing appears under `Objects have changed outside of`.
@@ -108,17 +109,17 @@ The commands below say `terraform`. With OpenTofu type `tofu` instead; every fla
    - Raise the risk to high for anything that stores data, grants access or routes traffic: databases, buckets, disks, access policies, firewall rules, DNS records, encryption keys.
    - Every line must follow from your diff. A change you cannot trace to an edited line is drift or someone else's work. List it under "Not explained". Do not edit the configuration to make it go away.
    - A destroy or replacement that the task did not ask for goes first in your report, before anything else.
-9. Delete the plan file after you have reported: `rm /tmp/tfplan`. It holds secret values in plain text. Keep it only when the user says they will apply that exact plan.
+9. Delete the plan file after you have reported: `rm <folder>/tfplan`. It holds secret values in plain text. Keep it only when the user says they will apply that exact plan.
 
 ## If the user then asks you to apply
 
 Apply the saved plan and nothing else:
 
 ```
-terraform apply -input=false /tmp/tfplan
+terraform apply -input=false <folder>/tfplan
 ```
 
-This applies exactly what was reviewed and does not ask again. Never use `-auto-approve`. If `/tmp/tfplan` is gone, or the command answers `Saved plan is stale` (the state changed after the plan was made): repeat steps 6 to 8 and ask again.
+This applies exactly what was reviewed and does not ask again. Never use `-auto-approve`. If `<folder>/tfplan` is gone, or the command answers `Saved plan is stale` (the state changed after the plan was made): repeat steps 6 to 8 and ask again.
 
 ## Report
 

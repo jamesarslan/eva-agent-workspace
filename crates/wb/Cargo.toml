@@ -2,11 +2,11 @@
 name = "workbench-cli"
 version = "1.15.0"
 edition = "2021"
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 authors.workspace = true
 readme.workspace = true
-description = "Pure Rust standalone multi-harness software factory, Pareto auto-code router, RAM guard, native TLS SMTP hooks & 60 FPS ratatui Mission Control TUI"
+description = "Workbench: repeatable coding runs in copies of a project, with checks, a watcher and a scan for secrets."
 
 [[bin]]
 name = "wb"
@@ -17,7 +17,10 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["clock"] }
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.29"
+eva-approvals = { path = "../eva-approvals" }
 eva-control = { path = "../eva-control" }
+eva-plugins = { path = "../eva-plugins" }
+eva-trust = { path = "../eva-trust" }
 ratatui = "0.30"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

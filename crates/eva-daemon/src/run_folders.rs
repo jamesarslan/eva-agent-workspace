@@ -3,7 +3,7 @@
 //! A run starts only in `[workbench] default_repo`, in the scratch folder, in one of the folders
 //! listed under `[workbench] run_folders`, in the folder of a project that is switched on, or in a
 //! folder inside one of them. Every launch goes through [`check`], so the chat tool, the message
-//! bot, recordings, the old dashboard, the web app and the swarm route all obey the same rule.
+//! bot, the old dashboard, the web app and the swarm route all obey the same rule.
 //!
 //! The project folders come from the database, not from eva.toml: callers pass the settings as
 //! `crate::route::effective_workbench` returns them, which fills `project_folders` with the

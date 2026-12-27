@@ -373,7 +373,7 @@ pub fn login_command(
             }
         }
         "claude" => {
-            cmd.args(["auth", "login", "--claudeai"]);
+            cmd.args(["auth", "login"]);
         }
         "omp" => {
             cmd.arg("login");

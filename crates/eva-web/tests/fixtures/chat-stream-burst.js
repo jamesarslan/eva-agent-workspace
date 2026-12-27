@@ -24,7 +24,7 @@
   };
   try {
     location.hash = "#/";
-    await wait(() => q("#chat-native-model") && !q("#chat-input").disabled, "missing composer");
+    await wait(() => q("#chat-model-picker") && !q("#chat-input").disabled && q("#chat-composer-mode:not(.is-loading)"), "missing composer");
     const input = q("#chat-input");
     input.value = "Check the sample notes.";
     input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -45,24 +45,34 @@
     expect(remaining() < 15, "reply did not follow the latest text");
     expect(paints === 1 && host.scrollTop > 500, "reply redrawn per piece or too short to scroll");
     expect(body.querySelectorAll("strong").length === text.length, "lost markdown between pieces");
-    host.scrollTop = 90;
+    // A small scroll back also means the person has stopped following.
+    const reading = host.scrollTop - 24;
+    host.scrollTop = reading;
     await frame();
     controller.enqueue(encoder.encode(encode("delta", { delta: "Last sentence." })));
     await wait(() => body.textContent.includes("Last sentence."), "new piece missing");
     await frame();
-    expect(Math.abs(host.scrollTop - 90) < 3, "new piece forced scrolling");
+    expect(Math.abs(host.scrollTop - reading) < 3, "new piece forced scrolling");
     const jump = () => q("#chat-jump-latest");
     await wait(() => jump()?.getClientRects().length, "no way back to newest text");
+    host.scrollTop = 90;
+    await frame();
+    controller.enqueue(encoder.encode(encode("delta", { delta: " Done." })));
+    await wait(() => body.textContent.includes("Done."), "new piece missing after scrolling further up");
+    await frame();
+    expect(Math.abs(host.scrollTop - 90) < 3, "new piece forced scrolling at the start");
     controller.enqueue(encoder.encode(encode("reply", {
-      reply: { id: 213, sender: "assistant", content: text.join("") + "Last sentence.", turn_id: "stream-1" }
+      reply: { id: 213, sender: "assistant", content: text.join("") + "Last sentence. Done.", turn_id: "stream-1" }
     })));
     controller.close();
     await wait(() => !q("#chat-streaming-body"), "stream did not end");
     await frame();
     expect(Math.abs(host.scrollTop - 90) < 3, "final reply forced scrolling");
     await wait(() => jump() && !jump().hidden, "lost latest button");
+    jump().focus();
     jump().click();
     await wait(() => remaining() < 15 && jump().hidden, "jump did not reach latest");
+    expect(document.activeElement === q("#chat-input"), "hiding Latest dropped keyboard focus");
     return "ok";
   } finally { window.fetch = original; }
 })()

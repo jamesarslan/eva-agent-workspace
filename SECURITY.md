@@ -2,10 +2,7 @@
 
 ## Supported Versions
 
-| Version | Supported |
-| ------- | --------- |
-| 0.11.x  | Yes       |
-| < 0.11  | No        |
+Repairs go into the [latest release](https://github.com/jamesarslan/eva-agent-workspace/releases/latest). Say which version you use when you report.
 
 ## Reporting a Vulnerability
 
@@ -30,4 +27,4 @@ Eva is built to be safe by default on a personal machine and to need explicit ha
    - Terminate TLS in front of `eva-d` using a reverse proxy (Caddy, nginx, or Cloudflare Tunnel) bound to loopback (`127.0.0.1:4310`), or access it over a private overlay network (Tailscale / WireGuard).
    - When using Cloudflare Access, configure `cf_access_allowed_emails` in `eva.toml` so requests must pass both Zero Trust identity verification and bearer token authentication.
    - Keep `EVA_HOME` and `secrets.env` owner-only (`0700` / `0600` on Unix).
-4. **Vendor sign-ins and cryptography:** Eva runs vendor CLIs unmodified so vendor subscription tokens stay with the vendor's tool. SSH relies on OpenSSH and TLS relies on `rustls`.
+4. **Vendor sign-ins and cryptography:** Eva runs vendor CLIs unmodified so their sign-in tokens stay with the vendor's tool. The one sign-in of Eva's own is OpenAI's "Sign in with ChatGPT" for open-source apps; its token is in a private file (`<EVA_HOME>/chatgpt/`, `0600`) and goes to OpenAI alone. SSH relies on OpenSSH and TLS relies on `rustls`.

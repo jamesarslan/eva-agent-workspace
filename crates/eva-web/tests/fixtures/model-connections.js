@@ -35,7 +35,7 @@ let old = false;
 let invalidSignIn = false;
 let expires = 600;
 let lateSignIn = null;
-const signInUrl = "https://openrouter.ai/auth?code_challenge=" + "a".repeat(43) + "&code_challenge_method=S256";
+const signInUrl = "https://openrouter.ai/auth?code_challenge=" + "a".repeat(43) + "&code_challenge_method=S256&key_label=Eva";
 window.fetch = async (input, options = {}) => {
   const url = new URL(input, location.href);
   if (url.origin !== location.origin) throw new Error("Unexpected external request");

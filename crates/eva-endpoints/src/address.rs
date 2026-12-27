@@ -3,6 +3,15 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// Match the official API base, allowing one trailing slash. Other compatible services can
+/// use the same model names without using OpenRouter routing or pricing.
+pub fn is_canonical_openrouter(address: &str) -> bool {
+    let address = address.trim();
+    let address = address.strip_suffix('/').unwrap_or(address);
+    let Some((origin, path)) = address.split_once("/api/") else { return false };
+    origin.eq_ignore_ascii_case("https://openrouter.ai") && path == "v1"
+}
+
 const TAILS: &[&str] = &[
     "/chat/completions",
     "/completions",
@@ -237,7 +246,7 @@ pub fn normalise_address(address: &str) -> Result<String, EndpointError> {
 
     if scheme == "http" && !is_loopback(&host) {
         return Err(EndpointError::new(
-            "Plain HTTP is only allowed to this computer. Use an https:// address, or add the machine under Machines to reach it through an SSH tunnel.",
+            "Plain HTTP is only allowed to this computer. Use an https:// address, or reach that computer through an SSH tunnel.",
         ));
     }
 

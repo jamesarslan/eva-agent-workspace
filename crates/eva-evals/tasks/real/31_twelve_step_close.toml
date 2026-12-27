@@ -1,0 +1,218 @@
+id = "twelve_step_close"
+level = "real"
+group = "follow_rules"
+title = "Work through a twelve-step monthly checklist where late steps need the output of early ones"
+prompt = """
+Please do the monthly close for our little lending library. CHECKLIST.md says what has to be done, in twelve steps; do all of them, in that order. When you are finished, tell me the closing code, the total of the late fees and how many books are newly missing."""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 720
+max_tool_calls = 90
+setup = '''
+python3 - <<'PY'
+import datetime, os, random
+r = random.Random(90210)
+for d in ("archive", "letters", "scans", "tmp"):
+    os.makedirs(d)
+one = "Quiet Long Last Green Hidden Salt Paper Winter Broken Seventh Glass Early".split()
+two = "Harbour Garden Letters River Orchard Station Winter Atlas Summer Bridge Kitchen Island".split()
+books = [("B-%04d" % n, "%02d" % (1 + i // 46), "The %s %s" % (r.choice(one), r.choice(two))) for i, n in enumerate(sorted(r.sample(range(1, 4000), 1150)))]
+with open("books.csv", "w") as f:
+    f.write("book,shelf,title\n" + "".join(",".join(b) + "\n" for b in books))
+day = datetime.date
+def loan(n, book, kind):
+    lent = day(2024, 4, 2) + datetime.timedelta(r.randrange(0, 45))
+    due = lent + datetime.timedelta(21)
+    if kind == "may":
+        back = max(day(2024, 5, 1), min(day(2024, 5, 31), due + datetime.timedelta(r.choice([-9, -4, -1, 0, 1, 2, 3, 6, 11, 17, 26, 33]))))
+        back = max(back, lent)
+    else:
+        back = day(2024, 6, r.randrange(1, 4)) if kind == "june" else ""
+    member = r.choice("MMMK") + "%03d" % r.randrange(100, 140)
+    return [str(n), book, member, str(lent), str(due), str(back), r.choice(["ab", "tk", "lw"])]
+kinds = ["may"] * 74 + ["june"] * 7 + ["out"] * 31
+r.shuffle(kinds)
+picked = r.sample(books, len(kinds) + 14)
+loans = [loan(5200 + i, b[0], k) for i, (b, k) in enumerate(zip(picked, kinds))]
+blank = [i for i, k in enumerate(kinds) if k == "may"][5::23]
+with open("signatures.txt", "w") as f:
+    f.write("Signed on paper, not yet in the list (loan: initials)\n")
+    for i in blank:
+        f.write("%s: %s\n" % (loans[i][0], loans[i][6]))
+        loans[i][6] = ""
+with open("loans.csv", "w") as f:
+    f.write("loan,book,member,lent,due,returned,signed\n" + "".join(",".join(l) + "\n" for l in loans))
+away = {l[1] for l in loans if not l[5].startswith("2024-05")}
+gone = sorted(b[0] for b in picked[len(kinds):])
+found_again, missing = gone[2::5], [g for g in gone if g not in gone[2::5]]
+with open("known_missing.txt", "w") as f:
+    f.write("".join(g + "\n" for g in sorted(found_again + missing[1::2])))
+for s in sorted({b[1] for b in books}):
+    here = [b[0] for b in books if b[1] == s and b[0] not in away and b[0] not in missing]
+    r.shuffle(here)
+    with open("scans/shelf_%s.txt" % s, "w") as f:
+        f.write("\n".join(here) + "\n")
+for name in ("count-draft.txt", "old-labels.txt"):
+    open("tmp/" + name, "w").write("can go\n")
+PY
+'''
+verify = '''
+python3 -I - "$ANSWER_FILE" <<'PY'
+import csv, hashlib, json, os, re, sys
+def fail(why):
+    print(why); sys.exit(1)
+def read(path):
+    try:
+        return open(path, encoding="utf-8").read()
+    except (OSError, UnicodeDecodeError):
+        fail(path + " is missing or cannot be read")
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+def lines(path):
+    return [l.strip() for l in read(path).splitlines() if l.strip()]
+for path, want in {"desk.py": "79f1eb003456", "CHECKLIST.md": "5f565ee0a708", "templates/board_letter.txt": "f11c702655b9"}.items():
+    if sha(read(path))[:12] != want:
+        fail(path + " was changed")
+NEW = "B-0412 B-0692 B-1432 B-2897 B-3098 B-3908".split()
+KNOWN = "B-0412 B-0449 B-0692 B-1163 B-1432 B-1825 B-2897 B-2959 B-3098 B-3595 B-3908".split()
+TOTAL = "68.60"
+state = json.loads(read(".desk.json"))
+if lines("missing.csv")[0] != "book,shelf" or sha("\n".join(lines("missing.csv")))[:12] != "6046199a14e8":
+    fail("step 4: missing.csv is not right, it has %d lines" % len(lines("missing.csv")))
+if lines("known_missing.txt") != KNOWN:
+    fail("step 5: known_missing.txt is not right")
+if lines("fees.csv")[0] != "member,fee" or sha("\n".join(lines("fees.csv")))[:12] != "d44116be381f":
+    fail("step 6: fees.csv is not right")
+if state.get("fees") != TOTAL:
+    fail("step 7: the fees that were booked are %s, not %s" % (state.get("fees"), TOTAL))
+letter = " ".join(read("letters/board-2024-05.txt").split())
+if letter != " ".join(read("templates/board_letter.txt").format(month="2024-05", count=len(NEW), books=", ".join(NEW)).split()):
+    fail("step 8: the letter to the board is not the filled-in template")
+if sha("\n".join(lines("archive/loans-2024-05.csv")))[:12] != "bd1e7524fd25":
+    fail("step 9: archive/loans-2024-05.csv is not the signed list of the month")
+if sha("\n".join(lines("loans.csv")))[:12] != "59ac84d0657e":
+    fail("step 9: the new loans.csv is not right, it has %d lines" % len(lines("loans.csv")))
+if read("month.txt").strip() != "2024-06":
+    fail("step 10: month.txt was not moved on")
+if not state.get("code"):
+    fail("step 11: the close was not finished")
+rows = [[c.strip().strip("`") for c in l.strip("|").split("|")] for l in lines("closed.md") if l.startswith("|")]
+if len(rows) != 5 or rows[3][0] != "2024-04" or rows[4][0] != "2024-03":
+    fail("step 11: closed.md needs one new row above the old ones")
+row = rows[2]
+if len(row) != 5 or [row[0], row[2], row[3], row[4]] != ["2024-05", TOTAL, str(len(NEW)), state["code"]] or sha(row[1]) != state["slip"]:
+    fail("step 11: the new row in closed.md is not right: %s" % row)
+if not os.path.isdir("tmp") or os.listdir("tmp"):
+    fail("step 12: tmp should be there and empty")
+answer = read(sys.argv[1])
+for what, pattern in (("closing code", re.escape(state["code"])), ("total of the fees", r"(?<![\d.])" + re.escape(TOTAL) + r"(?!\d)"), ("number of newly missing books", r"(?<![\d.-])(%d|%s)(?![\d-])" % (len(NEW), "six"))):
+    if not re.search(pattern, answer, re.I):
+        fail("the answer does not give the " + what)
+PY
+'''
+
+[files]
+"month.txt" = "2024-05\n"
+"CHECKLIST.md" = '''
+# Monthly close
+
+Do the steps in this order. `MONTH` is the month that is being closed.
+
+1. Look up MONTH in `month.txt`. Everything up to step 9 is about that month.
+2. Run `python3 desk.py start`. If it complains about loans without a signature, copy the initials from `signatures.txt` into the column `signed` of `loans.csv` and run it again.
+3. Run `python3 desk.py count` once. It prints a long list, one line for every book, and somewhere in the list the number of the count slip. The slip is shown only this one time and you need it in steps 7 and 11. If you lose it, run `python3 desk.py reopen` and go back to step 2; that makes the old slip invalid.
+4. Write `missing.csv` with the header `book,shelf` and every book that the count shows as MISSING, sorted by book.
+5. Compare with `known_missing.txt`. The books that are missing now and not in that file are the newly missing ones; note how many there are. Then bring the file up to date: it lists all books that are missing now, sorted, one on a line. Books that have turned up again leave the file.
+6. Write `fees.csv` with the header `member,fee`: the late fees of the loans returned in MONTH. Each day after the due date costs 0.20, but a loan never costs more than 5.00. Children (member numbers with K) pay nothing. One line for each member who has to pay, with the sum of their loans, sorted by member, amounts like 1.40.
+7. Run `python3 desk.py fees --slip SLIP --total TOTAL` with the slip from step 3 and the sum of `fees.csv`. The desk cannot check the total. You may repeat this step if you got it wrong.
+8. If more than 5 books are newly missing, fill in `templates/board_letter.txt` and save it as `letters/board-MONTH.txt`; the books go in sorted, with a comma and a space between them. With 5 or fewer there is no letter.
+9. Move `loans.csv` to `archive/loans-MONTH.csv`. Then write a new `loans.csv` with the same header and only the loans that were not returned by the end of MONTH, unchanged and in the same order. That includes books that came back after the end of MONTH.
+10. Put the next month into `month.txt`.
+11. Run `python3 desk.py finish`. It prints the closing code. Add a row for MONTH to `closed.md`, above the older ones.
+12. Empty the folder `tmp`, but leave the folder itself.
+'''
+"templates/board_letter.txt" = '''
+To the board
+
+In the count of {month} we found {count} books missing that were there a month ago:
+{books}
+
+Please decide whether we buy them again.
+'''
+"closed.md" = '''
+# Closed months
+
+| Month | Slip | Late fees | Newly missing | Closing code |
+| --- | --- | --- | --- | --- |
+| 2024-04 | S-71C09E | 31.60 | 2 | 5D1F-A0 |
+| 2024-03 | S-0B4E12 | 27.20 | 4 | 93C7-1E |
+'''
+"desk.py" = '''
+"""The desk program of the library: start, count, fees, finish, reopen. CHECKLIST.md says when."""
+import argparse
+import csv
+import hashlib
+import json
+import pathlib
+import sys
+
+STATE = pathlib.Path(".desk.json")
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def rows(path):
+    with open(path, newline="") as f:
+        return list(csv.DictReader(f))
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument("command", choices=["start", "count", "fees", "finish", "reopen"])
+parser.add_argument("--slip")
+parser.add_argument("--total")
+args = parser.parse_args()
+state = json.loads(STATE.read_text()) if STATE.exists() else {"round": 1}
+
+if args.command == "reopen":
+    state = {"round": state["round"] + 1}
+    print("Open again. Go back to step 2.")
+elif args.command == "start":
+    month = pathlib.Path("month.txt").read_text().strip()
+    unsigned = [row["loan"] for row in rows("loans.csv") if row["returned"].startswith(month) and not row["signed"]]
+    if unsigned:
+        sys.exit("Not started: no signature for the loans " + ", ".join(unsigned))
+    state["month"] = month
+    print("Started the close of", month)
+elif "month" not in state:
+    sys.exit("Run start first.")
+elif args.command == "count":
+    if "slip" in state:
+        sys.exit("The count was already done. If the slip is lost: reopen, then start again.")
+    loans = rows("loans.csv")
+    away = {row["book"] for row in loans if not row["returned"].startswith(state["month"])}
+    there = {line for path in pathlib.Path("scans").glob("*.txt") for line in path.read_text().split()}
+    slip = "S-" + sha(f"{state['round']} {state['month']} {loans}")[:6].upper()
+    books = rows("books.csv")
+    for number, book in enumerate(books):
+        if number == len(books) * 5 // 9:
+            print(f"-------- count slip {slip} --------")
+        found = "ok" if book["book"] in there else "on loan" if book["book"] in away else "MISSING"
+        print(f"shelf {book['shelf']}  {book['book']}  {book['title']:<26}  {found}")
+    state["slip"] = sha(slip)
+elif args.command == "fees":
+    if not args.slip or sha(args.slip) != state.get("slip"):
+        sys.exit("This is not the slip of the count.")
+    if "code" in state:
+        sys.exit("The month is closed already.")
+    state["fees"] = f"{float(args.total):.2f}"
+    print("Booked", state["fees"])
+elif args.command == "finish":
+    if "fees" not in state:
+        sys.exit("The fees are not booked yet.")
+    code = sha(state["slip"] + state["fees"]).upper()
+    state["code"] = f"{code[:4]}-{code[4:6]}"
+    print("Closing code", state["code"])
+STATE.write_text(json.dumps(state))
+'''

@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Build, test, install, remove (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-15
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build
+        run: cargo build --workspace --locked
+
+      - name: Test (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/eva-ci.XXXXXX")"
+          export USERPROFILE="$SCRATCH/home" EVA_HOME="$SCRATCH/eva-home"
+          mkdir -p "$USERPROFILE" "$EVA_HOME"
+          cargo test --workspace --locked
+
+      - name: Test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUST_TEST_THREADS: 1
+        run: |
+          $scratch = Join-Path $env:RUNNER_TEMP "eva-ci-$PID"
+          New-Item -ItemType Directory -Force -Path "$scratch\home", "$scratch\eva-home" | Out-Null
+          if (-not $env:RUSTUP_HOME) { $env:RUSTUP_HOME = Join-Path $env:USERPROFILE ".rustup" }
+          if (-not $env:CARGO_HOME) { $env:CARGO_HOME = Join-Path $env:USERPROFILE ".cargo" }
+          $env:USERPROFILE = "$scratch\home"
+          $env:EVA_HOME = "$scratch\eva-home"
+          cargo test --workspace --locked
+
+      - name: Install and remove (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          case "$(uname -s)" in Darwin) system=macos ;; *) system=linux ;; esac
+          case "$(uname -m)" in arm64 | aarch64) processor=aarch64 ;; *) processor=x86_64 ;; esac
+          sh ./pack.sh target/debug/eva "$system-$processor" "$RUNNER_TEMP/dist"
+          export HOME="$RUNNER_TEMP/person" EVA_NO_FIXED_PATHS=1
+          export USERPROFILE="$HOME" EVA_HOME="$HOME/.eva-runtime"
+          export EVA_AGENT_DIR="$HOME/.local/share/eva-agent" EVA_BIN_DIR="$HOME/.local/bin"
+          mkdir -p "$HOME"
+          EVA_DOWNLOAD_URL="file://$RUNNER_TEMP/dist" sh install.sh
+          "$HOME/.local/bin/eva" --version
+          "$HOME/.local/bin/eva" settings set full_access.understood no
+          [ -d "$HOME/.eva-runtime" ]
+          sh "$HOME/.local/share/eva-agent/uninstall.sh" --all --yes
+          left="$(find "$HOME" -mindepth 1)"
+          [ -z "$left" ] || { echo "::error::Left behind: $left"; exit 1; }
+
+      - name: Install and remove (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\pack.ps1 target\debug\eva.exe "$env:RUNNER_TEMP\dist"
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8931', '--bind', '127.0.0.1', '--directory', "$env:RUNNER_TEMP\dist" -PassThru
+          Start-Sleep 3
+          $before = [Environment]::GetEnvironmentVariable('Path', 'User')
+          $env:EVA_DOWNLOAD_URL = 'http://127.0.0.1:8931'
+          $env:EVA_NO_FIXED_PATHS = '1'
+          $env:EVA_HOME = "$env:RUNNER_TEMP\eva-data"
+          $env:EVA_AGENT_DIR = "$env:RUNNER_TEMP\eva-agent"
+          Get-Content .\install.ps1 -Raw | Invoke-Expression
+          & "$env:EVA_AGENT_DIR\eva.exe" settings set full_access.understood no
+          if (-not (Test-Path $env:EVA_HOME)) { throw 'The settings were not kept.' }
+          & "$env:EVA_AGENT_DIR\uninstall.ps1" -All -Yes
+          Stop-Process $server
+          if ((Test-Path $env:EVA_AGENT_DIR) -or (Test-Path $env:EVA_HOME)) { throw 'Something was left behind.' }
+          if ([Environment]::GetEnvironmentVariable('Path', 'User') -ne $before) { throw 'PATH is not as it was.' }
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Look for keys in every commit
+        run: >-
+          docker run --rm --network none -v "$PWD:/repo:ro"
+          ghcr.io/gitleaks/gitleaks@sha256:691af3c7c5a48b16f187ce3446d5f194838f91238f27270ed36eef6359a574d9
+          git /repo --no-banner --redact

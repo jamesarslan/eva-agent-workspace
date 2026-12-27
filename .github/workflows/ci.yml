@@ -77,6 +77,21 @@ jobs:
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $scratch
           }
 
+      # The agent of the terminal has a repository of its own, made from this one
+      # (docs/release-bundles.md). It is this program without the feature "full".
+      - name: Test the agent alone, and make its repository
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/eva-ci.XXXXXX")"
+          trap 'rm -rf "$SCRATCH"' EXIT
+          export USERPROFILE="$SCRATCH/home"
+          export EVA_HOME="$SCRATCH/eva-home"
+          mkdir -p "$USERPROFILE" "$EVA_HOME"
+          cargo test -p eva-cli --no-default-features --locked
+          cargo run -p xtask --locked -- agent-repo example/eva-agent-cli "$SCRATCH/agent"
+          cd "$SCRATCH/agent" && cargo check --workspace --all-targets --locked
+
       - name: Secret scan (Unix)
         if: runner.os != 'Windows'
         shell: bash

@@ -1,6 +1,6 @@
 # Release bundles
 
-Eva includes a Rust build helper in `crates/xtask` that packages the four shipped programs (`eva`, `eva-d`, `wb` and `eva-evals`) into a deterministic archive with a SHA-256 checksum sidecar. Nothing is uploaded, pushed, or published; publishing a release is the job of the release workflow (`.github/workflows/release.yml`), which runs the same commands for five platforms when a version tag is pushed.
+Eva includes a Rust build helper in `crates/xtask` that packages the four shipped programs (`eva`, `eva-d`, `wb` and `eva-evals`, and on a Mac also `eva-ears`) into a deterministic archive with a SHA-256 checksum sidecar. Nothing is uploaded, pushed, or published; publishing a release is the job of the release workflow (`.github/workflows/release.yml`), which runs the same commands for five platforms when a version tag is pushed. The workflow also makes the [installers](#installers) from the same programs.
 
 ## Building a bundle
 
@@ -10,7 +10,7 @@ From the repository root:
 cargo run -p xtask -- dist
 ```
 
-This builds `eva`, `eva-d`, `wb` and `eva-evals` in release mode (`--release --locked`) with path-prefix remapping and stripped debug/symbol tables, scans both text files and compiled binaries for the building computer's private details, and writes two files into `target/dist/`:
+This builds these programs in release mode (`--release --locked`) with path-prefix remapping and stripped debug/symbol tables, scans both text files and compiled binaries for the building computer's private details, and writes two files into `target/dist/`:
 
 - `eva-<version>-<os>-<arch>.tar.gz` (on Linux and macOS) or `.zip` (on Windows)
 - `eva-<version>-<os>-<arch>.<ext>.sha256`
@@ -20,6 +20,16 @@ To inspect the release binary sizes without creating an archive (building them f
 ```sh
 cargo run -p xtask -- sizes
 ```
+
+## Package files for Homebrew, Scoop and WinGet
+
+Once you have the five archives, the Windows installer and their verified `SHA256SUMS` in one folder, substitute the publishing repository and folder in this command.
+
+```sh
+cargo run --locked -p xtask -- package-manifests owner/repository target/dist
+```
+
+This fills the templates in `deploy/packaging/` with the exact download URLs and checksums. Missing files in the checksum list, duplicate entries and malformed digests stop generation. The release workflow checks the downloads before generating `eva.rb`, `eva.json` and `winget-eva.yaml`, then includes those three files in `SHA256SUMS`. Publishing to a community package index is a separate step.
 
 ## Third-party notices
 
@@ -38,8 +48,37 @@ cargo run -p xtask --locked -- notices --out THIRD-PARTY-NOTICES.txt
 Verify a bundle's checksum, archive layout, executable permissions, platform install script, in-bundle `SHA256SUMS` digests, a non-empty `THIRD-PARTY-NOTICES.txt`, and absence of unexpected files:
 
 ```sh
-cargo run -p xtask -- dist --check target/dist/eva-0.11.0-linux-x86_64.tar.gz
+cargo run -p xtask -- dist --check target/dist/eva-<version>-linux-x86_64.tar.gz
 ```
+
+## Installers
+
+| File | Made by |
+|---|---|
+| `Eva-<version>-windows-x86_64-setup.exe` | Inno Setup 6, from `deploy/packaging/windows/eva.iss`. GitHub's Windows runners have it installed, and it makes a small installer for one person that needs no administrator. |
+| `Eva-<version>-macos-<arch>.dmg` | `cargo run -p xtask -- mac-app target/release target/dist`, on a Mac. |
+| `eva_<version>_<amd64 or arm64>.deb`, `eva-<version>-1.<x86_64 or aarch64>.rpm` | `cargo run -p xtask -- linux-packages target/dist/eva-<version>-linux-<arch>.tar.gz`. It needs no packaging tools and runs on any system. |
+
+The Linux packages hold the programs of the bundle, a menu entry, the icon, a user service that is off until Eva's first start, and the licences. They run with the C library of the computer that built the bundle or a newer one, so the release builds on Ubuntu 22.04.
+
+The workflow installs, starts, updates and removes each Windows and Linux installer before anything is published. To try the Linux packages yourself, use a container:
+
+```sh
+docker run --rm -v "$PWD:/eva:ro" debian:12 sh /eva/deploy/packaging/linux/check.sh /eva/target/dist/eva_<version>_amd64.deb
+```
+
+To build and try everything without publishing, start the **Release** workflow by hand on GitHub.
+
+### Signing
+
+The Windows and Mac installers are signed as soon as the repository has these secrets. Without them they are built all the same, and people have to confirm the first start:
+
+| System | What people see without a signature | Secrets |
+|---|---|---|
+| Windows | "Windows protected your PC". **More info**, then **Run anyway**. Smart App Control, where it is on, blocks the file. | `EVA_WINDOWS_CERTIFICATE` (a `.pfx` file in base64), `EVA_WINDOWS_CERTIFICATE_PASSWORD` |
+| macOS | macOS could not check Eva. **System Settings → Privacy & Security → Open Anyway**. | `EVA_MAC_CERTIFICATE` (a "Developer ID Application" certificate as `.p12` file in base64), `EVA_MAC_CERTIFICATE_PASSWORD`, `EVA_MAC_SIGN_IDENTITY` (its name). For Apple's check also `EVA_MAC_NOTARY_KEY` (the text of the `.p8` file), `EVA_MAC_NOTARY_KEY_ID`, `EVA_MAC_NOTARY_ISSUER` |
+
+A new Windows certificate may still show the message for a while, until enough people have installed Eva.
 
 ## What is inside a bundle
 
@@ -52,6 +91,7 @@ Every archive unpacks into one top-level folder named like the archive (`eva-<ve
 | `bin/eva-tray.exe` *(Windows bundles)* | The native Windows system-tray launcher and `eva-d` supervisor (`WINDOWS_GUI`, no console window). |
 | `bin/wb` (or `bin/wb.exe`) | The `wb` worktree runner and security scanner (mode `0755`). |
 | `bin/eva-evals` (or `bin/eva-evals.exe`) | The `eva-evals` measuring tool (mode `0755`). |
+| `bin/eva-ears` *(Mac bundles)* | Writes English speech down on a Mac with Apple's own chip (mode `0755`). `eva-d` starts it. |
 | `install.sh` (in `.tar.gz`) or `install.ps1` (in `.zip`) | Per-user install script that verifies `SHA256SUMS` and copies the binaries into your personal bin folder. |
 | `SHA256SUMS` | SHA-256 digests covering the binaries and install script inside the bundle. |
 | `README.txt` | Short plain-text getting-started note copied from `dist-notes/README.txt`. |
@@ -77,7 +117,7 @@ On Windows (PowerShell):
 Expand-Archive eva-<version>-windows-x86_64.zip . ; cd eva-<version>-windows-x86_64 ; .\install.ps1
 ```
 
-The installer verifies `SHA256SUMS`, copies `eva`, `eva-d`, `wb` and `eva-evals` into `~/.local/bin` (Linux/macOS) or `%LOCALAPPDATA%\Programs\Eva` (Windows), saves replaced copies as `*.previous`, and records the installed file names in `.eva-installed-files`. It never uses `sudo` or an elevated prompt, downloads nothing, and does not touch `EVA_HOME`.
+The installer verifies `SHA256SUMS`, copies `eva`, `eva-d`, `wb` and `eva-evals`, and on a Mac `eva-ears`, into `~/.local/bin` (Linux/macOS) or `%LOCALAPPDATA%\Programs\Eva` (Windows), saves replaced copies as `*.previous`, and records the installed file names in `.eva-installed-files`. It never uses `sudo` or an elevated prompt, downloads nothing, and does not touch `EVA_HOME`.
 
 On macOS, files downloaded in a browser carry a quarantine mark and macOS refuses to run them until it is cleared. `install.sh` clears `com.apple.quarantine` on the copies it installs. If you run Eva straight from the unpacked folder instead, clear the mark there first:
 
@@ -106,6 +146,46 @@ Before writing a bundle, `xtask` takes two precautions so the building computer'
 1. **Path remapping and symbol stripping**: `xtask` passes `--remap-path-prefix` for both the raw and canonicalized spellings of the workspace root (`/src`), `CARGO_HOME` (`/cargo`), and `HOME`/`USERPROFILE` (`/home/user`) — covering symlinked paths such as `/var` → `/private/var` on macOS — along with `-C debuginfo=0`, `-C strip=symbols`, and `-C split-debuginfo=off` on macOS.
 2. **Pre-bundle privacy scan**: `xtask` scans `README.txt`, `VERSION`, and any licence file for the building computer's home path, username, and hostname, and scans the raw bytes of `bin/eva`, `bin/eva-d`, `bin/wb` and `bin/eva-evals` for every spelling of the building computer's home path. If any match is found, `dist` refuses to write the bundle and reports which file leaked.
 
+## The repository of the agent alone
+
+`eva` without the daemon, the web pages, the app and the factory is a coding agent for the terminal. It has a repository of its own, and one command makes that repository from this one:
+
+```bash
+cargo run -p xtask --locked -- agent-repo OWNER/NAME ../eva-agent-cli
+```
+
+Nobody edits the second repository by hand: change the code here and run the command again. It needs a clean, committed state and writes `MADE-FROM.txt` with the version and the commit. It takes `crates/eva-cli` and the crates that it needs, cuts what stands behind the feature `full`, keeps the versions of `Cargo.lock`, and adds the files of `dist-notes/agent` (README, install scripts, checks for GitHub) and `THIRD-PARTY-NOTICES.txt`.
+
+Code of `eva` that needs the running Eva stands behind `#[cfg(feature = "full")]`, always on a line of its own. The normal build has that feature. To build and test the agent here:
+
+```bash
+cargo test -p eva-cli --no-default-features --locked
+```
+
 ## Nothing is uploaded
 
 `xtask` only writes to `target/dist/` on your local machine. It never contacts a registry, Git remote, or release host.
+
+## The Mac app
+
+On a Mac, build the programs with `--release` and hand their folder to `mac-app`:
+
+```sh
+cargo build --release --locked -p eva-cli -p eva-runtime -p workbench-cli -p eva-evals -p eva-ears -p eva-app
+cargo run -p xtask --locked -- mac-app target/release target/dist
+```
+
+This makes `Eva-<version>-macos-<arch>.dmg` and checks it: the signature, one version for all programs, the notices and no private paths. `--try <data folder>` makes a copy to try instead, with another identifier and that data folder built in.
+
+The speech engine of macOS 26 is one Swift file. It needs Xcode 26 or its command line tools, or newer ones. Without them the build prints a warning, and the app has the older engine.
+
+Signing takes its values from the environment only:
+
+| Variable | Value |
+|---|---|
+| `EVA_MAC_SIGN_IDENTITY` | The name of a `Developer ID Application: …` certificate in the keychain |
+| `EVA_MAC_NOTARY_KEY` | Path of the App Store Connect key file (`.p8`) |
+| `EVA_MAC_NOTARY_KEY_ID` | Its key ID |
+| `EVA_MAC_NOTARY_ISSUER` | Its issuer ID |
+
+Without them the app gets an ad-hoc signature. macOS then stops it at the first start until the person chooses **Open Anyway**. It also takes every new version for another app, so permissions given to the old one may have to be given again.

@@ -4,6 +4,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::env::{first_line, quote_path, CommandOutcome, HostEnv};
+use crate::settings::{hide_values, last_good_path, path_in_use, problem_with, SettingsProblem};
 use crate::{Os, ProcessIdentity, Row, Status};
 
 /// Maximum time allowed for checking whether Google application-default credentials work.
@@ -17,7 +18,10 @@ const GOOGLE_SIGNIN_INSTALL_FIX: &str = "Install Google's gcloud CLI, then run: 
     gcloud auth application-default login \
     (on a computer without a screen: gcloud auth application-default login --no-launch-browser)";
 
-const TOKEN_FILE_NAME: &str = "secrets.env";
+pub(crate) const TOKEN_FILE_NAME: &str = "secrets.env";
+/// `eva-signin-openai` keeps Eva's own ChatGPT sign-ins there.
+pub(crate) const CHATGPT_FOLDER: &str = "chatgpt";
+pub(crate) const SETTINGS_FILE: &str = "eva.toml";
 const WSL_SMI: &str = "/usr/lib/wsl/lib/nvidia-smi";
 const GIT_FIX: &str = "Install Git, which every agent uses to inspect and change projects.";
 const DEFAULT_MODEL_PORT: u16 = 10532;
@@ -81,6 +85,15 @@ pub fn check_data_dir(env: &dyn HostEnv) -> Row {
     let data_str = data.to_string_lossy();
 
     if !env.ensure_writable(&data) {
+        if env.is_kept_out(&data) {
+            return Row::new(
+                "data-dir",
+                title,
+                Status::Warn,
+                format!("Eva may not write into {data_str} now, although the folder itself is fine. The program that started her keeps her in a closed room (sandbox)."),
+                "Run this command outside of the sandbox.",
+            );
+        }
         return Row::new(
             "data-dir",
             title,
@@ -101,6 +114,17 @@ pub fn check_data_dir(env: &dyn HostEnv) -> Row {
                     format!("Run: chmod 700 {}", quote_path(&data_str, env.os())),
                 );
             }
+        }
+        let chatgpt = data.join(CHATGPT_FOLDER);
+        if env.dir_mode(&chatgpt).is_some_and(|mode| mode & 0o077 != 0) {
+            let folder = chatgpt.to_string_lossy();
+            return Row::new(
+                "data-dir",
+                title,
+                Status::Warn,
+                format!("Other accounts on this computer can open the folder of your ChatGPT sign-ins at {folder}."),
+                format!("Run: chmod 700 {}", quote_path(&folder, env.os())),
+            );
         }
         let token_file = data.join(TOKEN_FILE_NAME);
         if let Some(mode) = env.file_mode(&token_file) {
@@ -154,6 +178,37 @@ pub fn check_data_dir(env: &dyn HostEnv) -> Row {
     }
 
     Row::ok("data-dir", title, data_str.into_owned())
+}
+
+/// Add up the separate project copies that Work sessions left in `<data>/worktrees`.
+pub fn check_work_copies(env: &dyn HostEnv) -> Row {
+    const MANY_BYTES: u64 = 5_000_000_000;
+    let title = "Work copies";
+    let folder = env.data_dir().join("worktrees");
+    let total = env.folder_total(&folder);
+    if total.folders == 0 {
+        return Row::ok("work-copies", title, "No Work session left a separate project copy.");
+    }
+    let count = format!("{} {}", total.folders, if total.folders == 1 { "copy" } else { "copies" });
+    let size = if total.bytes < 1_000_000 {
+        "less than 1 MB".to_string()
+    } else if total.bytes < 1_000_000_000 {
+        format!("{} MB", total.bytes / 1_000_000)
+    } else {
+        format!("{:.1} GB", total.bytes as f64 / 1e9)
+    };
+    let more = if total.complete { "" } else { "more than " };
+    let detail = format!("{count} using {more}{size} in {}.", folder.display());
+    if total.bytes < MANY_BYTES && total.complete {
+        return Row::ok("work-copies", title, detail);
+    }
+    Row::new(
+        "work-copies",
+        title,
+        Status::Warn,
+        detail,
+        "Open Work and choose Work copies to see what is in each one and remove those you no longer need.",
+    )
 }
 
 /// Check OS credential vault availability without opening or reading secrets.
@@ -315,8 +370,16 @@ fn check_git(env: &dyn HostEnv) -> Row {
     if missing_devtools {
         return Row::new("git", "Git", Status::Warn, "Git was not found.", GIT_FIX);
     }
-    let (_, text) = env.run(&[&git, "--version"], Duration::from_secs(5));
+    let (code, text) = env.run(&[&git, "--version"], Duration::from_secs(5));
     let line = first_line(&text);
+    if code != Some(0) {
+        let detail = if line.is_empty() {
+            format!("Git at {git} failed to run.")
+        } else {
+            format!("Git at {git} failed to run: {line}")
+        };
+        return Row::new("git", "Git", Status::Warn, detail, GIT_FIX);
+    }
     let detail = if line.is_empty() {
         format!("Git is available at {git}.")
     } else {
@@ -339,6 +402,14 @@ pub fn check_clis(env: &dyn HostEnv) -> Vec<Row> {
                 Status::Skip,
                 "Not installed.",
                 cli_install_fix(&item.name),
+            ));
+        } else if !item.error.is_empty() {
+            rows.push(Row::new(
+                ident,
+                &item.name,
+                Status::Warn,
+                format!("Installed at {}, but failed to run: {}", item.path, item.error),
+                format!("Fix or reinstall {}, then run `eva doctor` again.", item.name),
             ));
         } else if item.on_path {
             let version = if item.version.is_empty() {
@@ -378,16 +449,16 @@ pub fn check_clis(env: &dyn HostEnv) -> Vec<Row> {
     if count > 0 {
         rows.push(Row::ok(
             "agents",
-            "Agent CLIs",
+            "Agent programs",
             format!("{count} of {} installed.", found.len()),
         ));
     } else {
         rows.push(Row::new(
             "agents",
-            "Agent CLIs",
-            Status::Fail,
-            "No agent CLI is installed.",
-            "Eva Native works without an extra agent. For optional OMP or Pi, open First steps → Set up OMP or Pi.",
+            "Agent programs",
+            Status::Skip,
+            "None installed. Eva Native works without one.",
+            "To add one, open First steps → Set up OMP or Pi.",
         ));
     }
 
@@ -444,7 +515,39 @@ fn format_unix_utc(secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02} UTC")
 }
 
-/// Check the model server port and page-crawling port.
+/// The same moment as `20261221-161523`, for file names.
+pub(crate) fn compact_utc(secs: u64) -> String {
+    let digits: String = format_unix_utc(secs).chars().filter(char::is_ascii_digit).collect();
+    format!("{}-{}", &digits[..8], &digits[8..])
+}
+
+/// The record of a model server that is certainly no longer running, or the reason why Eva
+/// cannot be sure of that.
+pub(crate) fn stale_serve_record(env: &dyn HostEnv) -> Result<PathBuf, String> {
+    let path = env.data_dir().join("run").join("serve.json");
+    let Some(raw) = env.read_file(&path).filter(|raw| !raw.trim().is_empty()) else {
+        return Err("Another program uses that port. Eva does not stop other programs.".to_string());
+    };
+    let Ok(record) = serde_json::from_str::<ServeRecord>(&raw) else {
+        return Err(
+            "The model server record cannot be read, so Eva cannot tell whether that server still runs. Run `eva serve stop`."
+                .to_string(),
+        );
+    };
+    let live = env.process_identity(record.pid).is_some_and(|id| is_same_process(&record, &id));
+    if live {
+        return Err("Eva's model server is running. A repair does not stop it.".to_string());
+    }
+    let port = if record.port > 0 { record.port } else { DEFAULT_MODEL_PORT };
+    if env.listening(port) {
+        return Err(format!(
+            "Something still answers on port {port}, so Eva leaves the record alone. Run `eva serve stop` if that is not your model server."
+        ));
+    }
+    Ok(path)
+}
+
+/// Check the model server port and the port of Firecrawl.
 pub fn check_ports(env: &dyn HostEnv) -> Vec<Row> {
     let record_path = env.data_dir().join("run").join("serve.json");
     let model = match env.read_file(&record_path) {
@@ -574,22 +677,22 @@ pub fn check_ports(env: &dyn HostEnv) -> Vec<Row> {
             }
         }
     };
-    let crawl_title = "Page-crawling port";
+    let crawl_title = "Firecrawl port";
     let crawl = if !env.listening(FIRECRAWL_PORT) {
         Row::ok("port-firecrawl", crawl_title, "Port 3002 is free.")
     } else if env.local_text(FIRECRAWL_PORT, "/").contains("Firecrawl") {
         Row::ok(
             "port-firecrawl",
             crawl_title,
-            "The page-crawling stack is running on port 3002.",
+            "Firecrawl is running on port 3002.",
         )
     } else {
         Row::new(
             "port-firecrawl",
             crawl_title,
-            Status::Warn,
-            "Port 3002 is used by another program.",
-            "Stop that program before you turn on page crawling.",
+            Status::Skip,
+            "Port 3002 is used by another program. Only Firecrawl needs it.",
+            "Stop that program before you turn on Firecrawl.",
         )
     };
 
@@ -610,7 +713,7 @@ pub fn check_docker(env: &dyn HostEnv) -> Row {
             "docker",
             "Docker",
             Status::Skip,
-            "Not installed; only page crawling and the sandbox need it.",
+            "Not installed; only Firecrawl and the sandbox need it.",
             "",
         );
     };
@@ -627,8 +730,8 @@ pub fn check_docker(env: &dyn HostEnv) -> Row {
         return Row::new(
             "docker",
             "Docker",
-            Status::Warn,
-            "Docker is installed but not usable.",
+            Status::Skip,
+            "Installed, but it does not answer. Only Firecrawl and the sandbox need it.",
             "Docker Compose v2 is missing; install the Docker Compose plugin from the Docker \
              install page or your package manager, then retry.",
         );
@@ -638,8 +741,8 @@ pub fn check_docker(env: &dyn HostEnv) -> Row {
         return Row::new(
             "docker",
             "Docker",
-            Status::Warn,
-            "Docker is installed but not usable.",
+            Status::Skip,
+            "Installed, but it does not answer. Only Firecrawl and the sandbox need it.",
             "Your account cannot use the Docker socket; run \"sudo usermod -aG docker $USER\", \
              sign out and back in, then retry (that group has root-level access).",
         );
@@ -652,10 +755,13 @@ pub fn check_docker(env: &dyn HostEnv) -> Row {
     Row::new(
         "docker",
         "Docker",
-        Status::Warn,
-        "Docker is installed but not usable.",
-        "Docker is installed but not running; start Docker Desktop \
-         (on Linux: sudo systemctl start docker), then retry.",
+        Status::Skip,
+        "Installed, but it does not answer. Only Firecrawl and the sandbox need it.",
+        if env.os() == Os::Linux {
+            "Start Docker, then check again. Run: sudo systemctl start docker"
+        } else {
+            "Start Docker Desktop, then check again."
+        },
     )
 }
 
@@ -869,23 +975,59 @@ pub fn probe_google_signin(env: &dyn HostEnv) -> GoogleSignInState {
 
 /// Check Google application-default credentials for Vertex model lanes.
 pub fn check_google_signin(env: &dyn HostEnv) -> Row {
+    check_google_signin_for(env, None)
+}
+
+/// Check Google application-default credentials. When `first_model` names the default model of
+/// Chat, Work, or `eva` that needs this sign-in and has no API key stand-in, a run-out or unsaved
+/// sign-in is a failure instead of a warning. `TimedOut` and `OtherError` always stay warnings.
+pub fn check_google_signin_for(env: &dyn HostEnv, first_model: Option<&str>) -> Row {
     let title = "Google sign-in";
+    let first = first_model.map(str::trim).filter(|name| !name.is_empty());
     match probe_google_signin(env) {
         GoogleSignInState::Working => Row::ok("google-signin", title, "Working."),
-        GoogleSignInState::RunOut => Row::new(
-            "google-signin",
-            title,
-            Status::Warn,
-            "Google sign-in has run out.",
-            GOOGLE_SIGNIN_REAUTH_FIX,
-        ),
-        GoogleSignInState::NotSaved => Row::new(
-            "google-signin",
-            title,
-            Status::Warn,
-            "No Google sign-in is saved on this computer.",
-            GOOGLE_SIGNIN_FIRST_FIX,
-        ),
+        GoogleSignInState::RunOut if has_env_service_account(env) => {
+            let env_ref = if env.os() == Os::Windows { "%GOOGLE_APPLICATION_CREDENTIALS%" } else { "\"$GOOGLE_APPLICATION_CREDENTIALS\"" };
+            Row::new(
+                "google-signin", title, if first.is_some() { Status::Fail } else { Status::Warn },
+                "Google sign-in has run out. A service account file is set in GOOGLE_APPLICATION_CREDENTIALS.",
+                format!("To use that service account file, run eva lanes add gemini --service vertex --credentials-file {env_ref}"),
+            )
+        }
+        GoogleSignInState::RunOut => match first {
+            Some(name) => Row::new(
+                "google-signin",
+                title,
+                Status::Fail,
+                format!("Google sign-in has run out. {name}, the model that answers first, cannot work."),
+                GOOGLE_SIGNIN_REAUTH_FIX,
+            ),
+            None => Row::new(
+                "google-signin",
+                title,
+                Status::Warn,
+                "Google sign-in has run out.",
+                GOOGLE_SIGNIN_REAUTH_FIX,
+            ),
+        },
+        GoogleSignInState::NotSaved => match first {
+            Some(name) => Row::new(
+                "google-signin",
+                title,
+                Status::Fail,
+                format!(
+                    "No Google sign-in is saved on this computer. {name}, the model that answers first, cannot work."
+                ),
+                GOOGLE_SIGNIN_FIRST_FIX,
+            ),
+            None => Row::new(
+                "google-signin",
+                title,
+                Status::Warn,
+                "No Google sign-in is saved on this computer.",
+                GOOGLE_SIGNIN_FIRST_FIX,
+            ),
+        },
         GoogleSignInState::MissingGcloudNoFile => Row::new(
             "google-signin",
             title,
@@ -917,15 +1059,111 @@ pub fn check_google_signin(env: &dyn HostEnv) -> Row {
     }
 }
 
-/// Where a non-Vertex model lane obtains its API key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Where a model lane obtains its API key or Google service account file.
+#[derive(Clone, PartialEq, Eq)]
 pub enum LaneKeySource {
     /// Named environment variable (or matching entry in `<data_dir>/secrets.env`).
     EnvVar(String),
     /// Named key stored in the OS credential vault.
     Vault(String),
+    /// Path to a one-line Vertex API key file (`api_key_file`).
+    KeyFile(String),
+    /// Path to a Google Cloud service account JSON file (`credentials_file`).
+    CredentialsFile(String),
     /// Non-empty key written directly in configuration (never printed).
     InlinePresent,
+}
+
+impl std::fmt::Debug for LaneKeySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EnvVar(v) => f.debug_tuple("EnvVar").field(v).finish(),
+            Self::Vault(v) => f.debug_tuple("Vault").field(v).finish(),
+            Self::KeyFile(_) => f.write_str("KeyFile(<file>)"),
+            Self::CredentialsFile(_) => f.write_str("CredentialsFile(<file>)"),
+            Self::InlinePresent => f.write_str("InlinePresent"),
+        }
+    }
+}
+
+const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
+const MAX_SA_FILE_BYTES: usize = 1024 * 1024;
+
+fn clean_user_path(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let t = raw.trim();
+    let c = ['"', '\''].into_iter().find_map(|q| t.strip_prefix(q)?.strip_suffix(q)).map_or(t, str::trim);
+    if c.is_empty() || c.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
+        return None;
+    }
+    if let Some(home) = home {
+        if c == "~" { return Some(home.to_path_buf()); }
+        if let Some(rest) = c.strip_prefix("~/").or_else(|| c.strip_prefix("~\\")) {
+            let mut out = home.to_path_buf();
+            out.extend(rest.split(['/', '\\']).filter(|p| !p.is_empty()));
+            return Some(out);
+        }
+    }
+    Some(PathBuf::from(c))
+}
+
+fn validate_service_account_json(text: &str) -> Result<(), &'static str> {
+    let val: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|_| "is not a Google service account JSON.")?;
+    if val.get("type").and_then(serde_json::Value::as_str) != Some("service_account") {
+        return Err("is not a Google service account JSON.");
+    }
+    let valid_uri = |u: &str| {
+        matches!(u, "https://oauth2.googleapis.com/token" | "https://accounts.google.com/o/oauth2/token")
+    };
+    if val.get("token_uri").is_some_and(|u| !u.as_str().is_some_and(valid_uri)) {
+        return Err("uses a non-Google token endpoint.");
+    }
+    Ok(())
+}
+
+fn has_env_service_account(env: &dyn HostEnv) -> bool {
+    let Some(raw) = env.env_var("GOOGLE_APPLICATION_CREDENTIALS") else { return false };
+    let Some(path) = clean_user_path(&raw, env.home_dir().as_deref()) else { return false };
+    env.read_file(&path).is_some_and(|t| t.len() <= MAX_SA_FILE_BYTES && validate_service_account_json(&t).is_ok())
+}
+
+fn windows_acl_readable_by_others(icacls_output: &str) -> bool {
+    const BROAD: &[&str] = &[
+        "everyone:", "builtin\\users:", "users:", "nt authority\\authenticated users:",
+        "authenticated users:", "builtin\\guests:", "guests:",
+        "s-1-1-0:", "s-1-5-11:", "s-1-5-32-545:", "s-1-5-32-546:",
+    ];
+    icacls_output.lines().any(|line| {
+        let low = line.to_ascii_lowercase();
+        let Some(rights) = BROAD.iter().find_map(|&pat| {
+            low.match_indices(pat).find_map(|(i, _)| {
+                (i == 0 || low.as_bytes()[i - 1].is_ascii_whitespace()).then_some(&low[i + pat.len()..])
+            })
+        }) else {
+            return false;
+        };
+        let (mut deny, mut read) = (false, false);
+        for tok in rights.split('(').skip(1).map_while(|g| g.split_once(')').map(|(s, _)| s)).flat_map(|s| s.split(',').map(str::trim)) {
+            deny |= matches!(tok, "deny" | "n");
+            read |= matches!(tok, "r" | "rx" | "m" | "f" | "gr" | "ga" | "rd");
+        }
+        !deny && read
+    })
+}
+
+fn open_file_warning(env: &dyn HostEnv, path: &Path, kind_lower: &str, display: &str) -> Option<String> {
+    if env.os() == Os::Windows {
+        let target = path.to_string_lossy();
+        let (code, text) = env.run(&["icacls", target.as_ref()], Duration::from_secs(5));
+        return (code == Some(0) && windows_acl_readable_by_others(&text)).then(|| {
+            format!("Other users can read the {kind_lower} for {display} (Windows rights); restrict it in Properties -> Security or with icacls.")
+        });
+    }
+    let mode = env.file_mode(path)? & 0o777;
+    (mode & 0o077 != 0).then(|| {
+        let what = if mode & 0o044 != 0 { "can read" } else { "have access to" };
+        format!("Other users {what} the {kind_lower} for {display} (mode {mode:04o}); run chmod 600 to keep it private.")
+    })
 }
 
 /// Specification for checking a model lane's API key presence without making a network request.
@@ -1025,6 +1263,42 @@ pub fn check_lane_key(env: &dyn HostEnv, spec: &LaneKeySpec) -> Row {
                 "Check that your credential vault is unlocked.",
             ),
         },
+        LaneKeySource::KeyFile(raw_path) | LaneKeySource::CredentialsFile(raw_path) => {
+            let is_sa = matches!(spec.source, LaneKeySource::CredentialsFile(_));
+            let (kind, kind_lower, field, max_bytes) = if is_sa {
+                ("Service account file", "service account file", "credentials_file", MAX_SA_FILE_BYTES)
+            } else {
+                ("API key file", "API key file", "api_key_file", MAX_KEY_FILE_BYTES)
+            };
+            let sa_fix = "Choose a Google Cloud service account JSON file (with \"type\": \"service_account\").";
+            let warn = |detail: String, fix: &str| Row::new(id.clone(), title.clone(), Status::Warn, detail, fix);
+            let Some((path, text)) = clean_user_path(raw_path, env.home_dir().as_deref()).and_then(|p| env.read_file(&p).map(|t| (p, t))) else {
+                return warn(
+                    format!("{kind} for {display} was not found or cannot be read."),
+                    &format!("Check the {field} path in eva.toml or update it with /login."),
+                );
+            };
+            if text.len() > max_bytes {
+                return warn(format!("{kind} for {display} is too large."), if is_sa { sa_fix } else { "Put only the Vertex API key on one line in the file." });
+            }
+            if is_sa {
+                if let Err(reason) = validate_service_account_json(&text) {
+                    return warn(format!("{kind} for {display} {reason}"), sa_fix);
+                }
+                if env.which("gcloud").is_none() {
+                    return warn("gcloud is not installed, so Eva cannot get a token from this service account file.".into(), "Install the Google Cloud CLI, or use a Vertex API key instead.");
+                }
+            } else {
+                let mut lines = text.trim_start_matches('\u{feff}').trim().lines().map(str::trim).filter(|l| !l.is_empty());
+                if !matches!((lines.next(), lines.next()), (Some(first), None) if !first.starts_with('{') && first.bytes().all(|b| b.is_ascii_graphic())) {
+                    return warn(format!("{kind} for {display} is not a valid one-line API key."), "Put only the Vertex API key on one line, or use credentials_file for a service account JSON.");
+                }
+            }
+            if let Some(msg) = open_file_warning(env, &path, kind_lower, display) {
+                return warn(msg, "Restrict the file so only you can read it.");
+            }
+            Row::ok(id, title, format!("{kind} for {display} is ready."))
+        }
         LaneKeySource::InlinePresent => {
             Row::ok(id, title, format!("API key is configured for {display}."))
         }
@@ -1036,13 +1310,20 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct EvaToml {
+pub(crate) struct EvaToml {
     #[serde(default)]
     server: Option<EvaServer>,
     #[serde(default)]
     lanes: Vec<EvaLane>,
     #[serde(default)]
     models: Option<EvaLegacyModels>,
+    #[serde(default)]
+    pub(crate) recordings: Option<EvaRecordings>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct EvaRecordings {
+    pub(crate) speech_url: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1097,7 +1378,7 @@ struct LocalLaneTarget {
     display_addr: String,
 }
 
-fn parse_loopback_url(url: &str) -> Option<(u16, String, String)> {
+pub(crate) fn parse_loopback_url(url: &str) -> Option<(u16, String, String)> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;
@@ -1191,11 +1472,7 @@ fn serve_command_for(model: &str, port: u16) -> String {
 /// Uses only loopback probes (`HostEnv::listening` and `HostEnv::local_text`); returns no rows
 /// when no local lane is configured.
 pub fn check_local_model(env: &dyn HostEnv) -> Vec<Row> {
-    let cfg_path = env.data_dir().join("eva.toml");
-    let Some(raw) = env.read_file(&cfg_path) else {
-        return Vec::new();
-    };
-    let Ok(cfg) = toml::from_str::<EvaToml>(&raw) else {
+    let Some(cfg) = settings_in_use(env) else {
         return Vec::new();
     };
 
@@ -1354,14 +1631,17 @@ fn parse_daemon_bind_port(bind: &str) -> Option<u16> {
     port_str.parse::<u16>().ok().filter(|&p| p > 0)
 }
 
+/// The settings a running `eva-d` uses: `eva.toml`, or the last settings that worked while
+/// `eva.toml` is broken.
+pub(crate) fn settings_in_use(env: &dyn HostEnv) -> Option<EvaToml> {
+    toml::from_str(&env.read_file(&path_in_use(env)?)?).ok()
+}
+
 /// Check whether a running `eva-d` daemon has a sign-in token configured.
 ///
 /// Returns no rows when `eva-d` is not listening on its configured loopback port.
 pub fn check_sign_in_token(env: &dyn HostEnv) -> Vec<Row> {
-    let cfg_path = env.data_dir().join("eva.toml");
-    let bind = env
-        .read_file(&cfg_path)
-        .and_then(|raw| toml::from_str::<EvaToml>(&raw).ok())
+    let bind = settings_in_use(env)
         .and_then(|cfg| cfg.server)
         .map(|s| s.bind)
         .unwrap_or_default();
@@ -1405,7 +1685,10 @@ pub fn check_sign_in_token(env: &dyn HostEnv) -> Vec<Row> {
 const SETTINGS_TOP_KEYS: &[&str] = &[
     "owner_name",
     "chat_engine",
+    "chat_mode",
     "agents",
+    "freehand",
+    "terminal",
     "server",
     "workbench",
     "telegram",
@@ -1418,6 +1701,8 @@ const SETTINGS_TOP_KEYS: &[&str] = &[
     "runs",
     "web",
     "chat",
+    "chats",
+    "harness",
     "live_lookup_words",
     "router",
     "evidence_gate",
@@ -1425,7 +1710,28 @@ const SETTINGS_TOP_KEYS: &[&str] = &[
 const SETTINGS_ROUTER_KEYS: &[&str] = &["cli_timeout_grace_secs"];
 const SETTINGS_EVIDENCE_GATE_KEYS: &[&str] = &["judges", "timeout_secs", "small_checks"];
 const SETTINGS_AGENT_KEYS: &[&str] = &["chat_engine", "workspace", "kits", "plugins"];
-const SETTINGS_CHAT_KEYS: &[&str] = &["approval_wait_secs"];
+const SETTINGS_FREEHAND_KEYS: &[&str] = &[
+    "enabled",
+    "bin",
+    "model",
+    "effort",
+    "provider",
+    "api_base",
+    "local_lane",
+    "enable_thinking",
+    "context_window",
+    "switch_on_limit",
+];
+const SETTINGS_TERMINAL_KEYS: &[&str] = &[
+    "enabled",
+    "max_sessions",
+    "idle_timeout_secs",
+    "shell",
+    "default_cwd",
+    "allowed_cwd_roots",
+];
+const SETTINGS_CHAT_KEYS: &[&str] = &["approval_wait_secs", "fallback_to_classic"];
+const SETTINGS_HARNESS_KEYS: &[&str] = &["command_limit_secs", "max_steps", "tuning"];
 const SETTINGS_WEB_KEYS: &[&str] = &[
     "enabled",
     "reader_url",
@@ -1441,6 +1747,7 @@ const SETTINGS_SERVER_KEYS: &[&str] = &[
     "cf_access_allowed_emails",
     "fast_single_source",
     "local_socket",
+    "public_url",
 ];
 const SETTINGS_WORKBENCH_KEYS: &[&str] = &[
     "wb_bin",
@@ -1459,6 +1766,8 @@ const SETTINGS_TELEGRAM_KEYS: &[&str] = &[
     "allowed_user_ids",
     "owner_chat_id",
     "api_base",
+    "quiet_hours_start_utc",
+    "quiet_hours_end_utc",
 ];
 const SETTINGS_ROUTINES_KEYS: &[&str] = &[
     "morning_brief_enabled",
@@ -1470,9 +1779,11 @@ const SETTINGS_ROUTINES_KEYS: &[&str] = &[
     "morning_brief_timeout_secs",
     "custom_enabled",
     "run_timeout_secs",
+    "retry_after_secs",
     "max_steps",
     "max_custom",
     "keep_runs",
+    "notifications",
 ];
 const SETTINGS_MODELS_KEYS: &[&str] = &[
     "tier1_vertex_adc",
@@ -1520,6 +1831,8 @@ const SETTINGS_LANE_KEYS: &[&str] = &[
     "api_key",
     "api_key_env",
     "api_key_vault",
+    "api_key_file",
+    "credentials_file",
     "bin",
     "args",
     "preset",
@@ -1544,6 +1857,8 @@ const SETTINGS_ACCOUNT_KEYS: &[&str] = &[
     "password_env_key",
     "enabled",
 ];
+/// All but the two of the speech server belonged to Recordings, which left Eva. An eva.toml that
+/// still has them is fine.
 const SETTINGS_RECORDINGS_KEYS: &[&str] = &[
     "enabled",
     "speech_url",
@@ -1579,7 +1894,7 @@ fn settings_line_col(txt: &str, byte_offset: usize) -> (usize, usize) {
     (line, col)
 }
 
-fn format_settings_parse_error(path: &Path, txt: &str, err: &toml::de::Error) -> String {
+pub(crate) fn format_settings_parse_error(path: &Path, txt: &str, err: &toml::de::Error) -> String {
     let (line, col) = err
         .span()
         .map(|s| settings_line_col(txt, s.start))
@@ -1590,7 +1905,7 @@ fn format_settings_parse_error(path: &Path, txt: &str, err: &toml::de::Error) ->
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let reason = reason.trim_end_matches('.');
+    let reason = hide_values(reason.trim_end_matches('.'));
     format!(
         "Settings file {} could not be read at line {line}, column {col}: {reason}.",
         path.display()
@@ -1673,8 +1988,20 @@ fn collect_settings_unknown_keys(raw: &toml::Value) -> Vec<String> {
             }
         }
     }
+    if let Some(t) = root.get("freehand").and_then(toml::Value::as_table) {
+        collect_unknown_table_keys(t, "freehand", SETTINGS_FREEHAND_KEYS, &mut out);
+    }
+    if let Some(t) = root.get("terminal").and_then(toml::Value::as_table) {
+        collect_unknown_table_keys(t, "terminal", SETTINGS_TERMINAL_KEYS, &mut out);
+    }
     if let Some(t) = root.get("chat").and_then(toml::Value::as_table) {
         collect_unknown_table_keys(t, "chat", SETTINGS_CHAT_KEYS, &mut out);
+    }
+    if let Some(t) = root.get("chats").and_then(toml::Value::as_table) {
+        collect_unknown_table_keys(t, "chats", &["put_away_after"], &mut out);
+    }
+    if let Some(t) = root.get("harness").and_then(toml::Value::as_table) {
+        collect_unknown_table_keys(t, "harness", SETTINGS_HARNESS_KEYS, &mut out);
     }
     if let Some(t) = root.get("web").and_then(toml::Value::as_table) {
         collect_unknown_table_keys(t, "web", SETTINGS_WEB_KEYS, &mut out);
@@ -1785,7 +2112,10 @@ fn collect_unintentionally_off_lanes(raw: &toml::Value) -> Vec<String> {
                     .to_ascii_lowercase();
                 match kind.as_str() {
                     "vertex" => {
-                        if !non_empty_str(tbl, "project_id") {
+                        let key = ["api_key", "api_key_env", "api_key_vault", "api_key_file", "credentials_file"]
+                            .iter()
+                            .any(|name| non_empty_str(tbl, name));
+                        if !key && !non_empty_str(tbl, "project_id") {
                             out.push(format!("{id} (no project id)"));
                         }
                     }
@@ -1794,7 +2124,7 @@ fn collect_unintentionally_off_lanes(raw: &toml::Value) -> Vec<String> {
                             out.push(format!("{id} (no address)"));
                         }
                     }
-                    "cli" => {}
+                    "codex" | "cli" => {}
                     _ => out.push(format!("{id} (unknown lane kind)")),
                 }
             }
@@ -1865,39 +2195,41 @@ fn collect_unintentionally_off_lanes(raw: &toml::Value) -> Vec<String> {
     out
 }
 
-/// Check `<data_dir>/eva.toml` for parse errors, unknown keys, and lanes off without being switched off.
+/// Check whether `eva-d` can use `<data_dir>/eva.toml`, and look for unknown keys and lanes that
+/// are off without being switched off.
 pub fn check_settings_file(env: &dyn HostEnv) -> Row {
     let title = "Settings file";
-    let path = env.data_dir().join("eva.toml");
-    let raw_opt = env.read_raw_file(&path);
-    if !env.is_file(&path) && raw_opt.is_none() {
+    let data_dir = env.data_dir();
+    let path = data_dir.join(SETTINGS_FILE);
+    match problem_with(env, &path) {
+        None => {}
+        Some(SettingsProblem::NoPermission { .. }) => {
+            return Row::new(
+                "settings-file",
+                title,
+                Status::Fail,
+                format!("Settings file {} could not be read. Your account has no permission to open it.", path.display()),
+                "Run `eva doctor settings-file --fix` to let your account read it again.",
+            );
+        }
+        Some(SettingsProblem::Unusable(reason)) => {
+            let fix = if env.is_file(&last_good_path(&data_dir)) {
+                "Run `eva doctor settings-file --fix` to put back the last settings that worked, or correct the file by hand."
+            } else {
+                "Fix the mistake in eva.toml and run `eva doctor` again."
+            };
+            return Row::new("settings-file", title, Status::Fail, reason, fix);
+        }
+    }
+    let Some(raw) = env
+        .read_raw_file(&path)
+        .and_then(|txt| toml::from_str::<toml::Value>(&txt).ok())
+    else {
         return Row::ok(
             "settings-file",
             title,
             "No settings file found; using defaults.",
         );
-    }
-    let Some(txt) = raw_opt else {
-        return Row::new(
-            "settings-file",
-            title,
-            Status::Fail,
-            format!("Settings file {} could not be read.", path.display()),
-            "Check file permissions and UTF-8 encoding on eva.toml.",
-        );
-    };
-
-    let raw: toml::Value = match toml::from_str(&txt) {
-        Ok(v) => v,
-        Err(err) => {
-            return Row::new(
-                "settings-file",
-                title,
-                Status::Fail,
-                format_settings_parse_error(&path, &txt, &err),
-                "Fix the syntax error in eva.toml and run `eva doctor` again.",
-            );
-        }
     };
 
     let unknown = collect_settings_unknown_keys(&raw);

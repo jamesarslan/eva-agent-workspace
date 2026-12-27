@@ -3,18 +3,21 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::address::{auth_headers, normalise_address, parse_url, root_of, EndpointError};
+use crate::address::{auth_headers, is_loopback, normalise_address, parse_url, root_of, EndpointError};
 use crate::describe::{describe, DescribedEndpoint};
+use crate::facts::{has_own_interface, list_request};
 use crate::http::{HttpResponse, Transport, UreqTransport};
 use crate::kinds::{
     find_kind, hint_text, ContextSource, IdentityMatch, HINT_LMSTUDIO_SERVER_OFF, IDENTITY_RULES,
     KINDS, LMSTUDIO_CONTROL_PORTS, SWEEP_PORTS,
 };
+use crate::thinking::Thinking;
+use crate::tool_calls::{tool_trouble, ToolTrouble};
 
 /// Timeout per request during loopback port sweep.
 pub const SWEEP_TIMEOUT: Duration = Duration::from_secs(1);
@@ -22,6 +25,8 @@ pub const SWEEP_TIMEOUT: Duration = Duration::from_secs(1);
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default timeout for live `model_context` lookups.
 pub const MODEL_CONTEXT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Limit for all requests of one [`loaded_model`] lookup together. A turn waits for it.
+const LOADED_MODEL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Timeout for `late_system` chat-template checks.
 pub const LATE_TIMEOUT: Duration = Duration::from_secs(20);
 /// TCP connect timeout used to filter closed loopback ports during sweep.
@@ -129,7 +134,7 @@ fn item_id(item: &Value) -> Option<&str> {
     val.and_then(Value::as_str)
 }
 
-fn extract_items(doc: &Value) -> Option<Vec<&Value>> {
+pub(crate) fn extract_items(doc: &Value) -> Option<Vec<&Value>> {
     let rows = match doc {
         Value::Object(map) => {
             let candidate = if map.contains_key("data") {
@@ -190,7 +195,7 @@ pub fn listed(payload: &Value) -> Option<Vec<ListedModel>> {
     )
 }
 
-fn identify(
+pub(crate) fn identify(
     root: &str,
     head: &BTreeMap<String, String>,
     items: Option<&[&Value]>,
@@ -631,6 +636,30 @@ pub fn probe(address: &str, key: &str) -> Result<DescribedEndpoint, EndpointErro
     probe_with(address, key, &UreqTransport, PROBE_TIMEOUT)
 }
 
+/// What Anthropic or OpenAI answers to `key`. One request for the list of models says it.
+fn probe_service(base: &str, key: &str, transport: &dyn Transport, timeout: Duration) -> Option<DescribedEndpoint> {
+    let (url, headers) = list_request(base, key.trim());
+    let resp = transport.request("GET", &url, &headers, None, timeout);
+    let doc = Some(&resp).filter(|resp| resp.status == 200).and_then(|resp| parse_json(&resp.body));
+    let items = doc.as_ref().and_then(extract_items).unwrap_or_default();
+    let ids = items.iter().filter_map(|item| item["id"].as_str());
+    let record = EndpointRecord {
+        base: base.to_string(),
+        port: None,
+        kind: "generic".to_string(),
+        auth: match resp.status {
+            0 => return None,
+            401 | 403 if key.trim().is_empty() => AuthState::Required,
+            401 | 403 => AuthState::Rejected,
+            _ => AuthState::Accepted,
+        },
+        models: ids.map(|id| ModelInfo { id: id.to_string(), context: None, loaded: None }).collect(),
+        protocols: Protocols { chat: Some(true), ..Protocols::default() },
+        late_system: None,
+    };
+    Some(describe(&record, ""))
+}
+
 /// Probe a user-typed server address using an injected transport and timeout.
 pub fn probe_with(
     address: &str,
@@ -646,6 +675,10 @@ pub fn probe_with(
             "Use a plain API address such as http://127.0.0.1:1234/v1, with no user name, password, query string or special characters.",
         )
     })?;
+    if has_own_interface(&base) {
+        return probe_service(&base, key, transport, timeout)
+            .ok_or_else(|| EndpointError::new(format!("{} does not answer. Check the internet connection, then try again.", parsed.origin())));
+    }
     let path = parsed.path.as_str();
     let candidates: Vec<String> = if path.is_empty() {
         vec![format!("{base}/v1"), base.clone()]
@@ -837,4 +870,244 @@ pub fn model_context_with(
     rows.into_iter()
         .find(|m| m.id == model)
         .and_then(|m| m.context)
+}
+
+/// How many tokens the server at `address` on this computer, which needs `key`, has loaded for
+/// `model`.
+///
+/// The key goes where the messages take it already, to this one server, and only to its list of
+/// models and to the page that also says whether it sees pictures. Nobody else is looked for with it.
+pub fn loaded_window_with_key(address: &str, key: &str, model: &str, transport: &dyn Transport) -> Option<u64> {
+    let root = own_root(address)?;
+    let headers = BTreeMap::from([("Authorization".to_string(), format!("Bearer {}", key.trim()))]);
+    let transport = Until::new(transport, LOADED_MODEL_TIMEOUT);
+    let ask = |page: &str| {
+        let resp = transport.request("GET", &format!("{root}{page}"), &headers, None, LOADED_MODEL_TIMEOUT);
+        parse_json(&resp.body).filter(|_| resp.status == 200)
+    };
+    let list = ask("/v1/models")?;
+    let of_model = extract_items(&list)?.into_iter().find(|item| item_id(item).is_some_and(|id| same_model(id, model)));
+    // A list can also name what a model was trained with. This field is what the server was started with.
+    let window = match of_model.and_then(|item| item.get("max_model_len")?.as_u64()) {
+        Some(window) => window,
+        None => dig(ask("/props").as_ref(), &["default_generation_settings", "n_ctx"])?.as_u64()?,
+    };
+    (window > 0).then_some(window)
+}
+
+/// What a server on this computer says about a model without being sent a prompt.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadedModel {
+    /// How many tokens it has loaded for the model, or `None` when it does not say.
+    pub window: Option<u64>,
+    pub thinking: Thinking,
+    /// How many requests it works at the same time, or `None` when it does not say.
+    pub places: Option<usize>,
+    /// Why the tools of the model will not work, or `None` when it says nothing about that.
+    pub trouble: Option<ToolTrouble>,
+}
+
+/// vLLM does not say how many conversations it works at the same time. It takes this many unless
+/// it is started with another `--max-num-seqs`, and lets the others wait by itself.
+const VLLM_PLACES: usize = 128;
+
+/// What the server at `address` says about `model` now, or `None` when it does not answer.
+///
+/// Only asks a server on this computer, without a key and without sending a prompt.
+pub fn loaded_model(address: &str, model: &str) -> Option<LoadedModel> {
+    loaded_model_with(address, model, &UreqTransport, LOADED_MODEL_TIMEOUT)
+}
+
+/// [`loaded_model`] using an injected transport and a limit for all requests together.
+pub fn loaded_model_with(
+    address: &str,
+    model: &str,
+    transport: &dyn Transport,
+    limit: Duration,
+) -> Option<LoadedModel> {
+    let (root, no_key) = (own_root(address)?, BTreeMap::new());
+    let transport = &Until::new(transport, limit);
+    let resp = transport.request("GET", &format!("{root}/v1/models"), &no_key, None, limit);
+    if resp.status != 200 {
+        return None;
+    }
+    let doc = parse_json(&resp.body)?;
+    let items = extract_items(&doc)?;
+    let kind = identify(&root, &resp.headers, Some(&items), transport, limit)?;
+    // An unknown server may name the most the model could ever hold, and any server can have a
+    // version or say that its health is OK. Of these only this field is what it was started with.
+    if matches!(kind, "generic" | "vllm" | "llama-swap") {
+        let window = items
+            .iter()
+            .find(|item| item_id(item).is_some_and(|id| same_model(id, model)))
+            .and_then(|item| item.get("max_model_len"))
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0);
+        let thinking = match kind {
+            "vllm" => rendered_levels(&root, model, transport, limit),
+            _ => Thinking::Unknown,
+        };
+        return Some(LoadedModel { window, thinking, places: (kind == "vllm").then_some(VLLM_PLACES), trouble: None });
+    }
+    let rows = collect_models(&root, kind, &items, transport, &no_key, limit);
+    let source = find_kind(kind)?.context_source;
+    // These answer every request with the one model they hold, whatever name it is given.
+    let holds_one = rows.len() == 1 && matches!(source, ContextSource::Props | ContextSource::Kobold);
+    let window = rows
+        .into_iter()
+        .find(|m| holds_one || same_model(&m.id, model))
+        .and_then(|m| m.context);
+    let (thinking, places) = thinking_and_places(&root, source, holds_one, model, transport, limit);
+    let trouble = tool_trouble(&root, kind, model, transport, limit);
+    Some(LoadedModel { window, thinking, places, trouble })
+}
+
+/// The levels that Eva tries on a server which says nothing about them, weakest first.
+const TRIED_LEVELS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+/// Which effort levels vLLM takes for `model`, read from the prompt its chat template builds.
+///
+/// vLLM has no page that says it. So the same short message is rendered once per level with
+/// `POST /tokenize`, which builds the prompt and generates nothing. A level the template does not
+/// know is refused, and one it ignores gives the same prompt as every other level: then nothing is
+/// known, and Eva asks for no level, as before. The weakest and a strong level decide that, so a
+/// server whose model has no levels is asked twice and no more. A question without an answer says
+/// nothing about a level, so then nothing at all is known until the next look.
+fn rendered_levels(root: &str, model: &str, transport: &dyn Transport, limit: Duration) -> Thinking {
+    let prompt = |level: &str| -> Rendered {
+        let body = json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": "Hello." }],
+            "chat_template_kwargs": { "reasoning_effort": level },
+        });
+        let url = format!("{root}/tokenize");
+        let resp = transport.request("POST", &url, &BTreeMap::new(), Some(body.to_string().as_bytes()), limit);
+        match resp.status {
+            200 => match parse_json(&resp.body).map(|mut doc| doc["tokens"].take()) {
+                Some(tokens @ Value::Array(_)) => Rendered::Prompt(tokens),
+                _ => Rendered::NoAnswer,
+            },
+            400 | 422 => Rendered::Refused,
+            _ => Rendered::NoAnswer,
+        }
+    };
+    let Rendered::Prompt(weakest) = prompt("low") else { return Thinking::Unknown };
+    match prompt("high") {
+        Rendered::Prompt(strong) if strong != weakest => {}
+        _ => return Thinking::Unknown,
+    }
+    let mut taken = Vec::new();
+    for level in TRIED_LEVELS {
+        // The server has answered for the weakest and the strong one.
+        if !matches!(level, "low" | "high") {
+            match prompt(level) {
+                Rendered::Prompt(_) => {}
+                Rendered::Refused => continue,
+                Rendered::NoAnswer => return Thinking::Unknown,
+            }
+        }
+        taken.push(level);
+    }
+    Thinking::named(taken)
+}
+
+/// What came of building a prompt at one level.
+enum Rendered {
+    Prompt(Value),
+    /// The template does not know the level.
+    Refused,
+    /// The server was busy, the time was up, or it has no such page.
+    NoAnswer,
+}
+
+/// Both stand in the same answer of a server.
+fn thinking_and_places(
+    root: &str,
+    source: ContextSource,
+    holds_one: bool,
+    model: &str,
+    transport: &dyn Transport,
+    limit: Duration,
+) -> (Thinking, Option<usize>) {
+    let count = |number: &Value| number.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0);
+    let ask = |method: &str, path: &str, body: Option<&[u8]>| {
+        let resp = transport.request(method, &format!("{root}{path}"), &BTreeMap::new(), body, limit);
+        parse_json(&resp.body).filter(|_| resp.status == 200)
+    };
+    let said = match source {
+        ContextSource::Props if holds_one => ask("GET", "/props", None)
+            .map(|props| (Thinking::from_props(&props), count(&props["total_slots"]))),
+        ContextSource::Ollama => ask("POST", "/api/show", Some(json!({ "model": model }).to_string().as_bytes()))
+            .map(|show| (Thinking::from_ollama(&show), None)),
+        ContextSource::LmStudio => ask("GET", "/api/v1/models", None).and_then(|list| {
+            let is_wanted = |row: &&Value| {
+                let instances = row["loaded_instances"].as_array().into_iter().flatten();
+                instances.map(|one| &one["id"]).chain([&row["key"]]).any(|id| id.as_str() == Some(model))
+            };
+            let row = list["models"].as_array()?.iter().find(is_wanted)?;
+            let loaded = row["loaded_instances"].as_array().into_iter().flatten();
+            let places = loaded.filter_map(|one| count(&one["config"]["parallel"])).min();
+            Some((Thinking::from_lmstudio(row), places))
+        }),
+        _ => None,
+    };
+    said.unwrap_or_default()
+}
+
+/// The root of a model server on this computer, or `None` for any other address.
+pub(crate) fn own_root(address: &str) -> Option<String> {
+    let url = parse_url(&normalise_address(address).ok()?)?;
+    // A path of its own may lead through a proxy to another service.
+    (is_loopback(&url.host) && matches!(url.path.as_str(), "" | "/v1")).then(|| url.origin())
+}
+
+/// Lets requests through until `end`. A server that stalls must not hold up a turn once for
+/// every question, and one page can answer several of them.
+pub(crate) struct Until<'a> {
+    transport: &'a dyn Transport,
+    end: Instant,
+    seen: Mutex<HashMap<String, HttpResponse>>,
+}
+
+impl<'a> Until<'a> {
+    pub(crate) fn new(transport: &'a dyn Transport, limit: Duration) -> Self {
+        Self { transport, end: Instant::now() + limit, seen: Mutex::default() }
+    }
+}
+
+impl Transport for Until<'_> {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: Option<&[u8]>,
+        timeout: Duration,
+    ) -> HttpResponse {
+        // The same page is asked for only once, and two questions to one page are two keys.
+        let key = match body {
+            Some(body) => format!("{method} {url} {}", String::from_utf8_lossy(body)),
+            None => format!("{method} {url}"),
+        };
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(resp) = seen.get(&key) {
+            return resp.clone();
+        }
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return HttpResponse::empty();
+        }
+        let resp = self.transport.request(method, url, headers, body, timeout.min(left));
+        seen.insert(key, resp.clone());
+        resp
+    }
+
+    fn is_listening(&self, port: u16, timeout: Duration) -> bool {
+        self.transport.is_listening(port, timeout)
+    }
+}
+
+/// Ollama lists `name:latest` for a model that is asked for as `name`.
+fn same_model(listed: &str, wanted: &str) -> bool {
+    listed == wanted || listed.strip_suffix(":latest") == Some(wanted)
 }

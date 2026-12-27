@@ -1,7 +1,7 @@
 ---
 name: daily-brief
 description: Prepare a short daily agenda from connected calendar, mail and project activity.
-license: MITNC-1.0
+license: MIT
 ---
 
 Establish the local day and time zone. Collect meetings, open decisions and time-sensitive requests for that period from the available sources. Check cancellations and latest replies. Combine duplicate references to a single task.

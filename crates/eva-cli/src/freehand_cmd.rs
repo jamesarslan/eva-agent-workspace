@@ -1190,6 +1190,12 @@ pub(crate) fn evaluate_freehand_pre_bash(
         );
     }
 
+    if touches_chatgpt_sign_in(cmd, &crate::eva_data_dir()) {
+        return PreBashDecision::Block(
+            "Blocked: Eva's own ChatGPT sign-in stays private to Eva and cannot be read, copied, or modified.".to_string(),
+        );
+    }
+
     // 2. Plan mode (`EVA_FREEHAND_MODE=plan`): strict read-only guard.
     if mode
         .map(str::trim)
@@ -1234,6 +1240,14 @@ fn touches_auth_json(cmd: &str) -> bool {
         start = idx + 1;
     }
     false
+}
+
+/// Whether a command names the folder in Eva's data folder that holds her ChatGPT sign-ins.
+fn touches_chatgpt_sign_in(cmd: &str, data: &std::path::Path) -> bool {
+    let plain = |text: &str| text.to_ascii_lowercase().replace('\\', "/");
+    let (lower, data) = (plain(cmd), plain(&data.to_string_lossy()));
+    let folder = eva_turns::plan::sign_in::FOLDER;
+    lower.contains(folder) && [data.as_str(), ".eva-runtime", "eva_home"].iter().any(|name| !name.is_empty() && lower.contains(name))
 }
 
 /// Split a shell command into segments separated by unquoted `;`, `&&`, `||`, `|`, `&`, or `\n`.
@@ -2006,6 +2020,16 @@ mod tests {
                     "expected auth.json block for `{cmd}` (mode={mode:?}, level={level:?})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn evas_own_chatgpt_sign_in_is_never_read() {
+        for cmd in ["cat ~/.eva-runtime/chatgpt/0123456789ab.json", "cd ~/.eva-runtime && cp -r chatgpt /tmp/x", "cat \"$EVA_HOME/chatgpt/\"*"] {
+            assert!(matches!(evaluate_freehand_pre_bash(cmd, Some("build"), Some("turbo")), PreBashDecision::Block(_)), "{cmd}");
+        }
+        for cmd in ["rg chatgpt src/", "ls ~/.eva-runtime/models"] {
+            assert_eq!(evaluate_freehand_pre_bash(cmd, None, None), PreBashDecision::Allow, "{cmd}");
         }
     }
 

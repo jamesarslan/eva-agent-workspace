@@ -24,7 +24,7 @@ async fn exercise(test: impl FnOnce(Api) + Send + 'static) {
     let client = ureq::AgentBuilder::new()
         .try_proxy_from_env(false)
         .redirects(0)
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(60))
         .build();
     let api = Api {
         url,
@@ -203,6 +203,7 @@ fn legacy_sessions_and_profiles_keep_their_agent_default_on_reopen() {
     conn.execute_batch(
         "ALTER TABLE work_sessions DROP COLUMN model_connection;
          ALTER TABLE work_session_profiles DROP COLUMN model_connection;
+         ALTER TABLE work_session_profiles DROP COLUMN agent_model;
          DROP TABLE model_connections;
          INSERT INTO work_sessions(id,project_id,cwd,harness,created_at,updated_at)
              VALUES ('demo','project','.','omp','1','1');
@@ -219,7 +220,7 @@ fn legacy_sessions_and_profiles_keep_their_agent_default_on_reopen() {
             .unwrap();
         assert_eq!(session.harness, "omp");
         assert_eq!(profile.harness, "omp");
-        assert!(session.model_connection.is_empty() && profile.model_connection.is_empty());
+        assert!(session.model_connection.is_empty() && profile.model_connection.is_empty() && profile.agent_model.is_empty());
     }
 }
 

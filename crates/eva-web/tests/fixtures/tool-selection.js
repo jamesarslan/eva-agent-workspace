@@ -88,6 +88,12 @@
     check(picker.accounts()[0].tools.join() === "read" && !writes, "search selected extra tools");
     btn("Save for folder").click();
     await wait(() => !btn("Use saved list").hidden, "save");
+    // A refresh checks the person's own picks again. Only a click adds the saved list.
+    btn("Refresh").click();
+    check(!picker.accounts().length && picker.waiting(), "used picks before the check finished");
+    await wait(() => picker.accounts().length, "picks after a refresh");
+    check(picker.accounts()[0].tools.join() === "read" && !picker.waiting(), "refresh lost the picks");
+    btn("Clear selection").click();
     btn("Refresh").click();
     await wait(() => !btn("Use saved list").hidden, "load folder list");
     check(!picker.accounts().length && writes === 1, "implicit tool grant");

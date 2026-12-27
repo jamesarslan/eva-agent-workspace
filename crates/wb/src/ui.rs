@@ -1,4 +1,5 @@
-//! Rich, calm Scandinavian `ratatui` UI views for `wb-ui` (zero dead space, Sparkline, Guardrails, Telemetry Deck).
+//! The screens of `wb`: runs, the steps of one run, the proof results, agents and help.
+//! Every number comes from a recorded run. What was not measured is shown as "-".
 
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -14,19 +15,19 @@ use crate::state::{App, HistoryFilter, VERSION};
 const SPINNER: [&str; 4] = ["|", "/", "-", "\\"];
 
 const STAGES_ROW1: [(&str, &str, &str); 6] = [
-    ("intake", "01 Intake", "worktree"),
-    ("spec", "02 Spec", "architect"),
-    ("critic", "03 Critic", "audit loop"),
+    ("intake", "01 Intake", "own folder"),
+    ("spec", "02 Spec", "plan"),
+    ("critic", "03 Critic", "questions"),
     ("spec_review", "04 Plan", "review"),
-    ("build", "05 Build", "code+tests"),
-    ("gate", "06 Check", "suite"),
+    ("build", "05 Build", "code, tests"),
+    ("gate", "06 Check", "all tests"),
 ];
 const STAGES_ROW2: [(&str, &str, &str); 5] = [
-    ("distil", "11 Distil", "commit/pr"),
-    ("approve", "10 Approve", "sha-256"),
-    ("guardrails", "09 Guard", "sec/uni"),
-    ("review", "08 Review", "3x base"),
-    ("negative_test", "07 Neg Test", "fail->pass"),
+    ("distil", "11 Lessons", "commit"),
+    ("approve", "10 Approve", "your yes"),
+    ("guardrails", "09 Scan", "secrets"),
+    ("review", "08 Review", "reviewers"),
+    ("negative_test", "07 Fail test", "without fix"),
 ];
 
 const LOGO: [&str; 5] = [
@@ -85,6 +86,9 @@ fn cost_cell(usd: f64) -> String {
     if cents.len() <= 8 { cents } else { format!("${usd:.1e}") }
 }
 
+/// Below this width, side panels make the main list unreadable.
+const WIDE: u16 = 110;
+
 fn token_count(n: i64) -> String {
     if n > 0 { n.to_string() } else { "-".into() }
 }
@@ -95,38 +99,36 @@ pub fn draw_ui(f: &mut Frame, app: &App) {
         return;
     }
 
+    let wide = f.area().width >= WIDE;
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3), // Tab bar
-            Constraint::Length(3), // KPI strip
-            Constraint::Min(14),   // Active tab
-            Constraint::Length(1), // Footer
+            Constraint::Length(3),                       // Tab bar
+            Constraint::Length(if wide { 3 } else { 4 }), // Totals
+            Constraint::Min(8),                          // Active tab
+            Constraint::Length(1),                       // Footer
         ])
         .split(f.area());
 
-    let spin = SPINNER[(app.tick as usize / 6) % SPINNER.len()];
-    let tab_titles: Vec<Line> = [
-        "1:Mission",
-        "2:Factory Floor",
-        "3:5-Harness Proof",
-        "4:Harnesses",
-        "5:Commands",
-    ]
-    .iter()
-    .map(|t| Line::from(format!(" {t} ")))
+    let tab_titles: Vec<Line> = if wide {
+        ["1 Runs", "2 Steps", "3 Agents compared", "4 Agents", "5 Help"]
+    } else {
+        ["1 Runs", "2 Steps", "3 Test", "4 Who", "5 Help"]
+    }
+    .into_iter()
+    .map(Line::from)
     .collect();
 
-    let tabs = Tabs::new(tab_titles)
+    let mut tabs = Tabs::new(tab_titles)
         .select(app.tab)
-        .block(rounded_block(
-            format!(" Workbench CLI v{VERSION} · Rust Mission Control [{spin}] "),
-            SLATE_BORDER,
-        ))
+        .block(rounded_block(format!(" Workbench {VERSION} "), SLATE_BORDER))
         .highlight_style(Style::default().fg(Color::Black).bg(TEAL).add_modifier(Modifier::BOLD));
+    if !wide {
+        tabs = tabs.divider("").padding("", " ");
+    }
     f.render_widget(tabs, root[0]);
 
-    // Global KPI strip
+    // Totals
     let active = app.instances.iter().filter(|i| i.status == "running").count();
     let awaiting = app.instances.iter().filter(|i| i.status == "awaiting_approval" || i.status == "needs_input").count();
     let done = app.instances.iter().filter(|i| i.status == "completed" || i.status == "merged").count();
@@ -138,7 +140,7 @@ pub fn draw_ui(f: &mut Frame, app: &App) {
         let priced = app.instances.iter().filter(|i| crate::has_run_price(i.cost_usd)).count();
         format!("{priced}/{} loaded runs", app.instances.len())
     };
-    let mode_tag = if app.demo_mode { " DEMO " } else { " LIVE " };
+    let mode_tag = if app.demo_mode { " EXAMPLE " } else { " RUNS " };
     let ram_color = if app.mem.available_ram_gb < 2.0 {
         CORAL
     } else if app.mem.available_ram_gb < 4.0 {
@@ -155,26 +157,28 @@ pub fn draw_ui(f: &mut Frame, app: &App) {
                 .bg(if app.demo_mode { Color::Rgb(198, 132, 232) } else { EMERALD })
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw("  "),
-        Span::styled("INSTANCES ", Style::default().fg(TEAL).add_modifier(Modifier::BOLD)),
-        Span::raw(format!("{active} run · ")),
+        Span::raw(format!(" {active} running · ")),
     ];
     if awaiting > 0 {
-        kpi_spans.push(Span::styled(format!("{awaiting} await · "), Style::default().fg(AMBER).add_modifier(Modifier::BOLD)));
+        kpi_spans.push(Span::styled(format!("{awaiting} waiting for you · "), Style::default().fg(AMBER).add_modifier(Modifier::BOLD)));
     }
     kpi_spans.extend(vec![
-        Span::raw(format!("{done} done · {failed} err   ")),
-        Span::styled("RAM ", Style::default().fg(TEAL).add_modifier(Modifier::BOLD)),
+        Span::raw(format!("{done} done · {failed} failed   ")),
+        Span::styled("Memory ", Style::default().fg(TEAL).add_modifier(Modifier::BOLD)),
         Span::styled(
-            format!("{:.1}/{:.1}GB free   ", app.mem.available_ram_gb, app.mem.total_ram_gb),
+            format!("{:.1} of {:.1} GB free   ", app.mem.available_ram_gb, app.mem.total_ram_gb),
             Style::default().fg(ram_color).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("COST EST. ", Style::default().fg(TEAL).add_modifier(Modifier::BOLD)),
+        Span::styled("Prices ", Style::default().fg(TEAL).add_modifier(Modifier::BOLD)),
         Span::raw(format!("{coverage}   ")),
         Span::styled(&app.status_note, Style::default().fg(AMBER)),
     ]);
-    let kpi_line = Line::from(kpi_spans);
-    f.render_widget(Paragraph::new(kpi_line).block(rounded_block("", Color::Rgb(56, 70, 84))), root[1]);
+    f.render_widget(
+        Paragraph::new(Line::from(kpi_spans))
+            .wrap(Wrap { trim: true })
+            .block(rounded_block("", Color::Rgb(56, 70, 84))),
+        root[1],
+    );
 
     match app.tab {
         0 => draw_mission_tab(f, app, root[2]),
@@ -184,21 +188,33 @@ pub fn draw_ui(f: &mut Frame, app: &App) {
         _ => draw_commands_tab(f, root[2]),
     }
 
-    let footer = Paragraph::new(Line::from(vec![
-        Span::styled(" Tab/1-5 ", Style::default().fg(Color::Black).bg(TEAL)),
-        Span::raw(" Tabs  "),
-        Span::styled(" f / [/] ", Style::default().fg(Color::Black).bg(TEAL)),
-        Span::raw(" Group (All/Active/Finished/Archived)  "),
-        Span::styled(" a/u ", Style::default().fg(Color::Black).bg(AMBER)),
-        Span::raw(" Archive/Restore  "),
-        Span::styled(" Enter ", Style::default().fg(Color::Black).bg(EMERALD)),
-        Span::raw(" Inspect Floor  "),
-        Span::styled(" d ", Style::default().fg(Color::Black).bg(Color::Rgb(198, 132, 232))),
-        Span::raw(" Demo  "),
-        Span::styled(" q ", Style::default().fg(Color::Black).bg(CORAL)),
-        Span::raw(" Detach"),
-    ]));
-    f.render_widget(footer, root[3]);
+    f.render_widget(Paragraph::new(footer(root[3].width as usize)), root[3]);
+}
+
+/// The keys that fit, the most needed first.
+fn footer(columns: usize) -> Line<'static> {
+    const KEYS: [(&str, &str); 9] = [
+        ("q", "Quit"),
+        ("?", "Help"),
+        ("Tab", "Next page"),
+        ("Enter", "Steps"),
+        ("f", "Group"),
+        ("a", "Archive"),
+        ("u", "Restore"),
+        ("r", "Refresh"),
+        ("d", "Example"),
+    ];
+    let mut spans = Vec::new();
+    let mut used = 0;
+    for (key, what) in KEYS {
+        used += key.len() + what.len() + 5;
+        if used > columns {
+            break;
+        }
+        spans.push(Span::styled(format!(" {key} "), Style::default().fg(Color::Black).bg(TEAL)));
+        spans.push(Span::raw(format!(" {what}  ")));
+    }
+    Line::from(spans)
 }
 
 fn draw_splash(f: &mut Frame, app: &App) {
@@ -210,12 +226,13 @@ fn draw_splash(f: &mut Frame, app: &App) {
     let revealed = (13usize.saturating_sub(app.boot_frames as usize)).min(LOGO.len());
     let palette = [TEAL, Color::Rgb(92, 196, 214), Color::Rgb(88, 174, 224), Color::Rgb(110, 152, 228), Color::Rgb(166, 138, 226)];
     let mut lines: Vec<Line> = Vec::new();
-    for (idx, row) in LOGO.iter().take(revealed).enumerate() {
+    let logo: &[&str] = if area.width >= 82 { &LOGO } else { &["Workbench"] };
+    for (idx, row) in logo.iter().take(revealed).enumerate() {
         lines.push(Line::from(Span::styled(*row, Style::default().fg(palette[idx]).add_modifier(Modifier::BOLD))));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        format!("v{VERSION}  ·  Native Rust Mission Control  ·  Zero-Lag 60 FPS TUI"),
+        format!("v{VERSION}  ·  your agent runs on one screen"),
         Style::default().fg(SLATE_DIM),
     )));
     f.render_widget(
@@ -225,18 +242,18 @@ fn draw_splash(f: &mut Frame, app: &App) {
 }
 
 fn draw_mission_tab(f: &mut Frame, app: &App, area: Rect) {
-    // Rich 2-column executive command center (zero dead space)
+    let side = area.width >= WIDE;
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
+        .constraints(if side { [Constraint::Percentage(68), Constraint::Percentage(32)] } else { [Constraint::Percentage(100), Constraint::Length(0)] })
         .split(area);
 
     let left = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(9), Constraint::Length(3), Constraint::Length(9)])
+        .constraints([Constraint::Length(1), Constraint::Min(5), Constraint::Length(3), Constraint::Length(if area.height >= 24 { 9 } else { 4 })])
         .split(cols[0]);
 
-    // Grouped run history filter bar (`f` / `[` `]`)
+    // Groups (`f` / `[` `]`)
     let cnt_all = app.instances.iter().filter(|i| HistoryFilter::All.matches(&i.status)).count();
     let cnt_act = app.instances.iter().filter(|i| HistoryFilter::Active.matches(&i.status)).count();
     let cnt_fin = app.instances.iter().filter(|i| HistoryFilter::Finished.matches(&i.status)).count();
@@ -248,41 +265,40 @@ fn draw_mission_tab(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(format!(" {label} "), Style::default().fg(SLATE_DIM))
         }
     };
-    let filter_bar = Line::from(vec![
-        Span::raw(" "),
+    let groups = [
         pill(HistoryFilter::All, format!("All ({cnt_all})")),
-        Span::raw(" "),
         pill(HistoryFilter::Active, format!("Active ({cnt_act})")),
-        Span::raw(" "),
         pill(HistoryFilter::Finished, format!("Finished ({cnt_fin})")),
-        Span::raw(" "),
         pill(HistoryFilter::Archived, format!("Archived ({cnt_arc})")),
-        Span::styled("   [f: switch group · a: archive · u: restore · Enter: inspect]", Style::default().fg(SLATE_DIM)),
-    ]);
+    ];
+    // Where not all groups fit, only the chosen one is named.
+    let filter_bar = if left[0].width >= 60 {
+        Line::from(groups.to_vec())
+    } else {
+        Line::from(vec![
+            groups[[HistoryFilter::All, HistoryFilter::Active, HistoryFilter::Finished, HistoryFilter::Archived]
+                .iter()
+                .position(|g| *g == app.filter)
+                .unwrap_or(0)]
+            .clone(),
+            Span::styled(" f changes the group", Style::default().fg(SLATE_DIM)),
+        ])
+    };
     f.render_widget(Paragraph::new(filter_bar), left[0]);
 
     let spin = SPINNER[(app.tick as usize / 6) % SPINNER.len()];
-    let header = Row::new(["ID", "Harness", "Stage", "Progress", "Tokens", "Speed", "Est. USD", "Task"])
+    let columns = run_columns(left[1].width);
+    let header = Row::new(columns.iter().map(|(name, _)| *name))
         .style(Style::default().fg(TEAL).add_modifier(Modifier::BOLD));
 
     let vis = app.visible_instances();
     let rows: Vec<Row> = if vis.is_empty() {
-        vec![Row::new([
-            Cell::from("-"),
-            Cell::from("EMPTY"),
-            Cell::from("-"),
-            Cell::from("[----------]   0%"),
-            Cell::from("-"),
-            Cell::from("-"),
-            Cell::from("-"),
-            Cell::from("No instances in this group — press 'f' to switch group or 'd' for live simulation"),
-        ])
-        .style(Style::default().fg(SLATE_DIM))]
+        Vec::new()
     } else {
         vis.iter()
             .map(|inst| {
-                let filled = (inst.progress_pct as usize / 10).min(10);
-                let bar = format!("[{}{}] {:3}%", "=".repeat(filled), "-".repeat(10 - filled), inst.progress_pct);
+                let filled = (inst.progress_pct as usize / 20).min(5);
+                let bar = format!("[{}{}]{:3}%", "=".repeat(filled), "-".repeat(5 - filled), inst.progress_pct);
                 let icon = match inst.status.as_str() {
                     "running" => spin,
                     "awaiting_approval" | "needs_input" => "?",
@@ -299,21 +315,20 @@ fn draw_mission_tab(f: &mut Frame, app: &App, area: Rect) {
                     "failed" | "blocked" | "rejected" => CORAL,
                     _ => SLATE_DIM,
                 };
-                Row::new([
-                    Cell::from(inst.id.clone()).style(Style::default().fg(TEAL).add_modifier(Modifier::BOLD)),
-                    Cell::from(format!(" {:^8} ", inst.harness)).style(harness_style(&inst.harness)),
-                    Cell::from(format!("{icon} {}", inst.stage_label)).style(Style::default().fg(st_col)),
-                    Cell::from(bar).style(Style::default().fg(st_col)),
-                    Cell::from(if inst.prompt_tokens > 0 && inst.completion_tokens > 0 {
+                Row::new(columns.iter().map(|(name, _)| match *name {
+                    "ID" => Cell::from(inst.id.clone()).style(Style::default().fg(TEAL).add_modifier(Modifier::BOLD)),
+                    "Agent" => Cell::from(format!(" {:^8} ", inst.harness)).style(harness_style(&inst.harness)),
+                    "Step" => Cell::from(format!("{icon} {}", inst.stage_label)).style(Style::default().fg(st_col)),
+                    "Progress" => Cell::from(bar.clone()).style(Style::default().fg(st_col)),
+                    "Tokens" => Cell::from(if inst.prompt_tokens > 0 && inst.completion_tokens > 0 {
                         token_count(inst.prompt_tokens.checked_add(inst.completion_tokens).unwrap_or_default())
                     } else {
                         "-".into()
                     }),
-                    Cell::from(if inst.tok_per_s > 0.0 { format!("{:.1}t/s", inst.tok_per_s) } else { "-".into() })
-                        .style(Style::default().fg(AMBER)),
-                    Cell::from(cost_cell(inst.cost_usd)),
-                    Cell::from(format!("[{}] {}", inst.repo, inst.task)),
-                ])
+                    "Speed" => Cell::from(speed_text(inst.tok_per_s)).style(Style::default().fg(AMBER)),
+                    "Est. USD" => Cell::from(cost_cell(inst.cost_usd)),
+                    _ => Cell::from(format!("[{}] {}", inst.repo, inst.task)),
+                }))
             })
             .collect()
     };
@@ -322,40 +337,41 @@ fn draw_mission_tab(f: &mut Frame, app: &App, area: Rect) {
     if !vis.is_empty() {
         state.select(Some(app.selected_instance.min(vis.len() - 1)));
     }
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(10),
-            Constraint::Length(11),
-            Constraint::Length(10),
-            Constraint::Length(17),
-            Constraint::Length(7),
-            Constraint::Length(8),
-            Constraint::Min(8),
-            Constraint::Min(18),
-        ],
-    )
-    .header(header)
-    .block(rounded_block(" Factory Instances & Run History ", TEAL))
-    .highlight_symbol("▸ ")
-    .row_highlight_style(Style::default().add_modifier(Modifier::BOLD));
-    f.render_stateful_widget(table, left[1], &mut state);
+    let block = rounded_block(" Runs ", TEAL);
+    if vis.is_empty() {
+        let text = if app.instances.is_empty() {
+            "No runs yet. Start one with wb new. Press d for example runs."
+        } else {
+            "No runs in this group. Press f for another group."
+        };
+        f.render_widget(
+            Paragraph::new(text).style(Style::default().fg(SLATE_DIM)).wrap(Wrap { trim: true }).block(block),
+            left[1],
+        );
+    } else {
+        let table = Table::new(rows, columns.iter().map(|(_, width)| *width))
+            .header(header)
+            .block(block)
+            .highlight_symbol("▸ ")
+            .row_highlight_style(Style::default().add_modifier(Modifier::BOLD));
+        f.render_stateful_widget(table, left[1], &mut state);
+    }
 
     let focus = app.focused_instance();
     let (pct, label) = if let Some(inst) = focus {
         (inst.progress_pct, format!("{} · {} · {}% · {}", inst.id, inst.harness, inst.progress_pct, inst.bubble))
     } else {
-        (0, "No instance selected — press 'd' for 4-harness simulation".into())
+        (0, "No run selected".into())
     };
     let gauge = Gauge::default()
-        .block(rounded_block(" Focused Instance Progress ", SLATE_BORDER))
+        .block(rounded_block(" Selected run ", SLATE_BORDER))
         .gauge_style(Style::default().fg(TEAL).bg(PANEL_BG))
         .percent(pct)
         .label(label);
     f.render_widget(gauge, left[2]);
 
     let log_lines: Vec<Line> = if app.events.is_empty() {
-        vec![Line::from(Span::styled("  ▸ Waiting for factory events...", Style::default().fg(SLATE_DIM)))]
+        vec![Line::from(Span::styled("  Nothing has happened yet.", Style::default().fg(SLATE_DIM)))]
     } else {
         app.events
             .iter()
@@ -380,21 +396,19 @@ fn draw_mission_tab(f: &mut Frame, app: &App, area: Rect) {
             .collect()
     };
     f.render_widget(
-        Paragraph::new(log_lines).block(rounded_block(" Live Task Output & Event Stream ", SLATE_BORDER)),
+        Paragraph::new(log_lines).block(rounded_block(" Latest events ", SLATE_BORDER)),
         left[3],
     );
 
-    // Right Telemetry Sidebar: Sparkline + System RAM Guard + Security & Routing Health
+    if !side {
+        return;
+    }
     let right = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(7), Constraint::Length(7), Constraint::Min(8)])
+        .constraints([Constraint::Length(7), Constraint::Length(8), Constraint::Min(8)])
         .split(cols[1]);
 
-    let spark = Sparkline::default()
-        .block(rounded_block(" Throughput Wave (tok/s) ", SLATE_BORDER))
-        .data(&app.speed_history)
-        .style(Style::default().fg(TEAL));
-    f.render_widget(spark, right[0]);
+    draw_speeds(f, app, right[0]);
 
     let ram_pct = (app.mem.used_pct.clamp(0.0, 100.0)) as u16;
     let ram_bar_col = if app.mem.available_ram_gb < 2.0 {
@@ -407,16 +421,16 @@ fn draw_mission_tab(f: &mut Frame, app: &App, area: Rect) {
     let budget_box = Layout::default()
         .direction(Direction::Vertical)
         .margin(1)
-        .constraints([Constraint::Length(2), Constraint::Length(1), Constraint::Length(2)])
+        .constraints([Constraint::Length(2), Constraint::Length(2), Constraint::Length(2)])
         .split(right[1]);
-    f.render_widget(rounded_block(" Hardware & usage ", SLATE_BORDER), right[1]);
+    f.render_widget(rounded_block(" This computer ", SLATE_BORDER), right[1]);
     f.render_widget(
         Gauge::default()
             .gauge_style(Style::default().fg(ram_bar_col).bg(PANEL_BG))
             .percent(ram_pct)
             .label(format!(
-                "RAM {:.1}/{:.1}GB used ({:.1}GB free)",
-                app.mem.used_ram_gb, app.mem.total_ram_gb, app.mem.available_ram_gb
+                "Memory {:.1} of {:.1} GB used",
+                app.mem.used_ram_gb, app.mem.total_ram_gb
             )),
         budget_box[0],
     );
@@ -425,38 +439,86 @@ fn draw_mission_tab(f: &mut Frame, app: &App, area: Rect) {
             Span::styled("GPU: ", Style::default().fg(SLATE_DIM)),
             Span::styled(
                 if app.mem.vram_total_gb > 0.5 {
-                    format!("{} ({:.0}/{:.0}GB)", app.mem.gpu_name, app.mem.vram_free_gb, app.mem.vram_total_gb)
+                    format!("{}, {:.0} of {:.0} GB free", app.mem.gpu_name, app.mem.vram_free_gb, app.mem.vram_total_gb)
                 } else {
                     format!("{} ({} cores)", app.mem.gpu_name, app.mem.cpu_cores)
                 },
                 Style::default().fg(TEAL),
             ),
-        ])),
+        ])).wrap(Wrap { trim: true }),
         budget_box[1],
     );
     f.render_widget(
-        Paragraph::new("- = unavailable. Check your provider for charges.")
+        Paragraph::new("- means not measured. Check your provider for charges.")
             .style(Style::default().fg(SLATE_DIM))
             .wrap(Wrap { trim: true }),
         budget_box[2],
     );
 
-    let sec_lines = vec![
-        Line::from(vec![Span::styled(" ✓ ", Style::default().fg(EMERALD)), Span::raw("Isolated git worktree per job")]),
-        Line::from(vec![Span::styled(" ✓ ", Style::default().fg(EMERALD)), Span::raw("RAM admission guard (anti-OOM)")]),
-        Line::from(vec![Span::styled(" ✓ ", Style::default().fg(EMERALD)), Span::raw("Interruptive explain-loop checkpoints")]),
-        Line::from(vec![Span::styled(" ✓ ", Style::default().fg(EMERALD)), Span::raw("Rust BiDi Trojan-Source + secret scan")]),
-        Line::from(vec![Span::styled(" ✓ ", Style::default().fg(EMERALD)), Span::raw("Zero-Python native Rust binary")]),
+    let about = vec![
+        Line::from("Each run works in its own git worktree."),
+        Line::from("New runs wait while memory is low."),
+        Line::from("A run stops for your answer at its checkpoints."),
+        Line::from("Changes are scanned for secrets and hidden characters."),
         Line::from(""),
-        Line::from(Span::styled(" Supported Harnesses:", Style::default().fg(TEAL).add_modifier(Modifier::BOLD))),
-        Line::from("  claude · agy · pi · omp · codex · local"),
+        Line::from(Span::styled("Agents wb can start", Style::default().fg(TEAL).add_modifier(Modifier::BOLD))),
+        Line::from("claude, agy, pi, omp, codex, local models"),
     ];
     f.render_widget(
-        Paragraph::new(sec_lines)
-            .wrap(Wrap { trim: false })
-            .block(rounded_block(" Security & Runtime Guardrails ", SLATE_BORDER)),
+        Paragraph::new(about).wrap(Wrap { trim: true }).block(rounded_block(" How runs work ", SLATE_BORDER)),
         right[2],
     );
+}
+
+/// Columns of the run list that fit, with the task always last.
+fn run_columns(width: u16) -> Vec<(&'static str, Constraint)> {
+    let mut columns = vec![("ID", Constraint::Length(10))];
+    if width >= 62 {
+        columns.push(("Agent", Constraint::Length(10)));
+    }
+    columns.push(("Step", Constraint::Length(12)));
+    if width >= 76 {
+        columns.push(("Progress", Constraint::Length(11)));
+    }
+    if width >= 92 {
+        columns.extend([
+            ("Tokens", Constraint::Length(7)),
+            ("Speed", Constraint::Length(8)),
+            ("Est. USD", Constraint::Length(8)),
+        ]);
+    }
+    columns.push(("Task", Constraint::Min(8)));
+    columns
+}
+
+fn speed_text(tokens_per_second: f64) -> String {
+    if tokens_per_second > 0.0 { format!("{tokens_per_second:.1}t/s") } else { "-".into() }
+}
+
+fn draw_speeds(f: &mut Frame, app: &App, area: Rect) {
+    let speeds = app.measured_speeds();
+    let title = if app.demo_mode { " Tokens per second (example) " } else { " Tokens per second, by run " };
+    let block = rounded_block(title, SLATE_BORDER);
+    let Some(latest) = speeds.last() else {
+        f.render_widget(
+            Paragraph::new("No run has reported its speed yet.")
+                .style(Style::default().fg(SLATE_DIM))
+                .wrap(Wrap { trim: true })
+                .block(block),
+            area,
+        );
+        return;
+    };
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(inner);
+    let highest = speeds.iter().copied().fold(0.0, f64::max);
+    f.render_widget(Paragraph::new(format!("latest {latest:.1} · highest {highest:.1}")), parts[0]);
+    let bars: Vec<u64> = speeds.iter().map(|s| s.round() as u64).collect();
+    f.render_widget(Sparkline::default().data(&bars).style(Style::default().fg(TEAL)), parts[1]);
 }
 
 fn draw_floor_tab(f: &mut Frame, app: &App, area: Rect) {
@@ -482,12 +544,17 @@ fn draw_floor_tab(f: &mut Frame, app: &App, area: Rect) {
     };
     let task_line = focus
         .map(|i| format!("{}  ·  {}  ·  {}", i.id, i.harness, i.task))
-        .unwrap_or_else(|| "Standby — press 'd' for live simulation or run `wb run ... --bg`".into());
+        .unwrap_or_else(|| "No run selected. Start one with wb new. Press d for example runs.".into());
     let bubble = focus.map(|i| i.bubble.as_str()).unwrap_or_default();
 
-    let outer = rounded_block(" Software Factory Pipeline & Live Telemetry Deck ", SLATE_BORDER);
+    let outer = rounded_block(" Steps of a run ", SLATE_BORDER);
     let inner = outer.inner(area);
     f.render_widget(outer, area);
+
+    if area.width < WIDE {
+        draw_steps_list(f, app, inner, (label, color, badge), &task_line, waiting);
+        return;
+    }
 
     let v = Layout::default()
         .direction(Direction::Vertical)
@@ -497,7 +564,7 @@ fn draw_floor_tab(f: &mut Frame, app: &App, area: Rect) {
             Constraint::Length(5), // Row 1 (01 -> 06)
             Constraint::Length(2), // Turnaround
             Constraint::Length(5), // Row 2 (11 <- 07)
-            Constraint::Min(9),    // 3-Pane Live Telemetry Deck (zero wasted space!)
+            Constraint::Min(9),    // Details
         ])
         .split(inner);
 
@@ -578,7 +645,6 @@ fn draw_floor_tab(f: &mut Frame, app: &App, area: Rect) {
 
     render_stage_row(f, v[3], &STAGES_ROW2, false);
 
-    // 3-Pane Live Telemetry Deck filling the lower canvas cleanly
     let deck = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(32), Constraint::Percentage(40), Constraint::Percentage(28)])
@@ -586,24 +652,24 @@ fn draw_floor_tab(f: &mut Frame, app: &App, area: Rect) {
 
     let inspector_lines = if let Some(inst) = focus {
         vec![
-            Line::from(vec![Span::styled("Instance : ", Style::default().fg(SLATE_DIM)), Span::styled(&inst.id, Style::default().fg(TEAL).add_modifier(Modifier::BOLD))]),
-            Line::from(vec![Span::styled("Harness  : ", Style::default().fg(SLATE_DIM)), Span::styled(format!(" {} ", inst.harness), harness_style(&inst.harness))]),
+            Line::from(vec![Span::styled("Run      : ", Style::default().fg(SLATE_DIM)), Span::styled(&inst.id, Style::default().fg(TEAL).add_modifier(Modifier::BOLD))]),
+            Line::from(vec![Span::styled("Agent    : ", Style::default().fg(SLATE_DIM)), Span::styled(format!(" {} ", inst.harness), harness_style(&inst.harness))]),
             Line::from(vec![Span::styled("Branch   : ", Style::default().fg(SLATE_DIM)), Span::raw(if inst.branch.is_empty() { "-" } else { &inst.branch })]),
-            Line::from(vec![Span::styled("Diff SHA : ", Style::default().fg(SLATE_DIM)), Span::styled(if inst.diff_sha.is_empty() { "pending" } else { &inst.diff_sha }, Style::default().fg(AMBER))]),
+            Line::from(vec![Span::styled("Change   : ", Style::default().fg(SLATE_DIM)), Span::styled(if inst.diff_sha.is_empty() { "pending" } else { &inst.diff_sha }, Style::default().fg(AMBER))]),
             Line::from(vec![Span::styled("Tokens   : ", Style::default().fg(SLATE_DIM)), Span::raw(format!("{} in / {} out", token_count(inst.prompt_tokens), token_count(inst.completion_tokens)))]),
-            Line::from(vec![Span::styled("Speed    : ", Style::default().fg(SLATE_DIM)), Span::styled(format!("{:.1} tok/s", inst.tok_per_s), Style::default().fg(AMBER))]),
+            Line::from(vec![Span::styled("Speed    : ", Style::default().fg(SLATE_DIM)), Span::styled(speed_text(inst.tok_per_s), Style::default().fg(AMBER))]),
             Line::from(vec![Span::styled("Est. cost  ", Style::default().fg(SLATE_DIM)), Span::raw(crate::run_cost_text(inst.cost_usd))]),
         ]
     } else {
-        vec![Line::from(Span::styled("No active instance — press 'd' for live demo.", Style::default().fg(SLATE_DIM)))]
+        vec![Line::from(Span::styled("No run selected.", Style::default().fg(SLATE_DIM)))]
     };
     f.render_widget(
-        Paragraph::new(inspector_lines).block(rounded_block(" Station Inspector ", SLATE_BORDER)),
+        Paragraph::new(inspector_lines).block(rounded_block(" Details ", SLATE_BORDER)),
         deck[0],
     );
 
     let feed: Vec<Line> = if app.events.is_empty() {
-        vec![Line::from(Span::styled("  ▸ Awaiting pipeline transitions...", Style::default().fg(SLATE_DIM)))]
+        vec![Line::from(Span::styled("  Nothing has happened yet.", Style::default().fg(SLATE_DIM)))]
     } else {
         app.events
             .iter()
@@ -643,11 +709,45 @@ fn draw_floor_tab(f: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+/// The steps as a list, for a window too narrow for the map.
+fn draw_steps_list(f: &mut Frame, app: &App, area: Rect, state: (&str, Color, &str), task: &str, waiting: bool) {
+    let (label, color, badge) = state;
+    let focus = app.focused_instance();
+    let mut lines = vec![
+        Line::from(Span::styled(task.to_string(), Style::default().add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(if waiting { "Waiting for you" } else { label }, Style::default().fg(color).add_modifier(Modifier::BOLD))),
+        Line::from(""),
+    ];
+    if area.height >= 20 {
+        for (id, title, about) in STAGES_ROW1.iter().chain(STAGES_ROW2.iter().rev()) {
+            lines.push(if focus.is_some_and(|run| run.stage_id == *id) {
+                Line::from(Span::styled(format!("{badge} {title}  {label}"), Style::default().fg(color).add_modifier(Modifier::BOLD)))
+            } else {
+                Line::from(Span::styled(format!("· {title}  {about}"), Style::default().fg(SLATE_DIM)))
+            });
+        }
+        lines.push(Line::from(""));
+    }
+    if let Some(run) = focus {
+        lines.push(Line::from(format!("Agent   {}", run.harness)));
+        lines.push(Line::from(format!("Tokens  {} in / {} out", token_count(run.prompt_tokens), token_count(run.completion_tokens))));
+        lines.push(Line::from(format!("Speed   {}", speed_text(run.tok_per_s))));
+        lines.push(Line::from(format!("Cost    {}", crate::run_cost_text(run.cost_usd))));
+        lines.push(Line::from(if app.demo_mode {
+            "Example run only.".to_string()
+        } else {
+            format!("Details: wb status {}", run.raw_id)
+        }));
+    }
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+}
+
 fn draw_proof_tab(f: &mut Frame, app: &App, area: Rect) {
     let Some(ref proof) = app.proof else {
         f.render_widget(
-            Paragraph::new("No proofs/multi-harness-proof.json found. Run `wb prove` to generate live proof.")
-                .block(rounded_block(" 5-Harness Live Engineering Proof ", SLATE_BORDER)),
+            Paragraph::new("No results yet. wb prove gives the same three bugs to several agents and shows who solved them.")
+                .wrap(Wrap { trim: true })
+                .block(rounded_block(" Agents compared ", SLATE_BORDER)),
             area,
         );
         return;
@@ -658,7 +758,7 @@ fn draw_proof_tab(f: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Length(9), Constraint::Min(10)])
         .split(area);
 
-    let header = Row::new(["Config", "Harness Setup", "Solved", "Models", "Time", "Tokens", "Est. USD"])
+    let header = Row::new(["Setup", "Agent and model", "Solved", "Models", "Time", "Tokens", "Est. USD"])
         .style(Style::default().fg(TEAL).add_modifier(Modifier::BOLD));
     let rows: Vec<Row> = proof
         .scorecard
@@ -701,7 +801,7 @@ fn draw_proof_tab(f: &mut Frame, app: &App, area: Rect) {
     .header(header)
     .block(rounded_block(
         format!(
-            " 5-Harness Simultaneous Proof Scorecard ({} · Wall {:.1}s) ",
+            " Agents compared ({} · {:.1} s in all) ",
             proof.generated_at_utc, proof.wall_clock_seconds
         ),
         TEAL,
@@ -747,8 +847,8 @@ fn draw_proof_tab(f: &mut Frame, app: &App, area: Rect) {
             Constraint::Min(8),
         ],
     )
-    .header(Row::new(["Config", "Bug Case", "Verdict", "Time", "Est. USD"]).style(Style::default().fg(TEAL)))
-    .block(rounded_block(" 5 x 3 Verified Cells (↑/↓ to inspect patch) ", SLATE_BORDER))
+    .header(Row::new(["Setup", "Bug", "Result", "Time", "Est. USD"]).style(Style::default().fg(TEAL)))
+    .block(rounded_block(" Results (Up and Down show the change) ", SLATE_BORDER))
     .row_highlight_style(Style::default().bg(Color::Rgb(28, 42, 58)));
     f.render_stateful_widget(cell_tbl, bottom[0], &mut cstate);
 
@@ -781,8 +881,8 @@ fn draw_proof_tab(f: &mut Frame, app: &App, area: Rect) {
         vec![]
     };
     let diff_title = sel_cell
-        .map(|c| format!(" Verified Patch Diff: {} x {} ({} lines) ", c.config_id, c.case_id, c.diff_lines))
-        .unwrap_or_else(|| " Patch Diff ".into());
+        .map(|c| format!(" Change by {} for {} ({} lines) ", c.config_id, c.case_id, c.diff_lines))
+        .unwrap_or_else(|| " Change ".into());
     f.render_widget(
         Paragraph::new(diff_lines)
             .wrap(Wrap { trim: false })
@@ -792,45 +892,77 @@ fn draw_proof_tab(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_harnesses_tab(f: &mut Frame, area: Rect) {
-    let rows = vec![
-        Row::new(["claude-cli", "Claude Code CLI / CLAUDE_CONFIG_DIR", "plan -> acceptEdits", "Drop-in consulting delivery"]),
-        Row::new(["claude-openrouter", "Claude Code -> OpenRouter DeepSeek V4.1 Flash", "OS Vault key", "Anthropic-compatible cloud routing"]),
-        Row::new(["agy-cli", "Google Antigravity CLI", "plan -> auto", "Frontier architecture & reasoning"]),
-        Row::new(["pi-pareto", "Pi CLI -> OpenRouter `openrouter/auto-code` (small/med/high)", "Pareto router", "Session-aware cost/pass-rate routing"]),
-        Row::new(["pi", "Pi Coding Agent (default configured provider/MCPs)", "Lightweight harness", "Fast day-to-day workspace tasks"]),
-        Row::new(["pi-local", "Pi CLI + Local Qwen3.8-27B Pi LoRA (or local GGUF)", "Local model", "Lightweight prompt, local GPU"]),
-        Row::new(["pi-openrouter", "Pi CLI + OpenRouter DeepSeek V4.1 Flash", "API billing", "Short coding tasks"]),
-        Row::new(["claude-pareto", "Claude Code -> OpenRouter `openrouter/auto-code`", "Pareto router", "Claude tools + dynamic coding router"]),
-        Row::new(["omp", "Oh-My-Pi (OMP)", "Host approvals", "Use omp-preset:NAME for one saved preset"]),
-        Row::new(["codex-cli", "OpenAI Codex CLI (`codex exec --full-auto`)", "CLI account", "Parallel code editing & checks"]),
-        Row::new(["dream-team", "Local Critic/Review + Frontier AGY/Claude Builder", "Hybrid", "Local review with cloud builds"]),
+    const PROFILES: [(&str, &str, &str); 11] = [
+        ("claude-cli", "Claude Code", "your own sign-in"),
+        ("claude-openrouter", "Claude Code with DeepSeek V4.1 Flash", "OpenRouter key"),
+        ("claude-pareto", "Claude Code, OpenRouter picks the model", "OpenRouter key"),
+        ("agy-cli", "Google Antigravity", "your own sign-in"),
+        ("codex-cli", "OpenAI Codex", "your own sign-in"),
+        ("omp", "Oh My Pi. omp-preset:NAME uses one saved preset", "its own setup"),
+        ("pi", "Pi with its own default model", "its own setup"),
+        ("pi-local", "Pi with a model on this computer", "no key"),
+        ("pi-openrouter", "Pi with DeepSeek V4.1 Flash", "OpenRouter key"),
+        ("pi-pareto", "Pi, OpenRouter picks the model", "OpenRouter key"),
+        ("dream-team", "A local model reviews what Antigravity or Claude builds", "both"),
     ];
-    let tbl = Table::new(
-        rows,
-        [Constraint::Length(18), Constraint::Min(30), Constraint::Length(19), Constraint::Min(28)],
-    )
-    .header(
-        Row::new(["Profile", "Harness & Model Backend", "Mode / Auth", "Best Consulting Role"])
-            .style(Style::default().fg(TEAL).add_modifier(Modifier::BOLD)),
-    )
-    .block(rounded_block(" Multi-Harness Routing Matrix (Pure Rust wb v1.0.0) ", TEAL));
-    f.render_widget(tbl, area);
+    let wide = area.width >= 90;
+    let rows = PROFILES.iter().map(|(name, what, uses)| {
+        let mut cells = vec![Cell::from(*name).style(Style::default().fg(TEAL)), Cell::from(*what)];
+        if wide {
+            cells.push(Cell::from(*uses));
+        }
+        Row::new(cells)
+    });
+    let mut widths = vec![Constraint::Length(18), Constraint::Min(16)];
+    let mut names = vec!["Profile", "Agent and model"];
+    if wide {
+        widths.push(Constraint::Length(18));
+        names.push("Uses");
+    }
+    let table = Table::new(rows, widths)
+        .header(Row::new(names).style(Style::default().fg(TEAL).add_modifier(Modifier::BOLD)))
+        .block(rounded_block(" Agents. Choose one with --profile ", TEAL));
+    f.render_widget(table, area);
 }
 
 fn draw_commands_tab(f: &mut Frame, area: Rect) {
-    let lines = vec![
-        Line::from(Span::styled("  Pure Rust `wb` v1.2.0 — Interactive Wizard, Waiting Inbox & Detached Factory", Style::default().fg(TEAL).add_modifier(Modifier::BOLD))),
-        Line::from(""),
-        Line::from("  wb new        (aliases: start, init, wizard)                               # Guided wizard: picks folder, ready harness, task/file & launches"),
-        Line::from("  wb inbox      (aliases: waiting, review)                                   # List runs waiting for your input + reasoning -> select to answer"),
-        Line::from("  wb list       (alias: ls, `wb ls -w`)                                      # Numbered list of all active/waiting/finished runs"),
-        Line::from("  wb attach     [1 | <id>]                                                   # Inspect actions taken + plan, reply to iterate, approve, or reject"),
-        Line::from("  wb approve 1  |  wb reply 1 \"feedback\"  |  wb reject 1                     # One-command continuation shortcuts"),
-        Line::from("  wb run \"Task\" --repo . --workflow explain-loop --profile pi --bg           # Direct detached launch (for scripts / Hermes Telegram)"),
-        Line::from("  wb doctor  |  wb models  |  wb harnesses  |  wb scan .                     # Hardware/RAM guard, local LLMs, CLIs, Rust security scan"),
+    const KEYS: [(&str, &str); 10] = [
+        ("Up, Down", "Choose a run"),
+        ("Enter", "Show its steps"),
+        ("Tab, 1 to 5", "Change the page"),
+        ("f", "Next group: all, active, finished, archived"),
+        ("a, u", "Archive a finished run, bring it back"),
+        ("c", "Remove finished runs from this list"),
+        ("r", "Read everything again"),
+        ("d", "Show example runs"),
+        ("?", "This page"),
+        ("q", "Quit. Runs in the background go on"),
     ];
+    const COMMANDS: [(&str, &str); 9] = [
+        ("wb new", "Start a run, step by step"),
+        ("wb inbox", "Runs that wait for your answer"),
+        ("wb list", "All runs, numbered"),
+        ("wb attach 1", "See what run 1 did, answer, approve or reject"),
+        ("wb approve 1", "Say yes to run 1"),
+        ("wb reply 1 \"text\"", "Answer run 1"),
+        ("wb reject 1", "Say no to run 1"),
+        ("wb doctor", "Check this computer"),
+        ("wb scan .", "Look for secrets in this folder"),
+    ];
+    let heading = |text: &'static str| Line::from(Span::styled(text, Style::default().fg(TEAL).add_modifier(Modifier::BOLD)));
+    let row = |(name, about): &(&'static str, &'static str)| {
+        Line::from(vec![
+            Span::styled(format!("{name:<20}"), Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(*about),
+        ])
+    };
+    let mut lines = vec![heading("Keys")];
+    lines.extend(KEYS.iter().map(row));
+    lines.push(Line::from(""));
+    lines.push(heading("Commands"));
+    lines.extend(COMMANDS.iter().map(row));
     f.render_widget(
-        Paragraph::new(lines).block(rounded_block(" Pure Rust CLI Wizard & Continuation Commands ", TEAL)),
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(rounded_block(" Help ", TEAL)),
         area,
     );
 }
@@ -882,6 +1014,45 @@ mod usage_tests {
         let empty = frame(&app, 140);
         assert!(empty.contains("No run selected"));
         assert!(!empty.contains("wb status") && !empty.contains("[✓]"));
+    }
+
+    #[test]
+    fn speed_is_shown_only_when_a_run_measured_it() {
+        let mut app = App::new(std::path::PathBuf::new(), None, true);
+        for _ in 0..200 {
+            app.on_tick();
+        }
+        let empty = frame(&app, 140);
+        assert!(empty.contains("No run has reported its speed yet") && empty.contains("No runs yet"));
+        assert!(!empty.contains("t/s") && !empty.contains("latest"), "{empty}");
+
+        app.populate_demo();
+        app.instances.truncate(2);
+        app.instances[1].tok_per_s = 0.0;
+        assert_eq!(app.measured_speeds(), [app.instances[0].tok_per_s]);
+        assert!(frame(&app, 140).contains("latest 74.2"));
+    }
+
+    #[test]
+    fn every_page_is_readable_from_narrow_to_wide() {
+        let mut app = App::new(std::path::PathBuf::new(), None, true);
+        app.populate_demo();
+        for width in [40, 60, 80, 120] {
+            for tab in 0..5 {
+                app.tab = tab;
+                let view = frame(&app, width);
+                assert!(view.contains("Quit") && view.contains("Help"), "page {tab} at {width}\n{view}");
+                assert!(view.contains(VERSION), "page {tab} at {width}");
+                for old in ["v1.0.0", "v1.2.0", "Pure Rust", "Mission Control", "Telemetry"] {
+                    assert!(!view.contains(old), "{old} on page {tab} at {width}");
+                }
+            }
+            app.tab = 0;
+            let runs = frame(&app, width);
+            assert!(runs.contains("JOB-01") && runs.contains("[tenant"), "{width}\n{runs}");
+            app.tab = 1;
+            assert!(frame(&app, width).contains("05 Build"), "{width}");
+        }
     }
 
     #[test]

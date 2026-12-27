@@ -403,13 +403,13 @@ pub fn detect(host: &dyn EngineHost) -> DetectResult {
             );
         }
         return unsupported(
-            "Managed engines need an Apple Silicon Mac; attach a running endpoint in Connections on this Mac instead.",
+            "Managed engines need an Apple Silicon Mac; attach a running endpoint in Models on this Mac instead.",
         );
     }
 
     if arch != "x86_64" && arch != "amd64" {
         return unsupported(
-            "Managed engines cover Windows x64, Linux x86_64 and Apple Silicon; attach a running endpoint in Connections on this computer instead.",
+            "Managed engines cover Windows x64, Linux x86_64 and Apple Silicon; attach a running endpoint in Models on this computer instead.",
         );
     }
 

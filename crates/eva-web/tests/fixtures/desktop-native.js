@@ -10,10 +10,6 @@
       await new Promise(resolve => setTimeout(resolve, 16));
     }
   };
-  const choose = (sel, value) => {
-    q(sel).value = value;
-    q(sel).dispatchEvent(new Event("change", { bubbles: true }));
-  };
   const enter = value => {
     const input = q("#chat-input");
     input.value = value;
@@ -77,16 +73,14 @@
     !q("#desktop-review") && q("#chat-input")?.value === "", "missing reply " + n);
   try {
     location.hash = "#/chat";
-    const engine = "#chat-composer-engine", accountPicker = "#chat-model-connection";
-    await wait(() => q(engine) && q(accountPicker), "composer");
-    choose(engine, "harness");
-    await wait(() => [...q(accountPicker).options].some(o => o.value === account), "saved account");
-    choose(accountPicker, account);
-    choose("#chat-composer-mode", "plan");
+    await boxKit.use("harness", account);
+    await boxKit.pick("chat-plus", "plan");
+    await boxKit.close("chat-plus");
     enter(ask);
     await showing("Choose Eva Native");
     escape();
-    choose("#chat-composer-mode", "chat");
+    await boxKit.pick("chat-plus", "plan");
+    await boxKit.close("chat-plus");
     enter(ask);
     await showing("Set up Computer Use");
     escape();

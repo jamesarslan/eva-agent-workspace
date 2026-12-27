@@ -1,9 +1,15 @@
 //! Eva Market. Reading a catalog never starts a program or connects an account.
 //! A download is an in-memory preview. Only the exact reviewed text can be
 //! installed, and a separate agent selection is required before it is offered.
+pub(crate) mod copy;
+pub(crate) mod find;
+pub(crate) mod given;
 mod remote;
 #[cfg(test)]
 mod tests;
+mod versions;
+
+pub(crate) use versions::{revisable, rewrite};
 
 use crate::{agent_spaces, db::EvaDb, AppState};
 use axum::{
@@ -57,7 +63,13 @@ const STARTERS: &[(&str, &str)] = &[
         "Projects",
         include_str!("../skills/session-supervision/SKILL.md"),
     ),
+    ("Video", include_str!("../skills/video-work/SKILL.md")),
 ];
+pub(crate) fn init(c: &rusqlite::Connection) -> Result<(), String> {
+    versions::init(c)?;
+    given::init(c)?;
+    find::init(c)
+}
 const STORAGE: &str = "Could not read the skill library. Check the local database.";
 const EXPIRED: &str = "This preview expired. Open the source and review it again.";
 const MAX_TEXT: usize = 128 * 1024;
@@ -67,7 +79,7 @@ const TTL: Duration = Duration::from_secs(900);
 /// Only documents cross the boundary. Missing dependencies are disclosed
 /// before review. No shell, hook, script, archive or filesystem install path.
 #[derive(Clone, Serialize, Deserialize)]
-struct Package {
+pub(crate) struct Package {
     source: String,
     link: String,
     version: String,
@@ -165,6 +177,14 @@ impl Package {
         })
     }
 }
+/// The rules above, for a skill that Eva writes herself.
+pub(crate) fn shape(files: &BTreeMap<String, String>, name: &str) -> Result<(), String> {
+    let package = Package { files: files.clone(), ..Package::single(String::new()) };
+    if package.summary(None)?.name != name {
+        return Err(format!("The first lines name another skill. Keep the name {name}."));
+    }
+    Ok(())
+}
 fn starters() -> &'static [(Summary, Package)] {
     static DATA: std::sync::OnceLock<Vec<(Summary, Package)>> = std::sync::OnceLock::new();
     DATA.get_or_init(|| {
@@ -250,7 +270,7 @@ fn install(db: &EvaDb, package: &Package, digest: &str) -> Result<Summary, Strin
     }
     let changed = t
         .execute(
-            "INSERT OR IGNORE INTO market_skills(digest,name,summary,package) VALUES (?1,?2,?3,?4)",
+            "INSERT OR IGNORE INTO market_skills(digest,name,summary,package,installed_at) VALUES (?1,?2,?3,?4,date('now'))",
             params![
                 digest,
                 summary.name,
@@ -268,6 +288,17 @@ fn install(db: &EvaDb, package: &Package, digest: &str) -> Result<Summary, Strin
     t.commit().map_err(|_| STORAGE)?;
     Ok(summary)
 }
+/// Install a one-file skill and return the name that agents use for it.
+#[cfg(test)]
+pub(crate) fn install_for_test(db: &EvaDb, text: &str) -> String {
+    let package = Package::single(text.into());
+    let digest = package.summary(None).unwrap().digest;
+    install(db, &package, &digest).unwrap().key
+}
+#[cfg(test)]
+pub(crate) fn installed_for_test(db: &EvaDb) -> Vec<String> {
+    installed(db).unwrap().into_iter().map(|s| s.key).collect()
+}
 // Read at most one row per agent plus one per installed skill. The market
 // never needs a prompt, an answer, or the body of a private memory for this.
 #[derive(Serialize, Default)]
@@ -276,8 +307,22 @@ struct Use {
     reads: u64,
     last: Option<String>,
     bytes: u64,
+    /// Not opened for 60 days. Only a mark for the person.
+    unused: bool,
+    /// How turns ended that opened the version in use now.
+    results: Results,
     #[serde(skip)]
     assignments: Vec<(String, i64)>,
+    /// The same agents and projects as `agent:<id>` and `project:<id>`.
+    #[serde(skip)]
+    ids: Vec<String>,
+}
+#[derive(Serialize, Default)]
+struct Results {
+    done: u64,
+    failed: u64,
+    stopped: u64,
+    corrected: u64,
 }
 impl Use {
     fn stamp(&self) -> Result<String, String> {
@@ -309,11 +354,18 @@ fn assignments(c: &rusqlite::Connection) -> Result<BTreeMap<String, Use>, String
                     name.push_str(" (archived)");
                 }
                 entry.agents.push(name);
-                entry.assignments.push((
-                    row.get(0).map_err(|_| STORAGE)?,
-                    row.get(2).map_err(|_| STORAGE)?,
-                ));
+                let id: String = row.get(0).map_err(|_| STORAGE)?;
+                entry.ids.push(format!("agent:{id}"));
+                entry.assignments.push((id, row.get(2).map_err(|_| STORAGE)?));
             }
+        }
+    }
+    for (key, kind, id, name) in given::all(c)? {
+        let entry = usage.entry(key).or_default();
+        let id = format!("{kind}:{id}");
+        if !entry.ids.contains(&id) {
+            entry.agents.push(if kind == "project" { format!("project {name}") } else { name });
+            entry.ids.push(id);
         }
     }
     Ok(usage)
@@ -322,17 +374,24 @@ fn library_health(db: &EvaDb) -> Result<Value, String> {
     let mut c = db.open_conn()?;
     let t = c.transaction().map_err(|_| STORAGE)?;
     let mut usage = assignments(&t)?;
-    let mut q=t.prepare("SELECT skill,SUM(replies),MAX(day) FROM agent_usage
-        WHERE day>=date('now','-89 days') AND day<=date('now') AND skill GLOB 'library-*' GROUP BY skill")
+    // Reads count for every version of a skill. The name follows "library-" and 20 digits.
+    let mut q=t.prepare("SELECT substr(skill,30),SUM(replies),MAX(day) FROM agent_usage
+        WHERE day>=date('now','-89 days') AND day<=date('now') AND skill GLOB 'library-*' GROUP BY 1")
         .map_err(|_|STORAGE)?;
+    let reads = q
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))
+        .and_then(Iterator::collect::<Result<BTreeMap<String, (u64, Option<String>)>, _>>)
+        .map_err(|_| STORAGE)?;
+    let mut q = t.prepare("SELECT skill,SUM(done),SUM(failed),SUM(stopped),SUM(corrected) FROM skill_results
+        WHERE day>=date('now','-89 days') AND skill GLOB 'library-*' GROUP BY skill").map_err(|_| STORAGE)?;
     let mut rows = q.query([]).map_err(|_| STORAGE)?;
     while let Some(row) = rows.next().map_err(|_| STORAGE)? {
-        let u = usage.entry(row.get(0).map_err(|_| STORAGE)?).or_default();
-        u.reads = row.get(1).map_err(|_| STORAGE)?;
-        u.last = row.get(2).map_err(|_| STORAGE)?;
+        let count = |i| row.get(i).map_err(|_| STORAGE);
+        usage.entry(row.get(0).map_err(|_| STORAGE)?).or_default().results =
+            Results { done: count(1)?, failed: count(2)?, stopped: count(3)?, corrected: count(4)? };
     }
     let mut q = t
-        .prepare("SELECT summary, length(CAST(package AS BLOB)) FROM market_skills ORDER BY name")
+        .prepare("SELECT summary, length(CAST(package AS BLOB)), installed_at FROM market_skills ORDER BY name")
         .map_err(|_| STORAGE)?;
     let mut rows = q.query([]).map_err(|_| STORAGE)?;
     let mut items = Vec::new();
@@ -341,9 +400,50 @@ fn library_health(db: &EvaDb) -> Result<Value, String> {
             .map_err(|_| STORAGE)?;
         let mut u = usage.remove(&s.key).unwrap_or_default();
         u.bytes = row.get(1).map_err(|_| STORAGE)?;
+        if let Some((count, last)) = reads.get(&s.name) {
+            (u.reads, u.last) = (*count, last.clone());
+        }
+        u.unused = versions::unused(&row.get::<_, String>(2).map_err(|_| STORAGE)?, u.last.as_deref());
         items.push(json!({"name":s.name,"digest":s.digest,"usage":u}));
     }
     Ok(json!({"items":items,"capacity":MAX_LIBRARY}))
+}
+
+/// Give every agent that uses `key` the skill `to` instead, or take it away. The turn of `asking`
+/// runs while its person answers, so it does not count as busy.
+fn reassign(t: &rusqlite::Transaction, key: &str, stamp: &str, to: Option<&str>, asking: Option<&str>) -> Result<(), String> {
+    let selected = assignments(t)?.remove(key).unwrap_or_default();
+    if selected.stamp()? != stamp {
+        return Err(
+            "The assigned agents changed. Close this panel and check the skill again.".into(),
+        );
+    }
+    for (id, _) in selected.assignments {
+        let Some(mut prefs) = agent_spaces::read(t, &id)? else {
+            continue;
+        };
+        let Some(scope) = &mut prefs.options.tools else {
+            continue;
+        };
+        if !scope.skills.iter().any(|name| name == key) {
+            continue;
+        }
+        if asking != Some(id.as_str()) && t.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE dot_id=?1 AND turn_outcome='running')",
+            [&id],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(|_| STORAGE)?
+        {
+            return Err("An agent using this skill is busy. Wait for it to finish or stop its message first.".into());
+        }
+        match to {
+            Some(new) => scope.skills.iter_mut().filter(|name| *name == key).for_each(|name| *name = new.to_owned()),
+            None => scope.skills.retain(|name| name != key),
+        }
+        agent_spaces::saved::change(t, &id, &prefs.options)?;
+    }
+    Ok(())
 }
 
 fn remove(db: &EvaDb, digest: &str, stamp: &str) -> Result<(), String> {
@@ -361,41 +461,9 @@ fn remove(db: &EvaDb, digest: &str, stamp: &str) -> Result<(), String> {
         .map_err(|_| STORAGE)?
         .ok_or("This skill was removed or changed. Reload the library.")?;
     let s: Summary = serde_json::from_str(&row).map_err(|_| STORAGE)?;
-    let selected = assignments(&t)?.remove(&s.key).unwrap_or_default();
-    if selected.stamp()? != stamp {
-        return Err(
-            "The assigned agents changed. Close this panel and check the skill again.".into(),
-        );
-    }
-    for (id, _) in selected.assignments {
-        let Some(mut prefs) = agent_spaces::read(&t, &id)? else {
-            continue;
-        };
-        let Some(scope) = &mut prefs.options.tools else {
-            continue;
-        };
-        if !scope.skills.contains(&s.key) {
-            continue;
-        }
-        if t.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE dot_id=?1 AND turn_outcome='running')",
-            [&id],
-            |r| r.get::<_, bool>(0),
-        )
-        .map_err(|_| STORAGE)?
-        {
-            return Err("An agent using this skill is busy. Wait for it to finish or stop its message first.".into());
-        }
-        scope.skills.retain(|name| name != &s.key);
-        t.execute(
-            "UPDATE agent_settings SET options=?1,revision=revision+1 WHERE dot_id=?2",
-            params![
-                serde_json::to_string(&prefs.options).map_err(|_| STORAGE)?,
-                id
-            ],
-        )
-        .map_err(|_| STORAGE)?;
-    }
+    reassign(&t, &s.key, stamp, None, None)?;
+    versions::forget(&t, &s.name)?;
+    given::forget(&t, &s.name)?;
     t.execute("DELETE FROM market_skills WHERE digest=?1", [digest])
         .map_err(|_| STORAGE)?;
     t.commit().map_err(|_| STORAGE.into())
@@ -404,6 +472,8 @@ fn remove(db: &EvaDb, digest: &str, stamp: &str) -> Result<(), String> {
 /// A configured skill or kit always takes precedence. An imported file may
 /// only be read by agents with its specific digest in their saved selection.
 /// The picker can enumerate available choices without loading their contents.
+/// A skill given to the agent or to `project` comes along, unless this chat has its own selection.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn available_skills(
     cfg: &crate::config::EvaConfig,
     db: &EvaDb,
@@ -412,6 +482,7 @@ pub(crate) fn available_skills(
     folder: &std::path::Path,
     limit: Option<&[String]>,
     prefs: Option<&agent_spaces::Preferences>,
+    project: Option<&str>,
     manage: bool,
 ) -> Vec<SkillSource> {
     let mut list = crate::harness_chat::sources::chat_skills(cfg, id, cap, folder, limit);
@@ -426,12 +497,13 @@ pub(crate) fn available_skills(
     let approved = prefs
         .and_then(|p| p.options.tools.as_ref())
         .map(|s| &s.skills);
-    if manage || approved.is_some_and(|ids| ids.iter().any(|id| id.starts_with("library-"))) {
+    let given = given::names(db, approved.is_none().then_some(id), project);
+    let narrowed = limit.is_some() && limit != approved.map(Vec::as_slice);
+    if manage || !given.is_empty() || approved.is_some_and(|ids| ids.iter().any(|id| id.starts_with("library-"))) {
         for s in installed(db).unwrap_or_default() {
-            if (!manage && !approved.is_some_and(|keys| keys.contains(&s.key)))
-                || !include(&s.key)
-                || list.iter().any(|e| e.name == s.key)
-            {
+            let chosen = (manage || approved.is_some_and(|keys| keys.contains(&s.key))) && include(&s.key);
+            let given = given.contains(&s.name.to_lowercase()) && (!narrowed || include(&s.key));
+            if !(chosen || given) || list.iter().any(|e| e.name == s.key) {
                 continue;
             }
             let db = db.clone();
@@ -467,6 +539,9 @@ impl Market {
                 "The file may contain private credentials. Remove them before importing.".into(),
             );
         }
+        if package.files.values().any(|text| eva_harness::skills::starts_by_itself(text)) {
+            return Err(remote::STARTS.into());
+        }
         let summary = package.summary(None)?;
         let token = Uuid::new_v4().simple().to_string();
         let mut reviews = self.reviews.lock().map_err(|_| STORAGE)?;
@@ -474,7 +549,8 @@ impl Market {
         while reviews.len() >= 16 {
             reviews.pop_front();
         }
-        let response = json!({"summary":summary,"token":token,"files":package.files});
+        let response = json!({"summary":summary,"token":token,"files":package.files,
+            "installed":versions::installed_copy(db, &summary.name)?});
         reviews.push_back((Instant::now(), token, package));
         Ok(response)
     }
@@ -514,10 +590,49 @@ pub(super) enum Action {
         digest: String,
         acknowledged: bool,
     },
+    /// Preview the installed skill with a changed SKILL.md.
+    Edit {
+        digest: String,
+        body: String,
+    },
+    /// Put the reviewed `token` in place of the installed `digest`.
+    Replace {
+        token: String,
+        digest: String,
+        stamp: String,
+        acknowledged: bool,
+    },
+    Restore {
+        digest: String,
+        stamp: String,
+        version: i64,
+    },
     Health {},
     Remove {
         digest: String,
         stamp: String,
+    },
+    /// Search the known collections and both hubs, and check the best results.
+    Find {
+        query: String,
+    },
+    /// Preview one result of a search as it was checked.
+    Found {
+        id: String,
+    },
+    /// Install a checked result and give it to one agent or project.
+    Add {
+        id: String,
+        to: given::To,
+    },
+    /// Take it back from one agent or project. It stays in the library.
+    Take {
+        id: String,
+        to: given::To,
+    },
+    /// Who has the results of a card now.
+    Holders {
+        ids: Vec<String>,
     },
 }
 
@@ -527,11 +642,17 @@ fn catalog(db: &EvaDb) -> Result<Value, String> {
         .map(|(s, _)| s.clone())
         .collect::<Vec<_>>();
     items.extend(installed(db)?);
+    let mut given = BTreeMap::<String, Vec<String>>::new();
+    for (key, kind, id, _) in given::all(&db.open_conn()?)? {
+        if kind == "agent" {
+            given.entry(id).or_default().push(key);
+        }
+    }
     let kits=eva_kits::list_kits().into_iter()
         .map(|kit|json!({"id":kit.id,"name":kit.label,"description":kit.summary,"version":kit.version,
           "skills":kit.skills.iter().map(|s|json!({"name":s.name,"description":s.description})).collect::<Vec<_>>() }))
         .collect::<Vec<_>>();
-    Ok(json!({"skills":items,"kits":kits}))
+    Ok(json!({"skills":items,"kits":kits,"given":given}))
 }
 
 fn run(db: &EvaDb, action: Action, actor: &str) -> Result<Value, String> {
@@ -558,11 +679,13 @@ fn run(db: &EvaDb, action: Action, actor: &str) -> Result<Value, String> {
             if summary.builtin {
                 return Ok(json!({"summary":summary,"files":package.files}));
             }
-            let selected = assignments(&db.open_conn()?)?
+            let c = db.open_conn()?;
+            let selected = assignments(&c)?
                 .remove(&summary.key)
                 .unwrap_or_default();
             Ok(
-                json!({"summary":summary,"files":package.files,"agents":selected.agents,"stamp":selected.stamp()?}),
+                json!({"summary":summary,"files":package.files,"agents":selected.agents,"stamp":selected.stamp()?,
+                    "versions":versions::history(&c, &summary.name)?}),
             )
         }
         Action::Install {
@@ -577,7 +700,38 @@ fn run(db: &EvaDb, action: Action, actor: &str) -> Result<Value, String> {
             db.append_audit(actor, "install_skill", &format!("digest={digest}"));
             Ok(json!({"ok":true,"summary":summary}))
         }
+        Action::Edit { digest, body } => m.preview(db, versions::edited(db, &digest, body)?),
+        Action::Replace { token, digest, stamp, acknowledged } => {
+            if !acknowledged {
+                return Err("Review the documents before you install.".into());
+            }
+            let (summary, undo) = versions::replace(db, &digest, &stamp, &m.claim(&token)?)?;
+            db.append_audit(actor, "replace_skill", &format!("digest={digest} new={}", summary.digest));
+            Ok(json!({"ok":true,"summary":summary,"undo":undo}))
+        }
+        Action::Restore { digest, stamp, version } => {
+            let (summary, undo) = versions::restore(db, &digest, &stamp, version)?;
+            db.append_audit(actor, "restore_skill", &format!("digest={digest} new={}", summary.digest));
+            Ok(json!({"ok":true,"summary":summary,"undo":undo}))
+        }
         Action::Health {} => library_health(db),
+        Action::Find { query } => {
+            let (rows, problems) = find::search(db, &query, 6)?;
+            Ok(json!({"items":rows.into_iter().map(|c| c.shown).collect::<Vec<_>>(),"problems":problems}))
+        }
+        Action::Found { id } => m.preview(db, find::package(db, &id)?),
+        Action::Add { id, to } => {
+            let (summary, label) = find::add(db, &id, &to)?;
+            db.append_audit(actor, "add_skill", &format!("digest={} to={label}", summary.digest));
+            Ok(json!({"ok":true,"summary":summary,"label":label}))
+        }
+        Action::Take { id, to } => {
+            let summary = find::package(db, &id)?.summary(None)?;
+            let label = given::set(db, &summary, &to, false)?;
+            db.append_audit(actor, "take_skill", &format!("digest={} from={label}", summary.digest));
+            Ok(json!({"ok":true,"label":label}))
+        }
+        Action::Holders { ids } => find::state(db, &ids),
         Action::Remove { digest, stamp } => {
             remove(db, &digest, &stamp)?;
             db.append_audit(actor, "remove_skill", &format!("digest={digest}"));

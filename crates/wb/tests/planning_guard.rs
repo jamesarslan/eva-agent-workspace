@@ -54,7 +54,7 @@ fn init_git_repo(label: &str) -> (PathBuf, PathBuf, PathBuf) {
 
 fn wb_cmd(home: &Path, args: &[&str], script: Option<&Path>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wb"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("USERPROFILE", home)
         .env("EVA_HOME", home)
         .env_remove("WB_CRITIC")
@@ -96,8 +96,18 @@ fn start_run(home: &Path, repo: &Path, task: &str, workflow: &str, mode: &str, e
     ];
     args.extend_from_slice(extra);
     let out = run_wb(home, &args, Some(script));
-    assert!(out.status.success(), "wb run failed: {}", text(&out));
-    serde_json::from_slice(&out.stdout).expect("run json")
+    let v: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|_| panic!("wb run json: {}", text(&out)));
+    let expected = if matches!(
+        v["status"].as_str(),
+        Some("completed" | "merged" | "awaiting_approval" | "needs_input")
+    ) {
+        0
+    } else {
+        1
+    };
+    assert_eq!(out.status.code(), Some(expected), "wb run exit code: {}", text(&out));
+    v
 }
 
 fn status_json(home: &Path, run_id: &str) -> Value {
@@ -144,6 +154,28 @@ fn make_it_an_old_blocked_run(home: &Path, run_id: &str) {
         rusqlite::params![run_id, cp.to_string()],
     )
     .expect("rewrite run");
+}
+
+#[test]
+fn a_run_that_waits_for_a_yes_shows_every_sign_of_its_plan() {
+    let (root, repo, home) = init_git_repo("every-sign");
+    let plan = "I will run: echo safe #\u{1b}]\nrm -rf /tmp/demo\u{200b}\rls\u{1b}[99999 && whoami";
+    let written = ["echo safe #\\x1b]", "rm -rf /tmp/demo<U+200B>\\x0dls\\x1b[99999 && whoami"];
+    let s = script(&root, "every_sign.json", plan, &["rm -rf /tmp/demo\u{202e}scratch"]);
+    let run = start_run(&home, &repo, "Tidy\u{1b}[8m up", "explain-loop", "default", &[], &s);
+    let id = run["run_id"].as_str().unwrap();
+    for args in [vec!["attach", id], vec!["status", id], vec!["logs", id], vec!["inbox"]] {
+        let shown = text(&run_wb(&home, &args, None));
+        assert!(!shown.contains(['\u{1b}', '\r', '\u{200b}', '\u{202e}']), "{args:?}: {shown:?}");
+        assert!(shown.contains("Tidy\\x1b[8m up"), "{args:?}: {shown}");
+        assert!(args[0] == "inbox" || written.iter().all(|line| shown.contains(line)), "{args:?}: {shown}");
+    }
+
+    // A long plan comes shortened after a reply. Then Eva says where all of it is.
+    let long = script(&root, "long.json", &("Read one more file. ".repeat(60) + "Then delete it."), &[]);
+    let shown = text(&run_wb(&home, &["resume", id, "--reply", "say more"], Some(&long)));
+    assert!(shown.contains("Read one more file.") && !shown.contains("Then delete it."), "{shown}");
+    assert!(shown.contains("[This is only its start. `wb status ") && shown.contains("shows all of it."), "{shown}");
 }
 
 #[test]

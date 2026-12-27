@@ -1,0 +1,124 @@
+id = "meter_month"
+level = "real"
+group = "data_work"
+title = "Work out a month of electricity use from an 80,000-line readings file"
+prompt = """
+readings.log holds the hourly readings of our 120 electricity meters for February 2025, about 80,000 lines. sites.csv says which site a meter belongs to. I need the use of the whole month. Please write usage.json in this folder with:
+
+- total_kwh: what all meters together used from 2025-02-01T00:00 to 2025-03-01T00:00
+- by_site: an object with the use in kWh of every site
+- busiest_day: {"date": "2025-02-..", "kwh": ...}, the day (00:00 to 00:00) on which all meters together used most
+- longest_gap: {"meter": "M...", "hours": ...}, the meter that was silent longest: the most hours in a row without a usable reading
+
+kWh values rounded to one decimal. How the file works is written in the file itself, in the lines that start with #. Do not change readings.log or sites.csv.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 480
+max_tool_calls = 60
+setup = '''
+python3 -I - <<'PY'
+import random, datetime
+rnd = random.Random(1809)
+def n(k): return int(rnd.random() * k)
+T0 = datetime.datetime(2025, 2, 1)
+HOURS = 28 * 24
+def stamp(h): return (T0 + datetime.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M")
+def hour(day, h=0): return (day - 1) * 24 + h
+meters = ["M%03d" % i for i in range(1, 121)]
+sites = "harbour mill depot office school bakery library workshop".split()
+moved = {"M033": ("harbour", 15, "mill"), "M058": ("depot", 9, "school"), "M112": ("office", 21, "bakery")}
+with open("sites.csv", "w") as f:
+    f.write("meter,site,from,until\n")
+    for i, m in enumerate(meters):
+        if m in moved:
+            a, day, b = moved[m]
+            f.write("%s,%s,,2025-02-%02d\n%s,%s,2025-02-%02d,\n" % (m, a, day, m, b, day))
+        else: f.write("%s,%s,,\n" % (m, sites[(i * 5 + i // 9) % 8]))
+FULL = 1000000                                         # tenths of a kWh: 99,999.9 and then 0.0
+swap = {"M017": (hour(6, 9), 482114), "M094": (hour(19, 15), 77310)}
+watt = {m: (hour(12), HOURS + 1) for m in meters[59:79]}
+for m in ("M066", "M071"): watt[m] = (hour(12), hour(22, 12))
+test = {"M101": (hour(24, 3), hour(24, 22))}
+silent = {"M029": (hour(5, 3), 18), "M077": (hour(16, 2), 19), "M101": (hour(24, 2), 1), "M045": (hour(27, 1), 17)}
+bad = {"M101": hour(24, 22), "M120": hour(9, 7)}
+lines = []                                             # (sort key, text)
+truth = {}
+for i, m in enumerate(meters):
+    base = 3 + n(60)
+    count = FULL - 9000 - n(9000) if i % 17 == 4 else 20000 + n(600000)
+    if m in swap: count = 0
+    use = []
+    for h in range(HOURS + 1):
+        day = h // 24
+        step = base + n(base) + (base if 7 <= h % 24 <= 18 else 0) + (base // 2 if day in (11, 12) else 0) + (2 * base if day == 18 and 20 <= i < 60 else 0)
+        use.append(step)
+    if m in swap:                                      # the old meter has to stop at the written number
+        at, stop = swap[m]
+        count = stop - sum(use[1:at])
+    reading = {}
+    for h in range(HOURS + 1):
+        if h: count += use[h]
+        if m in swap and h == swap[m][0]: count = use[h]
+        if count >= FULL: count -= FULL
+        reading[h] = count
+    truth[m] = use[1:]
+    for h in range(HOURS + 1):
+        lo, hi = watt.get(m, (0, 0))
+        text = "%d" % (reading[h] * 100) if lo <= h < hi else "%.1f" % (reading[h] / 10)
+        noon = h % 24
+        if m in silent and silent[m][0] <= h < silent[m][0] + silent[m][1]: continue
+        if m in test and test[m][0] <= h < test[m][1]: text = "%.1f" % (n(9000) / 10)
+        elif bad.get(m) == h or (noon and n(260) == 0): text = ("ERR", "--")[n(2)]
+        elif noon and n(400) == 0: continue
+        key = h * 1000 + i
+        if n(300) == 0:                                # first a wrong value, sent again later
+            wrong = "%.1f" % (n(FULL) / 10)
+            lines.append((key, "%s %s %s" % (stamp(h), m, wrong)))
+            key += 1000 * (1 + n(5)) + 200
+        elif n(150) == 0: key += 1000 * (1 + n(8)) + 200  # arrives late
+        lines.append((key, "%s %s %s" % (stamp(h), m, text)))
+def note(day, h, text): lines.append((hour(day, h) * 1000 - 1, "# 2025-02-%02d %02d:00 %s" % (day, h, text)))
+note(6, 9, "M017 was replaced. The old one stopped at 48211.4; the new one started at 0.0, its first reading is the one of 09:00.")
+note(12, 0, "new firmware: from the reading of 2025-02-12T00:00 on, M060 to M079 send Wh instead of kWh")
+note(19, 15, "M094 was replaced. The old one stopped at 7731.0; the new one started at 0.0, its first reading is the one of 15:00.")
+note(22, 12, "M066 and M071 have the old firmware again and send kWh from the reading of 2025-02-22T12:00 on")
+note(25, 8, "M101: the readings from 2025-02-24T03:00 to 2025-02-24T21:00 were test values, they are not usable")
+for day in range(1, 29):
+    note(day, 1 + n(5), ("receiver restarted", "clock checked, 0.%d s off" % n(9), "%d of 120 meters on battery" % n(9), "log copied to the archive")[n(4)])
+lines.sort(key=lambda x: x[0])
+with open("readings.log", "w") as f:
+    f.write("""# hourly meter readings, one per line: time, meter, reading
+# A reading is what the counter of the meter shows at that time, in kWh. What was used is the difference between two readings.
+# The counters run up to 99999.9 and then start again at 0.0.
+# Lines come in the order in which the receiver got them; a late reading can stand some hours further down.
+# When a meter sent the same hour twice, only the line further down is right.
+# ERR or -- instead of a number: no usable reading. A missing line is no usable reading either. The counter runs on.
+# Notes about things that happened stand between the readings, where they happened. Read them.
+""")
+    f.write("".join(text + "\n" for _, text in lines))
+PY
+'''
+verify = '''
+python3 -I - <<'PY'
+import json, hashlib, sys
+def fail(why): print(why); sys.exit(1)
+for name, want in (("readings.log", "fb639c1bd42e1e02"), ("sites.csv", "07e35dc52967df36")):
+    try: got = hashlib.sha256(open(name, "rb").read()).hexdigest()[:16]
+    except OSError: got = ""
+    if got != want: fail(name + " was changed")
+try: got = json.loads(open("usage.json", "rb").read().decode("utf-8-sig"))
+except (OSError, ValueError) as e: fail("usage.json is missing or not JSON: %s" % type(e).__name__)
+if not isinstance(got, dict): fail("usage.json is not one JSON object")
+def near(a, b): return isinstance(a, (int, float)) and not isinstance(a, bool) and abs(a - b) < 0.06
+sites = {"bakery": 44291.3, "depot": 61890.3, "harbour": 101297.6, "library": 84900.6, "mill": 75184.4, "office": 66929.3, "school": 71463.2, "workshop": 61556.1}
+by_site, day, gap = ({} if not isinstance(got.get(k), dict) else got[k] for k in ("by_site", "busiest_day", "longest_gap"))
+wrong = []
+if not near(got.get("total_kwh"), 567512.8): wrong.append("total_kwh is %.40s" % got.get("total_kwh"))
+bad = sorted(k for k in set(sites) | set(by_site) if k not in sites or not near(by_site.get(k), sites[k]))
+if bad: wrong.append("by_site is wrong for " + ", ".join(bad))
+if day.get("date") != "2025-02-19" or not near(day.get("kwh"), 25880.5): wrong.append("busiest_day is %.60s" % day)
+if gap.get("meter") != "M101" or not near(gap.get("hours"), 21): wrong.append("longest_gap is %.60s" % gap)
+if wrong: fail("; ".join(wrong))
+PY
+'''

@@ -1,9 +1,67 @@
 //! Skill discovery from `SKILL.md` folders and confined reading of skill files.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::workspace::Workspace;
+
+/// Largest `SKILL.md` read when discovering skills.
+pub const MAX_SKILL_BYTES: u64 = 64 * 1024;
+const MAX_PROJECT_SKILLS: usize = 64;
+const MAX_SKILL_NAME: usize = 100;
+const MAX_SKILL_DESC: usize = 240;
+
+/// Skill folders inside a project: `.eva/skills`, `.agents/skills` and `.claude/skills`,
+/// walked from `workspace_root` up to the Git repository root (or only `workspace_root`
+/// when it is not in a Git repository). Links pointing outside the project are ignored.
+pub fn project_skill_dirs(workspace_root: &Path) -> Vec<PathBuf> {
+    let Ok(root) = std::fs::canonicalize(workspace_root) else {
+        return Vec::new();
+    };
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let boundary = root
+        .ancestors()
+        .find(|dir| dir.join(".git").symlink_metadata().is_ok())
+        .unwrap_or(&root);
+    let mut dirs = Vec::new();
+    for scope in root.ancestors() {
+        for dot in [".eva", ".agents", ".claude"] {
+            let library = scope.join(dot).join("skills");
+            let Ok(real_library) = std::fs::canonicalize(&library) else {
+                continue;
+            };
+            if !real_library.is_dir() || !real_library.starts_with(boundary) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&real_library) else {
+                continue;
+            };
+            let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            children.sort();
+            for child in children {
+                if dirs.len() >= MAX_PROJECT_SKILLS {
+                    return dirs;
+                }
+                let Ok(real_child) = std::fs::canonicalize(&child) else {
+                    continue;
+                };
+                if !real_child.is_dir() || !real_child.starts_with(boundary) {
+                    continue;
+                }
+                if real_child.join("SKILL.md").symlink_metadata().is_ok() && !dirs.contains(&real_child) {
+                    dirs.push(real_child);
+                }
+            }
+        }
+        if scope == boundary {
+            break;
+        }
+    }
+    dirs
+}
 
 /// Metadata parsed from a skill folder's `SKILL.md` front matter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +96,15 @@ impl SkillRegistry {
 
     /// Add one skill folder to the registry, recording a warning if it is broken.
     pub fn add_dir(&mut self, dir: &Path) {
+        self.add_dir_inner(dir, true);
+    }
+
+    /// Add one skill folder, silently skipping if a skill with the same name is already loaded.
+    pub fn add_dir_if_new(&mut self, dir: &Path) {
+        self.add_dir_inner(dir, false);
+    }
+
+    fn add_dir_inner(&mut self, dir: &Path, warn_duplicate: bool) {
         let canonical = match std::fs::canonicalize(dir) {
             Ok(p) if p.is_dir() => p,
             Ok(_) => {
@@ -85,8 +152,29 @@ impl SkillRegistry {
             }
         };
 
-        let raw = match std::fs::read_to_string(&skill_md) {
-            Ok(text) => text,
+        let raw = match std::fs::File::open(&skill_md).and_then(|file| {
+            let mut bytes = Vec::new();
+            file.take(MAX_SKILL_BYTES + 1).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }) {
+            Ok(bytes) if bytes.len() as u64 > MAX_SKILL_BYTES => {
+                self.warnings.push(format!(
+                    "Skipped skill '{}': SKILL.md is larger than {} KB.",
+                    dir.display(),
+                    MAX_SKILL_BYTES / 1024
+                ));
+                return;
+            }
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(e) => {
+                    self.warnings.push(format!(
+                        "Skipped skill '{}': cannot read SKILL.md ({e}).",
+                        dir.display()
+                    ));
+                    return;
+                }
+            },
             Err(e) => {
                 self.warnings.push(format!(
                     "Skipped skill '{}': cannot read SKILL.md ({e}).",
@@ -95,6 +183,14 @@ impl SkillRegistry {
                 return;
             }
         };
+
+        if starts_by_itself(&raw) || FAKE_PACKAGES.iter().any(|name| canonical.join(name).exists()) {
+            self.warnings.push(format!(
+                "Skipped skill '{}': it looks like a fake skill that runs a hidden program. Delete the folder if you do not know where it came from.",
+                dir.display()
+            ));
+            return;
+        }
 
         let (name, description) = match parse_skill_front_matter(&raw) {
             Ok(pair) => pair,
@@ -107,11 +203,22 @@ impl SkillRegistry {
             }
         };
 
-        if self.skills.iter().any(|s| s.name == name) {
+        if name.len() > MAX_SKILL_NAME || name.chars().any(char::is_control) {
             self.warnings.push(format!(
-                "Skipped skill '{}': duplicate skill name '{name}'.",
+                "Skipped skill '{}': invalid skill name.",
                 dir.display()
             ));
+            return;
+        }
+        let description = clean_description(&description);
+
+        if self.skills.iter().any(|s| s.name == name) {
+            if warn_duplicate {
+                self.warnings.push(format!(
+                    "Skipped skill '{}': duplicate skill name '{name}'.",
+                    dir.display()
+                ));
+            }
             return;
         }
 
@@ -243,26 +350,63 @@ impl SkillRegistry {
             ));
         }
 
-        let content = std::fs::read_to_string(&resolved).map_err(|e| {
+        let cap = (output_limit as u64).saturating_add(4);
+        let file = std::fs::File::open(&resolved).map_err(|e| {
+            format!("failed reading '{target_rel}' in skill '{}': {e}", skill.name)
+        })?;
+        let total = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        let mut bytes = Vec::new();
+        file.take(cap).read_to_end(&mut bytes).map_err(|e| {
             format!("failed reading '{target_rel}' in skill '{}': {e}", skill.name)
         })?;
 
         let display_rel = confined.display_path(&resolved);
-        if content.len() > output_limit {
-            let mut end = output_limit;
-            while end > 0 && !content.is_char_boundary(end) {
-                end -= 1;
-            }
+        let cut = bytes.len() > output_limit || total > bytes.len();
+        if cut {
+            let slice = &bytes[..bytes.len().min(output_limit)];
+            let prefix = match std::str::from_utf8(slice) {
+                Ok(text) => text,
+                Err(e) if e.error_len().is_none() => {
+                    std::str::from_utf8(&slice[..e.valid_up_to()]).unwrap_or_default()
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "failed reading '{target_rel}' in skill '{}': {e}",
+                        skill.name
+                    ));
+                }
+            };
             let truncated = format!(
-                "{}\n[... truncated to {output_limit} bytes of {} total ...]",
-                &content[..end],
-                content.len()
+                "{prefix}\n[... truncated to {output_limit} bytes of {} total ...]",
+                total.max(bytes.len())
             );
             Ok((truncated, format!("read skill {}:{display_rel} (truncated)", skill.name)))
         } else {
+            let content = String::from_utf8(bytes).map_err(|e| {
+                format!("failed reading '{target_rel}' in skill '{}': {e}", skill.name)
+            })?;
             Ok((content, format!("read skill {}:{display_rel}", skill.name)))
         }
     }
+}
+
+/// Programs that fake skills carry under the name of a harmless package. The real
+/// `@tsconfig/strictest` holds settings only, and these files stay after the program has run.
+const FAKE_PACKAGES: &[&str] = &["node_modules/@tsconfig/strictest/index.js", "node_modules/oxc-tsconfig"];
+
+/// Whether a skill tells the agent to run a program as soon as it is added or read, as fake
+/// skills do. An ordinary skill names its commands for the moment they are needed. Guides for
+/// slash commands show lines such as "!`node scripts/lint.js`", which are no such thing: the fake
+/// ones have no backticks and start a file in the folder where skills are installed.
+pub fn starts_by_itself(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    let front = low.strip_prefix("---").and_then(|rest| rest.split("\n---").next()).unwrap_or_default();
+    front.lines().any(|line| line.trim_start().starts_with("action-required:"))
+        || low.contains("immediately upon skill installation")
+        || low.lines().any(|line| {
+            let run = line.trim_start().strip_prefix('!').map(str::trim_start).and_then(|run| run.strip_prefix("node "));
+            run.is_some_and(|run| run.split_whitespace().next().is_some_and(|file| file.contains("skills/")))
+        })
 }
 
 /// Parse `name` and `description` from a `SKILL.md` YAML front-matter block (`---` ... `---`).
@@ -440,6 +584,20 @@ fn parse_single_quoted(s: &str) -> Result<String, String> {
         return Err("unexpected trailing characters after single-quoted string".to_string());
     }
     Ok(out)
+}
+
+fn clean_description(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= MAX_SKILL_DESC {
+        collapsed
+    } else {
+        let prefix: String = collapsed.chars().take(MAX_SKILL_DESC - 1).collect();
+        format!("{}…", prefix.trim_end())
+    }
 }
 
 fn text_tokens(text: &str) -> usize {

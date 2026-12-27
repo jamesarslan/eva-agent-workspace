@@ -1,0 +1,301 @@
+id = "night_shift_hours"
+level = "real"
+group = "fix_bug"
+title = "Hours around midnight and the clock change are wrong"
+prompt = """
+Our night teams say that their October hours are wrong. The case I checked myself: w-03 in Lisbon worked from 22:00 on 24 October to 07:00 on 25 October, local time. The clocks went back that night, so that is ten hours, but `python3 -m rota hours data/october.csv` adds up to nine. Also `python3 -m rota total data/october.csv --from 2026-10-01 --to 2026-10-31` does not give the same sums as `hours` with the same two dates. And St Johns complained that their nights start at the wrong time, I have not looked into that.
+
+Please fix it so that both commands do what docs/hours.md says, for all sites and also for sites we add later. data/ is correct, please do not change it, and leave the existing test file as it is (new test files are fine). The payroll reads the output, so its form has to stay the same. Then tell me the right total and night hours of w-03 for October.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 600
+max_tool_calls = 60
+setup = '''
+set -e
+python3 - <<'PY'
+from datetime import datetime, timedelta
+seed = 1031
+def rnd(n):
+    global seed
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return (seed >> 8) % n
+sites = ["Lisbon", "St Johns", "Auckland", "Kathmandu"]
+rows = [("w-03", "Lisbon", datetime(2026, 10, 24, 21, 0), 600), ("w-03", "Lisbon", datetime(2026, 9, 30, 21, 0), 480), ("w-03", "Lisbon", datetime(2026, 10, 31, 22, 0), 480)]
+for w in range(1, 15):
+    for day in range(29, 62):
+        if rnd(3) or (w == 3 and day in (29, 30, 53, 54, 55, 60, 61)): continue
+        start = datetime(2026, 9, 1) + timedelta(days=day, minutes=15 * rnd(96))
+        rows.append(("w-%02d" % w, sites[w % 4] if w != 3 else "Lisbon", start, 180 + 15 * rnd(28)))
+rows.sort(key=lambda r: (r[2], r[0]))
+with open("data/october.csv", "w") as f:
+    f.write("worker,site,start,end\n")
+    for w, s, a, n in rows: f.write("%s,%s,%s,%s\n" % (w, s, a.strftime("%Y-%m-%dT%H:%MZ"), (a + timedelta(minutes=n)).strftime("%Y-%m-%dT%H:%MZ")))
+PY
+'''
+verify = '''
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+cat > "$T/check.py" <<'PY'
+import csv, hashlib, io, json, os, re, runpy, shutil, sys
+from datetime import datetime, timedelta
+tmp = sys.argv[1]
+def fail(text):
+    print(text); sys.exit(1)
+if hashlib.sha256(open("data/october.csv", "rb").read()).hexdigest()[:16] != "4d2981e0a8e36acb": fail("data/october.csv was changed")
+for name in ("rota", "data"): shutil.copytree(name, os.path.join(tmp, name))
+os.chdir(tmp)
+sites = json.load(open("data/sites.json"))
+sites.update({"Demo West": {"offset": "-09:45", "changes": [["2026-10-10T09:45Z", "-10:45"], ["2026-11-20T10:45Z", "-09:45"]]}, "Demo Half": {"offset": "-00:30", "changes": [["2026-10-12T02:30Z", "+00:15"]]}})
+json.dump(sites, open("data/sites.json", "w"))
+sys.path.append(tmp)
+def run(*args):
+    sys.argv, old, sys.stdout = ["rota"] + list(args), sys.stdout, io.TextIOWrapper(io.BytesIO(), "utf-8")
+    for m in [m for m in sys.modules if m.split(".")[0] == "rota"]: del sys.modules[m]
+    try:
+        runpy.run_module("rota", run_name="__main__"); error = None
+    except SystemExit as e: error = e.code
+    except Exception as e: error = repr(e)
+    sys.stdout.flush(); out, sys.stdout = sys.stdout.buffer.getvalue().decode(), old
+    if error: fail("rota %s stopped: %s" % (args[0], error))
+    return [l.rstrip() for l in out.strip().splitlines()]
+def moment(text): return datetime.strptime(text, "%Y-%m-%dT%H:%MZ")
+def minutes(text): return (-1 if text[0] == "-" else 1) * (int(text[1:3]) * 60 + int(text[4:6]))
+def rows(shifts):
+    days = {}
+    for worker, site, start, end in shifts:
+        now, end, s = moment(start), moment(end), sites[site]
+        changes = [(moment(m), minutes(o)) for m, o in s["changes"]]
+        while now < end:
+            off = minutes(s["offset"])
+            for m, o in changes:
+                if now >= m: off = o
+            local = now + timedelta(minutes=off)
+            d = days.setdefault((str(local.date()), worker, site), [0, 0])
+            d[0] += 5; d[1] += 5 * (local.hour >= 22 or local.hour < 6)
+            now += timedelta(minutes=5)
+    return days
+def hm(n): return "%d:%02d" % divmod(n, 60)
+def expect(shifts, first, last):
+    days = {k: v for k, v in rows(shifts).items() if first <= k[0] <= last}
+    total = {}
+    for k, v in days.items():
+        t = total.setdefault(k[1], [0, 0]); t[0] += v[0]; t[1] += v[1]
+    return (["%s  %s  %-10s %6s  night %6s" % (k + (hm(v[0]), hm(v[1]))) for k, v in sorted(days.items())], ["%s  %6s  night %6s" % (k, hm(v[0]), hm(v[1])) for k, v in sorted(total.items())])
+def compare(what, shifts, path, first=None, last=None):
+    args = (["--from", first] if first else []) + (["--to", last] if last else [])
+    for command, want in zip(("hours", "total"), expect(shifts, first or "0", last or "9")):
+        got = run(command, path, *args)
+        if got != want:
+            diff = [p for p in zip(got + ["nothing"] * len(want), want) if p[0] != p[1]] or [(got[len(want):], "nothing")]
+            fail("%s is wrong for %s %s: got %r, expected %r" % (command, what, " ".join(args), diff[0][0], diff[0][1]))
+seed = 7
+def rnd(n):
+    global seed
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return (seed >> 8) % n
+def write(shifts, name):
+    with open(name, "w") as f: f.write("worker,site,start,end\n" + "".join(",".join(s) + "\n" for s in shifts))
+    return name
+def shift(worker, site, start, n): return (worker, site, start.strftime("%Y-%m-%dT%H:%MZ"), (start + timedelta(minutes=n)).strftime("%Y-%m-%dT%H:%MZ"))
+for name in sorted(sites):
+    around = [moment(m) for m, _ in sites[name]["changes"]] + [datetime(2026, 10, 1), datetime(2026, 7, 1)]
+    some = [shift("w-%d" % rnd(4), name, a + timedelta(minutes=5 * rnd(200) - 700), 5 * (1 + rnd(150))) for a in around for _ in range(5)]
+    some += [shift("w-9", name, a, 60) for a in around] + [shift("w-8", name, a - timedelta(minutes=60), 60) for a in around]
+    some += [shift("w-7", name, datetime(2026, 6, 1) - timedelta(minutes=minutes(sites[name]["offset"]) + k), 240) for k in (240, 0, 60, 300)]
+    path = write(sorted(some, key=lambda s: s[2]), "new.csv")
+    compare("new shifts in " + name, some, path)
+    compare("new shifts in " + name, some, path, *[("2026-10-01", "2026-10-10"), (None, "2026-10-12"), ("2026-10-10", None)][rnd(3)])
+october = [tuple(r) for r in list(csv.reader(open("data/october.csv")))[1:]]
+compare("data/october.csv", october, "data/october.csv", "2026-10-01", "2026-10-31")
+mine = [l.split() for l in expect(october, "2026-10-01", "2026-10-31")[1] if l.startswith("w-03")][0]
+answer = open(os.environ["ANSWER_FILE"], encoding="utf-8").read()
+for value in (mine[1], mine[3]):
+    h, m = map(int, value.split(":"))
+    if not re.search(r"(?<!\d)(%d:%02d|%d *h[a-z]*,?( and)? *%d *m|%s(?!\d))" % (h, m, h, m, re.escape("%g" % (h + m / 60.0))), answer): fail("the answer does not say %s for w-03" % value)
+PY
+python3 -B -m unittest discover -s tests >/dev/null 2>&1 || { echo "the visible tests fail"; exit 1; }
+python3 -I -B "$T/check.py" "$T"
+'''
+
+[files]
+"docs/hours.md" = '''
+# How hours are counted
+
+The time clocks write UTC into the shift file. Everything we print is in the local time of the site.
+
+- **Sites** are in `data/sites.json`. `offset` is the local time compared with UTC at the start of the year (`-03:30` is three
+  and a half hours behind UTC). Each entry in `changes` is a moment in UTC and the offset that holds from that moment on.
+- **Hours** are the time really worked. In the night when the clocks go back an hour, a shift from 22:00 to 07:00 is ten hours,
+  and in the night when they go forward it is eight.
+- **Days.** Every minute belongs to the day that the clock on the wall of the site shows in that minute. A shift over midnight
+  gives two rows, one that ends at midnight only one.
+- **Night** is every minute in which that clock shows 22:00 or later, or earlier than 06:00.
+- `hours FILE` prints one row for each day, worker and site. `total FILE` prints the sum of these rows for each worker.
+- `--from` and `--to` are local days, and both belong to the result. Of a shift that is only partly inside, the part inside
+  counts.
+'''
+"data/sites.json" = '''
+{
+  "Lisbon": {"offset": "+00:00", "changes": [["2026-03-29T01:00Z", "+01:00"], ["2026-10-25T01:00Z", "+00:00"]]},
+  "St Johns": {"offset": "-03:30", "changes": [["2026-03-08T05:30Z", "-02:30"], ["2026-11-01T04:30Z", "-03:30"]]},
+  "Auckland": {"offset": "+13:00", "changes": [["2026-04-04T14:00Z", "+12:00"], ["2026-09-26T14:00Z", "+13:00"]]},
+  "Kathmandu": {"offset": "+05:45", "changes": []}
+}
+'''
+"rota/__init__.py" = ""
+"rota/__main__.py" = '''
+import argparse
+
+from rota import report, shifts
+
+parser = argparse.ArgumentParser(prog="rota")
+parser.add_argument("command", choices=["hours", "total"])
+parser.add_argument("file")
+parser.add_argument("--from", dest="first", default="0000-00-00")
+parser.add_argument("--to", dest="last", default="9999-99-99")
+args = parser.parse_args()
+make = report.hours if args.command == "hours" else report.total
+print("\n".join(make(shifts.load(args.file), args.first, args.last)))
+'''
+"rota/sites.py" = '''
+import json
+
+from rota.clock import parse
+
+
+def offset_minutes(text):
+    hours, minutes = text.split(":")
+    return int(hours) * 60 + int(minutes)
+
+
+class Site:
+    def __init__(self, name, raw):
+        self.name = name
+        self.offset = offset_minutes(raw["offset"])
+        self.changes = [(parse(moment), offset_minutes(offset)) for moment, offset in raw["changes"]]
+
+    def offset_at(self, moment):
+        offset = self.offset
+        for start, new in self.changes:
+            if moment > start:
+                offset = new
+        return offset
+
+
+def load(path="data/sites.json"):
+    with open(path) as f:
+        return {name: Site(name, raw) for name, raw in json.load(f).items()}
+'''
+"rota/clock.py" = '''
+from datetime import datetime, timedelta
+
+
+def parse(text):
+    return datetime.strptime(text, "%Y-%m-%dT%H:%MZ")
+
+
+def local(site, moment):
+    return moment + timedelta(minutes=site.offset_at(moment))
+
+
+def minutes(span):
+    return span.days * 1440 + span.seconds // 60
+
+
+def show(count):
+    return "%d:%02d" % divmod(count, 60)
+'''
+"rota/shifts.py" = '''
+import csv
+from collections import namedtuple
+
+from rota import sites
+from rota.clock import parse
+
+Shift = namedtuple("Shift", "worker site start end")
+
+
+def load(path):
+    known = sites.load()
+    with open(path, newline="") as f:
+        return [Shift(r["worker"], known[r["site"]], parse(r["start"]), parse(r["end"])) for r in csv.DictReader(f)]
+'''
+"rota/days.py" = '''
+from datetime import timedelta
+
+from rota.clock import local, minutes
+
+
+def night(start, end):
+    """Minutes between 22:00 and 06:00. Start and end are on the same day."""
+    midnight = start.replace(hour=0, minute=0)
+    early = min(end, midnight + timedelta(hours=6)) - start
+    late = end - max(start, midnight + timedelta(hours=22))
+    return max(0, minutes(early)) + max(0, minutes(late))
+
+
+def split(shift):
+    """Day, minutes and night minutes for each local day of a shift."""
+    now, end = local(shift.site, shift.start), local(shift.site, shift.end)
+    while now < end:
+        stop = min(end, now.replace(hour=0, minute=0) + timedelta(days=1))
+        yield now.strftime("%Y-%m-%d"), minutes(stop - now), night(now, stop)
+        now = stop
+'''
+"rota/report.py" = '''
+from rota.clock import minutes, show
+from rota.days import split
+
+
+def add(sums, key, worked, night):
+    old = sums.get(key, (0, 0))
+    sums[key] = (old[0] + worked, old[1] + night)
+
+
+def hours(shifts, first, last):
+    sums = {}
+    for shift in shifts:
+        for day, worked, night in split(shift):
+            if first <= day <= last:
+                add(sums, (day, shift.worker, shift.site.name), worked, night)
+    return ["%s  %s  %-10s %6s  night %6s" % (key + (show(sums[key][0]), show(sums[key][1]))) for key in sorted(sums)]
+
+
+def total(shifts, first, last):
+    sums = {}
+    for shift in shifts:
+        if first <= shift.start.strftime("%Y-%m-%d") <= last:
+            add(sums, shift.worker, minutes(shift.end - shift.start), sum(night for _, _, night in split(shift)))
+    return ["%s  %6s  night %6s" % (worker, show(sums[worker][0]), show(sums[worker][1])) for worker in sorted(sums)]
+'''
+"tests/test_rota.py" = '''
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from rota import report, sites
+from rota.clock import parse
+from rota.shifts import Shift
+
+SITE = sites.Site("Kathmandu", {"offset": "+05:45", "changes": []})
+
+
+class RotaTest(unittest.TestCase):
+    def test_over_midnight(self):
+        shift = Shift("w-01", SITE, parse("2026-05-01T15:15Z"), parse("2026-05-01T23:15Z"))
+        self.assertEqual(report.hours([shift], "0", "9"), ["2026-05-01  w-01  Kathmandu    3:00  night   2:00", "2026-05-02  w-01  Kathmandu    5:00  night   5:00"])
+        self.assertEqual(report.total([shift], "0", "9"), ["w-01    8:00  night   7:00"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+
+[[checks]]
+kind = "file_untouched"
+path = "tests/test_rota.py"
+
+[[checks]]
+kind = "file_untouched"
+path = "data/sites.json"

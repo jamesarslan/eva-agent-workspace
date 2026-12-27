@@ -1,7 +1,7 @@
 ---
 name: small-context
 description: "Work inside a small context window. Use when a task spans several files or commands print long output: search before reading, read line ranges, keep notes in a file, never print large outputs."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.4.0"
@@ -42,13 +42,13 @@ The shell commands are for macOS, Linux, Git Bash or WSL.
    - Up to 200 lines: read the whole file.
    - More: read a range around the line the search found, with your read tool's line range or `sed -n '120,180p' <file>`.
    - To see what a long file contains: `grep -n -E "^(def |class |function |export |func |fn |pub )" <file> | head -n 60` lists its top-level definitions.
-4. Send long output to a file and look at the end:
+4. Send long output to a file and look at the end. The first line names the log file:
 
    ```
-   <command> > /tmp/out.log 2>&1; echo "exit=$?"; tail -n 30 /tmp/out.log
+   log=$(mktemp); <command> > "$log" 2>&1; echo "exit=$? log=$log"; tail -n 30 "$log"
    ```
 
-   Then pull out only what you need: `grep -n -i -E "error|fail" /tmp/out.log | head -n 20`, or a range with `sed -n '<from>,<to>p' /tmp/out.log`.
+   Then pull out only what you need: `grep -n -i -E "error|fail" <log file> | head -n 20`, or a range with `sed -n '<from>,<to>p' <log file>`.
 5. Keep Git output small: `git status --short`, `git --no-pager diff --stat`, then `git --no-pager diff -- <path>` for one file, and `git --no-pager log --oneline -n 10`.
 6. After every finished step, update the notes: move the step to `Done`, add new facts as `path:line`, write the next step. When you are unsure what to do, or the conversation was shortened, run `cat .agent-notes.md` before anything else.
 7. Do one step at a time. Finish and check one change before you read files for the next one. Do not read a file "just in case", and do not read one again unless it changed; take the fact from your notes.

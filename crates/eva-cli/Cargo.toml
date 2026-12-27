@@ -1,12 +1,12 @@
 [package]
 name = "eva-cli"
-version = "0.24.1"
+version = "0.28.0"
 edition = "2021"
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 authors.workspace = true
 readme.workspace = true
-description = "Command-line interface for Eva: hardware, models, machines, environment checks, running model servers, and recommendations."
+description = "Eva in the terminal: works on a task in your folder with the model you choose, and lets your own test decide when it is done."
 publish = false
 
 [[bin]]
@@ -16,35 +16,79 @@ path = "src/main.rs"
 [[bin]]
 name = "eva-tray"
 path = "src/bin/eva_tray.rs"
+required-features = ["full"]
+
+[features]
+default = ["full"]
+full = [
+    "dep:eva-catalog",
+    "dep:eva-control",
+    "dep:eva-engines",
+    "dep:eva-factory",
+    "dep:eva-hardware",
+    "dep:eva-local",
+    "dep:eva-lookaround",
+    "dep:eva-machines",
+    "dep:eva-packs",
+    "dep:eva-pair",
+    "dep:eva-recommend",
+    "dep:eva-setup",
+    "dep:eva-templates",
+    "dep:eva-voice",
+    "dep:eva-web",
+    "dep:windows",
+]
 
 [dependencies]
+base64 = "0.22"
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
 chrono = { version = "0.4", features = ["clock"] }
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.29"
 ctrlc = "3.4"
-eva-catalog = { path = "../eva-catalog" }
-eva-control = { path = "../eva-control" }
+eva-agent = { path = "../eva-agent" }
+eva-acp = { path = "../eva-acp" }
+eva-approvals = { path = "../eva-approvals" }
+eva-catalog = { path = "../eva-catalog", optional = true }
+eva-control = { path = "../eva-control", optional = true }
 eva-doctor = { path = "../eva-doctor" }
 eva-endpoints = { path = "../eva-endpoints" }
-eva-engines = { path = "../eva-engines" }
-eva-factory = { path = "../eva-factory" }
-eva-hardware = { path = "../eva-hardware" }
+eva-engines = { path = "../eva-engines", optional = true }
+eva-factory = { path = "../eva-factory", optional = true }
+eva-files = { path = "../eva-files" }
+eva-hardware = { path = "../eva-hardware", optional = true }
 eva-harness = { path = "../eva-harness" }
+eva-helpers = { path = "../eva-helpers" }
+eva-judge = { path = "../eva-judge" }
 eva-kits = { path = "../eva-kits" }
-eva-lookaround = { path = "../eva-lookaround" }
-eva-machines = { path = "../eva-machines" }
+eva-lookaround = { path = "../eva-lookaround", optional = true }
+eva-machines = { path = "../eva-machines", optional = true }
 eva-mcp = { path = "../eva-mcp" }
 eva-model-vertex = { path = "../eva-model-vertex" }
-eva-packs = { path = "../eva-packs" }
-eva-pair = { path = "../eva-pair" }
+eva-packs = { path = "../eva-packs", optional = true }
+eva-pair = { path = "../eva-pair", optional = true }
 eva-plugins = { path = "../eva-plugins" }
-eva-recommend = { path = "../eva-recommend" }
+eva-programs = { path = "../eva-programs" }
+eva-recommend = { path = "../eva-recommend", optional = true }
+eva-router = { path = "../eva-router" }
 eva-sessions = { path = "../eva-sessions" }
-eva-setup = { path = "../eva-setup" }
-eva-templates = { path = "../eva-templates" }
-eva-web = { path = "../eva-web" }
+eva-setup = { path = "../eva-setup", optional = true }
+eva-templates = { path = "../eva-templates", optional = true }
+eva-trust = { path = "../eva-trust" }
+eva-tui = { path = "../eva-tui" }
+eva-turns = { path = "../eva-turns" }
+eva-voice = { path = "../eva-voice", optional = true }
+eva-web = { path = "../eva-web", optional = true }
+eva-video = { path = "../eva-video" }
 eva-webtools = { path = "../eva-webtools" }
 eva-worklevel = { path = "../eva-worklevel" }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+ring = "0.17"
+flate2 = "1.1"
+tar = "0.4"
+tempfile = "3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"
@@ -53,9 +97,27 @@ url = "2"
 ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
+[dev-dependencies]
+base64 = "0.22"
+eva-judge = { path = "../eva-judge", features = ["testing"] }
+eva-model-codex = { path = "../eva-model-codex" }
+eva-signin-openai = { path = "../eva-signin-openai" }
+eva-tui = { path = "../eva-tui", features = ["testing"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+portable-pty = "0.9"
+rustix = { version = "1", features = ["fs", "termios"] }
+unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+# Tells that nobody reads the output any more, which the standard library cannot do.
+rustix = { version = "1", features = ["event", "fs"] }
+signal-hook = "0.3"
+
 [target.'cfg(windows)'.dependencies]
-eva-local = { path = "../eva-local" }
-windows = { version = "0.57", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+ctrlc = { version = "3.4", features = ["termination"] }
+eva-local = { path = "../eva-local", optional = true }
+windows = { version = "0.57", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"], optional = true }
 
 [lints]
 workspace = true

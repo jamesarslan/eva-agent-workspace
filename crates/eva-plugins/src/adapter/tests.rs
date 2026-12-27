@@ -31,7 +31,7 @@ fn adapter_install_lock_allows_immediate_retry_with_an_inherited_descriptor() {
 struct FakeInstaller(bool);
 
 impl install::Installer for FakeInstaller {
-    fn install(&self, package: &Package, dir: &Path) -> Result<(), Error> {
+    fn install(&self, package: &Package, dir: &Path, _: &Progress) -> Result<(), Error> {
         let bin = dir.join(package.cli);
         fs::create_dir_all(bin.parent().unwrap()).unwrap();
         fs::write(&bin, "fixture only").unwrap();
@@ -64,7 +64,7 @@ fn allowlist_tracks_catalog_pins_and_npm_integrity() {
     let store = PluginStore::with_default_catalog(home.path(), MemoryVault::new()).unwrap();
     for service in store.catalog().services() {
         let entry = &service.entry;
-        let expected = matches!(entry.id.as_str(), "playwright" | "chrome-devtools")
+        let expected = matches!(entry.id.as_str(), "playwright" | "chrome-devtools" | "my-chrome")
             || (entry.id == "firecrawl-local" && FIRECRAWL_SUPPORTED)
             || (entry.id == "blender" && MANAGED_BLENDER);
         assert_eq!(store.adapter_state(entry).installable(), expected);
@@ -226,7 +226,7 @@ fn repair_publishes_only_an_intact_replacement_and_preserves_every_account() {
     assert_eq!(package.installed(home.path()).unwrap(), first);
     // A disappeared account after the download also leaves the old copy selected.
     assert!(
-        install::publish(&package, home.path(), &FakeInstaller(true), true, || Err(
+        install::publish(&package, home.path(), &FakeInstaller(true), true, &Progress::default(), || Err(
             Error::no_account()
         ))
         .is_err()
@@ -292,6 +292,11 @@ fn offline_launch_uses_only_this_homes_adapter_preserving_flags_and_grants() {
         install(false, false).unwrap();
         let adapter = store.adapter_state(entry);
         assert!(adapter.installed());
+        // There a browser plugin works in Eva's own browser, which comes with flags of its own.
+        let own_browser = cfg!(target_os = "macos") && service != "blender";
+        if own_browser {
+            browser::tests::small_browser(&dir);
+        }
         assert!(
             store
                 .test_account_ready(&account.id, &programs)
@@ -326,7 +331,9 @@ fn offline_launch_uses_only_this_homes_adapter_preserving_flags_and_grants() {
         } else {
             assert_eq!(command, "node");
             assert!(Path::new(&args[0]).ends_with(package.cli));
-            assert_eq!(&args[1..], &original_args[2..]);
+            let flags = original_args.len() - 1;
+            assert_eq!(&args[1..flags], &original_args[2..]);
+            assert_eq!(args.len(), flags + if own_browser { 3 } else { 0 });
             assert_eq!(
                 adapter.missing_launcher(&FakeProgramLookup::empty()),
                 Some("node")
@@ -364,4 +371,33 @@ fn offline_launch_uses_only_this_homes_adapter_preserving_flags_and_grants() {
         fs::write(package.folder(&dir).join("active"), "../invalid/other").unwrap();
         assert!(!store.adapter_state(entry).installed());
     }
+}
+
+#[test]
+fn playwright_keeps_its_output_files_in_evas_data_folder_not_the_project() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let store = PluginStore::with_default_catalog(home.path(), MemoryVault::new()).unwrap();
+    let account = store
+        .save_unassigned_account("playwright", "Browser", &BTreeMap::new(), &BTreeMap::new())
+        .unwrap();
+    store
+        .set_enabled(&account.id, Some(Harness::Omp), Some(project.path()), true, false)
+        .unwrap();
+    store.prepare_adapter("playwright", Some(&account.id), false, &FakeInstaller(true)).unwrap();
+    if cfg!(target_os = "macos") {
+        browser::tests::small_browser(home.path());
+    }
+    let programs = FakeProgramLookup::new(&["node"]);
+    let cfg = store.mcp_config(&account.id, &programs).unwrap();
+    let TransportConfig::Stdio { env, .. } = cfg.transport else {
+        unreachable!()
+    };
+    let out = PathBuf::from(env.get("PLAYWRIGHT_MCP_OUTPUT_DIR").expect("output dir env"));
+    let expected_home = std::path::absolute(home.path()).unwrap();
+    assert!(out.is_absolute(), "{out:?}");
+    assert!(out.starts_with(&expected_home) && out != expected_home, "{out:?} vs {expected_home:?}");
+    assert!(!out.starts_with(project.path()), "{out:?}");
+    let rows = store.rows(project.path(), Harness::Omp, &BTreeSet::new()).unwrap();
+    assert_eq!(rows[0].server.env.get("PLAYWRIGHT_MCP_OUTPUT_DIR").map(PathBuf::from), Some(out));
 }

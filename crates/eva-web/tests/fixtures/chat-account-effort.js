@@ -1,0 +1,134 @@
+// Saved API accounts in the model menu of Chat. Accounts and replies are synthetic.
+(async () => {
+  const original = window.fetch;
+  const $ = (selector) => document.querySelector(selector);
+  const check = (v, why) => { if (!v) throw new Error(why); };
+  const wait = async (probe, why) => {
+    const end = performance.now() + 5000;
+    while (!probe()) {
+      if (performance.now() > end) throw new Error(why);
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }
+  };
+  const account = (id, label, provider, model, effort, levels) => ({ id: "shared:" + id, label, provider, model,
+    reasoning_effort: effort, thinking_levels: levels, chat_agents: ["harness", "omp", "pi"], ready: true, shared: true,
+    billing: provider + " · " + model });
+  const accounts = [
+    account("one", "Studio router", "OpenRouter", "openrouter/auto", "max", ["low", "medium", "high", "xhigh", "max"]),
+    account("two", "Team router", "OpenRouter", "openrouter/auto", "auto", ["low", "medium", "high", "xhigh", "max"]),
+    account("three", "Own server", "OpenAI-compatible", "demo-local", "high", []),
+    { ...account("four", "Desk server", "OpenAI-compatible", "demo-desk", "auto", ["low", "medium", "high", "default"]), default_thinking: "medium" },
+  ];
+  const lane = { id: "lane:box", kind: "lane", engine: "harness", selector: "lane:box", model: "demo-box", model_label: "Demo box",
+    provider_label: "Box", category: "local", ready: true, can_use_in_chat: true, thinking_levels: [], default_thinking: "high" };
+  const catalog = [lane, ...accounts.map(a => ({ id: a.id, kind: "shared_provider", engine: "harness", connection_id: a.id, selector: a.id,
+    model: a.model + (a.reasoning_effort === "auto" ? "" : ":" + a.reasoning_effort), model_label: a.label, provider_label: a.provider,
+    ready: true, can_use_in_chat: true, thinking_levels: a.thinking_levels }))];
+  const saved = (a, name) => menuKit.account(a.id, a.label, ["harness", "Eva Native"], [menuKit.row(a.model, name, { engine: "harness", profile: a.id },
+    { efforts: a.thinking_levels, default_effort: a.default_thinking ?? (a.reasoning_effort === "auto" ? "" : a.reasoning_effort) })]);
+  const menu = { accounts: [
+    menuKit.account("lane:box", "Box", ["harness", "Eva Native"], [menuKit.row("demo-box", "Demo Box", { engine: "harness", model: "lane:box" }, { default_effort: "high" })]),
+    saved(accounts[0], "Auto"), saved(accounts[1], "Auto"), saved(accounts[2], "Demo Local"), saved(accounts[3], "Demo Desk"),
+  ] };
+  const messages = [], posts = [];
+  let loads = 0;
+  window.fetch = async (target, options = {}) => {
+    const url = new URL(target, location.href);
+    const method = options.method || "GET";
+    const listed = menuKit.answer(menu, url, options);
+    if (listed) return listed;
+    if (url.pathname === "/api/local/model-connections") {
+      loads++;
+      return Response.json({ vendor_profiles: [], model_connections: accounts, catalog, native_default_configured: true });
+    }
+    if (url.pathname.endsWith("/chat/routed/stream")) {
+      const body = JSON.parse(options.body);
+      posts.push(body);
+      const turn = "t" + posts.length;
+      messages.push({ id: posts.length * 2 - 1, sender: "user", content: body.message, turn_id: turn, turn_outcome: "done",
+        route_engine: "harness", route_profile: body.route.profile_id, route_model: body.chat_model || null });
+      const reply = { id: posts.length * 2, sender: "assistant", content: "Reply " + posts.length, turn_id: turn };
+      messages.push(reply);
+      return new Response("event: activity\ndata: " + JSON.stringify({ turn_id: turn, running: true }) +
+        "\n\nevent: reply\ndata: " + JSON.stringify({ reply }) + "\n\n", { headers: { "Content-Type": "text/event-stream" } });
+    }
+    if (url.pathname.endsWith("/threads") && method === "GET") return Response.json({ threads: [] });
+    if (url.pathname.endsWith("/messages") && method === "GET") return Response.json({ messages });
+    return original.call(window, target, options);
+  };
+  const picker = "chat-model-picker";
+  const shown = () => menuKit.shown(picker);
+  const noLevels = async (name, account) => {
+    check(!(await menuKit.levels(picker, name, account)).length &&
+      menuKit.menu(picker).textContent.includes("no levels to choose"), "offered a level Eva does not know for " + name);
+    $("#" + picker).click();
+  };
+  const send = async (message, moved) => {
+    const input = $("#chat-input");
+    input.value = message;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await wait(() => !$("#chat-send-btn").disabled, "cannot send " + message);
+    const before = posts.length;
+    $("#chat-send-btn").click();
+    if (moved) {
+      await wait(() => $("#chat-handoff-send"), "no question about another account");
+      $("#chat-handoff-send").click();
+    }
+    await wait(() => $(".chat-thread")?.textContent.includes("Reply " + (before + 1)), "no answer to " + message);
+    return posts.at(-1);
+  };
+  try {
+    location.hash = "#/";
+    await wait(() => boxKit.agent(), "Chat");
+    $("#refresh-btn").click();
+    await wait(() => loads && $("#chat-model-picker"), "the accounts");
+
+    // A lane from the settings file shows the effort it sends, although Chat cannot change it.
+    await wait(() => shown() === "Demo Box · High", "the lane effort is missing: " + shown());
+    await noLevels("Demo Box");
+    await menuKit.open(picker);
+    const groups = [...menuKit.menu(picker).querySelectorAll(".model-group-name")].map(n => n.textContent);
+    check(groups.join() === "Box,Studio router,Team router,Own server,Desk server", "accounts look the same: " + groups);
+    check(menuKit.rows(picker).filter(r => menuKit.name(r) === "Auto").length === 2, "one account hides the model of the other");
+
+    // The saved effort of an account is marked and can be changed for the next messages.
+    await menuKit.pick(picker, "Auto", "shared:one");
+    await wait(() => shown() === "Auto · Max", "wrong account: " + shown());
+    await menuKit.open(picker);
+    const ticked = menuKit.rows(picker).filter(r => r.getAttribute("aria-selected") === "true");
+    check(ticked.length === 1 && ticked[0].dataset.account === "shared:one", "the selected account is not the only ticked row");
+    await menuKit.levels(picker, "Auto", "shared:one");
+    check(menuKit.sideItems(picker).at(-1).textContent.includes("default"), "the saved effort is not marked");
+    $("#" + picker).click();
+    check(!(await send("First")).chat_model, "sent an effort nobody chose");
+    await menuKit.level(picker, "Auto", "Low", "shared:one");
+    await wait(() => shown() === "Auto · Low", "the effort did not change");
+    check(!/max/i.test($(".model-connection-hint")?.textContent || ""), "another line still names the saved effort");
+    const post = await send("Second");
+    check(post.chat_model === "thinking:low" && post.route.profile_id === "shared:one" && !post.route.confirm_history,
+      "wrong request: " + JSON.stringify(post));
+    check(shown() === "Auto · Low", "forgot the effort");
+
+    // Another account starts from its own effort.
+    await menuKit.pick(picker, "Auto", "shared:two");
+    await wait(() => shown() === "Auto", "the last effort moved to another account: " + shown());
+    await menuKit.pick(picker, "Demo Local");
+    await wait(() => shown() === "Demo Local · High", "wrong saved effort: " + shown());
+    await noLevels("Demo Local");
+
+    // A server that says which levels it takes: Eva's own choice shows, and the model's own can be chosen.
+    await menuKit.pick(picker, "Demo Desk");
+    await wait(() => shown() === "Demo Desk · Medium", "the level Eva asks for is missing: " + shown());
+    const levels = await menuKit.levels(picker, "Demo Desk");
+    check(levels.includes("High") && !levels.includes("Max"), "wrong levels for a local server: " + levels);
+    await menuKit.level(picker, "Demo Desk", "Model’s own");
+    await wait(() => shown() === "Demo Desk · Model’s own", "the model's own level was not chosen: " + shown());
+    check((await send("Third", true)).chat_model === "thinking:default", "the model's own level was not sent");
+    check(document.documentElement.scrollWidth <= innerWidth + 1, "overflow");
+    return "ok";
+  } catch (e) {
+    return e.message;
+  } finally {
+    window.fetch = original;
+  }
+})();

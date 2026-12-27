@@ -1,6 +1,6 @@
 //! One DSH profile per review. Its stdin, child process and empty profile
 //! belong to this request. A dropped browser request also drops both children.
-use super::{desktop, Action, BROKEN};
+use super::{apps, cause::Permission, desktop, question, Action, BROKEN};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -10,9 +10,14 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
+/// The question itself closes after 40 seconds.
+const ANSWER: Duration = Duration::from_secs(45);
+
 pub(super) trait Device: Sync {
     fn start(&self, home: &Path) -> impl Future<Output = Result<Server, &'static str>> + Send;
     fn confirm(&self, action: Action<'_>) -> impl Future<Output = bool> + Send;
+    /// The apps of this computer, or `None` where Eva cannot list them.
+    fn apps(&self) -> impl Future<Output = Option<Vec<apps::App>>> + Send;
 }
 
 pub(super) struct Server {
@@ -85,6 +90,10 @@ pub(super) fn profile(node: &Path, entry: &Path, root: &Path) -> Command {
 }
 
 impl Device for System<'_> {
+    async fn apps(&self) -> Option<Vec<apps::App>> {
+        apps::list().await
+    }
+
     async fn start(&self, home: &Path) -> Result<Server, &'static str> {
         let home = home.to_path_buf();
         let (node, entry) = tokio::task::spawn_blocking(move || desktop::program(&home))
@@ -103,7 +112,10 @@ impl Device for System<'_> {
     }
 
     async fn confirm(&self, action: Action<'_>) -> bool {
-        let (app, label) = action.parts();
+        let (title, text) = question::words(&action, self.0);
+        if let Some(app) = eva_notify::app::find() {
+            return question::ask(&app, &title, &text, ANSWER).await;
+        }
         let Some(mut cmd) = prompt() else {
             return false;
         };
@@ -112,12 +124,8 @@ impl Device for System<'_> {
         };
         clean(&mut cmd, temp.path());
         // The script is constant. The selected display name is data only.
-        let destination = self
-            .0
-            .map(|model| format!("\n\nSend the result to Eva Native · {model} in this chat."))
-            .unwrap_or_default();
-        cmd.env("EVA_REQUEST", format!("{label} · {app}\n\nDeepSeek Computer Use asks to launch, read, capture and control this app. Eva will request just the action above, then close the connection.{destination}\n\nAllow once on this computer?"));
-        match timeout(Duration::from_secs(45), cmd.output()).await {
+        cmd.env("EVA_REQUEST", format!("{title}\n\n{text}"));
+        match timeout(ANSWER, cmd.output()).await {
             Ok(Ok(out)) => {
                 out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "approved"
             }
@@ -126,10 +134,29 @@ impl Device for System<'_> {
     }
 }
 
+/// Only one of two constant pages. The person flips the switch there.
+pub(super) fn settings(page: Permission) -> Option<Command> {
+    let page = match page {
+        Permission::Accessibility => "Privacy_Accessibility",
+        Permission::ScreenRecording => "Privacy_ScreenCapture",
+    };
+    cfg!(target_os = "macos").then(|| {
+        let mut cmd = Command::new("/usr/bin/open");
+        cmd.arg(format!("x-apple.systempreferences:com.apple.preference.security?{page}"));
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+        cmd
+    })
+}
+
+pub(super) async fn open_settings(page: Permission) -> bool {
+    let Some(mut cmd) = settings(page) else { return false };
+    timeout(Duration::from_secs(10), cmd.status()).await.is_ok_and(|done| done.is_ok_and(|status| status.success()))
+}
+
 #[cfg(target_os = "macos")]
 fn prompt() -> Option<Command> {
     let mut cmd = Command::new("/usr/bin/osascript");
-    cmd.args(["-e", r#"set reply to display dialog (system attribute "EVA_REQUEST") with title "Eva · Computer Use" buttons {"Deny", "Allow once"} default button 1 cancel button 1 with icon caution giving up after 40"#,
+    cmd.args(["-e", r#"set reply to display dialog (system attribute "EVA_REQUEST") with title "Eva · Computer Use" buttons {"Deny", "Allow once"} default button 1 cancel button 1 with icon note giving up after 40"#,
         "-e", r#"if (not (gave up of reply)) and (button returned of reply is "Allow once") then return "approved""#]);
     Some(cmd)
 }
@@ -143,7 +170,7 @@ fn prompt() -> Option<Command> {
     }
     let mut cmd = Command::new(path);
     cmd.args(["-NoProfile", "-NonInteractive", "-Command",
-        r#"Add-Type -AssemblyName System.Windows.Forms; if ([System.Windows.Forms.MessageBox]::Show($env:EVA_REQUEST, 'Eva - Computer Use', 'YesNo', 'Warning', 'Button2') -eq 'Yes') { [Console]::WriteLine('approved') }"#]);
+        r#"Add-Type -AssemblyName System.Windows.Forms; if ([System.Windows.Forms.MessageBox]::Show($env:EVA_REQUEST, 'Eva - Computer Use', 'YesNo', 'Question', 'Button2') -eq 'Yes') { [Console]::WriteLine('approved') }"#]);
     Some(cmd)
 }
 

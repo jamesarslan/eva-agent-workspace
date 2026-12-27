@@ -1,9 +1,10 @@
 // Templates are drafts. Only the explicit preview action calls the local renderer.
 import { el } from "./dom.js";
 import { empty, notice, skeleton } from "./components.js";
-import { isLevelVisible, LEVEL_META, nextLevelFor, normalizeLevel } from "./router.js";
+import { isLevelVisible, normalizeLevel } from "./router.js";
 import { guardSavedText } from "./secrets.js";
 import { editTemplate } from "./template-editor.js";
+import { resumeHere, setOpener } from "./drafts.js";
 
 const SECTIONS = [
   { key: "chat", label: "Chat", title: "Chat starters", level: "chat" },
@@ -14,6 +15,7 @@ const SECTIONS = [
 const MULTILINE = new Set([
   "notes", "text", "tasks", "report", "expected", "evidence", "symptom", "feature",
   "examples", "first", "second", "targets", "desktop", "phone",
+  "changes", "alert", "tickets", "note", "checks",
 ]);
 
 function sectionFor(item) {
@@ -21,7 +23,7 @@ function sectionFor(item) {
 }
 
 function visibleAt(item, level) {
-  // All tools includes Factory jobs, even those marked Build.
+  // All options includes Factory jobs, even those marked Build.
   const minimum = item.kind === "factory" ? "work" : item.level || sectionFor(item).level;
   return isLevelVisible(normalizeLevel(minimum), level);
 }
@@ -99,7 +101,8 @@ function buildDetail(props) {
     button("Back to templates", () => props.onCloseDetail?.(), { id: "template-detail-close", class: "template-back" }),
   );
   if (props.onTemplateChange && detail?.revision) {
-    const open = duplicate => editTemplate({ detail, duplicate, onChange: props.onTemplateChange });
+    const open = (duplicate, draft = null) => editTemplate({ detail, duplicate, onChange: props.onTemplateChange, draft });
+    setOpener("template", draft => open(draft.data.duplicate, draft), { owner: box });
     toolbar.append(button("Duplicate", () => open(true), { class: "btn sm quiet", id: "template-duplicate" }));
     if (detail.editable) toolbar.append(button("Edit", () => open(false), { class: "btn sm", id: "template-edit" }));
   }
@@ -202,6 +205,9 @@ function buildCatalog(props, previous) {
   const groups = SECTIONS.filter((group) => isLevelVisible(group.level, level));
   const tab = groups.some((group) => group.key === props.activeTab) ? props.activeTab : "all";
   const catalog = el("div", { id: "template-catalog", hidden: !!props.selectedId });
+  if (props.onTemplateChange) {
+    setOpener("template-new", draft => editTemplate({ level, onChange: props.onTemplateChange, draft }), { owner: catalog });
+  }
   const head = el("div", { class: "page-head templates-head" },
     props.onInsert ? null : el("h1", { class: "title", text: "Templates", tabIndex: -1 }),
     props.onTemplateChange ? button("New template", () => editTemplate({ level, onChange: props.onTemplateChange }), {
@@ -326,10 +332,9 @@ function buildCatalog(props, previous) {
 
   const hidden = items.length - visible.length;
   if (hidden) {
-    const next = LEVEL_META[nextLevelFor(level)]?.label || "All tools";
     head.append(el("div", { id: "templates-show-more-note", class: "templates-more-note" },
-      el("span", { text: hidden + " more in " + next }),
-      props.onOpenShowMore ? button(level === "chat" ? "Show more tools" : "Show folder details",
+      el("span", { text: hidden + (hidden === 1 ? " more template" : " more templates") }),
+      props.onOpenShowMore ? button("Show all",
         (event) => props.onOpenShowMore(event.currentTarget), {
         id: "templates-show-more-btn", class: "btn sm", attrs: { "aria-haspopup": "dialog" },
       }) : null,
@@ -348,6 +353,8 @@ export function renderTemplates(root, props) {
   if (props.selectedId) page.append(buildDetail(props));
   page.append(buildCatalog(props, previous));
   root.replaceChildren(page);
+  // The template a draft belongs to can load after the page.
+  if (props.onTemplateChange && props.detail) resumeHere("template");
   const prompt = page.querySelector("#template-rendered-text");
   if (prompt && prompt.scrollHeight > prompt.clientHeight + 1) {
     const expand = page.querySelector("#template-expand");

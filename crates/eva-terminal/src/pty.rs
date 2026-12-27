@@ -111,6 +111,11 @@ pub trait PtyProcess: Send + Sync {
     /// Return the process exit code if the process has already exited.
     fn exit_code(&self) -> Option<i32>;
 
+    /// The number of the shell's process, when there is a real one.
+    fn process_id(&self) -> Option<u32> {
+        None
+    }
+
     /// Terminate the child process / PTY cleanly (idempotent).
     fn terminate(&self) -> Result<(), TerminalError>;
 }
@@ -226,6 +231,7 @@ struct NativePtyProcess {
     killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>>,
     stream: Arc<Mutex<StreamState>>,
     tx: broadcast::Sender<PtyEvent>,
+    process_id: Option<u32>,
 }
 
 impl NativePtyProcess {
@@ -331,6 +337,10 @@ impl PtyProcess for NativePtyProcess {
             .exit_code
     }
 
+    fn process_id(&self) -> Option<u32> {
+        self.process_id
+    }
+
     fn terminate(&self) -> Result<(), TerminalError> {
         self.shutdown_handles(true);
         Ok(())
@@ -369,7 +379,8 @@ impl PtyBackend for NativePtyBackend {
         let mut child = pair
             .slave
             .spawn_command(cmd)
-            .map_err(|e| TerminalError::SpawnFailed(e.to_string()))?;
+            .map_err(|_| TerminalError::CommandSpawnFailed)?;
+        let process_id = child.process_id();
         // Drop the slave side in the parent immediately so Unix master reads receive EOF when the
         // child exits.
         drop(pair.slave);
@@ -488,6 +499,7 @@ impl PtyBackend for NativePtyBackend {
             killer,
             stream,
             tx,
+            process_id,
         }))
     }
 }

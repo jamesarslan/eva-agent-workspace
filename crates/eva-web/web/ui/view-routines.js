@@ -4,17 +4,27 @@ import { clear, el, formatDateTime, formatDuration } from "./dom.js";
 import { mark, notice, panel, skeleton } from "./components.js";
 import { renderMarkdown } from "./markdown.js";
 import { buildWhatEvaDid } from "./view-chat.js";
+import { dayWords } from "./schedule-days.js";
+import { ownWords, shownKind, TIMED, whenFields } from "./schedule-when.js";
 import { routineTemplates } from "./routine-templates.js";
 import { pluginAccountsList } from "./view-plugins.js";
+import { MY_CHROME } from "./plugin-my-chrome.js";
+import { browserChoice, usualBrowser } from "./routine-browser.js";
+import { changeInChat, refreshSetups, routineBrowser, setupLine, setupList, setups } from "./setup-steps.js";
+import { screensHere } from "./agent-screen.js";
+import { lastStart, startFields, startNote, startsItself, startWords, STARTS, teamLine } from "./routine-start.js";
+import { routineModel, routineModelName } from "./routine-model.js";
+import { phoneChoice } from "./routine-phone.js";
+import { otherEvaRoutines } from "./other-evas.js";
 
 const EXAMPLE_PROMPTS = [
-  "Every weekday at 07:30, check overnight runs in demo-repo and list anything waiting for me",
-  "Every 6 hours, summarize open pull requests and recent build failures",
+  "Every weekday at 08:00, write a short brief of my new e-mail and today’s meetings",
+  "Every Monday at 09:00, tell me what changed in my project last week",
   "When a run fails, read its report and tell me what went wrong",
 ];
 
 const OUTCOME_INFO = {
-  done: { label: "Done", mark: "ok" },
+  done: { label: "Finished, not checked", mark: "idle" },
   failed: { label: "Failed", mark: "down" },
   skipped: { label: "Skipped because the last run was still going", mark: "warn" },
   missed: { label: "Missed while Eva was off", mark: "warn" },
@@ -23,9 +33,24 @@ const OUTCOME_INFO = {
   running: { label: "Running…", mark: "busy" },
 };
 
+const FALLBACK_CAPABILITIES_NOTE =
+  "This routine has no folder of yours and cannot run commands. It can only read the agent’s workspace, the accounts and the websites chosen here.";
+
+export function buildCapabilitiesNode(capabilities) {
+  const text = typeof capabilities?.note === "string" && capabilities.note.trim()
+    ? capabilities.note.trim()
+    : FALLBACK_CAPABILITIES_NOTE;
+  if (capabilities?.warning) {
+    const warn = notice("warn", text);
+    warn.classList.add("routine-capabilities-warning");
+    return warn;
+  }
+  return el("p", { class: "hint routine-capabilities-note", text });
+}
+
 export function routineOutcomeInfo(outcome) {
   const key = String(outcome || "").toLowerCase();
-  return OUTCOME_INFO[key] || { label: "Never run", mark: "idle" };
+  return OUTCOME_INFO[key] || { label: "Has not run yet", mark: "" };
 }
 
 function countRefusedSteps(run) {
@@ -34,15 +59,15 @@ function countRefusedSteps(run) {
 }
 
 export function routineRunOutcome(run) {
-  if (!run) return { label: "Never run", mark: "idle" };
+  if (!run) return { label: "Has not run yet", mark: "" };
   const key = String(run.outcome || "").toLowerCase();
   const refusedCount = countRefusedSteps(run);
   if (key === "done" && refusedCount > 0) {
     return {
       label:
         refusedCount === 1
-          ? "Done, 1 step not run"
-          : "Done, " + refusedCount + " steps not run",
+          ? "Finished, not checked · 1 step not run"
+          : "Finished, not checked · " + refusedCount + " steps not run",
       mark: "idle",
     };
   }
@@ -53,9 +78,10 @@ export function routineRunMarkState(run) {
   return routineRunOutcome(run).mark;
 }
 
-export function formatScheduleWords(schedule) {
+export function formatScheduleWords(schedule, before = "") {
   if (!schedule || typeof schedule !== "object") return "By hand";
   const kind = String(schedule.kind || "manual").toLowerCase();
+  if (startsItself(kind)) return startWords(kind, schedule.on, before);
   if (kind === "daily") {
     const t = typeof schedule.time === "string" && schedule.time.trim() ? schedule.time.trim() : "08:00";
     return "Every day at " + t;
@@ -64,6 +90,9 @@ export function formatScheduleWords(schedule) {
     const t = typeof schedule.time === "string" && schedule.time.trim() ? schedule.time.trim() : "08:00";
     return "Weekdays at " + t;
   }
+  if (kind === "weekly" || kind === "once") {
+    return dayWords(kind, schedule.on) + (schedule.time ? " at " + schedule.time : "");
+  }
   if (kind === "every_hours") {
     const n = Number(schedule.hours);
     const hrs = Number.isFinite(n) && n >= 1 ? Math.round(n) : 6;
@@ -71,9 +100,9 @@ export function formatScheduleWords(schedule) {
   }
   if (kind === "after_run") {
     const when = String(schedule.when || "any").toLowerCase();
-    if (when === "failed") return "After a run fails";
-    if (when === "done") return "After a run succeeds";
-    return "After each run";
+    if (when === "failed") return "After a Work run fails";
+    if (when === "done") return "After a Work run succeeds";
+    return "After each Work run";
   }
   return "By hand";
 }
@@ -166,7 +195,8 @@ function resolveAgentName(agentId, dots) {
 function addedPluginAccounts(pluginsData) {
   const options = new Map();
   for (const app of pluginsData?.plugins || []) {
-    if (!app || app.preview || !app.added) continue;
+    // My Chrome needs somebody there to approve each step.
+    if (!app || app.preview || !app.added || app.id === MY_CHROME) continue;
     for (const account of pluginAccountsList(app)) {
       const label = [app.label, account.label].filter((name,i,a) => name && a.indexOf(name) === i).join(" · ");
       options.set(account.id,{id:account.id,label:label || account.id, ready:account.ready !== false});
@@ -286,15 +316,19 @@ function buildRoutineEditorForm({
   editor,
   dots,
   agentSettings,
+  routines = [],
+  phoneChat,
   addedPlugins,
   saving,
   saveError,
   saveErrorField,
+  outdated,
   onFieldChange,
   onScheduleKindChange,
   onTogglePlugin,
   onSubmit,
   onCancel,
+  onUseSaved,
 }) {
   const isEdit = Boolean(editor && editor.mode === "edit");
   const titleText = isEdit ? "Edit routine" : "Check routine details";
@@ -305,8 +339,32 @@ function buildRoutineEditorForm({
   const agentErr = matchesFieldError(saveErrorField, "agent") ? saveError : "";
   const scheduleErr = matchesFieldError(saveErrorField, "schedule") ? saveError : "";
   const pluginsErr = matchesFieldError(saveErrorField, "plugins") ? saveError : "";
-  const hasFieldError = Boolean(nameErr || promptErr || agentErr || scheduleErr || pluginsErr);
+  const sitesErr = matchesFieldError(saveErrorField, "sites") || matchesFieldError(saveErrorField, "browser") ? saveError : "";
+  const modelErr = matchesFieldError(saveErrorField, "model") ? saveError : "";
+  const hasFieldError = Boolean(nameErr || promptErr || agentErr || scheduleErr || pluginsErr || sitesErr || modelErr);
   const generalError = saveError && !hasFieldError ? saveError : "";
+
+  // Which browser it reads in belongs to the computer that runs Eva.
+  const browserBox = el("div", { class: "studio" });
+  const chooseBrowser = () => {
+    const sites = String(editor.sites || "").split(/[\s,]+/).filter(Boolean);
+    if (sites.length && screensHere && !setups()) return void refreshSetups().then(() => setups() && chooseBrowser());
+    // What the form shows as chosen is what it sends.
+    if (sites.length && !editor.browser) onFieldChange("browser", usualBrowser(setups()?.has_chrome));
+    browserBox.replaceChildren(...(!sites.length ? [] : !screensHere
+      ? [el("small", { class: "hint", text: editor.browser === "my_chrome" ? "It reads them in your own Chrome. You can change that in Eva on the computer that runs it."
+        : "It reads them in the agent’s own browser. The agent needs a screen." })]
+      : [browserChoice({ key: "form", value: editor.browser, sites, hasChrome: setups()?.has_chrome, disabled: Boolean(saving),
+        owner: resolveAgentName(editor.agent, dots), onChange: (v) => { onFieldChange("browser", v); chooseBrowser(); } })]));
+  };
+  chooseBrowser();
+
+  if (outdated) {
+    formPanel.body.append(notice("warn", "This routine was changed after you started. Saving replaces those changes.", {
+      actions: [el("button", { class: "btn sm", type: "button", id: "routine-use-saved", text: "Use the saved version",
+        disabled: Boolean(saving), on: { click: onUseSaved } })],
+    }));
+  }
 
   if (editor.understood && !isEdit) {
     formPanel.body.append(
@@ -343,7 +401,7 @@ function buildRoutineEditorForm({
   );
 
   const scheduleKind = String((editor.schedule && editor.schedule.kind) || "manual");
-  const scheduleTime = (editor.schedule && editor.schedule.time) || "08:00";
+  const scheduleShown = shownKind(scheduleKind, editor.schedule?.on);
   const scheduleHours =
     editor.schedule && Number.isFinite(Number(editor.schedule.hours))
       ? String(editor.schedule.hours)
@@ -363,30 +421,20 @@ function buildRoutineEditorForm({
       el("option", { value: "manual", selected: scheduleKind === "manual", text: "Only when you start it" }),
       el("option", { value: "daily", selected: scheduleKind === "daily", text: "Every day at" }),
       el("option", { value: "weekdays", selected: scheduleKind === "weekdays", text: "Weekdays at" }),
+      el("option", { value: "weekly", selected: scheduleShown === "weekly", text: "Every week on" }),
+      el("option", { value: "weeks", selected: scheduleShown === "weeks", text: "Every few weeks on" }),
+      el("option", { value: "monthly", selected: scheduleKind === "monthly", text: "Every month on" }),
+      el("option", { value: "once", selected: scheduleKind === "once", text: "One time on" }),
       el("option", { value: "every_hours", selected: scheduleKind === "every_hours", text: "Every N hours" }),
-      el("option", { value: "after_run", selected: scheduleKind === "after_run", text: "After a run" }),
+      ...STARTS.map(([value, text]) => el("option", { value, selected: scheduleKind === value, text })),
+      el("option", { value: "after_run", selected: scheduleKind === "after_run", text: "After a Work run" }),
     ],
   );
 
   const scheduleControls = el("div", { class: "routine-schedule-row" }, scheduleSelect);
-  if (scheduleKind === "daily" || scheduleKind === "weekdays") {
-    scheduleControls.append(
-      el("input", {
-        id: "routine-field-schedule-time",
-        class: "routine-time-input",
-        type: "time",
-        value: scheduleTime,
-        disabled: Boolean(saving),
-        attrs: {
-          "aria-label": "Time of day",
-          ...(scheduleErr ? { "aria-invalid": "true" } : {}),
-        },
-        on: {
-          input: (ev) => onFieldChange("schedule_time", ev.target.value),
-          change: (ev) => onFieldChange("schedule_time", ev.target.value),
-        },
-      }),
-    );
+  if (TIMED.includes(scheduleKind)) {
+    scheduleControls.append(...whenFields({ ...editor.schedule, id: editor.id, disabled: Boolean(saving), invalid: Boolean(scheduleErr) },
+      (key, value) => onFieldChange("schedule_" + key, value)));
   } else if (scheduleKind === "every_hours") {
     scheduleControls.append(
       el(
@@ -413,6 +461,13 @@ function buildRoutineEditorForm({
         el("span", { class: "routine-hours-unit", text: "hours" }),
       ),
     );
+  } else if (startsItself(scheduleKind)) {
+    const before = routines.find((r) => r.id === editor.schedule.on)?.name;
+    scheduleControls.append(
+      ...startFields({ kind: scheduleKind, on: editor.schedule.on, hours: editor.schedule.hours, self: editor.id, routines,
+        disabled: Boolean(saving), invalid: Boolean(scheduleErr) }, (key, value) => onFieldChange("schedule_" + key, value)),
+      el("small", { class: "hint routine-start-note", text: startNote({ schedule: scheduleKind, hours: editor.schedule.hours, place: before }) }),
+    );
   } else if (scheduleKind === "after_run") {
     scheduleControls.append(
       el(
@@ -438,7 +493,9 @@ function buildRoutineEditorForm({
   const scheduleUnsureNote = editor.unsure
     ? el("span", {
         class: "routine-unsure-note",
-        text: "Eva was not sure about the schedule and picked Only when you start it. Change it here if you want it to run automatically.",
+        text: editor.cannot
+          ? "Eva has no schedule for “" + editor.cannot + "”, so this runs only when you start it. You can choose the closest one here."
+          : "Eva was not sure about the schedule and picked Only when you start it. Change it here if you want it to run automatically.",
       })
     : null;
 
@@ -453,8 +510,8 @@ function buildRoutineEditorForm({
     const list = el("div", { class: "routine-plugins-list" });
     for (const acc of accounts) {
       const blocked = Array.isArray(allowed) && !allowed.includes(acc.id);
-      const reason = blocked ? "Unavailable to this agent. Review Skills & apps in Agents." :
-        !acc.ready ? "Check this account in Connections." : "";
+      const reason = blocked ? ["Unavailable to this agent. Review ", ["Skills & apps", "#/agents?id=" + encodeURIComponent(currentAgent) + "&section=tools"], " in Agents."] :
+        !acc.ready ? ["Check this account in ", ["Connections", "#/connections"], "."] : null;
       const checkId = "routine-plugin-" + acc.id;
       const isChecked = selectedPlugins.has(acc.id);
       list.append(
@@ -477,8 +534,9 @@ function buildRoutineEditorForm({
             el("span", { class: "routine-plugin-option-name", text: acc.label }),
             el("span", {
               class: "routine-plugin-option-note",
-              text: reason || "Only tools allowed to run without asking are used.",
-            }),
+            }, reason ? reason.map(part => Array.isArray(part)
+              ? el("a", { class: "link", text: part[0], href: part[1] }) : part)
+              : "Only tools allowed to run without asking are used."),
           ),
         ),
       );
@@ -534,6 +592,8 @@ function buildRoutineEditorForm({
       }),
       promptErr ? el("small", { class: "field-error", text: promptErr }) : null,
     ),
+    // Beside the request, so it is read before the schedule and Save.
+    el("div", { id: "routine-capabilities-box" }, buildCapabilitiesNode(editor.capabilities)),
     el(
       "div",
       { class: "field" },
@@ -552,8 +612,36 @@ function buildRoutineEditorForm({
       el("div", { class: "routine-schedule-field" }, scheduleControls, scheduleUnsureNote),
       scheduleErr ? el("small", { class: "field-error", text: scheduleErr }) : null,
     ),
+    el(
+      "div",
+      { class: "field" },
+      el("label", { class: "field-label", attrs: { for: "routine-field-model" }, text: "Model" }),
+      routineModel({ value: editor.model, disabled: Boolean(saving), onChange: (model) => onFieldChange("model", model) }),
+      modelErr ? el("small", { class: "field-error", text: modelErr }) : null,
+    ),
     pluginsField,
-    el("p", {class:"hint",text:"Routines use Eva Native and the agent’s workspace. They can read from selected accounts. They cannot take control of a screen, use private chat notes or approve changes."}),
+    el(
+      "div",
+      { class: "field" },
+      el("label", { class: "field-label", attrs: { for: "routine-field-sites" }, text: "Websites it may read" }),
+      el("input", {
+        id: "routine-field-sites",
+        type: "text",
+        value: editor.sites || "",
+        placeholder: "news.example.com, mail.example.com",
+        disabled: Boolean(saving),
+        attrs: { autocapitalize: "off", spellcheck: "false", "aria-describedby": "routine-sites-hint",
+          ...(sitesErr ? { "aria-invalid": "true" } : {}) },
+        on: { input: (ev) => { onFieldChange("sites", ev.target.value); chooseBrowser(); } },
+      }),
+      el("small", { class: "hint", id: "routine-sites-hint", text: "Optional. The routine opens and reads them." }),
+      sitesErr ? el("small", { class: "field-error", text: sitesErr }) : null,
+      browserBox,
+    ),
+    // A run that the person starts is read here.
+    (scheduleKind !== "manual" || editor.send_result) && phoneChoice({
+      on: Boolean(editor.send_result), saved: Boolean(routines.find((r) => r.id === editor.id)?.send_result), connected: phoneChat,
+      disabled: Boolean(saving), onChange: (on) => onFieldChange("send_result", on) }),
     el(
       "div",
       { class: "actions" },
@@ -584,6 +672,8 @@ function buildRoutineEditorForm({
 
 function buildRunTriggerLine(trigger) {
   if (!trigger || typeof trigger !== "object") return null;
+  const itself = { routine: "Started with the result of ", page: "Started because the page changed: ", files: "Started by a new file: " }[trigger.kind];
+  if (itself) return el("p", { class: "routine-run-trigger", text: itself + (trigger.name || "a routine that was deleted") });
   if (String(trigger.kind || "").toLowerCase() !== "run") return null;
   const runId = typeof trigger.run_id === "string" ? trigger.run_id.trim() : "";
   if (!runId) return null;
@@ -607,7 +697,7 @@ function buildRunTriggerLine(trigger) {
   );
 }
 
-function buildRunHistoryItem(run, routineAgent, onOpenInChat) {
+function buildRunHistoryItem(run, routineAgent, onOpenInChat, inChrome) {
   const outcomeKey = String(run.outcome || "").toLowerCase();
   const outcome = routineRunOutcome(run);
   const dotState = outcome.mark;
@@ -625,7 +715,7 @@ function buildRunHistoryItem(run, routineAgent, onOpenInChat) {
     summaryNode = el("div", {
       class: "routine-run-summary md-body" + (isFailed ? " is-failed" : ""),
     });
-    summaryNode.append(renderMarkdown(run.summary));
+    summaryNode.append(renderMarkdown(run.summary, { breaks: true }));
   }
 
   const refusedNode = refused.length
@@ -634,13 +724,16 @@ function buildRunHistoryItem(run, routineAgent, onOpenInChat) {
         { class: "routine-run-refused" },
         el("span", {
           class: "routine-run-refused-label",
-          text: "Not done because nobody was there to approve",
+          text: refused.some((line) => /^(Could not read|Did not open) /.test(line)) ? "Not done" : "Not done because nobody was there to approve",
         }),
         el(
           "ul",
           { class: "routine-run-refused-list" },
           refused.map((line) => el("li", { text: line })),
         ),
+        !inChrome && refused.some((line) => line.startsWith("Could not read "))
+          ? el("a", { class: "btn link sm", href: "#/agents?id=" + encodeURIComponent(routineAgent || "eva"), text: "Open the agent to sign in" })
+          : null,
       )
     : null;
 
@@ -666,6 +759,7 @@ function buildRunHistoryItem(run, routineAgent, onOpenInChat) {
     ),
     triggerNode,
     summaryNode,
+    run.phone && el("p", { class: "routine-run-trigger", text: run.phone }),
     whatEvaDid,
     refusedNode,
     run.thread_id
@@ -710,14 +804,17 @@ function buildRoutineRow({
   );
   const outcome = routine.last_run
     ? routineRunOutcome(routine.last_run)
-    : { label: "Never run", mark: "idle" };
+    : { label: "Has not run yet", mark: "" };
   const outcomeMark = outcome.mark;
   const scheduleKind = String((routine.schedule && routine.schedule.kind) || "manual").toLowerCase();
-  const scheduleWords = formatScheduleWords(routine.schedule);
+  const scheduleWords = ownWords(scheduleKind, routine.schedule || {}) && routine.words || formatScheduleWords(routine.schedule, routine.after?.name);
+  const started = lastStart(routine);
   const nextRunText =
-    routine.enabled && scheduleKind !== "after_run" && routine.next_run_at
-      ? formatNextRun(routine.next_run_at)
-      : "";
+    routine.enabled && routine.waits
+      ? routine.waits
+      : routine.enabled && scheduleKind !== "after_run" && routine.next_run_at
+      ? "Next: " + formatNextRun(routine.next_run_at)
+      : routine.enabled && scheduleKind === "once" ? "Finished" : "";
   const switchId = "routine-enable-" + id;
 
   const toggleSwitch = el(
@@ -799,10 +896,12 @@ function buildRoutineRow({
       el(
         "span",
         { class: "routine-row-outcome" },
-        mark(outcomeMark),
+        outcomeMark && mark(outcomeMark),
         el("span", { text: outcome.label }),
       ),
     ),
+    started && !isExpanded ? el("span", { class: "routine-row-start", text: started }) : null,
+    routine.prompt && !isExpanded ? el("span", { class: "routine-row-task", text: routine.prompt }) : null,
   );
 
   const head = el(
@@ -820,6 +919,7 @@ function buildRoutineRow({
     },
     head,
     actionError ? el("div", { class: "routine-row-error" }, notice("danger", actionError)) : null,
+    isExpanded ? null : setupLine(routine.agent, id),
   );
 
   if (isExpanded) {
@@ -831,6 +931,8 @@ function buildRoutineRow({
       Array.isArray(routine.plugins) && routine.plugins.length
         ? "Plugins: " + routine.plugins.join(", ")
         : "",
+      routine.sites?.length ? "Reads: " + routine.sites.join(", ") + (routine.browser === "my_chrome" ? " in your Chrome" : "") : "",
+      routine.send_result ? "Sends its answer to your phone chat" : "",
     ]
       .filter(Boolean)
       .join(" · ");
@@ -843,7 +945,9 @@ function buildRoutineRow({
           "div",
           { class: "routine-detail-info" },
           routine.prompt ? el("p", { class: "routine-detail-prompt", text: routine.prompt }) : null,
-          el("p", { class: "routine-detail-meta", text: metaLine }),
+          el("p", { class: "routine-detail-meta" }, metaLine, routine.model ? [" · Model: ", routineModelName(routine.model)] : null),
+          started ? el("p", { class: "routine-detail-meta", text: started }) : null,
+          teamLine(routine.agent, id),
         ),
         confirmingDelete
           ? el(
@@ -868,6 +972,7 @@ function buildRoutineRow({
           : el(
               "div",
               { class: "routine-detail-actions" },
+              changeInChat(routine.agent, id),
               el("button", {
                 class: "btn sm",
                 type: "button",
@@ -883,6 +988,8 @@ function buildRoutineRow({
             ),
       ),
     );
+
+    detail.append(setupList(routine.agent, id), routineBrowser(routine.agent, id));
 
     const historyBox = el(
       "div",
@@ -901,7 +1008,7 @@ function buildRoutineRow({
       } else {
         const list = el("ul", { class: "routine-runs-list" });
         for (const run of runs.slice(0, 20)) {
-          list.append(buildRunHistoryItem(run, routine.agent || "eva", onOpenInChat));
+          list.append(buildRunHistoryItem(run, routine.agent || "eva", onOpenInChat, (routine.browser || "own") !== "own"));
         }
         historyBox.append(list);
       }
@@ -952,6 +1059,8 @@ export function renderRoutines(
     onEditorTogglePlugin,
     onSaveEditor,
     onCancelEditor,
+    editorOutdated,
+    onUseSavedRoutine,
     onToggleExpand,
     onToggleEnabled,
     onRunNow,
@@ -976,11 +1085,11 @@ export function renderRoutines(
           "div",
           { class: "page-head-actions" },
           el("button", {
-            class: "btn primary", type: "button", id: "routine-templates-btn", text: "From template",
+            class: "btn", type: "button", id: "routine-templates-btn", text: "Use a template",
             on: { click: () => routineTemplates(dots,preferredAgent,onUseTemplate) },
           }),
           hasRoutines && !composerOpen && el("button", {
-            class: "btn",
+            class: "btn primary",
             type: "button",
             id: "routines-new-btn",
             text: "New routine",
@@ -1001,7 +1110,7 @@ export function renderRoutines(
         el("h1", { class: "title", text: "Routines", tabindex: -1 }),
         el("p", {
           class: "lede",
-          text: "Ask an agent to check something on a schedule or after a run. Routines can only read. They can’t make changes or run commands.",
+          text: "Things Eva checks for you on a schedule, such as a morning brief. A routine can read, but it can’t change anything or run commands.",
         }),
       ),
       headActions,
@@ -1052,39 +1161,26 @@ export function renderRoutines(
         editor,
         dots,
         agentSettings,
+        routines: data?.routines || [],
+        phoneChat: data?.phone_chat,
         addedPlugins,
         saving,
         saveError,
         saveErrorField,
+        outdated: editorOutdated,
         onFieldChange: onEditorFieldChange,
         onScheduleKindChange: onEditorScheduleKindChange,
         onTogglePlugin: onEditorTogglePlugin,
         onSubmit: onSaveEditor,
         onCancel: onCancelEditor,
+        onUseSaved: onUseSavedRoutine,
       }),
     );
   } else if (!hasRoutines) {
     page.append(
-      el(
-        "div",
-        { class: "routines-empty-head" },
-        el(
-          "div",
-          { class: "routines-empty-copy" },
-          el("p", { class: "routines-empty-title", text: "No routines yet." }),
-          el("p", {
-            class: "routines-empty-text",
-            text: "A routine is a saved check Eva runs on a schedule to read and summarize things for you.",
-          }),
-        ),
-        el("button", {
-          class: "btn primary",
-          type: "button",
-          id: "routines-new-btn",
-          text: "New routine",
-          on: { click: onOpenComposer },
-        }),
-      ),
+      el("p", { class: "routines-empty-text" },
+        "No routines yet. Say what you want in your own words here, or ask in ",
+        el("a", { class: "link", href: "#/chat", text: "Chat" }), ". Nothing starts until you save it."),
     );
     page.append(
       buildMakePromptCard({
@@ -1144,5 +1240,6 @@ export function renderRoutines(
     page.append(list);
   }
 
+  page.append(otherEvaRoutines());
   root.append(page);
 }

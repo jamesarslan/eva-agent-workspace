@@ -43,11 +43,12 @@
     if (u.pathname.includes("/chat/") && opts.method === "POST") turns.push(JSON.parse(opts.body));
     return original.call(window, url, opts);
   };
-  const pill = () => $(".chat-plugins-pill");
+  // The apps of this chat stand behind "+", and "All tools" there opens the whole choice.
+  const note = (entry = "apps") => boxKit.note("chat-plus", entry);
   const box = (n) => $('[data-chat-plugin="' + ids[n] + '"]');
   const dialog = () => $("#chat-plugins[open]");
-  const open = async (pending = false) => {
-    if (!pending) pill().click();
+  const open = async () => {
+    await boxKit.pick("chat-plus", "apps", "all-tools");
     await wait(() => dialog() && box(2), "missing plugin choices");
     fit(dialog(), dialog().querySelector(".dialog-body"), dialog().querySelector(".chat-plugins-actions"));
     check(box(2).disabled && !box(2).checked, "policy excluded account selectable");
@@ -65,7 +66,7 @@
     input.dispatchEvent(new Event("input", { bubbles: true }));
     $("#chat-send-btn").click();
     if ($("#chat-handoff-send")) $("#chat-handoff-send").click();
-    await wait(() => turns.length > before && !pill()?.disabled && !$("#chat-input").value, "missing answer to " + text);
+    await wait(() => turns.length > before && !$("#chat-stop-btn") && !$("#chat-input").value, "missing answer to " + text);
     check(turns.length === before + 1 && JSON.stringify(turns.at(-1).route?.plugins) === JSON.stringify(expected),
       "wrong account filter on " + text);
     check(!pluginWrites.length, "chat changed saved permissions");
@@ -85,15 +86,13 @@
     $("#proj-child-name").value = "browser-lab";
     $("#proj-child-name").dispatchEvent(new Event("input", { bubbles: true }));
     $("#proj-child-name").closest("form").requestSubmit();
-    await wait(() => pill() && $("#chat-model-connection")?.value === "shared:studio-router", "chat setup");
-    check($("#chat-composer-project")?.selectedOptions[0]?.textContent.includes("browser-lab"),
+    await wait(() => boxKit.account() === "shared:studio-router", "chat setup");
+    check(boxKit.text("chat-composer-project").includes("browser-lab"),
       "project not shown while Chat checks it");
-    pill().click();
-    await new Promise(resolve => requestAnimationFrame(resolve));
-    check(dialog()?.innerText.includes("Checking this chat") && !box(0) && $("#chat-send-btn").disabled &&
-      !turns.length && !pluginWrites.length, "tools or send allowed before checking the folder");
+    check(!(await boxKit.list("chat-plus")).includes("apps") && $("#chat-send-btn").disabled && !turns.length && !pluginWrites.length,
+      "tools or send allowed before checking the folder");
     holdProject();
-    await open(true);
+    await open();
     check(box(0).checked && box(1).checked, "not inheriting grants");
     box(1).click();
     await click("Cancel");
@@ -101,25 +100,27 @@
     check(box(1).checked && $("#chat-plugins-default").checked, "cancel changed selection");
     box(1).click();
     await click("Use in chat");
-    check(pill().textContent === "Plugins · 1" && !turns.length, "draft was sent or lost");
+    check(await note() === "1 of 2" && !turns.length, "draft was sent or lost: " + await note());
     await send("Describe the guide", { accounts: [ids[0]] });
     location.hash = "#/settings";
     await wait(() => $("#settings-guide-open"), "open settings");
-    // The thread's plugin pill is restored before the account check finishes.
+    // The choice of this chat is restored before the account check finishes.
     // Exercise that state deliberately instead of racing the loopback response.
     let resume;
     accountRefresh = new Promise(resolve => { resume = resolve; });
     location.hash = "#/";
-    await wait(() => pill()?.textContent === "Plugins · 1", "saved account limit disappeared");
+    await wait(() => $("#chat-send-btn"), "Chat");
     check($("#chat-send-btn")?.disabled, "send enabled before rechecking the saved account");
     resume();
+    accountRefresh = null;
     await wait(() => $("#chat-send-btn")?.disabled === false &&
-      $("#chat-model-connection")?.value === "shared:studio-router", "saved account did not return");
+      boxKit.account() === "shared:studio-router", "saved account did not return");
+    check(await note() === "1 of 2", "saved account limit disappeared");
     await send("Find the next page", { accounts: [ids[0]] });
     await open();
     await click("Turn all off");
     await click("Use in chat");
-    check(pill().textContent === "Plugins off", "off state not visible");
+    check(await note() === "Off", "off state not visible");
     await send("Answer without plugin accounts", { accounts: [] });
     await open();
     check(!box(0).checked && !box(1).checked, "selected off but still checked");
@@ -127,25 +128,24 @@
     await click("Use in chat");
     await send("Use the saved permissions", "restore_defaults");
     await send("Still using the saved permissions", undefined);
-    check(pill().textContent === "Plugins", "default state not restored");
-    const engine = $("#chat-composer-engine");
-    engine.value = "harness";
-    engine.dispatchEvent(new Event("change", { bubbles:true }));
-    await wait(() => $("#chat-composer-engine")?.value === "harness", "switch to native");
-    check(pill().textContent === "Tools", "native tools hidden behind Plugins");
+    check(await note() === "Browser", "default state not restored: " + await note());
+    check(!(await boxKit.list("chat-plus")).includes("skills"), "OMP brings its own skills");
+    await boxKit.use("harness");
+    check((await boxKit.list("chat-plus")).includes("skills"), "skills of Eva Native are missing");
     await open();
     await click("Turn all off");
     $('[data-chat-plugin="server:docs"]').click();
     $('[data-chat-plugin="skill:review"]').click();
     await click("Use in chat");
-    check(pill().textContent === "Tools · 2", "native tool count");
+    check(await note() === "1 of 3" && await note("skills") === "1 of 1", "native tool count: " + await note() + ", " + await note("skills"));
     const native = { native: { accounts: [], servers: ["docs"], skills: ["review"] } };
     await send("Review with docs", native);
     check(turns.at(-1).route.expected_project_id, "missing project check");
     location.hash = "#/settings";
     await wait(() => $("#settings-guide-open"), "open settings");
     location.hash = "#/";
-    await wait(() => pill()?.textContent === "Tools · 2" && !$("#chat-send-btn")?.disabled, "lost native choices");
+    await wait(() => $("#chat-send-btn")?.disabled === false, "Chat again");
+    check(await note() === "1 of 3", "lost native choices");
     await send("Keep using those choices", native);
     return "ok";
   } finally { window.fetch = original; }

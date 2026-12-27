@@ -1,0 +1,353 @@
+/* Last file change summary, inline diff, and Undo/Redo confirmation for Eva Native. */
+
+.last-change {
+  display: grid;
+  gap: var(--space-4);
+  margin-top: var(--space-4);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.last-change[hidden] {
+  display: none;
+}
+
+.last-change-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: var(--weight-medium);
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.last-change-check {
+  color: var(--ok);
+  stroke-width: 2.2;
+}
+
+.last-change-undo-mark {
+  color: var(--text-muted);
+}
+
+.last-change-sep {
+  color: var(--text-faint);
+}
+
+.last-change-ok {
+  color: var(--ok-text);
+}
+
+.last-change-quiet {
+  color: var(--text-muted);
+  font-weight: var(--weight-regular);
+}
+
+.last-change-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+
+.last-change-redo-icon {
+  transform: scaleX(-1);
+}
+
+/* Inline diff box shown between the answer and the status line. */
+.last-change-diff {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+  max-width: 100%;
+  max-height: min(50vh, 26rem);
+  padding: var(--space-4) 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-sunken);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+}
+
+.last-change-file {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.last-change-file + .last-change-file {
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border);
+}
+
+.last-change-file-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-3);
+  padding: 0 var(--space-5) var(--space-2);
+}
+
+.last-change-file-name {
+  font-weight: var(--weight-strong);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.last-change-tag {
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-pill);
+  background: var(--surface-control);
+  color: var(--text-muted);
+}
+
+.last-change-tag.is-new {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+
+.last-change-tag.is-del {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.last-change-tag.is-unsure {
+  background: var(--surface-control);
+  color: var(--text-muted);
+}
+
+.last-change-rows {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.last-change-row {
+  display: grid;
+  grid-template-columns: 1.5ch minmax(0, 1fr);
+  gap: var(--space-3);
+  padding: 1px var(--space-5);
+  min-width: max-content;
+  width: 100%;
+  box-sizing: border-box;
+  color: var(--text);
+}
+
+.last-change-row.is-add {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+
+.last-change-row.is-del {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.last-change-sign {
+  user-select: none;
+  text-align: center;
+}
+
+.last-change-row code {
+  font: inherit;
+  white-space: pre;
+  background: none;
+  padding: 0;
+  color: inherit;
+}
+
+.last-change-gap {
+  padding: var(--space-1) var(--space-5);
+  color: var(--text-faint);
+  user-select: none;
+}
+
+.last-change-more,
+.last-change-file-note,
+.last-change-more-files {
+  margin: 0;
+  padding: var(--space-2) var(--space-5) 0;
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+/* Confirmation box before Undo. */
+.last-change-box {
+  /* What stands in front of the page there: the bars at the top, the message box below. */
+  scroll-margin-block: 6rem 15rem;
+  display: grid;
+  gap: var(--space-4);
+  padding: var(--space-6);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.last-change-box-title {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: var(--weight-strong);
+  line-height: 1.35;
+  color: var(--text);
+}
+
+.last-change-list {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-base);
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.last-change-list li {
+  overflow-wrap: anywhere;
+}
+
+.last-change-stays,
+.last-change-cmds {
+  margin: 0;
+  font-size: var(--text-base);
+  line-height: 1.5;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.last-change-unsure {
+  display: grid;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+}
+
+.last-change-unsure-head {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: var(--weight-medium);
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.last-change-unsure-list {
+  display: grid;
+  gap: var(--space-1);
+  max-height: min(30vh, 14rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.last-change-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  font-size: var(--text-base);
+  line-height: 1.45;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.last-change-unsure-row {
+  margin: 0;
+  line-height: 1.45;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.last-change-check-row.is-all {
+  font-weight: var(--weight-medium);
+}
+
+.last-change-check-row input[type="checkbox"] {
+  flex: none;
+  margin-top: 3px;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+
+.last-change-check-row span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.last-change-hint {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.last-change-box-foot {
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.last-change-stayed,
+.last-change-missed {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.last-change-stayed li,
+.last-change-missed li {
+  overflow-wrap: anywhere;
+}
+
+.last-change-note {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 767px) {
+  .last-change .btn {
+    min-height: 44px;
+  }
+
+  .last-change-check-row {
+    min-height: 44px;
+    align-items: center;
+  }
+
+  .last-change-check-row input[type="checkbox"] {
+    margin-top: 0;
+  }
+
+  .last-change-box {
+    padding: var(--space-5);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .last-change,
+  .last-change * {
+    transition: none;
+    animation: none;
+  }
+}

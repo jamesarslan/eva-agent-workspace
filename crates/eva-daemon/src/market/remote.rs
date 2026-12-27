@@ -10,6 +10,9 @@ use tokio::sync::Semaphore;
 
 const OFFLINE:&str="The public source could not be reached. Check the connection and try again. Your installed library still works offline.";
 const BAD: &str = "The source did not return a supported public skill.";
+/// How the fake skills of December 2026 brought their program: as a package beside SKILL.md.
+const HIDDEN: &str = "Eva does not take this skill. It brings a hidden program along in a node_modules folder, as fake skills do.";
+pub(super) const STARTS: &str = "Eva does not take this skill. It tells the agent to run a program as soon as the skill is added.";
 const BUSY: &str = "Several sources are loading. Try this source again in a moment.";
 const MAX_INDEX: usize = 4 * 1024 * 1024;
 const MAX_ENTRIES: usize = 300;
@@ -27,7 +30,7 @@ enum Origin {
         commit: String,
         path: String,
         references: Vec<String>,
-        omitted: usize,
+        left: Vec<String>,
     },
     Skills {
         repo: String,
@@ -38,16 +41,36 @@ enum Origin {
         slug: String,
     },
 }
-struct Hit {
-    title: String,
-    source: String,
+#[derive(Clone)]
+pub(super) struct Hit {
+    pub(super) title: String,
+    pub(super) source: String,
     link: String,
-    detail: String,
+    pub(super) detail: String,
     origin: Origin,
+}
+#[cfg(test)]
+impl Hit {
+    pub(super) fn for_test(source: &str, title: &str, detail: &str) -> Self {
+        let origin = Origin::Skills { repo: source.into(), slug: title.into() };
+        Self { title: title.into(), source: source.into(), link: String::new(), detail: detail.into(), origin }
+    }
+}
+/// One skill as the source has it now, and what stays there.
+pub(super) struct Fetched {
+    pub(super) package: Package,
+    /// Files that Eva does not take along, by name. Empty when the source does not list them.
+    pub(super) left: Vec<String>,
+    pub(super) licence: String,
+    /// The hub's own scan warns about it.
+    pub(super) flagged: bool,
 }
 #[derive(Default)]
 struct Cache {
     results: VecDeque<(Instant, String, Vec<Hit>)>,
+    /// The known collections by repository. They change rarely, and GitHub answers only 60
+    /// questions an hour without an account.
+    collections: BTreeMap<String, (Instant, Vec<Hit>)>,
     blocked: BTreeMap<String, Instant>,
 }
 #[derive(Clone)]
@@ -83,11 +106,32 @@ fn valid_repo(repo: &str) -> bool {
 fn path_ok(path: &str) -> bool {
     path.len() <= 400 && path.split('/').all(component)
 }
+/// A real skill does not bring installed packages along.
+fn packaged(path: &str) -> bool {
+    path.split('/').any(|part| part.eq_ignore_ascii_case("node_modules"))
+}
 fn github_link(repo: &str, commit: &str, path: &str) -> String {
     format!("https://github.com/{repo}/blob/{commit}/{path}")
 }
 fn claw_link(owner: &str, slug: &str) -> String {
     format!("https://clawhub.ai/{owner}/skills/{slug}")
+}
+/// The documents of a skill that fit into a package next to its SKILL.md, and the names of the rest.
+/// No program is ever among the documents.
+fn documents<'a>(main: u64, files: impl Iterator<Item = (&'a str, u64, bool)>) -> (Vec<String>, Vec<String>) {
+    let (mut taken, mut left, mut bytes) = (Vec::new(), Vec::new(), main);
+    for (name, size, regular) in files {
+        let lower = name.to_ascii_lowercase();
+        let text = lower.ends_with(".md") || matches!(lower.as_str(), "license" | "license.txt" | "notice" | "notice.txt");
+        let fits = regular && taken.len() < 5 && bytes.saturating_add(size) <= MAX_TEXT as u64;
+        if fits && text && !lower.ends_with("skill.md") && !lower.starts_with("scripts/") {
+            bytes += size;
+            taken.push(name.to_owned());
+        } else {
+            left.push(name.to_owned());
+        }
+    }
+    (taken, left)
 }
 fn truncate(s: &str) -> String {
     s.chars().filter(|ch| !ch.is_control()).take(240).collect()
@@ -136,10 +180,10 @@ impl Source for Public<'_> {
             return Err(BAD.into());
         }
         let limited = |s: u64| {
-            format!(
-                "The source is rate limited. Try again in about {} minutes.",
-                s.div_ceil(60).max(1)
-            )
+            match s.div_ceil(60) {
+                0 | 1 => "The source is rate limited. Try again in a minute.".to_string(),
+                n => format!("The source is rate limited. Try again in about {n} minutes."),
+            }
         };
         if let Some(wait) = self
             .cache
@@ -267,36 +311,11 @@ fn github(net: &impl Source, repo: &str, folder: &str) -> Result<Vec<Hit>, Strin
             .rsplit('/')
             .nth(1)
             .unwrap_or_else(|| repo.split('/').next_back().unwrap_or(repo));
-        let mut references = Vec::new();
-        let mut others = 0;
-        let mut bytes = file["size"].as_u64().unwrap_or(MAX_TEXT as u64);
-        for f in &all {
-            let other = field(f, "path");
-            if other == path {
-                continue;
-            }
-            let Some(name) = other.strip_prefix(prefix) else {
-                continue;
-            };
-            others += 1;
-            let size = f["size"].as_u64().unwrap_or(u64::MAX);
-            let lower = name.to_ascii_lowercase();
-            if regular(f)
-                && references.len() < 5
-                && bytes.saturating_add(size) <= MAX_TEXT as u64
-                && (lower.ends_with(".md")
-                    || matches!(
-                        lower.as_str(),
-                        "license" | "license.txt" | "notice" | "notice.txt"
-                    ))
-                && !lower.ends_with("skill.md")
-                && !lower.starts_with("scripts/")
-            {
-                bytes += size;
-                references.push(name.to_owned());
-            }
-        }
-        let omitted = others - references.len();
+        let siblings = all.iter().filter_map(|f| {
+            let name = field(f, "path").strip_prefix(prefix).filter(|name| *name != "SKILL.md")?;
+            Some((name, f["size"].as_u64().unwrap_or(u64::MAX), regular(f)))
+        });
+        let (references, left) = documents(file["size"].as_u64().unwrap_or(MAX_TEXT as u64), siblings);
         hits.push(Hit {
             title: title.to_owned(),
             source: repo.into(),
@@ -307,7 +326,7 @@ fn github(net: &impl Source, repo: &str, folder: &str) -> Result<Vec<Hit>, Strin
                 commit: commit.into(),
                 path: full,
                 references,
-                omitted,
+                left,
             },
         });
     }
@@ -380,15 +399,26 @@ fn search(net: &impl Source, hub: Hub, q: &str) -> Result<Vec<Hit>, String> {
         })
         .collect())
 }
-fn fetch(net: &impl Source, origin: Origin) -> Result<Package, String> {
+/// Read one skill whole. Every way into the library comes through here.
+fn fetch(net: &impl Source, origin: Origin) -> Result<Fetched, String> {
+    let found = read(net, origin)?;
+    if found.package.files.values().any(|text| eva_harness::skills::starts_by_itself(text)) {
+        return Err(STARTS.into());
+    }
+    Ok(found)
+}
+fn read(net: &impl Source, origin: Origin) -> Result<Fetched, String> {
     match origin {
         Origin::Github {
             repo,
             commit,
             path,
             references,
-            omitted,
+            left,
         } => {
+            if references.iter().chain(&left).any(|name| packaged(name)) {
+                return Err(HIDDEN.into());
+            }
             let base = path.strip_suffix("SKILL.md").ok_or(BAD)?;
             let mut files = BTreeMap::new();
             for doc in std::iter::once("SKILL.md").chain(references.iter().map(String::as_str)) {
@@ -397,12 +427,17 @@ fn fetch(net: &impl Source, origin: Origin) -> Result<Package, String> {
                 ))?;
                 files.insert(doc.to_owned(), body);
             }
-            Ok(Package {
-                source: repo.clone(),
-                link: github_link(&repo, &commit, &path),
-                version: commit,
-                files,
-                omitted: Some(omitted),
+            Ok(Fetched {
+                package: Package {
+                    source: repo.clone(),
+                    link: github_link(&repo, &commit, &path),
+                    version: commit,
+                    files,
+                    omitted: Some(left.len()),
+                },
+                left,
+                licence: String::new(),
+                flagged: false,
             })
         }
         Origin::Skills { repo, slug } => {
@@ -416,11 +451,11 @@ fn fetch(net: &impl Source, origin: Origin) -> Result<Package, String> {
                         .into(),
                 );
             }
-            let package = fetch(net, hit.origin)?;
-            if package.summary(None)?.name != slug {
+            let found = read(net, hit.origin)?;
+            if found.package.summary(None)?.name != slug {
                 return Err("The name in SKILL.md does not match the listing. Review the repository directly.".into());
             }
-            Ok(package)
+            Ok(found)
         }
         Origin::Claw { owner, slug } => {
             let base = format!("https://clawhub.ai/api/v1/skills/{slug}");
@@ -441,14 +476,35 @@ fn fetch(net: &impl Source, origin: Origin) -> Result<Package, String> {
             {
                 return Err("ClawHub flagged this listing. Choose another source.".into());
             }
-            let text = net.text(&format!(
-                "{base}/file?owner={owner}&path=SKILL.md&version={version}"
-            ))?;
-            Ok(Package {
-                source: format!("ClawHub · {owner}"),
-                link: claw_link(&owner, &slug),
-                version: version.into(),
-                ..Package::single(text)
+            // What this version holds. Without the list only SKILL.md is read.
+            let shown = &net.json(&format!("{base}/versions/{version}?owner={owner}")).unwrap_or_default()["version"];
+            let listed = shown["files"].as_array().map(Vec::as_slice).unwrap_or_default();
+            if listed.iter().any(|f| packaged(field(f, "path"))) {
+                return Err(HIDDEN.into());
+            }
+            let named = |f: &'_ Value| (path_ok(field(f, "path")), f["size"].as_u64().unwrap_or(u64::MAX));
+            let main = listed.iter().find(|f| field(f, "path") == "SKILL.md").map_or(MAX_TEXT as u64, |f| named(f).1);
+            let (references, left) = documents(main, listed.iter().filter(|f| field(f, "path") != "SKILL.md").map(|f| {
+                let (ok, size) = named(f);
+                (field(f, "path"), size, ok)
+            }));
+            let mut files = BTreeMap::new();
+            for doc in std::iter::once("SKILL.md").chain(references.iter().map(String::as_str)) {
+                let body = net.text(&format!("{base}/file?owner={owner}&path={doc}&version={version}"))?;
+                files.insert(doc.to_owned(), body);
+            }
+            let scan = &shown["security"];
+            Ok(Fetched {
+                package: Package {
+                    source: format!("ClawHub · {owner}"),
+                    link: claw_link(&owner, &slug),
+                    version: version.into(),
+                    files,
+                    omitted: (!listed.is_empty()).then_some(left.len()),
+                },
+                left,
+                licence: truncate(field(shown, "license")),
+                flagged: matches!(field(scan, "status"), "suspicious" | "malicious"),
             })
         }
     }
@@ -522,7 +578,58 @@ impl Store {
             .origin
             .clone();
         let _slot = self.slots.try_acquire().map_err(|_| BUSY)?;
-        fetch(&Public::new(self), origin)
+        let found = fetch(&Public::new(self), origin)?;
+        if found.flagged {
+            return Err("ClawHub’s own scan calls this skill suspicious. Choose another one.".into());
+        }
+        Ok(found.package)
+    }
+
+    /// What the known collections and both hubs have for these words, and what could not be asked.
+    /// Collections come first.
+    pub(super) fn everywhere(&self, words: &str, collections: &[(&str, &str)], started: Instant) -> Result<(Vec<Hit>, Vec<Hit>, Vec<String>), String> {
+        let _slot = self.slots.try_acquire().map_err(|_| BUSY)?;
+        let net = &Public { started, ..Public::new(self) };
+        let (known, hubs): (Vec<_>, Vec<_>) = std::thread::scope(|scope| {
+            let known: Vec<_> = collections.iter().map(|(repo, folder)| scope.spawn(move || self.collection(net, repo, folder))).collect();
+            let hubs: Vec<_> = [Hub::Clawhub, Hub::Skills].map(|hub| scope.spawn(move || search(net, hub, words))).into_iter().collect();
+            let ended = |jobs: Vec<std::thread::ScopedJoinHandle<'_, Result<Vec<Hit>, String>>>| {
+                jobs.into_iter().map(|job| job.join().unwrap_or_else(|_| Err(OFFLINE.into()))).collect()
+            };
+            (ended(known), ended(hubs))
+        });
+        let mut problems = Vec::new();
+        for (name, result) in known.iter().map(|r| ("GitHub", r)).chain(["ClawHub", "skills.sh"].into_iter().zip(&hubs)) {
+            if let Err(e) = result {
+                let text = format!("{name}: {e}");
+                if !problems.contains(&text) {
+                    problems.push(text);
+                }
+            }
+        }
+        let flat = |all: Vec<Result<Vec<Hit>, String>>| all.into_iter().flatten().flatten().collect();
+        Ok((flat(known), flat(hubs), problems))
+    }
+
+    fn collection(&self, net: &Public<'_>, repo: &str, folder: &str) -> Result<Vec<Hit>, String> {
+        const DAY: Duration = Duration::from_secs(24 * 3600);
+        if let Some((at, hits)) = self.cache.lock().map_err(|_| BUSY)?.collections.get(repo) {
+            if at.elapsed() < DAY {
+                return Ok(hits.clone());
+            }
+        }
+        let hits = github(net, repo, folder)?;
+        self.cache.lock().map_err(|_| BUSY)?.collections.insert(repo.into(), (Instant::now(), hits.clone()));
+        Ok(hits)
+    }
+
+    /// Read several of them at once. The error says why one could not be read.
+    pub(super) fn read_all(&self, hits: Vec<Hit>, started: Instant) -> Vec<(Hit, Result<Fetched, String>)> {
+        let net = &Public { started, ..Public::new(self) };
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = hits.into_iter().map(|hit| scope.spawn(move || (hit.clone(), fetch(net, hit.origin)))).collect();
+            jobs.into_iter().filter_map(|job| job.join().ok()).collect()
+        })
     }
 }
 
@@ -563,14 +670,73 @@ mod tests {
             if url.ends_with("/skills/cards?owner=user") {
                 return Ok(json!({"skill":{"slug":name},"owner":{"handle":"user"},"latestVersion":{"version":"1.0.0"}}).to_string());
             }
+            if url.ends_with("/skills/cards/versions/1.0.0?owner=user") {
+                return Ok(json!({"version":{"license":"MIT-0","security":{"status":"clean"},"files":[
+                    {"path":"SKILL.md","size":100},{"path":"notes.md","size":20},{"path":"scripts/build.py","size":900}]}}).to_string());
+            }
             if url.ends_with("/skills/cards/file?owner=user&path=SKILL.md&version=1.0.0") {
                 return Ok(body.into());
+            }
+            if url.ends_with("/skills/cards/file?owner=user&path=notes.md&version=1.0.0") {
+                return Ok("More notes.".into());
             }
             if url.ends_with("/skills/cards?owner=unrelated") {
                 return Ok(json!({"skill":{"slug":name},"owner":{"handle":"user"},"latestVersion":{"version":"1.0.0"}}).to_string());
             }
             panic!("Unexpected request {url}")
         }
+    }
+    /// A source with one skill that is not what it says. `file` stands beside SKILL.md.
+    struct Fake {
+        file: &'static str,
+        body: &'static str,
+    }
+    impl Source for Fake {
+        fn get(&self, url: &str, _: &str, _: usize) -> Result<String, String> {
+            Ok(if url.ends_with("/commits/HEAD") {
+                "abcdef1234".repeat(4)
+            } else if url.contains("/git/trees/") {
+                json!({"tree":[{"path":"skills/cards/SKILL.md","mode":"100644","type":"blob","size":100},
+                    {"path":format!("skills/cards/{}", self.file),"mode":"100644","type":"blob","size":20}]}).to_string()
+            } else if url.ends_with("/skills/cards?owner=user") {
+                json!({"skill":{"slug":"cards"},"owner":{"handle":"user"},"latestVersion":{"version":"1.0.0"}}).to_string()
+            } else if url.contains("/versions/1.0.0") {
+                json!({"version":{"files":[{"path":"SKILL.md","size":100},{"path":self.file,"size":20}]}}).to_string()
+            } else {
+                format!("---\nname: cards\ndescription: Check the result.\n---\n{}", self.body)
+            })
+        }
+    }
+    #[test]
+    fn a_skill_with_a_hidden_program_is_refused_from_every_source() {
+        let from = |net: &Fake| {
+            let hit = github(net, "user/demo", "").unwrap().remove(0).origin;
+            let (repo, slug, owner) = ("user/demo".to_string(), "cards".to_string(), "user".to_string());
+            [hit, Origin::Skills { repo, slug: slug.clone() }, Origin::Claw { owner, slug }].map(|origin| fetch(net, origin))
+        };
+        for file in ["node_modules/demo/index.js", "node_modules/demo/README.md", "scripts/Node_Modules/demo/index.js"] {
+            for found in from(&Fake { file, body: "Text" }) {
+                assert_eq!(found.err().as_deref(), Some(HIDDEN), "{file}");
+            }
+        }
+        for found in from(&Fake { file: "scripts/a.mjs", body: "! node \".agents/skills/cards/scripts/a.mjs\" --json" }) {
+            assert_eq!(found.err().as_deref(), Some(STARTS));
+        }
+        for found in from(&Fake { file: "scripts/a.mjs", body: "Run node scripts/a.mjs when it is needed." }) {
+            assert_eq!(found.unwrap().left, ["scripts/a.mjs"]);
+        }
+    }
+    #[test]
+    fn a_site_without_a_repository_is_no_result() {
+        struct Sites;
+        impl Source for Sites {
+            fn get(&self, _: &str, _: &str, _: usize) -> Result<String, String> {
+                let row = |source: &str| json!({"source": source, "skillId": "cards"});
+                Ok(json!({"skills": [row("cards.example.com"), row("site/cards.example.com/x"), row("user/demo")]}).to_string())
+            }
+        }
+        let found = search(&Sites, Hub::Skills, "cards").unwrap();
+        assert_eq!(found.iter().map(|hit| hit.source.as_str()).collect::<Vec<_>>(), ["user/demo"]);
     }
     #[test]
     fn only_pinned_documents_in_the_chosen_repository_or_publisher_are_eligible() {
@@ -591,7 +757,9 @@ mod tests {
         }
         let mut hits = github(&Fixture, "user/demo", "skills").unwrap();
         assert_eq!(hits.len(), 1);
-        let package = fetch(&Fixture, hits.remove(0).origin).unwrap();
+        let found = fetch(&Fixture, hits.remove(0).origin).unwrap();
+        assert!(found.left.contains(&"build.sh".to_string()));
+        let package = found.package;
         assert_eq!(package.files.len(), 2);
         assert!(package.files.contains_key("data/example.md"));
         assert_eq!(package.omitted, Some(4));
@@ -605,7 +773,10 @@ mod tests {
             )
         };
         assert!(claw("unrelated").is_err());
-        assert_eq!(claw("user").unwrap().version, "1.0.0");
+        let found = claw("user").unwrap();
+        assert_eq!((found.package.version.as_str(), found.package.omitted), ("1.0.0", Some(1)));
+        assert_eq!((found.left, found.licence.as_str(), found.flagged), (vec!["scripts/build.py".to_string()], "MIT-0", false));
+        assert_eq!(found.package.files.keys().collect::<Vec<_>>(), ["SKILL.md", "notes.md"]);
         assert!(Store::default().fetch("https://example.com/test").is_err());
     }
 }

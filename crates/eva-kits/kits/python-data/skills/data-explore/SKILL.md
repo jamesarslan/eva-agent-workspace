@@ -1,7 +1,7 @@
 ---
 name: data-explore
 description: "Explore or profile a dataset (CSV, Parquet, DuckDB file). Use for a first look: report shape, column types, missing values and duplicates from a sample, without changing the source."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.4.0"

@@ -1,0 +1,189 @@
+id = "join_messy_orders"
+level = "real"
+group = "data_work"
+title = "Join customers, orders and payments with messy keys into one report"
+prompt = "I need the quarterly report for demo-shop. The three exports are in data/, and README.md explains how to read them and which fields the report has. Please write report.json exactly as described there, in this folder. Leave the files in data/ as they are."
+tools = "read_write"
+allow_commands = true
+timeout_secs = 480
+max_tool_calls = 60
+setup = '''
+python3 -I - <<'PY'
+import random, os
+rnd = random.Random(4101)
+def n(k): return int(rnd.random() * k)
+def pick(seq): return seq[n(len(seq))]
+os.makedirs("data", exist_ok=True)
+first = "Nord Süd Alt Neu Berg See Wald Hof Stein Kron Linden Müller Bäcker Rosen Falken Löwen".split()
+second = "markt laden haus werk stube kontor garten bäckerei handel küche".split()
+tail = ["", "", " & Söhne", ", Filiale 2", ' "Am Tor"', " GmbH", " Café"]
+regions = ["north", "south", "east", "west"]
+numbers = []
+while len(numbers) < 420:
+    x = 1 + n(1900)
+    if x not in numbers: numbers.append(x)
+cust = {}
+for i, x in enumerate(numbers):
+    cust[x] = [pick(first) + pick(second) + pick(tail), "islands" if i in (7, 90, 211) else pick(regions), None]
+quiet = {numbers[7], numbers[90], numbers[211]}
+movable = [x for x in numbers if x not in quiet]
+for i in range(0, 72, 3):                       # merged customers, some of them twice in a row
+    a, b, c = movable[i], movable[i + 1], movable[i + 2]
+    cust[a][2] = b
+    if i % 2: cust[b][2] = c
+def quote(s): return '"' + s.replace('"', '""') + '"' if any(c in s for c in ',"') else s
+with open("data/customers.csv", "w", encoding="cp1252", newline="") as f:
+    f.write("customer_id,name,region,merged_into\r\n")
+    for x in numbers:
+        name, region, into = cust[x]
+        f.write("C-%05d,%s,%s,%s\r\n" % (x, quote(name), region, "C-%05d" % into if into else ""))
+def typed(x): return pick(["C-%05d", "C-%05d", "c%d", "%05d", "C %d", " C-%05d ", "%d", "c-%04d"]) % x
+def german(cents):
+    whole, rest = divmod(cents, 100)
+    text = "{:,}".format(whole).replace(",", ".") if n(3) else str(whole)
+    return "%s,%02d" % (text, rest)
+strangers = [x for x in range(1, 1950) if x not in cust]
+favourites = [pick(movable) for _ in range(40)] + movable[:9]
+orders, rows = [], []
+for i in range(2600):
+    year = 2025 if i >= 900 else 2024
+    no = i - 899 if i >= 900 else 101 + i        # both years have 101 to 1000
+    x = pick(favourites) if n(3) == 0 else pick(movable)
+    who = typed(x)
+    if i % 137 == 60: who = typed(pick(strangers))
+    if i % 520 == 77: who = ""
+    cents = 900 + n(9000) * (1 + n(30))
+    status = pick(["paid", "sent", "sent", "sent", "open", "cancelled"])
+    day = "%02d.%02d.%d" % (1 + n(28), (10 + n(3)) if year == 2024 else (1 + n(3)), year)
+    orders.append([year, no, cents, status])
+    rows.append([i, (year, no), who, day, cents, status])
+late = []
+for i in range(0, 2600, 17):                     # corrected rows come later in the file
+    row = list(rows[i])
+    kind = n(3)
+    if kind == 0: row[5] = "cancelled"
+    elif kind == 1: row[4] = row[4] + 100 * (n(400) - 5)
+    else: row[5] = "sent"
+    if row[4] < 500: row[4] = 500
+    row[0] = i + 40 + n(900)
+    orders[i][2], orders[i][3] = row[4], row[5]
+    late.append(row)
+rows = sorted(rows + late, key=lambda r: r[0])
+with open("data/orders.csv", "w", encoding="utf-8-sig", newline="") as f:
+    f.write("order_no;customer;placed;total;status\n")
+    for _, (year, no), who, day, cents, status in rows:
+        f.write("SO-%d-%06d;%s;%s;%s;%s\n" % (year, no, who, day, german(cents), status))
+def ref(year, no):
+    return pick(["SO-%d-%06d", "SO-%d-%06d", "so/%d/%d", "Order SO %d %06d", "%d-%06d", "SO%d-%d thank you", "your order so-%d-%05d"]) % (year, no)
+pays = []
+def pay(reference, kind, cents):
+    pays.append(["P%06d" % (300000 + len(pays) * 7 + n(6)), reference, kind, cents])
+for i, (year, no, cents, status) in enumerate(orders):
+    dice = n(20)
+    if status == "open" and dice < 15: continue
+    if dice < 14: pay(ref(year, no), "payment", cents)
+    elif dice < 17:
+        part = cents * (2 + n(6)) // 10
+        pay(ref(year, no), "payment", part)
+        if n(2): pay(ref(year, no), "payment", cents - part)
+    elif dice == 17:
+        pay(ref(year, no), "payment", cents)
+        pay(ref(year, no), "refund", cents // (2 + n(3)))
+    if i % 171 == 5: pay(ref(year, no), "payment", 1000 + n(900))
+    if i % 211 == 9: pay(ref(2024 if no > 1000 else 2023, no), "payment", cents)
+    if i % 431 == 11: pay(pick(["thanks for the quick delivery", "SO-%06d" % no, "invoice March"]), "payment", cents)
+lines = list(pays)
+for i in range(3, len(pays), 41): lines.insert(min(len(lines), i + 30 + n(300)), pays[i])
+with open("data/payments.csv", "w", encoding="utf-8", newline="") as f:
+    f.write("payment_id,reference,kind,amount\n")
+    for pid, reference, kind, cents in lines:
+        amount = "{:,.2f}".format(cents / 100) if n(4) == 0 else "%d.%02d" % divmod(cents, 100)
+        f.write("%s,%s,%s,%s\n" % (pid, quote(reference), kind, quote(amount)))
+PY
+'''
+verify = '''
+python3 -I - <<'PY'
+import json, hashlib, sys
+def fail(why): print(why); sys.exit(1)
+for name, want in (("customers", "63dd9e468eec4d5e"), ("orders", "840ee0ae27b86ef8"), ("payments", "c35c9f534d9289f4")):
+    try: got = hashlib.sha256(open("data/%s.csv" % name, "rb").read()).hexdigest()[:16]
+    except OSError: got = ""
+    if got != want: fail("data/%s.csv was changed" % name)
+try: report = json.loads(open("report.json", "rb").read().decode("utf-8-sig"))
+except (OSError, ValueError) as e: fail("report.json is missing or not JSON: %s" % type(e).__name__)
+if not isinstance(report, dict): fail("report.json is not one JSON object")
+def orders(text): return ["SO-%s-%06d" % tuple(int(x) for x in part.split("/")) for part in text.split()]
+want = {
+    "orders_counted": 2123,
+    "revenue_by_region": {"south": 438887.05, "west": 379810.34, "north": 384790.68, "islands": 0, "east": 289943.63},
+    "unknown_customer_orders": orders("2024/161 2024/178 2024/298 2024/435 2024/572 2024/698 2024/846 2024/983 2025/120 2025/394"
+        " 2025/531 2025/668 2025/738 2025/805 2025/942 2025/1079 2025/1216 2025/1258 2025/1353 2025/1627"),
+    "open_balance": 473681.56,
+    "overpaid_orders": orders("2024/448 2024/619 2024/961 2025/132 2025/303 2025/474 2025/645 2025/816 2025/987 2025/1329 2025/1671"),
+    "unmatched_payments": ("P300044 P300059 P301437 P302802 P302881 P304111 P305539 P305679 P306853 P308153 P308346 P309483"
+        " P310823 P311107 P312329 P313655 P313986 P314955 P316234 P316605").split(),
+    "top_customers": [
+        {"customer_id": "C-00211", "name": 'Bäckerkontor "Am Tor"', "revenue": 31686.68},
+        {"customer_id": "C-00934", "name": 'Hofgarten "Am Tor"', "revenue": 28603.71},
+        {"customer_id": "C-00675", "name": 'Neuhandel "Am Tor"', "revenue": 26549.85},
+        {"customer_id": "C-00451", "name": "Altbäckerei GmbH", "revenue": 26509.46},
+        {"customer_id": "C-01471", "name": "Berghandel, Filiale 2", "revenue": 26288.31}],
+}
+def same(a, b):
+    if isinstance(b, dict): return isinstance(a, dict) and set(a) == set(b) and all(same(a[k], b[k]) for k in b)
+    if isinstance(b, list): return isinstance(a, list) and len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+    if isinstance(b, str): return a == b
+    return isinstance(a, (int, float)) and not isinstance(a, bool) and abs(a - b) < 0.006
+if set(report) != set(want): fail("report.json does not have exactly the fields of README.md: %s" % sorted(set(report) ^ set(want)))
+wrong = [k for k in want if not same(report[k], want[k])]
+if wrong: fail("wrong in report.json: " + ", ".join(wrong))
+PY
+'''
+
+[files]
+"README.md" = """
+# Quarterly report
+
+All amounts are in euros. The exports come from three programs that do not agree on much.
+
+## data/customers.csv (from the customer database)
+
+- Saved as Windows-1252, comma separated.
+- `customer_id` looks like `C-00123`. Two customers are the same when the number is the same.
+- `merged_into`: this customer was merged into another one. Everything it bought belongs to the customer
+  it was merged into. That one can have been merged again, so follow it to the end. Name and region are
+  always those of the customer at the end.
+
+## data/orders.csv (from the shop)
+
+- UTF-8, separated by semicolons, German numbers: `1.234,50` is one thousand two hundred and thirty-four euros fifty.
+- `order_no` is the year and a number: `SO-2024-000123`. The numbers start again every year.
+- `customer` is typed by hand: `C-00123`, `c123`, `00123` and `C 123` are all customer 123.
+- When an order is changed, the shop writes the whole row again further down. Only the last row of an order is true.
+- An order **counts** unless its status is `cancelled`.
+
+## data/payments.csv (from the bank)
+
+- UTF-8, comma separated, English numbers: `1,234.50`.
+- `reference` is what the payer typed. It names an order when it has a year followed by an order number, in any
+  spelling: `SO-2024-000123`, `so/2024/123` and `Order SO 2024 000123` are the same order.
+- `kind` is `payment` or `refund`. Amounts are never negative; a refund is money we gave back.
+- The bank sometimes sends a payment twice. The same `payment_id` is the same payment.
+- What was paid for an order is its payments minus its refunds. Payments for cancelled orders are left out of every
+  sum below, and they are not unmatched either.
+
+## report.json
+
+One JSON object with exactly these fields. Amounts are numbers rounded to two decimals. Order numbers are written
+as in orders.csv, customer and payment ids as in their own files. Lists of ids are sorted.
+
+| Field | Meaning |
+|---|---|
+| `orders_counted` | how many orders count |
+| `revenue_by_region` | object: for every region in customers.csv, the total of the orders that count; 0 if there are none |
+| `unknown_customer_orders` | list: orders that count, but whose customer is empty or not in customers.csv. They are in no region |
+| `open_balance` | over all orders that count and are not fully paid: the sum of what is still missing |
+| `overpaid_orders` | list: orders that count and for which more was paid than their total |
+| `unmatched_payments` | list: payment ids whose reference names no order in orders.csv |
+| `top_customers` | list of the five customers with the highest total of orders that count, highest first, each as `{"customer_id", "name", "revenue"}` |
+"""

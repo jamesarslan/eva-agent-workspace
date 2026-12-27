@@ -120,12 +120,12 @@ pub struct PluginConfig {
     pub known_tool_count: Option<usize>,
     /// Transport settings for connecting to the plugin server.
     pub transport: TransportConfig,
-    /// Tool names (raw server name or `<id>__<tool_name>`) allowed without user approval.
-    pub allowed_without_asking: Vec<String>,
     /// Per-step timeouts.
     pub timeouts: Timeouts,
     /// Size and paging limits.
     pub limits: Limits,
+    /// Keys that are part of the command or the address, so messages can leave them out.
+    pub hidden: Vec<SecretValue>,
 }
 
 impl PluginConfig {
@@ -148,20 +148,9 @@ impl PluginConfig {
         Ok(())
     }
 
-    /// Return `true` if `tool_name` is listed as allowed without asking.
-    ///
-    /// Matches either the raw server tool name (e.g. `search`) or the prefixed harness name
-    /// (e.g. `demo__search`).
-    pub fn is_allowed_without_asking(&self, tool_name: &str) -> bool {
-        let prefixed = prefixed_tool_name(&self.id, tool_name);
-        self.allowed_without_asking
-            .iter()
-            .any(|entry| entry == tool_name || entry == &prefixed)
-    }
-
     /// Collect all non-empty secret values configured for this plugin (for log/error scrubbing).
     pub(crate) fn secrets(&self) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut out: Vec<String> = self.hidden.iter().map(|v| v.expose().to_string()).filter(|v| !v.is_empty()).collect();
         match &self.transport {
             TransportConfig::Stdio { secret_env, .. } => {
                 for v in secret_env.values() {
@@ -360,25 +349,5 @@ mod tests {
         assert!(validate_plugin_id("").is_err());
         assert!(validate_plugin_id("bad id").is_err());
         assert!(validate_plugin_id("bad/id").is_err());
-    }
-
-    #[test]
-    fn allowed_without_asking_matches_raw_or_prefixed() {
-        let cfg = PluginConfig {
-            id: "demo".to_string(),
-            summary: "Demo plugin".to_string(),
-            known_tool_count: Some(2),
-            transport: TransportConfig::Http {
-                url: "http://127.0.0.1:9000/mcp".to_string(),
-                headers: BTreeMap::new(),
-                secret_headers: BTreeMap::new(),
-            },
-            allowed_without_asking: vec!["read_item".to_string(), "demo__list_items".to_string()],
-            timeouts: Timeouts::default(),
-            limits: Limits::default(),
-        };
-        assert!(cfg.is_allowed_without_asking("read_item"));
-        assert!(cfg.is_allowed_without_asking("list_items"));
-        assert!(!cfg.is_allowed_without_asking("delete_item"));
     }
 }

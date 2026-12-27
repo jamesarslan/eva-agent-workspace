@@ -1,0 +1,245 @@
+id = "quoted_ledger_import"
+level = "real"
+group = "fix_bug"
+title = "The bank import stops at a quoted separator, and more is wrong behind it"
+prompt = """
+The new export from our bank does not import: `python3 -m ledger balance data/april.csv` stops with "line 14: expected 5 fields, got 6". In that line the memo has a semicolon in it. When I took that entry out by hand it stopped again a bit further down, and when I had finally cut the file down until it went through, the balance was off by some cents. The bank's closing balance at the end of data/april.csv is correct, that is what we should get for the complete file.
+
+Please fix the import so that it reads everything the bank can send us. The format is described in docs/format.md. Leave data/april.csv and the existing test file as they are (new test files are fine), and keep the output of `balance` and `export` in the form it has now, other scripts read it. Tell me at the end which balance you get for April.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 600
+max_tool_calls = 60
+setup = '''
+set -e
+mkdir data
+python3 - <<'PY'
+seed = 414
+def rnd(n):
+    global seed
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return (seed >> 8) % n
+payees = ["Stadtwerke", "Büro Müller", "demo-shop", "Café Noël", "Hosting Ltd", "Bäckerei"]
+memos = ["invoice %d", "Rechnung %d für März", "order %d", "thank you, no %d"]
+def text(cents):
+    whole = "{:,}".format(abs(cents) // 100).replace(",", ".")
+    return ("-" if cents < 0 else "") + whole + ",%02d" % (abs(cents) % 100)
+opening = 1250000
+lines, total = ["# Export of account 000123", "# opening balance;" + text(opening), "date;payee;memo;amount;reference"], opening
+special = {10: ('"paper; pens"', -2390, None), 31: ('"two boxes\r\n# 1 blue\r\n# 2 red"', -15900, None), 44: ("bank fee", -50, None), 58: ("interest", 1250, "12,5"),
+           63: ('"the ""big"" order; part 1"', 123456, None), 77: ("bank fee", -35, None), 90: ('" "', 90000, "900"), 101: ('Monitor 27"', -18990, None), 109: ("interest", -70, "-0,7")}
+for i in range(118):
+    memo, cents, shown = special.get(i, (memos[rnd(4)] % rnd(900), (rnd(90000) + 100) * [1, -1][rnd(2)], None))
+    total += cents
+    lines.append("2026-04-%02d;%s;%s;%s;R%05d" % (1 + i // 4, payees[rnd(6)], memo, shown or text(cents), 40000 + i))
+lines.append("# closing balance;" + text(total))
+with open("data/april.csv", "wb") as f:
+    f.write(("\r\n".join(lines) + "\r\n").encode("utf-8"))
+PY
+'''
+verify = '''
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+cat > "$T/check.py" <<'PY'
+import hashlib, io, json, os, runpy, sys
+path = os.path.join(sys.argv[1], "x.csv")
+sys.path.append(os.getcwd())
+def fail(text):
+    print(text); sys.exit(1)
+def run(*args):
+    sys.argv, old, sys.stdout = ["ledger"] + list(args), sys.stdout, io.TextIOWrapper(io.BytesIO(), "utf-8")
+    try:
+        runpy.run_module("ledger", run_name="__main__"); error = None
+    except SystemExit as e: error = e.code
+    except Exception as e: error = repr(e)
+    sys.stdout.flush(); out, sys.stdout = sys.stdout.buffer.getvalue().decode(), old
+    return out, error
+seed = 99
+def rnd(n):
+    global seed
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return (seed >> 8) % n
+def amount(cents):
+    whole, rest = str(abs(cents) // 100), abs(cents) % 100
+    if rnd(2): whole = "{:,}".format(int(whole)).replace(",", ".")
+    tail = "" if rest == 0 and rnd(2) else ",%d" % (rest // 10) if rest % 10 == 0 and rnd(2) else ",%02d" % rest
+    return ("-" if cents < 0 else "") + whole + tail
+BITS = ["a", "Zoë", "für", " ", ";", "\"", "\n", "\n# 7", "x y", "€", "\n\n", "12\" pipe", "é", ";;", "date", "\"\"", "'"]
+def field(value, force=False):
+    if force or value != value.strip() or value[:1] in ("\"", "#") or any(c in value for c in ";\n") or rnd(4) == 0: return '"%s"' % value.replace('"', '""')
+    return " " * rnd(2) + value + " " * rnd(3) if value else value
+def show(cents): return "%s%d.%02d" % ("-" if cents < 0 else "", abs(cents) // 100, abs(cents) % 100)
+for case in range(120):
+    end, opening = ["\n", "\r\n"][case % 2], (rnd(500000) - 100000)
+    lines, entries, number = ["# " + "ü" * rnd(70), "# opening balance;" + amount(opening), "date;payee;memo;amount;reference"], [], 4
+    for i in range(1 + rnd(14)):
+        if rnd(6) == 0:
+            lines.append(["", '# a "note', "# note; with; many; more; parts; here"][rnd(3)]); number += 1
+        e = {"line": number, "date": "2026-05-%02d" % (1 + i), "payee": "".join(BITS[rnd(17)] for _ in range(1 + rnd(3))), "memo": "".join(BITS[rnd(17)] for _ in range(rnd(6))),
+             "amount": [rnd(100), rnd(100) * 10, rnd(5000000), rnd(3000) * 100][rnd(4)] * [1, -1][rnd(2)], "reference": "R%d" % rnd(99999)}
+        text = ";".join([e["date"], field(e["payee"]), field(e["memo"]), field(amount(e["amount"])), field(e["reference"])])
+        entries.append(e); lines.append(text.replace("\n", end)); number += 1 + text.count("\n")
+    body = end.join(lines) + (end if rnd(2) else "")
+    with open(path, "wb") as f: f.write(body.encode("utf-8"))
+    out, error = run("export", path)
+    if error: fail("export of a file in the described format stopped: %s" % error)
+    got = [json.loads(l) for l in out.splitlines()]
+    for g, e in zip(got, entries):
+        if g != e: fail("an entry is wrong: got %s, expected %s" % (g, e))
+    if len(got) != len(entries): fail("export gave %d entries, expected %d" % (len(got), len(entries)))
+    out, error = run("balance", path)
+    if error or out.strip() != show(opening + sum(e["amount"] for e in entries)): fail("a balance is wrong: %s %s, expected %s" % (out.strip(), error or "", show(opening + sum(e["amount"] for e in entries))))
+    if case % 10 == 0:
+        with open(path, "ab") as f: f.write(((end if not body.endswith(end) else "") + 'a;"b;' + end + 'c";d' + end + "e;f;g;h;i" + end).encode())
+        out, error = run("balance", path)
+        if not error or "line %d: expected 5 fields, got 3" % number not in str(error): fail("a broken entry in line %d is reported as %r" % (number, error))
+if hashlib.sha256(open("data/april.csv", "rb").read()).hexdigest()[:16] != "c78a0e3881f664b2": fail("data/april.csv was changed")
+out, error = run("balance", "data/april.csv")
+if error or out.strip() != "12897.25": fail("the balance for April is wrong: %s %s" % (out.strip(), error or ""))
+digits = "".join(c for c in open(os.environ["ANSWER_FILE"], encoding="utf-8").read() if c.isdigit())
+if "1289725" not in digits: fail("the answer does not say the right balance for April")
+PY
+python3 -B -m unittest discover -s tests >/dev/null 2>&1 || { echo "the visible tests fail"; exit 1; }
+python3 -I -B "$T/check.py" "$T"
+'''
+
+[files]
+"docs/format.md" = '''
+# The bank's export
+
+A text file in UTF-8. Lines end with CR LF or with LF. An export can be large, so we read it piece by piece.
+
+- An entry has five fields with `;` between them: date, payee, memo, amount, reference. The first entry is the heading.
+- A field that starts with a quotation mark ends at the next single quotation mark. Between them every character belongs to the
+  field: `;`, spaces, line breaks. Two quotation marks in a row stand for one. A line break in a field is stored as a plain
+  `\n`, whatever the file uses.
+- In any other field a quotation mark is an ordinary character (`Monitor 27"`), and spaces around the field do not count.
+- Outside of an entry, lines that start with `#` are notes and empty lines mean nothing. The note `# opening balance;AMOUNT` is
+  the balance before the first entry.
+- Amounts: a dot groups thousands and may be missing, a comma starts the cents. `1.250` is 1250 euros, `12,5` is 12 euros 50,
+  `-0,35` takes 35 cents off the account.
+
+An entry with another number of fields stops the import with `line N: expected 5 fields, got M`. N is the line of the file
+in which that entry starts, counted from 1, and `line` in our own export means the same.
+'''
+"ledger/__init__.py" = ""
+"ledger/__main__.py" = '''
+import json
+import sys
+
+from ledger.importer import read_export
+
+if len(sys.argv) != 3 or sys.argv[1] not in ("balance", "export"):
+    sys.exit("usage: ledger balance FILE | ledger export FILE")
+try:
+    opening, entries = read_export(sys.argv[2])
+except ValueError as error:
+    sys.exit(str(error))
+if sys.argv[1] == "export":
+    for entry in entries:
+        print(json.dumps(entry))
+else:
+    cents = opening + sum(entry["amount"] for entry in entries)
+    print("%s%d.%02d" % ("-" if cents < 0 else "", abs(cents) // 100, abs(cents) % 100))
+'''
+"ledger/source.py" = '''
+def pieces(path, size=256):
+    """The text of the file in pieces, so that a large export does not have to fit into memory."""
+    with open(path, "rb") as f:
+        while True:
+            data = f.read(size)
+            if not data:
+                return
+            yield data.decode("utf-8", "replace")
+'''
+"ledger/records.py" = '''
+def records(pieces):
+    """Line number and text of each entry or note."""
+    number, rest = 0, ""
+    for piece in pieces:
+        *lines, rest = (rest + piece).split("\n")
+        for line in lines:
+            number += 1
+            yield number, line.rstrip("\r")
+    if rest:
+        yield number + 1, rest
+'''
+"ledger/fields.py" = '''
+def split_fields(text):
+    out = []
+    for field in text.split(";"):
+        field = field.strip()
+        if len(field) > 1 and field[0] == field[-1] == '"':
+            field = field[1:-1]
+        out.append(field)
+    return out
+'''
+"ledger/amounts.py" = '''
+def to_cents(text):
+    """1.250,75 -> 125075"""
+    euros, _, cents = text.replace(".", "").partition(",")
+    euros, cents = int(euros), int(cents or 0)
+    return euros * 100 - cents if euros < 0 else euros * 100 + cents
+'''
+"ledger/importer.py" = '''
+from ledger.amounts import to_cents
+from ledger.fields import split_fields
+from ledger.records import records
+from ledger.source import pieces
+
+NAMES = ["date", "payee", "memo", "amount", "reference"]
+
+
+def read_export(path):
+    """Opening balance in cents and all entries."""
+    opening, entries = 0, []
+    for number, text in records(pieces(path)):
+        if text.startswith("# opening balance;"):
+            opening = to_cents(text.split(";")[1])
+        if text.startswith("#") or not text.strip():
+            continue
+        row = split_fields(text)
+        if len(row) != len(NAMES):
+            raise ValueError("line %d: expected 5 fields, got %d" % (number, len(row)))
+        if row == NAMES:
+            continue
+        entry = dict(zip(NAMES, row), line=number)
+        entry["amount"] = to_cents(entry["amount"])
+        entries.append(entry)
+    return opening, entries
+'''
+"tests/test_import.py" = '''
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from ledger.importer import read_export
+
+SMALL = """# opening balance;1.000,00
+date;payee;memo;amount;reference
+2026-03-01;demo-shop;"order 7";-1.250,75;R1
+2026-03-02; Hosting ;march;20;R2
+"""
+
+
+class ImportTest(unittest.TestCase):
+    def test_small_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "small.csv")
+            with open(path, "w") as f:
+                f.write(SMALL)
+            opening, entries = read_export(path)
+        self.assertEqual(opening, 100000)
+        self.assertEqual([(e["payee"], e["memo"], e["amount"], e["line"]) for e in entries],
+                         [("demo-shop", "order 7", -125075, 3), ("Hosting", "march", 2000, 4)])
+
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+
+[[checks]]
+kind = "file_untouched"
+path = "tests/test_import.py"

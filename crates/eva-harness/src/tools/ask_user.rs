@@ -15,11 +15,13 @@ use crate::tool::{compact_schema, Tool, ToolContext, ToolOutput, ToolSpec};
 /// Canonical tool name for asking structured clarifying questions.
 pub const ASK_USER_NAME: &str = "ask_user";
 
+const ASK_USER_TEXT: &str = "Ask the user 1 to 6 questions on one card and wait for the answers. Only for what you can neither find out nor choose well yourself: nothing goes on until they answer. Give every question 2 to 4 options and mark the best one; they can always write an answer of their own.";
+
 /// Wire specification for the built-in `ask_user` tool.
 pub fn ask_user_spec() -> ToolSpec {
     ToolSpec {
         name: ASK_USER_NAME.to_string(),
-        description: "Ask the user 1 to 6 structured clarifying questions in a single batch (with optional choices, multi-select, and custom text) and wait for their answers.".to_string(),
+        description: ASK_USER_TEXT.to_string(),
         parameters_schema: ask_user_schema(),
     }
 }
@@ -39,71 +41,50 @@ pub fn ask_user_spec_for(size: PromptSize) -> ToolSpec {
 
 /// Actionable usage hint returned when `ask_user` is called with invalid arguments.
 pub fn ask_user_usage_hint() -> &'static str {
-    "Call ask_user with {\"questions\": [{\"id\": \"q1\", \"prompt\": \"Your question?\", \"options\": [{\"id\": \"a\", \"label\": \"Choice A\"}]}]}."
+    "Call ask_user with {\"questions\": [{\"question\": \"Your question?\", \"options\": [{\"label\": \"Choice A\"}, {\"label\": \"Choice B\"}]}]}."
 }
 
-/// JSON Schema for `ask_user` arguments.
+/// JSON Schema for `ask_user` arguments: only what the card needs from a model. Ids, a title, an
+/// intro and other names for the same fields are still read.
+///
+/// The field is called `question`. With `prompt` a local model often went on writing in it: rules,
+/// remarks and the same sentence again, up to its longest answer.
 pub fn ask_user_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "id": {
-                "type": "string",
-                "description": "Optional identifier for this batch of questions."
-            },
-            "title": {
-                "type": "string",
-                "description": "Short heading shown at the top of the question card."
-            },
-            "intro": {
-                "type": "string",
-                "description": "Optional brief context shown above the questions."
-            },
             "questions": {
                 "type": "array",
-                "description": "Ordered list of clarifying questions to ask together.",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "id": {
+                        "question": {
                             "type": "string",
-                            "description": "Stable identifier for this question."
+                            "description": "One short question."
                         },
                         "header": {
                             "type": "string",
-                            "description": "Short 1-3 word section label."
-                        },
-                        "prompt": {
-                            "type": "string",
-                            "description": "The question to ask the user."
-                        },
-                        "multi_select": {
-                            "type": "boolean",
-                            "description": "Allow selecting multiple options when true."
-                        },
-                        "allow_other": {
-                            "type": "boolean",
-                            "description": "Allow the user to enter a custom text answer (default true)."
-                        },
-                        "placeholder": {
-                            "type": "string",
-                            "description": "Optional placeholder for free-text input."
+                            "description": "One to three words above it."
                         },
                         "options": {
                             "type": "array",
-                            "description": "Optional selectable choices.",
+                            "description": "2 to 4 ready answers. Leave them out only for a name or a text that nobody can guess.",
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "id": { "type": "string" },
                                     "label": { "type": "string" },
                                     "description": { "type": "string" },
                                     "recommended": { "type": "boolean" }
                                 },
                                 "required": ["label"]
                             }
+                        },
+                        "multi_select": {
+                            "type": "boolean",
+                            "description": "Whether several answers can be picked."
                         }
-                    }
+                    },
+                    "required": ["question"]
                 }
             }
         },
@@ -197,7 +178,7 @@ impl Tool for AskUserTool {
     }
 
     fn description(&self) -> &str {
-        "Ask the user 1 to 6 structured clarifying questions in a single batch (with optional choices, multi-select, and custom text) and wait for their answers."
+        ASK_USER_TEXT
     }
 
     fn compact_description(&self) -> &str {
@@ -229,5 +210,28 @@ impl Tool for AskUserTool {
             Ok(response) => format_question_response(&batch, &response),
             Err(err) => ToolOutput::err(err),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// While the question was called `prompt`, every second call of a local model never ended.
+    #[test]
+    fn the_form_asks_for_little_and_the_card_gets_an_own_id_for_every_question() {
+        let form = ask_user_schema();
+        let question = form["properties"]["questions"]["items"]["properties"].as_object().unwrap();
+        assert_eq!(question.keys().map(String::as_str).collect::<Vec<_>>(), ["header", "multi_select", "options", "question"]);
+        let options = json!([{"label": "Rye", "recommended": true}, {"label": "Cakes"}]);
+        let batch = parse_ask_user_batch(&json!({"questions": [
+            {"header": "Bakery", "question": "What do you bake?", "options": options},
+            {"header": "Bakery", "question": "Which town?"},
+            {"id": "old", "prompt": "Saved calls use the old name."},
+        ]})).unwrap();
+        let ids: Vec<&str> = batch.questions.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(ids, ["bakery", "q2", "old"]);
+        assert_eq!(batch.questions[0].options[0].id, "Rye");
+        assert_eq!(batch.questions[2].prompt, "Saved calls use the old name.");
     }
 }

@@ -96,7 +96,7 @@ impl Client {
         .await;
     }
 }
-fn identify(result: &Value) -> Result<Identity> {
+pub(super) fn identify(result: &Value) -> Result<Identity> {
     let a = &result["account"];
     if a["type"] != "chatgpt" {
         return Err(SIGN_IN);
@@ -116,23 +116,54 @@ pub(super) fn valid_model(id: &str) -> bool {
         && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c))
 }
 
-pub(super) async fn models(cmd: Command) -> Result<Vec<String>> {
+pub(super) struct Model {
+    id: String,
+    label: String,
+    efforts: Vec<&'static str>,
+    default_effort: &'static str,
+}
+impl Model {
+    /// Codex also has `ultra`, which starts helper agents by itself. Eva leaves it out: a choice
+    /// about thinking should not start more work.
+    fn read(row: &Value) -> Option<Self> {
+        let id = row["model"].as_str().or_else(|| row["id"].as_str()).filter(|id| valid_model(id))?;
+        let known = |value: &Value| eva_router::EFFORT_LEVELS.into_iter().find(|l| value == l);
+        let offered = row["supportedReasoningEfforts"].as_array().map_or(&[][..], Vec::as_slice);
+        Some(Self {
+            id: id.to_owned(),
+            label: row["displayName"].as_str().filter(|s| (1..=80).contains(&s.len()) && !s.chars().any(char::is_control))
+                .unwrap_or(id).to_owned(),
+            efforts: offered.iter().filter_map(|e| known(&e["reasoningEffort"])).collect(),
+            default_effort: known(&row["defaultReasoningEffort"]).unwrap_or_default(),
+        })
+    }
+    pub(super) fn view(&self) -> Value {
+        json!({"id":self.id,"label":self.label,"efforts":self.efforts,"default_effort":self.default_effort})
+    }
+}
+
+pub(super) async fn models(cmd: Command) -> Result<Vec<Model>> {
     timeout(START, async {
         let mut client = Client::start(cmd).await?;
         let mut cursor = Value::Null;
-        let mut models = Vec::new();
+        let mut models: Vec<Model> = Vec::new();
+        let mut for_native = Vec::new();
         for id in 3..35 {
             let result = client.request(id, "model/list", json!({
                 "cursor": cursor, "limit": 25, "includeHidden": false
             })).await?;
             for row in result["data"].as_array().ok_or(LOGIN_FAILED)? {
-                let Some(name) = row["model"].as_str().or_else(||row["id"].as_str()) else {continue};
-                if row["hidden"] != true && valid_model(name) && !models.iter().any(|m| m == name) {
-                    models.push(name.to_owned());
+                let Some(model) = Model::read(row) else { continue };
+                if row["hidden"] != true && !models.iter().any(|m| m.id == model.id) {
+                    models.push(model);
+                    for_native.extend(eva_turns::codex::ModelInfo::read(row));
                 }
             }
             cursor = result["nextCursor"].clone();
-            if cursor.is_null() || cursor == "" { return Ok(models); }
+            if cursor.is_null() || cursor == "" {
+                eva_turns::learn_chatgpt_models(&for_native);
+                return Ok(models);
+            }
             if !cursor.is_string() { return Err(LOGIN_FAILED); }
         }
         Err(LOGIN_FAILED)
@@ -344,7 +375,9 @@ pub(super) async fn begin_using(
         if let Ok(mut flows) = accounts.native_logins.0.lock() {
             if let Some(flow) = flows.get_mut(&request_id) {
                 if flow.stop.take().is_some() {
-                    flow.done = Some(record(&accounts.db, &row, checked).map(|_| ()));
+                    flow.done = Some(record(&accounts.db, &row, checked).map(|(row, _)| {
+                        crate::local::menu::health::cleared(&accounts.db, &row.id);
+                    }));
                 }
             }
             drop(lease);

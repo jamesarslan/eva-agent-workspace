@@ -523,6 +523,25 @@ pub(crate) fn begin_custom_failure_streak(db: &EvaDb, key: &str, started_at: &st
         > 0
 }
 
+/// The page of one custom routine.
+pub(crate) fn page_of(id: &str) -> String {
+    format!("#/routines?routine={id}")
+}
+
+/// Tell the person at this computer, without holding up the run. A click opens `page` (`#/...`) of Eva.
+pub(crate) fn desktop_notice(cfg: &EvaConfig, title: &str, text: &str, page: &str) {
+    // Tests must not put messages on the screen of whoever runs them.
+    if !cfg.routines.notifications || cfg!(test) {
+        return;
+    }
+    let (title, text, link) = (format!("Eva · {title}"), text.to_owned(), eva_notify::link(&cfg.server.bind, page));
+    std::thread::spawn(move || {
+        if let Err(e) = eva_notify::show(&eva_notify::Message { title: &title, text: &text, link: &link }) {
+            eprintln!("routines: no desktop notification: {e}");
+        }
+    });
+}
+
 /// Emit one plain notice for a custom routine problem run (audit log + Telegram when configured).
 pub(crate) fn emit_custom_problem_notice(
     cfg: &EvaConfig,
@@ -530,6 +549,7 @@ pub(crate) fn emit_custom_problem_notice(
     key: &str,
     routine_name: &str,
     run_id: &str,
+    outcome: &str,
     reason: &str,
 ) {
     let clean = reason.trim().trim_end_matches('.');
@@ -538,12 +558,17 @@ pub(crate) fn emit_custom_problem_notice(
     } else {
         clean
     };
-    let text = format!("{routine_name} didn't run: {detail}.");
+    let (text, desktop) = if outcome == "failed" {
+        (format!("{routine_name} failed: {detail}."), format!("Failed: {detail}."))
+    } else {
+        (format!("{routine_name} didn't run: {detail}."), format!("Did not run: {detail}."))
+    };
     db.append_audit(
         "eva-routines",
         "routine_notice",
         &format!("routine={key} run={run_id} {text}"),
     );
+    desktop_notice(cfg, routine_name, &desktop, &page_of(key.trim_start_matches("custom:")));
     if cfg.telegram.enabled && cfg.telegram.owner_chat_id != 0 {
         if let Err(e) = crate::telegram::send_owner_text(cfg, &text) {
             eprintln!("routines: custom notice not sent to Telegram: {e}");
@@ -606,10 +631,12 @@ fn last_adc_alert(db: &EvaDb) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(&s).ok().map(|d| d.with_timezone(&Utc))
 }
 
-/// Plain Telegram reminder when the Google Vertex sign-in expires.
+const NO_SIGN_IN_TO_WATCH: &str = "No model that is switched on uses the Google Cloud sign-in";
+
+/// Plain Telegram reminder when Google needs a sign-in for a Vertex model.
 pub fn vertex_reauth_reminder_text(detail: &str) -> String {
     format!(
-        "Your Google Vertex sign-in expired ({detail}). Backup models are handling requests in the meantime. Refresh your sign-in when convenient:\n`gcloud auth application-default login --no-launch-browser`"
+        "Google needs a sign-in for your Vertex model ({detail}). Backup models are handling requests in the meantime. Sign in on the computer that runs Eva when convenient:\n`gcloud auth application-default login --no-launch-browser`"
     )
 }
 
@@ -618,6 +645,9 @@ pub fn start_adc_monitor(cfg: &Arc<EvaConfig>, db: &EvaDb, opts: StartOpts) -> S
     let work: Work = Box::new(move |ctx: &RunCtx| {
         ctx.progress("step", "Checking the Vertex sign-in", None);
         let h = crate::router::probe_vertex_for_config(&c);
+        if !h.enabled {
+            return WorkOutcome::ok(NO_SIGN_IN_TO_WATCH);
+        }
         if h.reachable || !h.needs_reauth {
             return WorkOutcome::ok(if h.reachable { "Vertex sign-in is valid".to_string() } else { format!("Vertex unreachable: {}", h.detail) });
         }
@@ -831,7 +861,7 @@ pub fn spawn(
                 .await;
             }
             let adc_every = cfg.routines.adc_check_interval_mins.max(10) as i64 * 60;
-            let vertex_enabled = cfg.first_vertex_lane().is_some_and(|l| l.enabled);
+            let vertex_enabled = cfg.google_sign_in_lane().is_some();
             if cfg.routines.adc_health_monitor_enabled && vertex_enabled && due(ADC_MONITOR, adc_every, &last_start) {
                 last_start.insert(ADC_MONITOR, now);
                 let (c, d) = (Arc::clone(&cfg), db.clone());
@@ -877,7 +907,7 @@ fn enabled_and_reason(cfg: &EvaConfig, id: &str) -> (bool, Option<String>) {
         MORNING_BRIEF if !cfg.routines.morning_brief_enabled => (false, Some("Switched off in eva.toml ([routines] morning_brief_enabled)".into())),
         MORNING_BRIEF if !brief_delivery_ready(cfg) => (false, Some("It is delivered on Telegram, which is not set up on this server".into())),
         ADC_MONITOR if !cfg.routines.adc_health_monitor_enabled => (false, Some("Switched off in eva.toml ([routines] adc_health_monitor_enabled)".into())),
-        ADC_MONITOR if !cfg.first_vertex_lane().is_some_and(|l| l.enabled) => (false, Some("Google Vertex is switched off".into())),
+        ADC_MONITOR if cfg.google_sign_in_lane().is_none() => (false, Some(NO_SIGN_IN_TO_WATCH.into())),
         _ => (true, None),
     }
 }
@@ -1054,8 +1084,7 @@ mod tests {
     use super::*;
 
     fn temp_db() -> EvaDb {
-        let dir = std::env::temp_dir().join(format!("eva-routines-{}", uuid::Uuid::new_v4().simple()));
-        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        let db = EvaDb::for_test();
         init_schema(&db).unwrap();
         crate::activity::init_schema(&db).unwrap();
         db

@@ -24,7 +24,7 @@ const RUN_WAIT_TIMEOUT_SECS: u64 = 300;
 const RUN_WAIT_MARGIN_SECS: u64 = 5;
 const MAX_ROUTINE_NAME_CHARS: usize = 32;
 const REFUSED_STEPS_HEADING: &str = "Not done because nobody was there to approve:";
-const UNSURE_SCHEDULE_MESSAGE: &str = "I could not tell when to run this, so it will only run when you start it. Use --daily, --weekdays or --every-hours to set a time.";
+const UNSURE_SCHEDULE_MESSAGE: &str = "I could not tell when to run this, so it will only run when you start it. Use --daily, --weekdays, --weekly, --monthly, --once or --every-hours to set a time.";
 
 #[derive(Subcommand)]
 pub(crate) enum RoutinesAction {
@@ -48,13 +48,29 @@ pub(crate) enum RoutinesAction {
         #[arg(long)]
         agent: Option<String>,
 
-        /// Run every day at TIME (for example 08:00, 7:30, or 6:15 pm).
+        /// The only model that answers, by the ID or name of `eva models menu`.
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Run every day at TIME (for example 08:00, 6:15 pm, or 09:00,12:00,15:00).
         #[arg(long, value_name = "TIME")]
         daily: Option<String>,
 
         /// Run on weekdays at TIME (for example 08:00, 7:30, or 6:15 pm).
         #[arg(long, value_name = "TIME")]
         weekdays: Option<String>,
+
+        /// Run on chosen days, for example "mon,thu 09:00" or "fri every 2 weeks 09:00".
+        #[arg(long, value_name = "DAYS TIME")]
+        weekly: Option<String>,
+
+        /// Run on days of the month, for example "first mon 09:00", "1,15 09:00" or "last day 18:00".
+        #[arg(long, value_name = "DAYS TIME")]
+        monthly: Option<String>,
+
+        /// Run one time, for example "2026-12-24 15:00".
+        #[arg(long, value_name = "DATE TIME")]
+        once: Option<String>,
 
         /// Run every N hours (1 to 168).
         #[arg(long, value_name = "N")]
@@ -71,6 +87,10 @@ pub(crate) enum RoutinesAction {
         /// Allow a saved plugin account (may be repeated; replaces drafted plugins).
         #[arg(long = "plugin", value_name = "ACCOUNT")]
         plugins: Vec<String>,
+
+        /// Let it open and read a website in the agent's browser (may be repeated).
+        #[arg(long = "site", value_name = "HOST")]
+        sites: Vec<String>,
     },
 
     /// Show full details for one routine.
@@ -96,13 +116,29 @@ pub(crate) enum RoutinesAction {
         #[arg(long)]
         agent: Option<String>,
 
-        /// Run every day at TIME (for example 08:00, 7:30, or 6:15 pm).
+        /// The only model that answers, by the ID or name of `eva models menu`, or `default`.
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Run every day at TIME (for example 08:00, 6:15 pm, or 09:00,12:00,15:00).
         #[arg(long, value_name = "TIME")]
         daily: Option<String>,
 
         /// Run on weekdays at TIME (for example 08:00, 7:30, or 6:15 pm).
         #[arg(long, value_name = "TIME")]
         weekdays: Option<String>,
+
+        /// Run on chosen days, for example "mon,thu 09:00" or "fri every 2 weeks 09:00".
+        #[arg(long, value_name = "DAYS TIME")]
+        weekly: Option<String>,
+
+        /// Run on days of the month, for example "first mon 09:00", "1,15 09:00" or "last day 18:00".
+        #[arg(long, value_name = "DAYS TIME")]
+        monthly: Option<String>,
+
+        /// Run one time, for example "2026-12-24 15:00".
+        #[arg(long, value_name = "DATE TIME")]
+        once: Option<String>,
 
         /// Run every N hours (1 to 168).
         #[arg(long, value_name = "N")]
@@ -123,6 +159,14 @@ pub(crate) enum RoutinesAction {
         /// Remove all allowed plugin accounts from the routine.
         #[arg(long, conflicts_with = "plugins")]
         no_plugins: bool,
+
+        /// Let it read a website in the browser it uses (may be repeated; replaces existing sites).
+        #[arg(long = "site", value_name = "HOST", conflicts_with = "no_sites")]
+        sites: Vec<String>,
+
+        /// Stop the routine from opening websites.
+        #[arg(long)]
+        no_sites: bool,
     },
 
     /// Start a routine now and wait for the answer (unless --no-wait is given).
@@ -187,6 +231,9 @@ pub(crate) struct RoutineSchedule {
     pub(crate) hours: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) when: Option<String>,
+    /// Days for `weekly` (`mon,thu`) and `monthly` (`first mon`), or the date for `once` (`2026-12-24`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) on: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +241,15 @@ pub(crate) struct RunTrigger {
     pub(crate) kind: String,
     pub(crate) run_id: String,
     pub(crate) outcome: String,
+    /// The routine before it, or what was new at a page or in a folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+}
+
+/// The routine that one starts after.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct After {
+    pub(crate) name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,6 +283,30 @@ pub(crate) struct RoutineRun {
     pub(crate) tools_used: Vec<ToolUsed>,
     #[serde(default)]
     pub(crate) refused: Vec<String>,
+    /// Whether its answer went to the phone chat, in Eva's words.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) phone: String,
+}
+
+/// A schedule in Eva's own words, with the next three times it would start.
+#[derive(Debug, Deserialize)]
+pub(crate) struct When {
+    schedule: RoutineSchedule,
+    #[serde(default)]
+    pub(crate) words: Option<String>,
+    #[serde(default)]
+    pub(crate) next: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RoutineCapabilities {
+    pub(crate) note: String,
+    #[serde(default)]
+    pub(crate) warning: bool,
+    #[serde(default)]
+    pub(crate) has_folder: bool,
+    #[serde(default)]
+    pub(crate) can_run_commands: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,18 +317,39 @@ pub(crate) struct Routine {
     #[serde(default = "default_agent")]
     pub(crate) agent: String,
     pub(crate) schedule: RoutineSchedule,
+    /// Eva's own words for a schedule with a time. An older Eva leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) words: Option<String>,
     #[serde(default = "default_enabled")]
     pub(crate) enabled: bool,
     #[serde(default)]
     pub(crate) plugins: Vec<String>,
+    #[serde(default)]
+    pub(crate) sites: Vec<String>,
+    /// The one model that answers, as `lane:<id>[:<level>]`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) model: String,
+    /// `own`, `my_chrome` or `ended`. An older Eva leaves it out.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) browser: String,
+    /// The whole answer also goes to the phone chat. Only the person turns this on, in Eva.
+    #[serde(default)]
+    pub(crate) send_result: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) created_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) updated_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) next_run_at: Option<String>,
+    /// What it waits for before it runs on its schedule, in words.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) waits: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) after: Option<After>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_run: Option<RoutineRun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) capabilities: Option<RoutineCapabilities>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +380,14 @@ struct RoutinesListResponse {
 #[derive(Debug, Serialize)]
 struct DraftRequest<'a> {
     text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plugins: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sites: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedule: Option<&'a RoutineSchedule>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -288,6 +397,13 @@ struct DraftResponse {
     understood: String,
     #[serde(default)]
     unsure: bool,
+    /// The rule in the sentence that no schedule of Eva can keep.
+    #[serde(default)]
+    cannot: Option<String>,
+    #[serde(default)]
+    next: Vec<String>,
+    #[serde(default)]
+    capabilities: Option<RoutineCapabilities>,
 }
 
 #[derive(Debug, Serialize)]
@@ -298,6 +414,12 @@ struct UpsertRoutineRequest {
     schedule: RoutineSchedule,
     enabled: bool,
     plugins: Vec<String>,
+    /// Left out unless it changes, so Eva keeps the saved list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sites: Option<Vec<String>>,
+    /// Left out unless it changes. Empty stands for the agent's usual models.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -321,6 +443,8 @@ struct OkResponse {
 struct CancelledAddOutput {
     created: bool,
     routine: DraftRoutine,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capabilities: Option<RoutineCapabilities>,
 }
 
 #[derive(Debug, Serialize)]
@@ -376,12 +500,17 @@ fn run_routines_with<R: BufRead>(
             yes,
             name,
             agent,
+            model,
             daily,
             weekdays,
+            weekly,
+            monthly,
+            once,
             every_hours,
             manual,
             after_run,
             plugins,
+            sites,
         } => cmd_add(
             client,
             AddArgs {
@@ -389,12 +518,17 @@ fn run_routines_with<R: BufRead>(
                 yes,
                 name,
                 agent,
+                model,
                 daily,
                 weekdays,
+                weekly,
+                monthly,
+                once,
                 every_hours,
                 manual,
                 after_run,
                 plugins,
+                sites,
             },
             is_tty,
             reader,
@@ -407,13 +541,19 @@ fn run_routines_with<R: BufRead>(
             name,
             prompt,
             agent,
+            model,
             daily,
             weekdays,
+            weekly,
+            monthly,
+            once,
             every_hours,
             manual,
             after_run,
             plugins,
             no_plugins,
+            sites,
+            no_sites,
         } => cmd_edit(
             client,
             EditArgs {
@@ -421,13 +561,19 @@ fn run_routines_with<R: BufRead>(
                 name,
                 prompt,
                 agent,
+                model,
                 daily,
                 weekdays,
+                weekly,
+                monthly,
+                once,
                 every_hours,
                 manual,
                 after_run,
                 plugins,
                 no_plugins,
+                sites,
+                no_sites,
             },
             json,
             style,
@@ -452,12 +598,17 @@ struct AddArgs {
     yes: bool,
     name: Option<String>,
     agent: Option<String>,
+    model: Option<String>,
     daily: Option<String>,
     weekdays: Option<String>,
+    weekly: Option<String>,
+    monthly: Option<String>,
+    once: Option<String>,
     every_hours: Option<u32>,
     manual: bool,
     after_run: Option<String>,
     plugins: Vec<String>,
+    sites: Vec<String>,
 }
 
 struct EditArgs {
@@ -465,13 +616,19 @@ struct EditArgs {
     name: Option<String>,
     prompt: Option<String>,
     agent: Option<String>,
+    model: Option<String>,
     daily: Option<String>,
     weekdays: Option<String>,
+    weekly: Option<String>,
+    monthly: Option<String>,
+    once: Option<String>,
     every_hours: Option<u32>,
     manual: bool,
     after_run: Option<String>,
     plugins: Vec<String>,
     no_plugins: bool,
+    sites: Vec<String>,
+    no_sites: bool,
 }
 
 fn emit_daemon_err(err: DaemonError, route_404_means_older: bool, json: bool) -> io::Result<ExitCode> {
@@ -542,9 +699,11 @@ fn format_routines_table_at(
         .iter()
         .map(|routine| {
             let name = truncate_name(&routine.name, MAX_ROUTINE_NAME_CHARS);
-            let when = format_schedule_words(&routine.schedule);
+            let when = when_words(routine);
             let next = if !routine.enabled {
                 "off".to_string()
+            } else if !routine.waits.is_empty() {
+                routine.waits.clone()
             } else {
                 routine
                     .next_run_at
@@ -611,21 +770,40 @@ fn cmd_add<R: BufRead>(
         args.every_hours,
         args.manual,
         args.after_run.as_deref(),
-    ) {
+    )
+    .and_then(|other| with_days(args.weekly.as_deref(), args.monthly.as_deref(), args.once.as_deref(), other)) {
         Ok(ov) => ov,
         Err(msg) => return emit_error(&msg, json, 2),
+    };
+
+    let model = match args.model.as_deref().map(|m| model_choice(client, m)).transpose() {
+        Ok(model) => model,
+        Err(msg) => return emit_error(&msg, json, 1),
     };
 
     let draft_resp: DraftResponse = match client.post_json(
         "/api/routines/custom/draft",
         &DraftRequest {
             text: &args.sentence,
+            agent: args.agent.as_deref(),
+            plugins: (!args.plugins.is_empty()).then_some(args.plugins.as_slice()),
+            sites: (!args.sites.is_empty()).then_some(args.sites.as_slice()),
+            schedule: schedule_override.as_ref(),
         },
     ) {
         Ok(r) => r,
         Err(err) => return emit_daemon_err(err, true, json),
     };
 
+    if let Some(rule) = draft_resp.cannot.as_deref().filter(|_| schedule_override.is_none()) {
+        return emit_error(
+            &format!("Eva has no schedule for \"{rule}\", so nothing was created. Choose the closest one with --daily, --weekdays, --weekly, --monthly, --once or --every-hours, or --manual to start it yourself."),
+            json,
+            2,
+        );
+    }
+
+    let capabilities = draft_resp.capabilities;
     let mut draft = draft_resp.routine;
     if let Some(name) = args.name {
         draft.name = name;
@@ -634,28 +812,54 @@ fn cmd_add<R: BufRead>(
         draft.agent = agent;
     }
     let had_schedule_override = schedule_override.is_some();
+    let (mut understood, mut next) = (draft_resp.understood.trim().to_string(), draft_resp.next);
     if let Some(sched) = schedule_override {
+        understood = format_schedule_words(&sched);
+        next.clear();
         draft.schedule = sched;
+        // An older Eva cannot say it. Then saving is what checks the schedule.
+        match client.post_json::<_, When>("/api/routines/custom/when", &draft.schedule) {
+            Ok(when) => {
+                understood = when.words.unwrap_or(understood);
+                (draft.schedule, next) = (when.schedule, when.next);
+            }
+            Err(err @ DaemonError::BadRequest { .. }) => return emit_daemon_err(err, true, json),
+            Err(_) => {}
+        }
     }
     if !args.plugins.is_empty() {
         draft.plugins = args.plugins;
     }
 
-    let understood_line = if had_schedule_override || draft_resp.understood.trim().is_empty() {
-        format_schedule_words(&draft.schedule)
-    } else {
-        draft_resp.understood.trim().to_string()
-    };
+    if understood.is_empty() {
+        understood = format_schedule_words(&draft.schedule);
+    }
 
     if !json {
         out_line("Understood:")?;
         out_line(&format!("  Name:     {} (change with --name)", draft.name))?;
-        out_line(&format!("  Schedule: {understood_line}"))?;
+        out_line(&format!("  Schedule: {understood}"))?;
+        if let Some(next) = next_times(&next, Local::now()) {
+            out_line(&format!("  Next:     {next}"))?;
+        }
         out_line(&format!("  Agent:    {}", draft.agent))?;
+        if let Some(model) = model.as_deref().filter(|m| !m.is_empty()) {
+            out_line(&format!("  Model:    {}", model_words(model)))?;
+        }
         if !draft.plugins.is_empty() {
             out_line(&format!("  Plugins:  {}", draft.plugins.join(", ")))?;
         }
-        out_line(&format!("  Prompt:   {}", draft.prompt))?;
+        if !args.sites.is_empty() {
+            out_line(&format!("  Reads:    {}", args.sites.join(", ")))?;
+        }
+        out_line(&format!("  Prompt:   {}", eva_tui::visible(&draft.prompt)))?;
+        if let Some(caps) = &capabilities {
+            if caps.warning {
+                out_line(&style.yellow(&format!("  Warning:  {}", caps.note)))?;
+            } else {
+                out_line(&style.dim(&format!("  Note:     {}", caps.note)))?;
+            }
+        }
         if draft_resp.unsure && !had_schedule_override {
             out_line(UNSURE_SCHEDULE_MESSAGE)?;
         }
@@ -675,6 +879,7 @@ fn cmd_add<R: BufRead>(
                     return print_json(&CancelledAddOutput {
                         created: false,
                         routine: draft,
+                        capabilities,
                     });
                 }
                 out_line("Cancelled. No routine was created.")?;
@@ -691,15 +896,20 @@ fn cmd_add<R: BufRead>(
         schedule: draft.schedule,
         enabled: draft.enabled,
         plugins: draft.plugins,
+        sites: (!args.sites.is_empty()).then_some(args.sites),
+        model,
     };
 
-    let created: Routine = match client.post_json("/api/routines/custom", &req) {
+    let mut created: Routine = match client.post_json("/api/routines/custom", &req) {
         Ok(r) => r,
         Err(DaemonError::BadRequest { .. }) if req.schedule.kind == "after_run" => {
             return emit_error(OLDER_AFTER_RUN_MESSAGE, json, 1);
         }
         Err(err) => return emit_daemon_err(err, true, json),
     };
+    if created.capabilities.is_none() {
+        created.capabilities = capabilities;
+    }
 
     if json {
         return print_json(&created);
@@ -709,9 +919,23 @@ fn cmd_add<R: BufRead>(
         "Created routine '{}' ({}) — {}.",
         created.name,
         created.id,
-        format_schedule_words(&created.schedule)
+        when_words(&created)
     )))?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// What Eva saves for the model that a person named: `default` is the empty choice, and `lane:<id>`
+/// or `lane:<id>:<level>` is one already.
+fn model_choice(client: &DaemonClient, asked: &str) -> Result<String, String> {
+    match asked.trim() {
+        "default" => Ok(String::new()),
+        ready if ready.starts_with("lane:") => Ok(ready.into()),
+        name => crate::models_menu_cmd::own_model(client, name),
+    }
+}
+
+fn model_words(saved: &str) -> String {
+    format!("only {}", saved.strip_prefix("lane:").unwrap_or(saved))
 }
 
 fn cmd_show(
@@ -742,17 +966,23 @@ fn cmd_edit(
     let has_changes = args.name.is_some()
         || args.prompt.is_some()
         || args.agent.is_some()
+        || args.model.is_some()
         || args.daily.is_some()
         || args.weekdays.is_some()
+        || args.weekly.is_some()
+        || args.monthly.is_some()
+        || args.once.is_some()
         || args.every_hours.is_some()
         || args.manual
         || args.after_run.is_some()
         || !args.plugins.is_empty()
-        || args.no_plugins;
+        || args.no_plugins
+        || !args.sites.is_empty()
+        || args.no_sites;
 
     if !has_changes {
         return emit_error(
-            "Nothing to change; pass at least one of --name, --prompt, --agent, --daily, --weekdays, --every-hours, --manual, --after-run, --plugin, or --no-plugins.",
+            "Nothing to change; pass at least one of --name, --prompt, --agent, --model, --daily, --weekdays, --weekly, --monthly, --once, --every-hours, --manual, --after-run, --plugin, --no-plugins, --site, or --no-sites.",
             json,
             2,
         );
@@ -764,7 +994,8 @@ fn cmd_edit(
         args.every_hours,
         args.manual,
         args.after_run.as_deref(),
-    ) {
+    )
+    .and_then(|other| with_days(args.weekly.as_deref(), args.monthly.as_deref(), args.once.as_deref(), other)) {
         Ok(ov) => ov,
         Err(msg) => return emit_error(&msg, json, 2),
     };
@@ -772,6 +1003,11 @@ fn cmd_edit(
     let routine = match resolve_routine(client, &args.target) {
         Ok(r) => r,
         Err(err) => return emit_resolve_err(err, json),
+    };
+
+    let model = match args.model.as_deref().map(|m| model_choice(client, m)).transpose() {
+        Ok(model) => model,
+        Err(msg) => return emit_error(&msg, json, 1),
     };
 
     let plugins = if args.no_plugins {
@@ -789,6 +1025,8 @@ fn cmd_edit(
         schedule: schedule_override.unwrap_or(routine.schedule),
         enabled: routine.enabled,
         plugins,
+        sites: (args.no_sites || !args.sites.is_empty()).then(|| args.sites.clone()),
+        model,
     };
 
     let path = format!("/api/routines/custom/{}", routine.id);
@@ -817,6 +1055,8 @@ fn format_edit_bad_request(message: &str, field: Option<&str>, args: &EditArgs) 
         Some("name") => Some("--name"),
         Some("prompt") => Some("--prompt"),
         Some("agent") => Some("--agent"),
+        Some("model") => Some("--model"),
+        Some("sites") => Some("--site"),
         Some("plugins") => Some(if args.no_plugins {
             "--no-plugins"
         } else {
@@ -829,6 +1069,12 @@ fn format_edit_bad_request(message: &str, field: Option<&str>, args: &EditArgs) 
                 Some("--daily")
             } else if args.weekdays.is_some() {
                 Some("--weekdays")
+            } else if args.weekly.is_some() {
+                Some("--weekly")
+            } else if args.monthly.is_some() {
+                Some("--monthly")
+            } else if args.once.is_some() {
+                Some("--once")
             } else if args.every_hours.is_some() {
                 Some("--every-hours")
             } else if args.manual {
@@ -840,7 +1086,7 @@ fn format_edit_bad_request(message: &str, field: Option<&str>, args: &EditArgs) 
             } else if field == Some("schedule.when") {
                 Some("--after-run")
             } else {
-                Some("--daily/--weekdays/--every-hours/--manual/--after-run")
+                Some("--daily/--weekdays/--weekly/--monthly/--once/--every-hours/--manual/--after-run")
             }
         }
         Some(other) => return format!("{message} ({other})"),
@@ -862,16 +1108,29 @@ fn print_routine_details(routine: &Routine, style: &Style) -> io::Result<()> {
     out_line(&format!("Name:      {}", routine.name))?;
     out_line(&format!("ID:        {}", routine.id))?;
     out_line(&format!("Status:    {status}"))?;
-    out_line(&format!("Schedule:  {}", format_schedule_words(&routine.schedule)))?;
+    out_line(&format!("Schedule:  {}", when_words(&routine)))?;
     out_line(&format!("Agent:     {}", routine.agent))?;
+    if !routine.model.is_empty() {
+        out_line(&format!("Model:     {}", model_words(&routine.model)))?;
+    }
     if let Some(ref next) = routine.next_run_at {
         out_line(&format!(
             "Next run:  {}",
             format_timestamp_local(next, now, true)
         ))?;
     }
+    if !routine.waits.is_empty() {
+        out_line(&format!("Next run:  {}", routine.waits))?;
+    }
     if !routine.plugins.is_empty() {
         out_line(&format!("Plugins:   {}", routine.plugins.join(", ")))?;
+    }
+    if !routine.sites.is_empty() {
+        let place = if routine.browser == "my_chrome" { " (in your Chrome)" } else { "" };
+        out_line(&format!("Reads:     {}{place}", routine.sites.join(", ")))?;
+    }
+    if routine.send_result {
+        out_line("When done: Sends its answer to your phone chat")?;
     }
     out_line(&format!("Prompt:    {}", routine.prompt))?;
     if let Some(ref run) = routine.last_run {
@@ -889,6 +1148,9 @@ fn print_routine_details(routine: &Routine, style: &Style) -> io::Result<()> {
                 out_line(&format!("Summary:   {summary}"))?;
             }
         }
+        if !run.phone.is_empty() {
+            out_line(&run.phone)?;
+        }
         print_refused_steps(&run.refused, "")?;
     }
     Ok(())
@@ -898,7 +1160,9 @@ fn print_refused_steps(refused: &[String], indent: &str) -> io::Result<()> {
     if refused.is_empty() {
         return Ok(());
     }
-    out_line(&format!("{indent}{REFUSED_STEPS_HEADING}"))?;
+    // A website that gave no page is not a missing approval. Its line says what to do.
+    let websites = refused.iter().any(|step| step.starts_with("Could not read ") || step.starts_with("Did not open "));
+    out_line(&format!("{indent}{}", if websites { "Not done:" } else { REFUSED_STEPS_HEADING }))?;
     for item in refused {
         out_line(&format!("{indent}  {item}"))?;
     }
@@ -1097,9 +1361,12 @@ fn cmd_runs(
             .as_deref()
             .unwrap_or("")
             .replace('\n', " ");
-        out_line(&format!("  {:<22} {:<12} {}", started, outcome, summary))?;
+        out_line(&format!("  {:<22} {:<22} {}", started, outcome, summary))?;
         if let Some(ref trigger) = run.trigger {
             out_line(&format!("    {}", format_trigger_line(trigger)))?;
+        }
+        if !run.phone.is_empty() {
+            out_line(&format!("    {}", run.phone))?;
         }
         print_refused_steps(&run.refused, "    ")?;
     }
@@ -1125,6 +1392,8 @@ fn cmd_set_enabled(
         schedule: routine.schedule,
         enabled,
         plugins: routine.plugins,
+        sites: None,
+        model: None,
     };
     let path = format!("/api/routines/custom/{}", routine.id);
     let updated: Routine = match client.put_json(&path, &req) {
@@ -1277,24 +1546,27 @@ fn build_schedule_override(
             time: None,
             hours: None,
             when: Some(canonical.to_string()),
+            on: None,
         }));
     }
     if let Some(time) = daily {
-        let canonical = parse_schedule_time(time, "--daily")?;
+        let canonical = parse_schedule_times(time, "--daily")?;
         return Ok(Some(RoutineSchedule {
             kind: "daily".to_string(),
             time: Some(canonical),
             hours: None,
             when: None,
+            on: None,
         }));
     }
     if let Some(time) = weekdays {
-        let canonical = parse_schedule_time(time, "--weekdays")?;
+        let canonical = parse_schedule_times(time, "--weekdays")?;
         return Ok(Some(RoutineSchedule {
             kind: "weekdays".to_string(),
             time: Some(canonical),
             hours: None,
             when: None,
+            on: None,
         }));
     }
     if let Some(hours) = every_hours {
@@ -1306,6 +1578,7 @@ fn build_schedule_override(
             time: None,
             hours: Some(hours),
             when: None,
+            on: None,
         }));
     }
     if manual {
@@ -1314,9 +1587,57 @@ fn build_schedule_override(
             time: None,
             hours: None,
             when: None,
+            on: None,
         }));
     }
     Ok(None)
+}
+
+/// `--weekly "mon,thu 09:00"`, `--monthly "first mon 09:00"` and `--once "2026-12-24 15:00"`: the
+/// days or date first, then the time. Eva checks the days and the date itself.
+fn with_days(
+    weekly: Option<&str>,
+    monthly: Option<&str>,
+    once: Option<&str>,
+    other: Option<RoutineSchedule>,
+) -> Result<Option<RoutineSchedule>, String> {
+    let all = [
+        ("--weekly", "weekly", weekly, "mon,thu 09:00"),
+        ("--monthly", "monthly", monthly, "first mon 09:00"),
+        ("--once", "once", once, "2026-12-24 15:00"),
+    ];
+    let mut given = all.into_iter().filter_map(|(option, kind, value, example)| Some((option, kind, value?, example)));
+    let Some((option, kind, value, example)) = given.next() else { return Ok(other) };
+    if let Some((second, ..)) = given.next() {
+        return Err(format!("Cannot combine {option} with {second}; choose one schedule option."));
+    }
+    if other.is_some() {
+        return Err(format!(
+            "Cannot combine {option} with another schedule option; choose one."
+        ));
+    }
+    // The time is the part from the first word with a colon, or the last word.
+    let words: Vec<&str> = value.split_whitespace().collect();
+    let at = words
+        .iter()
+        .position(|w| w.contains(':'))
+        .unwrap_or(words.len().saturating_sub(1));
+    if at == 0 {
+        return Err(format!("Write {option} like \"{example}\"."));
+    }
+    Ok(Some(RoutineSchedule {
+        kind: kind.into(),
+        time: Some(parse_schedule_times(&words[at..].join(" "), option)?),
+        hours: None,
+        when: None,
+        on: Some(words[..at].join(" ")),
+    }))
+}
+
+/// One time of day, or several with a comma between them.
+pub(crate) fn parse_schedule_times(value: &str, option: &str) -> Result<String, String> {
+    let times: Result<Vec<String>, String> = value.split(',').map(|time| parse_schedule_time(time, option)).collect();
+    times.map(|times| times.join(","))
 }
 
 fn parse_schedule_time(value: &str, option: &str) -> Result<String, String> {
@@ -1411,10 +1732,16 @@ fn format_trigger_line(trigger: &RunTrigger) -> String {
         "done" => "succeeded",
         other => other,
     };
-    format!("Started after run {} {outcome_word}", trigger.run_id)
+    let name = trigger.name.as_deref().unwrap_or("another routine");
+    match trigger.kind.as_str() {
+        "routine" => format!("Started with the result of {name}"),
+        "page" => "Started because a page changed".into(),
+        "files" => format!("Started by {}", trigger.name.as_deref().unwrap_or("a new file")),
+        _ => format!("Started after run {} {outcome_word}", trigger.run_id),
+    }
 }
 
-fn format_timestamp_local(
+pub(crate) fn format_timestamp_local(
     raw: &str,
     now_local: DateTime<Local>,
     capitalize_day: bool,
@@ -1446,7 +1773,24 @@ fn format_timestamp_local(
     }
 }
 
+/// The next times of a schedule on one line.
+pub(crate) fn next_times(next: &[String], now_local: DateTime<Local>) -> Option<String> {
+    // A single time is the schedule itself.
+    let times = || next.iter().map(|at| format_timestamp_local(at, now_local, true));
+    (next.len() > 1).then(|| times().collect::<Vec<_>>().join(" · "))
+}
+
+/// When a saved routine runs. It knows the name of the routine before it.
+fn when_words(routine: &Routine) -> String {
+    match routine.after.as_ref().filter(|_| routine.schedule.kind == "after_routine") {
+        Some(after) if after.name.is_empty() => "After a routine that was deleted".into(),
+        Some(after) => format!("After {}", after.name),
+        None => routine.words.clone().unwrap_or_else(|| format_schedule_words(&routine.schedule)),
+    }
+}
+
 pub(crate) fn format_schedule_words(schedule: &RoutineSchedule) -> String {
+    let on = schedule.on.as_deref().unwrap_or_default();
     match schedule.kind.as_str() {
         "manual" => "Manual".to_string(),
         "daily" => match &schedule.time {
@@ -1457,26 +1801,59 @@ pub(crate) fn format_schedule_words(schedule: &RoutineSchedule) -> String {
             Some(t) => format!("Weekdays at {t}"),
             None => "Weekdays".to_string(),
         },
+        "weekly" | "monthly" | "once" => {
+            let day = match schedule.kind.as_str() {
+                "once" => format!("Once on {on}"),
+                "monthly" => format!("Every month on {on}"),
+                _ => {
+                    let names: Vec<String> = on.split(',').map(capitalize).collect();
+                    format!("Every {}", names.join(", "))
+                }
+            };
+            match &schedule.time {
+                Some(t) => format!("{day} at {t}"),
+                None => day,
+            }
+        }
         "every_hours" => match schedule.hours {
             Some(1) => "Every hour".to_string(),
             Some(n) => format!("Every {n} hours"),
             None => "Periodically".to_string(),
         },
         "after_run" => match schedule.when.as_deref() {
-            Some("failed") => "After a run fails".to_string(),
-            Some("done") => "After a run succeeds".to_string(),
-            _ => "After each run".to_string(),
+            Some("failed") => "After a Work run fails".to_string(),
+            Some("done") => "After a Work run succeeds".to_string(),
+            _ => "After each Work run".to_string(),
         },
+        "after_routine" => "After another routine".to_string(),
+        "page_changes" => format!("When {} changes", on.trim_start_matches("https://").trim_end_matches('/')),
+        "new_files" => format!("When a file arrives, changes or is deleted in {on}"),
         other => other.to_string(),
     }
 }
 
-fn style_outcome(outcome: &str, style: &Style) -> String {
+/// `mon` as `Mon`.
+fn capitalize(day: &str) -> String {
+    let mut chars = day.trim().chars();
+    chars.next().map_or_else(String::new, |c| {
+        c.to_uppercase().collect::<String>() + chars.as_str()
+    })
+}
+
+fn outcome_label(outcome: &str) -> &str {
     match outcome {
-        "done" => style.green(outcome),
-        "failed" => style.red(outcome),
-        "running" | "skipped" | "missed" | "interrupted" | "stopped" => style.yellow(outcome),
-        _ => outcome.to_string(),
+        "done" => "finished, not checked",
+        other => other,
+    }
+}
+
+fn style_outcome(outcome: &str, style: &Style) -> String {
+    let label = outcome_label(outcome);
+    match outcome {
+        "done" => label.to_string(),
+        "failed" => style.red(label),
+        "running" | "skipped" | "missed" | "interrupted" | "stopped" => style.yellow(label),
+        _ => label.to_string(),
     }
 }
 
@@ -1494,6 +1871,7 @@ mod tests {
                 time: None,
                 hours: None,
                 when: None,
+                on: None,
             }),
             "Manual"
         );
@@ -1503,6 +1881,7 @@ mod tests {
                 time: Some("08:00".into()),
                 hours: None,
                 when: None,
+                on: None,
             }),
             "Every day at 08:00"
         );
@@ -1512,6 +1891,7 @@ mod tests {
                 time: Some("07:30".into()),
                 hours: None,
                 when: None,
+                on: None,
             }),
             "Weekdays at 07:30"
         );
@@ -1521,6 +1901,7 @@ mod tests {
                 time: None,
                 hours: Some(1),
                 when: None,
+                on: None,
             }),
             "Every hour"
         );
@@ -1530,6 +1911,7 @@ mod tests {
                 time: None,
                 hours: Some(6),
                 when: None,
+                on: None,
             }),
             "Every 6 hours"
         );
@@ -1539,8 +1921,9 @@ mod tests {
                 time: None,
                 hours: None,
                 when: Some("any".into()),
+                on: None,
             }),
-            "After each run"
+            "After each Work run"
         );
         assert_eq!(
             format_schedule_words(&RoutineSchedule {
@@ -1548,8 +1931,9 @@ mod tests {
                 time: None,
                 hours: None,
                 when: Some("failed".into()),
+                on: None,
             }),
-            "After a run fails"
+            "After a Work run fails"
         );
         assert_eq!(
             format_schedule_words(&RoutineSchedule {
@@ -1557,8 +1941,9 @@ mod tests {
                 time: None,
                 hours: None,
                 when: Some("done".into()),
+                on: None,
             }),
-            "After a run succeeds"
+            "After a Work run succeeds"
         );
     }
 
@@ -1624,6 +2009,27 @@ mod tests {
     }
 
     #[test]
+    fn weekly_monthly_and_once_take_days_and_a_time() {
+        let week = with_days(Some("mon, thu 9:00"), None, None, None).unwrap().unwrap();
+        assert_eq!((week.kind.as_str(), week.on.as_deref()), ("weekly", Some("mon, thu")));
+        assert_eq!(week.time.as_deref(), Some("09:00"));
+        let shown = RoutineSchedule { on: Some("mon,thu".into()), ..week };
+        assert_eq!(format_schedule_words(&shown), "Every Mon, Thu at 09:00");
+        let once = with_days(None, None, Some("2026-12-24 3:15 pm"), None).unwrap().unwrap();
+        assert_eq!(format_schedule_words(&once), "Once on 2026-12-24 at 15:15");
+        assert!(with_days(Some("mon"), None, None, None).unwrap_err().contains("mon,thu 09:00"));
+        assert!(with_days(Some("mon 9:00"), None, Some("2026-12-24 9:00"), None).unwrap_err().contains("--weekly with --once"));
+        assert!(with_days(Some("mon 9:00"), None, None, Some(once)).unwrap_err().contains("--weekly"));
+        assert!(with_days(None, None, None, None).unwrap().is_none());
+        let on = |weekly, monthly| with_days(weekly, monthly, None, None).unwrap().map(|s| (s.kind, s.on.unwrap(), s.time.unwrap())).unwrap();
+        assert_eq!(on(None, Some("first mon 9:00")), ("monthly".into(), "first mon".into(), "09:00".into()));
+        assert_eq!(on(None, Some("1,15 9:00, 5 pm")), ("monthly".into(), "1,15".into(), "09:00,17:00".into()));
+        assert_eq!(on(Some("fri every 2 weeks 9:00"), None), ("weekly".into(), "fri every 2 weeks".into(), "09:00".into()));
+        let day = build_schedule_override(Some("9:00,12:00,3 pm"), None, None, false, None).unwrap().unwrap();
+        assert_eq!(day.time.as_deref(), Some("09:00,12:00,15:00"));
+    }
+
+    #[test]
     fn resolves_run_wait_timeout_from_flag_or_config() {
         let dir = std::env::temp_dir().join(format!(
             "eva-cli-timeout-test-{}",
@@ -1664,6 +2070,7 @@ mod tests {
         assert_eq!(
             format_trigger_line(&RunTrigger {
                 kind: "run".into(),
+                name: None,
                 run_id: "run-1234".into(),
                 outcome: "failed".into(),
             }),
@@ -1672,6 +2079,7 @@ mod tests {
         assert_eq!(
             format_trigger_line(&RunTrigger {
                 kind: "run".into(),
+                name: None,
                 run_id: "run-5678".into(),
                 outcome: "done".into(),
             }),
@@ -1728,13 +2136,22 @@ mod tests {
                 time: Some("07:30".into()),
                 hours: None,
                 when: None,
+                on: None,
             },
+            words: None,
             enabled: true,
             plugins: vec![],
+            sites: vec![],
+            model: String::new(),
+            browser: String::new(),
+            send_result: false,
             created_at: None,
             updated_at: None,
             next_run_at: None,
+            waits: String::new(),
+            after: None,
             last_run: None,
+            capabilities: None,
         };
         let found_id = match_routine_by_id_or_name(vec![r1.clone()], "rt_1").unwrap();
         assert_eq!(found_id.id, "rt_1");
@@ -1772,13 +2189,22 @@ mod tests {
                     time: Some("07:30".into()),
                     hours: None,
                     when: None,
+                    on: None,
                 },
+                words: None,
                 enabled: true,
                 plugins: vec![],
+                sites: vec![],
+                model: String::new(),
+                browser: String::new(),
+                send_result: false,
                 created_at: None,
                 updated_at: None,
                 next_run_at: Some("Mon, Dec 7 at 07:30".into()),
+                waits: String::new(),
+                after: None,
                 last_run: None,
+                capabilities: None,
             },
             Routine {
                 id: "rt_2".into(),
@@ -1790,13 +2216,22 @@ mod tests {
                     time: None,
                     hours: None,
                     when: None,
+                    on: None,
                 },
+                words: None,
                 enabled: false,
                 plugins: vec![],
+                sites: vec![],
+                model: String::new(),
+                browser: String::new(),
+                send_result: false,
                 created_at: None,
                 updated_at: None,
                 next_run_at: None,
+                waits: String::new(),
+                after: None,
                 last_run: None,
+                capabilities: None,
             },
         ];
         let style = Style { color: false };
@@ -1815,5 +2250,13 @@ mod tests {
         let r2_next = lines[2][..lines[2].find("off").unwrap()].chars().count();
         let r2_last = lines[2][..lines[2].find("never").unwrap()].chars().count();
         assert_eq!((r2_when, r2_next, r2_last), (when_col, next_col, last_col));
+    }
+
+    #[test]
+    fn a_finished_run_is_never_green() {
+        let color = Style { color: true };
+        assert_eq!(style_outcome("done", &color), "finished, not checked");
+        let failed = style_outcome("failed", &color);
+        assert!(failed.contains("failed") && failed.contains("\x1b["));
     }
 }

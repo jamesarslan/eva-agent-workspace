@@ -202,6 +202,9 @@ pub struct ActionOutcome {
 }
 
 /// Set or replace one key in Eva's core memory, writing the `memory_delta_patch` audit line.
+///
+/// Core notes reach every chat. The note becomes a draft for the owner when the
+/// agent keeps its own notes, or when the turn read text that others wrote.
 pub fn patch_memory(
     db: &EvaDb,
     actor: &str,
@@ -209,30 +212,83 @@ pub fn patch_memory(
     key: &str,
     value: &str,
     category: &str,
+    guard: &NoteGuard,
 ) -> ActionOutcome {
+    let refuse = |message: String| ActionOutcome { ok: false, notice: None, message };
     if let Err(e) = cap.allows(ActionKind::WriteSpace) {
-        return ActionOutcome {
-            ok: false,
-            notice: None,
-            message: e,
+        return refuse(e);
+    }
+    let category = if category.trim().eq_ignore_ascii_case("rule") { "constraint" } else { category };
+    if let Some(reason) = guard.reason() {
+        return match guard.drafts.as_ref().map(|drafts| drafts.stage_note(db, key, value, category)) {
+            Some(Ok(())) => ActionOutcome {
+                ok: true,
+                notice: None,
+                message: format!("Drafted {key} for the person to review. It is not saved yet. {reason}"),
+            },
+            Some(Err(e)) => refuse(format!("The note was not saved. {e}")),
+            None => refuse(format!("The note was not saved. {reason}")),
         };
     }
-    match db.patch_core_state(key, value, category) {
-        Ok(()) => {
+    // Say this before the note counts against the room that is left.
+    if let Err(e) = crate::memory::core_note_fits(key, value) {
+        return refuse(e);
+    }
+    if let Some(full) = db.core_notes_full(key, value, category) {
+        return refuse(full);
+    }
+    match db.save_core_note(key, value, category, crate::memory::Origin::Agent) {
+        Ok(undo) => {
             db.append_audit(actor, "memory_delta_patch", "Saved a core note");
             let note = memory_updated_note(key);
             ActionOutcome {
                 ok: true,
                 message: note.clone(),
-                notice: Some(MessageNotice::new("memory_saved", note)),
+                notice: Some(MessageNotice { undo, ..MessageNotice::new("memory_saved", note) }),
             }
         }
-        Err(e) => ActionOutcome {
-            ok: false,
-            notice: None,
-            message: format!("Could not update memory: {e}"),
-        },
+        Err(e) => refuse(format!("Could not update memory: {e}")),
     }
+}
+
+/// Decides whether an agent may save a core note in this turn.
+#[derive(Clone, Default)]
+pub struct NoteGuard {
+    /// The agent keeps its own notes and never writes the shared ones.
+    pub separate: bool,
+    /// Set once the turn has read files, web pages, tool results or other text
+    /// that the owner may not have written.
+    pub outside: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Where drafts wait for the owner. `None` when nobody can review them.
+    pub drafts: Option<crate::agent_spaces::suggestions::Pending>,
+}
+
+impl NoteGuard {
+    pub fn for_agent(db: &EvaDb) -> Self {
+        Self {
+            separate: db.agent.as_ref().is_some_and(|p| !p.options.shared_memory),
+            // Someone else may have written a file that came with the question.
+            outside: std::sync::Arc::new((!db.turn_files().is_empty()).into()),
+            drafts: None,
+        }
+    }
+
+    fn reason(&self) -> Option<&'static str> {
+        if self.separate {
+            Some("This agent keeps its own notes apart from the shared ones.")
+        } else if self.outside.load(std::sync::atomic::Ordering::Relaxed) {
+            Some("This answer read files, web pages or tool results, so a person has to check the note first.")
+        } else {
+            None
+        }
+    }
+}
+
+/// Tools whose results can hold text written by someone other than the owner.
+/// A project file counts too, and so does a worker that reads files for the agent.
+pub fn reads_outside_content(tool: &str) -> bool {
+    matches!(tool, "read_page" | "search_web" | "use_plugin_tool" | "live_lookup" | "agent_screen" | "remote_sessions"
+        | "run_command" | "read_file" | "search_files" | "list_dir" | "task" | "watch_video" | "look_on_computer" | "work_on_computer")
 }
 
 /// Save or update a Space page, writing the `eva_save_space` audit line.
@@ -283,9 +339,10 @@ pub struct DraftOutcome {
 }
 
 /// Queue an outbound draft for human review after running the evidence gate. Never sends directly.
+/// `lanes` are the models of the turn that wrote it: no other one gets to read the text.
 #[allow(clippy::too_many_arguments)]
 pub fn queue_draft(
-    cfg: &EvaConfig,
+    lanes: &[eva_router::Lane],
     db: &EvaDb,
     actor: &str,
     dot_id: &str,
@@ -313,7 +370,7 @@ pub fn queue_draft(
         run_id: None,
     };
     on_checking();
-    let verdict = evidence_gate::run_evidence_gate_lanes(&cfg.ready_lanes(), &ev_in);
+    let verdict = evidence_gate::run_evidence_gate_lanes(lanes, &ev_in);
     crate::runs::store_evidence_check(db, &verdict, title, "chat", actor, None, None);
     let annotated_body = annotated_draft_body(body, &verdict);
     let key = format!("draft:{}:{}", dot_id, uuid::Uuid::new_v4().simple());
@@ -376,9 +433,16 @@ mod tests {
             "timezone",
             "UTC",
             "fact",
+            &NoteGuard::default(),
         );
         assert!(!denied.ok);
         assert!(denied.notice.is_none());
+
+        // A note that is too long is refused, never cut. The agent hears why.
+        let rule = format!("{} NEVER release without the owner saying go.", "Check every step. ".repeat(12));
+        let long = patch_memory(&db, "owner", CapabilityLevel::DraftOnly, "release", &rule, "rule", &NoteGuard::default());
+        assert!(!long.ok && long.notice.is_none() && long.message.contains("not saved") && long.message.contains("240"));
+        assert!(!db.render_core_memory_yaml().contains("release:"));
 
         let res = patch_memory(
             &db,
@@ -387,10 +451,13 @@ mod tests {
             "timezone",
             "UTC",
             "fact",
+            &NoteGuard::default(),
         );
         assert!(res.ok);
         assert_eq!(res.notice.as_ref().unwrap().kind, "memory_saved");
         assert!(db.render_core_memory_yaml().contains("timezone"));
+        db.undo_core_note(res.notice.unwrap().undo.as_deref().unwrap()).unwrap();
+        assert!(!db.render_core_memory_yaml().contains("timezone"));
         let audit = db.list_audit(10).unwrap();
         assert!(audit
             .iter()
@@ -437,10 +504,8 @@ mod tests {
     #[test]
     fn queue_draft_runs_evidence_gate_and_blocks_secret_hit() {
         let (dir, db) = temp_db("draft");
-        let cfg = EvaConfig::default();
-
         let denied = queue_draft(
-            &cfg,
+            &[],
             &db,
             "owner",
             "eva",
@@ -454,7 +519,7 @@ mod tests {
 
         // Include an inline password literal so the deterministic scanner forces BLOCK.
         let res = queue_draft(
-            &cfg,
+            &[],
             &db,
             "owner",
             "eva",

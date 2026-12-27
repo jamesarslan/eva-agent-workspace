@@ -12,6 +12,7 @@ use crate::mcp_cmd::tool_def;
 enum Reader {
     GitHub(github::Repository),
     Notion(notion::Page),
+    #[cfg(feature = "full")]
     Firecrawl(firecrawl_local::Reader),
 }
 
@@ -21,6 +22,7 @@ impl McpServerHandler for Reader {
             name: match self {
                 Self::GitHub(_) => "github-cli",
                 Self::Notion(_) => "notion-cli",
+                #[cfg(feature = "full")]
                 Self::Firecrawl(_) => "firecrawl-local",
             }
             .into(),
@@ -34,6 +36,7 @@ impl McpServerHandler for Reader {
 
     fn list_tools(&self) -> BoxFuture<'_, Result<Vec<McpToolDef>, McpServerError>> {
         let definitions=match self {
+            #[cfg(feature = "full")]
             Self::Firecrawl(_) => Ok(vec![
                 (firecrawl_local::READ, "Read a public page from one HTTP or HTTPS website URL as a Markdown excerpt. No JavaScript, login, search or cloud fallback. Only send public URLs without credentials."),
             ]),
@@ -79,6 +82,7 @@ impl McpServerHandler for Reader {
         let read = match self {
             Self::GitHub(repository) => repository.read(&name, &arguments),
             Self::Notion(page) => page.read(&name, &arguments),
+            #[cfg(feature = "full")]
             Self::Firecrawl(reader) => reader.read(&name, &arguments),
         };
         let result = match read {
@@ -106,6 +110,7 @@ pub(crate) fn notion() -> io::Result<ExitCode> {
     ))
 }
 
+#[cfg(feature = "full")]
 pub(crate) fn firecrawl_local() -> io::Result<ExitCode> {
     serve(Reader::Firecrawl(
         firecrawl_local::Reader::open(&crate::eva_data_dir()).map_err(io::Error::other)?,

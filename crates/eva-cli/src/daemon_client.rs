@@ -108,12 +108,15 @@ pub(crate) struct DaemonClient {
 impl DaemonClient {
     /// Connect to this install's daemon using the active home/EVA_HOME directory.
     pub(crate) fn connect_local() -> Result<Self, DaemonError> {
+        Self::connect_to(&daemon_data_dir(&RealHost::new().home_dir()))
+    }
+
+    /// Connect to the Eva with this data folder.
+    pub(crate) fn connect_to(data_dir: &Path) -> Result<Self, DaemonError> {
         let host = RealHost::new();
-        let data_dir = daemon_data_dir(&host.home_dir());
         let daemon_bin = resolve_daemon_bin(host.platform());
         let on_path = daemon_on_path(host.platform());
-        let runtime = RealServiceRuntime;
-        Self::connect_for_with(&host, &runtime, &data_dir, &daemon_bin, on_path)
+        Self::connect_for_with(&host, &RealServiceRuntime, data_dir, &daemon_bin, on_path)
     }
 
     /// Resolve address, verify daemon identity (refusing any foreign copy before reading or
@@ -169,6 +172,23 @@ impl DaemonClient {
             token: SecretToken::new(raw_token),
             agent,
         })
+    }
+
+    /// Never follow a redirect or hand provider credentials to a proxy. The
+    /// configured service must also be this install and use a loopback IP.
+    pub(crate) fn for_messaging(data_dir: &Path) -> Result<Self, DaemonError> {
+        let mut client = Self::connect_to(data_dir)?;
+        if !loopback_origin(&client.base_url) {
+            return Err(DaemonError::Config("Set up messaging on the computer running Eva.".into()));
+        }
+        client.agent = ureq::AgentBuilder::new()
+            .try_proxy_from_env(false)
+            .redirects(0)
+            .timeout_connect(CONNECT_TIMEOUT)
+            .timeout_read(READ_TIMEOUT)
+            .timeout_write(WRITE_TIMEOUT)
+            .build();
+        Ok(client)
     }
 
     pub(crate) fn base_url(&self) -> &str {
@@ -317,6 +337,105 @@ impl DaemonClient {
                 .send_string(&b.to_string()),
             None => req.call(),
         };
+        self.answer_of(res)
+    }
+
+    /// A request with the headers Eva asks of a person's own computer: the same local origin a
+    /// browser window on this computer would name. Eva checks them on top of the sign-in token.
+    fn from_this_computer(&self, method: &str, path: &str, headers: &[(&str, &str)], agent: &ureq::Agent) -> ureq::Request {
+        let mut req = agent
+            .request(method, &self.url_for(path))
+            .set("Authorization", &self.token.as_bearer_header())
+            .set("Origin", &self.base_url)
+            .set("Sec-Fetch-Site", "same-origin");
+        for (name, value) in headers {
+            req = req.set(name, value);
+        }
+        req
+    }
+
+    /// [`Self::request_value`] for things only a person at this computer may do.
+    pub(crate) fn request_here(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<(u16, Value), DaemonError> {
+        let mut req = self.from_this_computer(method, path, headers, &self.agent).set("Accept", "application/json");
+        if path.ends_with("/shorten") || path.ends_with("/aside") {
+            // A model writes before Eva answers these.
+            req = req.timeout(Duration::from_secs(600));
+        }
+        self.answer_of(match body {
+            Some(b) => req.set("Content-Type", "application/json").send_string(&b.to_string()),
+            None => req.call(),
+        })
+    }
+
+    /// Read something and wait at most so long for the answer, whatever its status.
+    #[cfg(windows)]
+    pub(crate) fn get_within(&self, path: &str, limit: Duration) -> Result<(u16, Value), DaemonError> {
+        let req = self.agent.get(&self.url_for(path)).timeout(limit).set("Authorization", &self.token.as_bearer_header());
+        self.answer_of(req.set("Accept", "application/json").call())
+    }
+
+    /// Post bytes as they are and wait so long for the answer, whatever its status.
+    pub(crate) fn post_bytes(&self, path: &str, body: &[u8], limit: Duration) -> Result<(u16, Value), DaemonError> {
+        let req = self
+            .agent
+            .post(&self.url_for(path))
+            .timeout(limit)
+            .set("Authorization", &self.token.as_bearer_header())
+            .set("Accept", "application/json")
+            .set("Content-Type", "application/octet-stream");
+        self.answer_of(req.send_bytes(body))
+    }
+
+    /// Post a file as it is, piece by piece. Reading a large one takes Eva a while.
+    pub(crate) fn upload_here(&self, path: &str, file: &Path) -> Result<(u16, Value), DaemonError> {
+        const READING: Duration = Duration::from_secs(120);
+        let unreadable = |e: std::io::Error| DaemonError::Config(format!("Could not read {}: {e}", file.display()));
+        let bytes = std::fs::File::open(file).map_err(unreadable)?;
+        let size = bytes.metadata().map_err(unreadable)?.len();
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(CONNECT_TIMEOUT)
+            .timeout_write(WRITE_TIMEOUT)
+            .timeout_read(READING)
+            .build();
+        self.answer_of(
+            self.from_this_computer("POST", path, &[], &agent)
+                .set("Accept", "application/json")
+                .set("Content-Type", "application/octet-stream")
+                .set("Content-Length", &size.to_string())
+                .send(std::io::Read::take(bytes, size)),
+        )
+    }
+
+    /// Post `body` and read the answer as it is written. A refusal comes back as its status and
+    /// JSON body.
+    pub(crate) fn stream_here(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &Value,
+    ) -> Result<Result<Box<dyn std::io::Read + Send>, (u16, Value)>, DaemonError> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(CONNECT_TIMEOUT)
+            .timeout_write(WRITE_TIMEOUT)
+            .build();
+        let sent = self
+            .from_this_computer("POST", path, headers, &agent)
+            .set("Accept", "text/event-stream")
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string());
+        match sent {
+            Ok(resp) => Ok(Ok(resp.into_reader())),
+            Err(err) => self.answer_of(Err(err)).map(Err),
+        }
+    }
+
+    fn answer_of(&self, res: Result<ureq::Response, ureq::Error>) -> Result<(u16, Value), DaemonError> {
         let read = |resp: ureq::Response| -> Value {
             resp.into_string()
                 .ok()
@@ -326,11 +445,7 @@ impl DaemonClient {
         match res {
             Ok(resp) => Ok((resp.status(), read(resp))),
             Err(ureq::Error::Status(code, resp)) => Ok((code, read(resp))),
-            Err(err) => Err(map_ureq_error(
-                err,
-                &self.base_url,
-                &self.not_answering_message,
-            )),
+            Err(err) => Err(map_ureq_error(err, &self.base_url, &self.not_answering_message)),
         }
     }
 
@@ -366,6 +481,27 @@ impl DaemonClient {
                 &self.not_answering_message,
             )),
         }
+    }
+}
+
+fn loopback_origin(base: &str) -> bool {
+    let Ok(url) = url::Url::parse(base) else { return false };
+    url.scheme() == "http" && url.username().is_empty() && url.password().is_none()
+        && url.path() == "/" && url.query().is_none() && url.fragment().is_none()
+        && match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        }
+}
+
+#[cfg(test)]
+#[test]
+fn messaging_fallback_requires_a_local_ip() {
+    assert!(loopback_origin("http://127.0.0.1:4310"));
+    assert!(loopback_origin("http://[::1]:4310"));
+    for other in ["http://192.0.2.10:4310", "http://127.0.0.1@example.com", "http://example.com", "http://localhost.example.com", "http://0.0.0.0:4310"] {
+        assert!(!loopback_origin(other));
     }
 }
 
@@ -493,6 +629,9 @@ mod tests {
         fn verify_eva_d_pid(&self, _pid: u32) -> ProcessIdentity {
             ProcessIdentity::NotRunning
         }
+        fn start_again(&self, _stopped: u32) -> Result<(), String> {
+            Ok(())
+        }
         fn terminate_pid(&self, _pid: u32) -> Result<(), String> {
             Ok(())
         }
@@ -555,14 +694,10 @@ mod tests {
         assert!(matches!(err, DaemonError::NotRunning(_)), "got: {err:?}");
         let msg = err.user_message();
         assert!(msg.contains("eva-d"), "msg: {msg}");
-        #[cfg(windows)]
-        let setup = format!(
-            "& {} setup",
-            eva_machines::win_quote(&std::env::current_exe().unwrap().display().to_string()).unwrap()
-        );
-        #[cfg(not(windows))]
-        let setup = "eva setup".to_string();
-        assert!(msg.contains(&setup), "msg: {msg}");
+        // This test program is not the `eva` on the PATH, so it is named with its whole path.
+        let exe = std::env::current_exe().unwrap().display().to_string();
+        let exe = if cfg!(windows) { eva_machines::win_quote(&exe).unwrap() } else { exe };
+        assert!(msg.contains(&format!("{exe} setup")), "msg: {msg}");
         assert!(!msg.contains('\n'), "expected one sentence, got: {msg}");
     }
 

@@ -1,8 +1,20 @@
 name: Release
 
-# A tag `v<version>` builds the five release bundles and the container image, then publishes a
-# GitHub Release whose text is the matching CHANGELOG.md section plus install notes.
-# A manual check builds the bundles and both native images without publishing to GHCR or Releases.
+# A tag `v<version>` builds the installers (Windows setup, Mac disk images, .deb and .rpm), the
+# five release bundles and the container image, then publishes a GitHub Release whose text is the
+# matching CHANGELOG.md section plus install notes.
+# A manual check builds and tries the same files without publishing to GHCR or Releases.
+#
+# The Windows setup and the Mac app are signed when the repository has these secrets. Without them
+# they are built unsigned, and docs/release-bundles.md says what people see then:
+#   EVA_WINDOWS_CERTIFICATE           code signing certificate with its key (.pfx, base64)
+#   EVA_WINDOWS_CERTIFICATE_PASSWORD
+#   EVA_MAC_CERTIFICATE               "Developer ID Application" certificate with its key (.p12, base64)
+#   EVA_MAC_CERTIFICATE_PASSWORD
+#   EVA_MAC_SIGN_IDENTITY             the name of that certificate
+#   EVA_MAC_NOTARY_KEY                App Store Connect key for Apple's check (text of the .p8 file)
+#   EVA_MAC_NOTARY_KEY_ID
+#   EVA_MAC_NOTARY_ISSUER
 
 on:
   push:
@@ -106,10 +118,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The older Ubuntu, so that the programs also run on Debian 12 and Ubuntu 22.04.
           - label: linux-x86_64
-            os: ubuntu-latest
+            os: ubuntu-22.04
           - label: linux-aarch64
-            os: ubuntu-24.04-arm
+            os: ubuntu-22.04-arm
           - label: macos-aarch64
             os: macos-latest
           - label: macos-x86_64
@@ -210,6 +223,111 @@ jobs:
           & "$bin/eva-evals.exe" smoke
           if ($LASTEXITCODE -ne 0) { throw 'Offline file checks failed' }
 
+      - name: Build the Linux packages
+        if: runner.os == 'Linux'
+        run: cargo run -p xtask --locked -- linux-packages target/dist/eva-*.tar.gz
+
+      - name: Install, start and remove the Linux packages
+        if: runner.os == 'Linux'
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          check() {
+            docker run --rm -v "$PWD:/eva:ro" "$1" sh /eva/deploy/packaging/linux/check.sh "/eva/$2"
+          }
+          deb=$(ls target/dist/eva_*.deb)
+          rpm=$(ls target/dist/eva-*.rpm)
+          check debian:12 "$deb"
+          check ubuntu:22.04 "$deb"
+          check fedora:44 "$rpm"
+
+      - name: Build the Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CERTIFICATE: ${{ secrets.EVA_WINDOWS_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.EVA_WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Get-Item -Path 'target/dist/eva-*.zip'
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath "$env:RUNNER_TEMP/installer"
+          $bundle = Join-Path "$env:RUNNER_TEMP/installer" $zip.BaseName
+          $version = (Get-Content -Raw -LiteralPath "$bundle/VERSION").Trim()
+          $words = @('/Qp', "/DVersion=$version", "/DBundle=$bundle", "/O$PWD/target/dist")
+          if ($env:CERTIFICATE) {
+            $file = Join-Path $env:RUNNER_TEMP 'eva.pfx'
+            [IO.File]::WriteAllBytes($file, [Convert]::FromBase64String($env:CERTIFICATE))
+            $password = ConvertTo-SecureString -String $env:CERTIFICATE_PASSWORD -AsPlainText -Force
+            $own = Import-PfxCertificate -FilePath $file -CertStoreLocation Cert:\CurrentUser\My -Password $password
+            Remove-Item -LiteralPath $file
+            $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
+            $how = '/sha1', $own.Thumbprint, '/fd', 'SHA256', '/tr', 'http://timestamp.digicert.com', '/td', 'SHA256'
+            & $signtool sign @how (Get-ChildItem "$bundle/bin/*.exe").FullName
+            if ($LASTEXITCODE -ne 0) { throw 'The programs could not be signed' }
+            $words += '/DSign', ('/Ssign=$q{0}$q sign {1} $f' -f $signtool, ($how -join ' '))
+          } else {
+            Write-Host '::notice::No Windows certificate is set, so the installer is not signed.'
+          }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" @words deploy/packaging/windows/eva.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup could not build the installer' }
+
+      - name: Install, update and remove Eva with the Windows installer
+        if: runner.os == 'Windows'
+        timeout-minutes: 15
+        shell: pwsh
+        run: deploy/packaging/windows/check.ps1 -Setup (Get-Item 'target/dist/Eva-*-setup.exe').FullName
+
+      - name: Build the app for the Mac
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          # As in the bundle: the program must not tell where it was built.
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/home/user -C strip=symbols"
+          # The speech engine of macOS 26 needs its SDK, and the Intel runner starts with an older Xcode.
+          if [ "$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)" -lt 26 ]; then
+            export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+          fi
+          cargo build --release --locked --bin eva-app
+          # Without that SDK the build goes on with a warning. A download must not.
+          otool -L target/release/eva-app | grep /usr/lib/swift/libswift_Concurrency.dylib
+
+      - name: Build the disk image for the Mac
+        if: runner.os == 'macOS'
+        timeout-minutes: 60
+        shell: bash
+        env:
+          CERTIFICATE: ${{ secrets.EVA_MAC_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.EVA_MAC_CERTIFICATE_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.EVA_MAC_SIGN_IDENTITY }}
+          NOTARY_KEY: ${{ secrets.EVA_MAC_NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.EVA_MAC_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.EVA_MAC_NOTARY_ISSUER }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -n "$CERTIFICATE" ] && [ -n "$SIGN_IDENTITY" ]; then
+            keychain="$RUNNER_TEMP/eva.keychain-db"
+            password=$(openssl rand -hex 24)
+            printf '%s' "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/eva.p12"
+            security create-keychain -p "$password" "$keychain"
+            security set-keychain-settings -lut 7200 "$keychain"
+            security unlock-keychain -p "$password" "$keychain"
+            security import "$RUNNER_TEMP/eva.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign > /dev/null
+            rm "$RUNNER_TEMP/eva.p12"
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+            security list-keychains -d user -s "$keychain" login.keychain-db
+            export EVA_MAC_SIGN_IDENTITY="$SIGN_IDENTITY"
+            if [ -n "$NOTARY_KEY" ]; then
+              printf '%s\n' "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+              export EVA_MAC_NOTARY_KEY="$RUNNER_TEMP/notary.p8"
+              export EVA_MAC_NOTARY_KEY_ID="$NOTARY_KEY_ID" EVA_MAC_NOTARY_ISSUER="$NOTARY_ISSUER"
+            fi
+          else
+            echo "::notice::No Mac certificate is set, so Apple has not checked the app."
+          fi
+          cargo run -p xtask --locked -- mac-app target/release target/dist
+
       - name: Upload the bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -218,6 +336,10 @@ jobs:
             target/dist/eva-*.tar.gz
             target/dist/eva-*.zip
             target/dist/eva-*.sha256
+            target/dist/Eva-*.exe
+            target/dist/Eva-*.dmg
+            target/dist/eva_*.deb
+            target/dist/eva-*.rpm
           if-no-files-found: error
 
   image:
@@ -411,6 +533,16 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Check out the package templates
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-15
+        with:
+          toolchain: stable
+
       - name: Download the bundles
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -424,15 +556,34 @@ jobs:
           name: release-notes
           path: dist-all
 
-      - name: Write SHA256SUMS for all bundles
+      - name: Write SHA256SUMS for all files
         shell: bash
         working-directory: dist-all
         run: |
           set -euo pipefail
           shopt -s nullglob
-          bundles=(eva-*.tar.gz eva-*.zip)
-          test "${#bundles[@]}" -eq 5
-          sha256sum "${bundles[@]}" | sort -k2 > SHA256SUMS
+          for kind in "5 eva-*.tar.gz eva-*.zip" "1 Eva-*.exe" "2 Eva-*.dmg" "2 eva_*.deb" "2 eva-*.rpm"; do
+            read -ra words <<< "$kind"
+            # shellcheck disable=SC2206 # The patterns are meant to become file names.
+            files=(${words[@]:1})
+            echo "${words[*]:1}: ${#files[@]} of ${words[0]}"
+            test "${#files[@]}" -eq "${words[0]}"
+            sha256sum "${files[@]}" >> all
+          done
+          sort -k2 all > SHA256SUMS
+          rm all
+          sha256sum --check SHA256SUMS
+
+      - name: Prepare the Homebrew, Scoop and WinGet files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked -p xtask -- package-manifests "$GITHUB_REPOSITORY" dist-all
+          cd dist-all
+          ruby -c eva.rb
+          jq -e '.architecture["64bit"].hash | test("^[a-f0-9]{64}$")' eva.json
+          sha256sum eva.rb eva.json winget-eva.yaml >> SHA256SUMS
+          sort -k2 -o SHA256SUMS SHA256SUMS
           sha256sum --check SHA256SUMS
           cat SHA256SUMS
 
@@ -444,6 +595,13 @@ jobs:
             dist-all/eva-*.tar.gz
             dist-all/eva-*.zip
             dist-all/eva-*.sha256
+            dist-all/Eva-*.exe
+            dist-all/Eva-*.dmg
+            dist-all/eva_*.deb
+            dist-all/eva-*.rpm
+            dist-all/eva.rb
+            dist-all/eva.json
+            dist-all/winget-eva.yaml
             dist-all/SHA256SUMS
             dist-all/release-notes.md
           if-no-files-found: error
@@ -477,13 +635,17 @@ jobs:
           case "$VERSION" in
             *-*) set -- --prerelease ;;
           esac
+          title="Eva $VERSION"
+          if [ "$VERSION" = "0.28.0" ]; then
+            title="$title (public beta)"
+          fi
           gh release create "$TAG" \
             --repo "$REPO" \
             --verify-tag \
-            --title "Eva $VERSION" \
+            --title "$title" \
             --notes-file release-notes.md \
             "$@" \
-            eva-*.tar.gz eva-*.zip eva-*.sha256 SHA256SUMS
+            Eva-*.exe Eva-*.dmg eva_*.deb eva-*.rpm eva-*.tar.gz eva-*.zip eva-*.sha256 eva.rb eva.json winget-eva.yaml SHA256SUMS
 
   promote:
     name: Image (minor version and latest)

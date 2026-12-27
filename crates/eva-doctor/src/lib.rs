@@ -3,6 +3,10 @@
 
 pub mod checks;
 pub mod env;
+mod hidden_browser;
+pub mod repair;
+pub mod settings;
+mod voice;
 
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -12,13 +16,17 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 pub use crate::checks::{
-    check_google_signin, check_lane_key, probe_google_signin, GoogleSignInState, LaneKeySource,
-    LaneKeySpec, GOOGLE_SIGNIN_TIMEOUT,
+    check_google_signin, check_google_signin_for, check_lane_key, probe_google_signin,
+    GoogleSignInState, LaneKeySource, LaneKeySpec, GOOGLE_SIGNIN_TIMEOUT,
 };
 pub use crate::env::{
     first_line, local_text_with_timeout, quote_path, run_command_discard_stdout,
     strip_verbatim_path, strip_verbatim_prefix, CommandOutcome, HostEnv, RealEnv, LOCAL_TIMEOUT,
 };
+pub use crate::hidden_browser::CHECK as HIDDEN_BROWSER;
+pub use crate::repair::{repair, DiskFiles, Outcome, Repair, RepairFiles};
+pub use crate::settings::{SettingsCheck, LAST_GOOD_SETTINGS_FILE};
+pub use crate::voice::{SPEECH_ENGLISH, SPEECH_MODELS};
 
 /// Outcome of a single environment check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -57,6 +65,9 @@ pub struct Row {
     pub status: Status,
     pub detail: String,
     pub fix: String,
+    /// What Eva would do when asked to repair this row. Absent when it has no safe repair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<String>,
 }
 
 impl Row {
@@ -73,6 +84,7 @@ impl Row {
             status,
             detail: detail.into(),
             fix: fix.into(),
+            repair: None,
         }
     }
 
@@ -107,6 +119,15 @@ pub struct VaultInfo {
     pub name: String,
 }
 
+/// The folders directly inside one folder and the space they use together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FolderTotal {
+    pub folders: usize,
+    pub bytes: u64,
+    /// False when counting stopped early, so `bytes` is a lower limit.
+    pub complete: bool,
+}
+
 /// Inventory entry for a single agent CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentEntry {
@@ -116,6 +137,7 @@ pub struct AgentEntry {
     pub on_path: bool,
     pub version: String,
     pub hint: String,
+    pub error: String,
 }
 
 /// Identifying information for a live OS process, used to detect PID reuse.
@@ -149,6 +171,8 @@ impl std::error::Error for DoctorError {}
 /// Ordered registry of available check group IDs.
 pub const CHECKS: &[&str] = &[
     "data-dir",
+    "work-copies",
+    hidden_browser::CHECK,
     "vault",
     "settings-file",
     "gpu",
@@ -160,6 +184,7 @@ pub const CHECKS: &[&str] = &[
     "ssh",
     "ssh_kex",
     "proxy",
+    "voice",
 ];
 
 /// Run the named check groups (all when `ids` is `None`) against `env`.
@@ -191,7 +216,13 @@ pub fn run(env: &dyn HostEnv, ids: Option<&[&str]>, active: bool) -> Result<Vec<
                 continue;
             }
         }
-        let result = catch_unwind(AssertUnwindSafe(|| run_one(&cached_env, key)));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut batch = run_one(&cached_env, key);
+            for row in batch.iter_mut().filter(|r| matches!(r.status, Status::Warn | Status::Fail)) {
+                row.repair = repair::offer(&cached_env, row);
+            }
+            batch
+        }));
         match result {
             Ok(mut batch) => rows.append(&mut batch),
             Err(payload) => {
@@ -218,6 +249,8 @@ pub fn run_local(ids: Option<&[&str]>, active: bool) -> Result<Vec<Row>, DoctorE
 fn run_one(env: &dyn HostEnv, key: &str) -> Vec<Row> {
     match key {
         "data-dir" => vec![checks::check_data_dir(env)],
+        "work-copies" => vec![checks::check_work_copies(env)],
+        hidden_browser::CHECK => hidden_browser::check(env),
         "vault" => vec![checks::check_vault(env)],
         "settings-file" => vec![checks::check_settings_file(env)],
         "gpu" => vec![checks::check_gpu(env)],
@@ -229,6 +262,7 @@ fn run_one(env: &dyn HostEnv, key: &str) -> Vec<Row> {
         "ssh" => vec![checks::check_ssh(env)],
         "ssh_kex" => vec![checks::check_ssh_kex(env)],
         "proxy" => vec![checks::check_proxy(env)],
+        "voice" => vec![voice::check_voice(env)],
         _ => Vec::new(),
     }
 }
@@ -304,6 +338,10 @@ impl HostEnv for CachedDataDirEnv<'_> {
         self.inner.ensure_writable(dir)
     }
 
+    fn is_kept_out(&self, dir: &Path) -> bool {
+        self.inner.is_kept_out(dir)
+    }
+
     fn dir_mode(&self, dir: &Path) -> Option<u32> {
         self.inner.dir_mode(dir)
     }
@@ -312,8 +350,20 @@ impl HostEnv for CachedDataDirEnv<'_> {
         self.inner.file_mode(path)
     }
 
+    fn is_link(&self, path: &Path) -> bool {
+        self.inner.is_link(path)
+    }
+
+    fn settings_check(&self, path: &Path) -> SettingsCheck {
+        self.inner.settings_check(path)
+    }
+
     fn free_bytes(&self, dir: &Path) -> Option<u64> {
         self.inner.free_bytes(dir)
+    }
+
+    fn folder_total(&self, dir: &Path) -> FolderTotal {
+        self.inner.folder_total(dir)
     }
 
     fn probe_vault(&self) -> VaultInfo {

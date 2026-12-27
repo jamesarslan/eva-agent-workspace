@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use eva_harness::{Tool, ToolContext, ToolKind, ToolOutput};
+use eva_harness::{shown_command, ToolOutput};
 use serde_json::Value;
 
 /// Extract only the host portion of a URL for display, stripping scheme, credentials, port,
@@ -66,26 +66,6 @@ fn clean_rel_path(raw: Option<&str>) -> Option<String> {
     }
 }
 
-fn command_preview(args: &Value) -> String {
-    let program = args
-        .get("program")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("a command");
-    let mut parts = vec![program.to_string()];
-    if let Some(arr) = args.get("args").and_then(Value::as_array) {
-        for item in arr.iter().take(3) {
-            if let Some(s) = item.as_str() {
-                if !s.is_empty() {
-                    parts.push(s.to_string());
-                }
-            }
-        }
-    }
-    clip_phrase(&parts.join(" "), 50)
-}
-
 /// Build a plain-language phrase describing a tool call that is about to start.
 pub fn tool_start_phrase(tool_name: &str, args: &Value, fallback: &str) -> String {
     match tool_name {
@@ -119,12 +99,12 @@ pub fn tool_start_phrase(tool_name: &str, args: &Value, fallback: &str) -> Strin
                 (None, None) => "Searching workspace files".to_string(),
             }
         }
-        "run_command" => format!("Running {}", command_preview(args)),
+        "run_command" => format!("Running {}", shown_command(args)),
         "read_skill" => {
             let name = args
                 .get("name")
                 .and_then(Value::as_str)
-                .map(|s| clip_phrase(s, 40))
+                .map(|s| clip_phrase(eva_harness::skill_label(s), 40))
                 .filter(|s| !s.is_empty());
             match name {
                 Some(n) => format!("Opening the skill {n}"),
@@ -168,9 +148,13 @@ pub fn tool_finish_phrase(tool_name: &str, args: &Value, output: &ToolOutput) ->
         return failure_phrase(tool_name, args, output);
     }
 
+    if output.summary.starts_with("No change to ") {
+        return output.summary.clone();
+    }
+
     match tool_name {
         "list_dir" => {
-            let count = count_list_entries(&output.content);
+            let count = listed_total(&output.summary).unwrap_or_else(|| count_list_entries(&output.content));
             let dir = clean_rel_path(args.get("path").and_then(Value::as_str));
             match (count, dir) {
                 (0, None) => "Workspace folder is empty".to_string(),
@@ -209,12 +193,12 @@ pub fn tool_finish_phrase(tool_name: &str, args: &Value, output: &ToolOutput) ->
                 None => format!("Found matches in {files} {unit}"),
             }
         }
-        "run_command" => format!("Ran {}", command_preview(args)),
+        "run_command" => format!("Ran {}", shown_command(args)),
         "read_skill" => {
             let name = args
                 .get("name")
                 .and_then(Value::as_str)
-                .map(|s| clip_phrase(s, 40))
+                .map(|s| clip_phrase(eva_harness::skill_label(s), 40))
                 .filter(|s| !s.is_empty());
             match name {
                 Some(n) => format!("Opened the skill {n}"),
@@ -338,6 +322,11 @@ fn strip_query_from_text(text: &str) -> String {
     words.join(" ")
 }
 
+/// How many entries the folder has, also when only a part of them is shown.
+fn listed_total(summary: &str) -> Option<usize> {
+    summary.strip_prefix("listed ")?.split(' ').next()?.parse().ok()
+}
+
 fn count_list_entries(content: &str) -> usize {
     let trimmed = content.trim();
     if trimmed.is_empty() || trimmed == "(empty directory)" {
@@ -409,43 +398,19 @@ pub fn plain_denial_phrase(summary: &str) -> Option<String> {
     }
 }
 
-/// Wrapper around any [`Tool`] that replaces its start and finish summaries with plain-language
-/// phrases derived from arguments and results.
-pub(crate) struct PlainTool(pub Box<dyn Tool>);
-
-impl Tool for PlainTool {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
-    fn description(&self) -> &str {
-        self.0.description()
-    }
-
-    fn parameters_schema(&self) -> Value {
-        self.0.parameters_schema()
-    }
-
-    fn kind(&self) -> ToolKind {
-        self.0.kind()
-    }
-
-    fn summarize(&self, args: &Value) -> String {
-        let fallback = self.0.summarize(args);
-        tool_start_phrase(self.0.name(), args, &fallback)
-    }
-
-    fn run(&self, args: Value, ctx: &ToolContext<'_>) -> ToolOutput {
-        let mut out = self.0.run(args.clone(), ctx);
-        out.summary = tool_finish_phrase(self.0.name(), &args, &out);
-        out
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_call_that_wrote_nothing_is_not_called_an_edit() {
+        let args = json!({ "path": "notes.md" });
+        let out = ToolOutput::ok("notes.md already has exactly this content; nothing was written.", "No change to notes.md");
+        for tool in ["edit_file", "write_file"] {
+            assert_eq!(tool_finish_phrase(tool, &args, &out), "No change to notes.md");
+        }
+    }
 
     #[test]
     fn blocked_private_address_uses_plain_wording_with_host_only() {

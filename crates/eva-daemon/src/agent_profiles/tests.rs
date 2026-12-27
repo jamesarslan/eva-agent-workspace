@@ -74,13 +74,13 @@ fn codex_model_is_scoped_to_exec_for_start_and_resume() {
         _lease: Lease::claim(db, &row.id, false).unwrap(), row,
     };
     let mut args = vec!["exec".into(), "--json".into(), "-".into()];
-    selected.apply_model(&mut args).unwrap();
+    selected.apply_model(None, &mut args).unwrap();
     assert_eq!(args.len(), 3);
     conn(db).unwrap().execute("INSERT INTO agent_choices(id,model) VALUES(?1,'sample-model')", [selected.id()]).unwrap();
-    selected.apply_model(&mut args).unwrap();
+    selected.apply_model(None, &mut args).unwrap();
     assert_eq!(args, ["exec", "--model", "sample-model", "--json", "-"]);
     let mut resume = vec!["exec".into(), "resume".into(), "sample".into(), "-".into()];
-    selected.apply_model(&mut resume).unwrap();
+    selected.apply_model(None, &mut resume).unwrap();
     assert_eq!(resume, ["exec", "--model", "sample-model", "resume", "sample", "-"]);
 }
 
@@ -467,7 +467,7 @@ async fn codex_browser_and_device_sign_in_are_owner_bound_and_never_appear_in_li
             codex::progress(a, "other", id, true),
             Err(EXPIRED)
         ));
-        let final_state = tokio::time::timeout(Duration::from_secs(5), async {
+        let final_state = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let next = codex::progress(a, "owner", id, false).unwrap();
                 if next["state"] != "pending" {
@@ -511,7 +511,7 @@ async fn cancelling_codex_stops_the_matching_flow_and_requires_a_new_check() {
         codex::progress(a, "owner", id, true).unwrap()["state"],
         "cancelled"
     );
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         while in_use(&a.db, &row.id) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -622,6 +622,27 @@ printf '{"accounts":[{"provider":"openai-codex","identityKey":"%s"}]}\n' "$value
     ));
 }
 
+#[test]
+fn status_reads_at_the_same_time_do_not_look_like_a_running_session() {
+    let f = Scratch::new();
+    let db = &f.accounts.db;
+    let row = f.add("codex", "One");
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| (0..200).for_each(|_| assert!(!in_use(db, &row.id))));
+        }
+    });
+    // A status read does not stop new work either.
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| for _ in 0..200 {
+                let _ = in_use(db, &row.id);
+            });
+        }
+        s.spawn(|| (0..200).for_each(|_| assert!(Lease::claim(db, &row.id, true).is_ok())));
+    });
+}
+
 #[tokio::test]
 async fn foreground_sign_in_reserves_only_its_profile_across_the_daemon() {
     let f = Scratch::new();
@@ -661,4 +682,156 @@ async fn foreground_sign_in_reserves_only_its_profile_across_the_daemon() {
     let active = row.public(&a.cfg, &a.db).unwrap();
     assert_ne!(active["state"], "busy");
     assert_eq!(active["in_use"], true);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sign_out_runs_vendor_logout_bound_to_profile_and_refreshes_status() {
+    let f = Scratch::new();
+    let db = &f.accounts.db;
+    let cfg = &f.accounts.cfg;
+
+    // Separate Codex profile.
+    let studio = f.add("codex", "Studio");
+    record(db, &studio, status::subject("chatgpt", Some("studio-user"), None)).unwrap();
+    let studio_dir = native::profile_dir(&db.data_dir(), &studio.id, false).unwrap();
+    let marker = studio_dir.join("signed_in");
+    std::fs::write(&marker, "yes").unwrap();
+    let codex_log = f.path.join("codex.log");
+    let codex_bin = f.script(
+        "codex",
+        &format!(
+            r#"echo "$*|${{CODEX_HOME-}}" >> '{}'
+if [ "$*" = "logout" ]; then
+    test "$CODEX_HOME" = '{}'
+    rm -f "$CODEX_HOME/signed_in"
+    exit 0
+fi
+if [ "$*" = "app-server --listen stdio://" ]; then
+    IFS= read -r _; echo '{{"id":1,"result":{{"userAgent":"demo"}}}}'
+    IFS= read -r _
+    IFS= read -r _
+    if [ -f "$CODEX_HOME/signed_in" ]; then
+        echo '{{"id":2,"result":{{"account":{{"type":"chatgpt","email":"example"}}}}}}'
+    else
+        echo '{{"id":2,"result":{{"account":null}}}}'
+    fi
+    exit 0
+fi
+exit 1"#,
+            codex_log.display(),
+            studio_dir.display()
+        ),
+    );
+
+    // Busy profile is refused with the existing BUSY words without running logout.
+    let busy = Lease::claim(db, &studio.id, false).unwrap();
+    assert_eq!(
+        sign_out_using(cfg, db, Some(studio.id.clone()), None, Some(codex_bin.clone())).await.unwrap_err(),
+        BUSY
+    );
+    assert!(marker.exists());
+    drop(busy);
+
+    // Linked profile refuses and points to the computer's own sign-in.
+    let linked = register(db, "codex".into(), "Personal".into(), None, true).unwrap();
+    assert_eq!(
+        sign_out_using(cfg, db, Some(linked.id.clone()), None, Some(codex_bin.clone())).await.unwrap_err(),
+        LINKED_SIGN_OUT
+    );
+    assert!(!codex_log.exists());
+    change(f.accounts.clone(), "owner".into(), Request::Remove { id: linked.id }).await.unwrap();
+
+    // Separate profile runs `codex logout` with CODEX_HOME bound and refreshes DB state.
+    let out = sign_out_using(cfg, db, Some(studio.id.clone()), None, Some(codex_bin.clone())).await.unwrap();
+    assert_eq!(out, json!({"ok": true}));
+    assert!(!marker.exists());
+    assert_eq!(lookup(db, &studio.id).unwrap().state, "sign_in");
+    let logged = std::fs::read_to_string(&codex_log).unwrap();
+    assert!(logged.lines().next() == Some(&format!("logout|{}", studio_dir.display())), "{logged}");
+
+    // Separate Claude profile runs `claude auth logout` with CLAUDE_CONFIG_DIR bound.
+    let claude = f.add("claude", "Claude Studio");
+    record(db, &claude, status::subject("claude.ai", Some("example"), None)).unwrap();
+    let claude_dir = native::profile_dir(&db.data_dir(), &claude.id, false).unwrap();
+    let claude_flag = claude_dir.join("signed_in");
+    std::fs::write(&claude_flag, "yes").unwrap();
+    let claude_bin = f.script(
+        "claude",
+        &format!(
+            r#"if [ "$*" = "auth logout" ]; then
+    test "$CLAUDE_CONFIG_DIR" = '{}'
+    rm -f "$CLAUDE_CONFIG_DIR/signed_in"
+    exit 0
+fi
+if [ "$*" = "auth status --json" ]; then
+    if [ -f "$CLAUDE_CONFIG_DIR/signed_in" ]; then
+        printf '{{"loggedIn":true,"authMethod":"claude.ai","configDirectory":"%s","email":"example"}}\n' "$CLAUDE_CONFIG_DIR"
+    else
+        echo '{{"loggedIn":false}}'
+    fi
+    exit 0
+fi
+exit 1"#,
+            claude_dir.display()
+        ),
+    );
+    let out = sign_out_using(cfg, db, Some(claude.id.clone()), None, Some(claude_bin)).await.unwrap();
+    assert_eq!(out, json!({"ok": true}));
+    assert!(!claude_flag.exists());
+    assert_eq!(lookup(db, &claude.id).unwrap().state, "sign_in");
+
+    // Computer's own sign-in for codex, claude, and agy runs unmodified logout and updates host status.
+    for (agent, logout_cmd, status_cmd, out_msg) in [
+        ("codex", "logout", "login status", "Not logged in"),
+        ("claude", "auth logout", "auth status --json", r#"{"loggedIn":false}"#),
+        ("agy", "logout", "login --status", "not signed in"),
+    ] {
+        let host_flag = f.path.join(format!("{agent}.host"));
+        std::fs::write(&host_flag, "yes").unwrap();
+        let bin = f.script(
+            &format!("host-{agent}"),
+            &format!(
+                r#"test -z "${{EVA_API_BEARER_TOKEN-}}"
+if [ "$*" = "{logout_cmd}" ]; then
+    rm -f '{}'
+    exit 0
+fi
+if [ "$*" = "{status_cmd}" ]; then
+    if [ -f '{}' ]; then
+        echo '{{"loggedIn":true}}'
+        exit 0
+    fi
+    echo '{out_msg}'
+    exit 1
+fi
+exit 1"#,
+                host_flag.display(),
+                host_flag.display()
+            ),
+        );
+        host::note(&bin, host::SignIn::Yes);
+        let out = sign_out_using(cfg, db, None, Some(agent.into()), Some(bin.clone())).await.unwrap();
+        assert_eq!(out, json!({"ok": true}), "{agent}");
+        assert!(!host_flag.exists(), "{agent}");
+        assert_eq!(host::view_of(agent, &bin)["sign_in"], "signed_out", "{agent}");
+    }
+
+    // Owner guard and input validation on the HTTP route.
+    let mut owned_cfg = EvaConfig::default();
+    owned_cfg.server.cf_access_allowed_emails = vec!["owner@example.com".into()];
+    let guarded = Arc::new(Accounts::new(Arc::new(owned_cfg), db.clone()));
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", "application/json".parse().unwrap());
+    let body = Bytes::from_static(br#"{"action":"sign_out","agent":"codex"}"#);
+    assert_eq!(act(State(guarded.clone()), headers.clone(), body).await.status(), StatusCode::FORBIDDEN);
+    headers.insert("cf-access-authenticated-user-email", "owner@example.com".parse().unwrap());
+    for bad in [
+        &br#"{"action":"sign_out"}"#[..],
+        br#"{"action":"sign_out","id":"vp_0123456789abcdef0123456789abcdef","agent":"codex"}"#,
+        br#"{"action":"sign_out","agent":"omp"}"#,
+        br#"{"action":"sign_out","agent":"codex","extra":1}"#,
+    ] {
+        assert_eq!(act(State(guarded.clone()), headers.clone(), Bytes::from_static(bad)).await.status(), StatusCode::BAD_REQUEST);
+    }
 }

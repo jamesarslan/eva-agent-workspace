@@ -16,13 +16,43 @@ const MAX_BYTES: u64 = 4 * 1024 * 1024;
 static SLOT: Semaphore = Semaphore::const_new(1);
 
 #[derive(Serialize, Debug)]
-struct Model {
-    id: String,
-    context: Option<u64>,
-    tools: bool,
-    reasoning: bool,
-    input_per_million: Option<f64>,
-    output_per_million: Option<f64>,
+pub(super) struct Model {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) context: Option<u64>,
+    pub(super) tools: bool,
+    pub(super) images: bool,
+    pub(super) video: bool,
+    /// It also draws. People look for such a model by its name, not for a chat.
+    #[serde(skip)]
+    pub(super) draws: bool,
+    pub(super) reasoning: bool,
+    /// The levels this model takes, weakest first. A model that thinks without saying how gets
+    /// every level, because OpenRouter then picks the nearest one.
+    pub(super) efforts: Vec<&'static str>,
+    pub(super) default_effort: &'static str,
+    pub(super) input_per_million: Option<f64>,
+    pub(super) output_per_million: Option<f64>,
+    pub(super) created: i64,
+}
+
+fn efforts(row: &Value, reasoning: bool) -> (Vec<&'static str>, &'static str) {
+    let level = |wanted: &Value| eva_router::EFFORT_LEVELS.into_iter().find(|l| wanted == l);
+    let Some(said) = row["reasoning"]["supported_efforts"].as_array() else {
+        return (if reasoning { eva_router::EFFORT_LEVELS.to_vec() } else { Vec::new() }, "");
+    };
+    let levels = eva_router::EFFORT_LEVELS.into_iter().filter(|l| said.iter().any(|s| s == l)).collect();
+    (levels, level(&row["reasoning"]["default_effort"]).unwrap_or_default())
+}
+
+/// The name without the maker in front of it, which the model ID already says.
+fn name(row: &Value) -> String {
+    let said = row["name"].as_str().unwrap_or_default().trim();
+    let short = said.split_once(": ").map_or(said, |(_, rest)| rest).trim();
+    if short.is_empty() || short.chars().count() > 80 || short.chars().any(char::is_control) {
+        return String::new();
+    }
+    short.to_owned()
 }
 
 fn per_million(v: &Value) -> Option<f64> {
@@ -30,13 +60,14 @@ fn per_million(v: &Value) -> Option<f64> {
     (n.is_finite() && n >= 0.).then_some(n)
 }
 
-fn parse(reader: impl Read) -> Option<Vec<Model>> {
+pub(super) fn parse(reader: impl Read) -> Option<Vec<Model>> {
     let mut bytes = Vec::new();
     reader.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > MAX_BYTES {
         return None;
     }
     let body: Value = serde_json::from_slice(&bytes).ok()?;
+    eva_turns::learn_facts(crate::model_connections::ENDPOINT, eva_turns::read_facts(&body));
     let mut rows = BTreeMap::new();
     for row in body.get("data")?.as_array()? {
         let Some(id) = row["id"].as_str().filter(|id| shared::valid_model(id)) else {
@@ -47,13 +78,22 @@ fn parse(reader: impl Read) -> Option<Vec<Model>> {
             continue;
         }
         let params = &row["supported_parameters"];
+        let reasoning = has(params, "reasoning_effort") || has(params, "reasoning");
+        let (efforts, default_effort) = efforts(row, reasoning);
         rows.entry(id).or_insert_with(|| Model {
             id: id.into(),
+            name: name(row),
             context: row["context_length"].as_u64().filter(|n| *n > 0),
             tools: has(params, "tools"),
-            reasoning: has(params, "reasoning_effort") || has(params, "reasoning"),
+            images: has(&row["architecture"]["input_modalities"], "image"),
+            video: has(&row["architecture"]["input_modalities"], "video"),
+            draws: has(&row["architecture"]["output_modalities"], "image"),
+            reasoning,
+            efforts,
+            default_effort,
             input_per_million: per_million(&row["pricing"]["prompt"]),
             output_per_million: per_million(&row["pricing"]["completion"]),
+            created: row["created"].as_i64().unwrap_or_default(),
         });
         if rows.len() == 2048 {
             break;
@@ -62,7 +102,7 @@ fn parse(reader: impl Read) -> Option<Vec<Model>> {
     (!rows.is_empty()).then(|| rows.into_values().collect())
 }
 
-fn fetch() -> Option<Vec<Model>> {
+pub(super) fn fetch() -> Option<Vec<Model>> {
     let response = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(Duration::from_secs(8))
@@ -127,6 +167,9 @@ mod tests {
         coder["supported_parameters"] = json!(["tools", "reasoning_effort"]);
         coder["context_length"] = json!(65536);
         coder["pricing"] = json!({"prompt": "0.000001", "completion":"0"});
+        coder["name"] = json!("Studio: Coder");
+        coder["architecture"]["input_modalities"] = json!(["text", "image"]);
+        coder["reasoning"] = json!({"supported_efforts":["high", "low", "minimal"], "default_effort":"high"});
         let mut alias = model("studio/auto");
         alias["pricing"] = json!({"prompt":"-1", "completion":"inf"});
         let input = json!({"data":[coder,alias,model("studio/coder"),model("wrong id"),model("https://example.com"),
@@ -137,7 +180,9 @@ mod tests {
         assert!(rows[0].input_per_million.is_none() && rows[0].output_per_million.is_none());
         assert!(!rows[0].tools && !rows[0].reasoning);
         assert_eq!(rows[1].context, Some(65536));
-        assert!(rows[1].tools && rows[1].reasoning);
+        assert!(rows[1].tools && rows[1].reasoning && rows[1].images);
+        assert_eq!((rows[1].name.as_str(), rows[1].efforts.as_slice(), rows[1].default_effort), ("Coder", &["low", "high"][..], "high"));
+        assert!(rows[0].efforts.is_empty() && !rows[0].images);
         assert_eq!(rows[1].input_per_million, Some(1.));
         assert_eq!(rows[1].output_per_million, Some(0.));
         assert!(!serde_json::to_string(&rows).unwrap().contains("omitted"));

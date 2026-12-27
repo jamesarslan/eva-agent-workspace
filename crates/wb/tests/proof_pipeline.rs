@@ -113,7 +113,7 @@ fn spawn_mock_evidence_endpoint(response_json: String) -> String {
 
 #[test]
 fn wb_run_help_advertises_all_proof_flags() {
-    let out = Command::new(wb_bin())
+    let out = Command::new(wb_bin()).env_remove("EVA_STARTED_BY_EVA")
         .args(["run", "--help"])
         .output()
         .expect("run wb --help");
@@ -142,7 +142,7 @@ fn wb_run_proof_require_artifacts_without_urls_surfaces_unproven_and_emits_event
     fs::create_dir_all(&home).unwrap();
     init_repo(&repo);
 
-    let out = Command::new(wb_bin())
+    let out = Command::new(wb_bin()).env_remove("EVA_STARTED_BY_EVA")
         .args([
             "run",
             "Check proof stage unproven path",
@@ -192,7 +192,7 @@ fn wb_run_proof_require_artifacts_without_urls_surfaces_unproven_and_emits_event
     assert!(proof_path.is_file(), "proof.json missing at {}", proof_path.display());
 
     // Confirm structured wb_events proof summary event was persisted with artifact_refs.
-    let ev_out = Command::new(wb_bin())
+    let ev_out = Command::new(wb_bin()).env_remove("EVA_STARTED_BY_EVA")
         .args(["events", "--run", run_id, "--json"])
         .env("USERPROFILE", &home)
         .env("HOME", &home)
@@ -239,7 +239,7 @@ fn wb_run_proof_fresh_verifier_verified_and_failed_block_end_to_end() {
         .to_string(),
     );
 
-    let out_ok = Command::new(wb_bin())
+    let out_ok = Command::new(wb_bin()).env_remove("EVA_STARTED_BY_EVA")
         .args([
             "run",
             "Verify fresh verifier pass path",
@@ -276,7 +276,7 @@ fn wb_run_proof_fresh_verifier_verified_and_failed_block_end_to_end() {
     assert_eq!(sum_ok["proof_report"]["fresh_verifier"]["status"], "verified");
     assert!(sum_ok["summary"].as_str().unwrap().contains("[proof=verified]"));
     let ok_run_id = sum_ok["run_id"].as_str().expect("ok run_id");
-    let ok_ev_out = Command::new(wb_bin())
+    let ok_ev_out = Command::new(wb_bin()).env_remove("EVA_STARTED_BY_EVA")
         .args(["events", "--run", ok_run_id, "--json"])
         .env("USERPROFILE", &home)
         .env("HOME", &home)
@@ -307,7 +307,7 @@ fn wb_run_proof_fresh_verifier_verified_and_failed_block_end_to_end() {
         .to_string(),
     );
 
-    let out_block = Command::new(wb_bin())
+    let out_block = Command::new(wb_bin()).env_remove("EVA_STARTED_BY_EVA")
         .args([
             "run",
             "Verify fresh verifier block path",
@@ -333,7 +333,7 @@ fn wb_run_proof_fresh_verifier_verified_and_failed_block_end_to_end() {
         .env("WB_EVIDENCE_ENDPOINT", &ep_block)
         .output()
         .expect("run wb blocked");
-    assert!(out_block.status.success());
+    assert_eq!(out_block.status.code(), Some(1));
     let sum_block: Value = serde_json::from_slice(&out_block.stdout).expect("parse block json");
     assert_eq!(sum_block["status"], "failed", "blocked proof must fail run: {sum_block}");
     assert_eq!(sum_block["proof_report"]["status"], "failed");
@@ -342,7 +342,7 @@ fn wb_run_proof_fresh_verifier_verified_and_failed_block_end_to_end() {
         "failed"
     );
     let block_run_id = sum_block["run_id"].as_str().expect("block run_id");
-    let block_ev_out = Command::new(wb_bin())
+    let block_ev_out = Command::new(wb_bin()).env_remove("EVA_STARTED_BY_EVA")
         .args(["events", "--run", block_run_id, "--json"])
         .env("USERPROFILE", &home)
         .env("HOME", &home)

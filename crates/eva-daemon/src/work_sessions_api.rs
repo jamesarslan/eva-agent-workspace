@@ -23,11 +23,17 @@ use crate::config::{ChatEngine, EvaConfig};
 use crate::db::now_iso;
 use crate::projects;
 use crate::work_sessions::{
-    db_list_profiles, eva_work_lanes, inspect_git_status, status_is_live, CreateWorkSessionRequest,
-    native_chat_default_lanes, WorkSessionError, WorkSessionEvent, WorkSessionManager, NATIVE_CHAT_DEFAULT,
+    db_list_profiles, eva_work_lanes, inspect_git_status, status_is_live, CreateWorkSessionRequest, HandoffRequest,
+    HarnessKind, With, native_chat_default_lanes, WorkSessionError, WorkSessionEvent, WorkSessionManager,
+    NATIVE_CHAT_DEFAULT,
 };
 
+mod apps;
+mod files;
+mod omp;
+
 const DEFAULT_SESSIONS_LIMIT: usize = 50;
+const ARCHIVED_LIMIT: usize = 200;
 const DEFAULT_EVENTS_LIMIT: usize = 500;
 /// Events returned by a tail load (`?tail=N`, or no paging parameters at all).
 const DEFAULT_TAIL_EVENTS: usize = 300;
@@ -42,11 +48,13 @@ const SSE_PING_INTERVAL: Duration = Duration::from_secs(10);
 pub struct WorkSessionsApiState {
     cfg: Arc<EvaConfig>,
     manager: Arc<WorkSessionManager>,
+    /// Where the programs of this computer keep their own sessions.
+    env: Arc<dyn eva_sessions::Env + Send + Sync>,
 }
 
 impl WorkSessionsApiState {
     pub fn new(cfg: Arc<EvaConfig>, manager: Arc<WorkSessionManager>) -> Self {
-        Self { cfg, manager }
+        Self { cfg, manager, env: Arc::new(eva_sessions::OsEnv) }
     }
 
     /// The agent needs its original question/options to match responses.
@@ -63,8 +71,11 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
     cfg: Arc<EvaConfig>,
     manager: Arc<WorkSessionManager>,
 ) -> Router<S> {
-    let connections = crate::model_connections::routes(Arc::clone(&manager.accounts));
-    let state = WorkSessionsApiState::new(cfg, manager);
+    routes_with(WorkSessionsApiState::new(cfg, manager))
+}
+
+fn routes_with<S: Clone + Send + Sync + 'static>(state: WorkSessionsApiState) -> Router<S> {
+    let connections = crate::model_connections::routes(Arc::clone(&state.manager.accounts));
     Router::new()
         .route("/api/local/presets", get(api_presets))
         .route(
@@ -72,6 +83,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             get(api_list_work_sessions).post(api_create_work_session),
         )
         .route("/api/local/work-sessions/omp-plugins", get(api_omp_plugins).post(save_omp_plugins))
+        .route("/api/local/work-sessions/search", get(api_search_work_sessions))
         .route("/api/local/work-sessions/{id}", get(api_get_work_session))
         .route(
             "/api/local/work-sessions/{id}/history",
@@ -86,16 +98,39 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             post(api_work_session_resume),
         )
         .route(
+            "/api/local/work-sessions/{id}/handoff",
+            post(api_work_session_handoff),
+        )
+        .route(
             "/api/local/work-sessions/{id}/model",
             get(api_work_models).post(api_work_model_change),
         )
+        .route("/api/local/work-sessions/{id}/choice", post(api_work_session_choice))
+        .route(
+            "/api/local/work-sessions/{id}/access",
+            get(api_work_access).post(api_work_access_change),
+        )
+        .route("/api/local/work-sessions/{id}/decisions", get(api_work_decisions))
+        .route("/api/local/work-sessions/{id}/goal", post(api_work_goal_change))
         .route(
             "/api/local/work-sessions/{id}/input",
             post(api_work_session_input),
         )
         .route(
-            "/api/local/work-sessions/{id}/queue/{index}",
+            "/api/local/work-sessions/{id}/queue/{item}",
             delete(api_work_session_remove_queue),
+        )
+        .route(
+            "/api/local/work-sessions/{id}/queue/{item}/send",
+            post(api_work_session_send_held::<false>),
+        )
+        .route(
+            "/api/local/work-sessions/{id}/queue/{item}/guide",
+            post(api_work_session_send_held::<true>),
+        )
+        .route(
+            "/api/local/work-sessions/{id}/queue/{item}/remove",
+            post(api_work_session_remove_queue),
         )
         .route(
             "/api/local/work-sessions/{id}/interrupt",
@@ -113,6 +148,21 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             "/api/local/work-sessions/{id}/end",
             post(api_work_session_end),
         )
+        .route(
+            "/api/local/work-sessions/{id}/rename",
+            post(api_work_session_rename),
+        )
+        .route(
+            "/api/local/work-sessions/{id}/archive",
+            post(api_work_session_archive),
+        )
+        .route(
+            "/api/local/work-sessions/{id}/delete",
+            post(api_work_session_delete),
+        )
+        .merge(omp::routes())
+        .merge(apps::routes())
+        .merge(files::routes())
         .with_state(state)
         .merge(connections)
 }
@@ -141,7 +191,7 @@ pub(crate) fn check_owner(cfg: &EvaConfig, headers: &HeaderMap) -> Result<String
     }
 }
 
-fn map_err(err: WorkSessionError) -> Response {
+pub(crate) fn map_err(err: WorkSessionError) -> Response {
     match err {
         WorkSessionError::BadRequest { code, message } => (
             StatusCode::BAD_REQUEST,
@@ -179,15 +229,23 @@ fn eva_model_presets(cfg: &EvaConfig, extra: Vec<eva_router::Lane>) -> Vec<eva_l
         .enumerate()
         .filter_map(|(index, lane)| {
             let model = match &lane.kind {
-                LaneKind::OpenAi { model, .. } | LaneKind::Vertex { model, .. } => model,
+                LaneKind::OpenAi { model, .. }
+                | LaneKind::Vertex { model, .. }
+                | LaneKind::Codex { model, .. }
+                | LaneKind::ChatGpt { model, .. } => model,
                 LaneKind::Cli { .. } => return None,
             };
-            let label = lane.display_label(&lane.id);
+            // A lane without a name of its own is called as its model.
+            let own = lane.display_label(&lane.id);
+            let label = if own == lane.id { crate::local::menu::called::lane_name(&lane) } else { own.to_string() };
+            // The name of a ChatGPT sign-in has its model already.
+            let named = label == model.as_str() || matches!(lane.kind, LaneKind::Codex { .. } | LaneKind::ChatGpt { .. });
+            let uses = if model.is_empty() { "the usual model of this sign-in" } else { model.as_str() };
             Some(eva_local::presets::HarnessPreset {
                 id: format!("eva:lane:{}", lane.id),
                 name: format!("lane:{}", lane.id),
-                label: if label == model.as_str() {
-                    label.to_string()
+                label: if named {
+                    label
                 } else {
                     format!("{label} ({model})")
                 },
@@ -195,34 +253,48 @@ fn eva_model_presets(cfg: &EvaConfig, extra: Vec<eva_router::Lane>) -> Vec<eva_l
                 source: "eva_lane".into(),
                 provider: Some("eva".into()),
                 model: Some(model.clone()),
-                thinking_level: None,
+                thinking_level: Some(crate::model_catalog::lane_default_thinking(&lane)).filter(|level| !level.is_empty()),
+                thinking_levels: crate::model_catalog::lane_thinking_levels(&lane),
                 auth_kind: None,
                 ready: true,
                 active: index == 0 && has_default,
-                detail: format!("Uses {model} for this session. Eva will only use this connection."),
+                detail: format!("Uses {uses} for this session. Eva will only use this connection."),
             })
         })
         .collect()
 }
 
 fn launch_access(manager: &WorkSessionManager) -> Value {
+    let level = manager.current_work_level();
+    let of = |harness| crate::work_policy::access_options(harness, level);
     json!({
-        "trust_modes": crate::work_policy::trust_mode_options(manager.current_work_level()),
+        "trust_modes": crate::work_policy::trust_mode_options(level),
+        "agent_access": {
+            "codex": of(HarnessKind::Codex),
+            "claude": of(HarnessKind::Claude),
+            "freehand": of(HarnessKind::Freehand),
+        },
         "omp_session_trust": crate::work_sessions::OMP_SESSION_TRUST,
         "omp_primary": true,
+        "session_choice": true,
+        "agent_model": true,
         "session_only_launch": true,
         "omp_preset_tools": true,
+        "omp_full_tools": true,
+        "omp_skills": true,
         "native_work_tools": true,
         "device_readiness": true,
         "work_assignments": true,
         "omp_assignments": true,
+        "allow_everything": true,
     })
 }
 
 /// `GET /api/local/presets`
 ///
 /// The harness report plus `trust_modes`: each trust mode with its label, a one-line
-/// description and whether this computer's work level allows it.
+/// description and whether this computer's work level allows it. `agent_access` replaces them
+/// for the agents that cannot ask Eva before a step.
 async fn api_presets(
     State(st): State<WorkSessionsApiState>,
     headers: HeaderMap,
@@ -248,24 +320,29 @@ async fn api_presets(
         Ok(mut report) => {
             let providers = crate::local::shareable_providers(&st.manager.db);
             let default = crate::local::provider_default(&st.manager.db, "eva");
-            let mut native = eva_model_presets(&st.cfg, crate::vertex_accounts::choices(&st.cfg, &st.manager.db));
+            // This also asks the servers on this computer which effort levels they take.
+            let connections = st.manager.accounts.describe().await.ok();
+            let mut extra = crate::vertex_accounts::choices(&st.cfg, &st.manager.db);
+            extra.extend(crate::agent_profiles::lent::pickable(&st.cfg, &st.manager.db));
+            let mut native = eva_model_presets(&st.cfg, extra);
             native.retain(|p| !providers.iter().any(|sp| p.name == format!("lane:{}", sp.id)));
-            // Prefer OMP (or other installed coding harnesses) over Eva Native for Work sessions;
-            // only fall back to Eva Native when OMP is not installed on this computer.
-            let prefer_eva = !report.omp.installed
+            // Prefer OMP over Eva Native for Work sessions, but only when it has a model to work
+            // with or the owner chose it.
+            let omp_chosen = crate::local::omp_work::saved(&st.manager.db).is_ok_and(|p| !p.trim().is_empty())
+                || crate::local::provider_default(&st.manager.db, "omp").is_some();
+            let prefer_eva = !(report.omp.installed && (omp_chosen || crate::model_catalog::omp_usable(&report.omp)))
                 && (!native.is_empty() || default.is_some())
                 && st.cfg.effective_chat_engine() == ChatEngine::Harness;
-            let connections = st.manager.accounts.describe().await.ok();
             let mut native_default_tools = false;
             if let Some(auto) = report.presets.iter_mut().find(|p| p.id == "eva:local") {
-                auto.label = "Follow Eva’s model order".into();
+                auto.label = "Default model, then the next one".into();
                 auto.ready = !connections.as_ref().is_some_and(|c| c["native_work_configured"] == false);
                 auto.detail = if !auto.ready {
                     "Choose a model preset or connect a model before starting.".into()
                 } else if let Some(rec) = &default {
                     format!("Uses the default account, {}.", rec.label_with_model())
                 } else {
-                    "Use Eva’s default model or the model order in Settings.".into()
+                    "Eva’s default model answers. If it cannot, the next one takes over.".into()
                 };
                 let mut agent = auto.clone();
                 agent.name = NATIVE_CHAT_DEFAULT.into();
@@ -296,7 +373,8 @@ async fn api_presets(
                     source: "shared_provider".into(),
                     provider: Some(sp.provider.clone()),
                     model: Some(sp.model.clone()),
-                    thinking_level: (!sp.reasoning_effort.is_empty()).then(|| sp.reasoning_effort.clone()),
+                    thinking_level: Some(crate::model_catalog::shared_provider_default_thinking(&sp)).filter(|level| !level.is_empty()),
+                    thinking_levels: crate::model_catalog::shared_provider_thinking_levels(&sp),
                     auth_kind: (!sp.keyless).then(|| "api_key".into()),
                     ready: sp.supported(),
                     active: default.as_ref().is_some_and(|d| d.id == sp.id),
@@ -307,6 +385,12 @@ async fn api_presets(
             if let Some(obj) = body.as_object_mut() {
                 if let Ok(preset) = crate::local::omp_work::saved(&st.manager.db) {
                     obj.insert("omp_work_preset".into(), json!(preset));
+                }
+                if let Some(pick) = crate::local::menu::work_default(&st.manager.db) {
+                    let (preset, agent_model) = pick.work_fields();
+                    let work = pick.route.work;
+                    obj.insert("work_default".into(), json!({"harness": work.harness, "preset": preset,
+                        "model_connection": work.model_connection, "agent_model": agent_model}));
                 }
                 if let Some(Value::Object(connections)) = connections {
                     obj.extend(connections);
@@ -333,6 +417,8 @@ async fn api_presets(
 struct ListQuery {
     #[serde(default)]
     activity: bool,
+    #[serde(default)]
+    archived: bool,
 }
 
 fn work_list_response(value: Value) -> Response {
@@ -340,8 +426,9 @@ fn work_list_response(value: Value) -> Response {
 }
 
 /// `GET /api/local/work-sessions` or `?activity=true` to skip project and Git inspection.
+/// `?archived=true` lists only the archived sessions.
 ///
-/// Returns `{ checked_at, needs_you, projects, sessions, progress, sandbox, work_level }`.
+/// Returns `{ checked_at, needs_you, projects, sessions, progress, left, sandbox, work_level }`.
 async fn api_list_work_sessions(
     State(st): State<WorkSessionsApiState>,
     headers: HeaderMap,
@@ -349,6 +436,12 @@ async fn api_list_work_sessions(
 ) -> Response {
     if let Err(r) = check_owner(&st.cfg, &headers) {
         return r;
+    }
+    if query.archived {
+        return match st.manager.list_archived(ARCHIVED_LIMIT) {
+            Ok(sessions) => work_list_response(json!({ "checked_at": now_iso(), "sessions": sessions })),
+            Err(e) => map_err(e),
+        };
     }
     let mut sessions = match st.manager.list_sessions(DEFAULT_SESSIONS_LIMIT + 1) {
         Ok(s) => s,
@@ -367,6 +460,8 @@ async fn api_list_work_sessions(
             progress.insert(session.id.clone(), summary);
         }
     }
+    let left: serde_json::Map<String, Value> =
+        st.manager.left_in(&sessions, &needs_you).into_iter().map(|(id, left)| (id, json!(left))).collect();
     if query.activity {
         return work_list_response(json!({
             "checked_at": now_iso(),
@@ -374,6 +469,7 @@ async fn api_list_work_sessions(
             "sessions": sessions,
             "has_more": has_more,
             "progress": st.protected(progress),
+            "left": st.protected(left),
         }));
     }
     let sandbox = st.manager.sandbox_status();
@@ -432,11 +528,13 @@ async fn api_list_work_sessions(
         "sessions": sessions,
         "has_more": has_more,
         "progress": st.protected(progress),
+        "left": st.protected(left),
         "sandbox": sandbox,
         "work_level": {
             "level": wl.as_str(),
             "title": wl.title(),
             "tagline": wl.tagline(),
+            "raise_commands": eva_worklevel::raise_commands(wl),
         },
     }))
 }
@@ -480,20 +578,35 @@ async fn api_create_work_session(
     State(st): State<WorkSessionsApiState>,
     peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: HeaderMap,
-    Json(body): Json<CreateWorkSessionRequest>,
+    Json(mut body): Json<CreateWorkSessionRequest>,
 ) -> Response {
     let actor = match check_owner(&st.cfg, &headers) {
         Ok(a) => a,
         Err(r) => return r,
     };
     if let Some(assignment) = &body.assignment {
-        if !crate::agent_spaces::same_desktop(peer,&headers) || !crate::memory::memory_owner(&st.cfg,&actor){
+        if !crate::agent_spaces::same_desktop(peer.clone(),&headers) || !crate::memory::memory_owner(&st.cfg,&actor){
             return (StatusCode::FORBIDDEN,Json(json!({"error":"Review this plan on the computer running Eva."}))).into_response();
         }
         match assignment.previous(&st.manager){
             Ok(Some(session)) => return Json(json!({"session":session,"already_started":true})).into_response(),
             Err(e) => return map_err(e),
             _=>{}
+        }
+    }
+    if let Some(session) = body.resume_session_id.clone().filter(|id| !id.trim().is_empty()) {
+        let env = Arc::clone(&st.env);
+        let before = tokio::task::spawn_blocking(move || crate::sessions_api::before_going_on(&*env, session.trim())).await;
+        match before {
+            Ok(Ok(before)) => body.before = before,
+            Ok(Err(why)) => return map_err(WorkSessionError::conflict("still_open", why)),
+            Err(_) => return map_err(WorkSessionError::Internal("Eva could not find out whether this session is still open. Try again.".into())),
+        }
+    }
+    body.written_elsewhere = written_elsewhere(peer.clone(), &headers);
+    if body.allow_everything.0.is_some() {
+        if let Some(why) = crate::asking_off::why_not(&st.cfg, st.manager.current_work_level(), peer, &headers, &actor) {
+            return crate::asking_off::refuse(StatusCode::FORBIDDEN, "cannot_stop_asking", why);
         }
     }
     match st.manager.create_session(&actor, body).await {
@@ -567,6 +680,7 @@ fn omp_plugin_launch(
                 return Some(st.protected(json!({
                     "tools": event.payload["tools"],
                     "labels": event.payload["labels"],
+                    "full": event.payload["full"] == true,
                 })));
             }
             _ => break,
@@ -612,11 +726,16 @@ async fn api_get_work_session(
             }
         }
     };
-    let (pending_approvals, pending_questions, queue, todos) = st
+    let (pending_approvals, pending_questions, _, mut todos) = st
         .manager
         .get_live(&id)
         .map(|live| live.snapshot_details())
         .unwrap_or_default();
+    let queue = st.manager.waiting_messages(&id);
+    if todos.is_empty() {
+        // The last reported list stays readable after a turn, an end or a restart.
+        todos = st.manager.saved_tasks(&id).items;
+    }
 
     let mut detail = json!({
         "session": session,
@@ -624,13 +743,24 @@ async fn api_get_work_session(
         "events_first_seq": events.first().map(|e| e.seq).unwrap_or(0),
         "events_last_seq": events.last().map(|e| e.seq).unwrap_or(floor),
         "events": events,
-        "pending_approvals": st.protected(pending_approvals),
+        "pending_approvals": st.protected(pending_approvals.iter().map(|one| one.shown()).collect::<Vec<_>>()),
         "pending_questions": st.protected(pending_questions),
         "queue": st.protected(queue),
         "todos": st.protected(todos),
+        "goal": st.protected(st.manager.goal_shown(&id)),
     });
     if let Some(record) = omp_plugin_launch(&st, &session, &events) {
         detail["session"]["omp_plugin_launch"] = record;
+    }
+    if let Some((agent, thread)) = crate::open_folder::origin(&st.manager.db, &id) {
+        detail["session"]["chat"] = json!({"agent": agent, "thread": thread});
+    }
+    if let Some(now) = st.manager.omp_now(&id) {
+        detail["session"]["omp"] = now;
+    }
+    let skills = st.manager.omp_session_skills(&id);
+    if !skills.is_empty() {
+        detail["session"]["omp_skills"] = json!(skills);
     }
     crate::work_sessions::annotate_work_stop(&mut detail["session"]);
     Json(detail).into_response()
@@ -816,9 +946,63 @@ async fn api_work_session_resume(
         Ok(a) => a,
         Err(r) => return r,
     };
-    // Ignore the JSON value, but consume the bytes before replying (including a live no-op).
-    crate::phone_pair::drain_body(body).await;
-    match st.manager.resume_session(&actor, &id).await {
+    // Consume the bytes before replying (including a live no-op). Only the model choice is used.
+    let body = axum::body::to_bytes(body, 64 * 1024).await.unwrap_or_default();
+    let choice = match serde_json::from_slice::<Value>(&body).ok().and_then(|mut v| v.get_mut("omp_primary").map(Value::take)) {
+        None | Some(Value::Null) => None,
+        Some(choice) => match serde_json::from_value(choice) {
+            Ok(primary) => Some(primary),
+            Err(_) => return map_err(WorkSessionError::bad_request("model_incompatible", "Choose a model listed in OMP.")),
+        },
+    };
+    match st.manager.resume_with_model(&actor, &id, choice.as_ref()).await {
+        Ok(session) => Json(json!({ "ok": true, "session": session })).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+/// Maximum request body accepted by `POST /api/local/work-sessions/{id}/handoff`.
+const MAX_HANDOFF_BODY: usize = 256 * 1024;
+
+/// `POST /api/local/work-sessions/{id}/handoff`
+/// Take over a terminal conversation (`work-native/<id>.jsonl`) so it goes on in the background.
+async fn api_work_session_handoff(
+    State(st): State<WorkSessionsApiState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Body,
+) -> Response {
+    let actor = match check_owner(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let bytes = match axum::body::to_bytes(body, MAX_HANDOFF_BODY).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({
+                    "error": "Handoff request body is too large.",
+                    "code": "body_too_large",
+                })),
+            )
+                .into_response();
+        }
+    };
+    let parsed: HandoffRequest = if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        HandoffRequest::default()
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(req) => req,
+            Err(_) => {
+                return map_err(WorkSessionError::bad_request(
+                    "invalid_body",
+                    "Invalid JSON in handoff request.",
+                ));
+            }
+        }
+    };
+    match st.manager.handoff_terminal(&actor, &id, &parsed).await {
         Ok(session) => Json(json!({ "ok": true, "session": session })).into_response(),
         Err(e) => map_err(e),
     }
@@ -860,6 +1044,59 @@ async fn api_work_models(
     }
 }
 
+async fn api_work_access(State(st): State<WorkSessionsApiState>, headers: HeaderMap, AxumPath(id): AxumPath<String>) -> Response {
+    match check_owner(&st.cfg, &headers) {
+        Ok(_) => st.manager.session_access(&id).map_or_else(map_err, |data| Json(data).into_response()),
+        Err(r) => r,
+    }
+}
+
+async fn api_work_decisions(State(st): State<WorkSessionsApiState>, headers: HeaderMap, AxumPath(id): AxumPath<String>) -> Response {
+    match check_owner(&st.cfg, &headers) {
+        Ok(_) => st.manager.decisions(&id).map_or_else(map_err, |data| Json(data).into_response()),
+        Err(r) => r,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessChange {
+    trust_mode: String,
+}
+
+async fn api_work_access_change(
+    State(st): State<WorkSessionsApiState>, headers: HeaderMap, AxumPath(id): AxumPath<String>,
+    Json(change): Json<AccessChange>,
+) -> Response {
+    match check_owner(&st.cfg, &headers) {
+        Ok(actor) => match st.manager.change_access(&actor, &id, &change.trust_mode) {
+            Ok(data) => {
+                // A mode that asks less answers what already waits.
+                st.manager.answer_waiting(&id).await;
+                Json(data).into_response()
+            }
+            Err(e) => map_err(e),
+        },
+        Err(r) => r,
+    }
+}
+
+/// The model menu of a running Eva Native, Codex or Claude Code session.
+async fn api_work_session_choice(
+    State(st): State<WorkSessionsApiState>, headers: HeaderMap, AxumPath(id): AxumPath<String>,
+    Json(change): Json<crate::work_sessions::session_choice::Change>,
+) -> Response {
+    let actor = match check_owner(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tokio::task::spawn_blocking(move || st.manager.change_model(&actor, &id, &change)).await {
+        Ok(Ok(session)) => Json(json!({ "ok": true, "session": session })).into_response(),
+        Ok(Err(e)) => map_err(e),
+        Err(_) => map_err(WorkSessionError::Internal("Could not change the model.".into())),
+    }
+}
+
 async fn api_work_model_change(
     State(st): State<WorkSessionsApiState>, headers: HeaderMap, AxumPath(id): AxumPath<String>,
     Json(change): Json<ModelChange>,
@@ -890,15 +1127,32 @@ struct InputBody {
     message: String,
     #[serde(default)]
     submission_id: Option<String>,
+    #[serde(default)]
+    images: Vec<crate::work_sessions::omp_images::Image>,
+    /// Files that were uploaded to this session before.
+    #[serde(default)]
+    files: Vec<String>,
+    /// The message is a goal, and Eva Native works on until it is reached.
+    #[serde(default)]
+    persistent: Option<crate::work_sessions::goal::Limits>,
 }
 
 fn default_send_mode() -> String {
     "send".to_string()
 }
 
+type Peer = Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>;
+
+/// Whether these words come from a phone, a messaging app or another computer.
+fn written_elsewhere(peer: Peer, headers: &HeaderMap) -> bool {
+    crate::local::plugin_desktop::from_elsewhere(peer.map(|p| p.0 .0), headers)
+        || matches!(crate::approvals_exec::client_via(headers).as_str(), "ios" | "telegram")
+}
+
 /// `POST /api/local/work-sessions/{id}/input`
 async fn api_work_session_input(
     State(st): State<WorkSessionsApiState>,
+    peer: Peer,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<InputBody>,
@@ -907,14 +1161,18 @@ async fn api_work_session_input(
         Ok(a) => a,
         Err(r) => return r,
     };
+    if written_elsewhere(peer, &headers) {
+        st.manager.written_elsewhere(&actor, &id);
+    }
     match st
         .manager
-        .send_input(
+        .send_input_with(
             &actor,
             &id,
             &body.mode,
             &body.message,
             body.submission_id.as_deref(),
+            With { images: &body.images, files: &body.files, persistent: body.persistent, ..With::default() },
         )
         .await
     {
@@ -929,16 +1187,69 @@ async fn api_work_session_input(
     }
 }
 
-/// `DELETE /api/local/work-sessions/{id}/queue/{index}`
+/// `POST /api/local/work-sessions/{id}/goal`: pause a goal, let it go on, switch it off, or change
+/// its limits.
+async fn api_work_goal_change(
+    State(st): State<WorkSessionsApiState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<crate::work_sessions::goal::GoalChange>,
+) -> Response {
+    let actor = match check_owner(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match st.manager.change_goal(&actor, &id, body).await {
+        Ok(goal) => Json(json!({"goal": st.protected(goal)})).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+/// Promote a waiting message. Only /send can resume a message that Stop held back.
+async fn api_work_session_send_held<const GUIDE: bool>(
+    State(st): State<WorkSessionsApiState>,
+    peer: Peer,
+    headers: HeaderMap,
+    AxumPath((id, item)): AxumPath<(String, String)>,
+    body: axum::body::Body,
+) -> Response {
+    let actor = match check_owner(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    crate::phone_pair::drain_body(body).await;
+    if written_elsewhere(peer, &headers) {
+        st.manager.written_elsewhere(&actor, &id);
+    }
+    let result = if GUIDE {
+        st.manager.send_waiting(&actor, &id, &item, true).await
+    } else {
+        st.manager.send_held(&actor, &id, &item).await
+    };
+    match result {
+        Ok((session, queue)) => Json(json!({
+            "ok": true,
+            "session": session,
+            "queue": st.protected(queue),
+        }))
+        .into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+/// `DELETE /api/local/work-sessions/{id}/queue/{item}` or `POST …/{item}/remove`: by message id
+/// or 0-based place.
 async fn api_work_session_remove_queue(
     State(st): State<WorkSessionsApiState>,
     headers: HeaderMap,
-    AxumPath((id, index)): AxumPath<(String, usize)>,
+    AxumPath((id, item)): AxumPath<(String, String)>,
+    body: axum::body::Body,
 ) -> Response {
     if let Err(r) = check_owner(&st.cfg, &headers) {
         return r;
     }
-    match st.manager.remove_queued(&id, index).await {
+    crate::phone_pair::drain_body(body).await;
+    match st.manager.remove_queued(&id, &item).await {
         Ok((removed, queue)) => Json(json!({
             "ok": true,
             "removed": st.protected(removed),
@@ -967,9 +1278,99 @@ async fn api_work_session_interrupt(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct WorkSearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+/// `GET /api/local/work-sessions/search?q=...`
+async fn api_search_work_sessions(
+    State(st): State<WorkSessionsApiState>,
+    headers: HeaderMap,
+    Query(query): Query<WorkSearchQuery>,
+) -> Response {
+    if let Err(r) = check_owner(&st.cfg, &headers) {
+        return r;
+    }
+    let manager = Arc::clone(&st.manager);
+    let q = query.q;
+    match tokio::task::spawn_blocking(move || manager.search_sessions(&q)).await {
+        Ok(Ok(found)) => Json(json!({ "found": st.protected(&found) })).into_response(),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "Could not search Work sessions. Try again." })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RenameBody {
+    title: String,
+}
+
+/// `POST /api/local/work-sessions/{id}/rename` with `{ "title": "…" }`
+async fn api_work_session_rename(
+    State(st): State<WorkSessionsApiState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<RenameBody>,
+) -> Response {
+    let actor = match check_owner(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match st.manager.rename_session(&actor, &id, &body.title) {
+        Ok(session) => Json(json!({ "ok": true, "session": session })).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ArchiveBody {
+    archived: bool,
+}
+
+/// `POST /api/local/work-sessions/{id}/archive` with `{ "archived": true }` or `false`
+async fn api_work_session_archive(
+    State(st): State<WorkSessionsApiState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<ArchiveBody>,
+) -> Response {
+    let actor = match check_owner(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match st.manager.archive_session(&actor, &id, body.archived) {
+        Ok(session) => Json(json!({ "ok": true, "session": session })).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
+/// `POST /api/local/work-sessions/{id}/delete`: only a closed session, and only what Eva saved.
+async fn api_work_session_delete(
+    State(st): State<WorkSessionsApiState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: axum::body::Body,
+) -> Response {
+    let actor = match check_owner(&st.cfg, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    crate::phone_pair::drain_body(body).await;
+    match st.manager.delete_session(&actor, &id).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => map_err(e),
+    }
+}
+
 /// `POST /api/local/work-sessions/{id}/answer`
 async fn api_work_session_answer(
     State(st): State<WorkSessionsApiState>,
+    peer: Peer,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<Value>,
@@ -990,6 +1391,9 @@ async fn api_work_session_answer(
         )
             .into_response();
     }
+    if written_elsewhere(peer, &headers) {
+        st.manager.written_elsewhere(&actor, &id);
+    }
     match st
         .manager
         .answer_question(&actor, &id, request_id, &body)
@@ -1009,6 +1413,7 @@ struct DecideBody {
 /// `POST /api/local/work-sessions/{id}/decide`
 async fn api_work_session_decide(
     State(st): State<WorkSessionsApiState>,
+    peer: Peer,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<DecideBody>,
@@ -1024,6 +1429,7 @@ async fn api_work_session_decide(
         )
             .into_response();
     }
+    st.manager.decided_here(&id, !written_elsewhere(peer, &headers));
     match st
         .manager
         .decide_approval(&actor, &id, body.request_id.trim(), &body.decision)
@@ -1160,6 +1566,159 @@ mod tests {
         .unwrap()
     }
 
+    /// A home folder where Claude Code runs and has the conversation `sess-1` open.
+    struct ClaudeRuns(PathBuf);
+    impl eva_sessions::Env for ClaudeRuns {
+        fn home_dir(&self) -> Option<PathBuf> {
+            Some(self.0.clone())
+        }
+        fn data_dir(&self) -> Option<PathBuf> {
+            Some(self.0.join("data"))
+        }
+        fn var(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn programs(&self) -> Vec<eva_sessions::Program> {
+            vec![eva_sessions::Program { pid: 7, name: "claude".into(), ..Default::default() }]
+        }
+    }
+
+    /// An Eva at `url` on a computer where Claude Code has `sess-1` open, and `sess-2` has ended.
+    async fn beside_claude(name: &str) -> (TempDir, EvaDb, Arc<WorkSessionManager>, String) {
+        let tmp = TempDir::new(name);
+        let kept = tmp.0.join(".claude/projects/-demo-repo");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(tmp.0.join(".claude/sessions")).unwrap();
+        for id in ["sess-1", "sess-2"] {
+            let said = json!({"type": "user", "sessionId": id, "cwd": "/demo-repo", "timestamp": "2026-12-04T10:00:00Z", "message": {"role": "user", "content": "Hello"}});
+            std::fs::write(kept.join(format!("{id}.jsonl")), format!("{said}\n")).unwrap();
+        }
+        std::fs::write(tmp.0.join(".claude/sessions/7.json"), r#"{"pid":7,"sessionId":"sess-1"}"#).unwrap();
+        let cfg = Arc::new(EvaConfig::default());
+        let db = EvaDb::open(tmp.0.join("eva.db")).unwrap();
+        let mgr = Arc::new(WorkSessionManager::new(Arc::clone(&cfg), db.clone()));
+        let state = WorkSessionsApiState { env: Arc::new(ClaudeRuns(tmp.0.clone())), ..WorkSessionsApiState::new(cfg, Arc::clone(&mgr)) };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/local/work-sessions", listener.local_addr().unwrap());
+        let app: Router = routes_with(state);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (tmp, db, mgr, url)
+    }
+
+    #[tokio::test]
+    async fn a_conversation_that_its_program_has_open_is_not_started_a_second_time() {
+        let (_tmp, db, _, url) = beside_claude("open-elsewhere").await;
+        // Neither starts anything, because there is no such project. The open one is refused before.
+        let ask = |id: &str| json!({"harness": "claude", "project_id": "no-such-project", "resume_session_id": id});
+        let (status, open) = req_json("POST", url.clone(), Some(ask(" sess-1 "))).await;
+        assert_eq!((status, &open["code"]), (409, &json!("still_open")), "{open}");
+        assert!(open["error"].as_str().unwrap().starts_with("This session is still open in Claude Code."), "{open}");
+        let (_, free) = req_json("POST", url.clone(), Some(ask("sess-2"))).await;
+        assert_eq!(free["code"], "no_such_project", "{free}");
+
+        // Eva has it herself, in a session that has not ended.
+        let status = |status: &str| {
+            let sql = "INSERT INTO work_sessions(id,cwd,harness,status,harness_session_id,title,created_at,updated_at)
+                       VALUES('ws_own','/demo-repo','claude',?1,'sess-2','','2026-12-04','2026-12-04')
+                       ON CONFLICT(id) DO UPDATE SET status=excluded.status";
+            db.open_conn().unwrap().execute(sql, [status]).unwrap();
+        };
+        status("interrupted");
+        let (code, own) = req_json("POST", url.clone(), Some(ask("sess-2"))).await;
+        assert_eq!((code, &own["code"]), (409, &json!("already_in_work")), "{own}");
+        assert_eq!(own["error"], "This session is already on the Work page. Go on there.");
+        status("ended");
+        assert_eq!(req_json("POST", url, Some(ask("sess-2"))).await.1["code"], "no_such_project");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_continued_conversation_remembers_what_was_there_before() {
+        use std::os::unix::fs::PermissionsExt;
+        let (tmp, _, mgr, url) = beside_claude("before-work").await;
+        let (folder, program) = (tmp.0.join("demo-repo"), tmp.0.join("fake-claude"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&program, "#!/bin/sh\ncat >/dev/null\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mgr.set_test_bin("claude", program);
+        // The request comes twice at the same time. One conversation gets one session.
+        let ask = || json!({"harness": "claude", "cwd": folder, "resume_session_id": "sess-2", "trust_mode": "strict"});
+        let (one, two) = tokio::join!(req_json("POST", url.clone(), Some(ask())), req_json("POST", url.clone(), Some(ask())));
+        let (made, refused) = if one.0 == 201 { (one, two) } else { (two, one) };
+        assert_eq!((made.0, refused.0, &refused.1["code"]), (201, 409, &json!("already_in_work")), "{made:?} {refused:?}");
+        let events = made.1["events"].as_array().unwrap();
+        let before: Vec<_> = events.iter().map(|event| &event["payload"]["before"]).filter(|before| !before.is_null()).collect();
+        assert_eq!(before.len(), 1);
+        assert_eq!((before[0]["turns"].as_u64(), before[0]["id"].as_str().unwrap().len()), (Some(1), 64));
+        let id = made.1["session"]["id"].as_str().unwrap();
+        mgr.end_session("owner", id).await.unwrap();
+
+        let fresh = req_json("POST", url, Some(json!({"harness": "claude", "cwd": folder, "trust_mode": "strict"}))).await.1;
+        assert!(fresh["events"].as_array().unwrap().iter().all(|event| event["payload"]["before"].is_null()));
+        mgr.end_session("owner", fresh["session"]["id"].as_str().unwrap()).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn words_from_a_phone_or_another_computer_turn_the_questions_on_again() {
+        use crate::asking_off::Scope;
+        let tmp = TempDir::new("elsewhere");
+        let folder = tmp.0.join("demo-repo");
+        std::fs::create_dir_all(&folder).unwrap();
+        let db = EvaDb::open(tmp.0.join("eva-data").join("eva.db")).unwrap();
+        eva_worklevel::set(&db.data_dir(), eva_worklevel::WorkLevel::Balanced, eva_worklevel::SetFrom::Computer).unwrap();
+        let cfg = Arc::new(EvaConfig::default());
+        let mgr = Arc::new(WorkSessionManager::new(Arc::clone(&cfg), db.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = routes(cfg, mgr).into_make_service_with_connect_info::<std::net::SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let projects::AddOutcome::Added(project) =
+            projects::add_project_with_sandbox(&db, &folder, Some("demo-repo"), false).unwrap()
+        else {
+            panic!("project not added");
+        };
+        let new = json!({"project_id": project.id, "harness": "eva", "trust_mode": "strict", "prompt": "Hello"});
+        let (_, made) = req_json("POST", format!("{base}/api/local/work-sessions"), Some(new)).await;
+        let sid = made["session"]["id"].as_str().unwrap().to_string();
+        let scope = Scope::Work(sid.clone());
+        let write = |path: &'static str, header: Option<(&'static str, &'static str)>| {
+            let url = format!("{base}/api/local/work-sessions/{sid}/{path}");
+            tokio::task::spawn_blocking(move || {
+                let request = ureq::post(&url);
+                let request = header.map_or(request.clone(), |(name, value)| request.set(name, value));
+                // Only where the words come from counts here, not what the session does with them.
+                let _ = request.send_json(json!({"mode": "send", "message": "Go on", "request_id": "q1", "answer": "Yes"}));
+            })
+        };
+        // The browser and `eva work` on this computer.
+        for path in ["input", "queue/0/send", "answer"] {
+            db.stop_asking(&scope, "local-owner", Default::default()).unwrap();
+            write(path, None).await.unwrap();
+            assert!(db.asking_is_off(&scope), "{path} from this computer");
+            for header in [
+                ("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X)"),
+                ("X-Eva-Client", "ios"), ("X-Eva-Client", "telegram"), ("X-Forwarded-For", "192.0.2.10"),
+            ] {
+                db.stop_asking(&scope, "local-owner", Default::default()).unwrap();
+                write(path, Some(header)).await.unwrap();
+                assert!(!db.asking_is_off(&scope), "{path} {header:?}");
+            }
+        }
+        assert!(db.list_audit(50).unwrap().iter().any(|entry| entry.action == "asking_on"));
+        assert!(db.wrote_elsewhere(&sid));
+
+        // A session that starts on a phone has that mark from its first step on.
+        for (agent, elsewhere) in [("Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X)", true), ("Mozilla/5.0 (Macintosh)", false)] {
+            let (url, new) = (format!("{base}/api/local/work-sessions"), json!({"project_id": project.id, "harness": "eva", "trust_mode": "strict"}));
+            let made: Value = tokio::task::spawn_blocking(move || {
+                ureq::post(&url).set("User-Agent", agent).send_json(new).unwrap().into_json().unwrap()
+            })
+            .await
+            .unwrap();
+            assert_eq!(db.wrote_elsewhere(made["session"]["id"].as_str().unwrap()), elsewhere, "{agent}");
+        }
+    }
+
     #[tokio::test]
     async fn work_sessions_lifecycle_policy_ceiling_approvals_questions_and_sse_replay() {
         let tmp = TempDir::new("lifecycle");
@@ -1257,6 +1816,8 @@ mod tests {
         mgr.inject_test_pending_approval(
             &sid,
             PendingApproval {
+                trust: None,
+                whole_change: None,
                 request_id: "req-appr-1".into(),
                 tool_name: "bash".into(),
                 title: "Allow tool: bash\ngit push --force origin main".into(),
@@ -1270,6 +1831,12 @@ mod tests {
                 outside_folder: false,
                 session_allow_key: None,
                 grant: None,
+                covered: false,
+                step: Default::default(),
+                app: None,
+                cut: false,
+                folder: String::new(),
+                also: "Its name: a\u{202e}b\u{200b}".into(),
                 created_at: now_iso(),
             },
         );
@@ -1285,6 +1852,7 @@ mod tests {
                 html: None,
                 placeholder: None,
                 secret: false,
+                plan: None,
                 created_at: now_iso(),
                 text: "Choose environment".into(),
                 fields: None,
@@ -1299,6 +1867,7 @@ mod tests {
         assert_eq!(code, 200);
         assert!(!snapshot.to_string().contains(&sensitive));
         assert!(snapshot["pending_approvals"][0]["detail"].as_str().unwrap().contains("[REDACTED]"));
+        assert_eq!(snapshot["pending_approvals"][0]["also"], "Its name: a<U+202E>b<U+200B>");
         let items = hub["needs_you"].as_array().unwrap();
         let appr = items.iter().find(|i| i["kind"] == "approval").unwrap();
         assert_eq!(appr["summary"], "Run `git push --force origin main`");
@@ -1313,11 +1882,13 @@ mod tests {
         let activity_url = format!("{base}/api/local/work-sessions?activity=true");
         let (code, activity) = req_json("GET", activity_url, None).await;
         assert_eq!(code, 200);
-        for field in ["sessions", "progress", "needs_you", "has_more"] {
+        for field in ["sessions", "progress", "left", "needs_you", "has_more"] {
             assert_eq!(activity[field], hub[field], "{field}");
         }
         assert_eq!(activity["has_more"], false);
-        assert_eq!(activity.as_object().unwrap().len(), 5);
+        assert_eq!(activity["left"][&sid]["waiting"].as_array().unwrap().len(), 2);
+        assert!(!activity.to_string().contains(&sensitive));
+        assert_eq!(activity.as_object().unwrap().len(), 6);
         assert!(activity.get("projects").is_none());
 
         let (code, dec) = req_json(
@@ -1380,10 +1951,20 @@ mod tests {
             }
         }).await.unwrap();
         assert_eq!(access.as_object().unwrap().len(), 1);
-        for key in ["trust_modes", "omp_session_trust", "omp_primary", "session_only_launch", "omp_preset_tools", "native_work_tools", "device_readiness"] {
+        for key in ["trust_modes", "agent_access", "omp_session_trust", "omp_primary", "session_choice", "session_only_launch", "omp_preset_tools", "native_work_tools", "device_readiness"] {
             assert!(!presets_body[key].is_null());
             assert_eq!(access["launch_access"][key], presets_body[key], "{key}");
         }
+        // The Work default of the owner comes with its model or level, so that a browser starts with it.
+        assert!(presets_body["work_default"].is_null());
+        db.open_conn().unwrap().execute(
+            "INSERT INTO settings(key, value, updated_at) VALUES ('model_menu.defaults', ?1, 'now')",
+            [json!({"work": {"effort": "high", "route": {"engine": "claude",
+                "work": {"harness": "claude", "preset": "default", "model": "opus"}}}}).to_string()],
+        ).unwrap();
+        let (_, chosen) = req_json("GET", format!("{base}/api/local/presets"), None).await;
+        assert_eq!(chosen["work_default"],
+            json!({"harness": "claude", "preset": "default", "model_connection": "", "agent_model": "opus:high"}));
         // The legacy API accepts the offline session above, but a browser
         // must not offer to send a new question without a configured route.
         let native = presets_body["presets"].as_array().unwrap().iter()
@@ -1397,15 +1978,13 @@ mod tests {
         // Trust modes come with the presets; at Safe only "Ask for everything" is allowed.
         let modes = presets_body["trust_modes"].as_array().expect("trust_modes array");
         let ids: Vec<&str> = modes.iter().filter_map(|m| m["id"].as_str()).collect();
-        assert_eq!(ids, ["strict", "ask", "experienced_engineer", "turbo"]);
+        // "Allow everything" is chosen for one running session, with its own warning.
+        assert_eq!(ids, ["strict", "ask", "edits", "experienced_engineer"]);
         assert_eq!(modes[0]["label"], "Ask for everything");
         assert_eq!(modes[0]["allowed"], true);
         assert!(modes[0].get("reason").is_none(), "{presets_body}");
         assert_eq!(modes[2]["allowed"], false);
         assert!(modes[2]["reason"].as_str().unwrap_or("").contains("eva level balanced"));
-        assert_eq!(modes[3]["allowed"], false);
-        assert_eq!(modes[3]["dangerous"], true);
-        assert!(modes[3]["reason"].as_str().unwrap_or("").contains("eva level turbo"));
     }
 
     #[tokio::test]
@@ -1525,10 +2104,10 @@ mod tests {
             c.execute("UPDATE work_session_events SET kind='status',payload_json=?3
                        WHERE session_id=?1 AND seq=?2", rusqlite::params![sid, seq, data.to_string()]).unwrap();
         };
-        let launch = json!({"state":"omp_plugins","tools":["mcp__demo_1__list_items"],"labels":["Studio"]});
+        let launch = json!({"state":"omp_plugins","tools":["eva_demo_1__list_items"],"labels":["Studio"]});
         set_status(3, launch.clone());
         set_status(4, json!({"state":"connected"}));
-        set_status(last, json!({"state":"omp_plugins","tools":["mcp__demo_1__other"]}));
+        set_status(last, json!({"state":"omp_plugins","tools":["eva_demo_1__other"]}));
         let url = format!("{base}/api/local/work-sessions/{sid}");
         for suffix in ["?tail=1".to_string(), format!("?after={last}")] {
             let (code, body) = req_json("GET", format!("{url}{suffix}"), None).await;
@@ -1804,13 +2383,13 @@ mod tests {
             .unwrap()
             .execute(
                 "INSERT INTO work_sessions (id, project_id, project_name, cwd, harness, preset, trust_mode, advisor, worktree, sandbox_enabled, sandbox_backend, status, title, created_at, updated_at)
-                 VALUES ('ws_codex1', NULL, 'example-project', '/tmp', 'codex', '', 'strict', 0, 0, 0, '', 'interrupted', 'Old', '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z')",
+                 VALUES ('ws_freehand1', NULL, 'example-project', '/tmp', 'freehand', '', 'strict', 0, 0, 0, '', 'interrupted', 'Old', '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z')",
                 [],
             )
             .unwrap();
         let (code, body) = req_json(
             "POST",
-            format!("{base}/api/local/work-sessions/ws_codex1/resume"),
+            format!("{base}/api/local/work-sessions/ws_freehand1/resume"),
             Some(json!({})),
         )
         .await;
@@ -1819,7 +2398,7 @@ mod tests {
         assert!(!body["error"].as_str().unwrap().is_empty());
         let (code, body) = req_json(
             "POST",
-            format!("{base}/api/local/work-sessions/ws_codex1/input"),
+            format!("{base}/api/local/work-sessions/ws_freehand1/input"),
             Some(json!({ "message": "hi" })),
         )
         .await;
@@ -1832,5 +2411,68 @@ mod tests {
         )
         .await;
         assert_eq!(code, 404);
+    }
+
+    #[tokio::test]
+    async fn handoff_api_rejects_malformed_unknown_and_oversize_bodies() {
+        let dir = TempDir::new("handoff-body-validation");
+        let proj = dir.0.join("demo-repo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj = projects::canonicalize_clean(proj).unwrap();
+        let db = EvaDb::open(dir.0.join("eva.db")).unwrap();
+        projects::add_project_with_sandbox(&db, &proj, Some("Demo"), false).unwrap();
+        let (session, held) = eva_agent::chats::create(&db.data_dir(), &proj.to_string_lossy(), "terminal").unwrap();
+        let sid = session.id().to_string();
+        drop((session, held));
+
+        let cfg = Arc::new(EvaConfig::default());
+        let mgr = Arc::new(WorkSessionManager::new(cfg.clone(), db.clone()));
+        let base = spawn_api(cfg, mgr.clone()).await;
+        let url = format!("{base}/api/local/work-sessions/{sid}/handoff");
+
+        let send_raw = |url: String, raw: String| {
+            tokio::task::spawn_blocking(move || {
+                let res = ureq::post(&url)
+                    .set("Content-Type", "application/json")
+                    .send_string(&raw);
+                let response = match res {
+                    Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+                    Err(e) => panic!("POST {url} failed: {e}"),
+                };
+                let status = response.status();
+                let body: Value = response.into_json().unwrap();
+                (status, body)
+            })
+        };
+
+        // 1. Malformed JSON -> 400 invalid_body, must not adopt or start work.
+        let (status, body) = send_raw(url.clone(), "{not valid json".into()).await.unwrap();
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["code"], "invalid_body");
+        assert!(mgr.get_session(&sid).is_err());
+
+        // 2. Unknown field -> 400 invalid_body.
+        let (status, body) = send_raw(url.clone(), r#"{"prompt":"hi","bogus":true}"#.into()).await.unwrap();
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["code"], "invalid_body");
+        assert!(mgr.get_session(&sid).is_err());
+
+        // 3. Oversize body (> MAX_HANDOFF_BODY) -> 413 body_too_large.
+        let big = format!(r#"{{"prompt":"{}"}}"#, "x".repeat(MAX_HANDOFF_BODY + 128));
+        let (status, body) = send_raw(url.clone(), big).await.unwrap();
+        assert_eq!(status, 413, "{body}");
+        assert_eq!(body["code"], "body_too_large");
+        assert!(mgr.get_session(&sid).is_err());
+
+        // 4. Conflicting prompt + continue_turn=true -> 400 invalid_body.
+        let (status, body) = send_raw(
+            url,
+            r#"{"prompt":"hi","continue_turn":true}"#.into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["code"], "invalid_body");
+        assert!(mgr.get_session(&sid).is_err());
     }
 }

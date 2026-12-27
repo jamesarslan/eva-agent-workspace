@@ -2,8 +2,11 @@
 //! read its credential store. Eva persists a label and a one-way identity
 //! comparison, never account output, a browser link or a sign-in code.
 
+pub(crate) mod choice;
 mod codex;
+pub(crate) mod host;
 mod host_browser;
+pub(crate) mod lent;
 mod pi;
 mod status;
 #[cfg(test)]
@@ -55,8 +58,31 @@ const MANY: &str = "OMP found several accounts. Choose a separate OMP profile wi
 const NO_OMP_OAUTH: &str = "OMP found no OAuth sign-in in this profile. For ChatGPT, sign in through OMP. For Vertex, use OMP with Agent default.";
 const OMP_UNVERIFIED: &str = "OMP found a sign-in but could not identify the account. Choose a different profile or use OMP with Agent default.";
 const LOGIN_FAILED: &str = "Could not complete sign-in. Try again or use the agent in a terminal.";
+const LOGOUT_FAILED: &str = "Could not sign out. Try again or use the agent in a terminal.";
+const LINKED_SIGN_OUT: &str =
+    "This account uses the sign-in on this computer. Sign out the computer's own sign-in instead.";
 const EXPIRED: &str = "Sign-in cancelled or expired. Start again from Models.";
 const TIMEOUT: &str = "The agent did not respond. Check the installation and try again.";
+
+/// Whether this is about a sign-in that cannot answer now, so that another model may take over. An
+/// account that changed meanwhile is not: a person looks at that first.
+pub(crate) fn cannot_answer(reason: &str) -> bool {
+    [MISSING, NOT_INSTALLED, SIGN_IN, TIMEOUT, lent::PLAN_ENDED].contains(&reason)
+}
+
+/// What a person does about such a sign-in.
+pub(crate) fn repair(reason: &str) -> Option<&'static str> {
+    match reason {
+        SIGN_IN | MISSING | lent::PLAN_ENDED => Some("sign_in"),
+        NOT_INSTALLED => Some("account"),
+        _ => None,
+    }
+}
+
+/// A sign-in that Eva Native starts with and that is not ready.
+pub(crate) fn absent(id: &str) -> crate::chat_route::Absent {
+    crate::chat_route::Absent { id: id.into(), why: MISSING.into() }
+}
 
 pub(crate) fn init(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -162,6 +188,7 @@ fn binary(cfg: &EvaConfig, agent: &str, injected: Option<PathBuf>) -> Result<Pat
             "freehand" if cfg!(unix) => {
                 crate::freehand_chat::resolve_freehand_bin_with_env(&cfg.freehand, &env)
             }
+            "agy" => crate::freehand_chat::resolve_cli_bin(&env, agent),
             "omp" | "claude" | "codex" => {
                 #[cfg(windows)]
                 {
@@ -244,7 +271,8 @@ impl Row {
         let occupied = in_use(db, &self.id);
         // A running reader may share the account. An exclusive sign-in,
         // readiness check or unlink temporarily prevents starting new work.
-        let state = if occupied && native::profile_guard(&db.data_dir(), &self.id, false).is_err() {
+        let shared = || native::profile_guard(&db.data_dir(), &self.id, false).is_err();
+        let state = if occupied && one_at_a_time(shared) {
             "busy"
         } else if !installed {
             "missing"
@@ -284,7 +312,7 @@ impl Row {
             "model":model, "preferred":preferred,
             "chat_allowed":chat_allowed(db, &self.agent),
             "ready":state=="ready" && self.fingerprint.is_some(),"state":state,"detail":detail,
-            "billing":billing,"program_id":program_id,"checked_at":self.checked_at,"in_use":occupied,"existing":self.existing});
+            "billing":billing,"native":lent::lends(&self.agent),"program_id":program_id,"checked_at":self.checked_at,"in_use":occupied,"existing":self.existing});
         if let Some(name) = &self.profile {
             out["profile"] = json!(name);
         }
@@ -336,6 +364,14 @@ fn conn(db: &EvaDb) -> Result<Connection> {
 }
 fn lookup(db: &EvaDb, id: &str) -> Result<Row> {
     lookup_in(&conn(db)?, id)
+}
+/// How the person called this sign-in, also when it is not ready.
+pub(crate) fn label(db: &EvaDb, id: &str) -> Option<String> {
+    if let Some(own) = eva_turns::plan::id(id) {
+        let accounts = eva_turns::plan::accounts(&db.data_dir()).list().ok()?;
+        return accounts.into_iter().find(|account| account.id == own).map(|account| account.label);
+    }
+    lookup(db, id).ok().map(|row| row.label)
 }
 fn lookup_in(c: &Connection, id: &str) -> Result<Row> {
     if !native::valid_id(id) {
@@ -390,8 +426,8 @@ pub(crate) fn list_all(cfg: &EvaConfig, db: &EvaDb) -> Result<Vec<Value>> {
     list(cfg, db, &c)
 }
 
-/// File detection only. Never start an agent, query its identity or open
-/// the host browser just because the owner visited Models.
+/// File detection, plus what an earlier check found. Never start an agent, query its identity
+/// or open the host browser just because the owner visited Models.
 pub(crate) fn sign_in_options(cfg: &EvaConfig) -> Value {
     let desktop = host_browser::has_desktop();
     let mut options = serde_json::Map::new();
@@ -404,18 +440,28 @@ pub(crate) fn sign_in_options(cfg: &EvaConfig) -> Value {
         ),
         ("claude", "https://code.claude.com/docs/en/setup"),
         ("freehand", "https://github.com/microsoft/FreeHand"),
+        // One sign-in, kept by Antigravity itself. It has no profiles to add.
+        ("agy", "https://antigravity.google/docs/getting-started/"),
     ] {
         let installed = binary(cfg, agent, None).is_ok();
         options.insert(
             agent.into(),
             json!({
                 "installed": installed,
+                "native": lent::lends(agent),
                 "host_browser": installed && desktop && host_browser::supports(agent),
                 "setup": setup,
             }),
         );
     }
     let mut options = Value::Object(options);
+    options["agy"] = json!({"installed": host::view("agy")["installed"], "native": false, "host_browser": false});
+    for agent in ["codex", "claude", "agy", "pi"] {
+        let known = host::view(agent);
+        for key in ["sign_in", "checked_at", "models"] {
+            options[agent][key] = known[key].clone();
+        }
+    }
     if cfg!(unix) {
         options["pi"]["providers"] = json!(pi::PROVIDERS);
     }
@@ -442,6 +488,7 @@ pub(crate) fn set_preferred_profile(db: &EvaDb, id: &str, actor: &str) -> Result
         return Err(MISSING);
     }
     crate::local::clear_shared_default(&tx, Some(&row.agent), actor).map_err(|_| STORAGE)?;
+    crate::local::menu::release_work(&tx, None, actor).map_err(|_| STORAGE)?;
     tx.execute("UPDATE agent_choices SET preferred=0 WHERE preferred=1", [])
         .map_err(|_| STORAGE)?;
     tx.execute(
@@ -545,8 +592,17 @@ fn register_provider(
 // Every process uses the same per-account lock. Readers can run together.
 // An interactive terminal holds the writer lock while a user signs in.
 pub(crate) fn in_use(db: &EvaDb, id: &str) -> bool {
-    native::profile_guard(&db.data_dir(), id, true).is_err()
+    one_at_a_time(|| native::profile_guard(&db.data_dir(), id, true).is_err())
 }
+
+/// A status read holds the account lock for a moment. Two reads at once must not
+/// see each other as a running session, and neither may stop a new one.
+fn one_at_a_time<T>(lock: impl FnOnce() -> T) -> T {
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    lock()
+}
+
 struct Lease {
     _guard: native::ProfileGuard,
 }
@@ -555,7 +611,7 @@ impl Lease {
         // Do not create a lock for an unknown account. The caller reads the
         // row again while holding the lock so an intervening unlink wins.
         lookup(db, id)?;
-        native::profile_guard(&db.data_dir(), id, edit)
+        one_at_a_time(|| native::profile_guard(&db.data_dir(), id, edit))
             .map(|_guard| Self { _guard })
             .map_err(|_| BUSY)
     }
@@ -676,18 +732,10 @@ impl Selected {
         }
         Ok(())
     }
-    // Scope --model to exec, before resume or the stdin marker.
-    pub(crate) fn apply_model(&self, args: &mut Vec<String>) -> Result<()> {
-        if self.row.agent == "codex" {
-            let (model, _) = choice(&conn(&self.db)?, &self.row.id)?;
-            if !model.is_empty() {
-                if !codex::valid_model(&model) || args.first().map(String::as_str) != Some("exec") {
-                    return Err(INVALID);
-                }
-                args.splice(1..1, ["--model".into(), model]);
-            }
-        }
-        Ok(())
+    /// Use the model and effort chosen for this message or session, or the account's saved model.
+    pub(crate) fn apply_model(&self, chosen: Option<&str>, args: &mut Vec<String>) -> Result<()> {
+        let (saved, _) = choice(&conn(&self.db)?, &self.row.id)?;
+        choice::apply(&self.row.agent, chosen, &saved, args)
     }
     pub(crate) async fn recheck(&self) -> Result<()> {
         let row = lookup(&self.db, &self.row.id)?;
@@ -743,6 +791,12 @@ pub(crate) fn seed_test(db: &EvaDb, id: &str, agent: &str, provider: &str, ident
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    /// The default route of an installed agent. Sent when the owner picks it or presses Recheck.
+    Host {
+        agent: String,
+        #[serde(default)]
+        recheck: bool,
+    },
     Models { id: String },
     SetModel { id: String, model: String },
     Prefer { id: String, enabled: bool },
@@ -764,6 +818,12 @@ enum Request {
         id: String,
         method: String,
     },
+    SignOut {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        agent: Option<String>,
+    },
     Poll {
         request_id: String,
     },
@@ -772,20 +832,134 @@ enum Request {
     },
 }
 
-async fn profile_models(cfg: &EvaConfig, db: &EvaDb, row: &Row) -> Result<Vec<String>> {
+fn logout_args(agent: &str) -> Result<&'static [&'static str]> {
+    match agent {
+        "codex" => Ok(eva_plugins::sign_ins::CODEX.logout),
+        "claude" => Ok(eva_plugins::sign_ins::CLAUDE.logout),
+        "agy" => Ok(eva_plugins::sign_ins::ANTIGRAVITY.logout),
+        _ => Err(INVALID),
+    }
+}
+
+async fn run_logout(mut cmd: Command) -> Result<()> {
+    use std::process::Stdio;
+    crate::hide_console_window(&mut cmd);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let child = tokio::process::Command::from(cmd).kill_on_drop(true).status();
+    match tokio::time::timeout(Duration::from_secs(15), child).await {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(_)) => Err(LOGOUT_FAILED),
+        Ok(Err(_)) => Err(NOT_INSTALLED),
+        Err(_) => Err(TIMEOUT),
+    }
+}
+
+async fn sign_out_using(
+    cfg: &EvaConfig,
+    db: &EvaDb,
+    id: Option<String>,
+    agent: Option<String>,
+    injected: Option<PathBuf>,
+) -> Result<Value> {
+    match (id.as_deref(), agent.as_deref()) {
+        (Some(id), None) if !id.is_empty() => {
+            let _lease = Lease::claim(db, id, true)?;
+            let row = lookup(db, id)?;
+            if row.existing {
+                return Err(LINKED_SIGN_OUT);
+            }
+            let args = logout_args(&row.agent)?;
+            let bin = binary(cfg, &row.agent, injected)?;
+            if lent::lends(&row.agent) {
+                lent::forget(cfg, db, id);
+            }
+            let mut cmd = row.command(db, &bin)?;
+            cmd.args(args);
+            let ran = run_logout(cmd).await;
+            let checked = status::probe(db, &row, &bin).await;
+            if let Err(STORAGE) = record(db, &row, checked) {
+                return Err(STORAGE);
+            }
+            ran?;
+            Ok(json!({"ok": true}))
+        }
+        (None, Some(agent)) => {
+            let args = logout_args(agent)?;
+            let linked = conn(db)?
+                .query_row(&format!("{SELECT} WHERE agent=?1 AND existing=1"), [agent], Row::read)
+                .optional()
+                .map_err(|_| STORAGE)?
+                .filter(Row::valid);
+            let _lease = match &linked {
+                Some(row) => Some(Lease::claim(db, &row.id, true)?),
+                None => None,
+            };
+            let bin = binary(cfg, agent, injected)?;
+            if lent::lends(agent) {
+                lent::forget(cfg, db, lent::USUAL);
+            }
+            let mut cmd = Command::new(&bin);
+            cmd.args(args)
+                .current_dir(std::env::temp_dir())
+                .env_remove("EVA_API_BEARER_TOKEN");
+            let ran = run_logout(cmd).await;
+            host::recheck_sign_in(agent, &bin).await;
+            if let Some(row) = linked {
+                let checked = status::probe(db, &row, &bin).await;
+                if let Err(STORAGE) = record(db, &row, checked) {
+                    return Err(STORAGE);
+                }
+            }
+            ran?;
+            Ok(json!({"ok": true}))
+        }
+        _ => Err(INVALID),
+    }
+}
+
+async fn profile_models(cfg: &EvaConfig, db: &EvaDb, row: &Row) -> Result<Vec<Value>> {
     if !matches!(row.agent.as_str(), "codex" | "pi") || row.state != "ready" { return Err(MISSING); }
     let bin = binary(cfg, &row.agent, None)?;
     record(db, row, status::probe(db, row, &bin).await)?;
     if row.agent == "pi" {
-        return pi::models(db, row, &bin).await;
+        let names = pi::models(db, row, &bin).await?;
+        return Ok(names.into_iter().map(|id| json!({"id":id,"label":id,"efforts":[]})).collect());
     }
-    codex::models(row.command(db, &bin)?).await
+    Ok(codex::models(row.command(db, &bin)?).await?.iter().map(codex::Model::view).collect())
+}
+
+/// The models a saved sign-in offers now, asked from the vendor's own tool.
+pub(crate) async fn saved_models(cfg: &EvaConfig, db: &EvaDb, id: &str) -> Result<Vec<Value>> {
+    let _lease = Lease::claim(db, id, true)?;
+    let row = lookup(db, id)?;
+    if row.agent == "claude" { Ok(host::claude_models()) } else { profile_models(cfg, db, &row).await }
+}
+
+/// The same for the sign-in a vendor's tool already has on this computer.
+pub(crate) async fn host_models(agent: &str) -> Result<Vec<Value>> {
+    let said = host::check(agent, true).await?;
+    let models = said["models"].as_array().filter(|m| !m.is_empty()).cloned();
+    match (said["sign_in"].as_str(), models) {
+        (Some("signed_out" | "missing"), _) => Err(SIGN_IN),
+        (_, Some(models)) => Ok(models),
+        _ => Err(TIMEOUT),
+    }
 }
 
 async fn change(accounts: Arc<Accounts>, owner: String, action: Request) -> Result<Value> {
     let db = &accounts.db;
     let cfg = &accounts.cfg;
     let profile = match action {
+        Request::Host { agent, recheck } => {
+            if recheck && lent::lends(&agent) {
+                lent::forget(cfg, db, lent::USUAL);
+            }
+            let said = host::check(&agent, recheck).await?;
+            if recheck && said["sign_in"] == "signed_in" {
+                crate::local::menu::health::cleared(db, &format!("host:{agent}"));
+            }
+            return Ok(said);
+        }
         Request::Prefer { id, enabled } => {
             if enabled {
                 set_preferred_profile(db, &id, &owner)?;
@@ -797,10 +971,9 @@ async fn change(accounts: Arc<Accounts>, owner: String, action: Request) -> Resu
             lookup(db, &id)?
         }
         Request::Models { id } => {
-            let _lease = Lease::claim(db, &id, true)?;
-            let row = lookup(db, &id)?;
-            let models = profile_models(cfg, db, &row).await?;
-            return Ok(json!({"models":models}));
+            let choices = saved_models(cfg, db, &id).await?;
+            let models: Vec<_> = choices.iter().map(|m| m["id"].clone()).collect();
+            return Ok(json!({"models":models,"choices":choices}));
         }
         Request::SetModel { id, model } => {
             let _lease = Lease::claim(db, &id, true)?;
@@ -810,7 +983,7 @@ async fn change(accounts: Arc<Accounts>, owner: String, action: Request) -> Resu
                 "codex" => model.is_empty() || codex::valid_model(&model),
                 _ => false,
             };
-            if !valid || (!model.is_empty() && !profile_models(cfg, db, &row).await?.contains(&model)) {
+            if !valid || (!model.is_empty() && !profile_models(cfg, db, &row).await?.iter().any(|m| m["id"] == model)) {
                 return Err(INVALID);
             }
             conn(db)?.execute("INSERT INTO agent_choices(id,model) VALUES(?1,?2)
@@ -827,19 +1000,27 @@ async fn change(accounts: Arc<Accounts>, owner: String, action: Request) -> Resu
         Request::Check { id } => {
             let _lease = Lease::claim(db, &id, true)?;
             let row = lookup(db, &id)?;
+            if lent::lends(&row.agent) {
+                lent::forget(cfg, db, &id);
+            }
             let result = match binary(cfg, &row.agent, None) {
                 Ok(bin) => status::probe(db, &row, &bin).await,
                 Err(e) => Err(e),
             };
             match record(db, &row, result) {
-                Ok((updated, _)) => updated,
+                Ok((updated, _)) => {
+                    crate::local::menu::health::cleared(db, &id);
+                    updated
+                }
                 Err(STORAGE) => return Err(STORAGE),
                 Err(_) => lookup(db, &id)?,
             }
         }
         Request::Remove { id } => {
             let _lease = Lease::claim(db, &id, true)?;
-            lookup(db, &id)?;
+            if lent::lends(&lookup(db, &id)?.agent) {
+                lent::forget(cfg, db, &id);
+            }
             if conn(db)?
                 .execute("DELETE FROM agent_profiles WHERE id=?1", [&id])
                 .map_err(|_| STORAGE)?
@@ -851,7 +1032,11 @@ async fn change(accounts: Arc<Accounts>, owner: String, action: Request) -> Resu
             return Ok(json!({"removed":true}));
         }
         Request::SignIn { id, method } => {
+            lent::forget(cfg, db, &id);
             return codex::begin(accounts, &owner, &id, &method).await
+        }
+        Request::SignOut { id, agent } => {
+            return sign_out_using(cfg, db, id, agent, None).await;
         }
         Request::Poll { request_id } => {
             return codex::progress(&accounts, &owner, &request_id, false)

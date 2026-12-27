@@ -1,0 +1,35 @@
+/* The permissions of Eva's computer, in Settings and in the first steps. */
+.this-computer-setup {
+  margin-bottom: var(--setup-gap, var(--space-7));
+  padding: var(--space-6);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+}
+.this-computer-setup > h2 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-lg);
+  font-weight: var(--weight-strong);
+  letter-spacing: -.015em;
+}
+.this-computer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3) var(--space-6);
+  padding: var(--space-4) 0;
+  border-bottom: 1px solid var(--border);
+}
+.this-computer-row strong { font-weight: var(--weight-medium); }
+.this-computer-row .hint, .this-computer > .hint { margin: 0; }
+.this-computer > .hint { padding-top: var(--space-4); }
+.this-computer-side {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-3);
+}
+@media (max-width: 640px) {
+  .this-computer-row { flex-wrap: wrap; }
+  .this-computer-side { flex: 0 1 auto; flex-wrap: wrap; }
+}

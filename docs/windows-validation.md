@@ -61,7 +61,8 @@ Use a scratch data folder (`$env:EVA_HOME`) for all of this, not your real one.
   in the old PowerShell console. `eva level turbo --yes` must refuse. In the web interface,
   Settings shows the level and can only lower it. `eva level safe` lowers it again.
 - **Nothing Eva starts can raise the level.** With `EVA_STARTED_BY_EVA=1` set in the shell,
-  `eva level balanced` must refuse with exit code 2, and `eva level safe` must still work.
+  `eva level balanced` and `eva settings set local.thinking_level low` must refuse with exit
+  code 2, and `eva level safe` must still work.
 - **Projects.** `eva project add C:\some\folder` adds a folder with a drive letter and
   backslashes. In the web interface, **Add project** walks the folders inside your home
   folder and refuses hidden folders and Eva's own data folder.

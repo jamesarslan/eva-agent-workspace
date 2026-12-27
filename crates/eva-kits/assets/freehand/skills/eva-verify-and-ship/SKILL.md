@@ -1,7 +1,7 @@
 ---
 name: eva-verify-and-ship
 description: "Track milestones with eva_todo_update, verify changes with real test and diff checks, scan for secrets, and ship clean commits."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.1.0"
@@ -35,7 +35,7 @@ Find the real project commands from `AGENTS.md`, the package manifest, or CI wor
 Preserve real exit codes by logging to a temp file rather than piping directly into `tail`:
 
 ```bash
-<command> > /tmp/eva-check.log 2>&1; rc=$?; echo "exit=$rc"; tail -n 40 /tmp/eva-check.log
+log=$(mktemp); <command> > "$log" 2>&1; echo "exit=$? log=$log"; tail -n 40 "$log"
 ```
 
 Rules for honest verification:

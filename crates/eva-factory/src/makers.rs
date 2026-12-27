@@ -1,4 +1,4 @@
-//! Built-in Guarded Makers (`Skill Maker` and `MCP Maker`).
+//! Built-in Guarded Makers for skills and tool servers (MCP).
 //!
 //! Makers scaffold local skills and minimal stdio MCP servers into a staging folder,
 //! validate them strictly before offering them to the user, and always start disabled
@@ -34,8 +34,8 @@ impl BuiltInMaker {
     /// Plain display name shown to users.
     pub fn name(self) -> &'static str {
         match self {
-            Self::SkillMaker => "Skill Maker",
-            Self::McpMaker => "MCP Maker",
+            Self::SkillMaker => "New skill",
+            Self::McpMaker => "New tool server",
         }
     }
 
@@ -52,7 +52,7 @@ impl BuiltInMaker {
                 kind: self,
                 name: self.name().to_string(),
                 level: self.level(),
-                description: "Builds a staged skill folder with SKILL.md, validates frontmatter and scans for leaked secrets, and leaves it disabled until approved.".to_string(),
+                description: "Makes a skill folder with SKILL.md and checks it for mistakes and leaked secrets. It stays off until you approve it.".to_string(),
                 validation_rules: vec![
                     "Name must be a lowercase slug (ASCII letters, digits, hyphens; no '..' or path separators).".to_string(),
                     "SKILL.md must have valid YAML frontmatter with name and a description of at least 10 characters.".to_string(),
@@ -66,7 +66,7 @@ impl BuiltInMaker {
                 kind: self,
                 name: self.name().to_string(),
                 level: self.level(),
-                description: "Scaffolds a minimal local stdio MCP server with zero network calls and registers it disabled until explicitly approved.".to_string(),
+                description: "Makes a small tool server (MCP) that runs on this computer and uses no network. It stays off until you approve it.".to_string(),
                 validation_rules: vec![
                     "Server id must be a lowercase slug (ASCII letters, digits, hyphens; no '..' or path separators).".to_string(),
                     "Tool name must be a lowercase identifier (ASCII letters, digits, hyphens, underscores).".to_string(),
@@ -91,7 +91,7 @@ pub struct MakerBlueprint {
     pub auto_enable: bool,
 }
 
-/// Return metadata blueprints for both built-in makers (`Skill Maker` and `MCP Maker`).
+/// Return metadata blueprints for both built-in makers.
 pub fn built_in_makers() -> Vec<MakerBlueprint> {
     vec![
         BuiltInMaker::SkillMaker.blueprint(),
@@ -354,7 +354,7 @@ fn render_stdio_mcp_script(
 
     format!(
         r#"#!/usr/bin/env python3
-"""Minimal local stdio MCP server scaffolded by Eva MCP Maker.
+"""Minimal local stdio MCP server made by Eva.
 
 Zero network calls, zero secrets. Speaks newline-delimited JSON-RPC 2.0 over stdin/stdout.
 """

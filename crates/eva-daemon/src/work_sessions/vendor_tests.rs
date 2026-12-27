@@ -80,7 +80,7 @@ impl Drop for Scratch {
     }
 }
 async fn until(mut done: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(12), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

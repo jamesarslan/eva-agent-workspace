@@ -4,6 +4,10 @@ import { el } from "./dom.js";
 import { fetchLocalPlugins, request } from "./api.js";
 import { action, check, chip, failure, field, flash, head, link, loading, nav, note, row, select,
   send, sheet, stack, sub, svgNode } from "./studio.js";
+import { openDraft, takeDraft } from "./drafts.js";
+import { hubResults } from "./find-skill.js";
+import { fileChanges } from "./text-diff.js";
+import { ownSkills } from "./own-skills.js";
 
 const sources = [
   ["OpenAI", "openai/skills", "skills/.curated", "Coding, documents and design"],
@@ -20,9 +24,27 @@ const titles = {
   "handoff-notes": "Handoff notes", "connection-check": "Connection checks",
   "research-brief": "Research brief", "session-supervision": "Monitor sessions",
   "work-planning": "Plan a team", "memory-care": "Organize memory",
+  "video-work": "Work with video",
 };
 const title = (s) => titles[s.name] || s.name;
 const market = (op, args = {}, signal) => send("/api/market", { op, ...args }, signal);
+const day = (iso) => new Date(iso).toLocaleString();
+// Reads the market again when it is the page on screen.
+let refreshShown = () => {};
+
+// How to continue an unfinished skill. Library and Suggestions open these forms too, on other pages.
+export const skillDrafts = {
+  skill: draft => writeSkill("", draft.held?.afterInstall, "", { draft }),
+  "skill-edit": draft => editSkill(draft.data.skill, "", draft),
+  "skill-import": draft => importDoc(draft),
+};
+const keptNote = (kept, draft) => kept && !draft ? sub("Your unfinished text is back. Cancel discards it.") : "";
+
+// The list of agents may have changed since the panel opened, so read it again.
+async function putBack(digest, version) {
+  const now = await market("inspect", { digest });
+  return market("restore", { digest, stamp: now.stamp, version });
+}
 
 // Lightweight local illustrations. Each drawing is a different sampled
 // surface, rendered in one path. No network fonts, analytics or image loads.
@@ -67,7 +89,8 @@ function preview(fileRequest, refresh) {
     try {
       const result = await fileRequest(controller.signal);
       if (!panel.dialog.open) return;
-      const { summary: skill, files, token } = result;
+      const { summary: skill, files, token, installed, versions = [] } = result;
+      const update = installed && installed.digest !== skill.digest;
       name.textContent = title(skill);
       const short = /^[a-f0-9]{40}$/.test(skill.version) ? skill.version.slice(0, 10) : skill.version;
       const doc = el("pre", { class: "market-document", tabIndex: 0, text: files["SKILL.md"] });
@@ -79,14 +102,24 @@ function preview(fileRequest, refresh) {
       body.replaceChildren(row(sourceLink(skill), short && chip(short), chip(skill.builtin ? "Built in" : token ? "Preview" : "Installed")),
         el("p", { text: skill.description }),
         skill.builtin ? "" : note(excluded + " Some instructions may need separate apps or commands. Review the source and license before use.", "warn"),
+        update ? head("Changes from your installed version") : "",
+        update ? fileChanges(installed.files, files) : "",
         head("Documents", chip(names.length)), names.length > 1 && picker || sub("SKILL.md"), doc,
         el("details", { class: "studio-details" }, el("summary", { text: "Version and SHA-256" }), sub(skill.version || "Local file"), el("code", { text: skill.digest })),
-        status);
+        versions.length ? history(skill, files, versions, status) : "", status);
       const assign = () => { close(); window.location.hash = "#/agents?skill=" + encodeURIComponent(skill.key); };
-      if (token) {
-        const save = action("Install locally", async () => {
+      if (token && installed && !update) {
+        status.append(note("This version is already installed."));
+        foot.replaceChildren(cancel);
+      } else if (token) {
+        const save = action(update ? "Replace installed version" : "Install locally", async () => {
           save.disabled = true;
           try {
+            if (update) {
+              const done = await market("replace", { token, digest: installed.digest, stamp: installed.stamp, acknowledged: true });
+              refresh();
+              return replaced(done, title(skill) + " is updated" + (installed.agents.length ? " for " + installed.agents.join(", ") : "") + ".");
+            }
             await market("install", { token, digest: skill.digest, acknowledged: true });
             close(); refresh();
             flash("Installed " + title(skill) + ". Enable it in an agent’s skills.");
@@ -94,7 +127,9 @@ function preview(fileRequest, refresh) {
         }, "primary");
         save.disabled = true;
         body.append(check("I reviewed these documents", false, value => save.disabled = !value,
-          "The skill stays off until you choose an agent. Its instructions can influence what that agent does."));
+          !update ? "The skill stays off until you choose an agent. Its instructions can influence what that agent does." :
+            installed.agents.length ? "Used by " + installed.agents.join(", ") + ". They get this version in their next message. The version you have now stays in Earlier versions." :
+              "The version you have now stays in Earlier versions."));
         foot.replaceChildren(cancel, save);
       } else {
         const remove = action("Remove", () => {
@@ -105,18 +140,82 @@ function preview(fileRequest, refresh) {
               close(); refresh(); flash("Skill removed from the library and assigned agents.");
             } catch (e) { status.replaceChildren(note(failure(e), "error")); yes.disabled = false; }
           }, "danger");
+          const earlier = versions.length ? " Its earlier versions are removed too." : "";
           const impact = result.agents?.length ? "It will also be disabled for " + result.agents.join(", ") + "." : "No agents use this skill.";
-          status.replaceChildren(note("Remove " + title(skill) + " from your library? " + impact + " Saved chats will stay.", "warn"));
+          status.replaceChildren(note("Remove " + title(skill) + " from your library? " + impact + earlier + " Saved chats will stay.", "warn"));
           foot.replaceChildren(cancel, yes);
           body.scrollTop = body.scrollHeight;
         }, "danger");
-        foot.replaceChildren(skill.builtin ? cancel : remove, action("Choose agent", assign, "primary"));
+        const change = skill.builtin
+          ? action("Make your own copy", () => { close(); copySkill(skill, files["SKILL.md"]); })
+          : action("Edit skill", () => { close(); editSkill(skill, files["SKILL.md"]); });
+        foot.replaceChildren(skill.builtin ? cancel : remove, change, action("Choose agent", assign, "primary"));
       }
     } catch (e) {
       if (panel.dialog.open) body.replaceChildren(note(failure(e), "error"), action("Try again", load));
     }
   };
+  function replaced({ summary, undo }, message) {
+    const status = el("div", { role: "status" });
+    const back = action("Undo", async () => {
+      back.disabled = true;
+      try {
+        await putBack(summary.digest, undo);
+        refresh(); close();
+        flash(title(summary) + " is back to the version you had before.");
+      } catch (e) { back.disabled = false; status.replaceChildren(note(failure(e), "error")); }
+    });
+    body.replaceChildren(note(message, "ok"), sub("The version you had before is saved in Earlier versions."), row(back), status);
+    body.scrollTop = 0;
+    foot.replaceChildren(action("Done", close, "primary"));
+  }
+  function history(skill, files, versions, status) {
+    return el("details", { class: "studio-details market-versions" }, el("summary", { text: "Earlier versions · " + versions.length }),
+      ...versions.map(version => {
+        const changes = stack();
+        const restore = action("Put this version back", async () => {
+          restore.disabled = true;
+          try {
+            const done = await putBack(skill.digest, version.id);
+            refresh();
+            replaced(done, title(skill) + " uses the version from before " + day(version.replaced_at) + ".");
+          } catch (e) { restore.disabled = false; status.replaceChildren(note(failure(e), "error")); }
+        });
+        const compare = action("Compare", () => {
+          if (changes.childElementCount) { changes.replaceChildren(); compare.textContent = "Compare"; return; }
+          changes.replaceChildren(sub("What changes if you put it back:"), fileChanges(files, version.files));
+          compare.textContent = "Hide changes";
+        }, "quiet");
+        return stack(row(el("strong", { text: "Used until " + day(version.replaced_at) }), sub(version.source), compare, restore), changes);
+      }));
+  }
   void load();
+}
+
+function editSkill(skill, text, draft = null) {
+  const kept = draft || takeDraft("skill-edit", skill.digest);
+  const panel = sheet("Edit " + title(skill), { size: "wide" });
+  const body = el("textarea", { class: "studio-input mono", rows: 18, value: kept?.data.text ?? text });
+  const reviewed = () => { panel.draft.done(); panel.close(); refreshShown(); };
+  panel.body.append(sub("Keep the name in the first lines. You review the changes before Eva uses them."), keptNote(kept, draft),
+    field("Instructions", body));
+  panel.foot.append(action("Cancel", panel.cancel, "quiet"), action("Review changes", () => {
+    if (!body.value.trim()) { body.focus(); return; }
+    preview(signal => market("edit", { digest: skill.digest, body: body.value }, signal), reviewed);
+  }, "primary"));
+  panel.draft = openDraft("skill-edit", { key: skill.digest, label: "Edit " + title(skill), root: panel.dialog, restored: !!kept,
+    snapshot: () => ({ skill: { digest: skill.digest, name: skill.name }, text: body.value }) });
+  body.focus();
+}
+
+function copySkill(skill, text) {
+  writeSkill(text.replace(/^---\n[\s\S]*?\n---\n+/, ""), undefined, "my-" + skill.name, { key: "copy " + skill.name, summary: skill.description,
+    intro: "Eva’s starter skills stay as they are. Change this copy, then choose it for an agent in place of the original." });
+}
+
+// Reviewed from Suggestions. The draft holds the whole new SKILL.md.
+export function improveSkill(digest, text, afterReplace) {
+  preview(signal => market("edit", { digest, body: text }, signal), afterReplace);
 }
 
 function publicShelf(refresh, preset = null) {
@@ -192,20 +291,28 @@ function publicShelf(refresh, preset = null) {
 
 // Converting a conversation into guidance is a deliberate edit. No hidden
 // generation request, and the installed skill still needs agent approval.
-export function writeSkill(seed = "", afterInstall = () => {}, suggestedName = "") {
+// `key` tells one starting text from another, so each keeps its own draft.
+export function writeSkill(seed = "", afterInstall = () => refreshShown(), suggestedName = "",
+  { summary: suggestedSummary = "", intro = "", key = "new", draft = null } = {}) {
+  const kept = draft || takeDraft("skill", key);
+  intro ||= kept?.data.intro;
   const panel = sheet("Create a skill", { size:"wide" });
   const title = el("input",{class:"studio-input",placeholder:"review-release-notes",maxLength:64});
   const summary = el("input",{class:"studio-input",placeholder:"When should an agent use this skill?",maxLength:360});
   const body = el("textarea",{class:"studio-input",rows:15,placeholder:"Describe the steps and how to verify the result."});
   if(suggestedName) title.value=suggestedName.toLowerCase().replace(/[^a-z0-9]+/g,"-").slice(0,64).replace(/^-|-$/g,"");
   body.value = seed;
-  const status = stack();
-  panel.body.append(sub(seed
+  summary.value = suggestedSummary;
+  if (kept) [title.value,summary.value,body.value] = [kept.data.name,kept.data.summary,kept.data.steps];
+  const status = stack(keptNote(kept, draft));
+  panel.body.append(sub(intro || (seed
     ? "This draft starts with a saved answer. Replace specific details with reusable steps and remove private information."
-    : "Write reusable instructions for your agents. Keep passwords, private details and keys out of skills."),
+    : "Write reusable instructions for your agents. Keep passwords, private details and keys out of skills.")),
     field("Skill name",title,"Use lowercase letters, numbers and dashes."),
     field("Description",summary),field("Instructions",body),status);
-  panel.foot.append(action("Cancel",panel.close,"quiet"),action("Review skill",()=>{
+  panel.draft = openDraft("skill",{key:draft?.key || key,label:"Create a skill",root:panel.dialog,restored:!!kept,
+    snapshot:()=>({name:title.value,summary:summary.value,steps:body.value,intro}),held:()=>({afterInstall})});
+  panel.foot.append(action("Cancel",panel.cancel,"quiet"),action("Review skill",()=>{
     const name=title.value.trim(),description=summary.value.trim(),steps=body.value.trim();
     if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) || name.length>64) {
       status.replaceChildren(note("Choose a short name like release-review."));title.focus();return;
@@ -215,17 +322,19 @@ export function writeSkill(seed = "", afterInstall = () => {}, suggestedName = "
       (description?body:summary).focus();return;
     }
     const source="---\nname: "+name+"\ndescription: "+JSON.stringify(description)+"\n---\n\n"+steps+"\n";
-    preview(signal=>market("paste",{body:source},signal),()=>{panel.close();afterInstall();});
+    preview(signal=>market("paste",{body:source},signal),()=>{panel.draft.done();panel.close();afterInstall();});
   },"primary"));
   title.focus();
 }
 
-function importDoc(refresh) {
+function importDoc(draft = null) {
+  const kept = draft || takeDraft("skill-import");
   const panel = sheet("Import SKILL.md", { center: true });
   const input = el("input", { class: "studio-input", type: "file", accept: ".md,text/markdown" });
   const body = el("textarea", { class: "studio-input mono", rows: 11,
     placeholder: "---\nname: project-check\ndescription: Check the project’s release notes.\n---\nCompare the recorded changes with the release notes." });
-  const error = stack();
+  body.value = kept?.data.text || "";
+  const error = stack(keptNote(kept, draft));
   input.onchange = async () => {
     const file = input.files[0];
     if (!file) return;
@@ -235,10 +344,11 @@ function importDoc(refresh) {
   };
   panel.body.append(sub("Choose a Markdown document or paste instructions. Keep passwords and keys out of skills."),
     field("Local document",input), field("Instructions",body),error);
-  panel.foot.append(action("Cancel",panel.close,"quiet"),action("Review",()=>{
+  panel.draft = openDraft("skill-import",{label:"Import SKILL.md",root:panel.dialog,restored:!!kept,snapshot:()=>({text:body.value})});
+  panel.foot.append(action("Cancel",panel.cancel,"quiet"),action("Review",()=>{
     if (!body.value.trim()) { body.focus(); return; }
     const source = body.value;
-    preview(signal=>market("paste",{body:source},signal),()=>{ panel.close(); refresh(); });
+    preview(signal=>market("paste",{body:source},signal),()=>{ panel.draft.done(); panel.close(); refreshShown(); });
   },"primary"));
 }
 
@@ -255,21 +365,25 @@ function reviewLibrary(refresh) {
     try {
       const { items, capacity } = await market("health", {}, request.signal);
       if (!panel.dialog.open) return;
-      const unused = s => !s.usage.reads, free = s => !s.usage.agents.length;
+      const unused = s => s.usage.unused, free = s => !s.usage.agents.length;
       const bytes = items.reduce((t,s)=>t+s.usage.bytes,0);
       const review = s => preview(signal=>market("inspect",{digest:s.digest},signal),()=>{refresh();load();});
       function draw() {
         const rows = items.filter(s=>filter==="all" || (filter==="idle"?unused(s):free(s)));
+        const outcomes = ({ done, failed, stopped, corrected }) => [done && done + " finished", failed && failed + " failed",
+          stopped && stopped + " stopped", corrected && corrected + " corrected"].filter(Boolean).join(" · ");
         rows.sort((a,b)=>Number(free(b))-Number(free(a)) || a.usage.reads-b.usage.reads || a.name.localeCompare(b.name));
         body.replaceChildren(head("Installed skills",chip(items.length+" of "+capacity),chip(size(bytes))),
           sub("Counts show successful Eva Native skill reads over the last 90 days. Sizes cover saved packages. Built-in skills are kept separately."),
+          sub("Results show how the messages ended in which an agent opened the installed version. Corrected means your next message read like a correction."),
           nav([["all","All",items.length],["free","Unassigned",items.filter(free).length],
-            ["idle","No recent reads",items.filter(unused).length]],filter,key=>{filter=key;draw();},"Filter skills"),
+            ["idle","Unused for 60 days",items.filter(unused).length]],filter,key=>{filter=key;draw();},"Filter skills"),
           ...(rows.length ? rows.map(s=>{
-            const { reads, last, agents, bytes }=s.usage;
-            return el("div",{class:"market-usage-row"},stack(el("strong",{text:s.name}),
+            const { reads, last, agents, bytes, results }=s.usage;
+            return el("div",{class:"market-usage-row"},stack(row(el("strong",{text:s.name}),unused(s) && chip("Unused for 60 days")),
               sub(agents.length ? agents.join(", ") : "No assigned agents"),
-              sub((reads ? reads+" read"+(reads===1?"":"s")+" · Last read "+last+" UTC" : "No reads in 90 days")+" · "+size(bytes))),
+              sub((reads ? reads+" read"+(reads===1?"":"s")+" · Last read "+last+" UTC" : "No reads in 90 days")+" · "+size(bytes)),
+              outcomes(results) && sub("Results: "+outcomes(results))),
               action("Review",()=>review(s)));
           }) : [sub(items.length ? "No skills match this filter." : "Your library has no installed skills.")]),
           sub("Review each skill before removing it. Chats and saved memories stay in place."));
@@ -288,10 +402,11 @@ export function renderMarket(host, { openPlugin, openKit }) {
   const root = el("section", { class: "studio studio-page market-page" });
   host.replaceChildren(root);
   const titleBar = el("header", { class: "studio-mast" },
-    stack(el("h1",{text:"Eva Market"}), sub("Give agents new skills and connections. Choose what each agent can use in Agents.")),
-    row(action("Review library",()=>reviewLibrary(refresh)),action("New skill",()=>writeSkill("",refresh)),
-      action("Import file",()=>importDoc(refresh)), action("Skill hubs",()=>publicShelf(refresh),"primary","plus")));
+    stack(el("h1",{text:"Skills"}), sub("Teach your agents new things. Choose what each one may use in Agents.")),
+    row(action("Review library",()=>reviewLibrary(refresh)),action("New skill",()=>writeSkill()),
+      action("Import file",()=>importDoc()), action("Skill hubs",()=>publicShelf(refresh),"primary","plus")));
   const content = el("div", { class: "market-content" });
+  const own = ownSkills();
   const tabs = el("div", { class: "market-toolbar" });
   const filter = el("input", { type: "search", class: "studio-input", attrs: { "aria-label": "Search the market" } });
   const jump = (key) => { section = key; bucket = "all"; filter.value = ""; tools(); draw(); };
@@ -318,6 +433,7 @@ export function renderMarket(host, { openPlugin, openKit }) {
     content.replaceChildren();
     if (section==="skills") {
       const library=data.skills.filter(s=>!s.builtin);
+      if (bucket==="all") { content.append(own.root); own.show(phrase); }
       if (!phrase && bucket==="all") {
         const picks = data.skills.filter(s=>s.builtin);
         const pick = picks[featured % picks.length];
@@ -353,10 +469,19 @@ export function renderMarket(host, { openPlugin, openKit }) {
     for (const [key,items] of groups) {
       content.append(head(key, chip(items.length)),el("div",{class:"market-grid"},items));
     }
-    if (!groups.size) {
+    if (section==="skills" && phrase && bucket==="all") {
+      if (!groups.size) content.append(note("No skill of yours matches “" + filter.value.trim() + "”."));
+      content.append(hubs(filter.value.trim()));
+    } else if (!groups.size) {
       content.append(section==="skills" && !phrase ? stack(note("No community skills installed. Explore a hub or import a local SKILL.md."),action("Browse skill hubs",()=>publicShelf(refresh))) :
         note("No results. Try another word or filter."));
     }
+  }
+  // Results stay while the same words stand in the field, also when the library is read again.
+  let found = { words: "", node: null };
+  function hubs(words) {
+    if (found.words !== words) found = { words, node: hubResults(words, { review: request => preview(request, refresh), more: () => publicShelf(refresh) }) };
+    return found.node;
   }
   filter.addEventListener("input",draw);
   async function refresh() {
@@ -368,6 +493,7 @@ export function renderMarket(host, { openPlugin, openKit }) {
       tools(); draw();
     } catch (e) { root.replaceChildren(titleBar, note(failure(e),"error"), action("Try again",refresh)); }
   }
+  refreshShown = () => { if (root.isConnected) void refresh(); };
   void refresh();
   fetchLocalPlugins().then(report=>{plugins=report.plugins||[];},e=>{pluginError=failure(e);}).finally(()=>{
     if (root.isConnected && data) { tools(); if(section==="plugins") draw(); }

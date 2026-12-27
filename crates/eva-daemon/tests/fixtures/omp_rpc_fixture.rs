@@ -8,7 +8,10 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod work_full;
 mod work_tools;
+
+const STATS: &str = r#"{"tokens":{"input":900,"output":40,"cacheRead":0},"cost":0.02,"contextUsage":{"tokens":1000,"contextWindow":4000,"percent":25}}"#;
 
 // On Windows the OS can report a drive path while the scratch directory
 // has a verbatim prefix. Both must resolve to the same existing directory.
@@ -57,8 +60,15 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("mcp") {
         return work_tools::serve(&args);
     }
+    if args.ends_with(&["config", "list", "--json"].map(String::from)) {
+        return println!("{{}}");
+    }
     if args.windows(2).any(|p| p == ["--preset", "review"]) {
         return work_tools::preset_peer(&args);
+    }
+    // As OMP does: it starts beside a folder that nobody trusts, and then goes there.
+    if let Some(place) = args.windows(2).find(|pair| pair[0] == "--cwd") {
+        env::set_current_dir(&place[1]).unwrap();
     }
     let option = |name| args.windows(2).find(|a| a[0] == name).unwrap()[1].as_str();
     let pi = args.iter().any(|a| a == "--provider");
@@ -75,6 +85,11 @@ fn main() {
     assert!(env::var_os("OPENROUTER_API_KEY").is_none());
     assert!(env::var_os("OPENAI_API_KEY").is_none());
     assert!(args.iter().any(|a| a == "--offline"));
+    // Nobody trusted the folder that brings this file.
+    if Path::new(".mcp.json").exists() {
+        assert!(args.iter().any(|a| a == "--no-extensions"));
+        assert!(fs::read_to_string(option("--config")).unwrap().contains(r#""enableProjectConfig":false"#));
+    }
 
     let root = env::current_exe().unwrap().canonicalize().unwrap();
     let root = root.parent().unwrap();
@@ -186,6 +201,8 @@ fn main() {
             s.trim()
                 .strip_suffix(&format!(": eva-connection/{model_id}"))
         })
+        // A newer OMP can know a role that Eva does not.
+        .chain(work_tools::is_19_8_7().then_some("scout"))
         .map(|r| format!(r#"{{"role":"{r}"}}"#))
         .collect::<Vec<_>>()
         .join(",");
@@ -228,6 +245,7 @@ fn main() {
         match command {
             "negotiate_protocol" => reply(r#"{"protocolVersion":2}"#),
             "get_subagents" => reply(r#"{"subagents":[]}"#),
+            "get_session_stats" => reply(STATS),
             "abort" => reply("{}"),
             "get_available_models" => reply(&format!(r#"{{"models":[{model}]}}"#)),
             "get_model_picker" => reply(&format!(
@@ -247,6 +265,16 @@ fn main() {
             "prompt" => {
                 let text = field(&line, "message");
                 assert!(text.bytes().all(|b| b.is_ascii_alphabetic()));
+                if text == "Broken" {
+                    reply("{}");
+                    println!(r#"{{"type":"agent_start"}}"#);
+                    println!(r#"{{"type":"message_end","message":{{"role":"assistant","stopReason":"error","errorMessage":"private provider details"}}}}"#);
+                    println!(r#"{{"type":"turn_end"}}"#);
+                    println!(r#"{{"type":"agent_end","isTerminal":true,"yielded":true}}"#);
+                    println!(r#"{{"type":"prompt_result","status":"error","error":"private provider details"}}"#);
+                    println!(r#"{{"type":"session_settled"}}"#);
+                    continue;
+                }
                 messages.push(format!(r#"{{"role":"user","content":"{text}"}}"#));
                 complete(base, model_id, &messages.join(","));
                 messages.push(r#"{"role":"assistant","content":"Sample answer"}"#.into());

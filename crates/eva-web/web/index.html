@@ -9,6 +9,7 @@
     <link rel="icon" href="favicon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" sizes="180x180" href="eva-180.png" />
     <link rel="manifest" href="manifest.webmanifest" />
+    <script src="/ui/visit-boot.js"></script>
     <script src="/ui/theme-boot.js"></script>
     <link rel="stylesheet" href="/css/tokens.css" />
     <link rel="stylesheet" href="/css/base.css" />
@@ -17,10 +18,14 @@
     <link rel="stylesheet" href="/css/rail.css" />
     <link rel="stylesheet" href="/css/runs.css" />
     <link rel="stylesheet" href="/css/chat.css" />
+    <link rel="stylesheet" href="/css/approvals.css" />
     <link rel="stylesheet" href="/css/local.css" />
     <link rel="stylesheet" href="/css/agent-profiles.css" />
     <link rel="stylesheet" href="/css/models.css" />
+    <link rel="stylesheet" href="/css/model-menu.css" />
+    <link rel="stylesheet" href="/css/models-overview.css" />
     <link rel="stylesheet" href="/css/first-steps.css" />
+    <link rel="stylesheet" href="/css/this-computer.css" />
     <link rel="stylesheet" href="/css/plugins.css" />
     <link rel="stylesheet" href="/css/routines.css" />
     <link rel="stylesheet" href="/css/factories.css" />
@@ -35,11 +40,27 @@
     <link rel="stylesheet" href="/css/settings-messaging.css" />
     <link rel="stylesheet" href="/css/today.css" />
     <link rel="stylesheet" href="/css/studio.css" />
+    <link rel="stylesheet" href="/css/plugin-connect.css" />
+    <link rel="stylesheet" href="/css/app-page.css" />
+    <link rel="stylesheet" href="/css/message-cards.css" />
     <link rel="stylesheet" href="/css/agents.css" />
+    <link rel="stylesheet" href="/css/chat-shell.css" />
+    <link rel="stylesheet" href="/css/menu.css" />
+    <link rel="stylesheet" href="/css/message-box.css" />
+    <link rel="stylesheet" href="/css/voice.css" />
+    <link rel="stylesheet" href="/css/pet.css" />
+    <link rel="stylesheet" href="/css/computers.css" />
+    <link rel="stylesheet" href="/css/free-work.css" />
+    <link rel="stylesheet" href="/css/all-sessions.css" />
+    <link rel="stylesheet" href="/css/hub.css" />
+    <link rel="stylesheet" href="/css/other-session.css" />
+    <link rel="stylesheet" href="/css/visit.css" />
+    <link rel="stylesheet" href="/css/last-change.css" />
   </head>
   <body>
     <a class="btn skip-link" id="skip-link" href="#main-content">Skip to main content</a>
 
+    <div hidden><math></math></div><!-- ui/math.js takes the kind of its elements from here -->
     <svg class="sprite" aria-hidden="true" focusable="false">
       <symbol id="i-pin" viewBox="0 0 24 24">
         <path d="M14 3 21 10l-3 1-4 4-.5 4-9-9 4-.5 4-4L14 3ZM9 15l-6 6" />
@@ -53,6 +74,10 @@
       </symbol>
       <symbol id="i-chevron" viewBox="0 0 24 24">
         <path d="m6 9 6 6 6-6" />
+      </symbol>
+      <symbol id="i-list" viewBox="0 0 24 24">
+        <rect x="3" y="4" width="18" height="16" rx="3" />
+        <path d="M10 4v16M6 9h1M6 13h1" />
       </symbol>
       <symbol id="i-inspect" viewBox="0 0 24 24">
         <rect x="3" y="4" width="18" height="16" rx="3" />
@@ -125,6 +150,12 @@
         <line x1="9" y1="8" x2="15" y2="8" />
         <line x1="17" y1="16" x2="23" y2="16" />
       </symbol>
+      <symbol id="i-star" viewBox="0 0 24 24">
+        <path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.8-5.2 2.8 1-5.8-4.2-4.1 5.8-.8z" />
+      </symbol>
+      <symbol id="i-attach" viewBox="0 0 24 24">
+        <path d="M20 11.5l-8.2 8.2a5 5 0 0 1-7-7l8.4-8.4a3.3 3.3 0 0 1 4.7 4.7l-8.3 8.3a1.7 1.7 0 0 1-2.4-2.4l7.6-7.6" />
+      </symbol>
       <symbol id="i-more" viewBox="0 0 24 24">
         <circle cx="5" cy="12" r="1.5" />
         <circle cx="12" cy="12" r="1.5" />
@@ -164,6 +195,27 @@
         <line x1="12" y1="8" x2="12" y2="12" />
         <line x1="12" y1="16" x2="12.01" y2="16" />
       </symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24">
+        <path d="M12 21.5s7.5-3.6 7.5-9.5V5.4L12 2.6 4.5 5.4V12c0 5.9 7.5 9.5 7.5 9.5z" />
+      </symbol>
+      <symbol id="i-mic" viewBox="0 0 24 24">
+        <rect x="9" y="3" width="6" height="11" rx="3" />
+        <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3" />
+      </symbol>
+      <symbol id="i-stop" viewBox="0 0 24 24">
+        <rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" />
+      </symbol>
+      <symbol id="i-infinite" viewBox="0 0 24 24">
+        <path d="M12 12c-1.8-2.6-3.4-4-5.4-4a4 4 0 0 0 0 8c2 0 3.6-1.4 5.4-4zm0 0c1.8 2.6 3.4 4 5.4 4a4 4 0 0 0 0-8c-2 0-3.6 1.4-5.4 4z" />
+      </symbol>
+      <symbol id="i-reset" viewBox="0 0 24 24">
+        <path d="M4 5v5h5" />
+        <path d="M4.6 14.5A8 8 0 1 0 6 6.7L4 10" />
+      </symbol>
+      <symbol id="i-people" viewBox="0 0 24 24">
+        <circle cx="9" cy="8" r="3.5" />
+        <path d="M2.5 20c0-3.600 2.900-6 6.5-6s6.5 2.400 6.5 6M16 4.900a3.5 3.5 0 0 1 0 6.200M18 14.5c2.100.8 3.5 2.700 3.5 5.500" />
+      </symbol>
       <symbol id="i-notice-approval" viewBox="0 0 24 24">
         <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
         <polyline points="9 12 11 14 15 10" />
@@ -176,6 +228,9 @@
       <symbol id="i-first-steps" viewBox="0 0 24 24">
         <circle cx="12" cy="12" r="9" />
         <polyline points="9 12 11 14 15 10" />
+      </symbol>
+      <symbol id="i-check" viewBox="0 0 24 24">
+        <polyline points="5 13 10 18 19 7" />
       </symbol>
       <symbol id="i-library" viewBox="0 0 24 24">
         <path d="M4 5v14M8 3v16m5-15v15m3-14 4 14" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none" />
@@ -232,13 +287,13 @@
       </svg>
     </template>
 
-    <aside id="rail" aria-label="Primary navigation">
+    <aside id="rail" aria-label="Chats and pages">
       <div class="brand">
         <button
           type="button"
           class="mode-switcher-btn"
           id="mode-switcher-btn"
-          aria-label="Eva spaces"
+          aria-label="Eva menu"
           aria-haspopup="menu"
           aria-expanded="false"
           aria-controls="mode-switcher-menu"
@@ -257,177 +312,85 @@
             </g>
           </svg>
           <span class="brand-name">Eva</span>
-          <span class="mode-switcher-space" id="mode-switcher-space">Chat</span>
           <svg class="icon mode-switcher-chevron" aria-hidden="true" focusable="false"><use href="#i-chevron"></use></svg>
         </button>
         <button
           type="button"
           class="btn icon sm quiet rail-collapse-btn"
           id="rail-collapse-btn"
-          aria-label="Toggle sidebar"
-          aria-pressed="false"
-          title="Collapse sidebar"
+          aria-label="Hide the list"
+          title="Hide the list"
         >
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-inspect"></use></svg>
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-list"></use></svg>
         </button>
         <div class="mode-switcher-menu" id="mode-switcher-menu" role="menu" hidden>
-          <a class="mode-switcher-item" href="#/" role="menuitem" data-mode="chat">
-            <span class="mode-switcher-item-title">Eva Chat</span>
-            <span class="mode-switcher-item-sub">General chat, plugins &amp; memory</span>
-          </a>
-          <a class="mode-switcher-item" href="#/work" role="menuitem" data-mode="work">
-            <span class="mode-switcher-item-title">Eva Work</span>
-            <span class="mode-switcher-item-sub">Project folders, code agents &amp; watch</span>
-          </a>
-          <a class="mode-switcher-item" href="#/factories" role="menuitem" data-mode="build">
-            <span class="mode-switcher-item-title">Eva Build</span>
-            <span class="mode-switcher-item-sub">Plan, build &amp; verify factories</span>
-          </a>
+          <button class="nav mode-switcher-item" role="menuitem" id="theme-toggle" data-short="Theme" aria-label="Appearance" type="button">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-theme"></use></svg>
+            <span class="nav-label" id="theme-toggle-label">Appearance: System</span>
+          </button>
+          <button class="nav mode-switcher-item" role="menuitem" id="signout-btn" type="button" hidden>
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-exit"></use></svg>
+            <span class="nav-label">Sign out</span>
+          </button>
         </div>
       </div>
 
-      <nav id="rail-nav" aria-label="Sections">
-        <div class="rail-sections">
-        <a class="nav" id="nav-today" href="#/today" data-route="today" data-level="chat" aria-keyshortcuts="g t">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-today"></use></svg>
-          <span class="nav-label">Today</span>
-          <kbd aria-hidden="true">G T</kbd>
-        </a>
-        <div class="nav-group-label nav-spaces-label" id="rail-spaces-label">Spaces</div>
-        <a class="nav nav-space" id="nav-chat" href="#/" data-route="chat" data-space="chat" aria-keyshortcuts="g c" aria-describedby="nav-chat-desc">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chat"></use></svg>
-          <span class="nav-space-text">
-            <span class="nav-label">Chat</span>
-            <span class="nav-space-desc" id="nav-chat-desc">Quick questions and small jobs</span>
-          </span>
-          <span class="nav-count" id="nav-chat-badge" hidden></span>
-        </a>
-        <a class="nav nav-space" id="nav-work" href="#/work" data-route="work" data-space="work" aria-keyshortcuts="g w" aria-describedby="nav-work-desc">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-work"></use></svg>
-          <span class="nav-space-text">
-            <span class="nav-label">Work</span>
-            <span class="nav-space-desc" id="nav-work-desc">Coding sessions in your projects</span>
-          </span>
-          <span class="nav-count nav-count-attention" id="nav-work-badge" hidden></span>
-        </a>
-        <a class="nav" id="nav-agents" href="#/agents" data-route="agents" data-level="chat">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-agents"></use></svg>
-          <span class="nav-label">Agents</span>
-        </a>
-        <a class="nav" id="nav-connections" data-short="Connect" aria-label="Connections" href="#/connections" data-route="connections" data-level="chat">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-connections"></use></svg>
-          <span class="nav-label">Connections</span>
-        </a>
-        <a class="nav" id="nav-market" href="#/market" data-route="market" data-level="chat">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-packs"></use></svg>
-          <span class="nav-label">Market</span>
-        </a>
-        <a class="nav" id="nav-library" href="#/library" data-route="library" data-level="chat">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-library"></use></svg>
-          <span class="nav-label">Library</span>
-        </a>
-        <div class="nav-group-label" id="rail-tools-label" data-level-heading="tools">Tools &amp; System</div>
-        <a class="nav" id="nav-models" href="#/models" data-route="models" data-level="chat">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
-          <span class="nav-label">Models</span>
-        </a>
-        <a class="nav" id="nav-plugins" href="#/plugins" data-route="plugins" data-level="chat">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plugins"></use></svg>
-          <span class="nav-label">Plugins</span>
-        </a>
-        <a class="nav" id="nav-machines" href="#/machines" data-route="machines" data-level="chat">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-machines"></use></svg>
-          <span class="nav-label">Machines</span>
-        </a>
-        <a class="nav" id="nav-first-steps" data-short="Setup" aria-label="First steps" href="#/first-steps" data-route="first-steps" data-level="chat">
+      <button class="nav chat-new-btn" id="nav-new" type="button">
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plus"></use></svg>
+        <span class="nav-label">New chat</span>
+      </button>
+      <button
+        class="nav"
+        id="cmd-palette-btn"
+        type="button"
+        aria-haspopup="dialog"
+        aria-controls="cmd-palette"
+        aria-keyshortcuts="Control+K Meta+K"
+      >
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-search"></use></svg>
+        <span class="nav-label">Search</span>
+        <kbd class="kbd">Ctrl+K</kbd>
+      </button>
+      <div id="one-list"></div>
+
+      <nav id="rail-nav" aria-label="Pages">
+        <a class="nav" id="nav-first-steps" href="#/first-steps" data-route="first-steps">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-first-steps"></use></svg>
           <span class="nav-label">First steps</span>
         </a>
-        <a class="nav" id="nav-runs" href="#/runs" data-route="runs" data-level="work">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-runs"></use></svg>
-          <span class="nav-label">Runs</span>
-          <span class="nav-count" id="nav-runs-badge" hidden></span>
-        </a>
-        <a class="nav" id="nav-sessions" href="#/sessions" data-route="sessions" data-level="work">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-sessions"></use></svg>
-          <span class="nav-label">Session history</span>
-        </a>
-        <a class="nav" id="nav-routines" href="#/routines" data-route="routines" data-level="work">
+        <a class="nav" id="nav-routines" href="#/routines" data-route="routines" hidden>
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-routines"></use></svg>
           <span class="nav-label">Routines</span>
         </a>
-        <details class="rail-system" id="rail-automation">
-          <summary class="nav" title="Build, monitor and manage templates">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-factories"></use></svg>
-            <span class="nav-label">Automation</span>
-            <svg class="icon rail-chevron" aria-hidden="true" focusable="false"><use href="#i-chevron"></use></svg>
-          </summary>
-          <a class="nav nav-space" id="nav-factories" href="#/factories" data-route="factories" data-space="build" aria-keyshortcuts="g b" aria-describedby="nav-factories-desc">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-factories"></use></svg>
-            <span class="nav-space-text">
-              <span class="nav-label">Build</span>
-              <span class="nav-space-desc" id="nav-factories-desc">Larger builds, planned and proved</span>
-            </span>
-          </a>
-          <a class="nav" id="nav-watch-factory" data-short="Watch" aria-label="Watch factory" href="#/watch-factory" data-route="watch-factory" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-watch"></use></svg>
-            <span class="nav-label">Watch factory</span>
-          </a>
-          <a class="nav" id="nav-templates" href="#/templates" data-route="templates" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-templates"></use></svg>
-            <span class="nav-label">Templates</span>
-          </a>
-        </details>
-        <details id="rail-system" class="rail-system" data-level="work">
-          <summary class="nav" title="Packs and this computer">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-machines"></use></svg>
-            <span class="nav-label">System tools</span>
-            <svg class="icon rail-chevron" aria-hidden="true" focusable="false"><use href="#i-chevron"></use></svg>
-          </summary>
-          <a class="nav" id="nav-packs" href="#/packs" data-route="packs" data-level="work">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-packs"></use></svg>
-            <span class="nav-label">Packs</span>
-          </a>
-          <a class="nav" id="nav-computer" href="#/computer" data-route="computer" data-level="work">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-computer"></use></svg>
-            <span class="nav-label">This computer</span>
-          </a>
-        </details>
-        <a class="nav" id="nav-terminal" href="#/terminal" data-route="terminal" data-level="work">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-terminal"></use></svg>
-          <span class="nav-label">Terminal</span>
+        <a class="nav" id="nav-agents" href="#/agents" data-route="agents" hidden>
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-agents"></use></svg>
+          <span class="nav-label">Agents</span>
         </a>
-        <button
-          class="nav nav-show-more"
-          id="rail-show-more"
-          type="button"
-          aria-haspopup="dialog"
-          aria-controls="show-more-dialog"
-        >
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-more"></use></svg>
-          <span class="nav-label">Show more tools</span>
-        </button>
-        </div>
-        <a class="nav" id="nav-settings" href="#/settings" data-route="settings" data-level="chat">
+        <a class="nav" id="nav-factories" href="#/factories" data-route="factories" aria-keyshortcuts="g b" hidden>
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-factories"></use></svg>
+          <span class="nav-label">Build</span>
+        </a>
+        <a class="nav" id="nav-connections" href="#/connections" data-route="connections">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plugins"></use></svg>
+          <span class="nav-label">Tools</span>
+        </a>
+        <a class="nav" id="nav-settings" href="#/settings" data-route="settings">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg>
           <span class="nav-label">Settings</span>
         </a>
       </nav>
 
-      <div class="rail-foot">
-        <button type="button" class="nav" id="rail-tools-menu" data-short="More" aria-label="More tools" aria-haspopup="dialog" aria-controls="more-sheet">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-more"></use></svg>
-          <span class="nav-label">More tools</span>
-        </button>
-        <button class="nav" id="theme-toggle" data-short="Theme" aria-label="Appearance" type="button">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-theme"></use></svg>
-          <span class="nav-label" id="theme-toggle-label">Appearance: System</span>
-        </button>
-        <button class="nav" id="signout-btn" type="button" hidden>
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-exit"></use></svg>
-          <span class="nav-label">Sign out</span>
-        </button>
-      </div>
+      <div class="rail-foot"></div>
+      <div
+        id="rail-divider"
+        role="separator"
+        tabindex="0"
+        aria-label="Width of the list"
+        aria-orientation="vertical"
+        aria-valuemin="224"
+        aria-valuemax="480"
+        title="Drag to resize. Double-click to reset. Arrow keys adjust width."
+      ></div>
     </aside>
 
     <div id="main">
@@ -436,28 +399,17 @@
           class="btn sm quiet header-threads-btn"
           id="chat-threads-btn"
           type="button"
-          aria-haspopup="dialog"
-          aria-controls="chat-threads-sheet"
+          aria-controls="rail"
+          aria-expanded="false"
           hidden
         >
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chat"></use></svg>
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-list"></use></svg>
           <span>Chats</span>
+          <span class="nav-count nav-count-attention" id="chat-threads-badge" hidden></span>
         </button>
         <span id="header-title">Chat</span>
         <span id="header-section">Chat</span>
         <span class="header-space"></span>
-        <button
-          class="btn sm quiet header-jump-btn"
-          id="cmd-palette-btn"
-          type="button"
-          aria-haspopup="dialog"
-          aria-controls="cmd-palette"
-          aria-keyshortcuts="Control+K Meta+K"
-        >
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-search"></use></svg>
-          <span class="jump-label">Jump…</span>
-          <kbd class="kbd">Ctrl+K</kbd>
-        </button>
         <div class="conn-status" id="conn-status" aria-live="polite">
           <span class="mark idle" id="conn-mark" aria-hidden="true"></span>
           <span id="conn-text">Connecting</span>
@@ -477,6 +429,12 @@
         <span>This computer is in Turbo: workers can change or delete files without asking. Work sessions and agents may still ask.</span>
         <a id="work-level-banner-link" class="btn link sm" href="#/settings">Change the safety level</a>
       </div>
+
+      <div id="settings-file-banner" class="work-level-banner settings-file-banner" role="status" hidden>
+        <span></span>
+        <a id="settings-file-banner-link" class="btn link sm" href="#/settings">Open Health checks</a>
+      </div>
+      <div id="draft-bar" class="draft-bar" role="region" aria-label="Unfinished form" hidden></div>
 
       <main id="view-host" tabindex="-1">
         <div id="main-content">
@@ -576,145 +534,6 @@
       </main>
     </div>
 
-    <nav id="bottom-bar" aria-label="Mobile navigation">
-      <a class="bar-item" id="bar-today" href="#/today" data-route="today" data-level="chat">
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-today"></use></svg>
-        <span>Today</span>
-      </a>
-      <a class="bar-item" id="bar-chat" href="#/" data-route="chat" data-space="chat">
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chat"></use></svg>
-        <span>Chat</span>
-      </a>
-      <a class="bar-item" id="bar-work" href="#/work" data-route="work" data-space="work">
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-work"></use></svg>
-        <span>Work</span>
-        <span class="bar-count" id="bar-work-badge" hidden></span>
-      </a>
-      <a class="bar-item" id="bar-models" href="#/models" data-route="models">
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
-        <span>Models</span>
-      </a>
-      <button class="bar-item" id="bar-more" type="button" aria-haspopup="dialog" aria-controls="more-sheet">
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-more"></use></svg>
-        <span>More</span>
-      </button>
-    </nav>
-
-    <dialog class="dialog sheet" id="more-sheet" aria-labelledby="more-sheet-title">
-      <div class="dialog-head">
-        <h2 class="dialog-title" id="more-sheet-title">Tools &amp; System</h2>
-        <button class="btn icon sm quiet" type="button" id="more-close" aria-label="Close Tools and System">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg>
-        </button>
-      </div>
-      <div class="dialog-body">
-        <div class="more-list" id="more-nav-list">
-          <a class="nav" id="more-first-steps" href="#/first-steps" data-route="first-steps" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-first-steps"></use></svg>
-            <span class="nav-label">First steps</span>
-          </a>
-          <a class="nav" id="more-build" href="#/factories" data-route="factories" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-factories"></use></svg>
-            <span class="nav-label">Build</span>
-          </a>
-          <a class="nav" id="more-watch-factory" href="#/watch-factory" data-route="watch-factory" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-watch"></use></svg>
-            <span class="nav-label">Watch factory</span>
-          </a>
-          <a class="nav" id="more-runs" href="#/runs" data-route="runs" data-level="work">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-runs"></use></svg>
-            <span class="nav-label">Runs</span>
-          </a>
-          <a class="nav" id="more-sessions" href="#/sessions" data-route="sessions" data-level="work">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-sessions"></use></svg>
-            <span class="nav-label">Session history</span>
-          </a>
-          <a class="nav" id="more-routines" href="#/routines" data-route="routines" data-level="work">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-routines"></use></svg>
-            <span class="nav-label">Routines</span>
-          </a>
-          <a class="nav" id="more-templates" href="#/templates" data-route="templates" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-templates"></use></svg>
-            <span class="nav-label">Templates</span>
-          </a>
-          <a class="nav" id="more-packs" href="#/packs" data-route="packs" data-level="work">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-packs"></use></svg>
-            <span class="nav-label">Packs</span>
-          </a>
-          <a class="nav" id="more-plugins" href="#/plugins" data-route="plugins" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plugins"></use></svg>
-            <span class="nav-label">Plugins</span>
-          </a>
-          <a class="nav" id="more-agents" href="#/agents" data-route="agents" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-agents"></use></svg>
-            <span class="nav-label">Agents</span>
-          </a>
-          <a class="nav" id="more-connections" href="#/connections" data-route="connections" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-connections"></use></svg>
-            <span class="nav-label">Connections</span>
-          </a>
-          <a class="nav" id="more-models" href="#/models" data-route="models" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-models"></use></svg>
-            <span class="nav-label">Models</span>
-          </a>
-          <a class="nav" id="more-market" href="#/market" data-route="market" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-packs"></use></svg>
-            <span class="nav-label">Market</span>
-          </a>
-          <a class="nav" id="more-library" href="#/library" data-route="library" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-library"></use></svg>
-            <span class="nav-label">Library</span>
-          </a>
-          <a class="nav" id="more-machines" href="#/machines" data-route="machines" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-machines"></use></svg>
-            <span class="nav-label">Machines</span>
-          </a>
-          <a class="nav" id="more-computer" href="#/computer" data-route="computer" data-level="work">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-computer"></use></svg>
-            <span class="nav-label">This computer</span>
-          </a>
-          <a class="nav" id="more-terminal" href="#/terminal" data-route="terminal" data-level="work">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-terminal"></use></svg>
-            <span class="nav-label">Terminal</span>
-          </a>
-          <a class="nav" id="more-settings" href="#/settings" data-route="settings" data-level="chat">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg>
-            <span class="nav-label">Settings</span>
-          </a>
-        </div>
-        <div class="more-sep" id="more-nav-sep"></div>
-        <div class="more-list">
-          <button
-            class="nav nav-show-more"
-            id="more-show-more"
-            type="button"
-            aria-haspopup="dialog"
-            aria-controls="show-more-dialog"
-          >
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-more"></use></svg>
-            <span class="nav-label">Show more tools</span>
-          </button>
-          <button class="nav" id="more-theme-toggle" type="button">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-theme"></use></svg>
-            <span class="nav-label" id="more-theme-label">Appearance: System</span>
-          </button>
-          <button class="nav" id="more-signout-btn" type="button" hidden>
-            <span class="nav-label">Sign out</span>
-          </button>
-        </div>
-      </div>
-    </dialog>
-
-    <dialog class="dialog sheet" id="chat-threads-sheet" aria-labelledby="chat-threads-sheet-title">
-      <div class="dialog-head">
-        <h2 class="dialog-title" id="chat-threads-sheet-title">Chats</h2>
-        <button class="btn icon sm quiet" type="button" id="chat-threads-close" aria-label="Close Chats">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg>
-        </button>
-      </div>
-      <div class="dialog-body" id="chat-threads-sheet-body"></div>
-    </dialog>
-
     <dialog class="dialog sheet" id="bring-chat-dialog" aria-labelledby="bring-chat-title">
       <div class="dialog-head">
         <h2 class="dialog-title" id="bring-chat-title">Bring a chat along</h2>
@@ -743,7 +562,7 @@
 
     <dialog class="dialog palette" id="cmd-palette" aria-labelledby="cmd-palette-title">
       <div class="palette-head">
-        <h2 class="sr-only" id="cmd-palette-title">Quick jump</h2>
+        <h2 class="sr-only" id="cmd-palette-title">Search</h2>
         <input
           class="palette-input"
           id="cmd-palette-input"
@@ -752,17 +571,17 @@
           aria-expanded="true"
           aria-autocomplete="list"
           aria-controls="cmd-palette-list"
-          aria-label="Jump to a view or action"
-          placeholder="Jump to a view or action…"
+          aria-label="Search"
+          placeholder="A word from any chat, a tool, a setting"
           autocomplete="off"
           spellcheck="false"
         />
-        <button class="btn icon sm quiet" type="button" id="cmd-palette-close" aria-label="Close Quick jump">
+        <button class="btn icon sm quiet" type="button" id="cmd-palette-close" aria-label="Close Search">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg>
         </button>
       </div>
       <div class="palette-body">
-        <div class="palette-list" id="cmd-palette-list" role="listbox" aria-label="Views and actions"></div>
+        <div class="palette-list" id="cmd-palette-list" role="listbox" aria-label="What was found"></div>
       </div>
       <div class="palette-foot" aria-hidden="true">
         <span><kbd class="kbd">↑</kbd><kbd class="kbd">↓</kbd> Move</span>

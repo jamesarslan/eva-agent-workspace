@@ -245,7 +245,7 @@ struct FakePtyBackend {
     spawned: Mutex<Vec<Arc<FakePtyHandle>>>,
     initial_banner: Mutex<Vec<u8>>,
     echo_input: AtomicBool,
-    fail_next: Mutex<Option<String>>,
+    fail_next: Mutex<Option<TerminalError>>,
 }
 
 impl FakePtyBackend {
@@ -258,6 +258,10 @@ impl FakePtyBackend {
         }
     }
 
+    fn fail_next(&self, err: TerminalError) {
+        *self.fail_next.lock().unwrap() = Some(err);
+    }
+
     fn spawned(&self) -> Vec<Arc<FakePtyHandle>> {
         self.spawned.lock().unwrap().clone()
     }
@@ -265,8 +269,8 @@ impl FakePtyBackend {
 
 impl PtyBackend for FakePtyBackend {
     fn spawn(&self, spec: &PtySpawnSpec) -> Result<Box<dyn PtyProcess>, TerminalError> {
-        if let Some(msg) = self.fail_next.lock().unwrap().take() {
-            return Err(TerminalError::SpawnFailed(msg));
+        if let Some(err) = self.fail_next.lock().unwrap().take() {
+            return Err(err);
         }
         let (tx, _) = broadcast::channel(OUTPUT_CHANNEL_CAPACITY);
         let banner = self.initial_banner.lock().unwrap().clone();
@@ -824,11 +828,30 @@ fn quick_command_presets_validate_and_spawn_exact_safe_argv() {
         let json = serde_json::to_string(preset).unwrap();
         let back: QuickCommand = serde_json::from_str(&json).unwrap();
         assert_eq!(back, *preset);
+        let words = preset.info();
+        assert!(![words.id, words.label, words.description, words.command_preview].contains(&""), "{preset:?}");
+        let (program, _) = preset.resolve_command_with_probe("/bin/bash", &FakeEnvProbe::default());
+        assert_eq!(program == "/bin/bash", *preset == QuickCommand::Shell, "{preset:?}");
     }
     assert!(matches!(
         QuickCommand::parse("rm-rf-everything"),
         Err(TerminalError::UnknownQuickCommand(_))
     ));
+
+    for (preset, program, args) in [
+        (QuickCommand::CodexLogin, "codex", &["login"][..]),
+        (QuickCommand::ClaudeLogin, "claude", &["auth", "login"]),
+        (QuickCommand::AgyLogin, "agy", &["login", "--no-browser"]),
+        (QuickCommand::GrokLogin, "grok", &["login", "--device-code"]),
+        (QuickCommand::CursorLogin, "cursor-agent", &["login"]),
+        (QuickCommand::QwenLogin, "qwen", &[]),
+    ] {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        assert_eq!(
+            preset.resolve_command_with_probe("/bin/bash", &FakeEnvProbe::default()),
+            (program.to_string(), args)
+        );
+    }
 
     // Verify exact safe argv for FreeHand ChatGPT login (--no-browser per headless web terminal),
     // Anthropic/OpenAI login, status/doctor, and Eva commands.
@@ -1155,4 +1178,251 @@ async fn native_pty_manager_interactive_input_resize_and_exit() {
 
     mgr.close_session(&created.session_id)
         .expect("close finished session");
+}
+
+/// The service names the shells it opened, and a shell gets none of what is taken out for it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shell_is_named_while_it_runs_and_starts_without_what_is_taken_out() {
+    let dir = TempDir::new().unwrap();
+    let mgr = TerminalManager::new(TerminalConfig {
+        default_cwd: Some(dir.path().to_path_buf()),
+        shell: Some("/bin/sh".into()),
+        allowed_cwd_roots: vec![dir.path().to_path_buf()],
+        ..TerminalConfig::default()
+    });
+    assert!(mgr.shells().is_empty());
+    // cargo sets this one for a test.
+    let kept = env!("CARGO_PKG_NAME");
+    for (take_out, expected) in [(vec![], kept), (vec!["CARGO_PKG_NAME".to_string()], "")] {
+        std::env::set_var("CARGO_PKG_NAME", kept);
+        let created = mgr.create_session(CreateSessionRequest { env_remove: take_out, ..Default::default() }).unwrap();
+        let mut attached = mgr.consume_ticket(&created.session_id, &created.ws_ticket).unwrap();
+        let shells = mgr.shells();
+        mgr.write_input(&created.session_id, b"printf '%s' \"$$ $CARGO_PKG_NAME\" > said; exit 0\n").unwrap();
+        let end = tokio::time::Instant::now() + Duration::from_secs(20);
+        while attached.exit_code.is_none() {
+            match tokio::time::timeout_at(end, attached.events.recv()).await.expect("the shell ends") {
+                Ok(PtyEvent::Exit(code)) => attached.exit_code = Some(code),
+                Err(broadcast::error::RecvError::Closed) => break,
+                _ => {}
+            }
+        }
+        let said = fs::read_to_string(dir.path().join("said")).unwrap();
+        assert_eq!(said.split_once(' '), Some((shells[0].to_string().as_str(), expected)));
+        assert_eq!(shells.len(), 1);
+        assert!(mgr.shells().is_empty(), "it has ended");
+        mgr.close_session(&created.session_id).unwrap();
+    }
+}
+
+#[test]
+fn preset_spawn_failures_map_typed_errors_and_audit_without_leaking_paths() {
+    assert_eq!(QuickCommand::Shell.program_label(), None);
+    for preset in QuickCommand::ALL
+        .iter()
+        .copied()
+        .filter(|p| *p != QuickCommand::Shell)
+    {
+        let label = preset
+            .program_label()
+            .expect("helper preset must have a static label");
+        assert!(
+            !label.is_empty() && !label.contains('/') && !label.contains('\\'),
+            "{preset:?}"
+        );
+    }
+
+    let dir = TempDir::new().unwrap();
+    let cfg = TerminalConfig {
+        default_cwd: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let backend = Arc::new(FakePtyBackend::new());
+    let audit = Arc::new(RecordingAuditSink::default());
+    let mut probe = FakeEnvProbe::default();
+    probe.vars.insert("SHELL".into(), "/bin/bash".into());
+    probe.executables.insert(PathBuf::from("/bin/bash"));
+    probe
+        .path_bins
+        .insert("pwsh.exe".into(), PathBuf::from(r"C:\Tools\pwsh.exe"));
+    let home = PathBuf::from(if cfg!(windows) {
+        r"C:\Users\demo"
+    } else {
+        "/home/user"
+    });
+    let resolved_freehand = home
+        .join(".local/bin")
+        .join(format!("freehand{}", std::env::consts::EXE_SUFFIX));
+    probe.home = Some(home);
+    probe.executables.insert(resolved_freehand.clone());
+    let mgr = TerminalManager::with_dependencies(
+        cfg,
+        backend.clone(),
+        Arc::new(FakeClock::new()),
+        Arc::new(probe),
+        audit.clone(),
+    );
+
+    let resolved_str = resolved_freehand.to_string_lossy().into_owned();
+    let dir_str = dir.path().to_string_lossy().into_owned();
+    let untrusted_shell = if cfg!(windows) {
+        r"C:\untrusted\custom-shell.exe"
+    } else {
+        "/untrusted/custom-shell"
+    };
+    let custom_path = if cfg!(windows) {
+        r"C:\missing-bin"
+    } else {
+        "/missing-bin"
+    };
+
+    for (preset, label, forbidden_args) in [
+        (
+            QuickCommand::FreehandLoginVertex,
+            "FreeHand",
+            &["login", "vertex", "--default"][..],
+        ),
+        (
+            QuickCommand::FreehandLoginChatgpt,
+            "FreeHand",
+            &["login", "--no-browser"],
+        ),
+        (QuickCommand::ClaudeLogin, "Claude Code", &["auth", "login"]),
+        (QuickCommand::CodexLogin, "Codex", &["login"]),
+        (
+            QuickCommand::OmpLoginCodex,
+            "OMP",
+            &["login", "openai-codex"],
+        ),
+        (QuickCommand::EvaDoctor, "Eva CLI", &["doctor"]),
+        (QuickCommand::CopilotLogin, "GitHub Copilot", &["login"]),
+    ] {
+        backend.fail_next(TerminalError::CommandSpawnFailed);
+        let err = mgr
+            .create_session(CreateSessionRequest {
+                quick_command: Some(preset),
+                shell: Some(untrusted_shell.into()),
+                env: BTreeMap::from([("PATH".into(), custom_path.into())]),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err, TerminalError::ProgramUnavailable { program: label });
+        assert_eq!(
+            (err.http_status_code(), err.code()),
+            (404, "program_not_found")
+        );
+        let expected = format!(
+            "Eva could not start {label}. Check that it is installed and available to Eva."
+        );
+        let msg = err.to_string();
+        assert_eq!(msg, expected);
+        let ev = audit.snapshot().pop().unwrap();
+        assert_eq!(
+            (ev.kind, ev.detail.as_str(), ev.command.as_deref()),
+            (
+                TerminalAuditKind::Rejected,
+                expected.as_str(),
+                Some(preset.id())
+            )
+        );
+        for text in [&msg, &ev.detail] {
+            for bad in [
+                "/",
+                "\\",
+                "PATH",
+                "untrusted",
+                resolved_str.as_str(),
+                custom_path,
+                dir_str.as_str(),
+            ]
+            .into_iter()
+            .chain(forbidden_args.iter().copied())
+            {
+                assert!(!text.contains(bad), "leaked `{bad}` in `{text}`");
+            }
+        }
+    }
+
+    for (preset, injected, shell, expected_msg) in [
+        (
+            QuickCommand::Shell,
+            TerminalError::CommandSpawnFailed,
+            Some(untrusted_shell),
+            "Could not start the terminal process.",
+        ),
+        (
+            QuickCommand::FreehandLoginVertex,
+            TerminalError::SpawnFailed("openpty failed".into()),
+            None,
+            "Could not start the terminal process: openpty failed",
+        ),
+    ] {
+        backend.fail_next(injected.clone());
+        let err = mgr
+            .create_session(CreateSessionRequest {
+                quick_command: Some(preset),
+                shell: shell.map(str::to_string),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err, injected);
+        assert_eq!((err.http_status_code(), err.code()), (500, "spawn_failed"));
+        assert_eq!(err.to_string(), expected_msg);
+        let ev = audit.snapshot().pop().unwrap();
+        assert_eq!(
+            (ev.kind, ev.detail.as_str()),
+            (TerminalAuditKind::Rejected, expected_msg)
+        );
+        for bad in ["untrusted", resolved_str.as_str(), dir_str.as_str()] {
+            assert!(
+                !ev.detail.contains(bad),
+                "leaked `{bad}` in `{}`",
+                ev.detail
+            );
+        }
+    }
+
+    assert!(mgr.list_sessions().is_empty());
+}
+
+#[test]
+fn native_pty_missing_program_returns_command_spawn_failed_without_path_leak() {
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join(format!(
+        "eva-nonexistent-helper-9f4c2b{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    assert!(missing.is_absolute());
+    assert!(!missing.exists());
+    let missing_str = missing.to_string_lossy().into_owned();
+    let dir_str = dir.path().to_string_lossy().into_owned();
+
+    let err = NativePtyBackend::new()
+        .spawn(&PtySpawnSpec {
+            program: missing_str.clone(),
+            args: vec!["--missing-arg".into()],
+            cwd: dir.path().to_path_buf(),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+            size: PtySize::default(),
+        })
+        .err()
+        .expect("spawning nonexistent program must fail");
+
+    assert_eq!(err, TerminalError::CommandSpawnFailed);
+    assert_eq!((err.http_status_code(), err.code()), (500, "spawn_failed"));
+    let msg = err.to_string();
+    assert_eq!(msg, "Could not start the terminal process.");
+    for forbidden in [
+        missing_str.as_str(),
+        dir_str.as_str(),
+        "eva-nonexistent-helper-9f4c2b",
+        "--missing-arg",
+        "/",
+        "\\",
+        "PATH",
+    ] {
+        assert!(!msg.contains(forbidden), "leaked `{forbidden}` in `{msg}`");
+    }
 }

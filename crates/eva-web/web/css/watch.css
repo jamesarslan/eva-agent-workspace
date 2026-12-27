@@ -353,7 +353,7 @@
   .watch-view { padding: 14px 16px; }
   .watch-view .title { font-size: var(--text-xl); }
   body:not(.keyboard-open) .watch-view:not(.is-embedded) {
-    padding-bottom: calc(var(--bottom-bar-h) + env(safe-area-inset-bottom, 0px) + var(--space-6));
+    padding-bottom: calc(env(safe-area-inset-bottom, 0px) + var(--space-6));
   }
 }
 .wf-conversation, .wf-arrows, .wf-relay { display: flex; align-items: center; gap: 9px; }

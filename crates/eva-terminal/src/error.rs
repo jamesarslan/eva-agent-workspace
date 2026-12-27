@@ -33,6 +33,10 @@ pub enum TerminalError {
     InvalidSignal(String),
     /// Session has already been closed or its process is no longer accepting input.
     SessionClosed,
+    /// A predefined preset's helper program is not installed or could not be started.
+    ProgramUnavailable { program: &'static str },
+    /// Launching the requested command inside the PTY failed.
+    CommandSpawnFailed,
     /// Spawning the PTY or child process failed.
     SpawnFailed(String),
     /// Reading, writing, resizing, or terminating the PTY failed.
@@ -59,7 +63,8 @@ impl TerminalError {
             TerminalError::InvalidEnvironment(_) => "invalid_environment",
             TerminalError::InvalidSignal(_) => "invalid_signal",
             TerminalError::SessionClosed => "session_closed",
-            TerminalError::SpawnFailed(_) => "spawn_failed",
+            TerminalError::ProgramUnavailable { .. } => "program_not_found",
+            TerminalError::CommandSpawnFailed | TerminalError::SpawnFailed(_) => "spawn_failed",
             TerminalError::Io(_) => "io_error",
             TerminalError::EntropyFailed(_) => "entropy_failed",
         }
@@ -70,7 +75,8 @@ impl TerminalError {
         match self {
             TerminalError::Disabled | TerminalError::CwdNotAllowed(_) => 403,
             TerminalError::MaxSessionsReached { .. } => 429,
-            TerminalError::SessionNotFound { .. } => 404,
+            TerminalError::SessionNotFound { .. }
+            | TerminalError::ProgramUnavailable { .. } => 404,
             TerminalError::InvalidTicket | TerminalError::TicketExpired => 401,
             TerminalError::TicketAlreadyUsed | TerminalError::SessionClosed => 409,
             TerminalError::InvalidDimensions { .. }
@@ -79,7 +85,8 @@ impl TerminalError {
             | TerminalError::UnknownQuickCommand(_)
             | TerminalError::InvalidEnvironment(_)
             | TerminalError::InvalidSignal(_) => 400,
-            TerminalError::SpawnFailed(_)
+            TerminalError::CommandSpawnFailed
+            | TerminalError::SpawnFailed(_)
             | TerminalError::Io(_)
             | TerminalError::EntropyFailed(_) => 500,
         }
@@ -128,6 +135,13 @@ impl fmt::Display for TerminalError {
                 write!(f, "Unsupported terminal signal `{name}`.")
             }
             TerminalError::SessionClosed => write!(f, "The terminal session is already closed."),
+            TerminalError::ProgramUnavailable { program } => write!(
+                f,
+                "Eva could not start {program}. Check that it is installed and available to Eva."
+            ),
+            TerminalError::CommandSpawnFailed => {
+                write!(f, "Could not start the terminal process.")
+            }
             TerminalError::SpawnFailed(reason) => {
                 write!(f, "Could not start the terminal process: {reason}")
             }

@@ -97,14 +97,15 @@ fn transfer(
         Ok(result) => result,
         Err(e) => return emit_error(&e.user_message(), json, 1),
     };
-    if adding {
+    let Some(additions) = result["add"].as_array() else {
+        return emit_error("Update Eva to import your setup.", json, 1);
+    };
+    // A preset that can be saved is saved. What it still needs is printed below it.
+    if adding && additions.is_empty() {
         if let Some(reason) = result["reconnect"][0].as_str() {
             return emit_error(reason, json, 1);
         }
     }
-    let Some(additions) = result["add"].as_array() else {
-        return emit_error("Update Eva to import your setup.", json, 1);
-    };
     if apply && !additions.is_empty() {
         let Some(review) = result["review"].as_str() else {
             return emit_error("Update Eva to import your setup.", json, 1);
@@ -165,6 +166,16 @@ mod tests {
             if body["package"] == json!({"format":"eva-setup-v1"}) {
                 return Ok(json!({"applied":false,"add":[], "keep":[], "reconnect":[]}));
             }
+            let row = "OMP provider · sign in";
+            match body["package"]["omp_presets"][0]["name"].as_str() {
+                Some("taken") => {
+                    return Ok(json!({"review":"r","applied":false,"add":[],"keep":[],"reconnect":[row]}))
+                }
+                Some("signed-out") => {
+                    return Ok(json!({"review":"r","applied":body["apply"],"add":["demo"],"keep":[],"reconnect":[row]}))
+                }
+                _ => (),
+            }
             Ok(
                 json!({"review":"reviewed", "applied":body["apply"], "add":["demo"], "keep":[], "reconnect":[]}),
             )
@@ -209,6 +220,15 @@ mod tests {
         );
         assert_eq!(api.0.borrow()[4]["apply"], true);
         std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn a_preset_is_saved_when_only_its_provider_still_needs_a_sign_in() {
+        for (name, code, requests) in [("signed-out", ExitCode::SUCCESS, 2), ("taken", ExitCode::from(1), 1)] {
+            let api = FakeApi::default();
+            assert_eq!(add(&api, name.into(), "provider/model".into(), None, false).unwrap(), code);
+            assert_eq!(api.0.borrow().len(), requests, "{name}");
+        }
     }
 
     #[test]

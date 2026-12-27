@@ -2,7 +2,7 @@
 // Practice uses fixed examples. It has no form, network or storage handle.
 import { el } from "./dom.js";
 import { mark, panel } from "./components.js";
-import { currentSessionRevision, hasToken, request } from "./api.js";
+import { currentSessionRevision, hasToken, rememberedSignInChanged, request } from "./api.js";
 
 const endpoint = "/api/local/channels";
 const providers = { telegram: "Telegram", whatsapp: "WhatsApp Business" };
@@ -128,7 +128,8 @@ function allowlist(projects, selected = []) {
   describe();
   const view = picks.length ? el("details", { class: "msg-access" }, summary,
     hint("Choose up to 32. Only these projects appear in /projects."), list) :
-    hint("No projects available. This connection will have no folder access.");
+    box("empty", hint("No projects available. This connection will have no folder access."),
+      el("a", { class: "link", href: "#/work", text: "Manage projects" }));
   return { view, selected: () => picks.filter(input => input.checked).map(input => input.value) };
 }
 
@@ -261,6 +262,7 @@ function expired(account) {
 
 function accountRow(account, status, editable, currentAccount, act, openProjects) {
   const telegram = account.kind === "telegram";
+  const paused = telegram && status.legacy_telegram && account.existing !== true;
   const state = expired(account) ? "expired" : account.state;
   const [label, tone] = states.get(state) || ["Unknown", "idle"];
   const entry = box("account", box("bar", el("strong", { text: account.label || providers[account.kind] }),
@@ -271,7 +273,11 @@ function accountRow(account, status, editable, currentAccount, act, openProjects
     !telegram && /^•••[0-9]{4}$/.test(text(account.peer_hint)) ? account.peer_hint : "";
   entry.append(hint([identity, folders.length ? "Projects · " + folders.join(", ") : "No project access"].filter(Boolean).join(" · ")));
   if (account.show_progress && folders.length) entry.append(hint("Progress counts · " + (account.existing ? "/chat /watch" : "/watch")));
-  if (text(account.detail) && !["expired", "pairing", "confirm"].includes(state)) entry.append(hint(text(account.detail)));
+  if (paused) {
+    // A configured bot takes over the listener. Only remove the saved connection.
+    if (!["offline", "expired"].includes(account.state)) return entry;
+    entry.append(hint("This saved bot is paused. Disconnecting it leaves your configured Telegram bot in place."));
+  } else if (text(account.detail) && !["expired", "pairing", "confirm"].includes(state)) entry.append(hint(text(account.detail)));
   if (!editable || !text(account.id)) return entry;
 
   const actions = box("bar");
@@ -291,7 +297,7 @@ function accountRow(account, status, editable, currentAccount, act, openProjects
       if (currentAccount() && !expired(account)) act({ action: "approve", id: account.id, peer_hint: account.peer_hint });
     }, "primary"));
   }
-  if (state === "expired") entry.append(hint("Pairing expired. Disconnect and add the bot again."));
+  if (!paused && state === "expired") entry.append(hint("Pairing expired. Disconnect and add the bot again."));
   const end = Date.parse(text(account.expires_at));
   if (Number.isFinite(end) && ["pairing", "confirm"].includes(state)) {
     entry.append(hint("Pair by " + new Date(end).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) + "."));
@@ -304,7 +310,7 @@ function accountRow(account, status, editable, currentAccount, act, openProjects
       el("code", { text: callback }),
       hint("In Meta, use your public HTTPS address, enter the same verify token and subscribe to messages. Then choose Refresh here.")));
   }
-  if (Array.isArray(account.project_ids) && ["ready", "checking", "offline"].includes(state) &&
+  if (!paused && Array.isArray(account.project_ids) && ["ready", "checking", "offline"].includes(state) &&
       (account.project_ids.length || items(status.projects).length) && (!telegram || account.peer_hint)) {
     const edit = button("Edit projects", () => { if (currentAccount()) openProjects(account); });
     edit.setAttribute("aria-label", "Edit projects for " + account.label);
@@ -372,6 +378,12 @@ export function messagingPanel(root, { preview, signedIn }) {
     mode = "";
     document.removeEventListener("visibilitychange", visible);
     window.removeEventListener("pagehide", stop);
+    window.removeEventListener("storage", signInChanged);
+  }
+  function signInChanged(event) {
+    if (preview || !rememberedSignInChanged(event)) return;
+    stop();
+    notice.textContent = "The sign-in changed in another tab. Reopen Messaging to check the connection.";
   }
   const observer = new MutationObserver(() => {
     if (!root.contains(page)) dispose();
@@ -388,12 +400,14 @@ export function messagingPanel(root, { preview, signedIn }) {
     observer.observe(root, { childList: true });
     document.addEventListener("visibilitychange", visible);
     window.addEventListener("pagehide", stop);
+    window.addEventListener("storage", signInChanged);
     list();
     load();
   }
   function visible() {
     if (document.hidden) clearTimeout(timer);
-    else if (connected() && !mode && !writing && pairing(true)) load();
+    else if (connected() && !mode && !writing && (pairing(true) ||
+      items(snapshot?.accounts).some(a => a.state === "checking"))) load();
   }
   function pairing(includeExpired = false) {
     return editable() && telegramAllowed() && items(snapshot.accounts).some(a =>
@@ -402,6 +416,10 @@ export function messagingPanel(root, { preview, signedIn }) {
   function schedule() {
     clearTimeout(timer);
     if (!mode && !document.hidden && pairing()) timer = setTimeout(load, 3000);
+    else if (!mode && !document.hidden && editable() &&
+        items(snapshot?.accounts).some(a => a.kind === "whatsapp" && a.state === "checking")) {
+      timer = setTimeout(load, 10000);
+    }
   }
   function switchTo(next, account) {
     if (!connected() || writing) return;
@@ -434,14 +452,15 @@ export function messagingPanel(root, { preview, signedIn }) {
     const canRead = preview || authenticated();
     const intro = box("intro", hint(sample ?
       "Preview only. These accounts are examples. No messages are sent." :
-      "Each connection has one owner. Replies use Plan mode and may use model credits. No plugin access or approvals carry over."),
+      "Pair one sender with private text chats. Send /agents to choose an assistant. Replies use Plan mode and can use model credits. No plugin access or approvals carry over."),
       box("bar", practice, canRead && (!sample || !snapshot) && reload));
     area.replaceChildren(intro);
     if (!canRead) area.append(hint("Sign in as the owner to manage connections."));
     else if (snapshot && !editable() && !sample) {
       area.append(hint("Changes are unavailable. Check Eva’s sign-in and local storage on this computer."));
     } else if (editable() && Array.isArray(snapshot.agents) && !snapshot.agents.length) {
-      area.append(hint("No supported assistants are available. Check Models on this computer."));
+      area.append(hint("No supported assistants are available on this computer."),
+        el("a", { class: "link", href: "#/models", text: "Check model accounts" }));
     }
     if (!snapshot) return;
     const accounts = items(snapshot.accounts);
@@ -457,11 +476,11 @@ export function messagingPanel(root, { preview, signedIn }) {
       else if (legacy && !matches.some(a => a.existing)) {
         section.append(hint("Telegram is already configured outside Settings. Check that the owner’s private ID is allowed and the bot is on."));
       } else if (!matches.length) section.append(hint(kind === "telegram" ?
-        "Pair a dedicated bot using a private link." : "Requires a Meta app and an HTTPS webhook."));
+        "Use a dedicated bot and a private link. You’ll confirm your Telegram ID here. No public webhook needed." :
+        "Use the official Cloud API. You’ll need a Meta app, a business number and an HTTPS webhook."));
       for (const account of matches) {
-        const canManage = () => editable() && (!legacy || account.existing === true);
-        section.append(accountRow(account, snapshot, canManage(),
-          () => snapshot === origin && !mode && !writing && canManage(), change, (row) => switchTo("projects", row)));
+        section.append(accountRow(account, snapshot, editable(),
+          () => snapshot === origin && !mode && !writing && editable(), change, (row) => switchTo("projects", row)));
       }
       area.append(section);
     }

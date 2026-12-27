@@ -443,11 +443,14 @@ fn format_systemd_exec(path: &Path) -> String {
 pub fn render_systemd_unit(daemon_bin: &Path, data_dir: &Path) -> String {
     let exec_start = format_systemd_exec(daemon_bin);
     let eva_home = escape_systemd_quoted(&data_dir.to_string_lossy());
+    // A removed package takes the program away. Then nothing starts, and nothing tries again.
+    let program = daemon_bin.to_string_lossy().replace('%', "%%");
     format!(
         "[Unit]\n\
          Description=Eva personal assistant daemon\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
+         ConditionPathExists={program}\n\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -672,8 +675,7 @@ pub fn render_config_with_options(
              kind = \"openai\"\n\
              enabled = true\n\
              base_url = {}\n\
-             model = {}\n\
-             timeout_secs = 60\n",
+             model = {}\n",
             toml_string(&choice.label),
             toml_string(&choice.base_url),
             toml_string(&choice.model),
@@ -684,8 +686,7 @@ pub fn render_config_with_options(
                  kind = \"openai\"\n\
                  enabled = false\n\
                  base_url = \"http://127.0.0.1:11434/v1\"\n\
-                 model = \"\"\n\
-                 timeout_secs = 60\n"
+                 model = \"\"\n"
             .to_string(),
     };
 
@@ -776,6 +777,7 @@ mod tests {
 Description=Eva personal assistant daemon
 After=network-online.target
 Wants=network-online.target
+ConditionPathExists=/usr/local/bin/eva-d
 
 [Service]
 Type=simple
@@ -916,6 +918,25 @@ WantedBy=default.target
         assert!(cfg.contains("judges = 1"), "{cfg}");
         assert!(cfg.contains("timeout_secs = 60"), "{cfg}");
         assert!(cfg.contains("small_checks = false"), "{cfg}");
+    }
+
+    #[test]
+    fn default_config_local_openai_lane_does_not_override_600s_silence_default() {
+        let choice = LocalModelChoice {
+            label: "Demo Server".into(),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            model: "demo-model".into(),
+        };
+        for cfg in [render_default_config(None), render_default_config(Some(&choice))] {
+            let lane_section = cfg
+                .split("[[lanes]]")
+                .nth(1)
+                .expect("expected [[lanes]] section in rendered default config");
+            assert!(
+                !lane_section.contains("timeout_secs =") || lane_section.contains("timeout_secs = 600"),
+                "setup template must not override local lane silence default below 600s:\n{lane_section}"
+            );
+        }
     }
 
     #[test]

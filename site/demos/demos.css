@@ -61,14 +61,11 @@
   .catalog nav { position: static; grid-template-columns: 1fr 1fr }
   .more-demos { grid-template-columns: repeat(2,1fr) }
 }
-@media(min-width: 631px) and (max-width: 760px) {
-  .nav nav [href="../#workflow"] { display: none }
-}
 @media(max-width: 630px) {
   .catalog nav { font-size: .85rem }
   .catalog nav a { padding-inline: .5rem }
   .catalog summary { gap: .6rem; padding-inline: .35rem }
-  .catalog summary span { font-size: .74rem; max-width: 8ch }
+  .catalog summary span { font-size: .74rem }
   .case-content { padding-inline: .4rem }
   .case-content pre.copyable { flex-direction: column-reverse }
   .case-content .permalink { margin: 0 0 0 1rem }

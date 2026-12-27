@@ -28,11 +28,17 @@
 //!         "reachable": true,
 //!         "kex_algorithm": "mlkem768x25519-sha256",
 //!         "pq_kex": true
-//!       }
+//!       },
+//!       "system": "Fedora Linux 43",
+//!       "os": "posix",
+//!       "eva_version": "0.24.1"
 //!     }
 //!   ]
 //! }
 //! ```
+//!
+//! A failed check carries `error` and, when ssh gave one, a `cause` such as `no_answer`,
+//! `ssh_off`, `name_not_found`, `sign_in`, `new_key`, `changed_key` or `paused`.
 //!
 //! ## `POST /api/local/machines/{name}/check` ([`MachineCheckReport`])
 //!
@@ -535,6 +541,9 @@ pub struct MachineCheck {
     pub pq_kex: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Why it failed, when ssh said so. A refused sign-in is not a computer that is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<eva_machines::Cause>,
 }
 
 /// One attached machine entry returned by `/api/local/machines`.
@@ -549,6 +558,21 @@ pub struct MachineEntry {
     pub require_pq_kex: bool,
     pub pair_command: String,
     pub last_check: Option<MachineCheck>,
+    /// What the computer calls its system: "Fedora Linux 43".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    /// `posix` or `windows`, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<eva_machines::RemoteOs>,
+    /// The version of the Eva there, when one was found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eva_version: Option<String>,
+    /// Where it answers now, when that is not where it was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now_at: Option<String>,
+    /// What is wrong with it after its last check, and what to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<eva_machines::Repair>,
 }
 
 /// Canonical JSON answer for attached machines (`eva-machines`).
@@ -627,6 +651,21 @@ pub struct LocalPluginAccount {
     pub eva_allowed_by_config: Option<bool>,
     #[serde(default)]
     pub enabled_projects: Vec<String>,
+    /// Switched off for every agent.
+    #[serde(default)]
+    pub paused: bool,
+    /// The only agents or the only chat that may use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_for: Option<eva_plugins::OnlyFor>,
+    /// The last check, with the number of tools it listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested: Option<eva_plugins::TestedInfo>,
+    /// The command or address behind it. A key in it shows as the name of its field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs: Option<String>,
+    /// Connected with a sign-in in the browser, so it has no key to edit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signed_in: bool,
 }
 
 /// Public setup information only. Never include a resolved command, headers or environment.
@@ -707,6 +746,9 @@ pub struct LocalPlugin {
     pub read_only_note: Option<String>,
     #[serde(default)]
     pub transport: String,
+    /// The address at which a new account can sign in with the browser instead of a key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<String>,
 }
 
 /// Canonical JSON answer for the plugin catalogue (`eva-plugins`).
@@ -777,6 +819,9 @@ pub struct CarrySessionReport {
     pub folder: String,
     pub message_count: usize,
     pub continue_command: String,
+    /// The carried session on this computer. Never part of the answer.
+    #[serde(skip)]
+    pub file: PathBuf,
 }
 
 /// One configured model lane with its reachability status (`eva-router`).
@@ -956,7 +1001,8 @@ struct TimedEntry<T> {
 #[derive(Debug)]
 pub struct LocalCache {
     ttl: Duration,
-    doctor: Mutex<Option<TimedEntry<DoctorReport>>>,
+    /// With the data folder it was made for.
+    doctor: Mutex<Option<TimedEntry<(PathBuf, DoctorReport)>>>,
     omp: Mutex<Option<TimedEntry<presets::OmpProbe>>>,
     servers: Mutex<Option<TimedEntry<ServersReport>>>,
     machines: Mutex<Option<TimedEntry<MachinesReport>>>,
@@ -1042,17 +1088,19 @@ impl LocalCache {
         *self.lanes.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Run `doctor_with`, serving a cached value while within TTL unless `fresh` is `true`.
+    /// Run `doctor_with`, serving a cached value for the same data folder while within TTL unless
+    /// `fresh` is `true`.
     pub fn doctor_with(
         &self,
         env: &dyn eva_doctor::HostEnv,
         fresh: bool,
     ) -> Result<DoctorReport, LocalError> {
+        let folder = env.data_dir();
         if !fresh {
             let guard = self.doctor.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.as_ref() {
-                if entry.stored_at.elapsed() < self.ttl {
-                    return Ok(entry.value.clone());
+                if entry.value.0 == folder && entry.stored_at.elapsed() < self.ttl {
+                    return Ok(entry.value.1.clone());
                 }
             }
         }
@@ -1060,7 +1108,7 @@ impl LocalCache {
         let mut guard = self.doctor.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(TimedEntry {
             stored_at: Instant::now(),
-            value: report.clone(),
+            value: (folder, report.clone()),
         });
         Ok(report)
     }
@@ -1260,18 +1308,14 @@ pub fn invalidate_lanes_cache() {
 
 /// Run all `eva-doctor` checks against an injected [`eva_doctor::HostEnv`].
 pub fn doctor_with(env: &dyn eva_doctor::HostEnv) -> Result<DoctorReport, LocalError> {
-    let rows = eva_doctor::run(env, None, false)?;
+    let mut rows = eva_doctor::run(env, None, false)?;
+    rows.push(eva_machines::Machines::new(env.data_dir(), eva_machines::SystemHost::new()).doctor_row());
     let counts = eva_doctor::counts(&rows);
     Ok(DoctorReport {
         checked_at: checked_at_now(),
         rows,
         counts,
     })
-}
-
-/// Run all `eva-doctor` checks against this computer (cached for [`DEFAULT_CACHE_TTL`] unless `fresh` is `true`).
-pub fn doctor(fresh: bool) -> Result<DoctorReport, LocalError> {
-    default_cache().doctor_with(&eva_doctor::RealEnv::new(), fresh)
 }
 
 /// Detect local hardware using an injected [`eva_hardware::SystemProbe`].
@@ -1404,7 +1448,11 @@ fn split_target(target: &str) -> (Option<String>, String) {
     }
 }
 
-fn machine_entry_from_summary(summary: eva_machines::MachineSummary) -> MachineEntry {
+fn machine_entry_from_summary(
+    summary: eva_machines::MachineSummary,
+    systems: &std::collections::BTreeMap<String, eva_machines::SystemRecord>,
+) -> MachineEntry {
+    let known = systems.get(&summary.target);
     let (user, address) = split_target(&summary.target);
     let last_check = if let Some(lc) = summary.last_check {
         Some(MachineCheck {
@@ -1413,6 +1461,7 @@ fn machine_entry_from_summary(summary: eva_machines::MachineSummary) -> MachineE
             kex_algorithm: lc.kex_algorithm,
             pq_kex: if lc.reachable { Some(lc.pq_kex) } else { None },
             error: lc.error,
+            cause: lc.cause,
         })
     } else {
         summary.checked.map(|secs| MachineCheck {
@@ -1421,6 +1470,7 @@ fn machine_entry_from_summary(summary: eva_machines::MachineSummary) -> MachineE
             kex_algorithm: None,
             pq_kex: None,
             error: None,
+            cause: None,
         })
     };
     let pair_command = pair_machine_command(&summary.label);
@@ -1433,6 +1483,11 @@ fn machine_entry_from_summary(summary: eva_machines::MachineSummary) -> MachineE
         require_pq_kex: summary.require_pq_kex,
         pair_command,
         last_check,
+        system: known.and_then(|k| k.system.clone()),
+        os: summary.os,
+        eva_version: known.and_then(|k| k.eva_version.clone()),
+        now_at: None,
+        repair: None,
     }
 }
 
@@ -1440,10 +1495,14 @@ fn machine_entry_from_summary(summary: eva_machines::MachineSummary) -> MachineE
 pub fn machines_with<H: eva_machines::MachineHost>(
     machines: &eva_machines::Machines<H>,
 ) -> MachinesReport {
+    let systems = machines.systems();
     let entries = machines
         .list()
         .into_iter()
-        .map(machine_entry_from_summary)
+        .map(|summary| {
+            let (now_at, repair) = (machines.now_at(&summary.target), machines.repair(&summary.target));
+            MachineEntry { now_at, repair, ..machine_entry_from_summary(summary, &systems) }
+        })
         .collect();
     MachinesReport {
         checked_at: checked_at_now(),
@@ -1502,7 +1561,7 @@ pub fn check_machine_with<H: eva_machines::MachineHost>(
         .into_iter()
         .find(|s| s.target == target)
         .ok_or_else(|| LocalError::NotFound(format!("No attached machine named '{name}'.")))?;
-    let machine = machine_entry_from_summary(summary);
+    let machine = machine_entry_from_summary(summary, &machines.systems());
     Ok(MachineCheckReport {
         checked_at: checked_at_now(),
         machine,
@@ -1590,15 +1649,18 @@ fn plugins_with_programs<V: eva_plugins::Vault>(
     let mut plugins = Vec::with_capacity(summaries.len());
     for summary in summaries {
         let entry = store.catalog().get(&summary.id);
-        let required_secrets: Vec<&str> = entry
-            .map(|e| {
-                e.fields
-                    .iter()
-                    .filter(|f| f.secret && f.required)
-                    .map(|f| f.slot.as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let secrets_of = |entry: Option<&eva_plugins::ServiceEntry>| -> Vec<String> {
+            entry
+                .map(|e| {
+                    e.fields
+                        .iter()
+                        .filter(|f| f.secret && f.required)
+                        .map(|f| f.slot.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let required_secrets = secrets_of(entry);
 
         let transport = match entry.map(|e| e.transport) {
             Some(eva_plugins::Transport::Stdio) => "stdio".to_string(),
@@ -1630,13 +1692,14 @@ fn plugins_with_programs<V: eva_plugins::Vault>(
         let mut accounts = Vec::with_capacity(summary.accounts.len());
         let mut any_vault_unreachable = false;
         for acct in summary.accounts {
-            let acct_unreachable = required_secrets.iter().any(|slot| {
+            let acct_secrets = secrets_of(acct.entry(store.catalog()));
+            let acct_unreachable = acct_secrets.iter().any(|slot| {
                 unreachable.contains(&format!("integration:{}:{slot}", acct.id))
             });
             if acct_unreachable {
                 any_vault_unreachable = true;
             }
-            let acct_key_state = if required_secrets.is_empty() {
+            let acct_key_state = if acct_secrets.is_empty() {
                 PluginKeyState::NotRequired
             } else if acct_unreachable {
                 PluginKeyState::Unknown
@@ -1682,6 +1745,11 @@ fn plugins_with_programs<V: eva_plugins::Vault>(
                 freehand_chat_only: acct.enabled.freehand_chat_only,
                 eva_allowed_by_config: None,
                 enabled_projects,
+                paused: acct.enabled.paused,
+                only_for: acct.enabled.only_for,
+                tested: acct.tested,
+                runs: acct.runs,
+                signed_in: acct.signed_in,
             });
         }
 
@@ -1719,7 +1787,7 @@ fn plugins_with_programs<V: eva_plugins::Vault>(
                 let adapter = store.adapter_state(e);
                 let missing = adapter.missing_launcher(programs);
                 LocalPluginSetup {
-                    browser: store.browser_setup(e, programs),
+                    browser: store.browser_setup(e),
                     installable: adapter.installable(),
                     installed: adapter.installed(),
                     publisher: e.publisher.clone(),
@@ -1742,7 +1810,7 @@ fn plugins_with_programs<V: eva_plugins::Vault>(
                         _ => None,
                     },
                     application_url: match e.id.as_str() {
-                        "playwright" | "chrome-devtools" => Some("https://www.google.com/chrome/".into()),
+                        "playwright" | "chrome-devtools" | "my-chrome" => Some("https://www.google.com/chrome/".into()),
                         "blender" => Some("https://www.blender.org/download/".into()),
                         "firecrawl-cloud" => Some("https://www.firecrawl.dev/app/api-keys".into()),
                         "slack" => eva_plugins::catalog::slack_manifest_url(),
@@ -1757,6 +1825,7 @@ fn plugins_with_programs<V: eva_plugins::Vault>(
                 .and_then(|e| e.read_only_option.as_ref())
                 .and_then(|opt| opt.note.clone()),
             transport,
+            sign_in: entry.and_then(|e| e.sign_in.clone()),
         });
     }
     Ok(PluginsReport {
@@ -1963,6 +2032,7 @@ pub fn carry_session_with(
         folder: folder_str,
         message_count: carried.message_count,
         continue_command,
+        file: carried.path,
     })
 }
 
@@ -1971,11 +2041,13 @@ pub fn carry_session(folder: &Path, id: &str) -> Result<CarrySessionReport, Loca
     carry_session_with(&eva_sessions::OsEnv, folder, id, &default_sessions_dir())
 }
 
-/// Plain words for a lane's kind ("Google Vertex", "OpenAI-compatible server", "Command-line tool").
+/// Plain words for a lane's kind ("Google Vertex", "Anthropic", "OpenAI-compatible server",
+/// "Command-line tool").
 pub fn lane_kind_plain(kind: &eva_router::LaneKind) -> &'static str {
     match kind {
         eva_router::LaneKind::Vertex { .. } => "Google Vertex",
-        eva_router::LaneKind::OpenAi { .. } => "OpenAI-compatible server",
+        eva_router::LaneKind::OpenAi { base_url, .. } => eva_router::service_name(base_url).unwrap_or("OpenAI-compatible server"),
+        eva_router::LaneKind::Codex { .. } | eva_router::LaneKind::ChatGpt { .. } => "ChatGPT sign-in",
         eva_router::LaneKind::Cli { .. } => "Command-line tool",
     }
 }
@@ -2055,13 +2127,18 @@ where
         let health = healths.get(idx);
         let host = match &lane.kind {
             eva_router::LaneKind::OpenAi { base_url, .. } => host_only(base_url),
-            eva_router::LaneKind::Vertex { .. } | eva_router::LaneKind::Cli { .. } => None,
+            eva_router::LaneKind::Vertex { .. }
+            | eva_router::LaneKind::Codex { .. }
+            | eva_router::LaneKind::ChatGpt { .. }
+            | eva_router::LaneKind::Cli { .. } => None,
         };
         let detail = health
             .map(|h| match &lane.kind {
                 // gcloud diagnostics can identify an account or a local path.
                 // The ADC probe does not test access to the selected model.
                 eva_router::LaneKind::Vertex { .. } if !lane.enabled => "Disabled.".to_string(),
+                kind @ eva_router::LaneKind::Vertex { .. } if kind.has_google_key() =>
+                    if h.reachable { "API key set. Model access has not been tested." } else { eva_router::GOOGLE_KEY_MISSING }.to_string(),
                 eva_router::LaneKind::Vertex { .. } if h.reachable =>
                     "Google sign-in available. Model access has not been tested.".to_string(),
                 eva_router::LaneKind::Vertex { .. } =>
@@ -2116,15 +2193,22 @@ mod tests {
 
     struct FakeHostEnv {
         calls: AtomicUsize,
+        folder: &'static str,
     }
 
     impl FakeHostEnv {
         fn new() -> Self {
+            Self::at("/home/user/.eva")
+        }
+
+        fn at(folder: &'static str) -> Self {
             Self {
                 calls: AtomicUsize::new(0),
+                folder,
             }
         }
 
+        /// How often the checks ran. Each time they look at the vault once.
         fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
         }
@@ -2180,8 +2264,7 @@ mod tests {
         }
 
         fn data_dir(&self) -> PathBuf {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            PathBuf::from("/home/user/.eva")
+            PathBuf::from(self.folder)
         }
 
         fn ensure_writable(&self, _dir: &Path) -> bool {
@@ -2197,6 +2280,7 @@ mod tests {
         }
 
         fn probe_vault(&self) -> eva_doctor::VaultInfo {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             eva_doctor::VaultInfo {
                 kind: "secretservice".to_string(),
                 name: "Secret Service".to_string(),
@@ -2211,6 +2295,7 @@ mod tests {
                 on_path: true,
                 version: "1.0.0".to_string(),
                 hint: String::new(),
+                error: String::new(),
             }]
         }
     }
@@ -2517,6 +2602,17 @@ mod tests {
     }
 
     #[test]
+    fn a_cached_doctor_report_is_only_for_its_own_data_folder() {
+        let cache = LocalCache::with_ttl(Duration::from_secs(60));
+        let (one, other) = (FakeHostEnv::at("/home/user/one"), FakeHostEnv::at("/home/user/other"));
+        let names = |env: &FakeHostEnv| format!("{:?}", cache.doctor_with(env, false).unwrap().rows);
+        assert!(names(&one).contains("/home/user/one"));
+        let second = names(&other);
+        assert!(second.contains("/home/user/other") && !second.contains("/home/user/one"), "{second}");
+        assert_eq!((names(&other), other.calls()), (second, 1));
+    }
+
+    #[test]
     fn cache_hits_within_ttl_refreshes_on_fresh_and_expires_after_ttl() {
         let cache = LocalCache::with_ttl(Duration::from_millis(60));
         let env = FakeHostEnv::new();
@@ -2810,6 +2906,27 @@ mod tests {
     }
 
     #[test]
+    fn a_signed_in_account_is_ready_without_the_key_of_its_app() {
+        let tmp = TempDir::new("plugins");
+        let vault = std::sync::Arc::new(eva_plugins::MemoryVault::new());
+        let open = || SharedMemoryVault(std::sync::Arc::clone(&vault));
+        let store = eva_plugins::PluginStore::with_default_catalog(tmp.path(), open()).unwrap();
+        let secrets = BTreeMap::from([("sign_in".to_string(), r#"{"access":"demo"}"#.to_string())]);
+        store.save_account("notion", "Notion", &BTreeMap::new(), &secrets, None, &[]).unwrap();
+        let notion = |report: PluginsReport| report.plugins.into_iter().find(|p| p.id == "notion").unwrap();
+
+        let row = notion(plugins_with_vault(tmp.path(), open()).unwrap());
+        assert_eq!(row.sign_in.as_deref(), Some("https://mcp.notion.com/mcp"));
+        assert!(row.added && !row.needs_key && row.accounts[0].ready && row.accounts[0].signed_in);
+        assert_eq!((row.key_state, row.accounts[0].key_state), (PluginKeyState::Ready, PluginKeyState::Ready));
+        assert_eq!(row.accounts[0].runs.as_deref(), Some("https://mcp.notion.com/mcp"));
+
+        // A key store that does not answer says nothing about how the account is connected.
+        let row = notion(plugins_with_vault(tmp.path(), eva_plugins::UnavailableVault).unwrap());
+        assert!(row.accounts[0].signed_in && row.accounts[0].key_state == PluginKeyState::Unknown);
+    }
+
+    #[test]
     fn plugins_with_vault_reports_key_state_and_unknown_when_vault_unreachable() {
         let tmp = TempDir::new("plugins");
         let catalog = eva_plugins::Catalog::default_shipped().unwrap();
@@ -3038,7 +3155,7 @@ mod tests {
             assert!(setup(id).installable && !setup(id).installed);
             let browser = setup(id).browser.as_ref().unwrap();
             assert!(!browser.installed && !browser.damaged);
-            assert_eq!(browser.missing_launcher.as_deref(), Some("npm"));
+            assert_eq!(browser.megabytes > 90, browser.supported);
             assert_eq!(browser.version, "159.0.8154.6");
         }
         assert!(setup("blender").browser.is_none());
@@ -3174,7 +3291,8 @@ mod tests {
         assert_eq!(acct.name, "gitlab-team");
         assert_eq!(acct.label, "Team");
         assert!(acct.ready);
-        assert!(acct.read_only);
+        // GitLab lists all of its tools from the start, and what changes something asks.
+        assert!(!acct.read_only);
         assert_eq!(acct.allowed_tools, vec!["list_projects"]);
         assert_eq!(
             acct.fields.get("api_url").map(String::as_str),
@@ -3447,6 +3565,8 @@ mod tests {
                     location: "global".to_string(),
                     model: "gemini-pro".to_string(),
                     fast_model: "gemini-flash".to_string(),
+                    api_key: None,
+                    credentials_file: None,
                 },
                 purposes: Vec::new(),
                 limits: eva_router::LaneLimits::default(),
@@ -3460,6 +3580,7 @@ mod tests {
                     base_url: "https://user:pw@llm.example.com:8443/v1/secret-path".to_string(),
                     model: "demo-model".to_string(),
                     api_key: secret_key.to_string(),
+                    service: String::new(),
                 },
                 purposes: Vec::new(),
                 limits: eva_router::LaneLimits::default(),
@@ -3495,6 +3616,7 @@ mod tests {
                     reachable: true,
                     needs_reauth: false,
                     detail: "Synthetic account name in ADC output".to_string(),
+                    next_step: String::new(),
                     available_models: Vec::new(),
                 },
                 eva_router::EndpointHealth {
@@ -3508,6 +3630,7 @@ mod tests {
                     detail: format!(
                         "failed to reach https://user:pw@llm.example.com:8443/v1/secret-path with {secret_key}"
                     ),
+                    next_step: String::new(),
                     available_models: Vec::new(),
                 },
                 eva_router::EndpointHealth {
@@ -3519,6 +3642,7 @@ mod tests {
                     reachable: false,
                     needs_reauth: false,
                     detail: "disabled".to_string(),
+                    next_step: String::new(),
                     available_models: Vec::new(),
                 },
             ]

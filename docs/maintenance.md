@@ -6,7 +6,7 @@ For initial installation and hosting topologies, see [Hosting](hosting.md), [Set
 
 ## Checking for updates safely
 
-Run `eva update` to inspect your installed version, platform, and install mode (`bundle`, `source`, or `cargo`) without touching the network:
+Run `eva update` to inspect your installed version, platform, and install mode (`installer`, `package`, `bundle`, `source`, or `cargo`) without touching the network:
 
 ```bash
 eva update
@@ -31,16 +31,38 @@ You can override the release metadata endpoint (for example, an internal mirror)
 
 After upgrading or rolling back binaries, restart the daemon so the running `eva-d` matches the `eva` CLI. `eva service status` warns you if the running daemon reports a different version than the CLI.
 
+Before you upgrade, [copy the data folder](#creating-a-consistent-backup). An older version with that copy is the safe way back. It can also open the newer data, but then [some choices do not hold](#going-back-with-newer-data).
+
 > **Upgrading from 0.11 to 0.12 or later:** Eva now starts runs only in allowed folders: your main project, the scratch folder, the folders of switched-on projects, and folders listed under `[workbench] run_folders`. If you start runs anywhere else, list those folders first. See [Upgrading from 0.11](server.md#upgrading-from-011).
+
+### Windows installer and Linux packages
+
+- **Windows:** run the setup file of the new version. It ends the Eva it replaces, keeps your data and starts her again with the same data folder. To go back, run the setup file of the older version.
+- **Debian, Ubuntu:** `sudo apt install ./eva_<version>_amd64.deb`, then `eva service restart`.
+- **Fedora:** `sudo dnf install ./eva-<version>-1.x86_64.rpm`, then `eva service restart`.
+
+To remove Eva on Windows, open **Settings → Apps → Installed apps → Eva → Uninstall**. It names the data folder, which stays. On Linux run `eva setup remove` first, so nothing starts any more, then `sudo apt remove eva` or `sudo dnf remove eva`. On a Mac run `eva setup remove`, quit Eva and move the app to the Trash. The links in `~/.local/bin` stay until you delete them. The data folder stays in every case, unless you add `--delete-data`.
 
 ### Native bundles (`install.sh` / `install.ps1`)
 
-Release bundles install `eva`, `eva-d`, `wb`, and `eva-evals` into `~/.local/bin` on Linux/macOS or `%LOCALAPPDATA%\Programs\Eva` on Windows. Both `install.sh` and `install.ps1` verify `SHA256SUMS` before copying files and save every replaced binary next to the new one with a `.previous` suffix.
+Release bundles install `eva`, `eva-d`, `wb`, and `eva-evals`, and on a Mac `eva-ears`, into `~/.local/bin` on Linux/macOS or `%LOCALAPPDATA%\Programs\Eva` on Windows. Both `install.sh` and `install.ps1` verify `SHA256SUMS` before copying files and save every replaced binary next to the new one with a `.previous` suffix.
 
-**Upgrade on Linux / macOS:**
+**Upgrade on Linux and macOS**
+
+Download the archive and `SHA256SUMS` from the same release into an empty folder.
+Check the archive there. Continue only if its name appears with `OK`.
 
 ```bash
-sha256sum -c SHA256SUMS --ignore-missing
+if [ "$(uname -s)" = Darwin ]; then
+  shasum -a 256 --check --ignore-missing SHA256SUMS
+else
+  sha256sum -c SHA256SUMS --ignore-missing
+fi
+```
+
+Replace the version, system and processor in the commands below with the ones in the archive name.
+
+```bash
 tar -xzf eva-<version>-<os>-<arch>.tar.gz
 cd eva-<version>-<os>-<arch>
 ./install.sh --dry-run
@@ -53,20 +75,26 @@ eva service status
 
 ```bash
 eva service stop
-for bin in eva eva-d wb eva-evals; do
-  mv -f "$HOME/.local/bin/${bin}.previous" "$HOME/.local/bin/${bin}"
+for bin in eva eva-d wb eva-evals eva-ears; do
+  if [ -f "$HOME/.local/bin/${bin}.previous" ]; then
+    mv -f "$HOME/.local/bin/${bin}.previous" "$HOME/.local/bin/${bin}"
+  fi
 done
 eva service start
 eva service status
 ```
 
-**Upgrade on Windows (PowerShell):**
+**Upgrade on Windows (PowerShell)**
+
+Quit Eva from the system tray and close any open Eva terminals first. Compare the
+hash with the entry for your ZIP in the release's `SHA256SUMS` before extracting it.
 
 ```powershell
 Get-FileHash -Algorithm SHA256 .\eva-<version>-windows-x86_64.zip
-Expand-Archive .\eva-<version>-windows-x86_64.zip -DestinationPath .\eva-release
-.\eva-release\install.ps1 -DryRun
-.\eva-release\install.ps1
+Expand-Archive .\eva-<version>-windows-x86_64.zip .
+Set-Location .\eva-<version>-windows-x86_64
+.\install.ps1 -DryRun
+.\install.ps1
 eva service restart
 eva service status
 ```
@@ -76,7 +104,7 @@ eva service status
 ```powershell
 eva service stop
 $binDir = Join-Path $env:LOCALAPPDATA 'Programs\Eva'
-foreach ($bin in @('eva.exe', 'eva-d.exe', 'wb.exe', 'eva-evals.exe')) {
+foreach ($bin in @('eva.exe', 'eva-d.exe', 'eva-tray.exe', 'wb.exe', 'eva-evals.exe')) {
   Move-Item -Force (Join-Path $binDir "$bin.previous") (Join-Path $binDir $bin)
 }
 eva service start
@@ -93,7 +121,7 @@ git checkout v<version>
 cargo build --release --locked
 ```
 
-Copy the rebuilt binaries from `target/release/` (`eva`, `eva-d`, `wb`, `eva-evals`) into your bin folder (or keep `*.previous` copies first), then run `eva service restart`. To roll back, check out the previous tag, rebuild with `--locked`, and restart.
+Copy the rebuilt binaries from `target/release/` (`eva`, `eva-d`, `wb`, `eva-evals`, and on a Mac `eva-ears`) into your bin folder (or keep `*.previous` copies first), then run `eva service restart`. To roll back, check out the previous tag, rebuild with `--locked`, and restart.
 
 ### Docker Compose
 
@@ -107,7 +135,7 @@ curl -fsS http://127.0.0.1:4310/api/health
 
 **Rollback:**
 
-Pin the `image:` field in `docker-compose.yml` to the previous release tag or immutable digest (for example `ghcr.io/jamesarslan/eva-agent-workspace:0.11.0` or `ghcr.io/jamesarslan/eva-agent-workspace@sha256:...`), then run:
+Pin the `image:` field in `docker-compose.yml` to the previous release tag or immutable digest (for example `ghcr.io/jamesarslan/eva-agent-workspace:0.24.1` or `ghcr.io/jamesarslan/eva-agent-workspace@sha256:...`), then run:
 
 ```bash
 docker compose pull
@@ -130,6 +158,31 @@ curl -fsS http://127.0.0.1:4310/api/health
 
 To roll back, stop `eva-d.service`, move the `*.previous` binaries back into `~/.local/bin`, and run `systemctl --user start eva-d.service`.
 
+### Going back with newer data
+
+Eva 0.24.1 opens the data folder of a newer version too: chats, Work sessions, agents, notes and accounts are there. It does not know every later choice, and versions before it know fewer. To go back without the points below, stop Eva and use the copy from before the upgrade. What you did since then is not in it.
+
+What is missing in 0.24.1:
+
+- **Agents can change Eva again.** 0.24.1 does not look at the program behind a request.
+- **There is no judge and no trust for folders.** In Smart the rules decide alone, and the hooks of a folder can run.
+- **There is no Undo**, and no side bar with all computers.
+- **Gemini with an API key** does not answer: 0.24.1 has no API keys for Vertex AI.
+- **Recordings from the phone** are there again. If `retention_days` under `[recordings]` is above 0, 0.24.1 deletes older ones again.
+
+What 0.24.1 does with later choices:
+
+- **Accept edits** is not known: Eva asks for everything in such a Work session.
+- **Routines do not start by themselves** when they run weekly, monthly, once, after another routine, when a page changes or when a file arrives. The list says **By hand**. Daily and weekday routines with more than one time do not start either. Do not edit such a routine there or switch it on or off: it can stay **By hand** in the newer version too. A routine with a model of its own is answered by the usual models.
+- **Agents without internet can read web pages again.** To prevent it, set `enabled = false` under `[web]` in `eva.toml`. That turns the web off for every agent.
+- **Apps with a limit are closed.** That is each app you turned off, gave to some agents or to one chat, or set to **Off** for some of its tools. If you open one there, every agent may use all of it. An app that other programs get only for reading is not handed to them there. Apps that 0.24.1 does not have, such as **My Chrome** and servers you added yourself, are missing.
+- **After a change in Plugins of 0.24.1**, the closed apps stay closed in the newer version too. Choose again who may use them, which programs get them, and which tools are **Off**: until then those tools ask.
+- **The next model takes over** when the first one cannot answer, also if you turned that off. A model of the ChatGPT plan in `eva.toml` is off. If `eva run` refuses the provider `chatgpt`, run `eva settings set model.provider local`.
+- **Notes that a newer note replaced** are used again.
+- **Allow everything** for one chat or session does not hold: 0.24.1 asks again.
+
+The newer version finds the choices of agents and routines again when you come back to it.
+
 ## Backing up and migrating `EVA_HOME`
 
 All Eva state lives under `EVA_HOME` (default `/home/user/.eva-runtime` on bare metal, `/data` in containers):
@@ -142,8 +195,22 @@ All Eva state lives under `EVA_HOME` (default `/home/user/.eva-runtime` on bare 
 | `skills/` | Installed local skills. |
 | `settings.toml` | CLI harness provider, model, and web-reader settings (no API keys). |
 | `packs.json` | Installed use-case packs and owned files. |
+| `notes/` | Recordings from the phone that an older Eva took in. Eva no longer reads or deletes them, see [below](#old-recordings-from-the-phone). |
 | `integrations.json` | Saved plugin account metadata (non-secret fields; secrets stay in the OS vault). |
 | `secrets.env` | Optional `EVA_API_BEARER_TOKEN` file (must remain mode `0600`). |
+
+### Old recordings from the phone
+
+Eva 0.24.1 and older kept a recording in two places: the sound in `notes/` (or in the folder that `storage_dir` under `[recordings]` names), and its title, transcript and summary in `eva.db`. To delete all of them for good, make a backup if you are not sure, then delete that folder and empty the two tables with the `sqlite3` program:
+
+```bash
+EVA_HOME="${EVA_HOME:-$HOME/.eva-runtime}"
+eva service stop
+sqlite3 "$EVA_HOME/eva.db" "DELETE FROM recording_launches; DELETE FROM recordings; VACUUM;"
+eva service start
+```
+
+`no such table` means that this Eva never had recordings. Chats that you started from a recording stay until you delete them.
 
 ### Creating a consistent backup
 
@@ -240,7 +307,7 @@ Run these commands in order when diagnosing an unhealthy install:
    ```bash
    eva doctor
    ```
-   Checks `EVA_HOME` permissions (`0700`), local tools, ports, and configuration sanity.
+   Checks `EVA_HOME` permissions (`0700`), local tools, ports, and configuration sanity. Run `eva doctor --dry-run` to see what Eva can repair, and `eva doctor --fix` to repair it. If `eva.toml` is broken, Eva starts with [the last settings that worked](safety.md#when-evatoml-is-broken).
 2. **Daemon status, port, and version match:**
    ```bash
    eva service status

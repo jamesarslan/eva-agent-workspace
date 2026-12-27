@@ -116,8 +116,24 @@ impl HttpTransport {
             req = req.set(k, v.expose());
         }
 
-        let resp = match req.send_string(&body_json) {
+        let mut sent = eva_harness::sent(|| req.clone().send_string(&body_json));
+        // A server may refuse and hang up before its answer was read. Asking again is safe only for
+        // what changes nothing.
+        for _ in 0..4 {
+            let again = matches!(operation.as_str(), "initialize" | "tools/list")
+                && matches!(&sent, Err(ureq::Error::Transport(t)) if hung_up(t));
+            if !again {
+                break;
+            }
+            sent = eva_harness::sent(|| req.clone().send_string(&body_json));
+        }
+        let resp = match sent {
             Ok(r) => r,
+            Err(ureq::Error::Status(401, r)) => {
+                let challenge = r.header("WWW-Authenticate").unwrap_or_default();
+                let challenge = scrub_secrets(challenge, &secrets).chars().take(2000).collect();
+                return Err(McpError::SignInNeeded { operation, challenge });
+            }
             Err(ureq::Error::Status(code, r)) => {
                 let text = read_bounded_body(r, max_response_bytes).unwrap_or_default();
                 let cleaned = scrub_secrets(&text, &secrets);
@@ -294,7 +310,7 @@ impl Transport for HttpTransport {
             .timeout(timeout)
             .set("Content-Type", "application/json");
 
-        match req.send_string(&body_json) {
+        match eva_harness::sent(|| req.send_string(&body_json)) {
             Ok(resp) => {
                 if let Some(new_sid) = resp
                     .header(HEADER_SESSION_ID)
@@ -349,7 +365,7 @@ impl Transport for HttpTransport {
         let req = self
             .apply_headers(self.agent.delete(&self.url), Some(&sid), ver.as_deref())
             .timeout(timeout);
-        match req.call() {
+        match eva_harness::sent(|| req.call()) {
             Ok(_) => Ok(()),
             Err(ureq::Error::Status(404 | 405, _)) => Ok(()),
             Err(_) => Ok(()),
@@ -415,9 +431,86 @@ fn is_timeout_error(err: &ureq::Transport) -> bool {
     msg.contains("timed out") || msg.contains("timeout")
 }
 
+/// The other side closed the connection before its answer was read.
+fn hung_up(err: &ureq::Transport) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    let mut source = err.source();
+    while let Some(s) = source {
+        if let Some(io_err) = s.downcast_ref::<std::io::Error>() {
+            // A Mac answers "Invalid argument" when a time limit is set on such a connection.
+            let mac = cfg!(target_os = "macos") && io_err.to_string().contains("(os error 22)");
+            if mac || matches!(io_err.kind(), BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof) {
+                return true;
+            }
+        }
+        source = s.source();
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that hangs up on the first two calls and then refuses the key.
+    fn hangs_up_twice(method: &str) -> (Result<JsonRpcResponse, McpError>, usize) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let call = seen.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.read(&mut [0; 1]);
+                if call < 2 {
+                    continue;
+                }
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+                let _ = stream.read(&mut [0; 4096]);
+            }
+        });
+        let transport = HttpTransport::new(url, BTreeMap::new(), BTreeMap::new(), Vec::new(), 1000, Duration::from_secs(1));
+        let answer = transport.send_request(&JsonRpcRequest::new(1, method, None), Duration::from_secs(20), None);
+        (answer, calls.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn a_server_that_hangs_up_is_asked_again_only_for_what_changes_nothing() {
+        for method in ["initialize", "tools/list"] {
+            let (answer, calls) = hangs_up_twice(method);
+            assert!(matches!(answer, Err(McpError::SignInNeeded { .. })), "{method}: {answer:?}");
+            assert_eq!(calls, 3, "{method}");
+        }
+        let (answer, calls) = hangs_up_twice("tools/call");
+        assert!(matches!(answer, Err(McpError::Transport(_))), "{answer:?}");
+        assert_eq!(calls, 1, "a call that may change something went out twice");
+    }
+
+    /// It answers before it has read the request, and hangs up. On a Mac this made `ureq` stop the thread.
+    #[test]
+    fn a_refusal_before_the_request_was_read_never_stops_the_thread() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for (n, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 1]);
+                let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+                // It hangs up a little later each time, so that some calls meet the bad moment.
+                let answered = Instant::now();
+                while answered.elapsed() < Duration::from_micros(n as u64 % 100) {}
+            }
+        });
+        let transport = HttpTransport::new(url, BTreeMap::new(), BTreeMap::new(), Vec::new(), 1000, Duration::from_secs(1));
+        for _ in 0..1000 {
+            let answer = transport.send_request(&JsonRpcRequest::new(1, "initialize", None), Duration::from_secs(20), None);
+            assert!(matches!(answer, Err(McpError::SignInNeeded { .. } | McpError::Transport(_))), "{answer:?}");
+        }
+    }
 
     #[test]
     fn windows_style_timeout_io_error_is_detected() {

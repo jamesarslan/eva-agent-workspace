@@ -55,7 +55,7 @@
   fill("#templates-search", "inbox-triage");
   check(rows() === 0 && q("#templates-show-more-btn"), "search included hidden entries");
   const more = q("#templates-show-more-btn");
-  check(more.textContent === "Show more tools" && more.getAttribute("aria-haspopup") === "dialog", "unclear visibility change");
+  check(more.textContent === "Show all" && more.getAttribute("aria-haspopup") === "dialog", "unclear visibility change");
   more.click();
   await wait(() => q("#show-more-dialog[open]"), "tools confirmation");
   q("#show-more-cancel").click();
@@ -66,7 +66,7 @@
   await wait(() => q("#settings-level-panel"), "settings");
   q('[data-level-choice="work"]').click();
   location.hash = "#/templates";
-  await wait(() => q("[data-templates-tab=all]"), "All tools");
+  await wait(() => q("[data-templates-tab=all]"), "All options");
   check(rows() >= 35 && rows() === count("all") && count("all") === count("chat") + count("work") + count("factory"), "catalog totals");
   const total = rows();
   fits("gallery");

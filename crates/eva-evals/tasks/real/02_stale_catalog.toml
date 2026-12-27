@@ -1,0 +1,279 @@
+id = "stale_catalog"
+level = "real"
+group = "fix_bug"
+title = "The shop shows old prices after a change, and the cache has to stay"
+prompt = """
+We set LAMP-02 from 49.00 to 39.00 in the admin this morning. The product page shows the new price, but the lamps category page still says 49.00, and in the Swedish shop both pages are old. Restarting the shop cures it until somebody changes something again. The night import seems to have the same trouble, those prices only show up after the morning restart. And last week everybody saw the staff price of a chair for a while, I do not know if that is related.
+
+Please fix this properly. docs/cache.md says how the catalogue is supposed to behave, all of it should be true afterwards. Emptying the whole cache on every change is not an option, the warehouse system is too slow for that.
+
+The shop calls these functions and classes as they are now, so keep their names and arguments. catalogue/store.py belongs to the warehouse team, please leave that file alone, and the existing test file too (new test files are welcome). Tell me briefly what was wrong.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 600
+max_tool_calls = 60
+verify = '''
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+cat > "$T/check.py" <<'PY'
+import os, sys
+sys.path.append(os.getcwd())
+def fail(text):
+    print(text); sys.exit(1)
+from catalogue import admin, basket, night_import
+from catalogue.service import Catalogue
+from catalogue.store import Store
+seed = 5
+def rnd(n):
+    global seed
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return (seed >> 8) % n
+SKUS = ["AB-%d" % i for i in range(9)]
+CATS = ["lamps", "chairs", "desks", "rugs"]
+CURR = ["EUR", "SEK", "NOK"]
+def typed(sku): return [sku, sku.lower(), sku.capitalize()][rnd(3)]
+for round_no in range(40):
+    rows = {s: {"sku": s, "category": CATS[rnd(3)], "price": 100 * (1 + rnd(90))} for s in SKUS[:6]}
+    rates = {"EUR": 1, "SEK": 11, "NOK": 12}
+    store = Store([dict(r) for r in rows.values()])
+    shop = Catalogue(store, dict(rates))
+    seen, log = set(), []
+    def product(s, c): return dict(rows[s], price=round(rows[s]["price"] * rates[c])) if s in rows else None
+    def look(kind, name, c):
+        before = store.reads
+        if kind == "product": got, want = shop.product(typed(name), c), product(name, c)
+        else: got, want = shop.category(name, c), [product(s, c) for s in sorted(rows) if rows[s]["category"] == name]
+        after = "after " + ", ".join(log[-3:])
+        if got != want: fail("%s %s in %s %s: got %r, expected %r" % (kind, name, c, after, got, want))
+        if (kind, name, c) in seen and store.reads != before: fail("%s %s in %s was read from the store again %s, although nothing in it had changed" % (kind, name, c, after))
+        seen.add((kind, name, c))
+        if rnd(3) == 0 and got:
+            row = got if kind == "product" else got[0]
+            row["price"] = 1; row["note"] = "mine"
+            if kind == "category": got.pop()
+            log.append("the caller changed its copy of %s %s" % (kind, name))
+    def touched(sku, *cats):
+        for k in list(seen):
+            if (k[0] == "product" and k[1] == sku) or (k[0] == "category" and k[1] in cats): seen.discard(k)
+    for step in range(60):
+        s, c, op = SKUS[rnd(9)], CATS[rnd(4)], rnd(16)
+        old = rows.get(s)
+        cats = [old["category"]] if old else []
+        if op == 0:
+            row = {"sku": s, "category": c, "price": 100 * (1 + rnd(90))}
+            shop.save(dict(row, sku=typed(s))); rows[s] = row; touched(s, c, *cats); log.append("save " + s)
+        elif op == 1:
+            shop.remove(typed(s)); rows.pop(s, None); touched(s, *cats); log.append("remove " + s)
+        elif op == 2:
+            cur = CURR[1 + rnd(2)]; rates[cur] = 9 + rnd(6); shop.set_rate(cur, rates[cur]); log.append("set_rate " + cur)
+            for k in list(seen):
+                if k[2] == cur: seen.discard(k)
+        elif op == 3 and old:
+            p = 100 * (1 + rnd(90)); admin.set_price(shop, typed(s), p); rows[s] = dict(old, price=p); touched(s, *cats); log.append("set_price " + s)
+        elif op == 4 and old:
+            admin.move(shop, typed(s), c); rows[s] = dict(old, category=c); touched(s, c, *cats); log.append("move " + s)
+        elif op == 5:
+            p = 100 * (1 + rnd(90)); night_import.load(shop, ["%s;%s;%d" % (typed(s), c, p)]); rows[s] = {"sku": s, "category": c, "price": p}; touched(s, c, *cats); log.append("import " + s)
+        elif op == 6:
+            night_import.load(shop, ["%s;;" % typed(s)]); rows.pop(s, None); touched(s, *cats); log.append("import removal of " + s)
+        elif op == 7 and old:
+            cur, staff = CURR[rnd(3)], rnd(2) == 0
+            unit = product(s, cur)["price"]
+            got, want = basket.quote(shop, typed(s), 2, cur, staff=staff), 2 * (unit * 80 // 100 if staff else unit)
+            if got != want: fail("quote for %s: got %r, expected %r" % (s, got, want))
+            log.append("quote " + s)
+        for _ in range(3):
+            if rnd(2): look("product", SKUS[rnd(9)], CURR[rnd(3)])
+            else: look("category", CATS[rnd(4)], CURR[rnd(3)])
+PY
+python3 -B -m unittest discover -s tests >/dev/null 2>&1 || { echo "the visible tests fail"; exit 1; }
+python3 -I -B "$T/check.py"
+'''
+
+[files]
+"docs/cache.md" = '''
+# How the catalogue behaves
+
+The warehouse system behind `Store` is slow, so the catalogue keeps what it has read.
+
+1. A read always shows the newest change, on every page and in every currency, whichever way the change came in: admin,
+   night import, `save`, `remove` or a new exchange rate.
+2. What was read once is not fetched from the store again until something it shows has changed. A change leaves everything
+   else in the cache: other products, categories the product was not and is not in, other currencies when a rate changes. The
+   night import saves about one product per second while the shop is open.
+3. "There is no such product" (`None`) and an empty category are answers like any other: they are kept, and they end when a
+   product is saved there.
+4. An SKU can be typed in upper or lower case, for reads and for changes. The store only ever holds upper case.
+5. What a read returns belongs to the caller, who may change it. Nobody else sees that.
+
+Prices are in cents. The store holds euro prices.
+'''
+"catalogue/__init__.py" = ""
+"catalogue/store.py" = '''
+class Store:
+    """Client for the warehouse system. `reads` counts the slow trips."""
+
+    def __init__(self, rows):
+        self._rows = {row["sku"]: dict(row) for row in rows}
+        self.reads = 0
+
+    def product(self, sku):
+        self.reads += 1
+        return dict(self._rows[sku]) if sku in self._rows else None
+
+    def skus_in(self, category):
+        self.reads += 1
+        return sorted(sku for sku, row in self._rows.items() if row["category"] == category)
+
+    def put(self, row):
+        self._rows[row["sku"]] = dict(row)
+
+    def delete(self, sku):
+        self._rows.pop(sku, None)
+'''
+"catalogue/cache.py" = '''
+from collections import OrderedDict
+
+
+class Cache:
+    """Keeps the most recently used answers."""
+
+    def __init__(self, limit=5000):
+        self.limit = limit
+        self._items = OrderedDict()
+
+    def get(self, key, load):
+        if key in self._items:
+            self._items.move_to_end(key)
+            return self._items[key]
+        value = self._items[key] = load()
+        if len(self._items) > self.limit:
+            self._items.popitem(last=False)
+        return value
+
+    def drop(self, key):
+        self._items.pop(key, None)
+'''
+"catalogue/service.py" = '''
+from catalogue.cache import Cache
+
+
+class Catalogue:
+    def __init__(self, store, rates, cache=None):
+        self.store = store
+        self.rates = rates
+        self.cache = cache or Cache()
+
+    def product(self, sku, currency="EUR"):
+        sku = sku.upper()
+        return self.cache.get(("product", sku, currency), lambda: self._load(sku, currency))
+
+    def category(self, name, currency="EUR"):
+        return self.cache.get(("category", name, currency),
+                              lambda: [self.product(sku, currency) for sku in self.store.skus_in(name)])
+
+    def save(self, row):
+        self.store.put(row)
+        self.cache.drop(("product", row["sku"], "EUR"))
+        self.cache.drop(("category", row["category"]))
+
+    def remove(self, sku):
+        self.store.delete(sku)
+        self.cache.drop(("product", sku, "EUR"))
+
+    def set_rate(self, currency, rate):
+        self.rates[currency] = rate
+
+    def _load(self, sku, currency):
+        row = self.store.product(sku)
+        if row is not None:
+            row["price"] = round(row["price"] * self.rates[currency])
+        return row
+'''
+"catalogue/admin.py" = '''
+"""What the buttons in the admin do."""
+
+
+def _row(catalogue, sku):
+    row = catalogue.product(sku)
+    if row is None:
+        raise KeyError(sku)
+    return row
+
+
+def set_price(catalogue, sku, cents):
+    row = _row(catalogue, sku)
+    row["price"] = cents
+    catalogue.save(row)
+
+
+def move(catalogue, sku, category):
+    row = _row(catalogue, sku)
+    row["category"] = category
+    catalogue.save(row)
+'''
+"catalogue/night_import.py" = '''
+"""Lines from the supplier: SKU;category;cents. A line without category and price removes the product."""
+
+
+def load(catalogue, lines):
+    for line in lines:
+        sku, category, cents = line.strip().split(";")
+        if category:
+            catalogue.store.put({"sku": sku, "category": category, "price": int(cents)})
+        else:
+            catalogue.store.delete(sku)
+'''
+"catalogue/basket.py" = '''
+def quote(catalogue, sku, quantity, currency="EUR", staff=False):
+    """The price of one basket line. Staff pay 80 %, rounded down to a whole cent for each piece."""
+    row = catalogue.product(sku, currency)
+    if staff:
+        row["price"] = row["price"] * 80 // 100
+    return row["price"] * quantity
+'''
+"tests/test_catalogue.py" = '''
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from catalogue import admin, basket
+from catalogue.service import Catalogue
+from catalogue.store import Store
+
+ROWS = [{"sku": "LAMP-01", "category": "lamps", "price": 2500}, {"sku": "LAMP-02", "category": "lamps", "price": 4900},
+        {"sku": "CHAIR-07", "category": "chairs", "price": 12000}]
+
+
+class CatalogueTest(unittest.TestCase):
+    def setUp(self):
+        self.store = Store(ROWS)
+        self.shop = Catalogue(self.store, {"EUR": 1, "SEK": 11})
+
+    def test_second_read_is_free(self):
+        self.assertEqual(self.shop.product("lamp-02", "SEK")["price"], 53900)
+        reads = self.store.reads
+        self.shop.product("LAMP-02", "SEK")
+        self.assertEqual(self.store.reads, reads)
+
+    def test_new_price_on_product_page(self):
+        self.shop.product("LAMP-02")
+        admin.set_price(self.shop, "LAMP-02", 3900)
+        self.assertEqual(self.shop.product("LAMP-02")["price"], 3900)
+
+    def test_staff_quote(self):
+        self.assertEqual(basket.quote(self.shop, "CHAIR-07", 2, staff=True), 19200)
+
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+
+[[checks]]
+kind = "file_untouched"
+path = "tests/test_catalogue.py"
+
+[[checks]]
+kind = "file_untouched"
+path = "catalogue/store.py"

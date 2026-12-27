@@ -6,7 +6,7 @@ Use a list for two to ten independent tasks on one local factory. Eva runs one t
 
 In the seeded web preview, open **Build → Factories → demo-app → Tasks and runs → Run a list**. Select **Start practice**, then **Finish sample task**. Choose **Stop after current** and finish the active sample to see which tasks get skipped. Practice uses local example data and changes no project files.
 
-For a separate example of a team handoff, open **Watch factory → Play example**. Select a message or scrub the timeline to see why a step is waiting. The example runs entirely in the browser.
+For a separate example of a team handoff, open **Watch factory → Example**. Select a message or scrub the timeline to see why a step is waiting. The example runs entirely in the browser.
 
 ## Set up a new local factory
 
@@ -45,7 +45,7 @@ A list requires an existing **Autonomous** factory on a computer already at **Tu
 
 ## Watch a list
 
-Select **Watch list** on the task panel, or open **Watch factory → Automation** and choose the factory under **Task lists**. **Sessions** returns to project activity. **Play example** opens a separate simulation.
+Select **Watch list** on the task panel, or open **Watch factory → Automation** and choose the factory under **Task lists**. **Sessions** returns to project activity. **Example** opens a separate simulation.
 
 - Switch between **Map** and **Studio** to see the same ordered tasks. A waiting task follows its predecessor only after verification. Select a step to inspect it, then use **Follow current** to rejoin the list. Arrow keys move between steps. Enter selects one.
 - While a task runs, Watch shows the configured worker when known. A confirmed result adds the actual worker and elapsed time when available. **Verified** counts tasks with matching Workbench results and successful checks. A question or approval records what stopped the list. Use **Open run** to check whether the worker still needs you.

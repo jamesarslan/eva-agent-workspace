@@ -1,15 +1,23 @@
 // The list needs only a small local index. Provider discovery, app inventories
 // and private screens are opened on demand, independently of the first paint.
-import { el } from "./dom.js";
+import { el, formatDateTime, formatNextTime } from "./dom.js";
+import { icon } from "./components.js";
+import { chatHref } from "./chat-references.js";
 import { exportAgent, loadTemplate, markdownActions, readNotes } from "./agent-transfer.js";
 import { reviewSuggestions, discardSuggestions, isNote, listSuggestions } from "./agent-suggestions.js";
 import { request, fetchProjects, fetchLocalPlugins, fetchModelConnections } from "./api.js";
 import { avatar, avatars, colors, styles } from "./companions.js";
 import { agentModelFields, engineLabel } from "./agent-model.js";
-import { screenPane } from "./agent-screen.js";
+import { byAttention } from "./agent-life.js";
+import { screenPane, screensHere } from "./agent-screen.js";
 import { screenSetup } from "./screen-setup.js";
-import { remoteDefaults } from "./remote-watch.js";
+import { otherComputers, remoteDefaults, remoteSessions } from "./remote-watch.js";
+import { onResume, openDraft, restoreScroll, takeDraft, viewState } from "./drafts.js";
 import { action, check, chip, failure, field, flash, head, link, loading, nav, note, row, select, send, sheet, stack, sub, svgNode } from "./studio.js";
+import { copyAction } from "./other-evas.js";
+import { changeInChat, setupLine, setupList } from "./setup-steps.js";
+import { teamLine } from "./routine-start.js";
+import { shownComputer } from "./visit.js";
 
 const templates = [
   ["Blank", "Start with your own instructions", "orbit", "default", ""],
@@ -38,7 +46,7 @@ const templates = [
 const starterGroups = {
   Engineer: ["project-orientation", "parallel-review", "handoff-notes", "work-planning"],
   Researcher: ["research-brief", "parallel-review", "handoff-notes"],
-  "Interface reviewer": ["browser-check", "project-orientation", "handoff-notes"],
+  "Interface reviewer": ["browser-check", "video-work", "project-orientation", "handoff-notes"],
   "Inbox assistant": ["inbox-triage", "daily-brief", "connection-check"],
   Coordinator: ["work-planning", "session-supervision", "parallel-review", "handoff-notes", "memory-care"],
   Tutor: ["research-brief", "memory-care"],
@@ -47,10 +55,9 @@ const starterGroups = {
   Librarian: ["memory-care", "handoff-notes", "project-orientation"],
 };
 const canWrite = dot => dot?.capability === "orchestrator";
-const displayDevice = o => o?.machine || "This computer";
-export const screenLabel = kind => kind === "desktop" ? "Linux desktop" : kind === "browser" ? "Private browser" : "Off";
+const displayDevice = o => o?.machine || shownComputer;
 const defaultAvatar = id => ({eva:"orbit",forge:"pixel",dispatch:"wave",scout:"fox",sentinel:"owl"}[id] || "orbit");
-const modes = { orchestrator:"Project editor", read_only:"Read only", worktree_write:"Worktree editor", draft_only:"Drafts only" };
+const abilities = { orchestrator:"Can change project files", read_only:"Only reads", worktree_write:"Works in a separate copy", draft_only:"Only writes drafts" };
 const number = (items) => items?.length || 0;
 const input = (value, placeholder, maxLength, change, lines = 0) => {
   const box = el(lines ? "textarea" : "input", { class:"studio-input", placeholder, maxLength, value, ...(lines ? { rows:lines } : { type:"text" }) });
@@ -60,7 +67,7 @@ const input = (value, placeholder, maxLength, change, lines = 0) => {
 function defaults(dot) {
   return {
     avatar:defaultAvatar(dot?.id), color:colors[0], portrait:"", pinned:false, style:"default",
-    project:"", model:{}, screen:"off", machine:"", workers:4, tools:null, shared_memory:!!dot,
+    project:"", model:{}, screen:"off", machine:"", keep_signins:false, workers:4, tools:null, internet:true, shared_memory:!!dot,
     full:false, full_projects:[],
   };
 }
@@ -109,7 +116,7 @@ function identity(edit) {
     upload.value="";
   };
   redraw();
-  const instructions=input(edit.instructions,"Describe what good work looks like. Leave passwords and keys in Connections.",16000,v=>edit.instructions=v,7);
+  const instructions=input(edit.instructions,"Describe what good work looks like. Leave passwords and keys in Tools.",16000,v=>edit.instructions=v,7);
   return stack(portrait,
     field("Name",input(edit.name,"Give your agent a name",100,v=>{edit.name=v;update();})),
     field("Specialty",input(edit.role,"What does this agent help with?",260,v=>edit.role=v)),
@@ -137,13 +144,14 @@ function sourcePicker(edit, report, sources, market, highlight, importSkills, ma
   const accountIds = report.agents?.find(a=>a.id===(edit.id||"eva"))?.policy_accounts || [];
   const accounts = (report.plugins||[]).flatMap(p=>(p.accounts||[]).map(a=>({
     id:a.id, name:[p.label,a.label||a.name].filter(Boolean).join(" · "),
-    detail:a.ready && !a.needs_key ? p.summary : "Check this account in Connections.",
+    detail:a.ready && !a.needs_key ? p.summary : "Check this account in Tools.",
   })));
   const library = new Map((market.skills||[]).map(s=>[s.key,s]));
   const librarySkill = s => s.name.startsWith("library-") || library.get(s.name)?.builtin === false;
   const defaults = {
     accounts:accounts.filter(a=>accountIds.includes(a.id)).map(a=>a.id),
-    skills:sources.skills.filter(s=>!librarySkill(s)).map(s=>s.name),
+    // With what a press on "Add for …" gave this agent.
+    skills:[...sources.skills.filter(s=>!librarySkill(s)).map(s=>s.name), ...(market.given?.[edit.id||"eva"]||[])],
     servers:sources.servers.map(s=>s.id),
   };
   const names = {skills:"Skills", accounts:"Connected apps", servers:"MCP servers"};
@@ -163,8 +171,8 @@ function sourcePicker(edit, report, sources, market, highlight, importSkills, ma
   }
   function summary() {
     const active = o.tools || defaults;
-    scope.replaceChildren(o.tools ? note("Custom selection. New accounts and Market skills stay off until you choose them.") :
-      sub("Use the built-in skills and connections already allowed for this agent. Installed Market skills need your selection."));
+    scope.replaceChildren(o.tools ? note("Custom selection. New accounts and skills from your library stay off until you choose them.") :
+      sub("Use the built-in skills and connections already allowed for this agent. Other skills from your library need your selection."));
     const choose = next => {
       manualChoice();
       o.tools = next;
@@ -220,7 +228,7 @@ function sourcePicker(edit, report, sources, market, highlight, importSkills, ma
 function screenProblem(o,record,target=o.machine) {
   if (o.screen==="off") return "";
   const remote=(record.machines||[]).find(m=>m.target===target);
-  if (target && !remote) return "Choose a saved computer in Machines.";
+  if (target && !remote) return "Choose a saved computer under Computers.";
   if (/windows/i.test(remote?.os||"")) return "For a remote screen, choose a Linux computer or Mac.";
   if (o.screen==="desktop" && (target ? /mac|darwin/i.test(remote?.os||"") : !record.linux))
     return "Select a Linux computer for this desktop, or switch to Private browser.";
@@ -241,18 +249,21 @@ function screenSettings(edit, record) {
       o.machine="";
       return;
     }
-    const devices = [["","This computer"],...(record.machines||[]).map(m=>[m.target,m.label||m.target])];
+    const devices = [["",shownComputer],...(record.machines||[]).map(m=>[m.target,m.label||m.target])];
     if (!devices.some(([target])=>o.machine===target)) devices.push([o.machine,o.machine+" · Missing"]);
     const machine = select("Screen computer",devices.map(([target,label])=>[
       target,label,!!screenProblem(o,record,target),
     ]),o.machine,v=>{o.machine=v;draw("machine");});
     const about = o.screen==="desktop" ?
       "A separate virtual display with its own browser, terminal and file manager. It uses the same OS account and can reach that account’s files." :
-      "Chrome, Chromium or Edge starts in a separate profile for this agent. On Mac the browser forgets site data when you close the screen.";
+      "A browser of its own, without your bookmarks, tabs and sign-ins. It never opens your own browser profile.";
     box.append(field("Screen computer",machine,about));
     if (focus==="machine") machine.focus({preventScroll:true});
     const problem=screenProblem(o,record);
     if (problem) box.append(note(problem,"warn"));
+    const mac = remote ? /mac|darwin/i.test(remote.os || "") : record.mac;
+    if (o.screen==="browser" && mac) box.append(check("Keep sign-ins",o.keep_signins,v=>{o.keep_signins=v;},
+      "Stay signed in to sites after the screen closes, so routines can read them. Off means the browser forgets everything when it closes."));
     if (remote && !problem) box.append(sub("The screen uses an on-demand helper over SSH. Chat tools, model access and project files stay on the computer running Eva."));
     box.append(row(remote && !/windows/i.test(remote.os || "") ? action("Screen setup", () => screenSetup(remote, info => {
       remote.os = info.platform.split("-")[0];
@@ -262,7 +273,8 @@ function screenSettings(edit, record) {
   draw();
   return box;
 }
-function access(edit, record, projects, custom) {
+// `follow` sets what depends on the project access, while nobody has chosen it.
+function access(edit, record, projects, custom, follow, chosen) {
   const o = edit.options;
   const safe = record.level === "safe", turbo = record.level === "turbo";
   const editor = custom || edit.id === "eva";
@@ -272,11 +284,14 @@ function access(edit, record, projects, custom) {
       edit.read_only ? "read" : "write",v=>{
         edit.read_only=v==="read";
         if (edit.read_only) { o.full=false; o.full_projects=[]; }
+        follow();
         draw();
       });
     panel.replaceChildren(head("Permissions"));
     if (custom) panel.append(field("Project access",mode,safe ? "Safe is active on this computer. Choose Balanced in Settings to let new agents edit projects." : "Build and Autonomous can use project tools in a local folder."));
     else panel.append(sub("This built-in agent keeps its existing capability."));
+    panel.append(check("May use the internet",o.internet,v=>{o.internet=v;chosen();},
+      "Searches the web and reads pages in Eva Native. Its own screen and its apps are separate."));
     if (!editor || edit.read_only) {
       panel.append(note("Smart · This agent keeps its access limits."));
       return;
@@ -319,7 +334,12 @@ function access(edit, record, projects, custom) {
   return panel;
 }
 
-export function openAgentEditor({ dot = null, startProject = "", record, projects, projectsOk, skill = "", template = null, section = "", suggestion = null, done }) {
+// `draft` is an unfinished editor to continue. `parent` is the open form this one belongs to.
+export function openAgentEditor({ dot = null, startProject = "", record, projects, projectsOk, skill = "", template = null, section = "", suggestion = null, draft = null, parent = "", context = null, done }) {
+  const draftKey = dot?.id || (template ? "template " + template.name : "new");
+  const kept = draft || (template ? null : takeDraft("agent", draftKey, parent));
+  const typed = kept?.data;
+  template ||= kept?.held?.template || null;
   const prior = record.agent_settings[dot?.id];
   const edit = {
     id:dot?.id || "", revision:prior?.revision || 0,
@@ -331,11 +351,27 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
   const o = edit.options;
   if (template) Object.assign(o,{avatar:template.avatar,style:template.style,color:template.color});
   if (template) o.tools={skills:[],accounts:[],servers:[]};
+  if (typed) {
+    const { name, role, instructions, read_only, options } = structuredClone(typed.edit);
+    Object.assign(edit,{name,role,instructions,read_only});
+    Object.assign(o,options);
+    if (kept.held?.memory) edit.memory=structuredClone(kept.held.memory);
+  }
+  // Full access is confirmed when it is saved. A draft can take it away, never bring it.
+  const { full = false, full_projects = [], ask_changes } = prior?.options || {};
+  const unsavedAccess = !!typed && ((o.full && !full) || o.full_projects.some(id=>!full_projects.includes(id)));
+  if (unsavedAccess) Object.assign(o,{ask_changes,full:o.full && full,full_projects:o.full_projects.filter(id=>full_projects.includes(id))});
   if (!dot && startProject) o.project=startProject;
   const custom = prior?.custom || !dot;
-  let closed = false, saving = false, requestedSources = "", templateIndex = 0;
-  let manualTools = !!dot || !!template;
-  let tab = skill ? "tools" : section || "profile";
+  let closed = false, saving = false, requestedSources = "", templateIndex = typed?.templateIndex || 0;
+  // A new agent that may only read starts without the internet, except one that is made to search it.
+  let internetChosen = !!dot || !!typed;
+  const followAccess = () => {
+    if (!internetChosen) o.internet = !edit.read_only || templates[templateIndex][0]==="Researcher";
+  };
+  followAccess();
+  let manualTools = typed?.manualTools ?? (!!dot || !!template);
+  let tab = (draft && typed.tab) || (skill ? "tools" : section || typed?.tab || "profile");
   const ui = sheet(dot ? dot.name : "New agent",{size:"wide",onClose:()=>{closed=true;}});
   ui.dialog.classList.add("agent-editor");
   const content = stack(), controls = el("div",{class:"agent-editor-nav"});
@@ -352,6 +388,7 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
     edit.role=templateIndex?role:"";
     edit.instructions=how;
     Object.assign(o,{avatar:art,style,portrait:"",color:colors[templateIndex%colors.length]});
+    followAccess();
     if (!manualTools) {
       const group = starterGroups[name];
       o.tools = group ? {accounts:[],servers:[],skills:[...group]} : null;
@@ -390,9 +427,9 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
   if (!projectChoices.some(([id])=>o.project===id)) projectChoices.push([o.project,"Unavailable project",true]);
   const project = () => field("Start new chats in",select("Start new chats in",projectChoices,o.project,id=>{o.project=id;requestedSources="";}),
     o.project ? projects.find(p=>p.id===o.project)?.folder || "Select an available project." : "Use this agent’s workspace or choose a project folder.");
-  const staged = new Set();
+  const staged = new Set(typed?.staged || []);
   let proposal = null;
-  let importedNotes = template?.memory;
+  let importedNotes = kept?.held ? kept.held.importedNotes : template?.memory;
   function preview(item) {
     if (!isNote(item?.draft)) return;
     if(staged.has(item.id)){
@@ -426,7 +463,7 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
     display();
   }
   const memory = stack();
-  let readingMemory = false;
+  let readingMemory = false, savedNotes = JSON.stringify(edit.memory);
   function showMemory() {
     const book = edit.memory;
     if (!book) return;
@@ -453,10 +490,10 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
       write("preferences","Your preferences","How you like to work, preferred language or level of detail…",1375),
       write("facts","Facts and decisions","Useful context for future conversations…",2200),
       row(edit.id && action("Review suggestions",()=>reviewSuggestions(dot,{edit:preview}))),
-      check("Suggest reusable lessons",!o.disable_learning,v=>o.disable_learning=!v,
-        "Eva Native can suggest short notes, skills and instructions in direct chats. Review them before saving. Work plans are available independently."),
+      check("Let this agent learn by itself",!o.disable_learning,v=>o.disable_learning=!v,
+        "After a correction, a stated wish, a problem it solved or long work, Eva Native looks back once the conversation is quiet, in direct chats and in Work. It asks the same model again, in up to eight short requests. What it learns goes into skills of its own, which you see, undo and lock under Skills. Notes and instructions stay drafts until you review them."),
       check("Let Eva Native search previous chats",o.recall,v=>o.recall=v,
-        "Allow up to four matching excerpts per search from this agent in this project. Results go to the model. Applies only to direct chats on this computer."),
+        "A search gives up to four matching excerpts, and a day gives the beginning and the last answer of each of its chats. Only from this agent in this project. Results go to the model. Applies only to direct chats on this computer."),
       check("Include shared memory",o.shared_memory,v=>o.shared_memory=v,
         "Also use shared notes and project memory where enabled. Leave this off to keep this agent separate."),
       sub("Clearing notes affects future messages. Existing conversations keep their history."));
@@ -478,11 +515,13 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
       const response=await readNotes(edit);
       if (closed) return;
       edit.memory = response;
+      savedNotes = JSON.stringify(response);
       showMemory();
     } catch (e) {
       memory.replaceChildren(note(failure(e),"error"),row(action("Try again",getMemory)));
     } finally { readingMemory = false; }
   }
+  const openRemote = options => remoteSessions({index:record,parent:form.id,...options});
   const tabs = [["profile","Profile"],["model","Models"],["tools","Skills & apps"],["memory","Memory"],["computer","Workspace"],["permissions","Access"]];
   if (!tabs.some(([key])=>key===tab)) tab="profile";
   function display() {
@@ -505,10 +544,11 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
         content.append(row(action("Review "+o.tools.skills.length+" starter skills",()=>{tab="tools";display();},"quiet"),
           sub("Connected apps and MCP servers start off.")));
       }
+      if (dot) content.append(teamLine(dot.id),setupList(dot.id,"","Setup"));
       content.append(identity(edit));
       if (!dot) content.append(project(),row(action("Set up the screen",()=>{tab="computer";display();},"quiet","computer")));
       if (dot) {
-        content.append(row(action("Export template",()=>exportAgent(edit),"quiet")));
+        content.append(row(changeInChat(dot.id,"","quiet"),action("Export template",()=>exportAgent(edit),"quiet")));
       }
     } else if (tab==="model") {
       content.append(head("How it thinks"),model,
@@ -524,10 +564,11 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
       void getMemory();
     } else if (tab==="computer") {
       content.append(head("Project folder"),project(),
-        head("Screen"),screenSettings(edit,record),head("Watch over SSH"),remoteDefaults(o,record));
+        head("Screen"),screenSettings(edit,record),head("Watch over SSH"),remoteDefaults(o,record,openRemote),
+        ...otherComputers(o,dot?.id || ""));
       if (dot && prior?.options.screen!=="off" && prior?.options.screen) content.append(sub("Saving changes closes any open screen. Start it again in Chat."));
     } else if (tab==="permissions") {
-      content.append(access(edit,record,projects,custom));
+      content.append(access(edit,record,projects,custom,followAccess,()=>{internetChosen=true;}));
     }
     if (!projectsOk && ["permissions","computer","profile"].includes(tab)) content.append(note("Projects could not be loaded. Saved folders stay unchanged.","warn"));
   }
@@ -565,7 +606,7 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
     ui.body.inert=true;
     notice.replaceChildren(loading("Saving agent…"));
     try {
-      const result = await send("/api/agents",{...edit,confirm_full:confirm});
+      const result = await form.submit(() => send("/api/agents",{...edit,confirm_full:confirm}));
       let message=dot?"Agent updated.":"Agent created.";
       if(staged.size){
         try { await discardSuggestions(result.id,[...staged]); }
@@ -577,13 +618,40 @@ export function openAgentEditor({ dot = null, startProject = "", record, project
     } finally { saving=false;button.disabled=false;ui.body.inert=false; }
   }
   ui.body.append(controls,content);
-  ui.foot.append(notice,action("Cancel",ui.close,"quiet"),button);
+  ui.foot.append(notice,action("Cancel",ui.cancel,"quiet"),button);
   if (suggestion) preview(suggestion);
   else display();
-  if (!dot && tab==="profile") content.querySelector("input[type=text]")?.focus();
+  const notesChanged = () => JSON.stringify(edit.memory) !== savedNotes;
+  const form = ui.draft = openDraft("agent",{
+    key:draftKey, parent, root:ui.dialog, restored:!!typed,
+    label:() => (dot ? dot.name : "New agent")+" - "+tabs.find(([key])=>key===tab)[1],
+    snapshot:() => ({edit:{...edit,memory:undefined},tab,templateIndex,manualTools,staged:[...staged],
+      notesChanged:notesChanged(),scroll:ui.body.scrollTop,context}),
+    // Opening a tab fills in empty defaults. Only a real choice counts as a change.
+    compare:() => [edit.name,edit.role,edit.instructions,edit.read_only,notesChanged(),{...o,
+      machine:o.screen==="off" ? "" : o.machine, fallbacks:o.fallbacks?.length ? o.fallbacks : null,
+      worker_model:o.worker_model?.engine ? o.worker_model : null}],
+    // Private notes never leave this page's memory.
+    held:() => ({template,importedNotes,memory:edit.memory && {...edit.memory}}),
+  });
+  if (typed) {
+    restoreScroll(ui.body,typed.scroll);
+    onResume("remote",draft=>openRemote({draft}),{owner:ui.dialog,parent:form.id});
+    if (dot && typed.edit.revision!==edit.revision) {
+      notice.replaceChildren(note("This agent was saved somewhere else after you started. Saving replaces those changes.","warn"),
+        action("Use the saved version",()=>{form.done();ui.close();openAgentEditor({dot,record,projects,projectsOk,parent,done});},"quiet"));
+    } else if (typed.notesChanged && !edit.memory) {
+      notice.replaceChildren(note("Your changes in Memory were not kept. Eva never writes an agent’s notes to browser storage.","warn"));
+    } else if (!draft) notice.replaceChildren(sub("Your unfinished changes are back. Cancel discards them."));
+    if (unsavedAccess) notice.append(note("Full access that was not saved is off again. Turn it on in Access if you still want it.","warn"));
+  } else if (!dot && tab==="profile") content.querySelector("input[type=text]")?.focus();
 }
 
-function archiveAgent(dot,prefs,done) {
+const saveAs = (dot,prefs,changes) => send("/api/agents",{id:dot.id,name:dot.name,role:dot.role,instructions:dot.instructions,
+  revision:prefs.revision,read_only:!canWrite(dot),archived:!!prefs.archived,options:prefs.options,...changes});
+export const pinAgent = (dot,prefs) => saveAs(dot,prefs,{options:{...prefs.options,pinned:!prefs.options.pinned}});
+
+export function archiveAgent(dot,prefs,done) {
   const restore = prefs.archived;
   const ui = sheet(restore?"Restore agent?":"Archive agent?",{center:true});
   ui.body.append(sub(restore ? dot.name+" will return to Chats with its saved settings. Its routines stay paused." :
@@ -593,8 +661,7 @@ function archiveAgent(dot,prefs,done) {
   const save = action(restore?"Restore":"Archive",async()=>{
     save.disabled=true;
     try {
-      await send("/api/agents",{id:dot.id,name:dot.name,role:dot.role,instructions:dot.instructions,revision:prefs.revision,
-        archived:!restore,read_only:!canWrite(dot),options:prefs.options});
+      await saveAs(dot,prefs,{archived:!restore});
       ui.close();done(dot.id,restore?"Agent restored.":"Agent archived.");
     } catch(e) {status.replaceChildren(note(failure(e),"error"));save.disabled=false;}
   },restore?"primary":"danger");
@@ -609,61 +676,148 @@ function openScreen(dot,prefs) {
   ui.foot.append(sub("Use Chat to share control with this agent."),action("Close",ui.close));
 }
 
+// The index reports pending counts, not approval ids. Review opens the same
+// approvals list as Today. A last chat or next routine has its own destination.
+function activity(dot, life) {
+  const list=el("ul",{class:"agent-life"});
+  const add=(kind,mark,title,extra,href,label)=>{
+    const item=el(href?"a":"div",{class:"agent-fact",href,attrs:{"aria-label":label}},
+      icon(mark),el("span",{text:title}),extra && el("small",{text:extra}),href && icon("forward"));
+    list.append(el("li",{attrs:{"data-kind":kind}},item));
+  };
+  const {waiting,routine,chat}=life || {};
+  if (waiting) {
+    const text=waiting+" pending approval"+(waiting===1?"":"s");
+    add("waiting","notice-approval",text,"Review all","#/chat?focus=approvals",dot.name+", "+text+". Review all approvals in Chat");
+  }
+  if (routine) add("routine","routines","Next · "+routine.name,formatNextTime(routine.at),
+    routine.id && "#/routines?routine="+encodeURIComponent(routine.id));
+  if (chat) add("chat","chat",chat.title ? "Last chat · "+chat.title : "Last chat",formatDateTime(chat.at),
+    dot.enabled && chat.thread_id ? chatHref(dot.id,chat.thread_id) : null);
+  if (!list.childElementCount) list.append(el("li",{attrs:{"data-kind":"new"},text:"No activity listed"}));
+  return list;
+}
+
 export function renderAgents(host, { params = {}, updated, onChat }) {
   const identity = JSON.stringify([params.id,params.section,params.skill,params.new]);
   if (host.querySelector(".agents-page")?.dataset.route===identity) return;
   const root=el("section",{class:"studio studio-page agents-page"});
   root.dataset.route=identity;
   host.replaceChildren(root);
-  let record, projects = [], projectsOk = true, search = "", tab = "active", initial = true;
+  const view = viewState("agents");
+  let record, projects = [], projectsOk = true, tab = view.tab || "active", initial = true, generation = 0;
   const skill = params.skill || "";
   const ready=()=>root.isConnected;
   const editor = (dot=null,extra={})=>openAgentEditor({dot,record,projects,projectsOk,skill,done,...extra});
   const body=el("div",{class:"agent-groups"});
-  const filter=el("input",{class:"studio-input",type:"search",placeholder:"Search agents",attrs:{"aria-label":"Search agents"}});
-  filter.addEventListener("input",()=>{search=filter.value.trim().toLowerCase();draw();});
-  const controls=row();
-  controls.classList.add("agent-filters");
+  const filter=el("input",{class:"studio-input",type:"search",placeholder:"Search agents, projects or chats",value:view.search || "",attrs:{"aria-label":"Search agents"}});
+  filter.addEventListener("input",draw);
+  const modes=[["active","Agents",0],["waiting","Needs you",0],["scheduled","Scheduled",0],["archived","Archived",0]];
+  const choices=nav(modes,tab,k=>{tab=k;draw();},"Agent list");
+  const summary=el("span",{class:"sr-only",role:"status"});
+  const controls=el("div",{class:"agent-filters"},choices,el("div",{class:"agent-search"},icon("search"),filter),summary);
+  const refresh=action("",()=>{if (refresh.getAttribute("aria-disabled")!=="true") void load();},"quiet square","refresh");
+  refresh.id="refresh-agents";
+  refresh.title="Refresh agents";
+  refresh.setAttribute("aria-label",refresh.title);
+  const status=el("span",{class:"studio-sub",role:"status"});
+  const problem=stack();
+  const file=el("input",{type:"file",accept:".json,application/json",hidden:true});
+  file.onchange=async()=>{
+    try {
+      const template=await loadTemplate(file.files[0]);
+      if (ready()) editor(null,{template});
+    } catch { problem.replaceChildren(note("Choose a valid Eva template file under 100 KB.","error")); }
+    file.value="";
+  };
+  const top=el("header",{class:"studio-mast"},
+    row(el("h1",{text:"Agents"}),refresh,status),
+    row(file,link("Usage","#/usage"),action("Import template",()=>file.click()),action("New agent",()=>editor(),"primary","plus")));
   async function done(id,message) {
-    if (!ready()) return;
     flash(message);
-    search="";filter.value="";
+    if (!ready()) return;
     await load(id);
+  }
+  function starterFor(dot) {
+    const prefs = record.agent_settings[dot.id];
+    if (prefs?.custom || prefs?.archived || skill) return null;
+    const help = record.starters?.[dot.id];
+    return help?.purpose && help?.example ? help : null;
   }
   function card(dot) {
     const p = record.agent_settings[dot.id];
+    const starter = starterFor(dot);
     const o = p?.options || defaults(dot);
     const title = el("button",{class:"agent-open",type:"button",on:{click:()=>editor(dot)},disabled:!!p?.archived},
-      avatar(dot,p),stack(el("h3",{text:dot.name}),sub(dot.role)));
-    const controls = row(chip(engineLabel(o.model?.engine)),chip(modes[dot.capability]||dot.capability));
-    if (o.pinned) controls.prepend(chip("Pinned","ok"));
+      avatar(dot,p),stack(el("h3",{},dot.name,o.pinned && chip("Pinned"),!p?.archived && !dot.enabled && chip("Disabled")),sub(dot.role)));
     const folder=projects.find(a=>a.id===o.project);
-    const line=(name,value)=>el("div",{class:"studio-line"},sub(name),el("span",{text:value}));
-    const access=o.ask_changes ? "Ask before changes" : o.full || o.full_projects?.length ? (record.level==="turbo" ? (o.full?"Full access":number(o.full_projects)+" trusted folders") : "Smart · Grant inactive") : "Smart";
+    const trusted=o.full || o.full_projects?.length;
+    const life=record.life?.[dot.id];
+    const about=[
+      o.project && (folder ? "Works in "+folder.name : projectsOk ? "Its project folder is unavailable" : "Could not check the project"),
+      o.ask_changes ? "Asks before every change" : abilities[dot.capability],
+      o.screen==="browser" ? "Has its own browser" : o.screen==="desktop" && "Has its own Linux desktop",
+      o.model?.engine && "Uses "+engineLabel(o.model.engine),
+      number(o.tools?.skills) > 0 && number(o.tools.skills)+" chosen skill"+(number(o.tools.skills)===1?"":"s"),
+      trusted && record.level==="turbo" && (o.full ? "Full access" : number(o.full_projects)+" trusted folders"),
+      trusted && record.level!=="turbo" && "Full access is switched off",
+    ].filter(Boolean).join(" · ");
     const actions = row();
     if (p?.archived) {
       actions.append(action("Restore",()=>archiveAgent(dot,p,done),"primary"));
     } else {
       if (dot.enabled) actions.append(action(skill?"Review skill":"Chat",()=>skill ? editor(dot) : onChat(dot,p),"primary",skill?"packs":"chat"));
       if (!skill) actions.append(action("Edit",()=>editor(dot)));
-      if (dot.enabled && o.screen!=="off") actions.append(action("Screen",()=>openScreen(dot,p),"","computer"));
+      if (dot.enabled && o.screen!=="off" && screensHere) actions.append(action("Screen",()=>openScreen(dot,p),"","computer"));
+      if (!skill) actions.append(copyAction(dot));
       if (p?.custom) actions.append(action("Archive",()=>archiveAgent(dot,p,done),"quiet"));
     }
-    return el("article",{class:"agent-card",attrs:{"data-agent":dot.id}},
-      title,controls,
-      el("div",{class:"agent-card-lines"},
-        line("Workspace",folder?.name || (o.project?"Unavailable":"Personal")),
-        line("Skills",o.tools?number(o.tools.skills)+" selected":"Built-in"),
-        line("Screen",screenLabel(o.screen)),line("Permissions",access)),actions);
+    return el("article",{class:"agent-card",attrs:{"data-agent":dot.id,"aria-label":dot.name}},
+      title,
+      !p?.archived && activity(dot,life),
+      starter && el("div", { class:"agent-intro" },
+        el("p", {text:starter.purpose}),
+        dot.enabled && el("button", {
+          class:"agent-example", type:"button",
+          title:"Open this example as an unsent draft",
+          attrs:{"aria-label":"Draft an example for "+dot.name+". "+starter.example},
+          on:{click:()=>onChat(dot,p,starter.example)}
+        }, el("span",{text:"Try in Chat"}), starter.example)),
+      !p?.archived && setupLine(dot.id),!p?.archived && teamLine(dot.id),
+      el("p",{class:"agent-about",text:about}),actions);
   }
   function draw() {
-    const dots=record.dots || [];
-    const hidden=dot=>!!record.agent_settings[dot.id]?.archived;
-    const visible=dots.filter(d=>!hidden(d));
-    const ordered = dots.filter(d=>(tab==="archived" ? hidden(d) : !hidden(d)) &&
-      (d.name+" "+d.role+" "+displayDevice(record.agent_settings[d.id]?.options)).toLowerCase().includes(search))
-      .sort((a,b)=>Number(!!record.agent_settings[b.id]?.options.pinned)-Number(!!record.agent_settings[a.id]?.options.pinned));
-    controls.replaceChildren(nav([["active","Agents",visible.length],["archived","Archived",dots.length-visible.length]],tab,k=>{tab=k;draw();},"Agent list"),filter);
+    Object.assign(view,{search:filter.value,tab});
+    const search=filter.value.trim().toLowerCase();
+    const {agent_settings:prefs,life={}}=record;
+    const matches={active:[],waiting:[],scheduled:[],archived:[]};
+    for (const dot of record.dots) {
+      const {options,archived}=prefs[dot.id] || {};
+      const facts=life[dot.id];
+      if (search) {
+        const target=displayDevice(options);
+        const starter = starterFor(dot);
+        const terms=[dot.name,dot.id,dot.role,starter?.purpose,starter?.example,target,record.machines.find(m=>m.target===target)?.label,
+          projects.find(p=>p.id===options?.project)?.name,facts?.routine?.name,facts?.chat?.title];
+        if (!terms.join(" ").toLowerCase().includes(search)) continue;
+      }
+      if (archived) { matches.archived.push(dot);continue; }
+      matches.active.push(dot);
+      if (facts?.waiting) matches.waiting.push(dot);
+      if (facts?.routine) matches.scheduled.push(dot);
+    }
+    // Keep the search field and focused filter in place while the results change.
+    modes.forEach(([key,label],i)=>{
+      const button=choices.children[i];
+      const count=matches[key].length;
+      button.setAttribute("aria-pressed",String(key===tab));
+      button.setAttribute("aria-label",label+", "+count+" agent"+(count===1?"":"s"));
+      button.querySelector("small").textContent=count;
+    });
+    const attention=byAttention(life);
+    const ordered=matches[tab].sort((a,b)=>Number(!!life[b.id]?.waiting)-Number(!!life[a.id]?.waiting)
+      || Number(!!prefs[b.id]?.options?.pinned)-Number(!!prefs[a.id]?.options?.pinned) || attention(a,b));
+    summary.textContent=ordered.length+" matching agent"+(ordered.length===1?"":"s");
     body.replaceChildren();
     const groups = new Map();
     for (const dot of ordered) {
@@ -677,41 +831,51 @@ export function renderAgents(host, { params = {}, updated, onChat }) {
       body.append(head(machine?.label||where,chip(String(dots.length)),machine&&sub("Screen host")),
         el("div",{class:"agent-grid"},dots.map(card)));
     }
-    if (!ordered.length) body.append(note(search?"No matching agents.":"There are no agents here yet."));
+    if (!ordered.length) {
+      const empty={waiting:"No pending approvals listed.",scheduled:"No upcoming routines listed.",archived:"No archived agents.",active:"There are no agents here yet."};
+      const message=note(search?"No matching agents.":empty[tab]);
+      if (search) message.append(action("Clear search",()=>{filter.value="";draw();filter.focus();},"quiet"));
+      body.append(message);
+    }
   }
   async function load(currentId = "") {
+    const own=++generation;
     if (!record) root.replaceChildren(loading("Loading agents…"));
+    refresh.setAttribute("aria-disabled","true");
+    status.textContent="Updating…";
     try {
       const [data,folders]=await Promise.all([request("/api/agents"),fetchProjects().catch(()=>null)]);
-      if (!ready()) return;
+      if (!ready() || own!==generation) return;
       record=data;
       updated(record);
       projectsOk=!!folders;
       projects=folders?.projects||[];
-      if (currentId) tab=record.agent_settings[currentId]?.archived?"archived":"active";
-      const file = el("input",{type:"file",accept:".json,application/json",hidden:true});
-      const problem=stack();
-      file.onchange=async()=>{
-        try {
-          const template=await loadTemplate(file.files[0]);
-          if (ready()) editor(null,{template});
-        } catch { problem.replaceChildren(note("Choose a valid Eva template file under 100 KB.","error")); }
-        file.value="";
-      };
-      const top=el("header",{class:"studio-mast"},
-        stack(el("h1",{text:"Agents"}),sub("Give each agent its own instructions, project, skills and screen.")),
-        row(file,link("Usage","#/usage"),action("Import template",()=>file.click()),action("New agent",()=>editor(),"primary","plus")));
-      root.replaceChildren(top,problem,controls,body);
-      if (skill) controls.before(note("Choose an agent to review this skill. You can enable it in Skills & apps."));
+      if (currentId) {
+        tab=record.agent_settings[currentId]?.archived?"archived":"active";
+        filter.value="";
+      }
+      if (initial) {
+        root.replaceChildren(top,problem,controls,body);
+        if (skill) controls.before(note("Choose an agent to review this skill. You can enable it in Skills & apps."));
+      }
+      problem.replaceChildren();
+      status.textContent="Updated "+new Date().toLocaleTimeString(undefined,{hour:"numeric",minute:"2-digit"});
       draw();
+      const resumeEditor = draft => {
+        const dot = record.dots.find(d=>d.id===draft.key) || null;
+        if (dot ? record.agent_settings[dot.id]?.archived : draft.key!=="new" && !draft.key.startsWith("template ")) {
+          problem.replaceChildren(note("The agent in your draft is archived or was removed. Restore it to continue, or discard the draft.","warn"));
+        } else editor(dot,{draft});
+      };
       if (initial) {
         initial=false;
+        if (onResume("agent",resumeEditor,{owner:root})) return;
         const dot = record.dots.find(d=>d.id===params.id);
         if (dot && !record.agent_settings[dot.id]?.archived) {
           let suggestion=null;
           if(params.suggestion) {
             const result=await listSuggestions(dot.id).catch(()=>null);
-            if(!ready())return;
+            if(!ready() || own!==generation)return;
             suggestion=result?.items.find(s=>s.id===params.suggestion && isNote(s.draft));
             if(!suggestion)problem.replaceChildren(note("This suggestion is unavailable. Reopen Suggestions in Memory."));
           }
@@ -720,7 +884,14 @@ export function renderAgents(host, { params = {}, updated, onChat }) {
         else if (params.new==="1") editor();
       }
     } catch(e) {
-      if (ready()) root.replaceChildren(note(failure(e),"error"),row(action("Reload agents",()=>load())));
+      if (!ready() || own!==generation) return;
+      if (!record) root.replaceChildren(note(failure(e),"error"),row(action("Reload agents",()=>load())));
+      else {
+        status.textContent="Update failed";
+        problem.replaceChildren(note("Showing the previous list. "+failure(e),"error"));
+      }
+    } finally {
+      if (own===generation) refresh.setAttribute("aria-disabled","false");
     }
   }
   void load();

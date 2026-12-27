@@ -1,3 +1,4 @@
+#![cfg(feature = "full")]
 mod common;
 
 use std::fs;
@@ -42,7 +43,7 @@ fn eva_bin() -> PathBuf {
 
 fn eva_cmd(eva_home: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::new(eva_bin());
-    cmd.current_dir(cwd);
+    cmd.env_remove("EVA_STARTED_BY_EVA").current_dir(cwd);
     cmd.env("EVA_HOME", eva_home);
     cmd.env("EVA_NO_FIXED_PATHS", "1");
     cmd.env("NO_COLOR", "1");

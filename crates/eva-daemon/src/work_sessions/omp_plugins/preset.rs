@@ -1,11 +1,11 @@
 //! A tool list reviewed for OMP's own login. No credentials enter Eva.
 //! Bind it to the selected primary and one running turn at a time.
-use super::{Bridge, Host, LiveWorkSession, OmpRpcClient, Result, CHANGED};
+use super::{Bridge, Host, LiveWorkSession, OmpRpcClient, Reach, Result, CHANGED};
 use crate::work_sessions::live_model;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-pub(in crate::work_sessions) fn limit_preset_tools(cmd: &mut std::process::Command) {
+pub(super) fn limit_preset_tools(cmd: &mut std::process::Command) {
     cmd.args([
         "--offline", "--no-title", "--no-prewalk", "--no-tools", "--tools", "read,write,edit",
         "--no-extensions", "--no-lsp", "--no-skills", "--no-rules", "--no-context-files",
@@ -13,8 +13,9 @@ pub(in crate::work_sessions) fn limit_preset_tools(cmd: &mut std::process::Comma
     ]);
 }
 
-pub(super) async fn verify(live: &LiveWorkSession, client: &OmpRpcClient) -> Result<()> {
-    if !live.model_connection.is_empty() || live.sandbox_enabled || live.advisor || live.worktree
+pub(super) async fn verify(live: &LiveWorkSession, client: &OmpRpcClient, reach: Reach) -> Result<()> {
+    if !live.model_connection.is_empty() || live.sandbox_enabled
+        || reach == Reach::Only && (live.advisor || live.worktree)
         || live.inner.lock().map_err(|_| CHANGED)?.expected_omp_model.is_none() {
         return Err(CHANGED);
     }
@@ -31,6 +32,11 @@ pub(in crate::work_sessions) struct Pinned {
 impl Pinned {
     pub(super) fn new(host: Arc<Host>) -> Self {
         Self { host, generation: AtomicU64::new(0) }
+    }
+
+    /// OMP has all its own tools, so its own commands work too.
+    pub(in crate::work_sessions) fn full(&self) -> bool {
+        self.host.reach() == Reach::Full
     }
 
     pub(in crate::work_sessions) fn ticket(&self) -> u64 {
@@ -53,7 +59,7 @@ impl Pinned {
     pub(in crate::work_sessions) async fn admit(
         &self, live: &LiveWorkSession, client: &OmpRpcClient, ticket: u64,
     ) -> Result<()> {
-        verify(live, client).await?;
+        verify(live, client, self.host.reach()).await?;
         if !self.permitted().await || !live.is_live() { return Err(CHANGED); }
         self.generation.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
             (v >> 1 == ticket).then_some(v | 1)
@@ -82,7 +88,7 @@ impl LiveWorkSession {
     pub(in crate::work_sessions) async fn preset_tool_access(&self, client: &OmpRpcClient) -> bool {
         let Some(p) = self.preset_tools.get() else { return false; };
         let ticket = p.ticket();
-        p.active(ticket) && verify(self, client).await.is_ok() && p.permitted().await
+        p.active(ticket) && verify(self, client, p.host.reach()).await.is_ok() && p.permitted().await
             && self.is_live() && p.active(ticket)
     }
 

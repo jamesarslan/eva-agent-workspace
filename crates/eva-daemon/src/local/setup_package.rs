@@ -1,13 +1,18 @@
 //! Move model choices between installs. The package is a positive list of data fields.
-//! Accounts, tools and skills are references. No credentials, permissions, URLs, paths
-//! or commands are part of the format. Only an owner can preview or apply it.
+//! Accounts, tools, skills and models from the settings file are references. No credentials,
+//! permissions, URLs, Google Cloud projects, paths or commands are part of the format. Only an
+//! owner can preview or apply it. Every field added after the first version is optional, so an
+//! older file still imports.
 use super::*;
+use crate::config::ChatEngine;
 use eva_local::LocalError;
 use rusqlite::{Connection, Transaction};
 use sha2::{Digest, Sha256};
 
 mod accounts;
 mod omp;
+pub(crate) use omp::Providers as OmpProviders;
+mod routes;
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +49,22 @@ struct Package {
     kits: BTreeSet<String>,
     #[serde(default)]
     mcp: BTreeSet<String>,
+    /// Models from the settings file, in the order Eva tries them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lanes: Vec<routes::Lane>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    vertex_models: Vec<crate::vertex_accounts::SavedModel>,
+    /// ID of the entry in `lanes` that answers first in Eva Native.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    native_default: String,
+    /// The agent that answers in Chat, when it is not the original one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    chat_engine: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    agent_routes: Vec<routes::Agent>,
+    /// The models OMP uses without a preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    omp_default_roles: Option<omp::Defaults>,
 }
 
 #[derive(Deserialize)]
@@ -112,8 +133,13 @@ fn inventory(db: &EvaDb, cfg: &EvaConfig) -> Result<Package, LocalError> {
         .filter(|s| name(db, s))
         .cloned()
         .collect();
+    let (lanes, native_default, skipped) = routes::lanes(db, cfg);
     Ok(Package {
         format: FORMAT.into(),
+        native_default,
+        lanes,
+        skipped,
+        chat_engine: cfg.effective_chat_engine().as_str().into(),
         plugins,
         skills,
         kits,
@@ -133,9 +159,28 @@ fn collect(db: &EvaDb, mut package: Package, file: &omp::Config) -> Result<Packa
         package.omp_work_preset = work;
     }
     let (models, skipped) = accounts::models(db, &tx)?;
-    package.skipped = count - package.omp_presets.len() + skipped;
+    package.skipped += count - package.omp_presets.len() + skipped;
     package.models = models;
     package.sign_ins = accounts::sign_ins(db, &tx)?;
+    let defaults = file.defaults();
+    package.skipped += usize::from(defaults.as_ref().is_some_and(|d| !d.valid(db)));
+    package.omp_default_roles = defaults.filter(|d| d.valid(db));
+    if package.chat_engine == ChatEngine::default().as_str() {
+        package.chat_engine.clear();
+    }
+    let vertex = routes::vertex(&tx)?;
+    let known = routes::Known {
+        accounts: &shareable_providers(db),
+        vertex: &vertex,
+        lanes: &package.lanes,
+    };
+    let (agents, unnamed) = routes::agents(db, &tx, &known)?;
+    package.agent_routes = agents;
+    package.skipped += unnamed;
+    let count = vertex.len();
+    package.vertex_models = vertex.into_iter().map(|(_, m)| m).filter(|m| m.valid()).collect();
+    package.skipped += count - package.vertex_models.len();
+    package.vertex_models.dedup();
     Ok(package)
 }
 
@@ -145,6 +190,7 @@ fn transfer(
     request: Import,
     local: &Package,
     file: &omp::Config,
+    omp_providers: &omp::Providers,
 ) -> Result<Value, LocalError> {
     let p = request.package;
     if p.format != FORMAT
@@ -154,6 +200,16 @@ fn transfer(
         || p.omp_presets.iter().any(|x| !x.valid(db))
         || p.models.iter().any(|m| !m.valid(db))
         || p.sign_ins.iter().any(|s| !s.valid(db))
+        || p.lanes.len() > 64
+        || p.lanes.iter().any(|l| !l.valid(db))
+        || p.vertex_models.len() > 64
+        || p.vertex_models.iter().any(|m| !m.valid())
+        || p.agent_routes.len() > 512
+        || p.agent_routes.iter().any(|a| !a.valid(db))
+        || p.omp_default_roles.as_ref().is_some_and(|d| !d.valid(db))
+        || !(p.native_default.is_empty() || p.lanes.iter().any(|l| l.id() == p.native_default))
+        || !(p.chat_engine.is_empty()
+            || ChatEngine::parse(&p.chat_engine).is_some_and(|e| e.as_str() == p.chat_engine))
     {
         return Err(invalid());
     }
@@ -181,7 +237,10 @@ fn transfer(
     // Serialize competing imports through the same transaction as the model editor.
     let tx = shared::begin_edit(&mut conn)?;
     let change = omp::plan(db, &tx, file, &p, &mut plan, request.apply, actor)?;
-    accounts::plan(db, &tx, &p, &mut plan, request.apply, actor)?;
+    omp::plan_providers(&p, omp_providers, &mut plan);
+    let accounts = accounts::plan(db, &tx, &p, &mut plan, request.apply, actor)?;
+    routes::plan_models(&tx, &p, local, &mut plan)?;
+    routes::plan_agents(db, &tx, &p, local, &accounts, &mut plan, request.apply)?;
     let bytes = serde_json::to_vec(&(&p, &plan, &plan.targets)).map_err(|_| invalid())?;
     let review = format!("{:x}", Sha256::digest(bytes));
     if request.apply && request.review.as_deref() != Some(&review) {
@@ -232,7 +291,12 @@ async fn run(state: LocalState, headers: HeaderMap, body: Option<Bytes>) -> Resp
         let local = inventory(&db, &state.cfg)?;
         let file = omp::Config::read(state.provider.omp_config_path())?;
         if let Some(request) = request {
-            transfer(&db, &actor, request, &local, &file)
+            let providers = if omp::uses_providers(&request.package) {
+                state.provider.omp_providers()
+            } else {
+                omp::Providers::Unknown
+            };
+            transfer(&db, &actor, request, &local, &file, &providers)
         } else {
             let package = collect(&db, local, &file)?;
             serde_json::to_value(package).map_err(|_| invalid())

@@ -21,6 +21,7 @@ use eva_harness::{QuestionBatch, QuestionBatchResponse};
 use serde_json::Value;
 
 use crate::agent::STOPPED_ERR;
+use crate::agent_profiles::host;
 use crate::config::{normalize_chat_mode, ChatEngine, EvaConfig};
 use crate::db::{ChatMessage, DotProfile, EvaDb, MessageNotice, ToolUsageRecord};
 use crate::freehand_chat::resolve_cli_bin;
@@ -36,6 +37,9 @@ mod vendor_tools;
 /// before tearing down any lingering worker subprocess.
 const TERMINAL_EVENT_GRACE: Duration = Duration::from_secs(3);
 
+/// How long the last lines of a program that has ended may take to arrive.
+const LAST_LINES: Duration = Duration::from_secs(3);
+
 /// Maximum wall-clock duration for a single CLI chat turn.
 const DEFAULT_CLI_TURN_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -50,9 +54,15 @@ pub enum CliAgentKind {
     Claude,
     Codex,
     Agy,
+    /// An agent that speaks the Agent Client Protocol ([`crate::acp_agents`]).
+    Acp(eva_acp::Program),
 }
 
 impl CliAgentKind {
+    pub fn all() -> impl Iterator<Item = Self> {
+        [Self::Omp, Self::Pi, Self::Claude, Self::Codex, Self::Agy].into_iter().chain(eva_acp::Program::ALL.map(Self::Acp))
+    }
+
     pub fn from_chat_engine(engine: ChatEngine) -> Option<Self> {
         match engine {
             ChatEngine::Omp => Some(Self::Omp),
@@ -60,6 +70,7 @@ impl CliAgentKind {
             ChatEngine::Claude => Some(Self::Claude),
             ChatEngine::Codex => Some(Self::Codex),
             ChatEngine::Agy => Some(Self::Agy),
+            ChatEngine::Acp(program) => Some(Self::Acp(program)),
             ChatEngine::Classic | ChatEngine::Harness | ChatEngine::Freehand => None,
         }
     }
@@ -71,6 +82,7 @@ impl CliAgentKind {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Agy => "agy",
+            Self::Acp(program) => program.id(),
         }
     }
 
@@ -81,11 +93,12 @@ impl CliAgentKind {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex CLI",
             Self::Agy => "Antigravity",
+            Self::Acp(program) => program.label(),
         }
     }
 
     pub fn binary_name(self) -> &'static str {
-        self.id()
+        if let Self::Acp(program) = self { program.binary() } else { self.id() }
     }
 }
 
@@ -131,6 +144,20 @@ fn clip_one_line(raw: &str, max_chars: usize) -> String {
         s.push('…');
         s
     }
+}
+
+/// Said to a program of another maker when the message comes from another computer. It is started so
+/// that it cannot change anything.
+const FROM_AFAR: &str = "The person writes this from another of their computers. You can read here and change nothing. Answer the message itself, and no plan is needed unless they ask for one. When something has to be changed or run, say in one sentence that they can ask for it in this chat at this computer.";
+
+/// The programs of other makers work in a folder by their own rules, and Eva cannot show a question of
+/// theirs on another computer. For a message from there they start so that they cannot change anything.
+pub(crate) fn only_looks_afar(engine: CliAgentKind) -> bool {
+    matches!(engine, CliAgentKind::Claude | CliAgentKind::Codex | CliAgentKind::Agy | CliAgentKind::Acp(_))
+}
+
+fn only_looks(db: &EvaDb, engine: CliAgentKind) -> bool {
+    db.from_afar && only_looks_afar(engine)
 }
 
 /// Build the safe argv and optional stdin payload for a vendor CLI invocation.
@@ -212,6 +239,8 @@ pub fn build_cli_command_args(
             };
             (argv, stdin_payload)
         }
+        // They get the message in the conversation, not with the start.
+        CliAgentKind::Acp(program) => (program.start().iter().map(|word| word.to_string()).collect(), None),
     }
 }
 
@@ -333,8 +362,12 @@ pub struct CliStreamParser {
     pub tool_outputs: Vec<String>,
     pub question_batches: Vec<QuestionBatch>,
     pub error: Option<String>,
+    pub codex_failure: Option<eva_turns::codex::ExecFailure>,
     pub saw_terminal_event: bool,
     pub parsed_json_events: usize,
+    pub usage: Option<eva_harness::Usage>,
+    pub total_cost_usd: Option<f64>,
+    pub rate_limit_events: Vec<Value>,
     plain_lines: Vec<String>,
     seen_question_keys: BTreeSet<String>,
     active_tools: HashMap<String, (String, String, Instant)>,
@@ -371,8 +404,12 @@ impl CliStreamParser {
             tool_outputs: Vec::new(),
             question_batches: Vec::new(),
             error: None,
+            codex_failure: None,
             saw_terminal_event: false,
             parsed_json_events: 0,
+            usage: None,
+            total_cost_usd: None,
+            rate_limit_events: Vec::new(),
             plain_lines: Vec::new(),
             seen_question_keys: BTreeSet::new(),
             active_tools: HashMap::new(),
@@ -538,13 +575,14 @@ impl CliStreamParser {
             &mut self.tools_used,
             &mut self.tools_used_omitted,
             ToolUsageRecord {
+                allowed: false,
                 name,
                 summary: desc.clone(),
                 duration_ms,
                 failed,
             },
         );
-        progress("looked_at", &desc, Some(&self.model_used));
+        progress(crate::activity::finished_stage(failed), &desc, Some(&self.model_used));
     }
 
     /// Feed a single stdout line into the parser.
@@ -567,6 +605,8 @@ impl CliStreamParser {
             CliAgentKind::Claude => self.feed_claude(&v, progress, on_delta),
             CliAgentKind::Codex => self.feed_codex(&v, progress, on_delta),
             CliAgentKind::Agy => self.feed_agy(&v, progress, on_delta),
+            // `acp_agents` reads these.
+            CliAgentKind::Acp(_) => {}
         }
     }
 
@@ -580,6 +620,7 @@ impl CliStreamParser {
                     &mut self.tools_used,
                     &mut self.tools_used_omitted,
                     ToolUsageRecord {
+                        allowed: false,
                         name,
                         summary,
                         duration_ms: started.elapsed().as_millis() as u64,
@@ -832,6 +873,9 @@ impl CliStreamParser {
                 if let Some(m) = msg.get("model").and_then(Value::as_str) {
                     self.set_model(m);
                 }
+                if let Some(u) = parse_claude_usage(&msg["usage"]) {
+                    self.usage = Some(u);
+                }
                 let Some(blocks) = msg.get("content").and_then(Value::as_array) else {
                     return;
                 };
@@ -890,8 +934,17 @@ impl CliStreamParser {
                     }
                 }
             }
+            "rate_limit_event" => {
+                self.rate_limit_events.push(v.clone());
+            }
             "result" => {
                 self.saw_terminal_event = true;
+                if let Some(u) = parse_claude_usage(&v["usage"]) {
+                    self.usage = Some(u);
+                }
+                if let Some(cost) = v.get("total_cost_usd").and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0) {
+                    self.total_cost_usd = Some(cost);
+                }
                 let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false)
                     || v.get("subtype").and_then(Value::as_str) == Some("error");
                 if is_err {
@@ -1066,11 +1119,21 @@ impl CliStreamParser {
             }
             "turn.completed" => {
                 self.saw_terminal_event = true;
+                self.error = None;
+                self.codex_failure = None;
                 if let Some(m) = v.get("model").and_then(Value::as_str) {
                     self.set_model(m);
                 }
             }
             "turn.failed" | "error" => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                self.codex_failure = eva_turns::codex::ExecFailure::merge(
+                    self.codex_failure.take(),
+                    eva_turns::codex::from_event(v, now),
+                );
                 let msg = v
                     .get("error")
                     .and_then(|e| {
@@ -1345,14 +1408,38 @@ fn terminate_child(child: &mut Child) {
     let _ = child.wait();
 }
 
-struct CliInvocationOutcome {
-    answer: String,
-    model_used: String,
-    tools_used: Vec<ToolUsageRecord>,
-    tools_used_omitted: u32,
-    tool_outputs: Vec<String>,
-    question_batches: Vec<QuestionBatch>,
-    cancelled: bool,
+#[derive(Default)]
+pub(crate) struct CliInvocationOutcome {
+    pub(crate) answer: String,
+    pub(crate) model_used: String,
+    pub(crate) tools_used: Vec<ToolUsageRecord>,
+    pub(crate) tools_used_omitted: u32,
+    pub(crate) tool_outputs: Vec<String>,
+    pub(crate) question_batches: Vec<QuestionBatch>,
+    pub(crate) cancelled: bool,
+    pub(crate) notices: Vec<MessageNotice>,
+    /// The conversation of an agent that can go on with it in the next message.
+    pub(crate) session: String,
+    pub(crate) usage: Option<eva_harness::Usage>,
+    pub(crate) reported_cost_usd: Option<f64>,
+    pub(crate) rate_limit_events: Vec<Value>,
+}
+
+fn parse_claude_usage(v: &Value) -> Option<eva_harness::Usage> {
+    if !v.is_object() {
+        return None;
+    }
+    let fresh = v["input_tokens"].as_u64().unwrap_or(0);
+    let cache_write = v["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    let cache_read = v["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    let output = v["output_tokens"].as_u64().unwrap_or(0);
+    let prompt = fresh + cache_write + cache_read;
+    (prompt > 0 || output > 0).then_some(eva_harness::Usage {
+        prompt_tokens: prompt,
+        completion_tokens: output,
+        total_tokens: prompt + output,
+        cached_tokens: cache_read,
+    })
 }
 
 fn is_inside_git_repo(dir: &Path) -> bool {
@@ -1433,6 +1520,19 @@ fn apply_omp_chat_model(
     Ok(None)
 }
 
+/// Whether a tool's own error text means that it has no working sign-in.
+fn needs_sign_in(engine: CliAgentKind, text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let signs: &[&str] = match engine {
+        CliAgentKind::Codex => &["missing bearer", "unexpected status 401", "not logged in", "log out and sign in again"],
+        CliAgentKind::Claude => &["not logged in", "please run /login", "oauth token has expired", "failed to authenticate"],
+        CliAgentKind::Agy => &["not signed in"],
+        CliAgentKind::Omp => &["no default model selected", "no models available"],
+        CliAgentKind::Pi | CliAgentKind::Acp(_) => &[],
+    };
+    signs.iter().any(|sign| text.contains(sign))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn invoke_cli_once(
     db: &EvaDb,
@@ -1451,12 +1551,18 @@ fn invoke_cli_once(
     cancel: &AtomicBool,
     text_instructions: Option<&'static str>,
 ) -> Result<CliInvocationOutcome, String> {
+    // OMP gets no tools and nothing of the folder in Chat.
+    let beside = if engine == CliAgentKind::Omp { eva_trust::omp_beside(&db.data_dir(), ws_path)? } else { None };
+    let ws_path = beside.as_deref().unwrap_or(ws_path);
     let (mut argv, stdin_payload) = build_cli_command_args(engine, bin, mode, work_level, prompt);
     if let Some(system) = text_instructions {
         // Omit coding instructions and paths unrelated to the paired chat.
         argv.extend(["--system-prompt".into(), system.into()]);
     }
     apply_codex_cwd_flags(engine, ws_path, &mut argv);
+    if let Some(found) = crate::folder_trust::leave_out(&db.data_dir(), if engine == CliAgentKind::Omp { "" } else { engine.id() }, ws_path, &mut argv)? {
+        progress("context", &eva_trust::left_out(&found), None);
+    }
     let bridge = db.chat_bridge();
     let mut cmd = if engine == CliAgentKind::Pi {
         crate::model_connections::pi::command(bin)?
@@ -1467,7 +1573,9 @@ fn invoke_cli_once(
     cmd.current_dir(ws_path);
     if let Some(selected) = selected {
         selected.bind(&mut cmd)?;
-        selected.apply_model(&mut argv)?;
+        selected.apply_model(chat_model, &mut argv)?;
+    } else if bridge.is_none() {
+        crate::agent_profiles::choice::apply(engine.id(), chat_model, "", &mut argv)?;
     }
     let mut claude = if let Some(plugins) = vendor {
         if is_windows_batch_script(bin) {
@@ -1526,8 +1634,11 @@ fn invoke_cli_once(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    if engine == CliAgentKind::Omp && std::env::var_os("PI_INTENT_TRACING").is_none() {
-        cmd.env("PI_INTENT_TRACING", "1");
+    if engine == CliAgentKind::Omp {
+        if std::env::var_os("PI_INTENT_TRACING").is_none() {
+            cmd.env("PI_INTENT_TRACING", "1");
+        }
+        eva_plugins::headless::for_omp(&db.data_dir(), &mut cmd);
     }
 
     progress(
@@ -1691,9 +1802,11 @@ fn invoke_cli_once(
             Ok(None) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(Some(_)) = child.try_wait() {
-                    while let Ok(Some(line)) = line_rx.try_recv() {
-                        feed(&mut parser, &line);
-                    }
+                    let complete = parser.saw_terminal_event;
+                    rest_of_output(&line_rx, complete, |line| {
+                        feed(&mut parser, line);
+                        parser.saw_terminal_event
+                    });
                     break;
                 }
             }
@@ -1704,6 +1817,7 @@ fn invoke_cli_once(
     let status = child.wait().ok();
     let stderr_text = err_rx.recv_timeout(Duration::from_millis(400)).unwrap_or_default();
     parser.finalize(on_delta);
+    db.keep_steps(&parser.tools_used, parser.tools_used_omitted);
 
     if cancelled {
         if pi_route.is_some() {
@@ -1717,6 +1831,7 @@ fn invoke_cli_once(
             tool_outputs: parser.tool_outputs,
             question_batches: parser.question_batches,
             cancelled: true,
+            ..Default::default()
         });
     }
 
@@ -1731,6 +1846,40 @@ fn invoke_cli_once(
     }
     if acp.is_some() && !parser.saw_terminal_event {
         return Err("OMP ended before confirming the plugin session. Check OMP and the accounts shared in Plugins.".into());
+    }
+    // A sign-in problem gets its own sentence, so the chat can offer a way to sign in.
+    let exit_ok = status.is_some_and(|s| s.success());
+    if engine == CliAgentKind::Codex && bridge.is_none() && (parser.error.is_some() || !exit_ok) {
+        let reason = parser
+            .codex_failure
+            .clone()
+            .or_else(|| (!exit_ok).then(|| eva_turns::codex::from_text(&stderr_text)).flatten());
+        match reason {
+            Some(eva_turns::codex::ExecFailure::SignIn(msg)) => {
+                if selected.is_none() {
+                    host::note(bin, host::SignIn::No);
+                }
+                return Err(msg);
+            }
+            Some(eva_turns::codex::ExecFailure::Limit(msg))
+            | Some(eva_turns::codex::ExecFailure::Sentence(msg)) => return Err(msg),
+            None if selected.is_some() => {
+                return Err(format!(
+                    "{} stopped on the selected account. Check it in Models. No other account was tried.",
+                    engine.label()
+                ));
+            }
+            None => {
+                return Err("Codex could not finish this answer. Try again, or choose another model.".into());
+            }
+        }
+    }
+    let failure = parser.error.as_deref().or((!exit_ok).then_some(stderr_text.as_str()));
+    if bridge.is_none() && failure.is_some_and(|text| needs_sign_in(engine, text)) {
+        if selected.is_none() {
+            host::note(bin, host::SignIn::No);
+        }
+        return Err(host::signed_out_sentence(engine, selected.is_some()));
     }
     if vendor.is_some() && (claude.as_ref().is_some_and(|s| !s.connected())
         || !parser.saw_terminal_event || !status.is_some_and(|s| s.success()) || parser.error.is_some())
@@ -1763,7 +1912,6 @@ fn invoke_cli_once(
         return Err(format!("{}: {err}", engine.label()));
     }
 
-    let exit_ok = status.is_some_and(|s| s.success());
     if !exit_ok && parser.answer.trim().is_empty() && parser.question_batches.is_empty() {
         let detail = clip_one_line(stderr_text.trim(), 240);
         if detail.is_empty() {
@@ -1774,6 +1922,9 @@ fn invoke_cli_once(
         }
         return Err(format!("{} failed: {detail}", engine.label()));
     }
+    if selected.is_none() && bridge.is_none() && exit_ok {
+        host::note(bin, host::SignIn::Yes);
+    }
 
     Ok(CliInvocationOutcome {
         answer: parser.answer,
@@ -1783,6 +1934,10 @@ fn invoke_cli_once(
         tool_outputs: parser.tool_outputs,
         question_batches: parser.question_batches,
         cancelled: false,
+        usage: parser.usage,
+        reported_cost_usd: parser.total_cost_usd,
+        rate_limit_events: parser.rate_limit_events,
+        ..Default::default()
     })
 }
 
@@ -1814,7 +1969,13 @@ pub fn run_agent_cli_turn(
             _ => return Err(crate::model_connections::pi::CHOOSE.into()),
         }
     }
+    if matches!(engine, CliAgentKind::Acp(_)) && eva_acp::skips_questions(user_text) {
+        return Err(crate::acp_agents::NO_SKIPPING.into());
+    }
     let project = crate::projects::project_for_turn(db, thread_id)?;
+    if matches!(engine, CliAgentKind::Acp(_)) && project.as_ref().is_some_and(|p| p.sandbox_enabled) {
+        return Err("This project requires a sandbox. Choose Agent default.".into());
+    }
     if (engine == CliAgentKind::Pi || db.chat_bridge().is_some()) && project.as_ref().is_some_and(|p| p.sandbox_enabled) {
         if engine == CliAgentKind::Pi {
             return Err("Pi Chat is unavailable for projects that require a sandbox. Choose another agent.".into());
@@ -1831,6 +1992,7 @@ pub fn run_agent_cli_turn(
     let bin = ctx.selected.as_ref().map(|s| s.bin().to_path_buf())
         .or_else(|| db.chat_bridge().and_then(|b| b.chat_bin.clone()))
         .or_else(|| resolve_cli_bin(&bin_env, engine.binary_name())).ok_or_else(|| {
+        if let CliAgentKind::Acp(program) = engine { return crate::acp_agents::not_installed(program); }
         format!(
             "{} (`{}`) is not installed on this server.",
             engine.label(),
@@ -1844,7 +2006,9 @@ pub fn run_agent_cli_turn(
         .and_then(normalize_chat_mode)
         .map(str::to_string)
         .unwrap_or_else(|| cfg.effective_chat_mode());
-    let work_level = eva_worklevel::current_level(&data_dir);
+    let only_looks = only_looks(db, engine);
+    let mode = if only_looks { "plan".to_string() } else { mode };
+    let work_level = db.work_level();
 
     if let Some(ref broker) = ctx.questions {
         broker.set_active_thread(dot_id, thread_id);
@@ -1858,10 +2022,12 @@ pub fn run_agent_cli_turn(
     );
 
     let history_rows = db.turn_history(dot_id, thread_id, user_text, if db.handoff().is_some() { 0 } else { 4 }, false)?;
-    let recent_history: Vec<(String, String)> = history_rows
-        .into_iter()
-        .map(|m| (m.sender, m.content))
-        .collect();
+    // An agent that goes on with its own conversation has these messages already.
+    let goes_on = match engine {
+        CliAgentKind::Acp(program) if db.handoff().is_none() => crate::acp_agents::chat::Kept::find(&data_dir, program, dot_id, thread_id, &ws_path, &history_rows),
+        _ => None,
+    };
+    let recent_history = EvaDb::history_for_model(&history_rows);
     let pre_turn_images = crate::artifacts_api::snapshot_artifact_images(&data_dir);
 
     let carried;
@@ -1871,24 +2037,25 @@ pub fn run_agent_cli_turn(
     } else {
         user_text
     };
-    let prompt = build_cli_prompt(
-        dot,
-        engine,
-        &mode,
-        &ws_path,
-        ctx.local_mcp_url.as_deref().filter(|_| !matches!(engine, CliAgentKind::Pi | CliAgentKind::Codex | CliAgentKind::Claude)
-            && db.chat_bridge().is_none() && db.chat_plugins().is_none()),
-        &recent_history,
-        request,
-    );
-
-    let prompt = if db.agent.is_some() && !dot.instructions.trim().is_empty(){
-        format!("Agent instructions\n{}\n\n{prompt}",dot.instructions)
-    }else{prompt};
-    let prompt = match db.memory_for_chat(cfg, actor, thread_id, user_text) {
-        Some(block) => format!("{block}\n\n{prompt}"),
-        None => prompt,
+    let memory = db.memory_for_chat(cfg, actor, thread_id, user_text);
+    let whole = |recent: &[(String, String)]| {
+        let mut prompt = build_cli_prompt(
+            dot,
+            engine,
+            &mode,
+            &ws_path,
+            ctx.local_mcp_url.as_deref().filter(|_| !only_looks && !matches!(engine, CliAgentKind::Pi | CliAgentKind::Codex | CliAgentKind::Claude | CliAgentKind::Acp(_))
+                && db.chat_bridge().is_none() && db.chat_plugins().is_none()),
+            recent,
+            request,
+        );
+        if db.agent.is_some() && !dot.instructions.trim().is_empty() { prompt = format!("Agent instructions\n{}\n\n{prompt}", dot.instructions); }
+        if let Some(block) = &memory { prompt = format!("{block}\n\n{prompt}"); }
+        if only_looks { prompt = format!("{FROM_AFAR}\n\n{prompt}"); }
+        prompt
     };
+    let prompt = whole(&recent_history);
+    let short = goes_on.as_ref().map(|_| whole(&[]));
     use crate::policy::CapabilityLevel;
     let cap = CapabilityLevel::from_str_lossy(&dot.capability);
     let read_only = matches!(cap, CapabilityLevel::ReadOnly | CapabilityLevel::DraftOnly)
@@ -1898,17 +2065,39 @@ pub fn run_agent_cli_turn(
         profile: ctx.selected.as_deref().map(|account| account.id()),
         timeout: Duration::from_secs(cfg.chat.approval_wait_secs.clamp(1, DEFAULT_CLI_TURN_TIMEOUT.as_secs())),
         project: project.as_ref(), read_only, accounts: Vec::new(),
-    }.select(crate::agent_spaces::plugin_policy(cfg,dot_id,cap,db.agent.as_ref()), &mode)?;
+    }.select(crate::agent_spaces::plugin_policy(cfg,dot_id,cap,db.agent.as_ref(),&db.data_dir(),Some(thread_id)), &mode)?;
     let sharing = (matches!(engine, CliAgentKind::Omp | CliAgentKind::Pi) && ctx.selected.is_none() && mode != "plan"
         && !project.as_ref().is_some_and(|p| p.sandbox_enabled)).then(|| {
         omp_plugins::Access {
-            policy: crate::agent_spaces::plugin_policy(cfg,dot_id,cap,db.agent.as_ref()).within(db.chat_plugins()),
+            policy: crate::agent_spaces::plugin_policy(cfg,dot_id,cap,db.agent.as_ref(),&db.data_dir(),Some(thread_id)).within(db.chat_plugins()),
             read_only,
         }
     });
-    let mut outcome = invoke_cli_once(
-        db, engine, ctx.selected.as_deref(), sharing.as_ref(), vendor.as_ref(), ctx.chat_model.as_deref(), &bin, &ws_path, &mode, work_level, &prompt, progress, on_delta, cancel, None,
-    )?;
+    // Only a person can answer, and Eva's own folder of an agent has no question. OMP starts nothing of
+    // a folder in a chat, also after a yes (`omp_plugins::chat_args`).
+    if project.is_some() && ctx.questions.is_some() && engine != CliAgentKind::Omp {
+        let turn = crate::folder_trust::Turn { cfg, db, dot: dot_id, thread: thread_id, turn: &ctx.turn_id, actor, cancel, progress };
+        turn.ask(engine.id(), &ws_path);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(STOPPED_ERR.to_string());
+        }
+    }
+    let mut outcome = if let CliAgentKind::Acp(program) = engine {
+        crate::acp_agents::chat::turn(crate::acp_agents::chat::Message {
+            cfg, db, actor, dot: dot_id, thread: thread_id, turn: &ctx.turn_id, program, bin: &bin, folder: &ws_path,
+            project: project.as_ref().map(|p| p.id.as_str()), only_looks: only_looks || read_only || mode == "plan", model: ctx.chat_model.as_deref(),
+            goes_on: goes_on.as_deref().zip(short.as_deref()), prompt: &prompt, questions: ctx.questions.as_ref().filter(|_| !only_looks), progress, on_delta, cancel,
+        })?
+    } else {
+        let answered = invoke_cli_once(
+            db, engine, ctx.selected.as_deref(), sharing.as_ref(), vendor.as_ref(), ctx.chat_model.as_deref(), &bin, &ws_path, &mode, work_level, &prompt, progress, on_delta, cancel, None,
+        );
+        answered.inspect_err(|why| {
+            if why != STOPPED_ERR && engine == CliAgentKind::Codex {
+                db.set_failure_notice(why);
+            }
+        })?
+    };
 
     if outcome.cancelled {
         if !outcome.answer.trim().is_empty() {
@@ -1930,7 +2119,7 @@ pub fn run_agent_cli_turn(
 
     // If the CLI emitted a structured/HTML clarifying question batch (e.g. OMP `ask` or Claude
     // `AskUserQuestion`), surface it on Eva's QuestionBroker and continue once answered.
-    let mut notices: Vec<MessageNotice> = Vec::new();
+    let mut notices: Vec<MessageNotice> = std::mem::take(&mut outcome.notices);
     if let Some(batch) = outcome.question_batches.first().cloned() {
         if let Some(ref broker) = ctx.questions {
             let title = batch
@@ -1977,7 +2166,12 @@ pub fn run_agent_cli_turn(
                         None,
                     );
                     if let Err(e) = &follow_up {
-                        if ctx.selected.is_some() || db.chat_bridge().is_some() || vendor.is_some() { return Err(e.clone()); }
+                        if ctx.selected.is_some() || db.chat_bridge().is_some() || vendor.is_some() {
+                            if e != STOPPED_ERR && engine == CliAgentKind::Codex {
+                                db.set_failure_notice(e);
+                            }
+                            return Err(e.clone());
+                        }
                     }
                     if let Ok(next) = follow_up {
                         if !next.answer.trim().is_empty() {
@@ -2041,6 +2235,27 @@ pub fn run_agent_cli_turn(
         outcome.tools_used_omitted,
     )?;
 
+    if let CliAgentKind::Acp(program) = engine {
+        crate::acp_agents::chat::Kept::save(&data_dir, program, dot_id, thread_id, &ws_path, &outcome.session, saved.id);
+    }
+    let now_s = eva_turns::plan_usage::now_epoch();
+    for ev in &outcome.rate_limit_events {
+        eva_turns::plan_usage::record_claude_rate_limit(&data_dir, ev, now_s);
+    }
+    if outcome.usage.is_some() || outcome.reported_cost_usd.is_some() {
+        let u = outcome.usage.as_ref();
+        let read = u.map_or(0, |u| u.prompt_tokens.saturating_sub(u.cached_tokens));
+        let reused = u.map_or(0, |u| u.cached_tokens.min(u.prompt_tokens));
+        let written = u.map_or(0, |u| u.completion_tokens);
+        let worth = outcome.reported_cost_usd.or_else(|| {
+            eva_turns::prices::lookup_price(None, &outcome.model_used)
+                .map(|p| p.dollars(read, reused, written).0)
+        });
+        crate::agent_usage::record_ledger(db, engine.label(), &outcome.model_used, "plan", read, reused, written, worth);
+        let live = crate::agent_usage::of_chat(db, dot_id, thread_id);
+        live.record_external(u, worth, true);
+    }
+
     db.append_audit(
         actor,
         "chat_dot",
@@ -2051,6 +2266,18 @@ pub fn run_agent_cli_turn(
         ),
     );
     Ok((saved, false))
+}
+
+/// What a program wrote before it ended can still be on its way when it is gone, more so on a busy
+/// computer. Something it left behind may keep the output open, so the wait has a limit. After the
+/// last event of an answer only what is there already counts.
+fn rest_of_output(lines: &mpsc::Receiver<Option<String>>, mut complete: bool, mut feed: impl FnMut(&str) -> bool) {
+    let until = Instant::now() + LAST_LINES;
+    loop {
+        let wait = if complete { Duration::ZERO } else { until.saturating_duration_since(Instant::now()) };
+        let Ok(Some(line)) = lines.recv_timeout(wait) else { return };
+        complete = feed(&line);
+    }
 }
 
 #[cfg(test)]
@@ -2064,6 +2291,43 @@ mod tests {
         "--dangerously-bypass-approvals-and-sandbox",
         "--bypass-sandbox",
     ];
+
+    #[test]
+    fn the_last_lines_of_a_program_that_has_ended_are_not_lost() {
+        let (send, lines) = mpsc::channel();
+        send.send(Some("first".to_owned())).unwrap();
+        let late = send.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            late.send(Some("answer".to_owned())).unwrap();
+            late.send(None).unwrap();
+        });
+        let mut got = Vec::new();
+        rest_of_output(&lines, false, |line| { got.push(line.to_owned()); false });
+        assert_eq!(got, ["first", "answer"]);
+
+        // Nobody waits after the last event, although the output is still open.
+        send.send(Some("end".to_owned())).unwrap();
+        let started = Instant::now();
+        rest_of_output(&lines, false, |line| line == "end");
+        rest_of_output(&lines, true, |_| unreachable!());
+        assert!(started.elapsed() < LAST_LINES);
+    }
+
+    #[test]
+    fn only_a_missing_sign_in_is_reported_as_one() {
+        for (engine, text) in [
+            (CliAgentKind::Codex, "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header"),
+            (CliAgentKind::Claude, "Not logged in · Please run /login"),
+            (CliAgentKind::Agy, "Error: not signed in; run 'agy login' to sign in"),
+            (CliAgentKind::Omp, "No default model selected. Use /login, set an API key environment variable"),
+        ] {
+            assert!(needs_sign_in(engine, text), "{engine:?}");
+        }
+        for text in ["stream disconnected before completion", "unexpected status 429 Too Many Requests", ""] {
+            assert!(!needs_sign_in(CliAgentKind::Codex, text), "{text}");
+        }
+    }
 
     #[test]
     fn cli_command_args_never_pass_permission_skip_flags() {
@@ -2127,6 +2391,24 @@ mod tests {
         );
         assert!(agy_plan.windows(2).any(|w| w == ["--mode", "plan"]));
         assert!(agy_plan.iter().any(|a| a == "--sandbox"));
+    }
+
+    #[test]
+    fn a_program_of_another_maker_changes_nothing_for_a_message_from_another_computer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = EvaDb::open(dir.path().join("eva.db")).unwrap();
+        for engine in [CliAgentKind::Claude, CliAgentKind::Codex, CliAgentKind::Agy] {
+            db.from_afar = false;
+            assert!(!only_looks(&db, engine));
+            db.from_afar = true;
+            assert!(only_looks(&db, engine), "{engine:?}");
+        }
+        // Eva's own tools ask by themselves.
+        assert!(!only_looks(&db, CliAgentKind::Omp) && !only_looks(&db, CliAgentKind::Pi));
+        eva_worklevel::set(&db.data_dir(), eva_worklevel::WorkLevel::Turbo, eva_worklevel::SetFrom::Computer).unwrap();
+        assert_eq!(db.work_level(), eva_worklevel::WorkLevel::Safe);
+        // It holds for every copy of the handle that a turn makes.
+        assert!(db.clone().from_afar);
     }
 
     #[test]
@@ -2401,5 +2683,126 @@ mod tests {
             || panic!("must not inspect host presets"),
         ).unwrap();
         assert_eq!(pinned, vec!["-p"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_chat_carries_plan_limit_sign_in_and_safe_error_into_failed_turn_notice() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
+        let profile_id = "vp_0123456789abcdef0123456789abcdef";
+        crate::agent_profiles::seed_test(&db, profile_id, "codex", "chatgpt", "studio-id");
+        let cfg = EvaConfig::default();
+
+        let make_codex = |name: &str, event_line: &str| {
+            let bin = dir.path().join(name);
+            let script = format!(
+                r#"#!/bin/sh
+set -eu
+if [ "$*" = "app-server --listen stdio://" ]; then
+    IFS= read -r _; echo '{{"id":1,"result":{{"userAgent":"demo"}}}}'
+    IFS= read -r _
+    IFS= read -r _
+    echo '{{"id":2,"result":{{"userId":"studio-id","account":{{"type":"chatgpt","planType":"plus"}}}}}}'
+    exit 0
+fi
+cat >/dev/null
+echo '{{"type":"thread.started","thread_id":"th-1"}}'
+echo '{{"type":"turn.started"}}'
+printf '%s\n' '{}'
+exit 1
+"#,
+                event_line.replace('\'', r#"'\''"#)
+            );
+            std::fs::write(&bin, script).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            bin
+        };
+
+        let cases = [
+            (
+                "limit",
+                r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit. Upgrade to Pro (https://example.com/pro) or try again at 4:32 PM."}}"#,
+                "The ChatGPT plan has reached its limit and starts again at 4:32 PM. Choose another model until then.",
+            ),
+            (
+                "signin",
+                r#"{"type":"error","message":"Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again."}"#,
+                eva_turns::codex::SIGN_IN,
+            ),
+            (
+                "short",
+                r#"{"type":"turn.failed","error":{"message":"The model is temporarily overloaded."}}"#,
+                "The model is temporarily overloaded.",
+            ),
+            (
+                "unsafe",
+                r#"{"type":"turn.failed","error":{"message":"Error contacting https://api.example.com/v1 with sk-proj-demo-0001"}}"#,
+                "Codex CLI stopped on the selected account. Check it in Models. No other account was tried.",
+            ),
+        ];
+
+        for (name, line, expected) in cases {
+            let bin = make_codex(&format!("codex-{name}"), line);
+            let selected = crate::agent_profiles::acquire(&cfg, &db, profile_id, "codex", Some(bin)).await.unwrap();
+            let db_run = db.clone();
+            let cfg_run = cfg.clone();
+            let thread = format!("th-{name}");
+            let thread_run = thread.clone();
+            let err = tokio::task::spawn_blocking(move || {
+                let rec = crate::activity::TurnRecorder::pending_chat(&db_run, "eva", &thread_run, Box::new(|_| {}));
+                let route = crate::chat_route::Route::for_selected_test(selected);
+                crate::activity::run_turn_recorded_with_options(
+                    &cfg_run,
+                    &db_run,
+                    "eva",
+                    &thread_run,
+                    "owner",
+                    "Hello",
+                    &crate::router::no_progress,
+                    &crate::harness_chat::no_delta,
+                    &rec,
+                    crate::agent::TurnRunOptions {
+                        chat_engine: Some(crate::config::ChatEngine::Codex),
+                        chat_mode: Some("plan".into()),
+                        latest_message_id: Some(0),
+                        route: Some(route),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err()
+            })
+            .await
+            .unwrap();
+            assert_eq!(err, expected, "{name}");
+            let rows = db.list_messages_for_thread("eva", &thread, 10).unwrap();
+            assert_eq!(rows.len(), 1, "{name}");
+            assert_eq!(rows[0].turn_outcome.as_deref(), Some("failed"), "{name}");
+            let notice = rows[0].notices.iter().find(|n| n.kind == "model_error").unwrap_or_else(|| panic!("{name}: missing model_error notice"));
+            assert_eq!(notice.text, expected, "{name}");
+            assert!(!notice.text.contains("example.com") && !notice.text.contains("sk-proj-"), "{name}");
+        }
+    }
+
+    #[test]
+    fn claude_stream_extracts_usage_total_cost_and_rate_limit_events() {
+        let stream = concat!(
+            r#"{"type":"system","model":"claude-sonnet-4-6"}"#, "\n",
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","rateLimitType":"five_hour","utilization":0.83,"resetsAt":1798010000}}"#, "\n",
+            r#"{"type":"assistant","message":{"model":"claude-sonnet-4-6","content":[{"type":"text","text":"All set."}],"usage":{"input_tokens":400,"cache_read_input_tokens":3000,"cache_creation_input_tokens":200,"output_tokens":150}}}"#, "\n",
+            r#"{"type":"result","subtype":"success","result":"All set.","total_cost_usd":0.042,"usage":{"input_tokens":400,"cache_read_input_tokens":3000,"cache_creation_input_tokens":200,"output_tokens":150}}"#, "\n"
+        );
+        let mut parser = CliStreamParser::new(CliAgentKind::Claude);
+        let mut noop_delta = |_: &str| {};
+        let noop_progress = |_: &str, _: &str, _: Option<&str>| {};
+        for line in stream.lines() {
+            parser.feed_line(line, &noop_progress, &mut noop_delta);
+        }
+        assert_eq!(parser.model_used, "claude/claude-sonnet-4-6");
+        let u = parser.usage.expect("usage parsed");
+        assert_eq!((u.prompt_tokens, u.cached_tokens, u.completion_tokens), (3600, 3000, 150));
+        assert!((parser.total_cost_usd.unwrap() - 0.042).abs() < 1e-9);
+        assert_eq!(parser.rate_limit_events.len(), 1);
     }
 }

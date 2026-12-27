@@ -48,6 +48,18 @@ fn make_folder(dir: &TempDir, name: &str) -> PathBuf {
 }
 
 #[test]
+fn an_app_is_named_for_what_it_does_and_not_for_how_it_is_built() {
+    let (_temp, _, store) = make_store();
+    for entry in store.catalog().entries() {
+        let shown = format!("{} {}", entry.label, entry.summary).to_lowercase();
+        for word in ["built-in", "script", "rust", "sqlite", "workbench", "eva host", "dead-letter"] {
+            let found = shown.split(|c: char| !c.is_alphanumeric() && c != '-').any(|part| part == word);
+            assert!(!found && !(word.contains(' ') && shown.contains(word)), "{word}: {shown}");
+        }
+    }
+}
+
+#[test]
 fn omp_chat_requires_separate_account_and_tool_permissions() {
     let (_temp, _, store) = make_store();
     let account = store
@@ -248,6 +260,25 @@ fn catalog_shipped_is_complete_and_pinned() {
     ] {
         assert!(!low.contains(tracker), "tracker {tracker} in catalog");
     }
+}
+
+#[test]
+fn catalog_names_a_sign_in_only_where_the_hosted_server_takes_one() {
+    let cat = Catalog::default_shipped().unwrap();
+    let with: BTreeSet<&str> = cat.entries().iter().filter(|e| e.sign_in.is_some()).map(|e| e.id.as_str()).collect();
+    assert_eq!(with, BTreeSet::from(["atlassian", "cloudflare", "huggingface", "linear", "notion", "stripe", "vapi"]));
+    for id in with {
+        let entry = cat.for_account(id, true).unwrap();
+        assert_eq!((entry.transport, entry.fields.len(), entry.read_only_enforced()), (Transport::Http, 1, false), "{id}");
+        assert!(entry.requires.is_empty() && entry.sign_in.as_ref().unwrap().starts_with("https://"), "{id}");
+        assert_eq!(cat.for_account(id, false), cat.get(id));
+    }
+    // A service without one stays as it is, whatever an account says.
+    assert_eq!(cat.for_account("github", true), cat.get("github"));
+
+    let mut wrong = demo_entry_json();
+    wrong["sign_in"] = json!("http://mcp.example.com/mcp");
+    assert_eq!(Catalog::from_json_str(&json!({"schema": 1, "services": [wrong]}).to_string()).unwrap_err().kind(), ErrorKind::BadCatalog);
 }
 
 #[test]
@@ -502,7 +533,7 @@ fn vault_unavailable_never_keeps_secret_anywhere() {
 
     // Secret-free service still works without a vault.
     let view = store
-        .save_account("playwright", "browser", &map(&[]), &map(&[]), None, &[])
+        .save_account("free-search", "browser", &map(&[]), &map(&[]), None, &[])
         .unwrap();
     assert!(view.ready);
     let on_disk = fs::read_to_string(data.join("integrations.json")).unwrap();
@@ -569,7 +600,7 @@ fn account_keeps_only_flags_and_settings_on_disk() {
     let view = save_gitlab(&store, "work", &tok);
     assert_eq!(view.name, "gitlab-work");
     assert_eq!(view.has.get("token"), Some(&true));
-    assert!(view.ready && view.read_only && view.read_only_enforced);
+    assert!(view.ready && !view.read_only && view.read_only_enforced);
     assert_eq!(view.fields, map(&[("api_url", "https://gitlab.com/api/v4")]));
     let on_disk = fs::read_to_string(data.join("integrations.json")).unwrap();
     assert!(!on_disk.contains(&tok));
@@ -1078,7 +1109,7 @@ fn list_plugins_and_accounts_report_needs_key_from_vault_without_reading() {
     let tok = test_token();
     let gh = save_github(&store, "work", &tok);
     let pw = store
-        .save_account("playwright", "browser", &map(&[]), &map(&[]), None, &[])
+        .save_account("free-search", "browser", &map(&[]), &map(&[]), None, &[])
         .unwrap();
     assert!(!gh.needs_key);
     assert!(gh.ready);
@@ -1095,8 +1126,8 @@ fn list_plugins_and_accounts_report_needs_key_from_vault_without_reading() {
     assert_eq!(by_id["github"].accounts.len(), 1);
     assert!(!by_id["github"].accounts[0].needs_key);
 
-    assert!(by_id["playwright"].added);
-    assert!(!by_id["playwright"].needs_key);
+    assert!(by_id["free-search"].added);
+    assert!(!by_id["free-search"].needs_key);
 
     // Unadded service that requires a token reports added=false, needs_key=true
     assert!(!by_id["gitlab"].added);

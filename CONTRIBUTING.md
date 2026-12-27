@@ -1,6 +1,6 @@
 # Contributing to Eva
 
-Thank you for your interest in contributing to Eva.
+Thank you for helping. Eva should work on a problem until it is solved and say openly when it is not. A report of a case where she stopped too early, or said “done” when it was not, helps most.
 
 ## Before you start
 
@@ -10,11 +10,11 @@ Thank you for your interest in contributing to Eva.
 - **Larger changes:** open an issue first so the approach can be agreed before you spend time on it.
 - **Code and documentation changes:** fork the repository, work on a branch, and open a pull request against `main`. The maintainer reviews every pull request before it is merged.
 
-Contributor rules for people and coding agents are in [AGENTS.md](AGENTS.md). By contributing you agree that your contribution is licensed under the [MITNC-1.0 License](LICENSE), and you agree to the [Code of Conduct](CODE_OF_CONDUCT.md).
+Contributor rules for people and coding agents are in [AGENTS.md](AGENTS.md). By contributing you agree that your contribution is licensed under the [MIT License](LICENSE), and you agree to the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Principles
 
-- **Pure Rust in the product path:** Shipped code is Rust (`edition = "2021"`, `#![forbid(unsafe_code)]` for new crates). Test fixtures, `gates/run.sh`, and the install and deployment scripts in `dist-notes/` and `deploy/` are the exceptions.
+- **Rust in the product path:** Shipped code is Rust (`edition = "2021"`, `#![forbid(unsafe_code)]` for new crates). Test fixtures, `gates/run.sh`, and the install and deployment scripts in `dist-notes/` and `deploy/` are the exceptions, and one Swift file for the speech engine of macOS 26, `crates/eva-app/src/mac/ears.swift`.
 - **Plain words:** Keep CLI output, UI copy, error messages, and documentation clear and direct.
 - **Small, focused changes:** Keep pull requests scoped to one issue or feature with matching tests.
 - **No secrets or private data:** Never commit API keys, tokens, personal names, internal hostnames, private IPs, or customer details. Use neutral examples (`demo-repo`, `/home/user`, `example.com`, `192.0.2.10`).
@@ -64,7 +64,7 @@ Every pull request also runs CI: build, tests and secret scan on Linux, macOS an
 - [ ] `./gates/run.sh` passes (`GATES PASSED`) with zero warnings and zero test failures.
 - [ ] New behavior is covered by deterministic unit or integration tests using temporary directories.
 - [ ] No secrets, credentials, internal flags, or private identifiers were introduced.
-- [ ] User-visible changes are documented where appropriate, with screenshots for interface changes, and have a line under `## [Unreleased]` in `CHANGELOG.md`.
+- [ ] User-visible changes are documented where people look for them, with screenshots for interface changes, and have a line under `## [Unreleased]` in `CHANGELOG.md`.
 - [ ] If the change touches an ability listed in `docs/parity.md`, its row is updated.
 - [ ] Commits are clean, minimal, and scoped to the issue.
 

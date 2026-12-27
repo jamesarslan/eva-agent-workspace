@@ -4,14 +4,17 @@ Eva runs as a single Rust daemon (`eva-d`, default port `4310`) with a built-in 
 
 ## Native Installers & Packages
 
-Release bundles for Linux, macOS, and Windows are built deterministically by `cargo run -p xtask -- dist` and published with `SHA256SUMS`.
+The [release page](https://github.com/jamesarslan/eva-agent-workspace/releases/latest) has installers, portable archives and three package files. Download the file you need and check it against `SHA256SUMS` from the same release. Each file points to the exact version and includes a checksum for each download. You can use these files directly, independently of any community listing.
 
-- **Homebrew (macOS & Linux)**: template formula in `deploy/packaging/eva.rb` installs `eva`, `eva-d`, and `wb` with a managed background service.
-- **Scoop (Windows)**: manifest template in `deploy/packaging/eva.json` exposes shims for `eva.exe`, `eva-d.exe`, and `wb.exe`.
-- **Winget (Windows)**: singleton manifest template in `deploy/packaging/winget-eva.yaml`.
+- **Homebrew on macOS and Linux**. Put `eva.rb` in the `Formula` folder of your own tap. Use the full tap name to distinguish Eva from other programs named `eva`. This installs `eva`, `eva-d`, `wb` and `eva-evals`, plus `eva-ears` on macOS.
+- **Scoop on Windows**. From the download folder, run `scoop install .\eva.json`. This installs the portable archive and adds an Eva shortcut.
+- **WinGet on Windows**. If your computer allows local manifests, run `winget install --manifest .\winget-eva.yaml` for the per-user installer. Otherwise download the installer directly.
+
+For people [building a release](release-bundles.md), the source files in `deploy/packaging/` are templates. Use the finished files from the release for installation.
+
 - **Debian / Ubuntu (`.deb`) & Fedora / RHEL (`.rpm`)**: generate native packages from a Linux `xtask dist` tarball:
   ```bash
-  deploy/packaging/build-linux-packages.sh target/dist/eva-0.11.0-linux-x86_64.tar.gz target/packages
+  cargo run -p xtask --locked -- linux-packages target/dist/eva-<version>-linux-x86_64.tar.gz
   ```
 
 For a direct Linux user service without containers, install the hardened systemd unit in `deploy/vps/eva-d.service`:
@@ -26,7 +29,7 @@ sudo loginctl enable-linger "$USER"
 
 ## Docker & Docker Compose
 
-Each release publishes a container image for `linux/amd64` and `linux/arm64` at `ghcr.io/jamesarslan/eva-agent-workspace`, tagged with the version (for example `0.11.0`), the minor version (`0.11`) and `latest`.
+Each release publishes a container image for `linux/amd64` and `linux/arm64` at `ghcr.io/jamesarslan/eva-agent-workspace`, tagged with the version (for example `0.28.0`), the minor version (`0.28`) and `latest`.
 
 Run the published image on its own, with its data in a named volume and the port bound to loopback:
 
@@ -127,10 +130,10 @@ deploy/docker/server-up.sh
 - **`label=disable`**, so the container may read your home folder where SELinux is enforcing.
 - **The image**: the published one, or the one named in `EVA_IMAGE` (for example after `docker build -t eva-local .`).
 
-The script waits until Eva answers, then prints her address and how to read the sign-in token:
+The script waits until Eva answers, then prints her address and how to get a sign-in code:
 
 ```bash
-docker exec eva-server cat /data/secrets.env
+docker exec -it eva-server eva connect
 ```
 
 Stop her with `docker stop eva-server`. To start her again, or after pulling a newer image, run the script again.

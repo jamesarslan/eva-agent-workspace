@@ -59,7 +59,7 @@ export function offlineChecks({ running, error, report, onRun }) {
     el("div", { class: "offline-caption" },
       el("div", { class: "row-main" },
         el("span", { class: "row-title", text: "Test files and folder memory" }),
-        el("span", { class: "row-meta", text: "Uses temporary folders and scripted replies. No provider, plugins or credits." })),
+        el("span", { class: "row-meta", text: "Uses made-up files and answers. No account, plugins or credits." })),
       el("button", { class: "btn sm", id: "run-offline-checks", type: "button", disabled: Boolean(running),
         text: running ? "Checking…" : report || error ? "Run again" : "Run offline checks", on: { click: onRun } })),
     status);
@@ -129,7 +129,7 @@ export function kv(pairs) {
   return list;
 }
 
-async function copyText(text) {
+export async function copyText(text) {
   if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
     try {
       await navigator.clipboard.writeText(text);
@@ -1172,8 +1172,7 @@ export function customSelect({
     const host = root.closest("dialog[open]");
     const frame = host?.getBoundingClientRect();
     const top = frame?.top ?? document.getElementById("header")?.getBoundingClientRect().bottom ?? 0;
-    const barTop = document.getElementById("bottom-bar")?.getBoundingClientRect().top || window.innerHeight;
-    const bottom = frame?.bottom ?? barTop;
+    const bottom = frame?.bottom ?? window.innerHeight;
     const box = root.getBoundingClientRect();
     const roomAbove = box.top - top - 8;
     const roomBelow = bottom - box.bottom - 8;
@@ -1391,6 +1390,8 @@ export function stepWizardDialog({
   subtitle = "",
   steps = [],
   onClose = null,
+  onDismiss = null,
+  onCancel = null,
 } = {}) {
   const existing = document.getElementById(id);
   if (existing) existing.remove();
@@ -1437,11 +1438,19 @@ export function stepWizardDialog({
     if (onClose) onClose();
   };
 
-  closeBtn.addEventListener("click", finishClose);
-  cancelBtn.addEventListener("click", finishClose);
+  // Escape and the close button leave the wizard. Cancel gives its contents up.
+  const dismiss = () => {
+    if (onDismiss) onDismiss();
+    finishClose();
+  };
+  closeBtn.addEventListener("click", dismiss);
+  cancelBtn.addEventListener("click", () => {
+    if (onCancel) onCancel();
+    finishClose();
+  });
   dialog.addEventListener("cancel", (ev) => {
     ev.preventDefault();
-    finishClose();
+    dismiss();
   });
 
   const renderStep = () => {

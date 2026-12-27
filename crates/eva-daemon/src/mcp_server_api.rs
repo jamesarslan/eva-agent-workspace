@@ -4,7 +4,7 @@
 //! plugin / custom MCP servers behind `require_api_bearer` + `check_cf_access` using
 //! `eva_mcp::server::handle_http_json_with_protocol`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +27,8 @@ use eva_mcp::{
     ContentBlock, CustomMcpStore, McpClient, McpToolDef, ServerInfo, ToolAnnotations,
     HEADER_PROTOCOL_VERSION,
 };
-use eva_plugins::{PathLookup, PluginStore};
+use eva_plugins::access::{App, Caller, Says, Who};
+use eva_plugins::{AccountView, PathLookup, PluginStore};
 use serde_json::{json, Value};
 
 use crate::config::EvaConfig;
@@ -46,8 +47,25 @@ struct EvaMcpServerState {
     questions: Arc<QuestionBroker>,
 }
 
+/// Marks the endpoint that Eva gives to a chat.
 #[derive(Clone, Copy)]
-struct ChatCore;
+struct ChatCore {
+    /// The agent keeps its own memory, so it neither reads nor writes shared notes.
+    own_memory: bool,
+}
+
+impl ChatCore {
+    /// Why a chat does not get this tool.
+    fn hides(self, tool: &str) -> Option<&'static str> {
+        if tool.starts_with("eva_plugin") {
+            Some("Use the plugin servers shared with this Chat.")
+        } else if self.own_memory && tool.starts_with("eva_memory") {
+            Some("This agent keeps its own memory and does not use shared notes.")
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Clone)]
 struct EvaMcpHandler {
@@ -55,7 +73,7 @@ struct EvaMcpHandler {
     db: EvaDb,
     questions: Arc<QuestionBroker>,
     actor: String,
-    chat_core: bool,
+    chat_core: Option<ChatCore>,
 }
 
 fn tool_def(
@@ -159,7 +177,7 @@ fn eva_tool_catalog() -> Vec<McpToolDef> {
         tool_def(
             "eva_memory_remember",
             "Save Fact to Memory",
-            "Store or update a concise fact in Eva's core memory.",
+            "Store or update a concise fact in Eva's core memory. At most 240 characters.",
             json!({
                 "type": "object",
                 "properties": {
@@ -265,11 +283,12 @@ fn eva_tool_catalog() -> Vec<McpToolDef> {
         tool_def(
             "eva_web_search",
             "Search the Web",
-            "Search the web using Eva's configured search reader service.",
+            "Search the web and get titles, addresses, dates and short summaries. No key or account is needed. Read a result with eva_web_read.",
             json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
+                    "recent": { "type": "boolean", "description": "True for news: only pages of about the past week." },
                     "limit": { "type": "integer" }
                 },
                 "required": ["query"]
@@ -403,20 +422,30 @@ fn convert_client_blocks(blocks: Vec<ContentBlock>) -> Vec<ServerContentBlock> {
         .collect()
 }
 
+/// Why an app gave no answer, without anything that looks like a key.
+fn failed(app: &str, error: &eva_mcp::McpError) -> String {
+    format!("{app}: {}", crate::secrets::without_keys(&error.about(app)))
+}
+
+/// Keep the list an app just gave, and what the person chose for it.
+fn listed(data_dir: &Path, account: &str, tools: &[eva_mcp::McpToolDef]) -> Result<App, String> {
+    PluginStore::open_default(data_dir).and_then(|store| store.saw_tools(account, tools)).map_err(|e| e.to_string())
+}
+
 fn resolve_federated_plugin_config(
     data_dir: &PathBuf,
     plugin_query: &str,
-) -> Result<(String, eva_mcp::PluginConfig), String> {
+) -> Result<(String, eva_mcp::PluginConfig, Option<AccountView>), String> {
     let query = plugin_query.trim();
     if query.is_empty() {
         return Err("Provide a plugin account ID, name, service slug, or custom MCP server ID.".into());
     }
     if let Ok(store) = PluginStore::open_default(data_dir) {
-        if let Ok(acct) = store.find_account_any(query) {
+        if let Some(acct) = store.find_account_any(query).ok().filter(AccountView::open_to_programs) {
             let cfg = store
                 .mcp_config(&acct.id, &PathLookup)
                 .map_err(|e| e.to_string())?;
-            return Ok((acct.service_label, cfg));
+            return Ok((acct.service_label.clone(), cfg, Some(acct)));
         }
     }
     if let Ok(Some(srv)) = CustomMcpStore::new(data_dir).get(query) {
@@ -424,7 +453,7 @@ fn resolve_federated_plugin_config(
             return Err(format!("Custom MCP server '{}' is disabled.", srv.id));
         }
         let cfg = custom_server_to_plugin_config(&srv).map_err(|e| e.to_string())?;
-        return Ok((srv.name, cfg));
+        return Ok((srv.name, cfg, None));
     }
     Err(format!("No configured plugin or enabled custom MCP server matched '{query}'."))
 }
@@ -496,23 +525,16 @@ impl EvaMcpHandler {
                 "Web tools are disabled in Eva's configuration.",
             ));
         }
-        let tools = eva_webtools::build_tools(self.cfg.web.to_webtools_config());
+        let tools = crate::web_search::tools(&self.cfg, &self.db);
         let Some(tool) = tools.into_iter().find(|t| t.name() == tool_name) else {
-            return Ok(ServerToolResult::error_text(format!(
-                "Tool '{tool_name}' is not enabled (configure [web] reader_url for web search)."
-            )));
+            return Ok(ServerToolResult::error_text(eva_webtools::SEARCH_OFF));
         };
         let ws_dir = self.db.data_dir().join("workspaces").join("mcp");
         let _ = std::fs::create_dir_all(&ws_dir);
         let ws = Workspace::new(&ws_dir)
             .map_err(|e| McpServerError::internal(format!("workspace init failed: {e}")))?;
         let cancel = AtomicBool::new(false);
-        let ctx = ToolContext {
-            workspace: &ws,
-            cancel: &cancel,
-            command_timeout: Duration::from_secs(30),
-            output_limit: 32 * 1024,
-        };
+        let ctx = ToolContext { command_timeout_max: Duration::from_secs(30), output_limit: 32 * 1024, ..ToolContext::new(&ws, &cancel) };
         let output = tool.run(args, &ctx);
         if output.is_error {
             Ok(ServerToolResult::error_text(output.content))
@@ -649,7 +671,8 @@ impl EvaMcpHandler {
         let mut plugins = Vec::new();
         if let Ok(store) = PluginStore::open_default(&data_dir) {
             if let Ok(accounts) = store.list_accounts(None) {
-                for acct in accounts {
+                // Eva cannot tell which agent asks here, so an app of some agents is left out.
+                for acct in accounts.into_iter().filter(AccountView::open_to_programs) {
                     plugins.push(json!({
                         "kind": "plugin",
                         "id": acct.id,
@@ -686,7 +709,7 @@ impl EvaMcpHandler {
             .and_then(Value::as_str)
             .ok_or_else(|| McpServerError::invalid_params("missing required string 'plugin'"))?;
         let data_dir = self.db.data_dir();
-        let (label, mut cfg) = match resolve_federated_plugin_config(&data_dir, query) {
+        let (label, mut cfg, account) = match resolve_federated_plugin_config(&data_dir, query) {
             Ok(v) => v,
             Err(msg) => return Ok(ServerToolResult::error_text(msg)),
         };
@@ -695,17 +718,25 @@ impl EvaMcpHandler {
         cfg.timeouts.shutdown = cfg.timeouts.shutdown.min(Duration::from_secs(3));
         let client = match McpClient::connect(&cfg) {
             Ok(c) => c,
-            Err(e) => return Ok(ServerToolResult::error_text(format!("{label}: {e}"))),
+            Err(e) => return Ok(ServerToolResult::error_text(failed(&label, &e))),
         };
         let defs = client.list_tools();
         let _ = client.shutdown();
         match defs {
-            Ok(tools) => ServerToolResult::json(&json!({
-                "plugin": query,
-                "label": label,
-                "tools": tools,
-            })),
-            Err(e) => Ok(ServerToolResult::error_text(format!("{label}: {e}"))),
+            Ok(mut tools) => {
+                if let Some(account) = account {
+                    match listed(&data_dir, &account.id, &tools) {
+                        Ok(app) => tools.retain(|tool| app.shows(tool)),
+                        Err(why) => return Ok(ServerToolResult::error_text(why)),
+                    }
+                }
+                ServerToolResult::json(&json!({
+                    "plugin": query,
+                    "label": label,
+                    "tools": tools,
+                }))
+            }
+            Err(e) => Ok(ServerToolResult::error_text(failed(&label, &e))),
         }
     }
 
@@ -727,7 +758,7 @@ impl EvaMcpHandler {
             .unwrap_or_else(|| json!({}));
 
         let data_dir = self.db.data_dir();
-        let (label, mut cfg) = match resolve_federated_plugin_config(&data_dir, query) {
+        let (label, mut cfg, account) = match resolve_federated_plugin_config(&data_dir, query) {
             Ok(v) => v,
             Err(msg) => return Ok(ServerToolResult::error_text(msg)),
         };
@@ -737,8 +768,24 @@ impl EvaMcpHandler {
 
         let client = match McpClient::connect(&cfg) {
             Ok(c) => c,
-            Err(e) => return Ok(ServerToolResult::error_text(format!("{label}: {e}"))),
+            Err(e) => return Ok(ServerToolResult::error_text(failed(&label, &e))),
         };
+        if let Some(account) = account {
+            let refused = match client.list_tools() {
+                Ok(tools) => match tools.iter().find(|tool| tool.name == tool_name) {
+                    Some(tool) => listed(&data_dir, &account.id, &tools).map_or_else(Some, |app| {
+                        let answer = app.decide(tool, &tool_args, &data_dir, &Caller { who: Who::Outside, only_reads: false });
+                        (answer.says != Says::Allow).then_some(answer.why)
+                    }),
+                    None => Some(format!("{label} has no tool named '{tool_name}'.")),
+                },
+                Err(e) => Some(failed(&label, &e)),
+            };
+            if let Some(reason) = refused {
+                let _ = client.shutdown();
+                return Ok(ServerToolResult::error_text(reason));
+            }
+        }
         let call_res = client.call_tool(tool_name, tool_args, Some(Duration::from_secs(30)), None);
         let _ = client.shutdown();
         match call_res {
@@ -751,7 +798,7 @@ impl EvaMcpHandler {
                 materialize_tool_result(&cache_dir, server_res, DEFAULT_LARGE_OUTPUT_BYTES)
                     .map_err(|e| McpServerError::internal(e.to_string()))
             }
-            Err(e) => Ok(ServerToolResult::error_text(format!("{label}: {e}"))),
+            Err(e) => Ok(ServerToolResult::error_text(failed(&label, &e))),
         }
     }
 }
@@ -765,7 +812,7 @@ impl McpServerHandler for EvaMcpHandler {
     }
 
     fn instructions(&self) -> Option<String> {
-        if self.chat_core {
+        if self.chat_core.is_some() {
             return Some("Use eva_ask_user for questions, eva_todo_update for checklists and eva_send_file to deliver files. Use the separate approved servers for plugin tools.".into());
         }
         Some(
@@ -781,8 +828,8 @@ impl McpServerHandler for EvaMcpHandler {
     fn list_tools(&self) -> BoxFuture<'_, Result<Vec<McpToolDef>, McpServerError>> {
         Box::pin(async move {
             let mut tools = eva_tool_catalog();
-            if self.chat_core {
-                tools.retain(|tool| !tool.name.starts_with("eva_plugin"));
+            if let Some(chat) = self.chat_core {
+                tools.retain(|tool| chat.hides(&tool.name).is_none());
             }
             Ok(tools)
         })
@@ -794,8 +841,8 @@ impl McpServerHandler for EvaMcpHandler {
         arguments: Value,
     ) -> BoxFuture<'_, Result<ServerToolResult, McpServerError>> {
         Box::pin(async move {
-            if self.chat_core && name.starts_with("eva_plugin") {
-                return Err(McpServerError::method_not_found("Use the plugin servers shared with this Chat."));
+            if let Some(reason) = self.chat_core.and_then(|chat| chat.hides(&name)) {
+                return Err(McpServerError::method_not_found(reason));
             }
             match name.as_str() {
                 "eva_work_plan" => Ok(match eva_kits::brief::command(arguments) {
@@ -884,6 +931,7 @@ impl McpServerHandler for EvaMcpHandler {
                             "repo": d.repo,
                             "profile": d.profile,
                             "workflow": d.workflow,
+                            "run_id": crate::wb_plugin::id_of_started(&wb.wb_bin, &output),
                             "output": output,
                         }))
                     })
@@ -911,6 +959,9 @@ impl McpServerHandler for EvaMcpHandler {
                     let scoped_memories = self.db
                         .recall_scoped_memories(scope, folder, Some(query), limit)
                         .unwrap_or_default();
+                    // Only the best matches count as used. The rest are filling.
+                    let used: Vec<_> = scoped_memories.iter().take(3).map(|note| note.id.clone()).collect();
+                    self.db.notes_recalled(&used);
                     ServerToolResult::json(&json!({
                         "query": query,
                         "results": results,
@@ -941,9 +992,9 @@ impl McpServerHandler for EvaMcpHandler {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .unwrap_or("fact");
-                    self.db
-                        .patch_core_state(key, value, category)
-                        .map_err(McpServerError::internal)?;
+                    if let Err(message) = self.db.save_core_note(key, value, category, crate::memory::Origin::Connected) {
+                        return Ok(ServerToolResult::error_text(message));
+                    }
                     self.db
                         .append_audit(&self.actor, "mcp_memory_remember", "Saved a core note");
                     ServerToolResult::json(&json!({ "ok": true, "key": key, "category": category }))
@@ -1001,8 +1052,11 @@ impl McpServerHandler for EvaMcpHandler {
                         arguments.get("scope_id").and_then(Value::as_str),
                         arguments.get("folder").and_then(Value::as_str),
                     ).map_err(McpServerError::invalid_params)?;
-                    match self.db.record_scoped_memory(&scope_id, kind, title, body, &tags, &self.actor) {
-                        Ok(entry) => ServerToolResult::json(&json!({ "ok": true, "entry": entry })),
+                    match self.db.record_note(&scope_id, kind, title, body, &tags, &self.actor, crate::memory::Origin::Connected) {
+                        Ok(entry) => {
+                            let similar = self.db.similar_notes(&entry);
+                            ServerToolResult::json(&json!({ "ok": true, "entry": entry, "similar": similar }))
+                        }
                         Err(msg) => Ok(ServerToolResult::error_text(msg)),
                     }
                 }
@@ -1017,7 +1071,7 @@ impl McpServerHandler for EvaMcpHandler {
                         .get("helpful")
                         .and_then(Value::as_bool)
                         .ok_or_else(|| McpServerError::invalid_params("missing required boolean 'helpful'"))?;
-                    match self.db.rate_scoped_memory(id, helpful) {
+                    match self.db.rate_note(id, helpful, crate::memory::Origin::Connected) {
                         Ok(entry) => ServerToolResult::json(&json!({ "ok": true, "entry": entry })),
                         Err(msg) => Ok(ServerToolResult::error_text(msg)),
                     }
@@ -1211,7 +1265,7 @@ async fn api_mcp_post(
         db: st.db.clone(),
         questions: Arc::clone(&st.questions),
         actor,
-        chat_core: chat_core.is_some(),
+        chat_core: chat_core.map(|axum::Extension(chat)| chat),
     };
     let resp = handle_http_json_with_protocol(&handler, body_str, incoming_proto).await;
     let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::OK);
@@ -1231,7 +1285,8 @@ async fn api_mcp_post(
     }
 }
 
-/// The Chat endpoint retains the core tools, with no account discovery or proxy.
+/// The Chat endpoints retain the core tools, with no account discovery or proxy.
+/// An agent with separate memory gets the one without the memory tools.
 pub fn routes<S: Clone + Send + Sync + 'static>(
     cfg: Arc<EvaConfig>,
     db: EvaDb,
@@ -1239,7 +1294,8 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
 ) -> Router<S> {
     Router::new()
         .route("/api/local/mcp", post(api_mcp_post))
-        .route("/api/local/mcp/chat", post(api_mcp_post).layer(axum::Extension(ChatCore)))
+        .route("/api/local/mcp/chat", post(api_mcp_post).layer(axum::Extension(ChatCore { own_memory: false })))
+        .route("/api/local/mcp/chat/own-memory", post(api_mcp_post).layer(axum::Extension(ChatCore { own_memory: true })))
         .with_state(EvaMcpServerState { cfg, db, questions })
 }
 
@@ -1318,11 +1374,12 @@ mod tests {
 
             // Chat's injected server keeps the same core tools. Each direct
             // plugin must go through the separately approved ACP entry.
-            let chat = |method: &str, params: Value| -> Value {
-                ureq::post(&format!("{base_client}/api/local/mcp/chat"))
+            let chat_at = |path: &str, method: &str, params: Value| -> Value {
+                ureq::post(&format!("{base_client}/api/local/mcp/{path}"))
                     .send_json(json!({"jsonrpc":"2.0","id":9,"method":method,"params":params}))
                     .unwrap().into_json().unwrap()
             };
+            let chat = |method: &str, params: Value| chat_at("chat", method, params);
             let core = chat("tools/list", json!({}));
             let core_names: Vec<_> = core["result"]["tools"].as_array().unwrap().iter()
                 .map(|tool| tool["name"].as_str().unwrap()).collect();
@@ -1335,6 +1392,27 @@ mod tests {
                     assert!(core_names.contains(&name));
                 }
             }
+
+            // An agent with separate memory has every other tool of a chat, and
+            // cannot reach the shared notes by naming a tool it was not given.
+            let own = chat_at("chat/own-memory", "tools/list", json!({}));
+            let own_names: Vec<_> = own["result"]["tools"].as_array().unwrap().iter()
+                .map(|tool| tool["name"].as_str().unwrap()).collect();
+            let expected: Vec<_> = core_names.iter().filter(|name| !name.starts_with("eva_memory")).copied().collect();
+            assert_eq!(own_names, expected);
+            assert!(own_names.len() < core_names.len());
+            let note = json!({"name":"eva_memory_remember","arguments":{"key":"tone","value":"Short answers"}});
+            assert_eq!(chat_at("chat/own-memory", "tools/call", note.clone())["error"]["code"], -32601);
+            let saved = |key: &str| db.list_core_state().unwrap().into_iter().find(|n| n.key == key);
+            assert!(saved("tone").is_none());
+            // A connected agent's note is marked, and a long one is refused, not cut.
+            assert_eq!(chat("tools/call", note)["result"]["isError"], false);
+            assert_eq!(saved("tone").unwrap().origin, "connected");
+            let long = json!({"name":"eva_memory_remember","arguments":{"key":"release","value":"Check it. ".repeat(30)}});
+            let refused = chat("tools/call", long);
+            assert_eq!(refused["result"]["isError"], true);
+            assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("240"));
+            assert!(saved("release").is_none());
 
             // 3. eva_todo_update
             let todo_resp: Value = ureq::post(&format!("{base_client}/api/local/mcp"))
@@ -1547,7 +1625,7 @@ mod tests {
                 .into_json()
                 .unwrap();
             assert_eq!(
-                rate_resp["result"]["structuredContent"]["entry"]["helpful_count"],
+                rate_resp["result"]["structuredContent"]["entry"]["agent_helpful"],
                 1
             );
         })

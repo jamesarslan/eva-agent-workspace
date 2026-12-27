@@ -37,7 +37,8 @@
     check(!$("#models-add-wizard") && !modal().querySelector("select"), "asked to choose the agent again");
     fit();
   };
-  const ready = async label => wait(() => !modal() && !card().inert && card().textContent.includes(label), "missing " + label);
+  const ready = async label => wait(() => !modal() && !card().inert &&
+    [card(), $("#models-needs-sign-in")].some(group => group.textContent.includes(label)), "missing " + label);
   const rows = [], posts = [], errors = [];
   const options = {
     codex: { installed: false, setup: "https://developers.openai.com/codex/cli/" },
@@ -58,6 +59,8 @@
       return Response.json({}, { status: 405 });
     }
     const body = JSON.parse(opts.body);
+    // Picking an agent in Chat asks for its sign-in state. It adds nothing and signs nothing in.
+    if (body.action === "host") return Response.json({ sign_in: "signed_out", checked_at: 1, models: [] });
     posts.push(body);
     if (body.action === "add" && !body.existing) {
       const { agent, label } = body;
@@ -82,15 +85,14 @@
   };
   try {
     location.hash = "#/models";
-    await wait(() => $("#agent-profile-add") && $("#models-add-provider-btn"), "open Models");
+    await wait(() => card() && !card().hidden && $("#models-add-provider-btn"), "open Models");
     await open("codex");
     check(!modal().querySelector("[data-method=browser]") && modal().querySelector("a")?.href === options.codex.setup,
       "offered a missing CLI or wrong guide");
     click("Back");
     check($("#models-add-wizard") && !posts.length, "back saved a profile");
-    const cards = [...document.querySelectorAll("#models-add-wizard [data-provider]")];
-    check(cards.slice(0, 3).map(c => c.dataset.provider).join() === "codex,omp,pi" &&
-      cards.slice(0, 3).every(c => c.innerText.includes("ChatGPT")) &&
+    const cards = ["codex", "omp", "pi"].map(id => $('#models-add-wizard .provider-group:first-child [data-provider="' + id + '"]'));
+    check(cards.every(c => c?.innerText.includes("ChatGPT")) &&
       cards[0].innerText.includes("Chat and Work") && cards[1].innerText.includes("Chat and Work") &&
       cards[2].innerText.includes("Chat only") && cards[2].innerText.includes("no tools"),
       "picker hid the difference between ChatGPT agents");
@@ -148,18 +150,18 @@
     click("Cancel");
     const count = posts.length;
     location.hash = "#/";
-    await wait(() => $("#chat-composer-engine") && $("#chat-input"), "Chat");
-    const agent = $("#chat-composer-engine");
-    agent.value = "codex";
-    agent.dispatchEvent(new Event("change", { bubbles: true }));
-    await wait(() => $("#chat-model-connection option[value=add-sign-in]"), "Chat shortcut");
+    await wait(() => $("#chat-model-picker:enabled") && $("#chat-input"), "Chat");
+    await boxKit.use("codex");
     const draft = "Keep this message here.";
     type($("#chat-input"), draft);
-    const target = $("#chat-model-connection");
-    target.value = "add-sign-in";
-    target.dispatchEvent(new Event("change", { bubbles: true }));
-    await wait(() => modal()?.querySelector("[data-method=device]"), "Chat to Models");
-    check(location.hash === "#/models" && $("#agent-profile-title").textContent === "ChatGPT with Codex", "wrong agent");
+    // The menu of models leads to the page where accounts are added, and that page back to the draft.
+    $("#chat-model-picker").click();
+    $("#chat-model-picker-card .box-level-model")?.click();
+    await wait(() => $("#chat-model-picker-menu a.model-menu-item"), "the menu offers no account to add");
+    $("#chat-model-picker-menu a.model-menu-item").click();
+    await wait(() => location.hash === "#/models" && $("#models-add-provider-btn") && $("#models-back"), "Chat to Models");
+    await open("codex");
+    check($("#agent-profile-title").textContent === "ChatGPT with Codex", "wrong agent");
     click("Cancel");
     $("#models-back").click();
     await wait(() => $("#chat-input")?.value === draft && !modal(), "lost Chat draft");

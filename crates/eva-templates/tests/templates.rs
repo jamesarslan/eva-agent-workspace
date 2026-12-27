@@ -533,3 +533,40 @@ fn evaluate_needs_and_next_command_reflect_environment() {
     assert!(next_command(&filled, &empty_env).starts_with("eva factory run NAME \""));
     assert!(next_command(&filled, &ready_env).starts_with("eva factory run demo-app \""));
 }
+
+#[test]
+fn release_templates_keep_their_stop_points_and_never_send_by_themselves() {
+    let promote = get_template(None, "promote-release").unwrap().template;
+    assert!(promote.needs.code_folder && promote.needs.tool_model);
+    let missing = fill_template(&promote, &BTreeMap::new()).unwrap_err();
+    assert_eq!(missing, TemplateError::MissingBlanks(vec!["candidate".into(), "checks".into()]));
+    let answers = BTreeMap::from([
+        ("candidate".to_string(), "1a2b3c4".to_string()),
+        ("checks".to_string(), "unit and smoke".to_string()),
+    ]);
+    let words = fill_template(&promote, &answers).unwrap().words;
+    // Without a recorded approval the prompt must say so and stop before the promotion.
+    assert!(words.contains("Approval on record: none"));
+    let stop = words.find("STOP. Wait for The project owner to say go").expect("owner stop");
+    let act = words.find("After the go, do only the approved step").expect("promotion step");
+    assert!(stop < act);
+    for step in [
+        "Choose the rule", "Wait for the staging build", "without rebuilding", "Rollback target",
+        "Held items", "read the version or revision it reports", "cannot enforce the approval",
+    ] {
+        assert!(words.contains(step), "{step}");
+    }
+
+    for (id, kind, guard) in [
+        ("tester-guide", TemplateKind::Work, "Read only"),
+        ("ticket-triage", TemplateKind::Work, "Draft, not sent"),
+        ("release-notes-audiences", TemplateKind::Chat, "Do not use tools, post or send anything"),
+        ("alert-triage", TemplateKind::Chat, "do not use tools"),
+        ("release-walkthrough", TemplateKind::Chat, "Do not use tools, record or publish"),
+    ] {
+        let template = get_template(None, id).unwrap().template;
+        assert_eq!(template.kind, kind, "{id}");
+        assert!(template.words.contains(guard), "{id}");
+        assert_eq!(template.needs.is_empty(), kind == TemplateKind::Chat, "{id}");
+    }
+}

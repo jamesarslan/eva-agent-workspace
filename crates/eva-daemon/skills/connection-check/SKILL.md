@@ -1,7 +1,7 @@
 ---
 name: connection-check
 description: Diagnose a missing app, skill or MCP tool across an agent, chat and project.
-license: MITNC-1.0
+license: MIT
 ---
 
 Check the selected computer and harness, then the saved connection, the agent allowlist and the chat’s tool selection. For a project, verify the folder matches the one granted access. A connected account can still be read-only or unavailable to this harness.

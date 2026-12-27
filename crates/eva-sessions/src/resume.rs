@@ -4,11 +4,16 @@ use crate::types::{SessionError, SessionSummary};
 pub const UNAVAILABLE: &str =
     "This session is no longer available in this project; pick another one.";
 
+/// Why Eva does not go on with a session that its program still has open: two programs would
+/// write to the same history.
+pub fn still_open(harness: &str) -> String {
+    format!("This session is still open in {harness}. Go on there, or start a new chat with its history.")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResumeField {
     Path,
     Session,
-    None,
 }
 
 pub(crate) struct ResumeSpec {
@@ -52,8 +57,8 @@ pub(crate) fn resume_spec(harness: &str) -> Option<ResumeSpec> {
         }),
         "Hermes" => Some(ResumeSpec {
             cli: "hermes",
-            field: ResumeField::None,
-            before: &[],
+            field: ResumeField::Session,
+            before: &["--resume"],
             bare: &["--continue"],
         }),
         _ => None,
@@ -74,15 +79,15 @@ pub fn resume_args(
         return Ok(spec.bare.iter().map(|s| (*s).to_string()).collect());
     };
     match spec.field {
-        ResumeField::None => Err(SessionError::UnsupportedHarness(format!(
-            "{harness} sessions cannot be resumed one by one from Workbench; resume without choosing a session."
-        ))),
         ResumeField::Session => {
             if !is_valid_session_id(&row.session) {
                 return Err(SessionError::Unavailable(UNAVAILABLE.to_string()));
             }
             let mut out: Vec<String> = spec.before.iter().map(|s| (*s).to_string()).collect();
             out.push(row.session.clone());
+            if let Some(profile) = hermes_profile(row) {
+                out.splice(0..0, ["-p".to_string(), profile]);
+            }
             Ok(out)
         }
         ResumeField::Path => {
@@ -95,6 +100,13 @@ pub fn resume_args(
             Ok(out)
         }
     }
+}
+
+/// Hermes finds a session only in the profile it was started with.
+fn hermes_profile(row: &SessionSummary) -> Option<String> {
+    let home = std::path::Path::new(&row.home);
+    let own = row.harness == "Hermes" && home.parent()?.file_name()? == "profiles";
+    home.file_name()?.to_str().filter(|name| own && is_valid_session_id(name)).map(String::from)
 }
 
 fn is_windows_plain(arg: &str) -> bool {

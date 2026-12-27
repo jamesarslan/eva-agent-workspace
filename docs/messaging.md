@@ -1,5 +1,7 @@
 # Chat with Eva from Telegram or WhatsApp Business
 
+Choose **Telegram** for a private bot that needs no public address. Choose **WhatsApp Business** if you have a Meta app and can provide a public HTTPS callback. Both run in Eva on the computer that answers your messages. The computer needs to be awake.
+
 In **Settings → Messaging**, choose **Practice commands**. Follow the prompts to pick Scout, select Orbit, start a chat, return to an earlier one and stop a reply. This example runs in your browser. It sends no messages and needs no accounts, tokens or projects. The web preview shows two sample connections and cannot save changes.
 
 ## Before connecting
@@ -14,7 +16,20 @@ Use **Edit projects** on the connection to add or remove folders. Saving a chang
 
 You can read paired chats in Eva. If you send a follow-up from the desktop, your next phone message will prompt you to use `/new`. Desktop follow-ups stay out of the conversation on your phone.
 
+The answer of a [routine](routines.md#in-your-telegram-chat-as-well) comes to your Telegram chat only if you turn that on for this routine.
+
 When you select a project, Eva can give the model the project name, a count of the files sampled and up to six programming languages with their file counts. The local scan is limited to 1,500 files and two seconds. Full paths, file contents and Git remotes stay out of this summary. Text you type into the chat is still sent, so leave out sensitive details. With an Eva-managed API account, Eva sends the planning instructions, recent paired conversation and this summary. When OMP or Pi uses its own sign-in, its client may also include the temporary working directory in the model request.
+
+## Set up from the terminal
+
+Open Eva on the computer that will receive the messages. In your own terminal on that computer, run `eva messaging` to see the connections and what to do next. Run setup in a private window. Enter secrets only when prompted. Eva hides them while you type.
+
+Use the terminal’s Paste command for one value at a time, then press Enter. Press Ctrl+C to cancel. If your server requires a browser sign-in to verify the owner, use **Settings → Messaging** in the signed-in app.
+
+- **Telegram** — Run `eva messaging telegram`. If you already have a compatible bot, Eva offers to link it. For a new bot, follow [Pair Telegram](#pair-telegram) to obtain the token. Open the link printed by Eva and press **Start**. Within ten minutes, run `eva messaging pair <id>` with the connection ID from the terminal. Check the Telegram user ID independently before retyping it. Disconnect if it belongs to someone else.
+- **WhatsApp Business** — Run `eva messaging whatsapp`. Follow [Connect WhatsApp Business](#connect-whatsapp-business) to configure Meta. Use `eva messaging pair <id>` to see the callback path again while Eva waits for the first message. Keep the verify token private.
+
+Run `eva messaging status` to check the result. A new connection starts with no project access. Run `eva messaging projects <id>` to choose projects and decide whether to share progress counts. Use `none` to clear project access. Run `eva messaging disconnect <id>` to remove the connection. Unlinking a bot you already used with Eva keeps its original listener.
 
 ## Check progress from your phone
 

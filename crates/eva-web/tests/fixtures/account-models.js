@@ -9,6 +9,7 @@
     }
   };
   const original = window.fetch;
+  const menu = "/api/local/model-menu";
   const api = "/api/local/model-router";
   const provider = api + "/provider";
   const request = async (path, body, status = 200, method = body ? "POST" : "GET") => {
@@ -45,158 +46,137 @@
   await request(models, { label: "Missing effort", model: "demo/quick" }, 400);
   await request(provider + "/unavailable/models", preset, 404);
   for (const row of [hosted, direct, grok]) await request(provider + "/" + row.id + "/models", preset, 400);
+  // A second model with its own name and effort, as the terminal and other apps save it.
+  await request(models, preset, 201);
   const writes = [], unexpected = [];
   window.fetch = async (input, options) => {
     const { origin, pathname } = new URL(input, location.href);
     const method = options?.method || "GET";
     if (origin !== location.origin ||
-        (method !== "GET" && !pathname.startsWith(provider + "/") && pathname !== api + "/default")) {
+        (method !== "GET" && !pathname.startsWith(provider + "/") && pathname !== menu)) {
       unexpected.push(method);
       throw new Error("Unexpected request");
     }
     if (method !== "GET") writes.push({ path: pathname, method, body: JSON.parse(options.body || "{}") });
     return original(input, options);
   };
-  const find = id => document.querySelector("#account-model-" + id);
   const row = label => document.querySelector('.model-account-row[aria-label="' + label + '"]');
-  const dialog = () => document.querySelector(".model-account-dialog[open]");
+  const dialog = () => [...document.querySelectorAll("dialog[open]")].pop();
   const action = (root, label) => Array.from(root?.querySelectorAll("button") || [])
-    .find(el => el.textContent === label && !el.disabled);
-  const start = name => {
-    action(row(name), "Add model").click();
-    expect(dialog().innerText.includes(name) && dialog().innerText.includes("Preview only"), "wrong source");
-    expect(!dialog().querySelector("input[type=password],input[type=file],input[type=url],input[type=checkbox],a[href^='http']"),
-      "private or unrelated model fields");
-    expect(!find("label").value && (!find("effort") || find("effort").value === "auto"), "carried over settings");
+    .find(el => el.textContent.trim() === label && !el.disabled && !el.hidden);
+  const count = label => row(label)?.querySelector(".account-models").textContent;
+  const asked = name => writes.filter(w => w.path === menu && w.body.action === name).map(w => w.body);
+  const edit = async label => {
+    action(row(label), "Edit models").click();
+    await wait(() => dialog()?.id === "model-edit" && dialog().querySelector("[data-model]") &&
+      dialog().querySelector("#model-edit-account").selectedOptions[0].textContent.startsWith(label), "models of " + label);
     expect(dialog().scrollWidth <= dialog().clientWidth + 1, "dialog overflows");
   };
+  const box = id => dialog().querySelector('[data-model="' + id + '"]');
   const enter = (field, value) => {
-    const input = find(field);
+    const input = document.getElementById(field);
     input.value = value;
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    input.dispatchEvent(new Event("change", { bubbles: true }));
   };
-  const cancel = () => action(dialog(), "Cancel").click();
+  const done = () => action(dialog(), "Done").click();
   const settings = () => request("/api/local/model-connections");
   try {
     location.hash = "#/models";
-    await wait(() => action(row("Studio Router"), "Add model"), "saved account action");
-    start("Grok");
-    expect(!find("effort").querySelector('[value="max"]'), "Grok allowed max");
-    cancel();
-    start("Direct");
-    expect(find("id").value === "deepseek-v4-pro" && find("id").options.length === 2, "DeepSeek picker");
-    expect(Array.from(find("effort").options, option => option.value).join() === "auto,low,high,max", "DeepSeek effort");
-    cancel();
-    start("Lab");
-    expect(find("effort").options.length === 6 && !find("id").value, "local model options");
-    cancel();
-    start("Hosted");
-    expect(!find("effort"), "hosted effort override");
-    enter("id", "sample/new");
-    enter("label", "Test");
-    cancel();
-    expect(!writes.length, "cancellation saved a model");
-    start("Studio Router");
-    enter("id", "https://openrouter.ai/demo/quick?reasoningEffort=max");
-    enter("label", "Personal");
-    expect(find("id").value === preset.model && find("effort").value === "max", "link and effort");
-    find("save").click();
-    await wait(() => dialog()?.innerText.includes("name is taken"), "duplicate label recovery");
-    enter("label", preset.label);
-    find("save").click();
-    await wait(() => action(row(preset.label), "Remove model"), "updated model actions");
-    expect(row(preset.label).dataset.modelAccount === source && row(preset.label).previousElementSibling === row("Studio Router"),
-      "model misplaced or unrelated");
-    expect(row(preset.label).innerText.includes("Via Studio Router") && !action(row(preset.label), "Add model") &&
-      !action(row(preset.label), "Check") && !action(row(preset.label), "Reconnect"), "model acted as a credential");
-    expect(writes.length === 2 && writes.every(x => x.method === "POST" && x.path === models) &&
-      JSON.stringify(writes[1].body) === JSON.stringify(preset), "unexpected request fields");
+    await wait(() => action(row("Studio Router"), "Edit models"), "saved account action");
+    expect(!row(preset.label) && count("Studio Router") === "4 of 244 models on", "saved models are not part of their account: " + count("Studio Router"));
+
+    // One switch, a search, and all or none of what the search finds.
+    await edit("Studio Router");
+    expect(box(preset.model).checked && box("demo/coder").checked && !box("studio/model-7").checked, "wrong first choice");
+    box("demo/coder").click();
+    await wait(() => asked("show").length === 1, "a switch");
+    expect(JSON.stringify(asked("show")[0]) === JSON.stringify({ action: "show", account: "shared:" + source, models: ["demo/coder"], on: false }), "wrong switch");
+    enter("model-edit-search", "studio model 24");
+    await wait(() => dialog().querySelectorAll("[data-model]").length === 4, "the search");
+    action(dialog(), "Switch these on").click();
+    await wait(() => asked("show").length === 2 && box("studio/model-24").checked, "switching on what was found");
+    expect(asked("show")[1].models.join() === "studio/model-24,studio/model-124,studio/model-224,studio/model-240", "switched on more than was found");
+    done();
+    await wait(() => count("Studio Router") === "7 of 244 models on", "the number of models: " + count("Studio Router"));
+
+    // A model that no list names: checked only on request, and on the account that was open.
+    await edit("Studio Router");
+    action(dialog(), "Add custom model…").click();
+    await wait(() => dialog().id === "model-add" && document.getElementById("model-add-account")?.value === "shared:" + source, "the form for another model");
+    expect(!dialog().querySelector("input[type=password],input[type=file],input[type=url]"), "private or unrelated model fields");
+    enter("model-add-id", "https://openrouter.ai/demo/missing?tab=api");
+    action(dialog(), "Check").click();
+    await wait(() => dialog().innerText.includes("not found"), "the answer of a check");
+    expect(asked("check")[0].model === "demo/missing" && !asked("add").length, "a check saved the model");
+    enter("model-add-id", "demo/rare");
+    action(dialog(), "Add model").click();
+    await wait(() => dialog().id === "model-edit" && box("demo/rare")?.checked, "the added model");
+    expect(asked("add").length === 1 && asked("add")[0].account === "shared:" + source, "added to another account");
+    action(dialog(), "Remove").click();
+    await wait(() => !box("demo/rare"), "the removed model");
+    done();
+
+    // An account for free models takes no other model.
+    await edit("Free router");
+    expect([...dialog().querySelectorAll("[data-model]")].every(n => n.dataset.model === "openrouter/free"), "offered a paid model");
+    action(dialog(), "Add custom model…").click();
+    await wait(() => document.getElementById("model-add-id") && document.getElementById("model-add-account"), "the form on a free account");
+    enter("model-add-id", "demo/paid");
+    action(dialog(), "Add model").click();
+    await wait(() => dialog().innerText.includes("ends in :free"), "free only");
+    enter("model-add-id", "demo/fast:free");
+    action(dialog(), "Add model").click();
+    await wait(() => dialog().id === "model-edit" && box("demo/fast:free"), "a free model");
+    done();
+
+    // Saved models keep their account in every list of the server.
     const report = await settings();
     const child = report.model_connections.find(r => r.label === preset.label);
     expect(child.account_id === source && child.account_label === "Studio Router", "lost Chat source");
-    expect(JSON.stringify(report.default_harnesses) === JSON.stringify(seed.default_harnesses), "default changed on save");
+    expect(JSON.stringify(report.default_harnesses) === JSON.stringify(seed.default_harnesses), "a default changed");
     const childRoute = (await request(api)).routes.find(r => r.connection_id === child.id);
     expect(childRoute.account_id === source && !childRoute.can_add_model, "model can create accounts");
     const work = (await request("/api/local/presets")).presets.find(r => r.label === preset.label);
     expect(work?.account_id === source && work?.account_label === "Studio Router", "lost Work source");
     expect((await request(provider + "/" + childRoute.id + "/models", preset, 409)).code === "account_unavailable",
       "accepted nested account");
-    expect((await request(provider + "/" + source, undefined, 409, "DELETE")).code === "models_attached", "parent removed");
-    action(row("Studio Router"), "Remove").click();
-    expect(action(dialog(), "Close") && !action(dialog(), "Remove"), "destructive action on parent");
-    action(dialog(), "Close").click();
-    start("Studio Router");
-    enter("id", preset.model);
-    enter("effort", preset.reasoning_effort);
-    enter("label", "Studio fast");
-    find("save").click();
-    await wait(() => dialog()?.innerText.includes("already saved"), "duplicate model recovery");
-    cancel();
-    start("Personal");
-    enter("id", preset.model);
-    enter("effort", preset.reasoning_effort);
-    enter("label", "Personal quick");
-    find("save").click();
-    await wait(() => action(row("Personal quick"), "Remove model"), "same model on a second account");
-    expect(writes.at(-1).path === provider + "/" + other.id.slice("shared:".length) + "/models", "wrong second account");
-    action(row(preset.label), "Make default").click();
-    await wait(() => row(preset.label)?.classList.contains("is-default"), "default after switch");
-    action(row("Personal quick"), "Remove model").click();
-    expect(dialog().innerText.includes("Personal and its other models"), "ambiguous removal");
-    action(dialog(), "Remove model").click();
-    await wait(() => !row("Personal quick") && action(row("Personal"), "Add model"), "model-only deletion");
-    const left = await settings();
-    for (const key of ["eva", "omp", "pi", "freehand"]) {
-      expect(left.default_harnesses[key]?.connection_id === child.id, "default lost on " + key);
-    }
-    const before = writes.length;
-    for (const label of ["Free router", "Free example"]) {
-      start(label);
-      enter("id", "demo/paid");
-      enter("label", "Free choice");
-      find("save").click();
-      expect(dialog().innerText.includes("ending in :free") && writes.length === before, "tried to send a paid choice");
-      if (label === "Free router") cancel();
-    }
-    enter("id", "openrouter/free");
-    find("save").click();
-    await wait(() => action(row("Free choice"), "Remove model"), "allowed free model");
-    start("Free router");
-    enter("id", "demo/fast:free");
-    enter("label", "Fast free");
-    find("save").click();
-    await wait(() => action(row("Fast free"), "Remove model"), "allowed free suffix");
-    start("Lab");
+    expect((await request(provider + "/" + other.id.slice("shared:".length) + "/models", { ...preset, label: "Personal quick", model: "demo/second" }, 201)).ok, "second account");
+    expect((await request(provider + "/" + other.id.slice("shared:".length), undefined, 409, "DELETE")).code === "models_attached", "parent removed by an older client");
+
+    // Removing an account says what goes with it.
+    window.dispatchEvent(new CustomEvent("eva:models-changed"));
+    document.getElementById("refresh-btn").click();
+    await wait(() => count("Personal")?.startsWith("5 of"), "the second model of the other account: " + count("Personal"));
+    action(row("Personal"), "Remove").click();
+    await wait(() => dialog()?.innerText.includes("The other model saved for it goes too"), "what is removed");
+    expect(!writes.some(w => w.method === "DELETE"), "removed without confirmation");
+    action(dialog(), "Remove").click();
+    await wait(() => !dialog() && !row("Personal"), "the removed account");
+    expect(!(await settings()).model_connections.some(r => r.label === "Personal quick") && row("Studio Router"), "removed too much or too little");
+
+    // An account that is gone in the meantime says so.
+    await edit("Lab");
+    action(dialog(), "Add custom model…").click();
+    await wait(() => document.getElementById("model-add-account"), "the form of a local server");
     await request(provider + "/" + local.id, undefined, 200, "DELETE");
-    enter("id", "sample/test");
-    enter("label", "Removed source");
-    find("save").click();
-    await wait(() => !dialog() && !row("Lab") && row("Studio Router"), "refresh after account disappeared");
-    expect(!row("Removed source") && !unexpected.length, "saved to another account or external request");
-    expect(document.documentElement.scrollWidth <= innerWidth + 1, "model list overflows");
-    const count = writes.length;
+    enter("model-add-id", "sample/test");
+    action(dialog(), "Add model").click();
+    await wait(() => dialog().innerText.includes("not here any more"), "a missing account");
+    while (dialog()) action(dialog(), "Done").click();
+    expect(!unexpected.length && document.documentElement.scrollWidth <= innerWidth + 1, "external request or overflow");
+    // Opening the menu may read lists that are older than a day again. Choosing sends nothing.
+    const changes = () => writes.filter(w => w.body.action !== "refresh").length;
+    const sent = changes();
     const select = (id, value) => {
       const field = document.getElementById(id);
       expect([...field.options].some(o => o.value === value && !o.disabled), "missing account choice in " + id);
       field.value = value;
       field.dispatchEvent(new Event("change", { bubbles: true }));
     };
-    const pick = async id => {
-      const choices = () => document.getElementById(id);
-      const hint = () => document.getElementById(id + "-hint");
-      await wait(() => choices() && [...choices().options].some(o => o.value === child.id &&
-        o.textContent.includes("Studio Router")), "saved model source in " + id);
-      select(id, "shared:" + source);
-      await wait(() => choices()?.value === "shared:" + source, "parent account in " + id);
-      select(id, child.id);
-      await wait(() => choices()?.value === child.id && hint()?.textContent.includes("via Studio Router") &&
-        hint().textContent.includes("max"), "child model in " + id);
-    };
     location.hash = "#/chat";
-    await wait(() => document.querySelector('#chat-composer-engine option[value="omp"]'), "Chat picker");
-    select("chat-composer-engine", "omp");
-    await pick("chat-model-connection");
+    await wait(() => document.getElementById("chat-model-picker"), "Chat picker");
+    await menuKit.pick("chat-model-picker", "Quick", "shared:" + source);
+    await wait(() => menuKit.shown("chat-model-picker") === "Quick · Max", "the model with its saved effort in Chat");
     location.hash = "#/work";
     const project = '[data-work-launcher="p_notes"]';
     await wait(() => document.querySelector(project), "Work project");
@@ -204,8 +184,11 @@
     const agent = 'dialog[data-work-dialog="launcher"] [data-harness="omp"]';
     await wait(() => document.querySelector(agent), "Work agent");
     document.querySelector(agent).click();
-    await pick("work-launch-connection");
-    expect(count === writes.length && !unexpected.length, "selecting a model sent a request");
+    const choices = () => document.getElementById("work-launch-connection");
+    await wait(() => choices() && [...choices().options].some(o => o.value === child.id && o.textContent.includes("Studio Router")), "saved model in Work");
+    select("work-launch-connection", child.id);
+    await wait(() => document.getElementById("work-launch-connection-hint")?.textContent.includes("via Studio Router"), "source in Work");
+    expect(sent === changes() && !unexpected.length, "selecting a model sent a request");
     return "ok";
   } finally {
     window.fetch = original;

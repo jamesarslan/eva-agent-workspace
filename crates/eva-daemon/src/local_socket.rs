@@ -1,8 +1,9 @@
 //! Server-local Unix socket (v0.9.2) and the `eva-d evidence-check` client.
 //!
-//! eva-d also listens on `<EVA_HOME>/run/eva.sock` (folder 0700, socket 0600). Only `GET /api/health`
-//! and `POST /api/evidence/check` are served there, without a bearer token: the file permission is
-//! the check (only the owner's processes on this machine can connect). Loopback TCP gets no such
+//! eva-d also listens on `<EVA_HOME>/run/eva.sock` (folder 0700, socket 0600). Only the routes of
+//! `build_local_router` are served there, without a bearer token: the file permission is
+//! the check (only the owner's processes on this machine can connect). What one of Eva's agents
+//! started is such a process too, so `caller` keeps it from changing her. Loopback TCP gets no such
 //! exemption, because the Cloudflare tunnel reaches eva-d from loopback too.
 
 #[cfg(unix)]
@@ -233,7 +234,9 @@ pub async fn serve(
     app: axum::Router,
 ) -> Result<(), String> {
     verify_owner_only(actual_path)?;
-    axum::serve(listener, app).await.map_err(|e| e.to_string())
+    axum::serve(listener, app.into_make_service_with_connect_info::<crate::caller::Peer>())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(not(unix))]
@@ -245,9 +248,10 @@ pub async fn serve(
     Ok(())
 }
 
-/// On SIGTERM / SIGINT: remove the socket file (and any pointer file), then exit.
+/// On SIGTERM / SIGINT: finish `before`, remove the file (and any pointer file) of a socket that is
+/// open, then exit.
 #[cfg(unix)]
-pub fn remove_on_shutdown(path: PathBuf) {
+pub fn remove_on_shutdown(path: Option<PathBuf>, before: impl std::future::Future<Output = ()> + Send + 'static) {
     tokio::spawn(async move {
         use tokio::signal::unix::{signal, SignalKind};
         let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else { return };
@@ -255,18 +259,21 @@ pub fn remove_on_shutdown(path: PathBuf) {
             _ = term.recv() => {}
             _ = int.recv() => {}
         }
-        let actual = resolve_socket_path(&path);
-        let _ = std::fs::remove_file(&actual);
-        let _ = std::fs::remove_file(pointer_path(&path));
-        if actual != path {
-            let _ = std::fs::remove_file(&path);
+        before.await;
+        if let Some(path) = path {
+            let actual = resolve_socket_path(&path);
+            let _ = std::fs::remove_file(&actual);
+            let _ = std::fs::remove_file(pointer_path(&path));
+            if actual != path {
+                let _ = std::fs::remove_file(&path);
+            }
         }
         std::process::exit(0);
     });
 }
 
 #[cfg(not(unix))]
-pub fn remove_on_shutdown(_path: PathBuf) {}
+pub fn remove_on_shutdown(_path: Option<PathBuf>, _before: impl std::future::Future<Output = ()> + Send + 'static) {}
 
 // ------------------------------------------------------------------------------------------------
 // `eva-d evidence-check`
@@ -535,6 +542,13 @@ mod tests {
         std::fs::create_dir_all(expected_actual.parent().unwrap()).unwrap();
         drop(std::os::unix::net::UnixListener::bind(&expected_actual).unwrap());
         assert!(expected_actual.exists());
+        // A program that another test starts at this moment may hold the closed socket for a while.
+        for _ in 0..500 {
+            if UnixStream::connect(&expected_actual).is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
 
         let l = bind(&path).unwrap().unwrap();
         let actual = resolve_socket_path(&path);

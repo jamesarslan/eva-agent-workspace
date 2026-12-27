@@ -1,0 +1,4 @@
+# Old addresses of documentation pages, one a line: OLD NEW#PART
+# Example: when docs/keys.md becomes a part of docs/commands.md, write
+#   keys commands#keys
+# and docs/keys/ on the site leads there. Names stand without .md.

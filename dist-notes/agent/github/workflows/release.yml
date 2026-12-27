@@ -1,0 +1,123 @@
+name: Release
+
+# A tag `v<version>` builds the program for five systems and publishes the archives that
+# install.sh and install.ps1 download. Started by hand it builds them without publishing.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    name: Checks
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  build:
+    name: Program (${{ matrix.name }})
+    needs: checks
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The older Ubuntu, so that the program also runs on Debian 12 and Ubuntu 22.04.
+          - { name: linux-x86_64, os: ubuntu-22.04 }
+          - { name: linux-aarch64, os: ubuntu-22.04-arm }
+          - { name: macos-aarch64, os: macos-latest }
+          - { name: macos-x86_64, os: macos-15-intel }
+          - { name: windows-x86_64, os: windows-latest }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-11-15
+        with:
+          toolchain: stable
+
+      - name: Check that the tag names this version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/eva-cli/Cargo.toml | head -n 1)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::The tag is $GITHUB_REF_NAME, the version is $version."; exit 1; }
+
+      - name: Build
+        shell: bash
+        run: |
+          here=$PWD cargo=${CARGO_HOME:-$HOME/.cargo}
+          if [ "$RUNNER_OS" = Windows ]; then here=$(cygpath -w "$here") cargo=$(cygpath -w "$cargo"); fi
+          export RUSTFLAGS="--remap-path-prefix=$here=. --remap-path-prefix=$cargo=cargo"
+          cargo build --release --locked -p eva-cli
+
+      - name: Pack (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: sh ./pack.sh target/release/eva "${{ matrix.name }}" dist
+
+      - name: Pack (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\pack.ps1 target\release\eva.exe dist
+
+      - name: Keep the archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: Verify the archives and publish tags
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Get the archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: files
+          merge-multiple: true
+
+      - name: Check all five archives before publishing
+        shell: bash
+        working-directory: files
+        run: |
+          set -euo pipefail
+          archives=(eva-agent-{linux,macos}-{x86_64,aarch64}.tar.gz eva-agent-windows-x86_64.zip)
+          shopt -s dotglob nullglob
+          entries=(*)
+          [[ ${#entries[@]} -eq 10 ]] || { echo "::error::Expected five archives and five checksums."; exit 1; }
+          for file in "${archives[@]}"; do
+            [[ -f "$file" && -s "$file" && ! -L "$file" && -f "$file.sha256" && ! -L "$file.sha256" ]]
+            # PowerShell adds a carriage return to the Windows checksum.
+            diff -u <(sha256sum "$file") <(sed 's/\r$//' "$file.sha256")
+          done
+
+      - name: Publish the archives
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Never replace a published archive or finish a previous draft on a rerun.
+          # Creation fails if the release already exists.
+          # install.sh takes the newest release that is not a trial.
+          case "$GITHUB_REF_NAME" in *-*) trial=--prerelease ;; *) trial= ;; esac
+          gh release create "$GITHUB_REF_NAME" $trial --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes "Install or update with the line in the README. What changed: https://github.com/jamesarslan/eva-agent-workspace/blob/main/CHANGELOG.md" files/*

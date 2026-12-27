@@ -168,6 +168,20 @@ pub fn autostart_status_for(host: &dyn SetupHost, data_dir: &Path) -> AutostartS
     }
 }
 
+/// The data folder of the Eva that this program belongs to: `--home`, then `EVA_HOME`, then the usual one.
+pub fn own_data_dir(home: &Path) -> PathBuf {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let env = std::env::var("EVA_HOME").ok();
+    data_dir_from(&args, env.as_deref(), home)
+}
+
+fn data_dir_from(args: &[String], env: Option<&str>, home: &Path) -> PathBuf {
+    let given = args.iter().enumerate().find_map(|(i, arg)| {
+        if arg == "--home" { args.get(i + 1).map(String::as_str) } else { arg.strip_prefix("--home=") }
+    });
+    given.or(env).map(str::trim).filter(|dir| !dir.is_empty()).map_or_else(|| home.join(".eva-runtime"), PathBuf::from)
+}
+
 /// Returns `true` only when a start-up unit exists and points at `data_dir`.
 pub fn is_autostart_registered_for(host: &dyn SetupHost, data_dir: &Path) -> bool {
     matches!(
@@ -626,5 +640,23 @@ fn run_service_cmd_output(
                 out.status_code
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_knows_its_own_data_folder() {
+        let at = |args: &[&str], env| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            data_dir_from(&args, env, Path::new("/home/user"))
+        };
+        assert_eq!(at(&[], None), Path::new("/home/user/.eva-runtime"));
+        assert_eq!(at(&[], Some("/srv/eva")), Path::new("/srv/eva"));
+        assert_eq!(at(&["--home", "/srv/two"], Some("/srv/eva")), Path::new("/srv/two"));
+        assert_eq!(at(&["--home=/srv/two"], None), Path::new("/srv/two"));
+        assert_eq!(at(&["--home"], Some(" ")), Path::new("/home/user/.eva-runtime"));
     }
 }

@@ -1,4 +1,5 @@
-//! Model download subcommand (`eva models get`).
+//! `eva models`: the models to download (`list`, `get`) and the models of the accounts, which Chat
+//! and Work offer in their menu (see `models_menu_cmd`).
 
 use std::env;
 use std::io::{self, IsTerminal, Write};
@@ -12,6 +13,7 @@ use eva_catalog::{
 };
 use serde::Serialize;
 
+use crate::models_menu_cmd::MenuAction;
 use crate::{default_models_dir, emit_error, format_bytes, out_line, print_json, Style};
 
 pub(crate) const HUB_TOKEN_ENV: &str = "EVA_HUB_TOKEN";
@@ -27,6 +29,10 @@ pub(crate) enum ModelsAction {
         /// Path to a custom model catalog JSON file.
         #[arg(long)]
         catalog: Option<PathBuf>,
+
+        /// Also list the models that need other hardware or more memory.
+        #[arg(long)]
+        all: bool,
     },
 
     /// Download and verify a model from the catalog.
@@ -49,6 +55,12 @@ pub(crate) enum ModelsAction {
         #[arg(long)]
         hub: Option<String>,
     },
+
+    /// Measure a model server of your own for about a minute and say how many agents are good for it.
+    Tune(crate::tune_cmd::TuneArgs),
+
+    #[command(flatten)]
+    Menu(MenuAction),
 }
 
 #[derive(Serialize)]
@@ -72,9 +84,12 @@ pub(crate) fn run_models_action(
     style: &Style,
 ) -> io::Result<ExitCode> {
     match action {
-        ModelsAction::List { library, catalog } => crate::run_models(
+        ModelsAction::Tune(args) => crate::tune_cmd::run(&args, json),
+        ModelsAction::Menu(action) => crate::models_menu_cmd::run(action, json),
+        ModelsAction::List { library, catalog, all } => crate::run_models(
             library.as_deref().or(parent_library),
             catalog.as_deref().or(parent_catalog),
+            all,
             json,
             style,
         ),

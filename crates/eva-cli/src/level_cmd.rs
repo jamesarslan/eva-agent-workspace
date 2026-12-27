@@ -31,16 +31,21 @@ pub(crate) struct LevelArgs {
 /// The sentence used when Turbo is asked for without its phrase.
 pub(crate) const TURBO_NEEDS_PHRASE: &str = "Turbo needs the word `turbo` typed at this computer. Run `eva level turbo` in a terminal, or pass `--confirm turbo`.";
 
+/// For what an agent may have cut loose from itself.
+pub(crate) const NOBODY_ASKS: &str = "The level was not changed. Eva sees nobody who asks for this. Run it in a terminal.";
+
 pub(crate) fn run_level(args: LevelArgs, json: bool, style: &Style) -> io::Result<ExitCode> {
-    let home = crate::factory_cmd::resolve_eva_home();
+    let home = crate::base::resolve_eva_home();
     // A raise needs a person at the computer: refused when Eva itself started this command (a
     // worker, a chat command or a check), whatever phrase or flag it brings.
     if let Some(to) = args.level.as_deref().and_then(|raw| WorkLevel::parse(raw).ok()) {
         let from = eva_worklevel::load(&home).level;
-        if let Some(msg) =
-            eva_worklevel::worker_raise_refusal(from, to, eva_worklevel::started_by_eva())
-        {
+        // Lowering it is free, so nobody has to be asked, and it also works when Eva does not answer.
+        if let Some(msg) = eva_worklevel::worker_raise_refusal(from, to, to > from && crate::asking_off::started_by_eva()) {
             return emit_error(&msg, json, 2);
+        }
+        if to > from && crate::asking_off::nobody_asks() {
+            return emit_error(NOBODY_ASKS, json, 2);
         }
     }
     let stdin = io::stdin();
@@ -95,16 +100,16 @@ pub(crate) fn run_level_with<R: BufRead>(
         out_line(&format!(
             "This computer is now at the {} level: {}",
             to.title(),
-            to.tagline()
+            tagline(to)
         ))?;
     } else {
         out_line(&format!(
             "This computer is already at the {} level: {}",
             to.title(),
-            to.tagline()
+            tagline(to)
         ))?;
     }
-    out_line(to.summary())?;
+    out_line(summary(to))?;
     if to == WorkLevel::Turbo {
         out_line(&style.yellow(
             "Lower it again from here or from any app: eva level balanced (or eva level safe).",
@@ -119,35 +124,20 @@ fn show(home: &Path, json: bool, style: &Style) -> io::Result<ExitCode> {
     }
     let broken = eva_worklevel::read(home).err();
     let current = eva_worklevel::load(home);
-    let level = current.level;
-    out_line(&format!("Safety level: {} — {}", level.title(), level.tagline()))?;
-    out_line(level.summary())?;
+    // A new install begins with the first command that keeps something.
+    let level = if current.set_at.is_none() && broken.is_none() { eva_worklevel::usual(home) } else { current.level };
+    out_line(&format!("Safety level: {} — {}", level.title(), tagline(level)))?;
+    out_line(summary(level))?;
     if let Some(msg) = broken {
         out_line(&style.yellow(&msg))?;
     }
-    out_line("")?;
-    out_line("Without asking:")?;
-    for item in level.without_asking() {
-        out_line(&format!("  - {item}"))?;
-    }
-    if !level.asks_first().is_empty() {
-        out_line("Stops and asks first:")?;
-        for item in level.asks_first() {
-            out_line(&format!("  - {item}"))?;
-        }
-    }
-    out_line("What this level cannot promise:")?;
-    for item in level.limits() {
-        out_line(&format!("  - {item}"))?;
-    }
-    out_line(&format!(
-        "Factory levels allowed: {}",
-        level.factory_levels().join(", ")
-    ))?;
+    #[cfg(feature = "full")]
+    for_workers(level)?;
     out_line("")?;
     match (&current.set_at, current.set_from) {
         (Some(at), Some(from)) => out_line(&format!("Set {} at {at}.", from.plain()))?,
-        _ => out_line("Never set: Eva starts at Safe.")?,
+        _ if level != current.level => out_line(&format!("Not set yet: a new Eva starts at {}.", level.title()))?,
+        _ => out_line("Never set: Eva stays at Safe.")?,
     }
     let history = eva_worklevel::history(home, 5);
     if !history.is_empty() {
@@ -164,21 +154,77 @@ fn show(home: &Path, json: bool, style: &Style) -> io::Result<ExitCode> {
     }
     out_line("")?;
     out_line("Change it at this computer: eva level safe | eva level balanced | eva level turbo")?;
+    #[cfg(feature = "full")]
     out_line("Lowering also works from the web app and the phone; raising only works here.")?;
     Ok(ExitCode::SUCCESS)
 }
 
-/// What Turbo means, printed before asking for the phrase (by `eva level turbo` and `eva setup`).
-pub(crate) fn turbo_explanation() -> Vec<String> {
+#[cfg(feature = "full")]
+fn for_workers(level: WorkLevel) -> io::Result<()> {
+    out_line("")?;
+    out_line("Without asking:")?;
+    for item in level.without_asking() {
+        out_line(&format!("  - {item}"))?;
+    }
+    if !level.asks_first().is_empty() {
+        out_line("Stops and asks first:")?;
+        for item in level.asks_first() {
+            out_line(&format!("  - {item}"))?;
+        }
+    }
+    out_line("What this level cannot promise:")?;
+    for item in level.limits() {
+        out_line(&format!("  - {item}"))?;
+    }
+    out_line(&format!("Factory levels allowed: {}", level.factory_levels().join(", ")))
+}
+
+#[cfg(feature = "full")]
+pub(crate) fn tagline(level: WorkLevel) -> &'static str {
+    level.tagline()
+}
+
+/// One short sentence. The agent alone has conversations in a folder and no workers.
+#[cfg(not(feature = "full"))]
+pub(crate) fn tagline(level: WorkLevel) -> &'static str {
+    match level {
+        WorkLevel::Safe => "Eva asks first.",
+        WorkLevel::Balanced => "Eva works, and asks before risky steps.",
+        WorkLevel::Turbo => "Eva works, and `--allow all` ends every question.",
+    }
+}
+
+#[cfg(feature = "full")]
+pub(crate) fn summary(level: WorkLevel) -> &'static str {
+    level.summary()
+}
+
+/// What the level means, in plain words.
+#[cfg(not(feature = "full"))]
+pub(crate) fn summary(level: WorkLevel) -> &'static str {
+    match level {
+        WorkLevel::Safe => "Eva reads the project and asks before each change of a file and each command.",
+        WorkLevel::Balanced => "In a project Eva edits files and runs tests alone. In Smart she runs harmless commands too and asks before risky steps (a push, installing packages, deleting outside the project). There is no sandbox: commands run with your rights.",
+        WorkLevel::Turbo => "Conversations start as at Balanced. With `--allow all` Eva runs any command your account can run, including deleting files anywhere you can. Use a spare machine or a container for that.",
+    }
+}
+
+#[cfg(feature = "full")]
+fn limits_of_turbo() -> Vec<String> {
     let t = WorkLevel::Turbo;
-    let mut lines = vec![
-        format!("Turbo: {}", t.tagline()),
-        t.summary().to_string(),
-        "Without asking:".to_string(),
-    ];
+    let mut lines = vec!["Without asking:".to_string()];
     lines.extend(t.without_asking().iter().map(|s| format!("  - {s}")));
     lines.push("What Turbo cannot promise:".to_string());
     lines.extend(t.limits().iter().map(|s| format!("  - {s}")));
+    lines
+}
+
+/// What Turbo means, printed before asking for the phrase.
+pub(crate) fn turbo_explanation() -> Vec<String> {
+    let t = WorkLevel::Turbo;
+    let lines = vec![format!("Turbo: {}", tagline(t)), summary(t).to_string()];
+    #[cfg(feature = "full")]
+    let lines = [lines, limits_of_turbo()].concat();
     lines
 }
 
@@ -311,7 +357,9 @@ mod tests {
     #[test]
     fn turbo_explanation_says_what_it_means() {
         let text = turbo_explanation().join("\n");
+        #[cfg(feature = "full")]
         assert!(text.contains("Workers can change or delete files without asking."));
+        #[cfg(feature = "full")]
         assert!(text.contains("Work sessions and Chat still follow their own approval rules."));
         assert!(text.contains("including deleting files anywhere you can"));
         assert!(text.contains("spare machine or a container"));

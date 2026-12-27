@@ -144,7 +144,7 @@ pub fn serve() -> io::Result<ExitCode> {
     let alias = std::env::var("EVA_NEPTUNE_GRAPH").unwrap_or_default();
     if !valid_alias(&alias) {
         return Err(io::Error::other(
-            "Choose one registered NeptuneMemory graph alias in Plugins.",
+            "Choose one registered NeptuneMemory graph alias.",
         ));
     }
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());

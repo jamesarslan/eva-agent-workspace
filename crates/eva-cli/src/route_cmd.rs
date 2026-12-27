@@ -20,6 +20,7 @@ use std::process::ExitCode;
 use eva_control::{Api, CallError, Io, OrderCommand, Prog, RouteArgs};
 use serde_json::Value;
 
+use crate::by_window::ByWindow;
 use crate::daemon_client::{DaemonClient, DaemonError};
 use crate::project_cmd::{local_socket_path, socket_request};
 
@@ -62,6 +63,12 @@ impl Api for EvaApi {
     }
 }
 
+/// What new chats start with, as the running Eva says it. Nothing without a running Eva or a model.
+pub(crate) fn what_answers() -> Option<String> {
+    let (status, order) = EvaApi::connect().call("GET", eva_control::ORDER_PATH, None).ok()?;
+    (status == 200).then(|| eva_control::chats_line(&order)).flatten()
+}
+
 fn finish(code: io::Result<u8>, out: &mut dyn Write) -> io::Result<ExitCode> {
     let code = code?;
     out.flush()?;
@@ -71,7 +78,7 @@ fn finish(code: io::Result<u8>, out: &mut dyn Write) -> io::Result<ExitCode> {
 /// `eva route ...`. `started_by_eva`: started by Eva or one of its workers (may look, not change).
 pub(crate) fn run_route(args: RouteArgs, json: bool, started_by_eva: bool) -> io::Result<ExitCode> {
     let api = EvaApi::connect();
-    let mut out = io::stdout().lock();
+    let mut out = ByWindow::new(io::stdout().lock());
     let mut err = io::stderr();
     let code = eva_control::run_route(
         &api,
@@ -90,7 +97,7 @@ pub(crate) fn run_route(args: RouteArgs, json: bool, started_by_eva: bool) -> io
 /// `eva lanes order|use|skip|unskip`: the order the running Eva uses (no restart).
 pub(crate) fn run_order(cmd: OrderCommand, json: bool) -> io::Result<ExitCode> {
     let api = EvaApi::connect();
-    let mut out = io::stdout().lock();
+    let mut out = ByWindow::new(io::stdout().lock());
     let mut err = io::stderr();
     let code = eva_control::run_order(
         &api,

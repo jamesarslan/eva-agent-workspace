@@ -1,0 +1,94 @@
+//! How much a Work session does without asking, and how to change that while it runs.
+use super::{
+    check_trust_ceiling, HarnessKind, LiveWorkSession, TrustMode, WorkSessionError, WorkSessionManager,
+};
+use crate::work_policy::{access_label, access_options, TrustModeOption};
+use rusqlite::params;
+use serde_json::{json, Value};
+
+const FIXED: &str = "This session's access cannot change. Start a new session to choose another one.";
+const REVIEWED: &str = "This session does a reviewed job. Start a new session to give it more access.";
+
+impl LiveWorkSession {
+    pub(super) fn trust_mode(&self) -> TrustMode {
+        *self.access.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The choices for a session that runs, and from when a change counts.
+    fn choices(&self) -> (Vec<TrustModeOption>, &'static str) {
+        let options = access_options(self.harness, eva_worklevel::current_level(&self.db.data_dir()));
+        match self.harness {
+            HarnessKind::Eva if self.native_tools => (options, "Counts from the next step."),
+            HarnessKind::Omp => (options, "Counts from the next edit or command. What OMP reads without asking stays as it was when this session started."),
+            HarnessKind::Codex | HarnessKind::Claude => (options, "Counts from your next message."),
+            HarnessKind::Acp(_) => (options, "Counts from the next step it asks about. To and from the way that only reads, it counts from your next message."),
+            HarnessKind::Eva | HarnessKind::Freehand => (Vec::new(), FIXED),
+        }
+    }
+
+    fn access_state(&self) -> Value {
+        let (options, counts) = self.choices();
+        let now = self.trust_mode();
+        json!({"trust_mode": now.as_str(), "access": access_label(self.harness, self.native_tools, now),
+            "options": options, "counts": counts, "everything": self.everything().is_some()})
+    }
+
+    /// A job that was reviewed before it started keeps the limits of that review.
+    fn review_allows(&self, mode: TrustMode) -> Result<(), WorkSessionError> {
+        let Some(assignment) = &self.assignment else { return Ok(()) };
+        let role = assignment.role(&self.db).map_err(|m| WorkSessionError::conflict("assignment_changed", m))?;
+        let asks = role.is_some_and(|role| role.prefs.options.ask_changes);
+        if mode == TrustMode::Turbo || asks && matches!(mode, TrustMode::Edits | TrustMode::ExperiencedEngineer) {
+            return Err(WorkSessionError::conflict("reviewed_job", REVIEWED));
+        }
+        Ok(())
+    }
+}
+
+impl WorkSessionManager {
+    pub(crate) fn session_access(&self, id: &str) -> Result<Value, WorkSessionError> {
+        Ok(self.running(id)?.access_state())
+    }
+
+    /// Change the access of a session that runs. The computer's level stays the limit.
+    pub(crate) fn change_access(&self, actor: &str, id: &str, raw: &str) -> Result<Value, WorkSessionError> {
+        let live = self.running(id)?;
+        let mode = TrustMode::parse(raw).map_err(|m| WorkSessionError::bad_request("invalid_trust_mode", m))?;
+        check_trust_ceiling(mode, self.current_work_level()).map_err(WorkSessionError::Forbidden)?;
+        let (options, _) = live.choices();
+        if !options.iter().any(|option| option.id == mode.as_str() && option.allowed) {
+            return Err(WorkSessionError::conflict("access_fixed", FIXED));
+        }
+        live.review_allows(mode)?;
+        // One mode counts at a time, so another choice ends "Allow everything".
+        if self.db.ask_again(&live.scope()) {
+            self.db.append_audit(actor, "asking_on", &format!("work/{id} changed to {}", mode.as_str()));
+            self.asks_again(id);
+        }
+        let mut access = live.access.write().unwrap_or_else(|p| p.into_inner());
+        if *access != mode {
+            self.db
+                .open_conn()
+                .and_then(|conn| {
+                    conn.execute("UPDATE work_sessions SET trust_mode = ?1 WHERE id = ?2", params![mode.as_str(), id])
+                        .map_err(|e| e.to_string())
+                })
+                .map_err(WorkSessionError::Internal)?;
+            *access = mode;
+            drop(access);
+            live.revoke_grants();
+            let label = access_label(live.harness, live.native_tools, mode);
+            live.append_event("status", json!({"state": "access_changed", "trust_mode": mode.as_str(),
+                "access": label, "text": format!("Access changed to {label}.")}));
+            self.db.append_audit(actor, "work_session_access", &format!("session={id} trust_mode={}", mode.as_str()));
+        } else {
+            drop(access);
+        }
+        Ok(live.access_state())
+    }
+
+    fn running(&self, id: &str) -> Result<std::sync::Arc<LiveWorkSession>, WorkSessionError> {
+        self.get_live(id).filter(|live| live.is_live())
+            .ok_or_else(|| WorkSessionError::conflict("not_running", "Resume this session first."))
+    }
+}

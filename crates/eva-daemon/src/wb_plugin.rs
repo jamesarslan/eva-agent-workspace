@@ -261,6 +261,23 @@ pub(crate) fn run_for_pid_at(pid: i64, created: f64, instances: &[Value]) -> Opt
         .map(|(i, _)| i)
 }
 
+/// The id of the run that was just started. It exists a moment after the program that works on it,
+/// so this waits for it a little.
+pub fn id_of_started(wb_bin: &str, output: &str) -> Option<String> {
+    if let Some(id) = extract_run_id(output) {
+        return Some(id);
+    }
+    let (pid, started) = (crate::route::pid_of(output)?, crate::runs::now_epoch());
+    for _ in 0..12 {
+        let listed = run_wb_json(wb_bin, &["status", "--json"]).ok()?;
+        if let Some(run) = run_for_pid_at(pid, started, listed["instances"].as_array()?) {
+            return run["instance_id"].as_str().map(str::to_string);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    None
+}
+
 /// The task as one short line: first non-empty line, at most [`FINISHED_TASK_CHARS`] characters.
 /// Empty when there is no task or the line may hold a secret.
 pub(crate) fn task_line(task: &str) -> String {
@@ -570,7 +587,12 @@ pub fn launch_wb_task(
 }
 
 /// The sentence used when a swarm is asked for at Safe.
-pub const SAFE_REFUSES_SWARM: &str = "This computer is at the Safe level, and a swarm runs several workers that cannot be held to it, so Eva did not start it. Run one task instead, or raise the level at the computer with `eva level balanced`.";
+pub fn safe_refuses_swarm() -> String {
+    format!(
+        "This computer is at the Safe level, and a swarm runs several workers that cannot be held to it, so Eva did not start it. Run one task instead, or raise the level at the computer with `{}`.",
+        WorkLevel::Balanced.raise_command()
+    )
+}
 
 /// The sentence used when the computer is at Safe but the installed wb has no `--safety`.
 pub const SAFE_NEEDS_NEWER_WB: &str = "This computer is at the Safe level, but the installed wb cannot keep its workers to that level (it has no --safety option). Update wb, then run again.";
@@ -643,7 +665,8 @@ pub fn launch_wb_task_with(
     if out.status.success() {
         Ok(if text.is_empty() { "Detached wb run spawned.".into() } else { text })
     } else {
-        Err(format!("wb run failed: {err} {text}"))
+        // The workbench says itself what failed.
+        Err([err, text].join(" ").trim().to_string())
     }
 }
 
@@ -658,7 +681,7 @@ pub fn launch_wb_swarm(
     work: WorkLevel,
 ) -> Result<Value, String> {
     if work == WorkLevel::Safe {
-        return Err(SAFE_REFUSES_SWARM.to_string());
+        return Err(safe_refuses_swarm());
     }
     // The same folder limit as a single run (`crate::run_folders`).
     let folder = crate::run_folders::check(cfg, repo).map_err(|r| r.sentence())?;

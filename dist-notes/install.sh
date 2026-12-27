@@ -9,6 +9,10 @@ PROGRAMS="eva eva-d wb eva-evals"
 MANIFEST_NAME=".eva-installed-files"
 META_NAME=".eva-install-meta"
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# Only the bundle for macOS has the program that writes English speech down.
+if [ -f "$SCRIPT_DIR/bin/eva-ears" ]; then
+    PROGRAMS="$PROGRAMS eva-ears"
+fi
 
 BIN_DIR="${HOME:-}/.local/bin"
 DRY_RUN=0
@@ -845,8 +849,11 @@ else
     printf 'Recorded install details in %s\n' "$META_PATH"
 fi
 
+# Until the folder is on the PATH, only the whole path finds eva.
+EVA_COMMAND=$BIN_DIR/eva
 case ":${PATH:-}:" in
     *":$BIN_DIR:"*)
+        EVA_COMMAND=eva
         printf '%s is already on your PATH.\n' "$BIN_DIR"
         ;;
     *)
@@ -872,11 +879,17 @@ case ":${PATH:-}:" in
         ;;
 esac
 
+# This bundle has the agent for the terminal too, so a copy that was installed alone is not needed.
+AGENT_ALONE="${HOME:-}/.local/share/eva-agent"
+if [ -f "$AGENT_ALONE/eva" ] && [ -f "$AGENT_ALONE/uninstall.sh" ]; then
+    printf 'The agent alone is also installed in %s. This bundle has it already. Remove that copy with: sh "%s/uninstall.sh"\n' "$AGENT_ALONE" "$AGENT_ALONE"
+fi
+
 scan_startup_units
 if [ "$DRY_RUN" -eq 1 ]; then
-    printf '[dry-run] No files were changed. After a real install, run: eva setup\n'
+    printf '[dry-run] No files were changed. After a real install, run: %s setup\n' "$EVA_COMMAND"
 else
-    printf 'Done. Next, run: eva setup\n'
+    printf 'Done. Next, run: %s setup\n' "$EVA_COMMAND"
 fi
 if [ -n "$OTHER_UNITS" ]; then
     printf 'Another Eva start-up unit already exists on this computer; run "eva setup --no-autostart" to keep the other one'\''s start-up unit as it is (see "Installing beside another Eva" in README.txt).\n'

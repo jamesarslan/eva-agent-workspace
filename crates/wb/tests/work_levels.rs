@@ -47,7 +47,7 @@ fn init_git_repo(label: &str) -> (PathBuf, PathBuf) {
 
 fn run_wb(home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wb"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("USERPROFILE", home)
         .env("EVA_HOME", home)
         .env_remove("WB_CRITIC")

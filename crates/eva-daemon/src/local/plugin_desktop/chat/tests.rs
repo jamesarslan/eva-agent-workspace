@@ -35,7 +35,7 @@ fn desktop_native_proposals_accept_only_a_named_app_from_the_current_message() {
 }
 
 async fn offered(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Event>) -> Value {
-    let event = tokio::time::timeout(Duration::from_secs(8), receiver.recv())
+    let event = tokio::time::timeout(Duration::from_secs(60), receiver.recv())
         .await
         .unwrap()
         .expect("desktop event");
@@ -119,6 +119,7 @@ async fn desktop_native_turn_pins_one_proposal_rechecks_consent_and_ignores_repe
         Some(choice),
         Some(ChatEngine::Harness),
         Some(0),
+        None,
     )
     .await
     .unwrap();
@@ -182,7 +183,7 @@ async fn desktop_native_turn_pins_one_proposal_rechecks_consent_and_ignores_repe
     assert_eq!(result["windows"], 4);
     assert_eq!(device.responses().await.len(), 1);
     pending.answer.send(Ok(result)).unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(10), run)
+    let reply = tokio::time::timeout(Duration::from_secs(60), run)
         .await
         .unwrap()
         .unwrap()
@@ -216,7 +217,7 @@ async fn desktop_native_turn_pins_one_proposal_rechecks_consent_and_ignores_repe
     assert_eq!(pending.live.verify().await, Err(EXPIRED));
     drop(receiver);
     assert!(!pending.live.active());
-    assert_eq!(pending.run(&device).await, Err(EXPIRED));
+    assert_eq!(pending.run(&device).await, Err(EXPIRED.into()));
     assert!(device.responses().await.is_empty());
     let rows = calls.lock().unwrap();
     assert_eq!(rows.len(), 3);

@@ -25,11 +25,12 @@ pub(super) fn list(ctx: &ServerContext, dot: &str, query: &str) -> Value {
         .filter(|&n| n > 0)
         .unwrap_or(200)
         .min(1000);
+    let archived = query_param(query, "archived").as_deref() == Some("true");
     let state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
     let mut items: Vec<_> = state
         .threads
         .iter()
-        .filter(|t| t["dot_id"] == dot)
+        .filter(|t| t["dot_id"] == dot && t["archived_at"].is_string() == archived)
         .collect();
     items.sort_by(|a, b| {
         b["updated_at"]
@@ -95,8 +96,12 @@ pub(super) fn save(ctx: &ServerContext, dot: &str, id: Option<&str>, body: &[u8]
     };
     if let Some(idx) = index {
         let moving = input.contains_key("project_id");
-        if !moving && title.is_none() {
-            return bad("Send a new title, or a project_id (null for no project).");
+        let archived = input.get("archived").and_then(Value::as_bool);
+        if !moving && title.is_none() && archived.is_none() {
+            return bad("Send a new title, a project_id (null for no project), or archived.");
+        }
+        if let Some(archived) = archived {
+            state.threads[idx]["archived_at"] = if archived { json!("2026-12-03T16:41:00Z") } else { Value::Null };
         }
         if moving && state.threads[idx]["project_id"] != project {
             if let Some(reason) = blocked(&state, idx) {
@@ -120,6 +125,81 @@ pub(super) fn save(ctx: &ServerContext, dot: &str, id: Option<&str>, body: &[u8]
     });
     state.threads.push(thread.clone());
     ("200 OK", json!({"thread":thread}))
+}
+
+const NO_CHAT: &str = "There is no such chat. It may have been removed.";
+
+fn move_thread(ctx: &ServerContext, dot: &str, id: &str, delete: bool) -> Reply {
+    let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    let PreviewState { threads, deleted_threads, .. } = &mut *state;
+    let (from, to) = if delete { (threads, deleted_threads) } else { (deleted_threads, threads) };
+    let Some(index) = from.iter().position(|t| t["dot_id"] == dot && t["id"] == id) else {
+        return ("404 Not Found", json!({"code":"no_such_thread","error":NO_CHAT}));
+    };
+    let thread = from.remove(index);
+    to.push(thread);
+    ("200 OK", json!({"ok":true,"undo_seconds":60}))
+}
+
+pub(super) fn delete(ctx: &ServerContext, dot: &str, id: &str) -> Reply {
+    move_thread(ctx, dot, id, true)
+}
+
+pub(super) fn restore(ctx: &ServerContext, dot: &str, id: &str) -> Reply {
+    move_thread(ctx, dot, id, false)
+}
+
+pub(super) fn search(ctx: &ServerContext, dot: &str, words: &str) -> Value {
+    let words: Vec<String> = words.split_whitespace().map(str::to_lowercase).collect();
+    let state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    let found: Vec<Value> = state.threads.iter().filter(|t| t["dot_id"] == dot).filter_map(|t| {
+        let message = state.messages.iter().rev().find(|m| {
+            let text = m["content"].as_str().unwrap_or_default().to_lowercase();
+            m["dot_id"] == dot && m["thread_id"] == t["id"] && words.iter().all(|w| text.contains(w))
+        })?;
+        let line = message["content"].as_str()?.lines()
+            .find(|l| words.iter().any(|w| l.to_lowercase().contains(w)))?.trim();
+        Some(json!({"thread_id":t["id"],"title":t["title"],"archived":t["archived_at"].is_string(),
+            "message_id":message["id"],"sender":message["sender"],"line":line,"created_at":message["created_at"]}))
+    }).collect();
+    json!({ "found": if words.is_empty() { Vec::new() } else { found } })
+}
+
+pub(super) fn save_file(ctx: &ServerContext, name: &str, bytes: &[u8]) -> Value {
+    let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    let id = format!("{:032x}", state.chat_files.len() + 1);
+    let file = file_facts(&id, name, bytes);
+    state.chat_files.insert(id, (file.clone(), bytes.to_vec()));
+    json!({ "file": file })
+}
+
+/// What Eva says about a file that arrived, in a chat or in a Work session.
+pub(super) fn file_facts(id: &str, name: &str, bytes: &[u8]) -> Value {
+    let (kind, mime) = if bytes.starts_with(b"\x89PNG") || bytes.starts_with(b"\xff\xd8\xff") {
+        ("image", "image/png")
+    } else if bytes.get(4..8) == Some(b"ftyp") {
+        ("video", "video/mp4")
+    } else if bytes.starts_with(b"%PDF-") {
+        ("pdf", "application/pdf")
+    } else if bytes.contains(&0) {
+        ("file", "application/octet-stream")
+    } else {
+        ("text", "text/plain")
+    };
+    let mut file = json!({"id":id,"name":name,"kind":kind,"mime":mime,"size":bytes.len()});
+    if kind == "video" {
+        file["seconds"] = json!(437);
+    }
+    if kind == "pdf" {
+        file["pages"] = json!(2);
+    }
+    file
+}
+
+pub(super) fn file(ctx: &ServerContext, id: &str) -> Option<(String, Vec<u8>)> {
+    let state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    let (file, bytes) = state.chat_files.get(id)?;
+    Some((file["mime"].as_str()?.to_string(), bytes.clone()))
 }
 
 fn conflict() -> Reply {

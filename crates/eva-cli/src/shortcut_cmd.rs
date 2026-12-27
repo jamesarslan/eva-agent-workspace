@@ -219,6 +219,11 @@ fn shortcut_path_for(platform: Platform, home: &Path) -> PathBuf {
     }
 }
 
+/// Where the desktop looks for `Icon=eva`, for the menu entry and for Eva's notifications.
+fn linux_icon_path(home: &Path) -> PathBuf {
+    home.join(".local/share/icons/hicolor/192x192/apps/eva.png")
+}
+
 fn legacy_windows_launcher_path(data_dir: &Path) -> PathBuf {
     data_dir.join("Eva-launcher.vbs")
 }
@@ -303,7 +308,7 @@ fn linux_desktop_entry(eva_bin: &Path) -> String {
          Type=Application\n\
          Name=Eva\n\
          Comment=Open Eva's web interface\n\
-         Exec=\"{exe}\" open --app\n\
+         Exec=\"{exe}\" open --app --start\n\
          Icon=eva\n\
          Terminal=false\n\
          Categories=Utility;Development;\n"
@@ -381,6 +386,9 @@ pub(crate) fn run_shortcut_with_host(
         let changed = shortcut_exists || launcher_exists;
 
         if !args.dry_run {
+            if platform == Platform::Linux {
+                let _ = fs::remove_file(linux_icon_path(&home));
+            }
             if shortcut_exists {
                 if let Err(e) = fs::remove_file(&shortcut_path) {
                     return emit_error(
@@ -472,6 +480,10 @@ pub(crate) fn run_shortcut_with_host(
         }
         match platform {
             Platform::Linux => {
+                // Without the picture the entry still works.
+                let icon = linux_icon_path(&home);
+                let _ = icon.parent().map(fs::create_dir_all);
+                let _ = fs::write(&icon, include_bytes!("../../../brand/png/eva-192.png"));
                 if let Err(e) = fs::write(&shortcut_path, &content) {
                     return emit_error(
                         &format!(
@@ -678,8 +690,9 @@ mod tests {
         assert_eq!(created, ExitCode::SUCCESS);
         let text = fs::read_to_string(&desktop_file).unwrap();
         assert!(text.contains("[Desktop Entry]"));
-        assert!(text.contains("Exec=\"/usr/local/bin/eva\" open --app"));
+        assert!(text.contains("Exec=\"/usr/local/bin/eva\" open --app --start"));
         assert!(text.contains("Icon=eva"));
+        assert!(linux_icon_path(&host.home).is_file());
 
         // Remove deletes it cleanly and is idempotent.
         let removed = run_shortcut_with_host(
@@ -693,7 +706,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(removed, ExitCode::SUCCESS);
-        assert!(!desktop_file.exists());
+        assert!(!desktop_file.exists() && !linux_icon_path(&host.home).exists());
 
         let removed_again = run_shortcut_with_host(
             &ShortcutArgs {

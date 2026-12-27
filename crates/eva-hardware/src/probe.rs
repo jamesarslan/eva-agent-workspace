@@ -188,6 +188,13 @@ pub trait SystemProbe {
     }
 }
 
+/// Bytes in a whole-number percentage of `total`. `None` for anything that is not 0 to 100.
+#[cfg(any(target_os = "macos", test))]
+fn share_of(total: u64, percent: &str) -> Option<u64> {
+    let percent = percent.trim().parse::<u64>().ok().filter(|p| *p <= 100)?;
+    Some(total / 100 * percent)
+}
+
 /// Thin host probe backed by the real operating system and `sysinfo`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealProbe;
@@ -220,7 +227,17 @@ impl SystemProbe for RealProbe {
         let sys = System::new_with_specifics(
             RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
         );
-        Some((sys.total_memory(), sys.available_memory()))
+        let (total, available) = (sys.total_memory(), sys.available_memory());
+        // On a Mac with a loaded model, counting pages reports nothing free although macOS can
+        // still hand out memory. Use the share that macOS itself reports.
+        #[cfg(target_os = "macos")]
+        {
+            let out = run_command(&["/usr/sbin/sysctl", "-n", "kern.memorystatus_level"], Duration::from_secs(2));
+            if let Some(bytes) = share_of(total, &out.stdout).filter(|_| out.status == Some(0)) {
+                return Some((total, bytes));
+            }
+        }
+        Some((total, available))
     }
 
     fn cpu_name(&self) -> String {
@@ -397,5 +414,24 @@ fn is_executable(path: &Path) -> bool {
     #[cfg(not(unix))]
     {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_memory_follows_the_share_macos_reports() {
+        assert_eq!(share_of(48 << 30, "21\n"), Some((48u64 << 30) / 100 * 21));
+        assert_eq!(share_of(100, "0"), Some(0));
+        for odd in ["", "-1", "101", "a lot"] {
+            assert_eq!(share_of(100, odd), None, "{odd}");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let (total, free) = RealProbe.ram_bytes().unwrap();
+            assert!(total > 0 && free <= total);
+        }
     }
 }

@@ -7,11 +7,10 @@
     const end = performance.now() + 5000;
     while (!probe()) {
       if (performance.now() > end) throw new Error(why + " " + agent + " reads " + reads +
-        " selected " + (engine()?.value || "missing") + ", account " + (el("chat-model-connection")?.value === api.id));
+        " selected " + (boxKit.agent() || "missing") + ", account " + (boxKit.account() === api.id));
       await new Promise(resolve => requestAnimationFrame(resolve));
     }
   };
-  const engine = () => el("chat-composer-engine");
   const send = () => el("chat-send-btn");
   const api = { id:"shared:studio", label:"Studio", ready:true, chat_agents:["omp","pi"] };
   const thread = { id:"th-main", title:"General" };
@@ -60,22 +59,20 @@
       location.hash = "#/first-steps";
       await wait(() => reads > before, "refresh agent availability");
       location.hash = "#/";
-      await wait(() => engine()?.value === selected &&
-        el("chat-model-connection")?.value === api.id &&
+      await wait(() => boxKit.agent() === selected &&
+        boxKit.account() === api.id &&
         document.querySelector(".chat-thread")?.textContent.includes("Original answer " + revision), "lost the saved route");
       const text = el("chat-input");
       text.value = "Continue the example";
       text.dispatchEvent(new Event("input", {bubbles:true}));
-      const option = engine().selectedOptions[0];
       if (shimOnly) {
-        check(!option.disabled && send().disabled && el("chat-model-connection").selectedOptions[0].disabled,
-          "the Windows launcher cannot serve a pinned API account");
+        check(send().disabled, "the Windows launcher cannot serve a pinned API account");
         check(document.body.innerText.includes("standalone omp.exe"), "missing standalone guidance");
       } else {
-        check(option.disabled === !usable && send().disabled === !usable, "incorrect availability for " + agent);
+        check(send().disabled === !usable, "incorrect availability for " + agent);
       }
       if (!usable) {
-        if (!shimOnly) check(option.textContent.includes("unavailable"), "agent looks ready");
+        if (!shimOnly) check(/unavailable|not installed|can.t chat|not ready/i.test(el("chat-composer-form").innerText), "agent looks ready: " + el("chat-composer-form").innerText);
         text.form.requestSubmit();
         await new Promise(resolve => requestAnimationFrame(resolve));
         check(!posts && text.value && !el("chat-handoff")?.open, "posted or silently rerouted a disabled draft");

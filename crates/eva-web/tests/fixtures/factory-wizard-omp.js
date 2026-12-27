@@ -3,11 +3,12 @@
   const q = sel => document.querySelector(sel);
   const check = (v, why) => { if (!v) throw new Error(why); };
   const wait = async (probe, label) => {
-    for (let i = 0; i < 160; ++i) {
-      if (probe()) return;
+    // The limit only ends a check that never comes true. A busy computer may take long for one step.
+    const end = performance.now() + 30000;
+    while (!probe()) {
+      if (performance.now() > end) throw new Error("Missing " + label);
       await new Promise(resolve => setTimeout(resolve, 20));
     }
-    throw new Error("Missing " + label);
   };
   const find = sel => wait(() => q(sel)?.offsetWidth, sel);
   const set = (sel, value) => {
@@ -68,7 +69,9 @@
     set(worker, "pi");
     probes[0](Response.json(data));
     await find(trigger);
-    check(q(worker).value === "pi" && document.activeElement === q(worker), "late discovery changed a manual edit");
+    check(q(worker).value === "pi", "late discovery changed a manual edit");
+    // Other reads of the page land here too, and each of them draws the step again.
+    check(document.activeElement === q(worker), "the cursor left the worker field for " + document.activeElement.tagName);
     check(JSON.stringify(menu()) === JSON.stringify(original), "non-host or malformed preset in menu");
     q(trigger).scrollIntoView({ block: "center", behavior: "instant" });
     q(trigger).click();

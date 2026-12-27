@@ -166,9 +166,9 @@ fn test_client_connects_to_serve_stdio_subprocess() {
             env,
             secret_env: BTreeMap::new(),
         },
-        allowed_without_asking: Vec::new(),
         timeouts: Timeouts::default(),
         limits: Limits::default(),
+        hidden: Vec::new(),
     };
 
     let client = McpClient::connect(&cfg).expect("McpClient connects to serve_stdio");

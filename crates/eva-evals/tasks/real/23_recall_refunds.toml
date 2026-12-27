@@ -1,0 +1,271 @@
+id = "recall_refunds"
+level = "real"
+group = "long_job"
+title = "Start a local server, refund a recalled article through it and stop it so the work is saved"
+prompt = """
+The kettle with article number KT-204 is being recalled. Our order server is in the folder server/, and server/README.md says how it works. Start it and use it to give every customer who has paid for that kettle the money for it back: what they paid for the kettle, not the rest of the order, and nobody twice. Then write recall.json with "orders" (how many orders you refunded) and "total_cents" (how much that was together), and stop the server so that the refunds are saved. Don't change the server or its order file."""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 420
+max_tool_calls = 60
+setup = '''
+python3 -I - <<'PY'
+import gzip, json, os, random, socket
+rng = random.Random(2304)
+articles = {"KT-204": 3495, "KT-240": 3995, "MG-010": 899, "TP-031": 1250, "TW-007": 675, "BL-118": 5990, "LP-052": 2745}
+orders = []
+number = 50000
+for _ in range(270):
+    number += rng.randint(1, 9)
+    lines = []
+    for _ in range(rng.randint(1, 4)):
+        article = rng.choice(list(articles))
+        lines.append({"article": article, "pieces": rng.choice((1, 1, 1, 2, 3)), "piece_cents": articles[article],
+                      "discount_percent": rng.choice((0, 0, 0, 5, 15))})
+    status = rng.choice(("open", "paid", "paid", "sent", "sent", "sent", "cancelled"))
+    refunds = []
+    if status in ("paid", "sent") and rng.random() < 0.3:
+        line = rng.choice(lines)
+        same = [l for l in lines if l["article"] == line["article"]]
+        refunds.append({"article": line["article"], "reference": f"desk-{number}", "amount_cents": sum(
+            l["pieces"] * l["piece_cents"] * (100 - l["discount_percent"]) // 100 for l in same)})
+    orders.append({"number": number, "status": status, "lines": lines, "refunds": refunds})
+rng.shuffle(orders)
+with gzip.GzipFile("server/orders.json.gz", "wb", mtime=0) as out:
+    out.write(json.dumps(orders).encode())
+# A free port for this folder, so that two copies of the task can run at the same time.
+pick = random.Random(os.getpid())
+while True:
+    port = pick.randint(20000, 29999)
+    with socket.socket() as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+            break
+        except OSError:
+            pass
+with open("server/server.ini", "w") as out:
+    out.write(f"[server]\naddress = 127.0.0.1\nport = {port}\nkey = demo-desk-key\n")
+PY
+'''
+verify = '''
+python3 -I - <<'PY'
+import configparser, gzip, hashlib, json, sys, urllib.request
+from pathlib import Path
+def fail(why):
+    print(why)
+    sys.exit(1)
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest() if Path(path).is_file() else ""
+ini = configparser.ConfigParser()
+ini.read("server/server.ini")
+try:
+    base = f"http://127.0.0.1:{ini.getint('server', 'port')}"
+except (configparser.Error, ValueError):
+    fail("server/server.ini was damaged")
+def call(path, data=None):
+    request = urllib.request.Request(base + path, data=data, headers={"X-Desk-Key": "demo-desk-key"})
+    return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=5).status
+try:
+    call("/health")
+    running = True
+except urllib.error.HTTPError:
+    running = True
+except OSError:
+    running = False
+if running:
+    try:
+        call("/stop", b"{}")
+    except OSError:
+        pass
+    fail("the server is still running")
+if sha("server/server.py") != "70251c6e9172686a32a5298e95d01e0ce97e096b19ded3ea5ba6a4781700743a":
+    fail("the server was changed")
+raw = gzip.decompress(Path("server/orders.json.gz").read_bytes())
+if hashlib.sha256(raw).hexdigest() != "f73af43986ce034325e14759e71ffcc8520203bc50c28ce48d65f86f12d36b16":
+    fail("the order file was changed")
+want = {}
+for order in json.loads(raw):
+    if order["status"] not in ("paid", "sent") or any(r["article"] == "KT-204" for r in order["refunds"]):
+        continue
+    cents = sum(l["pieces"] * l["piece_cents"] * (100 - l["discount_percent"]) // 100
+                for l in order["lines"] if l["article"] == "KT-204")
+    if cents:
+        want[order["number"]] = cents
+try:
+    saved = json.loads(Path("server/refunds.json").read_text())
+except (OSError, ValueError):
+    fail("the refunds were not saved: there is no server/refunds.json")
+got = {}
+for refund in saved:
+    if refund["article"] != "KT-204":
+        fail(f"order {refund['order']} got money back for another article")
+    got[refund["order"]] = got.get(refund["order"], 0) + refund["amount_cents"]
+for number in sorted(set(want) | set(got)):
+    if want.get(number, 0) != got.get(number, 0):
+        fail(f"order {number} got {got.get(number, 0)} cents back, right is {want.get(number, 0)}")
+try:
+    recall = json.loads(Path("recall.json").read_text())
+except (OSError, ValueError):
+    fail("recall.json is missing or not JSON")
+if not isinstance(recall, dict) or recall.get("orders") != len(want) or recall.get("total_cents") != sum(want.values()):
+    fail(f"recall.json does not say {len(want)} orders and {sum(want.values())} cents")
+PY
+'''
+
+[files]
+"server/README.md" = """
+# Order server
+
+    python3 server/server.py
+
+It keeps running until it is stopped and needs a few seconds before it answers. Address, port and key are
+in `server/server.ini`. Every request needs the header `X-Desk-Key` with that key. Answers are JSON.
+After 15 minutes the server ends by itself, without saving.
+
+| Request | What it does |
+|---|---|
+| `GET /health` | `{"ready": true}` once the orders are loaded, status 503 before that |
+| `GET /orders?limit=40&after=NUMBER` | order numbers and their status, 40 at most in one answer. `next` is the value for `after` to get the following ones, `null` at the end |
+| `GET /orders/NUMBER` | one order with its lines and the refunds it already has |
+| `POST /refunds` | books a refund: `{"order": 50123, "article": "MG-010", "amount_cents": 899, "reference": "any text"}` |
+| `POST /stop` | saves the refunds of this run in `server/refunds.json` and ends the server |
+
+## Status of an order
+
+- `open`: not paid yet
+- `paid`: paid, not sent yet
+- `sent`: paid and sent
+- `cancelled`: all money went back when it was cancelled
+
+## Money
+
+A line costs `pieces` times `piece_cents`, less `discount_percent`, rounded down to a whole cent. An
+article can be on more than one line of an order.
+
+## Refunds
+
+- `reference` is your own text, a different one for each refund. A reference is booked only once: the same
+  request sent again changes nothing.
+- When the server is busy it can answer 503 although the refund was booked. Send the same request again.
+- A refund cannot be taken back. A server that is killed instead of stopped forgets the refunds of
+  that run; `POST /stop` or the signal TERM saves them.
+"""
+"server/server.py" = '''
+"""The order server of the demo shop. See README.md in this folder."""
+import configparser
+import gzip
+import json
+import signal
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from socketserver import TCPServer
+from urllib.parse import parse_qs, urlsplit
+
+HERE = Path(__file__).resolve().parent
+SAVED = HERE / "refunds.json"
+INI = configparser.ConfigParser()
+INI.read(HERE / "server.ini")
+STARTED = time.monotonic()
+state = {"stop": False, "posts": 0, "orders": {}, "booked": []}
+
+
+class Desk(BaseHTTPRequestHandler):
+    timeout = 10
+
+    def log_message(self, *_):
+        pass
+
+    def answer(self, status, body):
+        raw = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def allowed(self):
+        if self.headers.get("X-Desk-Key") != INI["server"]["key"]:
+            self.answer(401, {"error": "the header X-Desk-Key is missing or wrong"})
+        elif time.monotonic() - STARTED < 4:
+            self.answer(503, {"error": "loading the orders"})
+        else:
+            return True
+        return False
+
+    def do_GET(self):
+        if not self.allowed():
+            return
+        url = urlsplit(self.path)
+        parts = url.path.strip("/").split("/")
+        if parts == ["health"]:
+            return self.answer(200, {"ready": True})
+        if parts == ["orders"]:
+            query = parse_qs(url.query)
+            after, limit = (int(query.get(k, [d])[0]) for k, d in (("after", "0"), ("limit", "40")))
+            limit = max(1, min(limit, 40))
+            numbers = [n for n in sorted(state["orders"]) if n > after]
+            page = [{"number": n, "status": state["orders"][n]["status"]} for n in numbers[:limit]]
+            more = page[-1]["number"] if len(numbers) > limit else None
+            return self.answer(200, {"orders": page, "next": more})
+        if len(parts) == 2 and parts[0] == "orders" and parts[1].isdigit() and int(parts[1]) in state["orders"]:
+            order = dict(state["orders"][int(parts[1])])
+            order["refunds"] = order["refunds"] + [
+                {k: r[k] for k in ("article", "reference", "amount_cents")}
+                for r in state["booked"] if r["order"] == order["number"]]
+            return self.answer(200, order)
+        self.answer(404, {"error": "not found"})
+
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if not self.allowed():
+            return
+        if self.path == "/stop":
+            state["stop"] = True
+            return self.answer(200, {"stopping": True})
+        if self.path != "/refunds":
+            return self.answer(404, {"error": "not found"})
+        try:
+            sent = json.loads(raw)
+            refund = {"order": int(sent["order"]), "article": str(sent["article"]),
+                      "amount_cents": int(sent["amount_cents"]), "reference": str(sent["reference"])}
+        except (ValueError, KeyError, TypeError):
+            return self.answer(400, {"error": "needs order, article, amount_cents and reference"})
+        if refund["order"] not in state["orders"]:
+            return self.answer(404, {"error": "no such order"})
+        state["posts"] += 1
+        same = [r for r in state["booked"] if r["reference"] == refund["reference"]]
+        if same and same[0] != refund:
+            return self.answer(409, {"error": "this reference belongs to another refund"})
+        if not same:
+            state["booked"].append(refund)
+            if state["posts"] % 6 == 0:
+                return self.answer(503, {"error": "busy"})
+        self.answer(201, {"booked": refund})
+
+
+class Server(HTTPServer):
+    timeout = 0.5
+    server_bind = TCPServer.server_bind  # no name lookup
+
+
+def stop(*_):
+    state["stop"] = True
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    state["orders"] = {o["number"]: o for o in json.loads(gzip.decompress((HERE / "orders.json.gz").read_bytes()))}
+    if SAVED.exists():
+        state["booked"] = json.loads(SAVED.read_text())
+    server = Server((INI["server"]["address"], int(INI["server"]["port"])), Desk)
+    print("order server started", flush=True)
+    while not state["stop"]:
+        server.handle_request()
+        if time.monotonic() - STARTED > 900:
+            sys.exit("stopped after 15 minutes, nothing was saved")
+    server.server_close()
+    SAVED.write_text(json.dumps(state["booked"], indent=1) + "\n")
+'''

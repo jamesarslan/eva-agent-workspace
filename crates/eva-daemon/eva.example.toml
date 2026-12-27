@@ -9,6 +9,13 @@ chat_engine = "classic"
 # Seconds a harness chat turn waits for you to approve or decline a risky step (default 180).
 approval_wait_secs = 180
 
+# Eva's built-in agent in chats, Work sessions and routines.
+[harness]
+# The longest time in seconds that the model may ask for when it runs a command (default 600).
+command_limit_secs = 600
+# Most steps in one turn of a chat or a Work session (default 200). Routines have their own limit below.
+max_steps = 200
+
 # Optional per-agent overrides (try one agent on the harness while others stay on classic,
 # or point an agent at a specific workspace folder; never the Eva data folder or your home folder):
 # [agents.forge]
@@ -74,8 +81,10 @@ adc_check_interval_mins = 30
 custom_enabled = true
 # Time limit in seconds for one custom routine run.
 run_timeout_secs = 300
+# When no model could answer a scheduled run, wait this long and try once more. 0 turns it off.
+retry_after_secs = 60
 # Maximum steps (model/tool rounds) per custom routine run.
-max_steps = 20
+max_steps = 100
 # Maximum number of user-defined routines allowed.
 max_custom = 50
 
@@ -90,6 +99,8 @@ private_folders = ["backup", "dump", "secret", "credential", "private", "=sql"]
 # Kinds: "vertex" (uses gcloud ADC), "openai" (OpenAI-compatible HTTP), "cli" (subprocess).
 # Optional fields: purposes = ["reasoning", "fast_tool", "compaction"], read_only = true,
 # max_output_tokens, thinking_headroom_tokens, thinking_level.
+# Without thinking_level, Eva tries high, then medium, then low among the levels
+# your server offers. "default" keeps the model's own level.
 #
 # [[lanes]]
 # id = "cloud-vertex"
@@ -110,6 +121,13 @@ private_folders = ["backup", "dump", "secret", "credential", "private", "=sql"]
 # base_url = "http://127.0.0.1:10521/v1"
 # model = "qwen3.8-lora"
 # timeout_secs = 45
+#
+# [[lanes]]
+# id = "chatgpt"
+# label = "ChatGPT plan"
+# kind = "codex"  # Eva Native asks the Codex program that is signed in to the plan.
+# model = "gpt-6-luna"  # Leave it out for the model Codex uses by itself.
+# thinking_level = "low"
 #
 # [[lanes]]
 # id = "cli-backup"

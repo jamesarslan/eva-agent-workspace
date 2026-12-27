@@ -1,6 +1,5 @@
 //! Start, inspect, read logs for, and safely stop a local model server (`eva serve`).
 
-use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -18,7 +17,7 @@ use eva_engines::{
     DEFAULT_SERVE_PORT, SERVE_VAULT_KEY,
 };
 use eva_hardware::{Backend as HardwareBackend, GpuVendor as HardwareGpuVendor};
-use eva_plugins::{SystemVault, Vault, VaultError, VAULT_SERVICE};
+use eva_plugins::{Vault, VaultError, VAULT_SERVICE};
 use eva_recommend::{Backend, Hardware, MemoryModel, GIB};
 use eva_setup::{
     RealHost as SetupRealHost, SetupHost, CONFIG_FILE_NAME, DEFAULT_BIND_PORT, TOKEN_ENV_KEY,
@@ -31,9 +30,7 @@ use crate::{
     default_models_dir, emit_error, eva_data_dir, format_bytes, out_line, print_json, Style,
 };
 
-/// Plain-language message shown whenever a model server refuses an unauthenticated request.
-pub(crate) const SERVER_KEY_REQUIRED_MSG: &str =
-    "This model server asks for a key. `eva serve key` shows it.";
+pub(crate) use crate::base::{CliVault, SERVER_KEY_REQUIRED_MSG};
 
 const SERVE_KEY_USAGE_NOTE: &str =
     "Use this key in another program on this computer that needs to talk to Eva's model server.";
@@ -41,130 +38,43 @@ const SERVE_KEY_USAGE_NOTE: &str =
 const NO_KEY_WARNING: &str =
     "Starting without a key: any program on this computer can use this model.";
 
-/// Vault wrapper that uses the OS keyring in normal runs and an isolated file under `EVA_HOME`
-/// when `EVA_NO_FIXED_PATHS=1` so subprocess tests never touch the host keyring.
-pub(crate) enum CliVault {
-    System(SystemVault),
-    ScratchFile(PathBuf),
-}
+const NO_VAULT_SERVE_MSG: &str =
+    "This computer has no usable credential vault for the model server key. Run `eva serve --no-key` to start without a key.";
 
-impl CliVault {
-    pub(crate) fn open(data_dir: &Path) -> Self {
-        if env::var("EVA_NO_FIXED_PATHS").ok().as_deref() == Some("1") {
-            Self::ScratchFile(data_dir.join("run").join("test-vault.json"))
-        } else {
-            Self::System(SystemVault::new())
+struct VaultKeyStore<'a>(&'a dyn Vault);
+
+impl ServeKeyStore for VaultKeyStore<'_> {
+    fn get_key(&self, name: &str) -> Result<Option<String>, String> {
+        match self.0.get(VAULT_SERVICE, name) {
+            Ok(v) => Ok(v),
+            Err(VaultError::NotFound) => Ok(None),
+            Err(VaultError::Unavailable) => Err(NO_VAULT_SERVE_MSG.to_string()),
+            Err(VaultError::Backend(e)) => Err(format!("Could not read credential vault: {e}")),
         }
     }
 
-    fn entry_key(service: &str, account: &str) -> String {
-        format!("{service}/{account}")
-    }
-
-    fn load_map(path: &Path) -> Result<BTreeMap<String, String>, VaultError> {
-        if !path.is_file() {
-            return Ok(BTreeMap::new());
-        }
-        let raw = fs::read_to_string(path).map_err(|e| VaultError::Backend(e.to_string()))?;
-        serde_json::from_str(&raw).map_err(|e| VaultError::Backend(e.to_string()))
-    }
-
-    fn save_map(path: &Path, map: &BTreeMap<String, String>) -> Result<(), VaultError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| VaultError::Backend(e.to_string()))?;
-        }
-        let body =
-            serde_json::to_string_pretty(map).map_err(|e| VaultError::Backend(e.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::fs::OpenOptions;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(path)
-                .map_err(|e| VaultError::Backend(e.to_string()))?;
-            f.write_all(body.as_bytes())
-                .map_err(|e| VaultError::Backend(e.to_string()))?;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-        }
-        #[cfg(not(unix))]
-        {
-            fs::write(path, body).map_err(|e| VaultError::Backend(e.to_string()))?;
-        }
-        Ok(())
-    }
-}
-
-impl Vault for CliVault {
-    fn put(&self, service: &str, account: &str, value: &str) -> Result<(), VaultError> {
-        match self {
-            Self::System(v) => v.put(service, account, value),
-            Self::ScratchFile(path) => {
-                let mut map = Self::load_map(path)?;
-                map.insert(Self::entry_key(service, account), value.to_string());
-                Self::save_map(path, &map)
-            }
-        }
-    }
-
-    fn get(&self, service: &str, account: &str) -> Result<Option<String>, VaultError> {
-        match self {
-            Self::System(v) => v.get(service, account),
-            Self::ScratchFile(path) => {
-                let map = Self::load_map(path)?;
-                Ok(map.get(&Self::entry_key(service, account)).cloned())
-            }
-        }
-    }
-
-    fn delete(&self, service: &str, account: &str) -> Result<(), VaultError> {
-        match self {
-            Self::System(v) => v.delete(service, account),
-            Self::ScratchFile(path) => {
-                let mut map = Self::load_map(path)?;
-                if map.remove(&Self::entry_key(service, account)).is_none() {
-                    return Err(VaultError::NotFound);
-                }
-                Self::save_map(path, &map)
-            }
-        }
-    }
-
-    fn has(&self, service: &str, account: &str) -> Result<bool, VaultError> {
-        match self {
-            Self::System(v) => v.has(service, account),
-            Self::ScratchFile(path) => {
-                let map = Self::load_map(path)?;
-                Ok(map.contains_key(&Self::entry_key(service, account)))
-            }
+    fn set_key(&self, name: &str, value: &str) -> Result<(), String> {
+        match self.0.put(VAULT_SERVICE, name, value) {
+            Ok(()) => Ok(()),
+            Err(VaultError::Unavailable) => Err(NO_VAULT_SERVE_MSG.to_string()),
+            Err(VaultError::Backend(e)) => Err(format!(
+                "Could not save key in credential vault: {e}. Unlock the vault, or run `eva serve --no-key` to start without a key."
+            )),
+            Err(VaultError::NotFound) => Err(
+                "Could not save key in credential vault. Run `eva serve --no-key` to start without a key."
+                    .to_string(),
+            ),
         }
     }
 }
 
 impl ServeKeyStore for CliVault {
     fn get_key(&self, name: &str) -> Result<Option<String>, String> {
-        match self.get(VAULT_SERVICE, name) {
-            Ok(v) => Ok(v),
-            Err(VaultError::NotFound) => Ok(None),
-            Err(VaultError::Unavailable) => Err(
-                "This computer has no usable credential vault for the model server key.".to_string(),
-            ),
-            Err(VaultError::Backend(e)) => Err(format!("Could not read credential vault: {e}")),
-        }
+        VaultKeyStore(self).get_key(name)
     }
 
     fn set_key(&self, name: &str, value: &str) -> Result<(), String> {
-        match self.put(VAULT_SERVICE, name, value) {
-            Ok(()) => Ok(()),
-            Err(VaultError::Unavailable) => Err(
-                "This computer has no usable credential vault for the model server key.".to_string(),
-            ),
-            Err(VaultError::Backend(e)) => Err(format!("Could not save key in credential vault: {e}")),
-            Err(VaultError::NotFound) => Err("Could not save key in credential vault.".to_string()),
-        }
+        VaultKeyStore(self).set_key(name, value)
     }
 }
 
@@ -379,7 +289,7 @@ fn run_start(
 
     match start_server_with_keys(host, data_dir, &req, Some(&vault), &mut progress) {
         Ok(outcome) => {
-            let next_steps = serve_next_steps(req.port, &req.model_id);
+            let next_steps = serve_next_steps(data_dir, req.port, &req.model_id);
             if json {
                 return print_json(&ServeStartJson {
                     outcome,
@@ -501,7 +411,7 @@ fn run_status(
             match any_lane_points_to_port(data_dir, port) {
                 Ok(false) => {
                     let model = status.model_id.as_deref().unwrap_or("local-model");
-                    out_line(&serve_status_hint(port, model))?;
+                    out_line(&serve_status_hint(data_dir, port, model))?;
                 }
                 Ok(true) => {}
                 Err(msg) => return emit_error(&msg, json, 1),
@@ -700,6 +610,7 @@ pub(crate) fn plan_lan_bind(
     port_override: Option<u16>,
 ) -> Result<LanBindPlan, String> {
     let config_path = data_dir.join(CONFIG_FILE_NAME);
+    crate::doctor_repair::refuse_unusable_settings(&config_path)?;
     let doc = if config_path.exists() {
         let raw = fs::read_to_string(&config_path).map_err(|err| {
             format!(
@@ -1343,16 +1254,33 @@ fn format_command(argv: &[String]) -> String {
         .join(" ")
 }
 
-fn serve_next_steps(port: u16, model_id: &str) -> Vec<String> {
+fn free_local_lane_name(data_dir: &Path) -> String {
+    let config_path = data_dir.join(CONFIG_FILE_NAME);
+    let existing = crate::lanes_cmd::read_lanes(&config_path).unwrap_or_default();
+    let taken = |candidate: &str| existing.iter().any(|lane| lane.name == candidate);
+    if !taken("local") {
+        return "local".to_string();
+    }
+    for n in 2u32.. {
+        let candidate = format!("local-{n}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn serve_next_steps(data_dir: &Path, port: u16, model_id: &str) -> Vec<String> {
     let address = format!("http://127.0.0.1:{port}");
+    let lane = free_local_lane_name(data_dir);
     vec![
         format!("eva chat --provider local --server {address}"),
-        format!("eva lanes add local --url {address}/v1 --model {model_id}"),
+        format!("eva lanes add {lane} --url {address}/v1 --model {model_id}"),
     ]
 }
 
-fn serve_status_hint(port: u16, model_id: &str) -> String {
-    let steps = serve_next_steps(port, model_id);
+fn serve_status_hint(data_dir: &Path, port: u16, model_id: &str) -> String {
+    let steps = serve_next_steps(data_dir, port, model_id);
     format!(
         "Hint:    nothing points at this server yet; run `{}` or `{}`",
         steps[0], steps[1]
@@ -1549,7 +1477,8 @@ mod tests {
 
     #[test]
     fn next_steps_use_real_port_and_parse_with_cli() {
-        let default_steps = serve_next_steps(DEFAULT_SERVE_PORT, "demo-model");
+        let tmp = TempDir::new("next-steps");
+        let default_steps = serve_next_steps(&tmp.0, DEFAULT_SERVE_PORT, "demo-model");
         assert_eq!(default_steps.len(), 2);
         assert_eq!(
             default_steps[0],
@@ -1562,7 +1491,7 @@ mod tests {
             )
         );
 
-        let custom_steps = serve_next_steps(19876, "gpu-12-qwen3.5-9b-q6");
+        let custom_steps = serve_next_steps(&tmp.0, 19876, "gpu-12-qwen3.5-9b-q6");
         assert_eq!(custom_steps.len(), 2);
         assert_eq!(
             custom_steps[0],
@@ -1573,16 +1502,34 @@ mod tests {
             "eva lanes add local --url http://127.0.0.1:19876/v1 --model gpu-12-qwen3.5-9b-q6"
         );
 
-        for cmd in default_steps.iter().chain(custom_steps.iter()) {
+        // When `local` already exists (for example, disabled by `eva setup`), pick a free name.
+        fs::write(
+            tmp.0.join(CONFIG_FILE_NAME),
+            "[[lanes]]\nid = \"local\"\nkind = \"openai\"\nenabled = false\nbase_url = \"http://127.0.0.1:11434/v1\"\nmodel = \"\"\n",
+        )
+        .unwrap();
+        let taken_steps = serve_next_steps(&tmp.0, 19876, "gpu-12-qwen3.5-9b-q6");
+        assert_eq!(
+            taken_steps[1],
+            "eva lanes add local-2 --url http://127.0.0.1:19876/v1 --model gpu-12-qwen3.5-9b-q6"
+        );
+        fs::write(
+            tmp.0.join(CONFIG_FILE_NAME),
+            "[[lanes]]\nid = \"local\"\nkind = \"openai\"\nenabled = false\nbase_url = \"http://127.0.0.1:11434/v1\"\nmodel = \"\"\n\n[[lanes]]\nid = \"local-2\"\nkind = \"openai\"\nenabled = true\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"other\"\n",
+        )
+        .unwrap();
+        assert_eq!(free_local_lane_name(&tmp.0), "local-3");
+
+        for cmd in default_steps.iter().chain(custom_steps.iter()).chain(taken_steps.iter()) {
             let argv: Vec<&str> = cmd.split_whitespace().collect();
             crate::Cli::try_parse_from(&argv)
                 .unwrap_or_else(|e| panic!("printed command `{cmd}` failed to parse: {e}"));
         }
 
-        let hint = serve_status_hint(19876, "gpu-12-qwen3.5-9b-q6");
+        let hint = serve_status_hint(&tmp.0, 19876, "gpu-12-qwen3.5-9b-q6");
         assert!(!hint.contains('\n'), "status hint must be one line: {hint}");
         assert!(hint.contains(&custom_steps[0]), "hint: {hint}");
-        assert!(hint.contains(&custom_steps[1]), "hint: {hint}");
+        assert!(hint.contains("eva lanes add local-3 "), "hint: {hint}");
     }
 
     #[test]
@@ -1598,6 +1545,85 @@ mod tests {
         .expect("write eva.toml");
         assert!(any_lane_points_to_port(&tmp.0, 10532).unwrap());
         assert!(!any_lane_points_to_port(&tmp.0, 19876).unwrap());
+    }
+
+    #[test]
+    fn serve_without_credential_vault_names_no_key() {
+        let tmp = TempDir::new("no-vault");
+        let bin_dir = tmp.0.join("runtime").join(eva_engines::LLAMA_TARGET);
+        fs::create_dir_all(&bin_dir).unwrap();
+        let bin_name = if cfg!(windows) {
+            eva_engines::LLAMA_SERVER_EXE
+        } else {
+            eva_engines::LLAMA_SERVER_EXE.strip_suffix(".exe").unwrap_or(eva_engines::LLAMA_SERVER_EXE)
+        };
+        let bin = bin_dir.join(bin_name);
+        fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let req = ServeStartRequest {
+            model_id: "demo-model".to_string(),
+            model_path: tmp.0.join("demo.gguf"),
+            context: 4096,
+            port,
+            extra_args: Vec::new(),
+            dry_run: false,
+            ready_timeout_secs: 5,
+            no_key: false,
+        };
+        let host = RealHost::new();
+        let err = start_server_with_keys(
+            &host,
+            &tmp.0,
+            &req,
+            Some(&VaultKeyStore(&eva_plugins::UnavailableVault)),
+            &mut |_, _| {},
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("no usable credential vault") && err.contains("--no-key"),
+            "expected vault error to name --no-key, got: {err}"
+        );
+
+        struct LockedVault;
+        impl Vault for LockedVault {
+            fn put(&self, _: &str, _: &str, _: &str) -> Result<(), VaultError> {
+                Err(VaultError::Backend("locked: secret service locked".to_string()))
+            }
+            fn get(&self, _: &str, _: &str) -> Result<Option<String>, VaultError> {
+                Err(VaultError::Backend("locked: secret service locked".to_string()))
+            }
+            fn delete(&self, _: &str, _: &str) -> Result<(), VaultError> {
+                Err(VaultError::Backend("locked: secret service locked".to_string()))
+            }
+            fn has(&self, _: &str, _: &str) -> Result<bool, VaultError> {
+                Err(VaultError::Backend("locked: secret service locked".to_string()))
+            }
+        }
+        let locked_err = VaultKeyStore(&LockedVault)
+            .set_key(SERVE_VAULT_KEY, "abc")
+            .unwrap_err();
+        assert!(
+            locked_err.contains("--no-key"),
+            "expected backend vault error to name --no-key, got: {locked_err}"
+        );
+    }
+
+    #[test]
+    fn default_serve_port_is_in_endpoint_sweep_ports() {
+        assert!(
+            eva_endpoints::SWEEP_PORTS.contains(&DEFAULT_SERVE_PORT),
+            "DEFAULT_SERVE_PORT ({DEFAULT_SERVE_PORT}) must be in eva_endpoints::SWEEP_PORTS"
+        );
     }
 
     #[test]

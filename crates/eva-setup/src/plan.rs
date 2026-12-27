@@ -152,6 +152,13 @@ pub enum StepAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         freehand: Option<FreehandConfigOptions>,
     },
+    UpdateConfig {
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat_engine: Option<ChatEngineChoice>,
+    },
     CreateAuthToken {
         path: PathBuf,
     },
@@ -359,10 +366,10 @@ fn is_healthy_local(ep: &DescribedEndpoint) -> bool {
 pub fn available_harnesses(freehand: Option<&FreehandDetection>) -> Vec<HarnessOption> {
     let mut out = vec![HarnessOption {
         id: "harness".to_string(),
-        label: "Eva built-in harness (eva-harness)".to_string(),
+        label: "Eva Native".to_string(),
         available: true,
         recommended: true,
-        detail: Some("Built-in Rust tool loop over configured HTTP model lanes.".to_string()),
+        detail: Some("Built in. Works with every model you connect.".to_string()),
     }];
     match freehand {
         Some(fh) => out.push(HarnessOption {
@@ -378,7 +385,7 @@ pub fn available_harnesses(freehand: Option<&FreehandDetection>) -> Vec<HarnessO
             available: false,
             recommended: false,
             detail: Some(
-                "Optional recommended CLI harness (not detected on PATH; install with `uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`)."
+                "Not found on this computer. Install it with `uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`."
                     .to_string(),
             ),
         }),
@@ -410,24 +417,92 @@ pub fn plan_setup(host: &dyn SetupHost, opts: &SetupOptions) -> SetupPlan {
     let config_exists = host.exists(&config_path);
     if config_exists {
         let existing_raw = host.read_to_string(&config_path).unwrap_or_default();
-        let (bind_host, bind_port) = parse_existing_bind(&existing_raw);
-        let mut description = format!(
-            "Your existing configuration at {} will be kept as it is.",
-            config_path.display()
-        );
-        if !host.is_port_free(&bind_host, bind_port) {
-            description.push_str(&format!(
-                " Warning: port {bind_port} on {bind_host} is already in use; free that port or change the configuration before starting Eva."
-            ));
+        let facts = eva_doctor::settings::inspect_config(&existing_raw);
+        let has_db = host.exists(&opts.data_dir.join("eva.db"));
+        let missing_engine = facts
+            .as_ref()
+            .is_some_and(|f| !f.has_chat_engine && !has_db)
+            .then_some(opts.chat_engine);
+        // An Eva that already ran listens where she did. Her own port is busy while she runs.
+        let missing_bind = !has_db && facts.as_ref().is_some_and(|f| f.bind.is_none());
+
+        if missing_engine.is_some() || missing_bind {
+            let (add_port, port_note) = if missing_bind {
+                let chosen =
+                    find_free_port(host, DEFAULT_BIND_HOST, DEFAULT_BIND_PORT, PORT_SEARCH_LIMIT);
+                match chosen {
+                    Some(p) if p == DEFAULT_BIND_PORT => (Some(p), None),
+                    Some(p) => (
+                        Some(p),
+                        Some(format!(
+                            "Port {DEFAULT_BIND_PORT} is in use, so Eva will listen on {p}. "
+                        )),
+                    ),
+                    None => (
+                        Some(DEFAULT_BIND_PORT),
+                        Some(format!(
+                            "Warning: ports {DEFAULT_BIND_PORT} through {} are all in use; ",
+                            DEFAULT_BIND_PORT + PORT_SEARCH_LIMIT
+                        )),
+                    ),
+                }
+            } else {
+                (None, None)
+            };
+            let mut added_parts = Vec::new();
+            if let Some(engine) = missing_engine {
+                added_parts.push(format!("chat_engine = \"{}\"", engine.as_str()));
+            }
+            if let Some(p) = add_port {
+                added_parts.push(format!("listening on {DEFAULT_BIND_HOST}:{p}"));
+            }
+            let prefix = port_note.as_deref().unwrap_or("");
+            let mut description = format!(
+                "{prefix}Your existing configuration at {} will be kept, adding {}.",
+                config_path.display(),
+                added_parts.join(" and ")
+            );
+            if let Some(bind) = facts.as_ref().and_then(|f| f.bind.as_deref()) {
+                let (bind_host, bind_port) = parse_host_port(bind)
+                    .unwrap_or_else(|| (DEFAULT_BIND_HOST.to_string(), DEFAULT_BIND_PORT));
+                if !host.is_port_free(&bind_host, bind_port) {
+                    description.push_str(&format!(
+                        " Warning: port {bind_port} on {bind_host} is already in use; free that port or change the configuration before starting Eva."
+                    ));
+                }
+            }
+            steps.push(PlanStep {
+                id: StepId::ConfigFile,
+                description,
+                done: false,
+                skipped: false,
+                note: false,
+                action: StepAction::UpdateConfig {
+                    path: config_path,
+                    port: add_port,
+                    chat_engine: missing_engine,
+                },
+            });
+        } else {
+            let (bind_host, bind_port) = parse_existing_bind(&existing_raw);
+            let mut description = format!(
+                "Your existing configuration at {} will be kept as it is.",
+                config_path.display()
+            );
+            if !host.is_port_free(&bind_host, bind_port) {
+                description.push_str(&format!(
+                    " Warning: port {bind_port} on {bind_host} is already in use; free that port or change the configuration before starting Eva."
+                ));
+            }
+            steps.push(PlanStep {
+                id: StepId::ConfigFile,
+                description,
+                done: true,
+                skipped: false,
+                note: false,
+                action: StepAction::NoOp,
+            });
         }
-        steps.push(PlanStep {
-            id: StepId::ConfigFile,
-            description,
-            done: true,
-            skipped: false,
-            note: false,
-            action: StepAction::NoOp,
-        });
     } else {
         let chosen = find_free_port(host, DEFAULT_BIND_HOST, DEFAULT_BIND_PORT, PORT_SEARCH_LIMIT);
         let (port, port_note) = match chosen {
@@ -449,13 +524,13 @@ pub fn plan_setup(host: &dyn SetupHost, opts: &SetupOptions) -> SetupPlan {
         let prefix = port_note.as_deref().unwrap_or("");
         let description = match &local_model {
             Some(choice) => format!(
-                "{prefix}Eva will write a default configuration at {} (listening on {DEFAULT_BIND_HOST}:{port}) with the local model lane ({}: {}).",
+                "{prefix}Eva will write her settings to {} (listening on {DEFAULT_BIND_HOST}:{port}) with the model server found here ({}: {}).",
                 config_path.display(),
                 choice.label,
                 choice.model
             ),
             None => format!(
-                "{prefix}Eva will write a default configuration at {} (listening on {DEFAULT_BIND_HOST}:{port}) with no chat services or model lanes switched on.",
+                "{prefix}Eva will write her settings to {} (listening on {DEFAULT_BIND_HOST}:{port}). You choose a model in First steps.",
                 config_path.display()
             ),
         };
@@ -535,7 +610,7 @@ pub fn plan_setup(host: &dyn SetupHost, opts: &SetupOptions) -> SetupPlan {
             "Found a model server on this computer: {} ({} at {}); your existing configuration is kept.",
             choice.label, choice.model, choice.base_url
         ),
-        None => "No local model server was found on this computer; you can add one later with `eva endpoints`.".to_string(),
+        None => "No model server runs on this computer. That is fine: First steps shows what you can use.".to_string(),
     };
     steps.push(PlanStep {
         id: StepId::LocalModelScan,
@@ -583,7 +658,7 @@ pub fn plan_setup(host: &dyn SetupHost, opts: &SetupOptions) -> SetupPlan {
     // Step 6: Closing check with eva-doctor
     steps.push(PlanStep {
         id: StepId::DoctorCheck,
-        description: "Eva will check this computer's health with eva-doctor and report anything that needs attention.".to_string(),
+        description: "Eva will check this computer and say what needs attention.".to_string(),
         done: false,
         skipped: false,
         note: false,
@@ -1361,6 +1436,11 @@ fn apply_step(host: &dyn SetupHost, platform: Platform, step: &PlanStep) -> Step
             *chat_engine,
             freehand.as_ref(),
         ),
+        StepAction::UpdateConfig {
+            path,
+            port,
+            chat_engine,
+        } => apply_update_config(host, step, path, *port, *chat_engine),
         StepAction::CreateAuthToken { path } => apply_create_token(host, platform, step, path),
         StepAction::InstallAutoStart {
             unit_path,
@@ -1553,6 +1633,119 @@ fn apply_write_config(
             doctor_rows: None,
         },
     }
+}
+
+fn apply_update_config(
+    host: &dyn SetupHost,
+    step: &PlanStep,
+    path: &Path,
+    port: Option<u16>,
+    chat_engine: Option<ChatEngineChoice>,
+) -> StepResult {
+    let raw = match host.read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) => {
+            return StepResult {
+                id: step.id,
+                description: step.description.clone(),
+                outcome: StepOutcome::Failed,
+                detail: format!("Could not read configuration at {}: {e}", path.display()),
+                doctor_rows: None,
+            };
+        }
+    };
+    let Some(updated) = merge_missing_config(&raw, port, chat_engine) else {
+        return StepResult {
+            id: step.id,
+            description: step.description.clone(),
+            outcome: StepOutcome::AlreadyDone,
+            detail: format!("Kept existing configuration file at {}.", path.display()),
+            doctor_rows: None,
+        };
+    };
+    match host.write_file(path, &updated, false) {
+        Ok(()) => StepResult {
+            id: step.id,
+            description: step.description.clone(),
+            outcome: StepOutcome::Applied,
+            detail: format!("Added missing defaults to {}.", path.display()),
+            doctor_rows: None,
+        },
+        Err(e) => StepResult {
+            id: step.id,
+            description: step.description.clone(),
+            outcome: StepOutcome::Failed,
+            detail: format!("Could not update configuration at {}: {e}", path.display()),
+            doctor_rows: None,
+        },
+    }
+}
+
+fn merge_missing_config(
+    raw: &str,
+    port: Option<u16>,
+    chat_engine: Option<ChatEngineChoice>,
+) -> Option<String> {
+    let facts = eva_doctor::settings::inspect_config(raw)?;
+    let add_engine = chat_engine.filter(|_| !facts.has_chat_engine);
+    let add_port = port.filter(|_| facts.bind.is_none());
+    if add_engine.is_none() && add_port.is_none() {
+        return None;
+    }
+
+    let mut out = raw.to_string();
+    if let Some(engine) = add_engine {
+        let line = format!("chat_engine = \"{}\"\n", engine.as_str());
+        out = if out.is_empty() {
+            line
+        } else if out.starts_with('[') {
+            format!("{line}\n{out}")
+        } else {
+            format!("{line}{out}")
+        };
+    }
+    if let Some(p) = add_port {
+        let bind_line = format!("bind = \"{DEFAULT_BIND_HOST}:{p}\"");
+        if let Some(updated) = insert_under_server_header(&out, &bind_line) {
+            out = updated;
+        } else if facts.has_server_table {
+            let dotted = format!("server.{bind_line}\n");
+            out = if out.starts_with('[') {
+                format!("{dotted}\n{out}")
+            } else {
+                format!("{dotted}{out}")
+            };
+        } else {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!("[server]\n{bind_line}\nlocal_socket = true\n"));
+        }
+    }
+    Some(out)
+}
+
+fn insert_under_server_header(raw: &str, line: &str) -> Option<String> {
+    let mut offset = 0usize;
+    for chunk in raw.split_inclusive('\n') {
+        let header = chunk.split('#').next().unwrap_or("").trim();
+        offset += chunk.len();
+        if header == "[server]" {
+            let mut out = String::with_capacity(raw.len() + line.len() + 2);
+            out.push_str(&raw[..offset]);
+            if !chunk.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(line);
+            out.push('\n');
+            out.push_str(&raw[offset..]);
+            return Some(out);
+        }
+    }
+    None
 }
 
 fn encode_hex_lower(bytes: &[u8]) -> String {

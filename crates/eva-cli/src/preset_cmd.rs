@@ -220,6 +220,13 @@ fn collect_rows(body: &Value) -> Vec<PresetRow> {
     if let Some(unified) = body.get("presets").and_then(Value::as_array) {
         if !unified.is_empty() {
             push_from(Some(unified), None);
+            if body["omp"]["config_found"] == false {
+                // OMP starts without settings, but may have no model to answer with.
+                for row in rows.iter_mut().filter(|r| r.key == "omp:default" && r.ready == Some(true)) {
+                    row.ready = None;
+                    row.details = "OMP is installed, but has no settings yet. It may need a sign-in or a model first.".into();
+                }
+            }
             return rows;
         }
     }

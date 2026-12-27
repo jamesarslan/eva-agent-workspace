@@ -78,6 +78,41 @@ impl Preset {
     }
 }
 
+/// The models OMP uses when no preset is chosen.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Defaults {
+    model_roles: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thinking_level: Option<String>,
+}
+
+impl Defaults {
+    /// The same roles, models and levels as a preset may use.
+    fn as_preset(&self) -> Preset {
+        Preset {
+            name: DEFAULTS_NAME.into(),
+            model_roles: self.model_roles.clone(),
+            thinking_level: self.thinking_level.clone(),
+        }
+    }
+
+    pub fn valid(&self, db: &EvaDb) -> bool {
+        self.as_preset().valid(db)
+    }
+}
+
+const DEFAULTS_NAME: &str = "OMP default models";
+
+/// What OMP on this computer answered about its own sign-ins.
+pub(crate) enum Providers {
+    NotInstalled,
+    /// OMP was not asked, or could not answer.
+    Unknown,
+    /// Names of the providers OMP lists models for.
+    Listed(BTreeSet<String>),
+}
+
 pub(super) struct Config {
     path: Option<PathBuf>,
     original: Option<String>,
@@ -102,6 +137,12 @@ impl Config {
 
     pub fn presets(&self) -> Vec<Preset> {
         parse(self.original.as_deref().unwrap_or_default())
+    }
+
+    /// The models OMP uses without a preset. They sit at the top level of its file, so read them
+    /// with the same parser as a preset, which never returns a key or an address.
+    pub fn defaults(&self) -> Option<Defaults> {
+        parse_defaults(self.original.as_deref().unwrap_or_default())
     }
 
     pub fn write(&self, text: &str) -> Result<(), LocalError> {
@@ -132,6 +173,61 @@ fn parse(text: &str) -> Vec<Preset> {
             thinking_level: p.thinking_level,
         })
         .collect()
+}
+
+/// Top-level lines that set OMP's own default models and thinking level.
+fn default_lines(text: &str) -> Vec<&str> {
+    let mut wanted = false;
+    text.lines()
+        .filter(|line| {
+            if !line.trim().is_empty() && !line.starts_with([' ', '#']) {
+                wanted = ["modelRoles:", "roles:", "defaultThinkingLevel:"]
+                    .iter()
+                    .any(|key| line.starts_with(key));
+            }
+            wanted
+        })
+        .collect()
+}
+
+fn parse_defaults(text: &str) -> Option<Defaults> {
+    let mut preset = String::from("modelPresets:\n  defaults:\n");
+    for line in default_lines(text) {
+        preset.push_str(&format!("    {line}\n"));
+    }
+    let found = parse(&preset).into_iter().next()?;
+    (!found.model_roles.is_empty()).then_some(Defaults {
+        model_roles: found.model_roles,
+        thinking_level: found.thinking_level,
+    })
+}
+
+/// Add default models to a file that has none. A file in another layout stays as it is.
+fn append_defaults(text: &str, defaults: &Defaults) -> Option<String> {
+    let block_mapping = text.lines().all(|line| {
+        line.trim().is_empty()
+            || line.starts_with([' ', '#', '-'])
+            || line.split_once(':').is_some_and(|(key, _)| {
+                key.chars().all(|c| c.is_alphanumeric() || "$._-".contains(c))
+            })
+    });
+    if !block_mapping || !default_lines(text).is_empty() {
+        return None;
+    }
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut output = text.to_owned();
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push_str(nl);
+    }
+    output.push_str(&format!("modelRoles:{nl}"));
+    for (role, model) in &defaults.model_roles {
+        output.push_str(&format!("  {role}: \"{model}\"{nl}"));
+    }
+    if let Some(level) = &defaults.thinking_level {
+        output.push_str(&format!("defaultThinkingLevel: \"{level}\"{nl}"));
+    }
+    (parse_defaults(&output).as_ref() == Some(defaults) && parse(&output) == parse(text))
+        .then_some(output)
 }
 
 // Accept the block form used by OMP. Never infer indentation from a comment,
@@ -290,6 +386,7 @@ pub(super) fn plan(
                 .push(format!("Merge {} manually", p.summary()));
         }
     }
+    let change = plan_defaults(file, package, plan, change);
 
     if !work.is_empty() {
         if !seen.contains(&work.to_lowercase()) && !selector(db, work) {
@@ -314,4 +411,86 @@ pub(super) fn plan(
         }
     }
     Ok(change)
+}
+
+/// Add OMP's default models only when OMP has none here. Returns the file text to write.
+fn plan_defaults(
+    file: &Config,
+    package: &Package,
+    plan: &mut Plan,
+    change: Option<String>,
+) -> Option<String> {
+    let Some(wanted) = &package.omp_default_roles else {
+        return change;
+    };
+    let row = wanted.as_preset().summary();
+    match file.defaults() {
+        Some(here) if &here == wanted => plan.keep.push(row),
+        Some(_) => plan
+            .reconnect
+            .push(format!("{row} · OMP already uses other default models here")),
+        None => {
+            let base = change.as_deref().or(file.original.as_deref()).unwrap_or_default();
+            let text = file
+                .path
+                .as_deref()
+                .filter(|path| path.is_absolute())
+                .and_then(|_| append_defaults(base, wanted));
+            if text.is_some() {
+                plan.add.push(row);
+                return text;
+            }
+            plan.reconnect.push(format!("Merge {row} manually"));
+        }
+    }
+    change
+}
+
+/// Providers named by the OMP choices in a file, with the number of choices that need each.
+fn needed_providers(package: &Package) -> BTreeMap<&str, usize> {
+    let presets = package.omp_presets.iter().map(|p| &p.model_roles);
+    let defaults = package.omp_default_roles.iter().map(|d| &d.model_roles);
+    let mut needed = BTreeMap::new();
+    for roles in presets.chain(defaults) {
+        let providers: BTreeSet<_> = roles
+            .values()
+            .filter_map(|model| model.split_once('/'))
+            .map(|(provider, _)| provider)
+            .collect();
+        for provider in providers {
+            *needed.entry(provider).or_default() += 1;
+        }
+    }
+    needed
+}
+
+pub(super) fn uses_providers(package: &Package) -> bool {
+    !needed_providers(package).is_empty()
+}
+
+/// Name every OMP provider the imported choices need and OMP cannot use here yet.
+pub(super) fn plan_providers(package: &Package, here: &Providers, plan: &mut Plan) {
+    let needed = needed_providers(package);
+    if needed.is_empty() {
+        return;
+    }
+    let names = || needed.keys().copied().collect::<Vec<_>>().join(", ");
+    match here {
+        Providers::NotInstalled => plan.reconnect.push(format!(
+            "OMP · not installed on this computer. Install it, then sign in to {}",
+            names()
+        )),
+        Providers::Unknown => plan.reconnect.push(format!(
+            "OMP providers · not checked. Check these in OMP: {}",
+            names()
+        )),
+        Providers::Listed(listed) => {
+            for (provider, count) in needed.iter().filter(|(p, _)| !listed.contains(**p)) {
+                let used = if *count == 1 { "1 choice".into() } else { format!("{count} choices") };
+                plan.reconnect.push(format!(
+                    "OMP provider · {provider} · used by {used}. Sign in to it in OMP, or add it to OMP's models file"
+                ));
+            }
+        }
+    }
 }

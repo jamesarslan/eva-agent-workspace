@@ -18,9 +18,10 @@
   window.fetch = async (url, opts = {}) => {
     const target = new URL(url, location.href);
     check(target.origin === location.origin, "external contact");
-    if (onceOnly && target.pathname.endsWith("/decide")) {
-      check(JSON.parse(opts.body).allow_session, "missing request for repeat access");
-      return original(url, { ...opts, body: JSON.stringify({ decision: "approve" }) });
+    if (target.pathname.endsWith("/decide")) {
+      const sent = JSON.parse(opts.body);
+      check(sent.decision === "approve" && sent.allow_session === true && Object.keys(sent).length === 2, "unexpected request for repeat access");
+      if (onceOnly) return original(url, { ...opts, body: JSON.stringify({ decision: "approve" }) });
     }
     if (target.pathname !== api || target.searchParams.get("thread_id") !== "th-main") return original(url, opts);
     if (opts.method === "DELETE") {
@@ -31,7 +32,7 @@
     const response = await original(url, opts);
     if (!extra) return response;
     const report = await response.json();
-    if (report.allows.length) report.allows.push({ allow_key: "tool:edit_file", label: "file edits" });
+    if (report.allows.length) report.allows.push({ allow_key: "plugin:demo:list_items", label: "Demo: List items" });
     return Response.json(report);
   };
   try {
@@ -39,16 +40,18 @@
     const allow = '[data-action="approve-session"]';
     const request = async () => {
       await wait(() => $("#chat-input") && $("#chat-send-btn:enabled"), "composer");
-      $("#chat-input").value = "Run check that needs approval and wait";
+      $("#chat-input").value = "Open Calculator and wait for approval";
       $("#chat-input").dispatchEvent(new Event("input", { bubbles: true }));
       $("#chat-send-btn").click();
       await wait(() => $(allow), "approval card");
     };
     // The composer can start a new chat before the seeded threads load.
     // The move and approval checks below both address th-main.
-    await wait(() => $('.chat-thread-item[aria-current="true"][data-title="General"]'), "seeded General conversation");
+    await wait(() => $('#one-list [data-chat-title="General"] .chat-thread-item[aria-current="true"]'), "seeded General conversation");
     await request();
-    check($(".chat-allow-note")?.innerText.includes("cargo commands"), "missing scope");
+    const note = $(".chat-allow-note")?.innerText || "";
+    check(note.includes("opening Calculator") && note.includes("in this chat") && note.includes("mode"), "missing truthful scope: " + note);
+    check(!$(".approval-card.is-inline")?.innerText.includes("scoped:"), "leaked persisted grant ID in approval card");
     const path = "/api/dots/eva/threads/th-main";
     const move = await original(path, { method: "PATCH", body: JSON.stringify({ project_id: "p_notes" }) });
     check(move.status === 409, "pending approval moved to another project");
@@ -60,26 +63,24 @@
       review().click();
       const dialog = $("#chat-allow-review[open]");
       check(dialog && dialog.scrollWidth <= dialog.clientWidth + 1, "review overflow");
-      const reset = dialog.querySelector('[aria-label="Ask again for file edits"]');
-      check(reset && dialog.innerText.includes("cargo commands"), "missing tools");
+      const reset = dialog.querySelector('[aria-label="Ask again for Demo: List items"]');
+      check(reset && dialog.innerText.includes("opening Calculator") && !dialog.innerText.includes("scoped:"), "missing tools or leaked grant ID");
       reset.click();
       await wait(() => !$("#chat-allow-review") && count() === remaining && !review().disabled, "reset scope");
       check(!!$(".chat-send-issue") === (remaining === "2"), "unconfirmed reset status");
     }
-    check(requests.join() === "tool:edit_file,tool:edit_file", "wrong key or reset all");
-    check((await saved())[0]?.allow_key === "cmd:cargo", "lost unrelated approval");
-    const picker = $("#chat-composer-project");
-    picker.value = "p_notes";
-    picker.dispatchEvent(new Event("change", { bubbles: true }));
-    await wait(() => !review() && $("#chat-composer-project")?.value === "p_notes", "move did not clear approval");
+    check(requests.join() === "plugin:demo:list_items,plugin:demo:list_items", "wrong key or reset all");
+    const kept = (await saved())[0];
+    check(kept?.allow_key?.startsWith("scoped:") && kept?.label === "opening Calculator", "lost scoped approval");
+    await boxKit.pick("chat-composer-project", "p_notes");
+    await wait(() => !review() && boxKit.value("chat-composer-project") === "p_notes", "move did not clear approval");
     check(!(await saved()).length, "stale approval after move");
     // A host can approve one request without granting repeat access.
     onceOnly = true;
     await request();
     $(allow).click();
     await wait(() => $("#chat-send-btn") && !$(allow), "single approval");
-    const outcomes = document.querySelectorAll(".approval-card.is-inline .approval-card-outcome");
-    check(!review() && outcomes[outcomes.length - 1]?.innerText === "You approved this", "unconfirmed grant displayed");
+    check(!review() && !$(".approval-card.is-inline"), "an answered card stayed, or an unconfirmed grant is shown");
     return "ok";
   } finally { window.fetch = original; }
 })();

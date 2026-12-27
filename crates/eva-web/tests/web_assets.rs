@@ -16,8 +16,6 @@ use eva_web::headless::{
     find_headless_browser, wait_for_http_ready, CdpSession, DEFAULT_SERVER_READY_TIMEOUT,
     DEFAULT_STATE_WAIT_TIMEOUT, HEADLESS_TEST_TIMEOUT,
 };
-#[cfg(unix)]
-use eva_web::headless::{unique_browser_profile_dir, HeadlessBrowserGuard};
 use serde_json::Value;
 
 fn parse_viewport(viewport: &str) -> (u32, u32) {
@@ -274,13 +272,11 @@ fn csp_forbids_external_origins_and_inline_scripts() {
 
 #[test]
 fn markdown_formatter_never_uses_html_injection_apis() {
-    let js = std::str::from_utf8(eva_web::asset("ui/markdown.js").unwrap().bytes)
-        .expect("markdown.js is UTF-8");
-    for forbidden in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"] {
-        assert!(
-            !js.contains(forbidden),
-            "ui/markdown.js must not use {forbidden}"
-        );
+    for name in ["ui/markdown.js", "ui/math.js", "ui/table-chart.js"] {
+        let js = std::str::from_utf8(eva_web::asset(name).unwrap().bytes).expect("the script is UTF-8");
+        for forbidden in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"] {
+            assert!(!js.contains(forbidden), "{name} must not use {forbidden}");
+        }
     }
 }
 
@@ -459,10 +455,7 @@ fn preview_serves_chat_approvals_and_local_routes() {
 
 #[test]
 fn markdown_formatter_safety_in_headless_browser() {
-    let browser = ["/usr/bin/chromium-browser", "/usr/bin/chromium", "/usr/bin/google-chrome"]
-        .into_iter()
-        .find(|p| Path::new(p).exists());
-    let Some(browser_bin) = browser else {
+    let Some(browser_bin) = find_headless_browser() else {
         // No headless browser on this machine; static safety test still enforces no HTML injection APIs.
         return;
     };
@@ -557,10 +550,10 @@ document.getElementById("result").textContent = checks.length ? "FAIL: " + check
             let (status, ct, body): (&str, &str, &[u8]) = match target {
                 "/harness.html" => ("200 OK", "text/html; charset=utf-8", harness_html),
                 "/harness.js" => ("200 OK", "application/javascript; charset=utf-8", harness_js),
-                "/ui/markdown.js" => (
+                "/ui/markdown.js" | "/ui/math.js" | "/ui/table-chart.js" | "/ui/dom.js" => (
                     "200 OK",
                     "application/javascript; charset=utf-8",
-                    eva_web::asset("ui/markdown.js").unwrap().bytes,
+                    eva_web::asset(target).unwrap().bytes,
                 ),
                 _ => ("404 Not Found", "text/plain; charset=utf-8", b"Not found"),
             };
@@ -696,10 +689,7 @@ fn preview_matches_daemon_shapes_and_supports_threads_and_route() {
 
 #[test]
 fn short_title_worker_names_and_link_rule_in_headless_browser() {
-    let browser = ["/usr/bin/chromium-browser", "/usr/bin/chromium", "/usr/bin/google-chrome"]
-        .into_iter()
-        .find(|p| Path::new(p).exists());
-    let Some(browser_bin) = browser else {
+    let Some(browser_bin) = find_headless_browser() else {
         return;
     };
 
@@ -804,15 +794,10 @@ document.getElementById("result").textContent = checks.length ? "FAIL: " + check
             let (status, ct, body): (&str, &str, &[u8]) = match target {
                 "/harness.html" => ("200 OK", "text/html; charset=utf-8", harness_html),
                 "/harness.js" => ("200 OK", "application/javascript; charset=utf-8", harness_js),
-                "/ui/dom.js" => (
+                "/ui/markdown.js" | "/ui/math.js" | "/ui/table-chart.js" | "/ui/dom.js" => (
                     "200 OK",
                     "application/javascript; charset=utf-8",
-                    eva_web::asset("ui/dom.js").unwrap().bytes,
-                ),
-                "/ui/markdown.js" => (
-                    "200 OK",
-                    "application/javascript; charset=utf-8",
-                    eva_web::asset("ui/markdown.js").unwrap().bytes,
+                    eva_web::asset(target).unwrap().bytes,
                 ),
                 _ => ("404 Not Found", "text/plain; charset=utf-8", b"Not found"),
             };
@@ -857,7 +842,8 @@ document.getElementById("result").textContent = checks.length ? "FAIL: " + check
 
 #[test]
 fn new_views_embedded_and_safe() {
-    for path in ["ui/view-machines.js", "ui/view-plugins.js", "ui/view-routines.js"] {
+    for path in ["ui/view-machines.js", "ui/add-computer.js", "ui/connect-computers.js", "ui/other-evas.js", "ui/free-work.js", "ui/session-list.js",
+        "ui/other-session.js", "ui/hub.js", "ui/computer-names.js", "ui/view-plugins.js", "ui/view-routines.js"] {
         let asset = eva_web::asset(path).unwrap_or_else(|| panic!("{path} must be embedded"));
         let js = std::str::from_utf8(asset.bytes).expect("JS file is UTF-8");
         for forbidden in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"] {
@@ -866,6 +852,15 @@ fn new_views_embedded_and_safe() {
                 "{path} must not use {forbidden}"
             );
         }
+    }
+}
+
+#[test]
+fn the_styles_for_other_computers_are_embedded_and_linked() {
+    let index = std::str::from_utf8(eva_web::asset("index.html").expect("index.html").bytes).unwrap();
+    for path in ["css/computers.css", "css/free-work.css", "css/all-sessions.css", "css/other-session.css", "css/hub.css"] {
+        assert!(eva_web::asset(path).is_some(), "{path} must be embedded");
+        assert!(index.contains(&format!("href=\"/{path}\"")), "index.html must link {path}");
     }
 }
 
@@ -1227,10 +1222,7 @@ fn preview_serves_lanes_carry_notices_and_doctor_command_fix() {
 
 #[test]
 fn polish_pass_views_and_fallbacks_in_headless_browser() {
-    let browser = ["/usr/bin/chromium-browser", "/usr/bin/chromium", "/usr/bin/google-chrome"]
-        .into_iter()
-        .find(|p| Path::new(p).exists());
-    let Some(browser_bin) = browser else {
+    let Some(browser_bin) = find_headless_browser() else {
         return;
     };
 
@@ -1439,9 +1431,11 @@ renderSettings(mount, {
   onRetryRoute: () => {},
 });
 const settingsText = mount.textContent;
-for (const expected of ["Model routing order", "Local model on this computer", "Cloud model", "Reachable", "Not reachable", "Backup, read-only", "moves down the list"]) {
+for (const expected of ["Models in the settings file", "Local model on this computer", "Cloud model", "Reachable", "Not reachable", "Backup, read-only", "moves down the list"]) {
   if (!settingsText.includes(expected)) checks.push("settings lanes missing: " + expected);
 }
+// The list of shortcuts names the section too, so look for the section itself.
+if (!mount.querySelector("#settings-models-order-panel")) checks.push("settings lanes have no section");
 
 renderSettings(mount, {
   lanesUnavailable: true,
@@ -1451,7 +1445,7 @@ renderSettings(mount, {
   onChangePolicy: () => {},
   onRetryRoute: () => {},
 });
-if (mount.textContent.includes("Model routing order")) {
+if (mount.querySelector("#settings-models-order-panel")) {
   checks.push("settings lanes should be omitted when unavailable (404)");
 }
 
@@ -1510,6 +1504,8 @@ renderBringChatPanel(mount, {
 });
 if (mount.textContent.includes("Bring along")) checks.push("Bring along button should hide on 404 fallback");
 if (!mount.textContent.includes("coming soon")) checks.push("legacy sentence should show on 404 fallback");
+const fallbackCmd = mount.querySelector(".bring-chat-note .cmd-code")?.textContent?.trim() || "";
+if (fallbackCmd !== "eva history --all") checks.push("fallback command should run as-is: " + fallbackCmd);
 
 document.getElementById("result").textContent = checks.length ? "FAIL: " + checks.join("; ") : "PASS";
 "##.as_bytes();
@@ -1522,6 +1518,8 @@ document.getElementById("result").textContent = checks.length ? "FAIL: " + check
             if stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
+            // The browser may open a spare connection and say nothing on it. The others must not wait for it.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut req_line = String::new();
             if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
@@ -1584,10 +1582,7 @@ document.getElementById("result").textContent = checks.length ? "FAIL: " + check
 
 #[test]
 fn version_banner_and_404_fallbacks_against_mock_daemon_in_headless_browser() {
-    let browser = ["/usr/bin/chromium-browser", "/usr/bin/chromium", "/usr/bin/google-chrome"]
-        .into_iter()
-        .find(|p| Path::new(p).exists());
-    let Some(browser_bin) = browser else {
+    let Some(browser_bin) = find_headless_browser() else {
         return;
     };
 
@@ -1680,7 +1675,7 @@ fn version_banner_and_404_fallbacks_against_mock_daemon_in_headless_browser() {
                 if (!banner || banner.hidden || !h1 || h1.textContent.trim() !== "Settings") return null;
                 return {
                     bannerText: banner.textContent || "",
-                    mainText: document.getElementById("main-content")?.textContent || "",
+                    lanes: !!document.getElementById("settings-models-order-panel"),
                 };
             })()"##,
             "version banner visible on Settings",
@@ -1694,23 +1689,19 @@ fn version_banner_and_404_fallbacks_against_mock_daemon_in_headless_browser() {
     let _ = server_thread.join();
 
     let banner_text = state["bannerText"].as_str().unwrap_or("");
-    let main_text = state["mainText"].as_str().unwrap_or("");
     assert!(
         banner_text.contains("A newer version of Eva is running."),
         "missing version banner text: {banner_text}"
     );
     assert!(
-        !main_text.contains("Model routing order"),
+        state["lanes"] == false,
         "Settings should omit lanes section when /api/local/lanes returns 404"
     );
 }
 
 #[test]
 fn phone_chat_sheet_and_composer_layout_in_headless_browser() {
-    let browser = ["/usr/bin/chromium-browser", "/usr/bin/chromium", "/usr/bin/google-chrome"]
-        .into_iter()
-        .find(|p| Path::new(p).exists());
-    let Some(browser_bin) = browser else {
+    let Some(browser_bin) = find_headless_browser() else {
         return;
     };
 
@@ -1723,8 +1714,8 @@ fn phone_chat_sheet_and_composer_layout_in_headless_browser() {
         (
             "1280,800",
             "#/",
-            r#"Boolean(document.getElementById("chat-input") && document.getElementById("chat-threads-btn") && document.getElementById("chat-threads-sheet"))"#,
-            "Chat composer and threads sheet",
+            r##"Boolean(document.getElementById("chat-input") && document.body.dataset.rail === "in" && document.querySelector("#one-list .chat-thread-item"))"##,
+            "Chat composer and rail list",
         ),
         (
             "1280,800",
@@ -1741,25 +1732,25 @@ fn phone_chat_sheet_and_composer_layout_in_headless_browser() {
         (
             "1280,800",
             "#/settings",
-            r#"(() => { const btn = document.getElementById("settings-cat-models"); if (btn) btn.click(); return (document.getElementById("main-content")?.textContent || "").includes("Model routing order"); })()"#,
+            r#"(() => { const btn = document.getElementById("settings-cat-models"); if (btn) btn.click(); return (document.getElementById("main-content")?.textContent || "").includes("Models in the settings file"); })()"#,
             "Settings lanes panel",
         ),
         (
             "375,667",
             "#/",
-            r#"(() => { const h = document.getElementById("header"); const b = document.getElementById("bottom-bar"); return Boolean(document.getElementById("chat-input") && h && b && h.scrollWidth <= h.clientWidth && document.documentElement.scrollWidth <= window.innerWidth && b.getBoundingClientRect().bottom <= window.innerHeight + 1); })()"#,
-            "Small phone chat header fits without overflow and bottom bar stays in viewport",
+            r#"(() => { const h = document.getElementById("header"); const btn = document.getElementById("chat-threads-btn"); const c = document.getElementById("chat-input"); return Boolean(c && h && btn && !btn.hidden && h.scrollWidth <= h.clientWidth && document.documentElement.scrollWidth <= window.innerWidth && c.getBoundingClientRect().bottom <= window.innerHeight + 1); })()"#,
+            "Small phone chat header fits without overflow and composer stays in viewport",
         ),
         (
             "390,844",
             "#/",
-            r#"Boolean(document.getElementById("chat-input") && document.getElementById("chat-threads-btn") && document.getElementById("chat-threads-sheet"))"#,
-            "Phone chat composer and threads sheet",
+            r##"(() => { const c = document.getElementById("chat-input"); const btn = document.getElementById("chat-threads-btn"); if (!c || !btn || btn.hidden || !document.querySelector("#one-list .chat-thread-item")) return false; if (document.body.dataset.rail !== "over") btn.click(); return document.body.dataset.rail === "over" && document.documentElement.scrollWidth <= window.innerWidth + 1; })()"##,
+            "Phone chat composer and rail drawer",
         ),
         (
             "390,844",
             "#/settings",
-            r#"(() => { const btn = document.getElementById("settings-cat-models"); if (btn) btn.click(); return (document.getElementById("main-content")?.textContent || "").includes("Model routing order"); })()"#,
+            r#"(() => { const btn = document.getElementById("settings-cat-models"); if (btn) btn.click(); return (document.getElementById("main-content")?.textContent || "").includes("Models in the settings file"); })()"#,
             "Phone settings lanes panel",
         ),
     ] {
@@ -1776,10 +1767,7 @@ fn phone_chat_sheet_and_composer_layout_in_headless_browser() {
 
 #[test]
 fn third_polish_pass_date_helper_lanes_and_chat_in_headless_browser() {
-    let browser = ["/usr/bin/chromium-browser", "/usr/bin/chromium", "/usr/bin/google-chrome"]
-        .into_iter()
-        .find(|p| Path::new(p).exists());
-    let Some(browser_bin) = browser else {
+    let Some(browser_bin) = find_headless_browser() else {
         return;
     };
 
@@ -1872,15 +1860,20 @@ const reauthState = laneStateInfo({
   needs_reauth: true,
   detail: "Run gcloud auth application-default login to sign in again.",
 });
-if (reauthState.chipText !== "Sign-in expired" || !reauthState.detail.includes("gcloud")) {
+if (reauthState.chipText !== "Needs a sign-in" || !reauthState.detail.includes("gcloud")) {
   checks.push("reauth lane state wrong: " + JSON.stringify(reauthState));
 }
 
-if (laneKindExplanation("Google Vertex") !== "A model service signed in with its own tool.") {
+if (laneKindExplanation("Google Vertex") !== "A model service signed in with its own tool or an API key.") {
   checks.push("wrong Vertex explanation");
 }
 if (laneKindExplanation("OpenAI-compatible server") !== "A model server on this or another computer.") {
   checks.push("wrong OpenAI-compatible explanation");
+}
+for (const service of ["Anthropic", "OpenAI", "Google Gemini"]) {
+  if (laneKindExplanation(service) !== "A model service Eva can send requests to.") {
+    checks.push("laneKindExplanation for " + service + " unexpected: " + laneKindExplanation(service));
+  }
 }
 if (laneKindExplanation("Command-line tool") !== "A command-line tool Eva runs.") {
   checks.push("wrong CLI explanation");
@@ -1944,10 +1937,10 @@ if (offRow && !offRow.textContent.includes("Switched off")) {
   checks.push("switched-off lane missing Switched off mark");
 }
 const vertexRow = laneRows[1];
-if (!vertexRow || !vertexRow.textContent.includes("Sign-in expired") || !vertexRow.textContent.includes("gcloud auth")) {
-  checks.push("needs_reauth lane missing Sign-in expired or detail");
+if (!vertexRow || !vertexRow.textContent.includes("Needs a sign-in") || !vertexRow.textContent.includes("gcloud auth")) {
+  checks.push("needs_reauth lane missing Needs a sign-in or detail");
 }
-if (!vertexRow || !vertexRow.textContent.includes("A model service signed in with its own tool.")) {
+if (!vertexRow || !vertexRow.textContent.includes("A model service signed in with its own tool or an API key.")) {
   checks.push("opened Vertex lane missing explanation");
 }
 
@@ -2171,10 +2164,7 @@ document.getElementById("result").textContent = checks.length ? "FAIL: " + check
 
 #[test]
 fn preview_desktop_and_phone_light_and_dark_in_headless_browser() {
-    let browser = ["/usr/bin/chromium-browser", "/usr/bin/chromium", "/usr/bin/google-chrome"]
-        .into_iter()
-        .find(|p| Path::new(p).exists());
-    let Some(browser_bin) = browser else {
+    let Some(browser_bin) = find_headless_browser() else {
         return;
     };
 
@@ -2210,7 +2200,7 @@ fn preview_desktop_and_phone_light_and_dark_in_headless_browser() {
                         && t.includes("OpenAI-compatible server")
                         && t.includes("Command-line tool")
                         && t.includes("Switched off")
-                        && t.includes("Sign-in expired");
+                        && t.includes("Needs a sign-in");
                 })()"#,
                 "Settings lane kinds and status marks",
             ),
@@ -2622,26 +2612,33 @@ function auditView(stepName) {
 
 async function runWalkthrough() {
   try {
-    const isPhone = window.innerWidth < 720;
+    const isPhone = window.innerWidth <= 860;
 
     // 1. Chat view
     await waitFor(
       () => document.querySelector("#main-content h1") && document.querySelector("#chat-input"),
       "chat main heading and composer",
     );
-    await waitFor(() => { const b = document.getElementById("nav-chat-badge"); return b && !b.hidden; }, "nav-chat-badge visible");
+    await waitFor(
+      () => document.querySelector('#one-list .chat-thread-item[data-live="needs"]'),
+      "Needs you items in #one-list",
+    );
     auditView("chat");
 
-    // Verify sidebar Chat badge has accessible name + title and counts only pending records
-    const chatBadge = document.getElementById("nav-chat-badge");
-    if (chatBadge && !chatBadge.hidden) {
-      const aria = chatBadge.getAttribute("aria-label") || "";
-      const title = chatBadge.getAttribute("title") || "";
-      if (aria !== "1 waiting for your approval" || title !== "1 waiting for your approval") {
-        issues.push("chat badge aria-label/title mismatch: aria=" + aria + " title=" + title);
+    // Verify waiting items count only pending records (excluding expired harness_tool)
+    const needsItems = document.querySelectorAll('#one-list .chat-thread-item[data-live="needs"]');
+    if (needsItems.length !== 3) {
+      issues.push("expected 3 Needs you items in #one-list, got " + needsItems.length);
+    }
+    const needsHeading = (document.querySelector("#one-list .list-day.is-asks")?.textContent || "").trim();
+    if (!needsHeading.includes("Needs you") || !needsHeading.includes("3")) {
+      issues.push("unexpected Needs you heading: " + needsHeading);
+    }
+    if (isPhone) {
+      const threadsBadge = document.getElementById("chat-threads-badge");
+      if (!threadsBadge || threadsBadge.hidden || threadsBadge.textContent.trim() !== "3 need you") {
+        issues.push("expected #chat-threads-badge to say '3 need you', got: " + threadsBadge?.textContent);
       }
-    } else {
-      issues.push("expected #nav-chat-badge to show 1 waiting approval");
     }
 
     // Verify stale / expired harness_tool cards do not appear at top of Chat
@@ -2659,40 +2656,29 @@ async function runWalkthrough() {
       );
       if (threadsBtn) {
         threadsBtn.click();
-        await waitFor(() => document.querySelector("#chat-threads-sheet[open] .chat-thread-item"), "phone Chats sheet");
+        await waitFor(
+          () => document.body.dataset.rail === "over" && document.querySelector("#one-list .chat-thread-item"),
+          "phone rail drawer",
+        );
         await sleep(50);
         auditView("chat-phone-sheet");
 
         const otherThread =
-          document.querySelector("#chat-threads-sheet .chat-thread-item:not(.is-active)") ||
-          document.querySelector("#chat-threads-sheet .chat-thread-item");
+          document.querySelector("#one-list .chat-thread-row[data-chat-id] .chat-thread-item:not(.is-active)") ||
+          document.querySelector("#one-list .chat-thread-row[data-chat-id] .chat-thread-item");
         if (otherThread) {
           otherThread.click();
-          await waitFor(() => !document.getElementById("chat-threads-sheet").open, "phone Chats sheet close");
+          await waitFor(() => document.body.dataset.rail === "away", "phone rail drawer close");
           await waitFor(() => document.querySelector(".chat-msg"), "thread messages");
           await sleep(50);
           auditView("chat-thread-open");
-        }
-
-        threadsBtn.click();
-        const bringBtn = await waitFor(
-          () => document.querySelector("#chat-threads-sheet[open] .chat-bring-btn"),
-          "phone Bring a chat button",
-        );
-        if (bringBtn) {
-          bringBtn.click();
-          await waitFor(() => document.querySelector("#bring-chat-dialog[open]"), "bring-chat dialog");
-          await sleep(50);
-          auditView("bring-chat-dialog");
-          document.getElementById("bring-chat-close").click();
-          await sleep(30);
         }
       }
     } else {
       const otherThread = await waitFor(
         () =>
-          document.querySelector(".chat-sidebar .chat-thread-item:not(.is-active)") ||
-          document.querySelector(".chat-sidebar .chat-thread-item"),
+          document.querySelector("#one-list .chat-thread-row[data-chat-id] .chat-thread-item:not(.is-active)") ||
+          document.querySelector("#one-list .chat-thread-row[data-chat-id] .chat-thread-item"),
         "desktop chat thread item",
       );
       if (otherThread) {
@@ -2701,27 +2687,33 @@ async function runWalkthrough() {
         await sleep(50);
         auditView("chat-thread-open");
       }
-
-      const bringBtn = document.querySelector(".chat-sidebar .chat-bring-btn");
-      if (bringBtn) {
-        bringBtn.click();
-        await waitFor(() => document.querySelector("#bring-chat-dialog[open]"), "bring-chat dialog");
-        await sleep(50);
-        auditView("bring-chat-dialog");
-        document.getElementById("bring-chat-close").click();
-        await sleep(30);
-      }
     }
 
-    // 2. Runs list + open a run detail
-    window.location.hash = "#/runs";
+    // 2. Runs list (reached via Search) + open a run detail
+    if (document.body.dataset.rail === "away") {
+      document.getElementById("chat-threads-btn").click();
+      await waitFor(() => document.body.dataset.rail === "over", "phone drawer for Search");
+    }
+    document.getElementById("cmd-palette-btn").click();
+    await waitFor(() => document.getElementById("cmd-palette")?.open, "Search dialog open");
+    const searchInput = document.getElementById("cmd-palette-input");
+    searchInput.value = "Runs";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitFor(
+      () => document.getElementById("cmd-opt-view-runs")?.getAttribute("aria-selected") === "true",
+      "Search selected Runs",
+    );
+    searchInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     await waitFor(
       () => {
         const h1 = document.querySelector("#main-content h1");
-        return h1 && h1.textContent.trim() === "Runs" && document.querySelector(".run-row");
+        return !document.getElementById("cmd-palette")?.open && h1 && h1.textContent.trim() === "Runs" && document.querySelector(".run-row");
       },
       "Runs heading and rows",
     );
+    if (isPhone && document.body.dataset.rail === "over") {
+      issues.push("runs: rail drawer stayed open over page after navigating via Search");
+    }
     await sleep(50);
     auditView("runs");
 
@@ -2773,8 +2765,8 @@ async function runWalkthrough() {
     await waitFor(
       () => {
         const h1 = document.querySelector("#main-content h1");
-        return h1 && h1.textContent.trim() === "Models" && document.querySelector(".models-accounts #models-who-answers")
-          && document.querySelector('.models-local-link[href="#/models?tab=local"]');
+        return h1 && h1.textContent.trim() === "Models" && document.querySelector("#models-defaults")
+          && document.querySelector('.models-accounts a[href="#/models?tab=local"]');
       },
       "Models heading",
     );
@@ -2829,14 +2821,14 @@ async function runWalkthrough() {
       auditView("packs-plan-open");
     }
 
-    // 5. Machines
+    // 5. Computers
     window.location.hash = "#/machines";
     await waitFor(
       () => {
         const h1 = document.querySelector("#main-content h1");
-        return h1 && h1.textContent.trim() === "Machines" && document.querySelector(".panel");
+        return h1 && h1.textContent.trim() === "Computers" && document.querySelector(".machine-card");
       },
-      "Machines heading",
+      "Computers heading",
     );
     await sleep(50);
     auditView("machines");
@@ -2947,7 +2939,6 @@ runWalkthrough();
                 "chat",
                 "chat-phone-sheet",
                 "chat-thread-open",
-                "bring-chat-dialog",
                 "runs",
                 "run-detail",
                 "routines",
@@ -2966,7 +2957,6 @@ runWalkthrough();
             &[
                 "chat",
                 "chat-thread-open",
-                "bring-chat-dialog",
                 "runs",
                 "run-detail",
                 "routines",
@@ -3011,10 +3001,11 @@ fn per_view_loading_cost_audit_in_headless_browser() {
     let mut session = launch_cdp_session(browser_bin);
 
     let views = [
+        // The side bar asks for other computers once it stands. That request belongs to this page.
         (
             "#/",
             "Chat",
-            r##"document.querySelector("#main-content h1")?.textContent.trim() === "Chat" && Boolean(document.getElementById("chat-input")) && Boolean(document.querySelector('.approval-card[data-approval-status="pending"]'))"##,
+            r##"document.querySelector("#main-content h1")?.textContent.trim() === "Chat" && Boolean(document.getElementById("chat-input")) && Boolean(document.querySelector('.approval-card[data-approval-status="pending"]')) && performance.getEntriesByType("resource").some(r => r.name.includes("/api/local/other-evas"))"##,
         ),
         (
             "#/runs",
@@ -3034,12 +3025,12 @@ fn per_view_loading_cost_audit_in_headless_browser() {
         (
             "#/models",
             "Models",
-            r##"document.querySelector("#main-content h1")?.textContent.trim() === "Models" && Boolean(document.querySelector(".models-accounts #models-who-answers") && document.querySelector('.models-local-link[href="#/models?tab=local"]'))"##,
+            r##"document.querySelector("#main-content h1")?.textContent.trim() === "Models" && Boolean(document.querySelector("#models-defaults") && document.querySelector('.models-accounts a[href="#/models?tab=local"]'))"##,
         ),
         (
             "#/machines",
-            "Machines",
-            r##"document.querySelector("#main-content h1")?.textContent.trim() === "Machines" && Boolean(document.querySelector(".machine-card"))"##,
+            "Computers",
+            r##"document.querySelector("#main-content h1")?.textContent.trim() === "Computers" && Boolean(document.querySelector(".machine-card"))"##,
         ),
         (
             "#/plugins",
@@ -3054,6 +3045,11 @@ fn per_view_loading_cost_audit_in_headless_browser() {
     ];
 
     for (route, label, ready_expr) in views {
+        // A late request of the view before must not count for this one.
+        session
+            .navigate_and_wait_dom_ready("about:blank", std::time::Instant::now() + DEFAULT_STATE_WAIT_TIMEOUT, "leave the view before")
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
         proxy.take_requests();
         let url = format!("http://{}/{route}", proxy.addr);
         session
@@ -3093,12 +3089,17 @@ fn per_view_loading_cost_audit_in_headless_browser() {
             }
             "#/runs" => {
                 assert!(!has("/api/approvals"), "Runs should not fetch approvals: {api_reqs:?}");
-                // The shell reads the computer's safety level once on load (for the Turbo notice); nothing else local.
+                // The shell reads the computer's safety level once on load (for the Turbo notice), what is
+                // known of the other computers, and the saved project names for the side list and Search.
+                // Nothing else local (and never the slow folder-suggestion scan).
+                let others = api_reqs.iter().filter(|r| r.contains("/api/local/other-evas?seen=0 ")).count();
+                assert!(others <= 1, "The other computers are asked for once: {api_reqs:?}");
                 assert!(
-                    !api_reqs
-                        .iter()
-                        .any(|r| r.contains("/api/local/") && !r.contains("/api/local/work-level")),
-                    "Runs should not fetch /api/local/* beyond the safety level: {api_reqs:?}"
+                    !api_reqs.iter().any(|r| r.contains("/api/local/")
+                        && !r.contains("/api/local/work-level")
+                        && !r.contains("/api/local/other-evas?seen=")
+                        && !r.contains("/api/local/projects?suggestions=0")),
+                    "Runs should not fetch /api/local/* beyond the safety level, other computers and saved project names: {api_reqs:?}"
                 );
             }
             "#/routines" => {
@@ -3308,7 +3309,7 @@ async function waitFor(fn, label, ms = 25000) {
   if (!hit || !enter.contains(hit) || rect.left < 0 || rect.right > innerWidth) {
     checks.push("sign-in button is covered or outside the screen");
   }
-  if (document.getElementById("bottom-bar").getClientRects().length) {
+  if (document.getElementById("rail")?.getClientRects().length || document.getElementById("chat-threads-btn")?.getClientRects().length) {
     checks.push("signed-out navigation takes up space");
   }
   const input = document.getElementById("signin-token");
@@ -3470,6 +3471,7 @@ async function waitFor(fn, label, ms = 25000) {
 
     let driver_d = r##"
 import { browserDeviceName, fetchOverview, pairCodeFromText } from "/ui/api.js";
+import { pairLinkIncomplete, pairRefusalMessage } from "/ui/app.js";
 
 const GOOD = "0123456789abcdef0123456789abcdef";
 const USED = "ffffffffffffffffffffffffffffffff";
@@ -3478,16 +3480,44 @@ const TOKEN_KEY = "eva.session.token";
 const checks = [];
 
 // This script runs right after the page's own script started: by now the code has left the address.
-if (window.location.hash !== "" || window.location.href.includes("pair=")) {
+if (window.location.search === "?open=1") {
+  if (window.location.hash !== "#/machines" || window.location.href.includes("pair=")) {
+    checks.push("signed-in boot lost --page or kept pair code: " + window.location.href);
+  }
+} else if (window.location.hash !== "" || window.location.href.includes("pair=")) {
   checks.push("the code is still in the address at start: " + window.location.href);
 }
 
 // Count the claims the page sends from here on.
 let claimsSent = 0;
+// On desktop, finish the sign-in checks in the same event as opening the second
+// link. The browser has changed the address but has not dispatched hashchange.
+// On the phone, exercise the normal request order.
+const race = window.innerWidth > 420 && !window.location.search;
+const opening = new Set([
+  "/api/dots/eva/threads", "/api/dots/eva/messages", "/api/approvals",
+  "/api/settings/harness", "/api/local/model-connections", "/api/local/lanes",
+]);
+let releaseLanes;
+const holdLanes = new Promise(resolve => { releaseLanes = resolve; });
 const pageFetch = window.fetch.bind(window);
-window.fetch = (input, init) => {
-  if (String(input && input.url ? input.url : input).includes("/api/pair/claim")) claimsSent += 1;
-  return pageFetch(input, init);
+window.fetch = async (input, init) => {
+  const path = new URL(input?.url || input, location.href).pathname;
+  if (path === "/api/pair/claim") claimsSent += 1;
+  const response = await pageFetch(input, init);
+  if (race && claimsSent === 1 && opening.has(path)) {
+    if (!response.ok) opening.delete(path);
+    else {
+      const read = response.json.bind(response);
+      response.json = async () => {
+        const body = await read();
+        opening.delete(path);
+        if (path === "/api/local/lanes") await holdLanes;
+        return body;
+      };
+    }
+  }
+  return response;
 };
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
@@ -3523,6 +3553,71 @@ async function signOut() {
 }
 
 (async () => {
+  // Fresh boot while already signed in: `#pair=<code&go=#/machines>` strips the code, sends no
+  // claim, skips sign-in and opens `#/machines`.
+  if (window.location.search === "?open=1") {
+    await waitFor(
+      () => byId("signin-view").hidden && !byId("main-content").hidden && document.querySelector("#main-content h1")?.textContent === "Computers",
+      "signed-in machines page after boot",
+    );
+    await sleep(200);
+    if (claimsSent !== 0) checks.push("already-signed-in boot claimed a code: " + claimsSent);
+    if (window.location.hash !== "#/machines") checks.push("hash did not stay #/machines: " + window.location.hash);
+    if (window.location.href.includes("pair=")) checks.push("pair code returned to address: " + window.location.href);
+    if (!checks.length) {
+      // The same browser later, with a sign-in that Eva no longer takes.
+      sessionStorage.setItem(TOKEN_KEY, "old-demo-token");
+      window.location.href = "/?open=2#pair=" + GOOD;
+      return;
+    }
+    const out = document.createElement("div");
+    out.id = "scenario-result";
+    out.hidden = true;
+    out.textContent = checks.length ? "FAIL: " + checks.join("; ") : "PASS";
+    document.body.append(out);
+    return;
+  }
+
+  // An old sign-in is asked about once, and then the code of the link signs in.
+  if (window.location.search === "?open=2") {
+    await waitFor(() => !byId("signin-view").hidden && !byId("signin-pair-connect").hidden, "the link offered after an old sign-in");
+    byId("signin-pair-connect").click();
+    await waitFor(() => byId("signin-view").hidden, "signed in with the link after an old sign-in");
+    if (claimsSent !== 1) checks.push("the code was sent " + claimsSent + " times");
+    const out = document.createElement("div");
+    out.id = "scenario-result";
+    out.hidden = true;
+    out.textContent = checks.length ? "FAIL: " + checks.join("; ") : "PASS";
+    document.body.append(out);
+    return;
+  }
+
+  // Page words: loopback hosts point to eva open; other devices keep eva connect (no literal backticks).
+  for (const host of ["127.0.0.1", "localhost", "[::1]"]) {
+    for (const status of [410, 403, 429, 500]) {
+      const msg = pairRefusalMessage({ status }, host);
+      if (!msg.includes("eva open") || msg.includes("eva connect") || msg.includes("`")) {
+        checks.push("loopback refusal for " + status + " on " + host + ": " + msg);
+      }
+    }
+    const cut = pairLinkIncomplete(host);
+    if (!cut.includes("eva open") || cut.includes("eva connect") || cut.includes("`")) {
+      checks.push("loopback incomplete link on " + host + ": " + cut);
+    }
+  }
+  for (const host of ["eva.example.com", "192.0.2.10"]) {
+    for (const status of [410, 403, 429, 500]) {
+      const msg = pairRefusalMessage({ status }, host);
+      if (!msg.includes("eva connect") || msg.includes("eva open") || msg.includes("`")) {
+        checks.push("remote refusal for " + status + " on " + host + ": " + msg);
+      }
+    }
+    const cut = pairLinkIncomplete(host);
+    if (!cut.includes("eva connect") || cut.includes("eva open") || cut.includes("`")) {
+      checks.push("remote incomplete link on " + host + ": " + cut);
+    }
+  }
+
   // Reading a code out of what a person pastes.
   if (pairCodeFromText("http://192.0.2.10:4310/app/#pair=" + GOOD.toUpperCase()) !== GOOD) {
     checks.push("a pasted link must give its code");
@@ -3550,6 +3645,14 @@ async function signOut() {
   if ((byId("signin-pair-connect")?.textContent || "").trim() !== "Connect this browser") {
     checks.push("connect button label wrong");
   }
+  const cardText = byId("signin-pair-card")?.textContent || "";
+  if (!cardText.includes("eva open") || cardText.includes("eva connect")) {
+    checks.push("loopback connect card wording wrong: " + cardText);
+  }
+  const connectHint = byId("signin-connect-hint")?.textContent || "";
+  if (!connectHint.includes("eva connect")) {
+    checks.push("other-device hint lost eva connect: " + connectHint);
+  }
   if (shown("signin-token-field") || shown("signin-submit")) checks.push("the token form must be hidden while a link is open");
   if (!shown("signin-remember")) checks.push("Stay signed in must be offered with the connect button");
   if (!byId("signin-remember").checked) checks.push("#signin-remember should default to checked on loopback");
@@ -3571,8 +3674,23 @@ async function signOut() {
   if (storageHolds(GOOD)) checks.push("the code was written to storage after connecting");
   if (window.location.href.includes("pair=")) checks.push("the code came back into the address");
 
+  // 2b. While already signed in, a fresh link carrying --page strips the code, sends no claim
+  //     and opens that page without showing sign-in.
+  if (race) await waitFor(() => opening.size === 0, "initial chat checks");
+  window.location.hash = "#pair=" + GOOD + "&go=" + encodeURIComponent("#/machines");
+  releaseLanes();
+  await waitFor(
+    () => window.location.hash === "#/machines" && document.querySelector("#main-content h1")?.textContent === "Computers",
+    "target page opened while signed in",
+  );
+  await sleep(150);
+  if (!byId("signin-view").hidden) checks.push("already-signed-in browser was sent to sign-in");
+  if (window.location.href.includes("pair=")) checks.push("code stayed in address while signed in");
+  if (claimsSent !== 1) checks.push("already-signed-in browser claimed a code: " + claimsSent);
+  if (localStorage.getItem(TOKEN_KEY) !== "valid-demo-token") checks.push("already-signed-in token was disturbed");
+
   // 3. A used link pasted into this open tab only changes the part after #: the card shows
-  //    again, and the refusal is one plain sentence.
+  //    again, and on loopback the refusal points to `eva open`.
   await signOut();
   if (shown("signin-pair-card") || !shown("signin-token-field")) checks.push("after sign-out the token form must show");
   window.location.hash = "#pair=" + USED;
@@ -3582,21 +3700,26 @@ async function signOut() {
   if (claimsSent !== 1) checks.push("a pasted link was claimed without a click");
   byId("signin-pair-connect").click();
   await waitFor(
-    () => errorText().includes("This link was used or has run out. On the server, run `eva connect` for a new one."),
-    "plain sentence for a used link",
+    () => errorText().includes("This link was used or has run out. Run eva open for a new one."),
+    "plain sentence for a used link on loopback",
   );
+  if (errorText().includes("eva connect")) checks.push("loopback used link still mentions eva connect");
   if (shown("signin-pair-card") || !shown("signin-token-field")) checks.push("after a refused link the token form must show");
   if (tokenStored()) checks.push("a refused link stored a token");
   if (storageHolds(USED)) checks.push("a refused code was written to storage");
 
-  // 4. A link that was cut short says so, and still leaves the address.
+  // 4. A link that was cut short says so (pointing to `eva open` on loopback), and still leaves the address.
   window.location.hash = "#pair=abc";
-  await waitFor(() => errorText().includes("This link is not complete."), "plain sentence for a cut link");
+  await waitFor(
+    () => errorText().includes("This link is not complete. Run eva open for a new one."),
+    "plain sentence for a cut link on loopback",
+  );
   if (window.location.hash !== "") checks.push("a cut link stayed in the address");
 
-  // 5. "Use an access token instead" drops the link without sending anything.
-  window.location.hash = "#pair=" + GOOD;
+  // 5. "Use an access token instead" drops the link without sending anything, while keeping `--page`.
+  window.location.hash = "#pair=" + GOOD + "&go=" + encodeURIComponent("#/machines");
   await waitFor(() => shown("signin-pair-card"), "connect card before cancel");
+  if (window.location.hash !== "#/machines") checks.push("signed-out link lost --page: " + window.location.hash);
   const before = claimsSent;
   byId("signin-pair-cancel").click();
   await waitFor(() => shown("signin-token-field") && !shown("signin-pair-card"), "token form after cancel");
@@ -3630,11 +3753,17 @@ async function signOut() {
   await waitFor(() => byId("signin-view").hidden, "signed in with a hand-set token that looks like a code");
   if (sessionStorage.getItem(TOKEN_KEY) !== HAND_SET_TOKEN) checks.push("hand-set token not stored");
 
-  const out = document.createElement("div");
-  out.id = "scenario-result";
-  out.hidden = true;
-  out.textContent = checks.length ? "FAIL: " + checks.join("; ") : "PASS";
-  document.body.append(out);
+  if (checks.length) {
+    const out = document.createElement("div");
+    out.id = "scenario-result";
+    out.hidden = true;
+    out.textContent = "FAIL: " + checks.join("; ");
+    document.body.append(out);
+    return;
+  }
+  // 9. Now reload into a fresh boot while signed in, with `#pair=GOOD&go=#/machines`.
+  window.location.href = "/?open=1#pair=" + GOOD + "&go=" + encodeURIComponent("#/machines");
+  await new Promise(() => {});
 })();
 "##;
 
@@ -3680,7 +3809,7 @@ async function signOut() {
                 || (cur_mode == "trial" && auth_header == format!("bearer {}", "c".repeat(64)))
                 || (cur_mode == "pair" && auth_header == format!("bearer {HAND_SET_TOKEN}"));
             let (status, ct, body): (&str, &str, Vec<u8>) = match target {
-                "/" | "/index.html" | "/?trial=1" => {
+                "/" | "/index.html" | "/?trial=1" | "/?open=1" | "/?open=2" => {
                     let html = std::str::from_utf8(eva_web::asset("index.html").unwrap().bytes)
                         .unwrap();
                     let script = if trial {
@@ -3861,7 +3990,7 @@ async function signOut() {
     ] {
         let (w, h) = parse_viewport(viewport);
         *mode.lock().unwrap() = scen.to_string();
-        // The "pair" scenario opens the page the way a link from `eva connect` does.
+        // Opened the way a link from `eva connect` or `eva try` does.
         let url = if scen == "pair" || scen == "trial" {
             format!("http://{addr}/#pair={GOOD_PAIR_CODE}")
         } else if scen == "trial-url" {
@@ -3889,7 +4018,8 @@ async function signOut() {
         "expected chat send to be allowed when no model is reachable"
     );
     // What the "pair" scenario sent to the claim route, twice over (two window sizes): the
-    // opened link, the used link, the pasted link, the used bare code, the hand-set token.
+    // opened link, the used link, the pasted link, the used bare code, the hand-set token, and the
+    // link that signs in after an old sign-in.
     let claims = claims.lock().unwrap();
     let codes: Vec<&str> = claims
         .iter()
@@ -3901,10 +4031,13 @@ async function signOut() {
         GOOD_PAIR_CODE,
         USED_PAIR_CODE,
         HAND_SET_TOKEN,
+        GOOD_PAIR_CODE,
     ];
+    // Each trial opens a used link and a good one.
+    let one_trial = [USED_PAIR_CODE, GOOD_PAIR_CODE];
     assert_eq!(
         codes,
-        [one_run, one_run].concat(),
+        [&one_run[..], &one_run, &one_trial, &one_trial].concat(),
         "claims sent by the page"
     );
     for (auth, sent) in claims.iter() {
@@ -4003,31 +4136,34 @@ fn preview_serves_packs_approvals_and_plugin_tools() {
     assert_eq!(apr["approval"]["status"], "expired");
     assert_eq!(apr["approval"]["kind"], "harness_tool");
 
-    // Plugin tools: reachable + save, unreachable, 404
-    let (status, _, body) = http_get(addr, "/api/local/plugins/github/tools");
-    assert_eq!(status, "HTTP/1.1 200 OK");
-    let gh: Value = serde_json::from_str(&body).expect("valid github tools JSON");
-    assert_eq!(gh["reachable"], true);
-    assert_eq!(gh["tools"].as_array().unwrap().len(), 3);
-
+    // One example app: its three rows, one change for each request, and an account that keeps its own.
+    let rules = |url: &str| -> Vec<String> {
+        let (status, _, body) = http_get(addr, url);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let report: Value = serde_json::from_str(&body).unwrap();
+        report["groups"].as_array().unwrap().iter()
+            .flat_map(|group| group["tools"].as_array().unwrap())
+            .map(|tool| format!("{} {}", tool["name"].as_str().unwrap(), tool["rule"].as_str().unwrap()))
+            .collect()
+    };
+    let first = ["list_issues allow", "read_pr allow", "create_issue ask", "add_comment ask", "delete_branch ask"];
+    assert_eq!(rules("/api/local/plugins/github/tools"), first);
     let (status, _, body) = http_post(
         addr,
-        "/api/local/plugins/github/tools",
-        r#"{"allowed":["list_issues","read_pr"]}"#,
+        "/api/local/plugins/github/access",
+        r#"{"groups":{"changes":"off"},"tools":{"create_issue":"allow"}}"#,
     );
     assert_eq!(status, "HTTP/1.1 200 OK");
-    let saved: Value = serde_json::from_str(&body).expect("valid saved tools JSON");
-    assert_eq!(saved["allowed"].as_array().unwrap().len(), 2);
+    let saved: Value = serde_json::from_str(&body).expect("valid report");
+    assert_eq!((&saved["groups"][1]["rule"], &saved["groups"][1]["different"]), (&serde_json::json!("off"), &serde_json::json!(1)));
 
     let (status, _, body) = http_get(addr, "/api/local/plugins/linear/tools");
     assert_eq!(status, "HTTP/1.1 200 OK");
-    let lin: Value = serde_json::from_str(&body).expect("valid linear tools JSON");
-    assert_eq!(lin["reachable"], false);
+    let linear: Value = serde_json::from_str(&body).expect("valid report");
+    assert_eq!(linear["listed"], "", "an example that was never asked");
+    assert_eq!(http_get(addr, "/api/local/plugins/no-such-app/tools").0, "HTTP/1.1 404 Not Found");
 
-    let (status, _, _) = http_get(addr, "/api/local/plugins/slack/tools");
-    assert_eq!(status, "HTTP/1.1 404 Not Found");
-
-    // A second example cannot inherit or overwrite the first account's grants.
+    // A second example cannot inherit or overwrite the choices of the first.
     let (status, _, body) = http_post(
         addr,
         "/api/local/plugins/accounts",
@@ -4035,24 +4171,12 @@ fn preview_serves_packs_approvals_and_plugin_tools() {
     );
     assert_eq!(status, "HTTP/1.1 200 OK");
     let created: Value = serde_json::from_str(&body).unwrap();
-    let id = created["account"]["id"].as_str().unwrap();
-    let second = format!("/api/local/plugins/{id}/tools");
-    let grants = |url: &str| {
-        let (status, _, body) = http_get(addr, url);
-        assert_eq!(status, "HTTP/1.1 200 OK");
-        let data: Value = serde_json::from_str(&body).unwrap();
-        data["tools"].as_array().unwrap().iter()
-            .filter(|tool| tool["allowed"] == true)
-            .map(|tool| tool["name"].as_str().unwrap().to_string())
-            .collect::<Vec<_>>()
-    };
-    assert!(grants(&second).is_empty());
-    assert_eq!(http_post(addr, &second, r#"{"allowed":["read_pr"]}"#).0, "HTTP/1.1 200 OK");
-    let (status, _, body) = http_post(addr, &second, r#"{"allowed":[{"key":"sample-private-value"}]}"#);
+    let second = format!("/api/local/plugins/{}", created["account"]["id"].as_str().unwrap());
+    assert_eq!(rules(&format!("{second}/tools")), first);
+    let (status, _, body) = http_post(addr, &format!("{second}/access"), r#"{"tools":{"sample-private-value":"allow"}}"#);
     assert_eq!(status, "HTTP/1.1 400 Bad Request");
     assert!(!body.contains("sample-private-value"));
-    assert_eq!(grants(&second), ["read_pr"]);
-    assert_eq!(grants("/api/local/plugins/a1b2c3d4e5f60001/tools"), ["list_issues", "read_pr"]);
+    assert_eq!(rules("/api/local/plugins/a1b2c3d4e5f60001/tools")[2..4], ["create_issue allow", "add_comment off"]);
 
     handle.stop();
 }
@@ -4125,8 +4249,9 @@ function waitForState(fn, label, maxMs = 30000) {
   });
 }
 "##;
+    let box_kit = include_str!("fixtures/message-box-common.js");
     let full_driver = format!(
-        "{wait_helper}\n(async () => {{\n  try {{\n{driver_js}\n  }} catch (err) {{\n    issues.push(\"exception: \" + String(err && err.stack ? err.stack : err));\n  }}\n  const out = document.createElement(\"div\");\n  out.id = \"{result_id}\";\n  out.hidden = true;\n  out.textContent = issues.length ? \"FAIL: \" + issues.join(\" | \") : \"PASS\";\n  document.body.append(out);\n}})();\n"
+        "{wait_helper}\n{box_kit}\n(async () => {{\n  try {{\n{driver_js}\n  }} catch (err) {{\n    issues.push(\"exception: \" + String(err && err.stack ? err.stack : err));\n  }}\n  const out = document.createElement(\"div\");\n  out.id = \"{result_id}\";\n  out.hidden = true;\n  out.textContent = issues.length ? \"FAIL: \" + issues.join(\" | \") : \"PASS\";\n  document.body.append(out);\n}})();\n"
     );
 
     let mut session = launch_cdp_session(browser_bin);
@@ -4268,105 +4393,46 @@ fn packs_cards_plan_setup_stop_and_remove_in_headless_browser() {
 }
 
 #[test]
-fn plugin_settings_and_live_checks_stay_distinct_in_headless_browser() {
+fn a_slow_plugin_list_never_replaces_a_newer_one_in_headless_browser() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
         return;
     };
     let driver_js = r##"
-    await waitForState(() => document.querySelector("h1")?.textContent === "Machines", "Machines");
+    await waitForState(() => document.querySelector("h1")?.textContent === "Computers", "Computers");
     const id = "a1b2c3d4e5f60001";
     const originalFetch = window.fetch;
     const originalTimer = window.setTimeout;
-    const text = () => document.querySelector('[data-plugin-account-card="' + id + '"]')?.innerText || "";
-    const status = () => document.querySelector('[data-plugin-check="' + id + '"]')?.textContent || "";
-    const test = () => document.querySelector('[data-plugin-test-account="' + id + '"]').click();
-    const tools = () => document.querySelector('[data-plugin-tools-account="' + id + '"]');
-    const retry = () => document.querySelector('[data-plugin-retry-tools="' + id + '"]');
-    let deadline, late, listCalls = 0, checks = 0, catalogues = 0;
+    let deadline, late, catalogues = 0, asked = 0;
     window.setTimeout = (fn, delay, ...args) => {
       if (delay === 60000) deadline = fn;
       return originalTimer(fn, delay, ...args);
     };
     // This transport ignores abort. Expire the real deadline without waiting a minute.
-    const hang = (options) => new Promise((resolve) => {
-      const expire = deadline;
-      late = (reply) => resolve(Response.json(reply));
-      originalTimer(() => {
-        expire();
-        if (!options.signal?.aborted) issues.push("request did not abort at the deadline");
-      }, 0);
-    });
     window.fetch = async (url, opts) => {
       const path = new URL(url, location.href).pathname;
-      if (path === "/api/local/plugins") {
-        if (++catalogues === 1) return hang(opts);
-        // Simulate production status responses, including a failed live connection check.
-        const catalogue = await (await originalFetch(url, opts)).json();
-        for (const plugin of catalogue.plugins) delete plugin.preview;
-        return Response.json(catalogue);
-      }
-      if (path === "/api/local/plugins/" + id + "/tools") {
-        if (opts.method !== "GET") issues.push("a check saved permissions");
-        if (++listCalls === 1) return hang(opts);
-        if (listCalls === 2) return Response.json({ reachable: true });
-        return Response.json({ reachable: true, tools: [
-          { name: "read_item", allowed: false, summary: "Read a record.\nAdditional instructions." },
-        ]});
-      }
-      if (path === "/api/local/plugins/accounts/" + id + "/test") {
-        if (++checks === 1) return Response.json({ ready: true, ok: false, tools_count: 0, detail: "Server did not answer." });
-        if (checks === 2) return hang(opts);
-        if (checks === 4) return Response.json({ ready: true, ok: true, tools_count: 2 });
-        if (checks === 5) return Response.json({ ready: false, ok: false, detail: "Setup is incomplete." });
-        return Response.json({ ready: true, ok: true, tools_count: 1 });
-      }
-      return originalFetch(url, opts);
+      if (path.startsWith("/api/local/plugins/")) asked++;
+      if (path !== "/api/local/plugins" || ++catalogues > 1) return originalFetch(url, opts);
+      return new Promise((resolve) => {
+        const expire = deadline;
+        late = (reply) => resolve(Response.json(reply));
+        originalTimer(() => {
+          expire();
+          if (!opts.signal?.aborted) issues.push("request did not abort at the deadline");
+        }, 0);
+      });
     };
     location.hash = "#/plugins";
     const again = await waitForState(() => [...document.querySelectorAll("button")]
       .find(b => b.textContent === "Try again" && document.body.innerText.includes("plugin list took too long")),
       "catalogue timeout");
     again.click();
-    const summary = await waitForState(() => document.querySelector('[data-plugin-id="github"] > summary'),
-      "fresh catalogue");
+    const row = () => document.querySelector('[data-your-plugin="' + id + '"]');
+    const fresh = await waitForState(row, "fresh catalogue");
     late({ plugins: [] });
     await new Promise(resolve => originalTimer(resolve, 0));
-    if (!summary.isConnected) issues.push("late response replaced the catalogue");
-    summary.click();
-    await waitForState(() => retry() && text().includes("Timed out loading tools"), "tool timeout");
-    const lateTools = late;
-    retry().click();
-    await waitForState(() => retry() && text().includes("could not read the tool list"), "invalid list");
-    retry().click();
-    await waitForState(() => tools()?.querySelector("input[role=switch]"), "working list");
-    if (!status().includes("check passed") || !status().includes("1 tool") || text().includes("Additional instructions")) {
-      issues.push("missing last check or expanded tool description");
-    }
-    lateTools({ reachable: false, error: "Late failure." });
-    test();
-    await waitForState(() => text().includes("Server did not answer."), "settings ready but connection failed");
-    if (!text().includes("Configured") || !status().includes("check failed") ||
-        !text().includes("earlier check") || text().includes("Late failure.") || text().includes("0 tools")) {
-      issues.push("setup masked a connection failure or stale list");
-    }
-    test();
-    await waitForState(() => text().includes("connection check took too long"), "manual timeout");
-    test();
-    await waitForState(() => status().includes("check passed"), "recovered manual check");
-    late({ ready: true, ok: false, detail: "Late failure." });
-    await new Promise(resolve => originalTimer(resolve, 0));
-    if (!status().includes("check passed") || text().includes("Late failure.") || text().includes("earlier check") ||
-        listCalls !== 3 || checks !== 3 || tools().querySelector("input[role=switch]").checked) {
-      issues.push("retry allowed stale results, extra requests or approval changes");
-    }
-    test();
-    await waitForState(() => text().includes("tool count changed"), "list count changed");
-    test();
-    await waitForState(() => status().includes("Settings check failed"), "not configured");
-    if (text().includes("Configured") || !text().includes("Needs setup") || text().includes("tool count changed")) {
-      issues.push("new settings check did not replace an older result");
-    }
+    if (!fresh.isConnected) issues.push("late response replaced the catalogue");
+    if (asked) issues.push("the list of plugins asked an app");
     // A slow First steps catalogue must not replace the newer Plugins view.
     let finishSetup;
     window.fetch = async (url, opts) => {
@@ -4375,15 +4441,14 @@ fn plugin_settings_and_live_checks_stay_distinct_in_headless_browser() {
       if (path !== "/api/local/plugins") return originalFetch(url, opts);
       if (!finishSetup) return new Promise(resolve => { finishSetup = resolve; });
       const current = await (await originalFetch(url, opts)).json();
-      current.plugins.find(p => p.id === "github").label = "Current catalogue";
+      current.plugins.find(p => p.id === "github").accounts[0].label = "Current catalogue";
       return Response.json(current);
     };
     location.hash = "#/first-steps";
     await waitForState(() => finishSetup, "delayed setup catalogue");
     location.hash = "#/plugins";
-    const currentLabel = () => document.querySelector('[data-plugin-id="github"] > summary')
-      ?.textContent.includes("Current catalogue");
-    await waitForState(currentLabel, "current catalogue");
+    const current = () => row()?.textContent.includes("Current catalogue");
+    await waitForState(current, "current catalogue");
     const older = Response.json({});
     older.json = async () => ({ plugins: [] });
     finishSetup(older);
@@ -4391,7 +4456,7 @@ fn plugin_settings_and_live_checks_stay_distinct_in_headless_browser() {
     const search = document.getElementById("plugins-search-input");
     search.value = "Current";
     search.dispatchEvent(new Event("input", { bubbles: true }));
-    if (!currentLabel()) issues.push("late First steps result replaced the current catalogue");
+    if (!current()) issues.push("late First steps result replaced the current catalogue");
     window.fetch = originalFetch;
     window.setTimeout = originalTimer;
 "##;
@@ -4407,135 +4472,58 @@ fn plugin_settings_and_live_checks_stay_distinct_in_headless_browser() {
 }
 
 #[test]
-fn plugin_tools_switches_save_and_errors_in_headless_browser() {
+fn the_rows_of_an_app_save_and_show_errors_in_headless_browser() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
         return;
     };
-
     let driver_js = r##"
-    await waitForState(() => document.querySelector("details.disclosure-row"), "Plugins rows");
-    const summaries = Array.from(document.querySelectorAll("details.disclosure-row > summary"));
-    const ghSummary = summaries.find((s) => s.textContent.includes("GitHub"));
-    ghSummary?.click();
-    await waitForState(
-      () => document.querySelector('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60001"] .plugin-tool-row'),
-      "GitHub tools loaded",
-    );
-    const allowReadBtn = Array.from(document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60001"] button'))
-      .find((b) => b.textContent.trim() === "Allow tools marked read-only");
-    if (!allowReadBtn) issues.push("missing 'Allow tools marked read-only' button");
-    allowReadBtn?.click();
-    await waitForState(
-      () => document.getElementById("plugin-tool-a1b2c3d4e5f60001-list_issues")?.checked === true,
-      "Allow tools marked read-only checked list_issues",
-    );
-    const saveToolsBtn = Array.from(document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60001"] button'))
-      .find((b) => b.textContent.trim() === "Save");
-    saveToolsBtn?.click();
-    await waitForState(
-      () => document.querySelector('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60001"]')?.textContent.includes("Saved tool permissions."),
-      "saved plugin tools confirmation",
-    );
+    const page = (id) => document.querySelector('[data-app-page="' + id + '"]');
+    const rule = (row, word) => document.querySelector('[data-rule-of="' + row + '"] [data-rule="' + word + '"]');
+    const on = (row, word) => rule(row, word)?.getAttribute("aria-pressed") === "true";
+    const gh = "a1b2c3d4e5f60001", linear = "a1b2c3d4e5f60002";
+    (await waitForState(() => document.querySelector('[data-your-plugin="' + gh + '"] a'), "the GitHub example")).click();
+    await waitForState(() => on("reads", "allow") && on("changes", "ask") && on("danger", "ask"), "three rows");
+    document.querySelector('[data-rule-of="changes"] .app-rule-open').click();
+    rule("tool:create_issue", "off").click();
+    await waitForState(() => on("tool:create_issue", "off"), "one tool off");
+    if (!on("tool:add_comment", "ask") || !on("changes", "ask")) issues.push("one tool changed its row");
 
-    const linSummary = Array.from(document.querySelectorAll("details.disclosure-row > summary"))
-      .find((s) => s.textContent.includes("Linear"));
-    linSummary?.click();
-    await waitForState(
-      () => document.querySelector('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60002"] .plugin-tools-message'),
-      "Linear unreachable message",
-    );
-    if (document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60002"] input[role="switch"]').length !== 0) {
-      issues.push("unreachable Linear showed switches");
-    }
+    // A choice that Eva did not save is not shown as saved.
+    const fetchAccess = window.fetch;
+    window.fetch = (url, opts) => String(url).endsWith("/access")
+      ? Response.json({ error: "Eva could not save this." }, { status: 500 }) : fetchAccess(url, opts);
+    rule("danger", "allow").click();
+    await waitForState(() => page(gh).textContent.includes("Eva could not save this."), "the error of a save");
+    if (!on("danger", "ask") || on("danger", "allow")) issues.push("a failed save looks saved");
+    window.fetch = fetchAccess;
 
-    // Keep an actual 404 response in the account-level UI test.
-    const fetchTools = window.fetch;
-    window.fetch = (url, opts) => new URL(url, location.href).pathname === "/api/local/plugins/a1b2c3d4e5f60003/tools"
-      ? fetchTools("/api/local/plugins/slack/tools", opts) : fetchTools(url, opts);
-    const slackSummary = Array.from(document.querySelectorAll("details.disclosure-row > summary"))
-      .find((s) => s.textContent.includes("Slack"));
-    slackSummary?.click();
-    await waitForState(
-      () => document.querySelector('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60003"] .plugin-tools-message')
-        ?.textContent.includes("Tool settings are not available"),
-      "Slack 404 message",
-    );
-    window.fetch = fetchTools;
-    if (document.querySelectorAll('.plugin-tools-box[data-plugin-tools-account="a1b2c3d4e5f60003"] input[role="switch"]').length !== 0) {
-      issues.push("404 Slack showed switches");
-    }
+    location.hash = "#/plugins?app=" + linear;
+    await waitForState(() => page(linear)?.textContent.includes("Eva has not seen its tools yet"), "an app without a list");
+    if (rule("reads", "allow")) issues.push("an unknown tool list showed choices");
 
+    let fail = true;
+    window.fetch = (url, opts) => fail && String(url).endsWith("/tools")
+      ? Response.json({ error: "Eva could not read this." }, { status: 500 }) : fetchAccess(url, opts);
+    location.hash = "#/plugins?app=" + gh;
+    const again = await waitForState(() => [...page(gh)?.querySelectorAll("button") || []].find(b => b.textContent === "Try again"), "a way on after an error");
+    if (rule("reads", "allow")) issues.push("choices without an answer of Eva");
+    fail = false;
+    again.click();
+    await waitForState(() => on("reads", "allow"), "the rows after an error");
+    document.querySelector('[data-rule-of="changes"] .app-rule-open').click();
+    if (!on("tool:create_issue", "off")) issues.push("the saved choice is gone");
+    window.fetch = fetchAccess;
     if (document.documentElement.scrollWidth > window.innerWidth + 1) {
       issues.push("horizontal overflow: " + document.documentElement.scrollWidth + " > " + window.innerWidth);
     }
 "##;
-
     run_headless_driver(
         browser_bin,
         "#/plugins",
         "/plugin-tools-e2e-driver.js",
         driver_js,
         "plugin-tools-e2e-result",
-        &[("1280,800", false), ("390,844", true)],
-        9000,
-    );
-}
-
-#[test]
-fn plugin_hidden_approvals_need_confirmation_before_replacement() {
-    let Some(browser_bin) = find_headless_browser() else {
-        eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
-        return;
-    };
-    let driver_js = r##"
-    const id = "a1b2c3d4e5f60001";
-    const account = () => document.querySelector('[data-plugin-tools-account="' + id + '"]');
-    const review = () => account()?.querySelector("[data-review-hidden-tools]");
-    const calls = [];
-    const originalFetch = window.fetch;
-    // The preview account allows read_pr, but this list omits that tool.
-    window.fetch = async (url, opts) => {
-      if (String(url).endsWith("/plugins/" + id + "/tools")) {
-        if (opts?.method === "POST") calls.push(JSON.parse(opts.body).allowed);
-        const tools = [{ name: calls.length ? "replacement" : "visible", allowed: false }];
-        return Response.json({ reachable: true, tools });
-      }
-      return originalFetch(url, opts);
-    };
-    const summary = await waitForState(
-      () => document.querySelector('[data-plugin-id="github"] > summary'), "account disclosure");
-    summary.click();
-    const tool = await waitForState(() => account()?.querySelector('input[role="switch"]'), "visible tool");
-    tool.click();
-    const save = () => account().querySelector(".plugin-tools-actions .primary").click();
-    save();
-    if (!review()?.textContent.includes("read_pr") || calls.length) {
-      issues.push("saving did not first identify the hidden grant");
-    } else {
-      review().querySelector("button").click();
-      if (review() || calls.length || !account().querySelector('input[role="switch"]').checked) {
-        issues.push("cancel changed the selection or issued a request");
-      }
-      save();
-      review().querySelector(".danger").click();
-      await waitForState(() => account()?.textContent.includes("Saved tool permissions."), "confirmed save");
-      if (JSON.stringify(calls) !== '[["visible"]]') issues.push("saved more than the chosen tool");
-      // The response now omits the newly saved grant. A second save must
-      // review it and must not keep reporting the former grant.
-      save();
-      if (!review()?.textContent.includes("visible") || review().textContent.includes("read_pr") ||
-          calls.length !== 1) issues.push("subsequent review lost the latest grant list");
-    }
-    window.fetch = originalFetch;
-    if (document.documentElement.scrollWidth > window.innerWidth + 1) issues.push("horizontal overflow");
-"##;
-    run_headless_driver(
-        browser_bin,
-        "#/plugins",
-        "/plugin-hidden-driver.js",
-        driver_js,
-        "plugin-hidden-result",
         &[("1280,800", false), ("390,844", true)],
         9000,
     );
@@ -4567,9 +4555,9 @@ fn plugin_account_optional_fields_clear_only_on_explicit_edits_in_headless_brows
     };
     let submitted;
     const drafts = {};
-    const render = () => renderPlugins(root, {
-      pluginsData: { plugins: [plugin] }, expandedPluginIds: new Set(["blender"]),
-      pluginFormOpenIds: new Set(["blender"]), pluginEditAccountId: id, pluginFormDrafts: drafts,
+    const render = (app) => renderPlugins(root, {
+      app, pluginsData: { plugins: [plugin] }, expandedPluginIds: new Set(["blender"]),
+      pluginFormOpenIds: new Set(["blender"]), pluginEditAccountId: id, pluginFormDrafts: drafts, pluginFormErrors: {},
       onChangeAccountDraft: (key, state) => { drafts[key] = state; },
       onSubmitAccountForm: (_, body) => { submitted = body; },
     });
@@ -4580,12 +4568,13 @@ fn plugin_account_optional_fields_clear_only_on_explicit_edits_in_headless_brows
     };
     const save = (target = id) => {
       submitted = null;
+      render(target === id ? id : "");
       root.querySelector('[data-plugin-save-account="' + target + '"]').click();
       return submitted;
     };
-    render();
+    render("");
     const paths = root.querySelectorAll(".plugin-setup-steps, .plugin-setup-grid .hint");
-    if (paths.length !== 3) issues.push("missing long path instructions or field hints");
+    if (paths.length !== 2) issues.push("missing long path instructions or field hints");
     for (const el of paths) {
       if (!el.clientWidth || el.scrollWidth > el.clientWidth + 1 || el.getBoundingClientRect().right > innerWidth + 1) {
         issues.push("long path overflow in " + el.className);
@@ -4593,6 +4582,7 @@ fn plugin_account_optional_fields_clear_only_on_explicit_edits_in_headless_brows
     }
     type("mode", "demo", "blender");
     if (Object.hasOwn(save("blender").fields, "blender_path")) issues.push("empty field sent on create");
+    render(id);
     if (save().fields.blender_path !== path) issues.push("unchanged path lost");
     type("blender_path", "   ");
     type("empty", " ");
@@ -4600,11 +4590,11 @@ fn plugin_account_optional_fields_clear_only_on_explicit_edits_in_headless_brows
     // A refresh can populate a field that was empty when the draft was made.
     // The draft must not clear the new value.
     account.fields.empty = "arrived later";
-    render();
+    render(id);
     const cleared = save();
     if (cleared.fields.blender_path !== "" || cleared.fields.region !== "west" ||
         Object.hasOwn(cleared.fields, "empty") || Object.keys(cleared.secrets).length ||
-        !cleared.read_only || cleared.enabled_harnesses.join() !== "omp" || cleared.allow_read_only_tools) {
+        ["read_only", "enabled_harnesses"].some((key) => Object.hasOwn(cleared, key))) {
       issues.push("clear should affect only the saved optional field");
     }
     type("blender_path", "  /usr/bin/blender  ");
@@ -4628,152 +4618,53 @@ fn plugin_account_optional_fields_clear_only_on_explicit_edits_in_headless_brows
 }
 
 #[test]
-fn plugin_account_engines_and_tools_refresh_in_headless_browser() {
+fn a_new_account_opens_its_page_and_its_form_asks_for_no_permissions_in_headless_browser() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!("skipping headless browser test: no chromium/chrome found on PATH");
         return;
     };
-
     let driver_js = r##"
-    const byId = (id) => document.getElementById(id);
-    const open = async (id) => {
-      const summary = await waitForState(
-        () => document.querySelector('[data-plugin-id="' + id + '"] > summary'),
-        id + " disclosure",
-      );
-      summary.click();
-    };
     const gh = "a1b2c3d4e5f60001";
-    const ghTool = () => byId("plugin-tool-" + gh + "-create_issue");
-    const eva = (id) => byId("acc-h-" + id + "-eva");
-    await open("github");
-    await waitForState(ghTool, "initial tool list");
-    document.querySelector('[data-plugin-edit-account="' + gh + '"]').click();
-    const edit = document.querySelector('[data-plugin-account-form="' + gh + '"]');
-    if (!edit.querySelector("#plugin-form-" + gh + "-ro")?.checked ||
-        !edit.textContent.includes("Read-only mode limits")) {
-      issues.push("missing server read-only explanation");
-    }
-    if (!eva(gh)?.disabled) issues.push("inline picker conflicts with the open edit form");
-    byId("plugin-form-" + gh + "-h-eva").click();
-    edit.querySelector("button[type=submit]").click();
-    await waitForState(
-      () => eva(gh) && !eva(gh).disabled && !eva(gh).checked && ghTool(),
-      "edited account reloaded its tools and kept Eva off",
-    );
-    if (!byId("plugin-tool-" + gh + "-read_pr")?.checked || ghTool().checked) {
-      issues.push("editing an account changed its saved permissions");
-    }
-    eva(gh).click();
-    await waitForState(() => eva(gh)?.checked && !eva(gh).disabled, "inline Eva toggle saved");
-    ghTool().click();
-
-    // Saving a second service must not clear the first account's open list or draft.
-    await open("calendar");
-    const add = await waitForState(
-      () => document.querySelector('[data-plugin-account-form="calendar"]'),
-      "new account form",
-    );
-    if (byId("plugin-form-calendar-ro") || !add.textContent.includes("no read-only mode")) {
-      issues.push("unsupported read-only mode was offered");
-    }
-    const bulkApproval = add.querySelector("#plugin-form-calendar-allow-ro");
-    if (!bulkApproval || !add.textContent.includes("tools marked read-only without asking")) {
-      issues.push("bulk approval checkbox or explanation missing");
-    } else if (bulkApproval.checked) {
-      issues.push("bulk approval was preselected");
-    }
-    for (const engine of ["eva", "freehand", "omp", "claude", "codex"]) {
-      const box = byId("plugin-form-calendar-h-" + engine);
-      if (box.checked) issues.push("new account preselected " + engine);
-      box.click();
-      box.click();
-    }
-    // Simulate an unavailable server on the new account's first discovery.
+    const page = (id) => document.querySelector('[data-app-page="' + id + '"]');
+    const form = (id) => document.querySelector('[data-plugin-account-form="' + id + '"]');
+    const catalogue = async () => (await (await fetch("/api/local/plugins")).json()).plugins;
     const originalFetch = window.fetch;
-    let failedProbe;
-    window.fetch = (url, opts) => {
-      const match = new URL(url, location.href).pathname.match(/^\/api\/local\/plugins\/([a-f0-9]{16})\/tools$/);
-      if (match && match[1] !== gh) {
-        failedProbe = match[1];
-        return Response.json({ error: "Server offline." }, { status: 503 });
-      }
+    const sent = [];
+    window.fetch = (url, opts = {}) => {
+      if (opts.method && opts.method !== "GET") sent.push([opts.method, new URL(url, location.href).pathname, JSON.parse(opts.body || "{}")]);
       return originalFetch(url, opts);
     };
+    const summary = await waitForState(() => document.querySelector('[data-plugin-id="calendar"] > summary'), "a service of the catalogue");
+    summary.click();
+    const add = await waitForState(() => form("calendar"), "new account form");
+    if (add.querySelector('input[type="checkbox"]')) issues.push("a new account asks for permissions");
+    const name = document.getElementById("plugin-form-calendar-label");
+    name.value = "Team dates";
+    name.dispatchEvent(new Event("input", { bubbles: true }));
     add.querySelector("button[type=submit]").click();
-    const retry = await waitForState(
-      () => document.querySelector('[data-plugin-id="calendar"] [data-plugin-retry-tools]'),
-      "created account loaded tools and showed retry after a failed probe",
-    );
-    const id = retry.dataset.pluginRetryTools;
-    if (failedProbe !== id) issues.push("retry offered before trying the new account");
-    if (eva(id).checked || byId("acc-h-" + id + "-freehand").checked) {
-      issues.push("empty engine selection reverted to defaults");
+    await waitForState(() => location.hash.startsWith("#/plugins?app="), "the page of the new account");
+    const id = location.hash.split("=")[1];
+    await waitForState(() => page(id)?.querySelector("h1")?.textContent === "Team dates", "its name");
+    if (Object.keys(sent[0][2]).sort().join() !== "fields,label,secrets,service" || !sent[1][1].endsWith("/" + id + "/check") || sent.length !== 2) {
+      issues.push("a new account sent more than its name: " + JSON.stringify(sent));
     }
-    if (!ghTool()?.checked || !eva(gh)?.checked) issues.push("unrelated account lost state");
-    const saved = [];
-    const names = ["list_events", "get_event", "create_event", "update_event", "delete_event"];
-    const description = "Read events from a calendar. ".repeat(20) + "End of manual.";
-    window.fetch = async (url, opts) => {
-      if (String(url).endsWith("/plugins/" + id + "/tools")) {
-        if (opts?.method === "POST") saved.push(JSON.parse(opts.body).allowed);
-        // A new tool appears during the refresh after the first save.
-        const current = saved.length ? [...names, "new_tool"] : names;
-        const tools = current.map((name, i) => ({
-          name, reads_only: i < 2, summary: i === 0 ? description : "Short help.",
-          allowed: saved.at(-1)?.includes(name) || false,
-        }));
-        return Response.json({ reachable: true, tools });
-      }
-      return originalFetch(url, opts);
-    };
-    retry.click();
-    await waitForState(() => byId("plugin-tool-" + id + "-list_events"), "retry loaded tools");
-    const box = () => document.querySelector('[data-plugin-tools-account="' + id + '"]');
-    const checked = () => box().querySelectorAll('input[role="switch"]:checked').length;
-    const select = (mode) => box().querySelector('[data-plugin-tools-select="' + mode + '"]').click();
-    const buttons = () => box().querySelectorAll(".plugin-tools-actions");
-    const save = async (index, count) => {
-      buttons()[index].querySelector(".primary").click();
-      await waitForState(() => saved.length === count && box().textContent.includes("Saved tool permissions."),
-        "bulk permission save " + count);
-    };
-    const individual = box().closest(".plugin-individual");
-    if (individual && !individual.open) individual.querySelector("summary").click();
-    const help = box().querySelector("details.plugin-tool-summary");
-    if (!help || help.open || !help.querySelector("summary")?.getAttribute("aria-label") ||
-        box().innerText.includes("End of manual.")) {
-      issues.push("long tool description should start collapsed");
-    }
-    help.querySelector("summary").click();
-    if (!help.open || !box().innerText.includes("End of manual.")) issues.push("full help inaccessible");
-    if (buttons().length !== 2 || !box().textContent.includes("change or delete data")) {
-      issues.push("long lists need bulk controls at both ends and a write warning");
-    }
-    select("all");
-    byId("plugin-tool-" + id + "-delete_event").click();
-    if (checked() !== 4 || saved.length) issues.push("bulk selection must stay editable until Save");
-    select("none");
-    if (checked() || saved.length) issues.push("Clear all should only change the draft");
-    select("read-only");
-    if (checked() !== 2 || saved.length) issues.push("read-only action included a write tool");
-    select("all");
-    await save(1, 1);
-    if (JSON.stringify(saved[0]) !== JSON.stringify(names) || checked() !== names.length ||
-        byId("plugin-tool-" + id + "-new_tool")?.checked !== false) {
-      issues.push("Save must grant only the names shown when Select all was clicked");
-    }
-    select("none");
-    await save(0, 2);
-    if (saved[1].length || checked() || !ghTool()?.checked) {
-      issues.push("clearing saved permissions affected another account");
+    if (!page(id).querySelector(".app-who").textContent.includes("All agents")) issues.push("a new app is not on for the agents");
+
+    // A choice for one app reaches no other account and no other program.
+    location.hash = "#/plugins";
+    (await waitForState(() => document.querySelector('[data-your-plugin="' + gh + '"] a'), "the GitHub example")).click();
+    await waitForState(() => page(gh)?.querySelector('[data-rule-of="changes"] [data-rule="allow"]'), "its rows");
+    page(gh).querySelector('[data-rule-of="changes"] [data-rule="allow"]').click();
+    await waitForState(() => page(gh).querySelector('[data-rule-of="changes"] [data-rule="allow"][aria-pressed="true"]'), "a saved choice");
+    const before = (await catalogue()).find((p) => p.id === "github").accounts[0];
+    if (!before.allowed_tools.includes("create_issue") || before.enabled_harnesses.join() !== "eva,freehand") {
+      issues.push("the choice went elsewhere: " + JSON.stringify(before));
     }
     window.fetch = originalFetch;
     if (document.documentElement.scrollWidth > window.innerWidth + 1) {
       issues.push("horizontal overflow in account settings");
     }
 "##;
-
     run_headless_driver(
         browser_bin,
         "#/plugins",
@@ -4794,13 +4685,18 @@ fn chat_inline_approval_what_eva_did_and_lists_in_headless_browser() {
 
     let driver_js = r##"
     const input = await waitForState(
-      () => document.querySelector(".chat-thread-item") && document.getElementById("chat-input"),
+      () => document.querySelector(".chat-thread-item") && document.getElementById("chat-send-btn")?.disabled === false && document.getElementById("chat-input"),
       "chat composer and threads ready",
     );
-    const sendBtn = document.getElementById("chat-send-btn");
+    const decided = [];
+    const origFetch = window.fetch.bind(window);
+    window.fetch = (url, init) => {
+      if (String(url?.url || url).endsWith("/api/approvals/apr-harness-wait-01/decide")) decided.push(JSON.parse(init.body));
+      return origFetch(url, init);
+    };
     input.value = "Run check that needs approval and wait";
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    sendBtn.click();
+    document.getElementById("chat-send-btn")?.click();
 
     // Wait for inline approval card (preview server holds the SSE stream until decided)
     const cardSelector = '.approval-card.is-inline[data-approval-id="apr-harness-wait-01"]';
@@ -4809,50 +4705,28 @@ fn chat_inline_approval_what_eva_did_and_lists_in_headless_browser() {
       "inline approval card in chat",
     );
     if (inlineCard) {
-      const actionBox = inlineCard.querySelector(".approval-action-box");
+      const actionBox = inlineCard.querySelector(".ask-command, .approval-action-box");
       if (!actionBox || !actionBox.textContent.includes("cargo test --workspace -- --nocapture --test-threads=1")) {
         issues.push("inline approval missing full command text");
       }
       const ws = getComputedStyle(actionBox).whiteSpace;
       if (ws !== "pre-wrap") issues.push("approval action box white-space is " + ws);
+      if (actionBox?.textContent.includes("Command:")) issues.push("command box still contains 'Command:' inside");
+      if (inlineCard.querySelector('[data-action="approve-session"]')) {
+        issues.push("general cargo command must not offer a repeat session permission");
+      }
 
-      // Deny with a short note
+      // Deny is one press.
       const denyBtn = Array.from(inlineCard.querySelectorAll("button")).find((b) => b.textContent.trim() === "Deny");
       denyBtn?.click();
-      await waitForState(
-        () => document.querySelector(cardSelector + " .approval-note-input"),
-        "deny note input",
-      );
-      const liveCard = document.querySelector(cardSelector);
-      const liveInput = liveCard?.querySelector(".approval-note-input");
-      if (liveInput) {
-        liveInput.value = "Wait until CI finishes";
-      }
-      const confirmDenyBtn = Array.from(liveCard?.querySelectorAll("button") || [])
-        .find((b) => b.textContent.trim() === "Say no");
-      confirmDenyBtn?.click();
-      await waitForState(
-        () => document.querySelector(cardSelector)?.textContent.includes("You said no"),
-        "denied outcome on inline card",
-      );
-      const cardText = document.querySelector(cardSelector)?.textContent || "";
-      if (!cardText.includes("Wait until CI finishes")) {
-        issues.push("deny note not shown after decision: " + cardText);
-      }
-      if (document.querySelectorAll(cardSelector + " button").length !== 0) {
-        issues.push("decided inline approval still has buttons");
-      }
-      const actionLabel = document.querySelector(cardSelector + " .approval-action-label");
-      if (!actionLabel || actionLabel.textContent.trim() !== "Command") {
-        issues.push("missing 'Command' label above command box");
-      }
-      const actionBoxAfter = document.querySelector(cardSelector + " .approval-action-box");
-      if (actionBoxAfter && actionBoxAfter.textContent.includes("Command:")) {
-        issues.push("command box still contains 'Command:' inside");
+      // The answer goes to Eva, and the question leaves nothing of its own behind.
+      await waitForState(() => decided.length && !document.querySelector(cardSelector), "the answered card is gone");
+      if (JSON.stringify(decided) !== JSON.stringify([{ decision: "decline" }])) {
+        issues.push("the answer: " + JSON.stringify(decided));
       }
     }
 
-    // The approval outcome appears while the provider is still streaming.
+    // The card goes away while the provider is still streaming.
     // Assert the persisted answer, never the transient progress summary.
     await waitForState(
       () => !document.getElementById("chat-streaming-msg") &&
@@ -4866,7 +4740,7 @@ fn chat_inline_approval_what_eva_did_and_lists_in_headless_browser() {
     );
     if (whatDid) {
       const sumText = whatDid.querySelector("summary")?.textContent || "";
-      if (sumText !== "Read 2 pages, opened 1 skill") {
+      if (sumText !== "Read 1 page, opened 1 skill, 1 step failed") {
         issues.push("unexpected What Eva did summary: " + sumText);
       }
       whatDid.querySelector("summary")?.click();
@@ -5055,8 +4929,6 @@ window.fetch = async (url, init) => {
 
 (async () => {
   try {
-    const isPhone = window.innerWidth < 720;
-
     // 1. Models view uses decimal 1-decimal-place sizes (9_126_805_504 -> 9.1 GB, 3_435_973_836 -> 3.4 GB)
     window.location.hash = "#/models?tab=local";
     await waitFor(() => document.querySelector(".rec-card") && document.querySelector(".model-meta-row"), "models view");
@@ -5088,33 +4960,30 @@ window.fetch = async (url, init) => {
     window.location.hash = "#/";
     await waitFor(() => document.getElementById("chat-input"), "chat ready");
 
-    async function selectAgent(name) {
-      if (isPhone) {
+    async function openAgentChat(name) {
+      if (document.body.dataset.rail === "away") {
         document.getElementById("chat-threads-btn")?.click();
-        const btn = await waitFor(
-          () => Array.from(document.querySelectorAll("#chat-threads-sheet[open] .chat-agent-item")).find((b) => b.textContent.includes(name)),
-          "phone agent " + name,
-        );
-        btn?.click();
-      } else {
-        const btn = await waitFor(
-          () => Array.from(document.querySelectorAll(".chat-sidebar .chat-agent-item")).find((b) => b.textContent.includes(name)),
-          "desktop agent " + name,
-        );
-        btn?.click();
+        await waitFor(() => document.body.dataset.rail === "over", "rail drawer for " + name);
       }
+      const row = await waitFor(
+        () => Array.from(document.querySelectorAll("#one-list a.chat-thread-item"))
+          .find((a) => a.querySelector("small")?.textContent.trim() === name),
+        "list row for " + name,
+      );
+      row?.click();
     }
 
-    await selectAgent("Builder");
+    await openAgentChat("Builder");
     const noAnswer = await waitFor(() => document.querySelector(".chat-no-answer"), "No answer was written line");
     if (!noAnswer || noAnswer.textContent.trim() !== "No answer was written") {
       issues.push("expected 'No answer was written' under unanswered question");
     }
 
     // 4. Chat with Forge: one-click Approve mid-stream, Stop button while waiting, agent naming, command label above box, persists after refresh
-    await selectAgent("Forge");
+    await openAgentChat("Forge");
     await waitFor(
       () => (document.getElementById("chat-input")?.placeholder || "").includes("Forge")
+        && document.getElementById("chat-send-btn")?.disabled === false
         && Array.from(document.querySelectorAll(".chat-thread-item.is-active")).some((el) => (el.textContent || "").includes("Build checks")),
       "Forge composer and active Build checks thread",
     );
@@ -5142,32 +5011,28 @@ window.fetch = async (url, init) => {
         }
       }
 
-      // Agent name wording ("From: Forge", "Approving will let Forge run this action:")
+      // Plain question card: deed title, full command, folder as title attribute, no redundant lines
       const cardText = waitCard.textContent || "";
-      if (!cardText.includes("From: Forge")) issues.push("missing 'From: Forge' in card: " + cardText);
-      if (!cardText.includes("Approving will let Forge run this action:")) {
-        issues.push("missing 'Approving will let Forge run this action:' in card: " + cardText);
+      if (waitCard.querySelector(".approval-card-title")?.textContent.trim() !== "Run a command?") {
+        issues.push("expected plain command title in card: " + cardText);
+      }
+      if (cardText.includes("From: Forge") || cardText.includes("Approving will let")) {
+        issues.push("redundant lines still in card: " + cardText);
+      }
+      const cmdBox = waitCard.querySelector(".ask-command, .approval-action-box.is-command");
+      if (!cmdBox || !cmdBox.textContent.includes("cargo test --workspace") || cmdBox.textContent.includes("Command:")) {
+        issues.push("command box missing full command or contains 'Command:' inside");
       }
 
-      // Command label above monospace box, not inside
-      const cmdLabel = waitCard.querySelector(".approval-action-label");
-      const cmdBox = waitCard.querySelector(".approval-action-box.is-command");
-      if (!cmdLabel || cmdLabel.textContent.trim() !== "Command") {
-        issues.push("missing 'Command' label above box");
-      }
-      if (!cmdBox || cmdBox.textContent.includes("Command:")) {
-        issues.push("command box missing or still contains 'Command:' inside");
-      }
-
-      // One-click Approve (no second Confirm approve step!)
-      const approveBtn = Array.from(waitCard.querySelectorAll("button")).find((b) => b.textContent.trim() === "Approve");
+      // One click on "Allow once" (no second Confirm approve step!)
+      const approveBtn = Array.from(waitCard.querySelectorAll("button")).find((b) => b.textContent.trim() === "Allow once");
       if (!approveBtn) {
-        issues.push("missing Approve button on waiting card");
+        issues.push("missing the Allow once button on waiting card");
       } else {
         approveBtn.click();
         await waitFor(
-          () => document.querySelector('.approval-card.is-inline[data-approval-id="apr-harness-wait-01"]')?.textContent.includes("You approved this"),
-          "immediate You approved this after one click",
+          () => !document.querySelector('.approval-card.is-inline[data-approval-id="apr-harness-wait-01"]'),
+          "the card leaves at once after one click",
         );
       }
     }
@@ -5175,27 +5040,16 @@ window.fetch = async (url, init) => {
     // Wait for stream to complete and answer to arrive
     await waitFor(() => !document.getElementById("chat-streaming-msg") && document.getElementById("chat-send-btn"), "stream finished");
 
-    // Verify card STILL says "You approved this" and has NO buttons after answer arrives
-    const afterCard = document.querySelector('.approval-card.is-inline[data-approval-id="apr-harness-wait-01"]');
-    if (!afterCard || !afterCard.textContent.includes("You approved this")) {
-      issues.push("card reverted after stream completed: " + (afterCard ? afterCard.textContent : "missing"));
-    }
-    if (afterCard && afterCard.textContent.includes("Approving will")) {
-      issues.push("decided card still asks for approval");
-    }
-    if (afterCard && afterCard.querySelectorAll("button").length !== 0) {
-      issues.push("approved card still has buttons after stream completed");
-    }
+    // Nothing of the answered question stays in the chat, also not after the answer arrived.
+    const leftover = () => document.querySelector('.approval-card.is-inline[data-approval-id="apr-harness-wait-01"]') ||
+      /you approved|approving will/i.test(document.querySelector(".chat-thread")?.innerText || "");
+    if (leftover()) issues.push("the answered card came back after the stream completed");
 
-    // Trigger a refresh (simulating reload) and verify card stays decided with no buttons
+    // Trigger a refresh (simulating reload): still nothing.
     document.getElementById("refresh-btn")?.click();
-    await waitFor(() => { const c = document.querySelector('.approval-card.is-inline[data-approval-id="apr-harness-wait-01"]'); return c && c.textContent.includes("You approved this") && !document.getElementById("refresh-btn")?.disabled; }, "approved card settled after refresh");
-    const reloadedCard = document.querySelector('.approval-card.is-inline[data-approval-id="apr-harness-wait-01"]');
-    if (!reloadedCard || !reloadedCard.textContent.includes("You approved this")) {
-      issues.push("card lost decided state after refresh");
-    }
-    if (reloadedCard && reloadedCard.querySelectorAll("button").length !== 0) {
-      issues.push("approved card regained buttons after refresh");
+    await waitFor(() => !document.getElementById("refresh-btn")?.disabled, "refreshed");
+    if (leftover()) {
+      issues.push("the answered card came back after a refresh");
     }
 
     if (document.documentElement.scrollWidth > window.innerWidth + 1) {
@@ -5267,23 +5121,55 @@ fn preview_serves_custom_routines_routes() {
     assert_eq!(drafted["understood"], "Weekdays at 07:30");
     assert_eq!(drafted["routine"]["schedule"]["kind"], "weekdays");
     assert_eq!(drafted["routine"]["schedule"]["time"], "07:30");
+    assert_eq!(drafted["capabilities"]["warning"], false);
+    assert_eq!(drafted["capabilities"]["has_folder"], false);
+    assert_eq!(drafted["capabilities"]["can_run_commands"], false);
+    assert!(drafted["capabilities"]["note"]
+        .as_str()
+        .unwrap_or("")
+        .contains("no folder of yours and cannot run commands"));
+
+    // POST /api/routines/custom/draft naming ~/notes -> warning: true
+    let (status, _, body) = http_post(
+        addr,
+        "/api/routines/custom/draft",
+        r#"{"text":"Every morning at 8, tell me what is on my todo list in ~/notes"}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let warn_draft: Value = serde_json::from_str(&body).expect("valid warn draft JSON");
+    assert_eq!(warn_draft["capabilities"]["warning"], true);
+    assert!(warn_draft["capabilities"]["note"]
+        .as_str()
+        .unwrap_or("")
+        .contains("no folder of yours and cannot run commands"));
+
+    // POST /api/routines/custom/capabilities
+    let (status, _, body) = http_post(
+        addr,
+        "/api/routines/custom/capabilities",
+        r#"{"agent":"eva","prompt":"Run the tests","schedule":{"kind":"daily","time":"08:00"},"plugins":[],"sites":[]}"#,
+    );
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let cap_res: Value = serde_json::from_str(&body).expect("valid capabilities JSON");
+    assert_eq!(cap_res["warning"], true);
+    assert_eq!(cap_res["can_run_commands"], false);
 
     // POST /api/routines/custom/draft (after_run: failed, any, done)
     for (prompt, expected_when, expected_understood) in [
         (
             "when a run fails, read its report and tell me what went wrong",
             "failed",
-            "After a run fails",
+            "After a Work run fails",
         ),
         (
             "after every run, summarize what changed",
             "any",
-            "After each run",
+            "After each Work run",
         ),
         (
             "whenever a run succeeds, summarize the outcome",
             "done",
-            "After a run succeeds",
+            "After a Work run succeeds",
         ),
     ] {
         let payload = serde_json::json!({ "text": prompt }).to_string();
@@ -5446,7 +5332,7 @@ fn routines_and_chat_declined_e2e_in_headless_browser() {
     );
 
     const lede = document.querySelector(".lede")?.textContent || "";
-    if (!lede.includes("Routines can only read. They can’t make changes or run commands.")) {
+    if (!lede.includes("A routine can read, but it can’t change anything or run commands.")) {
       issues.push("unexpected Routines lede: " + lede);
     }
 
@@ -5626,20 +5512,19 @@ fn routines_and_chat_declined_e2e_in_headless_browser() {
       "404 fallback message",
     );
 
-    // 3. Chat items 6 & 7: single "You said no to: …" notice + "Listed 1 folder, 1 step not run"
+    // 3. Chat items 6 & 7: the step itself says "You said no to: …", once, under "Listed 1 folder, 1 step not run"
     window.location.hash = "#/";
     await waitFor(
       () => document.querySelector("#main-content h1")?.textContent.trim() === "Chat",
       "Chat view loaded",
     );
     // Select Morning check-in thread (th-morning)
-    const isPhone = window.matchMedia("(max-width: 719px)").matches;
-    if (isPhone) {
+    if (document.body.dataset.rail === "away") {
       document.getElementById("chat-threads-btn").click();
-      await waitFor(() => document.querySelector("#chat-threads-sheet[open]"), "threads sheet");
+      await waitFor(() => document.body.dataset.rail === "over", "threads drawer");
     }
     const morningBtn = await waitFor(
-      () => Array.from(document.querySelectorAll(".chat-thread-item"))
+      () => Array.from(document.querySelectorAll("#one-list .chat-thread-item"))
         .find((b) => (b.textContent || "").includes("Morning check-in")),
       "Morning check-in thread button",
     );
@@ -5661,14 +5546,11 @@ fn routines_and_chat_declined_e2e_in_headless_browser() {
       if (occurrences !== 1) {
         issues.push("expected 'You said no to: ls -la' once, found " + occurrences);
       }
-      const noticeText = msgEl.querySelector(".chat-msg-notices")?.textContent || "";
-      if (!noticeText.includes("You said no to: ls -la")) {
-        issues.push("expected 'You said no to: ls -la' inside .chat-msg-notices");
+      const step = [...msgEl.querySelectorAll(".chat-steps-list li")].find((li) => li.textContent.includes("You said no to: ls -la"));
+      if (!step?.textContent.includes("Not run")) {
+        issues.push("the refused step does not say so itself: " + step?.textContent);
       }
-      const stepListText = msgEl.querySelector(".chat-steps-list")?.textContent || "";
-      if (stepListText.includes("You said no to: ls -la")) {
-        issues.push("'You said no to: ls -la' should not be duplicated in .chat-steps-list");
-      }
+      if (msgEl.querySelector(".chat-msg-notices")) issues.push("a finished question left a note of its own");
     }
   } catch (err) {
     issues.push("exception: " + String(err && err.stack ? err.stack : err));
@@ -5850,6 +5732,12 @@ fn routines_polish_e2e_in_headless_browser() {
       tools_used: [{ name: "read_page", summary: "Read overnight runs", failed: false, duration_ms: 120 }],
       refused: [],
     };
+    const signInRun = {
+      ...cleanDoneRun,
+      id: "run-sign-in",
+      outcome: "failed",
+      refused: ["Could not read mail.example.com: it asks for a sign-in. Press Sign in on this routine or its agent, and sign in there once."],
+    };
     const failedRun = {
       id: "run-failed-calm",
       routine_id: "rt-morning",
@@ -5887,7 +5775,7 @@ fn routines_polish_e2e_in_headless_browser() {
       }
       if (s.includes("/api/routines/custom/rt-morning/runs")) {
         return new Response(
-          JSON.stringify({ runs: [allRefusedRun, cleanDoneRun, failedRun] }),
+          JSON.stringify({ runs: [allRefusedRun, cleanDoneRun, signInRun, failedRun] }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
@@ -5934,9 +5822,18 @@ fn routines_polish_e2e_in_headless_browser() {
       }
     }
 
+    const signInEl = document.querySelector('.routine-run-item[data-run-id="run-sign-in"]');
+    if (signInEl?.querySelector(".routine-run-refused-label")?.textContent !== "Not done" ||
+        !signInEl.querySelector('.routine-run-refused a[href^="#/agents?id="]')) {
+      issues.push("a run stopped by a sign-in page must lead to that agent: " + signInEl?.textContent);
+    }
+
     const cleanDoneEl = document.querySelector('.routine-run-item[data-run-id="run-clean-done"]');
-    if (!cleanDoneEl.querySelector(".routine-run-outcome .mark.ok")) {
-      issues.push("clean done run should keep green .mark.ok dot");
+    if (!cleanDoneEl.querySelector(".routine-run-outcome .mark.idle") || cleanDoneEl.querySelector(".routine-run-outcome .mark.ok")) {
+      issues.push("a finished routine run must use neutral .mark.idle dot, never green .mark.ok");
+    }
+    if (cleanDoneEl.querySelector(".routine-run-outcome-text")?.textContent.trim() !== "Finished, not checked") {
+      issues.push("clean done run label should be 'Finished, not checked', got: " + cleanDoneEl.querySelector(".routine-run-outcome-text")?.textContent);
     }
     if (cleanDoneEl.querySelector(".routine-run-refused")) {
       issues.push("run with no refused steps should not render refused block");
@@ -5968,7 +5865,7 @@ fn routines_polish_e2e_in_headless_browser() {
       );
     }
 
-    // 5. Empty state: one sentence on what a routine is, two example buttons that fill the form, and "New routine" button
+    // 5. Empty state: one sentence on what a routine is, example buttons that fill the form, and the form itself
     serveEmptyRoutines = true;
     window.location.hash = "#/routines";
     const emptyText = await waitForState(
@@ -5978,9 +5875,8 @@ fn routines_polish_e2e_in_headless_browser() {
     if (!emptyText || !emptyText.textContent.trim()) {
       issues.push("missing empty state sentence on what a routine is");
     }
-    const emptyNewBtn = document.getElementById("routines-new-btn");
-    if (!emptyNewBtn || emptyNewBtn.textContent.trim() !== "New routine") {
-      issues.push("missing 'New routine' button in empty state");
+    if (document.getElementById("routines-new-btn") || !document.getElementById("routine-draft-input")) {
+      issues.push("the empty page should show the form itself, with no second button for it");
     }
     const exampleBtns = Array.from(document.querySelectorAll(".routine-example-chip"));
     if (exampleBtns.length !== 3) {
@@ -6039,7 +5935,7 @@ fn routines_after_run_markdown_and_refused_e2e_in_headless_browser() {
       "routines loaded with after_run fixture",
     );
 
-    // 1. Check consistent schedule wording in rows ("By hand" for manual, "After a run fails" with no next time)
+    // 1. Check consistent schedule wording in rows ("By hand" for manual, "After a Work run fails" with no next time)
     const manualCard = document.querySelector('.routine-card[data-routine-id="rt-release-notes"]');
     const manualSched = manualCard?.querySelector(".routine-row-schedule")?.textContent.trim();
     if (manualSched !== "By hand") {
@@ -6047,8 +5943,8 @@ fn routines_after_run_markdown_and_refused_e2e_in_headless_browser() {
     }
     const watchCard = document.querySelector('.routine-card[data-routine-id="rt-run-failure-watch"]');
     const watchSched = watchCard?.querySelector(".routine-row-schedule")?.textContent.trim();
-    if (watchSched !== "After a run fails") {
-      issues.push("expected after_run row schedule 'After a run fails', got: " + watchSched);
+    if (watchSched !== "After a Work run fails") {
+      issues.push("expected after_run row schedule 'After a Work run fails', got: " + watchSched);
     }
     if (watchCard?.querySelector(".routine-row-next")) {
       issues.push("after_run routine row should not show a next run time");
@@ -6071,8 +5967,15 @@ fn routines_after_run_markdown_and_refused_e2e_in_headless_browser() {
     await waitForState(() => document.getElementById("routine-editor-form"), "editor form open for after_run");
 
     const understoodText = document.querySelector(".routine-understood")?.textContent.trim() || "";
-    if (understoodText !== "Understood: After a run fails") {
+    if (understoodText !== "Understood: After a Work run fails") {
       issues.push("unexpected Understood text: " + understoodText);
+    }
+    const quietCap = document.querySelector("#routine-capabilities-box .routine-capabilities-note");
+    if (!quietCap?.textContent.includes("no folder of yours and cannot run commands")) {
+      issues.push("missing quiet capabilities note on non-warning draft: " + (quietCap?.textContent || ""));
+    }
+    if (document.querySelector("#routine-capabilities-box .routine-capabilities-warning")) {
+      issues.push("non-warning draft should not show capabilities warning");
     }
 
     const kindSelect = document.getElementById("routine-field-schedule-kind");
@@ -6081,8 +5984,15 @@ fn routines_after_run_markdown_and_refused_e2e_in_headless_browser() {
       "manual:Only when you start it",
       "daily:Every day at",
       "weekdays:Weekdays at",
+      "weekly:Every week on",
+      "weeks:Every few weeks on",
+      "monthly:Every month on",
+      "once:One time on",
       "every_hours:Every N hours",
-      "after_run:After a run",
+      "after_routine:After another routine",
+      "page_changes:When a web page changes",
+      "new_files:When a file arrives, changes or is deleted in a folder",
+      "after_run:After a Work run",
     ];
     if (kindOptions.join("|") !== expectedKindOptions.join("|")) {
       issues.push("unexpected schedule kind options: " + kindOptions.join("|"));
@@ -6106,7 +6016,7 @@ fn routines_after_run_markdown_and_refused_e2e_in_headless_browser() {
     }
     checkNoOverflow("after_run create form");
 
-    // Save the new routine as "failed" -> row reads "After a run fails" with no next time
+    // Save the new routine as "failed" -> row reads "After a Work run fails" with no next time
     const nameInput = document.getElementById("routine-field-name");
     nameInput.value = "After run checker";
     nameInput.dispatchEvent(new Event("input", { bubbles: true }));
@@ -6118,7 +6028,7 @@ fn routines_after_run_markdown_and_refused_e2e_in_headless_browser() {
       "created after_run routine card",
     );
     const createdId = createdCard?.getAttribute("data-routine-id") || "";
-    if (createdCard?.querySelector(".routine-row-schedule")?.textContent.trim() !== "After a run fails") {
+    if (createdCard?.querySelector(".routine-row-schedule")?.textContent.trim() !== "After a Work run fails") {
       issues.push("created after_run failed row schedule mismatch: " + createdCard?.querySelector(".routine-row-schedule")?.textContent);
     }
     if (createdCard?.querySelector(".routine-row-next")) {
@@ -6127,8 +6037,8 @@ fn routines_after_run_markdown_and_refused_e2e_in_headless_browser() {
 
     // Edit the routine to "any" ("Each run") and then "done" ("Only when a run succeeds")
     for (const [nextWhen, expectedRowWords] of [
-      ["any", "After each run"],
-      ["done", "After a run succeeds"],
+      ["any", "After each Work run"],
+      ["done", "After a Work run succeeds"],
     ]) {
       const card = document.querySelector('.routine-card[data-routine-id="' + createdId + '"]');
       if (!card.querySelector(".routine-detail")) {
@@ -6264,27 +6174,27 @@ fn routines_after_run_markdown_and_refused_e2e_in_headless_browser() {
       "injected runs rendered",
     );
 
-    // Row with 1 refused step: "Done, 1 step not run" + neutral .mark.idle
+    // Row with 1 refused step: "Finished, not checked · 1 step not run" + neutral .mark.idle
     const watchRowOutcome = document.querySelector('.routine-card[data-routine-id="rt-run-failure-watch"] .routine-row-outcome');
-    if (watchRowOutcome?.textContent.trim() !== "Done, 1 step not run") {
-      issues.push("expected row outcome 'Done, 1 step not run', got: " + watchRowOutcome?.textContent.trim());
+    if (watchRowOutcome?.textContent.trim() !== "Finished, not checked · 1 step not run") {
+      issues.push("expected row outcome 'Finished, not checked · 1 step not run', got: " + watchRowOutcome?.textContent.trim());
     }
     if (!watchRowOutcome?.querySelector(".mark.idle") || watchRowOutcome?.querySelector(".mark.ok")) {
       issues.push("row with 1 refused step should use neutral .mark.idle, not .mark.ok");
     }
 
-    // Row with 0 refused steps: "Done" + green .mark.ok
+    // Row with 0 refused steps: "Finished, not checked" + neutral .mark.idle (never green .mark.ok)
     const morningRowOutcome = document.querySelector('.routine-card[data-routine-id="rt-morning"] .routine-row-outcome');
-    if (morningRowOutcome?.textContent.trim() !== "Done") {
-      issues.push("expected clean row outcome 'Done', got: " + morningRowOutcome?.textContent.trim());
+    if (morningRowOutcome?.textContent.trim() !== "Finished, not checked") {
+      issues.push("expected clean row outcome 'Finished, not checked', got: " + morningRowOutcome?.textContent.trim());
     }
-    if (!morningRowOutcome?.querySelector(".mark.ok")) {
-      issues.push("row with 0 refused steps should keep green .mark.ok");
+    if (!morningRowOutcome?.querySelector(".mark.idle") || morningRowOutcome?.querySelector(".mark.ok")) {
+      issues.push("row with 0 refused steps should use neutral .mark.idle, not .mark.ok");
     }
 
     // Run card with 1 refused step + succeeded trigger + code block + XSS safety
     const r1 = document.querySelector('.routine-run-item[data-run-id="run-refused-1"]');
-    if (r1?.querySelector(".routine-run-outcome-text")?.textContent.trim() !== "Done, 1 step not run") {
+    if (r1?.querySelector(".routine-run-outcome-text")?.textContent.trim() !== "Finished, not checked · 1 step not run") {
       issues.push("run-refused-1 label mismatch: " + r1?.querySelector(".routine-run-outcome-text")?.textContent);
     }
     if (!r1?.querySelector(".routine-run-outcome .mark.idle") || r1?.querySelector(".routine-run-outcome .mark.ok")) {
@@ -6308,28 +6218,51 @@ fn routines_after_run_markdown_and_refused_e2e_in_headless_browser() {
       issues.push("HTML-like text should appear safely as literal text");
     }
 
-    // Run card with 2 refused steps: "Done, 2 steps not run" + neutral .mark.idle
+    // Run card with 2 refused steps: "Finished, not checked · 2 steps not run" + neutral .mark.idle
     const r2 = document.querySelector('.routine-run-item[data-run-id="run-refused-2"]');
-    if (r2?.querySelector(".routine-run-outcome-text")?.textContent.trim() !== "Done, 2 steps not run") {
+    if (r2?.querySelector(".routine-run-outcome-text")?.textContent.trim() !== "Finished, not checked · 2 steps not run") {
       issues.push("run-refused-2 label mismatch: " + r2?.querySelector(".routine-run-outcome-text")?.textContent);
     }
     if (!r2?.querySelector(".routine-run-outcome .mark.idle") || r2?.querySelector(".routine-run-outcome .mark.ok")) {
       issues.push("run-refused-2 should have neutral .mark.idle");
     }
 
-    // Run card with 0 refused steps: "Done" + green .mark.ok
+    // Run card with 0 refused steps: "Finished, not checked" + neutral .mark.idle (never green .mark.ok)
     const r0 = document.querySelector('.routine-run-item[data-run-id="run-refused-0"]');
-    if (r0?.querySelector(".routine-run-outcome-text")?.textContent.trim() !== "Done") {
+    if (r0?.querySelector(".routine-run-outcome-text")?.textContent.trim() !== "Finished, not checked") {
       issues.push("run-refused-0 label mismatch: " + r0?.querySelector(".routine-run-outcome-text")?.textContent);
     }
-    if (!r0?.querySelector(".routine-run-outcome .mark.ok")) {
-      issues.push("run-refused-0 should have green .mark.ok");
+    if (!r0?.querySelector(".routine-run-outcome .mark.idle") || r0?.querySelector(".routine-run-outcome .mark.ok")) {
+      issues.push("run-refused-0 should have neutral .mark.idle, never .mark.ok");
     }
 
     checkNoOverflow("refused + markdown + long code block");
 
+    // 4b. Capabilities warning on ~/notes draft (stands out as .notice.warn, does not block Save)
+    document.getElementById("routines-new-btn")?.click();
+    const notesDraft = await waitForState(() => document.getElementById("routine-draft-input"), "notes draft input");
+    notesDraft.value = "Every morning at 8, tell me what is on my todo list in ~/notes";
+    notesDraft.dispatchEvent(new Event("input", { bubbles: true }));
+    document.getElementById("routine-draft-continue")?.click();
+    const warnNotice = await waitForState(
+      () => document.querySelector("#routine-capabilities-box .notice.warn.routine-capabilities-warning"),
+      "capabilities warning shown for ~/notes",
+    );
+    if (!warnNotice?.textContent.includes("no folder of yours and cannot run commands")) {
+      issues.push("unexpected capabilities warning text: " + (warnNotice?.textContent || ""));
+    }
+    const saveBtn = document.getElementById("routine-save-btn");
+    if (!saveBtn || saveBtn.disabled) {
+      issues.push("capabilities warning must not block Save");
+    }
+    document.querySelector('#routine-editor-form button[type="button"]:last-child')?.click();
+
     // 5. Clicking the trigger link opens that run in the Runs view
-    const failTriggerLink = r0?.querySelector("a.routine-run-trigger-link");
+    const r0Live = await waitForState(
+      () => document.querySelector('.routine-run-item[data-run-id="run-refused-0"]'),
+      "run-refused-0 restored after cancel",
+    );
+    const failTriggerLink = r0Live?.querySelector("a.routine-run-trigger-link");
     if (!failTriggerLink) {
       issues.push("missing trigger link on run-refused-0");
     } else {
@@ -6751,84 +6684,6 @@ function waitForState(fn, label, maxMs = 25000) {
     let _ = server_thread.join();
 }
 
-#[cfg(unix)]
-#[test]
-fn headless_browser_guard_ends_hanging_standin_and_removes_profile_dir() {
-    let profile_dir = unique_browser_profile_dir("guard-standin");
-    let child_pid_file = unique_browser_profile_dir("guard-child").with_extension("pid");
-    let pid_file_str = child_pid_file.to_string_lossy().to_string();
-
-    // Stand-in process that spawns a child sleep and never exits on its own.
-    let guard = HeadlessBrowserGuard::spawn(
-        "sh",
-        &["-c", "sleep 60 & echo $! > \"$1\"; wait", "_", &pid_file_str],
-        profile_dir.clone(),
-    )
-    .expect("spawn hanging stand-in process");
-    let parent_pid = guard.pid();
-    assert!(profile_dir.exists(), "profile folder should exist while running");
-
-    // Wait with an upper limit for the child PID file to be written so we know both
-    // parent and child are alive before the timeout fires.
-    let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut child_pid: Option<u32> = None;
-    while std::time::Instant::now() < ready_deadline {
-        if let Ok(text) = std::fs::read_to_string(&child_pid_file) {
-            if let Ok(pid) = text.trim().parse::<u32>() {
-                child_pid = Some(pid);
-                break;
-            }
-        }
-        thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let _ = std::fs::remove_file(&child_pid_file);
-    let child_pid = child_pid.expect("stand-in process should write its child PID");
-
-    let waited_state = "stand-in never-finishing state";
-    let err = guard
-        .wait_with_deadline(
-            std::time::Instant::now() + std::time::Duration::from_millis(150),
-            waited_state,
-        )
-        .expect_err("hanging stand-in process must time out");
-    assert!(
-        err.contains(waited_state),
-        "timeout error should name the waited-for state, got: {err}"
-    );
-    assert!(
-        !profile_dir.exists(),
-        "guard Drop must remove profile folder {}",
-        profile_dir.display()
-    );
-
-    // Verify both parent and child processes are no longer running (with brief poll for kernel reap).
-    let dead_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let mut parent_alive = true;
-    let mut child_alive = true;
-    while std::time::Instant::now() < dead_deadline {
-        parent_alive = Command::new("kill")
-            .args(["-0", &parent_pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        child_alive = Command::new("kill")
-            .args(["-0", &child_pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !parent_alive && !child_alive {
-            break;
-        }
-        thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(!parent_alive, "stand-in parent PID {parent_pid} still alive");
-    assert!(!child_alive, "stand-in child PID {child_pid} still alive");
-}
-
 fn parse_sidebar_views(index_html: &str) -> Vec<String> {
     let nav_start = index_html
         .find(r#"<nav id="rail-nav""#)
@@ -7131,7 +6986,7 @@ fn preview_scenarios_cover_first_steps_three_states() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|r| r["id"] == "agents" && r["status"] == "fail"));
+        .any(|r| r["id"] == "agents" && r["status"] == "skip"));
     let (_, _, packs_body) = http_get(s1.addr(), "/api/local/packs");
     let packs: Value = serde_json::from_str(&packs_body).expect("packs JSON");
     assert!(packs["packs"]
@@ -7430,12 +7285,8 @@ fn first_steps_three_states_skip_settings_and_responsive_in_headless_browser() {
     }
 
     const navLink = document.getElementById("nav-first-steps");
-    const moreLink = document.getElementById("more-first-steps");
     if (!navLink || !navLink.hidden) {
       issues.push("AllDone sidebar #nav-first-steps should be hidden");
-    }
-    if (!moreLink || !moreLink.hidden) {
-      issues.push("AllDone mobile #more-first-steps should be hidden");
     }
 
     if (document.documentElement.scrollWidth > window.innerWidth + 1) {
@@ -7692,18 +7543,13 @@ fn three_levels_chat_work_build_in_headless_browser() {
         return;
     };
 
-    // 1. New browser with First steps unfinished -> starts on Chat level, exact Chat set,
-    //    no sidebar headings, "Show more" visible, and no visible "lane", "tier", or "harness".
+    // 1. New browser with First steps unfinished -> starts on Chat level, minimal rail menu,
+    //    and no visible "lane", "tier", or "harness".
     let nothing_driver = r##"
     function visibleRoutes(selector) {
       return Array.from(document.querySelectorAll(selector))
         .filter((el) => !el.hidden)
         .map((el) => el.dataset.route);
-    }
-    function visibleHeadings() {
-      return Array.from(document.querySelectorAll("#rail-nav [data-level-heading]"))
-        .filter((el) => !el.hidden)
-        .map((el) => el.textContent.trim());
     }
     function checkNoForbiddenWords(viewName) {
       const host = document.getElementById("main-content");
@@ -7715,8 +7561,9 @@ fn three_levels_chat_work_build_in_headless_browser() {
     }
 
     await waitForState(
-      () => document.querySelector('.first-steps-view[data-loaded="true"]'),
-      "NothingSetUp First steps loaded",
+      () => document.querySelector('.first-steps-view[data-loaded="true"]') &&
+        document.querySelector("#one-list .chat-bring-btn"),
+      "NothingSetUp First steps and list loaded",
     );
     if (document.documentElement.dataset.level !== "chat") {
       issues.push("NothingSetUp expected level chat, got " + document.documentElement.dataset.level);
@@ -7724,22 +7571,13 @@ fn three_levels_chat_work_build_in_headless_browser() {
     if (localStorage.getItem("eva.level") !== null) {
       issues.push("NothingSetUp should not persist implicit level");
     }
+    if (!document.getElementById("nav-new") || !document.getElementById("cmd-palette-btn")) {
+      issues.push("New chat and Search buttons should be in the rail");
+    }
     const chatRoutes = visibleRoutes("#rail-nav a[data-route]");
-    if (document.getElementById("nav-models")?.getBoundingClientRect().height < 1 ||
-        document.getElementById("nav-plugins")?.getBoundingClientRect().height < 1 ||
-        document.querySelector("#rail-system summary")?.getBoundingClientRect().height > 0) {
-      issues.push("Essentials should expose Models and Plugins directly");
-    }
-    if (chatRoutes.join(",") !== "today,chat,work,agents,connections,market,library,models,plugins,machines,first-steps,factories,watch-factory,templates,settings") {
-      issues.push("NothingSetUp sidebar routes expected today,chat,work,agents,connections,market,library,models,plugins,machines,first-steps,factories,watch-factory,templates,settings, got " + chatRoutes.join(","));
-    }
-    const headingsAtChat = visibleHeadings();
-    if (headingsAtChat.join(",") !== "Tools & System") {
-      issues.push("Essentials level should show Tools & System heading, got " + headingsAtChat.join(","));
-    }
-    const showMore = document.getElementById("rail-show-more");
-    if (!showMore || showMore.hidden) {
-      issues.push("Chat level should show #rail-show-more");
+    const expectedRoutes = "first-steps,routines,connections,settings";
+    if (chatRoutes.join(",") !== expectedRoutes) {
+      issues.push("NothingSetUp sidebar routes expected " + expectedRoutes + ", got " + chatRoutes.join(","));
     }
     checkNoForbiddenWords("First steps");
 
@@ -7750,7 +7588,7 @@ fn three_levels_chat_work_build_in_headless_browser() {
     checkNoForbiddenWords("Chat");
 
     window.location.hash = "#/models";
-    await waitForState(() => document.getElementById("models-who-answers"), "Models loaded");
+    await waitForState(() => document.getElementById("models-defaults"), "Models loaded");
     checkNoForbiddenWords("Models");
 
     window.location.hash = "#/settings";
@@ -7769,11 +7607,12 @@ fn three_levels_chat_work_build_in_headless_browser() {
         5000,
     );
 
-    // 2. New browser with First steps finished -> starts on Work level with headings, First steps hidden.
+    // 2. New browser with First steps finished -> starts on Work level, First steps hidden.
     let alldone_driver = r##"
     await waitForState(
-      () => document.querySelector('.first-steps-view[data-loaded="true"]'),
-      "AllDone First steps loaded",
+      () => document.querySelector('.first-steps-view[data-loaded="true"]') &&
+        document.querySelector("#one-list .chat-thread-item"),
+      "AllDone First steps and list loaded",
     );
     if (document.documentElement.dataset.level !== "work") {
       issues.push("AllDone expected default level work, got " + document.documentElement.dataset.level);
@@ -7781,27 +7620,49 @@ fn three_levels_chat_work_build_in_headless_browser() {
     const routes = Array.from(document.querySelectorAll("#rail-nav a[data-route]"))
       .filter((el) => !el.hidden)
       .map((el) => el.dataset.route);
-    const expected = "today,chat,work,agents,connections,market,library,models,plugins,machines,runs,sessions,routines,factories,watch-factory,templates,packs,computer,terminal,settings";
+    if (localStorage.getItem("eva.level") !== null || localStorage.getItem("eva.level.auto") !== "work") {
+      issues.push("The automatic choice must be remembered apart from the person's own choice");
+    }
+    const expected = "routines,agents,factories,connections,settings";
     if (routes.join(",") !== expected) {
       issues.push("AllDone sidebar routes expected " + expected + ", got " + routes.join(","));
     }
-    const headings = Array.from(document.querySelectorAll("#rail-nav .nav-group-label"))
-      .filter((el) => !el.hidden)
-      .map((el) => el.textContent.trim());
-    if (headings.join(",") !== "Spaces,Tools & System") {
-      issues.push("AllDone headings expected Spaces,Tools & System, got " + headings.join(","));
-    }
-    const system = document.getElementById("rail-system");
-    if (!system || system.open || system.contains(document.getElementById("nav-terminal"))) {
-      issues.push("system tools should start folded and leave Terminal directly available");
-    }
     window.location.hash = "#/models";
-    await waitForState(() => document.getElementById("nav-models")?.getAttribute("aria-current") === "page", "models route");
-    if (system.open || system.contains(document.getElementById("nav-models"))) issues.push("Models should be a primary destination");
+    await waitForState(
+      () => document.getElementById("models-defaults") &&
+        document.getElementById("nav-settings")?.getAttribute("aria-current") === "page",
+      "models route",
+    );
     window.location.hash = "#/computer";
-    await waitForState(() => system.open, "a direct route reveals its system tool");
+    await waitForState(
+      () => document.querySelector("#main-content h1")?.textContent.trim() === "This computer" &&
+        document.getElementById("nav-settings")?.getAttribute("aria-current") === "page",
+      "computer route",
+    );
+    window.location.hash = "#/routines";
+    await waitForState(() => document.getElementById("nav-routines")?.getAttribute("aria-current") === "page", "routines route");
     window.location.hash = "#/factories";
-    await waitForState(() => document.getElementById("rail-automation")?.open, "automation deep link");
+    await waitForState(() => document.getElementById("nav-factories")?.getAttribute("aria-current") === "page", "build route");
+    window.location.hash = "#/";
+    await waitForState(() => document.getElementById("chat-input"), "chat route");
+    // Open Work via Search
+    document.getElementById("cmd-palette-btn").click();
+    await waitForState(() => document.getElementById("cmd-palette")?.open, "Search opened");
+    const searchInput = document.getElementById("cmd-palette-input");
+    searchInput.value = "Work";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForState(
+      () => document.getElementById("cmd-opt-view-work")?.getAttribute("aria-selected") === "true",
+      "Search selected Work",
+    );
+    searchInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await waitForState(
+      () => !document.getElementById("cmd-palette")?.open &&
+        window.location.hash === "#/work" &&
+        document.querySelector("#main-content h1")?.textContent.trim() === "Work",
+      "work route via Search",
+    );
+    if (document.documentElement.dataset.level !== "work") issues.push("The level changed while moving between pages");
 "##;
 
     run_headless_driver_for_scenario(
@@ -7815,8 +7676,8 @@ fn three_levels_chat_work_build_in_headless_browser() {
         5000,
     );
 
-    // 3. Switching levels, exact blocks in Models & Settings, hidden view link banner,
-    //    "Show more" step-up flow, and persistence across reload.
+    // 3. Switching levels, exact blocks in Models & Settings, the same sidebar at every level,
+    //    and persistence across reload.
     let flow_driver = r##"
     function visiblePanelTitles() {
       return Array.from(document.querySelectorAll("#main-content .panel"))
@@ -7830,7 +7691,10 @@ fn three_levels_chat_work_build_in_headless_browser() {
     }
 
     if (sessionStorage.getItem("three-levels-reloaded") !== "1") {
-      await waitForState(() => document.getElementById("settings-level-panel"), "Settings loaded");
+      await waitForState(
+        () => document.getElementById("settings-level-panel") && document.querySelector("#one-list .chat-thread-item"),
+        "Settings and list loaded",
+      );
 
       // Pick Chat level
       document.querySelector('button[data-level-choice="chat"]').click();
@@ -7849,39 +7713,34 @@ fn three_levels_chat_work_build_in_headless_browser() {
         if (!node || !node.hidden) issues.push(id + " should exist and be hidden at Chat level");
       }
 
-      // Models at Chat level: one Accounts view and an explicit Native routing panel
+      // Models at Chat level: one page with the defaults, the accounts and the order, no tabs
       window.location.hash = "#/models";
       await waitForState(
-        () => document.getElementById("models-who-answers") && document.getElementById("models-tabs"),
+        () => document.getElementById("models-defaults") && document.querySelectorAll("#models-takeover .models-order-row").length > 1,
         "Models loaded at Chat",
       );
-      const chatModelPanels = visiblePanelTitles();
-      if (!chatModelPanels.includes("Eva Native") ||
-          document.querySelectorAll(".models-accounts #models-who-answers").length !== 1 ||
-          !document.querySelector('#models-tabs [data-tab="routing"][aria-selected="true"]')) {
-        issues.push("Chat models panels mismatch: " + chatModelPanels.join("|"));
+      const parts = [...document.querySelectorAll("#main-content h2")].filter((h) => h.getClientRects().length).map((h) => h.textContent.trim());
+      for (const part of ["Default model", "Accounts"]) {
+        if (!parts.includes(part)) issues.push("Chat models page misses " + part + ": " + parts.join("|"));
+      }
+      if (document.querySelector("#main-content [role=tab]") || document.getElementById("models-advanced")?.open !== false) {
+        issues.push("Models should start as one page with its special settings folded away");
       }
 
-      // Hidden view by direct link (#/routines at Chat level)
+      // The level changes page detail, never which pages there are.
+      const routesAtChat = visibleRoutes().join(",");
       window.location.hash = "#/routines";
-      await waitForState(
-        () => document.querySelector(".routine-card") && document.getElementById("level-hidden-banner"),
-        "Routines opened with hidden-view banner",
-      );
-      const bannerText = document.getElementById("level-hidden-banner").textContent || "";
-      if (!bannerText.includes("This tool is hidden in Essentials.")) {
-        issues.push("Unexpected hidden-view banner text: " + bannerText);
+      await waitForState(() => document.querySelector(".routine-card"), "Routines opened");
+      if (localStorage.getItem("eva.level") !== "chat" || document.documentElement.dataset.level !== "chat") {
+        issues.push("Opening a page should not change the level");
       }
-      if (localStorage.getItem("eva.level") !== "chat") {
-        issues.push("Opening hidden view should not change level automatically");
-      }
-
-      // Promote via banner button -> Work level
-      document.getElementById("level-banner-promote").click();
-      await waitForState(
-        () => document.documentElement.dataset.level === "work" && !document.getElementById("level-hidden-banner"),
-        "promoted to Work from banner",
-      );
+      window.location.hash = "#/settings";
+      await waitForState(() => document.getElementById("settings-cat-general"), "Settings before Work");
+      document.getElementById("settings-cat-general").click();
+      await waitForState(() => document.querySelector('button[data-level-choice="work"]'), "level choices");
+      document.querySelector('button[data-level-choice="work"]').click();
+      await waitForState(() => document.documentElement.dataset.level === "work", "switched to Work");
+      if (visibleRoutes().join(",") !== routesAtChat) issues.push("The sidebar must be the same at every level");
 
       // Models at Work level: Local Models & Engines tab shows Local model library, raw folder path hidden
       window.location.hash = "#/models?tab=local";
@@ -7892,45 +7751,26 @@ fn three_levels_chat_work_build_in_headless_browser() {
         issues.push("Build-only hints should stay hidden at Work level");
       }
 
-      // Settings at Work level: Default run agent and Model routing order are shown under Models & Agents category.
+      // Settings at Work level: Default run agent and Models in the settings file are shown under Models & Agents category.
       window.location.hash = "#/settings";
       await waitForState(() => document.getElementById("settings-cat-models"), "Settings loaded");
       document.getElementById("settings-cat-models").click();
       await waitForState(
-        () => visiblePanelTitles().includes("Default run agent") && visiblePanelTitles().includes("Model routing order"),
+        () => visiblePanelTitles().includes("Default run agent") && visiblePanelTitles().includes("Models in the settings file"),
         "Work settings panels",
       );
 
-      // Step back to Chat and test "Show more" flow Chat -> Work -> Build
       window.location.hash = "#/settings";
-      await waitForState(() => document.getElementById("settings-cat-general"), "Settings before Show more");
+      await waitForState(() => document.getElementById("settings-cat-general"), "Settings before Build");
       document.getElementById("settings-cat-general").click();
-      await waitForState(() => document.getElementById("settings-level-panel"), "General panel");
-      document.querySelector('button[data-level-choice="chat"]').click();
-      await waitForState(() => document.documentElement.dataset.level === "chat", "back to chat");
-
-      document.getElementById("rail-show-more").click();
-      await waitForState(() => document.getElementById("show-more-dialog").open, "Show more dialog for Work");
-      const workDesc = document.getElementById("show-more-desc").textContent || "";
-      if (!workDesc.includes("Runs") || !workDesc.includes("Routines")) {
-        issues.push("Show more Work explanation missing views: " + workDesc);
-      }
-      document.getElementById("show-more-confirm").click();
-      await waitForState(() => document.documentElement.dataset.level === "work", "Show more stepped to Work");
-
-      document.getElementById("rail-show-more").click();
-      await waitForState(() => document.getElementById("show-more-dialog").open, "Show more dialog for Build");
-      document.getElementById("show-more-confirm").click();
-      await waitForState(() => document.documentElement.dataset.level === "build", "Show more stepped to Build");
-
-      if (!document.getElementById("rail-show-more").hidden) {
-        issues.push("#rail-show-more should be hidden at Build level");
-      }
+      await waitForState(() => document.querySelector('button[data-level-choice="build"]'), "level choices");
+      document.querySelector('button[data-level-choice="build"]').click();
+      await waitForState(() => document.documentElement.dataset.level === "build", "switched to Build");
       document.getElementById("settings-cat-models")?.click();
       const buildSettingsPanels = visiblePanelTitles();
       if (
         !buildSettingsPanels.includes("Default run agent") ||
-        !buildSettingsPanels.includes("Model routing order")
+        !buildSettingsPanels.includes("Models in the settings file")
       ) {
         issues.push("Build settings panels missing the Work blocks: " + buildSettingsPanels.join("|"));
       }
@@ -7942,17 +7782,23 @@ fn three_levels_chat_work_build_in_headless_browser() {
         await new Promise(() => {});
       }
     } else {
-      await waitForState(() => document.getElementById("settings-level-panel"), "Settings after reload");
+      await waitForState(
+        () => document.getElementById("settings-level-panel") && document.querySelector("#one-list .chat-thread-item"),
+        "Settings and list after reload",
+      );
       if (document.documentElement.dataset.level !== "build" || localStorage.getItem("eva.level") !== "build") {
         issues.push("Build level did not survive reload: dataset=" + document.documentElement.dataset.level);
       }
       const buildRoutes = visibleRoutes();
-      if (!buildRoutes.includes("routines") || !buildRoutes.includes("computer")) {
-        issues.push("Build sidebar missing Work routes after reload: " + buildRoutes.join(","));
+      if (!buildRoutes.includes("routines") || !buildRoutes.includes("factories")) {
+        issues.push("Build sidebar missing used routes after reload: " + buildRoutes.join(","));
+      }
+      if (!document.querySelector('#settings-pages-panel a[href="#/computer"]')) {
+        issues.push("Settings Pages panel missing This computer link after reload");
       }
       window.location.hash = "#/models";
-      await waitForState(() => document.getElementById("models-who-answers"), "Models at Build after reload");
-      document.querySelector('#models-tabs [data-tab="local"]')?.click();
+      await waitForState(() => document.querySelector('.models-accounts a[href="#/models?tab=local"]'), "Models at Build after reload");
+      document.querySelector('.models-accounts a[href="#/models?tab=local"]')?.click();
       await waitForState(() => document.querySelector(".models-library-hint"), "Models local folder hint at Build");
       const visibleBuildHints = Array.from(document.querySelectorAll('#main-content [data-level="build"]'))
         .filter((el) => !el.hidden);
@@ -7973,14 +7819,11 @@ fn three_levels_chat_work_build_in_headless_browser() {
         8000,
     );
 
-    // 4. Phone width (390x844, light and dark): bottom bar <= 5 items of current level, rest behind More,
-    //    no horizontal overflow.
+    // 4. Phone width (390x844, light and dark): rail drawer opens from header button, same menu at
+    //    Chat and Work levels, no horizontal overflow.
     let phone_driver = r##"
-    function visibleBarItems() {
-      return Array.from(document.querySelectorAll("#bottom-bar > *")).filter((el) => !el.hidden);
-    }
-    function visibleMoreRoutes() {
-      return Array.from(document.querySelectorAll("#more-sheet a[data-route]"))
+    function visibleDrawerRoutes() {
+      return Array.from(document.querySelectorAll("#rail-nav a[data-route]"))
         .filter((el) => !el.hidden)
         .map((el) => el.dataset.route);
     }
@@ -7990,40 +7833,41 @@ fn three_levels_chat_work_build_in_headless_browser() {
       }
     }
 
-    await waitForState(() => document.getElementById("settings-level-panel"), "Phone Settings loaded");
+    await waitForState(
+      () => document.getElementById("settings-level-panel") && document.querySelector("#one-list .chat-thread-item"),
+      "Phone Settings and list loaded",
+    );
+    if (document.body.dataset.rail !== "away" || document.getElementById("chat-threads-btn")?.hidden) {
+      issues.push("Phone should start with rail away and #chat-threads-btn visible");
+    }
 
     // Chat level on phone
     document.querySelector('button[data-level-choice="chat"]').click();
     await waitForState(() => document.documentElement.dataset.level === "chat", "Phone Chat level");
-    const chatBar = visibleBarItems();
-    if (chatBar.length > 5) {
-      issues.push("Phone Chat bottom bar has > 5 items: " + chatBar.length);
-    }
-    const chatBarRoutes = chatBar.map((el) => el.dataset.route || el.id);
-    if (!chatBarRoutes.includes("models") || !visibleMoreRoutes().includes("factories")) {
-      issues.push("Phone should put Models in the bar and Build in More");
-    }
-    if (chatBarRoutes.includes("runs") || chatBarRoutes.includes("computer")) {
-      issues.push("Phone Chat bottom bar leaked Work items: " + chatBarRoutes.join(","));
-    }
-    const chatMoreRoutes = visibleMoreRoutes();
-    if (chatMoreRoutes.includes("routines") || chatMoreRoutes.includes("packs")) {
-      issues.push("Phone Chat More sheet leaked Work items: " + chatMoreRoutes.join(","));
-    }
     checkOverflow("phone-chat");
+    document.getElementById("chat-threads-btn").click();
+    await waitForState(() => document.body.dataset.rail === "over", "Phone Chat drawer open");
+    const chatDrawerRoutes = visibleDrawerRoutes();
+    if (chatDrawerRoutes.join(",") !== "routines,agents,factories,connections,settings") {
+      issues.push("Phone Chat drawer routes mismatch: " + chatDrawerRoutes.join(","));
+    }
+    checkOverflow("phone-chat-drawer");
+    document.getElementById("rail-collapse-btn").click();
+    await waitForState(() => document.body.dataset.rail === "away", "Phone Chat drawer closed");
 
     // Work level on phone
     document.querySelector('button[data-level-choice="work"]').click();
     await waitForState(() => document.documentElement.dataset.level === "work", "Phone Work level");
-    const workBar = visibleBarItems();
-    if (workBar.length > 5) {
-      issues.push("Phone Work bottom bar has > 5 items: " + workBar.length);
-    }
-    const workMoreRoutes = visibleMoreRoutes();
-    if (!workMoreRoutes.includes("routines") || !workMoreRoutes.includes("settings")) {
-      issues.push("Phone Work More sheet missing overflow routes: " + workMoreRoutes.join(","));
-    }
     checkOverflow("phone-work");
+    document.getElementById("chat-threads-btn").click();
+    await waitForState(() => document.body.dataset.rail === "over", "Phone Work drawer open");
+    const workDrawerRoutes = visibleDrawerRoutes();
+    if (workDrawerRoutes.join(",") !== chatDrawerRoutes.join(",")) {
+      issues.push("Phone drawer menu changed with level: " + workDrawerRoutes.join(","));
+    }
+    checkOverflow("phone-work-drawer");
+    document.getElementById("rail-collapse-btn").click();
+    await waitForState(() => document.body.dataset.rail === "away", "Phone Work drawer closed");
 "##;
 
     run_headless_driver_for_scenario(
@@ -8139,18 +7983,18 @@ fn factories_wizard_node_view_and_levels_in_headless_browser() {
 
     await waitForState(() => document.getElementById("settings-level-panel"), "Settings loaded");
 
-    // Automation remains reachable at every level, including the compact rail.
+    // Build remains reachable in the rail at every level once factories exist.
     document.querySelector('button[data-level-choice="chat"]').click();
-    await waitForState(() => document.documentElement.dataset.level === "chat", "switched to chat");
+    await waitForState(
+      () => document.documentElement.dataset.level === "chat" && !document.getElementById("nav-factories")?.hidden,
+      "switched to chat with Build visible in rail",
+    );
     const navFactories = document.getElementById("nav-factories");
-    if (!navFactories?.closest("#rail-automation") || navFactories.hidden || !document.querySelector("#more-build:not([hidden])")) {
-      issues.push("Build must be available in Automation and More");
-    }
 
     document.querySelector('button[data-level-choice="work"]').click();
     await waitForState(() => document.documentElement.dataset.level === "work", "switched to work");
     if (navFactories.hidden) {
-      issues.push("Build (Factories) nav item must remain visible at All tools level");
+      issues.push("Build (Factories) nav item must remain visible at All options level");
     }
 
     window.location.hash = "#/factories";
@@ -8485,16 +8329,16 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Chat Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const chatItems = visibleMapItems().join(",");
-    if (chatItems !== "general,agents,usage,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,updates") {
+    if (chatItems !== "general,agents,usage,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,health-checks,updates") {
       issues.push("Chat Settings Map items mismatch: " + chatItems);
     }
 
-    // Verify Templates nav link is visible even at Chat level, and open it.
-    const navTemplates = document.getElementById("nav-templates");
-    if (!navTemplates || navTemplates.hidden) {
-      issues.push("#nav-templates should be visible at Chat level");
+    // Verify Templates is reachable from Settings even at Chat level, and open it.
+    const templatesLink = document.getElementById("settings-templates-link");
+    if (!templatesLink || templatesLink.hidden) {
+      issues.push("#settings-templates-link should be visible at Chat level");
     }
-    navTemplates.click();
+    templatesLink.click();
     await waitForState(
       () => document.querySelector('.templates-view[data-loaded="true"]'),
       "Templates loaded at Chat level",
@@ -8556,7 +8400,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
       issues.push("Work Settings Map groups mismatch: " + visibleMapGroups().join(","));
     }
     const workItems = visibleMapItems().join(",");
-    if (workItems !== "general,agents,usage,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route") {
+    if (workItems !== "general,agents,usage,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,health-checks,updates,packs,routines,factories,machines,model-order,run-route") {
       issues.push("Work Settings Map items mismatch: " + workItems);
     }
 
@@ -8604,7 +8448,7 @@ fn templates_gallery_and_settings_map_in_headless_browser() {
     const buildItems = visibleMapItems().join(",");
     if (
       buildItems !==
-      "general,agents,usage,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,updates,packs,routines,factories,machines,model-order,run-route"
+      "general,agents,usage,apps,models,chat-defaults,plugins,memory,safety,privacy,connection,messaging,phone,templates,system,health-checks,updates,packs,routines,factories,machines,model-order,run-route"
     ) {
       issues.push("Build Settings Map items mismatch: " + buildItems);
     }
@@ -8718,32 +8562,42 @@ fn preview_serves_sessions_detail_end_resume_and_custom_mcp_servers() {
 }
 
 #[test]
-fn sessions_view_level_gating_detail_end_and_resume_in_headless_browser() {
+fn sessions_view_detail_end_and_resume_in_headless_browser() {
     let Some(browser_bin) = find_headless_browser() else {
-        eprintln!("Skipping sessions_view_level_gating_detail_end_and_resume_in_headless_browser: no headless browser installed");
+        eprintln!("Skipping sessions_view_detail_end_and_resume_in_headless_browser: no headless browser installed");
         return;
     };
 
     let driver_js = r##"
-    // 1. At Chat level, Sessions nav item is hidden.
+    async function findSessionsInSearch(level, open = false) {
+      if (document.body.dataset.rail === "away") {
+        document.getElementById("chat-threads-btn")?.click();
+        await waitForState(() => document.body.dataset.rail === "over", "rail drawer open at " + level);
+      }
+      document.getElementById("cmd-palette-btn")?.click();
+      const input = await waitForState(() => document.getElementById("cmd-palette")?.open && document.getElementById("cmd-palette-input"), "Search open at " + level);
+      if (!input) return;
+      input.value = "Session history";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      const opt = await waitForState(() => document.getElementById("cmd-opt-view-sessions"), "Session history in Search at " + level);
+      (open && opt ? opt : document.getElementById("cmd-palette-close"))?.click();
+      await waitForState(() => !document.getElementById("cmd-palette")?.open, "Search closed at " + level);
+      if (open && (document.body.dataset.rail === "over" || document.getElementById("main")?.inert)) {
+        issues.push("opening Session history from Search left the rail drawer covering the page");
+      } else if (!open && document.body.dataset.rail === "over") {
+        document.getElementById("rail-collapse-btn")?.click();
+        await waitForState(() => document.body.dataset.rail === "away", "rail drawer closed at " + level);
+      }
+    }
+
+    // 1. Session history is reachable from Search at every level.
     await waitForState(() => document.getElementById("settings-level-panel"), "Settings loaded");
     document.querySelector('button[data-level-choice="chat"]')?.click();
     await waitForState(() => document.documentElement.dataset.level === "chat", "Chat level active");
-    const navSessions = document.getElementById("nav-sessions");
-    if (!navSessions) issues.push("missing #nav-sessions link");
-    if (navSessions && !navSessions.hidden) {
-      issues.push("#nav-sessions should be hidden at chat level");
-    }
-
-    // 2. At Work level, Sessions nav item is visible.
+    await findSessionsInSearch("chat");
     document.querySelector('button[data-level-choice="work"]')?.click();
     await waitForState(() => document.documentElement.dataset.level === "work", "Work level active");
-    if (navSessions && navSessions.hidden) {
-      issues.push("#nav-sessions should be visible at work level");
-    }
-
-    // 3. Navigate to #/sessions and verify session rows render.
-    window.location.hash = "#/sessions";
+    await findSessionsInSearch("work", true);
     await waitForState(() => document.querySelector(".session-row"), "Sessions rows rendered");
     const rows = Array.from(document.querySelectorAll(".session-row"));
     if (rows.length < 2) issues.push("expected at least 2 sessions, got " + rows.length);
@@ -8801,14 +8655,12 @@ fn sessions_view_level_gating_detail_end_and_resume_in_headless_browser() {
       "Session cleared Ended back to Active after Resume",
     );
 
-    // 7. At Build level, Sessions nav item remains visible.
+    // 7. At Build level, Session history remains reachable from Search.
     window.location.hash = "#/settings";
     await waitForState(() => document.getElementById("settings-level-panel"), "Settings for Build");
     document.querySelector('button[data-level-choice="build"]')?.click();
     await waitForState(() => document.documentElement.dataset.level === "build", "Build level active");
-    if (navSessions && navSessions.hidden) {
-      issues.push("#nav-sessions should be visible at build level");
-    }
+    await findSessionsInSearch("build");
 
     if (document.documentElement.scrollWidth > window.innerWidth + 1) {
       issues.push("horizontal overflow: " + document.documentElement.scrollWidth + " > " + window.innerWidth);
@@ -9042,7 +8894,7 @@ fn makers_ui_builds_validated_skill_and_disabled_mcp_server_in_headless_browser(
 
     // Plain vocabulary check.
     const visibleText = (document.getElementById("main-content").innerText || "").toLowerCase();
-    for (const bad of ["lane", "tier", "harness"]) {
+    for (const bad of ["lane", "tier", "harness", "maker"]) {
       if (new RegExp("\\b" + bad + "\\b", "i").test(visibleText)) {
         issues.push("Factories/Makers view contains forbidden word: " + bad);
       }
@@ -9120,14 +8972,12 @@ fn ux_upgrade_elements_present_and_safe() {
         .expect("utf-8 index.html");
     for needle in [
         "id=\"signin-remember\"",
-        "id=\"nav-chat\"",
-        "id=\"nav-work\"",
+        "id=\"nav-new\"",
+        "id=\"one-list\"",
+        "id=\"nav-connections\"",
+        "id=\"nav-settings\"",
         "id=\"nav-factories\"",
-        "data-space=\"chat\"",
-        "data-space=\"work\"",
-        "data-space=\"build\"",
-        "id=\"nav-work-badge\"",
-        "id=\"bar-work-badge\"",
+        "id=\"chat-threads-badge\"",
         "id=\"cmd-palette\"",
         "id=\"cmd-palette-btn\"",
         "eva setup token --copy",
@@ -9184,11 +9034,10 @@ fn ux_upgrade_mode_switcher_command_palette_and_maintenance_in_headless_browser(
     for (const expected of [
       "Maintenance & updates",
       "Current version",
-      "Platform",
-      "Install mode",
+      "System",
       "Data folder",
-      "Config path",
-      "Backup hint",
+      "Settings file",
+      ".previous",
       "eva update --check",
       "eva doctor",
       "eva shortcut",
@@ -9198,51 +9047,61 @@ fn ux_upgrade_mode_switcher_command_palette_and_maintenance_in_headless_browser(
       }
     }
 
-    // 1. Primary workspace and setup controls are always available on desktop and tablet
-    if (window.innerWidth >= 720) {
-      for (const spaceId of ["nav-chat", "nav-work", "nav-agents", "nav-connections", "nav-models", "nav-plugins", "nav-market", "nav-library", "nav-machines"]) {
+    // 1. Rail controls and Settings Pages links are always available on desktop and tablet
+    if (window.innerWidth > 860) {
+      await waitForState(() => document.querySelector("#one-list .chat-thread-item"), "One list loaded");
+      for (const spaceId of ["nav-new", "cmd-palette-btn", "nav-routines", "nav-agents", "nav-factories", "nav-connections", "nav-settings"]) {
         const node = document.getElementById(spaceId);
         if (!node || node.hidden) {
-          issues.push("primary space nav item missing or hidden: " + spaceId);
+          issues.push("rail control missing or hidden: " + spaceId);
+        }
+      }
+      for (const href of ["#/models", "#/machines", "#/computer", "#/usage", "#/terminal", "#/first-steps"]) {
+        if (!document.querySelector('#settings-pages-panel a[href="' + href + '"]')) {
+          issues.push("Settings Pages panel missing link: " + href);
         }
       }
       const chatChoice = document.querySelector('button[data-level-choice="chat"]');
       const workChoice = document.querySelector('button[data-level-choice="work"]');
       const buildChoice = document.querySelector('button[data-level-choice="build"]');
-      const showMore = document.getElementById("rail-show-more");
       chatChoice?.click();
       await waitForState(
-        () => document.documentElement.dataset.level === "chat" && showMore && !showMore.hidden,
-        "Essentials tool level active and Show more tools visible",
+        () => document.documentElement.dataset.level === "chat" && !document.getElementById("nav-routines").hidden,
+        "Essentials active and Routines still listed",
       );
       workChoice?.click();
       await waitForState(
-        () => document.documentElement.dataset.level === "work" && !document.getElementById("nav-runs").hidden,
-        "All tools level active and Runs nav visible",
+        () => document.documentElement.dataset.level === "work" && !document.getElementById("nav-routines").hidden,
+        "All options active and Routines nav visible",
       );
       buildChoice?.click();
       await waitForState(
-        () => document.documentElement.dataset.level === "build" && showMore && showMore.hidden,
-        "Everything level active and Show more tools hidden",
+        () => document.documentElement.dataset.level === "build",
+        "Everything level active",
       );
       chatChoice?.click();
       await waitForState(() => document.documentElement.dataset.level === "chat", "Reset to Essentials level");
     }
 
-    // 2. Command palette: open via button, filter, keyboard nav, auto-promote hidden tool route
+    // 2. Search (command palette): open via button, filter, keyboard nav, no change of level
     const palette = document.getElementById("cmd-palette");
     const paletteBtn = document.getElementById("cmd-palette-btn");
     const paletteInput = document.getElementById("cmd-palette-input");
     if (!palette || !paletteBtn || !paletteInput) {
       issues.push("missing command palette elements");
     } else {
+      if (document.body.dataset.rail === "away") {
+        document.getElementById("chat-threads-btn").click();
+        await waitForState(() => document.body.dataset.rail === "over", "Drawer opened on narrow viewport");
+      }
       paletteBtn.click();
-      await waitForState(() => palette.open, "Command palette opened via header button");
+      await waitForState(() => palette.open, "Command palette opened via button");
+      const levelBefore = document.documentElement.dataset.level;
 
       paletteInput.value = "routines";
       paletteInput.dispatchEvent(new Event("input", { bubbles: true }));
       await waitForState(
-        () => document.querySelectorAll('#cmd-palette-list [role="option"]').length === 1,
+        () => document.getElementById("cmd-opt-view-routines")?.getAttribute("aria-selected") === "true",
         "Command palette filtered to Routines",
       );
       paletteInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
@@ -9250,8 +9109,11 @@ fn ux_upgrade_mode_switcher_command_palette_and_maintenance_in_headless_browser(
         () => !palette.open && window.location.hash === "#/routines",
         "Command palette jumped to #/routines",
       );
-      if (document.documentElement.dataset.level !== "work" && document.documentElement.dataset.level !== "build") {
-        issues.push("Jumping to hidden tool view from Essentials did not promote level: " + document.documentElement.dataset.level);
+      if (window.innerWidth <= 860 && document.body.dataset.rail === "over") {
+        issues.push("Rail drawer stayed open over page after jumping via Search");
+      }
+      if (document.documentElement.dataset.level !== levelBefore) {
+        issues.push("Jumping to a page changed the level: " + document.documentElement.dataset.level);
       }
 
       // Open via Ctrl+K, navigate with ArrowDown, close with Escape
@@ -9555,7 +9417,7 @@ fn phone_panel_ui_uses_daemon_routes_safe_qr_and_plain_words() {
     }
     let take = js_function(&app_js, "function takePairCodeFromHash() {");
     let replace_at = take
-        .find("history.replaceState(null, \"\", window.location.pathname + window.location.search)")
+        .find("history.replaceState(null, \"\", window.location.pathname + window.location.search + go)")
         .expect("the code is taken out of the address with history.replaceState");
     let keep_at = take
         .find("pendingPairCode =")
@@ -9581,7 +9443,8 @@ fn phone_panel_ui_uses_daemon_routes_safe_qr_and_plain_words() {
     );
 
     // Nothing claims by itself: taking the code, starting up and showing the sign-in page never
-    // send it. Only the person's click (or their own paste and Sign in) does.
+    // send it. Only the person's click (or their own paste and Sign in) does. The page of another
+    // computer's Eva is not this case: see web_visit.rs.
     assert_eq!(
         app_js.matches("claimPairCode(").count(),
         1,
@@ -9642,8 +9505,13 @@ fn phone_panel_ui_uses_daemon_routes_safe_qr_and_plain_words() {
         );
     }
     for words in [
-        "This link was used or has run out. On the server, run `eva connect` for a new one.",
-        "Too many tries. Wait a few minutes, then run `eva connect` on the server again.",
+        "This link was used or has run out. On the server, run eva connect for a new one.",
+        "Too many tries. Wait a few minutes, then run eva connect on the server again.",
+        "This link was used or has run out. Run eva open for a new one.",
+        "That code is not right. Run eva open for a new link.",
+        "Too many tries. Wait a few minutes, then run eva open again.",
+        "This browser could not be connected. Run eva open for a new link.",
+        "This link is not complete. Run eva open for a new one.",
     ] {
         assert!(app_js.contains(words), "missing plain words {words:?}");
     }
@@ -10264,7 +10132,7 @@ fn preview_run_route_first_pick_and_error_codes() {
 }
 
 #[test]
-fn model_order_and_first_pick_change_from_settings_in_headless_browser() {
+fn settings_show_the_models_of_the_file_and_change_the_first_pick_in_headless_browser() {
     let Some(browser_bin) = find_headless_browser() else {
         eprintln!("Skipping model order browser test: no headless browser installed");
         return;
@@ -10275,12 +10143,7 @@ fn model_order_and_first_pick_change_from_settings_in_headless_browser() {
     const rowIds = () =>
       Array.from(document.querySelectorAll("#settings-models-order-panel [data-order-row]")).map((li) => li.dataset.orderRow);
     const row = (id) => document.querySelector('#settings-models-order-panel [data-order-row="' + id + '"]');
-    const btn = (lane, action) =>
-      document.querySelector('#settings-models-order-panel [data-order-lane="' + lane + '"][data-order-action="' + action + '"]');
-    const saving = () => Boolean(document.getElementById("settings-models-saving"));
     const text = (id) => (document.getElementById(id)?.textContent || "").replace(/\s+/g, " ").trim();
-    const settled = (fn) => () => !saving() && fn();
-    const serverOrder = async () => (await fetch("/api/models/order")).json();
     const serverRoute = async () => (await fetch("/api/workbench/route")).json();
     const preview = (body) =>
       fetch("/api/preview/model-order", {
@@ -10296,12 +10159,6 @@ fn model_order_and_first_pick_change_from_settings_in_headless_browser() {
       node.focus();
       node.click();
     }
-    function focusIs(lane, action, step) {
-      const a = document.activeElement;
-      if (!a || a.dataset.orderLane !== lane || (action && a.dataset.orderAction !== action)) {
-        issues.push(step + ": focus should stay on " + lane + " " + (action || "") + ", is on " + (a ? a.outerHTML.slice(0, 120) : "nothing"));
-      }
-    }
     function noOverflow(step) {
       if (document.documentElement.scrollWidth > window.innerWidth + 1) {
         issues.push(step + ": page wider than the window: " + document.documentElement.scrollWidth + " > " + window.innerWidth);
@@ -10312,85 +10169,17 @@ fn model_order_and_first_pick_change_from_settings_in_headless_browser() {
     document.querySelector('button[data-level-choice="work"]').click();
     await waitForState(() => document.documentElement.dataset.level === "work", "Work level");
     document.getElementById("settings-cat-models")?.click();
-    await waitForState(() => P() && P().dataset.orderChangeable === "true" && !P().hidden && rowIds().length === 4, "order panel at Work");
-    await waitForState(() => (row("vertex-main")?.textContent || "").includes("Sign-in expired"), "reachability from lanes");
+    await waitForState(() => P() && !P().hidden && rowIds().length === 4, "models panel at Work");
+    await waitForState(() => (row("vertex-main")?.textContent || "").includes("Needs a sign-in"), "reachability from lanes");
 
-    // 0. The file's order, with the right controls and names.
-    if (rowIds().join(",") !== "local-gpu,vertex-main,cli-backup,remote-off") issues.push("file order wrong: " + rowIds());
-    if (!(row("local-gpu")?.textContent || "").includes("Answers first")) issues.push("first model must be marked Answers first");
-    if (!text("settings-models-first").startsWith("Answers first: Local GPU (Qwen 2.5 Coder 14B).")) issues.push("answers first line: " + text("settings-models-first"));
-    if (text("settings-models-source") !== "This is the order in Eva’s settings file.") issues.push("source line: " + text("settings-models-source"));
-    if (document.getElementById("settings-models-reset")) issues.push("no reset while the order is the file's");
-    if (btn("local-gpu", "first")?.getAttribute("aria-disabled") !== "true") issues.push("Use first must be disabled on the first model");
-    if (btn("local-gpu", "up")?.getAttribute("aria-disabled") !== "true") issues.push("Move up must be disabled on the first model");
-    if (btn("remote-off", "down")?.getAttribute("aria-disabled") !== "true") issues.push("Move down must be disabled on the last model");
-    if (btn("vertex-main", "up")?.getAttribute("aria-label") !== "Move Google Vertex (Gemini) up") issues.push("aria-label must name the model: " + btn("vertex-main", "up")?.getAttribute("aria-label"));
-    if (btn("cli-backup", "off")?.getAttribute("aria-label") !== "Leave Command-line backup out") issues.push("Leave out label wrong");
-    if (btn("remote-off", "first") || btn("remote-off", "off")) issues.push("a model off in the file has no Use first or Leave out");
+    // What each model is for and how it does. What answers first is decided in Models alone.
+    if (P().querySelector("[data-order-action], #settings-models-reset") || /Answers first/.test(P().textContent)) issues.push("a second place for the order");
+    if (P().querySelector('a[href="#/models"]')?.textContent !== "Models") issues.push("no way to the place that decides");
     if (!(row("remote-off")?.textContent || "").includes("Off in the file")) issues.push("off in the file not shown");
-    for (const b of document.querySelectorAll("#settings-models-order-panel [data-order-action]")) {
-      if (b.tagName !== "BUTTON") issues.push("order controls must be buttons");
-    }
     if (/\blanes?\b/i.test(P().innerText.replace(/eva lanes on \S+/g, ""))) issues.push("panel says lane: " + P().innerText);
-    noOverflow("order panel");
+    noOverflow("models panel");
 
-    // 1. Use first.
-    press(btn("vertex-main", "first"), "Use first on Vertex");
-    await waitForState(settled(() => rowIds()[0] === "vertex-main"), "Vertex moved first");
-    if (!text("settings-models-first").startsWith("Answers first: Google Vertex (Gemini).")) issues.push("answers first after Use first: " + text("settings-models-first"));
-    if (!text("settings-models-first").includes("sign-in has expired")) issues.push("answers-first line must say the sign-in expired");
-    if (!text("settings-models-source").startsWith("You changed this order from an app.")) issues.push("source after change: " + text("settings-models-source"));
-    if (!document.getElementById("settings-models-reset")) issues.push("Back to the order in the file must show after a change");
-    focusIs("vertex-main", "first", "Use first");
-    if ((await serverOrder()).lanes[0].id !== "vertex-main") issues.push("server order not changed by Use first");
-
-    // 2. Move down.
-    press(btn("vertex-main", "down"), "Move Vertex down");
-    await waitForState(settled(() => rowIds()[1] === "vertex-main"), "Vertex moved down");
-    if (rowIds().join(",") !== "local-gpu,vertex-main,cli-backup,remote-off") issues.push("order after move down: " + rowIds());
-    focusIs("vertex-main", "down", "Move down");
-
-    // 3. Leave out and bring back.
-    press(btn("cli-backup", "off"), "Leave out backup");
-    await waitForState(settled(() => btn("cli-backup", "on")), "backup left out");
-    if (!(row("cli-backup")?.textContent || "").includes("Left out")) issues.push("Left out not shown");
-    focusIs("cli-backup", "on", "Leave out");
-    const afterOff = await serverOrder();
-    if (afterOff.lanes.find((l) => l.id === "cli-backup").off_by !== "owner") issues.push("server did not leave the backup out");
-    press(btn("cli-backup", "on"), "Bring back backup");
-    await waitForState(settled(() => btn("cli-backup", "off")), "backup back");
-    if ((row("cli-backup")?.textContent || "").includes("Left out")) issues.push("Left out still shown after Bring back");
-    focusIs("cli-backup", "off", "Bring back");
-
-    // 4. The server refuses: its sentence is shown, nothing changes, focus stays.
-    press(btn("local-gpu", "off"), "Leave out local");
-    await waitForState(settled(() => btn("local-gpu", "on")), "local left out");
-    press(btn("vertex-main", "off"), "Leave out Vertex");
-    await waitForState(settled(() => btn("vertex-main", "on")), "Vertex left out");
-    press(btn("cli-backup", "off"), "Leave out the last one");
-    await waitForState(settled(() => document.getElementById("settings-models-error")), "refusal shown");
-    if (!text("settings-models-error").includes("At least one model has to stay switched on, so this change was not made.")) {
-      issues.push("server sentence not shown: " + text("settings-models-error"));
-    }
-    if (!btn("cli-backup", "off")) issues.push("refused change must not change the row");
-    focusIs("cli-backup", "off", "refused Leave out");
-    await preview({ fail_storage: true });
-    press(btn("cli-backup", "up"), "Move up while the disk is full");
-    await waitForState(
-      settled(() => text("settings-models-error").includes("Eva could not save the new order, so nothing was changed.")),
-      "storage error sentence shown",
-    );
-    await preview({ fail_storage: false });
-
-    // 5. Back to the order in the file.
-    press(document.getElementById("settings-models-reset"), "Back to the order in the file");
-    await waitForState(settled(() => text("settings-models-source") === "This is the order in Eva’s settings file."), "order reset");
-    if (rowIds().join(",") !== "local-gpu,vertex-main,cli-backup,remote-off") issues.push("order after reset: " + rowIds());
-    if (document.getElementById("settings-models-reset")) issues.push("reset button must go away");
-    if (document.getElementById("settings-models-error")) issues.push("old error must go away after a change that worked");
-    if (document.activeElement?.id !== "settings-models-first") issues.push("focus after reset: " + document.activeElement?.outerHTML.slice(0, 80));
-    if ((await serverOrder()).source !== "config") issues.push("server still has the owner's order");
-
+    // Eva's first pick.
     // 6. Eva's first pick.
     const pick = (id) => document.querySelector('#settings-agents [data-pick-id="' + id + '"]');
     await waitForState(() => pick("omp-gemini"), "agents listed");
@@ -10413,7 +10202,7 @@ fn model_order_and_first_pick_change_from_settings_in_headless_browser() {
     await waitForState(() => pick("omp-gemini")?.getAttribute("aria-checked") === "true" && !document.getElementById("settings-first-pick-file"), "back to the file's pick");
     if ((await serverRoute()).default_profile_source !== "config") issues.push("server first pick not back to the file");
 
-    // 7. Under Antigravity only the first pick is kept but not used; a refusal shows the server's sentence.
+    // Under Antigravity only the first pick is kept but not used; a refusal shows the server's sentence.
     press(document.querySelector('[data-route-choice="agy-only"]'), "Antigravity only");
     await waitForState(() => text("settings-first-pick-intro").includes("not used while Antigravity only is on"), "first pick not used");
     if (!(pick("omp-gemini")?.textContent || "").includes("First pick, not used now")) issues.push("first pick must say not used now");
@@ -10428,27 +10217,19 @@ fn model_order_and_first_pick_change_from_settings_in_headless_browser() {
     await preview({ agy_installed: true });
     noOverflow("route panel");
 
-    // 8. Hidden at Chat, shown at Work.
+    // Hidden at Chat, shown at Work.
     document.querySelector('button[data-level-choice="chat"]').click();
     await waitForState(() => document.documentElement.dataset.level === "chat", "Chat level");
     if (!P().hidden || !document.getElementById("settings-run-route-panel").hidden) issues.push("both panels must be hidden at Chat");
     document.querySelector('button[data-level-choice="work"]').click();
     await waitForState(() => document.documentElement.dataset.level === "work" && !P().hidden, "Work level again");
 
-    // 9. Models > Default model & routing > Change the order; a model that is not ready says why.
+    // A model that is not ready says why.
     await preview({ not_ready: { "local-gpu": "The key for this model was not found." } });
     window.location.hash = "#/models";
-    const link = await waitForState(() => {
-      const a = document.getElementById("models-change-order");
-      return a && !a.closest("[hidden]") ? a : null;
-    }, "Change the order link at Work");
-    if (link) {
-      link.focus();
-      link.click();
-      await waitForState(() => window.location.hash === "#/settings" && document.activeElement?.id === "settings-models-first", "landed on the models panel");
-      await waitForState(() => (row("local-gpu")?.textContent || "").includes("Not ready: The key for this model was not found."), "not ready shown");
-      if (!text("settings-models-first").startsWith("Answers first: Google Vertex (Gemini).")) issues.push("a model that is not ready must not answer first");
-    }
+    await waitForState(() => document.getElementById("models-defaults"), "Models opened");
+    window.location.hash = "#/settings";
+    await waitForState(() => (row("local-gpu")?.textContent || "").includes("Not ready: The key for this model was not found."), "not ready shown");
 "##;
 
     run_headless_driver_for_scenario(
@@ -10504,8 +10285,8 @@ fn model_order_panel_stays_read_only_against_an_older_eva_in_headless_browser() 
       issues.push("read-only first pick line missing");
     }
     window.location.hash = "#/models";
-    await waitForState(() => document.getElementById("models-who-answers") && document.querySelector("#models-who-answers .row"), "Models loaded");
-    if (document.getElementById("models-change-order")) issues.push("no Change the order link when the order cannot change");
+    await waitForState(() => document.querySelector(".models-accounts .model-account-row"), "Models loaded");
+    if (document.querySelector(".models-order-row")) issues.push("no order to change when the order cannot change");
 "##;
 
     run_headless_driver_for_scenario(
@@ -10563,7 +10344,7 @@ fn model_order_and_route_panel_pictures_when_asked() {
                     document.querySelector('button[data-level-choice="work"]').click();
                     const ready = () => document.querySelector("#settings-models-order-panel [data-order-row]")
                       && document.querySelector("#settings-agents [data-pick-id]")
-                      && (document.querySelector('#settings-models-order-panel [data-order-row="vertex-main"]')?.textContent || "").includes("Sign-in expired");
+                      && (document.querySelector('#settings-models-order-panel [data-order-row="vertex-main"]')?.textContent || "").includes("Needs a sign-in");
                     for (let i = 0; i < 200 && !ready(); i++) await new Promise((r) => setTimeout(r, 25));
                     return Boolean(ready());
                 })()"##,
@@ -11288,31 +11069,25 @@ fn run_approval_card_folder_and_agent_in_headless_browser() {
       if (agent.disabled) issues.push("the agent can be changed under the default route");
       noOverflow("run card");
 
-      // 2. Change both: the line above Approve follows, and approving sends only those two fields.
+      // 2. Change both: the line above the buttons follows, and approving sends only those two fields.
       choose(folder, "/home/user/web-app");
       choose(agent, "claude-cli");
       const where = card.querySelector(".approval-run-where").textContent;
       if (!where.includes("/home/user/web-app") || !where.includes("Claude subscription")) issues.push("where line: " + where);
-      const approve = Array.from(card.querySelectorAll("button")).find((b) => b.textContent.trim() === "Approve");
+      const approve = Array.from(card.querySelectorAll("button")).find((b) => b.textContent.trim() === "Allow once");
       approve?.click();
-      await waitForState(() => live()?.getAttribute("data-approval-status") === "approved", "approved");
+      await waitForState(() => sent.length && !live(), "approved, and the card is gone");
       const want = { decision: "approve", overrides: { repo: "/home/user/web-app", profile: "claude-cli" } };
       if (sent.length !== 1 || !sent[0].url.endsWith("/api/approvals/" + runId + "/decide") || JSON.stringify(sent[0].body) !== JSON.stringify(want)) issues.push("decide request: " + JSON.stringify(sent));
-      const after = live()?.textContent || "";
-      if (!after.includes("Start a Workbench run in web-app") || !after.includes("You changed the folder and the agent before approving.")) {
-        issues.push("the decided card must show the final values: " + after);
-      }
-      if (live()?.querySelector("select")) issues.push("a decided card has no choices");
     }
 
     // 3. Approving without touching anything sends what every client always sent.
     sent.length = 0;
     card = await askForRun();
     if (card) {
-      Array.from(card.querySelectorAll("button")).find((b) => b.textContent.trim() === "Approve")?.click();
-      await waitForState(() => live()?.getAttribute("data-approval-status") === "approved", "approved unchanged");
+      Array.from(card.querySelectorAll("button")).find((b) => b.textContent.trim() === "Allow once")?.click();
+      await waitForState(() => sent.length && !live(), "approved unchanged, and the card is gone");
       if (sent.length !== 1 || !sent[0].url.endsWith("/api/approvals/" + runId + "/decide") || JSON.stringify(sent[0].body) !== JSON.stringify({ decision: "approve" })) issues.push("unchanged decide request: " + JSON.stringify(sent));
-      if (!(live()?.textContent || "").includes("Start a Workbench run in demo-repo")) issues.push("unchanged card title");
     }
     noOverflow("after deciding");
 
@@ -11369,8 +11144,11 @@ fn terminal_and_new_ui_assets_are_embedded_safe_and_valid_js() {
     let html = std::str::from_utf8(eva_web::asset("index.html").expect("index.html").bytes)
         .expect("utf-8 index.html");
     assert!(html.contains(r#"href="/css/terminal.css""#), "index.html must link terminal.css");
-    assert!(html.contains(r#"id="nav-terminal""#), "index.html must contain #nav-terminal");
-    assert!(html.contains(r##"href="#/terminal""##), "index.html must link #/terminal");
+    // The menu has no entry for it. Search and the first page of Settings lead to it.
+    for path in ["ui/app.js", "ui/settings-links.js"] {
+        let src = std::str::from_utf8(eva_web::asset(path).expect(path).bytes).expect("utf-8");
+        assert!(src.contains("#/terminal"), "{path} must lead to the terminal");
+    }
     assert!(!html.contains("<style"), "index.html must not contain inline <style> tags");
 
     // 2. Strict CSP & safety scan across ALL embedded JS modules
@@ -11576,7 +11354,7 @@ fn preview_serves_harness_questions_plugin_crud_and_terminal_routes() {
     let (status, _, body) = http_get(addr, "/api/local/plugins/a1b2c3d4e5f60001/tools");
     assert_eq!(status, "HTTP/1.1 200 OK");
     let gh_tools: Value = serde_json::from_str(&body).expect("github hex tools JSON");
-    assert_eq!(gh_tools["reachable"], true);
+    assert_eq!(gh_tools["groups"][0]["label"], "Reads");
 
     let (status, _, body) = http_post(
         addr,
@@ -11714,7 +11492,6 @@ const parsed = router.parseHash("#/terminal?preset=freehand-login-chatgpt&cwd=/h
 assert.equal(parsed.name, "terminal");
 assert.equal(parsed.params.preset, "freehand-login-chatgpt");
 assert.equal(parsed.params.cwd, "/home/user/demo-repo");
-assert.equal(router.routeMinLevel("terminal"), "work");
 
 const plugins = await load("view-plugins.js");
 assert.equal(
@@ -11813,7 +11590,7 @@ fn chat_composer_control_strip_agents_and_quick_run_contract() {
     let chat_css = std::str::from_utf8(eva_web::asset("css/chat.css").unwrap().bytes)
         .expect("utf-8 chat.css");
 
-    // 1. Lean composer: single compact footer row inside .chat-composer-wrap (no 6-layer stack)
+    // 1. One message box with one row of controls inside .chat-composer-wrap
     let wrap_pos = chat_js
         .find(r#"{ class: "chat-composer-wrap" }"#)
         .expect("view-chat.js must render .chat-composer-wrap");
@@ -11824,13 +11601,17 @@ fn chat_composer_control_strip_agents_and_quick_run_contract() {
     );
     for id in [
         "chat-composer-footer",
+        "chat-plus",
         "chat-composer-project",
-        "chat-composer-engine",
+        "chat-composer-mode",
         "chat-open-work",
         "chat-send-btn",
         "chat-stop-btn",
     ] {
         assert!(chat_js.contains(id), "view-chat.js missing #{id}");
+    }
+    for old in ["chat-options", "chat-composer-engine", "chat-model-connection", "chat-plugins-pill", "Think deeply"] {
+        assert!(!chat_js.contains(old), "the old options panel came back: {old}");
     }
 
     // 2. app.js eagerly loads harness settings on Chat route entry, handles all chat engines, and wires stopChat
@@ -11849,11 +11630,13 @@ fn chat_composer_control_strip_agents_and_quick_run_contract() {
 
     // 3. Settings displays all connected daemon agents from available_agents
     assert!(settings_js.contains("id: \"settings-connected-agents\""));
-    assert!(settings_js.contains("harnessChatEngineChoices"));
 
-    // 4. Lean responsive composer CSS without gradients
-    assert!(chat_css.contains(".chat-composer-footer") && chat_css.contains(".chat-composer-select"));
-    assert!(!chat_css.contains("gradient("), "chat.css must not use gradients");
+    // 4. Chat and Work share the style of the message box, without gradients
+    let box_css = std::str::from_utf8(eva_web::asset("css/message-box.css").unwrap().bytes).expect("utf-8 message-box.css");
+    assert!(box_css.contains(".box-row") && box_css.contains(".box-send"));
+    assert!(!chat_css.contains("gradient(") && !box_css.contains("gradient("), "the message box must not use gradients");
+    let work_js = std::str::from_utf8(eva_web::asset("ui/work-box.js").unwrap().bytes).expect("utf-8 work-box.js");
+    assert!(chat_js.contains("boxRow(") && work_js.contains("boxRow("), "Chat and Work must draw the same row");
 
     // 5. Node.js ESM unit tests for dynamic agent filtering, fallback, quick run choices, and settings choices
     let has_node = Command::new("node")
@@ -11948,10 +11731,10 @@ const folderChoices = chat.quickRunFolderChoices(
 );
 assert.equal(folderChoices.defaultValue, "/home/user/web-app");
 
-// Settings harness engine choices include all chat-capable available_agents + classic
-const settingsChoices = settings.harnessChatEngineChoices(sampleHarness);
-assert.deepEqual(settingsChoices.map((c) => c.id), ["harness", "freehand", "omp", "claude", "codex", "agy", "classic"]);
-assert.equal(settingsChoices.find((c) => c.id === "codex").available, false);
+// New chats can start with every installed program that answers in Chat, and with Classic
+const {{ programsOf }} = await load("chat-programs.js");
+assert.deepEqual(programsOf(sampleHarness).map((c) => c.id), ["freehand", "omp", "claude", "agy", "classic"]);
+assert.ok(programsOf(sampleHarness)[0].detail.startsWith("Needs setup"));
 
 // Execute renderChat & renderSettings against a lightweight DOM shim to verify real DOM tree & events
 class MiniNode {{
@@ -11985,6 +11768,7 @@ class MiniNode {{
     this.children = [];
     this.append(...nodes);
   }}
+  removeAttribute(k) {{ this.attrs.delete(k); }}
   setAttribute(k, v) {{
     const s = String(v);
     this.attrs.set(k, s);
@@ -12027,20 +11811,22 @@ const iconSvg = new MiniNode("SVG");
 iconSvg.className = "icon";
 iconSvg.append(new MiniNode("USE"));
 const iconTpl = {{ content: {{ firstElementChild: iconSvg }} }};
+globalThis.addEventListener = () => {{}};
 globalThis.Node = MiniNode;
+globalThis.location = {{ hash: "" }};
 globalThis.document = {{
   activeElement: null,
   createElement: (tag) => new MiniNode(String(tag).toUpperCase()),
+  createElementNS: (_ns, tag) => new MiniNode(String(tag).toUpperCase()),
   createDocumentFragment: () => new MiniNode("#fragment"),
   createTextNode: (t) => {{ const n = new MiniNode("#text"); n.textContent = String(t); return n; }},
   getElementById: (id) => (id === "icon-tpl" ? iconTpl : null),
+  querySelector: (sel) => (sel === "svg" ? iconSvg : null),
 }};
 
 const root = new MiniNode("DIV");
-let switchedTo = "";
-let pickedProject = "";
 
-// First paint (harnessSettings === null): lean footer mounts inside .chat-composer with fallback agents
+// First paint (harnessSettings === null): the row stands inside the message box, and Eva Native gets the message
 chat.renderChat(root, {{
   loading: false,
   dots: [{{ id: "eva", name: "Eva", role: "Assistant", enabled: true }}],
@@ -12051,6 +11837,7 @@ chat.renderChat(root, {{
   chatMode: "chat",
   chatEngine: "",
   harnessSettings: null,
+  onPickChatModel: () => {{}},
   onSelectDot: () => {{}},
   onSelectThread: () => {{}},
   onNewThread: () => {{}},
@@ -12062,11 +11849,9 @@ chat.renderChat(root, {{
 const firstWrap = root.find((n) => n.className.split(" ").includes("chat-composer-wrap"));
 assert.ok(firstWrap, "first paint must render .chat-composer-wrap");
 assert.equal(firstWrap.find((n) => n.id === "chat-controls-bar"), null, "lean composer must not mount #chat-controls-bar");
-const firstEngineSel = firstWrap.find((n) => n.id === "chat-composer-engine");
-assert.ok(firstEngineSel, "#chat-composer-engine must mount inside lean composer on first paint");
-const firstEngineIds = firstEngineSel.findAll((n) => n.tagName === "OPTION").map((o) => o.value);
-assert.deepEqual(firstEngineIds, ["harness", "freehand"]);
-assert.equal(firstWrap.find((n) => n.id === "chat-open-work").getAttribute("href"), "#/work");
+const row = (at) => at.find((n) => n.id === "chat-composer-footer").children.map((n) => n.id).filter(Boolean);
+assert.deepEqual(row(firstWrap), ["chat-plus", "chat-composer-project", "chat-model-picker", "chat-send-btn"]);
+assert.equal(firstWrap.find((n) => n.id === "chat-model-picker").dataset.agent, "harness");
 
 // Loaded state with connected agents + active project
 chat.renderChat(root, {{
@@ -12082,8 +11867,9 @@ chat.renderChat(root, {{
   chatMode: "chat",
   chatEngine: "freehand",
   harnessSettings: sampleHarness,
-  onChangeChatEngine: (eng) => {{ switchedTo = eng; }},
-  onPickThreadProject: (_th, pid) => {{ pickedProject = pid; }},
+  onPickChatModel: () => {{}},
+  onChangeChatMode: () => {{}},
+  onPickThreadProject: () => {{}},
   onSelectDot: () => {{}},
   onSelectThread: () => {{}},
   onNewThread: () => {{}},
@@ -12093,16 +11879,9 @@ chat.renderChat(root, {{
   onRetry: () => {{}},
 }});
 const wrap = root.find((n) => n.className.split(" ").includes("chat-composer-wrap"));
-const engineSel = wrap.find((n) => n.id === "chat-composer-engine");
-const engineOpts = engineSel.findAll((n) => n.tagName === "OPTION").map((o) => o.value);
-assert.deepEqual(engineOpts, ["harness", "freehand", "omp", "claude", "agy"]);
-for (const fn of engineSel.listeners.get("change") || []) fn({{ target: {{ value: "omp" }} }});
-assert.equal(switchedTo, "omp");
-const projSel = wrap.find((n) => n.id === "chat-composer-project");
-assert.ok(projSel, "#chat-composer-project must render when projects are available");
-for (const fn of projSel.listeners.get("change") || []) fn({{ target: {{ value: "" }} }});
-assert.equal(pickedProject, "");
-assert.equal(wrap.find((n) => n.id === "chat-open-work").getAttribute("href"), "#/work/p/p_web");
+assert.deepEqual(row(wrap), ["chat-plus", "chat-composer-project", "chat-composer-mode", "chat-model-picker", "chat-send-btn"]);
+assert.equal(wrap.find((n) => n.id === "chat-model-picker").dataset.agent, "freehand");
+assert.equal(wrap.find((n) => n.id === "chat-composer-project").dataset.value, "p_web");
 const signinLink = wrap.find((n) => n.id === "chat-agent-signin-link");
 assert.ok(signinLink && String(signinLink.getAttribute("href") || "").includes("#/terminal?preset=freehand-login-chatgpt"), "freehand needs sign-in link");
 
@@ -12153,11 +11932,8 @@ fn chat_composer_strip_and_quick_run_in_headless_browser() {
       }
     };
 
-    // 1. Wait for eager GET /api/settings/harness to populate lean composer footer selects
-    await waitForState(
-      () => Boolean(document.querySelector('#chat-composer-engine option[value="omp"]')),
-      "connected daemon agents mounted in lean composer footer"
-    );
+    // 1. The row of the message box, with the agents behind the model button.
+    await waitForState(() => Boolean(document.querySelector("#chat-model-picker:enabled")), "the model button");
 
     const wrap = document.querySelector(".chat-composer-wrap");
     const footer = byId("chat-composer-footer");
@@ -12168,31 +11944,25 @@ fn chat_composer_strip_and_quick_run_in_headless_browser() {
       issues.push("lean chat must not render old multi-layer controls bar or quick-run panel");
     }
 
-    const renderedEngines = Array.from(document.querySelectorAll("#chat-composer-engine option"))
-      .map((o) => o.value);
-    for (const id of ["harness", "freehand", "omp", "claude", "codex", "agy"]) {
-      if (!renderedEngines.includes(id)) issues.push("missing connected agent option: " + id + " (got " + renderedEngines.join(",") + ")");
+    if ((await boxKit.models()).length < 2) await waitForState(() => document.querySelectorAll("#chat-model-picker-menu .model-row").length > 1, "models in the menu");
+    const accounts = Array.from(document.querySelectorAll("#chat-model-picker-menu .model-row")).map((row) => row.dataset.account || "");
+    for (const id of ["host:codex", "host:claude", "omp:openai", "local"]) {
+      if (!accounts.includes(id)) issues.push("missing models of " + id + " (got " + accounts.join(",") + ")");
     }
-    if (renderedEngines.includes("pi")) {
-      issues.push("run-only pi agent must not show in chat agent selector");
-    }
-    if (!byId("chat-composer-project")) {
-      issues.push("missing #chat-composer-project select in lean footer");
-    }
-    if (!byId("chat-open-work") || !(byId("chat-open-work").getAttribute("href") || "").startsWith("#/work")) {
-      issues.push("missing #chat-open-work link to #/work");
-    }
+    if (accounts.some((id) => id.includes(":pi"))) issues.push("run-only pi agent must not show in the menu of Chat");
+    noOverflow("the menu of models");
+    byId("chat-model-picker").click();
+    await waitForState(() => !byId("chat-model-picker-menu"), "the menu closes");
+    if (boxKit.value("chat-composer-project") === undefined) issues.push("missing #chat-composer-project in the row");
+    await boxKit.open("chat-plus");
+    if (!(byId("chat-open-work")?.getAttribute("href") || "").startsWith("#/work")) issues.push("missing the way to a Work session");
+    noOverflow("the plus list");
+    await boxKit.close("chat-plus");
     noOverflow("chat initial");
 
-    // 2. Switch to OMP and FreeHand via compact select (showing sign-in terminal link for FreeHand)
-    const engSel = byId("chat-composer-engine");
-    engSel.value = "omp";
-    engSel.dispatchEvent(new Event("change", { bubbles: true }));
-    await waitForState(() => byId("chat-composer-engine")?.value === "omp", "omp selected");
-
-    const engSel2 = byId("chat-composer-engine");
-    engSel2.value = "freehand";
-    engSel2.dispatchEvent(new Event("change", { bubbles: true }));
+    // 2. Switch to OMP and FreeHand (showing the sign-in link for FreeHand)
+    await boxKit.use("omp");
+    await boxKit.use("freehand");
     await waitForState(
       () => Boolean(byId("chat-agent-signin-link")),
       "freehand sign-in terminal link shown"
@@ -12451,15 +12221,17 @@ const iconSvg = new MiniNode("SVG");
 iconSvg.className = "icon";
 iconSvg.append(new MiniNode("USE"));
 const iconTpl = {{ content: {{ firstElementChild: iconSvg }} }};
+globalThis.addEventListener = () => {{}};
 globalThis.Node = MiniNode;
 globalThis.document = {{
   body: bodyNode,
   activeElement: null,
   createElement: (tag) => new MiniNode(String(tag).toUpperCase()),
+  createElementNS: (_ns, tag) => new MiniNode(String(tag).toUpperCase()),
   createDocumentFragment: () => new MiniNode("#fragment"),
   createTextNode: (t) => {{ const n = new MiniNode("#text"); n.textContent = String(t); return n; }},
   getElementById: (id) => (id === "icon-tpl" ? iconTpl : bodyNode.find((n) => n.id === id)),
-  querySelector: () => null,
+  querySelector: (sel) => (sel === "svg" ? iconSvg : null),
 }};
 globalThis.FileReader = class {{
   readAsDataURL(blob) {{
@@ -12521,7 +12293,10 @@ globalThis.sessionStorage = {{
 }};
 api.setToken("demo-token");
 chat.hydrateArtifactImages(box);
-await new Promise((r) => setTimeout(r, 200));
+// The picture goes through fetch, a blob and a FileReader. A busy computer needs its time for that.
+for (const end = Date.now() + 30000; fig.getAttribute("data-artifact-state") === "loading" && Date.now() < end;) {{
+  await new Promise((r) => setTimeout(r, 5));
+}}
 assert.equal(sawAuthHeader, true, "artifact fetch must include Authorization Bearer header");
 assert.ok(imgs[0].src.startsWith("data:image/png;base64,"), "hydrated img.src must be data:image/png;base64,... got " + imgs[0].src);
 assert.equal(fig.getAttribute("data-artifact-state"), "ready");
@@ -12573,7 +12348,7 @@ chat.renderChat(chatRoot, {{
 assert.equal(chatRoot.find((n) => n.id === "chat-readiness-strip"), null, "lean empty chat must not render readiness strip");
 assert.equal(chatRoot.find((n) => n.id === "chat-starter-cards"), null, "lean empty chat must not render 4-card starter wall");
 assert.ok(chatRoot.find((n) => n.id === "chat-composer-footer"), "lean chat must render #chat-composer-footer");
-assert.ok(chatRoot.find((n) => n.id === "chat-open-work"), "lean chat must render #chat-open-work link");
+assert.ok(chatRoot.find((n) => n.id === "chat-plus"), "lean chat must render the button of the plus list");
 
 // 5. Settings Vertex provider + Freeform default mode + Vertex terminal sign-in link
 const settingsRoot = new MiniNode("DIV");
@@ -12735,8 +12510,8 @@ fn preview_serves_session_allow_approval_and_endpoints() {
         "health features must include session_tool_allows: {health}"
     );
 
-    // Trigger a pending harness_tool approval turn in th-main.
-    let turn = thread::spawn(move || {
+    // Negative case: a general cargo command never emits session_allow_key and ignores allow_session.
+    let cmd_turn = thread::spawn(move || {
         http_post(
             addr,
             "/api/dots/eva/chat/stream",
@@ -12747,9 +12522,8 @@ fn preview_serves_session_allow_approval_and_endpoints() {
             .to_string(),
         )
     });
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let card = loop {
+    let cmd_deadline = Instant::now() + Duration::from_secs(10);
+    let cmd_card = loop {
         let (st, _, body) = http_get(addr, "/api/approvals/apr-harness-wait-01");
         if st == "HTTP/1.1 200 OK" {
             let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
@@ -12757,7 +12531,52 @@ fn preview_serves_session_allow_approval_and_endpoints() {
                 break parsed["approval"].clone();
             }
         }
-        assert!(Instant::now() < deadline, "harness approval card did not appear");
+        assert!(Instant::now() < cmd_deadline, "general command approval card did not appear");
+        thread::sleep(Duration::from_millis(40));
+    };
+    let cmd_payload: Value = serde_json::from_str(
+        cmd_card["action_payload_json"]
+            .as_str()
+            .expect("action_payload_json string"),
+    )
+    .expect("parse command payload JSON");
+    assert!(cmd_payload.get("session_allow_key").is_none());
+    let (cd_status, _, cd_body) = http_post(
+        addr,
+        "/api/approvals/apr-harness-wait-01/decide",
+        &serde_json::json!({ "decision": "approve", "allow_session": true }).to_string(),
+    );
+    assert_eq!(cd_status, "HTTP/1.1 200 OK", "{cd_body}");
+    let cmd_decided: Value = serde_json::from_str(&cd_body).expect("parse cmd decide response");
+    assert!(cmd_decided.get("session_allowed").is_none());
+    assert!(cmd_turn.join().unwrap().0.starts_with("HTTP/1.1 200"));
+    let (_, _, empty_after_cmd) = http_get(addr, "/api/dots/eva/session-allows?thread_id=th-main");
+    let empty_listed: Value = serde_json::from_str(&empty_after_cmd).expect("parse session allows");
+    assert_eq!(empty_listed["allows"].as_array().unwrap().len(), 0);
+
+    // Positive case: a scoped safe app action offers session_allow_key = "scoped" with public label only.
+    let turn = thread::spawn(move || {
+        http_post(
+            addr,
+            "/api/dots/eva/chat/stream",
+            &serde_json::json!({
+                "message": "Open Calculator and wait for approval",
+                "thread_id": "th-main"
+            })
+            .to_string(),
+        )
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let card = loop {
+        let (st, _, body) = http_get(addr, "/api/approvals/apr-harness-scoped-01");
+        if st == "HTTP/1.1 200 OK" {
+            let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            if parsed["approval"]["status"] == "pending" {
+                break parsed["approval"].clone();
+            }
+        }
+        assert!(Instant::now() < deadline, "scoped approval card did not appear");
         thread::sleep(Duration::from_millis(40));
     };
 
@@ -12767,16 +12586,23 @@ fn preview_serves_session_allow_approval_and_endpoints() {
             .expect("action_payload_json string"),
     )
     .expect("parse payload JSON");
-    assert_eq!(payload["session_allow_key"], "cmd:cargo");
-    assert_eq!(payload["session_allow_label"], "cargo commands");
+    assert_eq!(payload["session_allow_key"], "scoped");
+    assert_eq!(payload["session_allow_label"], "opening Calculator");
+    assert!(
+        !card["action_payload_json"]
+            .as_str()
+            .unwrap()
+            .contains("scoped:v1:"),
+        "card payload must never expose a persisted grant ID"
+    );
 
-    // Today links to the conversation that owns this request, without copying the command.
+    // Today links to the conversation that owns this request, without copying the command or grant key.
     let (_, _, body) = http_get(addr, "/api/today");
     let today: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(today["approval_threads"], serde_json::json!([
         {"dot_id": "eva", "thread_id": "th-main", "count": 1}
     ]));
-    assert!(!body.contains("cmd:cargo"));
+    assert!(!body.contains("scoped:v1:") && !body.contains("open -a Calculator"));
     let (_, _, body) = http_get(addr, "/api/dots/eva/activity?thread_id=th-main");
     let activity: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(activity["activity"]["approval_id"], card["id"]);
@@ -12784,14 +12610,18 @@ fn preview_serves_session_allow_approval_and_endpoints() {
     // Decide with allow_session: true.
     let (d_status, _, d_body) = http_post(
         addr,
-        "/api/approvals/apr-harness-wait-01/decide",
+        "/api/approvals/apr-harness-scoped-01/decide",
         &serde_json::json!({ "decision": "approve", "allow_session": true }).to_string(),
     );
     assert_eq!(d_status, "HTTP/1.1 200 OK", "{d_body}");
     let decided: Value = serde_json::from_str(&d_body).expect("parse decide response");
     assert_eq!(decided["session_allowed"], true);
-    assert_eq!(decided["session_allow_key"], "cmd:cargo");
-    assert_eq!(decided["session_allow_label"], "cargo commands");
+    let stored_key = decided["session_allow_key"]
+        .as_str()
+        .expect("persisted scoped allow_key")
+        .to_string();
+    assert!(stored_key.starts_with("scoped:"), "unexpected stored key: {stored_key}");
+    assert_eq!(decided["session_allow_label"], "opening Calculator");
     assert_eq!(decided["card"]["decision_note"], "Allowed for this chat");
     assert_eq!(decided["card"]["status"], "approved");
 
@@ -12800,14 +12630,14 @@ fn preview_serves_session_allow_approval_and_endpoints() {
     let today: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(today["approval_threads"], serde_json::json!([]));
 
-    // GET session-allows for th-main lists cmd:cargo, while another thread stays empty.
+    // GET session-allows for th-main lists the persisted scoped grant, while another thread stays empty.
     let (g_status, _, g_body) = http_get(addr, "/api/dots/eva/session-allows?thread_id=th-main");
     assert_eq!(g_status, "HTTP/1.1 200 OK", "{g_body}");
     let listed: Value = serde_json::from_str(&g_body).expect("parse session allows");
     let allows = listed["allows"].as_array().expect("allows array");
     assert_eq!(allows.len(), 1);
-    assert_eq!(allows[0]["allow_key"], "cmd:cargo");
-    assert_eq!(allows[0]["label"], "cargo commands");
+    assert_eq!(allows[0]["allow_key"], stored_key);
+    assert_eq!(allows[0]["label"], "opening Calculator");
     assert!(allows[0]["created_at"].as_str().is_some_and(|s| !s.is_empty()));
 
     let (_, _, other_body) = http_get(addr, "/api/dots/eva/session-allows?thread_id=th-other");
@@ -12817,7 +12647,7 @@ fn preview_serves_session_allow_approval_and_endpoints() {
     // DELETE clears the session allow cleanly.
     let (del_status, _, del_body) = http_delete(
         addr,
-        "/api/dots/eva/session-allows?thread_id=th-main&allow_key=cmd:cargo",
+        &format!("/api/dots/eva/session-allows?thread_id=th-main&allow_key={stored_key}"),
     );
     assert_eq!(del_status, "HTTP/1.1 200 OK", "{del_body}");
     let del_json: Value = serde_json::from_str(&del_body).expect("parse delete response");
@@ -12895,6 +12725,7 @@ class MiniNode {{
     if (k === "class" && this.className) return this.className;
     return this.attrs.has(k) ? this.attrs.get(k) : null;
   }}
+  get childElementCount() {{ return this.children.length; }}
   addEventListener(ev, fn) {{
     if (!this.listeners.has(ev)) this.listeners.set(ev, []);
     this.listeners.get(ev).push(fn);
@@ -12999,6 +12830,31 @@ const noKeyCard = {{
   body: "Command:\nbash -lc 'echo hi'",
   action_payload_json: JSON.stringify({{ tool: "run_command", detail: "bash -lc 'echo hi'" }}),
 }};
+const scopedAppCard = {{
+  id: "apr-scoped-app",
+  kind: "harness_tool",
+  status: "pending",
+  title: "Open Calculator?",
+  body: "Command:\nopen -a Calculator",
+  action_payload_json: JSON.stringify({{
+    tool: "run_command",
+    command: "open -a Calculator",
+    session_allow_key: "scoped",
+    session_allow_label: "opening Calculator",
+  }}),
+}};
+const scopedFolderCard = {{
+  id: "apr-scoped-folder",
+  kind: "harness_tool",
+  status: "pending",
+  title: "Change notes.txt",
+  body: "File: notes.txt",
+  action_payload_json: JSON.stringify({{
+    tool: "write_file",
+    session_allow_key: "scoped",
+    session_allow_label: "file changes in /home/user/demo-repo",
+  }}),
+}};
 const wbCard = {{
   id: "apr-wb-1",
   kind: "wb_approval",
@@ -13007,6 +12863,40 @@ const wbCard = {{
   body: "Plan",
   action_payload_json: JSON.stringify({{ session_allow_key: "should:ignore", session_allow_label: "ignored" }}),
 }};
+const rejectedCards = [
+  noKeyCard,
+  wbCard,
+  ...["cmd:cargo", "cmd:rm", "tool:edit_file", "tool:write_file", "tool:send_file", "new_packages",
+      "scoped:balanced:changes:scoped:v1:6170700043616c63756c61746f72"].map((badKey, idx) => ({{
+    id: "apr-bad-" + idx,
+    kind: "harness_tool",
+    status: "pending",
+    title: "Run a command?",
+    body: "Command:\ncargo test",
+    action_payload_json: JSON.stringify({{ tool: "run_command", session_allow_key: badKey, session_allow_label: "bad scope" }}),
+  }})),
+  {{
+    id: "apr-scoped-empty-label",
+    kind: "harness_tool",
+    status: "pending",
+    title: "Change notes.txt",
+    body: "File: notes.txt",
+    action_payload_json: JSON.stringify({{ tool: "write_file", session_allow_key: "scoped", session_allow_label: "" }}),
+  }},
+  {{
+    id: "apr-robot-check",
+    kind: "harness_tool",
+    status: "pending",
+    title: "Confirm you are here",
+    body: "Check",
+    action_payload_json: JSON.stringify({{
+      tool: "screen_click",
+      screen: {{ robot: "captcha" }},
+      session_allow_key: "screen:click:example.com",
+      session_allow_label: "clicks on example.com",
+    }}),
+  }},
+];
 
 assert.deepEqual(chat.sessionAllowInfo(stringCard), {{
   key: "plugin:blender:execute_blender_code",
@@ -13016,10 +12906,19 @@ assert.deepEqual(chat.sessionAllowInfo(objectCard), {{
   key: "plugin:blender:execute_blender_code",
   label: "Blender: Execute Python",
 }});
-assert.equal(chat.sessionAllowInfo(noKeyCard), null);
-assert.equal(chat.sessionAllowInfo(wbCard), null);
+assert.deepEqual(chat.sessionAllowInfo(scopedAppCard), {{
+  key: "scoped",
+  label: "opening Calculator",
+}});
+assert.deepEqual(chat.sessionAllowInfo(scopedFolderCard), {{
+  key: "scoped",
+  label: "file changes in /home/user/demo-repo",
+}});
+for (const bad of rejectedCards) {{
+  assert.equal(chat.sessionAllowInfo(bad), null, "must reject " + bad.id);
+}}
 
-// 4. buildApprovalCard renders "Allow for this chat" with exact attributes & callback on eligible pending harness cards.
+// 4. buildApprovalCard renders "Allow this kind for the session" with exact attributes & callback on eligible pending harness cards.
 const decidedCalls = [];
 for (const card of [stringCard, objectCard]) {{
   const dom = chat.buildApprovalCard(card, {{
@@ -13033,12 +12932,12 @@ for (const card of [stringCard, objectCard]) {{
     inline: true,
   }});
   const sessionBtn = dom.findAll((n) => n.tagName === "BUTTON" && n.getAttribute("data-action") === "approve-session");
-  assert.equal(sessionBtn.length, 1, "expected Allow for this chat button on " + card.id);
+  assert.equal(sessionBtn.length, 1, "expected Allow this kind for the session button on " + card.id);
   const btn = sessionBtn[0];
   assert.equal(btn.className, "btn sm quiet approval-session-btn");
-  assert.equal(btn.textContent, "Allow for this chat");
+  assert.equal(btn.textContent, "Allow this kind for the session");
   assert.equal(btn.getAttribute("title"), "Allow Blender: Execute Python for the rest of this chat without asking again");
-  assert.equal(btn.getAttribute("aria-label"), "Allow Blender: Execute Python for this chat");
+  assert.equal(btn.getAttribute("aria-label"), "Allow this kind for the session: Blender: Execute Python");
   btn.click();
 }}
 assert.deepEqual(decidedCalls[0], ["apr-blender-1", "approve", "", null, {{ allowSession: true }}]);
@@ -13060,8 +12959,28 @@ const busyBtns = busyDom.findAll((n) => n.tagName === "BUTTON");
 assert.equal(busyBtns.length, 3);
 for (const b of busyBtns) assert.equal(b.disabled, true);
 
-// 6. Does NOT render Allow for this chat on cards without session_allow_key or non-harness cards.
-for (const card of [noKeyCard, wbCard]) {{
+// 5b. Scoped cards render truthful scope, where, and duration using the daemon's public label only.
+for (const [card, expectedLabel] of [[scopedAppCard, "opening Calculator"], [scopedFolderCard, "file changes in /home/user/demo-repo"]]) {{
+  const dom = chat.buildApprovalCard(card, {{
+    dots: [],
+    decidingId: "",
+    confirming: null,
+    errorById: {{}},
+    onRequestConfirm: () => {{}},
+    onCancelConfirm: () => {{}},
+    onConfirmDecide: () => {{}},
+    inline: true,
+  }});
+  const sessionBtn = dom.findAll((n) => n.tagName === "BUTTON" && n.getAttribute("data-action") === "approve-session");
+  assert.equal(sessionBtn.length, 1, "expected scoped session button on " + card.id);
+  const text = dom.allText();
+  assert.ok(text.includes(expectedLabel) && text.includes("in this chat") && text.includes("change mode, safety level, or project"), "untruthful scoped note: " + text);
+  assert.ok(!text.includes("scoped:"), "scoped card leaked persisted grant ID");
+  assert.equal(sessionBtn[0].getAttribute("aria-label"), "Allow this kind for the session: " + expectedLabel);
+}}
+
+// 6. Does NOT render Allow this kind for the session on cards without valid session_allow_key, legacy/forged keys, or non-harness cards.
+for (const card of rejectedCards) {{
   const dom = chat.buildApprovalCard(card, {{
     dots: [],
     decidingId: "",
@@ -13073,41 +12992,111 @@ for (const card of [noKeyCard, wbCard]) {{
     inline: true,
   }});
   const sessionBtns = dom.findAll((n) => n.tagName === "BUTTON" && n.getAttribute("data-action") === "approve-session");
-  assert.equal(sessionBtns.length, 0, "must NOT render Allow for this chat on " + card.id);
+  assert.equal(sessionBtns.length, 0, "must NOT render Allow this kind for the session on " + card.id);
 }}
 
-// 7. Decided session-allowed card shows "Allowed for this chat" cleanly with zero buttons and no duplicate Note.
-const decidedDom = chat.buildApprovalCard(
-  {{ ...stringCard, status: "approved", decision_note: "Allowed for this chat" }},
-  {{
-    dots: [],
-    decidingId: "",
-    confirming: null,
-    errorById: {{}},
-    onRequestConfirm: () => {{}},
-    onCancelConfirm: () => {{}},
-    onConfirmDecide: () => {{}},
-    inline: true,
-  }},
-);
-assert.equal(decidedDom.findAll((n) => n.tagName === "BUTTON").length, 0);
-const outcomeNodes = decidedDom.findAll((n) => n.className === "approval-card-outcome");
-assert.equal(outcomeNodes.length, 1);
-assert.equal(outcomeNodes[0].textContent, "Allowed for this chat");
-assert.equal(decidedDom.findAll((n) => n.className === "approval-card-note").length, 0);
+// 7. A decided card is gone. The step itself carries a small mark.
+for (const status of ["approved", "denied"]) {{
+  assert.equal(chat.buildApprovalCard({{ ...stringCard, status }}, {{ dots: [], confirming: null, errorById: {{}}, inline: true }}), null);
+}}
+const steps = chat.buildWhatEvaDid([{{ name: "run_command", summary: "Ran cargo test", allowed: true }}, {{ name: "run_command", summary: "Ran ls" }}], 0, []);
+const marks = steps.findAll((n) => n.className === "allowed-mark");
+assert.equal(marks.length, 1, "only the step that the person allowed has the mark");
+assert.equal(marks[0].getAttribute("title") || marks[0].title, "You allowed this");
+assert.ok(marks[0].allText().includes("You allowed this"), "a screen reader hears nothing");
 
-// 8. buildSessionAllowsBar renders chip & triggers reset.
+// 8. buildSessionAllowsBar keeps scoped, plugin, and legacy listed grants readable & revocable without leaking persisted scoped IDs.
 assert.equal(chat.buildSessionAllowsBar([]), null);
 let resetCalled = 0;
 const bar = chat.buildSessionAllowsBar(
-  [{{ allow_key: "cmd:cargo", label: "cargo commands", created_at: "2026-12-03T16:41:00Z" }}],
+  [
+    {{ allow_key: "scoped:balanced:changes:scoped:v1:6170700043616c63756c61746f72", label: "opening Calculator", created_at: "2026-12-03T16:41:00Z" }},
+    {{ allow_key: "scoped:balanced:changes:scoped:v1:deadbeef", label: "", created_at: "2026-12-03T16:41:01Z" }},
+    {{ allow_key: "plugin:demo:list_items", label: "Demo: List items", created_at: "2026-12-03T16:41:02Z" }},
+    {{ allow_key: "cmd:cargo", label: "cargo commands", created_at: "2026-12-03T16:41:03Z" }},
+  ],
   {{ onReset: () => {{ resetCalled += 1; }} }},
 );
 assert.ok(bar, "expected session allows bar");
-assert.ok(bar.allText().includes("1 tool allowed in this chat"));
+assert.ok(bar.allText().includes("4 tools allowed in this chat"));
 assert.ok(bar.allText().includes("Reset"));
-bar.findAll((n) => n.tagName === "BUTTON")[0].click();
+const resetBtn = bar.findAll((n) => n.tagName === "BUTTON")[0];
+const tip = resetBtn.getAttribute("title") || "";
+assert.ok(tip.includes("opening Calculator") && tip.includes("Demo: List items") && tip.includes("cargo commands"), "missing readable grant labels: " + tip);
+assert.ok(!tip.includes("scoped:"), "tooltip leaked persisted scoped grant ID: " + tip);
+resetBtn.click();
 assert.equal(resetCalled, 1);
+const reads = {{ allow_key: "scoped:demo:reads", label: "reads from Demo (channels, history, replies)" }};
+const web = {{ allow_key: "scoped:demo:web", label: "web searches and public pages" }};
+const single = {{ allow_key: "plugin:demo:list_items", label: "Demo: List items" }};
+for (const grant of [reads, web]) {{
+  assert.ok(chat.buildSessionAllowsBar([grant]).allText().includes("1 approval in this chat"));
+  const mixed = chat.buildSessionAllowsBar([single, grant], {{ onReset() {{}} }});
+  assert.ok(mixed.allText().includes("2 approvals in this chat"));
+  assert.ok(mixed.allText().includes("Review"));
+  const title = mixed.findAll(n => n.tagName === "BUTTON")[0].getAttribute("title");
+  assert.ok(title.includes(grant.label) && title.includes(single.label) && !title.includes("scoped:"));
+}}
+
+// 9. "Allow everything" is only on a covered card of the open chat, and only when Eva offers it.
+const pieces = await load("approval-session.js");
+const offered = {{ offered: true, asking_off: false, allowed: [], allowed_count: 0, warning: "It can delete things.", never: "", boxes: [{{ id: "in_my_name", label: "Ask before paying", ticked: true }}] }};
+const watch = {{ state: offered, busy: false, error: "", start() {{}}, end() {{}},
+  isFor: (card) => card.thread_id === "thread-1", offered: () => watch.state.offered && !watch.state.asking_off, isOff: () => Boolean(watch.state.asking_off) }};
+const everything = (payload, state = offered) => {{
+  watch.state = state;
+  const card = {{ ...objectCard, action_payload_json: JSON.stringify({{ tool: "run_command", command: "cd web && npm test", folder: "/home/user/demo-repo", why: "It runs a program.", ...payload }}) }};
+  const dom = chat.buildApprovalCard(card, {{ dots: [], decidingId: "", confirming: null, errorById: {{}}, inline: true, asking: watch,
+    onRequestConfirm() {{}}, onCancelConfirm() {{}}, onConfirmDecide() {{}} }});
+  return {{ text: dom.allText(), found: dom.findAll((n) => n.tagName === "BUTTON" && n.getAttribute("data-action") === "allow-everything").length }};
+}};
+const shown = everything({{ covered: true, thread_id: "thread-1" }});
+assert.equal(shown.found, 1);
+for (const text of ["cd web && npm test", "It runs a program."]) assert.ok(shown.text.includes(text), text);
+assert.equal(everything({{ covered: false, thread_id: "thread-1" }}).found, 0);
+assert.equal(everything({{ covered: true, thread_id: "thread-2" }}).found, 0);
+const refused = everything({{ covered: true, thread_id: "thread-1" }}, {{ ...offered, offered: false, reason: "This computer is at the Safe level." }});
+assert.equal(refused.found, 0);
+assert.ok(refused.text.includes("This computer is at the Safe level."));
+
+// 10. After the first yes there is no second warning, and the boxes go along as they stand.
+const presses = [];
+watch.state = {{ ...offered, confirmed: true }};
+const again = pieces.allowAllButton(watch, {{ onYes: (boxes) => presses.push(boxes) }});
+assert.equal(again.getAttribute("aria-haspopup"), null);
+again.click();
+assert.deepEqual(presses, [{{ in_my_name: true }}]);
+
+// 11. The mode of the message box says that everything is allowed, with its two groups, the way back
+// and what ran without a question.
+const {{ chatModes, modeButton }} = await load("box-mode.js");
+const mode = (more = {{}}) => modeButton({{ id: "mode", options: chatModes(""), value: "smart", watch, onPick() {{}}, onPlan() {{}}, ...more }});
+const rows = (button) => button.list.entries().filter((row) => row && row !== "-");
+const names = (button) => rows(button).map((row) => row.text).join();
+watch.state = {{ ...offered, boxes: [] }};
+assert.equal(mode().text, "Smart");
+assert.equal(names(mode()), "Smart,Accept edits,Allow everything,More");
+assert.deepEqual(rows(mode()).at(-1).more.entries().map((row) => row.text), ["Ask for everything", "Ask for changes"]);
+assert.equal(names(mode({{ value: "ask" }})), "Smart,Accept edits,Ask for changes,Allow everything,More");
+assert.equal(names(mode({{ options: chatModes("").slice(0, 2) }})), "Ask for everything,Ask for changes");
+watch.state = {{ ...offered, offered: false, asking_off: true, boxes: [{{ id: "deletes", label: "Delete outside the project", ticked: true }}],
+  allowed_count: 14, allowed: [{{ tool: "run_command", what: "cargo test", at: "2026-12-22T12:00:00Z" }}] }};
+assert.equal(mode().text, "Allow everything");
+assert.equal(names(mode()), "Smart,Accept edits,Allow everything,More,Turn off,Ran without a question");
+assert.deepEqual(rows(mode()).filter((row) => row.checked).map((row) => row.id), ["everything"]);
+assert.equal(rows(mode())[2].boxes[0].text, "Delete outside the project");
+assert.equal(rows(mode())[5].note, "14");
+assert.deepEqual(rows(mode())[5].more.entries().map((row) => row.text), ["cargo test", "And 13 earlier ones"]);
+assert.equal(mode({{ plan: true }}).text, "Plan first");
+
+// 12. The keys answer only from the card itself, never while the person writes or answers the second question.
+const key = (name, inField = false, more = {{}}) => {{
+  const target = {{ closest: () => (inField ? {{}} : null) }};
+  return pieces.answerKey({{ key: name, target, currentTarget: target, ...more }});
+}};
+assert.deepEqual(["a", "s", "d", "Enter", "x"].map((name) => key(name)), ["once", "kind", "deny", "once", ""]);
+assert.equal(key("a", true), "");
+assert.equal(key("a", false, {{ metaKey: true }}), "");
 
 console.log("SESSION_ALLOW_UNIT_OK");
 "##,
@@ -13164,22 +13153,17 @@ fn session_allow_approval_flow_in_headless_browser() {
       }
     };
 
-    // Wait for chat to settle
-    await waitForState(
-      () => document.querySelector(".chat-thread-item") && byId("chat-input"),
-      "chat composer ready",
+    // 1. Non-harness approval card (wb_approval) must NOT show "Allow this kind for the session"
+    const wbCard = await waitForState(
+      () => byId("chat-input") && document.querySelector('.approval-card[data-approval-id="apr-20261203-01"]'),
+      "initial wb_approval card",
     );
-
-    // 1. Non-harness approval card (wb_approval) must NOT show "Allow for this chat"
-    const wbCard = document.querySelector('.approval-card[data-approval-id="apr-20261203-01"]');
-    if (!wbCard) {
-      issues.push("missing initial wb_approval card");
-    } else if (wbCard.querySelector('[data-action="approve-session"]')) {
-      issues.push("wb_approval card must not render Allow for this chat");
+    if (wbCard && wbCard.querySelector('[data-action="approve-session"]')) {
+      issues.push("wb_approval card must not render Allow this kind for the session");
     }
     noOverflow("initial chat");
 
-    // 2. Pending harness_tool card WITHOUT session_allow_key (raw shell) must NOT show "Allow for this chat"
+    // 2. Pending harness_tool card WITHOUT session_allow_key (raw shell) must NOT show "Allow this kind for the session"
     const sendPrompt = (msg) => {
       const input = byId("chat-input");
       input.value = msg;
@@ -13193,76 +13177,85 @@ fn session_allow_approval_flow_in_headless_browser() {
     const noSessionCard = await waitForState(() => document.querySelector(noSessionSel), "raw shell card");
     if (noSessionCard) {
       if (noSessionCard.querySelector('[data-action="approve-session"]')) {
-        issues.push("raw shell harness_tool card must NOT render Allow for this chat");
+        issues.push("raw shell harness_tool card must NOT render Allow this kind for the session");
       }
       noOverflow("raw shell card pending");
       const approveBtn = Array.from(noSessionCard.querySelectorAll("button"))
-        .find((b) => b.textContent.trim() === "Approve");
+        .find((b) => b.textContent.trim() === "Allow once");
       approveBtn?.click();
       await waitForState(
         () => {
-          const c = document.querySelector('.approval-card.is-inline[data-approval-id="apr-harness-nosession-01"]');
-          return c && c.getAttribute("data-approval-status") === "approved" && byId("chat-send-btn");
+          return !document.querySelector('.approval-card[data-approval-id="apr-harness-nosession-01"]') && byId("chat-send-btn");
         },
         "raw shell turn finished",
       );
     }
 
-    // 3. Pending harness_tool card WITH session_allow_key shows "Allow for this chat", sends allow_session: true,
-    //    updates to "Allowed for this chat", and shows the 1-click Reset chip.
-    decideRequests.length = 0;
+    // 3. General command (cargo test) must NOT offer a command-wide repeat permission.
     sendPrompt("Run check that needs approval and wait");
-    const cargoSel = '.approval-card.is-inline[data-approval-id="apr-harness-wait-01"][data-approval-status="pending"]';
-    const cargoCard = await waitForState(() => document.querySelector(cargoSel), "cargo harness_tool card");
-    if (cargoCard) {
-      const sessionBtn = cargoCard.querySelector('button[data-action="approve-session"]');
+    const cmdSel = '.approval-card.is-inline[data-approval-id="apr-harness-wait-01"][data-approval-status="pending"]';
+    const cmdCard = await waitForState(() => document.querySelector(cmdSel), "general cargo command card");
+    if (cmdCard) {
+      if (cmdCard.querySelector('[data-action="approve-session"]')) {
+        issues.push("general cargo command must NOT render Allow this kind for the session");
+      }
+      const approveBtn = Array.from(cmdCard.querySelectorAll("button"))
+        .find((b) => b.textContent.trim() === "Allow once");
+      approveBtn?.click();
+      await waitForState(
+        () => !document.querySelector('.approval-card[data-approval-id="apr-harness-wait-01"]') && byId("chat-send-btn"),
+        "cargo command turn finished",
+      );
+    }
+
+    // 4. Scoped safe app card WITH session_allow_key = "scoped" shows "Allow this kind for the session",
+    //    sends allow_session: true only, is gone after the answer, and the 1-click Reset chip says what counts from now on.
+    decideRequests.length = 0;
+    sendPrompt("Open Calculator and wait for approval");
+    const scopedSel = '.approval-card.is-inline[data-approval-id="apr-harness-scoped-01"][data-approval-status="pending"]';
+    const scopedCard = await waitForState(() => document.querySelector(scopedSel), "scoped app harness_tool card");
+    if (scopedCard) {
+      if (scopedCard.textContent.includes("scoped:")) {
+        issues.push("scoped approval card leaked persisted grant ID");
+      }
+      const sessionBtn = scopedCard.querySelector('button[data-action="approve-session"]');
       if (!sessionBtn) {
-        issues.push("missing Allow for this chat button on pending cargo card");
+        issues.push("missing Allow this kind for the session button on pending scoped app card");
       } else {
         if (!sessionBtn.classList.contains("btn") || !sessionBtn.classList.contains("sm") || !sessionBtn.classList.contains("quiet") || !sessionBtn.classList.contains("approval-session-btn")) {
-          issues.push("unexpected Allow for this chat classes: " + sessionBtn.className);
+          issues.push("unexpected Allow this kind for the session classes: " + sessionBtn.className);
         }
-        if (sessionBtn.textContent.trim() !== "Allow for this chat") {
+        if (sessionBtn.textContent.trim() !== "Allow this kind for the session") {
           issues.push("unexpected button label: " + sessionBtn.textContent);
         }
-        if (sessionBtn.getAttribute("title") !== "Allow cargo commands for the rest of this chat without asking again") {
+        if (sessionBtn.getAttribute("title") !== "Allow only opening Calculator in this chat until you reset it or change mode, safety level, or project") {
           issues.push("unexpected button title: " + sessionBtn.getAttribute("title"));
         }
-        if (sessionBtn.getAttribute("aria-label") !== "Allow cargo commands for this chat") {
+        if (sessionBtn.getAttribute("aria-label") !== "Allow this kind for the session: opening Calculator") {
           issues.push("unexpected aria-label: " + sessionBtn.getAttribute("aria-label"));
         }
-        noOverflow("cargo card pending with Allow for this chat");
+        noOverflow("scoped app card pending with Allow this kind for the session");
 
         sessionBtn.click();
-        await waitForState(
-          () => {
-            const c = document.querySelector('.approval-card.is-inline[data-approval-id="apr-harness-wait-01"]');
-            return c && c.getAttribute("data-approval-status") === "approved" && c.textContent.includes("Allowed for this chat");
-          },
-          "card updated to Allowed for this chat",
-        );
-
-        const decidedCard = document.querySelector('.approval-card.is-inline[data-approval-id="apr-harness-wait-01"]');
-        if (decidedCard && decidedCard.querySelectorAll("button").length !== 0) {
-          issues.push("decided session-allowed card still has buttons");
-        }
-        if (decideRequests.length !== 1 || decideRequests[0].body.decision !== "approve" || decideRequests[0].body.allow_session !== true) {
-          issues.push("expected allow_session: true in decide body, got: " + JSON.stringify(decideRequests));
+        const card = '.approval-card[data-approval-id="apr-harness-scoped-01"]';
+        await waitForState(() => decideRequests.length && !document.querySelector(card), "the answered card is gone");
+        if (decideRequests.length !== 1 || decideRequests[0].body.decision !== "approve" || decideRequests[0].body.allow_session !== true || Object.keys(decideRequests[0].body).length !== 2) {
+          issues.push("expected exact allow_session: true decide body, got: " + JSON.stringify(decideRequests));
         }
 
-        // Wait for turn to finish and verify session-allows Reset chip + persisted outcome
+        // Wait for turn to finish and verify session-allows Reset chip, without a card that comes back
         const resetBtn = await waitForState(
           () => byId("chat-send-btn") && byId("chat-session-allows-reset"),
           "turn settled and session allows chip displayed",
         );
-        const settledCard = document.querySelector('.approval-card.is-inline[data-approval-id="apr-harness-wait-01"]');
-        if (!settledCard || !settledCard.textContent.includes("Allowed for this chat") || settledCard.querySelectorAll("button").length !== 0) {
-          issues.push("persisted card after turn end lost Allowed for this chat state");
-        }
+        if (document.querySelector(card)) issues.push("the answered card came back after the turn");
         if (resetBtn) {
           const chipText = resetBtn.textContent || "";
           if (!chipText.includes("1 tool allowed in this chat") || !chipText.includes("Reset")) {
             issues.push("unexpected session allows chip text: " + chipText);
+          }
+          if ((resetBtn.getAttribute("title") || "").includes("scoped:")) {
+            issues.push("session allows chip title leaked persisted grant ID");
           }
           noOverflow("session allows chip visible");
 
@@ -13329,6 +13322,7 @@ fn csp_and_anti_slop_craft_rules() {
         "css/today.css",
         "css/studio.css",
         "css/agents.css",
+        "css/pet.css",
     ] {
         let css = std::str::from_utf8(eva_web::asset(css_path).expect(css_path).bytes)
             .expect("utf-8 css");
@@ -13739,8 +13733,7 @@ fn today_opens_the_right_review_without_launching_work_in_headless_browser() {
     const choose = name => [...document.querySelectorAll(".td-tabs button")].find(b => b.textContent === name).click();
     try {
       await waitForState(ready, "requests");
-      check($("#nav-today").getAttribute("aria-current") === "page", "missing desktop selection");
-      check($("#bar-today").getAttribute("aria-current") === "page", "missing phone selection");
+      check(document.body.dataset.page === "today" && $("#header-title").textContent === "Today", "missing Today page chrome");
       check($("#main-content").scrollWidth <= $("#main-content").clientWidth + 1, "overflow");
       check($(".td-queue").textContent.includes("1 question · 1 approval"), "did not group Work requests");
       check($(".td-queue").textContent.includes("2 questions"), "missing chat questions");
@@ -13748,6 +13741,12 @@ fn today_opens_the_right_review_without_launching_work_in_headless_browser() {
       check($(".td-queue a[href='#/work/s/ws_demo1']"), "wrong session link");
       check($(".td-feed").textContent.includes("Working"), "missing active work");
       check(!$(".today").textContent.includes("Which environment"), "raw question text in dashboard");
+      check(/^\d+ things need you\. /.test($(".td-now").textContent), "no summary of what needs the person: " + $(".td-now").textContent);
+      await waitForState(() => $(".td-agent"), "your agents");
+      const team = [...document.querySelectorAll(".td-agent")].map(n => n.textContent);
+      check(team[0].includes("Eva") && team[0].includes("Needs your OK on 1 thing") && team[1].includes("Next: Morning briefing"),
+        "agents that need you or act soon come first: " + team.join(" | "));
+      check(team.some(t => t.includes("No chats yet. Say hello to")), "an unused agent invites a first chat");
       check($(".today a[href='#/templates/bug-to-regression']"), "missing bug recipe");
       check($(".today a[href='#/watch-factory?demo=1']"), "missing demo");
       $(".td-pin").click();
@@ -13786,7 +13785,7 @@ fn today_opens_the_right_review_without_launching_work_in_headless_browser() {
       location.hash = "#/today";
       await waitForState(ready, "returned to Today");
       $(".td-queue button").click();
-      await waitForState(() => location.hash === "#/" && $("#main-content").textContent.includes("Which environment"), "chat question opened");
+      await waitForState(() => location.hash === "#/chat/eva/th-morning" && $("#main-content").textContent.includes("Which environment"), "chat question opened");
       location.hash = "#/today";
       await waitForState(ready, "returned from Chat");
       const empty = { pending:0, needs_you:[], question_threads:[], sessions:[], runs:[], custom_routines_enabled:false };
@@ -13814,13 +13813,14 @@ fn today_opens_the_right_review_without_launching_work_in_headless_browser() {
       await waitForState(ready, "returned after reviewing a tool");
       fake = () => reply(empty);
       await refresh();
-      check($(".td-queue").textContent.includes("Nothing needs"), "empty state");
+      check($(".td-needs").hidden && !$(".td-requests").textContent, "said twice that nothing waits");
+      check($(".td-now").textContent === "All quiet. Nothing needs you.", "quiet summary: " + $(".td-now").textContent);
       fake = () => reply({ ...empty, runs: [{id:"review", state:"waiting"}] });
       await refresh();
-      check($("#nav-runs-badge").textContent === "1", "missing waiting run count");
+      check(!$(".td-waiting").hidden && $(".td-waiting").textContent.includes("1 local run"), "missing waiting run count");
       fake = () => reply({ ...empty, runs: [{id:"review", state:"done"}] });
       await refresh();
-      check($("#nav-runs-badge").hidden, "stale run count");
+      check($(".td-waiting").hidden, "stale run count");
       choose("Routines");
       check($(".td-feed").textContent.includes("switched off"), "disabled schedule");
       await waitForState(() => $('.today[aria-busy="false"]'), "finished details");
@@ -13828,7 +13828,8 @@ fn today_opens_the_right_review_without_launching_work_in_headless_browser() {
       choose("Live");
       await refresh();
       check($(".td-notice").textContent.includes("local runs"), "partial state");
-      check(!$(".td-queue").textContent.includes("Nothing needs"), "unavailable seen as clear");
+      check(!$(".td-needs").hidden && $(".td-queue").textContent.includes("available sources"), "unavailable seen as clear");
+      check(!$(".td-now").textContent, "summary while a source is missing");
       check(!$(".td-feed i") && $(".td-feed").textContent.includes("<i>demo</i>"), "name parsed as markup");
       check($(".td-feed a").hash === "#/work/s/opaque%2Fx", "unescaped id");
       fake = () => reply({ error: "internal message" }, 503);
@@ -13847,19 +13848,19 @@ fn today_opens_the_right_review_without_launching_work_in_headless_browser() {
       check(location.hash === "#/templates/meeting-actions", "stale navigation");
       fake = null;
       location.hash = "#/today";
-      await waitForState(ready, "before expiry");
-      $("#cmd-palette-btn").click();
-      check($("#cmd-palette").open && !$("#nav-work-badge").hidden, "missing active session");
+      await waitForState(() => ready() && !$("#chat-threads-badge").hidden, "before expiry");
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
+      await waitForState(() => $("#cmd-palette").open, "search opened before expiry");
+      check($("#cmd-palette").open && !$("#chat-threads-badge").hidden, "missing active session");
       calls.length = 0;
       fake = () => reply({error:"sign in"}, 401);
       $("#refresh-btn").click();
       await waitForState(() => !$("#signin-view").hidden, "sign in after expiry");
       check(!$("dialog[open]") && document.activeElement === $("#signin-token"), "blocked sign-in");
       check(!$("#cmd-palette-list").textContent, "retained quick jump entries");
-      for (const id of ["nav-runs", "nav-work", "nav-chat", "bar-work"]) {
-        const badge = $("#" + id + "-badge");
-        check(badge.hidden && !badge.textContent, "stale badge " + id);
-      }
+      check(!$("#one-list").textContent, "retained list entries");
+      const badge = $("#chat-threads-badge");
+      check(badge.hidden && !badge.textContent, "stale badge chat-threads");
       check(calls.every(path => path.startsWith("GET ")), "sent a command after expiry");
       // Older requests can return 401 after another sign-in has succeeded.
       // Each request must fail, but the new session must stay signed in.
@@ -14165,21 +14166,17 @@ fn redesign_features_and_preview_endpoints_work_end_to_end() {
         }
     }
 
-    // 2. Verify Mode Switcher, 3-tab Models Hub, 4-step Factory Studio, and Settings Memory opt-in UI markers.
+    // 2. Verify Mode Switcher, the one Models page with the pages behind it, 4-step Factory Studio, and Settings Memory opt-in UI markers.
     let index_html = std::str::from_utf8(eva_web::asset("index.html").unwrap().bytes).unwrap();
     assert!(index_html.contains("id=\"mode-switcher-btn\""));
     assert!(index_html.contains("id=\"rail-collapse-btn\""));
     let view_models_js = std::str::from_utf8(eva_web::asset("ui/view-models.js").unwrap().bytes).unwrap();
-    for expected in [
-        "models-tabs",
-        "Overview",
-        "Agents & defaults",
-        "Local models",
-        "models-transfer",
-        "modelLibrary",
-        "openAddProviderWizard",
-    ] {
+    for expected in ["Agent programs", "Local models", "modelLibrary", "modelsOverview", "openAddProviderWizard"] {
         assert!(view_models_js.contains(expected), "view-models.js missing {expected}");
+    }
+    let overview_js = std::str::from_utf8(eva_web::asset("ui/models-overview.js").unwrap().bytes).unwrap();
+    for expected in ["Default model", "Accounts", "Advanced", "#/models?tab=agents", "models-transfer"] {
+        assert!(overview_js.contains(expected), "models-overview.js missing {expected}");
     }
     let view_factories_js = std::str::from_utf8(eva_web::asset("ui/view-factories.js").unwrap().bytes).unwrap();
     for expected in [

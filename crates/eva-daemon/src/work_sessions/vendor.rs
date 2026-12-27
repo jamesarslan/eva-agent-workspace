@@ -66,7 +66,7 @@ pub(super) fn known_session(agent: HarnessKind, sid: Option<&str>) -> bool {
     match agent {
         HarnessKind::Freehand => sid.is_some_and(valid_acp_id),
         HarnessKind::Codex | HarnessKind::Claude | HarnessKind::Omp => sid.is_some_and(id_ok),
-        HarnessKind::Eva => false,
+        HarnessKind::Eva | HarnessKind::Acp(_) => false,
     }
 }
 
@@ -83,7 +83,7 @@ async fn check(live: &LiveWorkSession, account: &Lease) -> Result<(), &'static s
         &live.preset,
         live.advisor,
         live.sandbox_enabled,
-        live.trust_mode,
+        live.trust_mode(),
         eva_worklevel::current_level(&live.db.data_dir()),
     )
 }
@@ -97,6 +97,7 @@ pub(super) fn command(
     level: WorkLevel,
     account: Option<&Lease>,
 ) -> Result<std::process::Command, String> {
+    let start = starts_in(live, args)?;
     if let Some(selected) = account {
         if !live.is_live() || level != eva_worklevel::current_level(&live.db.data_dir()) {
             return Err(CHANGED.into());
@@ -106,7 +107,7 @@ pub(super) fn command(
             &live.preset,
             live.advisor,
             live.sandbox_enabled,
-            live.trust_mode,
+            live.trust_mode(),
             level,
         )?;
         let mut cmd = std::process::Command::new(selected.bin());
@@ -116,24 +117,38 @@ pub(super) fn command(
             cmd.arg("--no-extensions");
         }
         let mut launch_args = args.to_vec();
-        selected.apply_model(&mut launch_args)?;
+        selected.apply_model(Some(&live.choice().agent_model), &mut launch_args)?;
         cmd.args(launch_args)
-            .current_dir(&live.cwd)
+            .current_dir(start)
             .env(eva_worklevel::STARTED_BY_EVA_ENV, "1")
             .env("EVA_WORK_LEVEL", level.as_str());
         Ok(cmd)
     } else if agent_profiles::is_vendor(&live.model_connection) {
         Err(CHANGED.into())
     } else {
+        let mut launch_args = args.to_vec();
+        agent_profiles::choice::apply(live.harness.as_str(), Some(&live.choice().agent_model), "", &mut launch_args)?;
         build_sandboxed_command(
             bin,
-            args,
+            &launch_args,
             &live.cwd,
+            &start,
             live.sandbox_enabled,
             live.harness.as_str(),
             level,
         )
     }
+}
+
+/// The folder of the session, or one of Eva beside it for OMP while the person did not trust the
+/// project. This also holds for the look at OMP's settings, which comes before the switches.
+fn starts_in(live: &LiveWorkSession, args: &[String]) -> Result<PathBuf, String> {
+    let beside = if live.harness == HarnessKind::Omp && args.first().is_some_and(|word| word == "config") {
+        eva_trust::omp_beside(&live.db.data_dir(), &live.cwd)?
+    } else {
+        None
+    };
+    Ok(beside.unwrap_or_else(|| eva_trust::starts_in(args, &live.cwd).to_path_buf()))
 }
 
 pub(super) async fn omp_state(

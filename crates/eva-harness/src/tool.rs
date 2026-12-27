@@ -6,8 +6,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::approval::ToolKind;
+use crate::approval::{ApprovalRequest, ToolKind};
+use crate::harness::{HarnessConfig, ToolSecretHook};
 use crate::instructions::PromptSize;
+use crate::kept::{BeforeCommand, Change, Kept, StepOf};
 use crate::tools::{
     EditFileTool, ListDirTool, ReadFileTool, RunCommandTool, SearchFilesTool, WriteFileTool,
 };
@@ -27,10 +29,58 @@ pub struct ToolContext<'a> {
     pub workspace: &'a Workspace,
     /// Shared cancellation flag checked during long operations.
     pub cancel: &'a AtomicBool,
-    /// Default timeout for command execution.
+    /// How long a command may run when the call does not ask for a time.
     pub command_timeout: Duration,
+    /// The longest time a call may ask for. The owner sets it.
+    pub command_timeout_max: Duration,
     /// Maximum output size in bytes before truncation.
     pub output_limit: usize,
+    /// See [`HarnessTuning::edit_help`](crate::tuning::HarnessTuning::edit_help).
+    pub edit_help: bool,
+    /// Takes secrets out of what a tool shows.
+    pub secret_hook: Option<&'a dyn ToolSecretHook>,
+    /// The step this is, and where its changes are kept. A tool that runs by itself has none.
+    pub step: Option<StepOf<'a>>,
+    /// Which reading steps the person is asked about first. A search in a folder leaves such files out.
+    pub asked_reads: Option<&'a (dyn Fn(&ApprovalRequest) -> bool + Send + Sync)>,
+}
+
+impl<'a> ToolContext<'a> {
+    /// The limits a [`HarnessConfig`] has by default.
+    pub fn new(workspace: &'a Workspace, cancel: &'a AtomicBool) -> Self {
+        let config = HarnessConfig::default();
+        Self {
+            workspace,
+            cancel,
+            command_timeout: config.command_timeout,
+            command_timeout_max: config.command_timeout_max,
+            output_limit: config.output_limit,
+            edit_help: config.tuning.edit_help,
+            secret_hook: None,
+            step: None,
+            asked_reads: None,
+        }
+    }
+
+    /// Write a file of the project, and say what changed. `shown` is its path for the person.
+    pub fn write_file(&self, path: &std::path::Path, shown: &str, text: &str) -> std::io::Result<Change> {
+        match self.step {
+            Some(StepOf { kept, turn, call }) => kept.write(turn, call, path, shown, text),
+            None => Kept::default().write(0, "", path, shown, text),
+        }
+    }
+
+    /// Keep the files that a command can delete or write over. `line`: its program and arguments.
+    pub(crate) fn before_command(&self, line: &[&str]) -> Option<BeforeCommand> {
+        let StepOf { kept, turn, call } = self.step?;
+        kept.before_command(turn, call, self.workspace, line)
+    }
+
+    /// `text` without secrets. The whole result of a tool goes through the hook anyway. A tool
+    /// calls this before it cuts or quotes a text, because a secret is not recognised after that.
+    pub fn without_secrets(&self, text: &str) -> String {
+        self.secret_hook.map_or_else(|| text.to_string(), |hook| hook.scrub_output(text))
+    }
 }
 
 /// Result returned by a tool invocation.
@@ -42,6 +92,10 @@ pub struct ToolOutput {
     pub is_error: bool,
     /// Short plain summary for `ToolFinished` events.
     pub summary: String,
+    /// Pictures for a model that sees.
+    pub pictures: Vec<eva_files::Picture>,
+    /// What it did to a file.
+    pub change: Option<Change>,
 }
 
 impl ToolOutput {
@@ -50,6 +104,8 @@ impl ToolOutput {
             content: content.into(),
             is_error: false,
             summary: summary.into(),
+            pictures: Vec::new(),
+            change: None,
         }
     }
 
@@ -60,6 +116,8 @@ impl ToolOutput {
             content: msg,
             is_error: true,
             summary,
+            pictures: Vec::new(),
+            change: None,
         }
     }
 }
@@ -140,6 +198,12 @@ pub(crate) fn compact_schema(schema: &Value) -> Value {
                 if k == "items" {
                     out.insert(k.clone(), compact_schema(v));
                     continue;
+                }
+                if matches!(k.as_str(), "anyOf" | "oneOf") {
+                    if let Value::Array(branches) = v {
+                        out.insert(k.clone(), Value::Array(branches.iter().map(compact_schema).collect()));
+                        continue;
+                    }
                 }
                 out.insert(k.clone(), v.clone());
             }

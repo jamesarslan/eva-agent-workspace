@@ -32,7 +32,7 @@
   };
   try {
     location.hash = "#/models";
-    await wait(() => $("#models-add-provider-btn") && $("#agent-profile-add"), "Models");
+    await wait(() => $("#models-add-provider-btn") && $("#agent-profiles:not([hidden])"), "Models");
     const info = await report();
     check(info.sign_in_preview && !info.vendor_profiles.length, "preview claimed a real account");
     const add = async (agent, method, label) => {
@@ -55,7 +55,9 @@
     await add("codex", "Browser", "Studio");
     await add("codex", "Device code", "On the road");
     await add("codex", "Link and check", "Existing");
-    $("#agent-profile-add").click();
+    $("#models-add-provider-btn").click();
+    $('[data-provider="codex"]').click();
+    await wait(dialog, "second Codex sign-in");
     check(dialog()?.querySelector('[data-method="device"]:enabled') && !dialog().querySelector('[data-method="check"]'),
       "add sign-in reused a linked account");
     click("Existing sign-in");

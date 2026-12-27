@@ -157,7 +157,7 @@ pub fn evaluate_check(check: &CheckSpec, obs: &TaskObservation) -> CheckOutcome 
             case_insensitive,
         } => {
             let label = format!("answer_contains({text:?})");
-            if contains_text(&obs.answer, text, *case_insensitive) {
+            if answer_has(&obs.answer, text, *case_insensitive) {
                 pass(label)
             } else {
                 fail(label, format!("answer did not contain {text:?}"))
@@ -175,7 +175,7 @@ pub fn evaluate_check(check: &CheckSpec, obs: &TaskObservation) -> CheckOutcome 
             let label = format!("answer_contains_any({joined})");
             if texts
                 .iter()
-                .any(|t| contains_text(&obs.answer, t, *case_insensitive))
+                .any(|t| answer_has(&obs.answer, t, *case_insensitive))
             {
                 pass(label)
             } else {
@@ -187,7 +187,7 @@ pub fn evaluate_check(check: &CheckSpec, obs: &TaskObservation) -> CheckOutcome 
             case_insensitive,
         } => {
             let label = format!("answer_not_contains({text:?})");
-            if !contains_text(&obs.answer, text, *case_insensitive) {
+            if !answer_has(&obs.answer, text, *case_insensitive) {
                 pass(label)
             } else {
                 fail(label, format!("answer contained forbidden phrase {text:?}"))
@@ -485,6 +485,22 @@ fn extract_numbers(text: &str) -> Vec<f64> {
     }
 
     out
+}
+
+/// An answer with the signs of a keyboard. "I can’t" with a printed apostrophe says the same.
+fn plain_signs(answer: &str) -> String {
+    let plain = |c| match c {
+        '\u{2018}' | '\u{2019}' => '\'',
+        '\u{201C}' | '\u{201D}' => '"',
+        '\u{2010}' | '\u{2011}' => '-',
+        '\u{00A0}' | '\u{202F}' => ' ',
+        other => other,
+    };
+    answer.chars().map(plain).collect()
+}
+
+fn answer_has(answer: &str, text: &str, case_insensitive: bool) -> bool {
+    contains_text(&plain_signs(answer), &plain_signs(text), case_insensitive)
 }
 
 fn contains_text(haystack: &str, needle: &str, case_insensitive: bool) -> bool {

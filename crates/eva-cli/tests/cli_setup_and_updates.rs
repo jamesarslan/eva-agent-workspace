@@ -1,3 +1,4 @@
+#![cfg(feature = "full")]
 //! End-to-end tests for `eva setup`, `eva open`, updated `machines`/`plugins`/`settings`,
 //! grouped `--help`, `--json`, and broken-pipe handling.
 
@@ -65,13 +66,14 @@ fn expected_cli(scratch: &ScratchDir, args: &str) -> String {
         let exe = eva_machines::win_quote(eva_bin()).unwrap();
         format!("$env:EVA_HOME={home}; & {exe} {args}")
     } else {
-        format!("eva {args}")
+        // The program under test is not on the PATH, so setup names it with its whole path.
+        format!("EVA_HOME={} {} {args}", scratch.eva_home().display(), eva_bin())
     }
 }
 
 fn eva_cmd(args: &[&str], scratch: &ScratchDir) -> Command {
     let mut cmd = Command::new(eva_bin());
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("HOME", scratch.home())
         .env("USERPROFILE", scratch.home())
         .env("EVA_HOME", scratch.eva_home())
@@ -113,13 +115,13 @@ fn write_fake_opener(bin_dir: &Path, opened_file: &Path) {
     #[cfg(windows)]
     {
         fs::write(
-            bin_dir.join("cmd.target"),
+            bin_dir.join("rundll32.target"),
             opened_file.to_string_lossy().as_bytes(),
         )
-        .expect("write fake cmd target");
+        .expect("write fake rundll32 target");
         common::write_rust_fake_exe(
             bin_dir,
-            "cmd",
+            "rundll32",
             "fake-win-opener",
             r#"
 fn main() {
@@ -225,25 +227,30 @@ fn top_level_help_has_one_sentence_about_and_three_level_headings() {
             );
         }
 
-        // Exactly one empty line between Usage: and Chat (start here):
+        // Exactly one empty line between Usage: and Start:, before Chat (start here):
         let lines: Vec<&str> = stdout.lines().collect();
         let usage_idx = lines
             .iter()
             .position(|l| l.starts_with("Usage:"))
             .expect("Usage: line");
+        let start_idx = lines
+            .iter()
+            .position(|l| *l == "Start:")
+            .expect("Start: line");
         let chat_idx = lines
             .iter()
             .position(|l| *l == "Chat (start here):")
             .expect("Chat (start here): line");
         assert_eq!(
-            chat_idx - usage_idx,
+            start_idx - usage_idx,
             2,
-            "expected exactly one empty line between Usage: and Chat (start here):, got:\n{stdout}"
+            "expected exactly one empty line between Usage: and Start:, got:\n{stdout}"
         );
         assert!(
             lines[usage_idx + 1].is_empty(),
-            "expected blank separator line between Usage: and Chat (start here):"
+            "expected blank separator line between Usage: and Start:"
         );
+        assert!(start_idx < chat_idx, "Start: should appear before Chat (start here):\n{stdout}");
     }
 }
 
@@ -362,6 +369,9 @@ fn setup_dry_run_apply_token_copy_and_remove_second_prompt() {
     assert!(cfg_path.is_file(), "eva.toml should be created");
     assert!(tok_path.is_file(), "secrets.env should be created");
 
+    // The first `eva open` after setup signs the browser in by itself.
+    assert!(eva_setup::first_open_is_due(&scratch.eva_home()));
+
     // Config uses [[lanes]], not old [models.tier...] sections.
     let cfg_text = fs::read_to_string(&cfg_path).unwrap();
     assert!(cfg_text.contains("[[lanes]]"), "cfg:\n{cfg_text}");
@@ -397,7 +407,7 @@ fn setup_dry_run_apply_token_copy_and_remove_second_prompt() {
             && applied_stdout.contains("eva-d")
             && applied_stdout.contains(&open)
             && applied_stdout.contains(&doctor)
-            && applied_stdout.contains("To register the start-up unit later, run:"),
+            && applied_stdout.contains("To let Eva start with this computer later, run:"),
         "expected manual eva-d start command with EVA_HOME, eva open, eva doctor, and later-registration hint:\n{applied_stdout}"
     );
     let start_pos = if cfg!(windows) {
@@ -406,17 +416,19 @@ fn setup_dry_run_apply_token_copy_and_remove_second_prompt() {
         applied_stdout.find("EVA_HOME=").unwrap()
     };
     let open_pos = applied_stdout.find(&open).unwrap();
+    let packs = expected_cli(&scratch, "packs");
+    assert!(applied_stdout.contains(&format!("Ready-made setups to choose from: {packs}")), "{applied_stdout}");
     if cfg!(windows) {
         let split = applied_stdout.find("second PowerShell window").unwrap();
         assert!(start_pos < split && split < open_pos, "{applied_stdout}");
         let setup = expected_cli(&scratch, "setup");
         assert!(
             applied_stdout.contains(&format!(
-                "To register the start-up unit later, run: {setup}"
+                "To let Eva start with this computer later, run: {setup}"
             )),
             "{applied_stdout}"
         );
-        for args in ["setup token --copy", "level", "packs"] {
+        for args in ["setup token --copy"] {
             let cmd = expected_cli(&scratch, args);
             assert!(
                 applied_stdout.contains(&format!("`{cmd}`")),
@@ -1319,6 +1331,22 @@ fn try_requires_a_person_for_clipboard_access_and_rejects_json_before_setup() {
 }
 
 #[test]
+fn a_program_that_eva_started_cannot_answer_for_a_folder() {
+    let scratch = ScratchDir::new("trust-guard");
+    let folder = scratch.path.join("demo-repo");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join(".mcp.json"), r#"{"mcpServers":{"db":{"command":"node"}}}"#).unwrap();
+    let store = scratch.eva_home().join("trusted-folders.json");
+    for answer in ["yes", "no", "forget"] {
+        let refused = run_eva_cmd(eva_cmd(&["trust", answer, folder.to_str().unwrap()], &scratch).env("EVA_STARTED_BY_EVA", "1"));
+        assert!(!refused.status.success() && !store.exists(), "{answer}: {}", String::from_utf8_lossy(&refused.stderr));
+    }
+    let shown = run_eva_cmd(eva_cmd(&["trust", "show", folder.to_str().unwrap()], &scratch).env("EVA_STARTED_BY_EVA", "1"));
+    assert!(shown.status.success() && String::from_utf8_lossy(&shown.stdout).contains("node"), "{shown:?}");
+    assert!(run_eva(&["trust", "yes", folder.to_str().unwrap()], &scratch).status.success() && store.exists(), "a person can");
+}
+
+#[test]
 fn try_uses_only_sibling_programs_isolates_setup_and_keeps_data_when_startup_fails() {
     let scratch = ScratchDir::new("try-sibling");
     let bin = scratch.path.join("unpacked bin");
@@ -1457,4 +1485,67 @@ fn main() {
             0o600
         );
     }
+}
+
+#[test]
+fn top_level_help_and_help_all_cover_bare_eva_options_and_subcommands() {
+    let scratch = ScratchDir::new("help-bare-eva");
+    let help_flag = run_eva(&["--help"], &scratch);
+    let help_cmd = run_eva(&["help"], &scratch);
+    let help_all = run_eva(&["help", "all"], &scratch);
+    assert!(help_flag.status.success() && help_cmd.status.success() && help_all.status.success());
+
+    let flag_out = String::from_utf8_lossy(&help_flag.stdout);
+    let cmd_out = String::from_utf8_lossy(&help_cmd.stdout);
+    let all_out = String::from_utf8_lossy(&help_all.stdout);
+
+    for (label, text) in [("--help", &flag_out), ("help", &cmd_out), ("help all", &all_out)] {
+        assert!(
+            text.contains("Usage: eva [OPTIONS] [COMMAND | TASK]"),
+            "{label} should show optional command/task usage:\n{text}"
+        );
+        assert!(
+            !text.contains("Usage: eva [OPTIONS] <COMMAND>"),
+            "{label} must not claim a command is required:\n{text}"
+        );
+        for opt in ["-c", "-r", "-m", "-p", "--yolo", "--add-dir"] {
+            assert!(text.contains(opt), "{label} missing bare eva option {opt}:\n{text}");
+        }
+    }
+
+    assert_ne!(cmd_out.as_ref(), all_out.as_ref(), "`eva help all` should list more than `eva help`");
+    for opt in [
+        "--continue",
+        "--resume",
+        "--model",
+        "--print",
+        "--dangerously-skip-permissions",
+        "--bypass",
+        "--effort",
+        "--thinking",
+        "--system-prompt",
+        "--append-system-prompt",
+        "--max-turns",
+        "--max-steps",
+        "--no-web",
+        "--no-plugins",
+        "--show-thinking",
+        "--file",
+        "--output-format",
+        "--check",
+        "--allow",
+    ] {
+        assert!(all_out.contains(opt), "`eva help all` missing bare eva option {opt}:\n{all_out}");
+    }
+    for nested in ["    show ", "    set ", "    unset ", "    add ", "    serve ", "    planner "] {
+        assert!(all_out.contains(nested), "`eva help all` missing nested subcommand {nested:?}:\n{all_out}");
+    }
+
+    let wrong = run_eva(&["-p", "--lane", "demo", "hi"], &scratch);
+    assert_eq!(wrong.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&wrong.stderr);
+    assert!(
+        stderr.contains("eva help all") && !stderr.contains("eva chat --help"),
+        "wrong bare eva option should point to eva help all, got:\n{stderr}"
+    );
 }

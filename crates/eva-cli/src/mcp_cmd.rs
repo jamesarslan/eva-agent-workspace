@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
+#[cfg(feature = "full")]
 use eva_control::{Api, CallError, LocalEva};
-use eva_harness::{Tool, ToolContext, Workspace};
+use eva_harness::{ToolContext, Workspace};
 use eva_kits::front_matter::skill_description;
 use eva_mcp::server::{
     materialize_tool_result, serve_stdio, BoxFuture, McpResource, McpResourceContents,
@@ -26,25 +27,42 @@ use eva_mcp::{
     ContentBlock, CustomMcpServer, CustomMcpStore, CustomMcpTransport, Limits, McpClient,
     McpToolDef, PluginConfig, SecretValue, ServerInfo, Timeouts, ToolAnnotations, TransportConfig,
 };
-use eva_plugins::{tool_reads_only, AccountView, PluginStore, ServiceReach};
-use eva_webtools::{FirecrawlConfig, WebConfig};
+use eva_plugins::access::{App, Caller, Says, Who};
+use eva_plugins::sort::surely_reads;
+use eva_plugins::{AccountView, PluginStore, ServiceReach};
+use eva_webtools::{PageCache, DEFAULT_CACHE_CAPACITY, DEFAULT_CACHE_TTL, SEARCH_OFF};
 use serde_json::{json, Value};
 
 use crate::plugins_cmd::CliProgramLookup;
 use crate::settings_cmd::{load_settings, SettingsOverrides};
 use crate::eva_data_dir;
 
+mod add;
+pub(crate) use add::opened;
+#[cfg(feature = "full")]
+mod one_run;
+#[cfg(feature = "full")]
 mod planner;
+#[cfg(feature = "full")]
 mod plugins_only;
 
 #[derive(Subcommand)]
 pub(crate) enum McpAction {
+    /// Connect a tool server from a link, a command, a README's JSON or a name.
+    Add(add::McpAddArgs),
+    /// Remove a tool server you added.
+    Remove {
+        /// Name, label or ID of the server.
+        name: String,
+    },
+    #[cfg(feature = "full")]
     /// Prepare Work plans for review without accessing projects or accounts.
     Planner {
         /// Print the companion SKILL.md and exit instead of opening stdio.
         #[arg(long)]
         skill: bool,
     },
+    #[cfg(feature = "full")]
     /// Serve browser checks for a local web app in an isolated Chromium profile.
     Browser,
     /// Serve read-only GitHub CLI checks for one saved login and repository.
@@ -53,9 +71,10 @@ pub(crate) enum McpAction {
     Notion,
     /// Run the installed NeptuneMemory server for one registered graph alias.
     Neptune,
+    #[cfg(feature = "full")]
     /// Read public web pages with the Firecrawl Local adapter installed from Plugins.
     FirecrawlLocal,
-    /// Serve Eva workspace tools and connected plugins over MCP stdio.
+    /// Give Eva's tools and connected plugins to another program over MCP (stdio).
     Serve(McpServeArgs),
 }
 
@@ -69,28 +88,34 @@ pub(crate) struct McpServeArgs {
     #[arg(long = "plugins", value_name = "all|ID", num_args = 1.., value_delimiter = ',')]
     pub(crate) plugins: Vec<String>,
 
+    #[cfg(feature = "full")]
     /// Serve only the tools explicitly shared with OMP Chat for one exact plugin account ID.
     #[arg(long, value_name = "ACCOUNT_ID", conflicts_with_all = ["plugins", "workspace"])]
     pub(crate) plugins_only: Option<String>,
 
+    #[cfg(feature = "full")]
     /// Serve only the tools explicitly shared with native Pi Chat for one exact account ID.
     #[arg(long, value_name = "ACCOUNT_ID", conflicts_with_all = ["plugins", "workspace", "plugins_only"])]
     pub(crate) pi_plugins_only: Option<String>,
 
+    #[cfg(feature = "full")]
     /// Serve one account's explicitly shared Codex Chat tools.
     #[arg(long, value_name = "ACCOUNT_ID", group = "scoped_chat", requires = "chat_tools",
         conflicts_with_all = ["plugins", "workspace", "plugins_only", "pi_plugins_only"])]
     pub(crate) codex_plugins_only: Option<String>,
 
+    #[cfg(feature = "full")]
     /// Serve one account's explicitly shared Claude Chat tools.
     #[arg(long, value_name = "ACCOUNT_ID", group = "scoped_chat", requires = "chat_tools",
         conflicts_with_all = ["plugins", "workspace", "plugins_only", "pi_plugins_only"])]
     pub(crate) claude_plugins_only: Option<String>,
 
+    #[cfg(feature = "full")]
     /// Exact saved tool list at launch, sorted and comma-separated.
     #[arg(long, value_name = "NAMES", requires = "scoped_chat")]
     pub(crate) chat_tools: Option<String>,
 
+    #[cfg(feature = "full")]
     /// Absolute project folder for a scoped Claude or Codex Chat turn.
     #[arg(long, value_name = "FOLDER", requires = "scoped_chat")]
     pub(crate) chat_project: Option<PathBuf>,
@@ -152,15 +177,8 @@ impl PluginFilter {
 
 struct LoadedFederated {
     label: String,
-    source: &'static str,
-    account_read_only: bool,
     client: Arc<McpClient>,
     defs: BTreeMap<String, McpToolDef>,
-}
-
-struct WebToolsHolder {
-    read_page: Box<dyn Tool>,
-    search_web: Option<Box<dyn Tool>>,
 }
 
 /// Pure-Rust MCP server backing `eva mcp serve`.
@@ -170,7 +188,7 @@ pub(crate) struct EvaMcpServer {
     plugin_filter: PluginFilter,
     read_only: bool,
     cache_dir: PathBuf,
-    web_tools: Mutex<Option<WebToolsHolder>>,
+    pages: Arc<PageCache>,
     federated: Mutex<BTreeMap<String, LoadedFederated>>,
 }
 
@@ -188,7 +206,7 @@ impl EvaMcpServer {
             plugin_filter: PluginFilter::from_args(plugins),
             read_only,
             cache_dir,
-            web_tools: Mutex::new(None),
+            pages: Arc::new(PageCache::new(DEFAULT_CACHE_TTL, DEFAULT_CACHE_CAPACITY)),
             federated: Mutex::new(BTreeMap::new()),
         }
     }
@@ -204,7 +222,9 @@ impl EvaMcpServer {
 
     fn tool_defs(&self) -> Vec<McpToolDef> {
         let mut tools = vec![
+            #[cfg(feature = "full")]
             planner::definition(),
+            #[cfg(feature = "full")]
             tool_def(
                 "eva_projects_list",
                 "List registered Eva projects and workspace folders.",
@@ -217,9 +237,10 @@ impl EvaMcpServer {
                 false,
                 false,
             ),
+            #[cfg(feature = "full")]
             tool_def(
                 "eva_runs_list",
-                "List active, waiting, and recent Eva Workbench runs.",
+                "List active, waiting, and recent Eva Workbench runs. A run that waits comes with its plan or question. Read it before you reply.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -231,7 +252,7 @@ impl EvaMcpServer {
                         "limit": {
                             "type": "integer",
                             "minimum": 1,
-                            "maximum": 200,
+                            "maximum": 100,
                             "description": "Maximum number of runs to return."
                         }
                     },
@@ -241,9 +262,10 @@ impl EvaMcpServer {
                 false,
                 false,
             ),
+            #[cfg(feature = "full")]
             tool_def(
                 "eva_runs_start",
-                "Start a Workbench builder or planning run through the running Eva daemon.",
+                "Start a Workbench run through the running Eva: another coding agent works in a copy of the repository. The answer has its run_id. The usual workflow writes a plan first and waits for a yes (eva_runs_reply with execute). Look at it with eva_runs_show.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -257,7 +279,7 @@ impl EvaMcpServer {
                         },
                         "profile": {
                             "type": "string",
-                            "description": "Workbench agent profile (for example: freehand, claude-cli, codex-cli)."
+                            "description": "Which agent works: freehand, claude-cli, codex-cli, agy-cli or another profile of the workbench. Leave it out for the one that this Eva uses for runs."
                         },
                         "workflow": {
                             "type": "string",
@@ -275,6 +297,32 @@ impl EvaMcpServer {
                 false,
                 false,
             ),
+            #[cfg(feature = "full")]
+            tool_def(
+                "eva_runs_show",
+                "One Eva Workbench run: whether it works, waits, is done or failed, its branch, what its check found, and its plan or question.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "run_id": {
+                            "type": "string",
+                            "description": "Workbench run identifier."
+                        },
+                        "wait_secs": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": one_run::WAIT_MAX,
+                            "description": "Answer only when the run stops working, or after so many seconds. Call it again to wait longer."
+                        }
+                    },
+                    "required": ["run_id"],
+                    "additionalProperties": false
+                }),
+                true,
+                false,
+                false,
+            ),
+            #[cfg(feature = "full")]
             tool_def(
                 "eva_runs_reply",
                 "Send a reply or approval to a paused Eva Workbench run.",
@@ -305,6 +353,7 @@ impl EvaMcpServer {
                 false,
                 false,
             ),
+            #[cfg(feature = "full")]
             tool_def(
                 "eva_memory_search",
                 "Search Eva's saved workspace memory and archive.",
@@ -323,6 +372,7 @@ impl EvaMcpServer {
                 false,
                 false,
             ),
+            #[cfg(feature = "full")]
             tool_def(
                 "eva_memory_remember",
                 "Store a durable fact or decision in Eva's workspace memory.",
@@ -335,7 +385,7 @@ impl EvaMcpServer {
                         },
                         "value": {
                             "type": "string",
-                            "description": "Value or summary to remember."
+                            "description": "Value or summary to remember, at most 240 characters."
                         },
                         "category": {
                             "type": "string",
@@ -349,6 +399,7 @@ impl EvaMcpServer {
                 false,
                 false,
             ),
+            #[cfg(feature = "full")]
             tool_def(
                 "eva_spaces_save",
                 "Save a Markdown note, plan, or report to an Eva Space.",
@@ -409,13 +460,17 @@ impl EvaMcpServer {
             ),
             tool_def(
                 "eva_web_search",
-                "Search the web through Eva's configured search backend.",
+                "Search the web and get titles, addresses, dates and short summaries. No key or account is needed. Read a result with eva_web_read.",
                 json!({
                     "type": "object",
                     "properties": {
                         "query": {
                             "type": "string",
                             "description": "Search query."
+                        },
+                        "recent": {
+                            "type": "boolean",
+                            "description": "True for news: only pages of about the past week."
                         },
                         "limit": {
                             "type": "integer",
@@ -534,6 +589,7 @@ impl EvaMcpServer {
         tools
     }
 
+    #[cfg(feature = "full")]
     fn call_daemon(&self, method: &str, path: &str, body: Option<&Value>) -> ServerToolResult {
         let api = LocalEva::new(&self.data_dir);
         match api.call(method, path, body) {
@@ -543,7 +599,7 @@ impl EvaMcpServer {
                     Err(err) => ServerToolResult::error_text(err.message),
                 }
             }
-            Ok((401 | 403, _)) => ServerToolResult::error_text(
+            Ok((401, _)) => ServerToolResult::error_text(
                 "Eva rejected the local sign-in token. Run `eva setup` or check secrets.env, then try again.",
             ),
             Ok((status, val)) => {
@@ -570,42 +626,17 @@ impl EvaMcpServer {
     }
 
     fn run_web_tool(&self, is_search: bool, args: Value) -> ServerToolResult {
-        let mut guard = match self.web_tools.lock() {
-            Ok(g) => g,
-            Err(_) => return ServerToolResult::error_text("Web tools state lock poisoned."),
+        let Ok(settings) = load_settings(&SettingsOverrides::default()) else {
+            return ServerToolResult::error_text(
+                "Eva could not load web settings. Check settings.toml with `eva settings show`.",
+            );
         };
-        if guard.is_none() {
-            let mut web_cfg = WebConfig::default();
-            let Ok(settings) = load_settings(&SettingsOverrides::default()) else {
-                return ServerToolResult::error_text(
-                    "Eva could not load web settings. Check settings.toml with `eva settings show`.",
-                );
-            };
-            web_cfg.allowed_hosts = settings.web_allow_hosts.value.clone();
-            if let Some(url) = settings.web_reader_url.value.as_deref() {
-                let mut fc = FirecrawlConfig::new(url);
-                if let Some(key_env) = settings.web_reader_key_env.value.as_deref() {
-                    if let Ok(key) = env::var(key_env) {
-                        fc = fc.with_api_key(key);
-                    }
-                }
-                web_cfg.firecrawl = Some(fc);
-            }
-            let mut built = eva_webtools::build_tools(web_cfg);
-            let mut read_page: Option<Box<dyn Tool>> = None;
-            let mut search_web: Option<Box<dyn Tool>> = None;
-            for t in built.drain(..) {
-                match t.name() {
-                    "read_page" => read_page = Some(t),
-                    "search_web" => search_web = Some(t),
-                    _ => {}
-                }
-            }
-            *guard = read_page.map(|read_page| WebToolsHolder { read_page, search_web });
-        }
-
-        let Some(holder) = guard.as_ref() else {
-            return ServerToolResult::error_text("Web tools are unavailable.");
+        // Built for every call, so a changed setting counts at once. The pages stay in the cache.
+        let config = crate::web_search_cmd::web_config(&settings);
+        let wanted = if is_search { "search_web" } else { "read_page" };
+        let built = eva_webtools::build_tools_with_cache(config, Arc::clone(&self.pages));
+        let Some(tool) = built.into_iter().find(|tool| tool.name() == wanted) else {
+            return ServerToolResult::error_text(SEARCH_OFF);
         };
 
         let ws = match Workspace::new(&self.workspace) {
@@ -615,22 +646,8 @@ impl EvaMcpServer {
             }
         };
         let cancel = AtomicBool::new(false);
-        let ctx = ToolContext {
-            workspace: &ws,
-            cancel: &cancel,
-            command_timeout: Duration::from_secs(30),
-            output_limit: 64 * 1024,
-        };
-        let output = if is_search {
-            let Some(search) = &holder.search_web else {
-                return ServerToolResult::error_text(
-                    "Web search needs a Firecrawl-compatible service. Set web.reader_url in Eva's CLI settings and restart the MCP server. Use eva_web_read to open a known public URL.",
-                );
-            };
-            search.run(args, &ctx)
-        } else {
-            holder.read_page.run(args, &ctx)
-        };
+        let ctx = ToolContext { command_timeout_max: Duration::from_secs(30), output_limit: 64 * 1024, ..ToolContext::new(&ws, &cancel) };
+        let output = tool.run(args, &ctx);
         let res = if output.is_error {
             ServerToolResult::error_text(output.content)
         } else {
@@ -649,7 +666,7 @@ impl EvaMcpServer {
         let mut items = Vec::new();
 
         if kit_filter.is_none() || kit_filter.is_some_and(|k| k.eq_ignore_ascii_case("freehand")) {
-            for asset in eva_kits::all_freehand_assets() {
+            for asset in own_skills() {
                 if let Some(name) = asset
                     .rel_path
                     .strip_prefix("skills/")
@@ -715,7 +732,7 @@ impl EvaMcpServer {
         if kit_hint.is_none() || kit_hint.is_some_and(|k| k.eq_ignore_ascii_case("freehand")) {
             let skill_rel = format!("skills/{skill_name}/SKILL.md");
             let cmd_rel = format!("commands/{skill_name}.md");
-            if let Some(asset) = eva_kits::all_freehand_assets()
+            if let Some(asset) = own_skills()
                 .iter()
                 .find(|a| a.rel_path == skill_rel || a.rel_path == cmd_rel)
             {
@@ -763,10 +780,11 @@ impl EvaMcpServer {
             Ok(store) => {
                 if let Ok(accounts) = store.list_accounts(None) {
                     for acc in accounts {
-                        if !self.plugin_filter.matches_account(&acc) {
+                        // Eva cannot tell which agent asks here, so an app of some agents is left out.
+                        if !self.plugin_filter.matches_account(&acc) || !acc.open_to_programs() {
                             continue;
                         }
-                        let entry = store.catalog().get(&acc.service);
+                        let entry = acc.entry(store.catalog());
                         if entry.is_some_and(|e| {
                             matches!(e.reach(acc.read_only), ServiceReach::NotAToolServer)
                         }) {
@@ -841,7 +859,7 @@ impl EvaMcpServer {
         // 1. Try eva-plugins account first.
         let store = PluginStore::open_default(&self.data_dir).map_err(|e| e.to_string())?;
         let matched_account = match crate::plugins_cmd::find_account_any(&store, needle) {
-            Ok(acc) if self.plugin_filter.matches_account(&acc) => Some(acc),
+            Ok(acc) if self.plugin_filter.matches_account(&acc) && acc.open_to_programs() => Some(acc),
             _ => None,
         };
 
@@ -853,10 +871,8 @@ impl EvaMcpServer {
                     .lock()
                     .map_err(|_| "Plugin state lock poisoned.".to_string())?;
                 if let Some(existing) = guard.get(&key) {
-                    return Ok((
-                        key,
-                        format_federated_tools(&acc.name, existing.source, existing.account_read_only, &existing.defs),
-                    ));
+                    let app = store.app(&acc.id).map_err(|e| e.to_string())?;
+                    return Ok((key, format_federated_tools(&acc.name, Some(&app), &existing.defs)));
                 }
             }
 
@@ -865,8 +881,8 @@ impl EvaMcpServer {
                 .map_err(|e| e.to_string())?;
             let client = Arc::new(McpClient::connect(&config).map_err(|err| {
                 format!(
-                    "Could not start plugin '{}' ({}): {err}",
-                    acc.name, acc.service_label
+                    "Could not start plugin '{}' ({}): {}",
+                    acc.name, acc.service_label, err.about(&acc.service_label)
                 )
             })?);
             let defs_vec = match client.list_tools() {
@@ -874,16 +890,17 @@ impl EvaMcpServer {
                 Err(err) => {
                     let _ = client.shutdown();
                     return Err(format!(
-                        "Could not list tools for plugin '{}' ({}): {err}",
-                        acc.name, acc.service_label
+                        "Could not list tools for plugin '{}' ({}): {}",
+                        acc.name, acc.service_label, err.about(&acc.service_label)
                     ));
                 }
             };
-            let mut defs = BTreeMap::new();
-            for def in defs_vec {
-                defs.insert(def.name.clone(), def);
-            }
-            let payload = format_federated_tools(&acc.name, "plugin", acc.read_only, &defs);
+            let app = store.saw_tools(&acc.id, &defs_vec).map_err(|e| {
+                let _ = client.shutdown();
+                e.to_string()
+            })?;
+            let defs = defs_vec.into_iter().map(|def| (def.name.clone(), def)).collect();
+            let payload = format_federated_tools(&acc.name, Some(&app), &defs);
             let mut guard = self
                 .federated
                 .lock()
@@ -892,8 +909,6 @@ impl EvaMcpServer {
                 key.clone(),
                 LoadedFederated {
                     label: acc.name,
-                    source: "plugin",
-                    account_read_only: acc.read_only,
                     client,
                     defs,
                 },
@@ -923,10 +938,7 @@ impl EvaMcpServer {
                 .lock()
                 .map_err(|_| "Plugin state lock poisoned.".to_string())?;
             if let Some(existing) = guard.get(&key) {
-                return Ok((
-                    key,
-                    format_federated_tools(&srv.id, existing.source, existing.account_read_only, &existing.defs),
-                ));
+                return Ok((key, format_federated_tools(&srv.id, None, &existing.defs)));
             }
         }
 
@@ -948,7 +960,7 @@ impl EvaMcpServer {
         for def in defs_vec {
             defs.insert(def.name.clone(), def);
         }
-        let payload = format_federated_tools(&srv.id, "custom_mcp", false, &defs);
+        let payload = format_federated_tools(&srv.id, None, &defs);
         let mut guard = self
             .federated
             .lock()
@@ -957,8 +969,6 @@ impl EvaMcpServer {
             key.clone(),
             LoadedFederated {
                 label: srv.id,
-                source: "custom_mcp",
-                account_read_only: false,
                 client,
                 defs,
             },
@@ -982,6 +992,23 @@ impl EvaMcpServer {
             },
             Err(msg) => ServerToolResult::error_text(msg),
         }
+    }
+
+    /// Why this call may not run. What the person chose is read again for every call. A server from
+    /// the older list of own MCP servers has no such choice.
+    fn refuses(&self, key: &str, label: &str, def: &McpToolDef, arguments: &Value) -> Option<String> {
+        let app = match key.strip_prefix("plugin:") {
+            Some(id) => match PluginStore::open_default(&self.data_dir).and_then(|store| store.app(id)) {
+                Ok(app) => Some(app),
+                Err(err) => return Some(err.to_string()),
+            },
+            None => None,
+        };
+        if self.read_only && !surely_reads(service_of(app.as_ref()), def) {
+            return Some(format!("Refused in read-only mode: '{}' of plugin '{label}' may do more than read.", def.name));
+        }
+        let answer = app?.decide(def, arguments, &self.workspace, &Caller { who: Who::Outside, only_reads: self.read_only });
+        (answer.says != Says::Allow).then_some(answer.why)
     }
 
     fn handle_plugin_call(&self, args: &Value) -> ServerToolResult {
@@ -1028,11 +1055,8 @@ impl EvaMcpServer {
                     loaded.label
                 ));
             };
-            if self.read_only && !tool_reads_only(def) {
-                return ServerToolResult::error_text(format!(
-                    "Refused in read-only mode: tool '{tool_name}' on plugin '{}' is not marked read-only.",
-                    loaded.label
-                ));
+            if let Some(reason) = self.refuses(&key, &loaded.label, def, &tool_args) {
+                return ServerToolResult::error_text(reason);
             }
             (Arc::clone(&loaded.client), loaded.label.clone())
         };
@@ -1090,7 +1114,7 @@ impl McpServerHandler for EvaMcpServer {
 
     fn list_resources(&self) -> BoxFuture<'_, Result<Vec<McpResource>, McpServerError>> {
         let mut resources = Vec::new();
-        for asset in eva_kits::all_freehand_assets() {
+        for asset in own_skills() {
             if let Some(name) = asset
                 .rel_path
                 .strip_prefix("skills/")
@@ -1116,7 +1140,7 @@ impl McpServerHandler for EvaMcpServer {
     ) -> BoxFuture<'_, Result<Vec<McpResourceContents>, McpServerError>> {
         if let Some(rest) = uri.strip_prefix("eva://skills/freehand/") {
             let rel = format!("skills/{rest}/SKILL.md");
-            if let Some(asset) = eva_kits::all_freehand_assets()
+            if let Some(asset) = own_skills()
                 .iter()
                 .find(|a| a.rel_path == rel)
             {
@@ -1148,10 +1172,12 @@ impl McpServerHandler for EvaMcpServer {
 
 impl EvaMcpServer {
     fn dispatch_tool(&self, name: &str, args: Value) -> Result<ServerToolResult, McpServerError> {
+        #[cfg(feature = "full")]
         let mutating = matches!(
             name,
             "eva_runs_start" | "eva_runs_reply" | "eva_memory_remember" | "eva_spaces_save"
         );
+        #[cfg(feature = "full")]
         if self.read_only && mutating {
             return Ok(ServerToolResult::error_text(format!(
                 "Tool '{name}' is disabled because `eva mcp serve` is running in --read-only mode."
@@ -1159,8 +1185,11 @@ impl EvaMcpServer {
         }
 
         match name {
+            #[cfg(feature = "full")]
             "eva_work_plan" => Ok(planner::plan(args)),
+            #[cfg(feature = "full")]
             "eva_projects_list" => Ok(self.call_daemon("GET", "/api/local/projects", None)),
+            #[cfg(feature = "full")]
             "eva_runs_list" => {
                 let mut params = Vec::new();
                 if let Some(scope) = args
@@ -1181,6 +1210,7 @@ impl EvaMcpServer {
                 };
                 Ok(self.call_daemon("GET", &path, None))
             }
+            #[cfg(feature = "full")]
             "eva_runs_start" => {
                 let Some(task) = args
                     .get("task")
@@ -1204,7 +1234,8 @@ impl EvaMcpServer {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("freehand");
+                    // Eva knows which agent her runs use.
+                    .unwrap_or_default();
                 let workflow = args
                     .get("workflow")
                     .and_then(Value::as_str)
@@ -1226,6 +1257,9 @@ impl EvaMcpServer {
                 });
                 Ok(self.call_daemon("POST", "/api/wb/launch", Some(&body)))
             }
+            #[cfg(feature = "full")]
+            "eva_runs_show" => Ok(one_run::show(self, &args)),
+            #[cfg(feature = "full")]
             "eva_runs_reply" => {
                 let Some(run_id) = args
                     .get("run_id")
@@ -1272,6 +1306,7 @@ impl EvaMcpServer {
                 }
                 Ok(self.call_daemon("POST", &format!("/api/runs/{run_id}/reply"), Some(&body)))
             }
+            #[cfg(feature = "full")]
             "eva_memory_search" => {
                 let Some(q) = args
                     .get("query")
@@ -1290,6 +1325,7 @@ impl EvaMcpServer {
                     None,
                 ))
             }
+            #[cfg(feature = "full")]
             "eva_memory_remember" => {
                 let Some(key) = args
                     .get("key")
@@ -1321,9 +1357,11 @@ impl EvaMcpServer {
                     "key": key,
                     "value": value,
                     "category": category,
+                    "connected": true,
                 });
                 Ok(self.call_daemon("POST", "/api/memory/patch", Some(&body)))
             }
+            #[cfg(feature = "full")]
             "eva_spaces_save" => {
                 let Some(space) = args
                     .get("space")
@@ -1382,33 +1420,57 @@ impl EvaMcpServer {
     }
 }
 
-pub(crate) fn run_mcp(action: McpAction) -> io::Result<ExitCode> {
+pub(crate) fn run_mcp(action: McpAction, json: bool) -> io::Result<ExitCode> {
     match action {
+        #[cfg(feature = "full")]
         McpAction::Planner { skill: false } => planner::serve(),
+        #[cfg(feature = "full")]
         McpAction::Planner { skill: true } => {
             io::stdout().lock().write_all(eva_kits::brief::GUIDE.as_bytes())?;
             Ok(ExitCode::SUCCESS)
         }
+        McpAction::Add(args) => add::run(args, json),
+        McpAction::Remove { name } => add::remove(&name, json),
         McpAction::Serve(args) => run_mcp_serve(args),
+        #[cfg(feature = "full")]
         McpAction::Browser => crate::browser_mcp::serve(),
         McpAction::Github => crate::vendor_mcp::github(),
         McpAction::Notion => crate::vendor_mcp::notion(),
         McpAction::Neptune => eva_plugins::neptune::serve(),
+        #[cfg(feature = "full")]
         McpAction::FirecrawlLocal => crate::vendor_mcp::firecrawl_local(),
     }
 }
 
-fn run_mcp_serve(args: McpServeArgs) -> io::Result<ExitCode> {
+/// Eva's own skills for other programs.
+#[cfg(feature = "full")]
+fn own_skills() -> &'static [eva_kits::FreehandBatteryAsset] {
+    eva_kits::all_freehand_assets()
+}
+
+/// They are about the page, the runs and the memory, so the agent alone has none.
+#[cfg(not(feature = "full"))]
+fn own_skills() -> &'static [eva_kits::FreehandBatteryAsset] {
+    &[]
+}
+
+#[cfg(feature = "full")]
+/// The tools of one account for one chat of another program, when that is asked for.
+fn of_one_chat(args: &McpServeArgs) -> Option<io::Result<ExitCode>> {
     use plugins_only::Engine;
-    for (id, engine) in [
+    let asked = [
         (&args.plugins_only, Engine::Omp),
         (&args.pi_plugins_only, Engine::Pi),
         (&args.codex_plugins_only, Engine::Codex),
         (&args.claude_plugins_only, Engine::Claude),
-    ] {
-        if let Some(id) = id {
-            return plugins_only::serve(eva_data_dir(), id, &args, engine);
-        }
+    ];
+    asked.into_iter().find_map(|(id, engine)| Some(plugins_only::serve(eva_data_dir(), id.as_ref()?, args, engine)))
+}
+
+fn run_mcp_serve(args: McpServeArgs) -> io::Result<ExitCode> {
+    #[cfg(feature = "full")]
+    if let Some(code) = of_one_chat(&args) {
+        return code;
     }
     let workspace = match args.workspace {
         Some(dir) => dir,
@@ -1454,28 +1516,29 @@ pub(crate) fn tool_def(
     }
 }
 
-fn format_federated_tools(
-    account: &str,
-    source: &str,
-    read_only: bool,
-    defs: &BTreeMap<String, McpToolDef>,
-) -> Value {
+fn service_of(app: Option<&App>) -> &str {
+    app.map_or("", |app| &app.account.service)
+}
+
+/// The tools of a plugin, without those that are off. A server from the older list has no `app`.
+fn format_federated_tools(account: &str, app: Option<&App>, defs: &BTreeMap<String, McpToolDef>) -> Value {
     let tools: Vec<Value> = defs
         .values()
+        .filter(|d| app.is_none_or(|app| app.shows(d)))
         .map(|d| {
             json!({
                 "name": d.name,
                 "title": d.title,
                 "description": d.description,
-                "read_only": tool_reads_only(d),
+                "read_only": surely_reads(service_of(app), d),
                 "input_schema": d.input_schema,
             })
         })
         .collect();
     json!({
         "account": account,
-        "source": source,
-        "read_only": read_only,
+        "source": if app.is_some() { "plugin" } else { "custom_mcp" },
+        "read_only": app.is_some_and(|app| app.account.read_only),
         "tools": tools,
     })
 }
@@ -1520,9 +1583,9 @@ fn custom_server_to_plugin_config(srv: &CustomMcpServer) -> Result<PluginConfig,
         summary: srv.notes.clone(),
         known_tool_count: None,
         transport,
-        allowed_without_asking: Vec::new(),
         timeouts: Timeouts::default(),
         limits: Limits::default(),
+        hidden: Vec::new(),
     })
 }
 
@@ -1578,6 +1641,7 @@ fn convert_call_tool_result(res: eva_mcp::CallToolResult) -> ServerToolResult {
     ServerToolResult::with_blocks(blocks, res.is_error)
 }
 
+#[cfg(feature = "full")]
 fn is_safe_path_segment(s: &str) -> bool {
     !s.is_empty()
         && !s.contains('/')
@@ -1586,6 +1650,7 @@ fn is_safe_path_segment(s: &str) -> bool {
         && !s.chars().any(char::is_whitespace)
 }
 
+#[cfg(feature = "full")]
 fn url_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for b in input.bytes() {
@@ -1645,7 +1710,8 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        for expected in [
+        #[cfg(feature = "full")]
+        let expected_tools = [
             "eva_work_plan",
             "eva_projects_list",
             "eva_runs_list",
@@ -1661,7 +1727,18 @@ mod tests {
             "eva_plugins_list",
             "eva_plugin_load",
             "eva_plugin_call",
-        ] {
+        ];
+        #[cfg(not(feature = "full"))]
+        let expected_tools = [
+            "eva_web_read",
+            "eva_web_search",
+            "eva_skills_list",
+            "eva_skills_read",
+            "eva_plugins_list",
+            "eva_plugin_load",
+            "eva_plugin_call",
+        ];
+        for expected in expected_tools {
             assert!(
                 names.contains(&expected),
                 "missing tool '{expected}' in {names:?}"
@@ -1673,7 +1750,10 @@ mod tests {
         let skills_arr = skills_resp["result"]["structuredContent"]["skills"]
             .as_array()
             .unwrap();
+        #[cfg(feature = "full")]
         assert_eq!(skills_arr.len(), 6);
+        #[cfg(not(feature = "full"))]
+        assert!(skills_arr.is_empty(), "{skills_arr:?}");
 
         // Read-only mode hides mutating tools and refuses direct calls.
         let ro_server = EvaMcpServer::new(dir.clone(), dir.clone(), &[], true);
@@ -1681,14 +1761,17 @@ mod tests {
         let ro_names: Vec<&str> = ro_tools.iter().map(|t| t.name.as_str()).collect();
         assert!(!ro_names.contains(&"eva_runs_start"));
         assert!(!ro_names.contains(&"eva_memory_remember"));
+        #[cfg(feature = "full")]
         assert!(ro_names.contains(&"eva_projects_list"));
         assert!(ro_names.contains(&"eva_plugin_call"));
 
+        #[cfg(feature = "full")]
         let refused = eva_mcp::block_on(ro_server.call_tool(
             "eva_runs_start".to_string(),
             json!({ "task": "test" }),
         ))
         .unwrap();
+        #[cfg(feature = "full")]
         assert!(refused.is_error);
 
         let _ = std::fs::remove_dir_all(&dir);

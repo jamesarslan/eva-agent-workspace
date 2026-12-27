@@ -1,0 +1,29 @@
+{
+  "status": {
+    "ready": {"ready": true, "words": "live", "computer": "gpu-box", "languages": ["en", "sv"], "knows": ["de", "en", "sv", "tr"], "setup": null, "limits": {"seconds": 600, "piece_bytes": 48000}},
+    "better": {"ready": true, "words": "live", "computer": "gpu-box", "languages": ["en", "sv"], "knows": ["de", "en", "sv", "tr"], "setup": {"state": "offer", "bytes": 1662846879, "done": 0, "why": "", "may": true, "better": true}, "limits": {"seconds": 600, "piece_bytes": 48000}},
+    "end": {"ready": true, "words": "end", "computer": "gpu-box", "languages": [], "knows": ["de", "en", "sv", "tr"], "setup": null, "limits": {"seconds": 600, "piece_bytes": 48000}},
+    "offer": {"ready": false, "words": "end", "computer": "gpu-box", "languages": [], "knows": ["de", "en", "sv", "tr"], "setup": {"state": "offer", "bytes": 584454903, "done": 0, "why": "", "may": true, "better": false}, "limits": {"seconds": 600, "piece_bytes": 48000}},
+    "running": {"ready": false, "words": "end", "computer": "gpu-box", "languages": [], "knows": ["de", "en", "sv", "tr"], "setup": {"state": "running", "bytes": 584454903, "done": 210000000, "why": "", "may": true, "better": false}, "limits": {"seconds": 600, "piece_bytes": 48000}},
+    "failed": {"ready": false, "words": "end", "computer": "gpu-box", "languages": [], "knows": ["de", "en", "sv", "tr"], "setup": {"state": "failed", "bytes": 584454903, "done": 210000000, "why": "The download stopped. Check the connection and try again.", "may": true, "better": false}, "limits": {"seconds": 600, "piece_bytes": 48000}},
+    "none": {"ready": false, "words": "end", "computer": "gpu-box", "languages": [], "knows": [], "setup": null, "limits": {"seconds": 600, "piece_bytes": 48000}}
+  },
+  "languages": {"languages": ["en", "sv", "tr"]},
+  "new_take": {"languages": ["en", "sv"], "hints": ["demo-repo", "eva-daemon"]},
+  "take": {"id": "3f2a9c5e7b1d4086a1c2e3f405162738"},
+  "progress": {"next": 96000, "committed": "Open the demo-repo project.", "live": "and run the"},
+  "said": {"text": "Open the demo-repo project and run the tests.", "language": "en", "sound_ms": 4200, "took_ms": 640},
+  "refusals": [
+    {"status": 400, "body": {"error": "This is not sound that Eva can read.", "code": "bad_sound"}},
+    {"status": 400, "body": {"error": "Choose one to five languages.", "code": "bad_languages"}},
+    {"status": 403, "body": {"error": "Open Eva on gpu-box to set this up.", "code": "not_here"}},
+    {"status": 404, "body": {"error": "This recording has ended.", "code": "no_take"}},
+    {"status": 409, "body": {"error": "A part of the sound is missing.", "code": "gap", "next": 64000}},
+    {"status": 409, "body": {"error": "Nothing here can write speech down now.", "code": "not_ready"}},
+    {"status": 409, "body": {"error": "The setup is still running.", "code": "setup_running"}},
+    {"status": 413, "body": {"error": "Ten minutes is the most in one go.", "code": "too_long"}},
+    {"status": 429, "body": {"error": "Eva is writing down other speech. Try again in a moment.", "code": "busy"}},
+    {"status": 502, "body": {"error": "The speech engine does not answer.", "code": "away"}},
+    {"status": 504, "body": {"error": "The speech engine took too long.", "code": "slow"}}
+  ]
+}

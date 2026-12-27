@@ -436,7 +436,7 @@ function buildWizard(props) {
       on: {
         click: () =>
           openFolderPickerDialog({
-            title: "Choose a factory folder",
+            purpose: "factory", title: "Choose a factory folder",
             startPath: folderInput.value,
             confirmLabel: "Use this folder",
             projects: props.projects || [],
@@ -1956,7 +1956,7 @@ function buildMakersPanel(props, root) {
     p.body.append(card);
     return card;
   }
-  const skillCard = addMaker("skill", skillForm, skillMeta, "Skill Maker", "Write reusable instructions", "templates");
+  const skillCard = addMaker("skill", skillForm, skillMeta, "New skill", "Write reusable instructions", "templates");
 
   const skillFormEl = el("form", {
     class: "maker-form",
@@ -2078,7 +2078,7 @@ function buildMakersPanel(props, root) {
     skillCard.append(resultBox);
   }
 
-  const mcpCard = addMaker("mcp", mcpForm, mcpMeta, "MCP Maker", "Build and test a tool server", "plugins");
+  const mcpCard = addMaker("mcp", mcpForm, mcpMeta, "New tool server", "Make a tool for your agents and test it", "plugins");
 
   const approveCheckbox = el("input", {
     type: "checkbox",
@@ -2597,7 +2597,7 @@ function buildImportDrawer(props) {
           on: {
             click: () =>
               openFolderPickerDialog({
-                title: "Choose a folder to import",
+                purpose: "import", title: "Choose a folder to import",
                 startPath: drawer.folder || "",
                 confirmLabel: "Use this folder",
                 projects: props.projects || [],
@@ -2670,7 +2670,7 @@ export function renderFactories(host, props) {
 
   const empty = !factories.length && !props.error && !props.loading && !editing;
   const importButton = el("button", {
-    class: "btn quiet", type: "button", id: "factory-import-open",
+    class: "btn", type: "button", id: "factory-import-open",
     text: importOpen ? (props.wizard.open ? "Back to setup" : "Close import") : "Import folder",
     on: { click: () => props.onToggleImport?.() },
   });

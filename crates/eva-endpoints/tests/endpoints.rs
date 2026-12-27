@@ -14,10 +14,10 @@ use std::thread;
 use std::time::Duration;
 
 use eva_endpoints::{
-    auth_headers, compat, describe, is_loopback, late_system_with, listed, model_context_with,
+    auth_headers, compat, describe, is_loopback, late_system_with, listed, loaded_model_with, loaded_window_with_key, model_context_with,
     normalise_address, parse_json, probe, probe_base, probe_protocols_raw, probe_protocols_with,
     probe_with, scan_with, sweep_with, warnings, AuthState, EndpointRecord, HarnessCompat, Hint,
-    HttpResponse, ListedModel, ModelInfo, Protocols, Transport, UreqTransport, HARNESSES,
+    HttpResponse, ListedModel, LoadedModel, ModelInfo, Protocols, Thinking, ToolTrouble, Transport, UreqTransport, HARNESSES,
     HINT_LMSTUDIO_SERVER_OFF, HINT_LMSTUDIO_SERVER_OFF_TEXT, LATE_TIMEOUT, LISTEN_TIMEOUT,
     MAX_BODY_BYTES, MODEL_CONTEXT_TIMEOUT, PROBE_TIMEOUT, SWEEP_TIMEOUT,
 };
@@ -29,7 +29,7 @@ const ALL: Protocols = Protocols {
     messages: Some(true),
 };
 
-const PLAIN_HTTP_ERR: &str = "Plain HTTP is only allowed to this computer. Use an https:// address, or add the machine under Machines to reach it through an SSH tunnel.";
+const PLAIN_HTTP_ERR: &str = "Plain HTTP is only allowed to this computer. Use an https:// address, or reach that computer through an SSH tunnel.";
 
 #[derive(Debug, Clone)]
 struct RecordedHit {
@@ -1535,6 +1535,53 @@ fn non_loopback_goes_through_transport() {
     assert_eq!(transport.calls.lock().unwrap().len(), 1);
 }
 
+/// Everybody knows what is at these two addresses, so a key costs one request and no guesses.
+#[test]
+fn anthropic_and_openai_are_only_asked_for_their_models() {
+    struct Service(u16, Mutex<Vec<(String, String)>>);
+    impl Transport for Service {
+        fn request(&self, method: &str, url: &str, headers: &BTreeMap<String, String>, _: Option<&[u8]>, _: Duration) -> HttpResponse {
+            let key = if headers.contains_key("anthropic-version") { "x-api-key" } else { "Authorization" };
+            self.1.lock().unwrap().push((format!("{method} {url}"), headers[key].clone()));
+            HttpResponse { status: self.0, headers: BTreeMap::new(), body: br#"{"data":[{"id":"demo-model"}]}"#.to_vec() }
+        }
+        fn is_listening(&self, _: u16, _: Duration) -> bool {
+            true
+        }
+    }
+    for (address, asked, sent) in [
+        ("https://api.anthropic.com/v1", "GET https://api.anthropic.com/v1/models?limit=1000", "right"),
+        ("https://api.openai.com/v1/", "GET https://api.openai.com/v1/models", "Bearer right"),
+    ] {
+        for (status, auth) in [(200, AuthState::Accepted), (401, AuthState::Rejected), (529, AuthState::Accepted)] {
+            let service = Service(status, Mutex::default());
+            let found = probe_with(address, "right", &service, Duration::from_secs(1)).unwrap();
+            assert_eq!((found.auth, found.models.len()), (auth, usize::from(status == 200)));
+            assert_eq!(*service.1.lock().unwrap(), [(asked.to_string(), sent.to_string())]);
+        }
+        assert!(probe_with(address, "right", &Service(0, Mutex::default()), Duration::from_secs(1)).is_err());
+    }
+}
+
+/// Two services give the whole list only when the address asks for it.
+#[test]
+fn a_list_that_is_asked_for_in_the_address_arrives() {
+    for (service, path, body) in [
+        ("https://api.anthropic.com", "/v1/models?limit=1000", json!({"data": [{"id": "demo-model", "max_input_tokens": 200_000}]})),
+        ("https://generativelanguage.googleapis.com", "/v1beta/models?pageSize=1000", json!({"models": [{"name": "models/demo-model", "inputTokenLimit": 200_000}]})),
+    ] {
+        let listed: RouteHandler = Arc::new(move |_, _| CannedReply::json(200, body.clone()));
+        let srv = TestServer::start(BTreeMap::from([(("GET".to_string(), path.to_string()), listed)]), None, CannedReply::missing());
+        let transport = ReroutedTransport { from_origin: service.to_string(), to_origin: format!("http://127.0.0.1:{}", srv.port) };
+        let address = if path.contains("beta") { format!("{service}/v1beta/openai") } else { format!("{service}/v1") };
+        let facts = eva_endpoints::ask_facts_with(&transport, &address, "right").unwrap_or_default();
+        assert_eq!(facts.first().map(|(name, facts)| (name.as_str(), facts.context)), Some(("demo-model", Some(200_000))), "{service}");
+        // Any other address with a query is still refused.
+        let typed = format!("http://127.0.0.1:{}/v1?key=demo/models", srv.port);
+        assert_eq!(UreqTransport.request("GET", &typed, &BTreeMap::new(), None, Duration::from_secs(5)).status, 0);
+    }
+}
+
 #[test]
 fn typed_https_address_is_probed_through_transport() {
     let srv = TestServer::start(tabby_routes("right"), None, CannedReply::missing());
@@ -1756,7 +1803,7 @@ fn describe_warnings_and_compat() {
         assert_eq!(
             described.warnings[1],
             format!(
-                "vLLM did not report a context size for {name}, so 32,768 tokens is assumed; set the context size on the connection if the server uses another value."
+                "vLLM did not report a context size for {name}, so 32,768 tokens is assumed; set the context size yourself if the server uses another value."
             )
         );
     }
@@ -2193,4 +2240,362 @@ fn normalise_address_handles_defaults_tails_and_validation() {
     assert!(normalise_address("http://127.0.0.1:8000/v1?x=1").is_err());
     assert!(normalise_address("http://127.0.0.1:0/v1").is_err());
     assert!(normalise_address("http://127.0.0.1:99999/v1").is_err());
+}
+
+// ============================================================================
+// The window a server has loaded
+// ============================================================================
+
+fn window_of(srv: &TestServer, model: &str) -> Option<u64> {
+    loaded_model_with(&srv.base(), model, &UreqTransport, Duration::from_secs(2)).and_then(|said| said.window)
+}
+
+fn thinking_of(srv: &TestServer, model: &str) -> Thinking {
+    loaded_model_with(&srv.base(), model, &UreqTransport, Duration::from_secs(2)).unwrap().thinking
+}
+
+fn llamacpp(alias: &str, n_ctx: Value) -> TestServer {
+    let mut routes = api_routes(Some(listing(
+        &[alias],
+        json!({"meta": {"n_ctx_train": 262144}}),
+    )));
+    let props = json!({"model_alias": alias, "default_generation_settings": {"n_ctx": n_ctx}});
+    routes.insert(
+        ("GET".to_string(), "/props".to_string()),
+        static_route(CannedReply::json(200, props)),
+    );
+    TestServer::start(routes, Some("llama.cpp"), CannedReply::missing())
+}
+
+#[test]
+fn a_loaded_window_is_read_without_a_key_or_a_prompt() {
+    let srv = llamacpp("coder", json!(32768));
+    assert_eq!(window_of(&srv, "coder"), Some(32768));
+    let hits = srv.hits();
+    assert_eq!(hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(), ["/v1/models", "/props"]);
+    assert!(hits.iter().all(|h| h.method == "GET" && h.body.is_empty()));
+    assert!(!hits.iter().any(|h| h.headers.contains_key("authorization")));
+
+    // This server answers every request with its one model.
+    assert_eq!(window_of(&srv, "default"), Some(32768));
+    // The size the model was trained with is never an answer.
+    assert_eq!(window_of(&llamacpp("coder", json!(0)), "coder"), None);
+}
+
+#[test]
+fn a_server_with_a_key_gets_it_on_two_pages_and_nobody_else_does() {
+    let window = |address: &str| loaded_window_with_key(address, "demo-key", "coder", &UreqTransport);
+    let pages = |srv: &TestServer| -> Vec<String> {
+        let hits = srv.hits();
+        assert!(hits.iter().all(|h| h.headers["authorization"] == "Bearer demo-key" && h.method == "GET"));
+        hits.into_iter().map(|h| h.path).collect()
+    };
+    let vllm = TestServer::start(api_routes(Some(listing(&["coder"], json!({"max_model_len": 65536})))), None, CannedReply::missing());
+    assert_eq!((window(&vllm.base()), pages(&vllm)), (Some(65536), vec!["/v1/models".to_string()]));
+    let llama = llamacpp("coder", json!(32768));
+    assert_eq!((window(&llama.base()), pages(&llama)), (Some(32768), vec!["/v1/models".to_string(), "/props".to_string()]));
+    // What the model was trained with is no answer.
+    assert_eq!(window(&llamacpp("coder", json!(0)).base()), None);
+
+    // A server that sends the question on to another one gets no answer from there.
+    let mut away = CannedReply::json(302, json!({}));
+    away.headers.insert("Location".into(), format!("{}/models", vllm.base()));
+    let sends_on = TestServer::start(BTreeMap::from([(("GET".to_string(), "/v1/models".to_string()), static_route(away))]), None, CannedReply::missing());
+    assert_eq!(window(&sends_on.base()), None);
+    assert_eq!(vllm.hits().len(), 1);
+    for address in ["https://example.com/v1", "http://192.0.2.10:8080/v1", "http://127.0.0.1:8080/proxy/v1"] {
+        assert_eq!(window(address), None, "{address}");
+    }
+}
+
+fn tools_of(srv: &TestServer, model: &str) -> Option<ToolTrouble> {
+    loaded_model_with(&srv.base(), model, &UreqTransport, Duration::from_secs(2))?.trouble
+}
+
+#[test]
+fn a_llama_cpp_server_says_whether_its_template_knows_tools_without_a_key_or_a_prompt() {
+    let asks = |caps: Value| {
+        let mut routes = api_routes(Some(listing(&["coder"], json!({}))));
+        let props = json!({ "model_alias": "coder", "chat_template_caps": caps });
+        routes.insert(("GET".to_string(), "/props".to_string()), static_route(CannedReply::json(200, props)));
+        let srv = TestServer::start(routes, Some("llama.cpp"), CannedReply::missing());
+        let trouble = tools_of(&srv, "coder");
+        let hits = srv.hits();
+        assert_eq!(hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(), ["/v1/models", "/props"]);
+        assert!(hits.iter().all(|h| h.method == "GET" && !h.headers.contains_key("authorization")));
+        trouble
+    };
+    let none = Some(ToolTrouble::NoTemplate { model: "coder".into() });
+    assert_eq!(asks(json!({ "supports_tools": false, "supports_tool_calls": false })), none);
+    assert_eq!(asks(json!({ "supports_tools": true, "supports_tool_calls": false })), none);
+    assert_eq!(asks(json!({ "supports_tools": true, "supports_tool_calls": true })), None);
+    // An older server says nothing about it.
+    assert_eq!(asks(json!({})), None);
+    let text = none.unwrap().to_string();
+    assert!(text.contains("coder does not support tools") && !text.contains("cannot"), "{text}");
+}
+
+#[test]
+fn ollama_says_whether_a_model_can_use_tools() {
+    let asks = |model: &'static str, about: CannedReply| {
+        let mut routes = ollama_routes(&[], &["qwen3:latest", "gemma"]);
+        let question = json!({ "model": model });
+        routes.insert(
+            ("POST".to_string(), "/api/show".to_string()),
+            Arc::new(move |_, body: &[u8]| {
+                assert_eq!(parse_json(body), Some(question.clone()));
+                about.clone()
+            }),
+        );
+        let srv = TestServer::start(routes, None, CannedReply::missing());
+        let trouble = tools_of(&srv, model);
+        assert!(srv.hits().iter().all(|h| h.path != "/v1/chat/completions"));
+        trouble
+    };
+    let can = |names: Value| CannedReply::json(200, json!({ "capabilities": names }));
+    assert_eq!(asks("qwen3", can(json!(["completion", "tools", "thinking"]))), None);
+    assert_eq!(asks("gemma", can(json!(["completion"]))), Some(ToolTrouble::Refused { model: "gemma".into() }));
+    // Without the list nothing is known.
+    assert_eq!(asks("gemma", CannedReply::json(200, json!({}))), None);
+    assert_eq!(asks("gemma", CannedReply::missing()), None);
+}
+
+#[test]
+fn a_loaded_window_belongs_to_the_model_that_is_loaded() {
+    let srv = TestServer::start(
+        ollama_routes(&[("qwen3:latest", 16384)], &["qwen3:latest", "llama3.2"]),
+        None,
+        CannedReply::missing(),
+    );
+    assert_eq!(window_of(&srv, "qwen3:latest"), Some(16384));
+    assert_eq!(window_of(&srv, "qwen3"), Some(16384));
+    assert_eq!(window_of(&srv, "llama3.2"), None);
+
+    let vllm = json!({"owned_by": "vllm", "max_model_len": 65536});
+    let srv = TestServer::start(api_routes(Some(listing(&["coder"], vllm))), None, CannedReply::missing());
+    assert_eq!(window_of(&srv, "coder"), Some(65536));
+    assert_eq!(window_of(&srv, "other"), None);
+}
+
+#[test]
+fn an_unknown_server_is_only_believed_about_what_it_was_started_with() {
+    for (field, expected) in [("context_length", None), ("max_model_len", Some(4096))] {
+        let list = listing(&["coder"], json!({"owned_by": "someone", field: 4096}));
+        let srv = TestServer::start(api_routes(Some(list)), None, CannedReply::missing());
+        assert_eq!(window_of(&srv, "coder"), expected, "{field}");
+    }
+}
+
+#[test]
+fn a_server_that_only_looks_like_a_known_one_is_not_believed_about_the_training_size() {
+    for (path, reply) in [
+        ("/version", CannedReply::json(200, json!({"version": "1.0"}))),
+        ("/health", CannedReply::bytes(200, BTreeMap::new(), b"OK".to_vec())),
+    ] {
+        for (field, expected) in [("context_length", None), ("max_model_len", Some(4096))] {
+            let mut routes = api_routes(Some(listing(&["coder"], json!({"owned_by": "someone", field: 4096}))));
+            routes.insert(("GET".to_string(), path.to_string()), static_route(reply.clone()));
+            let srv = TestServer::start(routes, None, CannedReply::missing());
+            assert_eq!(window_of(&srv, "coder"), expected, "{path} {field}");
+        }
+    }
+}
+
+#[test]
+fn a_server_that_stalls_holds_up_a_turn_only_once() {
+    /// Lists its model and then answers nothing until the caller gives up.
+    struct Stalls;
+    impl Transport for Stalls {
+        fn request(&self, _: &str, url: &str, _: &BTreeMap<String, String>, _: Option<&[u8]>, timeout: Duration) -> HttpResponse {
+            if url.ends_with("/v1/models") {
+                let body = listing(&["coder"], json!({"max_model_len": 4096})).to_string().into_bytes();
+                return HttpResponse { status: 200, headers: BTreeMap::new(), body };
+            }
+            thread::sleep(timeout);
+            HttpResponse::empty()
+        }
+        fn is_listening(&self, _: u16, _: Duration) -> bool {
+            true
+        }
+    }
+    let start = std::time::Instant::now();
+    let limit = Duration::from_millis(200);
+    let said = loaded_model_with("http://127.0.0.1:8080", "coder", &Stalls, limit).unwrap();
+    assert_eq!(said, LoadedModel { window: Some(4096), thinking: Thinking::Unknown, places: None, trouble: None });
+    assert!(start.elapsed() < limit * 2, "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_window_is_never_asked_of_another_computer_or_behind_another_path() {
+    struct Never;
+    impl Transport for Never {
+        fn request(&self, _: &str, url: &str, _: &BTreeMap<String, String>, _: Option<&[u8]>, _: Duration) -> HttpResponse {
+            panic!("asked {url}");
+        }
+        fn is_listening(&self, _: u16, _: Duration) -> bool {
+            false
+        }
+    }
+    for address in [
+        "https://example.com/v1",
+        "http://127.0.0.1.example.com/v1",
+        "http://192.0.2.10:8080/v1",
+        "http://127.0.0.1:8080/proxy/v1",
+        "http://127.0.0.1:8080/v1?key=1",
+        "http://user@127.0.0.1:8080/v1",
+        "",
+    ] {
+        assert_eq!(loaded_model_with(address, "coder", &Never, Duration::from_secs(1)), None, "{address}");
+    }
+}
+
+#[test]
+fn a_server_says_how_many_requests_it_works_at_the_same_time() {
+    let places = |srv: &TestServer| loaded_model_with(&srv.base(), "coder", &UreqTransport, Duration::from_secs(2)).unwrap().places;
+    for (props, expected) in [
+        (json!({"total_slots": 4, "default_generation_settings": {"n_ctx": 32768}}), Some(4)),
+        (json!({"total_slots": 0, "default_generation_settings": {"n_ctx": 32768}}), None),
+        (json!({"default_generation_settings": {"n_ctx": 32768}}), None),
+    ] {
+        let mut routes = api_routes(Some(listing(&["coder"], json!({}))));
+        routes.insert(("GET".into(), "/props".into()), static_route(CannedReply::json(200, props)));
+        let srv = TestServer::start(routes, Some("llama.cpp"), CannedReply::missing());
+        assert_eq!(places(&srv), expected);
+        // The page that says how much it has loaded says this too.
+        assert_eq!(srv.hits().iter().map(|h| h.path.as_str()).collect::<Vec<_>>(), ["/v1/models", "/props"]);
+    }
+
+    // vLLM does not say it. Unless told otherwise it takes 128.
+    let vllm = json!({"object": "list", "data": [{"id": "coder", "object": "model", "owned_by": "vllm", "max_model_len": 4096}]});
+    let srv = TestServer::start(api_routes(Some(vllm)), None, CannedReply::missing());
+    assert_eq!(places(&srv), Some(128));
+
+    // LM Studio says it for every model it has loaded.
+    let mut raw = load_recorded_raw(&fixtures_dir(), "lmstudio");
+    let fallback = raw[&("GET".to_string(), "/".to_string())].clone();
+    let loaded = json!([{"id": "coder", "config": {"context_length": 4096, "parallel": 3}}]);
+    let models = json!({"models": [{"key": "maker/coder", "type": "llm", "loaded_instances": loaded}]});
+    raw.insert(("GET".into(), "/api/v1/models".into()), CannedReply::json(200, models));
+    assert_eq!(places(&TestServer::start(to_handlers(&raw), None, fallback)), Some(3));
+
+    let unknown = json!({"object": "list", "data": [{"id": "coder", "object": "model", "max_model_len": 4096}]});
+    let srv = TestServer::start(api_routes(Some(unknown)), None, CannedReply::missing());
+    assert_eq!(places(&srv), None);
+}
+
+#[test]
+fn a_server_says_which_effort_levels_its_model_takes() {
+    let levels = |names: &[&str]| Thinking::Levels(names.iter().map(|name| name.to_string()).collect());
+    let post = |path: &str| ("POST".to_string(), path.to_string());
+
+    let mut routes = api_routes(Some(listing(&["coder"], json!({}))));
+    let caps = json!({"supports_reasoning_effort": true, "reasoning_effort_levels": ["low", "medium", "xhigh"]});
+    let props = json!({"default_generation_settings": {"n_ctx": 32768}, "chat_template_caps": caps});
+    routes.insert(("GET".into(), "/props".into()), static_route(CannedReply::json(200, props)));
+    let srv = TestServer::start(routes, Some("llama.cpp"), CannedReply::missing());
+    assert_eq!(thinking_of(&srv, "any name"), levels(&["low", "medium", "xhigh"]));
+    // One page answers for the window and the levels.
+    assert_eq!(srv.hits().iter().map(|h| h.path.as_str()).collect::<Vec<_>>(), ["/v1/models", "/props"]);
+
+    let mut routes = ollama_routes(&[], &["thinker:latest"]);
+    let show = json!({"capabilities": ["completion", "thinking"], "thinking": {"values": ["low", "high"], "default": "high"}});
+    routes.insert(post("/api/show"), static_route(CannedReply::json(200, show)));
+    let srv = TestServer::start(routes, None, CannedReply::missing());
+    assert_eq!(thinking_of(&srv, "thinker"), levels(&["low", "high"]));
+    let asked = srv.hits().into_iter().find(|h| h.path == "/api/show").unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&asked.body).unwrap(), json!({"model": "thinker"}));
+
+    let mut raw = load_recorded_raw(&fixtures_dir(), "lmstudio");
+    let fallback = raw[&("GET".to_string(), "/".to_string())].clone();
+    let reasoning = json!({"reasoning": {"allowed_options": ["off", "low", "medium"], "default": "medium"}});
+    let models = json!({"models": [
+        {"key": "other", "type": "llm", "loaded_instances": []},
+        {"key": "maker/thinker", "type": "llm", "capabilities": reasoning, "loaded_instances": [{"id": "thinker", "config": {}}]},
+    ]});
+    raw.insert(("GET".into(), "/api/v1/models".into()), CannedReply::json(200, models));
+    let srv = TestServer::start(to_handlers(&raw), None, fallback);
+    assert_eq!(thinking_of(&srv, "thinker"), levels(&["low", "medium"]));
+    assert_eq!(thinking_of(&srv, "maker/thinker"), levels(&["low", "medium"]));
+    assert_eq!(thinking_of(&srv, "other"), Thinking::Unknown);
+}
+
+#[test]
+fn a_server_that_cannot_say_which_levels_it_takes_is_not_guessed_about() {
+    let vllm = json!({"owned_by": "vllm", "max_model_len": 65536, "chat_template_caps": {"supports_reasoning_effort": true}});
+    let srv = TestServer::start(api_routes(Some(listing(&["coder"], vllm))), None, CannedReply::missing());
+    assert_eq!(thinking_of(&srv, "coder"), Thinking::Unknown);
+    // An older Ollama, and a llama.cpp that serves several models.
+    let srv = TestServer::start(ollama_routes(&[], &["thinker"]), None, CannedReply::missing());
+    assert_eq!(thinking_of(&srv, "thinker"), Thinking::Unknown);
+    let mut routes = api_routes(Some(listing(&["one", "two"], json!({}))));
+    let caps = json!({"supports_reasoning_effort": true, "reasoning_effort_levels": ["low", "high"]});
+    routes.insert(("GET".into(), "/props".into()), static_route(CannedReply::json(200, json!({"chat_template_caps": caps}))));
+    let srv = TestServer::start(routes, Some("llama.cpp"), CannedReply::missing());
+    assert_eq!(thinking_of(&srv, "one"), Thinking::Unknown);
+}
+
+/// vLLM has no page that names its levels, so Eva has the server build the prompt for each one.
+#[test]
+fn a_vllm_server_shows_its_levels_in_the_prompt_it_builds() {
+    // Renders the levels in `takes`, and refuses every other one, as a chat template does.
+    let vllm_with = |takes: &'static [&'static str], changes: bool| {
+        let tokenize: RouteHandler = Arc::new(move |_, body: &[u8]| {
+            let asked = serde_json::from_slice::<Value>(body).unwrap_or_default();
+            let level = asked["chat_template_kwargs"]["reasoning_effort"].as_str().unwrap_or_default().to_string();
+            if !takes.contains(&level.as_str()) {
+                return CannedReply::json(400, json!({ "error": format!("Unsupported reasoning_effort: {level}") }));
+            }
+            let tokens = match changes {
+                true => vec![1, 2, level.len() as u64],
+                false => vec![1, 2, 3],
+            };
+            CannedReply::json(200, json!({ "count": tokens.len(), "tokens": tokens }))
+        });
+        let listed = listing(&["coder"], json!({"owned_by": "vllm", "max_model_len": 65536}));
+        let mut routes = api_routes(Some(listed));
+        routes.insert(("POST".into(), "/tokenize".into()), tokenize);
+        TestServer::start(routes, None, CannedReply::missing())
+    };
+    let levels = |names: &[&str]| Thinking::Levels(names.iter().map(|name| name.to_string()).collect());
+    let tokenized = |srv: &TestServer| srv.hits().iter().filter(|hit| hit.path == "/tokenize").count();
+
+    let srv = vllm_with(&["low", "medium", "high", "xhigh"], true);
+    assert_eq!(thinking_of(&srv, "coder"), levels(&["low", "medium", "high", "xhigh"]));
+    assert_eq!(tokenized(&srv), 4, "one request per level, and none twice");
+    // The window is still read from the list of models.
+    assert_eq!(loaded_model_with(&srv.base(), "coder", &UreqTransport, Duration::from_secs(2)).unwrap().window, Some(65536));
+
+    let srv = vllm_with(&["low", "medium", "high"], true);
+    assert_eq!(thinking_of(&srv, "coder"), levels(&["low", "medium", "high"]));
+
+    // A template that takes the word and builds the same prompt whatever it says, and one that
+    // knows no levels at all: both are servers that say nothing, and Eva asks for no level.
+    let srv = vllm_with(&["low", "medium", "high", "xhigh"], false);
+    assert_eq!(thinking_of(&srv, "coder"), Thinking::Unknown);
+    assert_eq!(tokenized(&srv), 2, "the weakest and a strong level are enough to see it");
+
+    let srv = vllm_with(&[], true);
+    assert_eq!(thinking_of(&srv, "coder"), Thinking::Unknown);
+    assert_eq!(tokenized(&srv), 1, "a refusal of the first level ends it");
+
+    // A busy server that leaves one question open has not refused that level.
+    let tokenize: RouteHandler = Arc::new(|_, body: &[u8]| {
+        let asked = serde_json::from_slice::<Value>(body).unwrap_or_default();
+        match asked["chat_template_kwargs"]["reasoning_effort"].as_str().unwrap_or_default() {
+            "medium" => CannedReply::json(503, json!({ "error": "busy" })),
+            level => CannedReply::json(200, json!({ "tokens": [1, level.len()] })),
+        }
+    });
+    let mut routes = api_routes(Some(listing(&["coder"], json!({"owned_by": "vllm"}))));
+    routes.insert(("POST".into(), "/tokenize".into()), tokenize);
+    let srv = TestServer::start(routes, None, CannedReply::missing());
+    assert_eq!(thinking_of(&srv, "coder"), Thinking::Unknown);
+}
+
+#[test]
+fn sweep_ports_include_eva_serve_and_10549() {
+    assert!(eva_endpoints::SWEEP_PORTS.contains(&10532), "missing eva serve default port 10532");
+    assert!(eva_endpoints::SWEEP_PORTS.contains(&10549), "missing port 10549");
+    let unique: std::collections::BTreeSet<u16> = eva_endpoints::SWEEP_PORTS.iter().copied().collect();
+    assert_eq!(unique.len(), eva_endpoints::SWEEP_PORTS.len(), "SWEEP_PORTS must not repeat ports");
 }

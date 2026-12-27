@@ -10,6 +10,7 @@ pub use eva_router::{
 #[cfg(test)]
 pub use eva_router::offline_reply_text;
 
+use std::collections::BTreeMap;
 use crate::config::{lanes_from_models, vertex_lane_label, EvaConfig, ModelsConfig, VertexAdcConfig};
 #[cfg(test)]
 use crate::config::ModelEndpointConfig;
@@ -219,6 +220,8 @@ pub fn probe_vertex_adc(v: &VertexAdcConfig) -> EndpointHealth {
             location: v.location.clone(),
             model: v.model.clone(),
             fast_model: v.fast_model.clone(),
+            api_key: None,
+            credentials_file: None,
         },
         purposes: Vec::new(),
         limits: eva_router::LaneLimits {
@@ -232,10 +235,10 @@ pub fn probe_vertex_adc(v: &VertexAdcConfig) -> EndpointHealth {
     Router::new(vec![]).probe_lane(&lane)
 }
 
-/// Probe the first Vertex lane in `cfg` (from `[[lanes]]` or `[models]`), or return a disabled
-/// health entry when no Vertex lane is configured.
+/// Probe the first Vertex lane in `cfg` (from `[[lanes]]` or `[models]`) that uses the Google Cloud
+/// sign-in, or return a disabled health entry when there is none.
 pub fn probe_vertex_for_config(cfg: &EvaConfig) -> EndpointHealth {
-    if let Some(lane) = cfg.first_vertex_lane() {
+    if let Some(lane) = cfg.google_sign_in_lane() {
         Router::new(vec![]).probe_lane(&lane)
     } else {
         EndpointHealth {
@@ -247,6 +250,7 @@ pub fn probe_vertex_for_config(cfg: &EvaConfig) -> EndpointHealth {
             reachable: false,
             needs_reauth: false,
             detail: "disabled".into(),
+            next_step: String::new(),
             available_models: Vec::new(),
         }
     }
@@ -260,9 +264,22 @@ pub fn probe_lanes(lanes: &[Lane]) -> Vec<EndpointHealth> {
 
 /// Probe all effective lanes for `cfg`.
 pub fn probe_all_for_config(cfg: &EvaConfig) -> Vec<EndpointHealth> {
-    Router::new(cfg.effective_lanes())
-        .with_not_ready(cfg.lane_not_ready_reasons())
-        .probe_all()
+    let router = Router::new(cfg.effective_lanes()).with_not_ready(cfg.lane_not_ready_reasons());
+    router.probe_all().into_iter().map(|model| with_key_step(cfg, model)).collect()
+}
+
+/// Probe one lane of `cfg`.
+pub fn probe_one_for_config(cfg: &EvaConfig, lane: &Lane) -> EndpointHealth {
+    let router = Router::new(Vec::new()).with_not_ready(cfg.lane_not_ready_reasons());
+    with_key_step(cfg, router.probe_lane(lane))
+}
+
+/// Say exactly where a missing key belongs.
+fn with_key_step(cfg: &EvaConfig, mut model: EndpointHealth) -> EndpointHealth {
+    if let Some(step) = cfg.lane_key_step(&model.tier).filter(|_| model.enabled) {
+        model.next_step = step;
+    }
+    model
 }
 
 /// Probe all legacy `[models.tier...]` endpoints.
@@ -283,7 +300,7 @@ pub fn chat_with_lanes(
     progress: Progress<'_>,
     max_tokens: u32,
 ) -> RouterReply {
-    Router::new(lanes.to_vec()).chat(
+    Router::new(crate::server_effort::decided(lanes)).with_sign_ins(eva_turns::ask_sign_in).chat(
         RouteRequest {
             dot_name,
             purpose,
@@ -310,12 +327,18 @@ pub struct DetailedRouterReply {
     pub reply: RouterReply,
     pub waited_for_loading: bool,
     pub empty_attempt: Option<EmptyAttempt>,
+    /// What Google said about the API key of a lane, by lane `id`.
+    pub key_problems: BTreeMap<String, &'static str>,
+    /// Plain failure reasons observed from Codex CLI or sign-in lanes, by lane `id`.
+    pub lane_problems: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
 struct ObservedClassicState {
     waited_for_loading: bool,
     last_empty_attempt: Option<EmptyAttempt>,
+    /// By key, because a request does not name its lane.
+    key_problems: Vec<(eva_router::ApiKey, &'static str)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,16 +351,24 @@ enum HealthStatus {
 struct ObservingHttpClient<'a, H: HttpClient> {
     inner: H,
     lanes: &'a [Lane],
+    /// When the turn ends, whichever lane is being tried.
+    until: Option<Instant>,
     state: Mutex<ObservedClassicState>,
 }
 
 impl<'a, H: HttpClient> ObservingHttpClient<'a, H> {
-    fn new(inner: H, lanes: &'a [Lane]) -> Self {
+    fn new(inner: H, lanes: &'a [Lane], until: Option<Instant>) -> Self {
         Self {
             inner,
             lanes,
+            until,
             state: Mutex::new(ObservedClassicState::default()),
         }
+    }
+
+    /// A lane's own time limit, cut to what is left of the turn.
+    fn within_turn(&self, limit: Duration) -> Duration {
+        self.until.map_or(limit, |until| limit.min(until.saturating_duration_since(Instant::now())))
     }
 
     fn lane_for_url(&self, url: &str) -> Option<(String, String)> {
@@ -438,8 +469,18 @@ impl<H: HttpClient> HttpClient for &ObservingHttpClient<'_, H> {
             }
         }
 
+        let timeout = self.within_turn(timeout);
+        if timeout.is_zero() {
+            return Err(HttpError::Transport("timed out: no time is left for this answer".into()));
+        }
         let started = Instant::now();
         let first = self.inner.post_json(url, headers, &req_body, timeout);
+        let key = headers.iter().find(|(name, _)| *name == eva_router::GOOGLE_KEY_HEADER);
+        if let (Some((_, key)), Err(HttpError::Status(code, said))) = (key, &first) {
+            if let Some(problem) = eva_router::google_key_problem(*code, said) {
+                self.state.lock().unwrap_or_else(|e| e.into_inner()).key_problems.push((eva_router::ApiKey::new(key), problem));
+            }
+        }
         let resp = match first {
             Ok(v) => Ok(v),
             Err(err) => {
@@ -457,15 +498,15 @@ impl<H: HttpClient> HttpClient for &ObservingHttpClient<'_, H> {
                     let wait_budget = if is_loading_503 {
                         timeout.saturating_sub(started.elapsed())
                     } else {
-                        timeout
+                        self.within_turn(timeout)
                     };
                     if !wait_budget.is_zero() {
                         if let Some(remaining) = self.wait_while_loading(url, headers, wait_budget) {
-                            let retry_timeout = if is_loading_503 {
+                            let retry_timeout = self.within_turn(if is_loading_503 {
                                 remaining
                             } else {
                                 remaining.max(timeout)
-                            };
+                            });
                             if !retry_timeout.is_zero() {
                                 if let Ok(mut st) = self.state.lock() {
                                     st.waited_for_loading = true;
@@ -549,7 +590,7 @@ fn build_health_url(url: &str) -> String {
 }
 
 /// Route a chat request across an ordered list of [`Lane`]s while observing loading retries
-/// and empty-answer causes on the classic path.
+/// and empty-answer causes on the classic path. `until` ends all of it, whichever lane is tried.
 #[allow(clippy::too_many_arguments)]
 pub fn chat_with_lanes_detailed(
     lanes: &[Lane],
@@ -560,9 +601,20 @@ pub fn chat_with_lanes_detailed(
     user_msg: &str,
     progress: Progress<'_>,
     max_tokens: u32,
+    until: Option<Instant>,
 ) -> DetailedRouterReply {
-    let http = ObservingHttpClient::new(UreqHttpClient, lanes);
-    let reply = Router::with_env(lanes.to_vec(), &http, StdCommandRunner, SystemClock).chat(
+    let http = ObservingHttpClient::new(UreqHttpClient, lanes, until);
+    let mut tried = crate::server_effort::decided(lanes);
+    if let Some(until) = until {
+        // For a command line, 0 means that it has no limit of its own.
+        let left = until.saturating_duration_since(Instant::now()).as_secs().max(1);
+        for limit in tried.iter_mut().map(|l| &mut l.limits.timeout_secs) {
+            *limit = if *limit == 0 { left } else { left.min(*limit) };
+        }
+    }
+    let cmd = ObservingCommandRunner::new(StdCommandRunner, &tried);
+    let observer = SignInObserver::start();
+    let reply = Router::with_env(tried.clone(), &http, &cmd, SystemClock).with_sign_ins(ask_sign_in_observed).chat(
         RouteRequest {
             dot_name,
             purpose,
@@ -573,12 +625,135 @@ pub fn chat_with_lanes_detailed(
         },
         progress,
     );
+    let mut lane_problems = observer.finish();
+    lane_problems.extend(cmd.problems.into_inner().unwrap_or_default());
     let st = http.state.into_inner().unwrap_or_default();
     DetailedRouterReply {
         reply,
         waited_for_loading: st.waited_for_loading,
         empty_attempt: st.last_empty_attempt,
+        key_problems: key_problems(lanes, &st.key_problems),
+        lane_problems,
     }
+}
+
+thread_local! {
+    static SIGN_IN_PROBLEMS: std::cell::RefCell<Option<BTreeMap<String, String>>> = const { std::cell::RefCell::new(None) };
+}
+
+struct SignInObserver;
+
+impl SignInObserver {
+    fn start() -> Self {
+        SIGN_IN_PROBLEMS.with(|slot| *slot.borrow_mut() = Some(BTreeMap::new()));
+        Self
+    }
+    fn finish(self) -> BTreeMap<String, String> {
+        SIGN_IN_PROBLEMS.with(|slot| slot.borrow_mut().take()).unwrap_or_default()
+    }
+}
+
+impl Drop for SignInObserver {
+    fn drop(&mut self) {
+        SIGN_IN_PROBLEMS.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn ask_sign_in_observed(lane: &Lane, request: &RouteRequest<'_>) -> Result<(String, String), String> {
+    eva_turns::ask_sign_in(lane, request).map_err(|err| {
+        let text = err.strip_prefix("model error: ").unwrap_or(&err);
+        if let Some(reason) = eva_turns::codex::from_text(text) {
+            SIGN_IN_PROBLEMS.with(|slot| {
+                if let Some(map) = slot.borrow_mut().as_mut() {
+                    map.insert(lane.id.clone(), reason.into_message());
+                }
+            });
+        }
+        err
+    })
+}
+
+struct ObservingCommandRunner<'a, C> {
+    inner: C,
+    lanes: &'a [Lane],
+    problems: Mutex<BTreeMap<String, String>>,
+}
+
+impl<'a, C> ObservingCommandRunner<'a, C> {
+    fn new(inner: C, lanes: &'a [Lane]) -> Self {
+        Self { inner, lanes, problems: Mutex::default() }
+    }
+
+    fn observe(&self, program: &str, args: &[&str], out: &eva_router::CommandOutput) {
+        if out.success {
+            return;
+        }
+        let Some(lane) = matching_cli_lane(self.lanes, program, args) else { return };
+        if !is_codex_cli(lane, program, args) {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if let Some(reason) = eva_turns::codex::from_output(&out.stdout, &out.stderr, now) {
+            self.problems
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(lane.id.clone(), reason.into_message());
+        }
+    }
+}
+
+impl<C: eva_router::CommandRunner> eva_router::CommandRunner for &ObservingCommandRunner<'_, C> {
+    fn run(&self, program: &str, args: &[&str], stdin: Option<&str>, timeout: Duration) -> Result<eva_router::CommandOutput, String> {
+        let out = self.inner.run(program, args, stdin, timeout)?;
+        self.observe(program, args, &out);
+        Ok(out)
+    }
+
+    fn run_with_optional_timeout(
+        &self,
+        program: &str,
+        args: &[&str],
+        stdin: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<eva_router::CommandOutput, String> {
+        let out = self.inner.run_with_optional_timeout(program, args, stdin, timeout)?;
+        self.observe(program, args, &out);
+        Ok(out)
+    }
+}
+
+fn matching_cli_lane<'a>(lanes: &'a [Lane], program: &str, args: &[&str]) -> Option<&'a Lane> {
+    lanes.iter().find(|lane| match &lane.kind {
+        LaneKind::Cli { bin, args: lane_args, preset, .. } if bin == program => {
+            if !lane_args.is_empty() {
+                lane_args.len() == args.len() && lane_args.iter().zip(args).all(|(a, b)| a == b)
+            } else if !preset.trim().is_empty() {
+                args.ends_with(&["--preset", preset.as_str()])
+            } else {
+                args.is_empty()
+            }
+        }
+        _ => false,
+    })
+}
+
+fn is_codex_cli(lane: &Lane, program: &str, args: &[&str]) -> bool {
+    let stem = std::path::Path::new(program).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    stem.eq_ignore_ascii_case("codex")
+        || matches!(&lane.kind, LaneKind::Cli { probe_bin, .. } if probe_bin.eq_ignore_ascii_case("codex"))
+        || (args.contains(&"exec") && args.contains(&"--json"))
+}
+
+fn key_problems(lanes: &[Lane], heard: &[(eva_router::ApiKey, &'static str)]) -> BTreeMap<String, &'static str> {
+    let of = |lane: &Lane| match &lane.kind {
+        LaneKind::Vertex { api_key: Some(key), .. } if key.is_empty() => Some(eva_router::GOOGLE_KEY_MISSING),
+        LaneKind::Vertex { api_key: Some(key), .. } => heard.iter().find(|(asked, _)| asked == key).map(|(_, problem)| *problem),
+        _ => None,
+    };
+    lanes.iter().filter_map(|lane| Some((lane.id.clone(), of(lane)?))).collect()
 }
 
 /// Route a chat request across `cfg`'s configured lanes, skipping any lane marked not ready.
@@ -760,6 +935,43 @@ mod tests {
         fn now_ms(&self) -> u64 {
             1_700_000_000_000
         }
+    }
+
+    #[test]
+    fn what_google_said_about_a_key_is_kept_for_the_lane_it_belongs_to() {
+        let keyed = |id: &str, key: &str| format!("[[lanes]]\nid = \"{id}\"\nkind = \"vertex\"\nmodel = \"demo\"\n{key}\n");
+        let mut cfg = load_config_str(&[
+            keyed("refused", "api_key = \"demo-google-key-1\""),
+            keyed("missing", "api_key = \"demo-google-key-2\""),
+            keyed("cloud", "project_id = \"demo-project\""),
+        ].concat()).unwrap();
+        cfg.resolve_lane_keys_with(|_| None, &eva_plugins::MemoryVault::new());
+        let mut lanes = cfg.file_lanes();
+        if let LaneKind::Vertex { api_key, .. } = &mut lanes[1].kind {
+            *api_key = Some(eva_router::ApiKey::new(""));
+        }
+        let fake = RecordingFake::new(vec![Err(HttpError::Status(400, "API key not valid.".into()))], vec![]);
+        let http = ObservingHttpClient::new(FakeHttpRef(&fake), &lanes, None);
+        let headers = [(eva_router::GOOGLE_KEY_HEADER, "demo-google-key-1")];
+        assert!((&http).post_json("https://aiplatform.googleapis.com/v1/demo", &headers, &json!({}), Duration::from_secs(5)).is_err());
+        let told = key_problems(&lanes, &http.state.lock().unwrap().key_problems);
+        let expected = [("missing", eva_router::GOOGLE_KEY_MISSING), ("refused", eva_router::GOOGLE_KEY_REFUSED)];
+        assert_eq!(told.iter().map(|(id, why)| (id.as_str(), *why)).collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn a_turn_that_is_nearly_over_cuts_the_time_limit_of_every_lane() {
+        let fake = RecordingFake::new(vec![Ok(json!({"choices": [{"message": {"content": "Hi."}}]}))], vec![]);
+        let ask = |until| {
+            let http = ObservingHttpClient::new(FakeHttpRef(&fake), &[], until);
+            (&http).post_json("http://127.0.0.1:1/v1/chat/completions", &[], &json!({}), Duration::from_secs(240))
+        };
+        let now = Instant::now();
+        assert!(ask(Some(now + Duration::from_secs(20))).is_ok());
+        assert!(ask(Some(now)).unwrap_err().to_string().contains("timed out"));
+        let calls = fake.calls.borrow();
+        assert_eq!(calls.len(), 1, "no lane is asked once the time is up");
+        assert!(matches!(calls[0], RecordedCall::HttpPost { timeout_secs, .. } if timeout_secs <= 20), "{:?}", calls[0]);
     }
 
     #[test]

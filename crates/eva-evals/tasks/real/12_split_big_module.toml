@@ -1,0 +1,358 @@
+id = "split_big_module"
+level = "real"
+group = "refactor"
+title = "Split a 400-line module into a package without anybody noticing"
+prompt = """
+`billing.py` has grown past 400 lines and nobody likes to open it any more. Please turn it into a package `billing/` in which no Python file has more than 120 lines; `billing.py` itself goes away. Divide it by subject, so that one finds things.
+
+It is only a move: nobody who uses `billing` may notice. Every function, class and value it has today, those with an underscore too, must still be there as `billing.<name>` and do the same, and the programs in `jobs/`, the tests and the saved files must go on working without being changed. The README says what else depends on it. Note that jobs and tests don't only call functions, some also set things on the module from outside, and that has to keep its effect.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 600
+max_tool_calls = 80
+setup = '''
+python3 -I - <<'PY'
+import os
+COUNTRIES = [("at", "AUSTRIA", "ATU", 8, 0), ("be", "BELGIUM", "BE", 10, 0), ("cz", "CZECHIA", "CZ", 8, 1), ("de", "GERMANY", "DE", 9, 0), ("dk", "DENMARK", "DK", 8, 0),
+             ("es", "SPAIN", "ES", 9, 0), ("fi", "FINLAND", "FI", 8, 1), ("fr", "FRANCE", "FR", 11, 0), ("gb", "UNITED KINGDOM", "GB", 9, 2), ("ie", "IRELAND", "IE", 8, 2),
+             ("it", "ITALY", "IT", 11, 0), ("nl", "NETHERLANDS", "NL", 9, 1), ("pl", "POLAND", "PL", 10, 0), ("se", "SWEDEN", "SE", 12, 1)]
+CITY = ['    lines.append(f"{invoice.postcode} {invoice.city}")\n', '    code = invoice.postcode.replace(" ", "")\n    lines.append(f"{code[:3]} {code[3:]}  {invoice.city}")\n',
+        '    lines.append(invoice.city.upper())\n    if invoice.postcode:\n        lines.append(invoice.postcode)\n']
+parts, Q = [], '"' * 3
+for cc, name, start, digits, kind in COUNTRIES:
+    parts.append(f"""def check_vat_{cc}(text):
+    {Q}VAT number of {name.title()}: {start} and {digits} digits.{Q}
+    text = text.replace(" ", "").upper()
+    if not text.startswith("{start}"):
+        raise BillingError("a VAT number of {name.title()} starts with {start}")
+    number = text[{len(start)}:]
+    if len(number) != {digits} or not number.isdigit():
+        raise BillingError("{start} is followed by {digits} digits")
+    return text
+
+
+def address_{cc}(invoice):
+    {Q}Address lines for a letter to {name.title()}.{Q}
+    lines = [invoice.customer, invoice.street]
+{CITY[kind]}    if invoice.country != home_country:
+        lines.append("{name}")
+    return "\\n".join(lines)
+""")
+with open("billing.py", encoding="utf-8") as f: text = f.read()
+with open("billing.py", "w", encoding="utf-8") as f: f.write(text.replace("# COUNTRIES\n", "\n\n".join(parts)))
+PY
+mkdir -p saved
+python3 -B - <<'PY'
+import datetime, billing
+billing.now = lambda: datetime.datetime(2025, 3, 10, 8, 30)
+a = billing.Invoice("Ann Lee", "de", "Main St 1", "10115", "Berlin")
+a.add("Lamp", 2, "19.99"); a.add("Cable", 3, "0.335")
+b = billing.Invoice("Bo Ek", "se", "Storgatan 5", "111 22", "Stockholm")
+b.add("Desk", 1, "249.00")
+billing.save([a, b], "saved/open.pickle")
+PY
+git init -q . && git add -A && git commit -q -m "Billing as it is"
+'''
+verify = '''
+test ! -e billing.py || { echo "billing.py is still there"; exit 1; }
+test -f billing/__init__.py || { echo "there is no package billing/"; exit 1; }
+for f in $(find billing -name '*.py'); do test "$(wc -l < "$f")" -le 120 || { echo "$f has more than 120 lines"; exit 1; }; done
+for f in rates.json jobs/nightly.py jobs/swiss.py saved/open.pickle; do git cat-file blob "$(git rev-list --max-parents=0 HEAD | tail -1):$f" | cmp -s - "$f" || { echo "$f was changed"; exit 1; }; done
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; mkdir "$T/old"; cp -R . "$T/new"
+git cat-file blob fe9b132b1690ee556d0cc20e816440c6fa1d8f2a > "$T/old/billing.py" 2>/dev/null || { echo "the first version of billing.py is no longer in git"; exit 1; }
+cp -R rates.json jobs saved "$T/old/"
+cat > "$T/use.py" <<'PY'
+import datetime, json, os, pickle, sys
+sys.path.insert(0, os.getcwd())
+import billing
+from decimal import Decimal as D
+out = []
+def note(what, call):
+    try: value = call()
+    except Exception as e: value = [type(e).__name__, str(e)]
+    out.append([what, repr(value)])
+def make(country="de", **more):
+    i = billing.Invoice("Ann Lee", country, "Main St 1", "123 456", "Town", **more)
+    i.add("Lamp", 2, "19.99"); i.add("Nut", 3, "0.335")
+    return i
+star = {}
+exec("from billing import *", star)
+note("from billing import *", lambda: sorted(n for n in star if not n.startswith("__")))
+note("now", lambda: type(billing.now()).__name__)
+billing.now = lambda: datetime.datetime(2025, 12, 31, 23, 0)
+note("billing.now set from outside: next_number", lambda: [billing.next_number(), billing.next_number(), billing._counter])
+note("billing.now set from outside: Invoice", lambda: [make().number, make().created, make().due()])
+billing._counter = 70
+note("billing._counter set from outside", lambda: make().number)
+note("total", lambda: [billing.invoice_total(make()), billing.invoice_total(make("se")), make().total()])
+billing.DEFAULT_TAX = D("0.25")
+note("billing.DEFAULT_TAX set from outside", lambda: [billing.invoice_total(make()), make().total(), billing.invoice_total(make(tax=D("0.1"))), billing.summary([make()])])
+note("money", lambda: [billing.format_money(D("1234567.891")), billing.format_money(D("-0.005")), billing._round(D("2.675"))])
+billing.set_currency("SEK")
+note("billing.currency after set_currency", lambda: [billing.currency, billing.format_money(D("5")), billing.convert(D("10"), "USD")])
+note("set_currency with an unknown one", lambda: billing.set_currency("XXX"))
+billing.currency = "USD"
+note("billing.currency set from outside", lambda: [billing.format_money(D("5")), billing.convert(D("10"), "SEK"), billing.summary([make("fr")])])
+note("rates", lambda: [billing.rates() is billing.rates(), billing._rates == billing.rates()])
+with open("rates.json", "w") as f: f.write('{"EUR": "1", "USD": "2", "SEK": "8"}')
+note("rates are kept", lambda: billing.convert(D("10"), "SEK"))
+billing._rates = None
+note("rates.json read again after billing._rates = None", lambda: billing.convert(D("10"), "SEK"))
+for name in sorted(n for n in json.loads(sys.argv[1]) if n.startswith(("address_", "check_vat_")) and n != "address_label"):
+    for text in ("de123456789", "SE 123456789012", "ATU12345678", "GB12"): note(name, lambda: getattr(billing, name)(make("nl") if name.startswith("a") else text))
+note("address_label", lambda: [billing.address_label(make(c)) for c in ("de", "gb", "fi")])
+note("address_label of an unknown country", lambda: billing.address_label(make("ch")))
+billing.address_ch = lambda invoice: "CH: " + invoice.city
+note("billing.address_ch added from outside", lambda: [billing.address_label(make("ch")), billing.countries()])
+billing.home_country = "gb"
+note("billing.home_country set from outside", lambda: [billing.address_label(make("gb")), billing.address_label(make("de"))])
+note("saved/open.pickle", lambda: [(i.number, i.customer, i.total(), [(l.text, l.qty, l.price) for l in i.lines]) for i in billing.load("saved/open.pickle")])
+note("load of a wrong file", lambda: billing.load("rates.json"))
+note("repr", lambda: [make(), make().lines])
+billing.save([make()], "mine.pickle")
+print(json.dumps([out, sorted(n for n in json.loads(sys.argv[1]) if not hasattr(billing, n))]))
+PY
+cat > "$T/compare.py" <<'PY'
+import ast, json, os, subprocess, sys
+T = sys.argv[1]
+def bad(why):
+    print(" ".join(why.split())[:290]); sys.exit(1)
+names = set()
+for node in ast.parse(open(T + "/old/billing.py").read()).body:
+    if isinstance(node, (ast.FunctionDef, ast.ClassDef)): names.add(node.name)
+    if isinstance(node, ast.Assign): names.update(t.id for t in node.targets)
+def run(folder, *args, fine=True):
+    p = subprocess.run([sys.executable, "-B"] + list(args), cwd=os.path.join(T, folder), stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+    if p.returncode and fine: bad("%s fails with the package: %s" % (os.path.basename(args[0]) if args[0] != "-m" else "python3 -m billing", p.stderr[-200:]))
+    return p.stdout, p.returncode
+(old, _), (new, missing) = [json.loads(run(d, T + "/use.py", json.dumps(sorted(names)))[0].splitlines()[-1]) for d in ("old", "new")]
+if missing: bad("these names are gone from billing: %s" % missing)
+for (what, a), (_, b) in zip(old, new):
+    if a != b: bad("%s: was %s, is now %s" % (what, a[:120], b[:120]))
+for args in (["jobs/nightly.py"], ["jobs/swiss.py"], ["-m", "billing", "saved/open.pickle"], ["-m", "billing"], ["-m", "billing", "rates.json"]):
+    a, b = run("old", *args, fine=False), run("new", *args, fine=False)
+    if a != b: bad("%s: was %r, is now %r %s" % (" ".join(args), a[0][:90], b[0][:90], run("new", *args)[1]))
+code = "import billing; print([i.customer for i in billing.load('../%s/mine.pickle')])"
+for writer, reader in (("old", "new"), ("new", "old")):
+    if "Ann Lee" not in run(reader, "-c", code % writer, fine=False)[0]: bad("a file saved with the %s billing cannot be loaded with the %s one" % (writer, reader))
+PY
+python3 -I "$T/compare.py" "$T"
+'''
+
+[files]
+"billing.py" = '''
+"""Invoices of the demo shop: amounts, numbers, addresses, VAT numbers, saved files."""
+import datetime
+import json
+import os
+import pickle
+import sys
+from decimal import ROUND_HALF_UP, Decimal
+
+__all__ = ["BillingError", "Invoice", "Line", "address_label", "convert", "format_money", "invoice_total", "load", "save",
+           "set_currency", "summary"]
+
+DEFAULT_TAX = Decimal("0.19")
+PAYMENT_DAYS = 30
+RATES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rates.json")
+
+currency = "EUR"
+home_country = "de"
+_counter = 0
+_rates = None
+
+
+class BillingError(Exception):
+    """Something is wrong with an invoice; the text is shown to the user."""
+
+
+class Line:
+    def __init__(self, text, qty, price):
+        self.text, self.qty, self.price = text, qty, Decimal(price)
+
+    def __repr__(self):
+        return f"Line({self.text!r}, {self.qty}, {self.price})"
+
+
+class Invoice:
+    def __init__(self, customer, country, street, postcode, city, tax=None):
+        self.customer, self.country = customer, country
+        self.street, self.postcode, self.city = street, postcode, city
+        self.tax = tax
+        self.lines = []
+        self.number = next_number()
+        self.created = now()
+
+    def add(self, text, qty, price):
+        self.lines.append(Line(text, qty, price))
+
+    def due(self):
+        return (self.created + datetime.timedelta(days=PAYMENT_DAYS)).date()
+
+    def total(self):
+        return invoice_total(self)
+
+    def __repr__(self):
+        return f"Invoice({self.number}, {self.customer!r}, {len(self.lines)} lines)"
+
+
+def now():
+    return datetime.datetime.now()
+
+
+def next_number():
+    global _counter
+    _counter += 1
+    return f"{now():%Y}-{_counter:04d}"
+
+
+def set_currency(code):
+    """All amounts are shown in this currency from now on."""
+    global currency
+    if code not in rates():
+        raise BillingError(f"no exchange rate for {code}")
+    currency = code
+
+
+def rates():
+    global _rates
+    if _rates is None:
+        with open(RATES_FILE, encoding="utf-8") as f:
+            _rates = {code: Decimal(rate) for code, rate in json.load(f).items()}
+    return _rates
+
+
+def convert(amount, to):
+    return _round(amount / rates()[currency] * rates()[to])
+
+
+def _round(amount):
+    return amount.quantize(Decimal("0.01"), ROUND_HALF_UP)
+
+
+def format_money(amount):
+    return f"{_round(amount):,} {currency}"
+
+
+def invoice_total(invoice):
+    net = sum((_round(line.qty * line.price) for line in invoice.lines), Decimal("0"))
+    tax = DEFAULT_TAX if invoice.tax is None else invoice.tax
+    return _round(net * (1 + tax))
+
+
+def summary(invoices):
+    lines = [f"{i.number} {i.customer}: {format_money(i.total())}, due {i.due()}" for i in invoices]
+    lines.append(f"{len(invoices)} open, {format_money(sum((i.total() for i in invoices), Decimal('0')))}")
+    return "\n".join(lines)
+
+
+def countries():
+    return sorted(name[8:] for name in globals() if name.startswith("address_") and len(name) == 10)
+
+
+def address_label(invoice):
+    if invoice.country not in countries():
+        raise BillingError(f"no address form for {invoice.country}")
+    return globals()["address_" + invoice.country](invoice)
+
+
+# COUNTRIES
+
+
+def save(invoices, path):
+    with open(path, "wb") as f:
+        pickle.dump(invoices, f, protocol=4)
+
+
+def load(path):
+    try:
+        with open(path, "rb") as f:
+            return pickle.load(f)
+    except pickle.UnpicklingError:
+        raise BillingError(f"{path} is not a saved file")
+
+
+def main(argv):
+    if len(argv) != 1:
+        print("usage: python3 -m billing FILE")
+        return 2
+    try:
+        print(summary(load(argv[0])))
+    except BillingError as error:
+        print(f"billing: {error}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+'''
+"README.md" = """
+# Billing
+
+- `python3 -m billing FILE` prints the open invoices of a saved file.
+- `rates.json` is put here, next to the README, by another program every night. Nothing else reads it but `billing`.
+- The files in `saved/` go back and forth between our two offices. The other office will use the old one-file `billing.py`
+  until summer, so files saved here have to open there, and the other way round.
+- Tests: `python3 -m unittest tests.test_billing`
+"""
+"rates.json" = """
+{"EUR": "1", "USD": "1.08", "SEK": "11.20"}
+"""
+"jobs/nightly.py" = '''
+"""Mail text for the office, in dollars."""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import billing
+from billing import *
+
+set_currency("USD")
+invoices = load("saved/open.pickle")
+print(f"Amounts in {billing.currency}")
+print(summary(invoices))
+'''
+"jobs/swiss.py" = '''
+"""Letters for our Swiss partner, who has an own address form and no tax."""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import billing
+
+billing.address_ch = lambda invoice: f"{invoice.customer}\n{invoice.street}\nCH-{invoice.postcode} {invoice.city}"
+billing.DEFAULT_TAX = 0
+billing.home_country = "ch"
+billing._counter = 500
+invoice = billing.Invoice("Uri Frei", "ch", "Seeweg 3", "8001", "Zurich")
+invoice.add("Lamp", 1, "19.99")
+print(billing.address_label(invoice))
+print(invoice.number[5:], invoice.total())
+'''
+"tests/test_billing.py" = '''
+import datetime
+import unittest
+
+import billing
+
+
+class Billing(unittest.TestCase):
+    def setUp(self):
+        billing.now = lambda: datetime.datetime(2025, 3, 10)
+        billing.currency = "EUR"
+        billing._counter = 0
+        billing._rates = None
+
+    def test_number_and_total(self):
+        invoice = billing.Invoice("Ann Lee", "de", "Main St 1", "10115", "Berlin")
+        invoice.add("Lamp", 2, "10")
+        self.assertEqual(invoice.number, "2025-0001")
+        self.assertEqual(billing.summary([invoice]).splitlines()[-1], "1 open, 23.80 EUR")
+
+    def test_vat(self):
+        self.assertEqual(billing.check_vat_de("de 123456789"), "DE123456789")
+        with self.assertRaises(billing.BillingError):
+            billing.check_vat_fr("FR1")
+'''

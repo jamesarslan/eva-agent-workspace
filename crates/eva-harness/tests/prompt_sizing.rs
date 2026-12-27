@@ -316,7 +316,8 @@ fn compact_tool_set_starts_minimal_and_loads_deferred_tools_with_approval_and_ro
         context_budget: ContextBudget::new(8_000, 1_024, 0.80),
         ..HarnessConfig::default()
     }
-    .with_builtin_instructions();
+    .with_builtin_instructions()
+    .with_fewer_tools_when_small();
     let harness = Harness::new(ws, cfg);
     let mut session = Session::create(tmp.path().join(".sessions"), "compact-loop").unwrap();
 

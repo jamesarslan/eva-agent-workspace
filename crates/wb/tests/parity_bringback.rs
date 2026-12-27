@@ -47,7 +47,7 @@ fn init_git_repo(label: &str) -> (PathBuf, PathBuf) {
 
 fn run_wb(home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wb"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("USERPROFILE", home)
         .env("EVA_HOME", home)
         .env_remove("WB_CRITIC")
@@ -514,6 +514,78 @@ fn launch_coding_agent_passes_chosen_model_and_plugin_handoff_safely() {
         handoff_doc["mcpServers"]["linear"]["envRef"],
         "WB_PLUGIN_LINEAR_TOKEN"
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A stand-in for `omp` that knows OMP's own flags and refuses any other, as the real one does.
+#[cfg(unix)]
+fn create_strict_omp(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = root.join("omp");
+    fs::write(
+        &path,
+        r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --model|--preset) shift 2 ;;
+    --plugin-dir)
+      cat "$2/.claude-plugin/plugin.json" "$2/.mcp.json" || exit 3
+      shift 2 ;;
+    *) echo "Error: unknown flag: $1" >&2; exit 2 ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_omp_with_a_plugin_uses_a_flag_omp_has_and_evas_own_server() {
+    let (root, repo) = init_git_repo("launch-omp-plugin");
+    let home = root.join("home");
+    let data = root.join("eva-data");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    let omp = create_strict_omp(&root);
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::copy(&omp, bin.join("eva")).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let launch = |plugin: &str| {
+        run_wb(
+            &home,
+            &[
+                "launch", "--repo", &repo.to_string_lossy(), "--profile", "omp", "--model", "demo/small",
+                "--plugin", plugin, "--trust", "--json",
+            ],
+            &[
+                ("WB_LAUNCH_BIN", &omp.to_string_lossy()),
+                ("EVA_HOME", &data.to_string_lossy()),
+                ("PATH", &path),
+            ],
+        )
+    };
+    let store = eva_plugins::PluginStore::with_default_catalog(&data, eva_plugins::MemoryVault::new()).unwrap();
+    let account = store
+        .save_unassigned_account("kubernetes", "Demo", &Default::default(), &Default::default())
+        .unwrap();
+
+    let refused = launch("kubernetes");
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("No 'kubernetes' account is shared with OMP."));
+
+    store.set_allowed_tools(&account.id, &["list_pods"]).unwrap();
+    store.set_omp_chat_tools(&account.id, &["list_pods".into()]).unwrap();
+    let out = launch("kubernetes");
+    let result: Value = serde_json::from_slice(&out.stdout).expect("launch json");
+    assert_eq!(result["exit_code"], 0, "{result}");
+    let seen = result["stdout"].as_str().unwrap();
+    assert!(seen.contains(r#""name":"eva""#) && seen.contains("--plugins-only") && seen.contains(&account.id), "{seen}");
+    assert_eq!(result["plan"]["plugin_handoff"]["uses_mcp_config_flag"], false);
 
     let _ = fs::remove_dir_all(&root);
 }

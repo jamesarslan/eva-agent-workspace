@@ -17,8 +17,8 @@ use axum::routing::{get, post};
 use axum::Router;
 use chrono::{SecondsFormat, Utc};
 use eva_sessions::{
-    find_with_env, read_session_turns, recent_with_env, resume_args, stores, typed, Env, OsEnv,
-    SessionSummary, StoreKind, Turn,
+    list, one, read, read_session_turns, resume_args, same_folder, still_open, stores, typed, Env,
+    Find, Found, OsEnv, SessionSummary, StoreKind, Turn,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -140,6 +140,14 @@ struct ListSessionsQuery {
     limit: Option<String>,
     #[serde(default)]
     harness: Option<String>,
+    /// `1` for the sessions of every folder.
+    #[serde(default)]
+    all: Option<String>,
+    #[serde(default)]
+    words: Option<String>,
+    /// The `next` of the page before.
+    #[serde(default)]
+    before: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -148,6 +156,9 @@ struct SessionDetailQuery {
     folder: Option<String>,
     #[serde(default)]
     limit: Option<String>,
+    /// The `first` of the turns that are known already.
+    #[serde(default)]
+    before: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -156,44 +167,62 @@ struct SessionActionBody {
     folder: Option<String>,
 }
 
+/// What every answer says about one session.
 #[derive(Debug, Clone, Serialize)]
-struct SessionListItem {
+struct SessionItem {
     id: String,
+    /// The agent's own id for the conversation. A Work session has the same id.
+    session_id: String,
     tool: String,
     harness: String,
     store: StoreKind,
     title: String,
+    folder: String,
+    /// The last part of the folder.
+    project: String,
+    /// The folder is gone, so the session can only be read.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    folder_missing: bool,
     when: String,
     date: String,
     updated: String,
-    turns: Option<usize>,
+    /// Its program still has it open.
+    running: bool,
+    /// Eva can go on with it in Work.
+    can_continue: bool,
     command: String,
     ended: bool,
     ended_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SessionListItem {
+    #[serde(flatten)]
+    session: SessionItem,
+    /// Counted only in the list of one folder, because that reads the files.
+    turns: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct SessionListResponse {
     checked_at: String,
     folder: String,
+    /// There is no folder at this path on this computer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    folder_missing: bool,
     sessions: Vec<SessionListItem>,
+    /// Where the next page starts, when there is one.
+    next: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct SessionDetailResponse {
-    id: String,
-    tool: String,
-    harness: String,
-    store: StoreKind,
-    folder: String,
-    title: String,
-    when: String,
-    date: String,
-    updated: String,
-    command: String,
-    ended: bool,
-    ended_at: Option<String>,
+    #[serde(flatten)]
+    session: SessionItem,
+    /// How many there are up to the last one of these. That is all of them without `before`.
     total_turns: usize,
+    /// The place of the first of these turns in the session, from 0.
+    first: usize,
     turns: Vec<Turn>,
 }
 
@@ -266,7 +295,7 @@ fn parse_limit(raw: Option<&str>, default_val: usize, max_val: usize) -> Result<
 
 fn resolve_folder(st: &SessionsState, requested: Option<&str>) -> PathBuf {
     match requested.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => PathBuf::from(raw),
+        Some(raw) => crate::config::expand_tilde(raw),
         None => st.resolve_default_folder(),
     }
 }
@@ -281,9 +310,9 @@ fn allowed_root_for_summary(env: &dyn Env, summary: &SessionSummary) -> Option<P
     candidates.into_iter().next().map(|loc| loc.root)
 }
 
-fn read_turns_best_effort(env: &dyn Env, summary: &SessionSummary) -> Option<Vec<Turn>> {
+fn count_turns(env: &dyn Env, summary: &SessionSummary) -> Option<usize> {
     let root = allowed_root_for_summary(env, summary)?;
-    read_session_turns(summary, &root).ok()
+    read_session_turns(summary, &root).ok().map(|turns| turns.len())
 }
 
 fn summary_when(summary: &SessionSummary) -> String {
@@ -292,6 +321,50 @@ fn summary_when(summary: &SessionSummary) -> String {
     } else {
         summary.date.clone()
     }
+}
+
+fn item(found: Found, ended: &PersistedSessionsState) -> SessionItem {
+    let ended_at = ended.ended.get(&found.session.id).map(|record| record.ended_at.clone());
+    let (project, can_continue) = (found.project().to_owned(), found.can_continue());
+    let row = found.session;
+    SessionItem {
+        when: summary_when(&row),
+        id: row.id,
+        session_id: row.session,
+        tool: row.harness.clone(),
+        harness: row.harness,
+        store: row.store,
+        title: row.title,
+        folder_missing: !crate::config::expand_tilde(&found.folder).is_dir(),
+        folder: found.folder,
+        project,
+        date: row.date,
+        updated: row.updated,
+        running: found.running,
+        can_continue,
+        command: row.command,
+        ended: ended_at.is_some(),
+        ended_at,
+    }
+}
+
+/// Finds a session by its id, in the folder that was asked for or in any.
+fn find(st: &SessionsState, id: &str, folder: Option<&str>) -> Result<Found, Response> {
+    let asked = folder.map(str::trim).filter(|folder| !folder.is_empty());
+    let here = |found: &Found| {
+        asked.is_none_or(|asked| {
+            let folder = crate::config::expand_tilde(asked).to_string_lossy().into_owned();
+            found.folder == asked || found.folder == folder || same_folder(&found.folder, &folder)
+        })
+    };
+    let mut found = one(st.env.as_ref(), id).filter(here).ok_or_else(|| {
+        err(StatusCode::NOT_FOUND, "not_found", format!("No coding session with id '{id}'."))
+    })?;
+    // The page compares it with the folder it asked for.
+    if let Some(asked) = asked {
+        found.folder = asked.to_owned();
+    }
+    Ok(found)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -310,53 +383,34 @@ async fn api_list_sessions(
         Ok(n) => n,
         Err(r) => return r,
     };
+    let all = matches!(q.all.as_deref(), Some("1" | "true"));
     let folder = resolve_folder(&st, q.folder.as_deref());
-    let harness = q
-        .harness
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let said = |text: Option<String>| text.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+    let (harness, words, before) = (said(q.harness), said(q.words), said(q.before));
 
     let res = tokio::task::spawn_blocking(move || {
-        let folder_str = folder.to_string_lossy().into_owned();
-        if !folder.is_dir() {
-            return SessionListResponse {
-                checked_at: now_iso(),
-                folder: folder_str,
-                sessions: Vec::new(),
-            };
-        }
-        let data_dir = st.resolve_eva_home();
-        let persisted = load_persisted_state(&data_dir);
-        let found = recent_with_env(st.env.as_ref(), &folder_str, harness.as_deref(), Some(limit));
-        let sessions = found
-            .into_iter()
-            .map(|row| {
-                let turns = read_turns_best_effort(st.env.as_ref(), &row).map(|t| t.len());
-                let ended_rec = persisted.ended.get(&row.id);
-                let when = summary_when(&row);
-                SessionListItem {
-                    id: row.id,
-                    tool: row.harness.clone(),
-                    harness: row.harness,
-                    store: row.store,
-                    title: row.title,
-                    when,
-                    date: row.date,
-                    updated: row.updated,
-                    turns,
-                    command: row.command,
-                    ended: ended_rec.is_some(),
-                    ended_at: ended_rec.map(|r| r.ended_at.clone()),
-                }
-            })
-            .collect();
-        SessionListResponse {
+        let folder = if all { String::new() } else { folder.to_string_lossy().into_owned() };
+        let mut answer = SessionListResponse {
             checked_at: now_iso(),
-            folder: folder_str,
-            sessions,
+            folder: folder.clone(),
+            folder_missing: !all && !Path::new(&folder).is_dir(),
+            sessions: Vec::new(),
+            next: None,
+        };
+        if answer.folder_missing {
+            return answer;
         }
+        let env = st.env.as_ref();
+        let ended = load_persisted_state(&st.resolve_eva_home());
+        let folder = (!all).then_some(folder);
+        let page = list(env, &Find { folder, project: None, words, harness, before, limit });
+        let row = |found: Found| SessionListItem {
+            turns: if all { None } else { count_turns(env, &found.session) },
+            session: item(found, &ended),
+        };
+        answer.sessions = page.sessions.into_iter().map(row).collect();
+        answer.next = page.next;
+        answer
     })
     .await;
 
@@ -383,49 +437,17 @@ async fn api_get_session(
         Ok(n) => n,
         Err(r) => return r,
     };
-    let folder = resolve_folder(&st, q.folder.as_deref());
     let id = id.trim().to_string();
 
     let res = tokio::task::spawn_blocking(move || {
-        let folder_str = folder.to_string_lossy().into_owned();
-        if !folder.is_dir() {
-            return Err(err(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                format!("No coding session with id '{id}'."),
-            ));
-        }
-        let Some(row) = find_with_env(st.env.as_ref(), &folder_str, &id) else {
-            return Err(err(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                format!("No coding session with id '{id}'."),
-            ));
-        };
-        let all_turns = read_turns_best_effort(st.env.as_ref(), &row).unwrap_or_default();
-        let total_turns = all_turns.len();
-        let start = total_turns.saturating_sub(turns_limit);
-        let turns = all_turns.into_iter().skip(start).collect();
-
-        let data_dir = st.resolve_eva_home();
-        let persisted = load_persisted_state(&data_dir);
-        let ended_rec = persisted.ended.get(&row.id);
-        let when = summary_when(&row);
+        let found = find(&st, &id, q.folder.as_deref())?;
+        let part = read(st.env.as_ref(), &id, q.before, turns_limit)
+            .map_err(|e| err(StatusCode::UNPROCESSABLE_ENTITY, "unreadable", e.to_string()))?;
         Ok(SessionDetailResponse {
-            id: row.id,
-            tool: row.harness.clone(),
-            harness: row.harness,
-            store: row.store,
-            folder: folder_str,
-            title: row.title,
-            when,
-            date: row.date,
-            updated: row.updated,
-            command: row.command,
-            ended: ended_rec.is_some(),
-            ended_at: ended_rec.map(|r| r.ended_at.clone()),
-            total_turns,
-            turns,
+            session: item(found, &load_persisted_state(&st.resolve_eva_home())),
+            total_turns: part.first + part.turns.len(),
+            first: part.first,
+            turns: part.turns,
         })
     })
     .await;
@@ -454,18 +476,10 @@ async fn api_end_session(
     let requested_folder = q
         .folder
         .or_else(|| body.and_then(|Json(b)| b.folder));
-    let folder = resolve_folder(&st, requested_folder.as_deref());
     let id = id.trim().to_string();
 
     let res = tokio::task::spawn_blocking(move || {
-        let folder_str = folder.to_string_lossy().into_owned();
-        if !folder.is_dir() || find_with_env(st.env.as_ref(), &folder_str, &id).is_none() {
-            return Err(err(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                format!("No coding session with id '{id}'."),
-            ));
-        }
+        find(&st, &id, requested_folder.as_deref())?;
         let data_dir = st.resolve_eva_home();
         let mut persisted = load_persisted_state(&data_dir);
         let ended_at = now_iso();
@@ -497,6 +511,32 @@ async fn api_end_session(
     }
 }
 
+/// What a conversation held before Eva went on with it: its row in the history, and how many turns.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct Before {
+    pub id: String,
+    pub turns: usize,
+}
+
+impl Before {
+    /// `None` when nothing can be read. The conversation goes on all the same.
+    pub(crate) fn of(env: &dyn Env, found: &Found) -> Option<Self> {
+        let id = found.session.id.clone();
+        let turns = read(env, &id, None, 0).ok()?.first;
+        (turns > 0).then_some(Self { id, turns })
+    }
+}
+
+/// What is known of a conversation by the name its own program gives it. An error says why nobody
+/// may go on with it now: that program still has it open, and two programs must not write one file.
+pub(crate) fn before_going_on(env: &dyn Env, session: &str) -> Result<Option<Before>, String> {
+    let found: Vec<Found> = eva_sessions::named(env, session).into_iter().filter(|found| found.session.session == session).collect();
+    match found.iter().find(|found| found.running) {
+        Some(open) => Err(still_open(&open.session.harness)),
+        None => Ok(found.first().and_then(|found| Before::of(env, found))),
+    }
+}
+
 async fn api_resume_session(
     State(st): State<SessionsState>,
     headers: HeaderMap,
@@ -510,25 +550,19 @@ async fn api_resume_session(
     let requested_folder = q
         .folder
         .or_else(|| body.and_then(|Json(b)| b.folder));
-    let folder = resolve_folder(&st, requested_folder.as_deref());
     let id = id.trim().to_string();
 
     let res = tokio::task::spawn_blocking(move || {
-        let folder_str = folder.to_string_lossy().into_owned();
-        if !folder.is_dir() {
-            return Err(err(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                format!("No coding session with id '{id}'."),
-            ));
+        let found = find(&st, &id, requested_folder.as_deref())?;
+        // Asked now and not when the list was made: it may have been opened since.
+        if found.running {
+            return Err(err(StatusCode::CONFLICT, "still_open", still_open(&found.session.harness)));
         }
-        let Some(row) = find_with_env(st.env.as_ref(), &folder_str, &id) else {
-            return Err(err(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                format!("No coding session with id '{id}'."),
-            ));
-        };
+        let (row, folder) = (found.session, found.folder);
+        if !folder.is_empty() && !crate::config::expand_tilde(&folder).is_dir() {
+            let gone = "The folder of this session is gone, so it can only be read.";
+            return Err(err(StatusCode::BAD_REQUEST, "resume_unavailable", gone));
+        }
         let args = match resume_args(&row.harness, Some(&row)) {
             Ok(a) => a,
             Err(e) => {
@@ -567,7 +601,7 @@ async fn api_resume_session(
             id: row.id,
             tool: row.harness.clone(),
             harness: row.harness,
-            folder: folder_str,
+            folder,
             title: row.title,
             command,
             args,
@@ -597,6 +631,7 @@ mod tests {
     struct FakeEnv {
         home: PathBuf,
         data: PathBuf,
+        programs: Vec<eva_sessions::Program>,
     }
 
     impl Env for FakeEnv {
@@ -608,6 +643,9 @@ mod tests {
         }
         fn var(&self, _name: &str) -> Option<String> {
             None
+        }
+        fn programs(&self) -> Vec<eva_sessions::Program> {
+            self.programs.clone()
         }
     }
 
@@ -655,6 +693,7 @@ mod tests {
         let env = Arc::new(FakeEnv {
             home: fake_home,
             data: eva_home.clone(),
+            programs: Vec::new(),
         });
         let st = SessionsState::with_test_env(
             Arc::new(EvaConfig::default()),
@@ -721,11 +760,14 @@ mod tests {
         assert_eq!(list_v["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(list_v["sessions"][0]["title"], "Fix demo-repo build");
         assert_eq!(list_v["sessions"][0]["harness"], "Claude Code");
+        assert_eq!(list_v["sessions"][0]["session_id"], "sess-alpha");
         assert_eq!(list_v["sessions"][0]["turns"], 2);
         assert_eq!(list_v["sessions"][0]["ended"], false);
         assert!(!list_v.to_string().contains("Implemented the change safely."));
 
         assert_eq!(missing_v["sessions"].as_array().unwrap().len(), 0);
+        assert_eq!(missing_v["folder_missing"], true);
+        assert!(list_v.get("folder_missing").is_none());
 
         assert_eq!(detail_v["total_turns"], 2);
         assert_eq!(detail_v["turns"].as_array().unwrap().len(), 2);
@@ -744,6 +786,87 @@ mod tests {
         assert_eq!(resume_v["args"], json!(["--resume", "sess-alpha"]));
         assert_eq!(after_resume_v["sessions"][0]["ended"], false);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn every_folder_answers_at_once_and_an_open_session_is_not_continued() {
+        let root = std::env::temp_dir().join(format!("eva-all-sessions-{}", uuid::Uuid::new_v4().simple()));
+        let (eva_home, home) = (root.join("eva-home"), root.join("home"));
+        let folders = ["demo-repo", "shop", "gone"].map(|name| root.join(name));
+        fs::create_dir_all(&eva_home).unwrap();
+        for (number, folder) in folders.iter().enumerate() {
+            fs::create_dir_all(folder).unwrap();
+            write_claude_fixture(&home, folder, &format!("sess-{number}"), &format!("Fix the basket {number}"));
+        }
+        fs::remove_dir(&folders[2]).unwrap();
+        fs::create_dir_all(home.join(".claude/sessions")).unwrap();
+        fs::write(home.join(".claude/sessions/7.json"), r#"{"pid":7,"sessionId":"sess-1"}"#).unwrap();
+        let program = eva_sessions::Program { pid: 7, name: "claude".into(), ..Default::default() };
+        let env = Arc::new(FakeEnv { home, data: eva_home.clone(), programs: vec![program] });
+        assert!(before_going_on(&*env, "sess-1").unwrap_err().starts_with("This session is still open in Claude Code."));
+        let turns = |name| before_going_on(&*env, name).unwrap().map(|before| before.turns);
+        assert_eq!(["sess-0", "sess-9", "sess"].map(turns), [Some(2), None, None]);
+        let cfg = Arc::new(EvaConfig::default());
+        let app: Router = routes_with_state(SessionsState::with_test_env(cfg, eva_home, folders[0].clone(), env));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api/local/sessions", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let folder = |at: usize| folders[at].to_string_lossy().into_owned();
+        let (gone, shop) = (folder(2), folder(1));
+        tokio::task::spawn_blocking(move || {
+            let answer = |asked: Result<ureq::Response, ureq::Error>| -> (u16, Value) {
+                let answer = match asked {
+                    Ok(answer) | Err(ureq::Error::Status(_, answer)) => answer,
+                    Err(e) => panic!("{e}"),
+                };
+                (answer.status(), answer.into_json().unwrap())
+            };
+            let get = |path: &str| answer(ureq::get(&format!("{base}{path}")).call());
+            let post = |path: &str| answer(ureq::post(&format!("{base}{path}")).send_json(json!({})));
+            let (_, all) = get("?all=1");
+            let rows = all["sessions"].as_array().unwrap();
+            let mut seen: Vec<_> = rows
+                .iter()
+                .map(|r| (r["title"].as_str().unwrap(), r["project"].as_str().unwrap(), r["running"] == true, r["can_continue"] == true))
+                .collect();
+            seen.sort_unstable();
+            assert_eq!(seen, [
+                ("Fix the basket 0", "demo-repo", false, true),
+                ("Fix the basket 1", "shop", true, false),
+                ("Fix the basket 2", "gone", false, false),
+            ]);
+            assert!(rows.iter().all(|r| r["turns"].is_null()) && all["next"].is_null(), "{all}");
+            assert!(!all.to_string().contains("Implemented the change safely."));
+            let row = |title: &str| rows.iter().find(|r| r["title"] == title).unwrap();
+            let id = |title: &str| row(title)["id"].as_str().unwrap().to_owned();
+
+            assert_eq!(get("?all=1&words=basket%20shop").1["sessions"][0]["id"], id("Fix the basket 1"));
+            assert_eq!(get("?all=1&harness=codex").1["sessions"], json!([]));
+            let (_, first) = get("?all=1&limit=2");
+            let next = first["next"].as_str().unwrap();
+            let (_, second) = get(&format!("?all=1&limit=2&before={next}"));
+            assert_eq!((first["sessions"].as_array().unwrap().len(), second["sessions"].as_array().unwrap().len()), (2, 1));
+            assert!(second["next"].is_null());
+
+            let (status, old) = get(&format!("/{}?folder={gone}&limit=1", id("Fix the basket 2")));
+            assert_eq!((status, &old["folder"], &old["first"], &old["total_turns"]), (200, &json!(gone), &json!(1), &json!(2)));
+            assert_eq!((&old["folder_missing"], row("Fix the basket 0").get("folder_missing")), (&json!(true), None));
+            let (_, older) = get(&format!("/{}?limit=1&before=1", id("Fix the basket 2")));
+            assert_eq!((&older["first"], &older["turns"][0]["text"]), (&json!(0), &json!("Fix the basket 2")));
+            assert_eq!(get(&format!("/{}?folder={shop}", id("Fix the basket 2"))).0, 404, "it ran in another folder");
+
+            let (status, open) = post(&format!("/{}/resume", id("Fix the basket 1")));
+            assert_eq!((status, &open["code"]), (409, &json!("still_open")));
+            assert_eq!(open["error"], "This session is still open in Claude Code. Go on there, or start a new chat with its history.");
+            assert_eq!(row("Fix the basket 1")["command"], "", "the list does not name a command for it either");
+            assert_eq!(post(&format!("/{}/resume", id("Fix the basket 2"))).0, 400);
+            let (status, free) = post(&format!("/{}/resume", id("Fix the basket 0")));
+            assert_eq!((status, &free["command"]), (200, &json!("claude --resume sess-0")));
+        })
+        .await
+        .unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 }

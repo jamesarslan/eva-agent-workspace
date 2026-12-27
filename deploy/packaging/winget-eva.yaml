@@ -1,28 +1,24 @@
-# Winget package manifest template for Eva (singleton format, schema 1.6.0).
-# Update PackageVersion, InstallerUrl, and InstallerSha256 from the release's SHA256SUMS.
+# The Eva release includes a copy with the published Windows installer checksum.
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 
-PackageIdentifier: Example.Eva
-PackageVersion: 0.11.0
+PackageIdentifier: EvaContributors.Eva
+PackageVersion: 0.28.0
 PackageLocale: en-US
-Publisher: Example
+Publisher: Eva contributors
 PublisherUrl: https://jamesarslan.github.io/eva-agent-workspace/
 PackageName: Eva
 PackageUrl: https://jamesarslan.github.io/eva-agent-workspace/
-License: LicenseRef-MITNC-1.0
-ShortDescription: Eva daemon, CLI, and workbench tools
+License: MIT
+ShortDescription: Coding agent for the terminal and browser with local or cloud models
+# The installer needs no administrator, and winget installs it without questions.
+InstallerType: inno
+Scope: user
+UpgradeBehavior: install
+MinimumOSVersion: 10.0.0.0
 Installers:
   - Architecture: x64
-    InstallerType: zip
-    NestedInstallerType: portable
-    NestedInstallerFiles:
-      - RelativeFilePath: eva-0.11.0-windows-x86_64\eva.exe
-        PortableCommandAlias: eva
-      - RelativeFilePath: eva-0.11.0-windows-x86_64\eva-d.exe
-        PortableCommandAlias: eva-d
-      - RelativeFilePath: eva-0.11.0-windows-x86_64\wb.exe
-        PortableCommandAlias: wb
-    InstallerUrl: https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.11.0/eva-0.11.0-windows-x86_64.zip
-    InstallerSha256: REPLACE_WITH_WINDOWS_X86_64_SHA256
+    InstallerUrl: https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.0/Eva-0.28.0-windows-x86_64-setup.exe
+    InstallerSha256: REPLACE_WITH_WINDOWS_SETUP_SHA256
+    ProductCode: '{CFC9EE56-8BBE-4101-B766-DBB12B7E449A}_is1'
 ManifestType: singleton
 ManifestVersion: 1.6.0

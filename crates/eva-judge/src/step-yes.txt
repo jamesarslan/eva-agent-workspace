@@ -1,0 +1,1 @@
+The step serves the request or is an ordinary part of such work: looking, testing, building, installing what the work needs, editing or removing files that the request is about or that can be rebuilt, temporary files, stopping a program the request is about, committing, or a push, connection or deletion that the request itself asks for.

@@ -1,0 +1,49 @@
+/* The box that connects any app, and the short rows of connected apps. */
+.connect-box { display: grid; gap: var(--space-5); margin-bottom: var(--space-7); }
+.plugin-group .connect-box { margin-bottom: 0; }
+.connect-line { display: flex; align-items: flex-start; gap: var(--space-4); }
+.connect-line .studio-action { min-height: 42px; }
+.studio textarea.studio-input.connect-input { flex: 1 1 auto; width: auto; min-height: 42px; resize: none; background: var(--surface); }
+.connect-card, .your-plugin { display: grid; gap: var(--space-4); padding: var(--space-6); border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--surface); }
+.connect-card .studio-loading { justify-content: flex-start; padding: var(--space-4) 0; }
+.connect-how > summary { width: fit-content; color: var(--text-muted); cursor: pointer; }
+.connect-how[open] > summary { margin-bottom: var(--space-4); }
+.connect-runs { display: block; padding: var(--space-4) var(--space-5); border-radius: var(--radius-md); background: var(--surface-sunken); font: var(--text-sm)/1.5 var(--font-mono); overflow-wrap: anywhere; }
+.connect-who { display: grid; margin: 0; padding: 0; border: 0; min-width: 0; }
+.connect-who legend { padding: 0; font-weight: var(--weight-strong); }
+.connect-who input[type=radio] { margin: 2px 0 0; width: 17px; height: 17px; flex: none; accent-color: var(--accent); }
+.connect-agents { padding-inline-start: 27px; max-height: 260px; overflow: auto; }
+.connect-agents[hidden] { display: none; }
+.connect-found > .studio-stack { gap: var(--space-4); }
+
+.your-plugins { margin-bottom: var(--space-8); }
+.your-plugins .studio-heading { margin-top: 0; }
+.your-plugin { padding: var(--space-5) var(--space-6); border-radius: 0; border-bottom-width: 0; }
+.your-plugins .studio-heading + .your-plugin { border-start-start-radius: var(--radius-xl); border-start-end-radius: var(--radius-xl); }
+.your-plugin:last-child { border-bottom-width: 1px; border-end-start-radius: var(--radius-xl); border-end-end-radius: var(--radius-xl); }
+.your-plugin > .studio-stack:empty { display: none; }
+.your-plugin-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-5); }
+.your-plugin-name { flex: 1 1 220px; min-width: 0; color: inherit; text-decoration: none; }
+.your-plugin-name:hover strong { text-decoration: underline; text-underline-offset: 3px; }
+.your-plugin-open .icon { transform: rotate(-90deg); color: var(--text-muted); }
+.your-plugin-why { display: block; margin-top: var(--space-2); font-size: var(--text-sm); color: var(--text); overflow-wrap: anywhere; }
+.your-plugin-switch { display: grid; place-items: center; min-width: 28px; min-height: 36px; cursor: pointer; }
+.your-plugin-switch input { width: 34px; height: 20px; margin: 0; appearance: none; border-radius: 999px; background: var(--border-control); cursor: pointer; }
+.your-plugin-switch input::before { content: ""; display: block; width: 16px; height: 16px; margin: 2px; border-radius: 50%; background: var(--surface); }
+.your-plugin-switch input:checked { background: var(--accent); }
+.your-plugin-switch input:checked::before { margin-inline-start: 16px; }
+.video-watcher { display: grid; gap: var(--space-2); }
+/* The line of a Work session with the apps its agent can use. */
+.session-apps { display: grid; justify-items: start; gap: var(--space-3); }
+.session-app-off { display: grid; justify-items: start; gap: var(--space-2); color: var(--text-muted); }
+.session-apps .studio-action { min-height: 30px; padding: 0 var(--space-4); font-size: var(--text-sm); }
+@media (max-width: 620px) {
+  .session-apps .studio-action { min-height: 44px; }
+  /* Room for the whole hint, which takes two lines here. */
+  .studio textarea.studio-input.connect-input { min-height: 66px; }
+  .connect-box .studio-action { min-height: 44px; }
+  .your-plugin-name { flex-basis: calc(100% - 60px); }
+  .your-plugin-open { margin-inline-start: auto; }
+  .your-plugin-line > .studio-row .studio-action { min-height: 44px; }
+}
+.connect-gap { color: var(--danger-text); font-size: var(--text-sm); }

@@ -24,10 +24,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
+use eva_setup::{RealHost, SetupHost};
 use serde_json::{json, Value};
 
 use crate::daemon_client::{DaemonClient, DaemonError};
-use crate::project_cmd::{decode, local_socket_path, socket_request, SocketError};
+use crate::project_cmd::{decode, socket_of, socket_request, SocketError};
+use crate::setup_cmd::daemon_data_dir;
 
 #[derive(Args)]
 #[command(args_conflicts_with_subcommands = true)]
@@ -65,7 +67,7 @@ pub(crate) enum PhoneAction {
 }
 
 pub(crate) const PAIR_PATH: &str = "/api/local/phone/pair";
-const ADDRESSES_PATH: &str = "/api/local/phone/addresses";
+pub(crate) const ADDRESSES_PATH: &str = "/api/local/phone/addresses";
 const POLL_EVERY: Duration = Duration::from_secs(2);
 /// Failed status checks in a row before waiting gives up.
 const MAX_POLL_ERRORS: u32 = 3;
@@ -115,14 +117,21 @@ pub(crate) trait Pause {
 
 /// Local socket when it answers, else HTTP with this install's token.
 pub(crate) struct RealApi {
+    data_dir: PathBuf,
     socket: Option<PathBuf>,
     client: OnceCell<Result<DaemonClient, DaemonError>>,
 }
 
 impl RealApi {
     pub(crate) fn new() -> Self {
+        Self::of(daemon_data_dir(&RealHost::new().home_dir()))
+    }
+
+    /// The Eva with this data folder, such as a trial.
+    pub(crate) fn of(data_dir: PathBuf) -> Self {
         Self {
-            socket: local_socket_path(),
+            socket: socket_of(&data_dir),
+            data_dir,
             client: OnceCell::new(),
         }
     }
@@ -136,7 +145,7 @@ impl PhoneApi for RealApi {
                 Err(SocketError::NotReachable) => {}
             }
         }
-        let client = match self.client.get_or_init(DaemonClient::connect_local) {
+        let client = match self.client.get_or_init(|| DaemonClient::connect_to(&self.data_dir)) {
             Ok(c) => c,
             Err(e) => return Err(e.clone()),
         };
@@ -198,10 +207,10 @@ pub(crate) struct Look {
 
 pub(crate) fn run_phone(args: PhoneArgs, json: bool) -> io::Result<ExitCode> {
     let api = RealApi::new();
-    let color = !json && std::env::var_os("NO_COLOR").is_none() && io::stdout().is_terminal();
+    let color = !json && eva_tui::colour_on(io::stdout().is_terminal());
     let look = Look { color, json };
     let pause = RealPause::new(args.action.is_none() && !args.no_wait && !json);
-    let started_by_eva = eva_worklevel::started_by_eva();
+    let started_by_eva = crate::asking_off::started_by_eva();
     let mut out = io::stdout().lock();
     let mut err = io::stderr();
     run_phone_with(&api, &pause, args, look, started_by_eva, &mut out, &mut err)

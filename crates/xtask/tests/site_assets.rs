@@ -14,6 +14,9 @@ const SITE_TEXT_FILES: &[&str] = &[
     "site/demos/demos.css",
     "site/styles.css",
     "site/app.js",
+    "site/docs.css",
+    "site/docs.js",
+    "site/moved-docs.txt",
     "site/index.md",
     "site/llms.txt",
     "site/robots.txt",
@@ -133,7 +136,7 @@ fn site_assets_exist_and_have_no_trackers_or_secrets() {
     }
 
     // Enforce zero unsafe DOM sinks in HTML and JS.
-    for rel in ["site/index.html", "site/guide/index.html", "site/demos/index.html", "site/app.js"] {
+    for rel in ["site/index.html", "site/guide/index.html", "site/demos/index.html", "site/app.js", "site/docs.js"] {
         let content = read_repo_file(&root, rel);
         for sink in ["innerHTML", "outerHTML", "document.write"] {
             assert!(

@@ -73,6 +73,7 @@ impl Reducer {
         let bytes = html.as_bytes();
         let len = bytes.len();
         let mut i = 0;
+        let mut quotes_close = true;
 
         while i < len {
             // Inside raw-text elements (<script>, <style>), scan directly for the closing tag
@@ -99,22 +100,16 @@ impl Reducer {
                     }
                     continue;
                 }
+                // After a quote that never closes, only the next '>' can end a tag.
+                let end = if quotes_close { find_tag_end(html, i + 1) } else { None };
+                quotes_close = end.is_some();
+                let Some(end) = end.or_else(|| html[i..].find('>').map(|at| i + at)) else { break };
                 // DOCTYPE or processing instruction: <! ... > or <? ... >
-                if i + 1 < len && (bytes[i + 1] == b'!' || bytes[i + 1] == b'?') {
-                    if let Some(end) = find_tag_end(html, i + 1) {
-                        i = end + 1;
-                    } else {
-                        break;
-                    }
-                    continue;
+                if !html[i + 1..].starts_with(['!', '?']) {
+                    self.handle_tag(&html[i + 1..end]);
                 }
-
-                if let Some(end) = find_tag_end(html, i + 1) {
-                    let raw_tag = &html[i + 1..end];
-                    self.handle_tag(raw_tag);
-                    i = end + 1;
-                    continue;
-                }
+                i = end + 1;
+                continue;
             }
 
             // Text run up to next '<'
@@ -530,6 +525,51 @@ impl Reducer {
         let markdown = normalize_markdown(&self.out);
         ReducedHtml { title, markdown }
     }
+}
+
+/// One element found by its class: the class that matched, its link and its text.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ClassText {
+    pub class: String,
+    pub href: String,
+    pub text: String,
+}
+
+/// Every `<tag class="…">text</tag>` that has one of `classes`, in page order.
+pub(crate) fn class_texts(html: &str, tag: &str, classes: &[&str]) -> Vec<ClassText> {
+    let open = format!("<{tag}");
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = html[from..].find(&open) {
+        let inside = from + at + open.len();
+        let Some(end) = find_tag_end(html, inside) else { break };
+        from = end + 1;
+        if !html[inside..].starts_with(|c: char| c.is_ascii_whitespace()) {
+            continue;
+        }
+        let attrs = parse_attrs(&html[inside..end]);
+        let class = find_attr(&attrs, "class").and_then(|has| has.split_whitespace().find(|c| classes.contains(c)));
+        let Some(class) = class.map(str::to_owned) else { continue };
+        let Some(after) = find_raw_closing_tag(html, from, tag) else { break };
+        let inner = html[from..after].rsplit_once("</").map_or("", |(text, _)| text);
+        found.push(ClassText {
+            class,
+            href: find_attr(&attrs, "href").unwrap_or("").to_owned(),
+            text: decode_entities(&without_tags(inner)),
+        });
+        from = after;
+    }
+    found
+}
+
+fn without_tags(html: &str) -> String {
+    let mut text = String::new();
+    let mut rest = html;
+    while let Some((before, tag)) = rest.split_once('<') {
+        text.push_str(before);
+        rest = tag.split_once('>').map_or("", |(_, after)| after);
+    }
+    text + rest
 }
 
 fn find_tag_end(html: &str, start: usize) -> Option<usize> {

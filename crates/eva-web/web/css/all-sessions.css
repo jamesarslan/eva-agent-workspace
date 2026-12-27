@@ -1,0 +1,31 @@
+/* The list of earlier sessions with its search (ui/session-list.js). */
+.all-sessions { min-width: 0; container: all-sessions / inline-size; }
+.session-list-search { display: flex; align-items: center; gap: var(--space-4); padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+.session-list-search label { display: flex; flex: 1; align-items: center; gap: var(--space-4); min-width: 0; color: var(--text-muted); }
+.session-list-search label:focus-within { outline: 2px solid var(--focus); outline-offset: 1px; border-radius: var(--radius-md); }
+.session-list-search .icon { flex: none; width: 16px; height: 16px; }
+.session-list-search input { flex: 1; min-width: 0; height: var(--control-h); padding: 0; border: 0; outline: 0; background: none; color: var(--text); font: inherit; text-overflow: ellipsis; }
+.session-list-search select { flex: none; width: auto; max-width: 9.5rem; height: var(--control-h); }
+.session-list-state { padding-block: var(--space-5); }
+.session-list-state:empty { display: none; }
+.session-list-state p { margin: 0; }
+.sessions-list[aria-busy="true"] .session-row { opacity: .6; }
+.session-row-meta > .session-running { color: var(--ok); }
+.session-running::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; background: currentColor; vertical-align: 1px; }
+.session-place { display: flex; min-width: 0; }
+.session-place > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-place > span:last-child { flex: none; max-width: 100%; color: var(--text); }
+.session-reach { margin-block: 16px; }
+.session-reach + .sessions-folder-form { margin-top: 0; }
+.session-still-open { margin: 14px 0 0; }
+.session-more > summary { padding: 6px 4px; color: var(--text-muted); font-size: var(--text-sm); cursor: pointer; }
+.session-more[open] { flex-basis: 100%; }
+.session-more .session-detail-actions { margin-block: 4px 0; }
+@container all-sessions (max-width: 440px) {
+  .session-list-search { flex-wrap: wrap; gap: 6px; }
+  .session-list-search label { flex-basis: 100%; }
+  .session-list-search input { font-size: 16px; }
+}
+@container sessions (max-width: 759px) {
+  .sessions-view:has(.is-inspecting) .session-reach { display: none; }
+}

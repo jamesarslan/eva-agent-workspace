@@ -7,7 +7,7 @@
 //!   `auth = "none"`, auto-compaction, and automatic Qwen3/Qwen4 `enable_thinking` config.
 //! - Private ACP `mcpServers` entries travel strictly over stdio pipes, never written to disk.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -22,12 +22,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use eva_acp::{Event, Failure, Rules, Talk};
 use eva_kits::{install_freehand_batteries, write_local_model_config, FreehandInstallOpts, FreehandMcpTransport};
 use eva_mcp::CustomMcpStore;
 use eva_plugins::{freehand_acp_entry_from_config, PathLookup, PluginStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::acp_agents::heard::Heard;
+use crate::acp_agents::{Halt, Next, Pipe};
 use crate::agent::STOPPED_ERR;
 use crate::config::{
     expand_tilde, home_dir, normalize_chat_mode, persist_harness_settings_to_toml, ChatEngine,
@@ -222,6 +225,10 @@ pub struct AvailableAgentInfo {
     pub available: bool,
     pub ready: bool,
     pub detail: String,
+    /// What an earlier check found: `not_checked`, `signed_in`, `signed_out`, `unclear` or
+    /// `missing`. Empty for agents that Eva does not check.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sign_in: String,
     pub supports_chat: bool,
     pub supports_runs: bool,
     pub supports_plan: bool,
@@ -431,11 +438,11 @@ pub fn parse_freehand_models_output(raw: &str) -> Vec<String> {
 }
 
 fn normalize_effort(raw: Option<&str>) -> String {
-    let clean = raw.unwrap_or("medium").trim().to_ascii_lowercase();
+    let clean = raw.unwrap_or("high").trim().to_ascii_lowercase();
     if VALID_EFFORTS.contains(&clean.as_str()) {
         clean
     } else {
-        "medium".to_string()
+        "high".to_string()
     }
 }
 
@@ -1234,17 +1241,36 @@ fn inspect_freehand(
     }
 }
 
-fn has_ready_rest_lane(cfg: &EvaConfig) -> bool {
+/// Whether Eva Native has a model: one of the model order, or the ChatGPT sign-in that Codex has.
+pub(crate) fn native_ready(cfg: &EvaConfig, bin_env: &BinEnv) -> bool {
+    let lent = || resolve_cli_bin(bin_env, "codex").is_some_and(|bin| crate::agent_profiles::host::state(&bin).0 == "signed_in");
+    has_ready_lane(cfg) || lent()
+}
+
+fn has_ready_lane(cfg: &EvaConfig) -> bool {
     cfg.ready_lanes().into_iter().any(|l| {
         if !l.enabled {
             return false;
         }
         match &l.kind {
             eva_router::LaneKind::Cli { .. } => false,
-            eva_router::LaneKind::Vertex { project_id, .. } => !project_id.trim().is_empty(),
+            eva_router::LaneKind::Codex { .. } | eva_router::LaneKind::ChatGpt { .. } => true,
+            eva_router::LaneKind::Vertex { .. } => l.kind.can_ask_google(),
             eva_router::LaneKind::OpenAi { base_url, .. } => !base_url.trim().is_empty(),
         }
     })
+}
+
+const NOT_INSTALLED: &str = "Not installed on this server";
+
+/// OMP can answer only with a model it has a sign-in for. Until its list was read, Eva says so.
+fn omp_state(bin: Option<&Path>) -> (bool, &'static str, &'static str) {
+    let Some(bin) = bin else { return (false, "missing", NOT_INSTALLED) };
+    match eva_local::presets::known_omp_capabilities(bin, eva_local::presets::default_omp_config_path().as_deref()) {
+        None => (true, "not_checked", "Installed. Eva has not checked its models yet."),
+        Some(caps) if crate::model_catalog::omp_usable(&caps) => (true, "signed_in", "Installed, with models ready to use."),
+        Some(_) => (false, "signed_out", "Installed, but it has no usable model. Sign in to a provider in OMP."),
+    }
 }
 
 /// Probe all connected daemon agents (Eva Native + installed CLI harnesses) without ever reading
@@ -1254,7 +1280,7 @@ pub fn probe_available_agents(
     bin_env: &BinEnv,
     fh_status: &FreehandStatusInfo,
 ) -> Vec<AvailableAgentInfo> {
-    let native_ready = has_ready_rest_lane(cfg);
+    let native_ready = native_ready(cfg, bin_env);
     let fh_ready = fh_status.available
         && match fh_status.provider.as_str() {
             "vertex" => fh_status.vertex_configured,
@@ -1276,15 +1302,42 @@ pub fn probe_available_agents(
     } else {
         "freehand-login-chatgpt"
     };
-    let omp_avail = resolve_cli_bin(bin_env, "omp").is_some();
-    let claude_avail = resolve_cli_bin(bin_env, "claude").is_some();
-    let codex_avail = resolve_cli_bin(bin_env, "codex").is_some();
-    let agy_avail = resolve_cli_bin(bin_env, "agy").is_some();
+    let omp_bin = resolve_cli_bin(bin_env, "omp");
+    let omp_avail = omp_bin.is_some();
+    let (omp_ready, omp_sign_in, omp_detail) = omp_state(omp_bin.as_deref());
+    // The state comes from an earlier check. Listing the agents never starts one.
+    let sign_in = |name: &str| {
+        let bin = resolve_cli_bin(bin_env, name);
+        let (state, detail) = bin.as_deref().map_or(("missing", NOT_INSTALLED), crate::agent_profiles::host::state);
+        (bin.is_some(), state.to_string(), detail.to_string())
+    };
+    let (claude_avail, claude_sign_in, claude_detail) = sign_in("claude");
+    let (codex_avail, codex_sign_in, codex_detail) = sign_in("codex");
+    let (agy_avail, agy_sign_in, agy_detail) = sign_in("agy");
+    let (_, pi_sign_in, _) = sign_in("pi");
     let pi_bin = resolve_cli_bin(bin_env, "pi");
     let pi_avail = pi_bin.is_some();
     let pi_chat = crate::model_connections::pi::checked_bin(bin_env, pi_bin).is_ok();
+    // Those that sign in by themselves are named only where they are installed.
+    let by_themselves = eva_acp::Program::ALL.into_iter().filter_map(|program| {
+        let (state, detail) = crate::agent_profiles::host::state(&resolve_cli_bin(bin_env, program.binary())?);
+        Some(AvailableAgentInfo {
+            id: program.id().to_string(),
+            label: program.label().to_string(),
+            kind: "cli".to_string(),
+            available: true,
+            ready: true,
+            detail: detail.to_string(),
+            sign_in: state.to_string(),
+            supports_chat: true,
+            supports_runs: false,
+            supports_plan: program.looks().is_some(),
+            login_preset: Some(format!("{}-login", program.id())),
+            wb_profile: None,
+        })
+    });
 
-    vec![
+    let mut agents = vec![
         AvailableAgentInfo {
             id: "harness".to_string(),
             label: "Eva Native".to_string(),
@@ -1292,10 +1345,11 @@ pub fn probe_available_agents(
             available: true,
             ready: native_ready,
             detail: if native_ready {
-                "Built-in REST tool harness".to_string()
+                "Built into Eva".to_string()
             } else {
-                "Built-in REST tool harness (no REST model lane ready)".to_string()
+                "Built-in agent. No model is ready for it yet.".to_string()
             },
+            sign_in: String::new(),
             supports_chat: true,
             supports_runs: false,
             supports_plan: true,
@@ -1309,6 +1363,7 @@ pub fn probe_available_agents(
             available: fh_status.available,
             ready: fh_ready,
             detail: fh_status.status_line.clone(),
+            sign_in: String::new(),
             supports_chat: true,
             supports_runs: true,
             supports_plan: true,
@@ -1320,12 +1375,9 @@ pub fn probe_available_agents(
             label: "Oh-My-Pi (OMP)".to_string(),
             kind: "cli".to_string(),
             available: omp_avail,
-            ready: omp_avail,
-            detail: if omp_avail {
-                "Installed on this server (uses your OMP sign-in)".to_string()
-            } else {
-                "Not installed on this server".to_string()
-            },
+            ready: omp_ready,
+            detail: omp_detail.to_string(),
+            sign_in: omp_sign_in.to_string(),
             supports_chat: true,
             supports_runs: true,
             supports_plan: true,
@@ -1338,15 +1390,12 @@ pub fn probe_available_agents(
             kind: "cli".to_string(),
             available: claude_avail,
             ready: claude_avail,
-            detail: if claude_avail {
-                "Installed on this server (uses your Claude Code sign-in)".to_string()
-            } else {
-                "Not installed on this server".to_string()
-            },
+            detail: claude_detail,
+            sign_in: claude_sign_in,
             supports_chat: true,
             supports_runs: true,
             supports_plan: true,
-            login_preset: None,
+            login_preset: Some("claude-login".to_string()),
             wb_profile: Some("claude-cli".to_string()),
         },
         AvailableAgentInfo {
@@ -1355,15 +1404,12 @@ pub fn probe_available_agents(
             kind: "cli".to_string(),
             available: codex_avail,
             ready: codex_avail,
-            detail: if codex_avail {
-                "Installed on this server (uses your Codex sign-in)".to_string()
-            } else {
-                "Not installed on this server".to_string()
-            },
+            detail: codex_detail,
+            sign_in: codex_sign_in,
             supports_chat: true,
             supports_runs: true,
             supports_plan: true,
-            login_preset: None,
+            login_preset: Some("codex-login".to_string()),
             wb_profile: Some("codex-cli".to_string()),
         },
         AvailableAgentInfo {
@@ -1372,15 +1418,12 @@ pub fn probe_available_agents(
             kind: "cli".to_string(),
             available: agy_avail,
             ready: agy_avail,
-            detail: if agy_avail {
-                "Installed on this server (uses your Antigravity sign-in)".to_string()
-            } else {
-                "Not installed on this server".to_string()
-            },
+            detail: agy_detail,
+            sign_in: agy_sign_in,
             supports_chat: true,
             supports_runs: true,
             supports_plan: true,
-            login_preset: None,
+            login_preset: Some("agy-login".to_string()),
             wb_profile: Some("agy-cli".to_string()),
         },
         AvailableAgentInfo {
@@ -1394,15 +1437,18 @@ pub fn probe_available_agents(
             } else if pi_avail {
                 "This installation supports Workbench runs only.".to_string()
             } else {
-                "Not installed on this server".to_string()
+                NOT_INSTALLED.to_string()
             },
+            sign_in: pi_sign_in,
             supports_chat: pi_chat,
             supports_runs: true,
             supports_plan: true,
             login_preset: None,
             wb_profile: Some("pi".to_string()),
         },
-    ]
+    ];
+    agents.extend(by_themselves);
+    agents
 }
 
 /// Build the `wb new` run options (workflows + available profiles from connected agents and local models).
@@ -2189,6 +2235,22 @@ pub(crate) fn switch_freehand_connection_and_sync(
     Ok(switched)
 }
 
+/// Make `engine` the program that answers new chats, saved to `eva.toml` and applied at once.
+pub(crate) fn set_chat_engine(cfg: &EvaConfig, data_dir: &Path, engine: ChatEngine) -> Result<(), String> {
+    if cfg.effective_chat_engine() == engine {
+        return Ok(());
+    }
+    let mode = cfg.effective_chat_mode();
+    let freehand = cfg.effective_freehand();
+    persist_harness_settings_to_toml(data_dir, engine, &mode, &freehand)?;
+    cfg.harness_choice.set(HarnessRuntimeChoice {
+        chat_engine: Some(engine),
+        chat_mode: Some(mode),
+        freehand: Some(freehand),
+    });
+    Ok(())
+}
+
 /// Read `<freehand_home>/sessions/<sid>/.state/meta.json` for token usage and unredacted
 /// `finish_summary` on ACP errors.
 pub fn read_session_meta(freehand_home: &Path, session_id: &str) -> Option<FreehandSessionMeta> {
@@ -2264,6 +2326,7 @@ fn build_acp_mcp_servers(
     data_dir: &Path,
     local_mcp_url: Option<&str>,
     api_bearer: Option<&str>,
+    own_memory: bool,
     selection: &PluginSelection,
 ) -> Vec<Value> {
     let mut servers = Vec::new();
@@ -2283,7 +2346,7 @@ fn build_acp_mcp_servers(
             "type": "http",
             // Federation on the owner endpoint would offer every account a
             // second time, without the per-agent filters below.
-            "url": format!("{}/chat", url.trim_end_matches('/')),
+            "url": format!("{}/chat{}", url.trim_end_matches('/'), if own_memory { "/own-memory" } else { "" }),
             "headers": headers,
         }));
     }
@@ -2302,7 +2365,7 @@ fn build_acp_mcp_servers(
                 if !acct.enabled.freehand_chat_enabled() || !acct.ready {
                     continue;
                 }
-                if let Ok(mut cfg) = store.mcp_config(&acct.id, &PathLookup) {
+                if let Ok(mut cfg) = store.direct_mcp_config(&acct.id, &PathLookup) {
                     let unique_name = format!("eva-plugin-{}", acct.name);
                     if !seen_names.insert(unique_name.clone()) {
                         continue;
@@ -2665,12 +2728,6 @@ fn session_meta_shows_limit(meta: Option<&FreehandSessionMeta>) -> bool {
     })
 }
 
-fn write_json_line(stdin: &mut impl Write, val: &Value) -> Result<(), String> {
-    let line = serde_json::to_string(val).map_err(|e| format!("JSON encode error: {e}"))?;
-    writeln!(stdin, "{line}").map_err(|e| format!("ACP write error: {e}"))?;
-    stdin.flush().map_err(|e| format!("ACP flush error: {e}"))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_acp_turn(
     bin: &Path,
@@ -2714,210 +2771,58 @@ fn run_acp_turn(
         cmd.env("FREEHAND_HOME", &launch.freehand_home);
     }
 
-    let mut child = cmd
-        .spawn()
+    let talk = Talk::new(&ws_path.to_string_lossy(), crate::VERSION, false).with_servers(mcp_servers);
+    let mut pipe = Pipe::start(cmd, talk, false)
         .map_err(|e| AcpAttemptError::Unavailable(format!("Failed spawning freehand acp: {e}")))?;
-
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| AcpAttemptError::Unavailable("freehand acp stdin unavailable".into()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| AcpAttemptError::Unavailable("freehand acp stdout unavailable".into()))?;
-    let stderr = child.stderr.take();
-
-    let (line_tx, line_rx) = mpsc::channel::<Option<String>>();
-    thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            match line {
-                Ok(l) => {
-                    if line_tx.send(Some(l)).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        let _ = line_tx.send(None);
-    });
-
-    let stderr_buf = Arc::new(std::sync::Mutex::new(String::new()));
-    let stderr_clone = Arc::clone(&stderr_buf);
-    if let Some(err_pipe) = stderr {
-        thread::spawn(move || {
-            let reader = BufReader::new(err_pipe);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Ok(mut buf) = stderr_clone.lock() {
-                    if buf.len() < 8192 {
-                        if !buf.is_empty() {
-                            buf.push('\n');
-                        }
-                        buf.push_str(&line);
-                    }
-                }
-            }
-        });
-    }
-
-    // 1. JSON-RPC `initialize`
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": 1,
-            "clientInfo": { "name": "eva-d", "version": crate::VERSION },
-            "clientCapabilities": {}
-        }
-    });
-    if let Err(e) = write_json_line(&mut stdin, &init_req) {
-        terminate_child(&mut child);
-        return Err(AcpAttemptError::Unavailable(e));
-    }
-
-    let init_deadline = Instant::now() + ACP_INIT_TIMEOUT;
-    let init_resp = loop {
-        if cancel.load(Ordering::Relaxed) {
-            terminate_child(&mut child);
-            return Err(AcpAttemptError::Cancelled(String::new()));
-        }
-        let remaining = init_deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            terminate_child(&mut child);
-            return Err(AcpAttemptError::Unavailable(
-                "Timed out waiting for freehand acp initialize".into(),
-            ));
-        }
-        match line_rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
-            Ok(Some(line)) => {
-                let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
-                    continue;
-                };
-                if v.get("id").and_then(Value::as_i64) == Some(1) {
-                    break v;
-                }
-            }
-            Ok(None) => {
-                terminate_child(&mut child);
-                let err_txt = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
-                return Err(AcpAttemptError::Unavailable(format!(
-                    "freehand acp exited during initialize: {}",
-                    err_txt.trim()
-                )));
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                terminate_child(&mut child);
-                return Err(AcpAttemptError::Unavailable(
-                    "freehand acp closed stdout during initialize".into(),
-                ));
-            }
-        }
+    let stop = || cancel.load(Ordering::Relaxed);
+    // What ends the attempt: before the hello another transport can still answer.
+    let halted = |pipe: &mut Pipe, halt: Halt, greeted: bool| {
+        pipe.kill();
+        let why = match halt {
+            Halt::Stopped => return AcpAttemptError::Cancelled(String::new()),
+            Halt::Late => "Timed out waiting for freehand acp".to_string(),
+            Halt::Over => format!("freehand acp exited before it was ready: {}", pipe.log()),
+        };
+        if greeted { AcpAttemptError::Failed(why) } else { AcpAttemptError::Unavailable(why) }
     };
-    if let Some(err) = init_resp.get("error") {
-        terminate_child(&mut child);
-        let msg = err
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("ACP initialize failed");
-        return Err(AcpAttemptError::Unavailable(msg.to_string()));
-    }
-
-    // 2. `session/load` (if existing_session_id) or `session/new`
-    let cwd_str = ws_path.to_string_lossy().into_owned();
-    let mut next_id = 2i64;
-    let mut session_id: Option<String> = None;
-
-    if let Some(prev_sid) = existing_session_id {
-        let req_id = next_id;
-        next_id += 1;
-        let load_req = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": "session/load",
-            "params": {
-                "sessionId": prev_sid,
-                "cwd": cwd_str,
-                "mcpServers": mcp_servers,
-            }
-        });
-        if write_json_line(&mut stdin, &load_req).is_ok() {
-            if let Ok(resp) = wait_rpc_response(&line_rx, req_id, cancel, ACP_INIT_TIMEOUT) {
-                if resp.get("error").is_none() {
-                    session_id = resp
-                        .get("result")
-                        .and_then(|r| r.get("sessionId"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .or_else(|| Some(prev_sid.to_string()));
-                }
-            }
-        }
-    }
-
-    if session_id.is_none() {
-        let req_id = next_id;
-        next_id += 1;
-        let new_req = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": "session/new",
-            "params": {
-                "cwd": cwd_str,
-                "mcpServers": mcp_servers,
-            }
-        });
-        write_json_line(&mut stdin, &new_req).map_err(AcpAttemptError::Failed)?;
-        let resp = wait_rpc_response(&line_rx, req_id, cancel, ACP_INIT_TIMEOUT).map_err(|e| {
-            terminate_child(&mut child);
-            AcpAttemptError::Failed(e)
-        })?;
-        if let Some(err) = resp.get("error") {
-            terminate_child(&mut child);
-            let msg = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("ACP session/new failed");
-            return Err(AcpAttemptError::Failed(msg.to_string()));
-        }
-        session_id = resp
-            .get("result")
-            .and_then(|r| r.get("sessionId"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-    }
-
-    let Some(sid) = session_id else {
-        terminate_child(&mut child);
-        return Err(AcpAttemptError::Failed(
-            "FreeHand ACP did not return a sessionId.".into(),
-        ));
+    let said = |why: &Failure| match why {
+        Failure::SignIn(said) | Failure::Said(said) => said.clone(),
+        other => format!("{other:?}"),
     };
+    let mut greeted = false;
+    'open: loop {
+        let events = match pipe.until(ACP_INIT_TIMEOUT, &stop) {
+            Ok(events) => events,
+            Err(halt) => return Err(halted(&mut pipe, halt, greeted)),
+        };
+        for event in events {
+            match event {
+                Event::Hello(_) => {
+                    greeted = true;
+                    pipe.talk.open(Rules { resume: existing_session_id.map(str::to_string), load_unasked: true, or_new: true, ..Rules::default() });
+                    pipe.send().map_err(AcpAttemptError::Failed)?;
+                }
+                Event::Opened(_) => break 'open,
+                Event::NotOpened(why) => {
+                    pipe.kill();
+                    return Err(if greeted { AcpAttemptError::Failed(said(&why)) } else { AcpAttemptError::Unavailable(said(&why)) });
+                }
+                _ => {}
+            }
+        }
+    }
+    let sid = pipe.talk.session().to_string();
 
     if selected.is_some() {
         if let Err(e) = crate::work_sessions::verify_freehand_route(&launch.freehand_home, ws_path, &sid) {
-            terminate_child(&mut child);
+            pipe.kill();
             return Err(AcpAttemptError::Failed(e.into()));
         }
     }
-    if cancel.load(Ordering::Relaxed) {
-        terminate_child(&mut child);
+    if stop() {
+        pipe.kill();
         return Err(AcpAttemptError::Cancelled(String::new()));
     }
-    // 3. `session/prompt`
-    let prompt_id = next_id;
-    let prompt_req = json!({
-        "jsonrpc": "2.0",
-        "id": prompt_id,
-        "method": "session/prompt",
-        "params": {
-            "sessionId": sid,
-            "prompt": [{ "type": "text", "text": prompt }]
-        }
-    });
     let model_label = launch
         .model
         .as_deref()
@@ -2928,65 +2833,48 @@ fn run_acp_turn(
         &format!("Answering with FreeHand ({})", launch.model.as_deref().unwrap_or(&launch.provider)),
         Some(&model_label),
     );
-    write_json_line(&mut stdin, &prompt_req).map_err(AcpAttemptError::Failed)?;
+    pipe.talk.prompt(prompt);
+    pipe.send().map_err(AcpAttemptError::Failed)?;
 
-    let mut answer = String::new();
-    let mut in_thinking = false;
-    let mut tool_starts: HashMap<String, (String, Instant)> = HashMap::new();
-    let mut tools_used: Vec<ToolUsageRecord> = Vec::new();
-    let mut tools_used_omitted: u32 = 0;
-    let mut tool_outputs: Vec<String> = Vec::new();
+    let mut heard = Heard::new(model_label.clone(), |_| "bash", progress, on_delta);
     let mut cancel_sent_at: Option<Instant> = None;
-
-    let prompt_resp = loop {
-        if cancel.load(Ordering::Relaxed) {
-            if cancel_sent_at.is_none() {
-                let cancel_notif = json!({
-                    "jsonrpc": "2.0",
-                    "method": "session/cancel",
-                    "params": { "sessionId": sid }
-                });
-                let _ = write_json_line(&mut stdin, &cancel_notif);
-                cancel_sent_at = Some(Instant::now());
-            } else if cancel_sent_at.is_some_and(|t| t.elapsed() >= ACP_CANCEL_GRACE) {
-                terminate_child(&mut child);
-                return Err(AcpAttemptError::Cancelled(answer));
+    // `None` when FreeHand ended without a word about the turn.
+    let ended: Option<Result<(), String>> = 'turn: loop {
+        if stop() {
+            match cancel_sent_at {
+                None => {
+                    pipe.talk.cancel();
+                    let _ = pipe.send();
+                    cancel_sent_at = Some(Instant::now());
+                }
+                Some(at) if at.elapsed() >= ACP_CANCEL_GRACE => {
+                    pipe.kill();
+                    return Err(AcpAttemptError::Cancelled(heard.answer));
+                }
+                Some(_) => {}
             }
         }
-
-        match line_rx.recv_timeout(Duration::from_millis(40)) {
-            Ok(Some(line)) => {
-                let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
-                    continue;
-                };
-                if v.get("id").and_then(Value::as_i64) == Some(prompt_id) {
-                    break Some(v);
-                }
-                if v.get("method").and_then(Value::as_str) == Some("session/update") {
-                    if let Some(params) = v.get("params") {
-                        handle_acp_session_update(
-                            params,
-                            &model_label,
-                            &mut in_thinking,
-                            &mut answer,
-                            &mut tool_starts,
-                            &mut tools_used,
-                            &mut tools_used_omitted,
-                            &mut tool_outputs,
-                            progress,
-                            on_delta,
-                        );
+        match pipe.next(Duration::from_millis(40)) {
+            Next::Events(events) => for event in events {
+                match event {
+                    Event::Ended(_) => break 'turn Some(Ok(())),
+                    Event::NotEnded(why) => break 'turn Some(Err(said(&why))),
+                    // FreeHand asks nothing in Chat. Should it, nobody would see it here.
+                    Event::Asks(ask) => {
+                        pipe.talk.decide(&ask.key, false);
+                        let _ = pipe.send();
                     }
+                    event => heard.take(&event),
                 }
-            }
-            Ok(None) => break None,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+            },
+            Next::Nothing => {}
+            Next::Over => break None,
         }
     };
-
-    drop(stdin);
-    terminate_child(&mut child);
+    pipe.kill();
+    let err_txt = pipe.log();
+    let tools_ran = heard.did_something();
+    let Heard { mut answer, tools_used, tools_used_omitted, tool_outputs, .. } = heard;
 
     let meta = read_session_meta(&launch.freehand_home, &sid);
     let resolved_model = meta
@@ -2998,22 +2886,16 @@ fn run_acp_turn(
     if cancel.load(Ordering::Relaxed) {
         return Err(AcpAttemptError::Cancelled(answer));
     }
-    // Any `tool_call` seen, finished or still running, means the turn already did something.
-    let tools_ran = !tool_starts.is_empty() || !tools_used.is_empty() || tools_used_omitted > 0;
 
-    match prompt_resp {
-        Some(resp) => {
-            if let Some(err) = resp.get("error") {
-                let rpc_msg = err
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("FreeHand ACP prompt failed");
+    match ended {
+        Some(ended) => {
+            if let Err(rpc_msg) = ended {
                 // ACP redacts -32603 errors; read `.state/meta.json` `finish_summary` for real cause!
                 let detailed = meta
                     .as_ref()
                     .and_then(|m| m.finish_summary.as_deref())
                     .map(|s| format!("{rpc_msg}: {s}"))
-                    .unwrap_or_else(|| rpc_msg.to_string());
+                    .unwrap_or(rpc_msg);
                 if session_meta_shows_limit(meta.as_ref()) {
                     return Err(AcpAttemptError::Limited {
                         error: detailed,
@@ -3051,7 +2933,6 @@ fn run_acp_turn(
                     meta,
                 })
             } else {
-                let err_txt = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
                 let detail = meta
                     .as_ref()
                     .and_then(|m| m.finish_summary.as_deref())
@@ -3072,183 +2953,6 @@ fn run_acp_turn(
                 Err(AcpAttemptError::Failed(detail))
             }
         }
-    }
-}
-
-fn wait_rpc_response(
-    line_rx: &mpsc::Receiver<Option<String>>,
-    expected_id: i64,
-    cancel: &AtomicBool,
-    timeout: Duration,
-) -> Result<Value, String> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(STOPPED_ERR.to_string());
-        }
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return Err(format!("Timed out waiting for ACP response id={expected_id}"));
-        }
-        match line_rx.recv_timeout(rem.min(Duration::from_millis(50))) {
-            Ok(Some(line)) => {
-                let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
-                    continue;
-                };
-                if v.get("id").and_then(Value::as_i64) == Some(expected_id) {
-                    return Ok(v);
-                }
-            }
-            Ok(None) => return Err("FreeHand ACP closed stdout unexpectedly.".into()),
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("FreeHand ACP pipe disconnected.".into())
-            }
-        }
-    }
-}
-
-fn extract_acp_tool_text(val: &Value, out: &mut String, depth: usize) {
-    if depth > 4 || out.len() >= 8192 {
-        return;
-    }
-    match val {
-        Value::String(s) => {
-            if !s.trim().is_empty() {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(s);
-            }
-        }
-        Value::Array(arr) => {
-            for item in arr {
-                extract_acp_tool_text(item, out, depth + 1);
-            }
-        }
-        Value::Object(map) => {
-            for key in ["text", "content", "output", "stdout", "result", "path", "file_path"] {
-                if let Some(sub) = map.get(key) {
-                    extract_acp_tool_text(sub, out, depth + 1);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_acp_session_update(
-    params: &Value,
-    model_label: &str,
-    in_thinking: &mut bool,
-    answer: &mut String,
-    tool_starts: &mut HashMap<String, (String, Instant)>,
-    tools_used: &mut Vec<ToolUsageRecord>,
-    tools_used_omitted: &mut u32,
-    tool_outputs: &mut Vec<String>,
-    progress: Progress,
-    on_delta: DeltaSink<'_>,
-) {
-    let update = params.get("update").unwrap_or(params);
-    let kind = update
-        .get("sessionUpdate")
-        .or_else(|| update.get("type"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-
-    match kind {
-        "agent_thought_chunk" => {
-            if !*in_thinking {
-                *in_thinking = true;
-                progress("thinking", "Thinking…", Some(model_label));
-            }
-        }
-        "agent_message_chunk" => {
-            *in_thinking = false;
-            let text = update
-                .get("content")
-                .and_then(|c| c.get("text").and_then(Value::as_str).or_else(|| c.as_str()))
-                .or_else(|| update.get("delta").and_then(Value::as_str))
-                .or_else(|| update.get("text").and_then(Value::as_str))
-                .unwrap_or("");
-            if !text.is_empty() {
-                answer.push_str(text);
-                on_delta(text);
-            }
-        }
-        "tool_call" => {
-            *in_thinking = false;
-            if !answer.is_empty() && !answer.ends_with("\n\n") {
-                let sep = if answer.ends_with('\n') { "\n" } else { "\n\n" };
-                answer.push_str(sep);
-                on_delta(sep);
-            }
-            let call_id = update
-                .get("toolCallId")
-                .or_else(|| update.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("bash")
-                .to_string();
-            let title = update
-                .get("title")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    update
-                        .get("rawInput")
-                        .and_then(|ri| ri.get("description").or_else(|| ri.get("command")))
-                        .and_then(Value::as_str)
-                })
-                .unwrap_or("Running command")
-                .trim()
-                .to_string();
-            tool_starts.insert(call_id, (title.clone(), Instant::now()));
-            progress("tools", &title, Some(model_label));
-        }
-        "tool_call_update" => {
-            *in_thinking = false;
-            let call_id = update
-                .get("toolCallId")
-                .or_else(|| update.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("bash");
-            let status = update
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if matches!(status, "completed" | "failed" | "error") {
-                let (title, duration_ms) = tool_starts
-                    .remove(call_id)
-                    .map(|(t, started)| (t, started.elapsed().as_millis() as u64))
-                    .unwrap_or_else(|| ("Command".to_string(), 0));
-                let failed = status != "completed";
-                if !failed && tool_outputs.len() < 32 {
-                    let mut collected = String::new();
-                    for key in ["rawOutput", "content", "output", "result"] {
-                        if let Some(sub) = update.get(key) {
-                            extract_acp_tool_text(sub, &mut collected, 0);
-                        }
-                    }
-                    let trimmed = collected.trim();
-                    if !trimmed.is_empty() {
-                        tool_outputs.push(trimmed.chars().take(4096).collect());
-                    }
-                }
-                record_tool_usage(
-                    tools_used,
-                    tools_used_omitted,
-                    ToolUsageRecord {
-                        name: "bash".to_string(),
-                        summary: title.clone(),
-                        duration_ms,
-                        failed,
-                    },
-                );
-                progress("looked_at", &title, Some(model_label));
-            }
-        }
-        _ => {}
     }
 }
 
@@ -3411,6 +3115,7 @@ fn run_ndjson_fallback_turn(
                             &mut tools_used,
                             &mut tools_used_omitted,
                             ToolUsageRecord {
+                                allowed: false,
                                 name: v
                                     .get("name")
                                     .and_then(Value::as_str)
@@ -3421,7 +3126,7 @@ fn run_ndjson_fallback_turn(
                                 failed,
                             },
                         );
-                        progress("looked_at", &desc, Some(&final_model));
+                        progress(crate::activity::finished_stage(failed), &desc, Some(&final_model));
                     }
                     "result" => {
                         if let Some(m) = v.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
@@ -3885,7 +3590,7 @@ pub fn run_freehand_turn(
         let cap = crate::policy::CapabilityLevel::from_str_lossy(&dot.capability);
         let sandboxed = project.as_ref().is_some_and(|p| p.sandbox_enabled);
         let selection = if permits_plugin_servers(cap, work_level, &mode, sandboxed) {
-            crate::agent_spaces::plugin_policy(cfg,dot_id,cap,db.agent.as_ref()).within(db.chat_plugins())
+            crate::agent_spaces::plugin_policy(cfg,dot_id,cap,db.agent.as_ref(),&data_dir,Some(thread_id)).within(db.chat_plugins())
         } else {
             PluginSelection::None
         };
@@ -3893,6 +3598,7 @@ pub fn run_freehand_turn(
             &data_dir,
             ctx.local_mcp_url.as_deref(),
             ctx.api_bearer.as_deref(),
+            db.agent.as_ref().is_some_and(|p| !p.options.shared_memory),
             &selection,
         )
     };
@@ -4388,12 +4094,21 @@ fn install_batteries_at(home: &Path, mcp_url: &str) -> std::io::Result<eva_kits:
     fs::create_dir_all(home)?;
     let guard = fs::OpenOptions::new().create(true).read(true).write(true)
         .truncate(false).open(home.join("config.lock"))?;
-    guard.try_lock()?;
-    install_freehand_batteries(home, &FreehandInstallOpts {
+    // The switcher holds it for a moment, and so does a program that Eva starts right now.
+    let until = Instant::now() + Duration::from_secs(10);
+    while let Err(busy) = guard.try_lock() {
+        if Instant::now() >= until || !matches!(busy, fs::TryLockError::WouldBlock) {
+            return Err(busy.into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let report = install_freehand_batteries(home, &FreehandInstallOpts {
         mcp: Some(FreehandMcpTransport::eva_http(mcp_url)),
         trusted_paths: Vec::new(),
         ..FreehandInstallOpts::default()
-    })
+    });
+    let _ = guard.unlock();
+    report
 }
 
 /// Derive loopback MCP URL (`http://127.0.0.1:<port>/api/local/mcp`) from `[server].bind`.
@@ -4423,6 +4138,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(cfg: Arc<EvaConfig>, db: EvaDb) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn installing_freehand_batteries_twice_preserves_settings_and_never_grants_project_trust() {
@@ -4460,12 +4176,26 @@ mod tests {
     }
 
     #[test]
+    fn installing_freehand_batteries_waits_for_a_settings_change_that_is_going_on() {
+        let home = tempfile::tempdir().unwrap();
+        let held = fs::File::create(home.path().join("config.lock")).unwrap();
+        held.lock().unwrap();
+        std::thread::scope(|scope| {
+            let install = scope.spawn(|| install_batteries_at(home.path(), "http://127.0.0.1:4310/api/local/mcp"));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!install.is_finished() && !home.path().join("config.json").exists());
+            held.unlock().unwrap();
+            assert!(install.join().unwrap().unwrap().config_updated);
+        });
+    }
+
+    #[test]
     fn late_freehand_resume_pointer_cannot_restore_another_project() {
         let home = tempfile::tempdir().unwrap();
         let first = home.path().join("first");
         let next = home.path().join("next");
         let thread = "demo";
-        crate::projects::forget_chat_session(home.path(), "eva", thread);
+        crate::chat_history::forget_sessions(home.path(), "eva", thread);
         let old = FreehandSessionRecord {
             session_id: "previous".into(), workspace: Some(first.clone()), ..Default::default()
         };
@@ -4656,84 +4386,26 @@ mod tests {
 
     #[test]
     fn acp_session_update_streams_thinking_deltas_and_tool_progress() {
-        let mut in_thinking = false;
-        let mut answer = String::new();
-        let mut tool_starts = HashMap::new();
-        let mut tools_used = Vec::new();
-        let mut tools_used_omitted = 0u32;
-        let mut tool_outputs = Vec::new();
-
         let stages = std::cell::RefCell::new(Vec::<(String, String)>::new());
         let deltas = std::cell::RefCell::new(String::new());
-        let progress = |stage: &str, text: &str, _model: Option<&str>| {
-            stages
-                .borrow_mut()
-                .push((stage.to_string(), text.to_string()));
-        };
-        let on_delta = |chunk: &str| {
-            deltas.borrow_mut().push_str(chunk);
-        };
-
-        handle_acp_session_update(
-            &json!({ "update": { "sessionUpdate": "agent_thought_chunk", "content": { "text": "planning" } } }),
-            "freehand/demo",
-            &mut in_thinking,
-            &mut answer,
-            &mut tool_starts,
-            &mut tools_used,
-            &mut tools_used_omitted,
-            &mut tool_outputs,
-            &progress,
-            &on_delta,
-        );
-        handle_acp_session_update(
-            &json!({ "update": { "sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "List files" } }),
-            "freehand/demo",
-            &mut in_thinking,
-            &mut answer,
-            &mut tool_starts,
-            &mut tools_used,
-            &mut tools_used_omitted,
-            &mut tool_outputs,
-            &progress,
-            &on_delta,
-        );
-        handle_acp_session_update(
-            &json!({ "update": { "sessionUpdate": "tool_call_update", "toolCallId": "tc-1", "status": "completed" } }),
-            "freehand/demo",
-            &mut in_thinking,
-            &mut answer,
-            &mut tool_starts,
-            &mut tools_used,
-            &mut tools_used_omitted,
-            &mut tool_outputs,
-            &progress,
-            &on_delta,
-        );
-        handle_acp_session_update(
-            &json!({ "update": { "sessionUpdate": "agent_message_chunk", "content": { "text": "Hello " } } }),
-            "freehand/demo",
-            &mut in_thinking,
-            &mut answer,
-            &mut tool_starts,
-            &mut tools_used,
-            &mut tools_used_omitted,
-            &mut tool_outputs,
-            &progress,
-            &on_delta,
-        );
-        handle_acp_session_update(
-            &json!({ "update": { "sessionUpdate": "agent_message_chunk", "delta": "world!" } }),
-            "freehand/demo",
-            &mut in_thinking,
-            &mut answer,
-            &mut tool_starts,
-            &mut tools_used,
-            &mut tools_used_omitted,
-            &mut tool_outputs,
-            &progress,
-            &on_delta,
-        );
+        let progress = |stage: &str, text: &str, _model: Option<&str>| stages.borrow_mut().push((stage.to_string(), text.to_string()));
+        let on_delta = |chunk: &str| deltas.borrow_mut().push_str(chunk);
+        let mut talk = Talk::new("/work/demo-repo", "0.0.0", false);
+        talk.feed(r#"{"id":1,"result":{"protocolVersion":1}}"#);
+        talk.open(Rules::default());
+        talk.feed(r#"{"id":2,"result":{"sessionId":"s"}}"#);
+        talk.prompt("Hello");
+        let mut heard = Heard::new("freehand/demo".into(), |_| "bash", &progress, &on_delta);
+        for update in [
+            json!({ "sessionUpdate": "agent_thought_chunk", "content": { "text": "planning" } }),
+            json!({ "sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "List files" }),
+            json!({ "sessionUpdate": "tool_call_update", "toolCallId": "tc-1", "status": "completed" }),
+            json!({ "sessionUpdate": "agent_message_chunk", "content": { "text": "Hello " } }),
+            json!({ "sessionUpdate": "agent_message_chunk", "delta": "world!" }),
+        ] {
+            for event in talk.take(&json!({ "method": "session/update", "params": { "update": update } })) { heard.take(&event); }
+        }
+        let Heard { answer, tools_used, .. } = heard;
 
         assert_eq!(answer, "Hello world!");
         assert_eq!(*deltas.borrow(), "Hello world!");
@@ -4776,7 +4448,7 @@ mod tests {
         let prompt = |actor, thread| freehand_chat_prompt(&db, &cfg, actor, thread, &dot, "chat", "Check the page");
         assert_eq!(prompt("local-owner", &scoped.id), "Check the page");
         let scope = db.bind_memory_scope(folder.to_str(), None, true, false).unwrap();
-        db.record_scoped_memory(&scope.id, "lesson", "Layout", "Use square corners", &[], "user").unwrap();
+        db.record_scoped_memory(&scope.id, "lesson", "Page layout", "Use square corners", &[], "user").unwrap();
         let owned = prompt("local-owner", &scoped.id);
         assert!(owned.contains("Use square corners") && owned.ends_with("Check the page"));
         assert_eq!(prompt("guest", &scoped.id), "Check the page");
@@ -4805,6 +4477,7 @@ mod tests {
             &dir,
             Some("http://127.0.0.1:4310/api/local/mcp"),
             Some("test-bearer-xyz"),
+            false,
             &PluginSelection::All,
         );
         let eva = servers
@@ -4813,6 +4486,8 @@ mod tests {
             .expect("eva-core entry");
         assert_eq!(eva["type"], "http");
         assert_eq!(eva["url"], "http://127.0.0.1:4310/api/local/mcp/chat");
+        let own = build_acp_mcp_servers(&dir, Some("http://127.0.0.1:4310/api/local/mcp"), None, true, &PluginSelection::None);
+        assert_eq!(own[0]["url"], "http://127.0.0.1:4310/api/local/mcp/chat/own-memory");
         let auth_hdr = eva["headers"]
             .as_array()
             .unwrap()
@@ -4836,7 +4511,7 @@ mod tests {
             catalog.set_harness_enabled(id, eva_plugins::Harness::Freehand, true).unwrap();
         }
         let inspect = |selection| build_acp_mcp_servers(
-            &dir, Some("http://127.0.0.1:4310/api/local/mcp"), None, &selection,
+            &dir, Some("http://127.0.0.1:4310/api/local/mcp"), None, false, &selection,
         ).into_iter().map(|row| row["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         assert_eq!(inspect(PluginSelection::None), ["eva-core"]);
         let ids = vec![first.id, disabled.id, "custom:demo-http".into()];
@@ -4855,7 +4530,7 @@ mod tests {
         ));
         let fake_bin_dir = dir.join("bin");
         fs::create_dir_all(&fake_bin_dir).unwrap();
-        for name in ["omp", "claude", "codex", "agy", "pi"] {
+        for name in ["omp", "claude", "codex", "agy", "pi", "copilot"] {
             // Pi's Windows wrapper can run in Work but is not a native Chat binary.
             let ext = if cfg!(windows) && name == "pi" { ".cmd" } else { std::env::consts::EXE_SUFFIX };
             let file_path = fake_bin_dir.join(format!("{name}{ext}"));
@@ -4885,8 +4560,13 @@ mod tests {
         let ids: Vec<&str> = built.available_agents.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["harness", "freehand", "omp", "claude", "codex", "agy", "pi"]
+            vec!["harness", "freehand", "omp", "claude", "codex", "agy", "pi", "copilot"]
         );
+        // A program that signs in by itself and is not here is not offered.
+        assert!(!missing.available_agents.iter().any(|a| a.id == "copilot"));
+        let copilot = built.available_agents.last().unwrap();
+        assert!(copilot.available && copilot.supports_chat && !copilot.supports_runs);
+        assert_eq!((copilot.sign_in.as_str(), copilot.login_preset.as_deref()), ("not_checked", Some("copilot-login")));
 
         let native = built.available_agents.iter().find(|a| a.id == "harness").unwrap();
         assert_eq!(native.kind, "native");
@@ -4980,6 +4660,14 @@ mod tests {
             .unwrap();
             assert!(loaded.unknown_keys.is_empty(), "{:?}", loaded.unknown_keys);
             assert_eq!(loaded.config.chat_engine, ChatEngine::Claude);
+
+            // Settings saves the mode without the program, which is chosen on the Models page.
+            let kept: Value = ureq::put(&format!("{base}/api/settings/harness"))
+                .send_json(json!({ "chat_mode": "plan" }))
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!((&kept["chat_engine"], &kept["chat_mode"]), (&json!("claude"), &json!("plan")));
         })
         .await
         .unwrap();
@@ -5136,6 +4824,12 @@ mod tests {
         .unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn freehand_starts_at_high_and_keeps_a_chosen_level() {
+        assert_eq!(normalize_effort(None), "high");
+        assert_eq!(normalize_effort(Some("medium")), "medium");
     }
 
     #[test]

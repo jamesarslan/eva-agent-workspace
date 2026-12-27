@@ -1,22 +1,22 @@
 //! A saved API connection has one identity, even when two accounts use the
 //! same model. Lookup and selection use that identity, never a model name.
 use super::*;
+use crate::agent_profiles::lent;
 use eva_local::LocalError;
 use eva_plugins::Vault;
 
 pub(super) const SHARED_HARNESSES: &[&str] = &["eva", "omp", "freehand", "pi"];
 
-// Managed OpenRouter connections stay in their original system vault slots.
-// Tests use only the vault inside the temporary database's directory.
+// Managed OpenRouter connections stay in their original vault slots.
+// Under EVA_NO_FIXED_PATHS=1 both eva and eva-d share <data_dir>/run/test-vault.json.
 pub(super) fn provider_vault(db: &EvaDb, managed: bool) -> Box<dyn Vault> {
     #[cfg(test)]
-    {
+    if !eva_plugins::HostVault::is_scratch() {
         let _ = managed;
-        Box::new(eva_plugins::FileVault::in_dir(db.data_dir()))
+        return Box::new(eva_plugins::FileVault::in_dir(db.data_dir()));
     }
-    #[cfg(not(test))]
     if managed {
-        Box::new(eva_plugins::SystemVault::new())
+        Box::new(eva_plugins::HostVault::open(db.data_dir()))
     } else {
         Box::new(eva_plugins::ChainedVault::for_dir(db.data_dir()))
     }
@@ -51,8 +51,18 @@ impl SharedProviderRecord {
         self.provider == "eva_local"
     }
 
+    pub(crate) fn address_place(&self) -> crate::model_catalog::AddressPlace {
+        if self.eva_local() {
+            crate::model_catalog::AddressPlace::ThisComputer
+        } else if self.provider == "openai_compat" {
+            crate::model_catalog::address_place(&self.base_url)
+        } else {
+            crate::model_catalog::AddressPlace::Remote
+        }
+    }
+
     pub(crate) fn local_server(&self) -> bool {
-        self.eva_local() || (self.provider == "openai_compat" && valid_endpoint(&self.base_url, true))
+        self.address_place().is_local()
     }
 
     pub(crate) fn resolve_key(&self, db: &EvaDb) -> Option<String> {
@@ -62,6 +72,8 @@ impl SharedProviderRecord {
             )
         } else if self.keyless {
             Some(String::new())
+        } else if let Some(variable) = self.key_variable() {
+            crate::config::load_secret(variable)
         } else {
             resolve_shared_provider_key(db, &self.vault_slot)
         }
@@ -75,11 +87,18 @@ impl SharedProviderRecord {
         }
     }
 
+    /// Whether a model with this ID is this one. A chat calls it by its connection, Work by its lane.
+    pub(crate) fn is_called(&self, id: &str) -> bool {
+        id == self.id || id == self.connection_id()
+    }
+
     pub(crate) fn stored_slot_valid(&self) -> bool {
         if self.eva_local() {
             !self.keyless && self.vault_slot.is_empty() && self.account_id.is_none()
         } else if self.keyless {
             self.vault_slot.is_empty()
+        } else if self.key_variable().is_some() {
+            true
         } else {
             self.vault_slot == format!("lane:{}", self.account_id.as_ref().unwrap_or(&self.id))
         }
@@ -89,11 +108,58 @@ impl SharedProviderRecord {
         let base = self.base_url.trim_end_matches('/');
         if let Some(base) = base.strip_suffix("/chat/completions") {
             base.into()
-        } else if base.ends_with("/v1") {
+        } else if base.ends_with("/v1") || HOSTED_APIS.iter().any(|(_, _, url)| *url == base) {
             base.into()
         } else {
             format!("{base}/v1")
         }
+    }
+
+    /// The levels this account can be given in Models. Empty when its service has only automatic
+    /// effort in Eva.
+    pub(crate) fn effort_choices(&self) -> Vec<&'static str> {
+        let base = self.api_base();
+        if self.on_own_server() {
+            crate::server_effort::savable(&base, &self.model)
+        } else {
+            eva_turns::service_levels(&base, &self.model)
+        }
+    }
+
+    /// A level for a person's own server is saved even when the server does not take it now: another
+    /// model may run there tomorrow, and a turn uses the nearest level.
+    pub(in crate::local) fn takes_effort(&self, effort: &str) -> bool {
+        matches!(effort, "" | "auto")
+            || eva_router::account_effort_levels(&self.api_base()).contains(&effort)
+            || self.effort_choices().contains(&effort)
+            || (effort == crate::server_effort::MODELS_OWN && self.on_own_server())
+    }
+
+    pub(crate) fn on_own_server(&self) -> bool {
+        eva_router::is_own_server(&self.api_base())
+    }
+
+    /// The saved level as a lane carries it. `auto` is what a form saves that nobody touched, so it
+    /// means that nothing was chosen.
+    pub(crate) fn lane_effort(&self) -> &str {
+        Some(self.reasoning_effort.trim()).filter(|level| !level.eq_ignore_ascii_case("auto")).unwrap_or_default()
+    }
+
+    /// Requests carry the saved level, or the nearest one the service takes. Reading it this way
+    /// keeps every list and every request the same.
+    fn with_sent_effort(mut self) -> Self {
+        if let Some(effort) = eva_router::openai_effort(&self.api_base(), &self.reasoning_effort) {
+            self.reasoning_effort = effort;
+        }
+        self
+    }
+
+    /// The level for a request of another program than Eva Native: the saved one, or the nearest that
+    /// the model has. A person's own server gets the saved one.
+    pub(crate) fn sent_effort(&self) -> Option<String> {
+        let saved = Some(self.reasoning_effort.trim()).filter(|level| !matches!(*level, "" | "auto" | "default"))?;
+        let sent = if self.on_own_server() { saved } else { eva_turns::service_effort(&self.api_base(), &self.model, saved) };
+        (!sent.is_empty()).then(|| sent.to_string())
     }
 
     pub(crate) fn supported(&self) -> bool {
@@ -101,7 +167,7 @@ impl SharedProviderRecord {
             && valid_model(&self.model)
             && matches!(
                 self.reasoning_effort.as_str(),
-                "" | "auto" | "low" | "medium" | "high" | "xhigh" | "max"
+                "" | "auto" | "default" | "low" | "medium" | "high" | "xhigh" | "max"
             )
             && match self.provider.as_str() {
                 "openrouter" => {
@@ -137,7 +203,7 @@ impl SharedProviderRecord {
 
     pub(crate) fn label_with_model(&self) -> String {
         let effort = self.reasoning_effort.as_str();
-        if matches!(effort, "" | "auto") {
+        if matches!(effort, "" | "auto" | "default") {
             format!("{} · {}", self.label, self.model)
         } else {
             format!("{} · {} ({effort})", self.label, self.model)
@@ -192,13 +258,16 @@ pub(crate) fn shareable_providers(db: &EvaDb) -> Vec<SharedProviderRecord> {
     providers
 }
 
+mod env_keys;
+pub(crate) use env_keys::missing_key_ids;
+pub(super) use env_keys::{found as found_keys, is_set as key_is_set, reference as key_reference};
 mod models;
 pub(crate) use models::is_free_model;
-pub(super) use models::{add_model, all, remove_model, update_provider, MODELS_ATTACHED};
-pub(super) use models::{prepare_model, append_models, AddError, ModelInput};
+pub(super) use models::{add_model, all, put_key, remove_models_of, remove_model, update_provider, MODELS_ATTACHED};
+pub(super) use models::{prepare_model, append_models, AddError, ModelInput, effort_unavailable};
 mod storage;
 pub(crate) use storage::{clear_shared_default, unique_connection_name, new_openrouter_sign_in, save_reviewed_provider, DefaultsRevision};
-pub(super) use storage::{begin_edit, check_preferred, conflict, prefer_lane, read_setting, remove_default, set_provider_default, write_setting};
+pub(super) use storage::{begin_edit, check_preferred, conflict, prefer_lane, read_setting, remove_default, set_provider_default, unique_label, write_setting};
 
 pub(crate) fn clear_provider_defaults(
     db: &EvaDb,
@@ -239,6 +308,16 @@ fn resolve_default<'a>(
     })
 }
 
+/// The API account that new chats of this agent start with, also when it cannot answer now or is gone.
+pub(crate) fn chosen_provider_default(db: &EvaDb, harness: &str) -> Option<String> {
+    let defaults = read_harness_defaults_map(db).ok()?;
+    let entry = defaults.get("local").and_then(|m| m.get(harness));
+    match resolve_default(&shareable_providers(db), entry, read_default_provider_id(db).as_deref()) {
+        Ok(rec) => rec.map(|rec| rec.connection_id()),
+        Err(id) => Some(id),
+    }
+}
+
 pub(crate) fn provider_default(db: &EvaDb, harness: &str) -> Option<SharedProviderRecord> {
     checked_provider_default(db, harness).ok().flatten()
 }
@@ -265,7 +344,7 @@ pub(crate) fn checked_provider_default(
         read_default_provider_id(db).as_deref(),
     )
     .map_err(|_| UNAVAILABLE)?;
-    if rec.is_some_and(|p| !p.supported()) {
+    if rec.is_some_and(|p| !p.supported() || !p.key_present()) {
         return Err(UNAVAILABLE);
     }
     Ok(rec.cloned())
@@ -319,6 +398,12 @@ pub(crate) fn native_lanes(cfg: &EvaConfig, db: &EvaDb) -> Vec<eva_router::Lane>
     if let Some(bridge) = db.chat_bridge() {
         return vec![bridge_lane(bridge)];
     }
+    if let Some(sign_in) = db.chat_sign_in() {
+        return sign_in.lane("").into_iter().collect();
+    }
+    if db.absent_account().is_some() {
+        return Vec::new();
+    }
     if !db.chat_agent_default() {
         match checked_provider_default(db, "eva") {
             Ok(Some(rec)) => return shared_provider_to_lane(db, &rec).into_iter().collect(),
@@ -342,15 +427,33 @@ pub(crate) fn native_agent_lanes(cfg: &EvaConfig, db: &EvaDb) -> Vec<eva_router:
     let Ok(defaults) = read_harness_defaults_map(db) else {
         return Vec::new();
     };
-    let entry = defaults.get("local").and_then(|local| local.get("eva"));
-    if let Some(id) = entry
-        .filter(|e| e.default_account_id.is_empty())
-        .and_then(|e| e.default_preset.strip_prefix("lane:"))
-    {
+    if let Some(id) = own_lane(&defaults) {
         lanes.extend(crate::vertex_accounts::choices(cfg, db));
+        lanes.extend(lent::lane(cfg, db, id));
         lanes.retain(|l| l.enabled && l.id == id && !matches!(l.kind, eva_router::LaneKind::Cli { .. }));
+        // A lane of the settings file comes before a sign-in of the same name.
+        lanes.truncate(1);
+    } else if saved.is_empty() && !lanes.iter().any(|lane| lane.enabled) {
+        lanes.extend(lent::automatic(cfg, db));
+    } else if cfg.only_first_answers() {
+        // Also when the first one is not ready: then none answers, instead of the next one.
+        let mut asked = cfg.effective_lanes();
+        asked.retain(|lane| !saved.iter().any(|p| p.id == lane.id));
+        crate::stand_ins::only_first(&mut asked);
+        lanes.retain(|lane| asked.iter().any(|a| a.id == lane.id));
     }
     lanes
+}
+
+/// The one lane that Eva Native starts with instead of the order.
+fn own_lane(defaults: &HarnessDefaults) -> Option<&str> {
+    let entry = defaults.get("local")?.get("eva")?;
+    entry.default_preset.strip_prefix("lane:").filter(|_| entry.default_account_id.is_empty())
+}
+
+/// The same, read from the settings: a ChatGPT sign-in or a Google model that is not in the file.
+pub(crate) fn native_lane_default(db: &EvaDb) -> Option<String> {
+    read_harness_defaults_map(db).ok().as_ref().and_then(own_lane).map(str::to_owned)
 }
 
 fn normalize_native_thinking(raw: &str) -> Option<&'static str> {
@@ -367,18 +470,24 @@ fn normalize_native_thinking(raw: &str) -> Option<&'static str> {
 
 /// Resolve Eva Native lanes for an interactive Chat turn, honoring an optional
 /// per-turn `chat_model` override (`lane:<id>`, `lane:<id>:<thinking>`, or
-/// `thinking:<level>`) strictly when no pinned API account bridge or API default
-/// is active. Never unlocks disabled, unconfigured, or unselected API routes.
+/// `thinking:<level>`). A pinned API account takes only the level, and an API default takes
+/// neither. Never unlocks disabled, unconfigured, or unselected API routes.
 pub(crate) fn native_lanes_for_chat(
     cfg: &EvaConfig,
     db: &EvaDb,
     chat_model: Option<&str>,
 ) -> Result<Vec<eva_router::Lane>, String> {
+    if let Some(sign_in) = db.chat_sign_in() {
+        return Ok(vec![sign_in.lane(chat_model.unwrap_or_default())?]);
+    }
     let base = native_lanes(cfg, db);
-    if db.chat_bridge().is_some() {
+    if db.chat_bridge().is_some() && !chat_model.is_some_and(|m| m.trim().starts_with("thinking:")) {
         return Ok(base);
     }
-    if !db.chat_agent_default() && checked_provider_default(db, "eva").ok().flatten().is_some() {
+    if db.chat_bridge().is_none()
+        && !db.chat_agent_default()
+        && checked_provider_default(db, "eva").ok().flatten().is_some()
+    {
         return Ok(base);
     }
     let Some(raw) = chat_model
@@ -388,26 +497,23 @@ pub(crate) fn native_lanes_for_chat(
         return Ok(base);
     };
 
-    if let Some(level) = raw.strip_prefix("thinking:") {
-        let Some(norm) = normalize_native_thinking(level) else {
-            return Err(
-                "Invalid thinking level. Choose default, low, medium, high, xhigh, or max.".into(),
-            );
-        };
-        let mut lanes = base;
-        for lane in &mut lanes {
-            if !matches!(lane.kind, eva_router::LaneKind::Cli { .. }) {
-                lane.limits.thinking_level = norm.to_string();
-            }
-        }
-        return Ok(lanes);
-    }
-
     if raw.starts_with("lane:") {
         return named_native_lane(cfg, db, raw).map(|lane| vec![lane]);
     }
 
-    Ok(base)
+    at_level(base, Some(raw))
+}
+
+/// The same models at the level of a choice such as `thinking:high`. Another choice changes nothing.
+pub(crate) fn at_level(mut lanes: Vec<eva_router::Lane>, chat_model: Option<&str>) -> Result<Vec<eva_router::Lane>, String> {
+    if let Some(level) = chat_model.and_then(|m| m.trim().strip_prefix("thinking:")) {
+        let norm = normalize_native_thinking(level)
+            .ok_or("Invalid thinking level. Choose default, low, medium, high, xhigh, or max.")?;
+        for lane in &mut lanes {
+            crate::server_effort::choose(lane, norm);
+        }
+    }
+    Ok(lanes)
 }
 
 pub(crate) fn bridge_lane(bridge:&crate::model_connections::Bridge) -> eva_router::Lane {
@@ -418,16 +524,26 @@ pub(crate) fn bridge_lane(bridge:&crate::model_connections::Bridge) -> eva_route
             kind: eva_router::LaneKind::OpenAi {
                 base_url: bridge.base.clone(),
                 model: bridge.model().to_owned(),
-                api_key: String::new(),
+                // The relay adds the real key. This only says that there is one.
+                api_key: if bridge.keyless() { String::new() } else { "held-by-eva".into() },
+                service: bridge.service(),
             },
             purposes: Vec::new(),
             limits: eva_router::LaneLimits {
-                timeout_secs: 180,
-                max_output_tokens: Some(8192),
-                ..Default::default()
+                thinking_level: bridge.saved_effort(),
+                ..connection_limits()
             },
             read_only: false,
         }
+}
+
+/// Limits of a saved connection. How long an answer can be comes from what the server or service
+/// says about its model, so there is no fixed limit here.
+pub(crate) fn connection_limits() -> eva_router::LaneLimits {
+    eva_router::LaneLimits {
+        thinking_headroom_tokens: eva_router::DEFAULT_THINKING_HEADROOM_TOKENS,
+        ..Default::default()
+    }
 }
 
 /// Resolve an explicit model independently of the primary Chat account or any
@@ -443,11 +559,14 @@ pub(crate) fn named_native_lane(cfg:&EvaConfig,db:&EvaDb,raw:&str)->Result<eva_r
         if lane.id!=rest {
             let (id,effort)=rest.rsplit_once(':')?;
             if id!=lane.id{return None;}
-            lane.limits.thinking_level=normalize_native_thinking(effort)?.to_string();
+            let effort=normalize_native_thinking(effort)?;
+            crate::server_effort::choose(&mut lane, effort);
         }
         Some(lane)
     });
-    let lane=matches.next().ok_or(MISSING)?;
+    let Some(lane)=matches.next() else{
+        return lent::named(cfg,db,rest).map_err(|_|crate::harness_chat::next_step::key_missing(cfg,Some(rest)).unwrap_or_else(||MISSING.into()))
+    };
     if matches.next().is_some(){return Err(MISSING.into())}
     Ok(lane)
 }
@@ -501,14 +620,21 @@ model = "disabled-demo"
         assert_eq!(maxed.len(), 1);
         assert_eq!(maxed[0].limits.thinking_level, "max");
 
-        // thinking:<level> updates all ready non-CLI lanes while keeping fallback order.
+        // thinking:<level> updates the ready lanes that take one and keeps the fallback order.
         let thought = native_lanes_for_chat(&cfg, &db, Some("thinking:high")).unwrap();
         let enabled_thought: Vec<_> = thought.iter().filter(|l| l.enabled).collect();
         assert_eq!(enabled_thought.len(), 2);
         assert_eq!(enabled_thought[0].id, "vertex-main");
         assert_eq!(enabled_thought[0].limits.thinking_level, "high");
         assert_eq!(enabled_thought[1].id, "local-llm");
+        // A local server says at the start of the turn whether it takes this level.
         assert_eq!(enabled_thought[1].limits.thinking_level, "high");
+
+        // The model's own level is a choice too, and not the same as no choice.
+        let own = native_lanes_for_chat(&cfg, &db, Some("lane:local-llm:default")).unwrap();
+        assert_eq!(own[0].limits.thinking_level, "default");
+        assert_eq!(native_lanes_for_chat(&cfg, &db, Some("lane:local-llm")).unwrap()[0].limits.thinking_level, "");
+        assert_eq!(native_lanes_for_chat(&cfg, &db, Some("lane:vertex-main:default")).unwrap()[0].limits.thinking_level, "");
 
         // Disabled or missing lanes and invalid thinking levels are rejected cleanly.
         assert!(native_lanes_for_chat(&cfg, &db, Some("lane:disabled-lane")).is_err());
@@ -526,5 +652,75 @@ model = "disabled-demo"
         let guarded = native_lanes_for_chat(&cfg, &db, Some("lane:vertex-main:max")).unwrap();
         assert_eq!(guarded.len(), 1);
         assert_eq!(guarded[0].id, rec.id);
+    }
+
+    #[test]
+    fn saved_connections_and_configured_lanes_default_to_600s_silence_and_keep_overrides() {
+        assert_eq!(connection_limits().timeout_secs, 600);
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
+        let cfg: EvaConfig = toml::from_str(
+            r#"
+[[lanes]]
+id = "vertex-default"
+label = "Vertex Default"
+kind = "vertex"
+enabled = true
+project_id = "demo-project"
+location = "global"
+model = "gemini-4-neon"
+
+[[lanes]]
+id = "openai-default"
+label = "OpenAI Default"
+kind = "openai"
+enabled = true
+base_url = "http://127.0.0.1:8080/v1"
+model = "demo-model"
+
+[[lanes]]
+id = "openai-short"
+label = "OpenAI Short"
+kind = "openai"
+enabled = true
+base_url = "http://127.0.0.1:8081/v1"
+model = "demo-model"
+timeout_secs = 45
+
+[[lanes]]
+id = "vertex-long"
+label = "Vertex Long"
+kind = "vertex"
+enabled = true
+project_id = "demo-project"
+location = "global"
+model = "gemini-4-neon"
+timeout_secs = 900
+"#,
+        )
+        .unwrap();
+
+        let lanes = native_lanes_for_chat(&cfg, &db, None).unwrap();
+        let timeout_of = |id: &str| {
+            lanes
+                .iter()
+                .find(|l| l.id == id)
+                .unwrap_or_else(|| panic!("missing lane {id}"))
+                .limits
+                .timeout_secs
+        };
+        assert_eq!(timeout_of("vertex-default"), 600);
+        assert_eq!(timeout_of("openai-default"), 600);
+        assert_eq!(timeout_of("openai-short"), 45);
+        assert_eq!(timeout_of("vertex-long"), 900);
+
+        let rec = new_openrouter_sign_in("Router".into(), "openrouter/auto".into(), String::new());
+        save_shared_provider(&db, "owner", &rec, "demo-key-value", true, true).unwrap();
+        let saved_lane = shared_provider_to_lane(&db, &rec).unwrap();
+        assert_eq!(saved_lane.limits.timeout_secs, 600);
+        let routed = native_lanes(&cfg, &db);
+        assert_eq!(routed.len(), 1);
+        assert_eq!(routed[0].limits.timeout_secs, 600);
     }
 }

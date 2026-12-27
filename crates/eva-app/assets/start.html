@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Eva</title>
+<style>
+/*TOKENS*/
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--text); font: var(--text-base)/1.5 var(--font-ui); }
+main { width: min(480px, calc(100vw - 48px)); padding: 24px 0; }
+main:focus { outline: none; }
+svg { width: 40px; height: 40px; border-radius: 10px; }
+h1 { margin: 16px 0 4px; font-size: var(--text-xl); font-weight: var(--weight-strong); letter-spacing: var(--title-spacing); }
+p { margin: 0; color: var(--text-muted); overflow-wrap: anywhere; }
+ul { list-style: none; margin: 24px 0 0; padding: 0; border-top: 1px solid var(--border); }
+li { border-bottom: 1px solid var(--border); }
+li > * { display: flex; gap: 16px; align-items: center; justify-content: space-between; padding: 12px 0; }
+strong { display: block; font-weight: var(--weight-medium); }
+li span span { color: var(--text-muted); font-size: var(--text-sm); overflow-wrap: anywhere; }
+input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
+nav { display: flex; gap: 8px; margin-top: 24px; }
+button { font: inherit; font-weight: var(--weight-medium); min-height: 36px; padding: 0 16px; border-radius: 8px; border: 1px solid var(--border-control); background: var(--surface); color: var(--text); }
+button.main { background: var(--ink); border-color: var(--ink); color: var(--on-ink); }
+button:disabled { opacity: .55; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<main tabindex="-1" aria-live="polite">
+<!--MARK-->
+<h1>Eva</h1>
+<p>Starting...</p>
+<ul hidden></ul>
+<nav></nav>
+</main>
+<script>
+"use strict";
+const dark = matchMedia("(prefers-color-scheme: dark)");
+const paint = () => { document.documentElement.dataset.theme = dark.matches ? "dark" : "light"; };
+dark.addEventListener("change", paint);
+paint();
+const at = (name) => document.querySelector(name);
+const make = (name, text, into) => { const node = document.createElement(name); node.textContent = text; into.append(node); return node; };
+function show(page) {
+  at("h1").textContent = page.title;
+  at("p").textContent = page.text;
+  const list = at("ul");
+  list.replaceChildren();
+  list.hidden = !page.rows.length;
+  for (const row of page.rows) {
+    const line = make(row.switch ? "label" : "div", "", make("li", "", list));
+    const words = make("span", "", line);
+    make("strong", row.title, words);
+    make("span", row.text, words);
+    if (!row.switch) continue;
+    const box = make("input", "", line);
+    box.type = "checkbox";
+    box.name = row.switch;
+    box.checked = row.on;
+  }
+  const bar = at("nav");
+  bar.replaceChildren();
+  for (const [button, kind] of [[page.main, "main"], [page.other, ""]]) {
+    if (!button) continue;
+    const node = make("button", button.label, bar);
+    node.className = kind;
+    node.addEventListener("click", () => {
+      const press = { does: button.does };
+      for (const box of document.querySelectorAll("input")) press[box.name] = box.checked;
+      for (const every of document.querySelectorAll("button, input")) every.disabled = true;
+      webkit.messageHandlers.eva.postMessage(JSON.stringify(press));
+    });
+    if (kind) node.focus({ focusVisible: false });
+  }
+}
+webkit.messageHandlers.eva.postMessage('{"does":"ready"}');
+</script>
+</body>
+</html>

@@ -1,7 +1,7 @@
 //! A Native model can propose a single action. The tool only waits for an
 //! answer on this stream. Only the owner's separate, direct browser request
 //! can start the desktop process. There are no durable or shared approvals.
-use super::{direct, err, perform, process, Action, Named, ACTIVE, BAD, DENIED, LOCAL};
+use super::{direct, err, perform, process, setup, Action, Cause, Named, ACTIVE, BAD, BUSY, DENIED, INSTALLING, LOCAL};
 use crate::{db::EvaDb, policy::CapabilityLevel};
 use axum::{
     http::{HeaderMap, StatusCode},
@@ -27,7 +27,6 @@ const CHOOSE: &str =
 const EXPIRED: &str = "This desktop request is no longer active.";
 const WAIT: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_millis(75);
-const BUSY: &str = "Finish the open desktop request first.";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -209,7 +208,7 @@ struct Ask {
     live: Arc<Live>,
 }
 
-type Answer = Result<Value, &'static str>;
+type Answer = Result<Value, Cause>;
 struct Pending {
     id: String,
     proposal: Proposal,
@@ -225,7 +224,7 @@ static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 impl Ask {
     fn ask(&self, args: Value) -> Answer {
         if self.used.swap(true, Ordering::AcqRel) || !self.live.active() {
-            return Err(EXPIRED);
+            return Err(EXPIRED.into());
         }
         let proposal = Proposal::from_message(args, &self.question)?;
         let bridge = self.live.db.chat_bridge().ok_or(EXPIRED)?;
@@ -241,7 +240,7 @@ impl Ask {
         {
             let mut slot = PENDING.lock().map_err(|_| EXPIRED)?;
             if slot.is_some() {
-                return Err(BUSY);
+                return Err(BUSY.into());
             }
             *slot = Some(Pending {
                 id: id.clone(),
@@ -253,15 +252,15 @@ impl Ask {
         }
         let stream = &self.live.turn.stream;
         let result = if stream.send(event).is_err() {
-            Err(EXPIRED)
+            Err(EXPIRED.into())
         } else {
             loop {
                 if !self.live.active() || Instant::now() >= expires {
-                    break Err(EXPIRED);
+                    break Err(EXPIRED.into());
                 }
                 match rx.recv_timeout(POLL) {
                     Ok(value) => break value,
-                    Err(RecvTimeoutError::Disconnected) => break Err(DENIED),
+                    Err(RecvTimeoutError::Disconnected) => break Err(DENIED.into()),
                     Err(RecvTimeoutError::Timeout) => (),
                 }
             }
@@ -311,10 +310,12 @@ impl Tool for Ask {
                 }
                 ToolOutput::ok(value.to_string(), summary)
             }
-            Err(reason) => ToolOutput {
-                content: format!("{reason} Do not try another desktop action."),
-                summary: reason.into(),
+            Err(cause) => ToolOutput {
+                content: format!("{} Do not try another desktop action.", cause.for_model()),
+                summary: cause.for_model(),
                 is_error: true,
+                pictures: Vec::new(),
+                change: None,
             },
         }
     }
@@ -331,6 +332,10 @@ impl<D: process::Device> process::Device for Reviewed<'_, D> {
     async fn confirm(&self, action: Action<'_>) -> bool {
         self.1.confirm(action).await && self.0.verify().await.is_ok()
     }
+
+    async fn apps(&self) -> Option<Vec<super::apps::App>> {
+        self.1.apps().await
+    }
 }
 
 impl Pending {
@@ -344,7 +349,7 @@ impl Pending {
         };
         tokio::select! {
             biased;
-            _ = stopped => Err(EXPIRED),
+            _ = stopped => Err(EXPIRED.into()),
             result = perform(&home, Some(self.proposal.action()), &guarded) => result,
         }
     }
@@ -367,15 +372,15 @@ pub(super) async fn respond(db: &EvaDb, id: String, proposal: Proposal, approve:
         let model = p.live.db.chat_bridge().map(|b| b.model());
         match ACTIVE.try_lock() {
             Ok(_active) => p.run(&process::System(model)).await,
-            Err(_) => Err(BUSY),
+            Err(_) => Err(if setup::running(&db.data_dir()) { INSTALLING } else { BUSY }.into()),
         }
     } else {
-        Err(DENIED)
+        Err(DENIED.into())
     };
     let _ = p.answer.send(result.clone());
     match result {
         Ok(value) => Json(value).into_response(),
-        Err(DENIED) if !approve => Json(json!({"ok":true})).into_response(),
-        Err(reason) => err(StatusCode::BAD_REQUEST, "desktop_request", reason),
+        Err(Cause::Eva(DENIED)) if !approve => Json(json!({"ok":true})).into_response(),
+        Err(cause) => err(StatusCode::BAD_REQUEST, cause.code(), &cause.text()),
     }
 }

@@ -1,101 +1,165 @@
-use std::fs::{self, File};
-use std::io::BufReader;
+//! What the start of a session file, or a row in a program's database, says about a session.
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value};
 
-use crate::io::{head, parse, read_bounded_line, records};
-use crate::paths::{
-    clean, is_valid_session_id, newest, same_folder, stamp_millis, stamp_secs, system_time_parts,
-    under, DATE_CAP, HEAD, LINE_CAP, SCAN, TITLE_CAP,
-};
-use crate::types::RawSession;
+use crate::io::{record, Lines};
+use crate::paths::{clean, is_valid_session_id, DATE_CAP, HEAD};
 
-fn json_str<'a>(map: &'a Map<String, Value>, key: &str) -> &'a str {
+/// The start of one session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Start {
+    /// Its id in its own program.
+    pub session: String,
+    pub folder: String,
+    /// The name it has in its program, if any.
+    pub title: String,
+    /// The first message of the person, if it was looked for.
+    pub first: String,
+    pub date: String,
+}
+
+pub(crate) fn json_str<'a>(map: &'a Map<String, Value>, key: &str) -> &'a str {
     map.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-fn is_truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_i64().map(|v| v != 0).unwrap_or(true),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(o)) => !o.is_empty(),
+/// Whether a line of a file has this text. It is asked before a line is parsed, because most of
+/// them are long and say nothing about the session.
+fn says(line: &[u8], text: &str) -> bool {
+    std::str::from_utf8(line).is_ok_and(|line| line.contains(text))
+}
+
+/// What a person wrote, without the texts that a program puts around it or in front of it.
+fn own_words(text: &str) -> Option<&str> {
+    let text = text.split_once("## My request for Codex:").map_or(text, |(_, request)| request).trim();
+    let own = !text.is_empty() && !text.starts_with('<') && !text.starts_with("# AGENTS.md");
+    own.then_some(text)
+}
+
+/// The start of a session file. `None` when it holds no session of a person.
+pub(crate) fn start(harness: &str, path: &Path, first: bool) -> Option<Start> {
+    let lines = Lines::open(path, HEAD as u64).ok()?;
+    match harness {
+        "OMP" | "Pi" => pi_start(lines, first),
+        "Claude Code" => {
+            let session = path.file_stem()?.to_str().filter(|stem| is_valid_session_id(stem))?;
+            Some(Start { session: session.into(), ..claude_start(lines)? })
+        }
+        "Codex" => {
+            let session = rollout_uuid(path.file_name()?.to_str()?)?;
+            Some(Start { session, ..codex_start(lines)? })
+        }
+        _ => None,
     }
 }
 
-/// Reads OMP or Pi session headers from `<root>/*/*.jsonl`.
-pub fn read_pi(root: &Path, project: &str, harness: &str) -> Vec<RawSession> {
-    let mut candidates = Vec::new();
-    if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let sub = entry.path();
-            if let Ok(inner) = fs::read_dir(&sub) {
-                for file_entry in inner.flatten() {
-                    let path = file_entry.path();
-                    if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                        candidates.push(path);
-                    }
-                }
+/// The name stands in a line before the session or in its own line, then comes what was said.
+fn pi_start(mut lines: Lines, first: bool) -> Option<Start> {
+    let mut header = record(lines.next()?)?;
+    let mut title = String::new();
+    if json_str(&header, "type") == "title" {
+        title = json_str(&header, "title").into();
+        header = record(lines.next()?)?;
+    }
+    if json_str(&header, "type") != "session" {
+        return None;
+    }
+    if title.trim().is_empty() {
+        title = json_str(&header, "title").into();
+    }
+    let mut start = Start {
+        session: json_str(&header, "id").into(),
+        folder: header.get("cwd")?.as_str()?.into(),
+        title,
+        date: clean(json_str(&header, "timestamp"), DATE_CAP),
+        first: String::new(),
+    };
+    while first || start.title.trim().is_empty() {
+        let Some(line) = lines.next() else { break };
+        if !says(line, "\"user\"") {
+            continue;
+        }
+        let row = record(line).unwrap_or_default();
+        let message = row.get("message").and_then(Value::as_object).filter(|m| json_str(m, "role") == "user");
+        let said = message.and_then(|m| m.get("content")).map(content_text);
+        if let Some(text) = said.as_deref().and_then(own_words) {
+            start.first = text.into();
+            break;
+        }
+    }
+    Some(start)
+}
+
+/// The name can stand anywhere, and the last one counts. `None` for the work of a helper.
+fn claude_start(mut lines: Lines) -> Option<Start> {
+    let mut start = Start::default();
+    while let Some(line) = lines.next() {
+        let wanted = start.folder.is_empty()
+            || start.date.is_empty()
+            || start.first.is_empty() && says(line, "\"user\"")
+            || ["\"customTitle\"", "\"aiTitle\"", "\"summary\""].iter().any(|name| says(line, name));
+        if !wanted {
+            continue;
+        }
+        let Some(row) = record(line) else { continue };
+        if row.get("isSidechain") == Some(&Value::Bool(true)) {
+            // A helper has a file of its own, or its lines stand between those of the session.
+            if start.folder.is_empty() {
+                return None;
+            }
+            continue;
+        }
+        if start.folder.is_empty() {
+            start.folder = json_str(&row, "cwd").into();
+        }
+        if start.date.is_empty() {
+            start.date = clean(json_str(&row, "timestamp"), DATE_CAP);
+        }
+        for key in ["customTitle", "aiTitle", "summary"] {
+            let name = json_str(&row, key);
+            if !name.trim().is_empty() {
+                start.title = name.into();
             }
         }
+        let meta = row.get("isMeta").and_then(Value::as_bool).unwrap_or(false);
+        if start.first.is_empty() && json_str(&row, "type") == "user" && !meta {
+            let said = row.get("message").and_then(|m| m.get("content")).map(content_text);
+            start.first = said.as_deref().and_then(own_words).unwrap_or_default().into();
+        }
     }
-    let mut out = Vec::new();
-    for (mtime, path) in newest(root, candidates) {
-        let Ok(file) = File::open(&path) else {
-            continue;
-        };
-        let mut reader = BufReader::new(file);
-        let Ok(first_bytes) = read_bounded_line(&mut reader, LINE_CAP) else {
-            continue;
-        };
-        let Some(Value::Object(first)) = parse(&first_bytes) else {
-            continue;
-        };
-        let titled = json_str(&first, "type") == "title";
-        let header = if titled {
-            let Ok(second_bytes) = read_bounded_line(&mut reader, LINE_CAP) else {
-                continue;
-            };
-            let Some(Value::Object(h)) = parse(&second_bytes) else {
-                continue;
-            };
-            h
-        } else {
-            first.clone()
-        };
-        if json_str(&header, "type") != "session" {
+    (!start.folder.is_empty()).then_some(start)
+}
+
+/// It has no name of its own. The first record is about the session, then there are texts that the
+/// program sends to its model, and what the person typed. `None` for the work of a helper.
+fn codex_start(mut lines: Lines) -> Option<Start> {
+    let header = lines.next()?;
+    if record(header).is_some_and(|row| {
+        let about = row.get("payload").unwrap_or(&Value::Null);
+        about.get("source").and_then(|source| source.get("subagent")).is_some()
+    }) {
+        return None;
+    }
+    let (folder, date) = codex_header(header);
+    let mut start = Start { folder: folder.filter(|f| !f.is_empty())?, date, ..Start::default() };
+    while let Some(line) = lines.next() {
+        if !says(line, "\"user_message\"") && !(start.first.is_empty() && says(line, "\"user\"")) {
             continue;
         }
-        let Some(cwd) = header.get("cwd").and_then(Value::as_str) else {
-            continue;
-        };
-        if !same_folder(cwd, project) {
-            continue;
+        let row = record(line).unwrap_or_default();
+        let said = row.get("payload").and_then(Value::as_object).unwrap_or(&row);
+        if json_str(said, "type") == "user_message" {
+            if let Some(text) = own_words(json_str(said, "message")) {
+                start.first = text.into();
+                break;
+            }
+        } else if json_str(said, "role") == "user" {
+            let text = said.get("content").map(content_text).unwrap_or_default();
+            start.first = own_words(&text).unwrap_or_default().into();
         }
-        let title_raw = if titled {
-            clean(json_str(&first, "title"), TITLE_CAP)
-        } else {
-            String::new()
-        };
-        let title = if title_raw.is_empty() {
-            format!("{harness} session")
-        } else {
-            title_raw
-        };
-        out.push(RawSession {
-            session: json_str(&header, "id").to_string(),
-            title,
-            date: clean(json_str(&header, "timestamp"), DATE_CAP),
-            updated: stamp_secs(mtime),
-            path: crate::paths::strip_verbatim_prefix(&path.to_string_lossy()),
-        });
     }
-    out
+    Some(start)
 }
 
 /// Finds Claude Code transcript files in project-named folders (case-insensitive match).
@@ -110,109 +174,27 @@ pub fn claude_folders(root: &Path, project: &str) -> Vec<PathBuf> {
             }
         })
         .collect();
-    let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(root) else {
-        return out;
+    let same = |folder: &PathBuf| {
+        let seen = folder.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        seen == name || (name.len() > 200 && seen.starts_with(&name[..200]))
     };
-    for entry in entries.flatten() {
-        let folder = entry.path();
-        let seen = entry.file_name().to_string_lossy().to_lowercase();
-        let matches = seen == name || (name.len() > 200 && seen.starts_with(&name[..200]));
-        if !matches {
-            continue;
-        }
-        if let Ok(inner) = fs::read_dir(&folder) {
-            for file_entry in inner.flatten() {
-                let path = file_entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                    out.push(path);
-                }
-            }
-        }
-    }
-    out
+    let files = inside(root).into_iter().filter(same).flat_map(|folder| inside(&folder));
+    files.filter(|path| path.extension().is_some_and(|e| e == "jsonl")).collect()
 }
 
-/// Extracts `(cwd, date, title)` from the leading records of a Claude Code transcript.
-pub fn claude_header(rows: &[Map<String, Value>]) -> (String, String, String) {
-    let mut cwd = String::new();
-    let mut date = String::new();
-    let mut named = String::new();
-    let mut asked = String::new();
-
-    for row in rows {
-        if cwd.is_empty() {
-            let v = json_str(row, "cwd");
-            if !v.is_empty() {
-                cwd = v.to_string();
-            }
-        }
-        if date.is_empty() {
-            let v = json_str(row, "timestamp");
-            if !v.is_empty() {
-                date = v.to_string();
-            }
-        }
-        for key in ["customTitle", "aiTitle", "summary"] {
-            let v = json_str(row, key);
-            if !v.trim().is_empty() {
-                named = v.to_string();
-            }
-        }
-        if asked.is_empty()
-            && json_str(row, "type") == "user"
-            && !is_truthy(row.get("isMeta"))
-        {
-            if let Some(body) = row.get("message").and_then(Value::as_object) {
-                if let Some(content) = body.get("content").and_then(Value::as_str) {
-                    if !content.trim_start().starts_with('<') {
-                        asked = content.to_string();
-                    }
-                }
-            }
-        }
+/// The text of a message, which is one text or a list of parts.
+pub(crate) fn content_text(content: &Value) -> String {
+    let part = |part: &Value| part.get("text").and_then(Value::as_str).map(str::to_owned);
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts.iter().filter_map(part).filter(|text| own_words(text).is_some()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
     }
-
-    let cleaned_named = clean(&named, TITLE_CAP);
-    let title = if !cleaned_named.is_empty() {
-        cleaned_named
-    } else {
-        clean(&asked, TITLE_CAP)
-    };
-    (cwd, clean(&date, DATE_CAP), title)
 }
 
-/// Reads Claude Code sessions from `<root>/<encoded-project>/*.jsonl`.
-pub fn read_claude(root: &Path, project: &str, harness: &str) -> Vec<RawSession> {
-    let mut out = Vec::new();
-    for (mtime, path) in newest(root, claude_folders(root, project)) {
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !is_valid_session_id(stem) {
-            continue;
-        }
-        let Ok(bytes) = head(&path, HEAD) else {
-            continue;
-        };
-        let rows = records(&bytes);
-        let (cwd, date, title_raw) = claude_header(&rows);
-        if !cwd.is_empty() && same_folder(&cwd, project) {
-            let title = if title_raw.is_empty() {
-                format!("{harness} session")
-            } else {
-                title_raw
-            };
-            out.push(RawSession {
-                session: stem.to_string(),
-                title,
-                date,
-                updated: stamp_secs(mtime),
-                path: crate::paths::strip_verbatim_prefix(&path.to_string_lossy()),
-            });
-        }
-    }
-    out
+/// What is directly inside a folder.
+pub(crate) fn inside(folder: &Path) -> Vec<PathBuf> {
+    fs::read_dir(folder).map(|entries| entries.flatten().map(|entry| entry.path()).collect()).unwrap_or_default()
 }
 
 fn is_lower_hex(bytes: &[u8]) -> bool {
@@ -236,7 +218,7 @@ fn is_uuid_lower(s: &str) -> bool {
 }
 
 /// Extracts the UUID from a Codex rollout file name (`rollout-...-<uuid>.jsonl[.zst]`).
-pub(crate) fn extract_rollout_uuid(name: &str) -> Option<String> {
+pub(crate) fn rollout_uuid(name: &str) -> Option<String> {
     let rest = name
         .strip_suffix(".jsonl.zst")
         .or_else(|| name.strip_suffix(".jsonl"))?;
@@ -255,42 +237,6 @@ pub(crate) fn extract_rollout_uuid(name: &str) -> Option<String> {
         None
     }
 }
-
-fn sorted_dir_desc(folder: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(folder) else {
-        return Vec::new();
-    };
-    let mut paths: Vec<(String, PathBuf)> = entries
-        .flatten()
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
-        .collect();
-    paths.sort_by(|a, b| b.0.cmp(&a.0));
-    paths.into_iter().map(|(_, p)| p).collect()
-}
-
-/// Lists up to `SCAN` Codex rollout files under `<root>/<year>/<month>/<day>/rollout-*.jsonl[.zst]`.
-pub fn codex_rollouts(root: &Path) -> Vec<(PathBuf, String)> {
-    let mut out = Vec::new();
-    for year in sorted_dir_desc(root) {
-        for month in sorted_dir_desc(&year) {
-            for day in sorted_dir_desc(&month) {
-                for file in sorted_dir_desc(&day) {
-                    let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    if let Some(ident) = extract_rollout_uuid(name) {
-                        out.push((file, ident));
-                        if out.len() >= SCAN {
-                            return out;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Scans raw JSON bytes for `"<field>" : "<string>"` when the first line was truncated at `HEAD`.
 fn scan_json_string_field(data: &[u8], field: &[u8]) -> Option<String> {
     let mut needle = Vec::with_capacity(field.len() + 2);
@@ -347,7 +293,7 @@ fn scan_json_string_field(data: &[u8], field: &[u8]) -> Option<String> {
 }
 
 /// Extracts `(cwd, date)` from a Codex rollout's first line, including lines truncated at `HEAD`.
-pub fn codex_header(first: &[u8]) -> (Option<String>, String) {
+fn codex_header(first: &[u8]) -> (Option<String>, String) {
     match serde_json::from_slice::<Value>(first) {
         Ok(Value::Object(row)) => {
             let body = row
@@ -376,101 +322,3 @@ pub fn codex_header(first: &[u8]) -> (Option<String>, String) {
     }
 }
 
-/// Reads Codex rollout sessions from `<root>/<year>/<month>/<day>/rollout-*.jsonl[.zst]`.
-pub fn read_codex(root: &Path, project: &str, harness: &str) -> Vec<RawSession> {
-    let Ok(base) = crate::paths::canonicalize_clean(root) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (file, ident) in codex_rollouts(root) {
-        let Ok(meta) = fs::metadata(&file) else {
-            continue;
-        };
-        if !meta.file_type().is_file() || !under(&file, &base) {
-            continue;
-        }
-        let Ok(modified) = meta.modified() else {
-            continue;
-        };
-        let Ok(bytes) = head(&file, HEAD) else {
-            continue;
-        };
-        let first_line = bytes.split(|&b| b == b'\n').next().unwrap_or(&[]);
-        let (cwd, date) = codex_header(first_line);
-        if let Some(cwd_str) = cwd {
-            if !cwd_str.is_empty() && same_folder(&cwd_str, project) {
-                let (secs, _) = system_time_parts(modified);
-                out.push(RawSession {
-                    session: ident,
-                    title: format!("{harness} session"),
-                    date,
-                    updated: stamp_secs(secs),
-                    path: crate::paths::strip_verbatim_prefix(&file.to_string_lossy()),
-                });
-            }
-        }
-    }
-    out
-}
-
-/// Reads opencode sessions from a read-only SQLite database file (`opencode.db`).
-pub fn read_opencode(root: &Path, project: &str, harness: &str) -> Vec<RawSession> {
-    let Ok(meta) = fs::metadata(root) else {
-        return Vec::new();
-    };
-    if !meta.file_type().is_file() {
-        return Vec::new();
-    }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(con) = Connection::open_with_flags(root, flags) else {
-        return Vec::new();
-    };
-    let _ = con.busy_timeout(Duration::from_millis(500));
-    let Ok(mut stmt) = con.prepare(
-        "SELECT id, title, directory, time_created, time_updated FROM session \
-         WHERE parent_id IS NULL AND time_archived IS NULL \
-         ORDER BY time_updated DESC LIMIT ?1",
-    ) else {
-        return Vec::new();
-    };
-    let rows_iter = match stmt.query_map([SCAN as i64], |row| {
-        Ok((
-            row.get::<_, Option<String>>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, Option<i64>>(3)?,
-            row.get::<_, Option<i64>>(4)?,
-        ))
-    }) {
-        Ok(iter) => iter,
-        Err(_) => return Vec::new(),
-    };
-
-    let mut out = Vec::new();
-    for item in rows_iter {
-        let Ok((Some(ident), title_opt, Some(folder), Some(created), updated_opt)) = item else {
-            continue;
-        };
-        if !is_valid_session_id(&ident) || !same_folder(&folder, project) {
-            continue;
-        }
-        let cleaned_title = title_opt
-            .as_deref()
-            .map(|t| clean(t, TITLE_CAP))
-            .unwrap_or_default();
-        let title = if cleaned_title.is_empty() {
-            format!("{harness} session")
-        } else {
-            cleaned_title
-        };
-        let updated_ms = updated_opt.filter(|&v| v != 0).unwrap_or(created);
-        out.push(RawSession {
-            session: ident,
-            title,
-            date: stamp_millis(created),
-            updated: stamp_millis(updated_ms),
-            path: String::new(),
-        });
-    }
-    out
-}

@@ -81,7 +81,7 @@ fn init_git_repo(label: &str) -> (PathBuf, PathBuf) {
 
 fn run_wb(home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wb"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("USERPROFILE", home)
         .env("EVA_HOME", home)
         .env_remove("WB_CRITIC")
@@ -282,7 +282,7 @@ fn protect_pauses_approves_rejects_and_blocks_in_dark_mode() {
         ],
         &[("WB_REPLAY_SCRIPT", &script.to_string_lossy())],
     );
-    assert!(out_dark.status.success());
+    assert_eq!(out_dark.status.code(), Some(1));
     let vd: Value = serde_json::from_slice(&out_dark.stdout).expect("json");
     assert_eq!(vd["status"], "blocked");
     assert_eq!(vd["guard_findings"][0]["kind"], "protected_path");
@@ -657,7 +657,7 @@ fn forbid_command_and_size_limits_and_require_check_and_batch() {
         ],
         &[("WB_REPLAY_SCRIPT", &bad_cmd_script.to_string_lossy())],
     );
-    assert!(out_cmd.status.success());
+    assert_eq!(out_cmd.status.code(), Some(1));
     let vc: Value = serde_json::from_slice(&out_cmd.stdout).expect("json");
     assert_eq!(vc["status"], "blocked");
     assert_eq!(vc["guard_findings"][0]["kind"], "forbidden_command");

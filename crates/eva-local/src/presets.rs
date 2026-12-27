@@ -17,6 +17,8 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use eva_router::gcloud_adc_exists;
+
 use crate::sandbox::{detect_sandbox_backend, SandboxStatus};
 
 pub use eva_doctor::env::AgentSearch;
@@ -68,6 +70,11 @@ pub fn omp_model<'a>(
     models.iter().find(|m| m.selector == base)
 }
 
+/// OMP has the provider of a preset's main model, but not the model.
+pub const MODEL_MISSING: &str = "This model ID is missing in OMP.";
+/// OMP has no model at all of the provider a preset's main model names.
+pub const PROVIDER_MISSING: &str = "Connect this provider in OMP.";
+
 impl OmpPreset {
     /// OMP can silently use another provider when a preset's primary model
     /// isn't installed here. Never infer the primary from an auxiliary role.
@@ -81,9 +88,9 @@ impl OmpPreset {
         }
         let provider = raw.split_once('/').map(|(provider, _)| provider);
         if !models.iter().any(|m| Some(m.provider.as_str()) == provider) {
-            return Err("Connect this provider in OMP.");
+            return Err(PROVIDER_MISSING);
         }
-        omp_model(raw, models).ok_or("This model ID is missing in OMP.")
+        omp_model(raw, models).ok_or(MODEL_MISSING)
     }
 }
 
@@ -163,6 +170,9 @@ pub struct HarnessPreset {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
+    /// The levels a session can choose for a model on a person's own server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thinking_levels: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_kind: Option<String>,
     pub ready: bool,
@@ -746,38 +756,7 @@ pub fn inspect_freehand_presets(
 
 /// Reports a credential file hint. Only gcloud can verify the current user.
 pub fn cached_google_credentials() -> bool {
-    if let Some(dir) = env::var_os("CLOUDSDK_CONFIG").filter(|p| !p.is_empty()) {
-        return PathBuf::from(dir).join("application_default_credentials.json").is_file();
-    }
-    gcloud_adc_exists(crate::default_home_dir().as_deref())
-}
-
-/// Existence-only check for Google Application Default Credentials (never opens or reads the file).
-fn gcloud_adc_exists(home: Option<&Path>) -> bool {
-    if let Ok(explicit) = env::var("GOOGLE_APPLICATION_CREDENTIALS") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
-            return true;
-        }
-    }
-    if let Some(home) = home {
-        let unix_adc = home
-            .join(".config")
-            .join("gcloud")
-            .join("application_default_credentials.json");
-        if unix_adc.is_file() {
-            return true;
-        }
-        if let Ok(appdata) = env::var("APPDATA") {
-            let win_adc = PathBuf::from(appdata)
-                .join("gcloud")
-                .join("application_default_credentials.json");
-            if win_adc.is_file() {
-                return true;
-            }
-        }
-    }
-    false
+    eva_router::cached_google_credentials(crate::default_home_dir().as_deref())
 }
 
 /// Find a CLI binary in PATH or standard user bin directories (`~/.local/bin`, `~/.cargo/bin`, `~/.bun/bin`).
@@ -957,7 +936,7 @@ fn omp_flags(bin: &Path) -> OmpCapabilities {
         let mut argv = Vec::with_capacity(args.len() + 1);
         argv.push(path);
         argv.extend_from_slice(args);
-        match RealEnv.run(&argv, timeout) {
+        match RealEnv::new().run(&argv, timeout) {
             (Some(0), text) => text,
             _ => String::new(),
         }
@@ -1104,6 +1083,7 @@ pub fn build_presets_report(
                 .and_then(|m| m.split_once('/').map(|(prov, _)| prov.to_string())),
             model: p.default_model.clone(),
             thinking_level: p.thinking_level.clone(),
+            thinking_levels: Vec::new(),
             auth_kind: None,
             ready: problem.is_none(),
             active: false,
@@ -1124,6 +1104,7 @@ pub fn build_presets_report(
                 .and_then(|m| m.split_once('/').map(|(prov, _)| prov.to_string())),
             model: omp.default_model.clone(),
             thinking_level: omp.default_thinking_level.clone(),
+            thinking_levels: Vec::new(),
             auth_kind: None,
             ready: omp.installed,
             active: false,
@@ -1146,6 +1127,7 @@ pub fn build_presets_report(
             provider: c.provider.clone(),
             model: c.model.clone(),
             thinking_level: None,
+            thinking_levels: Vec::new(),
             auth_kind: c.auth_kind.clone(),
             ready: c.ready,
             active: c.active,
@@ -1162,6 +1144,7 @@ pub fn build_presets_report(
             provider: None,
             model: None,
             thinking_level: None,
+            thinking_levels: Vec::new(),
             auth_kind: None,
             ready: freehand.installed && (freehand.auth_file_present || freehand.google_adc_present),
             active: false,
@@ -1185,6 +1168,7 @@ pub fn build_presets_report(
         provider: Some("anthropic".to_string()),
         model: None,
         thinking_level: None,
+        thinking_levels: Vec::new(),
         auth_kind: Some("vendor_cli".to_string()),
         ready: claude_installed,
         active: false,
@@ -1203,6 +1187,7 @@ pub fn build_presets_report(
         provider: Some("openai".to_string()),
         model: None,
         thinking_level: None,
+        thinking_levels: Vec::new(),
         auth_kind: Some("vendor_cli".to_string()),
         ready: codex_installed,
         active: false,
@@ -1221,6 +1206,7 @@ pub fn build_presets_report(
         provider: Some("eva".to_string()),
         model: None,
         thinking_level: None,
+        thinking_levels: Vec::new(),
         auth_kind: Some("local".to_string()),
         ready: true,
         active: false,

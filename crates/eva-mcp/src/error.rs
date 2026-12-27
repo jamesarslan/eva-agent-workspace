@@ -3,6 +3,8 @@
 use std::fmt;
 use std::time::Duration;
 
+use crate::last_words::Ended;
+
 /// Errors returned while configuring, connecting to, or calling an MCP plugin server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpError {
@@ -12,6 +14,11 @@ pub enum McpError {
     InsecureUrl(String),
     /// Underlying subprocess or HTTP transport failure.
     Transport(String),
+    /// The program of a local plugin ended before it answered.
+    Ended(Ended),
+    /// The server answered 401: it wants a sign-in or another key. `challenge` is its
+    /// `WWW-Authenticate` header, which says where a person can sign in.
+    SignInNeeded { operation: String, challenge: String },
     /// An MCP operation exceeded its configured timeout.
     Timeout {
         operation: String,
@@ -41,6 +48,10 @@ impl fmt::Display for McpError {
             Self::InvalidConfig(msg) => write!(f, "invalid plugin configuration: {msg}"),
             Self::InsecureUrl(msg) => write!(f, "insecure plugin URL: {msg}"),
             Self::Transport(msg) => write!(f, "plugin transport error: {msg}"),
+            Self::Ended(ended) => f.write_str(&ended.text("this app")),
+            Self::SignInNeeded { operation, .. } => {
+                write!(f, "plugin transport error: HTTP 401 during {operation}: the server wants a sign-in or another key")
+            }
             Self::Timeout { operation, timeout } => write!(
                 f,
                 "plugin timed out during {operation} after {}ms",
@@ -68,6 +79,16 @@ impl fmt::Display for McpError {
 }
 
 impl std::error::Error for McpError {}
+
+impl McpError {
+    /// The same words, with the name of the app where they speak of its program.
+    pub fn about(&self, app: &str) -> String {
+        match self {
+            Self::Ended(ended) => ended.text(app),
+            other => other.to_string(),
+        }
+    }
+}
 
 /// Replace every occurrence of any configured secret value with `[redacted]`.
 pub(crate) fn scrub_secrets(text: &str, secrets: &[String]) -> String {

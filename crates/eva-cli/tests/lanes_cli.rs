@@ -50,7 +50,7 @@ impl Drop for Scratch {
 
 fn eva_cmd(scratch: &Scratch, args: &[&str], extra_env: &[(&str, &str)]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eva"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("EVA_NO_FIXED_PATHS", "1")
         .env("EVA_HOME", &scratch.eva_home)
         .env("HOME", &scratch.home)
@@ -59,6 +59,7 @@ fn eva_cmd(scratch: &Scratch, args: &[&str], extra_env: &[(&str, &str)]) -> Comm
         .env("XDG_DATA_HOME", scratch.home.join(".local/share"))
         .env("NO_COLOR", "1")
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("EVA_VERTEX_BASE_URL")
         .stdin(Stdio::null());
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -190,7 +191,9 @@ api_key = \"{planted}\"
         assert!(stdout.contains("[off]"), "stdout:\n{stdout}");
         assert!(stdout.contains("key: vault lane:cloud-vault"), "stdout:\n{stdout}");
         assert!(stdout.contains("4. vertex-main"), "stdout:\n{stdout}");
-        assert!(stdout.contains("demo-project"), "stdout:\n{stdout}");
+        assert!(!stdout.contains("demo-project"), "plain list must hide vertex project:\n{stdout}");
+        assert!(stdout.contains("global"), "stdout:\n{stdout}");
+        assert!(stdout.contains("key: Google Cloud sign-in"), "stdout:\n{stdout}");
         assert!(stdout.contains("5. legacy-inline"), "stdout:\n{stdout}");
         assert!(!stdout.contains(planted), "secret leaked to stdout!");
         assert!(!stderr.contains(planted), "secret leaked to stderr!");
@@ -262,10 +265,12 @@ fn add_checks_four_outcomes_and_never_leaks_planted_key() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "stderr:\n{stderr}\nstdout:\n{stdout}");
         assert!(stdout.contains("Check passed"), "stdout:\n{stdout}");
+        #[cfg(feature = "full")]
         assert!(
             stdout.contains("reads its settings when it starts"),
             "missing daemon restart hint:\n{stdout}"
         );
+        #[cfg(feature = "full")]
         assert!(
             stdout.contains("eva service restart"),
             "missing restart command:\n{stdout}"
@@ -412,6 +417,7 @@ fn add_checks_four_outcomes_and_never_leaks_planted_key() {
         );
         assert!(save_stdout.contains("did not answer"), "stdout:\n{save_stdout}");
         assert!(save_stdout.contains("Added lane 'demo'"), "stdout:\n{save_stdout}");
+        #[cfg(feature = "full")]
         assert!(
             save_stdout.contains("reads its settings when it starts"),
             "stdout:\n{save_stdout}"
@@ -499,8 +505,7 @@ chat_engine = \"harness\"
 
 [server]
 # Keep this server comment too.
-bind = \"127.0.0.1\"
-port = 18790
+bind = \"127.0.0.1:18790\"
 ";
     let lanes_part = "\n\
 [[lanes]]
@@ -549,24 +554,28 @@ note = \"untouched\"
     // off
     let off = run_eva(&scratch, &["lanes", "off", "alpha"], &[]);
     assert!(off.status.success(), "stderr: {}", String::from_utf8_lossy(&off.stderr));
+    #[cfg(feature = "full")]
     assert!(String::from_utf8_lossy(&off.stdout).contains("reads its settings when it starts"));
     assert_preserved("off");
 
     // on
     let on = run_eva(&scratch, &["lanes", "on", "gamma"], &[]);
     assert!(on.status.success(), "stderr: {}", String::from_utf8_lossy(&on.stderr));
+    #[cfg(feature = "full")]
     assert!(String::from_utf8_lossy(&on.stdout).contains("reads its settings when it starts"));
     assert_preserved("on");
 
     // move --first
     let mv1 = run_eva(&scratch, &["lanes", "move", "gamma", "--first"], &[]);
     assert!(mv1.status.success(), "stderr: {}", String::from_utf8_lossy(&mv1.stderr));
+    #[cfg(feature = "full")]
     assert!(String::from_utf8_lossy(&mv1.stdout).contains("reads its settings when it starts"));
     assert_preserved("move --first");
 
     // move --after
     let mv2 = run_eva(&scratch, &["lanes", "move", "gamma", "--after", "alpha"], &[]);
     assert!(mv2.status.success(), "stderr: {}", String::from_utf8_lossy(&mv2.stderr));
+    #[cfg(feature = "full")]
     assert!(String::from_utf8_lossy(&mv2.stdout).contains("reads its settings when it starts"));
     assert_preserved("move --after");
 
@@ -584,6 +593,8 @@ note = \"untouched\"
     // remove --yes
     let rm = run_eva(&scratch, &["lanes", "remove", "beta", "--yes"], &[]);
     assert!(rm.status.success(), "stderr: {}", String::from_utf8_lossy(&rm.stderr));
+    #[cfg(feature = "full")]
+    #[cfg(feature = "full")]
     assert!(String::from_utf8_lossy(&rm.stdout).contains("reads its settings when it starts"));
     assert_preserved("remove");
 
@@ -642,6 +653,7 @@ model = \"m-alpha\"
     assert!(after.contains("id = \"alpha\""), "lane should still exist");
 }
 
+#[cfg(feature = "full")]
 #[test]
 fn broken_settings_file_reports_one_plain_sentence_across_three_commands() {
     let scratch = Scratch::new("broken-settings");
@@ -693,4 +705,526 @@ fn broken_settings_file_reports_one_plain_sentence_across_three_commands() {
             ),
         }
     }
+}
+
+fn spawn_vertex_standin<F>(
+    max_requests: usize,
+    handler: F,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>, thread::JoinHandle<()>)
+where
+    F: Fn(&str) -> (u16, &'static str, String) + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_bg = std::sync::Arc::clone(&seen);
+
+    let handle = thread::spawn(move || {
+        for _ in 0..max_requests {
+            let Some(mut stream) = accept_with_timeout(&listener, DEFAULT_ACCEPT_TIMEOUT) else {
+                break;
+            };
+            let req = common::read_http_request(&mut stream);
+            if req.is_empty() {
+                continue;
+            }
+            seen_bg.lock().unwrap().push(req.clone());
+            let (status, content_type, body) = handler(&req);
+            let reason = match status {
+                200 => "OK",
+                400 => "Bad Request",
+                404 => "Not Found",
+                429 => "Too Many Requests",
+                _ => "Error",
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    (base_url, seen, handle)
+}
+
+#[test]
+fn vertex_add_with_env_and_vault_checks_outcomes_and_list_hides_project() {
+    let key = "demo-google-key-1";
+    let sse_ok = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+
+    // 1. Without a key flag: one sentence, exit 2, nothing saved.
+    {
+        let scratch = Scratch::new("vertex-no-key");
+        let out = run_eva(
+            &scratch,
+            &["lanes", "add", "g-none", "--service", "vertex", "--model", "gemini-4-neon"],
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(2));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.starts_with("Google Vertex AI needs a key or service account here. Add --key-file PATH, --credentials-file PATH, --key-from-vault, or --key-env VAR."), "{said}");
+        // Only the whole Eva brings the documentation.
+        #[cfg(feature = "full")]
+        assert!(said.contains("docs/models-and-lanes.md"), "{said}");
+        #[cfg(not(feature = "full"))]
+        assert!(!said.contains("docs/"), "{said}");
+        assert!(!scratch.config_path().exists(), "nothing should be saved");
+        // Only Vertex has a model to begin with. Its key brings the other Gemini 4 models.
+        let out = run_eva(&scratch, &["lanes", "add", "other", "--service", "openai", "--key-env", "DEMO_KEY", "--no-check"], &[("DEMO_KEY", "demo")]);
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "Name the model of this service with --model.");
+        let out = run_eva(&scratch, &["lanes", "add", "gemini", "--service", "vertex", "--key-env", "DEMO_VERTEX_KEY", "--no-check"], &[("DEMO_VERTEX_KEY", key)]);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("This key has gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen in eva: choose one with /model."), "{said}");
+        assert!(!said.contains(key) && std::fs::read_to_string(scratch.config_path()).unwrap().contains("model = \"gemini-4-neon\""));
+    }
+
+    // 2. --key-env unset: existing message, no request made, nothing saved.
+    {
+        let scratch = Scratch::new("vertex-env-unset");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        listener.set_nonblocking(true).expect("nonblocking");
+
+        let mut cmd = eva_cmd(
+            &scratch,
+            &[
+                "lanes",
+                "add",
+                "g-unset",
+                "--service",
+                "vertex",
+                "--model",
+                "gemini-4-neon",
+                "--key-env",
+                "DEMO_VERTEX_KEY",
+            ],
+            &[("EVA_VERTEX_BASE_URL", &base_url)],
+        );
+        cmd.env_remove("DEMO_VERTEX_KEY");
+        let out = run_eva_cmd(&mut cmd);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(
+            stderr.contains("environment variable 'DEMO_VERTEX_KEY' is not set in this shell"),
+            "stderr:\n{stderr}"
+        );
+        assert!(listener.accept().is_err(), "no request should be sent when env var is unset");
+        assert!(!scratch.config_path().exists());
+    }
+
+    // 3. --key-env check passed -> writes vertex lane without base_url or project_id.
+    {
+        let scratch = Scratch::new("vertex-env-ok");
+        let (base_url, seen, handle) = spawn_vertex_standin(1, move |_| {
+            (200, "text/event-stream", sse_ok.to_string())
+        });
+        let out = run_eva(
+            &scratch,
+            &[
+                "lanes",
+                "add",
+                "g-env",
+                "--service",
+                "vertex",
+                "--model",
+                "gemini-4-neon",
+                "--key-env",
+                "DEMO_VERTEX_KEY",
+            ],
+            &[
+                ("EVA_VERTEX_BASE_URL", &base_url),
+                ("DEMO_VERTEX_KEY", key),
+            ],
+        );
+        handle.join().expect("server thread");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "stderr:\n{stderr}\nstdout:\n{stdout}");
+        assert!(
+            stdout.contains("Check passed: Google took the key for model 'gemini-4-neon'."),
+            "stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("Added lane 'g-env' (Google Vertex AI, model 'gemini-4-neon', key: env DEMO_VERTEX_KEY)"),
+            "stdout:\n{stdout}"
+        );
+        assert!(!stdout.contains(key) && !stderr.contains(key));
+
+        let saved = fs::read_to_string(scratch.config_path()).expect("read eva.toml");
+        assert!(saved.contains("kind = \"vertex\""), "saved:\n{saved}");
+        assert!(saved.contains("model = \"gemini-4-neon\""), "saved:\n{saved}");
+        assert!(saved.contains("api_key_env = \"DEMO_VERTEX_KEY\""), "saved:\n{saved}");
+        assert!(!saved.contains("base_url"), "saved:\n{saved}");
+        assert!(!saved.contains("project_id"), "saved:\n{saved}");
+        assert!(!saved.contains(key), "saved leaked key");
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].starts_with("POST /v1/publishers/google/models/gemini-4-neon:streamGenerateContent?alt=sse "), "{}", reqs[0]);
+        assert!(reqs[0].to_ascii_lowercase().contains(&format!("x-goog-api-key: {key}")), "{}", reqs[0]);
+    }
+
+    // 4. --key-from-vault (isolated test vault) check passed -> stores secret in vault, writes api_key_vault.
+    {
+        let scratch = Scratch::new("vertex-vault-ok");
+        let (base_url, seen, handle) = spawn_vertex_standin(1, move |_| {
+            (200, "text/event-stream", sse_ok.to_string())
+        });
+        let mut cmd = eva_cmd(
+            &scratch,
+            &[
+                "lanes",
+                "add",
+                "g-vault",
+                "--service",
+                "vertex",
+                "--model",
+                "gemini-4-neon",
+                "--key-from-vault",
+            ],
+            &[("EVA_VERTEX_BASE_URL", &base_url)],
+        );
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn eva");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{key}\n").as_bytes())
+            .expect("write key");
+        let out = child.wait_with_output().expect("wait eva");
+        handle.join().expect("server thread");
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "stderr:\n{stderr}\nstdout:\n{stdout}");
+        assert!(
+            stdout.contains("Check passed: Google took the key for model 'gemini-4-neon'."),
+            "stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("Added lane 'g-vault' (Google Vertex AI, model 'gemini-4-neon', key: vault lane:g-vault)"),
+            "stdout:\n{stdout}"
+        );
+        assert!(!stdout.contains(key) && !stderr.contains(key));
+
+        let saved = fs::read_to_string(scratch.config_path()).expect("read eva.toml");
+        assert!(saved.contains("kind = \"vertex\""), "saved:\n{saved}");
+        assert!(saved.contains("api_key_vault = \"lane:g-vault\""), "saved:\n{saved}");
+        assert!(!saved.contains("base_url") && !saved.contains("project_id") && !saved.contains(key));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let list = run_eva(&scratch, &["lanes", "list"], &[]);
+        let list_out = String::from_utf8_lossy(&list.stdout);
+        assert!(list.status.success());
+        assert!(list_out.contains("vault lane:g-vault (present)"), "list:\n{list_out}");
+        assert!(!list_out.contains(key));
+    }
+
+    // 5. Key refused (HTTP 400 API_KEY_INVALID) -> Check failed: <GOOGLE_KEY_REFUSED>, nothing saved.
+    {
+        let scratch = Scratch::new("vertex-refused");
+        let (base_url, _, handle) = spawn_vertex_standin(1, |_| {
+            (
+                400,
+                "application/json",
+                r#"{"error":{"code":400,"message":"API key not valid.","details":[{"reason":"API_KEY_INVALID"}]}}"#.to_string(),
+            )
+        });
+        let out = run_eva(
+            &scratch,
+            &[
+                "lanes",
+                "add",
+                "g-bad",
+                "--service",
+                "vertex",
+                "--model",
+                "gemini-4-neon",
+                "--key-env",
+                "DEMO_VERTEX_KEY",
+            ],
+            &[("EVA_VERTEX_BASE_URL", &base_url), ("DEMO_VERTEX_KEY", key)],
+        );
+        handle.join().expect("server thread");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(
+            stderr.contains(&format!("Check failed: {}", eva_router::GOOGLE_KEY_REFUSED)),
+            "stderr:\n{stderr}"
+        );
+        assert!(!scratch.config_path().exists());
+    }
+
+    // 6. Model not found (HTTP 404) -> model not offered, nothing saved.
+    {
+        let scratch = Scratch::new("vertex-404");
+        let (base_url, _, handle) = spawn_vertex_standin(1, |_| {
+            (404, "application/json", r#"{"error":{"code":404,"message":"Publisher Model gemini-missing was not found or your project does not have access to it."}}"#.to_string())
+        });
+        let out = run_eva(
+            &scratch,
+            &[
+                "lanes",
+                "add",
+                "g-404",
+                "--service",
+                "vertex",
+                "--model",
+                "gemini-missing",
+                "--key-env",
+                "DEMO_VERTEX_KEY",
+            ],
+            &[("EVA_VERTEX_BASE_URL", &base_url), ("DEMO_VERTEX_KEY", key)],
+        );
+        handle.join().expect("server thread");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(
+            stderr.contains("Check failed: model 'gemini-missing' is not offered by this service."),
+            "stderr:\n{stderr}"
+        );
+        assert!(!scratch.config_path().exists());
+    }
+
+    // 7. Rate limited (HTTP 429) -> key works, saved.
+    {
+        let scratch = Scratch::new("vertex-429");
+        let (base_url, _, handle) = spawn_vertex_standin(1, |_| {
+            (429, "application/json", r#"{"error":{"code":429,"message":"quota"}}"#.to_string())
+        });
+        let out = run_eva(
+            &scratch,
+            &[
+                "lanes",
+                "add",
+                "g-429",
+                "--service",
+                "vertex",
+                "--model",
+                "gemini-4-neon",
+                "--key-env",
+                "DEMO_VERTEX_KEY",
+            ],
+            &[("EVA_VERTEX_BASE_URL", &base_url), ("DEMO_VERTEX_KEY", key)],
+        );
+        handle.join().expect("server thread");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(stdout.contains("limits requests"), "stdout:\n{stdout}");
+        assert!(scratch.config_path().is_file());
+    }
+
+    // 8. `eva lanes list` hides project in plain text, shows location and "Google Cloud sign-in",
+    //    and `eva lanes list --check` checks keyed vertex lanes (including secrets.env) while leaving
+    //    keyless vertex lanes unchecked.
+    {
+        let scratch = Scratch::new("vertex-list-check");
+        fs::write(
+            scratch.config_path(),
+            "\
+[[lanes]]
+id = \"g-global\"
+kind = \"vertex\"
+enabled = true
+model = \"gemini-4-neon\"
+api_key_env = \"DEMO_VERTEX_KEY\"
+
+[[lanes]]
+id = \"g-eu\"
+kind = \"vertex\"
+enabled = true
+project_id = \"demo-project\"
+location = \"europe-west4\"
+model = \"gemini-4-neon\"
+api_key_env = \"DEMO_VERTEX_KEY\"
+
+[[lanes]]
+id = \"g-adc\"
+kind = \"vertex\"
+enabled = true
+project_id = \"demo-hidden-project\"
+model = \"gemini-demo\"
+",
+        )
+        .expect("write config");
+        fs::write(
+            scratch.eva_home.join("secrets.env"),
+            format!("DEMO_VERTEX_KEY={key}\n"),
+        )
+        .expect("write secrets.env");
+
+        let (base_url, seen, handle) = spawn_vertex_standin(2, move |_| {
+            (200, "text/event-stream", sse_ok.to_string())
+        });
+        let mut cmd = eva_cmd(
+            &scratch,
+            &["lanes", "list", "--check"],
+            &[("EVA_VERTEX_BASE_URL", &base_url)],
+        );
+        cmd.env_remove("DEMO_VERTEX_KEY");
+        let out = run_eva_cmd(&mut cmd);
+        handle.join().expect("server thread");
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "stderr:\n{stderr}\nstdout:\n{stdout}");
+        assert!(!stdout.contains("demo-project"), "plain list leaked project:\n{stdout}");
+        assert!(!stdout.contains("demo-hidden-project"), "plain list leaked project:\n{stdout}");
+        assert!(stdout.contains("1. g-global") && stdout.contains("global"), "stdout:\n{stdout}");
+        assert!(stdout.contains("2. g-eu") && stdout.contains("europe-west4"), "stdout:\n{stdout}");
+        assert!(
+            stdout.contains("3. g-adc") && stdout.contains("key: Google Cloud sign-in"),
+            "stdout:\n{stdout}"
+        );
+        assert_eq!(
+            stdout.matches("Check passed: Google took the key for model 'gemini-4-neon'.").count(),
+            2,
+            "only the two keyed vertex lanes should be checked:\n{stdout}"
+        );
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[1].starts_with("POST /v1/projects/demo-project/locations/europe-west4/publishers/google/models/gemini-4-neon:streamGenerateContent?alt=sse "),
+            "{}",
+            reqs[1]
+        );
+    }
+}
+
+#[cfg(feature = "full")]
+#[test]
+fn service_status_checks_running_daemon_before_claiming_api_key_missing() {
+    use std::sync::{
+        atomic::AtomicBool,
+        Arc,
+    };
+
+    fn run_case(label: &str, order_response: Option<(u16, String)>) -> Value {
+        let scratch = Scratch::new(label);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let data_dir_str = scratch.eva_home.display().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !stop_srv.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let req = common::read_http_request(&mut stream);
+                        let first_line = req.lines().next().unwrap_or("");
+                        let (status, body) = if first_line.starts_with("GET /api/health ") {
+                            (
+                                200u16,
+                                serde_json::json!({
+                                    "status": "ok",
+                                    "version": env!("CARGO_PKG_VERSION"),
+                                    "data_dir": data_dir_str,
+                                })
+                                .to_string(),
+                            )
+                        } else if first_line.starts_with("GET /api/models/order ") {
+                            order_response
+                                .clone()
+                                .unwrap_or((404, r#"{"error":"not found"}"#.to_string()))
+                        } else {
+                            (404, r#"{"error":"not found"}"#.to_string())
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        fs::write(
+            scratch.config_path(),
+            format!(
+                "[server]\nbind = \"127.0.0.1:{port}\"\n\n[[lanes]]\nid = \"g-key\"\nlabel = \"Gemini Key\"\nkind = \"vertex\"\nenabled = true\nmodel = \"gemini-4-neon\"\napi_key_env = \"DEMO_DAEMON_ONLY_KEY\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            scratch.eva_home.join("secrets.env"),
+            "EVA_API_BEARER_TOKEN=demo-status-token\n",
+        )
+        .unwrap();
+
+        let mut cmd = eva_cmd(&scratch, &["service", "status", "--json"], &[]);
+        cmd.env_remove("DEMO_DAEMON_ONLY_KEY");
+        let out = run_eva_cmd(&mut cmd);
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert!(
+            out.status.success(),
+            "stderr: {}\nstdout: {}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        serde_json::from_slice(&out.stdout).expect("valid status json")
+    }
+
+    // 1. Background service has the Gemini key and answers -> ok, not missing.
+    let doc_ok = run_case(
+        "status-daemon-has-key",
+        Some((
+            200,
+            serde_json::json!({
+                "lanes": [{ "id": "g-key", "ready": true, "not_ready_reason": null }]
+            })
+            .to_string(),
+        )),
+    );
+    assert_eq!(doc_ok["running"], true, "{doc_ok}");
+    assert_eq!(doc_ok["lanes"][0]["status"], "ok", "{doc_ok}");
+    assert!(doc_ok["lanes"][0]["note"].is_null(), "{doc_ok}");
+
+    // 2. Background service itself is missing the key -> warn.
+    let doc_missing = run_case(
+        "status-daemon-missing-key",
+        Some((
+            200,
+            serde_json::json!({
+                "lanes": [{ "id": "g-key", "ready": false, "not_ready_reason": "the key variable DEMO_DAEMON_ONLY_KEY is not set" }]
+            })
+            .to_string(),
+        )),
+    );
+    assert_eq!(doc_missing["lanes"][0]["status"], "warn", "{doc_missing}");
+    assert!(
+        doc_missing["lanes"][0]["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("API key missing"),
+        "{doc_missing}"
+    );
+
+    // 3. Running daemon does not answer /api/models/order -> clarify 'in this terminal'.
+    let doc_fallback = run_case("status-daemon-no-order", None);
+    assert_eq!(doc_fallback["lanes"][0]["status"], "warn", "{doc_fallback}");
+    assert!(
+        doc_fallback["lanes"][0]["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("in this terminal"),
+        "{doc_fallback}"
+    );
 }

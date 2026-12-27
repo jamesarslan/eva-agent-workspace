@@ -56,10 +56,21 @@ fn recent_runs(cache: &CachedSystemHealth) -> (Option<u64>, Option<Vec<Value>>) 
     (age, rows)
 }
 
+/// Local runs that ask the owner for an answer or an approval.
+pub(super) fn runs_for_owner(st: &AppState) -> usize {
+    let asks = |r: &&Value| matches!(r["status"].as_str(), Some("awaiting_approval" | "needs_input"));
+    let runs = st.health_cache.read().ok().and_then(|c| recent_runs(&c).1);
+    runs.map_or(0, |rows| rows.iter().filter(asks).count())
+}
+
 fn read_snapshot(st: &AppState) -> Value {
     let approvals = st.db.pending_approval_summary().ok();
+    let mut open_work = None;
     let sessions = st.work_sessions.as_ref().and_then(|m| {
         let sessions = m.list_sessions(50).ok()?;
+        let mut open = json!(m.open_work(&sessions, &m.list_needs_you()));
+        st.db.secrets_vault.scrub_event(&mut open);
+        open_work = Some(open);
         Some(
             sessions
                 .iter()
@@ -89,12 +100,20 @@ fn read_snapshot(st: &AppState) -> Value {
         .read()
         .map(|c| recent_runs(&c))
         .unwrap_or_default();
+    // Only the name and outcome of the latest runs, so a page can say that a brief is ready.
+    let routine_runs = st.cfg.routines.custom_enabled.then(|| {
+        custom_routines::list_all_runs(&st.db, 5, None)
+            .0
+            .iter()
+            .map(|r| json!({"id": r.run.id, "name": r.routine_name, "outcome": r.run.outcome}))
+            .collect::<Vec<_>>()
+    });
     json!({
         "pending": approvals.as_ref().map(|(count, _)| count),
         "approval_threads": approvals.as_ref().map(|(_, threads)| threads),
-        "sessions": sessions, "needs_you": requests,
+        "sessions": sessions, "needs_you": requests, "open_work": open_work,
         "question_threads": st.questions.pending_threads(),
-        "runs": runs, "runs_age_seconds": age,
+        "runs": runs, "runs_age_seconds": age, "routine_runs": routine_runs,
         "custom_routines_enabled": st.cfg.routines.custom_enabled
     })
 }

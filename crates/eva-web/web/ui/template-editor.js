@@ -3,21 +3,27 @@ import { currentSessionRevision, deleteLocalTemplate, saveLocalTemplate } from "
 import { icon } from "./components.js";
 import { announce, el } from "./dom.js";
 import { guardSavedText } from "./secrets.js";
+import { openDraft, takeDraft } from "./drafts.js";
 
 let editor;
+let unfinished;
 export function closeTemplateEditor() {
   editor?.close();
   editor?.remove();
   editor = null;
+  unfinished?.end();
 }
 
 function control(text, click, id, type = "btn") {
   return el("button", { id, type: "button", class: type, text, on: { click } });
 }
 
-export function editTemplate({ detail, duplicate, level, onChange }) {
+export function editTemplate({ detail, duplicate, level, onChange, draft = null }) {
   if (editor || !onChange || (detail && !duplicate && !detail.editable)) return;
   const editing = detail && !duplicate;
+  const draftKind = detail ? "template" : "template-new";
+  const draftKey = detail ? (duplicate ? "copy " : "") + detail.id : "new";
+  draft ||= takeDraft(draftKind, draftKey);
   const session = currentSessionRevision();
   const dialog = el("dialog", {
     id: "template-editor", class: "dialog template-dialog",
@@ -64,7 +70,7 @@ export function editTemplate({ detail, duplicate, level, onChange }) {
   const error = el("p", { class: "field-error", hidden: true, attrs: { role: "alert" } });
   const submit = el("button", { type: "submit", class: "btn primary", id: "template-save",
     text: editing ? "Save changes" : "Save template" });
-  let dirty = false;
+  let dirty = Boolean(draft);
   let busy = false;
   const current = () => editor === dialog && session === currentSessionRevision();
   const fields = el("div", { class: "dialog-body template-editor-fields" },
@@ -90,7 +96,7 @@ export function editTemplate({ detail, duplicate, level, onChange }) {
   );
   const question = el("div", { class: "dialog-body template-confirm", hidden: true });
   const close = el("button", {
-    type: "button", class: "btn icon quiet", attrs: { "aria-label": "Close editor" }, on: { click: cancel },
+    type: "button", class: "btn icon quiet", attrs: { "aria-label": "Close editor" }, on: { click: leave },
   }, icon("close"));
 
   function cancel() {
@@ -133,12 +139,12 @@ export function editTemplate({ detail, duplicate, level, onChange }) {
     question.inert = true;
     close.disabled = true;
     try {
-      const result = remove
-        ? await deleteLocalTemplate(detail.id, detail.revision)
-        : await saveLocalTemplate(editing ? detail.id : "", {
+      const result = await unfinished.submit(() => remove
+        ? deleteLocalTemplate(detail.id, detail.revision)
+        : saveLocalTemplate(editing ? detail.id : "", {
             title: name.value.trim(), kind: category.value, prompt: prompt.value, summary: summary.value.trim(),
             revision: detail?.revision, copy_from: duplicate ? detail.id : undefined,
-          });
+          }));
       if (!current()) return;
       if (!result?.id) throw new Error("Eva could not confirm the change. Check the template list.");
       closeTemplateEditor();
@@ -160,11 +166,31 @@ export function editTemplate({ detail, duplicate, level, onChange }) {
     event.preventDefault();
     if (!form.hidden) change(false);
   });
-  dialog.addEventListener("cancel", (event) => { event.preventDefault(); cancel(); });
+  // Escape and the close button keep the draft. Cancel asks before it discards one.
+  function leave() {
+    if (busy) return;
+    if (!question.hidden) return resume();
+    unfinished.park();
+    closeTemplateEditor();
+  }
+  dialog.addEventListener("cancel", (event) => { event.preventDefault(); leave(); });
   dialog.append(el("div", { class: "dialog-head" }, title, close), form, question, error);
+  if (draft) {
+    const typed = draft.data;
+    [name.value, category.value, summary.value, prompt.value] = [typed.name, typed.category, typed.summary, typed.prompt];
+    if (editing && typed.revision !== detail.revision) {
+      error.hidden = false;
+      error.textContent = "This template changed after you started. Saving replaces it with your version.";
+    }
+  }
   editor = dialog;
   document.body.append(dialog);
   dialog.showModal();
+  unfinished = openDraft(draftKind, {
+    key: draftKey, label: title.textContent, root: dialog, restored: Boolean(draft),
+    snapshot: () => ({ name: name.value, category: category.value, summary: summary.value, prompt: prompt.value,
+      duplicate: Boolean(duplicate), revision: detail?.revision || "" }),
+  });
   name.focus();
   name.select();
 }

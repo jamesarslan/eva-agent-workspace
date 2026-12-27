@@ -1,7 +1,7 @@
 ---
 name: citations
 description: "Cite sources and keep the bibliography. Use when adding a citation or a reference entry: follow the project's style, take entry data from the source, never invent a reference, mark unverified claims."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.4.0"
@@ -71,11 +71,11 @@ The shell commands are for macOS, Linux, Git Bash or WSL.
    - Markdown, Quarto or LaTeX with a `.bib` file, when `pandoc --version` works:
 
      ```
-     pandoc -f markdown <file.md or file.qmd> --citeproc --bibliography=<file.bib> -t plain -o /tmp/cite-check.txt
-     pandoc <file.tex> --citeproc --bibliography=<file.bib> -t plain -o /tmp/cite-check.txt
+     out=$(mktemp); pandoc -f markdown <file.md or file.qmd> --citeproc --bibliography=<file.bib> -t plain -o "$out"; tail -n 30 "$out"
+     out=$(mktemp); pandoc <file.tex> --citeproc --bibliography=<file.bib> -t plain -o "$out"; tail -n 30 "$out"
      ```
 
-     Each line `[WARNING] Citeproc: citation <key> not found` names a key that is cited but not in the bibliography. Fix the key or add the entry, then run it again until no such line is printed. `tail -n 30 /tmp/cite-check.txt` shows the reference list as it will be printed: read it for missing authors, years and titles.
+     Each line `[WARNING] Citeproc: citation <key> not found` names a key that is cited but not in the bibliography. Fix the key or add the entry, then run it again until no such line is printed. The last 30 lines are the reference list as it will be printed: read them for missing authors, years and titles.
    - Duplicate keys. This must print nothing:
 
      ```

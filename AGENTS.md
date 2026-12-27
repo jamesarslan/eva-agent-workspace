@@ -16,16 +16,26 @@ say so in your pull request instead.
 
 1. **Shipped code is Rust.** No new Python, Node or shell in the product path. Test
    fixtures, the gate script, and the install and deployment scripts in `dist-notes/` and
-   `deploy/` are the exceptions.
+   `deploy/` are the exceptions. One more is a single file, and no second one: `crates/eva-app/src/mac/ears.swift`,
+   because Apple offers the speech engine of macOS 26 to Swift alone. It holds a few functions
+   that Rust calls. What can be Rust is in the Rust beside it.
 2. **Nothing private.** No real names of people, companies, customers, repositories,
    machines, home folders, IP addresses, e-mail addresses, bot names, domains or tokens, in
    code, tests, fixtures, docs or commit messages. Use neutral examples: `demo-repo`,
    `/home/user`, `example.com`, `192.0.2.10`, `gpu-box`. Defaults must work for a stranger:
    empty or neutral, and read from config.
-3. **Vendor sign-ins stay with the vendor's tool.** Eva runs each vendor's own unmodified
-   command-line tool (Claude Code, Codex, Antigravity and so on) and lets it use the sign-in
-   already on the machine. Never read, copy, proxy or store a vendor's subscription token,
-   and never pass a vendor tool's flags that skip its permission checks.
+3. **A vendor's sign-in stays with the vendor's own program.** Eva runs each vendor's own
+   unmodified command-line tool (Claude Code, Codex, Antigravity and so on) and lets it use
+   the sign-in already on the machine. Never read, copy, proxy or store the token of such a
+   program, never pretend to be one, and never pass its flags that skip its permission checks.
+   There is one exception: a sign-in that the provider itself publishes for other programs.
+   There Eva registers under her own name, by the provider's own documentation, and asks for
+   no more than she needs. She keeps the token as that documentation says, in a private file
+   (`0600`) or the vault, and never in logs, exports, backups to other computers, copies of
+   the setup or the reach of another agent. She sends it only to that provider, and she can
+   sign out. Today this is OpenAI's "Sign in with ChatGPT" (`crates/eva-signin-openai`).
+   What a provider forbids stays forbidden: a Claude plan answers only through Claude Code, a
+   Google AI plan only through Antigravity, a Grok plan only through Grok's own program.
 4. **No home-made cryptography.** For SSH rely on OpenSSH, for TLS on rustls. Report what
    was negotiated; do not reimplement it.
 5. **Tests never touch a real install.** Use temporary folders. The gates point

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::path::Path;
 use std::path::PathBuf;
 
 use eva_plugins::{
@@ -229,24 +230,37 @@ fn pi_gets_references_without_type_field() {
 }
 
 #[test]
-fn omp_profile_entries_carry_references_and_session_carries_values() {
+fn omp_launch_entries_run_evas_server_for_shared_accounts_without_a_key() {
+    let ctx = HarnessCtx::new();
+    let wt = work_token();
+    let (id, _) = {
+        let (view, var) = ctx.account("gitlab", "work", &wt, &[Harness::Omp], true);
+        (view.id, var)
+    };
+    let eva = Path::new("/home/user/bin/eva");
+    let entries = |name: &str| ctx.store.omp_launch_entries(&[name.to_string()], eva);
+
+    // Turning the account on for OMP projects is not the same as sharing tools with OMP Chat.
+    let error = entries("gitlab").unwrap_err();
+    assert!(error.message().contains("No 'gitlab' account is shared with OMP."));
+
+    ctx.store.set_allowed_tools(&id, &["list_issues"]).unwrap();
+    ctx.store.set_omp_chat_tools(&id, &["list_issues".to_string()]).unwrap();
+    for name in [id.as_str(), "GitLab", "work"] {
+        let made = entries(name).unwrap();
+        assert_eq!(made.keys().collect::<Vec<_>>(), ["gitlab"], "{name}");
+        assert_eq!(made["gitlab"].command.as_deref(), Some("/home/user/bin/eva"));
+        assert_eq!(made["gitlab"].args, ["mcp", "serve", "--plugins-only", &id]);
+        assert_eq!(made["gitlab"].env["EVA_HOME"], ctx.data.to_string_lossy());
+        assert!(!serde_json::to_string(&made).unwrap().contains(&wt));
+    }
+}
+
+#[test]
+fn omp_session_carries_values_apart_from_its_entries() {
     let ctx = HarnessCtx::new();
     let wt = work_token();
     let (_, lab) = ctx.account("gitlab", "work", &wt, &[Harness::Omp], true);
-
-    let entries = ctx.store.omp_entries(&ctx.work, &BTreeSet::new()).unwrap();
-    assert_eq!(
-        entries["gitlab-work"]
-            .env
-            .get("GITLAB_PERSONAL_ACCESS_TOKEN")
-            .map(String::as_str),
-        Some(format!("${{{lab}}}").as_str())
-    );
-    assert!(!serde_json::to_string(&entries).unwrap().contains(&wt));
-
-    let taken: BTreeSet<String> = ["gitlab-work".to_string()].into_iter().collect();
-    assert!(ctx.store.omp_entries(&ctx.work, &taken).unwrap().is_empty());
-
     let plan = ctx
         .store
         .plan_launch(&ctx.work, Harness::Omp, &BTreeSet::new(), true)
@@ -572,11 +586,11 @@ fn freehand_acp_and_config_dialects_render_stdio_and_http_safely() {
     // Conversion from `eva_mcp::PluginConfig` matches identical ACP shape.
     let gh_plugin_cfg = ctx
         .store
-        .mcp_config(&gh_view.id, &FakeProgramLookup::empty())
+        .direct_mcp_config(&gh_view.id, &FakeProgramLookup::empty())
         .unwrap();
     let gl_plugin_cfg = ctx
         .store
-        .mcp_config(&gl_view.id, &FakeProgramLookup::new(&["node", "npx"]))
+        .direct_mcp_config(&gl_view.id, &FakeProgramLookup::new(&["node", "npx"]))
         .unwrap();
     assert_eq!(freehand_acp_entry_from_config(&gh_plugin_cfg), resolved[0]);
     assert_eq!(freehand_acp_entry_from_config(&gl_plugin_cfg), resolved[1]);

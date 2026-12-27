@@ -40,6 +40,24 @@ pub fn load_tools_spec_for(size: PromptSize, extra_names_hint: Option<&[&str]>) 
     }
 }
 
+/// `load_tools` with the names of the tools it can load, as many as fit into `max_tokens`. No
+/// other text has to list them.
+pub(crate) fn load_tools_spec_naming(names: &[&str], max_tokens: usize) -> ToolSpec {
+    let naming = |count: usize| {
+        let more = match names.len() - count {
+            0 => String::new(),
+            left_out => format!(" and {left_out} more"),
+        };
+        format!("Get more tools for your next step: {}{more}.", names[..count].join(", "))
+    };
+    let count = (1..=names.len()).rev().find(|count| naming(*count).chars().count() <= max_tokens * 4);
+    ToolSpec {
+        name: LOAD_TOOLS_NAME.to_string(),
+        description: naming(count.unwrap_or(1).min(names.len())),
+        parameters_schema: compact_schema(&load_tools_schema()),
+    }
+}
+
 /// Actionable usage hint returned when `load_tools` is called with invalid arguments.
 pub fn load_tools_usage_hint() -> &'static str {
     "Call load_tools with {\"names\": [\"tool_name\"]}."

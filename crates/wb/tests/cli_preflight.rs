@@ -22,7 +22,7 @@ fn temp_profile(label: &str) -> PathBuf {
 }
 
 fn run_wb(profile_dir: &PathBuf, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_wb"))
+    Command::new(env!("CARGO_BIN_EXE_wb")).env_remove("EVA_STARTED_BY_EVA")
         .args(args)
         .env("USERPROFILE", profile_dir)
         .env("EVA_HOME", profile_dir)
@@ -218,7 +218,7 @@ fn run_wb_isolated(profile_dir: &std::path::Path, bin_dir: &std::path::Path, arg
     let isolated_path = bin_dir.as_os_str();
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wb"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .current_dir(profile_dir)
         .env("USERPROFILE", profile_dir)
         .env("HOME", profile_dir)
@@ -593,7 +593,7 @@ fn closing_event_kinds_and_repo_git_exclude_across_outcomes() {
             "--verify-cmd", VERIFY_FAIL, "--min-free-ram-gb", "0.05", "--json",
         ],
     );
-    assert!(r_fail.status.success(), "verify-fail run should return JSON summary");
+    assert_eq!(r_fail.status.code(), Some(1), "verify-fail run should exit 1 while returning JSON summary");
     let v_fail: serde_json::Value = serde_json::from_slice(&r_fail.stdout).unwrap();
     assert_eq!(v_fail["status"], "failed");
     let id_fail = v_fail["run_id"].as_str().unwrap();
@@ -612,7 +612,7 @@ fn closing_event_kinds_and_repo_git_exclude_across_outcomes() {
             "--verify-cmd", "nonexistent_verify_tool_xyz", "--min-free-ram-gb", "0.05", "--json",
         ],
     );
-    assert!(r_blk.status.success(), "verify-blocked run should return JSON summary");
+    assert_eq!(r_blk.status.code(), Some(1), "verify-blocked run should exit 1 while returning JSON summary");
     let v_blk: serde_json::Value = serde_json::from_slice(&r_blk.stdout).unwrap();
     assert_eq!(v_blk["status"], "blocked");
     let id_blk = v_blk["run_id"].as_str().unwrap();
@@ -851,7 +851,7 @@ echo "locked" > "$GITDIR/index.lock"
             "--verify-cmd", "true", "--merge", "--min-free-ram-gb", "0.05", "--json",
         ],
     );
-    assert!(r_lock.status.success());
+    assert_eq!(r_lock.status.code(), Some(1));
     let v_lock: serde_json::Value = serde_json::from_slice(&r_lock.stdout).unwrap();
     assert_eq!(v_lock["status"], "failed");
     assert_eq!(v_lock["commit_sha"], "");
@@ -888,7 +888,7 @@ echo "locked" > "$GITDIR/index.lock"
             "--verify-cmd", "true", "--merge", "--min-free-ram-gb", "0.05", "--json",
         ],
     );
-    assert!(r_hook.status.success());
+    assert_eq!(r_hook.status.code(), Some(1));
     let v_hook: serde_json::Value = serde_json::from_slice(&r_hook.stdout).unwrap();
     assert_eq!(v_hook["status"], "failed");
     assert_eq!(v_hook["commit_sha"], "");
@@ -1140,7 +1140,7 @@ fi
             "--min-free-ram-gb", "0.05", "--json",
         ],
     );
-    assert!(r_fail.status.success());
+    assert_eq!(r_fail.status.code(), Some(1));
     let v_fail: serde_json::Value = serde_json::from_slice(&r_fail.stdout).unwrap();
     assert_eq!(v_fail["status"], "failed");
     let fail_id = v_fail["run_id"].as_str().unwrap();
@@ -1174,7 +1174,7 @@ fi
             "--min-free-ram-gb", "0.05", "--json",
         ],
     );
-    assert!(r_blk.status.success());
+    assert_eq!(r_blk.status.code(), Some(1));
     let v_blk: serde_json::Value = serde_json::from_slice(&r_blk.stdout).unwrap();
     assert_eq!(v_blk["status"], "blocked");
     let blk_id = v_blk["run_id"].as_str().unwrap();
@@ -1615,4 +1615,97 @@ fn run_cost_labels_keep_unpriced_and_small_amounts_distinct_without_changing_jso
         }
     }
     std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn wb_run_exits_one_on_failed_or_blocked_and_zero_on_completed_review_or_bg() {
+    let (root, repo) = init_temp_git_repo("run-exit-codes");
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let repo_s = repo.to_string_lossy().to_string();
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_wb"))
+            .env_remove("EVA_STARTED_BY_EVA")
+            .args(args)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("EVA_HOME", &home)
+            .output()
+            .expect("spawn wb")
+    };
+
+    // Completed -> exit 0.
+    let ok = run(&[
+        "run", "passing task", "--repo", &repo_s,
+        "--workflow", "direct", "--profile", "replay",
+        "--verify-cmd", VERIFY_PASS, "--min-free-ram-gb", "0.05", "--json",
+    ]);
+    assert_eq!(ok.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&ok.stderr));
+    let v_ok: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(v_ok["status"], "completed");
+
+    // Waiting for human review as planned -> exit 0.
+    let review = run(&[
+        "run", "plan for review", "--repo", &repo_s,
+        "--workflow", "explain-loop", "--profile", "replay",
+        "--min-free-ram-gb", "0.05", "--json",
+    ]);
+    assert_eq!(review.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&review.stderr));
+    let v_rev: serde_json::Value = serde_json::from_slice(&review.stdout).unwrap();
+    assert_eq!(v_rev["status"], "awaiting_approval");
+
+    // Failed run -> exit 1, both with `--json` (still emitting JSON) and plain output.
+    let fail_json = run(&[
+        "run", "failing task json", "--repo", &repo_s,
+        "--workflow", "direct", "--profile", "replay",
+        "--verify-cmd", VERIFY_FAIL, "--min-free-ram-gb", "0.05", "--json",
+    ]);
+    assert_eq!(fail_json.status.code(), Some(1));
+    let v_fail: serde_json::Value = serde_json::from_slice(&fail_json.stdout).unwrap();
+    assert_eq!(v_fail["status"], "failed");
+
+    let fail_plain = run(&[
+        "run", "failing task plain", "--repo", &repo_s,
+        "--workflow", "direct", "--profile", "replay",
+        "--verify-cmd", VERIFY_FAIL, "--min-free-ram-gb", "0.05",
+    ]);
+    assert_eq!(fail_plain.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&fail_plain.stdout).contains("[FAILED]"));
+
+    // Held back (blocked) run -> exit 1.
+    let blocked = run(&[
+        "run", "blocked task", "--repo", &repo_s,
+        "--workflow", "direct", "--profile", "replay",
+        "--verify-cmd", "nonexistent_wb_check_bin_xyz", "--min-free-ram-gb", "0.05", "--json",
+    ]);
+    assert_eq!(blocked.status.code(), Some(1));
+    let v_blk: serde_json::Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert_eq!(v_blk["status"], "blocked");
+
+    // Detached `--bg` launch keeps exit 0 when it could start.
+    let bg = run(&[
+        "run", "bg task", "--repo", &repo_s,
+        "--workflow", "explain-loop", "--profile", "replay",
+        "--min-free-ram-gb", "0.05", "--bg", "--json",
+    ]);
+    assert_eq!(bg.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&bg.stderr));
+    let v_bg: serde_json::Value = serde_json::from_slice(&bg.stdout).unwrap();
+    assert_eq!(v_bg["detached"], true);
+    // Let the quick replay worker finish before removing the scratch folder.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        let list = run(&["list", "--json"]);
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&list.stdout) {
+            let done = v["instances"].as_array().is_some_and(|rows| {
+                rows.iter().any(|r| r["task"] == "bg task" && r["status"] != "running")
+            });
+            if done {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
 }

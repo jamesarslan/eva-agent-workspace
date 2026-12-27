@@ -387,6 +387,8 @@ struct PrepareFactoryResponse {
     expires_in_secs: u64,
     folder: String,
     recipe: FactoryRecipe,
+    /// For the person to read before a yes, with every sign that a page would hide. The recipe has
+    /// them as they run.
     checks_to_run: Vec<String>,
     keep_in_folder: bool,
     trust_required: bool,
@@ -1192,7 +1194,7 @@ async fn api_prepare_factory(
     }
 
     let autonomous = recipe.level == FactoryLevel::Autonomous;
-    let checks_to_run = recipe.checks.clone();
+    let checks_to_run = recipe.checks.iter().map(|check| eva_approvals::visible_command(check)).collect();
     let folder_str = recipe.folder.clone();
     Json(PrepareFactoryResponse {
         confirm_id,
@@ -1844,6 +1846,10 @@ mod tests {
             assert_eq!(prep["checks_to_run"][0], mark_cmd);
             assert_eq!(prep["trust_required"], true);
             let confirm_id = prep["confirm_id"].as_str().unwrap().to_string();
+            // The page shows what would run, also a sign that it would hide.
+            let hidden = "echo ok\u{200b} a\u{202e}b";
+            let (st, shown) = http_req("POST", &format!("{base1}/api/local/factories/prepare"), Some(json!({"folder": repo_str, "name": "demo-signs", "checks": [hidden]})));
+            assert_eq!((st, &shown["checks_to_run"][0], &shown["recipe"]["checks"][0]), (200, &json!("echo ok<U+200B> a<U+202E>b"), &json!(hidden)), "{shown}");
 
             // 2. Confirm with trust: false is refused and runs NOTHING.
             let (st_no, no_body) = http_req(

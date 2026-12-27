@@ -24,7 +24,7 @@ impl Model {
             && clean(db, &self.model)
             && matches!(
                 self.reasoning_effort.as_str(),
-                "auto" | "low" | "medium" | "high" | "xhigh" | "max"
+                "auto" | "default" | "low" | "medium" | "high" | "xhigh" | "max"
             )
             && self
                 .defaults
@@ -105,7 +105,7 @@ impl SignIn {
     pub fn valid(&self, db: &EvaDb) -> bool {
         matches!(
             self.agent.as_str(),
-            "codex" | "claude" | "omp" | "pi" | "freehand"
+            "codex" | "claude" | "agy" | "omp" | "pi" | "freehand"
         ) && (self.model.is_empty() || (shared::valid_model(&self.model) && clean(db, &self.model)))
     }
 }
@@ -145,11 +145,11 @@ pub(super) fn plan(
     plan: &mut Plan,
     apply: bool,
     actor: &str,
-) -> Result<(), LocalError> {
+) -> Result<Vec<SharedProviderRecord>, LocalError> {
     let mut local = sign_ins(db, tx)?;
     let preferred = local.iter().any(|s| s.preferred);
     for s in &package.sign_ins {
-        let mut label = format!("{} sign-in", s.agent);
+        let mut label = format!("{} sign-in", crate::model_catalog::engine_label(&s.agent));
         if !s.model.is_empty() {
             label.push_str(&format!(" · {}", s.model));
         }
@@ -160,14 +160,14 @@ pub(super) fn plan(
             local.remove(idx);
             plan.keep.push(label);
         } else {
-            plan.reconnect.push(label);
+            plan.reconnect.push(format!("{label} · sign in on this computer in Models"));
         }
     }
 
-    if package.models.is_empty() {
-        return Ok(());
-    }
     let mut records = shareable_providers(db);
+    if package.models.is_empty() {
+        return Ok(records);
+    }
     let global = global(tx)?;
     let mut defaults: HarnessDefaults = shared::read_setting(tx, HARNESS_DEFAULTS_KEY)?;
     let map = defaults.entry("local".into()).or_default();
@@ -186,7 +186,10 @@ pub(super) fn plan(
                 && r.label == item.account
         });
         let Some(parent) = candidates.next().filter(|_| candidates.next().is_none()) else {
-            plan.reconnect.push(label);
+            plan.reconnect.push(format!(
+                "Account · {} · {} ({}) · add it in Models, then import again",
+                item.account, item.model, item.provider
+            ));
             continue;
         };
         plan.targets.push(parent.id.clone());
@@ -215,9 +218,9 @@ pub(super) fn plan(
                     record
                 }
                 Err(shared::AddError::Local(e @ LocalError::Conflict(_))) => return Err(e),
-                Err(_) => {
-                    plan.reconnect
-                        .push(format!("Check model or name · {label}"));
+                Err(error) => {
+                    let what = if matches!(error, shared::AddError::Effort) { "effort" } else { "model or name" };
+                    plan.reconnect.push(format!("Check {what} · {label}"));
                     continue;
                 }
             }
@@ -254,5 +257,5 @@ pub(super) fn plan(
     if apply && changed {
         shared::write_setting(tx, HARNESS_DEFAULTS_KEY, &defaults, actor)?;
     }
-    Ok(())
+    Ok(records)
 }

@@ -2,6 +2,7 @@
 // three different machines or OS identities. Keep their checks separate.
 import { el } from "./dom.js";
 import { currentSessionRevision } from "./api.js";
+import { smallBrowserBox, smallBrowserFirst } from "./small-browser.js";
 import { action, chip, failure, field, head, link, loading, note, row, select, send, sheet, stack, sub } from "./studio.js";
 
 const endpoint = "/api/agents/readiness";
@@ -19,7 +20,7 @@ const advice = {
   macOS: {
     storage: "Use a folder your account owns. Open System Settings → Privacy & Security → Files & Folders to review access for the app that requested it.",
     folder: "Choose the requested folder and allow access only if you recognize the app and project. Check Finder → Get Info → Sharing & Permissions if it stays read-only. Quit and reopen the affected app after a permissions change.",
-    screen: "Install Chrome, Chromium or Edge in Applications. The private test browser uses temporary storage. It needs no personal Keychain, Accessibility or Screen Recording. Cancel unexpected Chrome Keychain prompts.",
+    screen: "Agents work in a small browser of their own, without a window. Chrome, Chromium or Edge is only needed for the window in which you sign in to a site for an agent. No Keychain, Accessibility or Screen Recording. Cancel unexpected Chrome Keychain prompts.",
     control: "For your physical desktop only, open System Settings → Privacy & Security. Check Accessibility for input and Screen & System Audio Recording for capture. Allow only the helper named in the request, then reopen it. Leave Full Disk Access off.",
     ssh: "For a Mac destination, turn on System Settings → General → Sharing → Remote Login for the intended user. Leave full disk access for remote users off. If asked, allow Local Network only for the app you used to connect.",
   },
@@ -61,9 +62,12 @@ export async function beforeScreen(machine, desktop) {
   const info = machine
     ? await send("/api/agents/screen-setup", { op:"check", target:machine })
     : await send(endpoint, { op:"screen" });
-  if (machine && (info.state !== "installed" || info.installed !== info.version))
-    throw Error("Set up the matching Eva screen helper on " + machine + " first.");
-  if (!info.browser) throw Error("The screen computer needs a supported browser.");
+  if (machine && !info.fits)
+    throw Error("The screen helper on " + machine + " is missing or does not fit this Eva. Open Computers and choose Screen setup for it.");
+  if (machine && info.platform.startsWith("macos"))
+    info.small = await send("/api/agents/screen-setup", { op:"browser", target:machine });
+  if (info.small) await smallBrowserFirst(info.small, machine);
+  else if (!info.browser) throw Error("The screen computer needs a supported browser.");
   if (desktop && !info.desktop)
     throw Error(info.missing?.length ? "Install the desktop tools first · " + info.missing.join(", ") : "Choose Linux for a virtual desktop.");
 }
@@ -86,7 +90,7 @@ export function folderCheck(report, folder) {
 export function deviceChecks({ project = "", section = "" } = {}) {
   const revision = currentSessionRevision();
   let selected = project, wait = 0;
-  const { dialog, body, foot, close } = sheet("Device permissions");
+  const { dialog, body, foot, close } = sheet("Folders and agent screens");
   const latest = ticket => dialog.open && revision === currentSessionRevision() && ticket === wait;
   const done = action("Done", close, "primary");
   const refresh = action("Check again", load);
@@ -141,12 +145,13 @@ export function deviceChecks({ project = "", section = "" } = {}) {
       project: block("Project folders","On request",null,guide.folder,projects(info,guide)),
       screen: block("Agent screens",info.browser?"Browser found":"Optional",info.browser?true:null,
         os==="Linux" ? (info.desktop ? "Virtual desktop tools found." : "You can use a private browser without installing desktop tools.") :
-          "Use a separate browser on this computer or a virtual desktop on Linux.",screenAdvice(info),row(link("Configure agents","#/agents"))),
+          "Use a separate browser on this computer or a virtual desktop on Linux.",
+        info.small && !info.small.installed ? smallBrowserBox(info.small, { ended:load }) : null,screenAdvice(info),row(link("Configure agents","#/agents"))),
       control: block("Your physical desktop",!supported?"Use agent screens":plugin.installed?"Helper installed":plugin.damaged?"Repair helper":"Optional",plugin.damaged?false:null,
         guide.control,supported ? sub("Computer Use requests a separate decision for each action. Only the helper itself can verify OS access during a request.") : null,
         supported ? row(link("Find Computer Use in Plugins","#/plugins")) : null),
       remote: block("Remote computers",info.ssh?"SSH client found":"Optional",info.ssh?true:null,guide.ssh,
-        sub("Verify the host fingerprint with the computer owner. Use Machines to check the SSH connection and the screen helper before the first session."),row(link("Open Machines","#/machines"))),
+        sub("Add the other computer once and check there that its key is the right one. Then set up its screen helper before the first session."),row(link("Open Computers","#/machines"))),
     };
     if (sections[section]) sections[section].open=true;
     body.replaceChildren(head(os + " · This computer",chip("Eva " + info.version)),

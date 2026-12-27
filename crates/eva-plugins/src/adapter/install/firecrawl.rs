@@ -1,5 +1,5 @@
 //! Build the published, locked package only on an explicit installation request.
-use super::{isolate, program, run, storage, Error};
+use super::{isolate, program, run, storage, Error, Progress, Step};
 use crate::adapter::FIRECRAWL;
 #[cfg(unix)]
 use std::fs;
@@ -37,7 +37,7 @@ fn compiler(exe: PathBuf, work: &Path) -> Command {
     cmd
 }
 
-pub(super) fn install(dir: &Path, work: &Path) -> Result<(), Error> {
+pub(super) fn install(dir: &Path, work: &Path, progress: &Progress) -> Result<(), Error> {
     let mut cargo = compiler(program("cargo")?, work);
     let mut rustc = compiler(program("rustc")?, work);
     program("cc")?;
@@ -71,8 +71,10 @@ pub(super) fn install(dir: &Path, work: &Path) -> Result<(), Error> {
     run(
         &mut cargo,
         Instant::now() + Duration::from_secs(15 * 60),
+        progress,
         INSTALL_FAILED,
     )?;
+    progress.step(Step::Checking);
 
     let binary = dir.join("bin/firecrawl-local");
     if !binary.symlink_metadata().map_err(storage)?.is_file() {
@@ -84,6 +86,7 @@ pub(super) fn install(dir: &Path, work: &Path) -> Result<(), Error> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).map_err(storage)?;
     }
+    progress.step(Step::Starting);
     if !crate::firecrawl_local::version_matches(&binary, work) {
         return Err(Error::validation(VERIFY_FAILED));
     }

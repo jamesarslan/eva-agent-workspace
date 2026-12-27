@@ -1,3 +1,4 @@
+#![cfg(feature = "full")]
 //! `eva lanes order|use|skip|unskip` and `eva route` against a stand-in Eva on loopback (scratch
 //! `EVA_HOME`, no socket there, so the commands go over HTTP with the scratch token).
 #![forbid(unsafe_code)]
@@ -38,7 +39,7 @@ impl Scratch {
 
     fn eva(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_eva"));
-        cmd.args(args)
+        cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
             .env("HOME", self.0.join("home"))
             .env("USERPROFILE", self.0.join("home"))
             .env("EVA_HOME", self.0.join("eva-home"))
@@ -194,7 +195,7 @@ fn lanes_order_shows_sets_and_never_prints_the_token() {
     let out = scratch.run(&["lanes", "order"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let o = text(&out.stdout);
-    assert!(o.starts_with("Models Eva uses, in order:\n  1. Gemini on Vertex (Google Vertex, gemini-demo): answers first\n     name: cloud\n  2. Local model (OpenAI-compatible server, demo-7b): left out\n"), "{o}");
+    assert!(o.starts_with("Models Eva uses, in order:\n  1. Gemini on Vertex (Google Vertex, gemini-demo): answers first\n     name: cloud\n  2. Local model (OpenAI-compatible server, demo-7b): not used anywhere\n"), "{o}");
     assert!(o.trim_end().ends_with("This is the order in Eva's settings file."), "{o}");
     no_token(&out);
 

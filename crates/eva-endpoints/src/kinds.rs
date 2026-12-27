@@ -2,9 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Default loopback ports swept by `scan`.
+/// Default loopback ports swept by `scan` (includes `eva_engines::DEFAULT_SERVE_PORT`, 10532).
 pub const SWEEP_PORTS: &[u16] = &[
-    11434, 1234, 9931, 8080, 8081, 8000, 1337, 5001, 5000, 13305, 30000, 10240, 10540, 9292, 8095,
+    10532, 11434, 1234, 9931, 8080, 8081, 8000, 1337, 5001, 5000, 13305, 30000, 10240, 10540,
+    10549, 9292, 8095,
 ];
 
 /// LM Studio control ports checked when no LM Studio API server was found.

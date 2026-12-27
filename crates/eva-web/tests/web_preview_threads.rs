@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 const LIST: &str = "/api/dots/eva/threads";
 const MAIN: &str = "/api/dots/eva/threads/th-main";
 const WEB: &str = "/api/local/projects/p_web";
+const BOX_KIT: &str = include_str!("fixtures/message-box-common.js");
 
 fn preview() -> PreviewHandle {
     let handle = PreviewServer::bind("127.0.0.1:0").unwrap().spawn();
@@ -238,10 +239,10 @@ fn preview_existing_chat_moves_renames_cancels_and_survives_reload() {
         );
         assert_eq!(new["project"]["id"], "p_new1");
         session.open_and_wait(&url,width,height,dark,
-            "!!document.querySelector('#chat-actions-btn') && !!document.querySelector('#chat-composer-project:enabled option[value=p_new1]')",
+            "!!document.querySelector('#chat-actions-btn') && !!document.querySelector('#chat-composer-project:enabled')",
             "existing preview chat",DEFAULT_STATE_WAIT_TIMEOUT).unwrap();
 
-        let edits = session.eval_promise(r##"(async()=>{
+        let edits = session.eval_promise(&format!("{BOX_KIT}\n{}", r##"(async()=>{
             const q = s=>document.querySelector(s);
             const wait = async (probe,why)=>{
                 const until=performance.now()+8000;
@@ -270,29 +271,30 @@ fn preview_existing_chat_moves_renames_cancels_and_survives_reload() {
                 if(!res.ok)errors.push([url.pathname,res.status]);
                 return res;
             };
-            const actions=()=>q("#chat-actions-btn").click();
+            const actions=async()=>{q("#chat-actions-btn").click();
+                [...document.querySelectorAll(".menu-item")].find(b=>b.textContent.trim()==="Rename…").click();
+                await wait(()=>q("#project-dialog[open] #chat-rename"),"options of the chat");};
             input(q("#chat-input"),"Unsent draft");
-            actions();
+            await actions();
             input(q("#chat-rename"),"Cancelled edit");
             input(q("#chat-move"),"p_web","change");
             q('#project-dialog [aria-label="Close"]').click();
-            if(q("#chat-composer-project").value||edits.length)throw Error("Cancel changed the thread");
-            q("#chat-composer-project").parentElement.querySelector(".custom-select-trigger").click();
-            q('.select-option[data-value="p_new1"]').click();
-            await wait(()=>q(".chat-proj-title")?.textContent==="API sample","composer move");
+            if(boxKit.value("chat-composer-project")||edits.length)throw Error("Cancel changed the thread");
+            await boxKit.pick("chat-composer-project","p_new1");
+            await wait(()=>boxKit.text("chat-composer-project")==="API sample","composer move");
             const opener=q("#chat-actions-btn");
-            actions();
+            await actions();
             if(q("#chat-rename").value!=="General"||q("#chat-move").value!=="p_new1")throw Error("wrong chat");
             input(q("#chat-rename"),"Demo review");
             q("#chat-rename").form.requestSubmit();
             await wait(()=>!q("#project-dialog[open]")&&!opener.isConnected,"rename readback");
-            actions();
+            await actions();
             if(q("#chat-rename").value!=="Demo review")throw Error("name not saved");
             input(q("#chat-move"),"p_web","change");
             q("#chat-move").form.requestSubmit();
-            await wait(()=>q(".chat-proj-title")?.textContent==="web-app","dialog move");
+            await wait(()=>boxKit.text("chat-composer-project")==="web-app","dialog move");
             return {edits,errors,draft:q("#chat-input").value};
-        })()"##,deadline,"edit existing preview chat").unwrap();
+        })()"##),deadline,"edit existing preview chat").unwrap();
         assert_eq!(
             edits,
             json!({"edits":[{"project_id":"p_new1"},{"title":"Demo review"},{"project_id":"p_web"}],
@@ -306,13 +308,17 @@ fn preview_existing_chat_moves_renames_cancels_and_survives_reload() {
         assert_eq!(after["threads"][0]["project_id"], "p_web");
 
         session.open_and_wait(&url,width,height,dark,
-            "document.querySelector('#chat-composer-project')?.value==='p_web' && document.querySelector('.chat-proj-title')?.textContent==='web-app'",
+            "document.querySelector('#chat-composer-project')?.dataset.value==='p_web' && document.querySelector('#chat-composer-project').textContent.trim()==='web-app'",
             "moved chat after clearing browser storage",DEFAULT_STATE_WAIT_TIMEOUT).unwrap();
-        let reloaded=session.eval_promise(r##"(()=>{
-            document.querySelector(".chat-proj-name").click();
+        let reloaded=session.eval_promise(&format!("{BOX_KIT}\n{}", r##"(async()=>{
+            await boxKit.open("chat-composer-project");
+            const folder=boxKit.row("chat-composer-project","p_web").textContent.replace("web-app","").trim();
+            await boxKit.close("chat-composer-project");
             document.querySelector("#chat-actions-btn").click();
-            return [document.querySelector("#chat-rename").value,document.querySelector("#chat-proj-folder code").textContent];
-        })()"##,deadline,"saved preview thread name and folder").unwrap();
+            [...document.querySelectorAll(".menu-item")].find(b=>b.textContent.trim()==="Rename…").click();
+            while (!document.querySelector("#project-dialog[open] #chat-rename")) await new Promise(requestAnimationFrame);
+            return [document.querySelector("#chat-rename").value,folder];
+        })()"##),deadline,"saved preview thread name and folder").unwrap();
         assert_eq!(reloaded, json!(["Demo review", "/home/user/dev/web-app"]));
     }
 }

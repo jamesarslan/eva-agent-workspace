@@ -4,6 +4,7 @@ import { el } from "./dom.js";
 import { currentSessionRevision, request } from "./api.js";
 import { protectedDraftText, detectSecrets, attachPastedSecretGuard } from "./secrets.js";
 import { screenSetup } from "./screen-setup.js";
+import { openDraft, restoreScroll, takeDraft } from "./drafts.js";
 import { action, check as toggle, chip, failure, field, head, link, loading, note, row, select, send, sheet, stack, sub } from "./studio.js";
 
 function accessHelp() {
@@ -19,7 +20,21 @@ const name=m=>m.label && m.label!==m.target ? m.label+" · "+m.target : m.target
 const briefPath="Projects/example";
 const endpoint="/api/local/watch/remote";
 
-export function remoteDefaults(o,index) {
+/** The setting "Other computers" of an agent, with its heading. Nothing while it has none. `o` are
+ * the agent's options and `agent` is its id: the main Eva is "eva", and a new agent has none yet. */
+export function otherComputers(o, agent) {
+  const usual = agent === "eva" ? "work" : "off";
+  const says = { off: "This agent does not use your other computers.",
+    look: "This agent may see what agents do and did on your other computers.",
+    work: "This agent may start and steer agents on your other computers. It asks first unless you let Eva work freely there." };
+  const means = sub(says[o.other_computers || usual]);
+  const box = select("Other computers", [["off","Off"],["look","Look only"],["work","Look and work"]], o.other_computers || usual,
+    key => { o.other_computers = key; means.textContent = says[key]; });
+  return [head("Other computers"), stack(box, means,
+    sub("Only while the agent runs on Eva Native."))];
+}
+
+export function remoteDefaults(o,index,open=remoteSessions) {
   const box=stack();
   const options=[["","Off"],...(index.machines||[]).filter(supported).map(m=>[m.target,name(m)])];
   if(o.remote_computer && !options.some(([k])=>k===o.remote_computer)) options.push([o.remote_computer,"Missing computer",true]);
@@ -39,13 +54,27 @@ export function remoteDefaults(o,index) {
         share.querySelector("input").checked=false;
       });
       box.append(field("Remote project folder",area,"Relative to that user’s home folder, or an absolute path inside it."),share,accessHelp(),
-        row(action("Check sessions",()=>remoteSessions({target:o.remote_computer,folder:area.value,index})),link("Manage computers","#/machines","quiet")));
+        row(action("Check sessions",()=>open({target:o.remote_computer,folder:area.value,index})),link("Manage computers","#/machines","quiet")));
     } else box.append(row(link("Manage computers","#/machines","quiet")));
   }
   draw();return box;
 }
 
-export async function remoteSessions({target="",folder="",index=null,brief="",presetHint="",onDraft=null,onSent=null}={}) {
+// `draft` is an unfinished form to continue. It only fills the fields in: every check, preview
+// and message still needs its own click.
+export async function remoteSessions({target="",folder="",index=null,brief="",presetHint="",onDraft=null,onSent=null,
+  draft=null,parent=""}={}) {
+  const draftKey=draft?.key || (brief ? "brief" : "new");
+  if(!draft) {
+    const kept=takeDraft("remote",draftKey,parent);
+    if(kept?.data.source===JSON.stringify([target,folder,brief])) draft=kept;
+  }
+  const source=draft?.data.source || JSON.stringify([target,folder,brief]);
+  if(draft) {
+    ({target,folder,brief,presetHint}=draft.data);
+    onDraft ||= draft.held?.onDraft;
+    onSent ||= draft.held?.onSent;
+  }
   const revision=currentSessionRevision();
   const controller=new AbortController();
   const panel=sheet("Remote sessions",{size:"wide",onClose:()=>controller.abort()});
@@ -53,23 +82,34 @@ export async function remoteSessions({target="",folder="",index=null,brief="",pr
   const {body,foot,close}=panel;
   const status=stack(), list=stack(), detail=stack(), start=stack();
   let selected, snapshot, busy=false, result=null;
-  foot.append(link("Machines","#/machines","quiet"),action("Done",close));
+  const prompts=new Map(draft?.data.prompts || []), launched=new Map();
+  let device, path;
+  const unfinished=panel.draft=openDraft("remote",{
+    key:draftKey,parent,label:"Remote sessions",root:panel.dialog,restored:!!draft,
+    snapshot:()=>({source,target:device?.value ?? target,folder:path?.value ?? folder,brief,presetHint,
+      prompts:[...prompts].filter(([,text])=>text.trim()),scroll:body.scrollTop}),
+    compare:()=>[device?.value ?? target,path?.value ?? folder,...[...prompts.values()].filter(Boolean)],
+    held:()=>({onDraft,onSent}),
+  });
+  foot.append(link("Computers","#/machines","quiet"),action("Done",()=>{unfinished.done();close();}));
   body.append(loading("Loading saved computers…"));
   try { index ||= await request("/api/agents"); }
   catch(e){if(ready())body.replaceChildren(note(failure(e),"error"));return;}
   if(!ready())return;
   const machines=(index.machines||[]).filter(supported);
   if (!machines.length) {
-    body.replaceChildren(head("Connect a computer"),sub("Add a Linux computer or Mac in Machines. Check SSH and install the matching screen helper there. The same helper handles Watch and the private browser."),link("Open Machines","#/machines","primary"));return;
+    body.replaceChildren(head("Connect a computer"),sub("Add a Linux computer or Mac under Computers and set up its screen helper there. The same helper handles Watch and the private browser."),link("Open Computers","#/machines","primary"));return;
   }
   function reset(){
     snapshot=selected=result=null;
     for(const node of [status,start,list,detail]) node.replaceChildren();
     check.disabled=!path.value.trim()||!device.value;
   }
-  const device=select("SSH computer",[["","Choose a computer"],...machines.map(m=>[m.target,name(m)])],
+  const known=[["","Choose a computer"],...machines.map(m=>[m.target,name(m)])];
+  if(draft && target && !machines.some(m=>m.target===target))known.push([target,target+" · Unavailable",true]);
+  device=select("SSH computer",known,
     target|| (machines.length===1 ? machines[0].target : ""),()=>{path.value="";reset();});
-  const path=el("input",{type:"text",class:"studio-input",value:folder||"",placeholder:briefPath,
+  path=el("input",{type:"text",class:"studio-input",value:folder||"",placeholder:briefPath,
     attrs:{"aria-label":"Remote folder",autocomplete:"off",maxlength:"1024"}});
   const check=action("Check folder",()=>invoke({op:"list"}),"primary");
   path.addEventListener("input",reset);
@@ -85,7 +125,7 @@ export async function remoteSessions({target="",folder="",index=null,brief="",pr
   if(brief)body.insertBefore(el("section",{class:"suggestion-card"},head("Task draft",presetHint && chip("Preset · "+presetHint)),
     el("p",{text:brief}),sub(brief.length>2000 || /[\n\r]/.test(brief) ? "Shorten this to one line of 2,000 characters or fewer to send it to a pane." : "Preview a dedicated pane and choose Use brief. Review the text and target before sending.")),status);
 
-  const prompts=new Map(), launched=new Map();
+  if(draft)restoreScroll(body,draft.data.scroll);else unfinished.rebase();
   async function invoke(a){
     if (!ready()||busy||!device.value||!path.value.trim()) return;
     if (a.op==="list")reset();

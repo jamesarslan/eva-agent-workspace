@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use crate::config::{ChatEngine, EvaConfig};
 use crate::db::EvaDb;
 use crate::local::{is_free_model, shared_provider_preset_id, SharedProviderRecord};
+use crate::server_effort;
 
 pub(crate) const CATEGORY_SUBSCRIPTION: &str = "subscription";
 pub(crate) const CATEGORY_FEDERATED: &str = "federated_api";
@@ -113,6 +114,9 @@ pub(crate) struct CatalogItem {
 
 pub(crate) struct CatalogBundle {
     pub active_summary: ActiveSummary,
+    /// The model of the settings file that answers a chat of Eva Native without a choice of its own,
+    /// also while new chats start with something else.
+    pub native_first: Option<String>,
     pub catalog: Vec<CatalogItem>,
     pub omp_models: Vec<OmpAvailableModel>,
     pub omp_presets: Vec<Value>,
@@ -129,10 +133,20 @@ pub(crate) struct CatalogInput<'a> {
     pub default_harnesses: &'a Value,
     pub sign_in_options: &'a Value,
     pub omp_caps: &'a OmpCapabilities,
+    /// OMP is installed, but its models have not been read yet.
+    pub omp_pending: bool,
     pub omp_work_preset: &'a str,
     pub unavailable_ids: &'a HashSet<String>,
     pub lane_reachability: Option<&'a HashMap<String, bool>>,
     pub freehand_turbo: bool,
+}
+
+/// Whether OMP can answer. It lists only models it has a sign-in or key for and starts with one
+/// of them by itself, except the Mac's built-in model, which has to be chosen.
+pub(crate) fn omp_usable(caps: &OmpCapabilities) -> bool {
+    caps.models.iter().any(|m| m.provider != "apple")
+        || caps.default_model.as_deref().is_some_and(|m| eva_local::presets::omp_model(m, &caps.models).is_some())
+        || caps.presets.iter().any(|p| caps.preset_model(p).is_ok())
 }
 
 pub(crate) fn engine_label(engine: &str) -> &'static str {
@@ -145,7 +159,7 @@ pub(crate) fn engine_label(engine: &str) -> &'static str {
         "freehand" => "FreeHand",
         "pi" => "Pi",
         "agy" => "Antigravity",
-        _ => "Agent",
+        other => eva_acp::Program::parse(other).map_or("Agent", eva_acp::Program::label),
     }
 }
 
@@ -169,6 +183,7 @@ pub(crate) fn format_provider_label(raw: &str) -> String {
         "freehand" => "FreeHand".into(),
         "pi" => "Pi".into(),
         "" => "Provider".into(),
+        _ if eva_acp::Program::parse(&key).is_some() => engine_label(&key).into(),
         _ => key
             .split(['-', '_'])
             .filter(|part| !part.is_empty())
@@ -182,6 +197,15 @@ pub(crate) fn format_provider_label(raw: &str) -> String {
             .collect::<Vec<_>>()
             .join(" "),
     }
+}
+
+/// Whether OMP uses this name for a server that a person runs. It does not say where that server is,
+/// so nothing may be called local or free because of it.
+pub(crate) fn is_own_omp_server(provider: &str) -> bool {
+    let key = provider.trim().to_ascii_lowercase();
+    matches!(key.as_str(), "ollama" | "lm-studio" | "lmstudio" | "llama.cpp" | "llamacpp" | "vllm" | "local")
+        || key.starts_with("local-")
+        || key.starts_with("local_")
 }
 
 pub(crate) fn classify_omp_provider(provider: &str) -> (&'static str, &'static str, &'static str) {
@@ -199,13 +223,8 @@ pub(crate) fn classify_omp_provider(provider: &str) -> (&'static str, &'static s
         (CATEGORY_CLOUD, "Vertex AI", AUTH_GOOGLE_ADC)
     } else if key == "openrouter" {
         (CATEGORY_FEDERATED, "OpenRouter", AUTH_EXISTING_SUBSCRIPTION)
-    } else if matches!(
-        key.as_str(),
-        "ollama" | "lm-studio" | "lmstudio" | "llama.cpp" | "llamacpp" | "vllm" | "local"
-    ) || key.starts_with("local-")
-        || key.starts_with("local_")
-    {
-        (CATEGORY_LOCAL, "Local", AUTH_LOCAL_SERVER)
+    } else if is_own_omp_server(provider) {
+        (CATEGORY_CLOUD, "Set up in OMP", AUTH_LOCAL_SERVER)
     } else {
         (CATEGORY_CLOUD, "Cloud", AUTH_EXISTING_SUBSCRIPTION)
     }
@@ -223,68 +242,124 @@ pub(crate) fn classify_shared_provider(
     }
 }
 
+/// The levels a message to this account can ask for. A person's own server that does not say what it
+/// takes gets only the level saved with the account.
 pub(crate) fn shared_provider_thinking_levels(rec: &SharedProviderRecord) -> Vec<String> {
     let base = rec.api_base();
-    if rec.provider == "openrouter" {
-        ["low", "medium", "high", "xhigh", "max"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
-    } else if base == "https://api.deepseek.com/v1" {
-        ["low", "high", "max"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
-    } else if base == "https://api.x.ai/v1" {
-        ["low", "medium", "high", "xhigh"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
-    } else if matches!(
-        base.as_str(),
-        "https://api.openai.com/v1"
-            | "https://api.groq.com/openai/v1"
-            | "https://api.mistral.ai/v1"
-            | "https://api.together.ai/v1"
-    ) {
-        Vec::new()
+    if rec.on_own_server() {
+        owned(&server_effort::choices(&base, &rec.model))
     } else {
-        ["low", "medium", "high", "xhigh", "max"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
+        owned(&eva_turns::service_levels(&base, &rec.model))
     }
 }
 
-fn url_is_loopback(base_url: &str) -> bool {
+/// The level of a message that asks for none. Empty when the model uses its own.
+pub(crate) fn shared_provider_default_thinking(rec: &SharedProviderRecord) -> String {
+    if rec.on_own_server() {
+        server_effort::usual(&rec.api_base(), &rec.model, rec.lane_effort())
+    } else if rec.lane_effort().is_empty() {
+        eva_turns::preferred_effort(&shared_provider_thinking_levels(rec)).into()
+    } else {
+        rec.sent_effort().unwrap_or_default()
+    }
+}
+
+fn owned(levels: &[&str]) -> Vec<String> {
+    levels.iter().map(|level| level.to_string()).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AddressPlace {
+    /// Loopback on this computer (localhost, *.localhost, 127.0.0.0/8, ::1).
+    ThisComputer,
+    /// Home or private network: RFC1918, link-local, 100.64.0.0/10 as VPNs use it, ULA and
+    /// link-local IPv6, *.local and *.internal. Another name can lead anywhere, so it is remote.
+    HomeNetwork,
+    /// Any other address, or unparseable URL.
+    Remote,
+}
+
+impl AddressPlace {
+    pub(crate) fn is_local(self) -> bool {
+        matches!(self, Self::ThisComputer | Self::HomeNetwork)
+    }
+
+    pub(crate) fn is_this_computer(self) -> bool {
+        self == Self::ThisComputer
+    }
+}
+
+fn ipv4_place(v4: std::net::Ipv4Addr) -> AddressPlace {
+    let [a, b, ..] = v4.octets();
+    if v4.is_loopback() {
+        AddressPlace::ThisComputer
+    } else if v4.is_private() || v4.is_link_local() || (a == 100 && (b & 0xc0) == 64) {
+        AddressPlace::HomeNetwork
+    } else {
+        AddressPlace::Remote
+    }
+}
+
+/// Where a model server URL lives: loopback on this computer, the home network, or remote.
+pub(crate) fn address_place(base_url: &str) -> AddressPlace {
     let trimmed = base_url.trim();
     if trimmed.is_empty() {
-        return false;
+        return AddressPlace::Remote;
     }
     let Ok(parsed) = url::Url::parse(trimmed) else {
-        return false;
+        return AddressPlace::Remote;
     };
-    matches!(
-        parsed.host_str(),
-        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
-    )
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return AddressPlace::Remote;
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => ipv4_place(v4),
+        Some(url::Host::Ipv6(v6)) => {
+            if v6.is_loopback() {
+                AddressPlace::ThisComputer
+            } else if let Some(v4) = v6.to_ipv4_mapped() {
+                ipv4_place(v4)
+            } else {
+                let first = v6.segments()[0];
+                if (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80 {
+                    AddressPlace::HomeNetwork
+                } else {
+                    AddressPlace::Remote
+                }
+            }
+        }
+        Some(url::Host::Domain(domain)) => {
+            let host = domain.strip_suffix('.').unwrap_or(domain).to_ascii_lowercase();
+            if host.is_empty() || host.starts_with('.') || host.contains("..") {
+                return AddressPlace::Remote;
+            }
+            if host == "localhost" || host.ends_with(".localhost") {
+                AddressPlace::ThisComputer
+            } else if [".local", ".internal"].iter().any(|suffix| host.ends_with(suffix)) {
+                AddressPlace::HomeNetwork
+            } else {
+                AddressPlace::Remote
+            }
+        }
+        None => AddressPlace::Remote,
+    }
 }
 
 pub(crate) fn classify_lane(
     lane: &eva_router::Lane,
 ) -> (&'static str, &'static str, &'static str, &'static str, String) {
     match &lane.kind {
-        eva_router::LaneKind::Vertex { model, .. } => (
+        kind @ eva_router::LaneKind::Vertex { model, .. } => (
             CATEGORY_CLOUD,
             "Vertex AI",
-            AUTH_GOOGLE_ADC,
+            if kind.has_google_key() { AUTH_API_ACCOUNT } else { AUTH_GOOGLE_ADC },
             "Google Vertex",
             model.clone(),
         ),
         eva_router::LaneKind::OpenAi {
             base_url, model, ..
         } => {
-            if url_is_loopback(base_url) {
+            if address_place(base_url).is_local() {
                 (
                     CATEGORY_LOCAL,
                     "Local",
@@ -305,11 +380,25 @@ pub(crate) fn classify_lane(
                     CATEGORY_CLOUD,
                     "Cloud",
                     AUTH_API_ACCOUNT,
-                    "OpenAI-compatible",
+                    eva_router::service_name(base_url).unwrap_or("OpenAI-compatible"),
                     model.clone(),
                 )
             }
         }
+        eva_router::LaneKind::Codex { model, .. } => (
+            CATEGORY_SUBSCRIPTION,
+            "Subscription",
+            AUTH_EXISTING_SUBSCRIPTION,
+            "ChatGPT sign-in",
+            model.clone(),
+        ),
+        eva_router::LaneKind::ChatGpt { model, .. } => (
+            CATEGORY_SUBSCRIPTION,
+            "Subscription",
+            AUTH_EXISTING_SUBSCRIPTION,
+            "ChatGPT, Eva's own sign-in",
+            model.clone(),
+        ),
         eva_router::LaneKind::Cli { .. } => (
             CATEGORY_SUBSCRIPTION,
             "Subscription",
@@ -321,15 +410,39 @@ pub(crate) fn classify_lane(
 }
 
 pub(crate) fn lane_thinking_levels(lane: &eva_router::Lane) -> Vec<String> {
-    match &lane.kind {
-        eva_router::LaneKind::Vertex { .. } | eva_router::LaneKind::OpenAi { .. } => {
-            ["low", "medium", "high", "xhigh", "max"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect()
-        }
-        eva_router::LaneKind::Cli { .. } => Vec::new(),
+    match server_effort::place(lane) {
+        Some((address, model)) => owned(&server_effort::choices(&address, &model)),
+        None => owned(&eva_turns::lane_levels(lane)),
     }
+}
+
+pub(crate) fn lane_default_thinking(lane: &eva_router::Lane) -> String {
+    match server_effort::place(lane) {
+        Some((address, model)) => server_effort::usual(&address, &model, &lane.limits.thinking_level),
+        None if lane.limits.thinking_level.trim().is_empty() && !matches!(lane.kind, eva_router::LaneKind::Vertex { .. }) =>
+            eva_turns::preferred_effort(&eva_turns::lane_levels(lane)).into(),
+        None => eva_router::clamp_effort(&eva_turns::lane_levels(lane), &lane.limits.thinking_level).into(),
+    }
+}
+
+/// The level that the model of `lane` uses by itself, when nothing is set for it. Empty when a level
+/// is set or nobody said which one that is.
+pub(crate) fn lane_own_thinking(lane: &eva_router::Lane) -> String {
+    let model = match &lane.kind {
+        eva_router::LaneKind::Vertex { model, .. }
+        | eva_router::LaneKind::OpenAi { model, .. }
+        | eva_router::LaneKind::Codex { model, .. }
+        | eva_router::LaneKind::ChatGpt { model, .. } => model,
+        eva_router::LaneKind::Cli { .. } => return String::new(),
+    };
+    if lane_default_thinking(lane).is_empty() { eva_turns::own_level(lane, model) } else { String::new() }
+}
+
+/// "Team account · gemini-4-neon", or only the name when it says the model already.
+fn named_model(label: &str, model: &str) -> String {
+    let short = short_model_label(model);
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    if letters(label).contains(&letters(&short)) { label.to_owned() } else { format!("{label} · {short}") }
 }
 
 fn short_model_label(model: &str) -> String {
@@ -428,8 +541,11 @@ fn category_rank(category: &str) -> u8 {
 
 pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
     let effective_lanes = input.cfg.effective_lanes();
-    // Saved Google models are available to pick but aren't automatic fallbacks.
-    let google = input.db.map(|db| crate::vertex_accounts::choices(input.cfg, db)).unwrap_or_default();
+    // Saved Google models and the models of a ChatGPT sign-in can be picked, but are no automatic
+    // fallbacks.
+    let mut extra = input.db.map(|db| crate::vertex_accounts::choices(input.cfg, db)).unwrap_or_default();
+    extra.extend(input.db.into_iter().flat_map(|db| crate::agent_profiles::lent::pickable(input.cfg, db)));
+    extra.retain(|lane| !effective_lanes.iter().any(|known| known.id == lane.id));
     let ready_lane_ids: HashSet<String> = input
         .cfg
         .ready_lanes()
@@ -443,10 +559,10 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
         .collect();
 
     let lane_is_ready = |lane: &eva_router::Lane| -> bool {
-        if !lane.enabled {
+        if !lane.enabled || lane.kind.has_google_key() && !lane.kind.can_ask_google() {
             return false;
         }
-        if google.iter().any(|g| g.id == lane.id) {
+        if extra.iter().any(|known| known.id == lane.id) {
             return true;
         }
         if let Some(map) = input.lane_reachability {
@@ -478,7 +594,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
             category: cat.to_string(),
             provider: prov_label.to_string(),
             model,
-            thinking_level: normalize_thinking(&lane.limits.thinking_level),
+            thinking_level: lane_default_thinking(lane),
             on: lane.enabled,
             ready,
             is_first,
@@ -488,6 +604,8 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
     let (omp_default_model, omp_default_thinking) = resolve_omp_default(input.omp_caps);
     let omp_installed = input.omp_caps.installed
         || input.sign_in_options["omp"]["installed"].as_bool() == Some(true);
+    let omp_ready = omp_installed && omp_usable(input.omp_caps);
+    let omp_no_model = if input.omp_pending { "Checking OMP models" } else { "Choose an OMP model" };
 
     // Helper to look up a saved connection by connection_id (`shared:...` or `mc_...`).
     let lookup_connection = |conn_id: &str| -> Option<(
@@ -513,8 +631,8 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
                 sp.provider.clone(),
                 sp.provider_name().to_string(),
                 sp.model.clone(),
-                format!("{} · {}", sp.label, short_model_label(&sp.model)),
-                normalize_thinking(&sp.reasoning_effort),
+                named_model(&sp.label, &sp.model),
+                shared_provider_default_thinking(sp),
                 ready,
             ));
         }
@@ -551,11 +669,12 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
                 && !shared_ids.contains(l.id.as_str())
         });
         if let Some(lane_id) = pinned_preset.and_then(|p| p.strip_prefix("lane:")) {
-            return non_cli.chain(&google).find(|l| l.id == lane_id);
+            return non_cli.chain(&extra).find(|l| l.id == lane_id);
         }
+        let only_first = input.cfg.only_first_answers();
         non_cli
             .clone()
-            .find(|l| lane_is_ready(l))
+            .find(|l| only_first || lane_is_ready(l))
             .or_else(|| non_cli.into_iter().next())
     };
 
@@ -588,7 +707,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
             provider_label: billing.into(),
             model: model.clone(),
             model_label: if !model.is_empty() {
-                format!("{label} · {}", short_model_label(&model))
+                named_model(&label, &model)
             } else {
                 label.to_string()
             },
@@ -654,7 +773,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
                 thinking_level: omp_default_thinking.clone().unwrap_or_default(),
                 account_id: String::new(),
                 preset: "default".into(),
-                ready: omp_installed,
+                ready: omp_ready,
             }
         } else {
             ActiveChatSummary {
@@ -665,11 +784,11 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
                 provider: "omp".into(),
                 provider_label: "OMP".into(),
                 model: String::new(),
-                model_label: "OMP default".into(),
+                model_label: if omp_ready { "OMP default" } else { omp_no_model }.into(),
                 thinking_level: omp_default_thinking.clone().unwrap_or_default(),
                 account_id: String::new(),
                 preset: "default".into(),
-                ready: omp_installed,
+                ready: omp_ready,
             }
         }
     } else if matches!(chat_engine_enum, ChatEngine::Harness | ChatEngine::Classic) {
@@ -685,12 +804,14 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
                 provider: match &lane.kind {
                     eva_router::LaneKind::Vertex { .. } => "google-vertex".into(),
                     eva_router::LaneKind::OpenAi { .. } => "openai".into(),
+                    eva_router::LaneKind::Codex { .. } => "codex".into(),
+                    eva_router::LaneKind::ChatGpt { .. } => "chatgpt".into(),
                     eva_router::LaneKind::Cli { .. } => "cli".into(),
                 },
                 provider_label: prov_label.into(),
                 model: model.clone(),
                 model_label: short_model_label(&model),
-                thinking_level: normalize_thinking(&lane.limits.thinking_level),
+                thinking_level: lane_default_thinking(lane),
                 account_id: String::new(),
                 preset: format!("lane:{}", lane.id),
                 ready: lane_is_ready(lane),
@@ -741,16 +862,23 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
             .as_str()
             .unwrap_or("")
             .is_empty();
-    let claude_installed = input.sign_in_options["claude"]["installed"].as_bool() == Some(true);
-    let codex_installed = input.sign_in_options["codex"]["installed"].as_bool() == Some(true);
+    let can_start = |agent: &str| {
+        let option = &input.sign_in_options[agent];
+        option["installed"].as_bool() == Some(true) && option["sign_in"] != "signed_out"
+    };
 
-    let work_harness = if omp_installed {
+    // OMP leads only when it can work, or when the owner chose it.
+    let omp_chosen = input.omp_pending || !input.omp_work_preset.trim().is_empty()
+        || ["connection_id", "preset"].iter().any(|key| {
+            input.default_harnesses["omp"][key].as_str().is_some_and(|value| !value.trim().is_empty())
+        });
+    let work_harness = if omp_installed && (omp_ready || omp_chosen) {
         "omp"
     } else if eva_has_native && chat_engine_enum == ChatEngine::Harness {
         "eva"
-    } else if claude_installed {
+    } else if can_start("claude") {
         "claude"
-    } else if codex_installed {
+    } else if can_start("codex") {
         "codex"
     } else {
         "eva"
@@ -765,7 +893,59 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
         .unwrap_or("")
         .trim();
 
-    let active_work = if work_harness == "omp" && !input.omp_work_preset.trim().is_empty() {
+    // The owner's own choice in the model menu comes first, while its account is still there.
+    let picked_work = input.db.and_then(crate::local::menu::work_default).and_then(|pick| {
+        let work = &pick.route.work;
+        let engine = work.harness.as_str();
+        let base = |category: &str, category_label: &str, provider: String, provider_label: String,
+                    model: String, model_label: String, thinking: String, account: String, ready: bool| ActiveWorkSummary {
+            harness: engine.into(),
+            harness_label: engine_label(engine).into(),
+            category: category.into(),
+            category_label: category_label.into(),
+            provider,
+            provider_label,
+            model,
+            model_label,
+            thinking_level: if pick.effort.is_empty() { thinking } else { pick.effort.clone() },
+            account_id: account,
+            preset: if work.preset.is_empty() { "default".into() } else { work.preset.clone() },
+            ready,
+        };
+        if !work.model_connection.is_empty() {
+            let vp = input.vendor_profiles.iter().find(|vp| vp["id"] == work.model_connection)?;
+            let label = vp["label"].as_str().unwrap_or("Account");
+            return Some(base(CATEGORY_SUBSCRIPTION, "Subscription", engine.into(),
+                vp["billing"].as_str().unwrap_or(engine_label(engine)).into(), work.model.clone(),
+                named_model(&label, &work.model), String::new(), work.model_connection.clone(), vp["ready"] == true));
+        }
+        match engine {
+            "eva" => {
+                let id = work.preset.strip_prefix("lane:")?;
+                if let Some(sp) = input.shared_providers.iter().find(|p| p.id == id) {
+                    let (cat, cat_label, prov, prov_label, model, label, thinking, ready) = lookup_connection(&sp.connection_id())?;
+                    return Some(base(cat, cat_label, prov, prov_label, model, label, thinking, sp.connection_id(), ready));
+                }
+                let lane = resolve_native_lane(Some(&work.preset))?;
+                let (cat, cat_label, _, prov_label, model) = classify_lane(lane);
+                let label = short_model_label(&model);
+                Some(base(cat, cat_label, prov_label.to_ascii_lowercase(), prov_label.into(), model, label,
+                    lane_default_thinking(lane), String::new(), lane_is_ready(lane)))
+            }
+            "omp" => {
+                let provider = work.preset.split_once('/')?.0;
+                let (cat, cat_label, _) = classify_omp_provider(provider);
+                omp_installed.then(|| base(cat, cat_label, provider.into(), format_provider_label(provider), work.preset.clone(),
+                    omp_model_label(&work.preset, &input.omp_caps.models), String::new(), String::new(), omp_ready))
+            }
+            _ => can_start(engine).then(|| base(CATEGORY_SUBSCRIPTION, "Subscription", engine.into(), engine_label(engine).into(),
+                work.model.clone(), short_model_label(&work.model), String::new(), String::new(), true)),
+        }
+    });
+
+    let active_work = if let Some(picked) = picked_work {
+        picked
+    } else if work_harness == "omp" && !input.omp_work_preset.trim().is_empty() {
         let saved = input.omp_work_preset.trim();
         if let Some(p) = input.omp_caps.presets.iter().find(|p| p.name == saved) {
             let raw_model = p.default_model.as_deref().unwrap_or("");
@@ -794,7 +974,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
                 thinking_level: think,
                 account_id: String::new(),
                 preset: p.name.clone(),
-                ready: omp_installed && input.omp_caps.preset_model(p).is_ok(),
+                ready: omp_ready && input.omp_caps.preset_model(p).is_ok(),
             }
         } else if saved.contains('/') {
             let (base, think) = split_selector_thinking(saved);
@@ -812,7 +992,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
                 thinking_level: think,
                 account_id: String::new(),
                 preset: saved.to_string(),
-                ready: omp_installed,
+                ready: omp_ready,
             }
         } else {
             ActiveWorkSummary {
@@ -827,7 +1007,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
                 thinking_level: String::new(),
                 account_id: String::new(),
                 preset: saved.to_string(),
-                ready: omp_installed,
+                ready: omp_ready,
             }
         }
     } else if let Some(vp) = preferred_vp_for(work_harness) {
@@ -843,7 +1023,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
             provider_label: billing.into(),
             model: model.clone(),
             model_label: if !model.is_empty() {
-                format!("{label} · {}", short_model_label(&model))
+                named_model(&label, &model)
             } else {
                 label.to_string()
             },
@@ -906,7 +1086,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
                 thinking_level: omp_default_thinking.clone().unwrap_or_default(),
                 account_id: String::new(),
                 preset: "default".into(),
-                ready: omp_installed,
+                ready: omp_ready,
             }
         } else {
             ActiveWorkSummary {
@@ -917,11 +1097,11 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
                 provider: "omp".into(),
                 provider_label: "OMP".into(),
                 model: String::new(),
-                model_label: "OMP default".into(),
+                model_label: if omp_ready { "OMP default" } else { omp_no_model }.into(),
                 thinking_level: omp_default_thinking.clone().unwrap_or_default(),
                 account_id: String::new(),
                 preset: "default".into(),
-                ready: omp_installed,
+                ready: omp_ready,
             }
         }
     } else if work_harness == "eva" {
@@ -937,12 +1117,14 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
                 provider: match &lane.kind {
                     eva_router::LaneKind::Vertex { .. } => "google-vertex".into(),
                     eva_router::LaneKind::OpenAi { .. } => "openai".into(),
+                    eva_router::LaneKind::Codex { .. } => "codex".into(),
+                    eva_router::LaneKind::ChatGpt { .. } => "chatgpt".into(),
                     eva_router::LaneKind::Cli { .. } => "cli".into(),
                 },
                 provider_label: prov_label.into(),
                 model: model.clone(),
                 model_label: short_model_label(&model),
-                thinking_level: normalize_thinking(&lane.limits.thinking_level),
+                thinking_level: lane_default_thinking(lane),
                 account_id: String::new(),
                 preset: format!("lane:{}", lane.id),
                 ready: lane_is_ready(lane),
@@ -1085,7 +1267,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
             thinking_levels: m.thinking.clone(),
             default_thinking,
             reasoning: m.reasoning || !m.thinking.is_empty(),
-            ready: omp_installed,
+            ready: omp_ready,
             can_use_in_chat: true,
             can_use_in_work: true,
             can_change_model: false,
@@ -1126,7 +1308,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
             model_label: if model.is_empty() {
                 label.to_string()
             } else {
-                format!("{label} · {}", short_model_label(model))
+                named_model(&label, model)
             },
             selector: id.to_string(),
             connection_id: id.to_string(),
@@ -1148,6 +1330,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
         ("claude", "Claude Code", "Claude subscription"),
         ("codex", "Codex CLI", "ChatGPT / Codex subscription"),
         ("freehand", "FreeHand", "FreeHand sign-in"),
+        ("agy", "Antigravity", "Google subscription"),
     ] {
         let installed = input.sign_in_options[agent]["installed"].as_bool() == Some(true);
         if !installed || linked_existing_agents.contains(agent) {
@@ -1159,6 +1342,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
         };
         let can_work = match agent {
             "freehand" => cfg!(unix) && input.freehand_turbo,
+            "agy" => false,
             _ => true,
         };
         let is_chat_default =
@@ -1191,7 +1375,12 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
             can_use_in_work: can_work,
             can_change_model: false,
             free_only: false,
-            detail: "Installed CLI using its existing sign-in on this computer.".into(),
+            detail: match input.sign_in_options[agent]["sign_in"].as_str() {
+                Some("signed_in") => "Signed in on this computer.",
+                Some("signed_out") => "Installed, but not signed in on this computer.",
+                Some("unclear") => "Installed. Eva could not check the sign-in.",
+                _ => "Installed. Sign-in not checked.",
+            }.into(),
         });
     }
 
@@ -1226,13 +1415,13 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
             provider: sp.provider.clone(),
             provider_label: sp.provider_name().to_string(),
             model: shared_provider_preset_id(sp),
-            model_label: format!("{} · {}", sp.label, short_model_label(&sp.model)),
+            model_label: named_model(&sp.label, &sp.model),
             selector: conn_id.clone(),
             connection_id: conn_id,
             account_id: sp.account_id.clone().unwrap_or_else(|| sp.id.clone()),
             reasoning: !thinking_levels.is_empty(),
             thinking_levels,
-            default_thinking: normalize_thinking(&sp.reasoning_effort),
+            default_thinking: shared_provider_default_thinking(sp),
             ready,
             can_use_in_chat: true,
             can_use_in_work: true,
@@ -1284,7 +1473,8 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
     }
 
     // 4g. Configured native lanes and explicitly saved Vertex selections.
-    for lane in effective_lanes.iter().chain(&google) {
+    let no_gcloud = crate::vertex_accounts::gcloud_missing();
+    for lane in effective_lanes.iter().chain(&extra) {
         if matches!(lane.kind, eva_router::LaneKind::Cli { .. })
             || shared_ids.contains(lane.id.as_str())
         {
@@ -1305,6 +1495,8 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
             eva_router::LaneKind::OpenAi { .. } if cat == CATEGORY_FEDERATED => "openrouter",
             eva_router::LaneKind::OpenAi { .. } if cat == CATEGORY_LOCAL => "local",
             eva_router::LaneKind::OpenAi { .. } => "openai",
+            eva_router::LaneKind::Codex { .. } => "codex",
+            eva_router::LaneKind::ChatGpt { .. } => "chatgpt",
             eva_router::LaneKind::Cli { .. } => "cli",
         };
         let label = lane.display_label(&lane.id);
@@ -1331,14 +1523,14 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
             model_label: if label.eq_ignore_ascii_case(&model) {
                 short_model_label(&model)
             } else {
-                format!("{label} · {}", short_model_label(&model))
+                named_model(&label, &model)
             },
             selector,
             connection_id: String::new(),
             account_id: String::new(),
             reasoning: !thinking_levels.is_empty(),
             thinking_levels,
-            default_thinking: normalize_thinking(&lane.limits.thinking_level),
+            default_thinking: lane_default_thinking(lane),
             ready,
             can_use_in_chat: lane.enabled,
             can_use_in_work: lane.enabled,
@@ -1346,12 +1538,22 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
             free_only: cat == CATEGORY_FEDERATED && is_free_model(&model),
             detail: if !lane.enabled {
                 "Disabled in model order.".into()
+            } else if lane.kind.has_google_key() && !ready {
+                eva_router::GOOGLE_KEY_MISSING.into()
+            } else if lane.kind.has_google_key() {
+                "Google Vertex AI, with an API key.".into()
+            } else if auth == AUTH_GOOGLE_ADC && no_gcloud {
+                "Google credentials found, but gcloud is not available to Eva.".into()
             } else if auth == AUTH_GOOGLE_ADC {
-                "Google Vertex AI lane using host ADC.".into()
+                "Google Vertex AI, through the Google sign-in on this computer.".into()
+            } else if matches!(lane.kind, eva_router::LaneKind::Codex { .. }) {
+                "Your ChatGPT plan, through the Codex sign-in on this computer.".into()
+            } else if matches!(lane.kind, eva_router::LaneKind::ChatGpt { .. }) {
+                "Using ChatGPT plan, with Eva's own sign-in.".into()
             } else if cat == CATEGORY_LOCAL {
-                "Local model server lane.".into()
+                "Local model server.".into()
             } else {
-                "Configured Eva Native model lane.".into()
+                "Set up in Eva.".into()
             },
         });
     }
@@ -1386,8 +1588,10 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
         .collect();
 
     let _ = input.db;
+    let native_first = resolve_native_lane(None).map(|lane| lane.id.clone());
 
     CatalogBundle {
+        native_first,
         active_summary: ActiveSummary {
             chat: active_chat,
             work: active_work,
@@ -1405,6 +1609,12 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
 mod tests {
     use super::*;
     use eva_local::presets::{OmpAvailableModel, OmpCapabilities, OmpPreset};
+
+    #[test]
+    fn a_model_is_named_once_when_its_label_says_the_same() {
+        assert_eq!(named_model("Gemini 4 Neon", "gemini-4-neon"), "Gemini 4 Neon");
+        assert_eq!(named_model("Team account", "google/gemini-4-neon@default"), "Team account · gemini-4-neon");
+    }
 
     #[test]
     fn catalog_categorizes_sorts_and_resolves_active_summary_without_echoing_forbidden_markers() {
@@ -1503,7 +1713,8 @@ model = "local-demo-7b"
             "omp": { "installed": true },
             "claude": { "installed": true },
             "codex": { "installed": false },
-            "freehand": { "installed": false }
+            "freehand": { "installed": false },
+            "agy": { "installed": true }
         });
 
         let bundle = build(CatalogInput {
@@ -1515,6 +1726,7 @@ model = "local-demo-7b"
             default_harnesses: &json!({}),
             sign_in_options: &sign_in,
             omp_caps: &omp_caps,
+            omp_pending: false,
             omp_work_preset: "",
             unavailable_ids: &HashSet::new(),
             lane_reachability: None,
@@ -1549,6 +1761,8 @@ model = "local-demo-7b"
         let claude = bundle.catalog.iter().find(|i| i.id == "cli:claude").unwrap();
         assert_eq!(claude.kind, "detected_cli");
         assert_eq!(claude.category, CATEGORY_SUBSCRIPTION);
+        let antigravity = bundle.catalog.iter().find(|i| i.id == "cli:agy").unwrap();
+        assert!(antigravity.can_use_in_chat && !antigravity.can_use_in_work);
 
         let shared_item = bundle.catalog.iter().find(|i| i.id == "shared:or-demo").unwrap();
         assert_eq!(shared_item.category, CATEGORY_FEDERATED);
@@ -1569,5 +1783,103 @@ model = "local-demo-7b"
         for forbidden in ["api_key", "https://openrouter.ai/api/v1", "127.0.0.1:8080", "approved", "vault"] {
             assert!(!serialized.contains(forbidden), "unexpected substring `{forbidden}` in catalog");
         }
+    }
+
+    #[test]
+    fn omp_leads_only_with_a_model_or_the_owners_choice() {
+        let mac_model: OmpAvailableModel = serde_json::from_value(json!({
+            "provider":"apple","id":"on-device","selector":"apple/on-device","name":"On device"
+        })).unwrap();
+        let cfg = EvaConfig::default();
+        let work = |caps: &OmpCapabilities, omp_pending, omp_work_preset| {
+            build(CatalogInput {
+                cfg: &cfg, db: None, shared_providers: &[], managed_connections: &[], vendor_profiles: &[],
+                default_harnesses: &json!({}),
+                sign_in_options: &json!({"omp":{"installed":true},"claude":{"installed":true,"sign_in":"signed_out"}}),
+                omp_caps: caps, omp_pending, omp_work_preset, unavailable_ids: &HashSet::new(),
+                lane_reachability: None, freehand_turbo: false,
+            })
+        };
+        // The Mac's built-in model is listed without any sign-in, but OMP does not start with it.
+        let mut caps = OmpCapabilities { installed: true, models: vec![mac_model], ..Default::default() };
+        let bundle = work(&caps, false, "");
+        assert_eq!(bundle.active_summary.work.harness, "eva", "Claude Code is known to be signed out");
+        let claude = bundle.catalog.iter().find(|i| i.id == "cli:claude").unwrap();
+        assert_eq!(claude.detail, "Installed, but not signed in on this computer.");
+
+        let chosen = work(&caps, false, "demo").active_summary.work;
+        assert_eq!((chosen.harness.as_str(), chosen.ready), ("omp", false));
+        let waiting = work(&OmpCapabilities::default(), true, "").active_summary.work;
+        assert_eq!((waiting.harness.as_str(), waiting.model_label.as_str(), waiting.ready), ("omp", "Checking OMP models", false));
+
+        caps.default_model = Some("apple/on-device".into());
+        let ready = work(&caps, false, "").active_summary.work;
+        assert_eq!((ready.harness.as_str(), ready.ready), ("omp", true));
+    }
+
+    #[test]
+    fn address_place_separates_loopback_home_network_and_remote() {
+        let cases = [
+            // Loopback: this computer only
+            ("http://127.0.0.1:8080/v1", AddressPlace::ThisComputer),
+            ("http://127.0.0.2:8080/v1", AddressPlace::ThisComputer),
+            ("http://localhost:11434/v1", AddressPlace::ThisComputer),
+            ("http://LOCALHOST.:8080/v1", AddressPlace::ThisComputer),
+            ("http://api.localhost:8080/v1", AddressPlace::ThisComputer),
+            ("http://[::1]:8080/v1", AddressPlace::ThisComputer),
+            ("http://[::ffff:127.0.0.1]:8080/v1", AddressPlace::ThisComputer),
+            // Home network: local, but NOT "on this computer"
+            ("http://10.0.0.5:8080/v1", AddressPlace::HomeNetwork),
+            ("http://172.16.0.1:8080/v1", AddressPlace::HomeNetwork),
+            ("http://172.31.255.254:8080/v1", AddressPlace::HomeNetwork),
+            ("http://192.168.1.20:8080/v1", AddressPlace::HomeNetwork),
+            ("http://169.254.1.2:8080/v1", AddressPlace::HomeNetwork),
+            ("http://100.64.0.1:8080/v1", AddressPlace::HomeNetwork),
+            ("http://100.127.255.254:8080/v1", AddressPlace::HomeNetwork),
+            ("http://[fc00::1]:8080/v1", AddressPlace::HomeNetwork),
+            ("http://[fd12:3456::1]:8080/v1", AddressPlace::HomeNetwork),
+            ("http://[fe80::1]:8080/v1", AddressPlace::HomeNetwork),
+            ("http://[::ffff:192.168.1.5]:8080/v1", AddressPlace::HomeNetwork),
+            ("http://gpu-box.local:8080/v1", AddressPlace::HomeNetwork),
+            ("http://gpu-box.internal:8080/v1", AddressPlace::HomeNetwork),
+            // Remote: never local. A name without an ending, or with one of a router or a VPN, can
+            // lead to any computer.
+            ("http://gpu-box:8080/v1", AddressPlace::Remote),
+            ("http://gpu-box.lan:8080/v1", AddressPlace::Remote),
+            ("http://gpu-box.home.arpa:8080/v1", AddressPlace::Remote),
+            ("https://gpu-box.ts.net/v1", AddressPlace::Remote),
+            ("https://models.example.com/v1", AddressPlace::Remote),
+            ("https://api.openai.com/v1", AddressPlace::Remote),
+            ("https://localhost.example.com/v1", AddressPlace::Remote),
+            ("https://box.local.example.com/v1", AddressPlace::Remote),
+            ("http://192.0.2.10:8080/v1", AddressPlace::Remote),
+            ("http://172.32.0.1:8080/v1", AddressPlace::Remote),
+            ("http://100.63.255.255:8080/v1", AddressPlace::Remote),
+            ("http://100.128.0.1:8080/v1", AddressPlace::Remote),
+            ("http://[2001:db8::1]:8080/v1", AddressPlace::Remote),
+            ("http://[fec0::1]:8080/v1", AddressPlace::Remote),
+            ("http://0.0.0.0:8080/v1", AddressPlace::Remote),
+            ("http://[::]:8080/v1", AddressPlace::Remote),
+            ("http://.local/v1", AddressPlace::Remote),
+            ("", AddressPlace::Remote),
+            ("not a url", AddressPlace::Remote),
+        ];
+        for (url, expected) in cases {
+            assert_eq!(address_place(url), expected, "{url}");
+        }
+
+        // Catalogue classification follows address_place.
+        let lane = |url: &str| {
+            let cfg: EvaConfig = toml::from_str(&format!(
+                "[[lanes]]\nid = \"test\"\nlabel = \"Test\"\nkind = \"openai\"\nbase_url = \"{url}\"\nmodel = \"m\"\n"
+            ))
+            .unwrap();
+            cfg.effective_lanes().into_iter().next().unwrap()
+        };
+        assert_eq!(classify_lane(&lane("http://127.0.0.1:8080/v1")).0, CATEGORY_LOCAL);
+        assert_eq!(classify_lane(&lane("http://192.168.1.20:8080/v1")).0, CATEGORY_LOCAL);
+        assert_eq!(classify_lane(&lane("http://gpu-box.internal:8080/v1")).0, CATEGORY_LOCAL);
+        assert_eq!(classify_lane(&lane("https://gpu-box.ts.net/v1")).0, CATEGORY_CLOUD);
+        assert_eq!(classify_lane(&lane("https://models.example.com/v1")).0, CATEGORY_CLOUD);
     }
 }

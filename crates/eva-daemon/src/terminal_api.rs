@@ -225,8 +225,19 @@ async fn api_terminal_list_sessions(
     }
 }
 
+/// `eva` in a shell of the page is for this Eva, also when `--home` named her folder. Windows gives a
+/// new shell the variables that the person saved, and they may name the folder of another one.
+fn names_this_eva() -> BTreeMap<String, String> {
+    let data = crate::config::default_data_dir();
+    if !cfg!(windows) && data == crate::config::usual_data_dir() {
+        return BTreeMap::new();
+    }
+    BTreeMap::from([("EVA_HOME".into(), data.to_string_lossy().into_owned())])
+}
+
 async fn api_terminal_create_session(
     State(st): State<TerminalRestState>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: HeaderMap,
     Json(body): Json<CreateTerminalBody>,
 ) -> Response {
@@ -250,6 +261,14 @@ async fn api_terminal_create_session(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
 
+    // A person types in this shell, so it does not carry the mark of what Eva starts. In a window on
+    // a phone or another computer the mark says so instead: from there the level is not raised.
+    let at_computer = crate::local::plugin_desktop::same_computer(peer.map(|p| p.0 .0), &headers);
+    let mark = eva_worklevel::STARTED_BY_EVA_ENV.to_string();
+    let mut env = names_this_eva();
+    if !at_computer {
+        env.insert(mark.clone(), eva_worklevel::A_PERSON_TYPES.into());
+    }
     let req = CreateSessionRequest {
         actor: Some(actor),
         cwd,
@@ -257,7 +276,8 @@ async fn api_terminal_create_session(
         quick_command,
         cols: body.cols,
         rows: body.rows,
-        env: BTreeMap::new(),
+        env,
+        env_remove: eva_router::own_key_names().into_iter().chain(at_computer.then_some(mark)).collect(),
     };
 
     let mgr = Arc::clone(&st.manager);
@@ -645,6 +665,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Notes what a shell would start with and without, and starts none.
+    #[derive(Default)]
+    struct NoShell(std::sync::Mutex<Vec<(Option<String>, Vec<String>)>>);
+
+    impl eva_terminal::PtyBackend for NoShell {
+        fn spawn(&self, spec: &eva_terminal::PtySpawnSpec) -> Result<Box<dyn eva_terminal::PtyProcess>, eva_terminal::TerminalError> {
+            assert_eq!(spec.env.get("EVA_HOME"), names_this_eva().get("EVA_HOME"));
+            assert!(!cfg!(windows) || spec.env.contains_key("EVA_HOME"));
+            self.0.lock().unwrap().push((spec.env.get("EVA_STARTED_BY_EVA").cloned(), spec.env_remove.clone()));
+            Err(eva_terminal::TerminalError::SpawnFailed("not here".into()))
+        }
+    }
+
+    /// Eva marks what she starts, so that it cannot raise the safety level. A person types in this
+    /// shell. In a window on this computer it starts without the mark, on a phone the mark says it.
+    #[tokio::test]
+    async fn a_terminal_on_this_computer_is_the_persons_and_one_on_a_phone_cannot_raise_the_level() {
+        let shells = Arc::new(NoShell::default());
+        let manager = Arc::new(TerminalManager::with_backend(eva_terminal::TerminalConfig::default(), shells.clone()));
+        let state = TerminalRestState { cfg: Arc::new(EvaConfig::default()), manager };
+        let page = [("host", "127.0.0.1:4310"), ("origin", "http://127.0.0.1:4310"), ("sec-fetch-site", "same-origin")];
+        let phone = [("host", "eva.example.com"), ("origin", "https://eva.example.com"), ("x-forwarded-for", "192.0.2.10")];
+        for sent in [page, phone] {
+            let headers = sent.iter().map(|(name, value)| (header::HeaderName::from_static(name), HeaderValue::from_static(value))).collect();
+            let peer = axum::Extension(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 50001))));
+            let body = serde_json::from_str("{}").unwrap();
+            let answer = api_terminal_create_session(State(state.clone()), Some(peer), headers, Json(body)).await;
+            assert!(!answer.status().is_success());
+        }
+        let mut started = shells.0.lock().unwrap();
+        // Neither shell gets a key of Eva.
+        for (_, removed) in started.iter_mut() {
+            assert!(removed.contains(&"EVA_VERTEX_RELAY_KEY".to_string()));
+            removed.retain(|name| name == "EVA_STARTED_BY_EVA");
+        }
+        assert_eq!(*started, [(None, vec!["EVA_STARTED_BY_EVA".to_string()]), (Some("page".into()), vec![])]);
+    }
+
     #[tokio::test]
     async fn terminal_rest_routes_list_presets_and_manage_sessions_with_audit() {
         let dir = std::env::temp_dir().join(format!("eva-term-api-{}", uuid::Uuid::new_v4().simple()));
@@ -709,5 +767,40 @@ mod tests {
         assert!(audit.iter().any(|a| a.action == "terminal_opened"));
         assert!(audit.iter().any(|a| a.action == "terminal_closed"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn map_terminal_err_maps_unavailable_and_spawn_errors() {
+        for (err, status, code, msg) in [
+            (
+                TerminalError::ProgramUnavailable {
+                    program: "FreeHand",
+                },
+                StatusCode::NOT_FOUND,
+                "program_not_found",
+                "Eva could not start FreeHand. Check that it is installed and available to Eva.",
+            ),
+            (
+                TerminalError::CommandSpawnFailed,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "spawn_failed",
+                "Could not start the terminal process.",
+            ),
+            (
+                TerminalError::SpawnFailed("openpty failed".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "spawn_failed",
+                "Could not start the terminal process: openpty failed",
+            ),
+        ] {
+            let resp = map_terminal_err(err);
+            assert_eq!(resp.status(), status);
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                (body["code"].as_str(), body["error"].as_str()),
+                (Some(code), Some(msg))
+            );
+        }
     }
 }

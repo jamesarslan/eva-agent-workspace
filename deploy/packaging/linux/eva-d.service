@@ -1,0 +1,15 @@
+# Comes with the package and is off. Eva's first start (or `eva setup`) turns starting on for you.
+[Unit]
+Description=Eva personal assistant daemon
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/usr/bin/eva-d
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/eva-d
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

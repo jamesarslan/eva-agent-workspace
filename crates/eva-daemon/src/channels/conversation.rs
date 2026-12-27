@@ -452,7 +452,7 @@ pub(super) fn dispatch(
         Err(e) => return Some(e.into()),
         Ok(Action::Ask(c)) => c,
     };
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = eva_harness::Cancel::new();
     {
         let mut live = session.lock();
         if session.closed() || !live.link.enabled() || live.link.id != link.id {
@@ -467,7 +467,7 @@ pub(super) fn dispatch(
     tokio::spawn(async move {
         let out = ask(&hub.st, &chat, &link, question, cancel.clone()).await;
         if !session.closed() {
-            let answer = if cancel.load(Ordering::Acquire) {
+            let answer = if cancel.is_stopped() {
                 STOPPED.into()
             } else {
                 out.unwrap_or_else(|e| e.into())
@@ -508,7 +508,7 @@ async fn ask(
     chat: &Chat,
     link: &Link,
     input: String,
-    cancel: Arc<AtomicBool>,
+    cancel: eva_harness::Cancel,
 ) -> Result<String> {
     let (dot, _) = chat.context(st, link)?;
     let engine = match st.cfg.chat_engine_for(&dot.id) {
@@ -536,10 +536,10 @@ async fn ask(
     let thread = chat.thread.clone();
     let actor = format!("messaging:{}", link.id);
     let out = tokio::task::spawn_blocking(move || {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.is_stopped() {
             return Err(STOPPED);
         }
-        let rec = crate::activity::TurnRecorder::start_with_cancel(
+        let rec = crate::activity::TurnRecorder::start_with_stop(
             &db,
             &dot.id,
             &thread,
@@ -566,7 +566,7 @@ async fn ask(
         );
         let position = advance_phone_position(&db, &thread, rec.id(), latest);
         let (m, _) = result.map_err(|e| {
-            if e == crate::db::CHAT_CHANGED {
+            if e == crate::db::CHAT_CHANGED || e == crate::db::CHAT_BUSY {
                 CHANGED
             } else {
                 NO_ROUTE

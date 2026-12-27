@@ -2,12 +2,14 @@
 //! Stores Specialist Dots, Spaces (persistent knowledge/memory pages), Chat Threads,
 //! Human-in-the-Loop Approval Queue, and Immutable Audit Trail.
 
+mod starters;
+
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -48,12 +50,51 @@ pub struct ChatThread {
     /// Project (folder) this chat belongs to, or `None` for a chat outside any project.
     #[serde(default)]
     pub project_id: Option<String>,
+    /// When the person put this chat away, or `None` while it is in the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+    /// When Eva asks in this chat, once a person chose it: `strict`, `ask`, `edits` or `smart`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<String>,
+}
+
+const THREAD_SELECT: &str = "SELECT id, dot_id, title, created_at, updated_at, project_id, archived_at, asks FROM threads";
+
+fn thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatThread> {
+    Ok(ChatThread {
+        id: r.get(0)?,
+        dot_id: r.get(1)?,
+        title: r.get(2)?,
+        created_at: r.get(3)?,
+        updated_at: r.get(4)?,
+        project_id: r.get(5)?,
+        archived_at: r.get(6)?,
+        asks: r.get(7)?,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageNotice {
     pub kind: String,
     pub text: String,
+    /// ID of the core note change that this notice can take back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<String>,
+    /// Agent and routine ID whose missing step this notice is about, as `agent/routine`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<String>,
+    /// What the connect box under the reply starts with. Never holds a key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<String>,
+    /// What the card of this kind shows, for `web/ui/message-cards.js`. Never holds a key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    /// The choice of model and level before Eva followed the words of the message, for "Undo".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// The model that the message named, for the button that switches to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_to: Option<crate::local::menu::asked::Other>,
 }
 
 impl MessageNotice {
@@ -61,7 +102,25 @@ impl MessageNotice {
         Self {
             kind: kind.into(),
             text: text.into(),
+            undo: None,
+            setup: None,
+            connect: None,
+            data: None,
+            before: None,
+            switch_to: None,
         }
+    }
+
+    /// A card under an answer, in Chat and in Work: its kind, one sentence that says what it is
+    /// for, and what it shows.
+    pub fn card(kind: impl Into<String>, text: impl Into<String>, data: serde_json::Value) -> Self {
+        Self { data: Some(data), ..Self::new(kind, text) }
+    }
+
+    /// What a setup still needs, with its button in the web interface.
+    pub fn about_setup(agent: &str, routine: &str, todo: &str) -> Self {
+        let text = format!("Setup not finished: {todo}.");
+        Self { setup: Some(format!("{agent}/{routine}")), ..Self::new("setup_needed", text) }
     }
 }
 
@@ -75,10 +134,34 @@ pub struct ToolUsageRecord {
     pub summary: String,
     pub duration_ms: u64,
     pub failed: bool,
+    /// The person allowed this step by hand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allowed: bool,
+}
+
+/// The first words of a message as a chat title, never cut in the middle of a word.
+fn short_title(line: &str) -> String {
+    const LONGEST: usize = 48;
+    if line.chars().count() <= LONGEST {
+        return line.into();
+    }
+    let cut: String = line.chars().take(LONGEST).collect();
+    let words = cut.rsplit_once(' ').map_or(cut.as_str(), |(words, _)| words);
+    format!("{}…", words.trim_end_matches([' ', ',', ';', ':', '-']))
 }
 
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
+}
+
+/// Destination stamped onto a saved message that was not sent through `claim_turn_with_model`
+/// (such as a routine's answer).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MessageRoute<'a> {
+    pub engine: &'a str,
+    pub profile: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub target: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -118,6 +201,9 @@ pub struct ChatMessage {
     pub tools_used: Vec<ToolUsageRecord>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub tools_used_omitted: u32,
+    /// Images and text files sent with a question.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<crate::chat_files::ChatFile>,
     pub created_at: String,
 }
 
@@ -203,6 +289,7 @@ pub(crate) fn upsert_chat_session_allow_on_conn(
     Ok(())
 }
 
+pub(crate) const CHAT_BUSY: &str = "Eva is still answering in this chat. Wait for the answer or stop it, then send again.";
 pub(crate) const CHAT_CHANGED: &str = "The conversation changed. Review the latest messages before sending again.";
 
 #[derive(Clone)]
@@ -212,7 +299,8 @@ struct RecordedTurn {
     id: String,
     question: i64,
     history: crate::chat_route::History,
-    model_notice: std::sync::Arc<std::sync::OnceLock<&'static str>>,
+    /// What the person reads when this turn fails.
+    failure: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 #[derive(Clone)]
@@ -220,15 +308,37 @@ pub struct EvaDb {
     path: PathBuf,
     /// Only true for a reviewed, same-origin stream from this desktop.
     pub(crate) direct_chat: bool,
+    /// The message was written on another computer of the owner. See [`EvaDb::work_level`].
+    pub(crate) from_afar: bool,
+    /// The person typed this message in Eva, so the chats it mentions may be quoted.
+    pub(crate) mentions: bool,
+    /// What the agent of this turn can do on the other computers that a message names.
+    pub(crate) reaches: crate::agent_spaces::OtherComputers,
     pub(crate) project_access: crate::agent_spaces::access::Access,
     /// Compare the profile the user saw with the settings used for this turn.
     pub(crate) reviewed_agent_revision: Option<i64>,
+    /// The question that the next one replaces, with every message after it.
+    pub(crate) replace_from: Option<i64>,
+    /// Uploaded files to send with the next question.
+    pub(crate) files: Vec<String>,
     pub(crate) model_routes: Option<std::sync::Arc<crate::agent_spaces::routes::Plan>>,
+    /// Models of accounts that take over when the default model cannot answer this message.
+    pub(crate) stand_ins: Option<std::sync::Arc<crate::stand_ins::StandIns>>,
+    /// The chats and Work sessions in which the owner turned asking off.
+    /// The access chosen for a turn of a chat that runs, by its scope.
+    pub(crate) chosen_access: crate::chat_mode::Chosen,
     pub(crate) screens:crate::agent_screen::Hub,
+    pub(crate) chrome: crate::my_chrome::Hub,
+    pub(crate) computers: crate::other_evas::Memory,
+    pub(crate) doors: crate::open_eva::Doors,
+    pub(crate) voice: crate::voice::Desk,
     pub(crate) market:crate::market::Market,
     /// Settings snapshotted under the same lock as the question.
     pub(crate) agent: Option<crate::agent_spaces::Preferences>,
     turn: Option<RecordedTurn>,
+    /// What the current turn did, and work waiting for a quiet moment.
+    pub(crate) trace: std::sync::Arc<crate::agent_spaces::learning::Trace>,
+    pub(crate) learning: std::sync::Arc<crate::agent_spaces::learning::Queue>,
     pub secrets_vault: std::sync::Arc<crate::secrets::SessionSecretVault>,
     // Per-fixture signals shared only by clones of this test database. Never global:
     // independent daemons can use identical assistant and thread names concurrently.
@@ -236,12 +346,32 @@ pub struct EvaDb {
     pub(crate) approval_ready: tokio::sync::broadcast::Sender<String>,
     #[cfg(test)]
     pub(crate) first_delta: std::sync::Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    _scratch: Option<std::sync::Arc<tempfile::TempDir>>,
 }
 
+/// The agents that a new Eva has.
+pub(crate) const FIRST_AGENTS: [&str; 5] = ["eva", "forge", "dispatch", "scout", "sentinel"];
+
 impl EvaDb {
+    /// Keep a test database and its side files until the last worker drops its copy.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut db = Self::open(scratch.path().join("eva.db")).unwrap();
+        db._scratch = Some(std::sync::Arc::new(scratch));
+        db
+    }
+
     #[cfg(test)]
     pub fn open(path: PathBuf) -> Result<Self, String> {
         Self::open_inner(path, None).map(|(db, _)| db)
+    }
+
+    /// The safety level that counts for this turn. A message from another computer is answered as at
+    /// Safe, whatever is chosen here: nobody at this computer sees what its agent changes.
+    pub(crate) fn work_level(&self) -> eva_worklevel::WorkLevel {
+        if self.from_afar { eva_worklevel::WorkLevel::Safe } else { eva_worklevel::current_level(&self.data_dir()) }
     }
 
     pub fn open_daemon(data_dir: &std::path::Path) -> Result<(Self, (usize, usize)), String> {
@@ -256,17 +386,32 @@ impl EvaDb {
             path,
             turn: None,
             direct_chat: false,
+            from_afar: false,
+            mentions: false,
+            reaches: crate::agent_spaces::OtherComputers::Off,
             project_access: Default::default(),
             reviewed_agent_revision: None,
+            replace_from: None,
+            files: Vec::new(),
             model_routes: None,
+            stand_ins: None,
+            chosen_access: Default::default(),
             screens:Default::default(),
+            chrome: Default::default(),
+            computers: Default::default(),
+            doors: Default::default(),
+            voice: Default::default(),
             market:Default::default(),
             agent: None,
+            trace: Default::default(),
+            learning: Default::default(),
             secrets_vault: std::sync::Arc::new(crate::secrets::SessionSecretVault::new()),
             #[cfg(test)]
             approval_ready: tokio::sync::broadcast::channel(16).0,
             #[cfg(test)]
             first_delta: std::sync::Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            _scratch: None,
         };
         let counts = db.init(seeds)?;
         db.seed_defaults()?;
@@ -390,11 +535,19 @@ impl EvaDb {
             );",
         )
         .map_err(|e| format!("SQLite schema init failed: {e}"))?;
+        crate::asking_off::init_schema(&conn)?;
+        crate::open_folder::init_schema(&conn)?;
+        crate::other_evas::late::init_schema(&conn)?;
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN thread_id TEXT NOT NULL DEFAULT ''", []);
+        // Without it, each look at one chat reads the messages of all.
+        conn.execute("CREATE INDEX IF NOT EXISTS messages_by_thread ON messages(dot_id, thread_id, id)", [])
+            .map_err(|e| format!("SQLite index failed: {e}"))?;
+        conn.execute("CREATE INDEX IF NOT EXISTS threads_by_updated ON threads(updated_at DESC)", [])
+            .map_err(|e| format!("SQLite index failed: {e}"))?;
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN notices TEXT NOT NULL DEFAULT '[]'", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN tools_used TEXT NOT NULL DEFAULT '[]'", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN tools_used_omitted INTEGER NOT NULL DEFAULT 0", []);
-        for column in ["turn_id", "turn_outcome", "route_engine", "route_profile", "route_plugins", "route_model", "route_target"] {
+        for column in ["turn_id", "turn_outcome", "route_engine", "route_profile", "route_plugins", "route_model", "route_target", "typed_in_eva"] {
             let present: bool = conn
                 .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name=?1)", [column], |r| r.get(0))
                 .map_err(|e| e.to_string())?;
@@ -404,17 +557,27 @@ impl EvaDb {
             }
         }
         let counts = crate::memory::initialize_memory(&mut conn, seeds)?;
-        crate::notes::init_schema(&conn)?;
         crate::channels::init_schema(&conn)?;
         crate::runs::init_schema(&conn)?;
         // v0.9.4: `settings` (owner's run route) and `run_launches` (policy each launch used).
         crate::route::init_schema(&conn)?;
         crate::custom_routines::init_schema(&conn)?;
         crate::agent_usage::init(&conn)?;
+        crate::agent_spaces::saved::init(&conn)?;
         crate::agent_spaces::suggestions::init(&conn)?;
+        crate::agent_spaces::steps::init(&conn)?;
+        crate::agent_spaces::setup::init(&conn)?;
+        crate::agent_spaces::learning::init(&conn)?;
+        crate::agent_spaces::own_skills::init(&conn)?;
+        crate::agent_screen::init_sites(&conn)?;
+        crate::market::init(&conn)?;
         crate::vertex_accounts::init(&conn)?;
+        crate::local::menu::init(&conn)?;
         // v0.10: projects (folders that chats belong to) and `threads.project_id`.
         crate::projects::init_schema(&conn)?;
+        crate::chat_history::init_schema(&conn)?;
+        crate::chat_files::init_schema(&conn)?;
+        crate::work_files::init_schema(&conn)?;
         // Work Sessions (persistent interactive sessions, events, per-project profiles).
         crate::work_sessions::init_schema(&conn)?;
         // Proof Ledger (verification proof bundles bound to candidate_sha).
@@ -431,61 +594,7 @@ impl EvaDb {
             return Ok(());
         }
         let now = now_iso();
-        let seeds = [
-            (
-                "eva",
-                "Eva",
-                "Main Assistant",
-                "orchestrator",
-                "tier0_local_gpu",
-                "You are Eva, the main assistant. Give clear, concise summaries and coordinate help for coding tasks, inbox drafts, research notes, and run monitoring based on what the user needs. Never send messages or make external changes without an approved draft or confirmation.",
-                "0 8 * * *",
-            ),
-            (
-                "forge",
-                "Forge",
-                "Coding Tasks",
-                "worktree_write",
-                "wb_omp",
-                "Handle coding tasks, pull request reviews, and test fixes in isolated Workbench runs. Verify checks pass before reporting work as done.",
-                "",
-            ),
-            (
-                "dispatch",
-                "Dispatch",
-                "Inbox Triage & Drafts",
-                "draft_only",
-                "tier0_local_gpu",
-                "Review incoming messages, highlight what needs attention, and prepare clear reply drafts. Save every outbound draft for approval and never send anything directly.",
-                "*/15 * * * *",
-            ),
-            (
-                "scout",
-                "Scout",
-                "Research & Summaries",
-                "read_only",
-                "tier0_local_gpu",
-                "Read-only research helper. Summarize documents, repositories, and findings, and save useful notes as pages.",
-                "",
-            ),
-            (
-                "sentinel",
-                "Sentinel",
-                "Run Monitor",
-                "read_only",
-                "tier0_local_gpu",
-                "Read-only monitor for background runs. Ignore routine heartbeats and surface only runs that need a decision, failed, or stalled.",
-                "*/1 * * * *",
-            ),
-        ];
-        for (id, name, role, cap, tier, instr, cron) in seeds {
-            conn.execute(
-                "INSERT INTO dots (id, name, role, capability, model_tier, instructions, schedule_cron, enabled, updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,1,?8)",
-                params![id, name, role, cap, tier, instr, cron, now],
-            )
-            .map_err(|e| e.to_string())?;
-        }
+        starters::insert(&conn, &now)?;
         conn.execute(
             "INSERT INTO spaces (id, space, title, body_md, updated_by, updated_at)
              VALUES (?1, 'Operating Rules', 'Eva Team Charter', ?2, 'system', ?3)",
@@ -610,6 +719,8 @@ impl EvaDb {
             created_at: now.clone(),
             updated_at: now,
             project_id: project_id.map(str::to_string),
+            archived_at: None,
+            asks: None,
         };
         conn.execute(
             "INSERT INTO threads (id, dot_id, title, created_at, updated_at, project_id) VALUES (?1,?2,?3,?4,?5,?6)",
@@ -620,46 +731,27 @@ impl EvaDb {
     }
 
     pub fn list_threads(&self, dot_id: &str, limit: usize) -> Result<Vec<ChatThread>, String> {
+        self.threads(dot_id, limit, false)
+    }
+
+    pub(crate) fn threads(&self, dot_id: &str, limit: usize, archived: bool) -> Result<Vec<ChatThread>, String> {
         let conn = self.conn()?;
         let mut stmt = conn
-            .prepare("SELECT id, dot_id, title, created_at, updated_at, project_id FROM threads WHERE dot_id = ?1 ORDER BY updated_at DESC, created_at DESC LIMIT ?2")
+            .prepare(&format!("{THREAD_SELECT} WHERE dot_id = ?1 AND deleted_at IS NULL AND (archived_at IS NOT NULL) = ?3
+                ORDER BY updated_at DESC, created_at DESC LIMIT ?2"))
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![dot_id, limit as i64], |r| {
-                Ok(ChatThread {
-                    id: r.get(0)?,
-                    dot_id: r.get(1)?,
-                    title: r.get(2)?,
-                    created_at: r.get(3)?,
-                    updated_at: r.get(4)?,
-                    project_id: r.get(5)?,
-                })
-            })
+            .query_map(params![dot_id, limit as i64, archived], thread_row)
             .map_err(|e| e.to_string())?;
         Ok(rows.flatten().collect())
     }
 
-    #[allow(dead_code)]
+    /// A deleted chat is gone for every reader, also while Undo can still bring it back.
     pub fn get_thread(&self, thread_id: &str) -> Result<Option<ChatThread>, String> {
-        let conn = self.conn()?;
-        let res = conn.query_row(
-            "SELECT id, dot_id, title, created_at, updated_at, project_id FROM threads WHERE id = ?1",
-            params![thread_id],
-            |r| {
-                Ok(ChatThread {
-                    id: r.get(0)?,
-                    dot_id: r.get(1)?,
-                    title: r.get(2)?,
-                    created_at: r.get(3)?,
-                    updated_at: r.get(4)?,
-                    project_id: r.get(5)?,
-                })
-            },
-        );
-        match res {
-            Ok(t) => Ok(Some(t)),
-            Err(_) => Ok(None),
-        }
+        self.conn()?
+            .query_row(&format!("{THREAD_SELECT} WHERE id = ?1 AND deleted_at IS NULL"), params![thread_id], thread_row)
+            .optional()
+            .map_err(|e| e.to_string())
     }
 
     pub fn touch_thread_title_if_default(&self, thread_id: &str, first_msg: &str) {
@@ -668,9 +760,10 @@ impl EvaDb {
         }
         if let Ok(conn) = self.conn() {
             let safe = self.secrets_vault.scrub_output(first_msg);
-            let clean: String = safe.trim().lines().next().unwrap_or("Chat").chars().take(48).collect();
+            let clean = short_title(&crate::chat_references::plain_words(safe.trim().lines().next().unwrap_or("Chat")));
             let _ = conn.execute(
-                "UPDATE threads SET title = CASE WHEN title = 'New Chat' THEN ?1 ELSE title END, updated_at = ?2 WHERE id = ?3",
+                // A new message brings a chat back that was put away.
+                "UPDATE threads SET title = CASE WHEN title = 'New Chat' THEN ?1 ELSE title END, updated_at = ?2, archived_at = NULL WHERE id = ?3",
                 params![clean, now_iso(), thread_id],
             );
         }
@@ -710,7 +803,36 @@ impl EvaDb {
         self.messages_before(dot, thread, limit, i64::MAX, true)
     }
 
-    fn messages_before(&self, dot_id: &str, thread_id: &str, limit: usize, before: i64, chat_only: bool) -> Result<Vec<ChatMessage>, String> {
+    /// The next messages of a chat after this one, oldest first.
+    pub(crate) fn messages_after(&self, dot: &str, thread: &str, after: i64, limit: usize) -> Result<Vec<ChatMessage>, String> {
+        let end: Option<i64> = self
+            .conn()?
+            .query_row(
+                "SELECT MAX(id) FROM (SELECT id FROM messages WHERE dot_id=?1 AND thread_id=?2 AND id>?3
+                 AND sender IN ('user','assistant') ORDER BY id LIMIT ?4)",
+                params![dot, thread, after, limit as i64],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let Some(end) = end else { return Ok(Vec::new()) };
+        let mut found = self.messages_before(dot, thread, limit, end + 1, true)?;
+        found.retain(|message| message.id > after);
+        Ok(found)
+    }
+
+    /// The number of the last message in a chat, or 0. `chat_only` leaves out what is not shown.
+    pub(crate) fn last_message(&self, dot: &str, thread: &str, chat_only: bool) -> Result<i64, String> {
+        self.conn()?
+            .query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE dot_id=?1 AND thread_id=?2
+                 AND (?3=0 OR sender IN ('user','assistant'))",
+                params![dot, thread, chat_only],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn messages_before(&self, dot_id: &str, thread_id: &str, limit: usize, before: i64, chat_only: bool) -> Result<Vec<ChatMessage>, String> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -721,7 +843,7 @@ impl EvaDb {
                     AND id <= (SELECT plugin_reset_through FROM threads WHERE id=?2 AND dot_id=?1)
                     THEN 1 ELSE 0 END, route_model
                 FROM messages
-                WHERE dot_id = ?1 AND COALESCE(thread_id,'') = ?2 AND id < ?4
+                WHERE dot_id = ?1 AND thread_id = ?2 AND id < ?4
                 AND (?5 = 0 OR sender IN ('user','assistant')) ORDER BY id DESC LIMIT ?3")
             .map_err(|e| e.to_string())?;
         let mut out: Vec<ChatMessage> = stmt
@@ -746,6 +868,7 @@ impl EvaDb {
                     notices,
                     tools_used,
                     tools_used_omitted: omitted.max(0) as u32,
+                    files: Vec::new(),
                     created_at: r.get(9)?,
                     turn_id: r.get(10)?,
                     turn_outcome: r.get(11)?,
@@ -763,6 +886,11 @@ impl EvaDb {
             .map_err(|e| e.to_string())?
             .collect::<Result<_, _>>()
             .map_err(|e| e.to_string())?;
+        for (message, file) in crate::chat_files::of_chat(&conn, dot_id, thread_id)? {
+            if let Some(owner) = out.iter_mut().find(|m| m.id == message) {
+                owner.files.push(file);
+            }
+        }
         out.reverse();
         Ok(out)
     }
@@ -778,6 +906,16 @@ impl EvaDb {
 
     pub(crate) fn chat_bridge(&self) -> Option<&crate::model_connections::Bridge> {
         self.turn.as_ref().and_then(|turn| turn.history.api.as_deref())
+    }
+
+    /// The ChatGPT sign-in that Eva Native uses for this message.
+    pub(crate) fn chat_sign_in(&self) -> Option<&crate::agent_profiles::lent::Lent> {
+        self.turn.as_ref().and_then(|turn| turn.history.lent.as_deref())
+    }
+
+    /// The account of this message, when it cannot answer and other models take over.
+    pub(crate) fn absent_account(&self) -> Option<&crate::chat_route::Absent> {
+        self.turn.as_ref().and_then(|turn| turn.history.absent.as_deref())
     }
 
     pub(crate) fn chat_plugins(&self) -> Option<&[String]> {
@@ -832,33 +970,58 @@ impl EvaDb {
         if model.selector.into_iter().chain(model.target).any(|s| self.secrets_vault.unsafe_for_memory(s)) {
             return Err("Choose a model without private text in its name.".into());
         }
-        let history = crate::chat_route::history(&conn, dot, thread, engine, route, latest_message_id, model.target)?;
+        if !thread.is_empty() && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND deleted_at IS NOT NULL)", [thread], |r| r.get(0))
+            .map_err(|e| e.to_string())? {
+            return Err("This chat was deleted.".into());
+        }
+        let latest_message_id = match self.replace_from {
+            Some(question) => Some(crate::chat_history::rewind(&conn, dot, thread, question, latest_message_id)?),
+            None => latest_message_id,
+        };
+        // Both checks below fail while an earlier question is still being answered. Say that instead.
+        let changed = |error: String| {
+            let busy = error == CHAT_CHANGED && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE dot_id=?1 AND thread_id=?2 AND turn_outcome='running')",
+                params![dot, thread], |r| r.get::<_, bool>(0)).unwrap_or(false);
+            if busy { CHAT_BUSY.to_string() } else { error }
+        };
+        let history = crate::chat_route::history(&conn, dot, thread, engine, route, latest_message_id, model.target)
+            .map_err(changed)?;
         let inserted = conn.execute(
-            "INSERT INTO messages (dot_id, thread_id, sender, model_used, content, created_at, turn_id, turn_outcome, route_engine, route_profile, route_plugins, route_model, route_target)
-             SELECT ?1, ?2, 'user', '', ?3, ?4, ?5, 'running', ?7, ?8, ?9, ?10, ?11
+            "INSERT INTO messages (dot_id, thread_id, sender, model_used, content, created_at, turn_id, turn_outcome, route_engine, route_profile, route_plugins, route_model, route_target, typed_in_eva)
+             SELECT ?1, ?2, 'user', '', ?3, ?4, ?5, 'running', ?7, ?8, ?9, ?10, ?11, ?12
              WHERE ?6 IS NULL OR (
-                ?6 = COALESCE((SELECT MAX(id) FROM messages WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2), 0)
-                AND NOT EXISTS (SELECT 1 FROM messages WHERE dot_id=?1 AND COALESCE(thread_id,'')=?2 AND turn_outcome='running')
+                ?6 = COALESCE((SELECT MAX(id) FROM messages WHERE dot_id=?1 AND thread_id=?2), 0)
+                AND NOT EXISTS (SELECT 1 FROM messages WHERE dot_id=?1 AND thread_id=?2 AND turn_outcome='running')
              )",
             params![dot, thread, text, now_iso(), id, latest_message_id, engine.as_str(),
                 route.and_then(crate::chat_route::Route::profile), history.encoded_plugins()?,
-                model.selector, model.target],
+                model.selector, model.target, self.mentions.then_some("1")],
         ).map_err(|e| e.to_string())?;
         if inserted == 0 {
-            return Err(CHAT_CHANGED.into());
+            return Err(changed(CHAT_CHANGED.into()));
         }
         let question = conn.last_insert_rowid();
+        crate::chat_files::attach(&conn, dot, thread, question, &self.files)?;
         conn.commit().map_err(|e| e.to_string())?;
+        if self.replace_from.is_some() {
+            // Saved model sessions still hold the replaced messages.
+            crate::chat_history::forget_sessions(&self.data_dir(), dot, thread);
+        }
         if !thread.is_empty() {
             self.touch_thread_title_if_default(thread, text);
         }
         let mut scoped = self.clone();
+        scoped.replace_from = None;
+        scoped.files = Vec::new();
         // Older clients cannot opt into screen control or unattended approvals.
         scoped.direct_chat &= scoped.reviewed_agent_revision.is_some();
         scoped.agent = preferences;
+        scoped.trace = Default::default();
         scoped.turn = Some(RecordedTurn {
             dot: dot.into(), thread: thread.into(), id: id.into(), question, history,
-            model_notice: Default::default(),
+            failure: Default::default(),
         });
         Ok(scoped)
     }
@@ -883,15 +1046,115 @@ impl EvaDb {
         self.messages_before(dot, thread, limit, question.id, true)
     }
 
-    pub(crate) fn native_failure(&self, error: &eva_turns::TurnError) {
-        if let (Some(turn), Some(hint)) = (&self.turn, error.model_notice()) {
-            let _ = turn.model_notice.set(hint);
+    /// Turns saved chat history rows into `(sender, content)` pairs for a model prompt, adding
+    /// [`eva_turns::TURN_STOPPED_BY_PERSON`] after every turn that the person stopped.
+    pub(crate) fn history_for_model(rows: &[ChatMessage]) -> Vec<(String, String)> {
+        let mut out = Vec::with_capacity(rows.len());
+        let mut pending_stopped = false;
+        for row in rows {
+            if row.sender == "user" && std::mem::take(&mut pending_stopped) {
+                out.push(("user".to_string(), eva_turns::TURN_STOPPED_BY_PERSON.to_string()));
+            }
+            if row.sender == "user" {
+                pending_stopped = row.turn_outcome.as_deref() == Some("stopped");
+            } else if row.notices.iter().any(|n| n.kind == "time_limit") {
+                pending_stopped = false;
+            }
+            out.push((row.sender.clone(), row.content.clone()));
+        }
+        if pending_stopped {
+            out.push(("user".to_string(), eva_turns::TURN_STOPPED_BY_PERSON.to_string()));
+        }
+        out
+    }
+
+    /// What the person wrote in this chat, up to the question of the turn that runs, oldest first.
+    pub(crate) fn said_in_chat(&self, dot: &str, thread: &str) -> Vec<String> {
+        let until = self.turn.as_ref().filter(|turn| turn.dot == dot && turn.thread == thread).map_or(i64::MAX, |turn| turn.question + 1);
+        let rows = self.messages_before(dot, thread, 200, until, true).unwrap_or_default();
+        rows.iter().filter(|row| row.sender == "user").filter_map(|row| crate::second_look::own_words(&row.content)).collect()
+    }
+
+    /// The turn that runs with this handle. Empty outside of one.
+    pub(crate) fn turn_id(&self) -> String {
+        self.turn.as_ref().map(|turn| turn.id.clone()).unwrap_or_default()
+    }
+
+    /// The turn id recorded for this agent and thread, matching `messages.turn_id`.
+    pub(crate) fn turn_id_for(&self, dot: &str, thread: &str) -> String {
+        self.turn
+            .as_ref()
+            .filter(|turn| turn.dot == dot && turn.thread == thread)
+            .map(|turn| turn.id.clone())
+            .unwrap_or_default()
+    }
+
+    /// The files sent with the question of this turn.
+    pub(crate) fn turn_files(&self) -> Vec<crate::chat_files::ChatFile> {
+        let Some(turn) = &self.turn else { return Vec::new() };
+        self.conn()
+            .and_then(|conn| crate::chat_files::of_chat(&conn, &turn.dot, &turn.thread))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(message, file)| (message == turn.question).then_some(file))
+            .collect()
+    }
+
+    /// The saved question of a turn.
+    pub(crate) fn question_id(&self, turn_id: &str) -> Option<i64> {
+        self.conn().ok()?
+            .query_row("SELECT id FROM messages WHERE turn_id=?1 AND sender='user'", [turn_id], |r| r.get(0))
+            .ok()
+    }
+
+    /// Keep what the person reads about this failed turn. It must not hold a provider's own text.
+    pub(crate) fn set_failure_notice(&self, notice: &str) {
+        if let Some(turn) = &self.turn {
+            *turn.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(notice.to_string());
         }
     }
 
-    pub(crate) fn failure_notice(&self) -> Option<&'static str> {
-        self.chat_bridge().and_then(|b| b.native_failure())
-            .or_else(|| self.turn.as_ref()?.model_notice.get().copied())
+    pub(crate) fn failure_notice(&self) -> Option<String> {
+        // With stand-ins the relay knows only its own part of what went wrong.
+        self.chat_bridge().filter(|_| self.stand_ins.is_none()).and_then(|b| b.native_failure()).map(str::to_string)
+            .or_else(|| self.turn.as_ref()?.failure.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// Save finished steps with their question at once, so an answer that fails or is cut off still
+    /// shows what was carried out.
+    pub(crate) fn keep_steps(&self, steps: &[ToolUsageRecord], omitted: u32) {
+        let Some(turn) = self.turn.as_ref().filter(|_| !steps.is_empty()) else { return };
+        let keep = || -> Result<(), String> {
+            let mut conn = self.conn()?;
+            // Reads before it writes: only a transaction that starts as a writer waits its turn.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+            let (saved, mut left_out): (String, i64) = tx
+                .query_row(
+                    "SELECT COALESCE(tools_used,'[]'), COALESCE(tools_used_omitted,0) FROM messages WHERE id=?1 AND turn_id=?2",
+                    params![turn.question, turn.id], |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| e.to_string())?;
+            let mut list: Vec<ToolUsageRecord> = serde_json::from_str(&saved).unwrap_or_default();
+            left_out += i64::from(omitted);
+            for step in steps {
+                if list.len() >= MAX_RECORDED_TOOLS {
+                    left_out += 1;
+                    continue;
+                }
+                let summary = self.secrets_vault.scrub_output(&step.summary);
+                list.push(ToolUsageRecord { summary, ..step.clone() });
+            }
+            let list = serde_json::to_string(&list).map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE messages SET tools_used=?1, tools_used_omitted=?2 WHERE id=?3 AND turn_id=?4",
+                params![list, left_out, turn.question, turn.id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())
+        };
+        if let Err(e) = keep() {
+            eprintln!("eva-d: could not save a finished step: {e}");
+        }
     }
 
     pub(crate) fn finish_question(&self, outcome: &str) -> Result<(), String> {
@@ -903,15 +1166,20 @@ impl EvaDb {
 
     pub(crate) fn finish_question_on(&self, conn: &Connection, outcome: &str) -> Result<(), String> {
         let turn = self.turn.as_ref().ok_or(CHAT_CHANGED)?;
-        // Only fixed relay or model notices, separate from the prompt and model history.
+        // Only fixed words and names from the settings, separate from the prompt and model history.
         let notices = if outcome == "failed" {
             self.failure_notice()
                 .map(|reason| serde_json::json!([MessageNotice::new("model_error", reason)]).to_string())
         } else {
             None
         };
+        // An answer with its own list of steps replaces the list kept with the question.
         let changed = conn.execute(
-            "UPDATE messages SET turn_outcome=?1, notices=COALESCE(?4,notices)
+            "UPDATE messages SET turn_outcome=?1, notices=COALESCE(?4,notices),
+             (tools_used, tools_used_omitted) = (SELECT CASE WHEN n THEN '[]' ELSE tools_used END,
+                CASE WHEN n THEN 0 ELSE tools_used_omitted END
+                FROM (SELECT EXISTS(SELECT 1 FROM messages WHERE turn_id=?3 AND sender='assistant'
+                    AND tools_used NOT IN ('','[]')) AS n))
              WHERE id=?2 AND turn_id=?3 AND sender='user'",
             params![outcome, turn.question, turn.id, notices],
         ).map_err(|e| e.to_string())?;
@@ -967,6 +1235,38 @@ impl EvaDb {
         )
     }
 
+    /// Add a notice to an answer that is already saved, unless it has one of this kind.
+    pub(crate) fn add_notice(&self, conn: &Connection, message: i64, notice: MessageNotice) -> Result<(), String> {
+        let saved: String = conn.query_row("SELECT COALESCE(notices,'[]') FROM messages WHERE id=?1", [message], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let mut notices: Vec<MessageNotice> = serde_json::from_str(&saved).unwrap_or_default();
+        if notices.iter().all(|n| n.kind != notice.kind) {
+            notices.push(notice);
+            conn.execute("UPDATE messages SET notices=?2 WHERE id=?1", params![message, serde_json::json!(notices).to_string()])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_message_with_route(
+        &self,
+        dot_id: &str,
+        thread_id: &str,
+        sender: &str,
+        model_used: &str,
+        content: &str,
+        notices: &[MessageNotice],
+        tools_used: &[ToolUsageRecord],
+        tools_used_omitted: u32,
+        route: MessageRoute<'_>,
+    ) -> Result<ChatMessage, String> {
+        self.insert_message_on(
+            &self.conn()?, dot_id, thread_id, sender, model_used, content, notices, tools_used,
+            tools_used_omitted, Some(route),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn append_message_on(
         &self,
@@ -979,6 +1279,26 @@ impl EvaDb {
         notices: &[MessageNotice],
         tools_used: &[ToolUsageRecord],
         tools_used_omitted: u32,
+    ) -> Result<ChatMessage, String> {
+        self.insert_message_on(
+            conn, dot_id, thread_id, sender, model_used, content, notices, tools_used,
+            tools_used_omitted, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_message_on(
+        &self,
+        conn: &Connection,
+        dot_id: &str,
+        thread_id: &str,
+        sender: &str,
+        model_used: &str,
+        content: &str,
+        notices: &[MessageNotice],
+        tools_used: &[ToolUsageRecord],
+        tools_used_omitted: u32,
+        route: Option<MessageRoute<'_>>,
     ) -> Result<ChatMessage, String> {
         let now = now_iso();
         // Protect both the durable record and the message returned to the UI.
@@ -999,9 +1319,13 @@ impl EvaDb {
         let notices_json = serde_json::to_string(&notices).unwrap_or_else(|_| "[]".to_string());
         let tools_json = serde_json::to_string(&tools_used).unwrap_or_else(|_| "[]".to_string());
         let turn_id = turn.map(|t| t.id.clone());
+        let route_engine = route.map(|r| r.engine);
+        let route_profile = route.and_then(|r| r.profile);
+        let route_model = route.and_then(|r| r.model);
+        let route_target = route.and_then(|r| r.target);
         conn.execute(
-            "INSERT INTO messages (dot_id, thread_id, sender, model_used, content, notices, tools_used, tools_used_omitted, created_at, turn_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![dot_id, thread_id, sender, model_used, content, notices_json, tools_json, i64::from(tools_used_omitted), now, turn_id],
+            "INSERT INTO messages (dot_id, thread_id, sender, model_used, content, notices, tools_used, tools_used_omitted, created_at, turn_id, route_engine, route_profile, route_model, route_target) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            params![dot_id, thread_id, sender, model_used, content, notices_json, tools_json, i64::from(tools_used_omitted), now, turn_id, route_engine, route_profile, route_model, route_target],
         )
         .map_err(|e| e.to_string())?;
         if !thread_id.is_empty() && sender == "user" {
@@ -1013,9 +1337,9 @@ impl EvaDb {
             thread_id: thread_id.into(),
             turn_id,
             turn_outcome: None,
-            route_engine: None,
-            route_profile: None,
-            route_model: None,
+            route_engine: route_engine.map(Into::into),
+            route_profile: route_profile.map(Into::into),
+            route_model: route_model.map(Into::into),
             route_plugins: None,
             route_native: None,
             route_plugins_reset: false,
@@ -1025,6 +1349,7 @@ impl EvaDb {
             notices,
             tools_used,
             tools_used_omitted,
+            files: Vec::new(),
             created_at: now,
         })
     }
@@ -1128,6 +1453,7 @@ impl EvaDb {
         Ok(closed)
     }
 
+    #[cfg(test)]
     pub fn create_harness_approval(
         &self,
         source_dot: &str,
@@ -1135,8 +1461,21 @@ impl EvaDb {
         body: &str,
         action_payload_json: &str,
     ) -> Result<String, String> {
-        let conn = self.conn()?;
         let id = Uuid::new_v4().to_string();
+        self.insert_harness_approval(&id, source_dot, title, body, action_payload_json)?;
+        Ok(id)
+    }
+
+    /// The same card under an id that somebody waits for already.
+    pub(crate) fn insert_harness_approval(
+        &self,
+        id: &str,
+        source_dot: &str,
+        title: &str,
+        body: &str,
+        action_payload_json: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn()?;
         let dedupe_key = format!("harness:{id}");
         conn.execute(
             "INSERT INTO approvals (id, dedupe_key, source_dot, kind, title, body, action_payload_json, status, created_at)
@@ -1144,7 +1483,7 @@ impl EvaDb {
             params![id, dedupe_key, source_dot, title, body, action_payload_json, now_iso()],
         )
         .map_err(|e| e.to_string())?;
-        Ok(id)
+        Ok(())
     }
 
     pub fn expire_pending_approval(&self, id: &str, note: Option<&str>) -> Result<bool, String> {
@@ -1175,7 +1514,10 @@ impl EvaDb {
     /// Keep a single snapshot of all pending cards. Only tool approvals need
     /// a thread address. Never load a tool's arguments, command or card body.
     pub fn pending_approval_summary(&self) -> Result<(u64, Vec<serde_json::Value>), String> {
-        let conn = self.conn()?;
+        Self::pending_approval_summary_in(&self.conn()?)
+    }
+
+    pub(crate) fn pending_approval_summary_in(conn: &Connection) -> Result<(u64, Vec<serde_json::Value>), String> {
         let mut stmt = conn
             .prepare(
                 "SELECT CASE WHEN kind = 'harness_tool' THEN source_dot END AS dot,
@@ -1378,13 +1720,70 @@ impl EvaDb {
                 )
                 .map_err(|e| e.to_string())?,
         };
+        self.chosen_access.bump(&crate::asking_off::Scope::chat(dot, thread));
         Ok(deleted)
+    }
+
+    /// Clear every narrow scoped grant (`scoped:...`) for one chat while leaving independent
+    /// explicit allowances (`web`, `plugin:...`, `screen:...`) intact.
+    pub(crate) fn clear_scoped_chat_session_allows(
+        &self,
+        dot_id: &str,
+        thread_id: &str,
+    ) -> Result<usize, String> {
+        let dot = dot_id.trim();
+        let thread = thread_id.trim();
+        let conn = self.conn()?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM chat_session_allows WHERE dot_id = ?1 AND thread_id = ?2 AND allow_key LIKE 'scoped:%'",
+                params![dot, thread],
+            )
+            .map_err(|e| e.to_string())?;
+        self.chosen_access.bump(&crate::asking_off::Scope::chat(dot, thread));
+        Ok(deleted)
+    }
+
+    /// Drop narrow scoped grants for `(dot_id, thread_id)` whose work-level/mode prefix no longer
+    /// matches `keep_prefix`, so changing mode or lowering work level and returning never revives them.
+    pub(crate) fn prune_scoped_chat_session_allows(
+        &self,
+        dot_id: &str,
+        thread_id: &str,
+        keep_prefix: &str,
+    ) -> Result<usize, String> {
+        let dot = dot_id.trim();
+        let thread = thread_id.trim();
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM chat_session_allows
+             WHERE dot_id = ?1 AND thread_id = ?2
+               AND allow_key LIKE 'scoped:%'
+               AND substr(allow_key, 1, length(?3)) <> ?3",
+            params![dot, thread, keep_prefix],
+        )
+        .map_err(|e| e.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_database_follows_its_last_worker_and_removes_side_files() {
+        let db = EvaDb::for_test();
+        let dir = db.data_dir();
+        let worker = db.clone();
+        let other = EvaDb::for_test();
+        std::fs::write(dir.join("worker.log"), "done").unwrap();
+        drop(db);
+        assert!(dir.join("worker.log").is_file());
+        assert!(worker.open_conn().is_ok());
+        drop(worker);
+        assert!(!dir.exists());
+        assert!(other.open_conn().is_ok());
+    }
 
     #[test]
     fn a_decided_check_again_card_does_not_block_a_new_failure_card() {
@@ -1431,6 +1830,10 @@ mod tests {
 
         let refreshed = db.get_thread(&t1.id).unwrap().unwrap();
         assert_eq!(refreshed.title, "Check Slack today for urgent bugs");
+
+        let long = db.create_thread("eva", "").unwrap();
+        db.append_message_in_thread("eva", &long.id, "user", "", "Click the first link on your screen and tell me its title").unwrap();
+        assert_eq!(db.get_thread(&long.id).unwrap().unwrap().title, "Click the first link on your screen and tell me…");
         let _ = std::fs::remove_file(tmp);
     }
 
@@ -1492,12 +1895,77 @@ mod tests {
         let mut results = joins.map(|join| join.join().unwrap());
         results.sort_by_key(Result::is_err);
         assert!(results[0].is_ok());
-        assert_eq!(results[1].as_ref().err().map(String::as_str), Some(CHAT_CHANGED));
+        assert_eq!(results[1].as_ref().err().map(String::as_str), Some(CHAT_BUSY));
         let rows = db.list_messages("eva", 10).unwrap();
         assert_eq!(rows.len(), 2);
         assert!(db.for_turn("eva", "", "another", "Again", Some(rows[1].id)).is_err(), "still running");
         results[0].as_ref().unwrap().finish_question("stopped").unwrap();
         assert!(db.for_turn("eva", "", "another", "Again", Some(rows[1].id)).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A step is kept with its question as soon as it is finished. An answer that lists its own
+    /// steps takes them over; an answer that failed, was stopped or was cut off leaves them there.
+    #[test]
+    fn finished_steps_stay_with_a_question_that_got_no_answer() {
+        let dir = std::env::temp_dir().join(format!("eva-steps-{}", Uuid::new_v4()));
+        let path = dir.join("eva.db");
+        let db = EvaDb::open(path.clone()).unwrap();
+        let step = |summary: &str| ToolUsageRecord {
+            allowed: false,
+            name: "use_browser".into(), summary: summary.into(), duration_ms: 20, failed: false,
+        };
+        let steps = |db: &EvaDb, n: usize| -> Vec<String> {
+            db.list_messages("eva", 20).unwrap()[n].tools_used.iter().map(|t| t.summary.clone()).collect()
+        };
+        for (n, outcome) in ["failed", "stopped"].into_iter().enumerate() {
+            let turn = db.for_turn("eva", "", outcome, "Open the page", None).unwrap();
+            turn.keep_steps(&[step("Opened example.com")], 0);
+            turn.keep_steps(&[step("Clicked \"Learn more\"")], 2);
+            turn.finish_question(outcome).unwrap();
+            assert_eq!(steps(&db, n), ["Opened example.com", "Clicked \"Learn more\""], "{outcome}");
+            assert_eq!(db.list_messages("eva", 20).unwrap()[n].tools_used_omitted, 2);
+        }
+        let turn = db.for_turn("eva", "", "answered", "Open the page", None).unwrap();
+        turn.keep_steps(&[step("Opened example.com")], 0);
+        turn.append_message_with_meta("eva", "", "assistant", "demo", "Done.", &[], &[step("Opened example.com")], 0).unwrap();
+        turn.finish_question("done").unwrap();
+        assert!(steps(&db, 2).is_empty(), "the answer lists them");
+        assert_eq!(steps(&db, 3), ["Opened example.com"]);
+
+        // The daemon stopped in the middle of the turn.
+        let turn = db.for_turn("eva", "", "cut-off", "Open the page", None).unwrap();
+        turn.keep_steps(&vec![step("Scrolled down"); MAX_RECORDED_TOOLS + 3], 0);
+        let db = EvaDb::open(path).unwrap();
+        crate::activity::recover_interrupted(&db).unwrap();
+        assert_eq!(steps(&db, 4).len(), MAX_RECORDED_TOOLS);
+        assert_eq!(db.list_messages("eva", 20).unwrap()[4].tools_used_omitted, 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Another part of Eva writes all the time while an agent works. No finished step gets lost.
+    #[test]
+    fn finished_steps_are_kept_while_another_writer_is_busy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = std::env::temp_dir().join(format!("eva-two-writers-{}", Uuid::new_v4()));
+        let db = EvaDb::open(dir.join("eva.db")).unwrap();
+        let turn = db.for_turn("eva", "", "busy", "Open the pages", None).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let other = std::thread::spawn({
+            let (db, stop) = (db.clone(), stop.clone());
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    db.append_audit("test", "busy", "another writer");
+                }
+            }
+        });
+        for n in 0..MAX_RECORDED_TOOLS {
+            let step = ToolUsageRecord { allowed: false, name: "use_browser".into(), summary: format!("Opened page {n}"), duration_ms: 1, failed: false };
+            turn.keep_steps(&[step], 0);
+        }
+        stop.store(true, Ordering::Relaxed);
+        other.join().unwrap();
+        assert_eq!(db.list_messages("eva", 5).unwrap()[0].tools_used.len(), MAX_RECORDED_TOOLS);
         let _ = std::fs::remove_dir_all(dir);
     }
 

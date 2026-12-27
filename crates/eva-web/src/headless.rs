@@ -4,13 +4,15 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+
+use crate::lifeline::{self, Lifeline};
 
 pub const HEADLESS_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_MAX_CONCURRENT_BROWSERS: usize = 2;
@@ -167,105 +169,6 @@ pub fn unique_browser_profile_dir(prefix: &str) -> PathBuf {
     ))
 }
 
-#[cfg(target_os = "linux")]
-fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
-    let mut children_by_ppid: std::collections::HashMap<u32, Vec<u32>> =
-        std::collections::HashMap::new();
-    if let Ok(entries) = std::fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-                continue;
-            };
-            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-                continue;
-            };
-            let Some(rparen) = stat.rfind(')') else {
-                continue;
-            };
-            let mut fields = stat[rparen + 1..].split_whitespace();
-            let _state = fields.next();
-            if let Some(ppid_str) = fields.next() {
-                if let Ok(ppid) = ppid_str.parse::<u32>() {
-                    children_by_ppid.entry(ppid).or_default().push(pid);
-                }
-            }
-        }
-    }
-    let mut out = Vec::new();
-    let mut stack = vec![root_pid];
-    while let Some(pid) = stack.pop() {
-        if let Some(kids) = children_by_ppid.get(&pid) {
-            for &kid in kids {
-                out.push(kid);
-                stack.push(kid);
-            }
-        }
-    }
-    out
-}
-
-fn kill_process_tree(root_pid: u32, child: &mut Option<Child>) {
-    #[cfg(target_os = "linux")]
-    {
-        let descendants = collect_descendant_pids(root_pid);
-        if !descendants.is_empty() {
-            let mut cmd = Command::new("kill");
-            cmd.arg("-9")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            for pid in descendants.iter().rev() {
-                cmd.arg(pid.to_string());
-            }
-            let _ = cmd.status();
-        }
-        if let Some(c) = child.as_mut() {
-            let _ = c.kill();
-            let _ = c.wait();
-        } else {
-            let _ = Command::new("kill")
-                .args(["-9", &root_pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        // Sweep any child forked right before root exited.
-        let stragglers = collect_descendant_pids(root_pid);
-        if !stragglers.is_empty() {
-            let mut cmd = Command::new("kill");
-            cmd.arg("-9")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            for pid in stragglers.iter().rev() {
-                cmd.arg(pid.to_string());
-            }
-            let _ = cmd.status();
-        }
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        let _ = Command::new("pkill")
-            .args(["-KILL", "-P", &root_pid.to_string()])
-            .status();
-        if let Some(c) = child.as_mut() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &root_pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if let Some(c) = child.as_mut() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-    *child = None;
-}
-
 // A disposable user data directory alone still lets Chrome ask macOS for
 // persistent keychain storage. These switches are for disposable profiles
 // only, never for a browser opened by the user.
@@ -281,115 +184,34 @@ fn scratch_browser_args(mac: bool) -> &'static [&'static str] {
     if mac { ARGS } else { &ARGS[1..] }
 }
 
-/// Guard that owns a headless-browser (or stand-in) process and its temporary profile folder.
-/// On drop — whether the caller succeeds, fails, times out, or panics — it terminates the process
-/// and all of its descendants by PID and removes the profile folder.
-pub struct HeadlessBrowserGuard {
-    child: Option<Child>,
-    pid: u32,
+/// Guard that owns a headless-browser process and its temporary profile folder.
+/// On drop — whether the caller succeeds, fails, times out, or panics — it ends the browser with
+/// its helpers and removes the profile folder. When the caller is killed, the browser ends itself.
+struct HeadlessBrowserGuard {
+    child: Child,
+    _lifeline: Lifeline,
     profile_dir: PathBuf,
     _permit: BrowserPermit<'static>,
 }
 
 impl HeadlessBrowserGuard {
-    pub fn spawn(program: &str, args: &[&str], profile_dir: PathBuf) -> io::Result<Self> {
-        Self::spawn_with_permit(program, args, profile_dir, global_browser_limiter().acquire())
-    }
-
-    fn spawn_with_permit(
-        program: &str,
-        args: &[&str],
-        profile_dir: PathBuf,
-        permit: BrowserPermit<'static>,
-    ) -> io::Result<Self> {
+    fn spawn(program: &str, args: &[&str], profile_dir: PathBuf, permit: BrowserPermit<'static>) -> io::Result<Self> {
         std::fs::create_dir_all(&profile_dir)?;
-        let child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let pid = child.id();
+        let mut cmd = Command::new(program);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let (child, lifeline) = lifeline::spawn(&mut cmd)?;
         Ok(Self {
-            child: Some(child),
-            pid,
+            child,
+            _lifeline: lifeline,
             profile_dir,
             _permit: permit,
         })
-    }
-
-    pub fn pid(&self) -> u32 {
-        self.pid
-    }
-
-    pub fn profile_dir(&self) -> &Path {
-        &self.profile_dir
-    }
-
-    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        match self.child.as_mut() {
-            Some(c) => c.try_wait(),
-            None => Ok(None),
-        }
-    }
-
-    pub fn wait_with_deadline(
-        mut self,
-        deadline: Instant,
-        waiting_for: &str,
-    ) -> Result<Output, String> {
-        let mut stdout_pipe = self.child.as_mut().and_then(|c| c.stdout.take());
-        let mut stderr_pipe = self.child.as_mut().and_then(|c| c.stderr.take());
-
-        let stdout_thread = thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(pipe) = &mut stdout_pipe {
-                let _ = pipe.read_to_end(&mut buf);
-            }
-            buf
-        });
-        let stderr_thread = thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(pipe) = &mut stderr_pipe {
-                let _ = pipe.read_to_end(&mut buf);
-            }
-            buf
-        });
-
-        loop {
-            let exited = {
-                let child = self.child.as_mut().expect("guarded child present");
-                child.try_wait().map_err(|err| {
-                    format!("try_wait failed while waiting for {waiting_for}: {err}")
-                })?
-            };
-            if let Some(status) = exited {
-                self.child = None;
-                let stdout = stdout_thread.join().unwrap_or_default();
-                let stderr = stderr_thread.join().unwrap_or_default();
-                drop(self);
-                return Ok(Output {
-                    status,
-                    stdout,
-                    stderr,
-                });
-            }
-            if Instant::now() >= deadline {
-                drop(self);
-                let _ = stdout_thread.join();
-                let _ = stderr_thread.join();
-                return Err(format!(
-                    "headless browser test timed out while waiting for: {waiting_for}"
-                ));
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
     }
 }
 
 impl Drop for HeadlessBrowserGuard {
     fn drop(&mut self) {
-        kill_process_tree(self.pid, &mut self.child);
+        lifeline::end(&mut self.child);
         for _ in 0..5 {
             if !self.profile_dir.exists() {
                 break;
@@ -399,54 +221,6 @@ impl Drop for HeadlessBrowserGuard {
             }
             thread::sleep(Duration::from_millis(20));
         }
-    }
-}
-
-/// Shared whole-test upper limit (2 minutes) for headless-browser tests.
-pub struct HeadlessTestBudget {
-    deadline: Instant,
-}
-
-impl Default for HeadlessTestBudget {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl HeadlessTestBudget {
-    pub fn new() -> Self {
-        Self {
-            deadline: Instant::now() + HEADLESS_TEST_TIMEOUT,
-        }
-    }
-
-    pub fn run_browser(&self, browser_bin: &str, args: &[&str], waiting_for: &str) -> Output {
-        if Instant::now() >= self.deadline {
-            panic!("headless browser test timed out while waiting for: {waiting_for}");
-        }
-        let profile_dir = unique_browser_profile_dir("run");
-        let user_data_arg = format!("--user-data-dir={}", profile_dir.display());
-        let mut full_args: Vec<&str> = Vec::with_capacity(args.len() + 2);
-        full_args.push(&user_data_arg);
-        full_args.push("--disable-dev-shm-usage");
-        full_args.extend_from_slice(scratch_browser_args(cfg!(target_os = "macos")));
-        full_args.extend_from_slice(args);
-
-        let guard = HeadlessBrowserGuard::spawn(browser_bin, &full_args, profile_dir)
-            .expect("spawn headless chromium");
-        guard
-            .wait_with_deadline(self.deadline, waiting_for)
-            .unwrap_or_else(|msg| panic!("{msg}"))
-    }
-
-    pub fn run_browser_owned(
-        &self,
-        browser_bin: &str,
-        args: &[String],
-        waiting_for: &str,
-    ) -> Output {
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.run_browser(browser_bin, &refs, waiting_for)
     }
 }
 
@@ -498,6 +272,7 @@ impl CdpSession {
             "--hide-scrollbars",
             "--disable-dev-shm-usage",
             "--remote-debugging-port=0",
+            "--remote-debugging-pipe",
             "--window-size=1280,800",
         ];
         args.extend_from_slice(scratch_browser_args(cfg!(target_os = "macos")));
@@ -505,7 +280,7 @@ impl CdpSession {
             args.push("--no-sandbox");
         }
         args.push("about:blank");
-        let mut guard = HeadlessBrowserGuard::spawn_with_permit(browser_bin, &args, profile_dir, permit)
+        let mut guard = HeadlessBrowserGuard::spawn(browser_bin, &args, profile_dir, permit)
             .map_err(|err| format!("failed to spawn headless browser: {err}"))?;
 
         let port = wait_for_devtools_port(&mut guard, deadline)?;
@@ -521,6 +296,14 @@ impl CdpSession {
         };
         session.send_command("Page.enable", json!({}), deadline, "Page.enable")?;
         session.send_command("Runtime.enable", json!({}), deadline, "Runtime.enable")?;
+        // Without a window an ordinary Chrome counts no page as the one in front. The page then gets
+        // no focus events, and nothing on it shows as reached with the keyboard.
+        session.send_command(
+            "Emulation.setFocusEmulationEnabled",
+            json!({"enabled": true}),
+            deadline,
+            "Emulation.setFocusEmulationEnabled",
+        )?;
         Ok(session)
     }
 
@@ -809,7 +592,7 @@ impl CdpSession {
 }
 
 fn wait_for_devtools_port(guard: &mut HeadlessBrowserGuard, deadline: Instant) -> Result<u16, String> {
-    let port_file = guard.profile_dir().join("DevToolsActivePort");
+    let port_file = guard.profile_dir.join("DevToolsActivePort");
     loop {
         if let Ok(content) = std::fs::read_to_string(&port_file) {
             if let Some(first_line) = content.lines().next() {
@@ -820,7 +603,7 @@ fn wait_for_devtools_port(guard: &mut HeadlessBrowserGuard, deadline: Instant) -
                 }
             }
         }
-        if let Ok(Some(status)) = guard.try_wait() {
+        if let Ok(Some(status)) = guard.child.try_wait() {
             return Err(format!(
                 "headless browser exited before DevToolsActivePort was ready (status {status})"
             ));
@@ -1200,6 +983,18 @@ mod tests {
             assert!(args.contains(&"--disable-background-networking"));
             assert!(!args.contains(&"--no-sandbox"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_guard_ends_a_program_that_hangs_and_removes_its_folder() {
+        let folder = unique_browser_profile_dir("guard-standin");
+        let limiter = global_browser_limiter().acquire();
+        let mut guard = HeadlessBrowserGuard::spawn("sleep", &["60"], folder.clone(), limiter).unwrap();
+        assert!(folder.exists() && matches!(guard.child.try_wait(), Ok(None)));
+        let begun = Instant::now();
+        drop(guard);
+        assert!(!folder.exists() && begun.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

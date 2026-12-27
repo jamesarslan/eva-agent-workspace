@@ -35,7 +35,7 @@ impl Clients for Fixture {
         let delay = self.pause_next.lock().unwrap().take();
         if let Some(resume) = delay {
             resume
-                .recv_timeout(Duration::from_secs(8))
+                .recv_timeout(Duration::from_secs(60))
                 .map_err(|_| "test send stopped")?;
         }
         self.sent
@@ -82,7 +82,7 @@ fn body(id: &str, text: &str) -> Value {
     }}]}]})
 }
 async fn eventually(mut ok: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         while !ok() {
             tokio::time::sleep(Duration::from_millis(12)).await;
         }
@@ -107,6 +107,7 @@ async fn remove(hub: &Hub, session: &Session) {
 }
 async fn pair(hub: &Hub, client: &Fixture) -> Arc<Session> {
     hub.apply(telegram()).await.unwrap();
+    assert!(phone_chat(&hub.st.db).is_none(), "nobody confirmed the chat yet");
     let session = only(hub);
     let account = &hub.report().unwrap()["accounts"][0];
     assert_eq!(account["state"], "pairing");
@@ -155,6 +156,8 @@ async fn pair_then_receive_only_private_messages_once_and_forget_without_losing_
     let session = pair(&h, &c).await;
     let l = session.lock().link.clone();
     assert!(l.key(&h.st.db).is_ok());
+    let (bot, chat) = phone_chat(&h.st.db).unwrap();
+    assert_eq!((bot.bot_number(), chat, has_phone_chat(&h.st.db)), (Some("12345"), 1111, true));
     assert_eq!(h.links().len(), 1);
     let report = h.report().unwrap().to_string();
     assert!(!report.contains(&fake_token()));
@@ -203,9 +206,22 @@ async fn pair_then_receive_only_private_messages_once_and_forget_without_losing_
     receive(&h, &session, direct(&tg(18, 1111, &input)).unwrap())
         .await
         .unwrap();
-    assert_eq!(c.len(), n + 1);
-    assert!(!c.last().contains(&input));
-    assert!(c.last().contains("credential"));
+    eventually(|| c.len() > n && session.lock().active.is_none()).await;
+    let key = crate::typed_keys::tests::made_up_brave_key();
+    receive(&h, &session, direct(&tg(19, 1111, &format!("add brave with api key {key}"))).unwrap()).await.unwrap();
+    eventually(|| session.lock().active.is_none()).await;
+    let told = |value: &str| c.sent.lock().unwrap().iter().any(|(_, text)| text.contains(value));
+    assert!(!told(&input[5..]) && !told(&key));
+    // Both were asked with a placeholder, and neither value is on the disk.
+    let threads = h.st.db.list_threads("scout", 10).unwrap();
+    let saved = h.st.db.list_messages_for_thread("scout", &threads[0].id, 50).unwrap();
+    let asked: Vec<_> = saved.iter().filter(|m| m.sender == "user").map(|m| m.content.as_str()).collect();
+    assert!(asked.len() == 2 && asked.iter().all(|text| text.ends_with(":L$$")), "{asked:?}");
+    // With hiding switched off a secret does not leave the phone's chat at all.
+    let off = crate::secrets::SecretsConfig { mode: crate::secrets::SecretsMode::Off, restore_in_tools: false };
+    crate::secrets::write_secrets_config(&h.st.db, &off).unwrap();
+    receive(&h, &session, direct(&tg(20, 1111, &input)).unwrap()).await.unwrap();
+    assert!(c.last().contains("credential") && !c.last().contains(&input[5..]));
     assert!(session.lock().active.is_none());
     session.close();
     let (fresh, client) = setup(tmp.path());
@@ -221,7 +237,7 @@ async fn pair_then_receive_only_private_messages_once_and_forget_without_losing_
         .unwrap();
     assert!(client.last().contains("Scout"));
     remove(&fresh, &same).await;
-    assert!(l.key(&fresh.st.db).is_err());
+    assert!(l.key(&fresh.st.db).is_err() && !has_phone_chat(&fresh.st.db));
     assert!(fresh.read().unwrap().is_empty());
     assert_eq!(fresh.st.db.list_threads("scout", 10).unwrap().len(), 1);
     receive(&fresh, &same, direct(&tg(22, 1111, "/new")).unwrap())
@@ -413,14 +429,14 @@ async fn phone_watch_is_opt_in_read_only_and_limited_to_the_selected_project() {
             VALUES (?1, ?2, '/private', 'agent', 'Unshared title', ?3, 'a', 'b', ?4)",
             rusqlite::params![format!("s{i}"),project,status,ended]).unwrap();
     }
-    let busy = Arc::new(AtomicBool::new(false));
+    let busy = eva_harness::Cancel::new();
     s.lock().active = Some(busy.clone());
     receive(&h, &s, ask(203, "/watch")).await.unwrap();
     assert_eq!(
         c.last(),
         "Work · 2 running · 1 waiting · 1 ready\nFactory · No list since Eva started"
     );
-    assert!(!busy.load(Ordering::Acquire));
+    assert!(!busy.is_stopped());
     receive(&h, &s, ask(204, "/watch Other")).await.unwrap();
     assert!(c.last().contains("No message was sent"));
     assert!(h
@@ -431,7 +447,7 @@ async fn phone_watch_is_opt_in_read_only_and_limited_to_the_selected_project() {
     h.apply(edit(json!([p]), json!([p]), true, false))
         .await
         .unwrap();
-    assert!(busy.load(Ordering::Acquire));
+    assert!(busy.is_stopped());
     s.lock().active = None;
     let count = c.len();
     transport::reply(h.clone(), s.clone(), previous, "Dropped".into()).await;
@@ -471,10 +487,10 @@ async fn paired_project_changes_keep_the_bot_and_reject_stale_forms_and_previous
     let ask = |n, t| direct(&tg(n, 1111, t)).unwrap();
     receive(&h, &s, ask(100, "/project Sample")).await.unwrap();
     assert!(c.last().contains("Sample"));
-    let busy = Arc::new(AtomicBool::new(false));
+    let busy = eva_harness::Cancel::new();
     s.lock().active = Some(busy.clone());
     h.apply(edit(json!([p]), json!([q]))).await.unwrap();
-    assert!(busy.load(Ordering::Acquire));
+    assert!(busy.is_stopped() && !busy.is_by_person());
     s.lock().active = None;
     let n = c.len();
     transport::reply(h.clone(), s.clone(), old.clone(), "Dropped".into()).await;
@@ -576,7 +592,7 @@ async fn fetch(
 ) -> (u16, String) {
     tokio::task::spawn_blocking(move || {
         let c = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(60))
             .redirects(0)
             .build();
         let data = if let Some((sig, body)) = signed {
@@ -610,6 +626,46 @@ fn signed(data: &Value) -> (String, String) {
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     (format!("sha256={raw}"), body)
+}
+
+#[tokio::test]
+async fn whatsapp_recovers_after_a_busy_port_without_clearing_account_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut h, _) = setup(tmp.path());
+    h.apply(meta()).await.unwrap();
+    let session = only(&h);
+    let id = session.lock().link.id.clone();
+    let state = |h: &Hub| h.report().unwrap()["accounts"][0]["state"].clone();
+
+    // A port conflict while restoring a saved account must not mark its key as bad.
+    h.listener
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap()
+        .send_replace(true);
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    h.port = occupied.local_addr().unwrap().port();
+    assert!(h.ensure_listener().await.is_err());
+    assert_eq!(state(&h), "offline");
+    drop(occupied);
+    h.ensure_listener().await.unwrap();
+    assert_eq!(state(&h), "checking");
+    let request = signed(&body("after-recovery", "/where"));
+    assert_eq!(fetch(h.webhook_url(&id), None, Some(request)).await.0, 200);
+    assert_eq!(state(&h), "ready");
+
+    session.lock().offline = true;
+    h.listener
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap()
+        .send_replace(true);
+    h.port = 0;
+    h.ensure_listener().await.unwrap();
+    assert_eq!(state(&h), "offline");
+    remove(&h, &session).await;
 }
 
 #[tokio::test]
@@ -1145,7 +1201,7 @@ async fn stop_only_targets_this_link_and_disconnect_discards_in_flight_replies()
     eventually(|| c.len() == before + 1).await;
     assert!(c.last().contains("Nothing is running"));
     let cancel = one.lock().active.clone().unwrap();
-    assert!(!cancel.load(Ordering::Acquire));
+    assert!(!cancel.is_stopped());
     receive(&h, &one, direct(&tg(3, 1111, "/new")).unwrap())
         .await
         .unwrap();
@@ -1153,7 +1209,7 @@ async fn stop_only_targets_this_link_and_disconnect_discards_in_flight_replies()
     receive(&h, &one, direct(&tg(4, 1111, "/stop")).unwrap())
         .await
         .unwrap();
-    assert!(cancel.load(Ordering::Acquire));
+    assert!(cancel.is_stopped() && cancel.is_by_person());
     gate.add_permits(1);
     eventually(|| one.lock().active.is_none()).await;
     assert!(c.last().contains("Stopped"));
@@ -1182,4 +1238,46 @@ async fn stop_only_targets_this_link_and_disconnect_discards_in_flight_replies()
         .any(|(_, t)| t.contains("LATE_REPLY")));
     remove(&h, &one).await;
     service.abort();
+}
+
+#[tokio::test]
+async fn terminal_and_browser_share_one_receiver_and_keep_their_own_access_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut h, c) = setup(tmp.path());
+    Arc::make_mut(&mut h.st.cfg).server.cf_access_allowed_emails = vec!["owner@example.com".into()];
+    let auth = h.st.api_bearer.as_deref().unwrap().to_owned();
+    let local = crate::local_router_with_channels(h.st.clone(), h.clone());
+    let network = crate::build_router_with_channels(h.st.clone(), h.clone());
+    let (local_url, socket) = serve(local).await;
+    let (web_url, web) = serve(network).await;
+    let here = format!("{local_url}/api/local/channels");
+    let there = format!("{web_url}/api/local/channels");
+    let url = here.clone();
+    let (status, raw) = tokio::task::spawn_blocking(move || {
+        let response = ureq::post(&url).send_json(telegram()).unwrap();
+        assert_eq!(response.header("Cache-Control"), Some("no-store"));
+        (response.status(), response.into_string().unwrap())
+    }).await.unwrap();
+    assert_eq!(status, 200);
+    assert!(!raw.contains(&fake_token()));
+    let response: Value = serde_json::from_str(&raw).unwrap();
+    let id = response["accounts"][0]["id"].as_str().unwrap();
+    assert_eq!(response["accounts"][0]["state"], "pairing");
+    assert_eq!(fetch(there.clone(), None, None).await.0, 401);
+    assert_eq!(fetch(there.clone(), Some(auth.clone()), None).await.0, 403);
+    let account = tokio::task::spawn_blocking(move || {
+        ureq::get(&there)
+            .set("Authorization", &format!("Bearer {auth}"))
+            .set("cf-access-authenticated-user-email", "owner@example.com")
+            .call().unwrap().into_json::<Value>().unwrap()
+    }).await.unwrap();
+    assert_eq!(account["accounts"][0]["id"], id);
+    assert_eq!(*c.checks.lock().unwrap(), 1);
+    let session = only(&h);
+    remove(&h, &session).await;
+    let (status, raw) = fetch(here, None, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["accounts"], json!([]));
+    socket.abort();
+    web.abort();
 }

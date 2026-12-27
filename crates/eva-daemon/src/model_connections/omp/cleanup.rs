@@ -49,7 +49,7 @@ mod tests {
     #[test]
     fn ending_a_run_retries_locked_files_and_keeps_history() {
         let root = fixture_dir();
-        let run = create_run(&root.0, "http://127.0.0.1:12345", MODEL, &[]).unwrap();
+        let run = create_run(&root.0, "http://127.0.0.1:12345", MODEL, &[], 32_768).unwrap();
         let path = run.0.clone();
         let history = root.0.join("sessions/example.jsonl");
         fs::write(&history, "{}").unwrap();

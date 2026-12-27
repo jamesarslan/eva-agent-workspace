@@ -294,7 +294,7 @@ fn verify_entries(
     // Determine expected binary paths: .tar.gz uses Unix names; .zip accepts Windows .exe (including eva-tray.exe) or plain names.
     let use_exe = format == ArchiveFormat::Zip
         && entries.contains_key("bin/eva.exe");
-    let expected_bins: Vec<&str> = if use_exe {
+    let mut expected_bins: Vec<&str> = if use_exe {
         vec![
             "bin/eva.exe",
             "bin/eva-d.exe",
@@ -305,6 +305,12 @@ fn verify_entries(
     } else {
         vec!["bin/eva", "bin/eva-d", "bin/wb", "bin/eva-evals"]
     };
+    // The script of all systems names the programs that every bundle has, and takes the one for a
+    // Mac along when it is there.
+    let for_all = expected_bins.clone();
+    if format == ArchiveFormat::TarGz && entries.contains_key("bin/eva-ears") {
+        expected_bins.push("bin/eva-ears");
+    }
 
     for &bin in &expected_bins {
         let entry = entries
@@ -379,7 +385,7 @@ fn verify_entries(
         ArchiveFormat::TarGz => parse_sh_programs(script_text)?,
         ArchiveFormat::Zip => parse_ps1_programs(script_text)?,
     };
-    let mut expected_program_names: Vec<String> = expected_bins
+    let mut expected_program_names: Vec<String> = for_all
         .iter()
         .map(|p| p.strip_prefix("bin/").unwrap_or(p).to_string())
         .collect();

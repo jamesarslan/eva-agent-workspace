@@ -1,7 +1,7 @@
 ---
 name: headless-render
 description: "Render images or animation frames from the command line with no window. Use when asked to render a .blend file, make a preview image or batch-render frames."
-license: LicenseRef-MITNC-1.0
+license: MIT
 compatibility: Blender. Commands checked with Blender 5.3 on macOS.
 metadata:
   source: eva
@@ -32,20 +32,20 @@ metadata:
 4. Render a small preview first: a quarter of the size and few samples.
 
    ```
-   blender -b <file.blend> -E CYCLES -o //renders/preview_#### -F PNG -x 1 --python-expr "import bpy; s=bpy.context.scene; s.render.resolution_percentage=25; s.cycles.samples=16" -f 1 > /tmp/render.log 2>&1; echo "exit=$?"; grep -E "Saved:|Error|ERROR" /tmp/render.log
+   log=$(mktemp); blender -b <file.blend> -E CYCLES -o //renders/preview_#### -F PNG -x 1 --python-expr "import bpy; s=bpy.context.scene; s.render.resolution_percentage=25; s.cycles.samples=16" -f 1 > "$log" 2>&1; echo "exit=$? log=$log"; grep -E "Saved:|Error|ERROR" "$log"
    ```
 
-   Keep this order: file, `-E`, `-o`, `-F`, `-x`, `--python-expr`, and `-f` last. Blender runs the arguments in order and renders at `-f`.
+   `log=` names the file with the whole output. Keep this order: file, `-E`, `-o`, `-F`, `-x`, `--python-expr`, and `-f` last. Blender runs the arguments in order and renders at `-f`.
 5. Check the preview (step 7). Then render at full size with every value written out. Replace the numbers below with the values from step 3.
 
    ```
-   blender -b <file.blend> -E CYCLES -o //renders/shot_#### -F PNG -x 1 --python-expr "import bpy; s=bpy.context.scene; r=s.render; r.resolution_x=1920; r.resolution_y=1080; r.resolution_percentage=100; s.cycles.samples=128" -f 1 > /tmp/render.log 2>&1; echo "exit=$?"; grep -E "Saved:|Error|ERROR" /tmp/render.log
+   log=$(mktemp); blender -b <file.blend> -E CYCLES -o //renders/shot_#### -F PNG -x 1 --python-expr "import bpy; s=bpy.context.scene; r=s.render; r.resolution_x=1920; r.resolution_y=1080; r.resolution_percentage=100; s.cycles.samples=128" -f 1 > "$log" 2>&1; echo "exit=$? log=$log"; grep -E "Saved:|Error|ERROR" "$log"
    ```
 
    - EEVEE: use `-E BLENDER_EEVEE` and `s.eevee.taa_render_samples=64` in place of `s.cycles.samples=128`.
    - Several frames: replace `-f 1` with `-s 1 -e 48 -a` (first frame, last frame, render the range). One file is written per frame.
    - Other formats for `-F`: `JPEG`, `OPEN_EXR`, `TIFF`. `-x 1` adds the file extension.
-6. A long render can outlast your command time limit. Estimate first: preview seconds times 16 for the size, times the ratio of the sample counts, times the number of frames. If that is more than your limit, run the command as a background job and read `/tmp/render.log` until a `Saved:` line appears for the last frame.
+6. A long render can outlast your command time limit. Estimate first: preview seconds times 16 for the size, times the ratio of the sample counts, times the number of frames. If that is more than your limit, run the command as a background job and read the file that `log=` names until a `Saved:` line appears for the last frame.
 7. Check the result. The render passed only when all of these are true:
    - `exit=0`.
    - One `Saved: '<path>'` line for each frame, and no `Error` line.
@@ -71,7 +71,7 @@ metadata:
    | No `Saved:` line after minutes at `Loading render kernels` | First render on a graphics device compiles kernels | Wait; it happens once. Or add `-- --cycles-device CPU`. |
    | EEVEE fails to start on a machine without a display or graphics device | EEVEE draws with the graphics device | Use `-E CYCLES` with `-- --cycles-device CPU`. |
 
-   After two different failed fixes, stop and report the last 20 lines of `/tmp/render.log`.
+   After two different failed fixes, stop and report the last 20 lines of the log.
 
 ## Report
 
@@ -92,4 +92,4 @@ Not checked: <for example "did not look at the image">
 - Cycles options go at the very end after a lone `--`: `... -f 1 -- --cycles-device CPU`. Device names are listed under "Cycles Render Options" in `blender --help`.
 - The render log is long. Send it to a file and `grep` it; do not print it.
 - Do not render over an existing file without saying so. Change the name in `-o` to keep the old image.
-- `/tmp/render.log` and `echo "exit=$?"` are for sh, bash and zsh. In another shell, write the log to a temporary file and print the exit code that shell's way.
+- `log=$(mktemp)` and `echo "exit=$?"` are for sh, bash and zsh. In another shell, write the log to a temporary file and print the exit code that shell's way.

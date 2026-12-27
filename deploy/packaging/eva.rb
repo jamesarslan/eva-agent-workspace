@@ -1,11 +1,10 @@
-# Homebrew formula template for Eva.
-# Update `version`, release URLs, and `sha256` values from the release's SHA256SUMS.
+# The Eva release includes a copy of this formula with the published archive checksums.
 
 class Eva < Formula
-  desc "Eva daemon, CLI, and workbench tools"
+  desc "Coding agent for the terminal and browser with local or cloud models"
   homepage "https://jamesarslan.github.io/eva-agent-workspace/"
-  version "0.11.0"
-  license "LicenseRef-MITNC-1.0"
+  version "0.28.0"
+  license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
@@ -31,7 +30,12 @@ class Eva < Formula
     bin.install "bin/eva"
     bin.install "bin/eva-d"
     bin.install "bin/wb"
-    bin.install "bin/eva-evals" if File.exist?("bin/eva-evals")
+    bin.install "bin/eva-evals"
+    bin.install "bin/eva-ears" if OS.mac?
+  end
+
+  def post_install
+    (var/"eva").mkpath
   end
 
   service do

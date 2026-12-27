@@ -49,10 +49,10 @@
       if (dialog().lang !== language) query(".settings-guide .dialog-head button").click();
       check(dialog().lang === language, "switch language");
       const names = examples().map((button) => button.textContent);
-      check(names.length === 11 && new Set(names).size === 11, "example count");
+      check(names.length === 12 && new Set(names).size === 12, "example count");
       for (const [i, name] of names.entries()) {
         query(".guide-more summary").click();
-        check(visibleExamples().length === 11, "expand examples in " + language);
+        check(visibleExamples().length === 12, "expand examples in " + language);
         visibleExamples().find((button) => button.textContent === name).click();
         check(query("#guide-result a, #guide-result dl") && dialog().lang === language, "example " + language + " " + i);
         check(!visibleExamples().length && !query(".guide-more").open, "focus on the chosen example");
@@ -98,7 +98,7 @@
         attempts.push(key);
         throw new DOMException("Test storage blocked", "QuotaExceededError");
       };
-      for (const text of ["Dark mode", "Open Today first", "Show more tools"]) {
+      for (const text of ["Dark mode", "Open Today first", "Show more options"]) {
         preview(text);
         query("#guide-apply").click();
         check(result().includes("couldn’t save") && !query("#guide-apply"), "blocked save " + text);
@@ -140,7 +140,7 @@
     query("#guide-apply").click();
     check(result().includes("Preview it again"), "stale proposal rejected");
     preview("Visa fler verktyg");
-    check(!localStorage.getItem("eva.level") && result().includes("Alla verktyg"), "sidebar preview");
+    check(!localStorage.getItem("eva.level") && result().includes("Alla val"), "sidebar preview");
     query("#guide-apply").click();
     check(localStorage.getItem("eva.level") === "work", "sidebar save");
     close();
@@ -172,8 +172,16 @@
     query("#settings-guide-open").click();
     preview("Lägg till ett modellkonto");
     check(query("#guide-result a")?.hash === "#/models" && location.hash === "#/settings" &&
-      result().includes("OpenRouter Free") && result().includes("Add account") && !query("#guide-apply"),
+      result().includes("OpenRouter Free") && result().includes("Add an account") && !query("#guide-apply"),
       "link to review account setup without a change");
+    preview("Connect WhatsApp Business");
+    check(query("#guide-result a")?.hash === "#/settings?section=messaging" &&
+      result().includes("Practice commands") && !query("#guide-apply"), "messaging shortcut");
+    query("#guide-result a").click();
+    await wait(() => query("#settings-cat-messaging")?.getAttribute("aria-current") === "page" &&
+      query(".msg-provider"), "open Messaging directly from the guide");
+    check(!query("#settings-messaging-panel input"), "the guide opened a credential form");
+    query("#settings-guide-open").click();
     preview("Help me get started");
     check(query("#guide-result a")?.hash === "#/first-steps" && !query("#guide-apply"), "setup shortcut");
     location.hash = "#/first-steps";

@@ -1,7 +1,7 @@
 ---
 name: container-build
 description: "Build or change a container image. Use when you edit a Dockerfile, Containerfile or .dockerignore: pin the base, use build stages, run as non-root, then build it and run a smoke check."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.4.0"
@@ -66,13 +66,13 @@ The shell commands are for macOS, Linux, Git Bash or WSL.
 
    A line that starts with `!` brings a file back, for example `!.env.example`. The last matching line wins.
 5. Lint without building: `docker build --check .`. Exit code 0 means no warnings. Every warning names a rule and a line; fix each one and run it again.
-6. Build and keep the log:
+6. Build and keep the log. The first line names its file:
 
    ```
-   docker build --progress=plain -t <name>:smoke . > /tmp/build.log 2>&1; echo "exit=$?"; tail -n 30 /tmp/build.log
+   log=$(mktemp); docker build --progress=plain -t <name>:smoke . > "$log" 2>&1; echo "exit=$? log=$log"; tail -n 30 "$log"
    ```
 
-   On `exit=` other than 0, find the first error, not the last: `grep -n -E "ERROR|error:" /tmp/build.log | head -n 10`. Fix that step and build again. After two failed fixes, stop and report the first error line.
+   On `exit=` other than 0, find the first error, not the last: `grep -n -E "ERROR|error:" <log file> | head -n 10`. Fix that step and build again. After two failed fixes, stop and report the first error line.
 7. Inspect the result:
 
    ```

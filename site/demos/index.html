@@ -14,7 +14,7 @@
   <meta property="og:description" content="Watch two agents at work and run the same checks with a sample plan, specialist templates and an answer key.">
   <meta property="og:url" content="https://jamesarslan.github.io/eva-agent-workspace/demos/">
   <meta property="og:image" content="https://jamesarslan.github.io/eva-agent-workspace/assets/eva-workflow.png">
-  <meta property="og:image:alt" content="Bench Analyst reads results.csv and Release Reviewer checks report.md in separate projects.">
+  <meta property="og:image:alt" content="A terminal: the project’s tests pass, the check fails with exit code 1, Eva goes on, and the check passes on the second run.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="https://jamesarslan.github.io/eva-agent-workspace/assets/eva-workflow.png">
   <link rel="icon" type="image/svg+xml" href="../assets/eva-app-dark.svg">
@@ -30,7 +30,7 @@
     <nav aria-label="Main"><a href="browser/">Agent browser</a><a href="#kit">Sample files</a><a href="#examples">Use cases</a><a href="../guide/">Guide</a></nav>
     <div class="tools">
       <button id="theme" hidden aria-label="Switch theme" class="icon">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14A9 9 0 0 1 10 4a8.6 8.6 0 0 0 10 10Z"/></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14A9 9 0 0 1 10 4a8.6 8.6 0 1 0 10 10Z"/></svg>
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></svg>
       </button>
       <a class="button small" href="../#install">Install Eva <span aria-hidden="true">↓</span></a>
@@ -59,7 +59,7 @@
         <figcaption>Real sessions with sample data. Paths and account labels have been simplified.</figcaption>
         <details>
           <summary>Read the walkthrough</summary>
-          <p>Import the Bench Analyst template and choose its skills. In Plan Work, assign the CSV to Eva Native and a report to OMP. Check the two destinations and start the jobs.</p>
+          <p>Import the Bench Analyst template and choose its skills. In Plan work, assign the CSV to Eva Native and a report to OMP. Check the two destinations and start the jobs.</p>
           <p>Both agents used Gemini through Vertex AI. The analyst counted the timeout. The reviewer challenged the headline. Each read one file and left the samples unchanged. Pine passed three tests out of four. Reed passed two. The report claimed all platforms passed, even though Windows passed only one check out of five.</p>
         </details>
       </figure>
@@ -72,7 +72,7 @@
           <ol role="list">
             <li><strong>Open the two folders.</strong> Extract the <a href="Eva-Field-Test.zip" download>sample ZIP</a> and open <code>Start here.html</code>. In Work, add <b>Eva Bench</b> and <b>Eva Report</b> as separate projects.</li>
             <li><strong>Choose your specialists.</strong> In Agents, import Bench Analyst and Release Reviewer. Select the matching skills. You can also use agents you already have.</li>
-            <li><strong>Review both jobs.</strong> In Work, open Plan Work and import <code>Plan.json</code>. Alternatively, paste the supplied <code>/team</code> command into Chat. Confirm each folder, agent, model and access level.</li>
+            <li><strong>Review both jobs.</strong> In Work, open Plan work and import <code>Plan.json</code>. Alternatively, paste the supplied <code>/team</code> command into Chat. Confirm each folder, agent, model and access level.</li>
             <li><strong>Run and compare.</strong> Start the jobs, inspect both sessions in Work and open the answer key. End the sessions when you finish.</li>
           </ol>
           <p>Use a compatible tool-enabled model. A hosted model can receive sample content and may charge for use. You can use Eva Native for both jobs.</p>
@@ -111,7 +111,7 @@
               <p>Choose /team in Chat. Add a second job in the plan, then pick an existing project or add a new folder for each.</p>
               <pre class="copyable"><code>/team Check the date filter against its tests. Write a separate brief for a reviewer to check the examples in the documentation.</code></pre>
               <p>Compare the project paths and model destinations before you start. One plan can open up to four sessions.</p>
-              <a href="../guide/#team">Read the guide <span aria-hidden="true">→</span></a>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/agent-workspaces.md#start-a-team-from-chat">Read the guide <span aria-hidden="true">→</span></a>
               <a class="permalink" href="#case-plan">Link to this example</a>
             </div>
           </details>
@@ -120,8 +120,8 @@
             <div class="case-content">
               <p>Start an Engineer in a sample checkout with a failing date filter. Enable Project tools for Eva Native if you want it to edit or test.</p>
               <pre class="copyable"><code>Selecting Friday shows Thursday after a refresh. Reproduce this with one small test. Explain the cause and wait for me before editing the application.</code></pre>
-              <p>Look for the original failure, a minimal change and a passing test in the same time zone. You can try the steps here with sample data.</p>
-              <a href="../#workflow">Try the walkthrough <span aria-hidden="true">→</span></a>
+              <p>Look for the original failure, a minimal change and a passing test in the same time zone. You can try it with a small sample file.</p>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/first-steps.md#a-small-bug-to-repair">Repair a small bug yourself <span aria-hidden="true">↗</span></a>
               <a class="permalink" href="#case-fix">Link to this example</a>
             </div>
           </details>
@@ -131,7 +131,7 @@
               <p>Select Eva Native and a project. Allow at least two workers in the agent settings. Give the workers different questions.</p>
               <pre class="copyable"><code>orchestrate Two read-only reviews of this project. Have one worker check input validation and another check empty states. Combine their findings and cite the files. Do not edit anything.</code></pre>
               <p>Check each worker’s evidence. The coordinator can make changes if you ask and its access allows them.</p>
-              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/agent-workspaces.md#models-context-and-research">Read the guide <span aria-hidden="true">→</span></a>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/agent-workspaces.md#models-context-and-research">Read the guide <span aria-hidden="true">→</span></a>
               <a class="permalink" href="#case-parallel">Link to this example</a>
             </div>
           </details>
@@ -141,7 +141,7 @@
               <p>Open an idle session. Review the current changes and the recent tool history first.</p>
               <pre class="copyable"><code>Summarize the current goal, changes and checks in this session. Separate verified results from open questions. Suggest one next command without running it. Exclude credentials.</code></pre>
               <p>Compare the handoff with the recorded tool results. Review what the next model will receive before switching.</p>
-              <a href="../guide/#work">Read the guide <span aria-hidden="true">→</span></a>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/work.md">Read the guide <span aria-hidden="true">→</span></a>
               <a class="permalink" href="#case-handoff">Link to this example</a>
             </div>
           </details>
@@ -154,7 +154,7 @@
               <p>Choose a Researcher in Eva Native with web reading available. Paste a public paper URL as the entire message. The sample links to Attention Is All You Need.</p>
               <pre class="copyable"><code>https://arxiv.org/abs/1706.03762</code></pre>
               <p>Open the cited table and compare its figures with the prose. An agent can miss a conflict, so verify numbers before reusing them.</p>
-              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/agent-workspaces.md#models-context-and-research">Read the guide <span aria-hidden="true">→</span></a>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/agent-workspaces.md#models-context-and-research">Read the guide <span aria-hidden="true">→</span></a>
               <a class="permalink" href="#case-paper">Link to this example</a>
             </div>
           </details>
@@ -184,7 +184,7 @@
               <p>Connect a local model and check the chosen model’s capabilities. Try this invented task in a fresh chat. Start a second chat only if you want to send the same sample to a hosted provider.</p>
               <pre class="copyable"><code>The fictional shop received 36 green parts and 24 blue parts. Six green parts failed inspection. What fraction of the usable parts are blue? Show your arithmetic.</code></pre>
               <p>A correct answer is 24 of 54, or 4/9. Check each model name. Hosted inference can incur charges.</p>
-              <a href="../guide/#sign-ins">Read the guide <span aria-hidden="true">→</span></a>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/agent-sign-ins.md">Read the guide <span aria-hidden="true">→</span></a>
               <a class="permalink" href="#case-local">Link to this example</a>
             </div>
           </details>
@@ -197,7 +197,7 @@
               <p>In Agents, choose a browser in Workspace. Start the screen, open a public page, then grant this Native chat control. Visible content may reach the model.</p>
               <pre class="copyable"><code>Read the visible links and headings. Which control would a new visitor use to get started? Explain your choice. Do not click, type or submit anything.</code></pre>
               <p>Compare the reply with the page. Select Take over to revoke control. Stop screen when done. Mac browser data is temporary.</p>
-              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/agent-workspaces.md#give-the-agent-a-screen">Read the guide <span aria-hidden="true">→</span></a>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/agent-workspaces.md#give-the-agent-a-screen">Read the guide <span aria-hidden="true">→</span></a>
               <a class="permalink" href="browser/">Try the packing list →</a>
               <a class="permalink" href="#case-screen">Link to this example</a>
             </div>
@@ -208,7 +208,7 @@
               <p>Save the SSH machine, select its project folder and check the on-demand helper. Use the Chat shortcut to open Remote sessions.</p>
               <pre class="copyable"><code>/remote Check whether an OMP session already covers this folder before preparing a second task.</code></pre>
               <p>Inspect the list first. A preview is separate. Only a supported foreground agent can receive reviewed input. A remote desktop runs with the remote account’s privileges.</p>
-              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/agent-workspaces.md#supervise-remote-omp">Read the guide <span aria-hidden="true">→</span></a>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/agent-workspaces.md#supervise-remote-omp">Read the guide <span aria-hidden="true">→</span></a>
               <a class="permalink" href="#case-remote">Link to this example</a>
             </div>
           </details>
@@ -218,7 +218,7 @@
               <p>Connect the planner to an MCP client using this command as the server. In Hermes, OpenClaw or OMP you can also use Eva’s planning skill.</p>
               <pre class="copyable"><code>eva mcp planner</code></pre>
               <p>The server returns a draft with eva_work_plan. Review imported jobs in Eva, choose local accounts and explicitly start them there.</p>
-              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/agent-workspaces.md#connect-hermes-openclaw-or-omp">Read the guide <span aria-hidden="true">→</span></a>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/agent-workspaces.md#connect-hermes-openclaw-or-omp">Read the guide <span aria-hidden="true">→</span></a>
               <a class="permalink" href="#case-planner">Link to this example</a>
             </div>
           </details>
@@ -228,7 +228,7 @@
               <p>Choose an account and review which actions your assistant can call. Give a test agent only the read permissions it needs.</p>
               <pre class="copyable"><code>List the tools you can use in this chat. Identify which ones can change external data. Do not call any tools or send anything.</code></pre>
               <p>Compare the answer with Skills &amp; apps and the provider’s permissions. The settings and service enforce access.</p>
-              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/agent-workspaces.md#make-a-specialist">Read the guide <span aria-hidden="true">→</span></a>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/agent-workspaces.md#make-a-specialist">Read the guide <span aria-hidden="true">→</span></a>
               <a class="permalink" href="#case-plugins">Link to this example</a>
             </div>
           </details>
@@ -241,7 +241,7 @@
               <p>Use a named Native agent. Ask for a suggestion and read the proposed note before saving it.</p>
               <pre class="copyable"><code>Suggest a short memory for this project. Record that dates in test reports should use YYYY-MM-DD. Leave out paths, people, identifiers and account information.</code></pre>
               <p>Accept or edit the suggestion, then start a new chat for the same specialist. Private notes are optional when you export a template.</p>
-              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/agent-workspaces.md#keep-memory-useful">Read the guide <span aria-hidden="true">→</span></a>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/agent-workspaces.md#keep-memory-useful">Read the guide <span aria-hidden="true">→</span></a>
               <a class="permalink" href="#case-memory">Link to this example</a>
             </div>
           </details>
@@ -251,7 +251,7 @@
               <p>Find a useful reply and draft a reusable guide. Replace one-off details with inputs and verification steps.</p>
               <pre class="copyable"><code>Draft a reusable skill for checking a release report. Include when to use it, the required evidence, steps and a stopping condition. Keep it independent of this machine.</code></pre>
               <p>Review the text before installing it in Market. Select it for the intended agent. Check recent reads and assignments before removing it.</p>
-              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/agent-workspaces.md#install-and-clean-up-skills">Read the guide <span aria-hidden="true">→</span></a>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/agent-workspaces.md#install-and-clean-up-skills">Read the guide <span aria-hidden="true">→</span></a>
               <a class="permalink" href="#case-skill">Link to this example</a>
             </div>
           </details>
@@ -261,7 +261,7 @@
               <p>Choose a routine template or create a draft. Pick the agent, allowed inputs and schedule. Review the first result before leaving it enabled.</p>
               <pre class="copyable"><code>Make a short morning brief from the available project activity. List failed checks, unanswered requests and one suggested next step. Do not notify anyone or change files.</code></pre>
               <p>Check the intended time and destination. The Eva service has to be running at the scheduled time.</p>
-              <a href="../guide/#routines">Read the guide <span aria-hidden="true">→</span></a>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/routines.md">Read the guide <span aria-hidden="true">→</span></a>
               <a class="permalink" href="#case-schedule">Link to this example</a>
             </div>
           </details>
@@ -270,7 +270,7 @@
             <div class="case-content">
               <p>Choose the same seven, thirty or ninety days for each specialist. Compare calls, reported tokens and which guides were opened.</p>
               <p>Usage omits missing token counts and work done independently by an external CLI. Check your provider’s billing records for the actual cost.</p>
-              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.24.1/docs/agent-workspaces.md#install-and-clean-up-skills">Read the guide <span aria-hidden="true">→</span></a>
+              <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/agent-workspaces.md#install-and-clean-up-skills">Read the guide <span aria-hidden="true">→</span></a>
               <a class="permalink" href="#case-audit">Link to this example</a>
             </div>
           </details>
@@ -282,7 +282,7 @@
       <div class="wrap section more-demos">
         <h2>Keep exploring</h2>
         <a href="browser/">Take over a browser <span>34-second demo ↗</span></a>
-        <a href="../#watch-factory">Watch a team <span>Sample session replay ↗</span></a>
+        <a href="../#watch-factory">How several agents repair a bug <span>Nine steps to read ↗</span></a>
         <a href="../guide/">Set up Eva <span>Installation guide ↗</span></a>
       </div>
     </section>

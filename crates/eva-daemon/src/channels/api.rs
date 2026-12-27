@@ -185,6 +185,8 @@ impl Hub {
             .filter(|a| conversation::enabled(&self.st.cfg, a))
             .map(|a| json!({"id":a.id,"name":self.st.db.secrets_vault.scrub_output(&a.name)}))
             .collect::<Vec<_>>();
+        // The shared listener can recover without changing any saved account.
+        let whatsapp_listening = self.whatsapp_listening();
         let mut accounts = Vec::new();
         for session in self.links().values() {
             let item = session.lock();
@@ -218,6 +220,8 @@ impl Hub {
                     "offline",
                     "Connection unavailable. Check the provider and Eva’s local vault.",
                 )
+            } else if link.kind == Kind::Whatsapp && !whatsapp_listening {
+                ("offline", "The local WhatsApp receiver is unavailable. Check that its port is free, then restart Eva.")
             } else if let Some(pair) = &item.pair {
                 data["expires_at"] = json!(chrono::DateTime::from_timestamp(
                     link.created + PAIR_SECONDS,
@@ -379,7 +383,7 @@ impl Hub {
                     // A request already handed to a provider may finish. Suppress
                     // its reply rather than continuing in a changed scope.
                     if let Some(task) = &live.active {
-                        task.store(true, Ordering::Release);
+                        task.stop();
                     }
                     self.st
                         .db
@@ -456,6 +460,17 @@ pub(super) async fn change(
     if let Err(r) = crate::work_sessions_api::check_owner(&hub.st.cfg, &headers) {
         return r;
     }
+    computer_change(State(hub), payload).await
+}
+
+pub(super) async fn computer_status(State(hub): State<Hub>) -> Response {
+    hub.response()
+}
+
+pub(super) async fn computer_change(
+    State(hub): State<Hub>,
+    payload: std::result::Result<Json<Value>, JsonRejection>,
+) -> Response {
     let Ok(Json(input)) = payload else {
         return reject(StatusCode::BAD_REQUEST, INVALID);
     };

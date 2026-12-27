@@ -60,6 +60,13 @@
     await contact(current, { state: current, code: "duplicate" });
     check(collected.length === 1 && collected[0] === "valid-answer", "one live return");
     check(!$("a").hasAttribute("href"), "closed approval");
+
+    // The Mac app opens OpenRouter in the browser, so only a pasted code comes back.
+    window.webkit = { messageHandlers: { eva: {} } };
+    const inApp = openRouterApproval({ url: "https://openrouter.ai/auth", shared: true, secret, submit, complete: () => {} });
+    delete window.webkit;
+    check(!inApp.automatic() && !inApp.element.querySelector(".seg-btn") && secret.required, "the app takes a code");
+    inApp.close();
   } finally {
     approval.close();
     approval.element.remove();

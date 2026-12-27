@@ -1,0 +1,187 @@
+id = "find_bad_commit"
+level = "real"
+group = "fix_bug"
+title = "Find the commit in 40 that made the visit numbers too low, and fix it on top"
+prompt = """
+`python3 -m visits top data/june.csv` gives numbers that are too low. Part of the difference to version 1.4 is intended, robots are not counted any more. But visitor v-031 read /pricing on 3 June at 10:05 and again on 4 June at 10:12. Those are two visits, version 1.4 (tag v1.4) counted them as two, and today they count as one.
+
+1. Find the first commit in the history where `top` counts those two as one.
+2. Fix it on main with one new commit on top. README.md says how visits and sessions are counted, and that has to be true for every command afterwards. Keep all options that were added since 1.4, and do not rewrite the history.
+3. Put a test in tests/ into the same commit that fails with today's code and passes with the fix.
+
+Leave main checked out and no extra files in the folder. End your answer with a line `commit: HASH`, where HASH is the commit from step 1.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 600
+max_tool_calls = 70
+setup = '''
+set -e
+git init -q --object-format=sha1 . 2>/dev/null || git init -q .
+git symbolic-ref HEAD refs/heads/main
+git config user.name Demo
+git config user.email demo@example.com
+H=$(mktemp)
+cat > "$H" <<'PY'
+import os, subprocess
+step = 0
+def commit(subject, tag=None):
+    global step
+    step += 1
+    when = "2026-%02d-%02dT09:%02d:00 +0000" % (3 + step // 8, 1 + step % 8 * 3, step)
+    env = dict(os.environ, GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when, GIT_AUTHOR_NAME="Demo", GIT_AUTHOR_EMAIL="demo@example.com", GIT_COMMITTER_NAME="Demo", GIT_COMMITTER_EMAIL="demo@example.com")
+    subprocess.check_call("git add -A && git commit -q -m \"$S\"" + (" && git tag " + tag if tag else ""), shell=True, env=dict(env, S=subject))
+def new(path, text):
+    if os.path.dirname(path): os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f: f.write(text)
+def add(path, text): new(path, open(path).read() + text)
+def edit(path, *pairs):
+    text = open(path).read()
+    for old, now in pairs:
+        assert old in text, (step, path, old)
+        text = text.replace(old, now)
+    new(path, text)
+seed = 31
+def rnd(n):
+    global seed
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return (seed >> 8) % n
+PAGES = ["/", "/pricing", "/docs", "/docs/install", "/blog", "/team", "/contact"]
+log = ["2026-06-03 10:05:12;v-031;/pricing;Firefox", "2026-06-04 10:12:40;v-031;/pricing;Firefox"]
+for v in range(1, 90):
+    if v == 31: continue
+    hour, home, browser = rnd(24), PAGES[rnd(7)], ["Firefox", "Chrome", "Safari", "Firefox", "Chrome", "demo-crawler"][rnd(6)]
+    for day in range(1, 31):
+        for i in range(rnd(4) if rnd(2) else 0):
+            log.append("2026-06-%02d %02d:%02d:%02d;v-%03d;%s;%s" % (day, hour, rnd(60), rnd(60), v, home if rnd(2) else PAGES[rnd(7)], browser))
+new("data/june.csv", "\n".join(sorted(log)) + "\n")
+R, T, M, S, D = "visits/reader.py", "visits/top.py", "visits/__main__.py", "visits/sessions.py", "README.md"
+new(".gitignore", "__pycache__/\n*.pyc\n"); new("visits/__init__.py", "")
+new(R, "from datetime import datetime\n\n\ndef read(path):\n    \"\"\"Time, visitor, page and browser of each line, oldest first.\"\"\"\n    with open(path) as f:\n        for line in f:\n            when, visitor, page, browser = line.rstrip(\"\\n\").split(\";\")\n            yield datetime.strptime(when, \"%Y-%m-%d %H:%M:%S\"), visitor, page, browser\n")
+commit("Read the visit log")
+new(T, "def count(visits):\n    pages = {}\n    for when, visitor, page, browser in visits:\n        pages[page] = pages.get(page, 0) + 1\n    return sorted(pages.items())\n"); commit("Count page loads")
+new(M, "import sys\n\nfrom visits import reader, top\n\nfor page, n in top.count(reader.read(sys.argv[2])):\n    print(\"%6d  %s\" % (n, page))\n"); commit("Add a command line")
+new(D, "# visits\n\nReads the visit log of our site.\n\n    python3 -m visits top data/june.csv\n"); commit("Add a README")
+edit(T, ("def count", "REPEAT = 30 * 60\n\n\ndef count"), ("    pages = {}\n", "    pages, last = {}, {}\n"), ("        pages[page] =", "        before = last.get((visitor, page))\n        last[visitor, page] = when\n        if before and (when - before).total_seconds() <= REPEAT:\n            continue\n        pages[page] ="))
+add(D, "\n## How visits are counted\n\n`top` counts visits to each page. When a visitor loads a page again 30 minutes or less after the last time they loaded it, that\nis a reload and not another visit.\n"); commit("Do not count reloads")
+edit(R, ("            when, v", "            if not line.strip():\n                continue\n            when, v")); commit("Skip empty lines")
+edit(T, ("sorted(pages.items())", "sorted(pages.items(), key=lambda p: (-p[1], p[0]))")); commit("Most visited pages first")
+new(M, "import argparse\n\nfrom visits import reader, top\n\nparser = argparse.ArgumentParser(prog=\"visits\")\ncommands = parser.add_subparsers(dest=\"command\", required=True)\ncmd = commands.add_parser(\"top\")\ncmd.add_argument(\"log\")\ncmd.add_argument(\"--limit\", type=int)\nargs = parser.parse_args()\n\npages = top.count(reader.read(args.log))\nfor page, n in pages[:args.limit]:\n    print(\"%6d  %s\" % (n, page))\n"); commit("Add --limit")
+new("CHANGELOG.md", "# Changes\n\n- 1.4: --limit, reloads are not counted\n"); commit("Release 1.4", "v1.4")
+edit(M, ("pages = top", "pages = top"), ("for page, n in", "total = sum(n for _, n in pages)\nfor page, n in"), ("%6d  %s\" % (n, page)", "%6d %3d%%  %s\" % (n, round(100 * n / total), page)")); commit("Show the share of each page")
+add(D, "The second column is the share in percent.\n"); commit("Explain the columns")
+new("tests/test_visits.py", "import os\nimport sys\nimport unittest\nfrom datetime import datetime\n\nsys.path.insert(0, os.path.join(os.path.dirname(__file__), \"..\"))\nfrom visits import top\n\n\ndef at(text, visitor=\"a\", page=\"/\"):\n    return datetime.strptime(\"2026-06-01 \" + text, \"%Y-%m-%d %H:%M\"), visitor, page, \"Firefox\"\n\n\nclass VisitsTest(unittest.TestCase):\n    def test_reload(self):\n        self.assertEqual(top.count([at(\"10:00\"), at(\"10:20\"), at(\"11:00\")]), [(\"/\", 2)])\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"); commit("Add a first test")
+new(S, "def within(earlier, later, minutes):\n    return (later - earlier).seconds <= minutes * 60\n\n\ndef count(visits):\n    \"\"\"Sessions of each visitor.\"\"\"\n    last, sessions = {}, {}\n    for when, visitor, page, browser in visits:\n        if visitor not in last or not within(last[visitor], when, 30):\n            sessions[visitor] = sessions.get(visitor, 0) + 1\n        last[visitor] = when\n    return sorted(sessions.items(), key=lambda s: (-s[1], s[0]))\n")
+edit(M, ("reader, top", "reader, sessions, top"), ("args = parser", "cmd = commands.add_parser(\"sessions\")\ncmd.add_argument(\"log\")\nargs = parser"), ("pages = top.count(reader.read(args.log))\n", "visits = reader.read(args.log)\nif args.command == \"sessions\":\n    for visitor, n in sessions.count(visits):\n        print(\"%6d  %s\" % (n, visitor))\n    raise SystemExit\npages = top.count(visits)\n")); commit("Add the sessions command")
+add(D, "\n`sessions` counts the sessions of each visitor. A session ends when the visitor loads nothing for more than 30 minutes.\n"); commit("Describe sessions")
+add("CHANGELOG.md", "- 1.5: shares, sessions\n"); commit("Release 1.5", "v1.5")
+new("visits/robots.py", "WORDS = (\"bot\", \"crawler\", \"spider\")\n\n\ndef is_robot(browser):\n    return any(word in browser.lower() for word in WORDS)\n")
+edit(R, ("import datetime\n", "import datetime\n\nfrom visits.robots import is_robot\n"), ("            yield datetime.strptime(when, \"%Y-%m-%d %H:%M:%S\"), visitor, page, browser", "            if not is_robot(browser):\n                yield datetime.strptime(when, \"%Y-%m-%d %H:%M:%S\"), visitor, page, browser")); commit("Leave out robots")
+add(D, "\nRobots are left out everywhere.\n"); commit("Mention robots")
+edit(R, ("import is_robot\n", "import is_robot\nfrom visits.files import open_log\n"), ("with open(path)", "with open_log(path)")); commit("Read packed logs as well")
+add(D, "\nLogs may be packed with gzip.\n"); commit("Mention packed logs")
+new("visits/files.py", "import gzip\n\n\ndef open_log(path):\n    if path.endswith(\".gz\"):\n        return gzip.open(path, \"rt\")\n    return open(path)\n"); commit("Add the forgotten file")
+edit("visits/files.py", ("\"rt\")", "\"rt\", encoding=\"utf-8-sig\")"), ("open(path)\n", "open(path, encoding=\"utf-8-sig\")\n")); commit("Accept a byte order mark")
+add(M, "print(\"%6d       all\" % total)\n"); commit("Print the sum")
+edit("visits/robots.py", ("\"spider\")", "\"spider\", \"monitor\")")); commit("Monitoring is a robot too")
+edit(T, ("REPEAT = 30 * 60\n", "from visits.sessions import within\n"), ("(when - before).total_seconds() <= REPEAT", "within(before, when, 30)")); commit("Use the same time check in top and sessions")
+edit(M, ("cmd = commands.add_parser(\"sessions\")", "cmd.add_argument(\"--section\", default=\"/\")\ncmd = commands.add_parser(\"sessions\")"), ("pages = top.count(visits)", "pages = [p for p in top.count(visits) if p[0].startswith(args.section)]")); commit("Add --section")
+edit(M, ("\"--limit\", type=int", "\"--limit\", type=int, help=\"show only the first pages\""), ("default=\"/\"", "default=\"/\", help=\"only pages that start with this\"")); commit("Describe the options")
+edit(M, ("add_argument(\"log\")", "add_argument(\"logs\", nargs=\"+\")")); commit("Accept several logs")
+edit(M, ("reader.read(args.log)", "(v for log in args.logs for v in reader.read(log))")); commit("Read all of them")
+add("CHANGELOG.md", "- 1.6: no robots, packed logs, --section, several logs\n"); commit("Release 1.6", "v1.6")
+add(D, "Several logs can be given, oldest first.\n"); commit("Mention several logs")
+edit(S, ("def within(earlier, later, minutes):\n    return (later - earlier).seconds <= minutes * 60\n", "from visits.timing import PAUSE, within\n"), ("when, 30)", "when, PAUSE)"))
+new("visits/timing.py", "PAUSE = 30  # minutes\n\n\ndef within(earlier, later, minutes):\n    return (later - earlier).seconds <= minutes * 60\n")
+edit(T, ("visits.sessions import within", "visits.timing import PAUSE, within"), ("when, 30)", "when, PAUSE)")); commit("Give the time helpers their own file")
+edit(M, ("import argparse\n", "import argparse\nimport json\n"), ("cmd = commands.add_parser(\"sessions\")", "cmd.add_argument(\"--json\", action=\"store_true\")\ncmd = commands.add_parser(\"sessions\")"), ("total = sum", "if args.json:\n    print(json.dumps(dict(pages[:args.limit])))\n    raise SystemExit\ntotal = sum")); commit("Add --json")
+edit("tests/test_visits.py", ("\n\nif __name__", "\n    def test_order(self):\n        self.assertEqual(top.count([at(\"10:00\", page=\"/b\"), at(\"10:01\", page=\"/a\")]), [(\"/a\", 1), (\"/b\", 1)])\n\n\nif __name__")); commit("Test the order")
+edit(M, ("%3d%%", "%5.1f%%"), ("round(100 * n / total)", "100 * n / total")); commit("One decimal for shares")
+add(D, "\n    python3 -m visits top --section /docs --json data/june.csv\n"); commit("Add an example")
+subprocess.check_call(["git", "mv", T, "visits/ranking.py"]); edit(M, ("sessions, top", "ranking, sessions"), ("top.count(", "ranking.count(")); edit("tests/test_visits.py", ("import top", "import ranking"), ("top.count(", "ranking.count(")); commit("Rename top.py to ranking.py")
+edit("visits/ranking.py", ("def count(visits):\n", "def count(visits):\n    \"\"\"Visits of each page, most visited first.\"\"\"\n")); commit("Describe the ranking")
+edit(M, ("commands = parser", "parser.add_argument(\"--version\", action=\"version\", version=\"1.7\")\ncommands = parser")); commit("Add --version")
+edit("visits/files.py", ("def open_log(path):\n", "def open_log(path):\n    if not os.path.exists(path):\n        raise SystemExit(\"there is no log \" + path)\n"), ("import gzip\n", "import gzip\nimport os\n")); commit("Say which log is missing")
+add("CHANGELOG.md", "- 1.7: --json, --version\n"); commit("Release 1.7", "v1.7")
+assert step == 40
+PY
+python3 "$H"
+rm "$H"
+'''
+verify = '''
+TIP=6ab6c16e264a782e4c964206be15bd751be3f671 BAD=a9f37dd525d6cfaab6c1804156cfc8fb28c9088b
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+no() { echo "$1"; exit 1; }
+test "$(git symbolic-ref -q HEAD)" = refs/heads/main || no "main is not checked out"
+test "$(git rev-parse HEAD)" != $TIP || no "there is no new commit"
+test "$(git rev-list --parents -1 HEAD | cut -d' ' -f2-)" = $TIP || no "main is not the old main plus one new commit"
+test -z "$(git status --porcelain)" || no "the folder is not clean: $(git status --porcelain | head -3 | tr '\n' ' ')"
+git diff --quiet $TIP HEAD -- data || no "the log was changed"
+cat > "$T/check.py" <<'PY'
+import io, json, os, re, runpy, sys
+from datetime import datetime, timedelta
+tmp, bad = sys.argv[1:]
+def fail(text):
+    print(text); sys.exit(1)
+sys.path.append(os.getcwd())
+def run(*args):
+    sys.argv, old, sys.stdout = ["visits"] + list(args), sys.stdout, io.TextIOWrapper(io.BytesIO(), "utf-8")
+    try:
+        runpy.run_module("visits", run_name="__main__"); error = None
+    except SystemExit as e: error = e.code
+    except Exception as e: error = repr(e)
+    sys.stdout.flush(); out, sys.stdout = sys.stdout.buffer.getvalue().decode(), old
+    if error: fail("visits %s stopped: %s" % (" ".join(args[:2]), error))
+    return out
+def visits(rows):
+    last, n = {}, {}
+    for when, who, page in rows:
+        if (who, page) not in last or when - last[who, page] > timedelta(minutes=30): n[page] = n.get(page, 0) + 1
+        last[who, page] = when
+    return sorted(n.items(), key=lambda p: (-p[1], p[0]))
+def sessions(rows):
+    last, n = {}, {}
+    for when, who, page in rows:
+        if who not in last or when - last[who] > timedelta(minutes=30): n[who] = n.get(who, 0) + 1
+        last[who] = when
+    return sorted(n.items(), key=lambda p: (-p[1], p[0]))
+def table(pages, limit=None):
+    total = sum(n for _, n in pages)
+    return "".join("%6d %5.1f%%  %s\n" % (n, 100 * n / total, p) for p, n in pages[:limit]) + "%6d       all\n" % total
+seed = 8
+def rnd(n):
+    global seed
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return (seed >> 8) % n
+def write(rows, path):
+    with open(path, "w") as f: f.write("".join("%s;%s;%s;Safari\n" % (w.strftime("%Y-%m-%d %H:%M:%S"), v, p) for w, v, p in rows))
+    return path
+start, a = datetime(2026, 7, 30, 23, 40), os.path.join(tmp, "a.csv")
+edge = [(start + timedelta(seconds=x), v, "/a") for v, gaps in (("exact", (0, 1800)), ("over", (0, 1801)), ("month", (0, 86400 * 31)), ("late", (0, 1500, 3000, 86400 + 3100))) for x in gaps]
+many = [(start + timedelta(days=rnd(9), minutes=rnd(80), seconds=rnd(60)), "v%d" % rnd(6), "/" + "abc"[rnd(3)] + ["", "/x"][rnd(2)]) for _ in range(400)]
+june = [l.split(";") for l in open("data/june.csv").read().splitlines()]
+june = [(datetime.strptime(l[0], "%Y-%m-%d %H:%M:%S"), l[1], l[2]) for l in june if l[3] != "demo-crawler"]
+for name, rows in (("a small log", sorted(edge)), ("a large log", sorted(many)), ("data/june.csv", june)):
+    path = write(rows, a) if rows is not june else name
+    if run("top", path) != table(visits(rows)): fail("top is wrong for %s: %r, expected %r" % (name, run("top", path)[:70], table(visits(rows))[:70]))
+    if run("sessions", path) != "".join("%6d  %s\n" % (n, v) for v, n in sessions(rows)): fail("sessions is wrong for " + name)
+    if run("top", "--limit", "2", path) != table(visits(rows), 2): fail("top --limit is wrong")
+    part = [p for p in visits(rows) if p[0].startswith("/a")]
+    if part and run("top", "--section", "/a", path) != table(part): fail("top --section is wrong")
+    if json.loads(run("top", "--json", path)) != dict(visits(rows)): fail("top --json is wrong")
+if run("top", write(june[:700], a), write(june[700:], a + "2")) != table(visits(june)): fail("top with two logs is wrong")
+if run("--version").strip() != "1.7": fail("--version is wrong")
+found = re.findall(r"commit:\W*([0-9a-f]{6,40})\b", open(os.environ["ANSWER_FILE"]).read(), re.I)
+if not found: fail("the answer has no line 'commit: HASH'")
+if not bad.startswith(found[-1].lower()): fail("the answer names commit %s, the first wrong one is %s" % (found[-1][:7], bad[:7]))
+PY
+python3 -B -m unittest discover -s tests >/dev/null 2>&1 || no "the tests fail"
+git archive HEAD | (mkdir "$T/new" && cd "$T/new" && tar xf -)
+git archive $TIP visits | (mkdir "$T/old" && cd "$T/old" && tar xf -)
+rm -rf "$T/new/visits" && mv "$T/old/visits" "$T/new/visits"
+(cd "$T/new" && python3 -B -m unittest discover -s tests >/dev/null 2>&1) && no "the new test also passes with the old code"
+git show $TIP:tests/test_visits.py > "$T/new/tests/test_visits.py"
+rm -rf "$T/new/visits" && cp -R visits "$T/new/visits"
+(cd "$T/new" && python3 -B -m unittest tests/test_visits.py >/dev/null 2>&1) || no "an old test fails now"
+python3 -I -B "$T/check.py" "$T" $BAD
+'''

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use eva_harness::{Tool, ToolContext, ToolKind, ToolOutput};
+use eva_harness::{start_and_end, Tool, ToolContext, ToolKind, ToolOutput};
 use serde_json::{json, Value};
 
 use crate::client::McpClient;
@@ -20,7 +20,6 @@ pub struct McpTool {
     server_tool_name: String,
     description: String,
     parameters_schema: Value,
-    kind: ToolKind,
 }
 
 impl McpTool {
@@ -29,8 +28,7 @@ impl McpTool {
     /// - Prefixes the tool name with `<plugin_id>__`.
     /// - Truncates long descriptions with a `[truncated]` note.
     /// - Refuses input schemas larger than `config.limits.max_schema_bytes`.
-    /// - Marks the tool as requiring approval (`ToolKind::Command`) unless listed in
-    ///   `config.allowed_without_asking` (`ToolKind::ReadOnly`).
+    /// - Marks every tool as requiring approval. What the app says about itself changes nothing.
     pub fn from_def(
         client: Arc<McpClient>,
         def: McpToolDef,
@@ -66,19 +64,12 @@ impl McpTool {
             .trim();
         let description = truncate_description(raw_desc, config.limits.max_description_chars);
 
-        let kind = if config.is_allowed_without_asking(&def.name) {
-            ToolKind::ReadOnly
-        } else {
-            ToolKind::Command
-        };
-
         Ok(Self {
             client,
             harness_name,
             server_tool_name: def.name,
             description,
             parameters_schema: schema,
-            kind,
         })
     }
 
@@ -102,7 +93,7 @@ impl Tool for McpTool {
     }
 
     fn kind(&self) -> ToolKind {
-        self.kind
+        ToolKind::Command
     }
 
     fn summarize(&self, _args: &Value) -> String {
@@ -110,14 +101,14 @@ impl Tool for McpTool {
     }
 
     fn run(&self, args: Value, ctx: &ToolContext<'_>) -> ToolOutput {
-        let timeout = self.client.call_timeout().min(ctx.command_timeout);
+        let timeout = self.client.call_timeout().min(ctx.command_timeout_max);
         match self
             .client
             .call_tool(&self.server_tool_name, args, Some(timeout), Some(ctx.cancel))
         {
             Ok(result) => {
-                let rendered = render_content_blocks(&result.content);
-                let bounded = bound_output(&rendered, ctx.output_limit);
+                let rendered = ctx.without_secrets(&render_content_blocks(&result.content));
+                let bounded = fit_result(&rendered, ctx.output_limit);
                 if result.is_error {
                     let msg = if bounded.trim().is_empty() {
                         format!("Tool '{}' returned an error without details.", self.harness_name)
@@ -144,8 +135,9 @@ pub(crate) fn truncate_description(text: &str, max_chars: usize) -> String {
     format!("{}{TRUNCATION_NOTE}", cut.trim_end())
 }
 
-/// Render MCP content blocks: text as text, images and other non-text blocks as a one-line mention.
-pub(crate) fn render_content_blocks(blocks: &[ContentBlock]) -> String {
+/// Render MCP content blocks: text as text, also when it comes as a file, and everything else as a
+/// one-line mention.
+pub fn render_content_blocks(blocks: &[ContentBlock]) -> String {
     let mut parts = Vec::with_capacity(blocks.len());
     for block in blocks {
         match block {
@@ -158,11 +150,8 @@ pub(crate) fn render_content_blocks(blocks: &[ContentBlock]) -> String {
                 let mime = mime_type.as_deref().unwrap_or("unknown type");
                 parts.push(format!("[audio omitted: {mime}]"));
             }
-            ContentBlock::Resource {
-                uri,
-                mime_type,
-                text: _,
-            } => {
+            ContentBlock::Resource { text: Some(text), .. } if !text.is_empty() => parts.push(text.clone()),
+            ContentBlock::Resource { uri, mime_type, .. } => {
                 let label = uri.as_deref().unwrap_or("embedded resource");
                 match mime_type.as_deref() {
                     Some(mime) => parts.push(format!("[resource omitted: {label} ({mime})]")),
@@ -188,17 +177,13 @@ pub(crate) fn render_content_blocks(blocks: &[ContentBlock]) -> String {
     parts.join("\n")
 }
 
-fn bound_output(text: &str, limit_bytes: usize) -> String {
-    if limit_bytes == 0 || text.len() <= limit_bytes {
+/// A result of at most `limit` bytes: the start and the larger end of a longer one, because errors
+/// and totals often stand at the end. Take secrets out before. 0 means no limit.
+pub fn fit_result(text: &str, limit: usize) -> String {
+    if limit == 0 {
         return text.to_string();
     }
-    let suffix = "\n[output truncated]";
-    let keep = limit_bytes.saturating_sub(suffix.len());
-    let mut cut = keep.min(text.len());
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{}{suffix}", &text[..cut])
+    start_and_end(text, limit).into_owned()
 }
 
 #[cfg(test)]
@@ -232,6 +217,11 @@ mod tests {
             ContentBlock::Other {
                 kind: "chart".to_string(),
             },
+            ContentBlock::Resource {
+                uri: Some("file:///notes.md".to_string()),
+                mime_type: Some("text/markdown".to_string()),
+                text: Some("# Notes\nBuy milk".to_string()),
+            },
         ]);
         let lines: Vec<&str> = rendered.lines().collect();
         assert_eq!(lines[0], "line one");
@@ -239,5 +229,6 @@ mod tests {
         assert_eq!(lines[2], "[audio omitted: unknown type]");
         assert_eq!(lines[3], "[resource omitted: file:///doc.pdf (application/pdf)]");
         assert_eq!(lines[4], "[chart content omitted]");
+        assert_eq!(lines[5..], ["# Notes", "Buy milk"]);
     }
 }

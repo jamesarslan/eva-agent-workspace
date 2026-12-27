@@ -498,6 +498,7 @@ fn run_one_cell(cfg_id: &str, case: &SweCase, py_bin: &str, timeout_secs: u64) -
         prompt: case.issue.to_string(),
         read_only: false,
         model_override: String::new(),
+        effort: String::new(),
         local_url: String::new(),
         claude_config_dir: String::new(),
         timeout_secs,

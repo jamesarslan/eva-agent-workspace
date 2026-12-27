@@ -252,7 +252,7 @@ fn load(api: &dyn TodayApi) -> Result<Today, DaemonError> {
     if has_counts(&today.work_requests) {
         today.next_commands.push("eva work");
     } else if has_counts(&today.live_sessions) {
-        today.next_commands.push("eva session ls");
+        today.next_commands.push("eva work ls");
     }
     if today.routines.as_ref().is_some_and(|r| r.total > 0) {
         today.next_commands.push("eva routines list");
@@ -406,7 +406,7 @@ impl Today {
                 let hint = match *command {
                     "eva open" => "Review chat, approvals, runs and proofs",
                     "eva work" => "Review pending Work requests",
-                    "eva session ls" => "Find a live session",
+                    "eva work ls" => "Find a live session",
                     "eva routines list" => "Check schedules and last results",
                     "eva service status" => "Check the daemon and its version",
                     _ => "",
@@ -424,7 +424,7 @@ fn connection_message(error: &DaemonError) -> &'static str {
     match error {
         DaemonError::OtherCopy(_) => "Another copy of Eva answered. Check `eva service status`.",
         DaemonError::NotRunning(_) | DaemonError::Transport(_) => {
-            "Eva is not answering. Check `eva service status`."
+            crate::overview_cmd::NOT_RUNNING
         }
         DaemonError::Config(_) => "Check this installation's settings with `eva doctor`.",
         DaemonError::Unauthorized | DaemonError::HttpStatus { status: 403, .. } => {

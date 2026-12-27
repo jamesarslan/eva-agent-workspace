@@ -1,7 +1,7 @@
 ---
 name: source-research
 description: "Research a question in web and paper sources. Use when asked to look something up or find evidence: plan queries, prefer primary sources, record address and access date, separate fact from inference."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.4.0"

@@ -6,9 +6,11 @@ Open **Models → Local models** on the computer running Eva. A phone or a secon
 
 1. Choose **Add local model**. Enter a port or a loopback address, or pick **Ollama**, **LM Studio** or **llama.cpp** to try its usual port.
 2. Select **Check server**. Choose an exact model ID from the list and give it a display name.
-3. Select **Add model** and **Use in Chat**. The account is also available in Work. Your other defaults stay the same.
+3. Select **Add model** and **Use in Chat**. The account is also available in Work. The first model you add becomes the default. A later one leaves your defaults alone.
 
-For a server that requires a key, use **Models → Add provider → OpenAI & compatible APIs** and choose the manual server option. Eva handles the current key for its own managed server.
+A running server also appears under **Models → Overview → Found on this computer**. Choose **Use** to save it. On a new computer, First steps shows it too, and **Use** opens Chat with it.
+
+For a server that requires a key, use **Models → Add an account → OpenAI & compatible APIs** and choose the manual server option. Eva handles the current key for its own managed server.
 
 ## Download your first model
 
@@ -163,8 +165,18 @@ The scan looks at the usual ports of local model servers. For a server on anothe
 
 ## 7. Use the server as a lane
 
-For terminal chat (`eva chat` and `eva run`), Eva scans loopback automatically when `model.provider` is `local` (the default).
+For `eva run`, Eva scans loopback automatically when `model.provider` is `local` (the default).
 
 For the background service (`eva-d`), `eva setup` adds a running local model server as a lane during first-time setup. To add a running local model server as a lane after setup, run `eva lanes add NAME --url ADDRESS --model MODEL`, for example `eva lanes add local --url http://127.0.0.1:8080/v1 --model my-model`.
 
 See [Models and lanes](models-and-lanes.md) for how `eva-d` routes chat across `[[lanes]]` in `eva.toml`. [Recommended local model](recommended-local-model.md#4-make-it-answer-first-with-a-backup) shows how to make a local model answer first, with another lane as a backup.
+
+## 8. Let several agents work on one server
+
+A model server can work on several requests at once when it is started for it, for example llama.cpp with `-np 4`. Eva Native asks a server on this computer that needs no key how many places it has: llama.cpp says it in `/props`, LM Studio in its list of models, and vLLM is taken to have 128, its own usual limit. Eva then sends that many requests at the same time, from all chats, Work sessions and [helpers](work.md#helpers-of-eva-native) together. The others wait in Eva, in order and without a time limit. A place stays free for two seconds for an agent that only ran a short command, so that llama.cpp finds the conversation it still holds and does not read it again.
+
+A server with one place, or one that does not say how many it has, is used as before, and helpers work there one after another.
+
+How many agents are good for your server? `eva models tune` measures it in about a minute and names the number for `-np` or `--max-num-seqs`. More agents than that write more together for a while, but each one gets slow. `eva models tune --look` shows what a vLLM server is doing now, without sending a prompt. See [`eva models`](commands.md#measure-a-model-server-of-your-own).
+
+Give the server room for all of them. `-c 262144 -np 4` gives each of four agents 65,536 tokens. Without `-np`, newer versions of llama.cpp have four places that share the whole context.

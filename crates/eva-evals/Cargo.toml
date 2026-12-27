@@ -1,8 +1,8 @@
 [package]
 name = "eva-evals"
-version = "0.24.1"
+version = "0.28.0"
 edition = "2021"
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 authors.workspace = true
 readme.workspace = true
@@ -15,8 +15,12 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
+ctrlc = "3.4"
 eva-endpoints = { path = "../eva-endpoints" }
 eva-harness = { path = "../eva-harness" }
+eva-model-vertex = { path = "../eva-model-vertex" }
+eva-router = { path = "../eva-router" }
+eva-turns = { path = "../eva-turns" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3"

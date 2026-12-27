@@ -16,7 +16,7 @@ pub const SUMMARY: &str = "github_repository_summary";
 pub const RELEASES: &str = "github_recent_releases";
 pub const COMMITS: &str = "github_recent_commits";
 const VERIFY: &str = "GitHub CLI could not confirm one active account matching this login. Check gh auth status --active --hostname github.com on the computer running Eva.";
-const SCOPE: &str = "GitHub CLI could not verify the saved login and repository. Check the exact names and repository access in Plugins.";
+const SCOPE: &str = "GitHub CLI could not verify the saved login and repository. Check the exact names and repository access.";
 const INVALID: &str = "Choose one of the three GitHub reads and leave its arguments empty.";
 const MAX_BYTES: usize = 32 * 1024;
 

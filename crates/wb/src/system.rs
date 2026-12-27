@@ -2,8 +2,8 @@
 
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-#[cfg(target_os = "macos")]
-use std::process::Command;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -405,6 +405,83 @@ pub fn pid_namespace_id() -> String {
     }
 }
 
+/// Whether `pid` still belongs to a `wb` process (in `recorded_ns` when a namespace was stored).
+/// Guards `wb stop` and `wb switch` against terminating another program that reused the pid.
+pub fn is_wb_process(pid: u32, recorded_ns: &str) -> bool {
+    if pid <= 1 || pid == std::process::id() {
+        return false;
+    }
+    if !recorded_ns.is_empty() && recorded_ns != pid_namespace_id() {
+        return false;
+    }
+    if !is_pid_alive(pid) {
+        return false;
+    }
+    match process_comm(pid) {
+        Some(comm) => is_wb_comm(&comm, own_exe_name().as_deref()),
+        // Without /proc or `ps`, fall back so a live `wb` can still be stopped.
+        None => true,
+    }
+}
+
+fn own_exe_name() -> Option<String> {
+    std::env::current_exe()
+        .ok()?
+        .file_name()?
+        .to_str()
+        .map(str::to_string)
+}
+
+fn is_wb_comm(comm: &str, own_name: Option<&str>) -> bool {
+    let base = comm.trim().rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if base.is_empty() {
+        return false;
+    }
+    if base.eq_ignore_ascii_case("wb") || base.eq_ignore_ascii_case("wb.exe") {
+        return true;
+    }
+    own_name.is_some_and(|own| {
+        let own_base = own.rsplit(['/', '\\']).next().unwrap_or(own);
+        // Linux `/proc/<pid>/comm` truncates executable names to 15 bytes.
+        base == own_base || (base.len() == 15 && own_base.starts_with(base))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn process_comm(pid: u32) -> Option<String> {
+    match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+        Ok(s) => Some(s.trim().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => ps_comm(pid),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_comm(pid: u32) -> Option<String> {
+    ps_comm(pid)
+}
+
+#[cfg(unix)]
+fn ps_comm(pid: u32) -> Option<String> {
+    let out = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else if !is_pid_alive(pid) {
+        Some(String::new())
+    } else {
+        None
+    }
+}
+
+#[cfg(not(unix))]
+fn process_comm(_pid: u32) -> Option<String> {
+    None
+}
+
 fn probe_one_loopback_port(port: u16, kind: &str) -> Option<EndpointInfo> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let t0 = Instant::now();
@@ -547,6 +624,39 @@ mod tests {
     fn pid_liveness_check_works() {
         assert!(is_pid_alive(std::process::id()));
         assert!(!is_pid_alive(0));
+    }
+
+    #[test]
+    fn wb_process_check_rejects_reused_pids_and_foreign_namespaces() {
+        assert!(is_wb_comm("wb", None));
+        assert!(is_wb_comm("/usr/local/bin/wb", None));
+        assert!(is_wb_comm("C:\\tools\\wb.exe", None));
+        assert!(is_wb_comm("workbench_cli-a", Some("workbench_cli-abcdef123456")));
+        assert!(!is_wb_comm("", None));
+        assert!(!is_wb_comm("sleep", Some("wb")));
+        assert!(!is_wb_comm("/bin/sleep", Some("wb")));
+
+        assert!(!is_wb_process(0, ""));
+        assert!(!is_wb_process(1, ""));
+        assert!(!is_wb_process(std::process::id(), ""));
+
+        #[cfg(unix)]
+        {
+            let mut child = Command::new("sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            assert!(
+                !is_wb_process(child.id(), ""),
+                "a non-wb process must not pass the wb ownership check"
+            );
+            assert!(!is_wb_process(child.id(), "pid:[9999999999]"));
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     #[test]

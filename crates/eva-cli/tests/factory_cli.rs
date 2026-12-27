@@ -1,3 +1,4 @@
+#![cfg(feature = "full")]
 //! End-to-end CLI tests for `eva factory` using temporary `EVA_HOME`, `EVA_NO_FIXED_PATHS=1`,
 //! and stand-in `wb` scripts (never the real `wb`).
 
@@ -82,7 +83,7 @@ impl Scratch {
         };
 
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_eva"));
-        cmd.args(args)
+        cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("EVA_HOME", &self.eva_home)
@@ -435,6 +436,15 @@ fn trust_prompt_asked_once_not_answered_by_yes_and_reasked_on_command_change() {
         stderr_str(&second_same)
     );
     assert!(!stderr_str(&second_same).contains("run these here?"));
+
+    // What the question shows is what would run: no sign of a command is hidden by the terminal.
+    let hidden = s.run(
+        &["factory", "new", "--folder", &repo_str, "--name", "t4", "--check", "echo ok #\u{1b}[8m\u{200b}", "--yes"],
+        false,
+        Some("n\n"),
+    );
+    assert!(!hidden.status.success());
+    assert!(stderr_str(&hidden).contains("  echo ok #\\x1b[8m<U+200B>\n"), "{:?}", stderr_str(&hidden));
 
     // Changed check command on same folder MUST ask again (null stdin -> declined).
     let changed_cmd = s.run(

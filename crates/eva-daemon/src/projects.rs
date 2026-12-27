@@ -125,6 +125,19 @@ impl Home {
     pub fn current() -> Self {
         Self::new(crate::config::home_dir())
     }
+
+    /// `path` the way a person writes it: `~/video-lab`.
+    pub fn short(&self, path: &Path) -> String {
+        match relative_to_home(path, self) {
+            Some(rest) if !rest.as_os_str().is_empty() => Path::new("~").join(rest).display().to_string(),
+            _ => path.display().to_string(),
+        }
+    }
+
+    /// Its path with links resolved, as project folders are kept.
+    pub(crate) fn canonical(&self) -> &std::path::Path {
+        &self.canonical
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -165,7 +178,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
 }
 
 const PROJECT_SELECT: &str = "SELECT p.id, p.name, p.folder, p.shown, p.created_at,
-        (SELECT COUNT(*) FROM threads t WHERE t.project_id = p.id),
+        (SELECT COUNT(*) FROM threads t WHERE t.project_id = p.id AND t.deleted_at IS NULL AND t.archived_at IS NULL),
         (SELECT MAX(t.updated_at) FROM threads t WHERE t.project_id = p.id),
         COALESCE(p.sandbox_enabled, 0)
      FROM projects p";
@@ -199,7 +212,7 @@ fn sort_projects(list: &mut [Project]) {
                 (None, None) => std::cmp::Ordering::Equal,
             })
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.folder.cmp(&b.folder))
     });
 }
 
@@ -219,11 +232,67 @@ pub fn get_project(db: &EvaDb, id: &str) -> Result<Option<Project>, String> {
         .map_err(|e| e.to_string())
 }
 
-fn project_by_folder(db: &EvaDb, folder: &str) -> Result<Option<Project>, String> {
+pub(crate) fn project_by_folder(db: &EvaDb, folder: &str) -> Result<Option<Project>, String> {
     let conn = db.open_conn()?;
     conn.query_row(&format!("{PROJECT_SELECT} WHERE p.folder = ?1"), params![folder], row_to_project)
         .optional()
         .map_err(|e| e.to_string())
+}
+
+/// The projects that work in this folder belongs to: the nearest one around it, and for a work copy
+/// of Git also the one it was made from, wherever the copy lies. A copy that somebody added as a
+/// project of its own belongs only to itself. The first one is the closest.
+pub(crate) fn projects_around(db: &EvaDb, folder: &Path) -> Result<Vec<Project>, String> {
+    let all: Vec<(PathBuf, Project)> = list_projects(db)?.into_iter().map(|p| (real(Path::new(&p.folder)), p)).collect();
+    let nearest = |folder: &Path| {
+        let around = all.iter().filter(|(at, _)| folder.starts_with(at));
+        around.max_by_key(|(at, _)| at.components().count())
+    };
+    let folder = real(folder);
+    let here = nearest(&folder);
+    let Some((copy, main)) = work_copy(&folder).filter(|(copy, _)| !here.is_some_and(|(at, _)| at.starts_with(copy))) else {
+        return Ok(here.into_iter().map(|(_, p)| p.clone()).collect());
+    };
+    let inside = folder.strip_prefix(&copy).unwrap_or(Path::new(""));
+    let made_for = session_of_copy(db, &copy)?.and_then(|id| all.iter().find(|(_, p)| p.id == id));
+    let mut found: Vec<Project> = Vec::new();
+    for (_, project) in [made_for, nearest(&real(&main.join(inside))), here].into_iter().flatten() {
+        if !found.iter().any(|p| p.id == project.id) {
+            found.push(project.clone());
+        }
+    }
+    Ok(found)
+}
+
+/// The project of the Work session that Eva made this work copy for. The project can be a work copy
+/// itself, and then Git names another folder.
+fn session_of_copy(db: &EvaDb, copy: &Path) -> Result<Option<String>, String> {
+    if copy.parent() != Some(&real(&db.data_dir().join("worktrees"))) {
+        return Ok(None);
+    }
+    let id = copy.file_name().unwrap_or_default().to_string_lossy();
+    let sql = "SELECT project_id FROM work_sessions WHERE id=?1 AND worktree=1 AND project_id IS NOT NULL";
+    db.open_conn()?.query_row(sql, [id], |r| r.get(0)).optional().map_err(|e| e.to_string())
+}
+
+/// The work copy of Git that holds this folder, and the folder of the repository it was made from.
+/// Read from Git's own files, so that nothing runs in a folder that nobody looked at yet.
+fn work_copy(folder: &Path) -> Option<(PathBuf, PathBuf)> {
+    folder.ancestors().find_map(|copy| {
+        let link = fs::read_to_string(copy.join(".git")).ok()?;
+        let own = copy.join(link.strip_prefix("gitdir:")?.trim());
+        // Only a work copy has this file. A repository inside another one does not.
+        let shared = real(&own.join(fs::read_to_string(own.join("commondir")).ok()?.trim()));
+        let main = if shared.ends_with(".git") { shared.parent()?.to_path_buf() } else { shared };
+        Some((copy.to_path_buf(), main))
+    })
+}
+
+/// The path as it is on the disk, without links and in its own spelling, also when its end is not
+/// there yet.
+fn real(path: &Path) -> PathBuf {
+    let there = path.ancestors().find_map(|at| Some((canonicalize_clean(at).ok()?, path.strip_prefix(at).ok()?)));
+    there.map_or_else(|| lexical(path), |(at, rest)| lexical(&at.join(rest)))
 }
 
 /// Canonical folders of every project (for "is this already a project?" marks).
@@ -250,6 +319,15 @@ pub fn switched_on_folders(db: &EvaDb) -> Vec<PathBuf> {
         .filter_map(|p| canonicalize_clean(&p.folder).ok().filter(|c| c.is_dir()))
         .filter(|c| check_project_folder(c, &home, &data_dir).is_ok())
         .collect()
+}
+
+/// The folder that is meant by the name of a project: `demo-repo`, or `demo-repo/inbox` for one in it.
+pub fn named_folder(db: &EvaDb, raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let (name, under) = raw.split_once('/').unwrap_or((raw, ""));
+    let mut all = list_projects(db).unwrap_or_default().into_iter().filter(|p| p.shown && p.name.eq_ignore_ascii_case(name.trim()));
+    let project = all.next().filter(|_| !name.is_empty() && all.next().is_none())?;
+    Some(if under.is_empty() { project.folder } else { Path::new(&project.folder).join(under).to_string_lossy().into_owned() })
 }
 
 /// The project of a chat, as a run started from that chat sees it.
@@ -307,10 +385,11 @@ pub enum AddOutcome {
     AlreadyAdded(Project),
 }
 
-/// Add an already checked, canonical folder as a project (sandbox off by default).
-#[allow(dead_code)]
+/// Add an already checked, canonical folder that nobody chose a sandbox for. Inside a project it
+/// keeps the sandbox of that project.
 pub fn add_project(db: &EvaDb, folder: &Path, name: Option<&str>) -> Result<AddOutcome, String> {
-    add_project_with_sandbox(db, folder, name, false)
+    let sandbox = projects_around(db, folder)?.iter().any(|p| p.sandbox_enabled);
+    add_project_with_sandbox(db, folder, name, sandbox)
 }
 
 /// Add an already checked, canonical folder as a project with an explicit OS sandbox setting.
@@ -449,6 +528,9 @@ pub fn remove_project(db: &EvaDb, id: &str) -> Result<Option<Vec<(String, String
         .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM projects WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
+    for (_, chat) in &chats {
+        crate::asking_off::ask_again_in_thread(&conn, chat)?;
+    }
     conn.commit().map_err(|e| e.to_string())?;
     Ok(Some(chats))
 }
@@ -465,6 +547,7 @@ pub fn set_thread_project(db: &EvaDb, thread_id: &str, project_id: Option<&str>)
     if moved > 0 {
         // A conflict rolls back the move as well. Saving the same folder keeps its approvals.
         reset_chat_access(&conn, Some(thread_id), None)?;
+        crate::asking_off::ask_again_in_thread(&conn, thread_id)?;
     }
     conn.commit().map_err(|e| e.to_string())
 }
@@ -480,28 +563,6 @@ pub fn rename_thread(db: &EvaDb, thread_id: &str, title: &str) -> Result<(), Str
     conn.execute("UPDATE threads SET title = ?1 WHERE id = ?2", params![title, thread_id])
         .map_err(|e| e.to_string())?;
     Ok(())
-}
-
-/// Drop the saved chat-engine session of one chat so its next turn starts from the saved
-/// messages with fresh instructions (used when a chat moves to another project, so the model
-/// is never told about the folder it left). The messages themselves are kept.
-pub fn forget_chat_session(data_dir: &Path, dot_id: &str, thread_id: &str) {
-    let id = crate::harness_chat::session_id_for_thread(dot_id, thread_id);
-    let dir = data_dir.join("harness-sessions");
-    let _ = fs::remove_file(dir.join(format!("{id}.jsonl")));
-    // Drop Eva's pointer only. FreeHand owns the original session.
-    let _ = fs::remove_file(dir.join(format!("freehand-{id}.json")));
-    // Switching back to Eva Native forks a replay after a specific message.
-    let prefix = format!("{id}_after_");
-    let Ok(files) = fs::read_dir(dir) else { return };
-    for file in files.flatten() {
-        let name = file.file_name();
-        let Some(epoch) = name.to_str().and_then(|s| s.strip_prefix(&prefix))
-            .and_then(|s| s.strip_suffix(".jsonl")) else { continue };
-        if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) {
-            let _ = fs::remove_file(file.path());
-        }
-    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -555,7 +616,7 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn expand(raw: &str, home: &Home) -> Result<PathBuf, FolderError> {
+pub(crate) fn expand(raw: &str, home: &Home) -> Result<PathBuf, FolderError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(FolderError::Empty);
@@ -609,18 +670,26 @@ pub fn resolve_in_home(raw: &str, home: &Home) -> Result<PathBuf, FolderError> {
     Ok(canonical)
 }
 
-/// Create one new, visible child of an already checked home folder. Never
-/// adopt or overwrite an existing folder, even when two requests race.
-pub fn create_project_child(parent: &Path, name: &str, home: &Home, data: &Path) -> Result<PathBuf, FolderError> {
-    let bad = || FolderError::NotAllowed("Enter a new folder name without a path or special characters.".into());
+const BAD_NAME: &str = "Enter a new folder name without a path or special characters.";
+
+/// The name of a new folder: one visible part that every system takes.
+pub(crate) fn check_new_name(name: &str) -> Result<(), FolderError> {
     let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
     if name.is_empty() || name.trim() != name || name.chars().count() > 100
         || name.starts_with('.') || name.ends_with('.') || name.chars().any(|c| c.is_control() || r#"/\:*?"<>|"#.contains(c))
         || matches!(stem.as_str(), "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$")
         || (stem.starts_with("LPT") || stem.starts_with("COM")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit()
     {
-        return Err(bad());
+        return Err(FolderError::NotAllowed(BAD_NAME.into()));
     }
+    Ok(())
+}
+
+/// Create one new, visible child of an already checked home folder. Never
+/// adopt or overwrite an existing folder, even when two requests race.
+pub fn create_project_child(parent: &Path, name: &str, home: &Home, data: &Path) -> Result<PathBuf, FolderError> {
+    let bad = || FolderError::NotAllowed(BAD_NAME.into());
+    check_new_name(name)?;
     let base = resolve_in_home(parent.to_str().ok_or_else(bad)?, home)?;
     let path = base.join(name);
     check_project_folder(&path, home, data)?;
@@ -882,6 +951,22 @@ mod tests {
     }
 
     #[test]
+    fn a_project_is_found_by_the_name_a_person_says() {
+        let home = TempDir::new("by-name");
+        let db = db_in(&home.0);
+        for folder in ["demo-repo", "other/demo-notes", "demo-notes"] {
+            fs::create_dir_all(home.0.join(folder)).unwrap();
+            add_project(&db, &home.0.join(folder), None).unwrap();
+        }
+        let at = |under: &str| Some(home.0.join(under.replace('/', std::path::MAIN_SEPARATOR_STR)).to_string_lossy().into_owned());
+        assert_eq!(named_folder(&db, " Demo-Repo "), at("demo-repo"));
+        assert_eq!(named_folder(&db, "demo-repo/inbox"), at("demo-repo/inbox"));
+        for unclear in ["demo-notes", "demo", "", "/demo-repo", "~/demo-repo"] {
+            assert_eq!(named_folder(&db, unclear), None, "{unclear}");
+        }
+    }
+
+    #[test]
     fn project_change_forgets_only_this_chats_native_replays_and_freehand_pointer() {
         let home = TempDir::new("forget-replays");
         let db = db_in(&home.0);
@@ -902,7 +987,7 @@ mod tests {
         for file in forget.iter().chain(&keep) {
             fs::write(sessions.join(file), "fixture").unwrap();
         }
-        forget_chat_session(&db.data_dir(), "eva", &thread.id);
+        crate::chat_history::forget_sessions(&db.data_dir(), "eva", &thread.id);
         for file in &forget { assert!(!sessions.join(file).exists()); }
         for file in &keep { assert!(sessions.join(file).exists()); }
         let saved = db.list_messages_for_thread("eva", &thread.id, 1).unwrap();

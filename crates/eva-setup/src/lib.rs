@@ -1,14 +1,17 @@
 //! First-time setup as a plan that can be shown, applied and undone.
 #![forbid(unsafe_code)]
 
+pub mod first_start;
 pub mod host;
 pub mod plan;
 pub mod service;
 pub mod units;
+pub mod windows_app;
 
 #[cfg(test)]
 mod tests;
 
+pub use first_start::{expect_first_open, first_open_done, first_open_is_due, is_new, own_page};
 pub use host::{CommandOutput, Platform, RealHost, SetupHost};
 pub use plan::{
     apply, available_harnesses, pick_local_model, plan_setup, plan_uninstall, ApplyReport,
@@ -16,7 +19,7 @@ pub use plan::{
     UninstallOptions, CONFIG_FILE_NAME, TOKEN_ENV_KEY, TOKEN_FILE_NAME,
 };
 pub use service::{
-    autostart_kind, autostart_status_for, is_autostart_registered, is_autostart_registered_for,
+    autostart_kind, autostart_status_for, is_autostart_registered, is_autostart_registered_for, own_data_dir,
     system_service_follow_command, system_service_follow_command_for, system_service_logs,
     system_service_logs_for, system_service_restart, system_service_restart_for,
     system_service_start, system_service_start_for, system_service_stop, system_service_stop_for,

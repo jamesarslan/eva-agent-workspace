@@ -1,7 +1,7 @@
 ---
 name: parallel-review
 description: Divide a multi-part request among independent readers and integrate their findings without duplicating work.
-license: MITNC-1.0
+license: MIT
 ---
 
 Choose separate questions for the workers. Give each a boundary, a specific deliverable and a way to cite evidence. Write down any shared interface before starting independent work. Do not send one worker a question that depends on an unfinished answer from another.

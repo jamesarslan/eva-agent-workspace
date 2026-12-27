@@ -9,7 +9,7 @@ use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use clap::{Subcommand, ValueEnum};
 use eva_factory::FactoryStore;
 use eva_packs::load_registry as load_packs_registry;
-use eva_plugins::{PluginStore, SystemVault, UnavailableVault};
+use eva_plugins::{HostVault, PluginStore, UnavailableVault};
 use eva_templates::{
     check_file, evaluate_needs, fill_template, get_template, list_template_entries, next_command,
     CheckResult, EnvironmentCheck, FilledTemplate, NeedStatus, Template, TemplateAction,
@@ -135,7 +135,7 @@ impl EnvironmentCheck for CliEnvCheck {
     }
 
     fn is_plugin_on(&self, plugin_id: &str) -> bool {
-        if let Ok(store) = PluginStore::with_default_catalog(&self.data_dir, SystemVault::new()) {
+        if let Ok(store) = PluginStore::with_default_catalog(&self.data_dir, HostVault::open(&self.data_dir)) {
             if let Ok(accounts) = store.list_accounts(None) {
                 return accounts
                     .iter()
@@ -574,7 +574,7 @@ fn start_chat_with_words(words: &str) -> io::Result<ExitCode> {
         .collect::<Vec<_>>()
         .join(" ");
 
-    let mut child = ProcessCommand::new(exe)
+    let mut child = eva_router::with_own_keys(&mut ProcessCommand::new(exe))
         .arg("chat")
         .stdin(Stdio::piped())
         .spawn()?;

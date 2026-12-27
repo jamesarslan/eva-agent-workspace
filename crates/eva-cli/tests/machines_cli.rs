@@ -1,3 +1,4 @@
+#![cfg(feature = "full")]
 //! End-to-end CLI tests for `eva machines remove`, `forward --dry-run`,
 //! `forwards`, `unforward`, and open-forward counts in `eva machines` / `list`.
 
@@ -54,7 +55,7 @@ fn eva_bin() -> &'static str {
 
 fn eva_cmd(args: &[&str], scratch: &ScratchDir) -> Command {
     let mut cmd = Command::new(eva_bin());
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("HOME", scratch.home())
         .env("USERPROFILE", scratch.home())
         .env("EVA_HOME", scratch.eva_home())
@@ -101,7 +102,7 @@ fn remove_requires_yes_without_terminal_and_leaves_user_ssh_untouched() {
         String::from_utf8_lossy(&removed.stderr)
     );
     let stdout = String::from_utf8_lossy(&removed.stdout);
-    assert!(stdout.contains("Removed saved machine demo-box"), "stdout:\n{stdout}");
+    assert!(stdout.contains("Removed saved computer demo-box"), "stdout:\n{stdout}");
     assert!(stdout.contains("known_hosts"), "stdout:\n{stdout}");
 
     // User's own SSH files remain intact.
@@ -312,5 +313,229 @@ fn forwards_old_record_without_time_shows_not_recorded_and_list_shows_local_and_
     assert_eq!(
         list_doc["machines"][0]["last_check"]["checked_when"],
         "2026-12-04 11:58 UTC"
+    );
+}
+
+#[test]
+fn add_refuses_duplicate_name_for_another_address_and_prints_steps() {
+    let scratch = ScratchDir::new("add-duplicate-name");
+
+    let added = run_eva(&["machines", "add", "gpu-box", "demo@192.0.2.10"], &scratch);
+    assert!(
+        added.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let added_out = String::from_utf8_lossy(&added.stdout);
+    assert!(
+        added_out.contains("Saved computer gpu-box (demo@192.0.2.10)."),
+        "stdout:\n{added_out}"
+    );
+    assert!(
+        added_out.contains("Next: eva machines pair gpu-box"),
+        "stdout:\n{added_out}"
+    );
+
+    // Same name, another address: refused with exit 1 and step-by-step commands.
+    let dup = run_eva(&["machines", "add", "gpu-box", "demo@192.0.2.11"], &scratch);
+    assert_eq!(dup.status.code(), Some(1));
+    assert!(dup.stdout.is_empty(), "stdout:\n{}", String::from_utf8_lossy(&dup.stdout));
+    let dup_err = String::from_utf8_lossy(&dup.stderr);
+    let expected_plain = "\
+gpu-box is saved already, as demo@192.0.2.10. If this is its new address, run these one after the other:
+  eva machines remove gpu-box --yes
+  eva machines add gpu-box demo@192.0.2.11
+  eva machines pair gpu-box
+Otherwise choose another name.";
+    assert_eq!(dup_err.trim_end(), expected_plain, "stderr:\n{dup_err}");
+
+    // Case-insensitive match and --port preserved in the suggested add command.
+    let dup_case_port = run_eva(
+        &[
+            "machines",
+            "add",
+            "GPU-BOX",
+            "demo@192.0.2.11",
+            "--port",
+            "2222",
+        ],
+        &scratch,
+    );
+    assert_eq!(dup_case_port.status.code(), Some(1));
+    assert!(dup_case_port.stdout.is_empty());
+    let dup_case_err = String::from_utf8_lossy(&dup_case_port.stderr);
+    let expected_port = "\
+gpu-box is saved already, as demo@192.0.2.10. If this is its new address, run these one after the other:
+  eva machines remove gpu-box --yes
+  eva machines add gpu-box demo@192.0.2.11 --port 2222
+  eva machines pair gpu-box
+Otherwise choose another name.";
+    assert_eq!(
+        dup_case_err.trim_end(),
+        expected_port,
+        "stderr:\n{dup_case_err}"
+    );
+
+    // --json uses the standard JSON error shape and exit code 1.
+    let dup_json = run_eva(
+        &[
+            "machines",
+            "add",
+            "GPU-BOX",
+            "demo@192.0.2.11",
+            "--port",
+            "2222",
+            "--json",
+        ],
+        &scratch,
+    );
+    assert_eq!(dup_json.status.code(), Some(1));
+    assert!(
+        dup_json.stderr.is_empty(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&dup_json.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&dup_json.stdout).expect("valid error JSON");
+    assert_eq!(doc["error"], expected_port);
+
+    // Nothing was overwritten or added.
+    let listed = run_eva(&["machines", "--json"], &scratch);
+    assert!(listed.status.success());
+    let list_doc: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let rows = list_doc["machines"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "gpu-box");
+    assert_eq!(rows[0]["target"], "demo@192.0.2.10");
+    assert!(rows[0]["port"].is_null());
+
+    // Names with spaces are shell-quoted in all three suggested commands.
+    let spaced = run_eva(&["machines", "add", "gpu box", "demo@192.0.2.12"], &scratch);
+    assert!(spaced.status.success());
+    let dup_spaced = run_eva(&["machines", "add", "GPU BOX", "demo@192.0.2.13"], &scratch);
+    assert_eq!(dup_spaced.status.code(), Some(1));
+    let spaced_err = String::from_utf8_lossy(&dup_spaced.stderr);
+    assert!(
+        spaced_err.contains("eva machines remove 'gpu box' --yes"),
+        "stderr:\n{spaced_err}"
+    );
+    assert!(
+        spaced_err.contains("eva machines add 'gpu box' demo@192.0.2.13"),
+        "stderr:\n{spaced_err}"
+    );
+    assert!(
+        spaced_err.contains("eva machines pair 'gpu box'"),
+        "stderr:\n{spaced_err}"
+    );
+}
+
+#[test]
+fn add_renames_when_target_is_saved_under_another_name() {
+    let scratch = ScratchDir::new("add-rename-target");
+
+    let first = run_eva(&["machines", "add", "gpu-box", "demo@192.0.2.10"], &scratch);
+    assert!(first.status.success());
+
+    // Same target under another name: renames and says so.
+    let renamed = run_eva(
+        &["machines", "add", "windows-box", "demo@192.0.2.10"],
+        &scratch,
+    );
+    assert!(
+        renamed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&renamed.stderr)
+    );
+    assert!(renamed.stderr.is_empty());
+    let renamed_out = String::from_utf8_lossy(&renamed.stdout);
+    assert_eq!(
+        renamed_out.trim_end(),
+        "Renamed gpu-box to windows-box. The address demo@192.0.2.10 was saved already."
+    );
+
+    let listed = run_eva(&["machines", "--json"], &scratch);
+    assert!(listed.status.success());
+    let list_doc: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let rows = list_doc["machines"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "windows-box");
+    assert_eq!(rows[0]["target"], "demo@192.0.2.10");
+
+    // Re-saving with the same name and target does not claim a rename.
+    let same = run_eva(
+        &[
+            "machines",
+            "add",
+            "windows-box",
+            "demo@192.0.2.10",
+            "--port",
+            "2222",
+        ],
+        &scratch,
+    );
+    assert!(same.status.success());
+    let same_out = String::from_utf8_lossy(&same.stdout);
+    assert!(
+        same_out.contains("Saved computer windows-box (demo@192.0.2.10, port 2222)."),
+        "stdout:\n{same_out}"
+    );
+    assert!(!same_out.contains("Renamed"), "stdout:\n{same_out}");
+}
+
+#[test]
+fn unsaved_name_shows_how_to_save_and_outputs_use_computer() {
+    let scratch = ScratchDir::new("unsaved-name-and-computer-wording");
+
+    // Empty list says "computers".
+    let empty = run_eva(&["machines"], &scratch);
+    assert!(empty.status.success());
+    let empty_out = String::from_utf8_lossy(&empty.stdout);
+    assert_eq!(
+        empty_out.trim_end(),
+        "No saved computers. Add one with: eva machines add <name> <user@host>"
+    );
+
+    let expected = "No computer named 'windows-box' is saved. Save it with: eva machines add windows-box <user@address>. `eva machines` lists the saved ones.";
+    for args in [
+        &["machines", "pair", "windows-box"][..],
+        &["machines", "check", "windows-box"][..],
+        &["machines", "remove", "windows-box", "--yes"][..],
+    ] {
+        let out = run_eva(args, &scratch);
+        assert_eq!(out.status.code(), Some(1), "args: {args:?}");
+        assert!(out.stdout.is_empty(), "args: {args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(err.trim_end(), expected, "args: {args:?}, stderr:\n{err}");
+    }
+
+    // --json returns the same message in the error field.
+    let missing_json = run_eva(&["machines", "check", "windows-box", "--json"], &scratch);
+    assert_eq!(missing_json.status.code(), Some(1));
+    let doc: Value = serde_json::from_slice(&missing_json.stdout).expect("valid error JSON");
+    assert_eq!(doc["error"], expected);
+
+    // Names with spaces are shell-quoted in the suggested add command.
+    let missing_spaced = run_eva(&["machines", "check", "windows box"], &scratch);
+    assert_eq!(missing_spaced.status.code(), Some(1));
+    let spaced_err = String::from_utf8_lossy(&missing_spaced.stderr);
+    assert_eq!(
+        spaced_err.trim_end(),
+        "No computer named 'windows box' is saved. Save it with: eva machines add 'windows box' <user@address>. `eva machines` lists the saved ones."
+    );
+
+    // Help texts for `eva machines` and its subcommands say "computer", not "machine".
+    let help = run_eva(&["machines", "--help"], &scratch);
+    assert!(help.status.success());
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_out.contains("Manage saved computers over SSH"),
+        "help:\n{help_out}"
+    );
+    assert!(
+        help_out.contains("List saved computers"),
+        "help:\n{help_out}"
+    );
+    assert!(
+        help_out.contains("Save a computer under a short name"),
+        "help:\n{help_out}"
     );
 }

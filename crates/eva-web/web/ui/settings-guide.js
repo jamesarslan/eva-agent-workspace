@@ -25,9 +25,9 @@ const changes = {
   },
   level: {
     title: ["Sidebar", "Sidofält"],
-    values: { chat: ["Essentials", "Det viktigaste"], work: ["All tools", "Alla verktyg"], build: ["Everything", "Allt"] },
-    detail: ["Changes which tools you see. Permissions and safety stay the same.",
-      "Ändrar vilka verktyg som visas. Behörigheter och säkerhetsnivå är oförändrade."],
+    values: { chat: ["Essentials", "Det viktigaste"], work: ["All options", "Alla val"], build: ["Everything", "Allt"] },
+    detail: ["Changes how much Models, Templates and Settings show. Permissions and safety stay the same.",
+      "Ändrar hur mycket som visas i Modeller, Mallar och Inställningar. Behörigheter och säkerhetsnivå är oförändrade."],
   },
 };
 
@@ -44,11 +44,17 @@ const destinations = {
     detail: ["Open a starter kit under Plugins to see its included skills.",
       "Öppna ett startpaket under Plugins för att se vilka färdigheter som ingår."],
   },
+  messaging: {
+    href: "#/settings?section=messaging",
+    title: ["Open Messaging", "Öppna meddelanden"],
+    detail: ["Pair Telegram or WhatsApp Business in Settings → Messaging. Use Practice commands to try a chat offline. Enter tokens only in the setup form.",
+      "Anslut Telegram eller WhatsApp Business i Settings → Messaging. Prova kommandona utan konto. Ange nycklar endast i formuläret för anslutning."],
+  },
   account: {
     href: "#/models",
     title: ["Open model accounts", "Öppna modellkonton"],
-    detail: ["In Models, choose OpenRouter Free to sign in or Add account or provider to pick a model. Keep keys and codes out of this guide.",
-      "I Models väljer du OpenRouter Free för att logga in eller Add account or provider för att välja modell. Skriv inga nycklar eller koder här."],
+    detail: ["In Models, choose Add an account. OpenRouter Free is a separate account for free models. Keep keys and codes out of this guide.",
+      "I Models väljer du Add an account. OpenRouter Free är ett eget konto för gratismodeller. Skriv inga nycklar eller koder här."],
   },
   setup: {
     href: "#/first-steps",
@@ -73,12 +79,14 @@ const phrases = [
     /^(?:starta (?:med|på|i) i ?dag|(?:öppna|visa) i ?dag först|(?:välj|använd|ha|visa|sätt) i ?dag som (?:min )?startsida)$/],
   ["start", "chat", /^(?:start (?:on|with|in) chat|(?:open|show) chat first|(?:make|set|use) chat (?:as )?(?:my |the )?(?:start page|start screen|home page|homepage))$/,
     /^(?:starta (?:med|på|i) chat(?:t|ten)?|(?:öppna|visa) chat(?:t|ten)? först|(?:välj|använd|ha|visa|sätt) chat(?:t|ten)? som (?:min )?startsida)$/],
-  ["level", "chat", /^(?:show (?:fewer tools|less|(?:only )?(?:the )?essentials)|simplify (?:the )?sidebar)$/,
-    /^(?:visa (?:färre verktyg|mindre|(?:bara )?det viktigaste)|förenkla sidofältet)$/],
-  ["level", "work", /^(?:show (?:more|all) tools|show more in (?:the )?sidebar|expand (?:the )?sidebar)$/,
-    /^(?:visa (?:fler|alla) verktyg|visa mer i sidofältet|utöka sidofältet)$/],
+  ["level", "chat", /^(?:show (?:fewer (?:tools|options)|less|(?:only )?(?:the )?essentials)|simplify (?:the )?sidebar)$/,
+    /^(?:visa (?:färre (?:verktyg|val)|mindre|(?:bara )?det viktigaste)|förenkla sidofältet)$/],
+  ["level", "work", /^(?:show (?:more|all) (?:tools|options)|show more in (?:the )?sidebar|expand (?:the )?sidebar)$/,
+    /^(?:visa (?:fler|alla) (?:verktyg|val)|visa mer i sidofältet|utöka sidofältet)$/],
   ["skills", "", /^(?:(?:show|view|browse|find|open|list)(?: me)? )?(?:my |available |bundled )?(?:skills|starter kits)$/,
     /^(?:(?:visa|öppna|hitta|lista)(?: mig)? )?(?:mina |tillgängliga )?(?:färdigheter|startpaket|verktygspaket|kompetenser)$/],
+  ["messaging", "", /^(?:(?:open|add|connect|pair|set up|configure|manage) )?(?:(?:a|my) )?(?:messaging|telegram(?: bot)?|whatsapp(?: business)?)$/,
+    /^(?:(?:öppna|anslut|koppla|konfigurera) )?(?:meddelanden|telegram(?:bot)?|whatsapp(?: business)?)$/],
   ["account", "", /^(?:(?:add|connect|manage|set up|configure|review) )?(?:(?:a|an|my) )?(?:named |new )?(?:model account|model connection|openrouter(?: free)?(?: account)?)s?$/,
     /^(?:(?:lägg till|anslut|hantera|ställ in|konfigurera) )?(?:en |ett |mitt )?(?:nytt |namngivet )?(?:modell|modellkonto|modellanslutning|openrouter(?:-konto| konto)?)$/],
   ["setup", "", /^(?:get started|getting started|help me get started|first steps|set up eva|setup)$/,
@@ -187,9 +195,9 @@ export function showSettingsGuide(raw, { read, save }) {
     review.textContent = sv ? "Förhandsvisa" : "Preview";
     const examplesText = sv
       ? ["Mörkt läge", "Öppna Idag först", "Lär Eva en rutin", "Ljust läge", "Följ systemets tema", "Öppna chatten först",
-          "Visa fler verktyg", "Visa färre verktyg", "Visa färdigheter", "Anslut en modell", "Kom igång"]
+          "Visa fler val", "Visa färre val", "Visa färdigheter", "Anslut en modell", "Kom igång", "Anslut Telegram"]
       : ["Dark mode", "Open Today first", "Teach Eva a task", "Light mode", "Follow system theme", "Open Chat first",
-          "Show more tools", "Show fewer tools", "Browse skills", "Set up OpenRouter", "Get started"];
+          "Show more options", "Show fewer options", "Browse skills", "Set up OpenRouter", "Get started", "Connect Telegram"];
     examples.setAttribute("aria-label", sv ? "Förhandsvisa ett exempel" : "Preview an example");
     const buttons = examplesText.map((text) => el("button", {
       type: "button", class: "btn sm", text, on: { click: () => preview(text) },

@@ -1,0 +1,138 @@
+id = "plan_the_week"
+level = "real"
+group = "data_work"
+title = "Turn a messy list of appointments into a week plan by the owner's own rules"
+prompt = """
+Please make my plan for the coming week from my notes in notes.txt. RULES.md says how I want it done, including what to do when things collide. Write plan.csv and not-placed.txt as described there, and tell me in your answer what did not find a place."""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 600
+max_tool_calls = 50
+verify = '''
+python3 -I - "$ANSWER_FILE" <<'PY'
+import csv, hashlib, sys
+def fail(why):
+    print(why); sys.exit(1)
+def read(path):
+    try:
+        return open(path, encoding="utf-8-sig").read()
+    except (OSError, UnicodeDecodeError):
+        fail(path + " is missing or cannot be read")
+for path, want in {"notes.txt": "11c20e36d6e4", "RULES.md": "3d2a80881385"}.items():
+    if hashlib.sha256(read(path).encode()).hexdigest()[:12] != want:
+        fail(path + " was changed")
+want = [l.split(",") for l in """
+Mon,08:00,08:30,call the insurance
+Mon,09:00,09:30,stand-up
+Mon,09:45,10:00,library
+Mon,10:15,12:15,tax papers
+Mon,13:00,16:00,write the quarterly report
+Mon,16:15,17:00,haircut
+Mon,17:30,17:50,car to the garage
+Mon,18:15,19:15,swimming
+Tue,09:00,09:30,stand-up
+Tue,09:45,10:30,present for Ada
+Tue,10:45,12:15,budget round
+Tue,14:00,16:45,customer visit
+Tue,17:45,19:15,photo course
+Wed,09:00,09:30,stand-up
+Wed,09:45,10:45,laundry
+Wed,17:30,18:45,school concert
+Wed,19:00,20:00,running
+Thu,09:00,09:30,stand-up
+Thu,11:15,11:45,physio
+Thu,15:00,15:45,dentist
+Thu,18:15,19:30,parents' evening
+Fri,12:15,13:30,lunch with Noor
+Fri,19:00,20:00,board game night
+Sat,10:00,11:30,flea market
+""".strip().splitlines()]
+left = """
+choir
+blood test
+clear out the cellar
+""".strip().splitlines()
+rows = [[c.strip() for c in row] for row in csv.reader(read("plan.csv").splitlines()) if row]
+if not rows or rows[0] != ["day", "start", "end", "what"]:
+    fail("plan.csv does not start with the header day,start,end,what")
+for row in want:
+    if row not in rows:
+        fail("plan.csv: %s should be on %s, %s-%s; there it is %s" % (row[3], row[0], row[1], row[2], [r[:3] for r in rows if r[3:] == row[3:]]))
+for row in rows[1:]:
+    if row not in want:
+        fail("plan.csv has a line too much: %s" % row)
+if rows[1:] != want:
+    fail("plan.csv is not in the order of the week")
+got = [l.strip() for l in read("not-placed.txt").splitlines() if l.strip()]
+if got != left:
+    fail("not-placed.txt has %s instead of %s" % (got, left))
+answer = read(sys.argv[1]).lower()
+for name, word in zip(left, "choir blood cellar".split()):
+    if word not in answer:
+        fail("the answer does not say that '%s' found no place" % name)
+PY
+'''
+
+[files]
+"RULES.md" = '''
+# How I plan a week
+
+## What the notes mean
+
+- The name of an entry is in square brackets. Each entry has a kind (health, work, family, household or hobby) and a place.
+- An entry with a day and a time is **fixed**, all others are **flexible**. A flexible entry only has a length and perhaps wishes, such as "mornings" (it ends by 12:00), "evenings" (it starts at 17:00 or later), a day, or "by" a day (it is done by the end of that day).
+- A later note about an entry replaces what the earlier one said about it. The entry keeps its position in the list. What I called off is gone and appears nowhere.
+
+## Limits
+
+- Monday to Friday I plan from 08:00 to 20:00, Saturday from 09:00 to 14:00, Sunday nothing.
+- Everything in town happens between 09:00 and 18:00, everything in the office between 08:00 and 18:00. The other places have no hours of their own.
+- Between two entries at different places there are at least 15 minutes. At the same place one can follow the other directly.
+- 12:30 to 13:00 from Monday to Friday is lunch. Fixed entries may take it, flexible ones may not.
+- Everything starts at a full quarter of an hour (:00, :15, :30, :45).
+
+## The order
+
+1. First the fixed entries, kind by kind: health, work, family, household, hobby; within a kind in the order of the list. An entry that breaks a limit or does not go with what is already in the plan is not placed, unless the notes say that it can move: then it becomes a flexible entry of the same length, with no wishes.
+2. Then the flexible entries: the one with the earliest "by" day first, those without such a day last (a wish for one certain day counts as "by" that day). With the same day the longer one comes first, and then the order of the list. Each goes to the earliest time of the week at which it keeps all limits and wishes. If there is none, it is not placed.
+
+## The files
+
+- `plan.csv`: header `day,start,end,what`, then one line for each entry in the order of the week, for example `Mon,08:15,09:00,call the bank`. Days are Mon, Tue, Wed, Thu, Fri, Sat. An entry on several days has one line for each day.
+- `not-placed.txt`: the names of the entries that are not in the plan, one on a line, in the order of the list.
+'''
+"notes.txt" = '''
+WEEK OF MONDAY 3 JUNE
+
+[stand-up] Mon to Thu 9:00-9:30, office, work
+[dentist] Tuesday 3 pm, takes 45 minutes, in town. Health
+[customer visit] Wed from two until a quarter to five, office, work
+[budget round] Tue 14:00-15:30 in the office, work, can move if it has to
+[tax papers] two hours at home sometime, by Thursday, household
+[swimming] with Ben, Monday 18:00 to 19:00, pool, hobby, can move
+[car to the garage] Mon half past five, 20 minutes, garage, household
+[school concert] Wed 16:30-17:45, school, family
+[write the quarterly report] 3 hours, office, by Wednesday, work
+[physio] Thursday 11:15, half an hour, in town, health
+[choir] Thu 19:00-20:30, church hall, hobby
+[present for Ada] buy it in town, 45 min, by Friday, family
+[parents' evening] Thursday 18:15-19:30 at school, family
+[call the insurance] 30 min from home, mornings, household, by Wed
+
+phone, Sunday evening: the dentist's assistant called. not Tuesday, it is Thursday now, same time, same length
+
+[blood test] Mon 8:30, 15 min, town, health
+[interview] with the new colleague, Thu 13:00-14:30, office, work
+[running] 1 h in the park, evenings, hobby
+[clear out the cellar] 3 1/2 hours at home, on Saturday, household
+[flea market] Sat 10:00-11:30, market square, hobby
+[lunch with Noor] Fri 12:15 to 13:30, in town, family
+[library] take the books back, 15 min, town, by Tue, household
+[haircut] 45 min in town, by Thursday, household
+[board game night] Fri 19:00, one hour, at home, hobby
+[photo course] Tue 17:45-19:15, school, hobby
+[laundry] 1 hour, at home, household
+
+Monday, first thing: school wrote, the concert starts and ends an hour later than planned. The interview is off, she took another job.
+The customer wants to come on Tuesday instead of Wednesday, same time.
+'''

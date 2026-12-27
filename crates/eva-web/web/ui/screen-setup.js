@@ -21,22 +21,27 @@ export function screenSetup(machine, afterCheck = null) {
   function draw(info) {
     const mac = info.platform.startsWith("macos");
     const platform = (mac ? "macOS" : "Linux") + " · " + (info.platform.endsWith("aarch64") ? "Arm64" : "x86-64");
-    const current = info.state === "installed" && info.installed === info.version;
-    const installed = info.state === "installed" ? "v" + info.installed : info.state === "other" ? "Unmanaged" : "Missing";
+    const number = info.installed === "none" ? "" : "v" + info.installed;
+    const found = info.state === "installed" ? number : info.state === "other" ? [number, "not from Eva"].filter(Boolean).join(", ") : "Missing";
     const desktop = mac ? "A full virtual desktop needs Linux." :
       "Needs a browser, Xvfb, xauth, dbus-run-session and Xfwm4 or Openbox. Files uses Thunar and Terminal uses Xfce Terminal.";
     body.replaceChildren(title,
       detail("Computer", "Connected over SSH", platform, "ok"),
-      detail("Screen helper", "Matches Eva " + info.version + " on this computer when up to date.", installed, current ? "ok" : "warn"),
-      detail("Private browser", mac ? "Use Chrome, Chromium or Edge. Sign-ins clear when you end the screen." :
-        "Use Chrome or Chromium. Each agent has its own profile.", info.browser ? "Found" : "Missing", info.browser ? "ok" : "warn"),
+      detail("Screen helper", info.fits ? "Works with this Eva." : "A small program that shows screens to this Eva.", found, info.fits ? "ok" : "warn"),
+      detail("Private browser", mac ? "The first screen asks to get a small browser there. Without it Chrome has to be open on that Mac. Sign-ins clear when you end the screen." :
+        "Use Chrome or Chromium. Each agent has its own profile.", ...(mac ? ["On request", ""] : info.browser ? ["Found", "ok"] : ["Missing", "warn"])),
       detail("Desktop", desktop, mac ? "Linux only" : info.desktop ? "Tools found" : "Missing tools", info.desktop ? "ok" : ""),
       screenAdvice(info));
     foot.replaceChildren(retry);
-    if (current) {
-      body.append(note(info.browser ? "Ready. Choose this screen computer in the agent’s settings, then open its screen in Chat." :
-        "The helper is up to date. Install a supported browser on this computer to open a screen.", info.browser ? "ok" : "warn"));
+    if (info.fits) {
+      body.append(note(info.browser || mac ? "Ready. Choose this screen computer in the agent’s settings, then open its screen in Chat." :
+        "The helper is up to date. Install a supported browser on this computer to open a screen.", info.browser || mac ? "ok" : "warn"));
       if (!afterCheck) foot.append(link("Agents", "#/agents", "quiet"));
+    } else if (info.replaceable) {
+      body.append(stack(head("Replace the helper"),
+        sub("Somebody put the helper there by hand, and it does not fit this Eva. Eva can put its own in that place, from the published version " + info.version + "."),
+        sub("The old file stays beside it as eva-d.old.")));
+      foot.append(action("Replace it", () => run(info), "primary"));
     } else if (info.installable) {
       body.append(stack(head("Install on " + target),
         sub("Eva downloads the public v" + info.version + " release from GitHub, verifies its checksum and copies the helper and notices over SSH."),
@@ -44,8 +49,8 @@ export function screenSetup(machine, afterCheck = null) {
         sub("The helper runs on demand for screens and remote sessions. It uses your SSH account and its file permissions. No administrator access, background service or change to your CLI.")));
       foot.append(action((info.state === "installed" ? "Update" : "Install") + " helper", () => run(info), "primary"));
     } else {
-      body.append(note(info.state === "other" ?
-        "This folder contains an unknown or modified installation. Eva will leave it in place." :
+      body.append(note(info.installed === info.version ?
+        "The helper has the same version number as this Eva and still does not fit it. No matching helper has been published yet. It comes with the next version." :
         "This computer has a newer helper. Update the Eva app here before connecting.", "warn"));
     }
     foot.append(finish);
@@ -57,16 +62,14 @@ export function screenSetup(machine, afterCheck = null) {
     foot.replaceChildren(action(info ? "Close" : "Cancel", close, "quiet"));
     if (info) body.append(sub("If you close this panel, check the computer again to confirm the installed version."));
     const data = info ? { op: "install", version: info.version, platform: info.platform,
-      previous: info.installed, target, confirmed: true } : { op: "check", target };
+      previous: info.installed, replace: info.replaceable, target, confirmed: true } : { op: "check", target };
     try {
       const result = await send("/api/agents/screen-setup", data);
       if (ready()) draw(result);
     } catch (e) {
       if (!ready()) return;
       body.replaceChildren(title, note(failure(e), "error"),
-        sub("Verify the host key on the other computer and check the SSH user in Machines. Eva uses your saved OpenSSH settings without a password prompt."),
-        sub("On macOS, check System Settings → General → Sharing → Remote Login for this user. The helper does not need full disk access. On Linux, check the SSH service and that your key is authorized."),
-        row(link("Manage computers", "#/machines", "quiet")));
+        row(link("Open Computers", "#/machines", "quiet")));
       foot.replaceChildren(retry, finish);
     }
   }

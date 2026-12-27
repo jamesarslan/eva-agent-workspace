@@ -1,0 +1,463 @@
+ls -la
+%%
+pwd
+%%
+git status --short
+%%
+git diff --stat HEAD~1
+%%
+git log --oneline -20
+%%
+git commit -m "Fix the start of the server"
+%%
+git commit -m 'It'\''s done: naïve café'
+%%
+git add -A && git commit -m "日本語のメッセージ"
+%%
+git push origin feature/demo
+%%
+git fetch --all --prune
+%%
+git checkout -b fix/issue-12
+%%
+git stash push -m "work in progress"
+%%
+git rebase --onto main old-base
+%%
+git show HEAD:README.md | head -40
+%%
+git grep -n "TODO" -- '*.rs'
+%%
+git blame -L 10,20 src/main.rs
+%%
+git config --get remote.origin.url
+%%
+git worktree add ../demo-copy main
+%%
+git tag -l 'v*' --sort=-v:refname | head -5
+%%
+git reset --soft HEAD~1
+%%
+cargo build --release
+%%
+cargo test --workspace --locked -- --nocapture
+%%
+cargo clippy --all-targets -- -D warnings
+%%
+cargo fmt --all --check
+%%
+cargo run -p demo -- --port 8080
+%%
+RUST_LOG=debug cargo test parses_a_line 2>&1 | tail -30
+%%
+rustc --version && cargo --version
+%%
+npm install
+%%
+npm ci --no-audit
+%%
+npm run build -- --mode production
+%%
+npm test 2>&1 | tail -20
+%%
+npx tsc --noEmit
+%%
+npx prettier --write "src/**/*.{ts,tsx}"
+%%
+node -e 'console.log(JSON.stringify({a: 1}, null, 2))'
+%%
+node --input-type=module -e "import fs from 'node:fs'; console.log(fs.readdirSync('.'))"
+%%
+pnpm -r --filter ./packages/demo build
+%%
+yarn workspace demo test
+%%
+python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
+%%
+python3 -c "import sys; print(sys.version)"
+%%
+python3 -m pytest -q tests/test_demo.py::test_one
+%%
+python3 -m http.server 8000 > server.log 2>&1 &
+%%
+pip list --outdated
+%%
+uv run ruff check --fix .
+%%
+go test ./...
+%%
+go build -o bin/demo ./cmd/demo
+%%
+make -j8 all
+%%
+make clean && make
+%%
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+%%
+docker ps -a --format '{{.Names}}\t{{.Status}}'
+%%
+docker compose up -d --build
+%%
+docker logs -f --tail 100 demo
+%%
+docker run --rm -it -v "$PWD":/work -w /work alpine:3 sh
+%%
+kubectl get pods -n demo -o wide
+%%
+terraform plan -out=plan.bin
+%%
+curl -sS https://example.com/api/v1/items | jq '.items[] | {id, name}'
+%%
+curl -X POST -H 'Content-Type: application/json' -d '{"name":"demo","n":1}' http://localhost:3000/api
+%%
+curl -fsSL -o demo.tar.gz "https://example.com/a?b=1&c=2#top"
+%%
+wget -qO- http://192.0.2.10/health
+%%
+ssh user@192.0.2.10 'uptime; df -h'
+%%
+scp ./dist/demo.zip user@example.com:/tmp/
+%%
+rsync -az --delete dist/ user@example.com:/srv/demo/
+%%
+find . -name '*.rs' -not -path './target/*' | xargs wc -l | sort -n | tail
+%%
+find . -type f -size +10M -exec ls -lh {} \;
+%%
+find src -name "*.ts" -print0 | xargs -0 grep -l "useEffect"
+%%
+grep -rn "fn main" --include='*.rs' .
+%%
+grep -E '^\s*#\[test\]' -A1 src/lib.rs
+%%
+grep -oP '(?<=version = ")[^"]+' Cargo.toml
+%%
+rg -n "visible\(" crates | head
+%%
+rg --files -g '!node_modules' | wc -l
+%%
+sed -n '10,40p' src/main.rs
+%%
+sed -i 's/old/new/g' notes.txt
+%%
+sed -E 's#(https?)://#\1:\/\/#' links.txt
+%%
+awk -F, '{ sum += $3 } END { print sum }' data.csv
+%%
+awk 'NR>1 && $2 ~ /demo/ {printf "%s\t%d\n", $1, $3}' table.txt
+%%
+cut -d: -f1 /etc/passwd | sort | uniq -c
+%%
+sort -t$'\t' -k2,2nr table.tsv | head
+%%
+tr -d '\r' < in.txt > out.txt
+%%
+tr '[:upper:]' '[:lower:]' < names.txt
+%%
+printf '%s\n' one two three
+%%
+printf 'a\x1b[31mred\x1b[0m\n'
+%%
+printf '\033[1mbold\033[0m\n'
+%%
+echo "PATH is $PATH"
+%%
+echo 'single $HOME stays'
+%%
+echo -e "one\ttwo\nthree"
+%%
+echo "a   b    c"
+%%
+echo "$(date +%Y-%m-%d) done" >> log.txt
+%%
+echo $((1 + 2 * 3))
+%%
+echo ${NAME:-nobody} ${#NAME} ${NAME//a/b}
+%%
+echo ❤️ ❤️\u{200d}🔥 👩\u{200d}🔧 👨\u{200d}👩\u{200d}👧\u{200d}👦 1️⃣ #️⃣ 🇸🇪 👍🏽
+%%
+echo "می\u{200c}خواهم سلام"
+%%
+echo "क्षत्रिय हिन्दी"
+%%
+echo "Привет, мир"
+%%
+echo "שלום עולם"
+%%
+echo "สวัสดีครับ"
+%%
+echo "안녕하세요"
+%%
+echo "Ünïcödé — “quotes” … ‘x’ → ✓ ✗ • €"
+%%
+echo "a│b├──c└──d ▓░ █"
+%%
+cat notes.txt | head -n 5
+%%
+cat -A demo.txt
+%%
+head -c 200 /dev/urandom | base64
+%%
+tail -f /var/log/demo.log
+%%
+wc -l < notes.txt
+%%
+ls -1 | while read -r f; do echo "$f"; done
+%%
+for i in 1 2 3; do echo "$i"; done
+%%
+for f in *.png; do mv -- "$f" "img_$f"; done
+%%
+if [ -f Cargo.toml ]; then echo yes; else echo no; fi
+%%
+[[ -n "$CI" && "$CI" != false ]] && echo "in CI"
+%%
+while ! nc -z localhost 5432; do sleep 1; done
+%%
+case "$1" in start) run ;; stop) halt ;; *) echo usage ;; esac
+%%
+test -d build || mkdir -p build
+%%
+mkdir -p src/{a,b,c}/tests
+%%
+rm -f build/*.o
+%%
+rm -rf node_modules dist
+%%
+cp -R assets/ dist/assets/
+%%
+mv "My notes.txt" 'Other notes (2).txt'
+%%
+ln -s ../shared/config.toml config.toml
+%%
+touch a.txt b.txt
+%%
+chmod +x scripts/run.sh
+%%
+chown -R user:user ./data
+%%
+du -sh * | sort -h
+%%
+df -h /
+%%
+ps aux | grep -v grep | grep demo
+%%
+kill -TERM 4242
+%%
+pkill -f 'demo --serve'
+%%
+lsof -i :8080
+%%
+netstat -an | grep LISTEN
+%%
+top -b -n1 | head -15
+%%
+env | sort
+%%
+export FOO=bar BAZ="a b" && ./run.sh
+%%
+FOO=1 BAR='x y' ./run.sh --flag=value
+%%
+which python3 node cargo
+%%
+command -v jq >/dev/null 2>&1 || echo "jq is missing"
+%%
+type -a git
+%%
+uname -a
+%%
+date -u +"%Y-%m-%dT%H:%M:%SZ"
+%%
+time ./bench --iterations 1000
+%%
+tar czf demo.tar.gz --exclude=.git .
+%%
+tar xzf demo.tar.gz -C /tmp/demo
+%%
+unzip -l demo.zip
+%%
+gzip -dk data.json.gz
+%%
+sha256sum dist/* > SHA256SUMS
+%%
+openssl rand -hex 16
+%%
+base64 -d <<< "aGVsbG8="
+%%
+diff -u a.txt b.txt | tee change.diff
+%%
+patch -p1 < change.diff
+%%
+jq -r '.dependencies | keys[]' package.json
+%%
+jq '.a["b c"][0:3]' data.json
+%%
+yq '.services.demo.image' compose.yml
+%%
+sqlite3 demo.db "SELECT name, COUNT(*) FROM items GROUP BY name ORDER BY 2 DESC LIMIT 5;"
+%%
+psql "$DATABASE_URL" -c 'SELECT 1'
+%%
+psql -d demo -c "UPDATE items SET note = 'it''s' WHERE id = 3"
+%%
+redis-cli ping
+%%
+ffmpeg -i in.mov -vf "scale=1280:-2" -c:v libx264 -crf 23 out.mp4
+%%
+convert in.png -resize 50% out.png
+%%
+xcodebuild -scheme Demo -destination 'platform=iOS Simulator,name=iPhone 17' build
+%%
+swift test --filter DemoTests
+%%
+gradle test --info
+%%
+mvn -q -DskipTests package
+%%
+dotnet test --logger "console;verbosity=detailed"
+%%
+bundle exec rspec spec/demo_spec.rb:12
+%%
+php -l index.php
+%%
+perl -pe 's/\s+$/\n/' in.txt
+%%
+perl -ne 'print if /demo/i' log.txt
+%%
+ruby -e 'puts [1,2,3].sum'
+%%
+Rscript -e 'summary(cars)'
+%%
+gh pr view 12 --json title,body
+%%
+gh run list --limit 5
+%%
+gh api repos/example/demo-repo/pulls --paginate | jq length
+%%
+aws s3 ls s3://demo-bucket/ --recursive
+%%
+ollama list
+%%
+eva run "Say hello" --allow files
+%%
+tmux new-session -d -s demo 'npm run dev'
+%%
+nohup ./server > server.log 2>&1 &
+%%
+(cd web && npm run lint) || exit 1
+%%
+{ echo a; echo b; } > both.txt
+%%
+set -euo pipefail; ./build.sh
+%%
+trap 'rm -f "$tmp"' EXIT; tmp=$(mktemp)
+%%
+source .env && echo "${API_URL%/}"
+%%
+xargs -I{} sh -c 'echo {}' < list.txt
+%%
+diff <(sort a.txt) <(sort b.txt)
+%%
+exec 3>&1; echo hi >&3
+%%
+history | tail -5
+%%
+cd src && ls
+%%
+cd "../My Project" && make
+%%
+cmd /c dir /b
+%%
+powershell -NoProfile -Command "Get-ChildItem | Select-Object Name"
+%%
+Get-Process | Where-Object { $_.CPU -gt 10 } | Sort-Object CPU -Descending
+%%
+Get-Content C:\Users\user\demo-repo\notes.txt -Tail 20
+%%
+Remove-Item -Recurse -Force .\build
+%%
+type C:\demo\a.txt & echo done
+%%
+set "X=1 2"&& echo %X%
+%%
+dir "C:\Program Files" | findstr /i git
+%%
+"C:\Program Files\Git\bin\git.exe" status
+%%
+$env:FOO = "bar"; npm test
+%%
+Write-Output "a`tb"
+%%
+where.exe python
+%%
+systemctl --user status demo.service
+%%
+journalctl -u demo --since "10 min ago" --no-pager
+%%
+brew list --versions
+%%
+apt-get install -y ripgrep
+%%
+dnf info tmux
+%%
+crontab -l
+%%
+screencapture -x shot.png
+%%
+open http://localhost:5173
+%%
+sleep 2 && curl -I http://localhost:5173
+%%
+true
+%%
+: > empty.log
+%%
+! grep -q demo notes.txt
+%%
+echo '<U+200B> and \x1b are only written here'
+%%
+echo "tab	between"
+%%
+git log --pretty=format:'%h %an %s' --graph
+%%
+cat a.txt \; echo not-run
+%%
+test "$a" = "$b" && echo same || echo other
+%%
+awk '{print $1}' file | sort -u | paste -sd, -
+%%
+cat > notes.md <<'EOF'
+# Notes
+
+- one
+  - two   three
+	an indented line
+EOF
+%%
+python3 - <<'PY'
+import json
+for i in range(3):
+    print(json.dumps({"i": i}))
+PY
+%%
+docker run --rm \
+  -e FOO=bar \
+  -p 8080:80 \
+  demo:latest
+%%
+all:
+	cargo build
+	cargo test
+%%
+for f in a b; do
+  if [ -f "$f" ]; then
+    cat "$f"
+  fi
+done
+%%
+git commit -m "Add a page
+
+It shows the list.
+
+- one
+- two"

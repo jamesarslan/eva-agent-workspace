@@ -85,11 +85,23 @@ export function signIns(report) {
   return [...found.values()].filter(Boolean);
 }
 
+// A sign-in that Eva Native uses itself: a saved one, or the one that the vendor's own program has.
+// That one is named after the program. Eva asks the program again before a message goes out.
+export function nativeSignIn(report, id) {
+  const saved = signIns(report).find(row => row.id === id);
+  if (saved) return saved.native === true ? saved : null;
+  const known = report?.agent_sign_in?.[id];
+  if (known?.native !== true) return null;
+  const out = known.sign_in === "signed_out" || known.installed !== true;
+  return { id, agent: id, label: id === "codex" ? "ChatGPT plan" : id, installed: known.installed === true, ready: !out, state: out ? "signed_out" : "ready",
+    existing: true, detail: out ? "This sign-in is not ready on the computer running Eva. Sign in there or choose another model." : "" };
+}
+
 export function hasModelConnections(report) {
   return Array.isArray(report?.model_connections) && Boolean(report.connection_support);
 }
 
-function choiceName(row, choices) {
+export function choiceName(row, choices) {
   if (!choices.some((other) => other.id !== row.id && other.label === row.label)) return row.label;
   return row.label + (row.shared ? " (" + row.model + ")" : row.managed ? " (Eva)" : " (CLI)");
 }
@@ -97,7 +109,7 @@ function choiceName(row, choices) {
 export function connectionSummary(row) {
   const effort = row.shared && row.reasoning_effort && row.reasoning_effort !== "auto"
     ? row.reasoning_effort + " effort" : "";
-  const model = row.model && !row.billing?.includes(row.model) ? row.model : "";
+  const model = row.model && row.model !== row.label && !row.billing?.includes(row.model) ? row.model : "";
   const account = row.shared && row.account_id && row.account_label ? "via " + row.account_label : "";
   return [account, row.billing, model, effort].filter(Boolean).join(" · ");
 }

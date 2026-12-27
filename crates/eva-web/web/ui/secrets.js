@@ -4,6 +4,7 @@
 
 import { currentSessionRevision, fetchSecretsConfig, obfuscatePastedSecrets } from "./api.js";
 import { clear, el } from "./dom.js";
+import { typedKeys } from "./typed-keys.js";
 
 let cachedSecretsConfig = {
   mode: "auto",
@@ -14,6 +15,7 @@ let cachedSecretsConfig = {
 
 const sessionSecrets = new Map();
 let guardRead = null;
+const LOCK = /^\$\$[A-Z0-9_]+_[A-F0-9]{8}:L\$\$$/;
 
 export function clearDraftSecrets() {
   guardRead = null;
@@ -21,6 +23,27 @@ export function clearDraftSecrets() {
   cachedSecretsConfig.vaulted_count = 0;
   cachedSecretsConfig.loaded = false;
   cachedSecretsConfig.mode = "auto";
+}
+
+// Locks are made in this page first. Only a value the host holds can be used after sending, for a command or by the card
+// that connects an app. This gives it the values themselves, never the draft around them, and returns the text with its
+// locks. Nothing to do: null, so that a normal message is sent without waiting.
+export function keepDraftSecrets(text) {
+  const own = [...sessionSecrets.values()].filter(entry => !entry.kept && text.includes(entry.placeholder));
+  if (!own.length || !trustedHost() || typeof fetch !== "function") return null;
+  return Promise.all(own.map(async entry => {
+    const kept = entry.host || (await obfuscatePastedSecrets({ text: entry.raw, whole: entry.kind }).catch(() => null))
+      ?.detections?.[0]?.placeholder;
+    if (!LOCK.test(kept || "") || !sessionSecrets.has(entry.placeholder)) return null;
+    entry.host = kept;
+    sessionSecrets.set(kept, { ...entry, placeholder: kept, kept: true });
+    return [entry.placeholder, kept];
+  })).then(swaps => swaps.filter(Boolean).reduce((out, [from, to]) => out.split(from).join(to), text));
+}
+
+function trustedHost() {
+  const { hostname, protocol } = globalThis.location || {};
+  return protocol === "https:" || (protocol === "http:" && ["127.0.0.1", "localhost", "[::1]", "::1"].includes(hostname));
 }
 
 export function protectedDraftText(text) {
@@ -68,7 +91,7 @@ export async function loadSecretsConfig() {
 
 function draftLock(kind, raw) {
   for (const entry of sessionSecrets.values()) {
-    if (entry.raw === raw && entry.kind === kind) return entry.placeholder;
+    if (entry.raw === raw && entry.kind === kind) return entry.host || entry.placeholder;
   }
   if (!globalThis.crypto?.getRandomValues) return "";
   let placeholder = "";
@@ -93,7 +116,8 @@ function isPlaceholderVal(val) {
     s.startsWith("<") ||
     s.startsWith("[REDACTED") ||
     /^[*.•]+$/.test(s) ||
-    /^\$[A-Za-z0-9_]+$/.test(s)
+    /^\$[A-Za-z0-9_]+$/.test(s) ||
+    /^\{[A-Za-z0-9_]*\}*$/.test(s)
   ) {
     return true;
   }
@@ -141,6 +165,7 @@ const PREFIX_PATTERNS = [
   { rx: /npm_[A-Za-z0-9]{20,}/g, kind: "NPM_TOKEN", label: "npm access token", boundary: true },
   { rx: /SG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}/g, kind: "SENDGRID_KEY", label: "SendGrid API key", boundary: true },
   { rx: /(?:AKIA|ASIA)[0-9A-Z]{16}/g, kind: "AWS_KEY", label: "AWS access key", boundary: true },
+  { rx: /(?:bot)?[0-9]{5,16}:A[A-Za-z0-9_-]{30,}/g, kind: "TELEGRAM_TOKEN", label: "Telegram bot token", boundary: true },
 ];
 
 export function detectSecrets(text) {
@@ -220,9 +245,18 @@ export function detectSecrets(text) {
   return merged;
 }
 
+// Everything in a person's own message that is a secret: the known forms, and values that only the words beside them
+// give away. Names, paths and notes are checked for the known forms alone.
+export function detectTypedSecrets(text) {
+  const str = String(text || ""), sure = detectSecrets(str);
+  const taken = [...sure.map(({ start, end }) => [start, end]), ...findLockRanges(str)];
+  return [...sure, ...typedKeys(str, taken).map(({ start, end }) =>
+    ({ start, end, kind: "API_KEY", label: "Key", raw: str.slice(start, end) }))].sort((a, b) => a.start - b.start);
+}
+
 export function obfuscateDraftSecrets(text) {
   const str = String(text || "");
-  const spans = detectSecrets(str);
+  const spans = detectTypedSecrets(str);
   if (!spans.length) return { text: str, detections: [] };
 
   let out = "";
@@ -239,28 +273,13 @@ export function obfuscateDraftSecrets(text) {
     if (sessionSecrets.size >= 256 && !sessionSecrets.has(placeholder)) {
       sessionSecrets.delete(sessionSecrets.keys().next().value);
     }
-    sessionSecrets.set(placeholder, { placeholder, kind: sp.kind, label: sp.label, raw: sp.raw });
+    if (!sessionSecrets.has(placeholder)) sessionSecrets.set(placeholder, { placeholder, kind: sp.kind, label: sp.label, raw: sp.raw });
     out += placeholder;
     detections.push({ placeholder, kind: sp.kind, label: sp.label, raw: sp.raw });
     cursor = sp.end;
   }
   out += str.slice(cursor);
   return { text: out, detections };
-}
-
-function replacePlaceholderInInput(inputEl, oldPh, newPh, onValueChange) {
-  if (!inputEl || inputEl.isConnected === false || oldPh === newPh ||
-      !sessionSecrets.has(oldPh) || !/^\$\$[A-Z0-9_]+_[A-F0-9]{8}:L\$\$$/.test(newPh)) return;
-  const cur = String(inputEl.value || "");
-  if (!cur.includes(oldPh)) return;
-  const next = cur.split(oldPh).join(newPh);
-  inputEl.value = next;
-  const entry = sessionSecrets.get(oldPh);
-  if (entry) {
-    sessionSecrets.delete(oldPh);
-    sessionSecrets.set(newPh, { ...entry, placeholder: newPh });
-  }
-  if (onValueChange) onValueChange(next);
 }
 
 export function renderSecretBar(barEl, inputEl, onValueChange) {
@@ -330,6 +349,18 @@ export function credentialSettingsLinks() {
   return el("span", { class: "hint" }, "Connect accounts in ",
     el("a", { class: "link", href: "#/models", text: "Models" }), " or ",
     el("a", { class: "link", href: "#/plugins", text: "Plugins" }), ".");
+}
+
+// A name or a preview has no use for a lock.
+export function withoutLocks(text) {
+  return String(text || "").replace(/\$\$[A-Z0-9_]+_[A-F0-9]{8}:L\$\$/g, "(hidden key)");
+}
+
+// A message with a mark in the place of each lock. `render` turns the text between them into nodes.
+export function withHiddenKeys(text, render = part => [part]) {
+  return String(text || "").split(/(\$\$[A-Z0-9_]+_[A-F0-9]{8}:L\$\$)/).flatMap(part => !part ? [] : LOCK.test(part)
+    ? [el("span", { class: "hidden-key", title: "Eva hid this key. The model got a placeholder in its place.", text: "Key hidden" })]
+    : render(part));
 }
 
 // Durable fields, including commands and approval notes, cannot use
@@ -407,9 +438,10 @@ export function attachPastedSecretGuard({
     const before = curVal.slice(0, selStart);
     const after = curVal.slice(selEnd);
     const candidate = before + rawClip + after;
-    const contextual = detectSecrets(candidate).some((sp) => sp.start < selStart + rawClip.length && sp.end > selStart);
+    const detect = onWarn ? detectSecrets : detectTypedSecrets;
+    const contextual = detect(candidate).some((sp) => sp.start < selStart + rawClip.length && sp.end > selStart);
     const scan = contextual ? candidate : rawClip;
-    const standalone = detectSecrets(rawClip).length > 0;
+    const standalone = detect(rawClip).length > 0;
     if (!contextual && !standalone && !(onWarn && rawClip.includes(":L$$"))) return;
     ev.preventDefault();
     if (onWarn) {
@@ -417,7 +449,7 @@ export function attachPastedSecretGuard({
       return;
     }
 
-    const { text: obfText, detections } = obfuscateDraftSecrets(scan);
+    const { text: obfText } = obfuscateDraftSecrets(scan);
     const nextVal = contextual ? obfText : before + obfText + after;
     inputEl.value = nextVal;
     const nextCursor = nextVal.endsWith(after) ? nextVal.length - after.length : nextVal.length;
@@ -431,29 +463,17 @@ export function attachPastedSecretGuard({
     if (onValueChange) onValueChange(nextVal);
     if (barEl) renderSecretBar(barEl, inputEl, onValueChange);
 
-    const local = ["127.0.0.1", "localhost", "[::1]", "::1"].includes(globalThis.location?.hostname);
-    const trusted = globalThis.location?.protocol === "https:" || (local && globalThis.location?.protocol === "http:");
-    if (trusted && standalone && typeof fetch === "function" && detections.length) {
-      // Send only the pasted text, never the surrounding draft. Inline
-      // values typed after a label remain hidden even without a vault match.
-      obfuscatePastedSecrets({ text: rawClip })
-        .then((res) => {
-          if (!res) return;
-          if (typeof res.vaulted_count === "number") {
-            cachedSecretsConfig.vaulted_count = res.vaulted_count;
-          }
-          if (Array.isArray(res.detections) && res.detections.length === detections.length) {
-            for (let i = 0; i < detections.length; i += 1) {
-              const serverPh = res.detections[i]?.placeholder;
-              const localPh = detections[i]?.placeholder;
-              if (serverPh && localPh && serverPh !== localPh) {
-                replacePlaceholderInInput(inputEl, localPh, serverPh, onValueChange);
-              }
-            }
-            if (barEl) renderSecretBar(barEl, inputEl, onValueChange);
-          }
-        })
-        .catch(() => {});
-    }
+    const drafted = inputEl.value;
+    keepDraftSecrets(drafted)?.then(kept => {
+      // The person may have typed on, or gone to another page, while the host answered.
+      if (kept === drafted || inputEl.isConnected === false) return;
+      if (inputEl.value === drafted) {
+        const cursor = inputEl.selectionStart + kept.length - drafted.length;
+        inputEl.value = kept;
+        if (onValueChange) onValueChange(kept);
+        if (globalThis.document?.activeElement === inputEl) inputEl.setSelectionRange(cursor, cursor);
+      }
+      if (barEl) renderSecretBar(barEl, inputEl, onValueChange);
+    });
   });
 }

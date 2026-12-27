@@ -9,20 +9,24 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::access::{Access, Own, Rule};
+use crate::adapter::browser::always_own;
+use crate::sort::Group;
 use crate::catalog::{
     clean_text, field_ok, is_account_id, is_service_id, is_slot, is_unicode_control, secret_ok,
     Catalog, FieldSpec, Harness, ServiceEntry, Transport,
 };
+use crate::connect::sign_in;
+use crate::known::AccessChange;
 use crate::launch::SecretString;
 use crate::mcp::{missing_program_hint, PathLookup, ProgramLookup};
+use crate::my_chrome;
+use crate::own_services;
 use crate::vault::{
     delete_secret, get_secret, has_secret, put_secret, vault_account_key, ChainedVault, Vault,
     VaultError,
 };
 use crate::{Error, MAX_ACCOUNTS, MAX_STORE, STORE_FILE, VAULT_SERVICE};
-
-mod sharing;
-pub use sharing::ToolSharing;
 
 const BAD_FOLDER: &str = "Choose an existing project folder on the computer running Eva.";
 const INVALID_PI_NAMES: &str = "Choose distinct Pi tool names using letters, numbers, underscores, dots or hyphens. Pi treats dots and hyphens as underscores.";
@@ -36,6 +40,24 @@ enum InitialAccess {
     Standard,
     Off,
     FirstConnection,
+}
+
+/// The only agents, or the only chat, that may use an account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnlyFor {
+    Agents(Vec<String>),
+    Chat { agent: String, thread: String },
+}
+
+impl OnlyFor {
+    /// Whether this agent may use the account in this chat.
+    pub fn includes(&self, agent: &str, chat: Option<&str>) -> bool {
+        match self {
+            Self::Agents(ids) => ids.iter().any(|id| id == agent),
+            Self::Chat { agent: only, thread } => only == agent && chat == Some(thread.as_str()),
+        }
+    }
 }
 
 /// Per-harness and per-project enable switches stored for an account.
@@ -61,8 +83,58 @@ pub struct AccountEnabled {
     pub codex_chat_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub claude_chat_tools: Vec<String>,
+    /// `None` means every agent that the other settings allow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_for: Option<OnlyFor>,
+    /// Switched off for everyone. The other choices stay for when it is on again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    /// Programs that get every tool that runs without a question, also a later one. The four lists
+    /// above say what each program has now.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub follows: BTreeSet<Program>,
     pub harnesses: BTreeMap<String, bool>,
     pub projects: BTreeMap<String, bool>,
+}
+
+/// A program whose chats can use the tools of an app through Eva.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Program {
+    Claude,
+    Codex,
+    Omp,
+    Pi,
+}
+
+impl Program {
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Omp, Self::Pi];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Omp => "OMP",
+            Self::Pi => "Pi",
+        }
+    }
+
+    /// The tools with names this program can take.
+    fn fitting(self, names: &[String]) -> Vec<String> {
+        let mut kept: Vec<String> = Vec::new();
+        for name in names {
+            kept.push(name.clone());
+            let fits = match self {
+                Self::Claude | Self::Codex => validate_cli_names(&kept).is_ok(),
+                Self::Omp => !name.contains(['*', '?', '[', ']']),
+                Self::Pi => valid_pi_chat_names(&kept),
+            };
+            if !fits {
+                kept.pop();
+            }
+        }
+        kept
+    }
 }
 
 impl AccountEnabled {
@@ -73,6 +145,46 @@ impl AccountEnabled {
             &mut self.codex_chat_tools,
             &mut self.claude_chat_tools,
         ]
+    }
+
+    /// The tools this program has now.
+    pub fn program_tools(&self, program: Program) -> &[String] {
+        match program {
+            Program::Claude => &self.claude_chat_tools,
+            Program::Codex => &self.codex_chat_tools,
+            Program::Omp => &self.omp_chat_tools,
+            Program::Pi => &self.pi_chat_tools,
+        }
+    }
+
+    /// Whether this program may use the account in a chat.
+    pub fn shares_with(&self, program: Program) -> bool {
+        self.follows.contains(&program) || !self.program_tools(program).is_empty()
+    }
+
+    fn program_tools_mut(&mut self, program: Program) -> &mut Vec<String> {
+        match program {
+            Program::Claude => &mut self.claude_chat_tools,
+            Program::Codex => &mut self.codex_chat_tools,
+            Program::Omp => &mut self.omp_chat_tools,
+            Program::Pi => &mut self.pi_chat_tools,
+        }
+    }
+
+    /// Take every program its tools.
+    fn close_programs(&mut self) {
+        self.chat_grants().into_iter().for_each(Vec::clear);
+        self.follows.clear();
+    }
+
+    /// Whether a program may use this account when Eva does not know which agent asks.
+    pub fn open_to_all(&self) -> bool {
+        !self.paused && self.only_for.is_none()
+    }
+
+    /// Whether this agent may use the account in this chat, as far as these two choices go.
+    pub fn includes(&self, agent: &str, chat: Option<&str>) -> bool {
+        !self.paused && self.only_for.as_ref().is_none_or(|only| only.includes(agent, chat))
     }
 
     pub fn freehand_chat_enabled(&self) -> bool {
@@ -86,7 +198,18 @@ pub struct TestedInfo {
     pub at: String,
     pub ok: bool,
     pub count: u64,
+    /// Why it did not work, in one line without keys.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+    /// The app said no to its key, so another key helps.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused_key: bool,
 }
+
+/// Where an account keeps its real `enabled` when 0.24.1 must read another one, see
+/// [`AccountRecord::enabled_before`]. That version drops this name when it saves the file, and then
+/// the app stays closed until somebody opens it again.
+const CHOSEN: &str = "enabled_now";
 
 /// One account record stored on disk in `integrations.json`.
 ///
@@ -109,13 +232,64 @@ pub struct AccountRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub managed_browser: bool,
     pub read_only: bool,
+    /// A program that gets the server itself, where Eva cannot ask, gets it for reading only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct_read_only: bool,
+    /// What the person chose for the tools.
+    #[serde(default)]
+    pub access: Access,
+    /// The tools that run without a question, written from `access` for the helpers of other
+    /// programs and for an older Eva.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_tools: Vec<String>,
+    /// From before the checks had a file of their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tested: Option<TestedInfo>,
 }
 
 impl AccountRecord {
+    /// Who may use the app as Eva 0.24.1 reads it. It ignores a limit that it has no word for, so
+    /// an app with such a limit is closed there, and it never hands over a server that only reads.
+    fn enabled_before(&self) -> AccountEnabled {
+        let off = Group::ALL.iter().any(|group| self.access.group(*group) == Rule::Off)
+            || self.access.tools.values().any(|own| *own == Own::Off);
+        let projects = self.enabled.projects.clone();
+        if off || self.enabled.paused || self.enabled.only_for.is_some() {
+            return AccountEnabled { eva: Some(false), projects, ..AccountEnabled::default() };
+        }
+        let mut enabled = self.enabled.clone();
+        if self.reads_only_elsewhere() && !self.read_only {
+            enabled.harnesses.clear();
+        }
+        enabled
+    }
+
+    /// The other programs keep only what still runs without a question. Those that follow get all of it.
+    pub(crate) fn keep_shared_tools(&mut self) {
+        for grant in self.enabled.chat_grants() {
+            grant.retain(|name| self.allowed_tools.contains(name));
+        }
+        for program in self.enabled.follows.clone() {
+            *self.enabled.program_tools_mut(program) = program.fitting(&self.allowed_tools);
+        }
+    }
+
+    /// How a program gets the server itself. Eva cannot ask there, so it may change something only
+    /// when all of the app is on Allow, or when the person chose that before.
+    pub(crate) fn reads_only_elsewhere(&self) -> bool {
+        self.read_only || self.direct_read_only && !Group::ALL.iter().all(|group| self.access.group(*group) == Rule::Allow)
+    }
+
+    /// Whether the person signed in with the browser instead of entering a key.
+    pub fn signed_in(&self) -> bool {
+        self.has.get(sign_in::SLOT) == Some(&true)
+    }
+
+    /// The catalogue entry this account works with.
+    pub fn entry<'a>(&self, catalog: &'a Catalog) -> Option<&'a ServiceEntry> {
+        catalog.for_account(&self.service, self.signed_in())
+    }
+
     /// Claude and Codex Chat use only the exact linked folders, when set.
     pub fn allows_chat_project(&self, project: Option<&Path>) -> bool {
         let Some(path) = project else {
@@ -172,9 +346,9 @@ pub(crate) fn check_blender_program(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct StoreFile {
+pub(crate) struct StoreFile {
     version: u32,
-    accounts: BTreeMap<String, AccountRecord>,
+    pub(crate) accounts: BTreeMap<String, AccountRecord>,
 }
 
 impl StoreFile {
@@ -194,9 +368,12 @@ pub struct ProjectStatus {
 }
 
 /// User-facing view of a named plugin account (never contains secrets).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountView {
     pub id: String,
+    /// A new connection or sharing choice invalidates a temporary read grant.
+    #[serde(skip)]
+    pub native_revision: Option<String>,
     pub service: String,
     pub service_label: String,
     pub known: bool,
@@ -214,6 +391,8 @@ pub struct AccountView {
     pub read_only: bool,
     pub read_only_enforced: bool,
     #[serde(default)]
+    pub access: Access,
+    #[serde(default)]
     pub allowed_tools: Vec<String>,
     pub missing: Vec<String>,
     pub needs_key: bool,
@@ -224,6 +403,16 @@ pub struct AccountView {
     pub runs: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_on: Option<bool>,
+    /// Connected with a sign-in in the browser. True also while the key store does not answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signed_in: bool,
+}
+
+impl AccountView {
+    /// The catalogue entry this account works with.
+    pub fn entry<'a>(&self, catalog: &'a Catalog) -> Option<&'a ServiceEntry> {
+        catalog.for_account(&self.service, self.signed_in)
+    }
 }
 
 /// Summary of one plugin service from the catalogue and its local account/key status.
@@ -311,9 +500,38 @@ impl<V: Vault> PluginStore<V> {
         }
     }
 
-    /// Create a store using the embedded default catalogue.
+    /// Create a store using the embedded default catalogue and the servers the person added.
     pub fn with_default_catalog(data_dir: impl Into<PathBuf>, vault: V) -> Result<Self, Error> {
-        Ok(Self::new(data_dir, Catalog::default_shipped()?, vault))
+        let dir = data_dir.into();
+        let catalog = Catalog::default_shipped()?.with_own(own_services::load(&dir));
+        Ok(Self::new(dir, catalog, vault))
+    }
+
+    /// Save a server the person added, so accounts can use it. Returns the entry with its id.
+    pub fn add_own_service(&mut self, entry: ServiceEntry) -> Result<ServiceEntry, Error> {
+        let (_guard, _) = self.load_for_update()?;
+        let saved = own_services::add(&self.data_dir, entry)?;
+        self.catalog = Catalog::default_shipped()?.with_own(own_services::load(&self.data_dir));
+        Ok(saved)
+    }
+
+    /// Take a server out of the list again when no account came to use it.
+    pub(crate) fn forget_unused_service(&self, service: &str) -> Result<(), Error> {
+        let (_guard, store) = self.load_for_update()?;
+        if !own_services::is_own_service(service) || store.accounts.values().any(|a| a.service == service) {
+            return Ok(());
+        }
+        own_services::remove(&self.data_dir, service)
+    }
+
+    /// Say in the list which tools a server the person added has, once a check has seen them.
+    pub fn describe_own_service(&self, account_id: &str, tools: &[String]) -> Result<(), Error> {
+        let (_guard, store) = self.load_for_update()?;
+        let service = &find_account(&store.accounts, account_id)?.service;
+        match self.catalog.get(service).filter(|e| own_services::is_own_service(&e.id)) {
+            Some(entry) => own_services::describe(&self.data_dir, entry, tools),
+            None => Ok(()),
+        }
     }
 
     /// Set an optional root directory for resolving `native_plugins/*.py` scripts.
@@ -473,9 +691,13 @@ impl<V: Vault> PluginStore<V> {
         forget: &[&str],
         initial: InitialAccess,
     ) -> Result<AccountView, Error> {
+        let signed_in = match account_id {
+            Some(id) => self.load_accounts()?.get(id).is_some_and(AccountRecord::signed_in),
+            None => secrets.contains_key(sign_in::SLOT),
+        };
         let entry = self
             .catalog
-            .get(service)
+            .for_account(service, signed_in)
             .ok_or_else(Error::no_service)?;
         if entry.id == "firecrawl-local" {
             if let Some(issue) = self.adapter_state(entry).issue() {
@@ -495,7 +717,9 @@ impl<V: Vault> PluginStore<V> {
 
         let (_guard, mut store) = self.load_for_update()?;
         let is_new = account_id.is_none();
-        if initial == InitialAccess::FirstConnection
+        // There is one signed-in Chrome on a computer. A second account would add nothing.
+        let single = initial == InitialAccess::FirstConnection || (is_new && entry.id == my_chrome::SERVICE);
+        if single
             && store.accounts.values().any(|a| a.service == entry.id)
         {
             return Err(Error::conflict("This plugin already has a connection. Refresh to see it."));
@@ -519,12 +743,14 @@ impl<V: Vault> PluginStore<V> {
                     created: now_utc(),
                     updated: String::new(),
                     native_revision: None,
-                    managed_browser: false,
+                    managed_browser: always_own(&entry.id),
                     enabled: AccountEnabled {
-                        eva: Some(initial == InitialAccess::Standard && !matches!(entry.id.as_str(), "neptune-memory" | "firecrawl-local")),
+                        eva: Some(initial == InitialAccess::Standard && !matches!(entry.id.as_str(), "neptune-memory" | "firecrawl-local" | my_chrome::SERVICE)),
                         ..AccountEnabled::default()
                     },
-                    read_only: matches!(entry.id.as_str(), "github-cli" | "notion-cli" | "firecrawl-local") || entry.read_only_enforced(),
+                    read_only: matches!(entry.id.as_str(), "github-cli" | "notion-cli" | "firecrawl-local") || entry.reads_only_at_first(),
+                    direct_read_only: entry.read_only_enforced() && !entry.reads_only_at_first(),
+                    access: Access::default(),
                     allowed_tools: Vec::new(),
                     tested: None,
                 };
@@ -560,9 +786,7 @@ impl<V: Vault> PluginStore<V> {
             if !is_new {
                 record.native_revision = Some(random_hex_16()?);
             }
-            for grant in record.enabled.chat_grants() {
-                grant.clear();
-            }
+            record.enabled.close_programs();
         }
         record.fields = next_fields;
         record.label = label.clone();
@@ -592,6 +816,7 @@ impl<V: Vault> PluginStore<V> {
         // revisions even if a sharing check and account edit take the same second.
         record.updated = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         record.tested = None;
+        self.update_known(&ident, |known| known.tested = None)?;
 
         let view = self.view_record(&record, None);
         store.accounts.insert(ident, record);
@@ -617,7 +842,7 @@ impl<V: Vault> PluginStore<V> {
     pub fn delete_account(&self, account_id: &str) -> Result<DeleteResult, Error> {
         let (_guard, mut store) = self.load_for_update()?;
         let record = find_account(&store.accounts, account_id)?.clone();
-        let entry = self.catalog.get(&record.service);
+        let entry = record.entry(&self.catalog);
 
         let mut slots: BTreeSet<String> = record.has.keys().cloned().collect();
         if let Some(e) = entry {
@@ -637,6 +862,10 @@ impl<V: Vault> PluginStore<V> {
 
         store.accounts.remove(account_id);
         self.write_store_atomic(&store)?;
+        self.forget_known(account_id)?;
+        if own_services::is_own_service(&record.service) && !store.accounts.values().any(|a| a.service == record.service) {
+            own_services::remove(&self.data_dir, &record.service)?;
+        }
 
         let message = if all_gone {
             "Account removed.".to_string()
@@ -802,11 +1031,46 @@ impl<V: Vault> PluginStore<V> {
         record.native_revision = Some(random_hex_16()?);
         record.managed_browser = managed;
         record.tested = None;
+        self.update_known(id, |known| known.tested = None)?;
         record.updated = now_utc();
         self.write_store_atomic(&store)
     }
 
     /// OMP Chat can only receive exact tool names separately approved on the account.
+    /// Limit an account to some agents or to one chat, or open it to every agent again.
+    ///
+    /// Programs that start outside Eva's chats have no agent, so a limited account leaves them.
+    pub fn set_only_for(&self, account_id: &str, only_for: Option<OnlyFor>) -> Result<(), Error> {
+        let (_guard, mut store) = self.load_for_update()?;
+        find_account(&store.accounts, account_id)?;
+        let Some(record) = store.accounts.get_mut(account_id) else { return Err(Error::no_account()) };
+        if record.enabled.only_for == only_for {
+            return Ok(());
+        }
+        if only_for.is_some() {
+            record.enabled.freehand_chat_only = record.enabled.freehand_chat_enabled();
+            record.enabled.harnesses.clear();
+        }
+        record.enabled.only_for = only_for;
+        record.native_revision = Some(random_hex_16()?);
+        record.updated = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        self.write_store_atomic(&store)
+    }
+
+    /// Switch an account off for everyone, or on again with the choices it had.
+    pub fn set_paused(&self, account_id: &str, paused: bool) -> Result<(), Error> {
+        let (_guard, mut store) = self.load_for_update()?;
+        find_account(&store.accounts, account_id)?;
+        let Some(record) = store.accounts.get_mut(account_id) else { return Err(Error::no_account()) };
+        if record.enabled.paused != paused {
+            record.enabled.paused = paused;
+            record.native_revision = Some(random_hex_16()?);
+            record.updated = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+            self.write_store_atomic(&store)?;
+        }
+        Ok(())
+    }
+
     pub fn set_omp_chat_tools(&self, account_id: &str, names: &[String]) -> Result<(), Error> {
         self.set_chat_tools(account_id, names, |enabled| &mut enabled.omp_chat_tools)
     }
@@ -847,6 +1111,7 @@ impl<V: Vault> PluginStore<V> {
         }
         *target(&mut record.enabled) = names.iter().cloned().collect::<BTreeSet<_>>()
             .into_iter().collect();
+        record.enabled.follows.clear();
         record.updated = now_utc();
         self.write_store_atomic(&store)
     }
@@ -876,36 +1141,55 @@ impl<V: Vault> PluginStore<V> {
         target: fn(&AccountEnabled) -> &[String],
     ) -> Result<Vec<AccountRecord>, Error> {
         Ok(self.load_accounts()?.into_values().filter(|account| {
-            !target(&account.enabled).is_empty()
-                && self.catalog.get(&account.service).is_some_and(|entry| {
+            !account.enabled.paused
+                && !target(&account.enabled).is_empty()
+                && account.entry(&self.catalog).is_some_and(|entry| {
                     entry.transport != Transport::None && missing_slots(account, entry).is_empty()
                 })
         }).collect())
     }
 
-    /// Record the result of a live connection/tool-list test on an account.
+    /// Let the chats of a program use every tool that runs without a question, or none.
+    pub fn set_program(&self, account_id: &str, program: Program, on: bool) -> Result<(), Error> {
+        let (_guard, mut store) = self.load_for_update()?;
+        let record = store.accounts.get_mut(account_id).ok_or_else(Error::no_account)?;
+        if on {
+            record.enabled.follows.insert(program);
+            record.keep_shared_tools();
+        } else {
+            record.enabled.follows.remove(&program);
+            record.enabled.program_tools_mut(program).clear();
+        }
+        record.updated = now_utc();
+        self.write_store_atomic(&store)
+    }
+
+    /// Record the result of a live connection/tool-list test on an account. The account itself and
+    /// what a person chose for it stay as they are.
     pub fn record_tested(
         &self,
         account_id: &str,
         ok: bool,
         count: u64,
     ) -> Result<AccountView, Error> {
-        let (_guard, mut store) = self.load_for_update()?;
-        let id = find_account_record_any(&store.accounts, account_id)?.id.clone();
-        let record = store
-            .accounts
-            .get_mut(&id)
-            .ok_or_else(Error::no_account)?;
-        let now = now_utc();
-        record.tested = Some(TestedInfo {
-            at: now.clone(),
-            ok,
-            count,
-        });
-        record.updated = now;
-        let record_clone = record.clone();
-        self.write_store_atomic(&store)?;
-        Ok(self.view_record(&record_clone, None))
+        let (_guard, store) = self.load_for_update()?;
+        let record = find_account_record_any(&store.accounts, account_id)?;
+        let tested = TestedInfo { at: now_utc(), ok, count, why: String::new(), refused_key: false };
+        self.update_known(&record.id, |known| known.tested = Some(tested))?;
+        Ok(self.view_record(record, None))
+    }
+
+    /// Keep why the last test failed. `why` must be free of keys: it is saved and shown.
+    pub fn record_trouble(&self, account_id: &str, why: &str, refused_key: bool) -> Result<(), Error> {
+        let (_guard, store) = self.load_for_update()?;
+        let id = &find_account_record_any(&store.accounts, account_id)?.id;
+        self.update_known(id, |known| {
+            if let Some(tested) = known.tested.as_mut().filter(|tested| !tested.ok) {
+                tested.why = clean_text(why, 400);
+                tested.refused_key = refused_key;
+            }
+        })?;
+        Ok(())
     }
 
     /// Verify whether a saved account has all required settings, readable vault secrets,
@@ -917,10 +1201,7 @@ impl<V: Vault> PluginStore<V> {
     ) -> Result<AccountReadiness, Error> {
         let store = self.load_store()?;
         let record = find_account_record_any(&store.accounts, account_query)?;
-        let entry = self
-            .catalog
-            .get(&record.service)
-            .ok_or_else(Error::no_service)?;
+        let entry = record.entry(&self.catalog).ok_or_else(Error::no_service)?;
 
         let mut missing_fields = Vec::new();
         let mut missing_secrets = Vec::new();
@@ -935,7 +1216,7 @@ impl<V: Vault> PluginStore<V> {
                 if record.has.get(&field.slot).copied() != Some(true) {
                     missing_secrets.push(field.slot.clone());
                     issues.push(format!(
-                        "{} needs its {} saved in Plugins before it can connect.",
+                        "{} needs its {} saved before it can connect.",
                         entry.label, field.label
                     ));
                 } else {
@@ -945,10 +1226,7 @@ impl<V: Vault> PluginStore<V> {
                         }
                         Ok(_) => {
                             missing_secrets.push(field.slot.clone());
-                            issues.push(format!(
-                                "The saved {} for {} is missing from the credential vault; save it again in Plugins.",
-                                field.label, entry.label
-                            ));
+                            issues.push(unavailable_key(&field.label, &entry.label));
                         }
                         Err(err) => {
                             missing_secrets.push(field.slot.clone());
@@ -972,11 +1250,11 @@ impl<V: Vault> PluginStore<V> {
         let adapter = self.adapter_state(entry);
         if let Some(issue) = adapter.issue() {
             issues.push(issue);
-        } else if record.managed_browser && !self.browser_available(entry) {
-            issues.push(crate::adapter::browser::UNAVAILABLE.into());
         } else if let Some(program) = adapter.missing_launcher(programs) {
             missing_programs.push(program.to_string());
             issues.push(missing_program_hint(&entry.label, program));
+        } else if record.managed_browser && !self.browser_available(entry) {
+            issues.push(crate::adapter::browser::UNAVAILABLE.into());
         }
 
         if let Err(err) = check_blender_program(record, programs) {
@@ -1039,11 +1317,10 @@ impl<V: Vault> PluginStore<V> {
         let on = on || matches!(record.service.as_str(), "github-cli" | "notion-cli" | "firecrawl-local");
         if record.read_only != on {
             record.native_revision = Some(random_hex_16()?);
-            for grant in record.enabled.chat_grants() {
-                grant.clear();
-            }
+            record.enabled.close_programs();
         }
         record.read_only = on;
+        record.direct_read_only &= on;
         record.updated = now_utc();
         let record_clone = record.clone();
         self.write_store_atomic(&store)?;
@@ -1057,66 +1334,34 @@ impl<V: Vault> PluginStore<V> {
         Ok(record.allowed_tools.clone())
     }
 
-    /// Replace the list of tool names allowed to run without asking for this account.
-    ///
-    /// Stored with the account in `integrations.json`, never in the credential vault.
+    /// Make exactly these tools run without asking. Any other tool that did asks from now on.
     pub fn set_allowed_tools(
         &self,
         account_id: &str,
         tools: &[&str],
     ) -> Result<AccountView, Error> {
-        let mut unique = BTreeSet::new();
-        for &raw in tools {
-            unique.insert(validate_tool_name(raw)?);
-        }
-        let (_guard, mut store) = self.load_for_update()?;
-        let record = store
-            .accounts
-            .get_mut(account_id)
-            .ok_or_else(Error::no_account)?;
-        record.allowed_tools = unique.into_iter().collect();
-        for grant in record.enabled.chat_grants() {
-            grant.retain(|name| record.allowed_tools.contains(name));
-        }
-        record.updated = now_utc();
-        let record_clone = record.clone();
-        self.write_store_atomic(&store)?;
-        Ok(self.view_record(&record_clone, None))
+        let names = tools.iter().map(|raw| validate_tool_name(raw)).collect::<Result<BTreeSet<_>, _>>()?;
+        let names: Vec<String> = names.into_iter().collect();
+        let before = self.allowed_tools(account_id)?;
+        let asks = before.iter().filter(|name| !names.contains(name)).map(|name| (name.clone(), Some(Rule::Ask)));
+        let runs = names.iter().map(|name| (name.clone(), Some(Rule::Allow)));
+        let change = AccessChange { tools: asks.chain(runs).collect(), ..AccessChange::default() };
+        Ok(self.change_access(account_id, &change)?.account)
     }
 
     /// Allow one tool name to run without asking for this account.
     pub fn allow_tool(&self, account_id: &str, tool: &str) -> Result<AccountView, Error> {
-        let clean = validate_tool_name(tool)?;
-        let (_guard, mut store) = self.load_for_update()?;
-        let record = store
-            .accounts
-            .get_mut(account_id)
-            .ok_or_else(Error::no_account)?;
-        let mut unique: BTreeSet<String> = record.allowed_tools.iter().cloned().collect();
-        unique.insert(clean);
-        record.allowed_tools = unique.into_iter().collect();
-        record.updated = now_utc();
-        let record_clone = record.clone();
-        self.write_store_atomic(&store)?;
-        Ok(self.view_record(&record_clone, None))
+        self.set_tool(account_id, tool, Rule::Allow)
     }
 
-    /// Remove one tool name from the account's allowed-without-asking list.
+    /// Ask about one tool again.
     pub fn disallow_tool(&self, account_id: &str, tool: &str) -> Result<AccountView, Error> {
-        let clean = validate_tool_name(tool)?;
-        let (_guard, mut store) = self.load_for_update()?;
-        let record = store
-            .accounts
-            .get_mut(account_id)
-            .ok_or_else(Error::no_account)?;
-        record.allowed_tools.retain(|t| t != &clean);
-        for grant in record.enabled.chat_grants() {
-            grant.retain(|t| t != &clean);
-        }
-        record.updated = now_utc();
-        let record_clone = record.clone();
-        self.write_store_atomic(&store)?;
-        Ok(self.view_record(&record_clone, None))
+        self.set_tool(account_id, tool, Rule::Ask)
+    }
+
+    fn set_tool(&self, account_id: &str, tool: &str, rule: Rule) -> Result<AccountView, Error> {
+        let change = AccessChange { tools: BTreeMap::from([(validate_tool_name(tool)?, Some(rule))]), ..AccessChange::default() };
+        Ok(self.change_access(account_id, &change)?.account)
     }
 
     /// Switch on in `to_project` the accounts that are enabled in `from_project`.
@@ -1190,7 +1435,7 @@ impl<V: Vault> PluginStore<V> {
     pub fn secret(&self, account_id: &str, slot: &str) -> Result<SecretString, Error> {
         let store = self.load_store()?;
         let record = find_account(&store.accounts, account_id)?;
-        let entry = self.catalog.get(&record.service);
+        let entry = record.entry(&self.catalog);
         let field = entry
             .and_then(|e| e.fields.iter().find(|f| f.slot == slot))
             .filter(|f| f.secret);
@@ -1216,11 +1461,8 @@ impl<V: Vault> PluginStore<V> {
     ) -> Result<SecretString, Error> {
         let value = get_secret(&self.vault, &record.id, &field.slot)?;
         match value {
-            Some(v) if !v.is_empty() => Ok(SecretString::new(v)),
-            _ => Err(Error::validation(format!(
-                "The saved {} of {} is missing from the system credential vault; save it again in Plugins.",
-                field.label, record.name
-            ))),
+            Some(v) if !v.is_empty() => self.to_send(record, &field.slot, v).map(SecretString::new),
+            _ => Err(Error::validation(unavailable_key(&field.label, &record.name))),
         }
     }
 
@@ -1230,9 +1472,15 @@ impl<V: Vault> PluginStore<V> {
 
     // Every writer replaces the whole JSON file. Lock a stable sibling before
     // reading, including for CLI writes and connection-test metadata updates.
-    fn load_for_update(&self) -> Result<(File, StoreFile), Error> {
+    pub(crate) fn load_for_update(&self) -> Result<(File, StoreFile), Error> {
+        let lock = self.lock(".integrations.lock")?;
+        Ok((lock, self.load_store()?))
+    }
+
+    /// Wait for a file lock that other Eva programs use too.
+    pub(crate) fn lock(&self, name: &str) -> Result<File, Error> {
         fs::create_dir_all(&self.data_dir).map_err(|_| Error::damaged())?;
-        let path = self.data_dir.join(".integrations.lock");
+        let path = self.data_dir.join(name);
         if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
             return Err(Error::damaged());
         }
@@ -1246,7 +1494,7 @@ impl<V: Vault> PluginStore<V> {
         let lock = options.open(path).map_err(|_| Error::damaged())?;
         lock.lock()
             .map_err(|_| Error::conflict("Plugins are busy. Try again."))?;
-        Ok((lock, self.load_store()?))
+        Ok(lock)
     }
 
     fn load_store(&self) -> Result<StoreFile, Error> {
@@ -1281,7 +1529,8 @@ impl<V: Vault> PluginStore<V> {
 
         let mut accounts = BTreeMap::new();
         for (ident, raw_rec) in raw_accounts {
-            if let Some(rec) = parse_record(raw_rec, ident) {
+            if let Some(mut rec) = parse_record(raw_rec, ident) {
+                my_chrome::restrict(&mut rec);
                 accounts.insert(ident.clone(), rec);
             }
         }
@@ -1291,18 +1540,48 @@ impl<V: Vault> PluginStore<V> {
         })
     }
 
-    fn write_store_atomic(&self, store: &StoreFile) -> Result<(), Error> {
-        fs::create_dir_all(&self.data_dir).map_err(|_| Error::damaged())?;
-        let target = self.store_path();
-        let suffix = random_hex_16()?;
-        let tmp_path = self.data_dir.join(format!("{STORE_FILE}.tmp.{suffix}"));
-        let serialized = serde_json::to_string_pretty(store).map_err(|_| Error::damaged())?;
+    /// A test version of Eva saved limits that 0.24.1 overlooks. Close those apps there too, once.
+    pub fn close_for_older_versions(&self) -> Result<(), Error> {
+        let (_guard, store) = self.load_for_update()?;
+        let raw: Value = fs::read(self.store_path()).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+        let open = |(id, record): (&String, &AccountRecord)| {
+            record.enabled_before() != record.enabled && raw["accounts"][id][CHOSEN].is_null()
+        };
+        if store.accounts.iter().any(open) {
+            self.write_store_atomic(&store)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_store_atomic(&self, store: &StoreFile) -> Result<(), Error> {
+        if store.accounts.values().any(my_chrome::overshared) {
+            return Err(Error::validation(my_chrome::EVA_ONLY));
+        }
+        let mut saved = serde_json::to_value(store).map_err(|_| Error::damaged())?;
+        for (id, record) in &store.accounts {
+            let before = record.enabled_before();
+            if before != record.enabled {
+                let account = &mut saved["accounts"][id];
+                account[CHOSEN] = account["enabled"].take();
+                account["enabled"] = serde_json::to_value(before).map_err(|_| Error::damaged())?;
+            }
+        }
+        let serialized = serde_json::to_string_pretty(&saved).map_err(|_| Error::damaged())?;
         if serialized.len() > MAX_STORE {
             return Err(Error::validation("These settings exceed the Plugins storage limit."));
         }
+        self.replace_file(STORE_FILE, serialized.as_bytes())
+    }
+
+    /// Write a whole file of the data folder, so that a reader never sees half of it.
+    pub(crate) fn replace_file(&self, name: &str, bytes: &[u8]) -> Result<(), Error> {
+        fs::create_dir_all(&self.data_dir).map_err(|_| Error::damaged())?;
+        let target = self.data_dir.join(name);
+        let suffix = random_hex_16()?;
+        let tmp_path = self.data_dir.join(format!("{name}.tmp.{suffix}"));
         {
             let mut f = File::create(&tmp_path).map_err(|_| Error::damaged())?;
-            f.write_all(serialized.as_bytes())
+            f.write_all(bytes)
                 .map_err(|_| Error::damaged())?;
             f.sync_all().map_err(|_| Error::damaged())?;
         }
@@ -1313,8 +1592,8 @@ impl<V: Vault> PluginStore<V> {
         Ok(())
     }
 
-    fn view_record(&self, record: &AccountRecord, root: Option<&Path>) -> AccountView {
-        let entry = self.catalog.get(&record.service);
+    pub(crate) fn view_record(&self, record: &AccountRecord, root: Option<&Path>) -> AccountView {
+        let entry = record.entry(&self.catalog);
         let harnesses: BTreeMap<String, bool> = Harness::ALL
             .iter()
             .map(|h| {
@@ -1340,10 +1619,11 @@ impl<V: Vault> PluginStore<V> {
             }
             let key = vault_account_key(&record.id, slot);
             match self.vault.has(VAULT_SERVICE, &key) {
-                Ok(true) | Err(VaultError::Unavailable) => {
+                // Nobody can tell while the vault is closed, so what was saved counts.
+                Ok(true) | Err(VaultError::Unavailable | VaultError::Backend(_)) => {
                     effective_has.insert(slot.clone(), true);
                 }
-                Ok(false) | Err(VaultError::NotFound) | Err(VaultError::Backend(_)) => {}
+                Ok(false) | Err(VaultError::NotFound) => {}
             }
         }
         let missing = entry
@@ -1369,6 +1649,7 @@ impl<V: Vault> PluginStore<V> {
 
         AccountView {
             id: record.id.clone(),
+            native_revision: record.native_revision.clone(),
             service: record.service.clone(),
             service_label: entry
                 .map(|e| e.label.clone())
@@ -1386,13 +1667,15 @@ impl<V: Vault> PluginStore<V> {
             read_only: record.read_only,
             managed_browser: record.managed_browser,
             read_only_enforced: entry.is_some_and(ServiceEntry::read_only_enforced),
+            access: record.access.clone(),
             allowed_tools: record.allowed_tools.clone(),
             missing,
             needs_key,
-            tested: record.tested.clone(),
+            tested: self.known(&record.id).tested.or_else(|| record.tested.clone()),
             ready,
             runs,
             project_on,
+            signed_in: record.signed_in(),
         }
     }
 }
@@ -1400,6 +1683,16 @@ impl<V: Vault> PluginStore<V> {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+// A locked keyring can also return no item. Avoid asking users to replace
+// working credentials until the host's vault is accessible.
+pub(crate) fn unavailable_key(field: &str, account: &str) -> String {
+    format!(
+        "The saved {field} for {account} may be locked or missing from the system credential vault. \
+         Unlock the vault on the computer running Eva and test again. \
+         If the key is still missing, update it in Plugins."
+    )
+}
 
 pub(crate) fn now_utc() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
@@ -1511,7 +1804,7 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
     }
 
     let harness_ids: Vec<&str> = Harness::ALL.iter().map(|h| h.id()).collect();
-    let enabled_obj = obj.get("enabled").and_then(Value::as_object);
+    let enabled_obj = [CHOSEN, "enabled"].into_iter().find_map(|key| obj.get(key)?.as_object());
     // Inspect the original map before parse_bool_map drops false entries.
     // A previous explicit "off" must not become an inherited "on".
     let legacy_chat = enabled_obj.is_none_or(|settings| {
@@ -1563,6 +1856,13 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
             enabled_obj.and_then(|e| e.get("harnesses")),
             Some(&harness_ids),
         ),
+        // A limit Eva cannot read leaves nobody, never everybody.
+        only_for: enabled_obj
+            .and_then(|e| e.get("only_for"))
+            .filter(|v| !v.is_null())
+            .map(|v| serde_json::from_value(v.clone()).unwrap_or(OnlyFor::Agents(Vec::new()))),
+        paused: enabled_obj.and_then(|e| e.get("paused")).is_some_and(|v| v.as_bool() != Some(false)),
+        follows: enabled_obj.and_then(|e| e.get("follows")).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
         projects,
     };
 
@@ -1577,7 +1877,9 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
                 .map(|s| clean_text(s, 40))
                 .unwrap_or_default();
             let count = t.get("count").and_then(Value::as_u64).unwrap_or(0);
-            Some(TestedInfo { at, ok, count })
+            let why = clean_text(t.get("why").and_then(Value::as_str).unwrap_or_default(), 400);
+            let refused_key = t.get("refused_key") == Some(&Value::Bool(true));
+            Some(TestedInfo { at, ok, count, why, refused_key })
         });
 
     Some(AccountRecord {
@@ -1602,8 +1904,14 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
             Some(value) => Some(value.as_str().filter(|s| is_account_id(s))?.to_owned()),
             None => None,
         },
-        managed_browser: obj.get("managed_browser").and_then(Value::as_bool) == Some(true),
+        managed_browser: always_own(service) || obj.get("managed_browser").and_then(Value::as_bool) == Some(true),
         read_only: obj.get("read_only").and_then(Value::as_bool) == Some(true),
+        direct_read_only: obj.get("direct_read_only").and_then(Value::as_bool) == Some(true),
+        // An account from before the three groups has only the list. Choices that cannot be read ask.
+        access: obj.get("access").map_or_else(
+            || Access::from_before(&allowed_tools),
+            |access| serde_json::from_value(access.clone()).unwrap_or_default(),
+        ),
         allowed_tools,
         tested,
     })
@@ -1643,7 +1951,7 @@ fn is_valid_tool_name(s: &str) -> bool {
         && !s.chars().any(|c| is_unicode_control(c) || c.is_whitespace())
 }
 
-fn validate_tool_name(raw: &str) -> Result<String, Error> {
+pub(crate) fn validate_tool_name(raw: &str) -> Result<String, Error> {
     let trimmed = raw.trim();
     if !is_valid_tool_name(trimmed) {
         return Err(Error::validation(
@@ -2003,6 +2311,7 @@ fn set_project(record: &mut AccountRecord, root: &Path, on: bool) {
     if old_len > 0 && (projects.is_empty() || projects.len() > old_len) {
         record.enabled.codex_chat_tools.clear();
         record.enabled.claude_chat_tools.clear();
+        record.enabled.follows.retain(|program| !matches!(program, Program::Codex | Program::Claude));
     }
     record.enabled.projects = projects;
 }

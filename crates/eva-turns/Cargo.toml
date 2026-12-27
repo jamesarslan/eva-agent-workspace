@@ -1,8 +1,8 @@
 [package]
 name = "eva-turns"
-version = "0.24.1"
+version = "0.28.0"
 edition = "2021"
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 authors.workspace = true
 readme.workspace = true
@@ -10,11 +10,20 @@ description = "Runs one chat turn through the harness over the configured model 
 publish = false
 
 [dependencies]
+eva-endpoints = { path = "../eva-endpoints" }
+eva-files = { path = "../eva-files" }
 eva-harness = { path = "../eva-harness" }
+eva-model-api = { path = "../eva-model-api" }
+eva-model-codex = { path = "../eva-model-codex" }
 eva-model-vertex = { path = "../eva-model-vertex" }
 eva-router = { path = "../eva-router" }
+eva-signin-openai = { path = "../eva-signin-openai" }
+eva-video = { path = "../eva-video" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

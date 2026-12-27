@@ -2,14 +2,16 @@
 
 mod common;
 
+#[cfg(feature = "full")]
 #[cfg(unix)]
 use common::{wait_child_with_timeout, DEFAULT_CMD_TIMEOUT};
-use common::{accept_with_timeout, run_eva_cmd, write_fake_executable, DEFAULT_ACCEPT_TIMEOUT};
+use common::{accept_model_request, run_eva_cmd, write_fake_executable, DEFAULT_ACCEPT_TIMEOUT};
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "full")]
 #[cfg(unix)]
 use std::process::Stdio;
 use std::process::{Command, Output};
@@ -70,7 +72,7 @@ fn eva_command(args: &[&str], scratch: &ScratchDir) -> Command {
     let appdata = home.join("AppData").join("Roaming");
     let local_appdata = home.join("AppData").join("Local");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eva"));
-    cmd.args(args)
+    cmd.env_remove("EVA_STARTED_BY_EVA").args(args)
         .env("USERPROFILE", &home)
         .env("HOME", &home)
         .env("APPDATA", &appdata)
@@ -84,7 +86,8 @@ fn eva_command(args: &[&str], scratch: &ScratchDir) -> Command {
         .env_remove("CLOUDSDK_CONFIG")
         .env_remove("EVA_ENDPOINT_KEY")
         .env_remove("EVA_HUB_TOKEN")
-        .env_remove("EVA_VERTEX_BASE_URL");
+        .env_remove("EVA_VERTEX_BASE_URL")
+        .env_remove("EVA_VERTEX_RELAY_KEY");
     cmd
 }
 
@@ -209,7 +212,7 @@ fn start_canned_openai_server(reply_text: &str) -> (String, Arc<Mutex<Vec<Value>
     let reply = reply_text.to_string();
 
     let handle = thread::spawn(move || {
-        let Some(mut stream) = accept_with_timeout(&listener, DEFAULT_ACCEPT_TIMEOUT) else {
+        let Some(mut stream) = accept_model_request(&listener, DEFAULT_ACCEPT_TIMEOUT) else {
             return;
         };
         let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -263,6 +266,7 @@ fn start_canned_openai_server(reply_text: &str) -> (String, Arc<Mutex<Vec<Value>
     (format!("http://127.0.0.1:{port}"), bodies, handle)
 }
 
+#[cfg(feature = "full")]
 #[test]
 fn engines_status_and_plan_work_in_text_and_json_without_writing() {
     let scratch = ScratchDir::new("engines");
@@ -557,11 +561,12 @@ fn doctor_google_signin_check_only_for_vertex_and_never_prints_token() {
     let mut exp_cmd = eva_command(&["doctor", "google-signin"], &scratch);
     exp_cmd.env("PATH", &bin_exp);
     let exp_out = run_eva_cmd(&mut exp_cmd);
-    assert!(exp_out.status.success(), "expired sign-in is a warning, not a hard failure");
+    assert!(!exp_out.status.success(), "expired sign-in fails when Vertex is the first model with no API key");
     let exp_text = String::from_utf8_lossy(&exp_out.stdout);
-    assert!(exp_text.contains("[warn]"));
+    assert!(exp_text.contains("[fail]"), "{exp_text}");
     assert!(exp_text.contains("Google sign-in"));
     assert!(exp_text.contains("has run out"));
+    assert!(exp_text.contains("the model that answers first, cannot work."));
     assert!(exp_text.contains("gcloud auth application-default login"));
     assert!(exp_text.contains("--no-launch-browser"));
 
@@ -581,6 +586,7 @@ fn doctor_google_signin_check_only_for_vertex_and_never_prints_token() {
         .contains("gcloud"));
 }
 
+#[cfg(feature = "full")]
 #[cfg(unix)]
 #[test]
 fn new_commands_stay_quiet_on_broken_pipe() {
@@ -661,7 +667,7 @@ fn doctor_vertex_lane_in_eva_toml_all_states_and_never_leaks_token() {
     assert_eq!(doc["checks"][0]["title"], "Google sign-in");
     assert_eq!(doc["checks"][0]["status"], "ok");
 
-    // 2. Run out: Google's reauth error -> warn + both login forms.
+    // 2. Run out: Google's reauth error -> fail when Vertex is the first model without an API key.
     let bin_exp = scratch.path.join("bin-exp");
     write_fake_gcloud(
         &bin_exp,
@@ -670,18 +676,22 @@ fn doctor_vertex_lane_in_eva_toml_all_states_and_never_leaks_token() {
     let mut exp_cmd = eva_command(&["doctor", "google-signin", "--json"], &scratch);
     exp_cmd.env("PATH", &bin_exp);
     let exp_out = run_eva_cmd(&mut exp_cmd);
-    assert!(exp_out.status.success());
+    assert!(!exp_out.status.success());
     let exp_doc: Value = serde_json::from_slice(&exp_out.stdout).unwrap();
-    assert_eq!(exp_doc["checks"][0]["status"], "warn");
+    assert_eq!(exp_doc["checks"][0]["status"], "fail");
     assert!(exp_doc["checks"][0]["detail"]
         .as_str()
         .unwrap()
         .contains("run out"));
+    assert!(exp_doc["checks"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Demo Gemini, the model that answers first, cannot work."));
     let fix = exp_doc["checks"][0]["fix"].as_str().unwrap();
     assert!(fix.contains("Sign in again: gcloud auth application-default login"));
     assert!(fix.contains("--no-launch-browser"));
 
-    // 3. No sign-in saved.
+    // 3. No sign-in saved -> fail when Vertex is the first model without an API key.
     let bin_none = scratch.path.join("bin-none");
     write_fake_gcloud(
         &bin_none,
@@ -690,13 +700,17 @@ fn doctor_vertex_lane_in_eva_toml_all_states_and_never_leaks_token() {
     let mut none_cmd = eva_command(&["doctor", "google-signin", "--json"], &scratch);
     none_cmd.env("PATH", &bin_none);
     let none_out = run_eva_cmd(&mut none_cmd);
-    assert!(none_out.status.success());
+    assert!(!none_out.status.success());
     let none_doc: Value = serde_json::from_slice(&none_out.stdout).unwrap();
-    assert_eq!(none_doc["checks"][0]["status"], "warn");
+    assert_eq!(none_doc["checks"][0]["status"], "fail");
     assert!(none_doc["checks"][0]["detail"]
         .as_str()
         .unwrap()
         .contains("No Google sign-in is saved"));
+    assert!(none_doc["checks"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Demo Gemini, the model that answers first, cannot work."));
 
     // 4. Missing gcloud, no ADC file -> fail.
     let bin_empty = scratch.path.join("bin-empty");
@@ -786,6 +800,7 @@ fn doctor_absent_google_signin_without_vertex_lane_and_checks_lane_keys() {
     assert!(plain_text.contains("Key is set in DEMO_HOSTED_LANE_KEY."));
 }
 
+#[cfg(feature = "full")]
 #[cfg(unix)]
 #[test]
 fn service_status_marks_vertex_lane_when_signin_has_run_out() {
@@ -807,7 +822,7 @@ fn service_status_marks_vertex_lane_when_signin_has_run_out() {
     let plain_out = run_eva_cmd(&mut plain_cmd);
     assert!(plain_out.status.success());
     let plain_text = String::from_utf8_lossy(&plain_out.stdout);
-    assert!(plain_text.contains("Model lanes:"), "stdout:\n{plain_text}");
+    assert!(plain_text.contains("Models:"), "stdout:\n{plain_text}");
     assert!(plain_text.contains("Vertex Primary"), "stdout:\n{plain_text}");
     assert!(
         plain_text.contains("sign-in has run out"),
@@ -829,6 +844,7 @@ fn service_status_marks_vertex_lane_when_signin_has_run_out() {
     assert!(note.contains("eva doctor"));
 }
 
+#[cfg(feature = "full")]
 #[test]
 fn engines_install_fails_without_terminal_when_no_yes() {
     let scratch = ScratchDir::new("engines-no-tty");

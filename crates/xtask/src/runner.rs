@@ -12,11 +12,17 @@ pub const SHIPPED_BINS: [&str; 4] = ["eva", "eva-d", "wb", "eva-evals"];
 /// Additional shipped binaries on Windows (native GUI tray service).
 pub const WINDOWS_EXTRA_BINS: [&str; 1] = ["eva-tray"];
 
-/// Return the shipped binary names for the target OS.
-pub fn shipped_bins_for_os(is_windows: bool) -> Vec<&'static str> {
+/// Additional shipped binaries on a Mac: the engine that writes English speech down.
+pub const MAC_EXTRA_BINS: [&str; 1] = ["eva-ears"];
+
+/// Return the shipped binary names for the target OS, named as in [`std::env::consts::OS`].
+pub fn shipped_bins_for_os(os: &str) -> Vec<&'static str> {
     let mut bins = SHIPPED_BINS.to_vec();
-    if is_windows {
+    if os.eq_ignore_ascii_case("windows") {
         bins.extend_from_slice(&WINDOWS_EXTRA_BINS);
+    }
+    if os.eq_ignore_ascii_case("macos") {
+        bins.extend_from_slice(&MAC_EXTRA_BINS);
     }
     bins
 }
@@ -155,7 +161,7 @@ pub fn build_release_command(
         home_dir,
         cargo_home,
         existing_encoded_rustflags,
-        false,
+        "linux",
     )
 }
 
@@ -165,7 +171,7 @@ pub fn build_release_command_for_os(
     home_dir: Option<&Path>,
     cargo_home: Option<&Path>,
     existing_encoded_rustflags: Option<&str>,
-    is_windows: bool,
+    os: &str,
 ) -> CommandSpec {
     let rustflags = encoded_rustflags_for_remap(
         existing_encoded_rustflags,
@@ -178,7 +184,7 @@ pub fn build_release_command_for_os(
         "--release".to_string(),
         "--locked".to_string(),
     ];
-    for bin in shipped_bins_for_os(is_windows) {
+    for bin in shipped_bins_for_os(os) {
         args.push("--bin".to_string());
         args.push(bin.to_string());
     }

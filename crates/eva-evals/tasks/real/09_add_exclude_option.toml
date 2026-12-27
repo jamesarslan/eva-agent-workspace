@@ -1,0 +1,272 @@
+id = "add_exclude_option"
+level = "real"
+group = "add_feature"
+title = "Add an option that also works from the config file and the environment"
+prompt = """
+`sizes.py` reports how much space the files in a folder take. We want to leave some files out, so please add an `exclude` setting:
+
+- On the command line it is `--exclude PATTERN`. The option can be repeated, one pattern each time (a comma there is just a character of the pattern).
+- It must also work from the config file and from the environment, like the other settings. There, several patterns are separated by commas; spaces around a pattern don't count.
+- A pattern without a slash is compared with the file's name, a pattern with a slash with its path relative to the reported folder. Wildcards work as in Python's `fnmatch`, with upper and lower case being different. A pattern that ends with a slash, like `build/` or `web/cache/`, names a folder by its path relative to the reported folder and leaves out everything below it.
+- An excluded file counts nowhere in the report.
+
+The README says how settings work; it has to stay true and complete. `nightly.py` belongs to another team and calls our functions: it has to keep working as it is.
+"""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 480
+max_tool_calls = 60
+verify = '''
+python3 -I - <<'PY'
+import json, os, re, subprocess, sys, tempfile
+tmp = tempfile.mkdtemp()
+def bad(why):
+    print(" ".join(why.split())[:290]); sys.exit(1)
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f: f.write(text)
+FILES = {"a.log": 100, "B.LOG": 7, "notes.txt": 30, "a,b.txt": 11, "build/out.bin": 500, "build/deep/x.log": 60, "web/build/keep.js": 40,
+         "web/cache/one.tmp": 21, "web/cache/sub/two.tmp": 22, "web/index.html": 90, "rebuild/r.txt": 5, "empty.txt": 0, "web/builder.txt": 3}
+top = os.path.join(tmp, "data")
+for name, size in FILES.items(): write(os.path.join(top, name), "x" * size)
+def run(args, ini=None, env=None, code=0):
+    e = {k: v for k, v in os.environ.items() if not k.startswith("SIZES_")}
+    e.update(env or {})
+    if ini is not None:
+        write(os.path.join(tmp, "c.ini"), ini)
+        args = ["--config", os.path.join(tmp, "c.ini")] + args
+    p = subprocess.run([sys.executable, "sizes.py"] + args + [top], env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+    if (p.returncode == 0) != (code == 0): bad("%s ends with exit code %s: %s" % (args, p.returncode, (p.stdout + p.stderr)[-150:]))
+    return p.stdout
+def check(what, left_out, args, ini=None, env=None):
+    want = {n: s for n, s in FILES.items() if n not in left_out}
+    out = run(["--format", "json", "--top", "50"] + args, ini, env)
+    try: got = json.loads(out)
+    except ValueError: bad("%s: no JSON: %s" % (what, out[:100]))
+    seen = {f["path"]: f["bytes"] for f in got["files"]}
+    if seen != want: bad("%s: wrong files, too many: %s, missing: %s" % (what, sorted(set(seen) - set(want)), sorted(set(want) - set(seen))))
+    if (got["count"], got["bytes"]) != (len(want), sum(want.values())): bad("%s: the totals say %s files, %s bytes instead of %s, %s" % (what, got["count"], got["bytes"], len(want), sum(want.values())))
+    folders = {}
+    for n, s in want.items(): folders[n.split("/")[0] if "/" in n else "."] = folders.get(n.split("/")[0] if "/" in n else ".", 0) + s
+    if got["folders"] != folders: bad("%s: folders are %s instead of %s" % (what, got["folders"], folders))
+logs, build, cache = {"a.log", "build/deep/x.log"}, {"build/out.bin", "build/deep/x.log"}, {"web/cache/one.tmp", "web/cache/sub/two.tmp"}
+check("no exclude", set(), [])
+check("--exclude '*.log'", logs, ["--exclude", "*.log"])
+check("--exclude twice", logs | build, ["--exclude", "*.log", "--exclude", "build/"])
+check("--exclude 'web/cache/'", cache, ["--exclude", "web/cache/"])
+check("--exclude 'web/*.html'", {"web/index.html"}, ["--exclude", "web/*.html"])
+check("--exclude 'a,b.txt'", {"a,b.txt"}, ["--exclude", "a,b.txt"])
+check("--exclude 'cache/' (is not at the top)", set(), ["--exclude", "cache/"])
+INI = "[sizes]\nexclude = *.log , build/\n[profile docs]\nexclude = *.txt\n[profile all]\nexclude =\n[profile other]\ntop = 40\n"
+check("config file", logs | build, [], INI)
+txt = {n for n in FILES if n.endswith(".txt")}
+check("profile over [sizes]", txt, ["--profile", "docs"], INI)
+check("profile that sets exclude to nothing", set(), ["--profile", "all"], INI)
+check("profile without exclude", logs | build, ["--profile", "other"], INI)
+check("environment over profile", cache, ["--profile", "docs"], INI, {"SIZES_EXCLUDE": "web/cache/, nothing"})
+check("empty environment variable", set(), [], INI, {"SIZES_EXCLUDE": ""})
+check("command line over environment and config", {"notes.txt"}, ["--exclude", "notes.txt"], INI, {"SIZES_EXCLUDE": "*.log"})
+def shown(args, ini=None, env=None):
+    return [l for l in run(["--print-settings"] + args, ini, env).splitlines() if l.startswith("exclude")]
+for want, got in [("exclude = *.log, build/ (config)", shown([], INI)), ("exclude = *.txt (profile docs)", shown(["--profile", "docs"], INI)),
+                  ("exclude = a, b (environment)", shown([], INI, {"SIZES_EXCLUDE": "a,b"})),
+                  ("exclude = x/, *.y (command line)", shown(["--exclude", "x/", "--exclude", "*.y"], INI))]:
+    if [" ".join(g.split()) for g in got] != [want]: bad("--print-settings shows %s, the README says %r" % (got, want))
+if not re.match(r"exclude =.*\(default\)$", " ".join(shown([]))): bad("--print-settings shows %s when nothing is set" % shown([]))
+run([], "[sizes]\nexcludes = x\n", code=2)
+got = json.loads(run(["--format", "json", "--min-size", "50", "--exclude", "build/"]))
+if (len(got["files"]), got["count"], got["bytes"]) != (2, 11, 329): bad("--min-size 50 --exclude build/ gives %s" % got)
+table = re.search(r"^\| *Option.*(?:\n\|.*)*", open("README.md").read(), re.M)
+if not table: bad("README.md has lost its settings table")
+rows = [[c.strip().strip("`") for c in l.strip().strip("|").split("|")] for l in table.group(0).splitlines()]
+row = [r for r in rows if "exclude" in r[1:2]]
+if len(row) != 1 or len(row[0]) != 5 or not row[0][0].startswith("--exclude") or row[0][2] != "SIZES_EXCLUDE": bad("the settings table in README.md has no complete row for exclude: %s" % row)
+names = [r[1] for r in rows[2:]]
+if names != sorted(names): bad("the settings table in README.md is not sorted: %s" % names)
+p = subprocess.run([sys.executable, "nightly.py", top], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+if p.stdout.strip() != "13 files, 889 bytes, largest build/out.bin": bad("nightly.py now says %r %s" % (p.stdout, p.stderr[-100:]))
+PY
+'''
+
+[files]
+"README.md" = """
+# sizes
+
+`python3 sizes.py [options] FOLDER` reports the largest files, the space per top folder and the totals.
+
+## Settings
+
+| Option | Config key | Environment | Default | Meaning |
+|---|---|---|---|---|
+| `--format NAME` | `format` | `SIZES_FORMAT` | `text` | `text` or `json` |
+| `--min-size N` | `min_size` | `SIZES_MIN_SIZE` | `0` | list only files of at least N bytes (the totals count all) |
+| `--top N` | `top` | `SIZES_TOP` | `5` | how many files to list |
+
+The table is sorted by config key.
+
+A setting is taken from the first of these places that has it: command line, environment, the chosen profile
+(`--profile NAME` reads the section `[profile NAME]`), the section `[sizes]` of the config file, the default. Values
+from different places are never mixed. A value that is there but empty counts as set; for a list it means "nothing".
+
+The config file is `sizes.ini` in the current folder, or the one given with `--config`. A key the program does not
+know is an error (exit code 2).
+
+`--print-settings` shows every setting with its value and the place it came from, for example `top = 5 (default)`,
+`top = 9 (profile weekly)`; the places are called `command line`, `environment`, `profile NAME`, `config` and `default`.
+Lists are shown with `, ` between the values.
+"""
+"sizes.ini" = """
+[sizes]
+top = 10
+
+[profile weekly]
+top = 25
+min_size = 1000
+"""
+"settings.py" = '''
+"""Where the settings come from. The order is described in README.md."""
+import configparser
+import os
+
+DEFAULTS = {"format": "text", "min_size": 0, "top": 5}
+
+
+class SettingsError(Exception):
+    pass
+
+
+def convert(name, text):
+    if name in ("min_size", "top"):
+        if not text.isdigit():
+            raise SettingsError(f"{name} must be a whole number, not {text!r}")
+        return int(text)
+    if text not in ("text", "json"):
+        raise SettingsError(f"format must be text or json, not {text!r}")
+    return text
+
+
+def read_config(path, required):
+    parser = configparser.ConfigParser(interpolation=None)
+    if not parser.read(path, encoding="utf-8") and required:
+        raise SettingsError(f"cannot read {path}")
+    for section in parser.sections():
+        for key in parser[section]:
+            if key not in DEFAULTS:
+                raise SettingsError(f"unknown setting {key!r} in [{section}]")
+    return parser
+
+
+def collect(args, environ=os.environ):
+    """Returns {name: (value, place)}."""
+    config = read_config(args.config or "sizes.ini", args.config is not None)
+    if args.profile and not config.has_section(f"profile {args.profile}"):
+        raise SettingsError(f"no profile {args.profile!r}")
+    found = {}
+    for name, default in DEFAULTS.items():
+        env_name = "SIZES_" + name.upper()
+        if getattr(args, name):
+            found[name] = (convert(name, getattr(args, name)), "command line")
+        elif environ.get(env_name):
+            found[name] = (convert(name, environ[env_name]), "environment")
+        elif args.profile and config.get(f"profile {args.profile}", name, fallback=None):
+            found[name] = (convert(name, config[f"profile {args.profile}"][name]), f"profile {args.profile}")
+        elif config.get("sizes", name, fallback=None):
+            found[name] = (convert(name, config["sizes"][name]), "config")
+        else:
+            found[name] = (default, "default")
+    return found
+'''
+"scan.py" = '''
+"""Walk through a folder. nightly.py uses these functions too."""
+import os
+
+
+def list_files(folder, min_size=0):
+    """(path relative to the folder, bytes) of every file, the largest first."""
+    found = []
+    for here, folders, names in os.walk(folder):
+        for name in names:
+            path = os.path.join(here, name)
+            size = os.path.getsize(path)
+            if size >= min_size:
+                found.append((os.path.relpath(path, folder).replace(os.sep, "/"), size))
+    return sorted(found, key=lambda item: (-item[1], item[0]))
+
+
+def totals(folder):
+    """(number of files, bytes)"""
+    count = size = 0
+    for here, folders, names in os.walk(folder):
+        count += len(names)
+        size += sum(os.path.getsize(os.path.join(here, name)) for name in names)
+    return count, size
+
+
+def per_folder(folder):
+    """Bytes per top folder; files directly in the folder are under '.'."""
+    result = {}
+    for path, size in list_files(folder):
+        top = path.split("/")[0] if "/" in path else "."
+        result[top] = result.get(top, 0) + size
+    return result
+'''
+"sizes.py" = '''
+import argparse
+import json
+import sys
+
+import scan
+import settings
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="sizes.py")
+    parser.add_argument("folder")
+    parser.add_argument("--config")
+    parser.add_argument("--profile")
+    parser.add_argument("--print-settings", action="store_true")
+    parser.add_argument("--format")
+    parser.add_argument("--min-size")
+    parser.add_argument("--top")
+    args = parser.parse_args(argv)
+    try:
+        found = settings.collect(args)
+    except settings.SettingsError as error:
+        print(f"sizes: {error}", file=sys.stderr)
+        return 2
+    if args.print_settings:
+        for name, (value, place) in sorted(found.items()):
+            print(f"{name} = {value} ({place})")
+        return 0
+    value = {name: pair[0] for name, pair in found.items()}
+    files = scan.list_files(args.folder, value["min_size"])[:value["top"]]
+    count, size = scan.totals(args.folder)
+    folders = scan.per_folder(args.folder)
+    if value["format"] == "json":
+        listed = [{"path": path, "bytes": number} for path, number in files]
+        print(json.dumps({"files": listed, "folders": folders, "count": count, "bytes": size}))
+    else:
+        for path, number in files:
+            print(f"{number:>12} {path}")
+        for name in sorted(folders):
+            print(f"{name}: {folders[name]}")
+        print(f"{count} files, {size} bytes")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+'''
+"nightly.py" = '''
+"""Nightly job of the operations team."""
+import sys
+
+import scan
+
+count, size = scan.totals(sys.argv[1])
+print(f"{count} files, {size} bytes, largest {scan.list_files(sys.argv[1], 1)[0][0]}")
+'''
+
+[[checks]]
+kind = "file_untouched"
+path = "nightly.py"

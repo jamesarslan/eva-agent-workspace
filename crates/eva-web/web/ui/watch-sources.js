@@ -113,6 +113,10 @@ export function lastOmpUsage(events) {
 }
 
 function entry(source, data, status, stage) {
+  // A chat of a terminal rests. Nothing broke.
+  if (data.kept_by === "terminal") {
+    status = stage = data.open_in_terminal ? "In a terminal" : data.status === "done" ? "Done" : "Interrupted";
+  }
   return {
     id: source + ":" + data.id, source, data, stage: stage || status || "Idle",
     state: stateOf(status), harness: data.harness || data.profile || source,
@@ -200,7 +204,10 @@ export function projectRows(project, projects, hub, runs, external, history) {
   rows.sort((a, b) => rank[a.state] - rank[b.state] ||
     String(b.data.updated_at || "").localeCompare(String(a.data.updated_at || "")));
   if (!belongs(history.folder)) return rows;
+  // A Work session is listed above. Its agent saves the same conversation in its own history.
+  const inWork = new Set((hub.sessions || []).map(session => session.harness_session_id).filter(Boolean));
   for (const file of history.sessions || []) {
+    if (inWork.has(file.session_id)) continue;
     const row = entry("Saved", file, "idle", file.when || "History");
     row.state = "saved";
     row.cwd = history.folder;

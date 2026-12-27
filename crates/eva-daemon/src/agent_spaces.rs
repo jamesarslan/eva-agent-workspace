@@ -1,12 +1,26 @@
 //! Settings for a named assistant. The existing dot is still its identity
 //! and owns all messages. Preferences never contain credentials or commands.
 pub(crate) mod access;
+pub(crate) mod apps;
+pub(crate) mod audience;
+pub(crate) mod copy;
 pub(crate) mod files;
+pub(crate) mod guide;
+pub(crate) mod learning;
+pub(crate) mod own_skills;
+mod life;
+pub(crate) mod model_words;
 pub(crate) mod notes;
 pub(crate) mod readiness;
 pub(crate) mod recall;
 pub(crate) mod routes;
+pub(crate) mod saved;
+pub(crate) mod setup;
+pub(crate) mod setup_args;
+pub(crate) mod steps;
 pub(crate) mod suggestions;
+mod transfer;
+pub(crate) use transfer::{check_models, model_choices, set_models, ModelChoice, ModelChoices};
 use crate::{
     chat_route::NativeScope,
     config::{ChatEngine, EvaConfig, PluginSelection},
@@ -34,7 +48,23 @@ pub(crate) enum Screen {
     Desktop,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+/// What an agent may do on the owner's other computers.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OtherComputers {
+    Off,
+    Look,
+    Work,
+}
+
+/// The choice for this agent. Without one the main Eva may look and work there, and no other agent
+/// may do either.
+pub(crate) fn other_computers(prefs: Option<&Preferences>, agent: &str) -> OtherComputers {
+    let usual = if agent == "eva" { OtherComputers::Work } else { OtherComputers::Off };
+    prefs.and_then(|p| p.options.other_computers).unwrap_or(usual)
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Style {
     #[default]
@@ -62,12 +92,17 @@ impl Style {
 #[derive(Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Model {
-    engine: String,
-    profile: String,
-    model: String,
-    effort: String,
+    pub engine: String,
+    pub profile: String,
+    pub model: String,
+    pub effort: String,
 }
 
+fn is_true(on: &bool) -> bool {
+    *on
+}
+
+/// What the page sends and gets. [`saved`] says how it is kept.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Options {
@@ -77,16 +112,24 @@ pub(crate) struct Options {
     pinned: bool,
     style: Style,
     pub project: String,
-    model: Model,
+    pub(crate) model: Model,
     fallbacks: Vec<Model>,
     worker_model: Model,
     context_window: usize,
     pub screen: Screen,
     pub machine: String,
+    /// Keep this agent's browser cookies between sessions on a Mac.
+    pub keep_signins: bool,
     pub remote_computer: String,
     pub remote_folder: String,
     pub remote_inventory: bool,
+    /// See [`other_computers`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_computers: Option<OtherComputers>,
     pub tools: Option<NativeScope>,
+    /// "May use the internet": web search and reading pages. Named only when it is off.
+    #[serde(skip_serializing_if = "is_true")]
+    pub internet: bool,
     pub shared_memory: bool,
     pub recall: bool,
     pub disable_learning: bool,
@@ -94,6 +137,37 @@ pub(crate) struct Options {
     pub full: bool,
     pub full_projects: Vec<String>,
     pub workers: u8,
+}
+impl Options {
+    /// The chosen engine and a readable model name, without the account. Empty for the default.
+    pub fn model_words(&self) -> (&str, String) {
+        let model = self.model.model.strip_prefix("lane:").unwrap_or(&self.model.model);
+        let effort = if self.model.effort.is_empty() { "" } else { ":" };
+        (&self.model.engine, format!("{model}{effort}{}", self.model.effort))
+    }
+    /// An agent that nobody has changed yet has no saved settings. It uses the shared notes, and the
+    /// pages draw it after its ID and name, as `avatar()` in companions.js does. The first change of
+    /// something else keeps both.
+    fn unsaved(id: &str, name: &str) -> Self {
+        const COLORS: [&str; 8] =
+            ["#9a8bff", "#778df5", "#eba2b7", "#fc9959", "#dcc85e", "#69c59d", "#54cedd", "#d09bfb"];
+        let seed = name.trim().chars().fold(2161u32, |seed, c| seed.wrapping_mul(33) ^ c as u32);
+        let avatar = match id {
+            "eva" => "orbit",
+            "forge" => "pixel",
+            "dispatch" => "wave",
+            "scout" => "fox",
+            "sentinel" => "owl",
+            _ => "initials",
+        };
+        let color = COLORS[seed as usize % COLORS.len()].into();
+        Self { color, avatar: avatar.into(), shared_memory: true, ..Self::default() }
+    }
+    /// Whether a site stays signed in after this agent's browser closes. A
+    /// Mac uses a temporary profile unless the owner chose otherwise.
+    pub fn keeps_signins(&self) -> bool {
+        self.keep_signins || !self.machine.is_empty() || !cfg!(target_os = "macos")
+    }
 }
 impl Default for Options {
     fn default() -> Self {
@@ -110,10 +184,13 @@ impl Default for Options {
             context_window: 0,
             screen: Screen::Off,
             machine: String::new(),
+            keep_signins: false,
             remote_computer: String::new(),
             remote_folder: String::new(),
             remote_inventory: false,
+            other_computers: None,
             tools: None,
+            internet: true,
             shared_memory: false,
             recall: false,
             full: false,
@@ -150,23 +227,22 @@ impl Preferences {
             && (self.options.full || self.options.full_projects.iter().any(|id| id == project))
     }
 }
+
+/// Whether this agent may search the web and read pages. An agent without settings may.
+pub(crate) fn may_use_internet(prefs: Option<&Preferences>) -> bool {
+    prefs.is_none_or(|p| p.options.internet)
+}
+
+/// Whether Eva may hand a question of this agent to a command-line agent by herself. That one has
+/// a model, apps and web access of its own, so an agent with its own list of tools never gets it.
+pub(crate) fn may_ask_others(prefs: Option<&Preferences>) -> bool {
+    may_use_internet(prefs) && prefs.is_none_or(|p| p.options.tools.is_none())
+}
+
 const STORE: &str = "Could not read the agent settings. Check the local database.";
 const STALE: &str = "This agent changed in another window. Reopen it before saving.";
-fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Preferences> {
-    let options: String = row.get(4)?;
-    let options = serde_json::from_str(&options).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
-    })?;
-    Ok(Preferences {
-        revision: row.get(0)?,
-        profile_id: row.get(1)?,
-        custom: row.get(2)?,
-        archived: row.get(3)?,
-        options,
-    })
-}
 pub(crate) fn read(c: &Connection, id: &str) -> Result<Option<Preferences>, String> {
-    let row=c.query_row("SELECT revision,profile_id,custom,archived,options FROM agent_settings WHERE dot_id=?1",[id],read_row)
+    let row=c.query_row(&format!("SELECT {} FROM agent_settings WHERE dot_id=?1",saved::READ),[id],saved::row)
         .optional().map_err(|_|STORE.to_string())?;
     Ok(row)
 }
@@ -180,20 +256,33 @@ pub(crate) fn can_coordinate(c: &Connection, id: &str) -> Result<bool, String> {
 pub(crate) fn overview(db: &EvaDb) -> Result<BTreeMap<String, Preferences>, String> {
     let c = db.open_conn()?;
     let mut q = c
-        .prepare("SELECT revision,profile_id,custom,archived,options,dot_id FROM agent_settings")
+        .prepare(&format!("SELECT {},dot_id FROM agent_settings", saved::READ))
         .map_err(|_| STORE)?;
     let mut rows = q.query([]).map_err(|_| STORE)?;
     let mut result = BTreeMap::new();
     while let Some(row) = rows.next().map_err(|_| STORE)? {
         result.insert(
-            row.get(5).map_err(|_| STORE)?,
-            read_row(row).map_err(|_| STORE)?,
+            row.get("dot_id").map_err(|_| STORE)?,
+            saved::row(row).map_err(|_| STORE)?,
         );
     }
     Ok(result)
 }
 
+/// What an agent may use in one chat. `chat` is `None` where there is no chat yet.
 pub(crate) fn plugin_policy(
+    cfg: &EvaConfig,
+    id: &str,
+    cap: CapabilityLevel,
+    prefs: Option<&Preferences>,
+    data_dir: &std::path::Path,
+    chat: Option<&str>,
+) -> PluginSelection {
+    audience::limit(agent_policy(cfg, id, cap, prefs), data_dir, id, chat)
+}
+
+/// The agent's own settings, before the choices made on each app.
+pub(crate) fn agent_policy(
     cfg: &EvaConfig,
     id: &str,
     cap: CapabilityLevel,
@@ -259,6 +348,12 @@ pub(crate) fn routine_profile(
     if prefs.as_ref().is_some_and(|p| p.archived) {
         return Err("Restore this agent before using it for a routine.".into());
     }
+    if !plugins.is_empty() {
+        let open = audience::limit(PluginSelection::All, &db.data_dir(), id, None);
+        if plugins.iter().any(|account| !open.allows_account(account)) {
+            return Err("One of these apps is off or belongs to other agents. Check who may use it in Plugins.".into());
+        }
+    }
     if let Some(scope) = prefs.as_ref().and_then(|p| p.options.tools.as_ref()) {
         if plugins.iter().any(|id| !scope.accounts.contains(id)) {
             return Err("This agent cannot use one of the selected accounts. Review Skills & apps in Agents.".into());
@@ -298,12 +393,9 @@ pub(super) struct Edit {
 fn validate_model(db: &EvaDb, m: &Model) -> Result<(), String> {
     let clean =
         |s: &str, limit: usize| s.trim() == s && s.len() <= limit && !s.contains(char::is_control);
-    let mut selector = m.model.clone();
-    if !m.effort.is_empty() {
-        selector.push(':');
-        selector.push_str(&m.effort);
-    }
+    let selector = m.selector();
     let profile_ok = m.profile.is_empty()
+        || m.uses_sign_in()
         || m.profile
             .strip_prefix("vp_")
             .is_some_and(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
@@ -312,7 +404,18 @@ fn validate_model(db: &EvaDb, m: &Model) -> Result<(), String> {
                 || m.profile.strip_prefix("shared:").is_some_and(|s| {
                     !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "._-".contains(c))
                 }));
+    // A model of a vendor's own program, or only a level for the model of an account.
+    let choice_ok = crate::agent_profiles::choice::split(&m.selector())
+        .is_ok_and(|choice| choice == (m.model.clone(), m.effort.clone()))
+        && !m.model.starts_with("lane:")
+        && match m.engine.as_str() {
+            "codex" | "claude" | "agy" => true,
+            "harness" if m.uses_sign_in() => crate::agent_profiles::lent::target(&m.profile, &selector).is_ok(),
+            "harness" => !m.profile.is_empty() && m.model.is_empty(),
+            _ => false,
+        };
     let selector_ok = selector.is_empty()
+        || choice_ok
         || m.profile.is_empty()
             && !m.model.contains("..")
             && (m.effort.is_empty()
@@ -389,7 +492,7 @@ fn validate(db: &EvaDb, edit: &Edit) -> Result<(), String> {
         .iter()
         .any(|text| db.secrets_vault.unsafe_for_memory(text))
     {
-        return Err("Remove private keys and passwords. Add them in Connections.".into());
+        return Err("Remove private keys and passwords. Add them in Tools.".into());
     }
     routes::validate(db, opt)?;
     if opt.screen == Screen::Desktop && opt.machine.is_empty() && !cfg!(target_os = "linux") {
@@ -404,7 +507,7 @@ fn validate(db: &EvaDb, edit: &Edit) -> Result<(), String> {
                 .iter()
                 .any(|m| m.target == opt.machine && m.os != Some(eva_machines::RemoteOs::Windows))
     {
-        return Err("Choose a saved Linux computer or Mac in Machines.".into());
+        return Err("Choose a saved Linux computer or Mac under Computers.".into());
     }
     if opt.remote_inventory || !opt.remote_computer.is_empty() || !opt.remote_folder.is_empty() {
         if !clean(&opt.remote_computer, 256)
@@ -577,9 +680,10 @@ fn apply(db: &EvaDb, edit: Edit) -> Result<String, String> {
     // can choose an existing browser folder.
     let key = uuid::Uuid::new_v4().simple().to_string();
     t.execute("INSERT INTO agent_settings(dot_id,revision,profile_id,custom,archived,options)
-                VALUES(?1,1,?2,?3,?4,?5)
-                ON CONFLICT(dot_id) DO UPDATE SET revision=revision+1,archived=excluded.archived,options=excluded.options",
-                params![id,key,custom,edit.archived,serde_json::to_string(opts).map_err(|_|STORE)?]).map_err(|_|STORE)?;
+                VALUES(?1,1,?2,?3,?4,'{}')
+                ON CONFLICT(dot_id) DO UPDATE SET revision=revision+1,archived=excluded.archived",
+                params![id,key,custom,edit.archived]).map_err(|_|STORE)?;
+    saved::write(&t, &id, opts)?;
     access::save_folders(&t, &id, old, opts)?;
     if edit.archived {
         t.execute(
@@ -602,11 +706,22 @@ pub(crate) fn same_desktop(
     crate::local::plugin_desktop::same_computer(peer.map(|p| p.0 .0), headers)
         && headers.get("x-eva-agent").is_some_and(|v| v == "active")
 }
+
+/// A new agent that may only read starts off the internet, unless the request says otherwise.
+fn edit_of(raw: serde_json::Value) -> Option<Edit> {
+    let said = raw["options"].get("internet").is_some();
+    let mut edit: Edit = serde_json::from_value(raw).ok()?;
+    if edit.id.is_empty() && edit.read_only && !said {
+        edit.options.internet = false;
+    }
+    Some(edit)
+}
+
 pub(super) async fn save(
     State(st): State<AppState>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
-    body: Result<Json<Edit>, JsonRejection>,
+    body: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> Response {
     let actor = match crate::check_cf_access(&st.cfg, &headers) {
         Ok(actor) => actor,
@@ -619,7 +734,7 @@ pub(super) async fn save(
         )
             .into_response();
     }
-    let Ok(Json(edit)) = body else {
+    let Some(edit) = body.ok().and_then(|Json(raw)| edit_of(raw)) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"Check the agent details."})),
@@ -648,8 +763,15 @@ pub(super) async fn list(State(st): State<AppState>, headers: HeaderMap) -> Resp
                 .into_iter()
                 .map(|m| json!({"label":m.label,"target":m.target,"os":m.os}))
                 .collect::<Vec<_>>();
-            Json(json!({"dots":dots,"agent_settings":settings,"machines":machines,
-                "linux":cfg!(target_os="linux"),"level":eva_worklevel::current_level(&st.db.data_dir()).as_str()})).into_response()
+            // The list still works without these facts.
+            let life = life::all(&st.db, st.cfg.routines.custom_enabled, &crate::custom_routines::SystemLocalClock)
+                .unwrap_or_else(|_| json!({}));
+            let starters = dots.iter()
+                .filter(|dot| !settings.get(&dot.id).is_some_and(|p| p.custom || p.archived))
+                .filter_map(|dot| dot.starter_help().map(|help| (dot.id.as_str(), help)))
+                .collect::<BTreeMap<_, _>>();
+            Json(json!({"dots":dots,"agent_settings":settings,"starters":starters,"machines":machines,"life":life,
+                "linux":cfg!(target_os="linux"),"mac":cfg!(target_os="macos"),"level":eva_worklevel::current_level(&st.db.data_dir()).as_str()})).into_response()
         }
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,

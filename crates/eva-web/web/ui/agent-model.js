@@ -3,15 +3,29 @@
 import { el } from "./dom.js";
 import { action, field, head, link, note, row, select, stack, sub } from "./studio.js";
 import { directChatAccounts } from "./model-connections.js";
+import { effortLabel } from "./chat-model-picker.js";
+import { modelMenu } from "./model-menu.js";
+import { findRow, menuView, watchMenu, withLevel } from "./model-store.js";
+
+export const ACP_ENGINE_LABELS = {
+  copilot: "GitHub Copilot",
+  grok: "Grok Build",
+  cursor: "Cursor",
+  kimi: "Kimi Code",
+  qwen: "Qwen Code",
+  opencode: "OpenCode",
+  goose: "Goose",
+  gemini: "Gemini CLI",
+};
 
 export const engineLabel = (key) => ({
   harness: "Eva Native", omp: "OMP", pi: "Pi", claude: "Claude Code",
   codex: "Codex", agy: "Antigravity", antigravity: "Antigravity", freehand: "FreeHand",
-  classic: "Classic",
+  classic: "Classic", ...ACP_ENGINE_LABELS,
 }[key] || key || "Chat default");
 
 export function selectorOf(model) {
-  return model?.model ? model.model + (model.effort ? ":" + model.effort : "") : "";
+  return withLevel(model?.model || "", model?.effort || "");
 }
 export function matchesModel(a, b) {
   return ["engine", "profile", "model"].every(k => (a?.[k] || "") === (b?.[k] || ""));
@@ -49,64 +63,65 @@ export function catalogChoices(report) {
   return choices;
 }
 
-export function modelFields(options, report, { title = "Model for new chats", fallback = null, onChange } = {}) {
-  const choices = catalogChoices(report);
-  const model = () => fallback ? options[fallback] : options.model;
-  const set = value => { options[fallback || "model"] = value; };
-  const filter = el("input", { type:"search", class:"studio-input", placeholder:"Find a model, preset or account", attrs:{"aria-label":"Search " + title.toLowerCase()} });
-  const control = el("div", { class:"studio-stack" });
-  const details = el("div", {class:"studio-stack"});
+// On your own server an empty level means the one Eva asks for, so there it stays empty.
+const usualLevel = c => c?.levels.includes("default") || !c?.levels.includes(c.item.default_thinking) ? "" : c.item.default_thinking;
+function levelRows(c, first) {
+  const levels = c?.levels || [], own = levels.includes("default");
+  const usual = own && c.item.default_thinking;
+  return [["", usual ? "Default · " + usual : first], ...levels.map(k => [k, k === "default" ? effortLabel(k) : k])];
+}
+
+// The model new chats of an agent start with, from the same menu as in Chat.
+function mainModel(options, { onChange }) {
+  const hint = el("div");
+  const usual = {name:"Use the default chat route",detail:"The model of Chat, whatever it is at that time"};
+  const values = () => {
+    const m=options.model;
+    return {
+      value:m?.engine ? {engine:m.engine,profile:m.profile,model:selectorOf(m)} : null,
+      fallback:m?.engine ? {name:m.model||m.profile||engineLabel(m.engine),effort:m.effort} : {name:usual.name},
+      extra:[{...usual,active:!m?.engine,shown:{name:usual.name},onPick:()=>set({})}],
+    };
+  };
+  const set = model => {
+    const {engine="",profile="",model:name=""}=options.model||{};
+    options.model=model;
+    trigger.update(values());
+    render();
+    // Another level is still the same model.
+    if (engine!==(model.engine||"")||profile!==(model.profile||"")||name!==(model.model||"")) onChange();
+  };
+  const trigger=modelMenu({id:"agent-model-pick",place:"chat",wide:true,label:"Model for new chats",...values(),
+    onPick:({chat,effort})=>{
+      const model=!effort ? chat.model : chat.model==="thinking:"+effort ? "" : chat.model.slice(0,-(effort.length+1));
+      set({engine:chat.engine,profile:chat.profile,model,effort});
+    }});
   function render() {
-    const current = choices.findIndex(c => matchesModel(c.model, model()));
-    const missing = current < 0 && !!model()?.engine;
-    const search = filter.value.trim().toLowerCase();
-    const entries = choices.map((c,i) => [String(i), c.label + (c.ready ? "" : " · Unavailable"), !c.ready])
-      .filter(([i,text]) => Number(i) === current || text.toLowerCase().includes(search));
-    const first = fallback ? "Off" : "Use the default chat route";
-    const list = [["", first], ...(missing ? [["missing", model().model || model().profile || engineLabel(model().engine), true]] : []), ...entries];
-    const value = current >= 0 ? String(current) : missing ? "missing" : "";
-    const choose = select(title, list, value, key => {
-      if (key === "missing") return;
-      const c = key ? choices[Number(key)] : null;
-      const effort = c?.levels.includes(c.item.default_thinking) ? c.item.default_thinking : "";
-      set(c ? { ...c.model, effort } : {});
-      onChange?.();
-      render();
-      control.querySelector("select").focus();
-    });
-    control.replaceChildren(field(title,choose));
-    details.replaceChildren();
-    if (missing || (current >= 0 && !choices[current].ready)) {
-      details.append(note("This selection is unavailable. Eva will keep it and ask you to change it before sending.", "warn"));
-    } else if (current >= 0) {
-      const c = choices[current];
-      const levels = c.levels;
-      if (levels.length || model().effort) {
-        const choices = [["","Model default"],...levels.map(k=>[k,k])];
-        if (model().effort && !levels.includes(model().effort)) choices.push([model().effort,model().effort+" · Unavailable",true]);
-        details.append(field("Reasoning",select("Reasoning",choices,model().effort || "",key=>{model().effort=key;})));
-      }
-      if (c.detail) details.append(sub(c.detail));
-    } else if (!entries.length && search) {
-      details.append(sub("No matching models."));
-    } else {
-      details.append(sub("Existing chats keep their route. You can change models in the composer."));
-    }
+    const m=options.model;
+    hint.replaceChildren(m?.engine && menuView() && !findRow(values().value)
+      ? note("This selection is unavailable. Eva will keep it and ask you to change it before sending.","warn")
+      : sub("Existing chats keep their route. You can change models in the composer."));
   }
-  filter.addEventListener("input",render);
   render();
-  return el("div", { class:"agent-model-fields studio-stack" }, choices.length > 8 && filter, control, details,
-    el("div",{class:"studio-row"},link("Manage models","#/models","quiet"),link("Add a local model","#/models?tab=local","quiet")));
+  let shown=false;
+  const stop=watchMenu(()=>{
+    shown||=hint.isConnected;
+    if (shown&&!hint.isConnected) return stop();
+    render();
+  });
+  return stack(field("Model for new chats",trigger),hint);
 }
 
 // The active composer and the editor deliberately share this exact check.
 // An engine default, a similarly named preset or a fresh account never match.
+// The account of Codex or a saved sign-in of it takes any of its models.
+const signIn = profile => /^(?:codex|vp_[0-9a-f]{32})$/.test(profile || "");
 const explicitNative = m => m?.engine === "harness" &&
-  ((!m.profile && /^lane:[^:]+$/.test(m.model)) ||
+  ((!m.profile && /^lane:[^:]+$/.test(m.model)) || signIn(m.profile) ||
    (!m.model && /^(?:shared:.+|mc_[0-9a-f]{32})$/.test(m.profile)));
 export function activeRoutes(o,agent,profile,selector,report) {
   if (agent !== "harness" || !explicitNative(o?.model) || (o.model.profile||"") !== (profile||"") ||
-      (!profile && selectorOf(o.model) !== selector) ||
+      ((!profile || signIn(profile)) && selectorOf(o.model) !== selector) ||
       (!o.fallbacks?.length && !o.worker_model?.engine)) return null;
   const name = m => {
     const entry = catalogChoices(report).find(c=>matchesModel(c.model,m));
@@ -125,8 +140,7 @@ export function agentModelFields(options,report) {
   const label = c=>c.label.replace(/^Eva Native · /,"") + (c.ready?"":" · Unavailable");
   const option = i=> {
     const c=sources[Number(i)];
-    const effort=c?.levels.includes(c.item.default_thinking) ? c.item.default_thinking : "";
-    return c ? {...c.model,effort} : {};
+    return c ? {...c.model,effort:usualLevel(c)} : {};
   };
   function choice(labelText,m,placeholder,change,exclude=[]) {
     const index=picked(m);
@@ -146,7 +160,7 @@ export function agentModelFields(options,report) {
     const line=el("div",{class:"agent-route-choice"},field(labelText,picker));
     const levels=sources[index]?.levels||[];
     if (levels.length || m?.effort) {
-      const choices=[["","Default"],...levels.map(k=>[k,k])];
+      const choices=levelRows(sources[index],"Default");
       if (m.effort && !levels.includes(m.effort)) choices.push([m.effort,m.effort+" · Unavailable",true]);
       line.append(field("Reasoning",select(labelText+" reasoning",choices,m.effort||"",v=>m.effort=v)));
     }
@@ -170,7 +184,7 @@ export function agentModelFields(options,report) {
       context.setAttribute("aria-invalid",String(!context.validity.valid));
     });
     alternatives.append(field("Working context in tokens",context,
-      "Auto uses 65,536 tokens for Vertex and 8,192 for unknown servers. For this model only, enter a known limit or leave it blank. A smaller detected limit takes priority."));
+      "Leave blank for Eva to find the size. For your own server, Eva starts with 32,768 tokens if the size is unknown. If your server quietly cuts off long requests, enter the size you loaded. A smaller limit that Eva finds takes priority."));
     alternatives.append(head("Backup models"),sub("For direct chats on this computer. If a model fails before answering or using a tool, Eva tries the next one in order."));
     const used=[options.model,...backups];
     for (const [i,entry] of backups.entries()) {
@@ -191,14 +205,14 @@ export function agentModelFields(options,report) {
     if (backups.length<3) {
       if (sources.some(c=>c.ready&&!used.some(x=>matchesModel(x,c.model)))) {
         alternatives.append(choice("Add a backup",{},"Select another model…",v=>{if(v.engine)backups.push(v)},used));
-      } else alternatives.append(row(sub("No more models available."),link("Add a model","#/connections","quiet")));
+      } else alternatives.append(row(sub("No more models available."),link("Add a model","#/models","quiet")));
     }
     alternatives.append(head("Delegation"),
       choice("Worker model",options.worker_model,"Use the coordinator’s current model",v=>options.worker_model=v),
       sub("Workers receive their assignments and can read files in the project. Only the coordinator can make changes."));
     if (configured) alternatives.append(note("Backups can receive the chat history, agent notes and project context. Each model uses its own account and may use credits. Changing the chat model or reasoning pauses these routes."));
   }
-  const main=modelFields(options,report,{onChange:()=>{options.context_window=0;render();}});
+  const main=mainModel(options,{onChange:()=>{options.context_window=0;render();}});
   render();
   return stack(main,alternatives);
 }

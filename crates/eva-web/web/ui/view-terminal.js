@@ -2,6 +2,7 @@
 
 import { announce, clear, el } from "./dom.js";
 import { chip, mark, notice, panel, skeleton } from "./components.js";
+import { visiting } from "./visit.js";
 
 const MAX_SCROLLBACK = 1500;
 const MIN_COLS = 40;
@@ -758,6 +759,9 @@ async function copyOutputText(text) {
   return false;
 }
 
+/** A command goes to the computer whose Eva this is. */
+const where = visiting || "this computer";
+
 let activeResizeObserver = null;
 
 export function detachTerminalObservers() {
@@ -808,8 +812,8 @@ export function renderTerminal(
         el("p", {
           class: "lede",
           text: projectPanel
-            ? "New shells open in " + projectPanel + " on this computer. Only you type here. Shells stay open in Terminal when you switch panels."
-            : "Interactive shell and one-click sign-in presets on this computer.",
+            ? "New shells open in " + projectPanel + " on " + where + ". Only you type here. Shells stay open in Terminal when you switch panels."
+            : "A command window on " + where + ". Shells stay open when you change page.",
         }),
       ),
     ),
@@ -883,29 +887,44 @@ export function renderTerminal(
           },
         ];
 
+  // Each tool keeps its own sign-in, so the buttons are grouped by tool.
+  const presetButton = (preset, short) => {
+    const titleParts = [preset.description, preset.command_preview].filter(Boolean);
+    return el("button", {
+      class: "btn sm terminal-preset-btn" + (preset.id === "shell" ? " primary" : ""),
+      type: "button",
+      disabled: Boolean(launchingPreset),
+      text: launchingPreset === preset.id ? "Starting…" : short || preset.label || preset.id,
+      attrs: {
+        "data-terminal-preset": preset.id,
+        ...(titleParts.length ? { title: titleParts.join(" — ") } : {}),
+        ...(short ? { "aria-label": preset.label } : {}),
+      },
+      on: { click: () => onLaunchPreset && onLaunchPreset(preset.id) },
+    });
+  };
+  const sessionList = Array.isArray(sessions) ? sessions : [];
+  const shellPreset = presetList.find((p) => p.id === "shell");
+  const presetGroups = [
+    ["Sign in to", (p) => p.id.endsWith("-login")],
+    ["Sign in to OMP", (p) => p.id.startsWith("omp-login-")],
+    ["Sign in to FreeHand", (p) => p.id.startsWith("freehand-login-")],
+    ["Check", (p) => p.id !== "shell" && !p.id.includes("-login")],
+  ];
   const presetsRow = el(
     "div",
     { class: "terminal-presets", id: "terminal-presets" },
-    el("span", { class: "terminal-presets-label", text: "Launch" }),
-    presetList.map((preset) => {
-      const isLaunching = launchingPreset === preset.id;
-      const titleParts = [preset.description, preset.command_preview].filter(Boolean);
-      return el("button", {
-        class: "btn sm terminal-preset-btn" + (preset.id === "shell" ? " primary" : ""),
-        type: "button",
-        disabled: Boolean(launchingPreset),
-        text: isLaunching ? "Starting…" : preset.label || preset.id,
-        attrs: {
-          "data-terminal-preset": preset.id,
-          ...(titleParts.length ? { title: titleParts.join(" — ") } : {}),
-        },
-        on: { click: () => onLaunchPreset && onLaunchPreset(preset.id) },
-      });
+    // Without a session the window below has the button for a new shell.
+    sessionList.length && shellPreset ? presetButton(shellPreset, "New shell") : null,
+    presetGroups.map(([title, belongs]) => {
+      const group = presetList.filter(belongs);
+      return group.length ? el("div", { class: "terminal-preset-group", attrs: { role: "group", "aria-label": title } },
+        el("span", { class: "terminal-presets-label", text: title }),
+        group.map((p) => presetButton(p, title === "Check" ? "" : title === "Sign in to" ? p.label?.replace(/ Login$/, "")
+          : p.label?.match(/\((.+)\)/)?.[1]))) : null;
     }),
   );
-
-  const sessionList = Array.isArray(sessions) ? sessions : [];
-  if (!projectPanel) page.append(el("div", { class: "terminal-toolbar" }, presetsRow));
+  if (!projectPanel) page.append(presetsRow);
   else if (sessionList.length) {
     page.append(el("div",{class:"studio-row"},
       el("button",{class:"btn sm",type:"button",text:launchingPreset?"Starting…":"New shell",
@@ -1023,7 +1042,7 @@ export function renderTerminal(
         "div",
         { class: "terminal-empty-box" },
         el("p", {
-          text: projectPanel ? "Run commands using your local account." : "Start a shell or choose a quick command above to sign in to tools and run diagnostics.",
+          text: projectPanel ? "Run commands using your local account." : "Open a shell, or pick a sign-in or check above.",
         }),
         el("button", {
           class: "btn sm primary",

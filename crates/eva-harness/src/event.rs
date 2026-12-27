@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::kept::Change;
 use crate::questions::{QuestionBatch, QuestionBatchResponse};
 use crate::tools::todo::TodoItem;
 
@@ -15,6 +16,8 @@ pub enum StopReason {
     LengthLimit,
     /// The configured maximum number of model steps was reached.
     MaxSteps,
+    /// Many steps in a row made no progress.
+    NoProgress,
     /// The caller cancelled the turn via the cancel flag.
     Cancelled,
 }
@@ -46,6 +49,9 @@ pub enum HarnessEvent {
         delay_ms: u64,
         message: String,
     },
+    /// The model has been at work on its reply for a while. `begun`: a piece of the reply came
+    /// already. Only for whoever watches: it is not saved in the session.
+    ModelWorking { seconds: u64, begun: bool, message: String },
     /// A tool call is about to run.
     ToolStarted {
         tool_call_id: String,
@@ -58,6 +64,12 @@ pub enum HarnessEvent {
         name: String,
         ok: bool,
         summary: String,
+        /// What the step did to a file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change: Option<Change>,
+        /// What a command ended with, when that was not 0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<i32>,
     },
     /// Room was made in the model context view.
     ContextCompacted {
@@ -81,4 +93,20 @@ pub enum HarnessEvent {
     TodoUpdated { items: Vec<TodoItem> },
     /// The turn ended.
     TurnFinished { reason: StopReason, steps: usize },
+}
+
+impl HarnessEvent {
+    /// A piece of text or thinking. A long answer has tens of thousands of them.
+    pub fn is_piece(&self) -> bool {
+        matches!(self, Self::TextDelta { .. } | Self::ThinkingDelta { .. })
+    }
+
+    /// Add this piece to `events`, as a part of the last one when it goes on with the same text.
+    pub(crate) fn join(self, events: &mut Vec<Self>) {
+        match (events.last_mut(), &self) {
+            (Some(Self::TextDelta { text }), Self::TextDelta { text: more })
+            | (Some(Self::ThinkingDelta { text }), Self::ThinkingDelta { text: more }) => text.push_str(more),
+            _ => events.push(self),
+        }
+    }
 }

@@ -1,23 +1,19 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value};
 
-use crate::io::{head, parse};
-use crate::paths::{canonicalize_clean, clean, is_valid_session_id, stamp_millis, under, DATE_CAP};
+use crate::io::{parse, record, Lines};
+use crate::paths::{canonicalize_clean, clean, is_valid_session_id, stamp_millis, stamp_secs, under, DATE_CAP};
+use crate::readers::json_str;
+use crate::rows;
 use crate::types::{SessionError, SessionSummary, Turn, TurnSpeaker};
 
-/// Maximum uncompressed bytes read when loading a single session in full (16 MiB).
+/// Maximum uncompressed bytes of one session that a list reads to count its turns (16 MiB).
 pub const FULL_SESSION_CAP: usize = 16 * 1024 * 1024;
 /// Maximum length of a sanitized tool name in a one-line tool-call note.
 const TOOL_NAME_CAP: usize = 80;
-
-fn json_str<'a>(map: &'a Map<String, Value>, key: &str) -> &'a str {
-    map.get(key).and_then(Value::as_str).unwrap_or("")
-}
 
 fn tool_note(name: &str) -> String {
     let cleaned = clean(name, TOOL_NAME_CAP);
@@ -47,20 +43,27 @@ fn ensure_contained_regular_file(path: &Path, allowed_root: &Path) -> Result<Pat
     Ok(path.to_path_buf())
 }
 
-fn read_jsonl_records(path: &Path, allowed_root: &Path) -> Result<Vec<Map<String, Value>>, SessionError> {
+/// Takes the turns of a session in the order they were said, and answers whether to go on.
+type Take<'a> = &'a mut dyn FnMut(Turn) -> bool;
+
+/// Goes through the records in the first `cap` bytes of a session file. The answer says whether a
+/// turn was found.
+fn each_turn(
+    path: &Path, allowed_root: &Path, cap: u64, turn: impl Fn(&Map<String, Value>) -> Option<Turn>, take: Take,
+) -> Result<bool, SessionError> {
     ensure_contained_regular_file(path, allowed_root)?;
-    let bytes = head(path, FULL_SESSION_CAP)
+    let mut lines = Lines::open(path, cap)
         .map_err(|e| SessionError::Io(format!("could not read session file: {e}")))?;
-    let mut rows = Vec::new();
-    for line in bytes.split(|&b| b == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(Value::Object(map)) = parse(line) {
-            rows.push(map);
+    let mut any = false;
+    while let Some(line) = lines.next() {
+        if let Some(turn) = record(line).and_then(|row| turn(&row)) {
+            any = true;
+            if !take(turn) {
+                break;
+            }
         }
     }
-    Ok(rows)
+    Ok(any)
 }
 
 fn speaker_from_role(role: &str) -> Option<TurnSpeaker> {
@@ -107,6 +110,11 @@ fn extract_content_parts(content: &Value) -> Vec<String> {
     parts
 }
 
+fn said(content: &Value) -> Option<String> {
+    let parts = extract_content_parts(content);
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
 fn timestamp_from_value(value: Option<&Value>) -> String {
     match value {
         Some(Value::String(s)) => clean(s, DATE_CAP),
@@ -115,195 +123,94 @@ fn timestamp_from_value(value: Option<&Value>) -> String {
     }
 }
 
-/// Reads an OMP or Pi `.jsonl` transcript in full as a sequence of turns.
-pub fn read_pi_turns(path: &Path, allowed_root: &Path) -> Result<Vec<Turn>, SessionError> {
-    let rows = read_jsonl_records(path, allowed_root)?;
-    let mut turns = Vec::new();
-    for row in rows {
-        if json_str(&row, "type") != "message" {
-            continue;
-        }
-        let Some(msg) = row.get("message").and_then(Value::as_object) else {
-            continue;
-        };
-        let Some(speaker) = speaker_from_role(json_str(msg, "role")) else {
-            continue;
-        };
-        let Some(content) = msg.get("content") else {
-            continue;
-        };
-        let parts = extract_content_parts(content);
-        if parts.is_empty() {
-            continue;
-        }
-        let ts = {
-            let outer = timestamp_from_value(row.get("timestamp"));
-            if !outer.is_empty() {
-                outer
-            } else {
-                timestamp_from_value(msg.get("timestamp"))
-            }
-        };
-        turns.push(Turn {
-            speaker,
-            text: parts.join("\n"),
-            timestamp: ts,
-        });
+fn pi_turn(row: &Map<String, Value>) -> Option<Turn> {
+    if json_str(row, "type") != "message" {
+        return None;
     }
-    Ok(turns)
+    let msg = row.get("message")?.as_object()?;
+    let speaker = speaker_from_role(json_str(msg, "role"))?;
+    let timestamp = [row.get("timestamp"), msg.get("timestamp")].map(timestamp_from_value);
+    Some(Turn {
+        speaker,
+        text: said(msg.get("content")?)?,
+        timestamp: timestamp.into_iter().find(|at| !at.is_empty()).unwrap_or_default(),
+    })
 }
 
-/// Reads a Claude Code `.jsonl` transcript in full as a sequence of turns.
-pub fn read_claude_turns(path: &Path, allowed_root: &Path) -> Result<Vec<Turn>, SessionError> {
-    let rows = read_jsonl_records(path, allowed_root)?;
-    let mut turns = Vec::new();
-    for row in rows {
-        let kind = json_str(&row, "type");
-        if kind != "user" && kind != "assistant" {
-            continue;
-        }
-        if row
-            .get("isMeta")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let Some(msg) = row.get("message").and_then(Value::as_object) else {
-            continue;
-        };
-        let speaker = speaker_from_role(json_str(msg, "role")).unwrap_or(if kind == "user" {
-            TurnSpeaker::User
-        } else {
-            TurnSpeaker::Assistant
-        });
-        let Some(content) = msg.get("content") else {
-            continue;
-        };
-        let parts = extract_content_parts(content);
-        if parts.is_empty() {
-            continue;
-        }
-        turns.push(Turn {
-            speaker,
-            text: parts.join("\n"),
-            timestamp: timestamp_from_value(row.get("timestamp")),
-        });
+fn claude_turn(row: &Map<String, Value>) -> Option<Turn> {
+    let kind = json_str(row, "type");
+    let meta = row.get("isMeta").and_then(Value::as_bool).unwrap_or(false);
+    if !matches!(kind, "user" | "assistant") || meta {
+        return None;
     }
-    Ok(turns)
-}
-
-/// Reads a Codex `.jsonl` or `.jsonl.zst` rollout in full as a sequence of turns.
-pub fn read_codex_turns(path: &Path, allowed_root: &Path) -> Result<Vec<Turn>, SessionError> {
-    let rows = read_jsonl_records(path, allowed_root)?;
-    let mut turns = Vec::new();
-    let mut event_fallback = Vec::new();
-
-    for row in rows {
-        let ts = timestamp_from_value(row.get("timestamp"));
-        match json_str(&row, "type") {
-            "response_item" => {
-                let Some(payload) = row.get("payload").and_then(Value::as_object) else {
-                    continue;
-                };
-                match json_str(payload, "type") {
-                    "message" => {
-                        let Some(speaker) = speaker_from_role(json_str(payload, "role")) else {
-                            continue;
-                        };
-                        let Some(content) = payload.get("content") else {
-                            continue;
-                        };
-                        let parts = extract_content_parts(content);
-                        if !parts.is_empty() {
-                            turns.push(Turn {
-                                speaker,
-                                text: parts.join("\n"),
-                                timestamp: ts,
-                            });
-                        }
-                    }
-                    "function_call" | "custom_tool_call" => {
-                        let name = json_str(payload, "name");
-                        turns.push(Turn {
-                            speaker: TurnSpeaker::Assistant,
-                            text: tool_note(name),
-                            timestamp: ts,
-                        });
-                    }
-                    "local_shell_call" => {
-                        turns.push(Turn {
-                            speaker: TurnSpeaker::Assistant,
-                            text: tool_note("shell"),
-                            timestamp: ts,
-                        });
-                    }
-                    "web_search_call" => {
-                        turns.push(Turn {
-                            speaker: TurnSpeaker::Assistant,
-                            text: tool_note("web_search"),
-                            timestamp: ts,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            "event_msg" => {
-                let Some(payload) = row.get("payload").and_then(Value::as_object) else {
-                    continue;
-                };
-                match json_str(payload, "type") {
-                    "user_message" => {
-                        let text = json_str(payload, "message").trim();
-                        if !text.is_empty() {
-                            event_fallback.push(Turn {
-                                speaker: TurnSpeaker::User,
-                                text: text.to_string(),
-                                timestamp: ts,
-                            });
-                        }
-                    }
-                    "agent_message" => {
-                        let text = json_str(payload, "message").trim();
-                        if !text.is_empty() {
-                            event_fallback.push(Turn {
-                                speaker: TurnSpeaker::Assistant,
-                                text: text.to_string(),
-                                timestamp: ts,
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if turns.is_empty() {
-        Ok(event_fallback)
+    let msg = row.get("message")?.as_object()?;
+    let speaker = speaker_from_role(json_str(msg, "role")).unwrap_or(if kind == "user" {
+        TurnSpeaker::User
     } else {
-        Ok(turns)
+        TurnSpeaker::Assistant
+    });
+    Some(Turn { speaker, text: said(msg.get("content")?)?, timestamp: timestamp_from_value(row.get("timestamp")) })
+}
+
+/// What Codex writes into a conversation in the name of its person.
+const CODEX_SAYS: [&str; 4] = ["<environment_context>", "<user_instructions>", "<turn_aborted>", "# AGENTS.md instructions"];
+
+/// A message of the person or the agent. Codex keeps its own long instructions in between.
+fn codex_message(payload: &Map<String, Value>) -> Option<(TurnSpeaker, String)> {
+    let speaker = speaker_from_role(json_str(payload, "role")).filter(|speaker| *speaker != TurnSpeaker::System)?;
+    let text = said(payload.get("content")?)?;
+    let own = speaker != TurnSpeaker::User || !CODEX_SAYS.iter().any(|start| text.starts_with(start));
+    own.then_some((speaker, text))
+}
+
+fn codex_turn(row: &Map<String, Value>) -> Option<Turn> {
+    if json_str(row, "type") != "response_item" {
+        return None;
     }
+    let payload = row.get("payload")?.as_object()?;
+    let (speaker, text) = match json_str(payload, "type") {
+        "message" => codex_message(payload)?,
+        "function_call" | "custom_tool_call" => (TurnSpeaker::Assistant, tool_note(json_str(payload, "name"))),
+        "local_shell_call" => (TurnSpeaker::Assistant, tool_note("shell")),
+        "web_search_call" => (TurnSpeaker::Assistant, tool_note("web_search")),
+        _ => return None,
+    };
+    Some(Turn { speaker, text, timestamp: timestamp_from_value(row.get("timestamp")) })
+}
+
+/// The same words as an event, for a file that has only those.
+fn codex_event(row: &Map<String, Value>) -> Option<Turn> {
+    if json_str(row, "type") != "event_msg" {
+        return None;
+    }
+    let payload = row.get("payload")?.as_object()?;
+    let speaker = match json_str(payload, "type") {
+        "user_message" => TurnSpeaker::User,
+        "agent_message" => TurnSpeaker::Assistant,
+        _ => return None,
+    };
+    let text = json_str(payload, "message").trim();
+    let turn = Turn { speaker, text: text.into(), timestamp: timestamp_from_value(row.get("timestamp")) };
+    (!text.is_empty()).then_some(turn)
+}
+
+fn valid(session_id: &str) -> Result<(), SessionError> {
+    if is_valid_session_id(session_id) {
+        return Ok(());
+    }
+    Err(SessionError::Unavailable("Invalid session identifier.".to_string()))
 }
 
 /// Reads an opencode session in full from a read-only `opencode.db` SQLite database.
-pub fn read_opencode_turns(
+fn opencode_turns(
     db_path: &Path,
     allowed_root: &Path,
     session_id: &str,
 ) -> Result<Vec<Turn>, SessionError> {
-    if !is_valid_session_id(session_id) {
-        return Err(SessionError::Unavailable(
-            "Invalid session identifier.".to_string(),
-        ));
-    }
+    valid(session_id)?;
     ensure_contained_regular_file(db_path, allowed_root)?;
-
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let con = Connection::open_with_flags(db_path, flags)
+    let con = rows::open(db_path)
         .map_err(|e| SessionError::Io(format!("could not open opencode database: {e}")))?;
-    let _ = con.busy_timeout(Duration::from_millis(500));
 
     let Ok(mut msg_stmt) = con.prepare(
         "SELECT id, time_created, data FROM message \
@@ -391,26 +298,101 @@ pub fn read_opencode_turns(
     Ok(turns)
 }
 
-/// Reads one earlier session in full as a list of turns, enforcing that the backing history file
-/// stays strictly inside `allowed_root`.
+/// Reads a Hermes chat with all the rows it went through. What the person took back is left out.
+/// What Hermes summed up to save room stays, and its summary is nobody's words. The messages it
+/// repeats after a summary have their old time, so they are known.
+fn hermes_turns(
+    db_path: &Path,
+    allowed_root: &Path,
+    session_id: &str,
+) -> Result<Vec<Turn>, SessionError> {
+    valid(session_id)?;
+    ensure_contained_regular_file(db_path, allowed_root)?;
+    let failed = |e: rusqlite::Error| SessionError::Io(format!("could not read the Hermes database: {e}"));
+    let con = rows::open(db_path).map_err(failed)?;
+    let has = rows::columns(&con, "messages");
+    let or = |name: &str, instead: &str| {
+        if has.contains(name) { format!("m.{name}") } else { instead.to_owned() }
+    };
+    let mut asked = con
+        .prepare(&format!(
+            "{chain} SELECT m.role, COALESCE(m.content, ''), COALESCE(m.tool_calls, ''), m.timestamp, {summary}
+             FROM messages m JOIN chain ON chain.id = m.session_id
+             WHERE {active} = 1 OR {compacted} = 1 ORDER BY back DESC, m.id",
+            chain = rows::HERMES_CHAIN,
+            summary = or("_compressed_summary", "0"),
+            active = or("active", "1"),
+            compacted = or("compacted", "0"),
+        ))
+        .map_err(failed)?;
+    let mut seen = HashSet::new();
+    let rows = asked.query_map([session_id], |row| {
+        let said: (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        Ok((said, row.get::<_, f64>(3)?, row.get::<_, bool>(4)?))
+    });
+    let turn = |((role, content, calls), at, summary): ((String, String, String), f64, bool)| {
+        let speaker = speaker_from_role(&role)?;
+        let mut parts = extract_content_parts(&rows::hermes_content(&content));
+        let calls = parse(calls.as_bytes()).and_then(|calls| calls.as_array().cloned()).unwrap_or_default();
+        parts.extend(calls.iter().map(|call| tool_note(call["function"]["name"].as_str().unwrap_or_default())));
+        let new = !parts.is_empty() && seen.insert((at.to_bits(), role, content, calls.len()));
+        new.then(|| Turn {
+            speaker: if summary { TurnSpeaker::System } else { speaker },
+            text: parts.join("\n"),
+            timestamp: stamp_secs(at as i64),
+        })
+    };
+    let turns = rows.map_err(failed)?.flatten().filter_map(turn).collect();
+    Ok(turns)
+}
+
+/// Goes through the turns of one session, enforcing that the backing history file stays strictly
+/// inside `allowed_root`. Of a file only the first `cap` bytes count.
+pub(crate) fn walk(
+    summary: &SessionSummary, allowed_root: &Path, cap: u64, take: Take,
+) -> Result<(), SessionError> {
+    let path = Path::new(&summary.path);
+    let in_folder = |name: &str| if allowed_root.is_file() { allowed_root.to_path_buf() } else { allowed_root.join(name) };
+    let rows = match summary.harness.as_str() {
+        "OMP" | "Pi" => return each_turn(path, allowed_root, cap, pi_turn, take).map(drop),
+        "Claude Code" => return each_turn(path, allowed_root, cap, claude_turn, take).map(drop),
+        "Codex" => {
+            if !each_turn(path, allowed_root, cap, codex_turn, take)? {
+                each_turn(path, allowed_root, cap, codex_event, take)?;
+            }
+            return Ok(());
+        }
+        "opencode" => opencode_turns(&in_folder("opencode.db"), allowed_root, &summary.session)?,
+        "Hermes" => hermes_turns(&in_folder("state.db"), allowed_root, &summary.session)?,
+        other => {
+            return Err(SessionError::UnsupportedHarness(format!(
+                "Reading full sessions is not supported for {other}."
+            )))
+        }
+    };
+    rows.into_iter().all(take);
+    Ok(())
+}
+
+fn collect(summary: &SessionSummary, allowed_root: &Path, cap: u64) -> Result<Vec<Turn>, SessionError> {
+    let mut turns = Vec::new();
+    walk(summary, allowed_root, cap, &mut |turn| {
+        turns.push(turn);
+        true
+    })?;
+    Ok(turns)
+}
+
+/// Reads one earlier session as a list of turns. Of a long file only the start is read, up to
+/// [`FULL_SESSION_CAP`]. [`crate::read`] finds the newest turns of any session.
 pub fn read_session_turns(
     summary: &SessionSummary,
     allowed_root: &Path,
 ) -> Result<Vec<Turn>, SessionError> {
-    match summary.harness.as_str() {
-        "OMP" | "Pi" => read_pi_turns(Path::new(&summary.path), allowed_root),
-        "Claude Code" => read_claude_turns(Path::new(&summary.path), allowed_root),
-        "Codex" => read_codex_turns(Path::new(&summary.path), allowed_root),
-        "opencode" => {
-            let db_path = if allowed_root.is_file() {
-                allowed_root.to_path_buf()
-            } else {
-                allowed_root.join("opencode.db")
-            };
-            read_opencode_turns(&db_path, allowed_root, &summary.session)
-        }
-        other => Err(SessionError::UnsupportedHarness(format!(
-            "Reading full sessions is not supported for {other}."
-        ))),
-    }
+    collect(summary, allowed_root, FULL_SESSION_CAP as u64)
+}
+
+/// Reads one earlier session from its first turn to its last, however long it is.
+pub(crate) fn every_turn(summary: &SessionSummary, allowed_root: &Path) -> Result<Vec<Turn>, SessionError> {
+    collect(summary, allowed_root, u64::MAX)
 }

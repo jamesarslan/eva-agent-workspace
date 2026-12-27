@@ -1,7 +1,7 @@
 ---
 name: game-project-for-unity
 description: "Work in a Unity project. Use in a folder with Assets and ProjectSettings/ProjectVersion.txt before changing scripts or assets: folder layout, .meta file rules, batch-mode compile check, tests, build."
-license: LicenseRef-MITNC-1.0
+license: MIT
 compatibility: Unity Editor installed through Unity Hub. The test step needs the Unity Test Framework package in the project. Commands follow the Unity manual; they were not run when this skill was written.
 metadata:
   source: eva
@@ -63,27 +63,27 @@ metadata:
 5. Compile check. This opens the project with no window, imports new files and compiles all scripts:
 
    ```
-   "<UNITY>" -batchmode -nographics -quit -projectPath "$PWD" -logFile /tmp/unity-compile.log; echo "exit=$?"; grep -n -E "error CS[0-9]+" /tmp/unity-compile.log | head -n 20
+   log=$(mktemp); "<UNITY>" -batchmode -nographics -quit -projectPath "$PWD" -logFile "$log"; echo "exit=$?"; grep -n -E "error CS[0-9]+" "$log" | head -n 20
    ```
 
    Passed only when `exit=0` was printed and `grep` printed nothing. A compile error looks like `Assets/Scripts/Player.cs(12,5): error CS0103: ...`: file, line and column come first. The first run on a fresh copy imports every asset and can take many minutes. Let it finish.
 6. Run the tests. Do not add `-quit` here: with `-runTests` it stops the Editor before the tests finish.
 
    ```
-   "<UNITY>" -batchmode -runTests -projectPath "$PWD" -testPlatform EditMode -testResults /tmp/unity-editmode.xml -logFile /tmp/unity-editmode.log; echo "exit=$?"
-   grep -o -E '<test-run [^>]*' /tmp/unity-editmode.xml | grep -o -E '(result|total|passed|failed|skipped)="[^"]*"'
+   d=$(mktemp -d); "<UNITY>" -batchmode -runTests -projectPath "$PWD" -testPlatform EditMode -testResults "$d/tests.xml" -logFile "$d/tests.log"; echo "exit=$? folder=$d"; grep -o -E '<test-run [^>]*' "$d/tests.xml" | grep -o -E '(result|total|passed|failed|skipped)="[^"]*"'
    ```
 
-   - Play Mode tests: run it again with `-testPlatform PlayMode` and other file names.
+   `folder=` names the folder with the results. Write it in place of `<folder>` below.
+   - Play Mode tests: run it again with `-testPlatform PlayMode`.
    - One test: add `-testFilter "<Namespace.Class.Method>"`. One assembly: add `-assemblyNames "<assembly name>"`.
-   - Passed only when the second command prints `result="Passed"`, `failed="0"` and a `total` above 0. Do not judge by the exit code alone.
-   - Failed tests: `grep -n -A 4 -E '<test-case [^>]*result="Failed' /tmp/unity-editmode.xml | head -n 60`.
-   - No `.xml` file was written: the run did not complete. Read `grep -n -E "error CS[0-9]+|Exception" /tmp/unity-editmode.log | head -n 20`.
+   - Passed only when it prints `result="Passed"`, `failed="0"` and a `total` above 0. Do not judge by the exit code alone.
+   - Failed tests: `grep -n -A 4 -E '<test-case [^>]*result="Failed' <folder>/tests.xml | head -n 60`.
+   - No `.xml` file was written: the run did not complete. Read `grep -n -E "error CS[0-9]+|Exception" <folder>/tests.log | head -n 20`.
    - `total="0"`: the project has no tests for that platform. Say so. To add the first test folder, ask the user to create it in the Editor (Assets > Create > Testing > Test Assembly Folder), then add test files there.
 7. Build only when asked. Find the project's build method with `grep -rn "BuildPipeline.BuildPlayer" Assets --include="*.cs"`, then run it:
 
    ```
-   "<UNITY>" -batchmode -quit -projectPath "$PWD" -buildTarget <target> -executeMethod <Class.Method> -logFile /tmp/unity-build.log; echo "exit=$?"
+   log=$(mktemp); "<UNITY>" -batchmode -quit -projectPath "$PWD" -buildTarget <target> -executeMethod <Class.Method> -logFile "$log"; echo "exit=$?"; tail -n 20 "$log"
    ```
 
    `<target>` is a name such as `win64`, `osxuniversal` or `linux64`. Run one build target per command. If the project has no build method, say so and ask.

@@ -1,7 +1,7 @@
 ---
 name: project-orientation
 description: Find the entry point, local instructions and smallest relevant test when starting work in an unfamiliar folder.
-license: MITNC-1.0
+license: MIT
 ---
 
 Locate the closest contributor instructions and the project manifest. Use their commands and package manager. Follow one user action from its entry point to the state it changes. Check for local edits before touching those files.

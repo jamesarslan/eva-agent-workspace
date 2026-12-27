@@ -4,7 +4,11 @@ Quick install (unpack, enter the folder, and run the installer):
 This verifies SHA256SUMS, copies eva, eva-d, wb, and eva-evals to your user bin folder, and keeps replaced files as *.previous.
 It never uses root, downloads nothing, and leaves your data folder alone. Run eva setup using the exact command the installer prints.
 
-Eva is a personal assistant that runs on your own computer: a background service (eva-d), a command-line tool (eva), a web interface, a workbench runner (wb), and an evaluation runner (eva-evals). Configuration stays in plain files in your data folder, and nothing is uploaded unless you configure a remote model, machine, or service.
+This bundle contains the agent for the terminal too. If you installed that agent alone before, remove that copy: the installer says how.
+
+Say what is wrong. Eva works on it until your own test passes, or tells you that it still fails. The model can run on your own computer.
+
+This archive holds a background service (eva-d) with the web interface, a command-line tool (eva), a workbench runner (wb), and an evaluation runner (eva-evals). Your settings and chats stay in your data folder. A hosted model gets your words and the files she reads. Web search sends its words to DuckDuckGo, Parallel, Keenable or Exa; eva settings set web.search off turns it off.
 
 THIRD-PARTY-NOTICES.txt lists the third-party Rust packages built into these programs, with their licence texts. Eva itself is under the licence in LICENSE.
 
@@ -28,7 +32,8 @@ First five minutes after unpacking:
    (If it is not running yet, start it with: eva service start. If you passed --no-autostart, start eva-d by hand using the exact command line printed by eva setup.)
 5. Open the web interface in your browser:
      eva open
-6. When the browser asks for your sign-in token, copy it to your clipboard without printing it:
+   The first time, this also signs your browser in.
+6. For another browser, copy your sign-in token to the clipboard and paste it there:
      eva setup token --copy
 7. Optionally pick a use-case pack (local model runner, model, and starter kits) or check your computer:
      eva packs

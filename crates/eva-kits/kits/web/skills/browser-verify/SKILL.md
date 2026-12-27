@@ -1,7 +1,7 @@
 ---
 name: browser-verify
 description: "Check a UI change in a real browser. Use after editing a page, component or style: start the dev server, open the changed page, read the console, try the changed state, report what you saw."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.4.0"
@@ -32,15 +32,16 @@ The shell commands are for macOS, Linux, Git Bash or WSL.
 3. Start the dev server in the background and keep its output. It never exits, so a foreground run would block you.
 
    ```
-   <dev command> > /tmp/dev.log 2>&1 &
-   echo $! > /tmp/dev.pid
+   log=$(mktemp); <dev command> > "$log" 2>&1 & echo "pid=$! log=$log"
    ```
 
-   If your tools have their own way to run a command in the background, use that instead, and read its output wherever this skill says `/tmp/dev.log`.
+   Write the two values it prints in place of `<pid>` and `<log>` below.
+
+   If your tools have their own way to run a command in the background, use that instead, and read its output wherever this skill says `<log>`.
 4. Wait for the address:
 
    ```
-   sleep 5; tail -n 20 /tmp/dev.log
+   sleep 5; tail -n 20 <log>
    ```
 
    - The log shows an address such as `http://localhost:5173/`: use exactly that one. The port is not always the one you expected, because the server may pick the next free port.
@@ -53,9 +54,9 @@ The shell commands are for macOS, Linux, Git Bash or WSL.
    ```
 
    - `200`: go on.
-   - `000`: wrong host or port, or the server died. Read `tail -n 20 /tmp/dev.log`.
+   - `000`: wrong host or port, or the server died. Read `tail -n 20 <log>`.
    - `404`: wrong path. Find the route in the code.
-   - `500`: the server failed to build or render the page. Read `tail -n 40 /tmp/dev.log`, fix the error, run the command again.
+   - `500`: the server failed to build or render the page. Read `tail -n 40 <log>`, fix the error, run the command again.
    - `301`, `302`, `307` or `308`: a redirect. Add `-L` to the command to follow it. If it ends at a login page, see Gotchas.
 6. Open the page with your browser tools. Use the set you have. A name may carry a prefix, such as the server's name.
 
@@ -86,7 +87,7 @@ The shell commands are for macOS, Linux, Git Bash or WSL.
 9. Stop the server, but only if you started it in step 3:
 
    ```
-   kill "$(cat /tmp/dev.pid)"
+   kill <pid>
    curl -s -o /dev/null -w "%{http_code}\n" <address>
    ```
 
@@ -98,7 +99,7 @@ You cannot see the page. Check what can be checked and say what was not.
 
 1. The command in step 5 prints `200`.
 2. `curl -s <address><path> | grep -c "<text you expect>"` prints a number above 0 when the server sends that text. `0` proves nothing for a page that JavaScript builds in the browser.
-3. `grep -n -i -E "error|warn" /tmp/dev.log | tail -n 20` shows build errors and warnings.
+3. `grep -n -i -E "error|warn" <log> | tail -n 20` shows build errors and warnings.
 4. Do step 9. In the report write "Not checked in a browser: no browser tool".
 
 ## Report
@@ -119,7 +120,7 @@ Write only what you saw in this session after your last edit. Never write "shoul
 
 - `200` does not prove the page exists. The dev server of a single-page app answers every path with `200` and the same empty shell. Only the snapshot shows the real content.
 - Use the address exactly as the log prints it. `localhost` and `127.0.0.1` do not always reach the same server.
-- A snapshot that shows an error message in place of your page means the dev server could not build it. The same error is in `/tmp/dev.log`. Fix that first.
+- A snapshot that shows an error message in place of your page means the dev server could not build it. The same error is in `<log>`. Fix that first.
 - A snapshot taken right after an action can still show the old state while data loads. Use the wait tool with the text you expect, then take the snapshot.
 - A page behind a login: do not guess a password and do not create an account. Ask for a test login, or report the page as not checked.
 - A dev server left running keeps its port. The next start then lands on another port and you check the wrong server. Always do step 9.

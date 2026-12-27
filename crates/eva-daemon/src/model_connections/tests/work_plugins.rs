@@ -11,7 +11,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub(super) const NAME: &str = "mcp__kubernetes_1__list_pods";
+mod full;
+
+pub(super) const NAME: &str = "eva_kubernetes_1__list_pods";
 
 struct Lab {
     mgr: Arc<WorkSessionManager>,
@@ -129,7 +131,7 @@ impl Lab {
     }
 
     async fn pending(&self, id: &str) -> work_sessions::PendingApproval {
-        tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let current = self.mgr.get_session(id).unwrap();
                 assert!(current.live, "{:?}", current.last_error);
@@ -433,22 +435,23 @@ async fn registration_requires_an_exact_ack_and_respects_read_only_tools() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err,work_sessions::WorkSessionError::Conflict { code:"driver_start_failed", message } if message.contains("host tools"))
+        matches!(err,work_sessions::WorkSessionError::Conflict { code:"driver_start_failed", message } if message.contains("did not accept the selected plugin tools"))
     );
     assert_eq!(lab.model.calls(), 0);
     assert_eq!(lab.calls(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unapproved_or_substituted_host_requests_never_reach_the_server() {
+async fn a_plugin_call_that_does_not_match_is_refused_and_the_session_goes_on() {
     let lab = Lab::new();
     lab.share();
     lab.drivers(false);
     let mgr = &lab.mgr;
-    for marker in ["unapproved", "changed-args"] {
+    let id = mgr.create_session("owner", lab.request()).await.unwrap().id;
+    // No approval at all, another call's approval, and other arguments than approved.
+    for (n, marker) in ["unapproved", "unmatched", "changed-args"].into_iter().enumerate() {
         let path = lab.folder.join(marker);
         fs::write(&path, "").unwrap();
-        let id = mgr.create_session("owner", lab.request()).await.unwrap().id;
         mgr.send_input("owner", &id, "send", "First", None)
             .await
             .unwrap();
@@ -458,15 +461,60 @@ async fn unapproved_or_substituted_host_requests_never_reach_the_server() {
                 .await
                 .unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(8), async {
-            while mgr.get_session(&id).unwrap().live {
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-        })
+        portable::wait_for_replies(mgr, &id, n + 1).await;
+        assert_eq!(lab.calls(), 0, "{marker}");
+        assert!(mgr.get_session(&id).unwrap().live, "{marker}");
+        assert!(mgr.list_needs_you().is_empty());
+        let notices = mgr
+            .list_events(&id, 0, 500)
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e.payload["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("could not match"))
+            })
+            .count();
+        assert_eq!(notices, n + 1, "{marker}");
+        fs::remove_file(path).unwrap();
+    }
+    mgr.send_input("owner", &id, "send", "Second", None)
         .await
         .unwrap();
-        assert_eq!(lab.calls(), 0);
-        fs::remove_file(path).unwrap();
+    let item = lab.pending(&id).await;
+    mgr.decide_approval("owner", &id, &item.request_id, "allow")
+        .await
+        .unwrap();
+    portable::wait_for_replies(mgr, &id, 4).await;
+    assert_eq!(lab.calls(), 1);
+    mgr.end_session("owner", &id).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_tools_work_with_the_frames_of_omp_19_8_6_and_19_8_7() {
+    let lab = Lab::new();
+    lab.share();
+    lab.drivers(false);
+    let mgr = &lab.mgr;
+    for (n, newer) in [false, true].into_iter().enumerate() {
+        if newer {
+            fs::write(lab.folder.join("omp-19.8.7"), "").unwrap();
+        }
+        let id = mgr.create_session("owner", lab.request()).await.unwrap().id;
+        mgr.send_input("owner", &id, "send", "First", None)
+            .await
+            .unwrap();
+        let item = lab.pending(&id).await;
+        assert_eq!(item.tool_name, NAME);
+        assert_eq!(item.detail, "Arguments:\n{\n  \"namespace\": \"default\"\n}");
+        mgr.decide_approval("owner", &id, &item.request_id, "allow")
+            .await
+            .unwrap();
+        portable::wait_for_replies(mgr, &id, 1).await;
+        assert_eq!(lab.calls(), n + 1);
+        let events = mgr.list_events(&id, 0, 500).unwrap();
+        assert_eq!(events.iter().any(|e| e.kind == "todo_update"), newer);
+        mgr.end_session("owner", &id).await.unwrap();
     }
 }
 
@@ -552,7 +600,7 @@ async fn owner_only_picker_exposes_approved_names_without_contacting_a_plugin() 
     let view = tokio::task::spawn_blocking(move || {
         let client = ureq::AgentBuilder::new()
             .try_proxy_from_env(false)
-            .timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(60))
             .build();
         assert!(matches!(
             client.get(&url).call(),

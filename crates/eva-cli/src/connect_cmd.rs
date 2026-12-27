@@ -44,7 +44,7 @@ const STOPPED: &str = "The code stopped working: it was cancelled, a newer code 
 /// Said instead of the daemon's own notes, which talk about a phone.
 fn loopback_only(bind: &str) -> String {
     format!(
-        "Eva only listens on this computer ({bind}), so another computer cannot reach it yet. Run `eva serve lan --apply` and restart Eva (`eva service restart`), then run `eva connect` again."
+        "Eva only listens on this computer ({bind}), so another computer cannot reach it yet. To open Eva on this computer, run `eva open`. For another computer, run `eva serve lan --apply` and restart Eva (`eva service restart`), then run `eva connect` again."
     )
 }
 
@@ -63,7 +63,7 @@ pub(crate) fn run_connect(args: ConnectArgs, json: bool) -> io::Result<ExitCode>
     let api = RealApi::new();
     let look = Look { color: false, json };
     let pause = RealPause::new(!args.no_wait && !json);
-    let started_by_eva = eva_worklevel::started_by_eva();
+    let started_by_eva = crate::asking_off::started_by_eva();
     let mut out = io::stdout().lock();
     let mut err = io::stderr();
     run_connect_with(&api, &pause, args, look, started_by_eva, &mut out, &mut err)
@@ -458,7 +458,7 @@ Waiting for the browser to connect (press Ctrl-C to stop)...
         assert_eq!(r.code, ExitCode::from(2));
         assert_eq!(
             r.err,
-            "Eva only listens on this computer (127.0.0.1:4310), so another computer cannot reach it yet. Run `eva serve lan --apply` and restart Eva (`eva service restart`), then run `eva connect` again.\n"
+            "Eva only listens on this computer (127.0.0.1:4310), so another computer cannot reach it yet. To open Eva on this computer, run `eva open`. For another computer, run `eva serve lan --apply` and restart Eva (`eva service restart`), then run `eva connect` again.\n"
         );
         // The daemon's own notes talk about a phone; none of that is printed.
         assert!(r.out.is_empty(), "{}", r.out);
@@ -474,10 +474,9 @@ Waiting for the browser to connect (press Ctrl-C to stop)...
         let r = run(&api, &FakePause::new(), args(&[]), look);
         assert_eq!(r.code, ExitCode::from(2));
         let v: Value = serde_json::from_str(&r.out).unwrap();
-        assert!(v["error"]
-            .as_str()
-            .unwrap()
-            .contains("eva serve lan --apply"));
+        let err_text = v["error"].as_str().unwrap();
+        assert!(err_text.contains("eva open"), "{err_text}");
+        assert!(err_text.contains("eva serve lan --apply"), "{err_text}");
         assert!(r.err.is_empty());
     }
 

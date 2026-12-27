@@ -13,6 +13,51 @@ fn request(name: &str, id: &str, revision: i64) -> Edit {
 }
 
 #[test]
+fn a_new_agent_that_may_only_read_is_off_the_internet_unless_the_request_says_otherwise() {
+    let online = |more: serde_json::Value| {
+        let mut raw = json!({"name": "Reader", "read_only": true, "options": {"screen": "off"}});
+        raw.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        edit_of(raw).unwrap().options.internet
+    };
+    assert!(!online(json!({})));
+    assert!(online(json!({"options": {"internet": true}})));
+    assert!(online(json!({"read_only": false})), "a project editor");
+    // A page from before the switch saves an agent that exists: it keeps the internet.
+    assert!(online(json!({"id": "agent-reader", "revision": 2})));
+    assert!(!online(json!({"id": "agent-reader", "revision": 2, "options": {"internet": false}})));
+}
+
+#[test]
+fn an_agent_keeps_a_model_and_level_of_every_kind_of_account() {
+    let (_dir, db) = make_db();
+    let model = |engine: &str, profile: &str, model: &str, effort: &str| Model {
+        engine: engine.into(), profile: profile.into(), model: model.into(), effort: effort.into(),
+    };
+    let plan = format!("vp_{}", "a".repeat(32));
+    for good in [
+        model("harness", "shared:demo", "", "high"),
+        model("harness", "", "lane:demo", "low"),
+        model("harness", &plan, "demo-large", "high"),
+        model("codex", &plan, "demo-large", "xhigh"),
+        model("claude", "", "opus", ""),
+        model("omp", "", "openrouter/demo/large", "high"),
+    ] {
+        assert!(validate_model(&db, &good).is_ok(), "{} {}", good.engine, good.selector());
+    }
+    assert_eq!(model("harness", "shared:demo", "", "high").selector(), "thinking:high");
+    for bad in [
+        model("harness", "shared:demo", "other-model", ""),
+        model("harness", "shared:demo", "", "loud"),
+        model("codex", "", "demo large", ""),
+        model("codex", "shared:demo", "demo-large", ""),
+        model("claude", "", "--resume", ""),
+        model("pi", &plan, "demo-large", "high"),
+    ] {
+        assert!(validate_model(&db, &bad).is_err(), "{} {}", bad.engine, bad.selector());
+    }
+}
+
+#[test]
 fn profiles_keep_stable_browser_ids_and_reject_stale_or_legacy_edits() {
     let (_dir, db) = make_db();
     let a = apply(&db, request("Reviewer", "", 0)).unwrap();
@@ -149,23 +194,31 @@ fn full_access_needs_direct_confirmation_and_is_scoped_to_eligible_projects() {
     scoped.agent = Some(settings.clone());
     scoped.direct_chat = true;
     let full = Access::Full;
-    assert_eq!(Access::parse(None), Access::Ask);
+    assert_eq!(Access::parse(None), Access::Each);
     assert_eq!(
         full.limited(false, Some(&settings), "p_1", WorkLevel::Turbo),
-        Access::Ask
+        Access::Each
     );
     assert_eq!(
         full.limited(true, Some(&settings), "p_2", WorkLevel::Turbo),
-        Access::Ask
+        Access::Each
     );
     assert_eq!(
         Access::Smart.limited(true, Some(&settings), "p_2", WorkLevel::Safe),
-        Access::Ask
+        Access::Each
     );
     assert_eq!(
         Access::Smart.limited(true, Some(&settings), "p_2", WorkLevel::Balanced),
         Access::Smart
     );
+    assert_eq!(
+        Access::Strict.limited(true, Some(&settings), "p_2", WorkLevel::Safe),
+        Access::Strict,
+        "asking more is always possible"
+    );
+    // A chat without a project follows its mode too, and nobody trusts "no project".
+    assert_eq!(Access::Smart.limited(true, Some(&settings), "", WorkLevel::Balanced), Access::Smart);
+    assert_eq!(full.limited(true, Some(&settings), "", WorkLevel::Turbo), Access::Each);
     let guard = Guard::new(&scoped, &editor, "p_1", &base, full).unwrap();
     eva_worklevel::set(
         dir.path(),
@@ -231,19 +284,31 @@ fn custom_tool_selection_only_narrows_and_profiles_reject_ambiguous_routes() {
         json!({"engine":"claude","model":"lane:local"}),
         json!({"engine":"omp","model":"name","effort":"high"}),
         json!({"engine":"omp","profile":"unknown"}),
+        json!({"engine":"omp","profile":"codex"}),
+        json!({"engine":"harness","profile":"codex","model":"demo model"}),
+        json!({"engine":"harness","profile":"codex","effort":"unheard-of"}),
     ] {
         edit.options.model = serde_json::from_value(model).unwrap();
         assert!(validate(&db, &edit).is_err());
     }
     for model in [
         json!({"engine":"harness","model":"lane:local","effort":"high"}),
+        json!({"engine":"harness","model":"lane:local","effort":"default"}),
         json!({"engine":"omp","model":"Build review"}),
         json!({"engine":"omp","model":"provider/demo","effort":"high"}),
         json!({"engine":"harness","profile":"shared:demo"}),
+        json!({"engine":"harness","profile":"codex","model":"demo-large","effort":"high"}),
+        json!({"engine":"harness","profile":"vp_66666666666666666666666666666666","effort":"low"}),
     ] {
         edit.options.model = serde_json::from_value(model).unwrap();
         validate(&db, &edit).unwrap();
     }
+    // A sign-in is one more model that can stand behind another one.
+    edit.options.fallbacks = vec![
+        serde_json::from_value(json!({"engine":"harness","profile":"codex"})).unwrap(),
+        serde_json::from_value(json!({"engine":"harness","profile":"codex","model":"demo-large"})).unwrap(),
+    ];
+    validate(&db, &edit).unwrap();
 }
 
 #[test]
@@ -321,4 +386,49 @@ fn routine_rechecks_saved_tools_and_archive_pauses_without_resuming() {
     apply(&db, request("Auditor", &id, 2)).unwrap();
     assert!(!enabled(&id));
     assert!(routine_profile(&db, &id, &[]).is_ok());
+}
+
+#[test]
+fn only_the_main_eva_may_use_other_computers_until_the_owner_chooses() {
+    let chosen = |agent: &str, saved: &str| {
+        let options: Options = serde_json::from_str(saved).unwrap();
+        let prefs = Preferences { revision: 1, profile_id: String::new(), custom: false, archived: false, options };
+        other_computers(Some(&prefs), agent)
+    };
+    assert_eq!(other_computers(None, "eva"), OtherComputers::Work);
+    assert_eq!(other_computers(None, "reviewer"), OtherComputers::Off);
+    // A row from before this choice was there.
+    assert_eq!(chosen("eva", r#"{"recall":true}"#), OtherComputers::Work);
+    assert_eq!(chosen("reviewer", r#"{"recall":true}"#), OtherComputers::Off);
+    assert_eq!(chosen("eva", r#"{"other_computers":"off"}"#), OtherComputers::Off);
+    assert_eq!(chosen("reviewer", r#"{"other_computers":"look"}"#), OtherComputers::Look);
+    assert!(serde_json::from_str::<Options>(r#"{"other_computers":"everything"}"#).is_err());
+    // An Eva from before it can still read what is saved without a choice.
+    assert!(!serde_json::to_string(&Options::default()).unwrap().contains("other_computers"));
+}
+
+/// The pages draw an agent without saved settings after its ID and name. Its first saved change,
+/// for example its browser, gives it no other face.
+#[test]
+fn the_first_saved_change_keeps_how_an_agent_looks() {
+    for (id, name, avatar, color) in [
+        ("eva", "Eva", "orbit", "#fc9959"),
+        ("forge", "Forge", "pixel", "#9a8bff"),
+        ("dispatch", "Dispatch", "wave", "#778df5"),
+        ("scout", "Scout", "fox", "#d09bfb"),
+        ("sentinel", "Sentinel", "owl", "#fc9959"),
+        ("helper", "Demo helper", "initials", "#dcc85e"),
+        ("zoe", "Zoë ", "initials", "#d09bfb"),
+    ] {
+        let first = Options::unsaved(id, name);
+        assert_eq!((first.avatar.as_str(), first.color.as_str()), (avatar, color), "{name}");
+    }
+    let page = String::from_utf8(eva_web::asset("ui/companions.js").expect("the portraits").bytes.to_vec()).unwrap();
+    for rule in [
+        r##"colors = ["#9a8bff","#778df5","#eba2b7","#fc9959","#dcc85e","#69c59d","#54cedd","#d09bfb"]"##,
+        "(a*33)^c.codePointAt(0))>>>0,2161)",
+        r#"{eva:"orbit",forge:"pixel",dispatch:"wave",scout:"fox",sentinel:"owl"}[agent?.id])||"initials""#,
+    ] {
+        assert!(page.contains(rule), "the page draws agents by another rule now: {rule}");
+    }
 }

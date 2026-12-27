@@ -27,6 +27,7 @@ use crate::omp_subagent::{
     source_prompt, LiveRequest, LiveSource, McpAvailability, SourceJob, SourceTask, ToolLanePolicy, FAST_SOURCE_TIMEOUT_SECS,
     INSTRUCTION_SCAN_CHARS, PARALLEL_PARTIAL_DEADLINE_SECS, PARALLEL_SOURCE_TIMEOUT_SECS, SINGLE_LANE_TIMEOUT_SECS,
 };
+use crate::harness_chat::next_step;
 use crate::policy::CapabilityLevel;
 #[cfg(test)]
 use crate::policy::ActionKind;
@@ -210,6 +211,12 @@ pub(crate) struct ClassicFallbackOptions<'a> {
     /// When true, classic offline or empty-only results return `Err(reason)` without saving an
     /// offline assistant message so the caller can report one combined failure.
     pub fail_on_offline: bool,
+    /// Lanes that already kept this question waiting until their time limit.
+    pub skip_lanes: &'a [String],
+    /// What is left of the turn's time limit. Every lane that is tried now shares it.
+    pub time_left: Option<std::time::Duration>,
+    /// Observed plain failure reasons per lane when `fail_on_offline` is true.
+    pub lane_problems: Option<&'a std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
 }
 
 /// Runs the classic chat engine directly (never recursing into the harness engine).
@@ -240,6 +247,7 @@ pub struct TurnRunOptions {
     pub chat_mode: Option<String>,
     pub chat_model: Option<String>,
     pub questions: Option<std::sync::Arc<crate::questions_api::QuestionBroker>>,
+    pub(crate) work_sessions: Option<std::sync::Arc<crate::work_sessions::WorkSessionManager>>,
     pub local_mcp_url: Option<String>,
     pub api_bearer: Option<std::sync::Arc<str>>,
 }
@@ -307,6 +315,10 @@ pub fn run_dot_turn_with_options(
             cfg, db, &dot, thread_id, user_text, engine, route, progress, cancel,
         );
     }
+    // Eva Native adds the files itself, next to the images. Other engines read them as text.
+    let with_files = (engine != crate::config::ChatEngine::Harness)
+        .then(|| db.text_with_all_files(&db.text_with_mentions(thread_id, user_text), &db.turn_files()));
+    let user_text = with_files.as_deref().unwrap_or(user_text);
     match engine {
         crate::config::ChatEngine::Harness => crate::harness_chat::run_harness_turn_with_extras(
             cfg,
@@ -326,6 +338,7 @@ pub fn run_dot_turn_with_options(
                 chat_model: opts.chat_model,
                 editing_project: opts.route.as_ref().and_then(crate::chat_route::Route::editing_project).map(str::to_owned),
                 questions: opts.questions,
+                work_sessions: opts.work_sessions,
                 desktop: opts.desktop,
             },
         ),
@@ -353,7 +366,8 @@ pub fn run_dot_turn_with_options(
         | crate::config::ChatEngine::Pi
         | crate::config::ChatEngine::Claude
         | crate::config::ChatEngine::Codex
-        | crate::config::ChatEngine::Agy => {
+        | crate::config::ChatEngine::Agy
+        | crate::config::ChatEngine::Acp(_) => {
             let cli_kind = crate::agent_cli_chat::CliAgentKind::from_chat_engine(engine)
                 .ok_or_else(|| format!("Unsupported CLI chat engine `{}`.", engine.as_str()))?;
             crate::agent_cli_chat::run_agent_cli_turn(
@@ -407,7 +421,7 @@ fn run_classic_turn_inner(
     // Tier 1 Working Memory: keep only the last 6 messages in THIS thread to stay compact!
     let already_saved = fallback.as_ref().is_some_and(|o| o.user_message_already_saved);
     let history_rows = db.turn_history(dot_id, thread_id, user_text, 6, already_saved)?;
-    let history: Vec<(String, String)> = history_rows.into_iter().map(|m| (m.sender, m.content)).collect();
+    let history = EvaDb::history_for_model(&history_rows);
     // Tier 2 Compact Core State YAML (strictly <= 500 tokens)
     let core_memory_yaml = db.chat_core_context(cfg, actor, thread_id, user_text);
 
@@ -417,8 +431,12 @@ fn run_classic_turn_inner(
     let purpose = purpose_for_dot(dot_id);
     let fast_tool = matches!(purpose, ModelPurpose::FastTool);
     let explicit_omp = user_text.strip_prefix("/omp ").map(str::trim);
+    let keeps_to_itself = !crate::agent_spaces::may_ask_others(db.agent.as_ref());
+    // A question about mail or tickets goes to another agent only when none was chosen to answer.
+    let own_model = explicit_omp.is_none() && crate::agent_spaces::routes::own(cfg, db, db.agent.as_ref()).is_some();
     let live = classify_live_request(user_text);
     let lane = match chat_lane(user_text) {
+        _ if keeps_to_itself || own_model => ChatLane::Plain,
         ChatLane::FastSource(_) if !cfg.server.fast_single_source => ChatLane::Single,
         lane => lane,
     };
@@ -557,9 +575,20 @@ fn run_classic_turn_inner(
         dot.name, dot.role, dot.capability, dot.instructions, PLAIN_LANGUAGE_INSTRUCTION, tool_instructions, core_memory_yaml, recall_block, wb_block
     );
 
-    let lanes = crate::local::native_lanes(cfg, db);
+    let mut lanes = crate::agent_spaces::routes::without_chat(cfg, db, db.agent.as_ref().filter(|_| db.chat_bridge().is_none()))?;
+    crate::agent_profiles::lent::check_accounts(db, &mut lanes)?;
+    if keeps_to_itself {
+        lanes.retain(|lane| !matches!(lane.kind, eva_router::LaneKind::Cli { .. }));
+        if lanes.is_empty() {
+            return Err(OWN_TOOLS_ONLY.into());
+        }
+    }
+    if let Some(opts) = &fallback {
+        lanes.retain(|l| !opts.skip_lanes.contains(&l.id));
+    }
     let turn_started = Instant::now();
-    let detailed = chat_with_lanes_detailed(&lanes, &dot.name, purpose, &sys_prompt, &history, user_text, progress, DEFAULT_MAX_OUTPUT_TOKENS);
+    let until = fallback.as_ref().and_then(|o| o.time_left).map(|left| turn_started + left);
+    let detailed = chat_with_lanes_detailed(&lanes, &dot.name, purpose, &sys_prompt, &history, user_text, progress, DEFAULT_MAX_OUTPUT_TOKENS, until);
     if stopped() {
         // The answer arrived after the owner stopped the turn: discard it, run no actions.
         return Err(STOPPED_ERR.into());
@@ -572,14 +601,11 @@ fn run_classic_turn_inner(
     let fail_on_offline = fallback.as_ref().is_some_and(|o| o.fail_on_offline);
     if reply.tier_used == "offline" {
         if fail_on_offline {
-            let reason = if let Some(attempt) = detailed.empty_attempt {
-                attempt.cause.notice_text().to_string()
-            } else if reply.adc_needs_reauth {
-                "Google sign-in expired and no backup model lane answered".to_string()
-            } else {
-                "no model lane could answer".to_string()
-            };
-            return Err(reason);
+            if let Some(out) = fallback.as_ref().and_then(|o| o.lane_problems) {
+                out.borrow_mut().extend(detailed.lane_problems);
+            }
+            let reached = detailed.empty_attempt.is_some();
+            return Err(if reached { next_step::EMPTY_ANSWER } else { next_step::NO_MODEL_ANSWERED }.into());
         }
         if let Some(attempt) = detailed.empty_attempt {
             reply.tier_used = attempt.lane_id.clone();
@@ -587,6 +613,16 @@ fn run_classic_turn_inner(
             reply.content = EMPTY_ANSWER_FALLBACK_TEXT.to_string();
             notices.push(crate::db::MessageNotice::new("empty_answer", attempt.cause.notice_text()));
             log_empty_answer(dot_id, &attempt.lane_id, attempt.cause, turn_started.elapsed().as_millis() as u64, attempt.tokens);
+        } else {
+            reply.content = next_step::explain_older_engine(
+                cfg,
+                &lanes,
+                purpose,
+                reply.adc_needs_reauth,
+                &detailed.key_problems,
+                &detailed.lane_problems,
+            );
+            db.set_failure_notice(&reply.content);
         }
     } else if reply.content.trim().is_empty() {
         let cause = detailed
@@ -595,7 +631,7 @@ fn run_classic_turn_inner(
             .map(|a| a.cause)
             .unwrap_or(EmptyAnswerCause::TimeoutOrEmpty);
         if fail_on_offline {
-            return Err(cause.notice_text().to_string());
+            return Err(next_step::EMPTY_ANSWER.into());
         }
         let tokens = detailed.empty_attempt.as_ref().and_then(|a| a.tokens);
         reply.content = EMPTY_ANSWER_FALLBACK_TEXT.to_string();
@@ -636,10 +672,10 @@ fn run_classic_turn_inner(
                 let k = act["key"].as_str().unwrap_or("");
                 let v = act["value"].as_str().unwrap_or("");
                 let cat = act["category"].as_str().unwrap_or("fact");
-                let out = eva_actions::patch_memory(db, actor, cap, k, v, cat);
-                if let Some(notice) = out.notice {
-                    notices.push(notice);
-                }
+                let out = eva_actions::patch_memory(db, actor, cap, k, v, cat, &eva_actions::NoteGuard::for_agent(db));
+                // The answer is already written, so a refusal has to be said here.
+                let refused = || crate::db::MessageNotice::new("memory_not_saved", out.message.lines().next().unwrap_or_default());
+                notices.push(out.notice.clone().unwrap_or_else(refused));
             }
             "save_space" => {
                 let sp = act["space"].as_str().unwrap_or("Notes");
@@ -654,7 +690,7 @@ fn run_classic_turn_inner(
                 let title = act["title"].as_str().unwrap_or("Draft awaiting approval");
                 let body = act["body"].as_str().unwrap_or("");
                 let out = eva_actions::queue_draft(
-                    cfg,
+                    &lanes,
                     db,
                     actor,
                     dot_id,
@@ -849,6 +885,9 @@ pub fn is_engineering_or_factory_request(user_text: &str) -> bool {
     ];
     factory_cues.iter().any(|cue| low.contains(cue))
 }
+
+/// Why no command-line agent answers for an agent with its own list of tools or without the internet.
+pub(crate) const OWN_TOOLS_ONLY: &str = "This agent keeps to its own tools, so a command-line agent cannot answer for it. Choose a model with Eva Native tools.";
 
 pub fn chat_lane(user_text: &str) -> ChatLane {
     if user_text.starts_with("/omp ") {
@@ -1136,9 +1175,9 @@ fn run_parallel_brief_turn(
     );
     // No thread history on purpose: the sections + instruction are self-contained, and an earlier
     // "not synced" answer in the thread must not leak into a brief built from fresh data.
-    let lanes = cfg.ready_lanes();
+    let lanes = cfg.answering_lanes();
     let synth_started = Instant::now();
-    let detailed = chat_with_lanes_detailed(&lanes, &dot.name, purpose, &sys, &[], &synth_user, progress, DEFAULT_MAX_OUTPUT_TOKENS);
+    let detailed = chat_with_lanes_detailed(&lanes, &dot.name, purpose, &sys, &[], &synth_user, progress, DEFAULT_MAX_OUTPUT_TOKENS, None);
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
@@ -1396,6 +1435,9 @@ fn count_line(counts: &std::collections::BTreeMap<String, usize>) -> String {
     v.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")
 }
 
+const NO_RUNS: &str = "- Active / unverified / failed runs: none";
+const NO_CARDS: &str = "- Pending approval cards: none";
+
 /// Compact, size-capped summary of `wb status --json` + pending approval cards (pure).
 pub(crate) fn render_workbench_snapshot(wb: &Value, pending: &[&ApprovalCard], now_epoch: f64) -> String {
     let mut out = vec!["Workbench snapshot (live `wb status --json` + pending approval cards, read just now):".to_string()];
@@ -1418,7 +1460,7 @@ pub(crate) fn render_workbench_snapshot(wb: &Value, pending: &[&ApprovalCard], n
         json_num(&b["updated_at"]).unwrap_or(0.0).partial_cmp(&json_num(&a["updated_at"]).unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal)
     });
     if attention.is_empty() {
-        out.push("- Active / unverified / failed runs: none".into());
+        out.push(NO_RUNS.into());
     } else {
         out.push(format!("- Active / unverified / failed runs ({}):", attention.len()));
         for r in attention.iter().take(WB_SNAPSHOT_MAX_RUNS) {
@@ -1440,7 +1482,7 @@ pub(crate) fn render_workbench_snapshot(wb: &Value, pending: &[&ApprovalCard], n
         }
     }
     if pending.is_empty() {
-        out.push("- Pending approval cards: none".into());
+        out.push(NO_CARDS.into());
     } else {
         out.push(format!("- Pending approval cards ({}):", pending.len()));
         for c in pending.iter().take(WB_SNAPSHOT_MAX_APPROVALS) {
@@ -1457,6 +1499,11 @@ pub(crate) fn workbench_snapshot(cfg: &EvaConfig, db: &EvaDb) -> String {
     let pending: Vec<&ApprovalCard> = approvals.iter().filter(|a| a.status == "pending").collect();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     render_workbench_snapshot(&wb, &pending, now)
+}
+
+/// Whether a snapshot has nothing to act on, so that it need not be in every prompt.
+pub(crate) fn nothing_runs(snapshot: &str) -> bool {
+    snapshot.contains(NO_RUNS) && snapshot.contains(NO_CARDS)
 }
 
 /// The `<workbench_live>` prompt block for a message that asks about Workbench runs / `wb` / PRs /
@@ -1515,8 +1562,7 @@ mod tests {
     }
 
     fn temp_db() -> EvaDb {
-        let dir = std::env::temp_dir().join(format!("eva-agent-test-{}", uuid::Uuid::new_v4().simple()));
-        EvaDb::open(dir.join("eva.db")).unwrap()
+        EvaDb::for_test()
     }
 
     #[test]

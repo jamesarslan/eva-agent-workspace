@@ -44,7 +44,7 @@ fn check_with(transport: &dyn Transport, address: &str) -> Result<LocalModels, L
     match response.status {
         200 => {}
         401 | 403 => return Err(LocalError::Conflict(
-            "This server needs a key. Choose Add provider in Models.".into(),
+            "This server needs a key. Choose Add an account in Models.".into(),
         )),
         _ => return Err(LocalError::Conflict(
             "No model list at this address. Check the server and port.".into(),

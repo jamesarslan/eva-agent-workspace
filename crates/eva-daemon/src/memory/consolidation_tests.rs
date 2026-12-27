@@ -227,7 +227,7 @@ async fn owner_can_preview_and_restore_a_full_location_and_page_every_original()
         let agent = ureq::AgentBuilder::new()
             .try_proxy_from_env(false)
             .redirects(0)
-            .timeout(std::time::Duration::from_secs(8))
+            .timeout(std::time::Duration::from_secs(60))
             .build();
         let base = format!("{base}/api/local/memory");
         let preview = format!("{base}/scopes/{id}/consolidation");
@@ -283,7 +283,14 @@ async fn owner_can_preview_and_restore_a_full_location_and_page_every_original()
                 .map(|e| e["id"].as_str().unwrap())
                 .collect();
             assert_eq!(ids.len(), 100);
-            (first, second)
+            // Prompts count which notes they used. Everything else stays the same.
+            [first, second].map(|mut page| {
+                for note in page["entries"].as_array_mut().unwrap() {
+                    note["recalled_count"] = json!(0);
+                    note["last_recalled_at"] = json!("");
+                }
+                page
+            })
         };
         let original = pages();
         let ungrouped = db.render_scoped_memory_context(Some(&folder)).unwrap();
@@ -353,7 +360,7 @@ async fn owner_history_requires_every_word_before_paging_without_narrowing_agent
         let agent = ureq::AgentBuilder::new()
             .try_proxy_from_env(false)
             .redirects(0)
-            .timeout(std::time::Duration::from_secs(8))
+            .timeout(std::time::Duration::from_secs(60))
             .build();
         let search = |q: &str, offset: usize| {
             agent

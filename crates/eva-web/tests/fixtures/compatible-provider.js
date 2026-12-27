@@ -61,9 +61,10 @@
     await wait(() => $('[data-provider="openai_compat"]'), "provider picker");
     check($('[data-provider="xai"]'), "first opening missed Grok during account refresh");
     releaseRouter();
-    await wait(() => $(".models-router-list"), "router");
-    check(Array.from(document.querySelectorAll(".models-router-list .row-end"))
-      .filter(el => el.textContent.includes("Default")).length === 1, "several defaults");
+    await wait(() => $("#models-takeover:not([hidden])"), "router");
+    // The default is a model from the settings, so only the top names it and no key claims to be it.
+    await wait(() => !["", "Loading…", "Choose a model"].includes($("#models-default-chat .model-trigger-name").textContent), "the default model");
+    check([...document.querySelectorAll(".model-account-row.is-default")].every(r => ["Google Vertex", "This computer"].includes(r.getAttribute("aria-label"))), "a key claims to be the default");
     await pick("openai_compat");
     type("#wizard-provider-label", "Private");
     type("#wizard-provider-key", "example");

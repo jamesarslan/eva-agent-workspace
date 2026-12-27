@@ -13,7 +13,7 @@
   const check=(ok,why)=>{if(!ok)throw Error(why);};
   const button=(name,root=document)=>[...root.querySelectorAll("button")].find(b=>b.textContent.trim()===name);
   location.hash="#/work";
-  const open=await wait(()=>button("Plan Work"),"Work");
+  const open=await wait(()=>button("Plan work"),"Work");
   const original=window.fetch, launched=[];
   let changed=false;
   window.fetch=async (url,opts={})=>{
@@ -69,7 +69,11 @@
     }
     load(data);
     check(!imp.open,"valid plan was rejected");
-    const field=(i,name)=>q('[aria-label="'+name+'"]',sheet.querySelectorAll(".work-plan-job")[i]);
+    // The model list is a searchable picker. Its select holds the value.
+    const field=(i,name)=>{
+      const found=q('[aria-label="'+name+'"]',sheet.querySelectorAll(".work-plan-job")[i]);
+      return found.matches(".custom-select-trigger") ? q("select",found.parentElement) : found;
+    };
     const set=(el,value)=>{el.value=value;el.dispatchEvent(new Event("change",{bubbles:true}));};
     check(!field(0,"Model or preset").value,"implicitly selected a local account");
     check(field(0,"Project").value==="p_one"&&!field(1,"Project").value,"silently substituted a folder");
@@ -82,7 +86,7 @@
     set(field(0,"Model or preset"),"lane:sample");
     set(field(1,"Project"),"p_two");
     q(".check-folder",sheet.querySelectorAll(".work-plan-job")[1]).click();
-    const checks=await wait(()=>q('dialog[aria-label="Device permissions"] details[open]')?.closest("dialog"),"folder checks");
+    const checks=await wait(()=>q('dialog[aria-label="Folders and agent screens"] details[open]')?.closest("dialog"),"folder checks");
     check(q("select",checks).value==="p_two","opened the wrong job's folder");
     button("Check read access",checks).click();
     await wait(()=>checks.innerText.includes("Read access works"),"project test result");

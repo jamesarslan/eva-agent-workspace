@@ -1,8 +1,10 @@
 # Newer Daemon API Routes and Feature Flags
 
-This page lists the daemon routes for the safety level, code factories, looking at a folder, the unified routines list, projects, phone pairing, the model order, the run route, harness and FreeHand settings, interactive questions, safe artifacts, Web Terminal, the Eva MCP server, plugin account management, session-scoped tool approvals, and the feature flags apps read at start.
+This page lists the daemon routes for the safety level, code factories, looking at a folder, the unified routines list, projects, phone pairing, the model order, the run route, harness and FreeHand settings, interactive questions, safe artifacts, Web Terminal, the Eva MCP server, plugin account management, session-scoped tool approvals, speech for the message box, and the feature flags apps read at start.
 
 Every route below except `GET /api/health` and `POST /api/pair/claim` requires the sign-in bearer token (`Authorization: Bearer <token>`) and enforces Cloudflare Zero Trust Access when configured.
+
+A request that changes Eva is refused with `403` and the code `started_by_an_agent` when one of her agents started the program that sends it, also with a valid token, on the local socket and on the project pipe of Windows. The same code comes when that program has ended before Eva could look, or when it is on this computer and Eva cannot see which one it is. Reading stays open, except `GET /api/local/phone/pair`. So do `POST /api/local/mcp`, `/api/local/mcp/chat`, `/api/local/mcp/chat/own-memory`, `/api/evidence/check`, `/api/wb/launch`, `/api/runs/{id}/reply`, `/api/memory/patch` and `/api/spaces`, which Eva's own tools for agents use. Eva finds that program herself on macOS, Linux and Windows. `GET /api/local/caller`, on the local socket or with the token, returns `{"agent": true}`, `false`, or `null` when Eva cannot tell. See [Only a person changes Eva](safety.md#only-a-person-changes-eva).
 
 ---
 
@@ -23,7 +25,7 @@ Response (`200 OK`):
 ```json
 {
   "service": "eva-d",
-  "version": "0.24.1",
+  "version": "0.28.0",
   "status": "ok",
   "features": [
     "chat_stream",
@@ -31,7 +33,6 @@ Response (`200 OK`):
     "approvals_list",
     "today",
     "turn_activity",
-    "recordings",
     "approval_execution",
     "routine_runs",
     "connectors",
@@ -43,6 +44,7 @@ Response (`200 OK`):
     "plugins",
     "packs",
     "machines",
+    "other_evas",
     "models",
     "templates",
     "personal_templates",
@@ -52,6 +54,7 @@ Response (`200 OK`):
     "projects",
     "work_level",
     "phone_pairing",
+    "model_menu",
     "model_order",
     "run_route_first_pick",
     "run_start",
@@ -62,7 +65,6 @@ Response (`200 OK`):
     "terminal",
     "mcp_server",
     "plugin_crud",
-    "plugin_sharing_batch",
     "plugin_project_access",
     "session_tool_allows",
     "work_sessions",
@@ -71,7 +73,8 @@ Response (`200 OK`):
     "chat_stop",
     "freehand_connection_switch",
     "freehand_callback_relay",
-    "proofs"
+    "proofs",
+    "doctor_repair"
   ],
   "templates": true,
   "sessions": true,
@@ -87,33 +90,87 @@ Newer feature flags:
 - `custom_routines` — routines made from plain words. Included only when `[routines] custom_enabled = true` (on by default).
 - `plugins` — plugin routes under `/api/local/plugins`.
 - `packs` — pack routes under `/api/local/packs`.
-- `machines` — other computers under `/api/local/machines`.
+- `machines` — other computers under `/api/local/machines`. Adding, naming and removing them is under `/api/local/computers`. See [Other computers](#other-computers).
+- `other_evas` — the Eva on another computer under `/api/local/other-evas`. See [Another Eva](#another-eva).
 - `models` — local and configured models under `/api/local/models`.
 - `templates` — template gallery routes under `/api/local/templates` (also advertised as `"templates": true` at the top level of `GET /api/health`).
 - `personal_templates` — [save, duplicate, edit or remove a personal template](#personal-templates).
 - `sessions` — coding session routes under `/api/local/sessions` (also advertised as `"sessions": true` at the top level of `GET /api/health`).
 - `custom_mcp` — custom MCP server registry and sandbox validation routes under `/api/local/mcp-servers` (also advertised as `"custom_mcp": true` at the top level of `GET /api/health`).
 - `projects` — projects (folders that chats belong to) under `/api/local/projects`, the folder picker at `GET /api/local/folders`, `project_id` on chats, and `PATCH /api/dots/{id}/threads/{thread_id}`. See [Projects](#projects).
-- `makers` — Stage 7 built-in Skill Maker and MCP Maker routes under `/api/local/makers` (also advertised as `"makers": true` at the top level of `GET /api/health`).
+- `makers` — Stage 7 built-in routes for new skills and tool servers under `/api/local/makers` (also advertised as `"makers": true` at the top level of `GET /api/health`).
 - `phone_pairing` — connecting the iPhone app with a one-time code: `/api/local/phone/pair`, `/api/local/phone/addresses` and the token-free `POST /api/pair/claim`. See [Phone pairing](#phone-pairing). An app that does not find it tells the user this Eva is too old.
 - `run_route` — who does the work for new runs at `GET`/`PUT /api/workbench/route`. See [Run route](#run-route).
 - `run_route_first_pick` — `PUT /api/workbench/route` also accepts `default_profile` (Eva's first pick), and `GET` answers `default_profile_source` and `can_set_default_profile`. See [Run route](#run-route).
 - `run_start` — `GET /api/workbench/route` answers `run_folders` and `run_profile`, and `POST /api/wb/launch` holds a run to those folders. An app shows a "new run" form only when it finds this flag. See [Starting a run](#starting-a-run).
 - `run_reply` — answering a run that waits at `POST /api/runs/{id}/reply`, and `plan` on `GET /api/runs/{id}`. See [Replying to a run](#replying-to-a-run).
 - `run_approval_changes` — a chat's approval card for starting a run names the folder and agent it would use (`run` in `action_payload_json`), and `POST /api/approvals/{id}/decide` takes a changed folder and agent as `overrides`. See [Approving a run with another folder or agent](#approving-a-run-with-another-folder-or-agent).
+- `model_menu` — the models of every account for Chat and Work. See [Menu of models](#menu-of-models).
 - `model_order` — the order of the models Eva uses for chat, changeable while she runs, at `GET`/`PUT`/`DELETE /api/models/order`. See [Model order](#model-order).
 - `work_level` — the computer's safety level at `GET`/`PUT /api/local/work-level`, `effective_level` on factories, and `409 above_work_level` refusals.
+- `doctor_repair` — repairs for the health checks at `POST /api/local/doctor/repair`. See [Health checks and repairs](#health-checks-and-repairs).
 - `freehand` — live chat harness/mode switching, connected agent probing, Workbench run options, and FreeHand battery installation at `GET`/`PUT /api/settings/harness` and `POST /api/local/freehand/install-batteries`. See [Harness and FreeHand settings](#harness-and-freehand-settings).
 - `questions` — structured clarifying question prompts in Web Chat at `GET /api/questions` and `POST /api/questions/{id}/answer`. See [Interactive questions](#interactive-questions).
 - `terminal` — interactive pure-Rust PTY Web Terminal REST and WebSocket routes at `/api/local/terminal/*` and `GET /ws/terminal/{id}`. See [Web Terminal](#web-terminal).
 - `mcp_server` — authenticated Streamable HTTP MCP server at `POST /api/local/mcp`. See [Eva MCP server](#eva-mcp-server).
-- `plugin_crud` — inline plugin account creation, editing, deletion, readiness testing, and per-tool allowlist routes under `/api/local/plugins/*`. See [Plugin account management](#plugin-account-management).
-- `plugin_sharing_batch` and `plugin_project_access` — update [tool sharing and saved project access](#plugin-account-management) for a plugin account.
+- `plugin_crud` — inline plugin account creation, editing, deletion, readiness testing, and what each app may do, under `/api/local/plugins/*`. See [Plugin account management](#plugin-account-management).
+- `plugin_project_access` — update [saved project access](#plugin-account-management) for a plugin account.
 - `omp_work_plugins` — select [plugin tools for one OMP Work session](#plugin-tools-in-omp-work).
-- `session_tool_allows` — thread-scoped **Allow for this chat** approvals (`allow_session: true` on `POST /api/approvals/{id}/decide`) and `GET`/`DELETE /api/dots/{dot_id}/session-allows`. See [Session-scoped tool approvals](#session-scoped-tool-approvals).
+- `session_tool_allows` — thread-scoped **Allow this kind for the session** approvals in Chat (`allow_session: true` on `POST /api/approvals/{id}/decide`) and `GET`/`DELETE /api/dots/{dot_id}/session-allows`. See [Session-scoped tool approvals](#session-scoped-tool-approvals).
 
 - `native_project_tools`, `native_project_access` and `native_work_tools` cover Native project actions, permission review and tool-enabled Work.
+- `own_skills` covers the skills that Eva Native wrote for itself, through `/api/own-skills`.
 - `native_agent_routes`, `agent_suggestions`, `device_readiness` and `vertex_accounts` cover reviewed backup and worker models, drafts, permission checks and Google Cloud accounts. See [Agent workspaces](#agent-workspaces).
+
+---
+
+## Other computers
+
+The [guide](machines.md#adding-a-computer) describes what an owner sees. These routes take the sign-in token and work only from a page on the computer that runs Eva. `GET /api/local/machines` lists the saved computers with `system`, `os`, `eva_version` and `last_check`, with `now_at` when the computer answers at another address than the saved one, and with `repair` after a failed check: `text` says what is wrong and what to do, `command` does it in a terminal, and `yours` is false while Eva only waits for the computer to come back. A failed check carries `error` and, when OpenSSH gave a reason, a `cause`: `no_ssh`, `no_answer`, `ssh_off`, `name_not_found`, `sign_in`, `new_key`, `changed_key`, `paused` or `other`.
+
+- `POST /api/local/computers/connect` takes one step of the sign-in: `address` (`gpu-box`, `user@gpu-box:2222` or `ssh://user@gpu-box:2222`), and optionally `user`, `name`, `confirmed`, `password`, `line`, `again`, `yes` and `pasted`. The answer has `state`, `text` and `target`, and `steps` when there is more than one thing to do. A new computer is saved only after a key has worked, so each request repeats what was sent before. For a saved computer the host key that you confirmed is kept.
+  - `new_key` has the `fingerprint` and the `command` that shows it there. When a line will be needed anyway, it has the `line` as well, which shows the fingerprint there too. Send the same request with `confirmed` set to that fingerprint.
+  - `sign_in` and `wrong_password` have the `user`. Send the request with `password`. It is tried once.
+  - `add_key` means that a sign-in works already. `text` is the question, and `through` names the other computer that would help. Send the same request with `yes` set to the `stamp` of the question. Another way or another host key is another question with another stamp.
+  - `line` has a `line` to paste on the computer `on`, in the program `program`. `carry` says how the line gets there, and `later` what else can be wrong when nothing happens. `"line": true` asks for it. `"pasted": true` looks only whether it has worked, and answers `line` again until then.
+  - `changed_key`, `no_answer`, `ssh_off`, `name_not_found`, `no_ssh`, `paused` and `failed` end the attempt. `connected` has the saved `machine`.
+  - `"again": true` signs in again to a computer that is saved under this `address`.
+- `POST /api/local/computers/look` lists names from the person's own SSH settings and from Tailscale on this computer. It asks no other computer.
+- `POST /api/local/computers/together` with `{}` looks which computers can sign in to each other and changes nothing. The answer has `here`, `computers` (`name`, and `why` when one cannot be used, with a `command` that helps), `links` (`from`, `to`, `way`: `works`, `missing` or `cannot`, `why`, `line`), `means` (what the yes means) and a `stamp`. The same request with that `stamp` makes the missing ones and answers in the same form. HTTP 409 with the code `changed` means that the list is older than ten minutes or no longer the last one.
+- `POST /api/local/computers/rename` takes `target` and `name`.
+- `POST /api/local/computers/remove` takes `target` and `key`. With `"key": true` Eva takes its key off that computer first. If that fails, `note` says so and the computer is removed here all the same.
+
+---
+
+## Search
+
+`POST /api/search` with `{"q": "…"}`: every word stands in the title or in one message. The answer has `found` (`kind`, `agent`, `id`, `title`, `project`, `archived`, `at`, and with a message `by`, `line` and `message_id`), at most 40, and `more`. What tools printed and a model thought is not looked through, and stored secrets do not appear.
+
+## Another Eva
+
+The [guide](machines.md#another-eva-on-a-saved-computer) describes what an owner sees. These routes work on the owner-only local socket and with the sign-in token.
+
+- `GET /api/local/overview` answers what this Eva has, in the format `eva-overview-2`. `eva overview --json` prints it.
+- `GET /api/local/other-evas` lists the computers that have answered before, with the last answer, `answered_at`, `problem`, `address`, `system`, `nicknames`, `chats` (`{"needs_you", "rows"}`, or `null` for an Eva that names only sessions), `no_work` (the reason when sessions and commands need macOS or Linux there, or `null`) and `free_work` (the [choice for that computer](safety.md#working-freely-on-another-computer), as in `GET /api/asking-off`). `groups` has the `order` of the side bar and what is `folded`. It asks no computer. With `?seen=<version>` the answer waits up to 25 seconds until something is new, and Eva keeps up with the computers meanwhile. With `?mine=<mark>` it also has `here`, the list of this computer, when that is new: `mark`, `rows` (chats and Work sessions, `more` counts those left out, `&every=true` has all), `asks` (what waits for somebody: `kind`, `agent`, `id`, `title`, `text`), `archived` and `used`, the pages that have a menu entry by now.
+- `PUT /api/local/hub` keeps `{"order": […], "folded": […]}` for all pages.
+- `POST /api/local/hub/names` finds the names of computers in a message: `{"text", "agent", "native", "pasted": [[from, to]], "without": ["name"]}`. The answer has `marks` (`at`, `word`, `name`, `id`, `sure`, `reach`) and `linked`, the text with a link for each sure one. Places are counted in UTF-16 units.
+- `PUT /api/local/other-evas/{name}/names` takes `{"nicknames": ["…"]}`, up to three in the place of those before, or `{"always": "…"}` for a plain word that always means this computer.
+- `POST /api/local/other-evas/{name}` asks one computer now. With `{"soft": true}` it returns an answer or failure of the last three minutes again, and refuses a computer that has never answered. `DELETE` stops showing it.
+- `POST /api/local/other-evas/{name}/act` takes `{"do": "routine_on" | "routine_off" | "routine_run" | "session_stop", "id": "…"}`. The id must be in the last answer.
+- `POST /api/local/other-evas/{name}/copy` takes `{"from": "here" | "there", "agent": "…"}` and answers a review with a `stamp`. The same request with that `stamp` copies the agent. With the sign-in token it works only from a page on the computer that runs Eva.
+- `POST /api/local/other-evas/{name}/look` asks one question that changes nothing there: `{"do": "sessions_find"}` with `harness`, `words`, `project`, `before` and `limit`, `{"do": "session_history", "id": "…"}` with `before` and `limit`, or `{"do": "screen_text", "id": "…"}` with an id from the last answer. `409` with the code `terminal_off` says that the terminal is switched off at one of the two computers.
+- `POST /api/local/other-evas/{name}/work` sends one request for work there: `{"do": …}` with `work_options`, `session_start`, `session_continue`, `session_say`, `session_read`, `session_answer`, `session_interrupt`, `chats_list`, `chat_read`, `chat_places`, `chat_say`, `chat_answer`, `chat_stop`, `run_ask` or `run`. A chat is named by its `agent` and `id`. `chat_places` (`{"do": "chat_places", "agent": "…"}`, advertised as `chat_place` in `Overview::can` and allowed via the sign-in token on Windows too) lists visible projects (`id`, `name`, `folder`, `changes`, `why`) and `usual` for a new chat; `chat_say` with `"id": null` takes an optional `"project"` (`""` for no project, a project id, or omitted for older askers, which get no project). Requesting sessions or commands on a Windows computer returns `409` with code `not_on_windows`. What starts something carries a `ticket` of 32 hexadecimal digits, and the same ticket does it only once. `run_ask` runs nothing: it answers what the rules there say about a command (`free`, `asks` or `refused`). A `run` or `run_ask` that needs a yes answers with a reason and a `stamp`. The command goes with that `stamp` and `"yes": true`. A `stamp` counts once, for five minutes, for the same command in the same folder with the same reasons. A step in the `waiting` of `session_read` that says `"cut": true` is not in there as a whole, and `session_answer` then takes only `deny` for it. The code for an `allow` is `not_shown`. It needs the owner's sign-in. See [Work on your other computers](other-computers.md).
+- `POST /api/local/other-eva` is the receiving side. `eva other-eva` passes on what arrives over SSH. Agents can be read or received, screens read and work done only through the local socket. Chats are the exception: they also come with the sign-in token, because Windows has no such socket. Everywhere else the code is `only_by_command`. A request that says `"freely": true` comes from an Eva whose owner made [the choice there](safety.md#working-freely-on-another-computer). Without that word everything asks as usual, whatever the choice here is. When the choice here is off, the code is `asks_first`, nothing is done, and the other side sends the request again without that word, after it asked its owner. `{"do": "ask_again"}` says that the owner took the choice back there: every session here that another Eva started asks again.
+
+### Open the Eva of another computer
+
+The [guide](machines.md#open-the-eva-of-another-computer) describes what an owner sees, and [Safety](safety.md#the-eva-of-another-computer) what this means.
+
+- `GET /api/local/open-eva` lists the saved computers as `{"here": true, "computers": [{"name", "address", "door", "answered"}]}`. It asks no computer. `door` is `idle`, `open`, `stopped` (the computer answers, its Eva does not) or `away`. `answered` is the result of the last check, or `null`. `here` is false for a page that did not come from this Eva's own port.
+- `POST /api/local/open-eva` takes `{"name": "…"}` and answers `{"name", "url"}`. The `url` works once, for two minutes. It has the form `http://127.0.0.1:<port>/app/#pair=<code>&at=<name>&home=<this Eva>`.
+- `POST /api/local/open-eva/start` takes `{"name": "…"}` and runs `eva service start` there.
+
+Both `POST` routes work only for a page on this computer that came from this Eva: a direct loopback connection, a matching local `Host` and `Origin`, and `Sec-Fetch-Site: same-origin`. Everything else gets `403` with the code `local_desktop`. When the other Eva cannot be opened, the answer is `409` with a sentence in `error` and a `code` such as `not_running`, `not_reachable`, `not_signed_in`, `no_eva`, `too_old`, `no_token`, `own_address` or `closed`.
 
 ---
 
@@ -125,20 +182,22 @@ The following POST routes are for the local desktop. They check the signed-in us
 
 | POST path | Purpose |
 | --- | --- |
-| `/api/agents` | Create or save a profile. Supply `name`, `role`, `instructions`, `read_only`, `archived` and `options`. Send the current `id` and `revision` when editing. A save replaces the options, invalidates the old screen and can pause routines. Full access requires explicit confirmation. Omit `memory` to preserve the notebook. |
+| `/api/agents` | Create or save a profile. Supply `name`, `role`, `instructions`, `read_only`, `archived` and `options`. `options.internet: false` leaves out the web tools, `live_lookup` and `start_workbench_run`; when it is missing, the agent may use the internet, except a new one with `read_only: true`. Send the current `id` and `revision` when editing. A save replaces the options, invalidates the old screen and can pause routines. Full access requires explicit confirmation. Omit `memory` to preserve the notebook. |
 | `/api/agents/{id}/memory` | Read the revision and private notebook. A profile save can include `memory.preferences` and `memory.facts` with limits of 1,375 and 2,200 characters. |
 | `/api/agents/{id}/history` | Search with `project` and `query` or read a matching `message`. This is a local review. A model's opt-in history tool has a separate, smaller result limit. |
-| `/api/agents/{id}/suggestions` | Use `op: list` or `op: dismiss` with `ids`. Accepting a proposal goes through the existing editor, skill installer or Work review. Listing a proposal never applies it. |
+| `/api/agents/{id}/suggestions` | Use `op: list` or `op: dismiss` with `ids`. Accepting a proposal goes through the existing editor, skill installer or Work review. Listing a proposal never applies it. `op: list` with a `message` ID returns the setup card of that reply, also after it was used. `op: apply` with `id` carries out a setup that the owner reviewed. Send the card's `preview.was` as `was`. A routine that reads websites uses the agent's own browser unless the setup says `browser: my_chrome`; `preview.browser` is what the card proposes. Eva refuses with nothing changed when the saved text is no longer the one the card showed. |
+| `/api/own-skills` | Skills that Eva Native wrote. `GET` returns `mode`, each agent with its `skills`, and the waiting `drafts`. With `message` or `session` it returns the `changes` made there, with `change` one change with its text before and after, with `agent` and `skill` one skill with its files and history. `POST` takes `op`: `undo`, `accept` or `discard` with an `id`, `lock`, `unlock`, `put_away` or `bring_back` with `agent` and `skill`, or `mode` with `on`, `ask` or `off`. A step that is no longer possible gets 409 with the reason in `error`. Only the owner can use it. |
+| `/api/agents/setup` | What agents and routines still need. `GET` returns `agents` and `routines` by ID with `missing` in words and `steps`: `kind` is `sign_in`, `connect`, `chrome`, `chrome_site` or `first_run`, `state` is `open`, `done` or `failed`. A `chrome` step has `next` while something is missing: `share`, `open`, `update`, `switch`, `connect` or `choose`. A routine also has `sites`, `browser` (`own`, `my_chrome` or `ended`) and `waits` while a step holds its schedule. `has_chrome` says whether Eva can connect to a Chrome on this computer. `POST` works only on the computer running Eva. `op: sign_in` with `agent` lets that agent keep sign-ins and returns its `revision` for the `sign_in` of its screen. `op: check` looks again for missing apps. `op: discuss` with `agent` and `routine` returns the chat to change it in. `op: chrome` connects to the owner's Chrome, which asks them to allow it. `op: chrome_sites` with `routine` does the same, opens the websites of that routine there and notes whether each still asks for a sign-in. `op: browser` with `routine` and `browser` chooses where it reads, and `ended` stops reading in Chrome. |
 | `/api/agents/usage` | Request `days` of 7, 30 or 90 and optionally `agent`. Daily UTC counts cover measured Native requests and skill reads. A missing provider usage report does not imply free tokens. |
 | `/api/agents/project-files` | List a registered `project` and optional `path` array of directory names, or preview a `file` there. This is read-only. Links, protected names and unsupported previews are skipped or rejected. |
 | `/api/agents/readiness` | `op` is `status`, `screen`, `read` or `write`. Supply the registered `project` for either project check. Only `write` with `confirmed: true` tries a temporary file there. |
 | `/api/agents/vertex` | Use `action` of `status`, `check`, `save` or `remove`. Check verifies the existing Google sign-in. Save takes a `target` with project, location, model and effort. Remove uses the saved `id`. No OAuth codes or keys belong in these requests. |
-| `/api/market` | `op` supports `browse`, `search`, `review`, `paste`, `inspect`, `install`, `health` and `remove`. Installation requires a current review token, digest and acknowledgement. Removal checks the digest and assignment stamp. The installer accepts documents only. |
-| `/api/agents/screen-setup` | `op: check` inspects a registered SSH target. A confirmed `install` rechecks the target, platform, version and previous helper before updating the separate on-demand helper. |
-| `/api/agents/{id}/screen` | `op` supports `status`, `start`, `frame`, `input`, `grant`, `take` and `stop`. Use the current revision, session and thread as applicable. Supply the previous `frame_id` to skip retransmitting identical pixels. Taking control revokes the chat grant. |
+| `/api/market` | `op` supports `browse`, `search`, `review`, `paste`, `inspect`, `install`, `health` and `remove`. Installation requires a current review token, digest and acknowledgement. Removal checks the digest and assignment stamp. The installer accepts documents only. `find` with `query` searches the collections and both hubs and returns up to six checked `items` and `problems`. `found` with an item's `id` returns the same preview as `review`. `add` with `id` and `to` (`{"agent":"eva"}` or `{"project":"p_example"}`) installs it and gives it to them, unless `serious` is set. `take` with the same fields takes it back. `holders` with `ids` says who has them. |
+| `/api/agents/screen-setup` | `op: check` inspects a registered SSH target. A confirmed `install` rechecks the target, platform, version and previous helper before updating the separate on-demand helper. The answer has `fits` when the helper there understands this Eva, `installable` when Eva may install or update it, and `replaceable` for one that Eva did not install. That one needs `replace: true`, and the old file is kept as `eva-d.old`. `op: browser` with `target` asks the helper on a Mac for its small browser, and `get: true` lets that Mac download it. The answer is that of `/api/local/small-browser`, or `null` from an older helper. |
+| `/api/agents/{id}/screen` | `op` supports `status`, `open`, `start`, `sign_in`, `signed_in`, `watch`, `look`, `frame`, `input`, `grant`, `take`, `leave`, `help` and `stop`. `sign_in` and `signed_in` take `sites`, a list of up to eight host names or web addresses. `sign_in` opens them in the agent's sign-in window, the first one in front, and can be sent again while the window is open. `signed_in` closes the window and opens each site in the agent's own browser to see whether it still asks, which can take a minute. Both answer with `active`, `signing_in` and `sites`: one object per site with `site`, `host`, `state`, `note` and `checked_at`. `state` is `open`, `signed_in`, `asks`, `unknown` or `refused`. Without `sites` they use the ones Eva knows. `status` of a closed screen lists those too, with the state `new` for a site that only a routine names. `help` lets the person use the screen while the agent waits for a [check for robots](safety.md#an-agents-own-browser); it answers like `status` with `helping: true`. Use the current revision, session and thread as applicable. `open` with a `thread` is the one press of a person: it turns the private browser on if the agent has no screen, starts it if it is closed, gives that chat control and answers like `status` with the `revision` of the agent. When something has to be fetched before, it changes nothing and answers with `first`: `text`, `megabytes` and the fields of `/api/local/small-browser`. `watch` keeps the answer open and sends one JSON object per line: tabs and page state, new pictures, the step that waits for approval, `restarted` with a sentence when the browser had to be started again, and `ended` when the session changes, with `why` when the screen closed by itself. Set `sharp` for pictures at twice the size. Send `look` about every 10 seconds while someone watches. Without it the chat can do nothing on the screen after about 35 seconds, and the grant ends after three minutes. Send `leave` when the page closes: a running answer keeps its grant for those three minutes, and so does `back: true`, for a page that may only be loading again. `frame` returns a single picture; supply the previous `frame_id` to skip retransmitting identical pixels. `take` is for a person who takes over: it revokes the chat grant at once. |
 | `/api/local/watch/remote` | Supply a saved SSH `target`, a `folder` below the remote home and an `action`. Start with `op: list`. `preview` and `presets` check the folder key. `start`, `send` and `interrupt` require explicit confirmation and a current stamp. The helper accepts structured operations only. |
 
-For a direct Native Chat, `X-Eva-Agent-Revision` pins the profile. The desktop can request `X-Eva-Project-Access` of `ask`, `smart` or `full` within the saved policy. Only a reviewed request with the current primary model and `X-Eva-Agent-Routing: reviewed` can use its saved alternates. A stale selection needs fresh review. Existing messages keep their saved destination.
+For a direct Native Chat, `X-Eva-Agent-Revision` pins the profile. The desktop can request `X-Eva-Project-Access` of `strict`, `ask`, `edits`, `smart` or `full` within the saved policy. When nobody chose a mode, `usual` selects `smart` within the saved policy. The compatibility field `untested_models` is empty. Only a reviewed request with the current primary model and `X-Eva-Agent-Routing: reviewed` can use its saved alternates. A stale selection needs fresh review. Existing messages keep their saved destination.
 
 On `POST /api/local/work-sessions`, `native_tools: true` opts a compatible Native session into project tools. A reviewed local plan uses one `session_only` launch per job with an `assignment` containing a unique `ticket` and, for a named role, `agent_id` and `revision`. Retain the same ticket across a retry to avoid duplicate launches. The `eva_work_plan` MCP tool returns a draft for Chat. It cannot grant permissions or call the launcher.
 
@@ -156,6 +215,8 @@ The `today` feature advertises two read-only views. Use the same authentication 
 | `sessions` | Up to 50 Work sessions with `id`, `status`, `live`, `project_name` and `harness`. Newer snapshots include `updated_at`. |
 | `needs_you` | Work requests with `session_id` and `kind` (question or approval). Optional `harness` and `created_at` identify the worker and request time even outside the first 50 sessions. |
 | `runs`, `runs_age_seconds` | Cached local jobs with `id`, `state` and `stage`, plus the age of the check in seconds when known. Optional `status` distinguishes `queued`, `paused`, `needs_input`, `awaiting_approval` and `blocked`. Known worker names and update times appear as `harness` and `updated_at`. A failed, missing or older-than-90-second check makes `runs` null. |
+| `open_work` | Up to six open Work sessions with tasks or requests. Each has `session_id`, `project_name`, `harness`, `status` and `left`, in the shape of [What is left](#what-is-left-handovers-and-work-copies). Task names come from the agent. Null when the read failed. |
+| `routine_runs` | The five newest custom routine runs with `id`, `name` and `outcome` (`running`, `done`, `failed` and so on), newest first. Null when custom routines are off. |
 | `custom_routines_enabled` | Whether the daemon allows custom routines. |
 
 This request reads the current state without preparing approval plans, running Git or starting a worker. A waiting run can have an approval card. Do not sum those counts.
@@ -213,7 +274,7 @@ Response (`200 OK`):
 - `set_from`: `"setup"` (`eva setup`), `"computer"` (`eva level`) or `"app"` (lowered over HTTP).
 - `set_at` and `set_from` are `null` when the level was never set; then `level` is `"safe"`.
 - `history`: newest first, at most 20.
-- `raise_commands` holds only the levels above the current one: the command to run at the computer.
+- `raise_commands` holds only the levels above the current one: the command to run at the computer. When this Eva does not use the default data folder, the command names it, for example `EVA_HOME=/home/user/eva-test eva level turbo`. The project list of `GET /api/local/work-sessions` has the same field in `work_level`.
 - `limits` (in each level) says plainly what the level cannot promise.
 
 ### `PUT /api/local/work-level`
@@ -262,9 +323,44 @@ Routes that would go above the level answer `409 Conflict`:
 - `PUT /api/dots` changing an agent's capability to `worktree_write` or `orchestrator` at Safe (an unchanged capability is never refused).
 - `POST /api/wb/swarm` at Safe.
 
-The terminal's `eva chat --allow` / `eva run --allow` choices are checked by the `eva` command itself (there is no HTTP route for them): `files` needs Balanced and `all` needs Turbo.
+The terminal's `eva chat --allow` / `eva run --allow` choices are checked by the `eva` command itself (there is no HTTP route for them): `files` needs Balanced and `all` needs Turbo. So is `--ask`: `smart` and `changes` need Balanced. `eva chat` sends the choice as the header `X-Eva-Project-Access`, and Eva takes it down herself at Safe.
 
 ---
+
+## Health checks and repairs
+
+`GET /api/health` answers `settings` with a `state`: `ok`, `last-good` (Eva started with the last settings that worked because `eva.toml` is broken), `broken` (the file broke while Eva was running) or `restart-needed` (the file can be read again and Eva still runs with other settings). For every state but `ok` it also has a `message` to show. Neither names a path or a setting.
+
+`GET /api/local/doctor` answers the rows of `eva doctor` and a `model-<id>` row for each model Eva uses. `?fresh=1` runs the checks now and also looks for missing model keys. A row that Eva can repair has `repair`, one sentence that says what the repair does. While `/api/health` says `restart-needed`, the `settings-file` row is a warning with the command to restart Eva.
+
+On a Mac there is a `small-browser` row. While the browser is missing it is a warning when an agent has a private browser, and `skip` when none has. Its download is no repair of this route. A `hidden-browser` row names a program that holds a copy of the person's browser without a window; `POST /api/local/doctor/repair` ends that copy only for a page on this computer and answers `403` for any other. `POST /api/local/small-browser` takes `{"action": "status"}`, `{"action": "get"}` (the person's yes to the download) or `{"action": "cancel"}` and answers `installed`, `megabytes` and `job`: `null`, `{"installing": …}` with `step`, `megabytes` and `of_megabytes`, `{"ready": true}` or `{"problem": "…"}`. On other systems the answer is `null`.
+
+`POST /api/local/sign-in-browser` does the same for the browser with a window in which a person signs in for an agent on a Mac. It answers only a page on the computer running Eva, and `403` to any other. `installed` is also true when Google Chrome for Testing is in the Applications folder. `usual` says whether an ordinary browser can show the window without the download.
+
+```http
+POST /api/local/doctor/repair HTTP/1.1
+Content-Type: application/json
+
+{"id": "settings-file", "shown": "Keep the broken file under a new name, then put the last settings that worked (/home/user/.eva-runtime/eva.toml.last-good) back as /home/user/.eva-runtime/eva.toml.", "dry_run": false}
+```
+
+`shown` is the `repair` sentence of the row as the person saw it. When Eva would do something else by now, she changes nothing and answers `skipped`. Without `shown` she does the repair that fits now.
+
+Response (`200 OK`):
+
+```json
+{
+  "id": "settings-file",
+  "title": "Settings file",
+  "outcome": "repaired",
+  "reason": "The check is fine now.",
+  "changes": ["Keep the broken file under a new name, then put the last settings that worked (/home/user/.eva-runtime/eva.toml.last-good) back as /home/user/.eva-runtime/eva.toml."],
+  "kept": ["/home/user/.eva-runtime/eva.toml.broken-20261221-101500"],
+  "after": {"id": "settings-file", "title": "Settings file", "status": "ok", "detail": "/home/user/.eva-runtime/eva.toml parsed with no unknown keys.", "fix": ""}
+}
+```
+
+`outcome` is `repaired`, `skipped`, `failed`, or `planned` when `dry_run` is `true`. A dry run changes nothing. An unknown `id` answers `404`. See [What Eva repairs](safety.md#what-eva-repairs).
 
 ## Look at a folder
 
@@ -682,7 +778,28 @@ Response (`200 OK`):
 
 ### `GET /api/routines`
 
-Returns built-in routines and, when `[routines] custom_enabled = true`, routines made from plain words in the same `routines` array. Every row carries `"kind": "builtin"` or `"kind": "custom"` alongside all legacy fields (`id`, `title`, `enabled`, `disabled_reason`, `schedule`, `running`, `current_run`, `last_run`, `last_problem`, `next_due_at`, `can_run_now`, `activity_thread`), so older apps that ignore `kind` still render a sensible row. The separate `/api/routines/custom/*` routes remain unchanged.
+Returns built-in routines and, when `[routines] custom_enabled = true`, routines made from plain words in the same `routines` array. Every row carries `"kind": "builtin"` or `"kind": "custom"` alongside all legacy fields (`id`, `title`, `enabled`, `disabled_reason`, `schedule`, `running`, `current_run`, `last_run`, `last_problem`, `next_due_at`, `can_run_now`, `activity_thread`), so older apps that ignore `kind` still render a sensible row. The separate `/api/routines/custom/*` routes remain unchanged. A routine there can have a `model` such as `lane:<id>` or `lane:<id>:<level>`: only this model answers. An empty text follows the usual order. Leave the field out of a change to keep the saved one.
+
+### The phone chat in `/api/routines/custom/*`
+
+`send_result` says whether the whole answer of a run that started by itself also goes to the Telegram chat of the person. Leave it out of a change to keep the saved choice. Changing it from `false` to `true` needs Eva's own page on the computer that runs her. From anywhere else the answer is `403` with "Only you, at the computer that runs Eva, can turn this on." and nothing is saved. A run has `phone` with what happened, such as "Sent to your phone chat" or "Not sent: quiet hours". It is missing when there was nothing to send. The list has `phone_chat`, which is true while a chat is connected.
+
+### Schedules in `/api/routines/custom/*`
+
+A `schedule` has a `kind` and, for a kind that follows the clock, a `time` and the day in `on`:
+
+| `kind` | `on` |
+|---|---|
+| `daily`, `weekdays` | none |
+| `weekly` | `mon,thu`, or `mon every 2 weeks from 2026-12-28`. Leave `from` out and Eva adds the first day it runs. |
+| `monthly` | `1,15`, `last day`, `first mon` to `fourth mon`, `last fri`, or several of them. `29` to `31` mean the last day in a shorter month. |
+| `once` | `2026-12-24` |
+
+`time` is one time such as `09:00`, or up to 24 of the same day such as `09:00,12:00,15:00`. The other kinds are `manual`, `every_hours` with `hours`, `after_run` with `when`, `after_routine`, `page_changes` and `new_files`. A routine that follows the clock comes with `words`, such as `On the first Monday of each month at 09:00`. Older schedules keep their form.
+
+`POST /api/routines/custom/when` takes one schedule and saves nothing. It answers with the `schedule` in the form Eva would save, its `words` and the `next` three times, or with `400`, `error` and `field`. Send the `id` of a saved routine as well when you change it, so that a schedule of every few weeks stays in its weeks.
+
+`POST /api/routines/custom/draft` answers with the same `next`. When the sentence has a rule that no schedule keeps, `cannot` holds these words, `unsure` is true and the schedule is `manual`.
 
 Request:
 
@@ -938,7 +1055,7 @@ Read-only discovery of earlier coding sessions via `eva-sessions`, plus daemon-t
 
 ### `GET /api/local/sessions`
 
-Lists discovered coding sessions for a folder (optional `?folder=<path>`, `?limit=<n>`, and `?harness=<name>`). Returns an empty `sessions` list when the folder is empty or missing. Never includes message text in the list response.
+Lists discovered coding sessions for a folder (optional `?folder=<path>`, `?limit=<n>`, `?harness=<name>`, `?words=<words>` and `?before=<next>`). `?all=1` lists those of every folder. A path may begin with `~/`. Returns an empty `sessions` list when the folder is empty or missing, and `"folder_missing": true` when there is no such folder. `next` is the `before` of the next page, or `null`. A session without a name of its own has the start of its first message as its title. There is no other message text in the list.
 
 Request:
 
@@ -956,25 +1073,33 @@ Response (`200 OK`):
   "sessions": [
     {
       "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "session_id": "sess-alpha",
       "tool": "Claude Code",
       "harness": "Claude Code",
       "store": "account",
       "title": "Fix demo-repo build",
+      "folder": "/home/user/demo-repo",
+      "project": "demo-repo",
       "when": "2026-12-04T10:01:00Z",
       "date": "2026-12-04",
       "updated": "2026-12-04T10:01:00Z",
-      "turns": 2,
+      "running": false,
+      "can_continue": true,
       "command": "claude --resume sess-alpha",
       "ended": false,
-      "ended_at": null
+      "ended_at": null,
+      "turns": 2
     }
-  ]
+  ],
+  "next": null
 }
 ```
 
+`running` says that its own program still has it open. `can_continue` says that Eva can go on with it in Work. A row whose folder is gone also has `"folder_missing": true`. With `all=1`, `turns` is `null`, because counting them would mean reading every file.
+
 ### `GET /api/local/sessions/{id}`
 
-Returns session metadata and recent turns (optional `?folder=<path>` and `?limit=<n>`). Returns `404 Not Found` when the session ID does not exist in the folder.
+Returns session metadata and the newest turns (optional `?folder=<path>`, `?limit=<n>`, and `?before=<first>` for the turns before those). Without `folder` the session is found in every folder. Returns `404 Not Found` when there is no such session.
 
 Request:
 
@@ -999,7 +1124,11 @@ Response (`200 OK`):
   "command": "claude --resume sess-alpha",
   "ended": false,
   "ended_at": null,
+  "running": false,
+  "can_continue": true,
+  "project": "demo-repo",
   "total_turns": 2,
+  "first": 0,
   "turns": [
     { "speaker": "user", "text": "Fix demo-repo build", "timestamp": "2026-12-04T10:00:00Z" },
     { "speaker": "assistant", "text": "Implemented the change safely.", "timestamp": "2026-12-04T10:01:00Z" }
@@ -1023,7 +1152,7 @@ Response (`200 OK`):
 
 ### `POST /api/local/sessions/{id}/resume`
 
-Returns the safe resume command and arguments for the session (optional `?folder=<path>` or JSON body `{ "folder": "<path>" }`) and clears any persisted ended state without spawning a shell. Returns `404 Not Found` if the session does not exist.
+Returns the safe resume command and arguments for the session (optional `?folder=<path>` or JSON body `{ "folder": "<path>" }`) and clears any persisted ended state without spawning a shell. Returns `404 Not Found` if the session does not exist, and `409` with the code `still_open` while its own program has it open. `POST /api/local/work-sessions` with its id as `resume_session_id` answers the same. It answers `409` with the code `already_in_work` when a Work session that has not ended goes on with that session. The first `status` event of a new one holds `before`: the `id` in this history and the number of `turns` that were there.
 
 Response (`200 OK`):
 
@@ -1133,9 +1262,9 @@ The folder picker. Lists the folders (never files) directly inside `path`, which
 
 ### Chats and projects
 
-- `GET /api/dots/{id}/threads?limit=<n>` — every chat has `project_id` (a project id or `null`). Newest first. `limit` defaults to 200 and is capped at 1000; `has_more: true` means older chats were left out.
+- `GET /api/dots/{id}/threads?limit=<n>` — every chat has `project_id` (a project id or `null`) and `running`. `?archived=true` lists the archived chats instead. Newest first. `limit` defaults to 200 and is capped at 1000; `has_more: true` means older chats were left out.
 - `POST /api/dots/{id}/threads` — optional `"project_id"` starts the chat in a project; `404` `no_such_project` when it does not exist.
-- `PATCH /api/dots/{id}/threads/{thread_id}` — body `{"title": "…"}` and/or `{"project_id": "p_…"}` (`null` or `""` for no project). Renaming does not change the chat's place in the list. Moving a chat resets the chat engine's saved working state for it so the next answer starts in the new folder; messages are kept. Errors: `404` `no_such_thread`, `404` `no_such_project`, `400` `empty_title`, `400` `bad_request`.
+- `PATCH /api/dots/{id}/threads/{thread_id}` — body `{"title": "…"}`, `{"project_id": "p_…"}` (`null` or `""` for no project) and/or `{"archived": true}`. Renaming does not change the chat's place in the list. Moving a chat resets the chat engine's saved working state for it so the next answer starts in the new folder; messages are kept. Errors: `404` `no_such_thread`, `404` `no_such_project`, `400` `empty_title`, `400` `bad_request`.
 
 ```json
 {
@@ -1148,6 +1277,25 @@ The folder picker. Lists the folders (never files) directly inside `path`, which
   "thread": { "…": "the same fields again" }
 }
 ```
+
+- `DELETE /api/dots/{id}/threads/{thread_id}` — hides the chat everywhere and answers `{"ok": true, "undo_seconds": 60}`. After that time its messages, files and saved model sessions are removed. `409` `chat_busy` while Eva answers in it.
+- `POST /api/dots/{id}/threads/{thread_id}/restore` — brings a deleted chat back within that time.
+- `POST /api/dots/{id}/threads/{thread_id}/branch` — body `{"message_id": 12}`. Makes a new chat with everything up to and including that message, its files too, and answers `{"thread": {…}}`. Permissions given in the first chat are not copied. `404` when the chat or the message is not there.
+- `GET /api/references?q=<words>` — `{"chats": [{"id", "title", "agent", "project_id", "updated_at", "archived_at"}], "sessions": [the same fields]}`: at most eight chats of all agents and eight Work sessions whose title has every word, or whose ID is exactly this. Newest first.
+- A message that mentions `[title](#/chat/<agent>/<thread>)`, `#/work/s/<session>`, `#/work/p/<project>` or `#/agents?id=<agent>` is saved as it was written. Eva adds the title, the ID and, for a chat or a session, a bounded quote to what the model reads.
+- `GET /api/dots/{id}/chat/search?q=<words>` — `{"found": [{"thread_id", "title", "archived", "message_id", "sender", "line", "created_at"}]}`: the newest message of each chat that has every word, at most 40 chats.
+
+### Running answers, files and new versions
+
+- `GET /api/dots/{id}/chat/live?thread_id=<id>` — joins the answer that a chat is writing now, as the same server-sent events as the chat stream, with everything written so far first. With nothing running it sends one `idle` event.
+- The chat stream starts with a `started` event that has the `message_id` of the saved question and its `turn_id`.
+- `POST /api/dots/{id}/chat/files?thread_id=<id>&name=<name>` — the body is the file itself. Answers `{"file": {"id", "name", "kind", "mime", "size"}}`, where `kind` is `image`, `video`, `pdf` or `text`. A video also has `seconds` when its length is known, and a PDF has `pages` when its text could be read. `guarded` is `true` when Eva took a secret out of the text. Images up to 10 MB, videos (MP4, MOV or WebM) up to 500 MB, PDFs up to 50 MB, text up to 256 KB. A file that is never sent is removed after a day.
+- `GET /api/dots/{id}/chat/files/{file}` reads a file. `DELETE` takes back one that was not sent yet. `POST` with `?thread_id=<id>` copies a sent file for a new message without sending its bytes again, and answers like an upload.
+- `GET /api/dots/{id}/chat/files/{file}/preview` is one JPEG picture of a video. `404` when this computer has no tool that can make it.
+- `GET /api/video` — `{"on", "watcher", "watcher_name", "models": [{"id", "name"}], "tools", "ffmpeg", "words", "notes"}`: whether agents may watch videos, who watches when the model of a chat takes none (`""` asks, `here` is this computer), the connected models that take video, and how many videos Eva keeps notes about.
+- `PUT /api/video` — `{"on": true}`, `{"watcher": "<model id>"}` or both, with the header `X-Eva-Agent`. `403` when another device wants to turn it on or choose a model.
+- `DELETE /api/video/notes` forgets every saved answer and transcript.
+- A chat message takes `"files": ["<file id>", …]` (at most eight) and `"replace_from": <message id>`. The second removes the chat's last question and everything after it before the new message is saved. It needs the `X-Eva-Latest-Message-Id` header, and `409` `chat_changed` means that the chat has newer messages. `400` `chat_file` names a file that cannot be used, for example an image for an agent that cannot see it.
 
 ---
 
@@ -1277,7 +1425,7 @@ Request:
 Response (`200 OK`):
 
 ```json
-{ "token": "<the sign-in token>", "server_name": "studio", "version": "0.11.0" }
+{ "token": "<the sign-in token>", "server_name": "studio", "version": "0.28.0" }
 ```
 
 This is the only answer from Eva that contains the sign-in token. The code is used up; Eva remembers the device name, what the code was made for and the time (shown by `GET /api/local/phone/pair`) and writes `phone_paired` with the device name to its audit trail, or `browser_paired` when the code was made for a browser. The token and the code are never written there.
@@ -1286,7 +1434,7 @@ Errors:
 
 - `403 Forbidden` — wrong code.
 - `410 Gone` — no code is waiting, it expired, or it was already used. Five wrong codes against one waiting code cancel it, so the next try also gets `410`.
-- `429 Too Many Requests` with `Retry-After` — 10 failed tries within 10 minutes from one address.
+- `429 Too Many Requests` with `Retry-After` — 10 failed tries within 10 minutes from one address. The right code made with `"for": "browser"` still works then.
 - `400 Bad Request` — the body is not the JSON above, or is larger than about 2 KB.
 
 Wrong codes (`403`) and claims with no live code (`410`) count as failed tries; `400` does not. A successful claim clears the count for that address.
@@ -1436,9 +1584,9 @@ Response (`200 OK`):
     {
       "id": "skill",
       "kind": "skill_maker",
-      "name": "Skill Maker",
+      "name": "New skill",
       "level": "guarded",
-      "description": "Builds a staged skill folder with SKILL.md, validates frontmatter and scans for leaked secrets, and leaves it disabled until approved.",
+      "description": "Makes a skill folder with SKILL.md and checks it for mistakes and leaked secrets. It stays off until you approve it.",
       "validation_rules": [
         "Name must be a lowercase slug (ASCII letters, digits, hyphens; no '..' or path separators).",
         "SKILL.md must have valid YAML frontmatter with name and a description of at least 10 characters.",
@@ -1450,9 +1598,9 @@ Response (`200 OK`):
     {
       "id": "mcp",
       "kind": "mcp_maker",
-      "name": "MCP Maker",
+      "name": "New tool server",
       "level": "guarded",
-      "description": "Scaffolds a minimal local stdio MCP server with zero network calls and registers it disabled until explicitly approved.",
+      "description": "Makes a small tool server (MCP) that runs on this computer and uses no network. It stays off until you approve it.",
       "validation_rules": [
         "Server id must be a lowercase slug (ASCII letters, digits, hyphens; no '..' or path separators).",
         "Tool name must be a lowercase identifier (ASCII letters, digits, hyphens, underscores).",
@@ -1526,9 +1674,91 @@ Response (`201 Created`): returns `{ "server": { "enabled": false, ... }, "scaff
 
 ---
 
+## Menu of models
+
+Feature flag: `model_menu`. Only the owner can use these routes. No answer contains a key or the address of a server.
+
+### `GET /api/local/model-menu`
+
+Answers from what Eva has saved and asks no provider. `accounts` has one entry for each account, sign-in and group of local models. `models` holds the ones that are switched on, starred or in use, and `on` and `total` count all of them.
+
+- `?account=<id>` gives all models of one account.
+- `?search=<words>` gives the models that are switched off and fit the words.
+
+```json
+{
+  "accounts": [
+    {
+      "id": "shared:studio", "name": "Studio", "kind": "openrouter", "kind_label": "OpenRouter",
+      "engine": "harness", "engine_label": "Eva Native", "state": "ready", "detail": "", "problem": "",
+      "total": 340, "on": 12, "listed_at": 1766400000, "stale": false,
+      "can_refresh": true, "can_add": true, "can_check": true,
+      "models": [
+        {
+          "id": "demo/coder", "model": "demo/coder", "name": "Demo Coder", "efforts": ["low", "high"],
+          "default_effort": "low", "effort": "high", "context": 128000, "tools": true, "images": false,
+          "price": { "input": 0.08, "output": 0.1 }, "free": false, "favourite": true, "on": true, "custom": false,
+          "engines": ["harness", "omp", "pi"],
+          "route": {
+            "engine": "harness", "profile": "shared:studio", "model": "",
+            "work": { "harness": "eva", "preset": "lane:studio", "model_connection": "", "model": "" }
+          }
+        }
+      ]
+    }
+  ],
+  "current": { "chat": { "account": "shared:studio", "model": "demo/coder", "effort": "high" }, "work": null },
+  "next": {
+    "can": true, "on": true, "undecided": false, "work": false, "first": "shared:studio", "changed": true,
+    "models": [
+      {
+        "id": "local-gpu", "account": "local", "row": "local-gpu", "effort": "", "name": "Demo 9B", "model": "demo-9b",
+        "label": "Local model", "detail": "Local model", "added": false, "on": true, "off_in_file": false, "ready": true, "problem": null
+      }
+    ]
+  }
+}
+```
+
+- `state` is `ready`, `sign_in`, `not_checked`, `checking` or `off`. An account is `off` when the owner turned off all its models of the settings file; `turned_off` lists them.
+- `problem` says why the account did not answer the last time, at `checked_at` (seconds since 1970). `fix` is what repairs it: `key`, `sign_in` or `account`.
+- `stale` is `true` when the list is older than a day.
+- `effort` is the level the person chose last for this model, and `default_effort` what it gets without a choice.
+- `route` says how to use the model. In a chat, send `engine` as the engine, `profile` as the account and `model` as `chat_model`. For a session, send `work`, with `model` as `agent_model`. Add a level as `model:level`, or as `thinking:level` when `model` is empty. For OMP, the level goes behind `preset`.
+- `route` is `null` for a model of an API account that nobody has used yet. Send `choose` first.
+- `next` says what takes over when `current.chat` does not answer. `can` is `false` when that program answers by itself. `on` says whether the next one takes over, and `work` whether that also holds for new sessions. `undecided` is `true` when nobody chose yet whether another provider may answer for the account in `current.chat`; send `next` with `on` to decide. `models` are the others in their order, without the default. `account` and `row` find one of them in `accounts`, and `added` marks a model of an account that takes over in Chat only.
+- `own` is there when Eva Native uses the sign-in of a vendor’s program itself. It is the route of the same model in that program.
+
+### `POST /api/local/model-menu`
+
+The body names one `action`.
+
+| `action` | Fields | What it does |
+| --- | --- | --- |
+| `refresh` | optional `account`, `stale` | Asks the providers for their lists and answers like `GET`. With `stale` it asks only for lists older than a day. |
+| `show` | `account`, `models`, `on` | Switches models on or off in the menu. An empty list means the whole account. |
+| `favourite` | `account`, `model`, `on` | Sets or removes the star. |
+| `level` | `account`, `model`, `effort` | Remembers a level for the next time. |
+| `add`, `forget` | `account`, `model` | Adds a model by its ID, or removes one that was added. |
+| `check` | `account`, `model` | Sends one small request to the model. The answer has `works` and, when it did not work, `problem`. |
+| `choose` | `account`, `model`, optional `effort` | Makes the model ready to use and answers its `route`. |
+| `default` | `place` (`chat` or `work`), `account`, `model`, optional `effort` | Starts new chats or new sessions with this model. For chats, the default before stays as the first that takes over. |
+| `clear_work` | none | Lets Eva decide again what new sessions start with. |
+| `next` | `order`, `off`, `on`, at least one | Changes what takes over: the IDs of `next.models` in their new order, all IDs that are turned off, and whether the next one takes over at all. The default stays what it is. |
+| `add_next` | `account`, `model` | Lets one more model of an account take over, behind the others. |
+| `reset_next` | none | Goes back to the order of the settings file. |
+
+### `POST /api/local/work-sessions/{id}/choice`
+
+Changes the model or the level of a session of Eva Native, Codex or Claude Code from its next message on. Send `harness`, `preset`, `model_connection` and `agent_model`. `GET /api/local/presets` has `session_choice: true` when this works. A change of the agent or the account, an ended session or a level that the model does not take returns `409` with the code `model_unavailable`.
+
+For a new session, `GET /api/local/presets` has `work_default` when the owner chose a default for Work: `harness`, `preset`, `model_connection` and `agent_model`, ready to send. A project’s `last_profile` has `agent_model` when its last session had one. A start that names none of these uses the project’s, and else the default. The default ends when its account is removed, and when a newer default is saved for its program or for every new session.
+
+---
+
 ## Model order
 
-The order of the models Eva uses for chat, and which of them are switched on, while she runs. The file (`[[lanes]]` in `<EVA_HOME>/eva.toml`, or the older `[models]` tiers) is the base; the owner's choice is stored by the daemon (setting `models.order`) and laid over it. A change counts from the next chat turn, routine and note summary, without a restart; a turn that is already running keeps the models it started with. `GET /api/overview` (`models`) and `GET /api/local/lanes` follow the new order, and a model the owner switched off shows `enabled: false` there.
+The order of the models Eva uses for chat, and which of them are switched on, while she runs. The file (`[[lanes]]` in `<EVA_HOME>/eva.toml`, or the older `[models]` tiers) is the base; the owner's choice is stored by the daemon (setting `models.order`) and laid over it. A change counts from the next chat turn and routine, without a restart; a turn that is already running keeps the models it started with. `GET /api/overview` (`models`) and `GET /api/local/lanes` follow the new order, and a model the owner switched off shows `enabled: false` there.
 
 The same three routes also exist on the local socket (no token), so the command line works on the computer itself. Each change writes one audit line `model_order_changed`. Feature flag: `model_order`.
 
@@ -1551,6 +1781,7 @@ Response (`200 OK`):
   "changed_at": "2026-12-06T09:12:00Z",
   "changed_by": "app",
   "answers_first": "backup",
+  "chats": { "start": "order", "id": "backup", "takes_over": true },
   "lanes": [
     {
       "id": "backup",
@@ -1591,7 +1822,8 @@ Response (`200 OK`):
 - `source`: `"owner"` when a stored choice exists, else `"config"` (then `changed_at` and `changed_by` are `null`).
 - `changed_by`: `"app"` when the change came with the sign-in token (web interface, iPhone app), `"computer"` when it came over the local socket (command line).
 - `answers_first`: the first model that is switched on and ready; `null` when none is.
-- `lanes`: in the order Eva tries them now. `kind` is `"vertex"`, `"openai"` or `"cli"`; `host` is set for `"openai"` models only. `on` is `false` when the model is switched off, and `off_by` says by whom (`"owner"` or `"config"`). `ready` is `false` when the model's key could not be found at start. An empty `purposes` list in the file is shown as all three.
+- `chats`: what new chats start with. `start` is `"order"` (a model of the settings file), `"account"` (a model of a saved account) or `"program"` (a program that answers by itself, such as Codex). `id` names it, `name` is its name on the Models page, and `label` is there for the last two. `takes_over` says whether the next model answers when this one does not.
+- `lanes`: in the order Eva tries them now. `name` is the name on the Models page, `label` the one in the settings file. A model of an account that was added to take over in Chat has `"added": true`; routines and notes do not use it. `kind` is `"vertex"`, `"openai"` or `"cli"`; `host` is set for `"openai"` models only. `on` is `false` when the model is switched off, and `off_by` says by whom (`"owner"` or `"config"`). `ready` is `false` when the model's key could not be found at start. An empty `purposes` list in the file is shown as all three.
 - `config_order`: the order in the file.
 - `notes`: plain sentences worth showing; may be empty.
 
@@ -1601,7 +1833,8 @@ A JSON object with at least one of these keys:
 
 - `"order": ["id", ...]`: these models come first, in this order; the others keep the file's order after them. Replaces the stored order.
 - `"off": ["id", ...]`: the complete set of models the owner switched off. Replaces the stored set; `[]` switches them all back on. A model that is off in the file stays off whatever is sent.
-- `"first": "id"`: use this model now: it moves to the front and is taken out of the owner's off set. Applied after `order` and `off` when sent together.
+- `"first": "id"`: use this model now: it moves to the front, is taken out of the owner's off set and becomes the default for chats. Applied after `order` and `off` when sent together.
+- `"takes_over": true | false`: whether the next model answers when the default does not. Without a choice it does for a model of the settings file, and does not for a model of an account.
 
 ```http
 PUT /api/models/order HTTP/1.1
@@ -1621,6 +1854,7 @@ Refusals (nothing is changed; `error` is a full sentence to show as is):
 | `422` | `unknown_lane` | An id that is not in the file (`lane` names it). |
 | `422` | `duplicate_lane` | An id given twice (`lane` names it). |
 | `422` | `nothing_left_on` | The change would leave no model switched on. |
+| `409` | `work_default` | `off` names the model that new Work sessions start with (`lane` names it). |
 | `409` | `off_in_file` | `first` names a model that is off in the file (`lane` names it); the sentence says to switch it on with `eva lanes on <id>` and restart Eva. |
 | `500` | `storage_error` | The choice could not be saved. |
 
@@ -1717,7 +1951,7 @@ A run starts only in `[workbench] default_repo`, in the scratch folder (`[workbe
 
 Before the check, Eva resolves the folder that was asked for and each allowed folder to its real path: `~/` is expanded, a relative path is taken from the folder Eva was started in (so `default_repo = "."` is that folder), and links and `..` are followed. A link inside an allowed folder that points outside it is therefore refused. The run is started in the real path that was checked. `"repo": "scratch"` (any case) means the scratch folder, which Eva creates when it is missing.
 
-The check is made inside the launch itself, so it holds for every way of starting a run: `POST /api/wb/launch`, `POST /api/wb/swarm`, a run asked for in chat, `/wb` on the message bot, and a recording handed to the Workbench.
+The check is made inside the launch itself, so it holds for every way of starting a run: `POST /api/wb/launch`, `POST /api/wb/swarm`, a run asked for in chat, and `/wb` on the message bot.
 
 A run asked for in a chat that belongs to a project, with no folder named, starts in the project's folder instead of `default_repo`. When that project is switched off, the run is refused with a sentence that says so (unless its folder is allowed anyway).
 
@@ -1893,7 +2127,7 @@ Feature flag: `freehand`.
 
 The read-only `assistant_engines` map contains explicit engine overrides from `[agents.<id>]`, such as `{"scout":"omp"}`. The same map is included after a successful settings update. A fresh chat uses an assistant override before the global preference. An explicit draft or an existing conversation retains its own destination.
 
-Returns the active `chat_engine` (`harness`, `freehand`, `omp`, `pi`, `claude`, `codex`, `agy`, or `classic`), `chat_mode` (`chat`, `freeform`, `plan`, or `build`), detected `available_agents` (with `available`, `ready`, `supports_chat`, `supports_runs`, `supports_plan`, `login_preset`, and `wb_profile` — without ever reading vendor tokens), `wb_options` (`workflows` and `profiles` for the Chat quick-run launcher), `freehand` capability/Vertex ADC readiness status, and reachable `local_lanes`.
+Returns the active `chat_engine` (`harness`, `freehand`, `omp`, `pi`, `claude`, `codex`, `agy`, `classic`, or one of the [other coding agents](more-coding-agents.md)), `chat_mode` (`chat`, `freeform`, `plan`, or `build`), detected `available_agents` (with `available`, `ready`, `supports_chat`, `supports_runs`, `supports_plan`, `login_preset`, and `wb_profile` — without ever reading vendor tokens), `wb_options` (`workflows` and `profiles` for the Chat quick-run launcher), `freehand` capability/Vertex ADC readiness status, and reachable `local_lanes`.
 
 ### `GET /api/local/harness-defaults` and `PUT /api/local/harness-defaults`
 
@@ -1998,9 +2232,10 @@ Authenticated file and image delivery route for Web Chat inline images and downl
 
 Feature flag: `terminal`. Configured under `[terminal]` in `eva.toml` (`enabled`, `max_sessions` default `4`, `idle_timeout_secs` default `1800`, `shell`, `default_cwd`, `allowed_cwd_roots`).
 
-- `GET /api/local/terminal/presets` — returns the 10 built-in safe quick-command presets (`shell`, `freehand-login-chatgpt`, `freehand-login-anthropic`, `freehand-login-openai`, `freehand-login-copilot`, `freehand-login-vertex`, `freehand-status`, `freehand-doctor`, `eva-plugins-list`, `eva-doctor`).
+- `GET /api/local/terminal/presets` — lists the built-in choices, including the shell, sign-in commands and diagnostics. A program can appear here even if it is not installed.
 - `GET /api/local/terminal/sessions` — lists active terminal sessions.
 - `POST /api/local/terminal/sessions` — creates a PTY session (`{ "preset": "shell", "cwd": null, "cols": 120, "rows": 32 }`) and returns `{ "session": { ... }, "ws_url": "/ws/terminal/<id>", "ticket": "<single-use>", "ticket_ttl_secs": 15 }`.
+  If Eva cannot start the program for a preset, the response is HTTP 404 with `code` set to `program_not_found`. The message names the program and omits the command line and local paths. A shell or PTY startup failure returns HTTP 500 with `code` set to `spawn_failed`.
 - `DELETE /api/local/terminal/sessions/{id}` — terminates a session.
 - `GET /ws/terminal/{id}` — WebSocket upgrade enforcing `Origin` == `Host` (anti-CSWSH) and Cloudflare Access (when configured). The client must send `{ "type": "auth", "ticket": "<ticket>" }` as the first text frame within 5 seconds; tickets are single-use with a 15-second TTL. Lifecycle events write `terminal_opened`, `terminal_attached`, `terminal_closed`, `terminal_expired`, and `terminal_rejected` to the audit log.
 
@@ -2013,6 +2248,8 @@ Feature flag: `mcp_server`.
 ### `POST /api/local/mcp`
 
 Authenticated Streamable HTTP Model Context Protocol (JSON-RPC 2.0) endpoint exposing Eva planning, workspace, question, checklist, web, memory, run, skill, artifact, and federated plugin tools: `eva_work_plan`, `eva_ask_user`, `eva_todo_update`, `eva_projects_list`, `eva_runs_list`, `eva_runs_start`, `eva_memory_search`, `eva_memory_remember`, `eva_memory_scope_list`, `eva_memory_scope_bind`, `eva_memory_record`, `eva_memory_rate`, `eva_spaces_save`, `eva_web_read`, `eva_web_search`, `eva_skills_list`, `eva_skills_read`, `eva_send_file`, `eva_plugins_list`, `eva_plugin_load`, and `eva_plugin_call`. Oversized tool outputs are automatically materialized cleanly.
+
+A connected app is listed only when all agents may use it, and My Chrome never is. A call to a tool of an app that changes something is refused until that tool is allowed for the app, because nobody can be asked here.
 
 ---
 
@@ -2035,18 +2272,48 @@ For WhatsApp, only the separately returned loopback callback path handles the ve
 
 ## Plugin account management
 
-Check `plugin_crud` for account management, `plugin_project_access` for project
-access and `plugin_sharing_batch` for tool sharing.
+Check `plugin_crud` for account management and `plugin_project_access` for project
+access. [What an app may do](plugins.md#what-an-app-may-do) explains the three groups.
 
 - `POST /api/local/plugins/accounts` — add a named account for a catalogue service (stores secrets in the OS vault or owner-only `plugin-secrets.json` fallback, never returning secret values).
 - `PUT /api/local/plugins/accounts/{account}` — update non-secret fields, harness enablement, or credentials on a saved account.
 - `DELETE /api/local/plugins/accounts/{account}` — remove a saved account and delete its stored secrets.
 - `POST /api/local/plugins/{account}/install` — an explicit local adapter download for one catalogue service. Send `{"service":"playwright","repair":false}` to install, or `repair:true` to replace an installed version. Connections and grants are unchanged. During new account creation send `install_adapter:true` only on an explicit install action when the service advertises `setup.installable`. The client must refresh the catalogue after success.
 - `POST /api/local/plugins/accounts/{account}/test` — check account settings, stored credentials, and local launcher readiness.
-- `GET /api/local/plugins/{account}/tools` — list tools offered by the account's MCP server and the saved access choices. OMP Work asks separately before use.
-- `POST /api/local/plugins/{account}/tools` — update the account's stored per-tool allowlist.
+- `GET /api/local/plugins/{account}/tools` — what the app may do, from the last known list. It starts no program and contacts nobody. It returns `listed` (when the app last gave its tools, or empty), `on`, `looks_only`, `groups` and `programs`. Each group has `id` (`reads`, `changes` or `danger`), `label`, `rule` (`allow`, `ask` or `off`), `different`, `fresh` and `tools`. Each tool has `name`, `title`, `summary`, `rule`, `own` (its own choice or `null`), `follows` (what its row means for it), `note`, `fresh` (`new`, `changed` or empty) and `print`.
+- `POST /api/local/plugins/{account}/access` — change that. Send any of `groups`, such as `{"changes":"ask"}`, `tools`, such as `{"create_issue":"allow"}` with `null` for a tool that follows its row again, and `seen`, such as `{"create_issue":"<print>"}` for a new or changed tool that the person has looked at. A `print` from an older version does not count. It returns the same as `GET …/tools`.
+- `POST /api/local/plugins/{account}/program` — let the chats of another program use the tools that run without a question. Send `{"program":"codex","on":true}`; the programs are `claude`, `codex`, `omp` and `pi`. It returns the same as `GET …/tools`.
 - `POST /api/local/plugins/{account}/project` — grant or revoke access for one saved project. Send `{"project_id":"p_example","enabled":true}`. Other projects retain their settings.
-- `POST /api/local/plugins/{account}/sharing` — send `expected` and `next` objects, each with the full `allowed_tools`, `omp_chat_tools` and `pi_chat_tools` arrays. Preserve any lists outside your edit. If another client changed the stored choices, reload them before asking the owner to review again.
+
+### Connect a server in one step
+
+Check `plugin_connect`. These routes need the owner. No answer holds the value of a key.
+
+- `POST /api/local/plugins/understand` with `{"text":"npx -y demo-server"}` reads an address, a command, JSON, TOML or a name. It returns `servers`, each with `label`, `transport`, `runs` (what will be contacted or started), `fields` (`slot`, `label`, `secret`, `required`, and `given` when the text held a value), `missing_program`, `own_form` and `accounts`, the connected accounts of this app with the `agents` that use them. Send `keys` (slot to placeholder) from a notice, and `held` lists the slots whose key Eva still has; `lost` is `true` when a restart took one. For an app of the catalogue that takes a sign-in with the browser, `sign_in` holds its `address`, and `sign-in` below works without a try to `connect` first. Nothing starts and nothing is saved.
+- `GET /api/local/plugins/found` returns the same for servers in the settings of other programs, with `found` (an id), `name` and `programs`.
+- `POST /api/local/plugins/connect` with `text` and `pick` (a position in `servers`), or with `found`, plus `label`, `fields`, `secrets` and `keys` by slot, saves the server, contacts or starts it and lists its tools. It returns `ok`, `new`, `account`, `label`, `app` (the same as `GET …/tools`) and `agents` with `can_use`. A new app is on for every agent whose settings allow apps. When the server does not answer it returns `ok: false` with `problem`, and nothing is saved. `asks_sign_in` is `true` when the server wants a key; send the request again with `with_key: true` and the secret `access_key`. With `account`, a new key goes to that connected account. `sign_in_at` names the site when the server offers a sign-in with the browser.
+- `POST /api/local/plugins/sign-in` with the same body, or with `{"account":"…"}` for an app whose sign-in ended, prepares a sign-in. It returns `id`, `site` and `open`, the page to show as a link. `GET /api/local/plugins/sign-in/{id}` returns `waiting`, and `result` with the answer of `connect` when the person is done. `DELETE` stops it. Eva waits ten minutes, for one sign-in at a time, on a port that only its own computer reaches.
+- `POST /api/local/plugins/{account}/who` with `who` as `"everyone"`, `{"agents":["scout"]}` or `{"chat":{"agent":"eva","thread":"…"}}` changes who may use the app. `GET` returns the present choice.
+- `POST /api/local/plugins/{account}/give` with `{"agent":"scout"}` adds one agent and changes nothing for the others.
+- `POST /api/local/plugins/{account}/check` asks the server for its tools again. It returns `ok` and `app`, or `problem` with `sign_in_again` when a sign-in with the browser ended and `refused_key` when the app refused the key. `POST /api/local/plugins/{account}/switch` with `{"on":false}` turns the account off for everyone and keeps its choices.
+
+### Cards under an answer
+
+A tool of Eva Native can put a card under its answer. It is a notice with a `kind`, one sentence in `text` and, for some kinds, `data`. In Chat it stands in the `notices` of the message. In a Work session it is a `card` event after the answer. A client that does not know the kind shows the text.
+
+- `connect_app`: `connect` is the text to send to `understand`, with `<your-key>` where a key stood. `data.keys` names the fields whose key came with the person's message, as placeholders. The value is never in a notice.
+- `find_skill`: `data` has `query`, `items` as `find` of `/api/market` returns them, `problems` and, in a project, `project` with `id` and `name`. Without `items` nobody has searched yet: offer `find` with this `query`.
+- `key_refused`: an app refused its key. There is only the text.
+- `next_steps`, in Chat only: `data.steps` holds up to three messages that the person could send next. The text is empty.
+
+### Work in a folder from a chat
+
+Feature flag: `open_folder`. A chat message can carry a notice of the kind `open_folder:<id>`. The card behind it belongs to the owner.
+
+- `GET /api/open-folder/{id}` returns `state` (`open`, `starting`, `started` or `dismissed`), `folder`, `name`, `exists`, `holds` (such as `1 video, 35 MB`), `task`, `model` (`account`, `model`, `effort`, and `name` and `level` to show), `access`, `full_access` (the person asked for it), `everything` (the answer of `GET /api/asking-off/offer`), `files` (how many files of the chat go along), `note` and `session`. A session has `id`, `state` (`working`, `ready`, `needs_you`, `finished`, `problem`, `stopped` or `gone`) and `text`, the first lines of the result.
+- `POST /api/open-folder/{id}` with `{"op":"start","task":"…","everything":false}`, and `model` with `account`, `model` and `effort` when the person chose another one, creates a missing folder, adds the project and starts the session. It works on the computer that runs Eva only, as [asking off](#allowing-everything-for-one-chat-or-work-session) does. `{"op":"dismiss"}` closes the card.
+
+Both answer with the card. Refusals have the code `owner_only`, `not_here` or `cannot_stop_asking` (403), `card_gone` (404), `no_task` (400), `not_started` (409, with the reason) or `folder_changed` (409: read the card again and let the person look at it). The first result of the session comes into the chat as a message with a notice of the kind `folder_result`.
 
 ---
 
@@ -2054,7 +2321,7 @@ access and `plugin_sharing_batch` for tool sharing.
 
 Feature flag: `session_tool_allows`.
 
-Pending `harness_tool` approval cards for repeatable tools (plugin tools, concrete non-shell commands, `write_file`, `edit_file`, `send_file`) carry `session_allow_key` and `session_allow_label` inside `action_payload_json`. Broad shells, privileged/destructive binaries, and `start_workbench_run` omit these fields.
+Pending `harness_tool` approval cards can include `session_allow_key` and `session_allow_label` inside `action_payload_json`. A reversible file change in a verified folder or a supported app launch uses the placeholder `scoped`. Show the label to the person. The daemon checks the original pending step and its folder or app again before it remembers a decision. A general command, a file transfer or an irreversible step has no such offer.
 
 ### Approving for the rest of a chat
 
@@ -2070,13 +2337,37 @@ Content-Type: application/json
 
 Saves `(dot_id, thread_id, allow_key)` in SQLite (`chat_session_allows`), writes audit line `approval_session_allowed`, defaults `decision_note` to `"Allowed for this chat"`, and includes `"session_allowed": true`, `"session_allow_key"`, and `"session_allow_label"` in the response. Later turns in the same thread run matching calls without prompting; other threads still ask. Never bypasses unattended routines or read-only backup lanes.
 
+### The question of an app
+
+When the step belongs to a connected app, `action_payload_json` also has `app`: `name`, `title`, `tool`, `values` (pairs of a name and a value), `more` (how many values are not among them), `arguments` (the exact call) and `always`. Pass `"scope": "always"` with `"decision": "approve"` to set this tool to **Allow** on the page of the app. It is accepted only when `always` is not empty, so never for a tool that deletes, sends or pays. A pending request of a Work session has the same `app`, and its `decision` can be `always`.
+
 ### `GET /api/dots/{dot_id}/session-allows?thread_id=<tid>`
 
-Lists active session allowances for that chat thread: `{ "allows": [{ "allow_key": "plugin:blender:execute_blender_code", "label": "Blender: execute_blender_code", "created_at": "..." }] }`.
+Lists the chat’s saved choices. Each entry in `allows` has an `allow_key`, a `label` and a `created_at` time. Show the label and pass the returned key unchanged when revoking that choice. A pending card’s `scoped` placeholder cannot revoke a saved choice.
 
 ### `DELETE /api/dots/{dot_id}/session-allows?thread_id=<tid>[&allow_key=<key>]`
 
 Revokes one specific allowance (when `allow_key` is given) or clears all session allowances for that chat thread.
+
+### Allowing everything for one chat or Work session
+
+Feature flag: `asking_off`. Name one chat with `dot_id` and `thread_id`, or one Work session with `session_id`. `computer=<name>` names work on a saved computer, and `other_evas=true` the work of your other Evas on this one; see [Working freely on another computer](safety.md#working-freely-on-another-computer). A name that is not saved answers `404` with the code `no_computer`, and `403` with `cannot_stop_asking` means that it cannot be turned on now, with the reason.
+
+- `GET /api/asking-off?dot_id=eva&thread_id=<tid>` or `?session_id=<id>` — what is on now.
+- `POST /api/asking-off` with the same names and `"understood": true` — stop asking, and answer the requests that wait. It needs the owner’s signed-in session on the computer that runs Eva: a loopback address, the same origin and the header `X-Eva-Agent: active`.
+- `DELETE /api/asking-off?…` — ask again. Any signed-in window of the owner may do this.
+- `GET /api/asking-off/offer` — before a session exists: `offered`, `reason`, `warning`, `still_asked` and `hours`. To start a Work session this way, add `"allow_everything": true` to `POST /api/local/work-sessions` with the same header. It works for Eva Native with project tools and for OMP. A refusal has the code `cannot_stop_asking` and starts nothing.
+
+```json
+{ "asking_off": true, "since": "2026-01-10T09:00:00Z", "until": "2026-01-10T17:00:00Z", "hours": 8,
+  "offered": false, "reason": null, "allowed_count": 1,
+  "allowed": [{ "tool": "run_command", "what": "cargo test", "at": "2026-01-10T09:01:00Z" }],
+  "warning": "Until this session ends, …", "still_asked": "Eva still asks before …" }
+```
+
+`offered` says whether this window may turn it on, and `reason` why not. With `computer=<name>`, `note` says that this computer did not hear yet that you turned it off. Refusals have the code `not_the_owner_here` (403), `confirm_first` (400, `understood` is missing), `above_work_level` or `cannot_stop_asking` (409). The state lives in memory, so a restart ends it. `allowed` holds the newest 200 of at most 500 saved steps and stays after asking is on again. See [Safety](safety.md#allowing-everything-for-one-session) for what is still asked.
+
+A `harness_tool` card carries `covered` (whether this answers it), `why`, and `command` with `folder`, `change` or `address` when they apply.
 
 ---
 
@@ -2110,14 +2401,39 @@ Check for `work_sessions`, `chat_stop`, `model_connections` (API connections),
   Each `needs_you` item carries `kind` (`approval` or `question`), `request_id`, `summary` (one plain line), and for approvals `command`, `path` and `reason`; for questions `method`, `fields`, `placeholder` and `secret`, so a list can act without opening the session.
 - `GET /api/local/work-sessions` / `POST /api/local/work-sessions` — list or launch a persistent daemon-owned Work Session (`omp`, `freehand`, `claude`, `codex`, or `eva`). Enforces `eva-worklevel` ceilings (`403`) and per-project OS sandboxing fail-closed (`409 sandbox_unavailable`).
 - Since 0.17.1 the list includes `has_more` when the 50-session window omits older rows. `progress` maps session IDs to `{done, total, current}` when a busy agent reports tasks. The current task name is optional and limited to 120 characters. Counts cover the returned sessions. Pending requests include all live sessions.
-- `GET /api/local/work-sessions?activity=true` — refresh only `sessions`, `needs_you`, `progress`, `checked_at` and `has_more`. This skips project, sandbox and Git inspection. Use the full list when you need updated project settings or branch status.
-- `GET /api/local/work-sessions/{id}` — returns session metadata, persisted events, pending approvals/questions, queued messages, and live todos.
-- `GET /api/local/work-sessions/{id}/events?after=<seq>` — Bearer-authenticated SSE stream replaying persisted events after `seq` and streaming live updates (`text_delta`, `thinking_delta`, `tool_start`, `tool_update`, `tool_end`, `todo_update`, `queue_update`, `question`, `approval_request`, `proof`, `status`, `turn_end`, `error`).
-- `POST /api/local/work-sessions/{id}/input` — submits `send`, `queue`, or `steer` input with optional idempotent `submission_id`.
-- `DELETE /api/local/work-sessions/{id}/queue/{index}` — removes a queued message.
-- `POST /api/local/work-sessions/{id}/interrupt` — aborts the active turn without ending the session.
+- `GET /api/local/work-sessions?activity=true` — refresh only `sessions`, `needs_you`, `progress`, `left`, `checked_at` and `has_more`. This skips project, sandbox and Git inspection. Use the full list when you need updated project settings or branch status.
+- A chat of `eva` in a folder is a session of the harness `eva` with `kept_by: "terminal"`, as long as only a terminal wrote into it. `open_in_terminal: true` means that a terminal has it open: `input`, `resume` and `DELETE` then answer `409 open_in_terminal`. In a folder that is no project, `input` and `resume` answer `409 no_project`. Both fields are missing for other sessions. No event is sent when a terminal writes; read the session again.
+- `GET /api/local/work-sessions/{id}` — returns session metadata, persisted events, pending approvals/questions, queued messages, live todos and `goal`.
+  `goal` is the last Persistent goal of the session or `null`: `text`, `state` (`running`, `paused`, `ended` or `stopped`), `until`, `money` (the limit in US dollars or `null`), `spent`, `note` (why it waits), `again` (the next try) and `report` at the end.
+- `POST /api/local/work-sessions/{id}/goal` — change a Persistent goal: `action` is `pause`, `go_on`, `off` or `limits`, and `limits` takes `hours` (from now, up to 72) and `money` (up to 1000, `0` for no limit). Answers `{"goal"}`. `400` has the code `invalid_limit` or `price_unknown`, and `409` `no_goal`.
+- To start a goal, add `"persistent": {"hours", "money"}` to a new session with a `prompt`, or to `…/input`. Both limits are optional. `400` `persistent_unavailable` when the session is not Eva Native with project tools.
+- `GET /api/local/work-sessions/{id}/events?after=<seq>` — Bearer-authenticated SSE stream replaying persisted events after `seq` and streaming live updates (`text_delta`, `thinking_delta`, `tool_start`, `tool_update`, `tool_end`, `todo_update`, `queue_update`, `question`, `approval_request`, `proof`, `status`, `card`, `turn_end`, `error`). A `card` holds a [notice](#cards-under-an-answer).
+  A `status` with the `state` `goal` carries the changed `goal`, `next_steps` carries up to three `steps` before a `turn_end`, and `going_on` says in `text` why Eva goes on without a message.
+- `GET /api/local/work-sessions/{id}/gauges` — the numbers of the conversation, with the fields of the [`gauges` event](stream-contract.md#events) of a chat. An Eva that does not know it answers 404. 
+- In a session of Eva Native, `tool_start` has the `kind` of the step, and `tool_end` has `kind`, `state`, `label`, `note` and `ms`, and for a changed file `path`, `added` and `removed`, all as in the [`step` event](stream-contract.md#nested-shapes) of a chat. Its answer comes in `text_delta` events with a `message_id`, a few times a second. The end of the text waits until it cannot be the beginning of a value that Eva hides. When the answer starts again, a `status` with the `state` `retrying` and `"again": true` says so, with `why`, `try` and `of` when they are known, and the text goes on under another `message_id`.
+- `GET /api/local/work-sessions/{id}/steps/{step}` and `GET /api/dots/{id}/threads/{thread_id}/steps/{step}` — one step of Eva Native or of a chat, whole. `step` is the `tool_call_id` or the `id` of its event. Answers `{"input", "output", "rows", "more", "cut"}`: the command or file, what the step printed, the changed lines as `{"sign", "line", "text"}` with the sign `+`, `-` or a blank, and how many changed lines and lines of the output are missing. Values that Eva hides are left out. Only for the owner. `404` when nothing but the line of the step was kept.
+- `GET /api/local/work-sessions/{id}/gauges` — the numbers of the conversation, with the fields of the [`gauges` event](stream-contract.md#events) of a chat. An Eva that does not know it answers 404. When a step of Eva Native changed a file, its `tool_end` event has `path`, `added` and `removed` (lines).
+- `GET /api/local/work-sessions/{id}/change` — the last change of files by Eva Native: `{"change": {"id", "answer", "undone", "files", "more_files", "total", "back", "partly", "left", "added", "removed", "tests", "missed", "working"}, "busy": bool}`, or `{"change": null, "busy": bool}`. `busy` is true while a turn runs or an undo or redo is under way, and `working` is true while the turn that made this change is still running. `total` counts every changed file, also beyond those listed; after an undo `back`, `partly` and `left` count files wholly back, partly back and left as they are (all 0 when not undone). `missed` holds whole sentences about command changes Eva did not keep. Each of the `files` has `path`, `added` and `removed`, and `new_file`, `deleted`, `unsure`, `partly`, `note` and `stays` (why an undo or redo left it as it is) when they apply. `?lines=true` adds `rows`, each `{"sign", "line", "text"}`, and `more`, how many are missing. `tests` has `passed`, `line` (the command) and `why` (the reason when it is not checked). Only a test command that Eva saw end well after the last change counts. `answer` is the `turn_id` of the message in a chat, and in a session the `seq` of the newest event when the turn began. `undone: true` means that the change was taken back and can come again. It also answers while a turn runs.
+- `POST /api/local/work-sessions/{id}/undo` — takes back what Eva Native changed in files with the last message that changed any. `{"look": true}` only says what would happen, `{"redo": true}` takes the last undo back, and `also` lists paths of `unsure` files that should go back too (default empty; otherwise they stay). With `"change": "<id>"` it only touches this change: `409` `other_change` when a newer one took its place, and `"already": true` when it was taken back (or brought back) before, so that a second press never goes further. The answer has `files`, each with `path`, `added`, `removed`, `new_file`, `partly` (only its newest part goes back), `unsure` (changed while a command ran), `deleted_by_command` and `stays` (why it stays as it is), the last five only when they apply, `commands` and `later_commands`, which are not undone, and `change`, the state after it. `409` `busy` while a turn runs. An open stream gets a `status` with the `state` `files`, `change` and `undone`.
+- `GET /api/local/work-sessions/search?q=<words>` — up to 40 sessions whose messages or name hold every word, the newest first: `{"found": [{"id", "title", "line", "project_name", "cwd", "status", "kept_by", "open_in_terminal", "created_at"}]}`.
+- `GET /api/local/work-sessions/{id}/context` — `parts`, what fills the conversation, and `gauges`.
+- `POST /api/local/work-sessions/{id}/aside` with `{"question": "…"}` — asks the model beside the work, without tools. `answer` is not kept in the session.
+- `GET /api/local/work-sessions/{id}/diff` — what changed in the folder since its last commit, whoever changed it: `diff`, `cut` (it was longer) and `new`, the files Git does not know yet.
+- Chats of Eva Native have the same under `/api/dots/{id}/threads/{thread_id}/`: `change`, `undo`, `context` and `aside`, and `POST …/shorten`, which makes the conversation shorter and answers `before` and `after` in tokens. `main` is the chat without an id. `aside` and `shorten` take `chat_model`, as a message does. `409` has the code `busy` while Eva answers, or `not_now` with the reason in `error`.
+- `POST /api/local/work-sessions/{id}/input` — submits `send`, `queue`, or `steer` input, or `next_step` for a pressed next step, with optional idempotent `submission_id`. `files` takes up to eight IDs of files that were uploaded to this session and not sent yet. The message may be empty when there are files.
+- `GET /api/local/work-sessions/{id}/files` — `{"files", "pictures", "note"}`: whether the session takes any file, whether it takes pictures, and one sentence about what does not work.
+- `POST /api/local/work-sessions/{id}/files?name=<name>` — the body is the file itself. Answers like an upload to a chat, and `kind` can also be `file`. Text up to 20 MB, other files up to 100 MB, the rest as in a chat. `400` `no_files` when the session takes none.
+- `GET /api/local/work-sessions/{id}/files/{file}` reads a file, `…/preview` is one JPEG picture of a video, and `DELETE` takes back a file that was not sent yet.
+- `DELETE /api/local/work-sessions/{id}/queue/{item}` or `POST …/queue/{item}/remove` — removes a waiting message by its `id` (a number is its place in the list).
+- `POST /api/local/work-sessions/{id}/queue/{item}/send` — sends a message that is on hold after a Stop or a restart, and resumes a session that stopped. Such a message has `held: true` in `queue`. The next `send` also sends the held messages first.
+- `POST /api/local/work-sessions/{id}/interrupt` — stops the active turn without ending the session, and holds the messages that wait. The `interrupt_requested` status has `running: false` when there was no turn to stop.
+- `POST /api/local/work-sessions/{id}/rename` with `title` — names a session.
+- `POST /api/local/work-sessions/{id}/archive` with `archived` — takes a closed session out of the list, or puts it back. `GET /api/local/work-sessions?archived=true` lists them.
+- `POST /api/local/work-sessions/{id}/delete` — deletes a closed session and its events from Eva. A `409` has the code `session_open`, `work_copy_left`, or `open_in_terminal` while a terminal has the conversation open.
+- `GET` and `POST /api/local/work-sessions/{id}/access` — the access of a session that runs. `POST` takes `trust_mode`. The answer has `trust_mode`, `access` (its label), `options` (each with `allowed`, and a `reason` when it is not) and `counts` (from when a change counts). A mode above the computer’s level is refused. An `access_changed` status follows a change.
 - `POST /api/local/work-sessions/{id}/answer` — answer a pending question with its `request_id` and the response for that dialog, such as `answer` for text input.
-- `POST /api/local/work-sessions/{id}/decide` — send the approval's `request_id` and a `decision` of `allow`, `allow_session` or `deny`. Offer `allow_session` only when the pending request supplies a `session_allow_key`. Eva answers OMP once and rechecks every subsequent call.
+- `POST /api/local/work-sessions/{id}/decide` — send the approval's `request_id` and a `decision` of `allow`, `allow_session`, `always` or `deny`. `always` counts only for [a tool of an app](#the-question-of-an-app). Offer `allow_session` only when the pending request supplies a `session_allow_key`. Eva answers OMP once and rechecks every subsequent call.
+- `POST /api/local/work-sessions/{id}/resume` — starts a stopped session again with its conversation. A `409 omp_model_missing` (also in the session's `last_error_code`) means OMP no longer lists its model. Send `{"omp_primary":{"selector":"provider/model"}}` to continue with another one.
 - `POST /api/local/work-sessions/{id}/end` — cleanly terminates the session.
 - `POST /api/dots/{dot_id}/stop` — cancels an active streamed Chat turn on the server (`chat_stop`).
 
@@ -2165,6 +2481,22 @@ A `409 omp_plugins_unavailable` during approval means access changed and the
 call was denied. Refresh the choices and ask the owner to start a new session.
 If OMP cannot confirm the exact tools at launch, Eva reports `409 driver_start_failed`.
 
+### Eva's own ChatGPT sign-in
+
+The [sign-in that OpenAI offers to open-source apps](agent-sign-ins.md#sign-in-with-chatgpt-in-eva-herself). The owner check applies to each request, responses use `Cache-Control: no-store`, and no answer holds a token. IDs of accounts begin with `cg_`.
+
+- `GET /api/local/chatgpt`: `accounts` (`id`, `label`, `signed_in`, `uses_plan`, `ready`), and the words OpenAI asks for: `button`, `using` and `manage`, the page where a person limits the use.
+- `POST /api/local/chatgpt/sign-in` with `{}` for a new account, or `{"account": "cg_…"}` for one that signs in again; `"turn_on": true` asks again for the use of the plan. Answers with `id`, `open` (the page for the browser), `port`, `minutes`, and `elsewhere`: what to do when the page is not on Eva's computer, otherwise `null`. A new sign-in ends one that still waits.
+- `GET /api/local/chatgpt/sign-in/{id}`: `waiting`, and then `result` with `ok` and `account`, or `problem`. `welcome` is a sentence to show once, after the first sign-in of an account.
+- `DELETE /api/local/chatgpt/sign-in/{id}` stops it.
+- `GET /api/local/chatgpt/models?account=cg_…`: the `models` of the plan with `id`, `label`, `efforts`, `default_effort`, `context`, `images` and `lane`, the name with which Chat and Work use it. `again=true` asks OpenAI now.
+- `POST /api/local/chatgpt/sign-out` with `account`, and `"remove": true` to forget the account too. Answers with `says`.
+
+### The list of ways to sign in
+
+- `GET /api/local/sign-ins`: `sign_ins`, the list of `/login`, what is ready first. Each row has `id`, `name`, `about`, `words` for the search, `rare`, `kind` (`chatgpt`, `program`, `openrouter`, `key`, `any_key`, `address`, `google`, `local` or `no`), `ready`, `state`, `note` (a condition to show before a key is asked), and `proof` with `read_on`, the page of the provider and the day on which it was read. A `no` row says `why`. The `chatgpt` row has `own` (Eva's own sign-ins) and `accounts` (those of Codex). A program that signs in by itself has `acp`, `installed`, `install`, `install_page` and `login`, and `inside`, the command to type in it. Eva does not claim that such a program is signed in.
+- `POST /api/local/sign-ins/check` with `id` and `key` asks the service once and keeps nothing. `id` is `key` when nobody knows whose key it is; the answer can then be `whose`. For any other service send `{"id": "address", "address": "…", "key": ""}` first: the answer is `needs_key` with the full `address`, or the `models`.
+
 ### Agent sign-ins and chat destinations
 
 Use the `agent_profiles` capability to detect this interface. The local owner can read `vendor_profiles` in `GET /api/local/model-connections`. Each row includes an opaque `id`, display `label`, `agent`, `existing`, `installed`, `ready`, `in_use`, `state`, `detail`, `billing` and `checked_at`. An OMP row includes its profile name. The optional `program_id` is a local installation comparison tag for the CLI. Never use it to start a program. Listing reports the last check and current lock state. The `chat_allowed` field reports whether the platform and current safety level permit this agent in Chat. Require both `ready` and `chat_allowed`. The server rechecks both at send time. Shared readers can be ready and in use together. An exclusive sign-in or edit temporarily sets `state` to `busy` and `ready` to false.
@@ -2178,7 +2510,8 @@ Send one JSON object with an `action` to `POST /api/local/agent-profiles`. The o
 | `remove` | `id` | `removed: true`. Leaves vendor files and chat history intact. |
 | `sign_in` | New profile `id` and `method`. Codex accepts `browser` or `device`. Pi accepts only `device`. | `request_id`, `method`, `url`, `expires_in` in seconds and a `user_code` for device sign-in only. |
 | `poll` or `cancel` | `request_id` from the same owner | `state` is `pending`, `cancelled` or `complete`. A completed request includes the checked profile. Expired requests return 410. |
-| `models` | Checked Codex or Pi profile `id` | `models` with the model IDs reported by the selected agent. |
+| `host` | `agent` (codex, claude, agy, pi or an `id` of the [other coding agents](#other-coding-agents)), optional boolean `recheck` | `sign_in`, `checked_at` and `models` for the agent’s default route. |
+| `models` | Codex, Claude Code or checked Pi profile `id` | `models` with the model IDs and `choices` with each model’s `id`, `label`, `efforts` and `default_effort`. |
 | `set_model` | Profile `id` and exact `model` from that list | Updated `profile`. Only Codex accepts an empty string to restore its default. |
 | `prefer` | Profile `id` and boolean `enabled` | Updated `profile`. A Pi profile requires a selected model before it can become a default. |
 
@@ -2190,7 +2523,27 @@ Pi verifies the profile, not the signed-in person. The `openai-codex` provider m
 
 For Chat use `POST /api/dots/{id}/chat/routed` or the streaming variant `/chat/routed/stream`. Provide `X-Eva-Latest-Message-Id` with the last saved message ID for this thread (0 if empty). Include the usual `message`, `thread_id` and `chat_engine` fields and a `route` object. Set `route.agent` to the same engine, `route.profile_id` to the exact profile ID or `default`, and `route.confirm_history` to a boolean. Only set it to true after the user has reviewed a change of destination.
 
-A stale conversation, missing confirmation or oversized transfer stops before saving the question. Preserve the draft for `chat_changed` or `chat_route`, including an error event on a stream. Refresh the conversation and ask the user to review it again. A routed client must never retry through the legacy endpoint. The server rejects unqualified messages on a thread whose last question selected a named account.
+A stale conversation, missing confirmation or oversized transfer stops before saving the question. Preserve the draft for `chat_changed` or `chat_route`, including an error event on a stream. Refresh the conversation and ask the user to review it again. When only the revision of the agent moved, and the latest message, project, model, access and tools are what the user saw, Eva's own page sends the message once more with the new revision. A routed client must never retry through the legacy endpoint. The server rejects unqualified messages on a thread whose last question selected a named account.
+
+**Default sign-ins:** `agent_sign_in` in `GET /api/local/model-connections` gives each agent’s last known `sign_in`: `missing`, `not_checked`, `signed_in`, `signed_out` or `unclear`. Reading it never starts the agent. Send the `host` action only when the owner picks the agent or asks for a check.
+
+For Codex, Claude Code and Antigravity, `chat_model` takes `model`, `model:effort` or `thinking:effort`. For Eva Native with a saved account, `thinking:effort` changes the effort of this message if Eva knows that the service takes it. A model on your own server gets the nearest level its server takes, and `thinking:default` asks for the model’s own. Set `check_sign_in` to true to check the default route before saving the message. A signed-out agent returns `409` with the code `sign_in_required`, `agent` and `account`, and nothing is saved. The same code in a stream’s error event means the question was saved but the agent could not answer.
+
+A Work session accepts the same value as `agent_model` when `launch_access.agent_model` is true. For Eva Native only `thinking:effort` works there, together with a `lane:` preset. The presets of `GET /api/local/presets` list the levels in `thinking_levels`.
+
+### Other coding agents
+
+`GET /api/local/coding-agents` lists GitHub Copilot, Grok Build, Cursor, Kimi Code, Qwen Code, OpenCode, Goose and Gemini CLI. It needs the owner and starts none of them. Each entry of `agents` has:
+
+- `id`: the name for `harness` of a Work session, for `chat_engine` and for a chat message.
+- `label`, and `program`, the file that Eva looks for. `installed` and `version`.
+- `sign_in`: `missing` when it is not installed, `not_checked`, `signed_in` when it opened a conversation, `signed_out`, or `unclear`. `said` is what the agent answered then, and `checked_at` when.
+- `models`: the ones it named, each with `id` and `label`.
+- `install` (`page`, `unix`, `windows`), `login` and `logout`: the vendor's own commands, to show. Eva does not run them.
+- `accounts`: whose account may answer, in a sentence. `plans` is false when it has no way of working that only reads.
+- `tried_with_an_account`: false until it answered a whole message with somebody's account.
+
+To check one, send the action `host` with its `id` as `agent` and `recheck: true` to `POST /api/local/agent-profiles`. Eva then starts it in an empty folder, opens a conversation and ends it. No message is sent. `agent_model` of a Work session and the model of a chat message take an `id` from `models` as it stands.
 
 ### Named model connections
 
@@ -2216,11 +2569,14 @@ or provider call. It leaves the current default alone. A `201` response includes
 Use the new `id` to choose that model in a supported agent. The same model and
 effort can be saved on a different account with a different label.
 
-An invalid model or effort returns `400`. A missing account returns `404`.
+An invalid model or effort returns `400`. The code `effort_unavailable` means the service does not take that effort. The `routes` of `GET /api/local/model-router` list what each account takes in `effort_choices`. For your own server that is what the server said, or every level when it did not say. A missing account returns `404`.
 A `409` indicates `duplicate_label`, `duplicate_model` or `account_unavailable`.
 To remove a saved choice, send `DELETE /api/local/model-router/provider/{id}`
 with the choice ID. This leaves its account and other models in place.
 Removing the original account first returns `409 models_attached`.
+
+To put a new key in the place of the saved one, send only `api_key` to
+`PUT /api/local/model-router/provider/{id}/key`. The name, the models and the default stay, and no answer contains the key. The code `no_saved_key` means that Eva does not keep a key for this account.
 
 To look up a public model, send `{}` to `POST /api/local/model-router/openrouter/models`. The owner’s request fetches a bounded public list at a fixed address. It accepts no provider credentials, URLs or search terms. Filter the results locally.
 
@@ -2243,6 +2599,28 @@ project's saved connection only for the same agent. Resume uses the original
 session's ID. Clients should check for support before sending a named choice to
 an older server. See [requirements and recovery](model-connections.md).
 
+### What is left, handovers and work copies
+
+None of these routes asks a model. Text that looks like a secret is hidden before it is returned.
+
+- `GET /api/local/work-sessions/{id}/left` returns `reported_at`, `done`, `done_count`, `left`, `left_count`, `waiting`, `next` and `work_copy`. `reported_at` is null when the agent never reported tasks. `work_copy` says why an ended session's folder was kept, or is null. The session list has a `left` map with the same facts by session ID.
+- `GET /api/local/work-sessions/{id}/handover` returns `notes` (`goal`, `decisions`, `next`), `notes_from` (`agent` or `first_message`), `text`, `hidden`, `file_name` and `ask`, the message that asks the agent to write the notes. `POST` the same path with changed notes to get a new checked preview. Nothing is stored.
+- `GET /api/local/work-copies` returns `copies`, `total_bytes`, `finished` (`count`, `bytes`), `others` (copies that Eva did not make), `removed` (what `undo` can bring back) and `cleanup`. `?pulls=true` also asks GitHub, through `gh`, whether pull requests are merged. A copy names its session, folder, branch, age, size, `state` (`in_use`, `kept` or `finished`) with `why`, the `reason` that something in it would be lost, up to 12 names each in `changed`, `ignored`, `rebuilt` (ignored files that a tool can make again) and `commits`, and a `stamp`. When the folders do not answer within 8 seconds (60 with `pulls`), for example because macOS asks whether Eva may read one, the answer is HTTP 503 with the code `still_looking`. Eva never looks twice at the same time.
+- `POST /api/local/work-copies/{id}/remove` with that `stamp` deletes the copy of an ended session. HTTP 409 means the session is still open or the folder changed since you read it.
+- `GET /api/local/work-copies/finished` returns the number and size of finished copies from the last look. `POST /api/local/work-copies/remove-finished` with `ids` and `pulls` checks each copy again and removes the ones that are still finished; `kept` names the others with a reason.
+- `POST /api/local/work-copies/{id}/undo` brings a removed copy back at its last commit.
+- `GET` and `POST /api/local/work-copies/cleanup` read and save `mode` (`off`, `ask` or `auto`), `days` and `remove_branch`.
+
+### Recordings, only for older phone apps
+
+Eva no longer takes recordings from the phone. `GET /api/recordings` stays for phone apps from before that and always answers with an empty list, also when older recordings lie in the data folder:
+
+```json
+{ "recordings": [], "next_cursor": null }
+```
+
+For the same apps, `recordings` in `GET /api/overview` stays with `enabled` as `false` and every count as `0`, and `origin` of a run stays `null`. `GET /api/health` no longer names `recordings` in `features`. Every other address under `/api/recordings` answers HTTP 410 with `error`, a sentence, and `code` `taken_out`, so an upload is refused. `/api/local/release-plans` and everything under it answer the same way, for a page of an older Eva that is still open. Do not build on any of this.
+
 ### Trust modes
 
 `GET /api/local/presets` lists the trust modes with whether this computer's safety level allows them. `reason` is present only when `allowed` is `false`. At the Safe level:
@@ -2251,11 +2629,14 @@ an older server. See [requirements and recovery](model-connections.md).
 "trust_modes": [
   { "id": "strict", "label": "Ask for everything", "description": "Asks before every change and command.", "allowed": true },
   { "id": "ask", "label": "Ask for changes", "description": "Runs tests and reads on its own. Asks before edits and other commands.", "allowed": false, "reason": "Needs the Balanced level. This computer is at the Safe level. Raise it at the computer with: eva level balanced" },
-  { "id": "experienced_engineer", "label": "Experienced engineer", "description": "Works on its own inside the project. Asks before pushing, deleting, installing, network writes, secrets, or anything outside the project.", "allowed": false, "reason": "Needs the Balanced level. This computer is at the Safe level. Raise it at the computer with: eva level balanced" }
+  { "id": "edits", "label": "Accept edits", "description": "Edits files in the project and tests alone. Asks before other commands.", "allowed": false, "reason": "Needs the Balanced level. This computer is at the Safe level. Raise it at the computer with: eva level balanced" },
+  { "id": "experienced_engineer", "label": "Smart", "description": "Works on its own inside the project. Asks before pushing, deleting, installing, network writes, secrets, or anything outside the project.", "allowed": false, "reason": "Needs the Balanced level. This computer is at the Safe level. Raise it at the computer with: eva level balanced" }
 ]
 ```
 
-`ask` and `experienced_engineer` need Balanced; `strict` works at every level. A new session without `trust_mode` uses the project's saved profile, else `experienced_engineer` at Balanced and Turbo and `strict` at Safe. See [docs/safety.md](safety.md#work-session-policy-engine) for what each mode asks about.
+`ask`, `edits` and `experienced_engineer` need Balanced; `strict` works at every level. A new session without `trust_mode` uses the project's saved profile, else `experienced_engineer` at Balanced and Turbo and `strict` at Safe. The absence of a measured judge keeps the same default. See [docs/safety.md](safety.md#work-session-policy-engine) for what each mode asks about.
+
+Codex, Claude Code and FreeHand cannot ask Eva before a step. `agent_access` in the same reply lists what each of them offers, with the same fields. A session has the label of its choice in `access`, for example `Read only`. It also has `current_model` and `current_effort` (what the agent last reported, or empty) and `archived`.
 
 ### Approval requests
 
@@ -2265,6 +2646,8 @@ an older server. See [requirements and recovery](model-connections.md).
 - `path` — the file an edit or write touches. `null` when there is none.
 - `summary` — one plain line, such as ``Run `cargo test` ``, `Edit notes.py` or `Write src/lib.rs`.
 - `reason` — why Eva asks; `irreversible: true` when the step cannot be undone and asks every time.
+- `whole_change` — for a change of a file in a session of Eva Native, `{"file", "rows"}` with every line that comes or goes. Only in `pending_approvals`, never in the event. It is missing when the lines cannot be known before, when there are more than 2,000, or when they cannot be shown without a value that Eva hides. The card of a chat has the same in its details.
+- `folder` — where a command runs. `covered` — whether [Allowing everything](#allowing-everything-for-one-chat-or-work-session) answers this request.
 
 ```json
 {
@@ -2298,3 +2681,47 @@ Feature flag: `proofs`.
 
 - `GET /api/local/proofs` — returns merged proof records from SQLite and `proof.json` bundles produced by `wb run --proof-verify`, bound to `candidate_sha`, with `status` strictly one of `verified`, `unproven`, or `failed`.
 - `POST /api/local/proofs` — records a structured proof bundle into SQLite (`proofs` table) and optionally links it to a Work Session or factory run.
+
+---
+
+## Speech for the message box
+
+A page records what the person says and Eva writes it down. The types are in `crates/eva-voice/src/wire.rs`, with an example of each answer in `crates/eva-voice/fixtures/http.json`. Changes need the `Origin` of this Eva or none. An older Eva answers 404 to `GET /api/voice`. What does the work is described in [What writes down your speech](voice-engines.md).
+
+- `GET /api/voice` — whether speech works here. It looks at the computer at most every 10 seconds, or every 2 while nothing can write speech down, and answers within half a second with what is known.
+
+```json
+{
+  "ready": false,
+  "words": "end",
+  "computer": "gpu-box",
+  "languages": ["en", "sv"],
+  "knows": ["de", "en", "sv", "tr"],
+  "setup": { "state": "offer", "bytes": 584454903, "done": 0, "why": "", "may": true, "better": false },
+  "limits": { "seconds": 600, "piece_bytes": 48000 }
+}
+```
+
+  `?for=en,sv` names the languages of the page. They count for what is offered as long as the person chose none. `words` is `live` when words come while the person speaks. `languages` is what the person chose, or empty. `setup` is `null` when nothing is missing or nothing can be got here; it can also be there while `ready` is true. Its `better` is then `true` when only the engine that hears English better is missing. Its `state` is `offer`, `running` or `failed`. `why` is a sentence: why the download failed, or that the speech server you named in `speech_url` does not answer. `may` is false for a phone or a page behind a proxy.
+- `PUT /api/voice/languages` — `{"languages": ["en", "sv"]}`, one to five codes. Regions and doubles are dropped.
+- `POST /api/voice/setup` — start the download, or go on with it. Answers like `GET /api/voice` and takes the same `?for=`. Only from this computer.
+- `DELETE /api/voice` — stop the helpers for speech and a download that runs, so that their files can be taken away, as `eva batteries remove` does. Only from this computer. 204.
+- `DELETE /api/voice/setup` — stop it. What is here already stays for the next time.
+- `POST /api/voice/takes` — `{"languages": ["en"], "hints": ["demo-repo"]}` begins a recording and answers `{"id": "…"}`. Hints are names that may be spoken, up to 60 with up to 40 letters each. A name whose letters were all heard is written as it stands there. Four recordings can be written down at once.
+- `POST /api/voice/takes/{id}/sound?from=<byte>` — sound as 16 bit samples, little endian, 16,000 a second, one channel, up to 48,000 bytes. `from` is the byte of the recording where the piece begins. A piece may be sent twice. Answers `{"next": 96000, "committed": "…", "live": "…"}`: `committed` only grows, `live` may change.
+- `POST /api/voice/takes/{id}/end` — the whole text: `{"text": "…", "language": "en", "sound_ms": 4200, "took_ms": 640}`. It answers within a minute and may be asked for again.
+- `DELETE /api/voice/takes/{id}` — drop it. Always 204.
+
+A recording is at most 10 minutes long. One without a request for 20 seconds is dropped. A refusal is `{"error": "<a sentence>", "code": "…"}`:
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 400 | `bad_sound`, `bad_languages` | The body is not what the route takes. |
+| 403 | `not_here` | The setup was asked for from a phone or through a proxy. |
+| 404 | `no_take` | The recording has ended or was dropped. |
+| 409 | `gap` | Sound is missing before this piece. `next` is the byte to go on from. |
+| 403 | `invalid_origin` | The request came from another address than the one that reaches Eva. |
+| 409 | `not_ready`, `setup_running` | Nothing here can write speech down now. |
+| 413 | `too_long` | More than 10 minutes. |
+| 429 | `busy` | Four recordings are being written down. |
+| 502, 504 | `away`, `slow` | The speech engine does not answer, or not in time. `end` may be asked for again after `away`. |

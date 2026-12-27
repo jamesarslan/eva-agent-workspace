@@ -299,10 +299,17 @@ impl Installed {
 // Bounded probes (cached): `agy --version`, `wb run --help`
 // ------------------------------------------------------------------------------------------------
 
-/// Runs `bin args` with a hard limit; `Some(stdout + stderr)` when it exited in time.
 fn run_bounded(bin: &Path, args: &[&str], limit: Duration) -> Option<(bool, String)> {
+    run_bounded_in(bin, args, None, limit)
+}
+
+/// Runs `bin args` with a hard limit; `Some(stdout + stderr)` when it exited in time.
+pub(crate) fn run_bounded_in(bin: &Path, args: &[&str], folder: Option<&Path>, limit: Duration) -> Option<(bool, String)> {
     let mut cmd = Command::new(bin);
     crate::hide_console_window(&mut cmd);
+    if let Some(folder) = folder {
+        cmd.current_dir(folder);
+    }
     let mut child = cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
     let (tx, rx) = mpsc::channel();
     for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)] {
@@ -742,12 +749,12 @@ pub fn repo_name(repo: &str) -> String {
 }
 
 /// Title and text of the approval card that asks to start a run (`start_workbench_run`).
-pub fn run_card_text(repo: &str, profile: &str, workflow: &str, task_short: &str) -> (String, String) {
+pub fn run_card_text(repo: &str, profile: &str, workflow: &str, task: &str) -> (String, String) {
     let repo_label = repo_name(repo);
     let prof_label = profile_label(profile).unwrap_or_else(|| profile.to_string());
     (
         format!("Start a Workbench run in {repo_label}"),
-        format!("Repository: {repo_label} ({repo})\nAgent: {prof_label}\nWorkflow: {workflow}\nTask: {task_short}"),
+        format!("Repository: {repo_label} ({repo})\nAgent: {prof_label}\nWorkflow: {workflow}\nTask: {task}"),
     )
 }
 
@@ -880,18 +887,16 @@ pub fn record_resume(db: &EvaDb, actor: &str, run_id: &str, output: &str) {
 /// Launch records as `runs::Launch` rows (with `policy`), newest first.
 pub fn launches(db: &EvaDb) -> Vec<crate::runs::Launch> {
     let Ok(conn) = db.open_conn() else { return Vec::new() };
-    let Ok(mut stmt) = conn.prepare("SELECT id, created_at, output, pid, task_chars, policy FROM run_launches ORDER BY created_at DESC LIMIT 300") else {
+    let Ok(mut stmt) = conn.prepare("SELECT created_at, output, pid, task_chars, policy FROM run_launches ORDER BY created_at DESC LIMIT 300") else {
         return Vec::new();
     };
     let rows = stmt.query_map([], |r| {
         Ok(crate::runs::Launch {
-            id: r.get(0)?,
-            created: crate::runs::parse_iso(&r.get::<_, String>(1)?).unwrap_or(0.0),
-            output: r.get(2)?,
-            pid: r.get(3)?,
-            task_chars: r.get(4)?,
-            policy: Some(r.get(5)?),
-            ..Default::default()
+            created: crate::runs::parse_iso(&r.get::<_, String>(0)?).unwrap_or(0.0),
+            output: r.get(1)?,
+            pid: r.get(2)?,
+            task_chars: r.get(3)?,
+            policy: Some(r.get(4)?),
         })
     });
     match rows {

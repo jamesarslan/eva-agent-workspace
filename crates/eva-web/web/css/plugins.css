@@ -25,7 +25,7 @@
   border: 1px solid var(--border);
   border-radius: var(--radius-xl);
 }
-.plugin-group { padding: var(--space-5) var(--space-6) var(--space-3); }
+.plugin-group { padding: var(--space-7) var(--space-7) var(--space-5); }
 .plugin-group + .plugin-group { border-top: 1px solid var(--border); }
 .plugin-list-heading, .plugins-hub .panel-title {
   color: var(--text);
@@ -34,7 +34,7 @@
   letter-spacing: -.015em;
   text-transform: none;
 }
-.plugin-list-heading { margin: 0 0 var(--space-2) var(--space-3); }
+.plugin-list-heading { margin: 0 0 var(--space-4) var(--space-3); }
 .plugin-list-heading span {
   margin-left: var(--space-3);
   color: var(--text-faint);
@@ -43,7 +43,7 @@
 }
 .plugin-group .rows { display: block; }
 .plugin-group .disclosure-row { scroll-margin-block-start: var(--space-2); }
-.plugin-group .disclosure-summary { padding-block: var(--space-3); gap: var(--space-3); }
+.plugin-group .disclosure-summary { padding-block: var(--space-5); gap: var(--space-5); }
 .plugin-group .disclosure-summary::after,
 #plugin-kits .disclosure-summary::after {
   /* A fixed chevron stays inside its column while rotating, including
@@ -64,7 +64,7 @@
   display: grid;
   grid-template-columns: 15rem minmax(0, 1fr);
   align-items: center;
-  gap: var(--space-4);
+  gap: var(--space-6);
 }
 .plugin-group .row-title { font-size: var(--text-base); }
 .plugin-group .plugin-row-action {
@@ -72,8 +72,6 @@
   color: var(--link);
   font-weight: var(--weight-medium);
 }
-.plugin-native-switch { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-3); }
-.plugin-native-switch .hint { flex: 1 1 12rem; }
 #plugin-kits .disclosure-summary { padding-block: var(--space-4); gap: var(--space-3); }
 #plugin-kits .disclosure-row:not([open]) .row-meta {
   display: -webkit-box;
@@ -91,54 +89,35 @@
 }
 .plugin-group .disclosure-row[open] .row-title { font-weight: var(--weight-strong); }
 .plugin-group .disclosure-body {
-  padding: var(--space-4) var(--space-3) var(--space-5);
+  padding: var(--space-6) var(--space-3) var(--space-7);
   overflow-wrap: anywhere;
 }
-.plugin-group :is(.plugin-accounts-list, .plugin-account-card, .plugin-setup-form, .plugin-guide) {
-  grid-template-columns: minmax(0, 1fr);
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  background: transparent;
+.plugin-group .disclosure-body > * + * { margin-block-start: var(--space-6); }
+.plugin-group .plugin-check-label { gap: var(--space-4); }
+.plugin-group .plugin-setup-grid:empty { display: none; }
+.plugin-group .plugin-setup-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(17rem, 42%)), 1fr));
+  gap: var(--space-6) var(--space-7);
 }
-.plugin-group .plugin-account-card + .plugin-account-card {
+.plugin-group .plugin-setup-grid .field { min-width: 0; }
+.plugin-group .plugin-setup-grid .field-label { font-size: var(--text-md); margin-bottom: var(--space-3); }
+.plugin-group .plugin-setup-grid .field .hint { margin-top: var(--space-3); }
+.plugin-group .plugin-setup-actions {
   padding-top: var(--space-5);
   border-top: 1px solid var(--border);
 }
-.plugin-group .plugin-setup-form { gap: var(--space-4); padding-block: var(--space-3); }
-.plugin-group .plugin-setup-grid { gap: var(--space-4) var(--space-5); }
-.plugin-group .plugin-setup-grid .field-label { font-size: var(--text-md); }
-.plugin-group :is(.hint, .plugin-tools-box) { margin: 0; }
-.plugin-group :is(.plugin-account-actions, .plugin-add-bar, .plugin-setup-actions) .btn { font-size: var(--text-sm); }
-.plugin-group :is(.plugin-setup-more, .plugin-individual, .plugin-cli-helper) > summary {
-  font-size: var(--text-md);
-  font-weight: var(--weight-medium);
-  color: var(--text-muted);
-  cursor: pointer;
-  padding-block: var(--space-1);
-}
-.plugin-group .plugin-guide .plugin-setup-more[open],
-.plugin-group .plugin-maintenance[open] > summary { margin-block-end: var(--space-3); }
-.plugin-group .plugin-account-id { white-space: normal; }
-.plugin-group .plugin-account-card { scroll-margin-block-start: var(--space-6); }
-.plugin-group .plugin-account-card:focus { outline-offset: var(--space-2); }
-.plugin-group .plugin-grant-counts { font-variant-numeric: tabular-nums; }
+.plugin-group .plugin-guide .plugin-setup-more[open] { margin-block-end: var(--space-3); }
 .plugins-hub #plugin-access :is(.hint, .panel-head) { margin: 0; }
-.plugins-hub #plugin-access .panel-body { margin-top: var(--space-4); }
-.plugins-hub #plugin-access .plugin-access-row { padding-block: var(--space-5); }
-.plugins-hub #plugin-access .plugin-access-main { font-size: var(--text-md); }
-.plugins-hub #plugin-access .plugin-access-main strong { font-weight: var(--weight-medium); }
-.plugins-hub .plugin-tools-list { gap: 0; }
-.plugins-hub .plugin-tool-row,
+.plugins-hub #plugin-access .panel-body { margin-top: var(--space-6); gap: var(--space-5); }
+.plugins-hub #plugin-access .plugin-guide-meta { gap: var(--space-5) var(--space-7); }
+.plugins-hub #plugin-access .hint { font-size: var(--text-md); line-height: 1.55; }
 .plugins-hub .mcp-server-card {
-  padding: var(--space-4) 0;
+  padding: var(--space-6) 0;
   background: none;
   border: 0;
   border-radius: 0;
   border-block-start: 1px solid var(--border);
 }
-.plugins-hub .plugin-tool-row:has(:checked) .plugin-tool-title { color: var(--link); }
 .plugins-hub .mcp-section { margin: 0; }
 .plugins-hub #custom-mcp-servers-panel .panel-body > .hint { margin-block: 0 var(--space-3); }
 .plugins-hub .mcp-transport-picker .btn { font-size: var(--text-sm); }
@@ -151,28 +130,6 @@
   color: var(--text);
 }
 .plugins-hub .watch-entry { display: inline-block; margin-top: var(--space-5); }
-#plugin-sharing .sharing-description { display: none; }
-#plugin-sharing .sharing-row > details[open] ~ .sharing-description {
-  display: block;
-  grid-column: 1 / -1;
-  max-width: 70ch;
-  min-width: 0;
-  padding: 0 var(--space-2) var(--space-4);
-}
-#plugin-sharing .sharing-row .plugin-tool-summary {
-  display: block;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  margin-block-start: var(--space-2);
-}
-#plugin-sharing .sharing-row:has(details[open]) { background: var(--surface-control); }
-#plugin-sharing .sharing-head input { background: var(--surface); }
-#plugin-sharing .sharing-tabs button,
-#plugin-sharing .sharing-controls [data-sharing-first] {
-  min-width: 0;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
 #plugin-first-setup .plugin-start-grid {
   gap: 0;
   border-block: 1px solid var(--border);
@@ -218,25 +175,16 @@
     max-width: min(28vw, 8rem);
   }
   .plugin-group .plugin-setup-form .plugin-setup-grid { grid-template-columns: minmax(0, 1fr); }
-  .plugin-group :is(.plugin-account-actions, .plugin-add-bar, .plugin-setup-actions) .btn {
-    min-height: 38px;
-    padding-inline: var(--space-3);
-  }
-  .plugins-hub #plugin-access .plugin-access-row { gap: var(--space-3); }
-  .plugins-hub #plugin-access .plugin-access-main { flex: 1 1 7rem; }
-  #plugin-sharing .sharing-top { gap: var(--space-2); }
-  #plugin-sharing .sharing-top .hint { line-height: 1.4; }
 
   #plugin-first-setup .plugin-start-option { padding-block: var(--space-3); }
 }
-@media (max-width: 380px) {
-  .plugin-group .plugin-account-actions {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .plugin-group .plugin-account-actions .btn { white-space: normal; }
-  .plugin-group .plugin-grant-counts { font-size: var(--text-xs); }
-}
+
+/* My Chrome has one switch, so its row stays a short column. */
+.my-chrome { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); overflow-wrap: anywhere; }
+.my-chrome > *, .my-chrome-steps > * { margin: 0; }
+.my-chrome-steps { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
+.my-chrome-steps > ol { padding-inline-start: 1.5em; list-style: decimal; }
+.my-chrome-state { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
 
 /* The on-device launcher has no account controls or persistent grants. */
 .desktop-launcher {
@@ -254,6 +202,19 @@
 }
 .desktop-review :is(.field, p, .notice, .hint) { margin: 0; }
 .desktop-review .field-label { margin-bottom: var(--space-2); }
+.desktop-installing { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }
+.desktop-installing progress { width: 100%; height: 6px; accent-color: var(--accent); }
+.desktop-installing progress[hidden] { display: none; }
+.desktop-app-picker { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
+.desktop-apps { max-height: 218px; overflow-y: auto; padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-md); }
+.desktop-apps[hidden] { display: none; }
+.desktop-apps label { display: flex; align-items: center; gap: var(--space-4); min-height: 34px; padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); cursor: pointer; }
+.desktop-apps label:hover { background: var(--surface-hover); }
+.desktop-apps label:has(:checked) { background: var(--accent-soft); color: var(--accent-soft-text); }
+.desktop-apps input { flex: none; margin: 0; accent-color: var(--accent); }
+.desktop-apps span { flex: 1 1 auto; min-width: 0; }
+.desktop-apps small { flex: none; color: var(--text-muted); }
+.desktop-apps .hint { padding: var(--space-2) var(--space-3); }
 .desktop-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .desktop-actions .btn { max-width: 100%; white-space: normal; }
 .desktop-management {
@@ -280,5 +241,5 @@
 .desktop-chat .desktop-actions .btn:last-child { background: transparent; border-color: transparent; color: var(--text-muted); }
 @media (max-width: 440px) {
   .desktop-review :is(.dialog-head, .dialog-body) { padding: var(--space-4); }
-  .desktop-chat .desktop-actions .btn { min-height: 44px; }
+  .desktop-chat .desktop-actions .btn, .desktop-apps label { min-height: 44px; }
 }

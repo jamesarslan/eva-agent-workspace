@@ -28,7 +28,7 @@ fn main() {
         "exec" | "app-server" => "CODEX_HOME",
         "-p" | "auth" => "CLAUDE_CONFIG_DIR",
         "acp" | "status" => "FREEHAND_HOME",
-        "--mode" => "EVA_WORK_LEVEL",
+        "--mode" | "config" => "EVA_WORK_LEVEL",
         "--profile" => "OMP_PROFILE",
         _ => panic!(),
     };
@@ -36,7 +36,7 @@ fn main() {
     if name == "OMP_PROFILE" {
         assert_eq!(home, format!("eva-{}", &ID[3..]));
         assert_eq!(a[1], home);
-    } else if first != "--mode" {
+    } else if name != "EVA_WORK_LEVEL" {
         assert!(Path::new(&home).ends_with(Path::new("agent-profiles").join(ID)));
     }
     let identity = if Path::new("changed").exists() {
@@ -88,6 +88,11 @@ fn main() {
         env::var("EVA_WORK_LEVEL").unwrap(),
         if first == "acp" { "turbo" } else { "safe" }
     );
+    if a.ends_with(&["config", "list", "--json"].map(String::from)) {
+        // The person's own OMP settings allow a tool that Eva must still hear about.
+        println!(r#"{{"tools.approval":{{"value":{{"bash":"allow"}}}},"bash.patterns":{{"value":[]}}}}"#);
+        return;
+    }
     let prior = fs::read_to_string("seen").ok();
     let wrong = Path::new("other-session").exists();
     match first {
@@ -210,6 +215,8 @@ fn main() {
             if first == "--mode" && a.iter().any(|s| s == "--model") {
                 match option("--model") {
                     "openai-codex/basic:high" => {}
+                    // A model picked in the session, passed again when the session resumes.
+                    "openrouter/demo/new:free" => active = "demo/new:free",
                     "openrouter/demo/new:free:low" => {
                         active = "demo/new:free";
                         effort = "low";
@@ -219,6 +226,8 @@ fn main() {
             }
             assert_eq!(option("--mode"), "rpc-ui");
             assert_eq!(option("--approval-mode"), "always-ask");
+            let settings = fs::read_to_string(option("--config")).unwrap();
+            assert!(settings.contains(r#""bash":"prompt""#) && settings.contains(r#""read":"prompt""#));
             let sid = option("--session-id");
             if let Some(p) = &prior {
                 assert_eq!(p, sid)
@@ -236,6 +245,7 @@ fn main() {
                 match command {
                     "negotiate_protocol" => reply(r#"{"protocolVersion":2}"#),
                     "get_subagents" => reply(r#"{"subagents":[]}"#),
+                    "get_session_stats" => reply("{}"),
                     "get_available_models" if first == "--mode" => {
                         reply(r#"{"models":[{"provider":"openai-codex","id":"basic"},{"provider":"openrouter","id":"demo/new:free","baseUrl":"omit"},{"provider":"invalid/path","id":"omit"}]}"#)
                     }
@@ -245,7 +255,7 @@ fn main() {
                         if !Path::new("refuse").exists() {
                             active = "demo/new:free";
                             if line.contains("\"thinkingLevel\":\"low\"") { effort = "low"; }
-                            println!(r#"{{"type":"model_changed","model":{{"provider":"openrouter","id":"{active}","headers":{{"private":"omit"}}}}}}"#);
+                            println!(r#"{{"type":"model_changed"}}"#);
                         }
                         reply("{}");
                     }
@@ -260,7 +270,7 @@ fn main() {
                         let count = usize::from(Path::new("seen").exists());
                         let level = if Path::new("changed-effort").exists() { "medium" } else { effort };
                         reply(&format!(
-                            r#"{{"sessionId":"{sid}","messageCount":{count},"thinkingLevel":"{level}","model":{{"provider":"{provider}","id":"{active}"}}}}"#
+                            r#"{{"sessionId":"{sid}","messageCount":{count},"thinkingLevel":"{level}","model":{{"provider":"{provider}","id":"{active}","headers":{{"private":"omit"}}}}}}"#
                         ));
                     }
                     "prompt" => {

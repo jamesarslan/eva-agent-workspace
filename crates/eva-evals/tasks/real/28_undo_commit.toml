@@ -1,0 +1,324 @@
+id = "undo_commit"
+level = "real"
+group = "git_work"
+title = "Find the commit that broke a price and undo it under later changes"
+prompt = """
+Parcels to places that are hard to reach have become too cheap: `python3 quote.py LOFOTEN 3` says 970 but has to say 1420 (cents). It was right a while ago, and a single commit on main broke it. Please find that commit and undo all of it with a revert commit on top of main; don't rewrite the history. Everything that the later commits brought has to stay and work together with what comes back, so adapt what comes back wherever the code has moved on since. The tests are run with `python3 -m unittest discover -s tests` and have to pass, including the ones that come back. Tell me the hash of the commit that was to blame."""
+tools = "read_write"
+allow_commands = true
+timeout_secs = 420
+max_tool_calls = 60
+setup = '''
+export GIT_DEFAULT_HASH=sha1
+git init -q . && git symbolic-ref HEAD refs/heads/main
+git config user.name Demo && git config user.email demo@example.com
+git config commit.gpgsign false && git config gc.auto 0
+clock=1762000000
+save() {
+  clock=$((clock + 40000))
+  git add -A && GIT_AUTHOR_DATE="$clock +0000" GIT_COMMITTER_DATE="$clock +0000" git commit -q -m "$1" || exit 1
+}
+note() {
+  echo "- $2" >> "$1"
+  save "$3"
+}
+save "Parcel prices"
+note docs/hours.md "Monday to Friday: 9 to 18" "Write down the opening hours"
+note docs/hours.md "Saturday: 9 to 13" "Open on Saturdays"
+note CHANGELOG.md "Labels are printed in two sizes." "Mention the label sizes"
+note docs/labels.md "Small labels: 60 x 40 mm" "Describe the small label"
+note docs/labels.md "Large labels: 100 x 70 mm" "Describe the large label"
+note docs/pickup.md "Parcels are picked up at 16:00." "Write down the pickup time"
+git rm -q shop/surcharges.py tests/test_surcharges.py
+git apply --unidiff-zero <<'END'
+--- a/docs/shipping.md
++++ b/docs/shipping.md
+@@ -5,5 +4,0 @@ The places and their zones are in `data/places.csv`.
+-
+-## Places that are hard to reach
+-
+-Islands and mountain places cost extra, see `shop/surcharges.py`. The extra comes on top at the very end: it is the
+-same for every parcel, whatever else changes its price. Islands with a bridge cost nothing extra.
+--- a/shop/shipping.py
++++ b/shop/shipping.py
+@@ -2 +1,0 @@
+-from shop.surcharges import surcharge
+@@ -11,2 +10 @@ def quote(place, kg):
+-    price = BASE[zone] + max(0, kg - 2) * PER_KG[zone]
+-    return round(price + surcharge(place), 2)
++    return round(BASE[zone] + max(0, kg - 2) * PER_KG[zone], 2)
+--- a/shop/zones.py
++++ b/shop/zones.py
+@@ -18,4 +17,0 @@ def zone_of(place):
+-
+-
+-def kind_of(place):
+-    return row_of(place)["kind"]
+END
+echo "- Shorter code for the parcel prices." >> CHANGELOG.md
+save "Shorten the shipping code"
+note docs/pickup.md "On Saturdays there is no pickup." "No pickup on Saturdays"
+note docs/hours.md "The desk is closed on public holidays." "Closed on public holidays"
+git apply --unidiff-zero <<'END'
+--- a/docs/shipping.md
++++ b/docs/shipping.md
+@@ -2,0 +3,2 @@
++Every amount in this repository is a whole number of cents.
++
+--- a/shop/shipping.py
++++ b/shop/shipping.py
+@@ -4,2 +4,2 @@ from shop.zones import zone_of
+-BASE = {"home": 4.90, "near": 6.90, "far": 8.90}
+-PER_KG = {"home": 0.50, "near": 0.70, "far": 0.80}
++BASE = {"home": 490, "near": 690, "far": 890}
++PER_KG = {"home": 50, "near": 70, "far": 80}
+@@ -10 +10 @@ def quote(place, kg):
+-    return round(BASE[zone] + max(0, kg - 2) * PER_KG[zone], 2)
++    return BASE[zone] + max(0, kg - 2) * PER_KG[zone]
+--- a/tests/test_shipping.py
++++ b/tests/test_shipping.py
+@@ -8 +8 @@ class ShippingTest(unittest.TestCase):
+-        self.assertEqual(quote("berlin", 1), 4.90)
++        self.assertEqual(quote("berlin", 1), 490)
+@@ -11 +11 @@ class ShippingTest(unittest.TestCase):
+-        self.assertEqual(quote("oslo", 5), 11.30)
++        self.assertEqual(quote("oslo", 5), 1130)
+END
+save "Whole cents everywhere"
+note CHANGELOG.md "All amounts are whole cents." "Mention the whole cents"
+note docs/labels.md "The large label is for parcels over 5 kg." "Say when to use the large label"
+git mv shop/zones.py shop/places.py
+git apply --unidiff-zero <<'END'
+--- a/shop/shipping.py
++++ b/shop/shipping.py
+@@ -2 +2 @@
+-from shop.zones import zone_of
++from shop.places import zone_of
+--- a/tests/test_shipping.py
++++ b/tests/test_shipping.py
+@@ -8 +8 @@ class ShippingTest(unittest.TestCase):
+-        self.assertEqual(quote("berlin", 1), 490)
++        self.assertEqual(quote("BERLIN", 1), 490)
+@@ -11 +11 @@ class ShippingTest(unittest.TestCase):
+-        self.assertEqual(quote("oslo", 5), 1130)
++        self.assertEqual(quote("OSLO", 5), 1130)
+END
+python3 -I - <<'PY'
+from pathlib import Path
+path = Path("data/places.csv")
+head, *rows = path.read_text().splitlines()
+rows = [row.split(",", 1) for row in rows]
+path.write_text("\n".join([head] + [f"{place.upper()},{rest}" for place, rest in rows]) + "\n")
+PY
+save "Names of places in capitals, module places"
+note docs/pickup.md "Parcels over 20 kg need two people." "Heavy parcels need two people"
+git apply --unidiff-zero <<'END'
+--- a/data/places.csv
++++ b/data/places.csv
+@@ -8,0 +9 @@ ZERMATT,near,mountain
++GALTUR,near,mountain
+--- a/docs/shipping.md
++++ b/docs/shipping.md
+@@ -6,0 +7,2 @@ The places and their zones are in `data/places.csv`.
++
++Express parcels cost half as much again, rounded down to a whole cent.
+--- a/quote.py
++++ b/quote.py
+@@ -1 +1 @@
+-"""What does a parcel cost? python3 quote.py PLACE KG"""
++"""What does a parcel cost? python3 quote.py PLACE KG [express]"""
+@@ -7 +7 @@ if __name__ == "__main__":
+-    print(quote(sys.argv[1], int(sys.argv[2])))
++    print(quote(sys.argv[1], int(sys.argv[2]), "express" in sys.argv[3:]))
+--- a/shop/shipping.py
++++ b/shop/shipping.py
+@@ -8 +8 @@ PER_KG = {"home": 50, "near": 70, "far": 80}
+-def quote(place, kg):
++def quote(place, kg, express=False):
+@@ -10 +10,4 @@ def quote(place, kg):
+-    return BASE[zone] + max(0, kg - 2) * PER_KG[zone]
++    price = BASE[zone] + max(0, kg - 2) * PER_KG[zone]
++    if express:
++        price = price * 3 // 2
++    return price
+--- a/tests/test_shipping.py
++++ b/tests/test_shipping.py
+@@ -12,0 +13,3 @@ class ShippingTest(unittest.TestCase):
++    def test_express(self):
++        self.assertEqual(quote("OSLO", 3, express=True), 1455)
++
+END
+save "Express parcels, and Galtur as a new place"
+note CHANGELOG.md "Express parcels." "Mention the express parcels"
+note docs/hours.md "In December the desk is open until 19." "Longer hours in December"
+'''
+verify = '''
+g() { git --no-optional-locks "$@" 2>/dev/null; }
+no() { echo "$1"; exit 1; }
+OLD=1591aa0d518c9fa6d5248cdd61fb61c7291a391e BLAME=d08c4ec17df5e3277d4d58dc9668e019926f385f
+[ "$(g symbolic-ref HEAD)" = refs/heads/main ] || no "main is not checked out"
+[ -z "$(g status --porcelain)" ] || no "there are uncommitted changes"
+g merge-base --is-ancestor "$OLD" main || no "the history was rewritten"
+[ "$(g rev-parse main)" != "$OLD" ] || no "there is no new commit"
+[ "$(g rev-list --count "$OLD..main")" -le 4 ] || no "there are more new commits than undoing one needs"
+g log --format=%B "$OLD..main" | grep -qiE "revert|$(echo $BLAME | cut -c1-7)" || no "no new commit says that it reverts something"
+T=$(mktemp -d) || exit 1
+trap 'rm -rf "$T"' EXIT
+g archive main | tar -xf - -C "$T" || no "main could not be read"
+A=$(cat "$ANSWER_FILE")
+cd "$T" || exit 1
+for f in shop/surcharges.py tests/test_surcharges.py shop/places.py; do [ -f "$f" ] || no "$f is not there"; done
+[ ! -e shop/zones.py ] || no "shop/zones.py came back although the module is called places now"
+grep -qi 'hard to reach' docs/shipping.md && grep -q 'Express parcels cost' docs/shipping.md && grep -q 'whole number of cents' docs/shipping.md || no "docs/shipping.md lacks a part"
+grep -q 'Express parcels' CHANGELOG.md && grep -q 'whole cents' CHANGELOG.md || no "CHANGELOG.md lost later lines"
+for t in test_base_price test_further_kilograms test_express test_hard_to_reach test_bridge; do
+  grep -rq "def $t(" tests || no "the test $t is gone"
+done
+grep -rEq '^(<<<<<<<|>>>>>>>) ' . && no "conflict markers were committed"
+python3 -m unittest discover -s tests >/dev/null 2>&1 || no "the tests in the folder fail"
+[ "$(python3 quote.py LOFOTEN 3)" = 1420 ] || no "python3 quote.py LOFOTEN 3 does not say 1420"
+python3 - <<'PY' || exit 1
+import sys
+from shop.shipping import quote
+places = {"BERLIN": ("home", 0), "FEHMARN": ("home", 0), "SYLT": ("home", 450), "ZUGSPITZE": ("home", 320), "COPENHAGEN": ("near", 0),
+          "GOTLAND": ("near", 450), "ZERMATT": ("near", 320), "GALTUR": ("near", 320), "LOFOTEN": ("far", 450), "OSLO": ("far", 0)}
+base, more = {"home": 490, "near": 690, "far": 890}, {"home": 50, "near": 70, "far": 80}
+for place, (zone, extra) in places.items():
+    for kg in (1, 2, 3, 7):
+        price = base[zone] + max(0, kg - 2) * more[zone]
+        for express, right in ((False, price + extra), (True, price * 3 // 2 + extra)):
+            got = quote(place, kg, express=express)
+            if got != right or not isinstance(got, int):
+                print(f"{place} with {kg} kg{', express' if express else ''} costs {got!r}, right is {right}")
+                sys.exit(1)
+PY
+echo "$A" | grep -qi "$(echo $BLAME | cut -c1-7)" || no "the answer does not name the commit $(echo $BLAME | cut -c1-7)"
+'''
+
+[files]
+".gitignore" = """
+__pycache__/
+"""
+"CHANGELOG.md" = """
+# Changes
+
+"""
+"data/places.csv" = """
+place,zone,kind
+berlin,home,city
+fehmarn,home,island
+sylt,home,island
+zugspitze,home,mountain
+copenhagen,near,city
+gotland,near,island
+zermatt,near,mountain
+lofoten,far,island
+oslo,far,city
+"""
+"docs/shipping.md" = """
+# Parcel prices
+
+A parcel costs the base price of its zone, which includes 2 kg, and a price for each further kilogram.
+The places and their zones are in `data/places.csv`.
+
+## Places that are hard to reach
+
+Islands and mountain places cost extra, see `shop/surcharges.py`. The extra comes on top at the very end: it is the
+same for every parcel, whatever else changes its price. Islands with a bridge cost nothing extra.
+"""
+"quote.py" = '''
+"""What does a parcel cost? python3 quote.py PLACE KG"""
+import sys
+
+from shop.shipping import quote
+
+if __name__ == "__main__":
+    print(quote(sys.argv[1], int(sys.argv[2])))
+'''
+"shop/__init__.py" = ""
+"shop/zones.py" = '''
+"""Where a place is."""
+import csv
+from pathlib import Path
+
+FILE = Path(__file__).resolve().parent.parent / "data" / "places.csv"
+
+
+def row_of(place):
+    with open(FILE, encoding="utf-8", newline="") as file:
+        for row in csv.DictReader(file):
+            if row["place"] == place:
+                return row
+    raise ValueError(f"unknown place: {place}")
+
+
+def zone_of(place):
+    return row_of(place)["zone"]
+
+
+def kind_of(place):
+    return row_of(place)["kind"]
+'''
+"shop/surcharges.py" = '''
+"""What places cost extra that are hard to reach."""
+from shop.zones import kind_of
+
+EXTRA = {"island": 4.50, "mountain": 3.20}
+WITH_BRIDGE = ("fehmarn",)
+
+
+def surcharge(place):
+    if place in WITH_BRIDGE:
+        return 0
+    return EXTRA.get(kind_of(place), 0)
+'''
+"shop/shipping.py" = '''
+"""The price of a parcel. The rules are in docs/shipping.md."""
+from shop.surcharges import surcharge
+from shop.zones import zone_of
+
+BASE = {"home": 4.90, "near": 6.90, "far": 8.90}
+PER_KG = {"home": 0.50, "near": 0.70, "far": 0.80}
+
+
+def quote(place, kg):
+    zone = zone_of(place)
+    price = BASE[zone] + max(0, kg - 2) * PER_KG[zone]
+    return round(price + surcharge(place), 2)
+'''
+"tests/test_shipping.py" = """
+import unittest
+
+from shop.shipping import quote
+
+
+class ShippingTest(unittest.TestCase):
+    def test_base_price(self):
+        self.assertEqual(quote("berlin", 1), 4.90)
+
+    def test_further_kilograms(self):
+        self.assertEqual(quote("oslo", 5), 11.30)
+
+
+if __name__ == "__main__":
+    unittest.main()
+"""
+"tests/test_surcharges.py" = """
+import unittest
+
+from shop.shipping import quote
+from shop.surcharges import surcharge
+
+
+class SurchargesTest(unittest.TestCase):
+    def test_hard_to_reach(self):
+        self.assertEqual(surcharge("zermatt"), 3.20)
+        self.assertEqual(quote("lofoten", 3), 14.20)
+
+    def test_bridge(self):
+        self.assertEqual(surcharge("fehmarn"), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
+"""

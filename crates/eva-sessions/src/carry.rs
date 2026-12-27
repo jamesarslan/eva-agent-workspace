@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::exports::{load_chatgpt_export, load_claude_export, ExportFormat};
 use crate::io::sha256_hex;
 use crate::paths::{clean, TITLE_CAP};
-use crate::turns::read_session_turns;
+use crate::turns::every_turn;
 use crate::types::{SessionError, SessionSummary, Turn, TurnSpeaker};
 
 /// Source session to carry over into a new Eva harness session file.
@@ -77,7 +77,7 @@ fn resolve_source(
             summary,
             allowed_root,
         } => {
-            let turns = read_session_turns(summary, allowed_root)?;
+            let turns = every_turn(summary, allowed_root)?;
             let original_id = if !summary.session.is_empty() {
                 summary.session.clone()
             } else {

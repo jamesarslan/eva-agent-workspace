@@ -1,0 +1,22 @@
+[package]
+name = "eva-files"
+version = "0.28.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "What a file is, how large it may be in a message, and the text a model can read of it."
+publish = false
+
+[dependencies]
+base64 = "0.22"
+eva-video = { path = "../eva-video" }
+serde_json = "1.0"
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+/* The panel "This computer" and the switch "Works freely" (ui/free-work.js). */
+.free-work { display: flex; align-items: center; justify-content: space-between; gap: var(--space-5); cursor: pointer; }
+.free-work > span:first-child { display: grid; gap: 2px; min-width: 0; }
+.free-work .your-plugin-switch { flex: none; }
+.free-work input:disabled { cursor: default; opacity: .5; }
+.free-work:has(input:disabled) { cursor: default; }
+.free-work-here {
+  display: grid;
+  gap: var(--space-4);
+  margin-bottom: var(--space-5);
+  padding: var(--space-6) var(--space-7);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+  box-shadow: var(--shadow-1);
+}
+.free-work-here[hidden] { display: none; }
+.free-work-there { display: grid; gap: var(--space-4); }
+@media (max-width: 720px) {
+  .free-work { min-height: 44px; }
+  .free-work-here { padding: var(--space-5); }
+}

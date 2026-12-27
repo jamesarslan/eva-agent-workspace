@@ -5,12 +5,41 @@ import { icon } from "./components.js";
 import { reviewSuggestions } from "./agent-suggestions.js";
 import { avatar } from "./companions.js";
 import { engineLabel } from "./agent-model.js";
-import { screenPane } from "./agent-screen.js";
+import { agentHref } from "./router.js";
+import { makePanes, paneKeys } from "./chat-panes.js";
+import { besidePane } from "./chat-beside.js";
+import { browserButton } from "./browser-needed.js";
+import { agentChanged } from "./routine-browser.js";
+import { screenPane, screensHere } from "./agent-screen.js";
 import { remoteSessions } from "./remote-watch.js";
 import { filesPane, reviewPane } from "./project-pane.js";
-import { action, chip, head, link, nav, note, readPref, row, stack, sub, writePref } from "./studio.js";
+import { setupList } from "./setup-steps.js";
+import { action, chip, head, link, nav, note, readPref, row, send, stack, sub, writePref } from "./studio.js";
+import { shownComputer } from "./visit.js";
 
 let dock = null;
+let beside = null; // The chat that is open beside the conversation: { agent, id, title }.
+/** Show another chat in the right panel, or none. It stays there while other chats are opened. */
+export function showBeside(chat) {
+  beside = chat;
+  dock?.beside();
+}
+/**
+ * One press of the person: the agent's browser is turned on and started if it has to be, the open
+ * chat gets control of it, and it is shown beside the conversation. False when the person went to
+ * another chat meanwhile, and `{ first }` when something has to be fetched before.
+ */
+export async function openBrowser() {
+  if (!dock) throw Error("Open this chat again, then press once more.");
+  const { agent, settings, chat, ensureThread } = dock.context();
+  if (!chat.canGrant) throw Error(chat.reason);
+  const thread = chat.thread || await ensureThread();
+  const now = await send("/api/agents/" + encodeURIComponent(agent.id) + "/screen", { op:"open", thread });
+  if (now.first) return now;
+  // Other settings bring a new panel.
+  await agentChanged(settings?.revision, now.revision);
+  return Boolean(dock?.showScreen(thread));
+}
 export function leaveAgentDock() {
   if (!dock) return;
   dock.close();
@@ -25,72 +54,30 @@ function section(where, title, caption) {
   return box;
 }
 
-function settingsHref(id, section = "profile") {
-  return "#/agents?id=" + encodeURIComponent(id) + "&section=" + section;
-}
-
-function roster(sidebar, ctx) {
-  const group = sidebar?.querySelector(".chat-agent-box");
-  if (!group || !ctx.dots.length) return;
-  const list = el("div", {class:"studio agent-roster"});
-  const people = ctx.dots.filter(d=>d.enabled!==false && !ctx.all[d.id]?.archived).sort((a,b)=>
-    Number(!!ctx.all[b.id]?.options.pinned)-Number(!!ctx.all[a.id]?.options.pinned));
-  const groups = new Map();
-  for (const agent of people) {
-    const where = ctx.all[agent.id]?.options.machine || "This computer";
-    if (!groups.has(where)) groups.set(where,[]);
-    groups.get(where).push(agent);
-  }
-  const add=link("", "#/agents?new=1","quiet square");
-  add.append(icon("plus"));add.title="New agent";add.setAttribute("aria-label","New agent");
-  const title=el("div",{class:"agent-roster-header"},link("Agents","#/agents","quiet"),chip(String(people.length)),add);
-  const items=el("div",{class:"agent-roster-body"});
-  const order=[...groups].sort(([a],[b])=> Number(b===(ctx.options.machine||"This computer"))-Number(a===(ctx.options.machine||"This computer")));
-  function draw() {
-    items.replaceChildren();
-    const expanded=readPref("showAgents",false)===true;
-    let shown=0;
-    for (const [where,dots] of order) {
-      const shownDots = dots.filter(d => expanded || d.id===ctx.agent.id || ctx.all[d.id]?.options.pinned);
-      if (!shownDots.length) continue;
-      const machine=el("div",{class:"agent-roster-group"},el("div",{class:"agent-roster-device"},icon("computer"),sub(where)));
-      for (const d of shownDots) {
-        const pref=ctx.all[d.id];
-        const active=ctx.agent.id===d.id;
-        const route = active ? ctx.destination.agent : pref?.options.model.engine;
-        const choose = el("button",{class:"agent-roster-select",type:"button",title:d.role,
-          attrs:{"aria-pressed":String(active)},disabled:ctx.busy || active,
-          on:{click:()=>ctx.onChoose(d.id)}},avatar(d,pref,"sm"),stack(el("strong",{text:d.name}),sub(engineLabel(route))));
-        const edit = el("a",{href:settingsHref(d.id),class:"agent-roster-edit",title:"Manage "+d.name,attrs:{"aria-label":"Manage "+d.name}},icon("more"));
-        machine.append(el("div",{class:"agent-roster-row"+(active?" current":"")},choose,edit));
-        shown++;
-      }
-      items.append(machine);
-    }
-    if (shown<people.length || expanded && people.length>1) {
-      const toggle=action(expanded?"Show pinned":"Show all agents ("+people.length+")",()=>{
-        writePref("showAgents",!expanded);draw();items.querySelector("button[aria-expanded]")?.focus({preventScroll:true});
-      },"quiet","chevron");
-      toggle.setAttribute("aria-expanded",String(expanded));items.append(toggle);
-    }
-  }
-  list.append(title,items);draw();group.after(list);
+// An agent without a screen gets a browser with one press. Anything else is in its settings.
+function browserOff({ agent, chat, goOn }) {
+  const { button, trouble }=browserButton({name:agent.name,now:"closed",open:openBrowser,goOn,cls:"studio-action primary"});
+  return [sub(chat.means),row(button,link("Other screens",agentHref(agent.id,"computer"),"quiet")),trouble];
 }
 
 function overview(ctx, open) {
   const { agent, settings, options:o, project, destination } = ctx;
-  const linkTo = name => settingsHref(agent.id,name);
+  const linkTo = name => agentHref(agent.id,name);
   const title = el("div",{class:"agent-dock-identity"},
     avatar(agent,settings,"lg"),el("h2",{text:agent.name}),sub(agent.role),
     row(chip(engineLabel(destination.agent)),chip(ctx.chat.approval,ctx.chat.full?"warn":"ok")));
-  const box=el("div",{class:"agent-overview"},title);
+  const box=el("div",{class:"agent-overview"},title,setupList(agent.id,"","Setup"));
   const screen = section(box,"Screen");
-  if (o.screen && o.screen!=="off") {
+  if (o.screen && o.screen!=="off" && !screensHere) {
+    screen.append(sub("Open Eva on the computer running it to see this screen."));
+  } else if (o.screen && o.screen!=="off") {
     const showScreen=el("button",{type:"button",class:"agent-open-screen",on:{click:()=>open("screen")}},
       el("span",{class:"screen-device",attrs:{"aria-hidden":true}}),stack(
         el("strong",{text:o.screen==="desktop"?"Linux desktop":"Private browser"}),
-        sub(o.machine||"This computer")),icon("forward"));
+        sub(o.machine||shownComputer)),icon("forward"));
     screen.append(showScreen);
+  } else if (screensHere && ctx.chat.canGrant) {
+    screen.append(...browserOff(ctx));
   } else {
     screen.append(el("div",{class:"agent-screen-choice"},icon("computer"),stack(
       el("strong",{text:"Give "+agent.name+" a screen"}),sub("Use a separate browser or Linux desktop.")),
@@ -109,10 +96,10 @@ function overview(ctx, open) {
     fact("Skills",skillCount,linkTo("tools")),fact("Connections",o.tools?o.tools.accounts.length+" selected":"Allowed apps",linkTo("tools")),
     fact("Memory",!settings?"Workspace default":o.shared_memory?"Agent and shared":"Agent only",linkTo("memory")),
     fact("Workers","Up to "+(o.workers||4),linkTo("model")));
-  if (ctx.chat.full) facts.append(note("This chat can approve changes without asking.","warn"));
+  if (ctx.chat.full) facts.append(note("Eva does not ask in this chat. Change it in the message box.","warn"));
   const work=section(box,"Workspace");
   if(o.remote_computer)work.append(row(action("Remote sessions",()=>remoteSessions({target:o.remote_computer,folder:o.remote_folder,onDraft:ctx.stagePreview})),sub(o.remote_folder)));
-  work.append(row(ctx.planWork && action("Plan Work",ctx.planWork),action("Suggestions",()=>reviewSuggestions(agent)),link("Edit agent",linkTo("profile")),link("Permissions",linkTo("permissions")),
+  work.append(row(ctx.planWork && action("Plan work",ctx.planWork),action("Suggestions",()=>reviewSuggestions(agent)),link("Edit agent",linkTo("profile")),link("Permissions",linkTo("permissions")),
     link("Routines","#/routines?agent="+encodeURIComponent(agent.id)),link("Usage","#/usage?agent="+encodeURIComponent(agent.id)),link("Market","#/market"),
     link("Library","#/library?agent="+encodeURIComponent(agent.id)+"&project="+encodeURIComponent(project?.id||""))));
   if (ctx.project) work.append(row(link("Open in Work","#/work/p/"+encodeURIComponent(ctx.project.id),"quiet")));
@@ -120,7 +107,7 @@ function overview(ctx, open) {
 }
 
 function makeDock(viewHost, initial) {
-  let ctx=initial, tab="", screen=null, visible=false, lastKey="", focusReturn=null;
+  let ctx=initial, tab="", last=beside ? "beside" : "overview", screen=null, visible=false, lastKey="", focusReturn=null;
   let panel=null, panelProject="";
   function releasePanel() {
     screen?.dispose();
@@ -164,37 +151,46 @@ function makeDock(viewHost, initial) {
   function close() {
     visible=false; tab=""; lastKey="";
     releasePanel();
-    aside.remove();viewHost.classList.remove("with-agent-dock");
+    aside.remove();viewHost.classList.remove("large-screen");
     syncButtons();
   }
   function hide() {
-    close();writePref("overviewOpen",false);
+    panes.set(false);
     (focusReturn?.isConnected ? focusReturn : viewHost.querySelector(".chat-space-title button"))?.focus({preventScroll:true});
   }
   function syncButtons() {
     for (const b of viewHost.querySelectorAll(".chat-space-title [data-tool]")) {
-      b.setAttribute("aria-expanded",String(visible && b.dataset.tool===tab));
+      b.setAttribute("aria-expanded",String(visible && (b.dataset.tool===tab || b.dataset.tool==="overview")));
     }
   }
+  // A large screen leaves the chat a narrow column, and gives it back on any other tab.
+  const large={
+    on:()=>readPref("largeScreen",false)===true,
+    set(on) {writePref("largeScreen",on);viewHost.classList.toggle("large-screen",on);},
+  };
   function show(next, byClick = false, file = null) {
+    last=next;
+    if (byClick && !panes.isOpen()) panes.set(true);
     if (!visible) {
       viewHost.append(aside);
-      viewHost.classList.add("with-agent-dock");
       visible=true;
     }
-    if (byClick) writePref("overviewOpen",true);
     if (next!==tab) {
-      releasePanel();tab=next;lastKey="";
+      releasePanel();tab=next;lastKey="";aside.dataset.tab=tab;
       content.replaceChildren();content.scrollTop=0;
-      const controls=nav([["overview","Overview"],["screen","Screen"],["files","Files"],["terminal","Terminal"],["review","Review"]],tab,k=>show(k,true),"Agent panels");
-      const x=action("",hide,"quiet square","close");
+      viewHost.classList.toggle("large-screen",tab==="screen" && large.on());
+      const controls=nav([["overview","Overview"],...(screensHere?[["screen","Screen"]]:[]),["files","Files"],["terminal","Terminal"],["review","Review"],...(beside?[["beside","Chat"]]:[])],tab,k=>show(k,true),"Agent panels");
+      const x=action("",()=>{
+        if (tab==="beside") {beside=null;last="overview";}
+        hide();
+      },"quiet square","close");
       x.setAttribute("aria-label","Close agent workspace");x.title="Close panel";
       header.replaceChildren(controls,x);
       if (byClick) header.querySelector('button[aria-pressed="true"]')?.focus({preventScroll:true});
     }
     const projectKey=JSON.stringify([ctx.project?.id,ctx.project?.sandbox_enabled]);
     const key=JSON.stringify([ctx.settings?.revision,ctx.agent.name,projectKey,ctx.destination.agent,ctx.chat,ctx.modelName,
-      ctx.busy,ctx.messages.length,ctx.messages.at(-1)?.id]);
+      ctx.busy,Boolean(ctx.goOn),ctx.messages.length,ctx.messages.at(-1)?.id]);
     if (key!==lastKey) {
       if (tab==="overview") {
         content.replaceChildren(overview(ctx,key=>show(key,true)));
@@ -205,16 +201,22 @@ function makeDock(viewHost, initial) {
           panel=tab==="files" ? filesPane(ctx.project,file) : ctx.openTerminal(ctx);
           content.replaceChildren(panel.box);
         }
+      } else if (tab==="beside") {
+        if (!panel) {
+          panel=besidePane(beside,id=>ctx.dots.find(d=>d.id===id)?.name || id);
+          content.replaceChildren(panel.box);
+        }
       } else if (tab==="review") {
         if (!panel) {
           panel=reviewPane(ctx,path=>show("files",true,path));
           content.replaceChildren(panel.box);
         } else panel.refresh(ctx);
       } else if (!ctx.options.screen || ctx.options.screen==="off") {
-        content.replaceChildren(stack(head("Screen is off"),sub("Choose a private browser or a Linux desktop, then start it here."),
-          row(link("Set up screen",settingsHref(ctx.agent.id,"computer"),"primary"))));
+        content.replaceChildren(stack(head("Screen is off"),...ctx.chat.canGrant ? browserOff(ctx) : [
+          sub("Choose a private browser or a Linux desktop, then start it here."),
+          row(link("Set up screen",agentHref(ctx.agent.id,"computer"),"primary"))]));
       } else if (!screen) {
-        screen=screenPane({agent:ctx.agent,settings:ctx.settings,chat:()=>ctx.chat,ensureThread:()=>ctx.ensureThread()});
+        screen=screenPane({agent:ctx.agent,settings:ctx.settings,chat:()=>({...ctx.chat,goOn:ctx.goOn}),open:openBrowser,onState:tellCard,large});
         content.replaceChildren(screen.box);
       } else if (lastKey) screen.update();
       lastKey=key;
@@ -230,49 +232,72 @@ function makeDock(viewHost, initial) {
     ctx=now;
     const chat=viewHost.querySelector(".chat-view");
     if (!chat) return;
-    const button=(key,title,mark)=>{
-      const b=action(title,()=>{
-        focusReturn=b;
-        if (visible && tab===key) hide();
-        else show(key,true);
-      },"quiet",mark);
-      b.dataset.tool=key;
+    const pane=(name,tool,label,mark,run)=>{
+      const b=action("",run,"quiet square",mark);
+      b.setAttribute("aria-label",label);b.title=label+" ("+paneKeys()+")";
+      b.dataset[tool?"tool":"paneToggle"]=tool||name;
       return b;
     };
-    const who=el("a",{class:"chat-space-edit",href:settingsHref(ctx.agent.id),title:"Manage "+ctx.agent.name},
+    const side=pane("overview","overview","Overview","inspect",()=>{
+      focusReturn=side;
+      if (visible) hide();
+      else show(last,true);
+    });
+    const watch=hasScreen() && action("Screen",()=>{
+      focusReturn=watch;
+      if (visible && tab==="screen") hide();
+      else show("screen",true);
+    },"quiet","computer");
+    if (watch) watch.dataset.tool="screen";
+    const who=el("a",{class:"chat-space-edit",href:agentHref(ctx.agent.id),title:"Manage "+ctx.agent.name},
       avatar(ctx.agent,ctx.settings,"sm"),el("strong",{text:ctx.agent.name}));
-    const title=el("div",{class:"studio chat-space-title"},who,
-      ctx.options.screen && ctx.options.screen!=="off" && button("screen","Screen","computer"),
-      button("overview","Overview","inspect"));
+    const title=el("div",{class:"studio chat-space-title"},who,chat.querySelector(":scope > .chat-proj-bar"),watch,side);
     chat.prepend(title);
-    roster(viewHost.querySelector(".chat-sidebar"),ctx);
-    const empty=chat.querySelector(".chat-empty");
-    if (empty && !empty.querySelector(".agent-portrait")) empty.prepend(avatar(ctx.agent,ctx.settings,"lg"));
     if (visible) show(tab);
     else syncButtons();
   }
-  // A maximized window can move to a smaller display without reloading.
-  // Never turn a side-by-side overview into an unsolicited overlay or hide
-  // a live screen while the user is supervising it.
-  const split = matchMedia("(min-width:1380px)");
-  const wide = matchMedia("(min-width:1780px)");
-  const adapt = () => {
-    if (tab==="screen") return;
-    if (!split.matches) {
-      if (visible) close();
-      return;
-    }
-    const prefer=readPref("overviewOpen",null);
-    if (!visible && (prefer===true || (prefer===null && wide.matches))) show("overview");
+  const panes=makePanes(viewHost,{
+    busy:()=>visible && ["screen","terminal"].includes(tab),
+    changed() {
+      if (panes.isOpen()) {if (!visible) show(last);}
+      else if (visible) close();
+      syncButtons();
+    },
+  });
+  panes.place();
+  // The button under the answer says the same as the panel.
+  const tellCard=state=>{
+    const card=viewHost.querySelector(".browser-card");
+    card?.dispatchEvent(new CustomEvent("eva:screen",{detail:{...state,agent:ctx.agent.id}}));
   };
-  adapt();
-  split.addEventListener("change",adapt);
-  wide.addEventListener("change",adapt);
+  const hasScreen=()=>screensHere && ctx.options.screen && ctx.options.screen!=="off";
+  const bringScreen=()=>{
+    last="screen";
+    if (!panes.isOpen()) panes.set(true);
+    show("screen");
+  };
+  // A page that was loaded again shows the screen that this chat still uses, so the person sees it.
+  if (hasScreen() && ctx.chat.thread) send("/api/agents/"+encodeURIComponent(ctx.agent.id)+"/screen",{op:"status"}).then(now=>{
+    if (dock?.render!==render || tab==="screen" || now.routine || !now.thread || now.thread!==ctx.chat.thread) return;
+    bringScreen();
+  },()=>{});
   return {
     render,
+    context:()=>ctx,
+    showScreen(thread) {
+      if (!hasScreen() || ctx.chat.thread!==thread) return false;
+      bringScreen();
+      screen.sync();
+      return true;
+    },
+    beside() {
+      const shown=tab==="beside";
+      if (shown) tab="";
+      if (beside) show("beside",true);
+      else if (shown) {last="overview";hide();}
+    },
     close() {
-      split.removeEventListener("change",adapt);
-      wide.removeEventListener("change",adapt);
+      panes.close();
       close();
     },
     compatible(next) {

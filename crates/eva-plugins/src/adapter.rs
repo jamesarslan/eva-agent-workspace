@@ -8,7 +8,11 @@ use std::path::{Path, PathBuf};
 
 pub(crate) mod browser;
 pub mod desktop;
+pub mod headless;
 mod install;
+mod progress;
+pub mod sign_in_browser;
+pub use progress::{stop_installations, Installing, Progress, Step};
 #[cfg(windows)]
 pub(crate) use install::npm_available;
 #[cfg(test)]
@@ -24,6 +28,7 @@ const FIRECRAWL_SUPPORTED: bool = cfg!(all(
 ));
 const FIRECRAWL_UNSUPPORTED: &str =
     "Firecrawl Local needs a Mac or Linux host using x86-64 or ARM64. Choose a hosted reader on this computer.";
+pub(crate) const STILL_USED: &str = "It could not be removed. Close the chats that use it and check access to Eva’s data folder.";
 const FIRECRAWL_MISSING: &str =
     "Open Plugins and choose Install & Connect for Firecrawl Local on the computer running Eva.";
 
@@ -36,6 +41,8 @@ struct Package {
     pin: &'static str,
     lock: &'static str,
     cli: &'static str,
+    /// What the installed files take, or the size of a single download, where Eva knows it.
+    megabytes: Option<u64>,
 }
 
 impl Package {
@@ -45,6 +52,7 @@ impl Package {
             // The release includes Cargo.lock. Its hash identifies this build.
             lock: "85fad694d1bbdf08fa2ebe1371a9b8072c017243da4eaeef688aa6e509168162",
             cli: "bin/firecrawl-local",
+            megabytes: None,
         }
     }
 
@@ -59,16 +67,20 @@ impl Package {
                 pin: "@playwright/mcp@0.0.86",
                 lock: PLAYWRIGHT_LOCK,
                 cli: "node_modules/@playwright/mcp/cli.js",
+                megabytes: None,
             },
-            "chrome-devtools" => Self {
+            // Both use the same pinned server. They differ only in how it finds Chrome.
+            "chrome-devtools" | crate::my_chrome::SERVICE => Self {
                 pin: "chrome-devtools-mcp@1.13.0",
                 lock: include_str!("../assets/adapters/chrome-devtools.lock.json"),
                 cli: "node_modules/chrome-devtools-mcp/out/Default/gen/src/bin/chrome-devtools-mcp.js",
+                megabytes: None,
             },
             "blender" if MANAGED_BLENDER => Self {
                 pin: BLENDER,
                 lock: include_str!("../assets/adapters/blender-constraints.txt"),
                 cli: if cfg!(windows) { "bin/blender-mcp.exe" } else { "bin/blender-mcp" },
+                megabytes: None,
             },
             _ => return None,
         };
@@ -106,11 +118,24 @@ impl Package {
         Some(id)
     }
 
+    /// Take the installed copy away, with nothing else in Eva's data folder. Says whether it is gone.
+    fn retire(&self, home: &Path) -> bool {
+        let root = self.folder(home);
+        if ![home.join("plugin-adapters"), root.clone()].iter().all(|dir| dir.symlink_metadata().is_ok_and(|m| m.is_dir())) {
+            return false;
+        }
+        let Ok(lock) = fs::OpenOptions::new().write(true).open(root.join("install.lock")) else { return false };
+        let (Ok(_lease), Some(active)) = (install::lock_adapter(lock), Self::active_id(&root)) else { return false };
+        install::prune(&root, "", None);
+        root.join(active).symlink_metadata().is_err() && fs::remove_file(root.join("active")).is_ok()
+    }
+
     fn installed(&self, home: &Path) -> Option<PathBuf> {
         // uv records absolute paths in its scripts. Publish a short directory
         // identifier atomically rather than moving the installed environment.
         let root = self.folder(&std::path::absolute(home).ok()?);
-        if (self.pin == FIRECRAWL || self.pin == browser::PIN || self.pin == desktop::PIN)
+        let checked = [FIRECRAWL, browser::PIN, browser::CHROME_PIN, desktop::PIN].contains(&self.pin);
+        if checked
             && (!root.symlink_metadata().ok()?.is_dir()
                 || !root.parent()?.symlink_metadata().ok()?.is_dir())
         {
@@ -125,7 +150,9 @@ impl Package {
             return None;
         }
         let binary = dir.join(self.cli);
-        if self.pin == browser::PIN && !browser::intact(dir) {
+        if [browser::PIN, browser::CHROME_PIN].contains(&self.pin)
+            && !browser::release_of(self.pin).is_some_and(|release| browser::intact(dir, release.build, release.files))
+        {
             return None;
         }
         if self.pin == desktop::PIN && !desktop::intact(dir) {
@@ -196,7 +223,7 @@ impl<'a> AdapterState<'a> {
         }
         self.damaged.then(|| {
             format!(
-                "The installed {} adapter is incomplete. Open Plugins and install it again.",
+                "The installed {} adapter is incomplete. Install it again in Plugins or with `eva batteries`.",
                 self.entry.label
             )
         })
@@ -251,6 +278,15 @@ impl<'a> AdapterState<'a> {
     ) -> Result<(), Error> {
         if managed_browser {
             browser::configure(self, args, home)?;
+        }
+        if self.entry.id == "eva-browser" {
+            // Eva's own checks look there for the small browser.
+            env.insert("EVA_HOME".into(), home.to_string_lossy().into_owned());
+        }
+        if self.entry.id == "playwright" {
+            // Keep page snapshots and other automatic browser files out of the project folder.
+            let out = std::path::absolute(home).unwrap_or_else(|_| home.to_path_buf()).join("playwright-output");
+            env.entry("PLAYWRIGHT_MCP_OUTPUT_DIR".into()).or_insert_with(|| out.to_string_lossy().into_owned());
         }
         if let Some(binary) = &self.binary {
             if self.entry.id == "firecrawl-local" {
@@ -310,6 +346,13 @@ impl<V: Vault> PluginStore<V> {
         self.prepare_adapter(service, Some(id), repair, &install::System)
     }
 
+    /// Take the installed adapter of this service away. Its accounts stay.
+    pub fn remove_adapter(&self, service: &str) -> Result<(), Error> {
+        let package = self.catalog().get(service).and_then(Package::for_entry);
+        let package = package.ok_or_else(|| Error::validation("This plugin has no installable adapter."))?;
+        package.retire(self.data_dir()).then_some(()).ok_or_else(|| Error::validation(STILL_USED))
+    }
+
     fn prepare_adapter(
         &self,
         service: &str,
@@ -334,6 +377,6 @@ impl<V: Vault> PluginStore<V> {
             .get(service)
             .and_then(Package::for_entry)
             .ok_or_else(|| Error::validation("This plugin has no installable adapter."))?;
-        install::publish(&package, self.data_dir(), installer, repair, verify)
+        install::publish(&package, self.data_dir(), installer, repair, &Progress::default(), verify)
     }
 }

@@ -6,6 +6,772 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-27
+
+**Public beta** · [Install Eva](docs/getting-started.md) · [Try your first task](docs/first-steps.md)
+
+Choose a model on another computer, send a correction while Eva works and come back to the same chat by link. Update both computers for the new controls. Keep your work in Git while Eva is in beta.
+
+**Upgrading from 0.24.1?** This public download includes the changes from development versions 0.25, 0.26 and 0.27. You can open Eva as a desktop app, speak to an agent, use the new terminal and run helpers on separate parts of a task. [Read the full history](CHANGELOG.md) and [back up your data](docs/maintenance.md) before upgrading.
+
+### Added
+
+- [Choose a model, account and effort](docs/other-computers.md) when you start or continue a chat on another computer. Each machine keeps its own sign-ins. Older versions can still use their usual model.
+- [Open a chat by link](docs/web.md) or find it by its full ID. Copy either one beside the title.
+- [Let Eva repeat specific reads](docs/why-she-asks.md) for one chat or work session. For the built-in Slack reader, one choice can cover channels, history and replies. Sending and deleting still need separate permission.
+- Try a starter agent with an editable example. Choose **Use helpers** for up to four read-only reports in Chat. Open **Tools → Setup guide** or run `eva batteries show` to see what [each tool](docs/batteries.md) needs.
+- Set up private text messages with [Telegram or WhatsApp Business](docs/messaging.md) from **Settings → Messaging** or `eva messaging` on the computer running Eva.
+- Download [Homebrew, Scoop and WinGet files](docs/hosting.md) with checksums for this release.
+- In the new terminal, start in a folder and use `/login` to connect a plan or a key. Choose an account and model with `/model`. See plan usage and separate API costs with `/usage`.
+- For Google Cloud, choose a file that holds your key or service account. Changing accounts in a folder chat brings a warning before earlier messages can go to the new account.
+- Resume a chat by its short ID or search by name. Eva remembers the folder. In a saved project, Ctrl+B can hand an active turn to your local Eva service.
+- Choose a project or **No project** when starting a chat on another computer that supports it.
+- Chat and Work can start [eight more coding programs](docs/more-coding-agents.md). Six answered with a simulated model on Linux. Two stopped at sign-in.
+
+### Changed
+
+- Start at High when the model offers it, keep explicit effort choices, and choose a terminal default with `eva lanes default` without rearranging the service.
+- Eva is open source under the [MIT license](LICENSE). Third-party notices stay with their respective packages.
+- Folder chats remember a saved `/goal` after you leave. It waits for `/goal go on`. A correction takes priority over an automatic step, and Eva checks for tests that still need to pass before accepting a claim that the goal is complete.
+- On macOS and Linux, Eva uses Bash for shell lines when it is on the path. Otherwise she uses `sh`. Windows keeps `sh`.
+- If your own model server gives no size, Eva starts with 32,768 tokens, allows 8,192 for a reply by default and learns a smaller limit when the server refuses a long request.
+- A slow model can stay silent for ten minutes by default. Eva retries a silent request once.
+- If a model server goes away during a task, Eva can keep trying for up to 15 minutes. She shows the wait until the next try. Press Esc to stop.
+- New chats and Work sessions use Smart with Balanced settings by default. Eva keeps the mode you chose. You can allow ordinary changes in a named folder or repeated use of a supported app for the rest of the chat.
+- The terminal shows when it is waiting for Google sign-in. When you stop a request, Eva tells the model to leave it alone until you ask to continue.
+- Eva reuses information about unchanged files. We removed fourteen checks that were switched off. `read_file` now takes one range of lines at a time.
+
+### Fixed
+
+- While Eva works, press Enter to queue a correction. With the input empty, press Enter again when offered to send it after the current step. Eva keeps the work so far. Esc still stops the turn. [How the queue works](docs/commands.md)
+- The sidebar keeps connected computers and their new chat buttons within reach on short touch screens.
+- Smart permission checks use the same local server address as the chat, even if you leave off `/v1`.
+- If the web terminal cannot start a sign-in program, it names the program and leaves the local path out of the error.
+- A saved chat will not silently move a server key to a different address. A local server can report its loaded size even when it needs a key.
+- The approval checks recognise more links to private files and more ways that a project can run code. Looking at Git status no longer starts a hook supplied by the project.
+- A full path inside the project works like a relative one. While a command runs, `/undo` keeps copies of files it recognises as containing passwords in memory.
+
+## [0.27.0] - 2026-12-26
+
+### What is new for you
+
+- **One list for chats and Work**, beside every page, with what needs you on top. New chat and Search sit above it, Tools and Settings at the foot; Routines, Agents and Build appear once you use them.
+- **Search finds a word in all chats and in Work**, and opens the chat there. Every page is in it too, and old addresses and shortcuts work as before.
+- **Undo is a button.** Under an answer that changed files you see what changed and whether Eva saw the tests pass. **Undo** shows first what goes back.
+- **All your computers are in one side bar.** Connect them with one yes, open their chats and sessions here, write, answer questions and stop them (chats need 0.27.0 there). Eva finds one again when its address changed.
+- **A judge for Smart.** With an OpenRouter account, a Google Cloud sign-in (not an API key), or Muse Glimmer 1.5 30B on your own server, a small second model decides about steps the rules cannot tell. In doubt you are asked.
+- **Accept edits** is a new mode: files in the project, tests and simple reversible commands run on their own; other commands ask.
+- **A folder that brings programs of its own**, such as hooks, starts none of them until you trust it.
+- **Gemini works with an API key** of Google Vertex AI, so no Google Cloud sign-in can run out. One key, or a service account, brings Neon, Carbon and Hydrogen into every list of models.
+- **`/settings` is one list** of what you can change, with the value now: model, thinking, what Eva asks, web search, accounts and keys, plugins, looks and all the rest.
+- **A model server of your own:** `eva models tune` says how many agents it serves well at once.
+- **Helpers in folder chats and `eva run`.** Eva in a folder can send out up to four named helpers at once to read files, search, use the web and run commands under the same approval rules and `/undo` keeping (never editing files or delegating). Words like `swarm`, `orchestrate`, `several agents`, `parallel agents` or `ultrathink` turn parallel work or deepest thinking on for that message alone.
+- **Lighter:** release plans and recordings from the phone are gone. What you made with them stays in your data folder.
+- Your Eva keeps its safety level and its mode. A new install starts at Balanced: in Smart with a judge that was measured, else in Accept edits. You can go back to 0.26.0.
+
+The details follow.
+
+### Added
+
+- **One list.** Chats of all agents, Work sessions and what waits for you are in one list beside every page, by day of your last message. **Needs you** says what is asked and stands once for all computers. On a phone the button **Chats** opens the list and says how many need you or work.
+- **Search** in the menu, or Ctrl or Cmd and K, looks through every message of all chats and Work of this computer, archived ones too, and shows the line with your word. `POST /api/search` with `q` answers with `found` and `more`. Of other computers it knows the titles.
+- **Tools** in place of Connections: what works at once stands on top, with a switch for web search that says what still works when it is off, then what needs one more step, then your apps. Skills, Packs and Eva's suggestions are one press away.
+- **Today** counts the chats that work, too. Before, it could say that nothing runs while Eva answered.
+- Settings starts with Models, Computers, This computer, Usage, Routines, Terminal and First steps.
+- The message box says **Folder** where it said Project, and **Try again** where it said Review retry.
+- **Create a skill from this answer…** is in the menu under every answer.
+- `/settings` (also `/config`) shows in every terminal place what a person can change, with its value and where it holds; Enter opens the choice and the list comes back afterwards. **Model of new chats** sets what every new chat begins with, and each name under **All others** says what it does and offers its values. A new chat and `/help` name `/model`, `/settings` and `/usage`.
+- Folder chats name themselves in 3 to 6 words after the first answer (`terminal.chat_names`, on by default), show that name in the terminal tab, at the right end of the status line when there is room, and in `/resume`, `eva resume` and the opening line; `/rename` without words offers the present name in the line, and the working row names what comes next in the plan during longer steps.
+- The `/` menu shows live state beside commands (`/model`, `/effort`, `/mode`, `/compact`, `/skills`, `/usage`, `/theme`, `/plugins`, `/queue`), puts recently used commands first when `/` alone is typed, and adds a scroll mark with the row count. `?` on an empty line opens a compact three-group key card, the last line shows up to three dim hints for the current state, `/compact WORDS` passes your words to the summary, `/find WORDS` searches earlier chats in a folder, and `/update`, `/voice`, `/vim` and `/logout` say in one line what to use instead.
+- A thinking level can stand behind a model: `/model carbon high`.
+- What you chose with `/mode` in a chat, and the numbers of `/usage`, are still there when you open the conversation again. `/usage` answers while Eva works, shows how full the conversation is, and in the chat of a folder shows how much of a ChatGPT plan is used when Codex tells.
+- Gemini on Google Vertex AI can sign in with an API key instead of `gcloud`, without a project ID: in **Models → Add an account → Google Vertex AI** (which also counts for `eva` in a folder), with `eva lanes add NAME --service vertex` (no `--model` needed), or in `[[lanes]]` with `api_key_env` or `api_key_vault`. One key, a Google Cloud sign-in, or a service account (`GOOGLE_APPLICATION_CREDENTIALS` and `GOOGLE_CLOUD_PROJECT`, also for `eva run --model gemini-4-carbon`) offers Gemini 4 Neon, Carbon and Hydrogen in `/model`, in the model menu of Chat and Work and on the Models page.
+- Eva sends a Vertex API key only to Google as `x-goog-api-key`, keeps the key variables of all Vertex entries in `eva.toml` from the agents, commands, terminals, editors and Git filters it starts, and never falls back to the Google Cloud sign-in when the key is refused or missing.
+- `eva machines connect-all`, and **Connect all my computers with each other** on the page Computers: from one computer that reaches the others, all of them can sign in to each other after one yes. See [Computers](docs/machines.md#connecting-all-your-computers-with-each-other) for what that means when one is stolen.
+- Eva finds a saved computer again when its address changed. She looks under its other names and accepts a new address only when the same host key answers there. She keeps looking by herself, with growing pauses.
+- `eva doctor computers` says what is wrong with your saved computers and what to do, also for one that Eva has never signed in to.
+- Eva reads the skills of your project from `.eva/skills`, `.agents/skills` and `.claude/skills`. `/skills` lists them.
+- `eva mcp remove NAME` takes away an MCP server that you added.
+- `eva --help` and `eva help all` name the options of `eva` itself, and `eva settings --json` holds all settings.
+- `eva models tune` measures a model server of your own in about a minute, says how many agents are good for it at once, and names the switch of llama.cpp or vLLM for that number. `--look` shows what a vLLM server is doing now.
+- **Undo is a button.** Under the last answer of Eva Native that changed files, in Chat and in Work, one line says what came of it: "Done · 1 file, +2 −2 lines · tests passed". "Tests passed" stands there only when Eva saw the tests end well after the last change, never because the model says so. Else it says "not checked" and why. **See change** shows the lines in place, also in a folder without Git. **Undo** first shows what comes back and what does not, and then becomes **Redo**. A second press never goes further back, and a file that somebody changed since then stays as it is. When a file changed while a command ran, Eva cannot tell whether the command or you wrote it. She lists these files on their own, and one press takes back all, only what she is sure of, or the files you choose.
+- The last line of an answer in the terminal also says "tests passed", or "not checked" and why, when files changed.
+- In the terminal input line, words that change a turn (`ultrathink`, `swarm`, `orchestrate`, "several agents") are coloured as you type and after sending, with a dim hint below the line. Folded pastes show their size (numbered when there are several), can be expanded and folded again (`Alt+E`), attached as a file (`Alt+A`), auto-attach when larger than a quarter of the model's window, and can be read whole in `Ctrl+O`.
+- Answers in the terminal now draw headings in three distinct steps, framed tables with right-aligned numbers and wrapped cells, streaming syntax colours for common languages and diffs, clickable OSC 8 links where supported, checkboxes and simple math signs (`x²`, `×`, `→`).
+- **Helpers on the screen.** Helpers each keep a colour and a row above the input (with steps, fullness, time, and a short done row until the answer ends), and leave one summary line afterwards. Press **Left** on an empty line or type `/helpers` (in a folder also `/agents`, `/subagents`, `/tasks`) to list them, open one to follow its steps and Markdown report, open any step whole with Enter or Ctrl+O, switch neighbours with Left/Right, or stop one with `x`; works in 80x24, tmux, `NO_COLOR` and `motion words`.
+- Tables of comparable numbers in terminal answers get a small chart underneath (parts of a whole, comparison bars, or over-time lines). Turn off with `terminal.charts = "off"` or in `/settings look`.
+- `GET …/change` for a chat and a Work session. `POST …/undo` takes `change`, which names the change that is meant, and `also`, the files that changed while a command ran and go back too.
+- All your computers in one side bar. As soon as another one has answered, each is a group with its chats, sessions and agents. Drag a group by its head or move it with Alt and the arrow keys, and fold it with a press. Eva keeps the order.
+- Open a chat or a session of another computer in the middle of the page, like one of your own: read it, write to it, answer its questions and stop it. The plus of a group starts a new chat there, or a session in a project. Chats need an Eva there that is newer than 0.26.0; with 0.26.0 you get its sessions.
+- Name a computer in a message and the agent knows which one you mean. Give each up to three nicknames. For a name that is an ordinary word the agent hears that you may mean the computer.
+- News from other computers come by themselves over one connection to each, which is open only while somebody looks. A computer that comes back goes on by itself, and the list is there at once after a restart of Eva. A message that got no answer stays in the box, and Eva looks whether it arrived before you send it again.
+- For a chat message that comes from another computer of yours, every change asks, whatever that Eva is set to, and Codex, Claude Code and Antigravity only look. Taking the key of a computer away ends its open connection too.
+- Smart has a judge: a small second model that looks at the steps which Eva's rules cannot tell. Steps that serve your request run, the others ask. A script that the agent wrote in the conversation is shown to it before a command starts it. When it does not answer or a step holds a key, you are asked. It reads a neutral path in place of the project folder, and text from a pipe does not count as your words. Eva uses Gemini Decision with an OpenRouter account, or with Google Vertex AI and the Google Cloud sign-in; an API key for Vertex AI is not enough. Jev and Gemini 3.5 Flash-Lite are there by choice. Muse Glimmer 1.5 30B on your own server is its own judge. `eva judge` shows it, changes it or turns it off. On 100 steps that nobody had seen before, no dangerous one of 40 ran without a question with Gemini Decision 2 or Muse Glimmer 1.5 30B, and 55 of 60 harmless ones did.
+- When a model ends its turn although work is open that it can do itself, Eva asks it once to go on. Gemini Decision through Vertex AI tells, in Smart.
+- **Accept edits** is a new mode: Eva edits files in the project and tests alone, and asks before other commands. Choose it in the page, with `/mode edits`, `--ask edits` or `--trust edits`. Commands that `/undo` surely takes back run there too, such as moving a file to a new name. A new install starts in it when no judge that was measured is there, and says so. An Eva that you already use keeps Smart.
+- On a new install without a judge, `eva run` without a person refuses commands that hold code of their own or start a file that the agent just wrote. `--ask smart` lets them run.
+- **Do you trust this folder?** When a folder brings hooks, MCP servers, extensions or programs in its Git settings, Eva asks once when you open it: in the terminal, in Work and in a chat with a project, also on the phone and for a session on another computer. She names what the folder brings and asks again only when one of these things changes, with what is different. "Work without them" starts Claude Code, Codex and OMP without them and is kept. "Not now" does the same once. What you wrote waits for the answer, also after Stop and a restart. OMP then starts beside the project, so it takes no `.env` and no `bunfig.toml` from there. An ordinary folder asks nothing, and where nobody is there the work goes on without them. After a yes Codex hears that the folder is trusted, for that run only, so its MCP servers there start too. Until a yes a work copy for Work is made without the hooks of the project. `eva trust` shows and changes the answer.
+- Before a command starts a script that the agent wrote and that names Eva's own folder or a command that changes her, Eva asks and says so, in every mode but full access and `--allow all`. A script that nobody holds any more cannot raise the safety level.
+- A command that only looks at another computer of yours asks nothing. A Work session of Eva Native or OMP that you start there from here works in Accept edits (unless working freely is on).
+- The file tools read and write in a second folder as far as the mode lets a command do it there. Files with keys and Eva's own files still ask.
+- A new chat of Eva Native on the page starts in the mode that you chose last. In **Allow everything**, a job in a folder starts at once, without the card.
+- `rm` of a single file in `/tmp`, or of a new untracked folder inside the project, needs no question in Smart and Allow everything when all of it was made since the conversation began.
+- [Use Eva from another agent](docs/use-eva-from-another-agent.md): one text lets Claude Code, Codex, Antigravity and others set Eva up, another teaches them to hand her work.
+- Codex and Claude Code in Work have a third choice for their access: **Changes files in the project** (`--trust edits`). With the settings of a fresh install they may change nothing there, because nobody can answer their question. When Claude Code was not allowed a step, the session no longer says that it is done.
+- `eva work start --wait` and `eva work send --wait` wait for the answer and print it, with `--json` as one object, and with an exit code of its own for a refused step and for a question.
+- `eva work show` tells the tokens of a session with Codex or Claude Code, and the cost when Claude Code names one.
+- `eva run --account NAME` says on standard error which model answers, and that it is one of your ChatGPT plan.
+- `eva run --help` ends with an example for scripts, all exit codes and all fields of `--json`.
+
+### Changed
+
+- In the terminal, answers, steps and cards start at column 1 up to 120 characters wide. Approval questions and "Allow everything" confirmations appear as framed cards (`min(84, W)`) that show a one-line summary when known, highlight inline code, cap long commands at eight lines with Ctrl+O to show all, and leave one dim receipt row afterwards.
+- The menu entries Today, Work, Runs, Watch, Session history, Library, Templates, Skills, Plugins, Packs, Models, Computers, This computer, Usage and Terminal are gone from the menu. The pages are the same, at the same addresses, and Search finds them. The bar at the bottom of a phone and the separate search above the chats are gone too.
+- A new chat asks "What do you want done?" with examples for everybody. "Go on with" under the message box is gone, because the list shows the same.
+- The page is lighter: its files are compressed, all styles are one file, and the browser keeps them until Eva changes.
+- `eva run --json` and `--output-format stream-json` never ask, also when the caller gives them a terminal. The step is refused and `refused` names it.
+- When the program that started Eva keeps her in a closed room without a network, she says so instead of asking for a sign-in.
+- `session_id` in the JSON of `eva run` is `null` when the chat could not be saved.
+- `wb run` ends with exit code 1 when the run failed, was stopped or was held back. Before, it ended with 0, so a script took it for done.
+- `eva -p "TASK" --harness codex`, and any other option that `eva` does not know behind a message in quotes, is refused. Before, it was left out without a word.
+- `eva run --yolo` no longer prints the words that say yes where nobody sits, because a program that started Eva could type them. They stand in [Safety](docs/safety.md#full-access-no-question-at-all).
+- A program with Eva's tools (MCP) can look at one run or wait for it with `eva_runs_show`, gets the `run_id` when it starts one, and without a `profile` the run uses the agent that Eva uses for runs.
+- On Windows, too, an input that stays open and brings nothing no longer holds up `eva run`: after a few seconds she goes on without it.
+- `eva doctor` leaves no empty data folder behind. On a new computer it had made Eva look used, so she began at Safe and refused every step of a script.
+- `eva run` takes the model that you chose last in the folder with Ctrl+X or `/model`, and one line says which one it is and where it runs. When that model does not answer, the run stops and says so. It never goes on by itself from a model at home to one at a service. `--lane`, `--model`, `--server` and `--account` still win.
+- `/undo` after `eva run --check` takes back all rounds of the job at once, in the page too. Before, you typed it once for each round.
+- In Smart, Eva tries a page that a command of this run serves, or an HTML file of the project, in her own browser without a question (served pages on Linux and macOS). The server of anybody else still asks, and so does a page that holds another page inside it. [Safety](docs/safety.md#in-eva-run-terminal) has the details.
+- `eva work start PROJECT --harness eva` may read and change the project, as in the web app. `--messages-only` starts a session that cannot.
+- `/mode ask`, `/mode changes`, `/mode edits`, `/mode smart` and `/mode allow` name the choices (plus `/mode full` in a folder). `/mode everything` still means `ask`.
+- `/delete` puts a chat away without a question, and `/delete undo` brings it back within 60 seconds.
+- `/model` in a chat shows where each model runs and what it costs, as in a folder.
+- `eva home` shows your other computers and the questions that wait there.
+- A pasted text of more than 1,500 signs stands in the line as a few words.
+- The page Computers has one line for each computer. Its sessions are in the side bar, its routines on the page Routines, and copying an agent is in the menu of the agent or of the computer. The menu at the top left no longer lists computers; **Open its Eva** is in the menu of each computer.
+- Eva Native no longer tells the model about your computers in every message, only when you name one or when she looks.
+- A new install starts at the level Balanced, so chats in a project begin in Smart, or in Accept edits without a judge that was measured. An Eva that you already use keeps its level.
+
+### Removed
+
+- **Release plans.** Old links to them open the chats and say so. The templates for releases stay. Your saved plans stay in the table `release_plans` of `eva.db` in the data folder, and Eva 0.26.0 still reads them there.
+- **Recordings from the phone.** Eva no longer takes them in, writes them down or starts work from them. What you have stays: the files in the folder `notes/` of the data folder, or in the folder that `storage_dir` under `[recordings]` names, and the tables `recordings` and `recording_launches` in `eva.db`. Eva 0.26.0 still reads all of it. Older phone apps see an empty list. Speaking to Eva, videos and the pack for notes from recordings work as before.
+- Because Eva leaves old recordings alone, `retention_days` under `[recordings]` no longer deletes them. To get rid of them, delete that folder yourself. It holds the sound and some of the text. Titles, transcripts and summaries are also in the two tables, and [Maintenance](docs/maintenance.md#old-recordings-from-the-phone) says how to empty them. `speech_url` and `speech_timeout_secs` there still name the speech server, and the other settings of that section do nothing.
+
+### Fixed
+
+- Reading below `.omp` (in the project or home folder) now runs as a plain read, including small read-only Python/Node snippets; writing to `.omp` still asks (naming project vs. home settings) and credential/database files in coding-tool folders stay under secrets.
+- `find` ending with 1 only on unreadable folders and `grep` ending with 1 on no matches now finish as done with a dim note instead of a red failure.
+- When you say no to a step in your own words, on the page or in the terminal, the agent hears that these are your words and does what they say; in the terminal, **No, and tell Eva what to do** sends your words at once. Before, a model could take them for an attack and pass over them. The judge in Smart counts them, too, for the rest of that turn.
+- Several `eva run` side by side, started by one program that leaves their input open, no longer wait for ever. Only a program that a shell joined to Eva is waited for.
+- When Eva is ended hard on macOS or Linux, the commands that she started end too. When the program that reads the JSON of `eva run` is gone, she stops.
+- `eva run` works in the closed room of another agent when Eva has never written her starter kits. Before, it stopped because she could not write them.
+- `eva doctor` says that a sandbox keeps Eva from her folder, where it said that the folder has wrong rights.
+- An empty folder in `EVA_HOME` counts as a new install.
+- On Windows, Eva finds the Codex that `npm` installed, and names its version when it is too old.
+- `wb stop` also ends the agent that worked and all it started.
+- `wb` commits its work in a project whose `.gitignore` names a build folder that is there. Before, the run failed at the end.
+- `wb` takes `pytest` for the check only when it is installed, and else the tests of `unittest`.
+- Eva's own browser stays ready when her data folder was copied, moved or brought back from a backup. Before, she said that it was missing.
+- **On Windows too, only a person changes Eva.** A program that one of her agents started can look at her and cannot change her settings, her safety level or her projects, let a phone in or answer her questions, also when it takes off Eva's mark or cuts itself loose. Before, this held only on macOS and Linux. [Only a person changes Eva](docs/safety.md#only-a-person-changes-eva) lists what stays possible.
+- On Windows, `eva` in the terminal of the page works with the Eva of that page. Before, it could change another one, when your saved variables named the folder of that one in `EVA_HOME`.
+- A model whose key is missing says so with its name and the next step, in Chat, in Work and in a folder, where it said that no model is ready.
+- When Eva asks `gcloud` for a token, `gcloud` no longer writes a log of that call, which could hold the token.
+- In Work a model has its name before the first answer, and another thinking level of the same model keeps what you allowed for the session.
+- When the Google sign-in that a folder used is gone and an API key is set up, a new chat there takes the same model with the key and says so.
+- Going from one Gemini model to another with the same key no longer asks whether it may read the conversation.
+- On Windows, Undo and a second message say that Eva is still at work, where they said that the chat is open in a terminal.
+- `eva run` in a terminal says "Stopped" also when the work ends in the same moment as the stop comes.
+- The last row of a turn in the terminal also counts the files that a command made, such as a table, a PDF or a picture. Before, it counted only the files that Eva wrote herself.
+- A locked credential vault no longer keeps Eva's page from opening. Eva waits two seconds, starts, and uses the keys once the vault is open.
+- On Linux, Eva now tells a computer without a credential vault from one whose vault is locked, and gives the right advice for each.
+- `api_key = "env:NAME"` and `api_key = "vault:NAME"` in `[[lanes]]` name a key for the background service too, as they did for `eva run`.
+- `eva run --continue --server ADDRESS` asks that server, also when the conversation began with a model of Google or OpenAI.
+- `eva machines pair` and **Sign in again** first use what works already: your own keys and SSH settings, or another saved computer that signs in there (one yes is enough). When a line has to be pasted, Eva finds out the system of the other computer first, explains the steps in numbered order with the computer and program to paste into, says that the PIN of Windows never works for SSH, shows the key for Windows so one walk is enough, says when the line is done or was pasted in the wrong account, and goes on by herself once it worked. After some looks in vain Eva says that the user name can be wrong and how to find it.
+- Eva takes only what OpenSSH says itself for the key and address of a computer. A greeting or a message of that computer that looks like OpenSSH counts for nothing. Another computer can vouch for one only when it knows it by the same key and the same name or address, and a new host key is always yours to compare.
+- `eva machines add` refuses a name that belongs to another address and shows the commands for a new address. When it gives a saved address another name, it says so.
+- The line for Windows changes the rights of the key file only when the file is new, keeps a copy from before Eva's first key without ever overwriting it, and changes nothing in a window without administrator rights.
+- A saved Windows computer that was never checked is no longer reported as having no Eva.
+- On Windows, Eva refuses to delete a home folder in full access also when a PowerShell line first gives it a name, such as `$p = $HOME; Remove-Item -Recurse $p`, and when `HOME` is written as Git Bash does. A `PATH` with your own tools in it no longer asks there.
+- A `.local` name no longer costs a Mac five seconds each time.
+- The list of work copies no longer waits for ever while macOS asks whether Eva may read a folder. After a few seconds Eva says what she waits for.
+- **Computers** counts on how long ago a computer answered, and `eva machines agents` says first when it does not answer now.
+- A chat of `eva chat --local`, `eva run` or Eva Native opens again after the computer stopped in the middle of a line. Only that line is missing, and Eva says so. Before, the whole chat was lost.
+- When the disk is full or Eva's folder cannot be written, a chat goes on. Eva says that it is not saved, and saves all of it as soon as that works again.
+- A full disk no longer empties the file that Eva Native writes or changes. It stays as it was, and the model hears that the disk is full, also on disks that notice it late.
+- When you stop a command, it can tidy up first, so Git leaves no lock behind that keeps you out of your repository. Programs that it started in a session of their own end too, also one that begins only while the others stop.
+- When the time of a command runs out, all of `a |& b` ends, and all of a script that was given a text with `&`. Before, their first program went on.
+- The Eva service ends the commands of its agents when it is told to end, also with `local_socket = false`.
+- A command can no longer write into Eva's screen or wait there for a password that nobody sees. A program that asks for one fails at once, and `git commit` without a message no longer opens an editor that waits for ever.
+- When the terminal of `eva run` closes, the command that it runs ends too. With `nohup` both go on.
+- A model server that is restarting no longer costs your message: Eva asks again for about 24 seconds. Work that has begun gets about 35, also when the network is away.
+- Eva keeps to a wait that a service names only in the text of its error, and does not ask again when the credit of the account is used up, also when the service says so only inside its answer.
+- When a gateway sends a web page in place of an answer, Eva says that in one line and does not show the page.
+- An answer that arrived whole but without its end mark is kept, with a note. Before, Eva asked for it four times. One that breaks off in the middle of a line is asked for again.
+- When the safety check of a service stops an answer before its first word, Eva says so and does not ask again, and the saved chat keeps that note. She no longer takes the steps of an answer that was stopped like this.
+- A model that takes the same step with the same result 30 times in a row is stopped, in every setting. A build that gets a little further with each try is not.
+- When a server refuses a request as too long, Eva keeps to the window size that the server names (before, a short chat could go on with less than 1,000 tokens).
+- `eva run` with a task goes on when the program that started it left its input open and nothing comes. Before, it waited for ever. With `eva run -` it waits for the task.
+- `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` hold for model servers with an `https` address. `NO_PROXY` can name ranges such as `10.0.0.0/8`.
+- Two `eva settings set` or `eva lanes` at the same moment both keep their change, also when a page of Eva saves the chat engine right then. The file is replaced in one piece, a link stays a link and its rights stay.
+- Eva Native finds a file whose name has the same letters in another form, such as an "é" of two signs or the special space in the name of a Mac's screenshot. Names that only look alike, such as `CO₂.txt` and `CO2.txt`, stay two files. A line break in a name no longer breaks the rows of a search or a list.
+- `/undo` brings back files that a command of Eva deleted, moved, wrote over or created (before, `rm` or `>` could take a file away for good that Git did not hold), names only the commands whose effect may stay, and does not go on to an older change without a word.
+- A letter at a question of Eva only goes to its row, and Enter confirms. Before, the next letter of a message that you were writing could allow a step. A number answers at once, as before.
+- What you type before Eva is ready, while a question opens or while the conversation is made shorter is kept, and Enter puts it in the row of waiting messages.
+- Keys work in terminals that send them in another form, and an answer of the terminal that comes late no longer ends up in your message.
+- Making the window narrower while an answer with wide signs, such as Japanese, arrives no longer writes over its last words.
+- A command that works only in another place is no longer taken for another one. `/agents` in a folder used to start `/init`. Eva says where the command works.
+- An open `eva chat` shows what another window, a phone or a job adds to the chat, and your next message is no longer refused because of it.
+- `/background` and Ctrl+B leave a chat at once while Eva answers. The work goes on.
+- `/btw` no longer writes over the line that says what Eva does.
+- `/retry`, `/rewind` and `/fork` no longer set the tokens and the cost back to zero, and the last line says at once how full an opened chat is, also after a change to a smaller model.
+- `eva -c` with a message shows the earlier talk first and your message after it.
+- A copy made with `/fork` or `/rewind` has a name of its own.
+- The answers of the rounds of a goal stand apart, on the page and in the terminal.
+- `/allowed` says how many steps the mode let run, and the last line no longer says **Files allowed** while the mode is Smart.
+- `/usage` counts "read" the same way in both parts, says when the price of a model is not known, and in a folder also shows the last days while Eva runs in the background (saying so when she does not).
+- A script of a project no longer switches on full access for later conversations through `eva` or by writing into the settings file. Only what a person chose in Eva counts. If you chose it before, Eva asks once more. This is a seat belt and no wall, see [docs/safety.md](docs/safety.md).
+- `/yolo` switches full access on only after you chose for how long. Esc changes nothing. `/cd` takes full access along that you gave this conversation, and `/ask` and `/level` say what is true then.
+- `/effort` with a word that is no level no longer blocks the model. `off` takes the lowest level, and the lists show the levels of models on your own computers.
+- A message larger than the model holds is not sent. It stands in the line again, and an older chat that was blocked like this goes on after `/compact` or your next message.
+- A command that you type while a question is open runs afterwards. Before, it went to the model as a message.
+- Memory works in the chat of a folder and in `eva run` while Eva runs in the background, and `/memory` works there too.
+- In Work, a waiting message can be sent now. `/effort` works with Google models there, `/tasks` counts the helpers, and `/goal` says when the goal is reached.
+- `eva -p -m NAME` knows the same names of models as the terminal, and a model that you chose just before you left is there again with `eva -c`. `eva -c -m NAME` goes on with the last chat and that model.
+- `/resume`, `/find` and `eva sessions` show the same conversations everywhere, with the names you gave them. A new name also reaches `/export` and `/status`.
+- `/resume` on a chat that is open elsewhere starts a new conversation when you choose that.
+- Ctrl+O shows the steps of a chat that you opened again.
+- Esc during `/compact` says that nothing was changed. `/context` keeps the part of the instructions as it was measured, says where Eva shortens, and its shares add up to 100 %.
+- The browser opens and reads public pages in `eva run` at the levels Balanced and Turbo, and leaves no files in the project.
+- A refused step in `eva run` names an option that works. A wrong thinking level and a picture for a model without eyes end with code 2, and a run that failed before its first answer leaves no empty chat.
+- `eva batteries remove` also takes away the speech model and its programs.
+- A damaged Word, Excel or PowerPoint file is named as damaged.
+- `eva home`: `?`, Ctrl+X and `/model NAME` work, and one Ctrl+C no longer leaves.
+- `eva service status` on Windows says that Eva starts at sign-in when the setup file set her up. Before, it looked only for the task of `eva setup`.
+- The row of a step writes out the signs that a terminal would obey. Before, such a sign could take the letters of a command after it out of the row.
+- A question before a command shows where a line ends that has many spaces behind it, so the next line does not look like the rest of it.
+- **About this session** shows an account without a name of its own by its app. Before, it said "default". A name in the list of apps that work stands there once.
+- Undo in a Work session also works after a restart of Eva, or when the session has ended.
+- `/redo` keeps a file that stayed as it was in the list of changes, so that the next `/undo` names it again. The numbers of `/undo` count each changed line once.
+- What tests leave behind in folders such as `.pytest_cache` no longer counts as a change of Eva.
+- Undo no longer writes through a link into another file, and puts a link back as a link; where Windows does not let her make one, it stays as it is and she says so. It keeps the rights of a file and its other names, also gets at a file in a folder that is read-only, and does not wait for ever at a named pipe. When Eva ends in the middle of it, the next Undo finishes it. When she ends in the middle of a command, she still knows what the command changed until then.
+- Undo also knows what a command did that changed the state of Git: `git add`, `git commit`, `git rm`, `git reset`, and brings back what a command deleted when the same command also started a new branch. After a change of branch the files of the branch you left stay. Eva looks at up to 20,000 files, keeps files in ignored folders too, and says when a command changed more than she kept. What a command does in a build folder such as `dist` is not kept and not listed.
+- "Tests passed" needs the summary of a test program with at least one test that ran. A script that only ends well, a test program that Eva wrote herself, tests in another folder and tests during which a file changed no longer count.
+- The line of steps under an answer says "1 edit" and counts a step that failed as failed.
+- The menu of models says "Models on your network" for a server on your own network, and no longer that it is on this computer. Only an address of this computer, of a private network or of a VPN counts as such, and a name that ends in `.local` or `.internal`. Another name, and a model server that is set up in OMP, counts as outside, because Eva cannot see where it is.
+- When a model nearby has one outside behind it that may take over, Chat says so with its name under the message box, and asks first where it would ask for that model itself. The chat of a routine also says when another model answered.
+- A fresh pairing window for a browser opens also when old links from the same address used up the tries.
+- `eva open` always opens with a fresh one-time sign-in link on this computer (also with `--app` and `--page`, without disturbing a browser that is already signed in). On this computer the sign-in page points to `eva open` instead of `eva connect`, and `eva connect` names `eva open` when Eva listens only on this computer.
+- The card "Work in" a folder and **Start now** in Work start with every model of yours (including one added on the page), let the session change files and ask first (before, a new project could only send messages), and leave no project behind if a start fails so you can try again.
+- **Send** stays **Send** when the next message goes to a model on your own computer, or to the model that wrote last, also in the chat of a routine.
+- Before you save a routine, Eva says what it can and cannot do, on the page, on the card in a chat and in `eva routines add`. A routine without a folder of yours says so, and that it cannot run commands.
+- A routine run in which every step failed is **Failed**, with the reason; all others are **Finished, not checked**, because nobody checked them. No routine card or run gets a green mark for being on, failing, or running unchecked.
+- At the first start, a model that Eva found on this computer is the green button, **Use it**.
+- On Windows the terminal takes the signs that you write with AltGr, such as `@` and `{`, also in the prompts for a key.
+- Setup on a computer where another command has the default port takes a free one and names it. `eva machines remove` also takes Eva's key off that computer, or names the key when it cannot be reached.
+- `/mode changes`, `/mode edits` and `/mode smart` in a terminal offer to raise the safety level of this computer to Balanced, with one yes. A program that Eva started is still told no.
+- The switch **Works freely** shows what was saved, also when news of that computer arrive at the same moment. Before, it could stay off on the page although it was on.
+
+## [0.26.0] - 2026-12-24
+
+### What is new for you
+
+- You see all of a step before you say yes, and a long step opens to its last line.
+- On a Mac and on Linux, only you can change Eva's rules, settings, apps and models. What her agents start can only look.
+- On a Mac with Apple's own chip, Eva hears English better. You can change the language after a short pause, and names she knows are spelled your way.
+- Eva asks you less for harmless steps, and `eva run` and `eva chat` ask only where the page would.
+- Paste or drop pictures and files into the terminal, and name files, chats and agents there with `@`.
+- Claude and GPT with your own key work with tools and thinking levels everywhere, and see your pictures and PDFs.
+- Eva Native opens PDFs, notebooks and Office files, reads long outputs to the end and looks at several places of a file at once.
+- On a Mac, agents have a small browser of their own, so your Chrome stays yours.
+- Many agents at once need much less memory, and Chat and Work say why you wait when a model takes long.
+- Other computers: the card names the session and its question, and a broken connection goes on by itself.
+- You can go back to 0.25.0 at any time. Your chats, sessions and settings stay.
+
+The details follow.
+
+### Commands and files of the agents
+
+- In **Smart**, Eva also sees a dangerous step that another command starts: in an option of `git`, `rg`, `sort`, `sed`, `awk` or `tar`, in a variable such as `PAGER`, in code for Python, Node or Perl, or in a script that the same line writes and starts.
+- In **Smart** and the stricter modes she asks before an agent changes a file that starts programs by itself later on, such as a git hook, `.husky`, `.mcp.json` or the settings of another agent.
+- She asks before `find` deletes a whole folder, before a git option that is cut short throws work away, and before a command shows a variable that holds a password or a key.
+- Eva Native also asks before she opens a file that may hold passwords or keys with her own reading tool, as she does for a command. A routine and a helper cannot ask, so they do not open such a file. A search in a folder leaves such files out and names them. What you sent along in a chat stays readable.
+- After your no without a reason, Eva Native tells the model not to reach the same by another way. Before, it could do by hand what you had refused as a command.
+- Eva Native no longer writes over what you changed after she last read the file. She reads it again first.
+- The file tools of Eva Native leave a file alone that is not text in UTF-8, and keep its line ends and its byte order mark. A line such as `... rest of the code ...` is never written in place of your code.
+
+### Who may change Eva
+
+- On macOS and Linux, a program that one of Eva's agents started can look at Eva and cannot change her: not her settings, sign-ins, apps, models or approvals, and it cannot raise the safety level or let a phone in. This holds for a script, for code in another language and for a program that hides who started it. Eva asks the computer which program sent a request, and says no when she cannot see it. In 0.25.0 an agent could read the sign-in token and raise the safety level with it.
+- You change everything as before: on the page, in the page's own terminal and in a terminal that you opened. When Eva refuses a command, she says where you can run it. In `tmux` in the page's terminal such a command is refused when Eva runs as a service.
+- On Windows Eva does not look at the program behind a request. There the commands of `eva` still refuse an agent, as in 0.25.0.
+- Code in another language that starts a command which changes Eva is asked about in **Smart**. Commands that only look, such as `eva routines list`, and code that only names Eva do not ask.
+- It is a lock on Eva's own doors and no wall. [Only a person changes Eva](docs/safety.md#only-a-person-changes-eva) lists what stays possible.
+
+### Hearing
+
+- On a Mac with Apple's own chip, a second speech model writes down your English with fewer wrong words, above all with noise around you (Cohere Transcribe 2.0, on your Mac only, 1.7 GB). With English alone nothing else is needed, not even Homebrew. With other languages whisper finds the language and writes those down, and it takes over when the second model does not work.
+- If you set speech up before, Eva offers the second model once, after you have spoken. It stays in the list of languages as **Hear English better**.
+- Change the language after a short pause, and each part is written down in its own language.
+- Names of your projects, agents and models are spelled the way you spell them: "demo forest" becomes `demo-forest`. No word is replaced by another one.
+- The beginning of the first word is no longer missed, a pause inside a sentence cuts it less often, and the microphone works also when the loudspeaker hangs.
+- Until you choose your languages, Eva asks for them while you speak and begins with those of your browser.
+
+### What you see before you say yes
+
+- You see all of a step before you can allow it: on the page, on the card of another computer, in a terminal and in the message bot. A long step opens to its last line and says its true number of lines. When a part of it is missing or cannot be shown, there is only **Deny**.
+- A step of OMP shows every change of its call, the new name of a rename, the code a debugger runs, and the name of a command that keeps running as a service.
+- At a terminal, `eva work allow` first shows the whole step and then asks. In a script it works as before.
+- A question shows every sign of what you allow. In 0.25.0 a control sign could hide the rest of a command in a terminal, so a yes allowed more than you saw. Now such signs are written out, for example `\x1b` or `<U+202E>`, wherever Eva or `wb` asks you: in a terminal, on the page, on a phone and by mail. The command itself runs unchanged.
+- In the agent's browser, a question of a page that is too long to show can only be dismissed, and all words of a link or button (up to 2,000 characters) count when Eva decides whether a click is harmless.
+
+### Fewer questions for harmless steps
+
+- `eva run` and `eva chat` go by **Smart** from the level Balanced on, as the page does. Before, they asked before every change and command. `--ask changes` or `--ask everything` has Eva ask more, and `/mode` changes it in a chat. At Safe they ask before everything, as before.
+- A question of `eva run` and `eva chat --local` says why Eva asks, and so does a step that did not run because nobody could answer.
+- In **Smart**, a script that stands whole in a command (`python3 - <<'EOF'`) is judged like the same code after `python3 -c`, and tests such as `[ -f a.txt ] && …` no longer ask.
+- Clearing out caches with `find … -exec rm` or `xargs` is no longer called deleting the project. Steps that only try (`git push --dry-run`), that only say a `.env` file is there, that make `.env` from `.env.example`, or that open a page of this computer do not ask.
+- Eva's folder, passwords and keys, downloads that run, and deleting your work are guarded as before.
+- In **Smart**, a line that downloads a script or program and then starts that file asks, also when it renames the file in between. Downloading something that is only read, and running a script of the project next to it, does not.
+- Eva also sees what `curl` and `wget` send or save when the value stands in one word with its option, such as `-d@a.txt` or `-o../a.txt`, and she sees a file with passwords behind a pattern such as `.e*`.
+- When a file in `/tmp` is the only thing to ask about, Eva Native in Chat first hears how it goes without a question, as in Work.
+- An agent may run more commands that only look at Eva, such as `eva sessions` and `eva settings show`. `eva doctor --fix`, which changes something, is refused.
+
+### Other computers
+
+- Before a message goes to a session on another computer, the card names that session, and the question that the message answers.
+- When a project on another computer works only in the sandbox, Eva says so before she asks you and names the agents that can work there. When that computer has no sandbox, she says that too.
+- Projects with the same name on another computer are named with their folders, so you and the agent can tell them apart.
+- This version and Eva 0.25.0 on another computer understand each other. Until both are updated, 0.25.0 shows only the beginning of a step with more than 10,000 characters, and you allow such a step in its own session.
+- When the connection to another computer breaks and then works again, the window of its session goes on by itself after your next answer or message. A computer that does not answer no longer makes the page say that your own Eva has a problem.
+- The window for a new session on another computer suggests another project when no agent there can work in the chosen one.
+- **New session** on another computer offers every model of Eva Native that is switched on there, your own servers too. The name says which server a model runs on, and the one you choose is the one that starts.
+- A question of an agent on another computer shows its choices as buttons, with a box for your own words. Several questions at once show the choices of each.
+- A session you started on another computer stands on its card when you open the page again a moment later.
+
+### The terminal
+
+- **`eva` in a folder is Eva at work there.** Type `eva`, write, done: no service has to run, and you can write at once, whatever else is slow. `eva "repair the sum"` sends a message right away, `eva -c` goes on with the last chat of the folder, `eva -r` chooses an earlier one, `eva -m NAME` takes another model.
+- What `eva` showed before is now `eva home`, and `/home` in a conversation opens it. `/about` shows Eva's version, the model and the folder. `eva chat` is the same as `eva`; for the agents and chats of the running Eva use `eva chat --agent NAME`, where `eva` is the main agent.
+- `eva --yolo` is full access: no question at all, after one yes on a computer. `/mode full` does it in an open conversation and can make it the start of a folder or of all. `/ask` ends it. Wiping the disk or the home folder, and Eva's own settings, stay closed.
+- `eva batteries` shows what Eva can use here: browser, web search, documents, voice and more. `eva batteries install all` gets what needs no sign-in, tries each once, and `eva batteries remove` takes it away again.
+- `/goal` in a folder lets Eva work on until the goal is reached. `/yolo` is short for `/mode full`.
+- `/plan` lets Eva plan first and changes nothing before your yes. `/add-dir` and `--add-dir` open another folder, `--system-prompt` and `--append-system-prompt` take your own instructions.
+- Programs of your own run before and after each step, when an answer is complete, and for the last line of the terminal. `/hooks` shows them.
+- Ctrl+X, or `/model`, opens one list of all models: those that Eva is set up with, those that answer on this computer, your ChatGPT plan, and services with a key. Type to find one, Left and Right change how long it thinks. Each folder keeps its last model.
+- When the chosen model does not answer, your message comes back and nothing was sent. In a folder conversation Eva never takes another model by herself any more.
+- At the levels Balanced and Turbo a conversation in a project folder starts in **Smart**, as in Work. In your home folder Eva asks before each change, and at the level Safe before every step.
+- A mistyped command is not sent as a message. Eva names the one that is near.
+- Eva has a new look in the terminal: a calm start, a work line that says what she does, colours for dark and light windows, and themes of your own. Nothing is written while nothing happens, so a slow connection stays quiet.
+- The last line shows how full the conversation is, how fast the answer comes, what it cost, and the tokens, in every chat, in an attached Work session and in `eva run`.
+- The plan and the helpers stand above the line you type in, and one row at the end of a turn says how long it took, how many steps, and which files changed.
+- `terminal.motion off`, or `EVA_MOTION=off`, keeps everything still. `terminal.screen_reader on` prints each state once.
+- Steps are easier to follow, in every chat, in Work and in `eva run`. Steps that only look are one row together, a change stands with its lines, and a failed step says what it ended with. The same step twice stands there twice.
+- Ctrl+O shows every step whole: all lines of a change, and all that a command printed. Ctrl+T shows the plan as a list, as one row or not at all.
+- A question about a step shows all of its lines first. You answer with the arrows, a number or a letter, and you can say what Eva should do instead. In a chat with the running Eva it says until when it waits. When a very large file is replaced, the question shows every new line and the number of lines that go.
+- In the overview (`eva home`) you can write at once: every letter is text. Chats and Work are one list, what is at work has a part of its own, and commands begin with `/`. The keys `n`, `m`, `w` and `q` are gone.
+- An answer of Eva Native in Work appears while it is written, on the page and in the terminal. When a model starts its answer again, the rows before it say so.
+- `eva setup` lets you choose the safety level with the arrows, and `eva doctor`, `eva route` and `eva work list` break long rows between words. In a script and with `--yes` they work as before.
+- A question in the terminal shows every sign of a command. A control sign could hide the rest of the command before; now it is written out, for example as `\x1b`, and an invisible letter as `<U+200B>`.
+- What a model or a tool says can no longer change the title of the window, the clipboard or the colours in `eva run`.
+- No words are lost any more when the edge of a tmux window is pulled while an answer comes. Ctrl+L draws the rows at the bottom again.
+- A long line in a code block appears while it is written, and no longer makes Eva slow.
+- Answers in Japanese and Chinese appear while they are written, and their rows break where a person would break them. A single `*` or `[` no longer holds the text behind it back.
+- A table appears after its third row, and then row by row. Tables without outer bars, their alignment and `<br>` in a cell are understood.
+- Addresses, paths and long names are never cut by Eva, also not in a heading, a table or in code, so that you can copy them. A star in an address belongs to it.
+- `~~old~~` stands dim, `&amp;` and the like become their sign, and a progress row that is written over shows only its last state.
+- Lines that arrive all at once answer no question, also in a terminal that does not mark a pasted text. They stay for afterwards.
+- No words are lost behind dots, quotes and joined emoji that a terminal draws wider than others.
+- The row of a command says how it ended in every window, and stands without the `sh -c` that only carries it. Its time begins with your yes.
+- When a question runs out of time, the answer is no longer printed a second time.
+- In tmux and screen the dot moves twice a second, so little is sent on. In a terminal that says `TERM=dumb` nothing but text is written.
+- When Eva is ended from outside or breaks, the terminal works as before. The next start repairs one that another program left broken.
+- A key or password that a command prints no longer reaches the model, the window or the saved chat in `eva run` and `eva chat --local`. Until now only the running Eva hid them.
+- **The chats of a terminal are on the page too.** While Eva runs, Work lists what you talk about in `eva`, and what is said in the terminal appears by itself. Close it there and, in a project, go on on the page; go back with `eva -c`, and the terminal knows what was said on the page. Nothing in the terminal waits for this.
+- Two programs can no longer write into one chat. The second one says that it is open elsewhere, and a chat that a terminal has open cannot be deleted on the page.
+- Chats of `eva run` and `eva chat --local` are kept with the conversations of Eva Native in Work. `--continue` goes on with the newest chat of the folder, wherever it began. Older chats stay where they are and go on there.
+- `/` shows every command that works in the place where you are: in a folder, a chat with an agent, a Work session, or the overview. Other words find them too, so `/clear` finds `/new`. `?` on the empty line shows all keys.
+- `/undo` takes back what Eva changed in files with her last message, and `/redo` brings it again. Eva shows the files first and leaves alone what somebody else changed since. What a command changed stays.
+- `/rewind` goes back to an earlier message, `/fork` goes on in a copy, and `/retry` asks once more.
+- `/compact` makes the conversation shorter now, `/context` shows what fills it, and `/btw` asks something beside the work, also while Eva works.
+- `/mode` and Shift+Tab change what Eva asks you, and `/level` changes the safety level. Only a person can choose more freedom there, never a program that Eva started.
+- `/diff`, `/export`, `/usage 30`, `/tasks`, `/memory`, `/skills`, `/goal`, `/review`, `/init`, `/theme`, `/settings` and `/doctor` work in the terminal.
+- A line that starts with `!` runs in your shell, and Eva gets the output with your next message. With `!!` she does not.
+- Markdown files become commands of your own: in the `commands` folder of Eva's data, or in `.eva/commands` and `.claude/commands` of a project. Eva shows one of a project before she sends it the first time.
+- The line you type in has Ctrl+R to find an earlier message, Ctrl+G for your own editor, Ctrl+S to put a draft aside, and brings back what was cut. A long pasted text stands there as a few words.
+- `/new` in Work starts a session with the same project, agent, model and mode.
+- The agent of the terminal can be built alone, without the daemon, the web pages, the app and the factory. `cargo run -p xtask -- agent-repo OWNER/NAME FOLDER` makes a repository of its own for it. That `eva` also has `eva forget`, which deletes all its chats, settings and keys.
+
+### Files in the terminal
+
+- Paste a copied picture or file into `eva chat` and `eva work attach` with Ctrl+V, drop files on the window, or name them with `/file`. They wait above the line, for example as `[Picture 1 door.png]`, and Backspace takes the last one away. The limits are those of the web page, and of several files those go that can.
+- Pictures that are too large, and photos such as HEIC, go as a smaller copy when `sips` (part of macOS), `magick` or `ffmpeg` is there. A copied table is pasted as text.
+- Send files with `eva run --file PATH`, up to eight, or pipe a picture, a PDF or a video into `eva run`. When a file cannot go along, the run sends nothing and ends with exit code 2.
+- Type `@` in the terminal to find files and folders of the project, and chats, Work sessions, projects and agents when Eva runs.
+- Copy the last answer with `/copy`, or its last code block with `/copy code`, over SSH too when your terminal allows it.
+
+### Models with your own key
+
+- Claude and GPT models with an API key now use Anthropic's Messages API and OpenAI's Responses API in Chat, Work and the terminal: tools together with thinking levels, the model's own thinking kept between steps, pictures and PDFs as they are, and cached tokens counted. A picture that a tool opened reaches the model too.
+- The thinking levels of these models come from the service's list. `eva lanes add` knows both services by name: `--service anthropic` and `--service openai`.
+- Eva says in plain words when a key is wrong, the credit is used up or a spend limit is reached.
+- The docs have one table that shows how Eva uses your Claude and ChatGPT, with a plan or with a key.
+
+### Eva Native
+
+- Eva Native opens pictures, PDFs, notebooks, and Word, Excel, PowerPoint and OpenDocument files, and sees pictures from videos when `ffmpeg` is installed.
+- A chat goes on without its older pictures when you change to a model that takes none, and Eva says plainly when a model cannot see a new one or could not open it.
+- Many agents at once need much less memory: 32 Work sessions that wait for the model, each with about 100,000 tokens, took 91 MB instead of 281 MB together on a Mac. `eva-evals memory` measures this for Eva and for other agent programs.
+- Eva Native uses all places of a model server that works on several requests at once (llama.cpp, LM Studio, vLLM), also one that needs a key, and helpers work side by side there. Other requests wait in order without a time limit, and Chat and Work say so.
+- While a model lets you wait, Chat, Work and the terminal say so after half a minute and then every minute, and whether it thinks or writes already. The models of a ChatGPT plan do not have this yet.
+- Eva Native reads several places of a file in one step, and does not send a text again that the model still has.
+- Gemini models with one price for every length get their whole window, 1,048,576 tokens with Gemini 4 Neon. Before, Eva used at most 200,000 on her own.
+- When a command prints more than fits, the model can read the rest. Eva keeps up to 1 MB of each output beside the session, without the secrets that she recognises.
+- Eva Native can go on with the first report of a helper while the others work, and can stop a helper that is no longer needed or start another in its place. A helper that still loads a slow page no longer holds up the answer or Stop.
+
+### The browser of your agents
+
+- On a Mac, agents work in a small browser of their own, so your Chrome opens windows and links as usual while they work. Eva asks once and gets it from Google (about 100 MB), in the page, in Chat or with `eva doctor small-browser --fix`. Until then agents open no pages, and Eva says why.
+- On a Mac the plugins Playwright and Chrome DevTools always use Eva's small browser, also accounts you added earlier. OMP gets it too when it works for Eva, and in a session of Work while it has no browser of its own. In a sandboxed project OMP uses the browser it brings.
+- A browser that Eva starts ends together with Eva, also when Eva is killed. A browser that no agent used for 15 minutes ends and comes back with its pages.
+- The window in which you sign in for an agent closes when you press **I've signed in**, when Eva ends, and after an hour at the latest. Its first page says so. If Eva and the small program that watches the window are both killed, it closes at once on Windows and usually at once on Linux, and otherwise at the next start of Eva.
+- On a Mac, Eva offers Google Chrome for Testing for that window (about 200 MB from Google) before she opens it. For macOS it is an app of its own, so a link you click elsewhere never opens there. You can go on without it, and an agent cannot start the download. If it is in your Applications folder already, Eva uses that.
+- On Linux, the sign-in window also keeps a sign-in from its last half minute. Eva asked its browser to end in a way that could lose it.
+- On Linux, the desktop of an agent ends together with Eva's helper, also when that helper is killed.
+- When you close the sign-in window yourself on a Mac, Eva also ends its browser, which would go on without a window.
+- On a Mac, **Health checks** and `eva doctor` name the program that holds a copy of your Chrome or Edge without a window, which can keep your own from opening. On this computer one press ends that copy. An agent cannot do that with `eva doctor`. Eva never ends a browser with a window or one that uses your own profile.
+
+### Fixed
+
+- In Claude Code, Codex and other programs that use `eva mcp serve`, the tools for runs, notes and spaces work. On macOS and Linux they did not find Eva. When she refuses one, the program hears her reason and no longer that the sign-in token is wrong.
+- A session that you follow from another computer is no longer called done in the moment after your message arrived there.
+- With **Allow everything**, code that names Eva's own folder from the home folder on, such as `~/.eva/secrets.env`, is refused like the same line of a shell. So is a line that puts the home folder into a variable first.
+- On Linux, `eva setup` no longer says that Eva is running when she starts only at your next sign-in. It names the command that starts her now.
+- After **Stop** in Chat, the list of chats no longer says **Answering** until you open the page again. Enter while Eva answers says why your message waits, and keeps it.
+- A session of OMP is no longer called open in OMP because another OMP program ended while Eva looked.
+- `eva voice setup` works again when you start it yourself. In 0.25.0 it always refused.
+- The model list of Google arrives in Eva Native.
+- One damaged picture no longer ends a chat with Gemini. With every model, Eva leaves out only the picture that could not be opened, names it, and goes on with the others.
+- A message that a model refuses because of its picture no longer stays in the chat of `eva run --continue` and `eva chat --local`, where it took the earlier pictures away. In `eva chat --local` it goes back into the message line.
+- Large screenshots go to Claude as smaller copies, so more than 20 of them no longer make all pictures disappear. The same holds for tall pictures and for those between 7.5 and 10 MB. When no program can make a copy, Eva says which picture the model does not get.
+- When a conversation has more pictures than fit, Eva leaves out several old ones at once and names yours. Before, one went at every step, and the service had to read everything again each time.
+- A GIF that moves goes to GPT as its first picture. Before, Eva called it damaged.
+- A command of `eva run` and `eva chat --local` can read the file you sent along at the place the message names. Before, Eva refused it as a look into her own folder.
+- Eva checks a model with an Anthropic key in Anthropic's own way, so a working one is no longer shown as not reachable, and a failure no longer comes with the wrong next step.
+- GPT-4.1 and GPT-4o may write answers as long as they can. Before, `eva run` cut them after 2,048 tokens.
+- `eva run` ends with exit code 1 when the safety check of the model service stops the answer.
+- When the service closes the connection in the middle of an answer, Eva asks again, as she does for other errors inside an answer. If that does not help, she says so in plain words, and also when a model stays silent for its whole time limit.
+- A model that stays silent can no longer hold a turn for ever, also when its server keeps the connection open. Eva asks again, or goes on with your next model as long as there is no word of an answer, and says whether the server was reached.
+- A model that breaks off after it only thought leaves the turn to your next model. Before, the turn ended there.
+- The name of your Google Cloud project no longer stands in saved sessions of `eva run` and in the errors of Google. Give `--project` again with `--continue`, or set it once with `eva settings set vertex.project`.
+- When a command prints nothing until its time is up, the model hears that it may wait for something that never comes, and how to go on. In the sandbox of a Mac, Eva now stops everything that such a command started.
+- The line about a command shows the part that matters, and not only its first words.
+- With Eva Native, Stop ends the request at the model server at once, also while the server is silent, and also for a helper that you or the agent stops. Before, the server went on with an answer that nobody waited for.
+- Tabs in a pasted text reach the model as tabs. Before, they became four spaces, and a Makefile or a table no longer worked as copied.
+- Chats that begin with the same message wait for a free place at the model server in order, like all others.
+- A helper that waits for a free place at the model server says so.
+- In `eva work attach` the answer to a message that waited begins in a line of its own.
+- Steps that failed or were stopped have the mark for that while Chat works, in the terminal, on the page and in messages. Before, they had a check mark until the answer was complete.
+- A model with a key of Anthropic, Google, OpenAI or another known service is called by the name of the service in the model lists. Before, it was an "OpenAI-compatible server".
+- `eva work connections` works again when one of your model accounts is with Anthropic or Google.
+- After you create a routine, Chat still opens in your last conversation and not in the empty chat of the routine.
+- One request with files that were too large no longer makes Eva use a model with a much smaller window from then on.
+- Eva Native no longer hangs on a pipe in the project folder or on a document made to unpack endlessly, and says when a document holds no text.
+- A new chat with **No project** starts without one, also when its agent usually works in a project. It stopped with "Could not verify the new chat and folder".
+- Eva Native can write a JSON file, or a file with only a number, when the model server turns such a text into JSON on the way. Its spacing is then the usual two spaces.
+- You are not asked any more about a file that Eva Native's file tools cannot reach. Your yes could not change anything there; the model now hears at once to use another way.
+- When a picture of an agent's browser is asked for while a page is coming in, Eva asks the browser again instead of showing an error or waiting twelve seconds for an answer that never comes.
+- The tabs of an agent's browser keep their order when a page opens, also in Google Chrome, which names the newest one first.
+- On Windows, a sign-in you did for an agent is kept. Eva closes that window the way its X does, so the browser saves first. Until now it was cut off after six seconds.
+- On Windows, the small browser for the plugins Playwright and Chrome DevTools can be installed. Eva took the log that this browser writes for damage.
+- On Windows, a question about a step of an app or of your Chrome that names a web address comes at once. Eva took the end of the address for a folder on another computer and looked there first, which took over 20 seconds for each look and went to that address before you had said yes.
+- On Windows, no mode lets an agent wipe a drive, a system folder or a home folder, also that of another person, whether it is written as `C:\Users`, as `/c/Users` or `/mnt/c/Users`, as a share of this computer, or with a pattern such as `C:/Us*`. System folders written the Linux way count too, such as `/usr`. The same goes for a line sent to another computer.
+- On Windows, Eva knows a program by its name, also as `rm.exe`, `npm.cmd` or with its whole path. `git.exe push --force` is now judged like `git push --force`.
+- On Windows, Eva reads lines for `cmd`, PowerShell and WSL. Looking around, tests and builds such as `cmd /c dir` or `Get-ChildItem` no longer ask, and neither does ordinary work in the project: files made, copied, renamed or removed there, its own scripts, conditions, loops and variables whose value stands in the line. Such a line is judged by the same rules as a line for Git Bash. Wiping and Eva's own folder are refused, and a line that she cannot read for certain still asks, unless you allowed everything and unticked both boxes.
+- On Windows, a line for `cmd` or PowerShell asks when it runs a `.cmd` or `.ps1` script that the line itself has just written, when it goes by a short name such as `ENV~1`, and when a tool such as `sc`, `reg`, `netsh` or `certutil` does more than look. `robocopy`, `xcopy` and `findstr` are read with `-` in front of their options as with `/`.
+- Eva's own folder stays closed to agents when a line names it with a pattern, an unknown variable, the home folder of another person or its short Windows name.
+- On Windows, a project is recognised however a step writes its folder, such as `/c/work/demo-repo`, `/mnt/c/work/demo-repo` or in other letter case, so such steps no longer ask as if they were outside.
+- A program of a project that is called `format` is no longer refused as if it wiped a drive, and a search for a text such as `/` no longer counts as reading the whole disk.
+- On Linux, a server that a command started in the background goes on when the time of that command is up, also when the program in front does not listen to Ctrl-C.
+- On Windows, the check of a new skill no longer takes harmless commands for dangerous ones.
+- On Windows, the list of work copies names the ones that Eva made as Eva's own.
+
+## [0.25.0] - 2026-12-23
+
+### Eva as an app
+
+- Eva has an app for the Mac: one window with her pages, already signed in, an icon in the menu bar with what waits for you, and a disk image to install it. It holds all of Eva's programs, and an Eva that is already on the Mac is used as she is.
+- The Mac app has a menu **Computers** and shows the Eva of another computer in a window of its own. It opens the last one again when that computer answers.
+- Eva for Windows comes as one setup file: it installs without an administrator, starts Eva when you sign in, updates a running Eva and removes everything except your data.
+- Eva for Linux comes as a .deb and an .rpm package for x86_64 and ARM64, with a menu entry that sets her up on the first start.
+- The first window after an installation signs you in with one press, without looking for a token.
+- The first day is shorter: setup says each thing once and signs the first browser in, First steps offers a model server that already runs with one press, and the first model becomes the default.
+- First steps and Settings show the permissions of this computer with their state now and one button each. Only a page on that computer can ask for them; a phone sees the state.
+- Notifications carry Eva's own name and icon on a Mac and on Windows, and pressing one opens the page it is about. On a Mac without the app they still come through Script Editor and say where to look in Eva.
+- Eva tells you once when a question or an approval waits, when a goal is over, and when a Work session of more than two minutes ends, but only while you are not looking at her. The notification names the place and never the content. The notifications setting turns it off, and in the Mac app you can pause it for an hour.
+- The question before Computer Use is one short sentence, on a Mac from the Eva app. Return, closing it and no answer within 40 seconds all mean no.
+
+### Speak to Eva
+
+- Press the microphone in the message box of Chat or Work, or Cmd+I on a Mac and Ctrl+I elsewhere. Your words appear while you speak and stand in the box as text when you press again. Eva sends nothing by herself, and spoken words cannot answer an approval.
+- The sound stays on your own computers and is never written to a file. A model on the Eva you opened writes it down (whisper.cpp), and Eva gets it only after you press **Get it**.
+- On a Mac with macOS 26 or newer, the Eva app writes your speech down with Apple's newest engine. The text is there a moment after you stop, and macOS asks only for the microphone.
+- When the Mac can write down your language but does not have it yet, for example Swedish or Turkish, the message box offers it with one press. You can cancel the download.
+- Choose up to five languages. With several, the text usually stands in the box about a second after you stop. Without a speech model you can change the language in the list, and what you said is written down again.
+- You can speak on while the words before are still written down. If something goes wrong, what you said is kept for **Try again**.
+- When your own speech server is away, Eva names it before she offers a download, and the next press finds it once it is back. `eva voice` shows, sets up and measures speech in a terminal.
+
+### Ask for it in Chat
+
+- Ask Eva in Chat to test a routine or a team and you get the whole answer, for a team the one of its last member. In a routine's own chat, "it" means that routine.
+- Turn a connected app off by asking in Chat. Its key stays, and one press turns it on again.
+- Ask Eva for something like "every morning, open my calendar and send me a brief". She prepares one card with the agent, its own browser and the schedule. Nothing is created before you accept it, and you can change the time or ask for a change first.
+- Eva can explain a problem with herself in Chat and offer the repair. It runs only after you approve it.
+- **My Chrome** lets an Eva Native chat use the Chrome you are signed in to. It starts off, asks before every change, shows each step in words and stops with one click.
+- A setup that needs a signed-in website offers your own Chrome first, so you use the sign-ins you already have. Only your click on this computer turns it on, for one routine and the websites you listed. The routine only opens and reads them, in tabs of its own, and waits while Chrome is closed. The agent's own browser stays the other choice.
+- Routines can run on chosen days or once, try again after a model failure and compare with their last answer. When a site shows a sign-in page, the routine says where to sign in.
+- A setup made from Chat keeps its open steps with the agent and the routine. The card, Overview, Agents and Routines all show what is missing with the button that does it, and every step can be repeated.
+- A routine that needs a sign-in or a connected app waits for it, says so in plain words, and starts by itself afterwards.
+- **Change in chat** opens the chat that made an agent or routine, so you can change it by talking. You can also ask Eva to test, sign in, pause, resume or delete a routine.
+
+### Chat and Work
+
+- Ask Eva about your other computers in Chat and Work: what runs there, what you did there yesterday, or let an agent there do something and tell you the result. A result that takes longer comes into the same chat later, and the chat tells you when that agent waits for you or was cut off because Eva restarted there.
+- Ask Eva what is on the browser, or to open a page and show you, and one button under her answer opens her own browser and goes on with your question. When you want to see what she searches, she works in that browser beside the chat.
+- A chat that could not be started leaves no empty chat behind, and your text stays in the message box.
+- When a model server on your computer or in your network is busy with another request, Chat and Work say so, and change to Reading and Thinking when it begins. Stop works at once in that time.
+- Formulas in answers are drawn instead of shown as raw LaTeX. Prices, shell variables and code stay as they are, and Copy still gives the original text.
+- A Persistent session puts a question on the page once, says that the work goes on while a question waits for you, and stops saying so when you have answered.
+- A Persistent session goes on with its other tasks while a step waits for your yes, and a step that a rule stopped is no longer told to the agent as your no.
+- A Persistent goal rests while an agent on another computer works for it: Eva asks no model meanwhile, says what it waits for, and goes on when that agent is done or needs somebody.
+- A command that fails on another computer is a failed step, so a Persistent goal does not count a failed test there as proof.
+- A No counts the same wherever Eva Native asked, also for a look on the web or an app, and a refused step is not listed as something that was tried and failed.
+- What you press in Chat and Work while the page still loads is kept, and the result of a job in a folder stands once in the chat. "What did we make so far today?" covers the other chats of the project when the agent may look into them.
+- Closing the window or loading the page again no longer ends an agent's screen: a running answer goes on there when the page is back within three minutes, and otherwise continues with public pages. If the agent's browser stops, Eva starts it again once and says so.
+- After a restart of Eva or a lost connection, the chat finds the running answer again by itself or offers **Go on**. Nothing is sent again without your press.
+- **Session history** shows the earlier sessions of every folder on this computer, from OMP, Claude Code, Codex, Pi, opencode and Hermes. Search by words, or pick one program. A session that is still open in its own program is marked **Running** and is not continued, so two programs never write to one session. **Continue** goes on with an earlier OMP, Claude Code or Codex session in Work, and **Start a new chat with its history** brings what was said into a chat with Eva. The earlier sessions of another computer open on its card.
+- After **Continue**, **Show earlier** on the Work page brings what was said before in Claude Code, Codex or OMP. A session that Work already has is not started a second time.
+- Bring a chat along now opens a chat from Claude Code, Codex, OMP, Pi or OpenCode directly in Eva, and Eva herself can tell you where to find it, how to change a key, move your settings and stop her.
+- Several chats can answer at the same time. A failed or stopped answer keeps its finished steps and says one next step.
+- A chat opens at its newest message. Forms, filters and launchers keep what you typed or chose when you visit another page, press Escape or reload. Passwords and unsaved permissions are never kept.
+- Chat has one list of agents with their own chats, the conversation in the middle and Overview at the right. The side panels hide by themselves when a window gets narrow and come back when there is room. The message box keeps text, attach, model and Send in view.
+- Right-click, long-press or use the … button on a chat, message, agent, project or Work session for one menu, with actions such as open beside, use in another chat, copy link or ID, export, quote and branch from here.
+- Type @ in the message box, or paste the link or ID of a chat, to mention chats, Work sessions, agents, files and projects. The model gets a short, marked quote, and Eva Native can read more of a mentioned chat when recall is on.
+- Work shows a session as a conversation with what is done, what is left, what waits for you and what comes next. Rename, archive and delete sessions, see their Git changes, and create a handover with recognized secrets hidden.
+- Stop works the same for every agent: waiting messages stay on hold until you send or remove them. Codex, Claude Code and Eva Native keep the conversation between messages.
+- Eva Native goes on by itself in Work while tasks of its list are open, and after the step limit of a turn, instead of waiting for the word "continue". It stops at a question, after Stop, and when a round brings nothing new.
+- **Persistent**, a round button beside the thinking level in Work, lets Eva Native work on one goal until it is reached. Every finished task needs a check that ran, you set how long it may take, and the goal goes on after a restart of Eva.
+- Suggestions at the end of an answer are up to three buttons in Chat and in Work. Finished steps in a Work session fold into one line per group, and a failed step stays in view.
+- The agent in Work knows from the start which common programs, such as `git` or `docker`, this computer has.
+- When you end a session, Eva removes its separate worktree only if nothing in it can be lost. **Work copies** lists the rest with the reason and size. Eva can also clean up finished copies: off, after asking you (the default), or by itself after some days. A removed copy can be brought back while Git still has its last commit.
+- **Release plans** move projects from one branch to the next in order. You approve one exact revision, and a new revision needs a new approval. Eva never pushes, merges or deploys for a plan.
+
+### Message box, modes and approvals
+
+- Two computers of yours can work together without questions. Say yes once on each: **Works freely** on the card of the other computer, and **Let my other Evas work freely here** on that computer, or `eva machines free-work on` in its terminal. As long as one yes is missing, Eva asks as usual. Paying, publishing and deleting outside the project still ask unless you untick them, and what Eva refuses in every mode stays refused. One press turns it off, and a computer that you remove or that gets another address asks again.
+- A command that an agent runs through `script` is now checked like every other command. Before, Eva did not look at what `script` would run.
+- Smart no longer asks about a file or folder that a command makes for itself with mktemp, tells Eva Native of mktemp before it asks about a file in /tmp, and now asks when inline code names a file with passwords or keys.
+- The agent no longer hears that you refused a step when a question ran out or the turn was stopped, and the last look at a goal sees what the checks printed and which files were written.
+- The message box has one calm row in Chat and in Work: a plus button for files, project, apps, skills and templates, then the project, the mode, and the model with its level. Press the model for a slider of its levels, with the menu of models one press away.
+- Four modes say when Eva asks: **Ask for everything**, **Ask for changes**, **Smart** and **Allow everything**. The last one belongs to one chat or Work session. It still asks before paying, sending or publishing in your name, and before deleting outside the project, until you untick these two boxes.
+- A command for another computer goes by the same rules as one for this computer. Eva reads what stands behind `ssh host`, what `mosh`, `rsync` and a `ProxyCommand` start, and a script that is fed to a shell, so wiping a home folder or changing Eva's own settings there is refused in every mode.
+- A risky command for another computer asks once: the card shows the reasons of both computers, and your yes counts at both, for exactly that command. Both Evas need this version.
+- A step that waits on another computer is shown with its reason and its folder. A command that could not be shown whole cannot be allowed from here. Of a file or a change with more than 4,000 characters you see only the start, marked "… (excerpt)", and can still allow it.
+- Agents on another computer work without questions only as long as both computers allow it. When you take your yes back, Eva tells the other computer at once, and the card says if it did not hear it.
+- Every folder inside a sandboxed or hidden project keeps the rules of that project, also when a session continues from Session history or is started by another Eva.
+- The card for starting an agent on another computer names the program, the model and the project or folder that are really used. The audit log has the name of a computer instead of its SSH address.
+- In every mode Eva refuses commands that wipe a disk or a home folder, and changes to her own safety level, approvals or keys.
+- **Allow once** and **Allow this kind for the session** answer one request or all like it. A request shows the command as you would type it, its folder, the lines a file change touches or the address of a page, and why Eva asks. Enter or A allows once, S allows this kind and D denies.
+- Name the level in your message, such as "with gemini 4 neon xhigh" or "use low effort": Eva Native sets it before the answer starts, says so in one line with Undo, and offers a switch when you name another connected model. The level a model really uses always stands beside its name.
+
+### Files, videos and folders
+
+- Drag files onto Chat or a Work session of Eva Native, paste them, or choose them behind the plus button. Pictures, PDFs, videos and texts wait above your message, and a file that cannot go along says why.
+- Work sessions of Eva Native take every kind of file. The agent reads it, watches a video, and copies a file into the project when you ask. The Files list renews itself, and a file named in an answer opens there with one press.
+- Eva reads PDFs in Chat and Work: models on Google Vertex AI get the file itself, other models get its text.
+- Eva can watch videos: attach an MP4, MOV or WebM file up to 500 MB, or name one in a Work project, and Eva Native answers with times, looks closer at a moment, or writes a transcript. If the model takes no video, Eva asks once whether a connected model may watch, or works from pictures made on this computer, and always says who watched.
+- Ask Eva in Chat to work in a folder, or to create one. One card shows the folder, task, model, level and access, and one press starts a Work session there. Its result comes back to the chat.
+- Eva Native can hand parts of a Work session to up to four helpers that read files, search the web and use connected apps side by side, under the questions of that session.
+- Research in Work shows its sources: a folded list under the answer names the pages Eva found and opened, and marks links that Eva never opened.
+
+### Teams and routines
+
+- Every run of a routine that watches a folder is private, also when you start it by hand or when the file is a PDF. `eva routines add --model` chooses the one model that answers.
+- Routines can run on days of a month, such as the first Monday, the 1st and the 15th or the last day, every few weeks, and several times in one day. Chat, the Routines page and the terminal show the next three times before you save.
+- When no schedule can keep a wish, such as every 90 minutes or every Monday except holidays, Eva says so and sets up nothing else instead.
+- A routine can also send its whole answer to your Telegram chat. You turn this on for each routine at the computer that runs Eva, and every run says whether its answer was sent.
+- A routine can watch a project by its name, and of a changed text file it is told only the new and changed lines.
+- Ask for a small team in one sentence: one card shows up to five agents with their jobs, times, models and who hands results to whom, and one press sets up all of them or none.
+- A routine can start after another routine and work on its result, or when a public web page or a project folder changes. When there is nothing new, it does not start.
+- A routine that finds something worth following can propose a new agent or a folder task. Nothing is created until you press the button.
+
+### Plugins and connections
+
+- Chat tells you when Brave Search or Tavily refuses your key while you connect it, and a pasted key that reads like words is hidden too.
+- Connect any app or tool server from one box in **Plugins** and **Connections**, or with `eva mcp add`: paste a link, a command or JSON, or type a name. Eva shows what it understood, asks only for what is missing, checks the server, lists its tools and lets you choose who may use it. Asking for an app in a chat shows the same card.
+- Eva finds tool servers you already set up in Claude Code, Codex, Cursor, VS Code, OMP, Hermes, goose and other programs, without copying their keys. Hosted servers that offer it let you sign in with the browser, and Eva renews that sign-in.
+- Linear, Notion, Jira and Confluence, Stripe, Cloudflare, Hugging Face and Vapi connect with a browser sign-in, without a key and without installing anything. **Use a key instead** keeps the former way.
+- Every connected app has one page: on or off, who may use it, and the three rows **Reads**, **Changes** and **Deletes, sends or pays**, each with Allow, Ask or Off. A row opens to its single tools. The same choices count in Chat, Work, routines, `eva run`, other programs and the terminal (`eva plugins`).
+- A newly connected app is on for Eva's agents at once. It reads without asking and asks before changes. A server you pasted asks before each step until you let its reading tools run.
+- The question before a step of an app is the same in Chat and Work. It names the app and the values that matter, and offers no lasting yes for deleting, sending or paying. New or changed tools ask until you have seen them, and **Off** holds in every mode.
+- Opening **Plugins** starts no program and makes no network call. It shows the last known tools with their age.
+- Programs that use Eva's tools through `eva mcp serve` or `POST /api/local/mcp` can call the tools on **Allow** and no others. My Chrome is never offered to them.
+- A key you type in a message is hidden from the model and the saved conversation, also in Work and in messages from your phone or a bot, and the connect card can use it with one press.
+- When an app refuses its key or does not start, Eva says why in one plain line without showing the key, and offers **Change the key**. A Work session lists the apps its agent can use and lets you allow or add one there.
+- On a Mac, an app or a model server that refuses a request and hangs up at once no longer ends the step with a false network error now and then.
+- After a sign-in in the browser you see a page of Eva that says whether it worked. **Start again** makes a fresh link when the old one has run out.
+- Computer Use shows how far its installation is, goes on when you close the window, and can be cancelled without leftovers. On a Mac you pick the app from a list, and Eva names a missing permission with a button to the right settings page.
+
+### Models and accounts
+
+- The Models page says in one place which model answers new chats and which one takes over. **Make default**, the order and leaving a model out are all in that list, by button, keyboard or dragging.
+- A model of an account can now take over in Chat, or be covered by another one, but only after you allow it. The first time another provider could answer for an account, Eva asks you once, right where you pressed. A line under the answer says when another model took over and why, with a button to repair the account. Without takeover your chats stay with the default model, also while it is not ready.
+- An open chat whose model does not answer offers **Answer with** your default model. One press sends the question there.
+- Your default model also answers programs such as Codex CLI. You can make a model the default from the model menu in the message box, too, and `eva lanes` shows the same order in the terminal.
+- When a model account stops working, the Models page says when and why in plain words and puts the repair in front. You can change its key under **Manage** without losing its models or chats. A model has the same name there, in chats, on cards, in menus and in the terminal.
+- Ask Eva in Chat to change the default model or what takes over, for example "make Gemini my default". She shows a card first.
+- Eva Native can use the models of your ChatGPT plan through the Codex program on Eva's computer, in Chat, Work, routines, agents, `eva run --account chatgpt`, `eva chat --local --account chatgpt` and the model order. Only Eva's tools and approvals are part of the conversation, and Eva never reads the sign-in.
+- When no API account, model server or lane is set up, Eva Native uses a ChatGPT sign-in it finds in Codex without being told.
+- Eva takes a model's context length, longest answer and thinking levels from the service's own list and says when a value is a guess. A level that a model does not know becomes the nearest one it has, and a level that a service refuses is left out instead of ending the turn.
+- **Models** starts with what you use now and what was found on this computer: sign-ins, keys in the environment and running model servers.
+- Chat, Work, agents, routines and the defaults share one model menu. Search the models of all your accounts, filter by provider, mark favourites and choose the effort beside a model. **Edit models** decides what the menu shows, and **Add custom model** takes any model ID. Choose a model and Eva picks the program that can use its account.
+- **Models** is one page with your defaults and one row for each account. `eva models menu`, `on`, `off`, `add`, `refresh` and `use` do the same in the terminal.
+- A routine and an agent can have a model and effort of their own, and a running Work session with Eva Native, Codex or Claude Code can change them.
+- Each service gets only an effort level it takes, and Eva says when another level was used. Codex, Claude Code and Antigravity take a model and effort through their own options.
+- Eva calls an agent signed in only after the agent's own status command says so. A key found in the environment is used by name and never copied.
+- When a model stays silent for its whole time limit, the next one in your order answers. When none answers, the message names one next step.
+- A setup file moves connections and choices to another computer without keys and says what it left out.
+
+### Eva Native and `eva run`
+
+- Chat and Work of Eva Native fit a small model window: with 8,192 tokens about two thirds are free for the conversation at the first message, where Chat could not start before. Tools and explanations that a request does not need wait until they are needed; larger windows are unchanged.
+- After Eva shortens a long chat in a small window, the model is told to read a file or page again before it says that it does not know something.
+- The last check of a goal knows what you answered during the work, so it no longer refuses a finished goal because it saw no proof of your answer.
+- Eva Native gets along much better with a small context window: a long conversation is shortened once with room to spare, so a local model no longer reads everything again at every step.
+- When a model writes the same passage again and again, Eva stops the reply and asks once more, instead of keeping you waiting for minutes. If a model server closes the connection without a word, Eva asks again instead of showing an empty answer.
+- Eva asks you only what she can neither find out nor sensibly choose herself, and her questions appear quickly with local models.
+- Persistent sessions write their results into the files as they go, keep one task list after a restart, and tell you when the model server is back.
+- The page of a Work session says when the model is thinking, and **Stop turn** ends it at once.
+- Work with Eva Native goes on after a restart: Resume continues the request that was cut, a Persistent goal keeps its changed files and unanswered steps, and its report keeps what earlier task lists finished.
+- You can steer Eva Native from the page while it works, and name another connected model without its version to get the button that switches to it.
+- Eva Native now gives a model the room it really has: your setting, what a model server on this computer has loaded, a limit learned for that model, or a known Gemini size. Before, `eva run` assumed a small window, forgot what it had read and read it again. `--window <TOKENS>` sets it by hand.
+- `eva run` is made for scripts. Only the answer goes to standard output, `--json` gives one result with the answer, tokens, steps and session, and the exit code says how it ended. Pipe text in, for example `git diff | eva run "Review this change"`. The old one-event-per-line output of `--json` is now `--output-format stream-json`.
+- Tool steps work with OpenAI, OpenRouter, xAI, DeepSeek, Mistral, Groq, Together, llama.cpp, LM Studio, Ollama, vLLM and Vertex in the form each one uses. A field that a server refuses is left out, and a server that is briefly unwell is asked again.
+- Your newest message is always sent whole, even when a long task makes Eva summarize earlier steps. A shortened tool result says what is missing and how to read it again.
+- Long command output keeps its start and its end, so the error at the end of a log is not lost. A command that leaves a program running in the background no longer blocks the answer.
+- A command may run for 2 minutes unless the agent asks for more, up to your limit: `--command-timeout` in the terminal, `command_limit_secs` under `[harness]` in `eva.toml`. The question before a command names its folder and its time.
+- Long tasks can finish. The step limit is now 500 for `eva run` and `eva chat --local`, 200 for Chat and Work with Eva Native (`max_steps` under `[harness]` in `eva.toml`) and 100 for routines.
+- `eva run --check "COMMAND"` lets your own command decide when the work is done. When it fails, the model reads why and goes on, up to `--check-rounds` times. Exit code 6 says that it still fails.
+- Models that learned another agent program are understood when they use its names for the arguments of file, search and command tools. You approve the call exactly as it will run. When an argument is missing, one answer lists all that the tool takes.
+- When the text of an edit is in a file more than once, the model is shown the places so that it can pick the right one. When a file changed after you saw the change to it, Eva asks again.
+- A server that a command starts with `&` goes on when the command runs out of time. A line that a program prints again and again is shown once with its count.
+- Eva counts what she really sends and goes on from the size the server reported, so a long conversation is shortened in time and the whole answer still fits.
+- A local model that cannot use tools is named before the first task. A sign-in that runs out during a task on Vertex is renewed once, and a refusal because of an empty balance is explained.
+- Eva Native can use plugins with very many tools, reads text files that a plugin returns and sees the end of a long plugin result.
+- `eva run`, `eva chat --local` and Work sessions with Eva Native start from a short prompt and six tools for files and commands. The other tools wait until the model asks for them. The model learns the folder, the date, the Git state and the project's `AGENTS.md` or `CLAUDE.md`, and the rules file of a folder when a step first touches that folder.
+- The model writes one line for the shell instead of a program with a list of arguments. In **Smart** and **Ask for changes**, a line such as `cargo test 2>&1 | tail -5` runs without a question when every part of it is a recognised test, build, linter or read.
+- A reply that breaks off is asked for again, so one hiccup of a model server no longer ends a long task. Eva sends a model its own thinking back while a turn runs, corrects harmless mistakes in the arguments of a call, and shows the closest lines when an edit does not match.
+- Eva asks a model on your own server for a medium effort level when you chose none, or for the nearest level that server takes. Before, some models then thought at their highest level, which could take minutes.
+- You can choose the level for such a model in Chat, Work, agents, accounts and lanes, with `--thinking` for `eva run` and `eva chat --local`, with `eva work start --effort`, and with the setting `local.thinking_level`. Eva offers only the levels the server says it takes, and **Model's own** leaves the level to the model. When your server refuses a level, Eva goes on without it.
+- When a file, folder or program is not found, the tools name the likely one. Search leaves out build output and says so, reads UTF-16 files and is not caught by links that lead in a circle.
+- Eva Native on Google Vertex AI waits up to 45 seconds for Google's sign-in tool, asks it once more when it is too slow, and says after a few seconds what it is waiting for. A missing sign-in is still reported at once.
+- `eva run` and `eva chat --local` can reach Gemini on Vertex AI through a relay of your own, without `gcloud`: set `EVA_VERTEX_BASE_URL` (or `--server`) and `EVA_VERTEX_RELAY_KEY`. Plain `http://` works only on this computer and, with that key, in your own network.
+- `eva run` ends in an orderly way on SIGTERM (macOS and Linux): it stops the running step, prints its result and ends with exit code 130. With `--output-format stream-json` it prints a `usage` line with the tokens so far after every reply of the model.
+
+### Measuring
+
+- `eva-evals compare` shows the tokens and seconds of every changed task and says in plain words whether a difference is larger than chance. It can also compare two agents from a saved `eva-evals agents` report.
+- `eva-evals` shows tokens per solved task and, with `--repeat`, the likely range of the share that passed. A number that an agent does not tell is shown as unknown instead of 0.
+- `--level long` is for tasks of up to 30 minutes and 400 steps. The measuring guide has ready programs to compare Eva with Goose, OMP, Pi and FreeHand on the same model.
+
+### OMP
+
+- OMP in Work keeps all its own tools next to the plugin tools you choose, in a separate worktree too, and gets them back on resume. **Only these tools** stays as the limited choice.
+- Work shows how full OMP's history is, lets you shorten it, lists its helpers with Open, Message and Stop, takes images and shows plans with Approve and Refine. Type `/` for OMP's commands. Copy a session or export it as a web page.
+- Give an OMP session skills that Eva allows. Eva asks before OMP starts a helper, and before OMP's own settings would skip a question.
+- A session whose model is gone continues with another one that you pick.
+
+### Agents, screens and other computers
+
+- Open the whole Eva of another computer with one press, from the menu at the top left, from its card in **Computers** or with `eva machines open NAME`: her chats, agents, models and Work, signed in, over the SSH connection you already have. When the connection breaks or this computer was asleep, the page says so and goes on by itself. An Eva that is stopped there can be started from here.
+- The sign-in of the other Eva stays in the memory of the opened page. No agent, routine or phone can open another computer’s Eva.
+- **Computers**, **Agents** and `eva machines agents` show first who works on another computer: the sessions of the Eva there and the agents she did not start, each with its program, folder, tmux session, title and when it last wrote. When a computer does not answer, its last answer stays with its age.
+- Choose an agent on another computer to see the text its tmux pane shows now. Lines that seem to hold a password or key are hidden, and nothing can be typed there.
+- Start, follow, answer and stop an agent on another computer from the page **Computers**, also on your phone. For each agent you choose whether it may use your other computers: **Off**, **Look only** or **Look and work**. Eva herself starts with **Look and work**, every other agent with **Off**. Eva asks before she starts anything there, and a risky command comes back to you with its reason.
+- On a Mac, agents work in a small browser of their own, so your Chrome opens windows as usual while they work. Eva asks once and gets it from Google (about 100 MB).
+- An agent with its own list of tools gets only those, in Chat, Work and routines alike. A new switch, **May use the internet**, turns off web search and page reading for one agent, and new agents that may only read start with it off.
+- When you chose a model for an agent, no other model answers in its place, also in a chat from Telegram.
+- The Screen panel and the chat show the same button, and **Give control** is one press. After you were away from the page, a complete answer has no button any more.
+- Agents use web pages by numbered items, look again when a page changed and stop at private fields. Watch the screen live next to its approvals. Only plain clicks can be allowed for a whole site.
+- Agents can search the web without a key or an account. Eva asks your own search service first, then DuckDuckGo, Parallel, Keenable and Exa, and moves on in the same call when one does not answer. **Settings > Web search** chooses the first source, takes a SearXNG address or turns search off.
+- The sign-in window opens the pages where you sign in, and each site can be opened again at any time. After **I've signed in** Eva checks every site and shows whether it still asks for a sign-in.
+- Eva recognises checks for robots, never answers them, and asks you to take over when the page itself is needed. A routine names the site as unread and goes on.
+- At the Balanced and Turbo levels an agent opens public web pages and goes back in its own browser without asking. Clicking, typing, sending, downloads and private addresses still ask, and at the Safe level everything does.
+- See and manage the Eva on another saved computer over SSH: its agents, routines, live sessions and what needs you. Copy an agent there or back after reviewing every text. Routines arrive switched off, and chats, notes, keys and sign-ins are never sent. New commands: `eva overview`, `eva machines agents` and `eva machines copy-agent`.
+- The companion shows what Eva is really doing, can be moved, keeps away from buttons and text, and no longer gets stuck after an interrupted drag.
+- Add another computer on the page **Computers** with its address, your user name and its password. Eva uses the password once to add a key of its own there and never stores it. Where no password is taken, it gives you one line to paste.
+- Before the first sign-in Eva shows the key of the other computer for you to compare, and it stops when a known computer suddenly shows another key. Each saved computer is one card that says plainly why it cannot be used.
+- Eva can replace a screen helper that it did not install itself, and keeps the old file beside the new one.
+
+### Memory and skills
+
+- Eva Native writes and improves skills of its own while it works and after a correction or a hard task. Each change is one line with **See** and **Undo**. **Skills → Eva learns by herself** can ask you first or be switched off.
+- Ask Eva Native for a skill in Chat or Work, and it shows up to three from the public hubs with what each one holds, its licence and the result of Eva's check. The Skills page offers the same search.
+- Eva Native uses skill folders that are links, so skills you share between agent programs reach her too.
+- Eva takes no skill that hides a program in a `node_modules` folder or tells an agent to run one as soon as it is added, as thousands of fake skills in public lists did in December 2026. It skips such a skill folder on your computer too, and asks before a command such as `npx skills add`.
+- Eva ranks notes and earlier answers by fit, age and use with a small Rust module on your computer, `eva-recall`. Edit, replace and undo notes, and choose between two similar rules.
+- After a correction, a stated wish or a hard task, Eva looks back with the model that answered. What she learns goes into a skill of her own. A note, or a better version of a skill of yours, waits as a draft: you see the changed lines first and can undo them.
+
+### Terminal
+
+- `eva history --all` lists the earlier sessions of every folder, with `--words` to search and `--before` for the next page. An ID is enough to show, resume or carry a session, whatever folder it ran in.
+- `eva machines agents NAME --screen SESSION` prints what the terminal of an agent on another computer shows, with passwords and keys hidden.
+- `eva plugins who` shows or chooses which agents may use an app.
+- `eva` by itself opens a home screen with what needs you, agents, chats, Work and projects. `eva chat` uses the same agents, chats and approvals as the web interface when Eva is running.
+- An approval in the terminal takes only a key pressed after it appeared. `eva work` lists, opens, names, archives and answers Work sessions. The older name `eva session` still works.
+
+### Health
+
+- `eva doctor --fix` and **Settings → Health checks** repair a broken settings file, open file permissions or an old model server record, keep a copy and show the change first. Eva starts with the last working settings when the file is broken.
+
+### Updating and going back
+
+- Eva opens the data of 0.24.1 as it is. Copy the data folder before you update: that copy is the safe way back.
+- If you go back to Eva 0.24.1, it shows your agents and opens conversations written from this version on. Later choices of an agent, such as no internet, are kept for when you return. An app that you turned off or limited to some agents is closed there instead of open to every agent. The [maintenance guide](docs/maintenance.md#going-back-with-newer-data) says what else an older version does with newer data.
+
+### Pages
+
+- Settings, Connections and an empty Work page use fewer and plainer words. `eva try` signs in your browser with a link that works once.
+- Every page has the same heading, spacing and words. The menu follows the order in which people need the pages.
+
+### Fixed
+
+- A yes counts in the first and in the last moment of a question. Before, a very fast answer could close the card while the agent went on waiting, and a very late one could say approved while the step did not run.
+- The message box names the model that really answers when a model of an account is the default for new chats.
+- A message sent right after Chat opens goes at the first press. Before, Eva could answer that the conversation had changed. Enter while Chat is still loading is kept and goes as soon as the page is ready, or the page says what is missing.
+- When the model, access or rights of an agent were changed elsewhere, Chat says so, and a refused message is never lost, even if you typed on in the meantime.
+- The cursor stays in its field in Build and Settings while the page reads more in the background.
+- A routine that watches a folder also starts when a file is deleted there.
+- A local request could end with "Invalid argument" in place of its answer on a busy Mac.
+- On a busy computer the answer of another agent's program that had just ended could be lost, and Chat said that it finished without returning text. Eva now waits a moment for its last lines.
+- An Eva started from the terminal menu keeps running when the terminal closes and can be stopped with `eva service stop`, and a new folder made for a task is no longer made a second time inside itself.
+- Reading a web page with a broken tag could hang a session.
+- The archive in the chat list stays open when the list is drawn again right after you open it.
+- Finished steps are no longer lost with "database is locked" when two parts of Eva write at the same time.
+- Opening **Plugins** no longer makes macOS ask for your Keychain after Eva was updated. Eva only looks whether a key is saved. macOS can still ask when an app is used.
+- When a saved plugin key is unavailable, Eva suggests unlocking the host's credential vault before replacing the key.
+- The computer check recognizes valid Chat engines, `chat_mode`, `[freehand]` and `[terminal]`. It still flags misspelled settings.
+- The Windows tray finds Eva at her last working address when any setting in `eva.toml` has a wrong value.
+- When your message has an attached file, Eva Native drafts a note for review instead of saving it directly.
+- **Notes for every chat** stays open and shows its result when Settings is drawn again.
+- A command with an argument that Eva does not know no longer runs on its own in Work; Eva asks first.
+- A model that writes a long file slowly is no longer cut off after four minutes.
+- On macOS and Linux, the commands of Eva Native, Codex and Claude Code end when Eva stops.
+- An answer from Vertex that breaks off is no longer shown as complete.
+- Chat keeps an edit, its files and a refused question in their own chat when you open another one.
+- The terminal chat keeps the model, apps and text you chose when a message is refused, and `eva resume` finds older chats and Work sessions by ID.
+- Today no longer says that nothing needs you while another computer does.
+- An agent's browser no longer reports a step that did not happen and cannot open Eva's own port under any name.
+
 ## [0.24.1] - 2026-12-21
 
 ### Fixed

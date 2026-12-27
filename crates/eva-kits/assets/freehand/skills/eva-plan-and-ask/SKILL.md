@@ -1,7 +1,7 @@
 ---
 name: eva-plan-and-ask
 description: "Gather evidence first, ask batched clarifying questions via eva_ask_user, and write a concrete plan before risky or ambiguous edits."
-license: LicenseRef-MITNC-1.0
+license: MIT
 metadata:
   source: eva
   version: "0.1.0"

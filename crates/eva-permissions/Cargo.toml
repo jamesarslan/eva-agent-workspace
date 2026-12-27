@@ -1,0 +1,24 @@
+[package]
+name = "eva-permissions"
+version = "0.28.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme.workspace = true
+description = "What Eva may do on this computer: the state of each permission and how to ask for it."
+publish = false
+
+[dependencies]
+eva-notify = { path = "../eva-notify" }
+eva-setup = { path = "../eva-setup" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+eva-doctor = { path = "../eva-doctor" }
+eva-endpoints = { path = "../eva-endpoints" }
+tempfile = "3"
+
+[lints]
+workspace = true

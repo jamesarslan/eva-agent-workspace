@@ -4,7 +4,7 @@ import { clear, el, formatDateTime } from "./dom.js";
 import { chip, commandBox, empty, mark, notice, panel, skeleton } from "./components.js";
 
 const COMMAND_PREFIX_RE =
-  /^(?:sudo|chmod|chown|systemctl|brew|apt(?:-get)?|dnf|yum|pacman|eva|wb|ollama|docker|git|curl|winget|cargo|rustup|npm|npx|python3?|pip3?|ssh(?:-keygen)?|mkdir|export|setx)\s+/i;
+  /^(?:sudo|chmod|chown|systemctl|brew|apt(?:-get)?|dnf|yum|pacman|eva|wb|ollama|docker|git|curl|winget|cargo|rustup|npm|npx|python3?|pip3?|ssh(?:-keygen)?|mkdir|export|setx)\s+/;
 
 function finishSentence(text) {
   const clean = String(text || "")
@@ -144,7 +144,7 @@ function formatBackend(backend) {
 
 function formatOs(os, arch) {
   const osName =
-    os === "darwin" ? "macOS" : os === "windows" ? "Windows" : os === "linux" ? "Linux" : os || "Unknown";
+    os === "darwin" || os === "macos" ? "macOS" : os === "windows" ? "Windows" : os === "linux" ? "Linux" : os || "Unknown";
   return arch ? osName + " (" + arch + ")" : osName;
 }
 
@@ -220,6 +220,36 @@ function buildHardwarePanel(hwReport) {
   return p.el;
 }
 
+/** One check. `action` takes the place of the written next step when Eva can do it herself. */
+export function doctorRow(row, action = null) {
+  const isFail = String(row.status || "").toLowerCase() === "fail";
+  const parsedFix = !action && row.fix ? parseDoctorFix(row.fix) : null;
+  const fixNode =
+    parsedFix && (parsedFix.sentence || parsedFix.command)
+      ? el(
+          "div",
+          { class: "doctor-fix" + (isFail ? " is-fail" : "") },
+          parsedFix.sentence
+            ? el("p", { class: "doctor-fix-text", text: parsedFix.sentence })
+            : null,
+          parsedFix.command ? commandBox(parsedFix.command) : null,
+        )
+      : null;
+  return el(
+    "div",
+    { class: "row" },
+    mark(doctorMarkState(row.status)),
+    el(
+      "div",
+      { class: "row-main" },
+      el("span", { class: "row-title", text: row.title || row.id || "Check" }),
+      row.detail ? el("span", { class: "row-meta", text: row.detail }) : null,
+      action || fixNode,
+    ),
+    el("div", { class: "row-end" }, chip(doctorStatusLabel(row.status), doctorChipKind(row.status))),
+  );
+}
+
 function buildDoctorPanel(doctorReport) {
   const rows = Array.isArray(doctorReport && doctorReport.rows) ? doctorReport.rows : [];
   const p = panel("Health checks", { count: rows.length || undefined });
@@ -229,39 +259,22 @@ function buildDoctorPanel(doctorReport) {
     return p.el;
   }
 
-  const list = el("div", { class: "rows" });
-  for (const row of rows) {
-    const isFail = String(row.status || "").toLowerCase() === "fail";
-    const parsedFix = row.fix ? parseDoctorFix(row.fix) : null;
-    const fixNode =
-      parsedFix && (parsedFix.sentence || parsedFix.command)
-        ? el(
-            "div",
-            { class: "doctor-fix" + (isFail ? " is-fail" : "") },
-            parsedFix.sentence
-              ? el("p", { class: "doctor-fix-text", text: parsedFix.sentence })
-              : null,
-            parsedFix.command ? commandBox(parsedFix.command) : null,
-          )
-        : null;
-    list.append(
-      el(
-        "div",
-        { class: "row" },
-        mark(doctorMarkState(row.status)),
-        el(
-          "div",
-          { class: "row-main" },
-          el("span", { class: "row-title", text: row.title || row.id || "Check" }),
-          row.detail ? el("span", { class: "row-meta", text: row.detail }) : null,
-          fixNode,
-        ),
-        el("div", { class: "row-end" }, chip(doctorStatusLabel(row.status), doctorChipKind(row.status))),
-      ),
-    );
+  // What needs attention stays open. The rest is one line until someone wants the details.
+  const fine = rows.filter((row) => doctorMarkState(row.status) === "ok");
+  const skipped = rows.filter((row) => String(row.status).toLowerCase() === "skip");
+  const open = rows.filter((row) => !fine.includes(row) && !skipped.includes(row));
+  if (open.length) p.body.append(el("div", { class: "rows" }, open.map((row) => doctorRow(row))));
+  if (fine.length) {
+    const count = fine.length + (fine.length === 1 ? " check is" : " checks are") + " fine";
+    p.body.append(el("details", { class: "doctor-fine", id: "computer-checks-fine" },
+      el("summary", {}, mark("ok"), el("span", { text: open.length ? count : "Everything works. All " + count + "." })),
+      el("div", { class: "rows" }, fine.map((row) => doctorRow(row)))));
   }
-
-  p.body.append(list);
+  if (skipped.length) {
+    p.body.append(el("details", { class: "doctor-fine", id: "computer-checks-skipped" },
+      el("summary", {}, mark("idle"), el("span", { text: skipped.length + " skipped. They are for things you do not use here." })),
+      el("div", { class: "rows" }, skipped.map((row) => doctorRow(row)))));
+  }
   return p.el;
 }
 
@@ -349,7 +362,7 @@ export function renderComputer(root, { loading, refreshing, error, hardware, doc
         el("h1", { class: "title", text: "This computer", tabindex: -1 }),
         el("p", {
           class: "lede",
-          text: "Hardware, health checks, and local model servers running on this machine.",
+          text: "What this computer has, whether everything Eva needs works, and which model servers run here.",
         }),
         checkedAt
           ? el("p", { class: "checked-stamp", text: "Last checked " + formatDateTime(checkedAt) })

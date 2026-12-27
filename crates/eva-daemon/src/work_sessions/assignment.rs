@@ -178,7 +178,7 @@ impl Assignment {
                 ));
             }
             let policy =
-                agent_spaces::plugin_policy(cfg, &self.agent_id, spec.cap, Some(&spec.prefs));
+                agent_spaces::plugin_policy(cfg, &self.agent_id, spec.cap, Some(&spec.prefs), &db.data_dir(), None);
             if req
                 .omp_plugins
                 .iter()
@@ -191,7 +191,7 @@ impl Assignment {
             }
         }
         if role.is_some_and(|r| r.prefs.options.ask_changes)
-            && trust == TrustMode::ExperiencedEngineer
+            && matches!(trust, TrustMode::Edits | TrustMode::ExperiencedEngineer)
         {
             return Err(WorkSessionError::bad_request(
                 "agent_asks",

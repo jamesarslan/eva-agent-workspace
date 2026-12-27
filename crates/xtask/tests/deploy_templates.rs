@@ -23,7 +23,11 @@ const REQUIRED_FILES: &[&str] = &[
     "deploy/packaging/eva.rb",
     "deploy/packaging/eva.json",
     "deploy/packaging/winget-eva.yaml",
-    "deploy/packaging/build-linux-packages.sh",
+    "deploy/packaging/linux/eva.desktop",
+    "deploy/packaging/linux/eva-d.service",
+    "deploy/packaging/linux/check.sh",
+    "deploy/packaging/windows/eva.iss",
+    "deploy/packaging/windows/check.ps1",
     "docs/hosting.md",
     ".github/workflows/ci.yml",
     ".github/workflows/release.yml",
@@ -582,4 +586,60 @@ fn third_party_actions_are_pinned_to_a_full_commit() {
         }
     }
     assert!(checked > 0, "no third-party actions were found to check");
+}
+
+/// The installer, the tray and the notifications name the same things to Windows.
+#[test]
+fn the_windows_installer_agrees_with_the_programs() {
+    let root = workspace_root().expect("workspace root");
+    let installer = read_repo_file(&root, "deploy/packaging/windows/eva.iss").replace("\r\n", "\n");
+    let programs = read_repo_file(&root, "crates/eva-setup/src/windows_app.rs");
+    let notice = read_repo_file(&root, "crates/eva-notify/src/windows.rs");
+
+    let id = "Eva.Workspace";
+    assert!(programs.contains(&format!("APP_ID: &str = \"{id}\"")));
+    assert!(notice.contains(&format!("$id='{id}'")));
+    assert!(installer.contains(&format!("AppUserModelID: \"{id}\"")));
+    for key in [r"Software\Classes\AppUserModelId\Eva.Workspace", r"Software\Classes\eva\shell\open\command", r"Software\Microsoft\Windows\CurrentVersion\Run"] {
+        assert!(programs.contains(key) && installer.contains(&format!("Subkey: \"{key}\"")), "{key}");
+    }
+    // The page is the last word, and Eva starts without a window at sign-in, as in `windows_app`.
+    for command in [r#"\eva-tray.exe"" --page ""%1""""#, r#"\eva-tray.exe"" --no-open""#] {
+        assert!(installer.contains(command), "{command}");
+    }
+
+    // For this person only, without an administrator, and all the programs of a bundle.
+    assert!(installer.contains("\nPrivilegesRequired=lowest\n") && !installer.contains("HKLM"));
+    assert!(installer.contains(r"DefaultDirName={localappdata}\Programs\Eva"));
+    for program in xtask::runner::shipped_bins_for_os("windows") {
+        assert!(installer.contains(&format!("\\bin\\{program}.exe\"; DestDir: \"{{app}}\"")), "{program}");
+    }
+    let icon = fs::read(root.join("brand/png/eva.ico")).expect("read eva.ico");
+    assert_eq!(&icon[..4], [0, 0, 1, 0]);
+}
+
+#[test]
+fn the_release_builds_checks_and_publishes_every_installer() {
+    let root = workspace_root().expect("workspace root");
+    let release = read_repo_file(&root, ".github/workflows/release.yml");
+    for needle in [
+        "linux-packages target/dist/",
+        "deploy/packaging/linux/check.sh",
+        "deploy/packaging/windows/eva.iss",
+        "deploy/packaging/windows/check.ps1",
+        "mac-app target/release target/dist",
+    ] {
+        assert!(release.contains(needle), "release.yml missing `{needle}`");
+    }
+    let publish = release.split("gh release create").nth(1).expect("a publishing step");
+    let publish = publish.lines().find(|line| line.trim_end().ends_with("SHA256SUMS")).expect("the list of files");
+    for kind in ["Eva-*.exe", "Eva-*.dmg", "eva_*.deb", "eva-*.rpm", "eva-*.tar.gz", "eva-*.zip"] {
+        assert!(publish.split_whitespace().any(|word| word == kind), "{kind} is not published");
+        assert!(release.contains(&format!("target/dist/{kind}")) && release.contains(&format!("dist-all/{kind}")), "{kind}");
+    }
+    // A secret reaches a step through its environment and never a command line.
+    for line in release.lines().filter(|line| line.contains("secrets.EVA_")) {
+        let (name, value) = line.trim().split_once(": ").expect("NAME: ${{ secrets.X }}");
+        assert!(name.chars().all(|c| c.is_ascii_uppercase() || c == '_') && value.starts_with("${{ secrets."), "{line}");
+    }
 }

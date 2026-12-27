@@ -63,7 +63,9 @@ To print the local address without opening a browser, run `eva open --print`.
 
 ## 5. Sign in
 
-Copy your sign-in token to the clipboard without printing it to the terminal, then paste it into the sign-in screen:
+`eva open` signs your browser in with a one-time link on this computer, so there is nothing to do.
+
+For another browser, or if you signed out, copy your sign-in token to the clipboard without printing it to the terminal, then paste it into the sign-in screen:
 
 ```sh
 eva setup token --copy
@@ -73,13 +75,29 @@ To see where the token file is stored, run `eva setup token`.
 
 ## 6. Pick who answers
 
-Open **Check permissions** to see guidance for this computer. Select a registered project to check read access or test temporary file creation. Both tests are optional. See [first run on each computer](agent-workspaces.md#first-run-on-each-computer) for separate checks on remote hosts.
+Open **Agents** and look at the examples on the starter cards. **Try in Chat** opens a suggestion you can edit before sending. If the destination already has a draft, Eva keeps it. Search by a task such as “summarize” to find a suitable agent.
+
+| Agent | A good first task |
+|---|---|
+| Eva | Explain a project, plan a change or coordinate several agents. |
+| Forge | Investigate a test failure in a separate working copy. |
+| Dispatch | Identify messages that need decisions and prepare replies for review. |
+| Scout | Compare two documents or research a question. |
+| Sentinel | Find runs that stalled, failed or need a decision. |
+
+These are starting roles. The model, tools, projects and permissions you configure determine what an agent can use. A role alone does not connect an inbox or start a schedule. You can also inspect the agents from the terminal with `eva agents` and `eva agents show scout`.
+
+See [Choose your tools](batteries.md) for what comes with Eva. To use an agent on your phone, open **Settings → Messaging** or run `eva messaging`. The [pairing guide](messaging.md) explains access for one sender.
+
+Open **Check access** to see guidance for this computer. Select a registered project to check read access or test temporary file creation. Both tests are optional. See [first run on each computer](agent-workspaces.md#first-run-on-each-computer) for separate checks on remote hosts.
 
 **First steps** helps you choose a model, an agent and a place to work. Use **Run offline checks** if you want to test temporary files and folder memory before connecting an account.
 
-1. Choose **Connect model**. Link a separate [agent sign-in](agent-sign-ins.md) or use a [shared API or local model](model-connections.md). For OpenRouter, select the model or paste its page link. You can sign in through the browser or import a key from a text file. Paid providers can charge for prompts and tool results.
+When a model server already runs on this computer, such as Ollama or llama.cpp, First steps shows it. Choose **Use** and Chat opens with that model.
+
+1. Choose **Connect model** (or run `/login` in a terminal). Pick a [sign-in or key](agent-sign-ins.md) from the list, or use a [shared API or local model](model-connections.md). For OpenRouter, select the model or paste its page link. You can sign in through the browser or import a key from a text file. Paid providers can charge for prompts and tool results.
 2. Choose **Back to setup** or **Continue setup**. Select your agent. OMP supports Chat and Work. Pi supports Chat. With a compatible shared API account, both can use the tools you select. You can keep an installed agent’s own settings with **Agent default**.
-3. **Browse plugins** is optional. Connect only the services you want, then choose the accounts and tools to share. For a first check, see [Plugins](plugins.md).
+3. **Plugins** is optional. Connect only the services you want, then choose the accounts and tools to share. For a first check, see [Plugins](plugins.md).
 4. Choose **Chat** for a conversation or **Work** for a longer coding session. Open a saved project or choose a folder. You can create one inside the picker. Choose **Chat without a folder** to start a general conversation.
 
 For offline models, open [Models → Local models](local-models.md). From the terminal you can also use `eva serve` or preview a pack with `eva packs plan <id>`. See the [settings guide](guide.md) before changing any defaults.
@@ -92,21 +110,49 @@ For a recurring task, choose **Agents → New agent**. Pick a template and the p
 
 ## 7. Say hello
 
-If you already use Oh-My-Pi (OMP), choose it in the Chat composer. It uses its own model settings. If it points at a local server, start that server before asking a question. Choosing **Eva Native** switches back to Eva's configured models. You can try Chat without installing a pack.
+If you already use Oh-My-Pi (OMP), choose it in the menu of models beside the message. It uses its own model settings. If it points at a local server, start that server before asking a question. Choosing **Eva Native** switches back to Eva's configured models. You can try Chat without installing a pack.
 
-Once a model lane or connected agent is answering, open **Chat** in the web interface, pick a starter flow or send a short message, and switch modes (**Chat**, **Freeform**, **Plan**, **Build**) above the composer as needed.
+Once a model lane or connected agent is answering, open **Chat** in the web interface, pick a starter flow or send a short message, and choose a project and a mode under the message as needed.
 
-You can also chat from a terminal (including numbered interactive prompts whenever Eva asks clarifying questions):
+You can do the same from a terminal. Go to your project folder, run `eva` and write what you want done there:
 
 ```sh
-eva chat
+eva
 ```
+
+`eva -c` goes on with the last chat of the folder. `eva home` shows what needs you, your agents, chats, Work sessions and projects. `eva chat --agent eva` talks to the same Eva as the web interface. Type `/` for the commands. See [Commands](commands.md#eva-by-itself).
 
 Or run a single prompt:
 
 ```sh
 eva run "Say hello and tell me what you can help with."
 ```
+
+## A small bug to repair
+
+This shows in a minute how Eva works on a problem until your own test passes. You need [Node.js](https://nodejs.org) and a model that answers. Save this as `day.js` in an empty folder:
+
+```js
+function dateLabel(timestamp) {
+  return new Date(timestamp).toISOString().slice(0, 10)
+}
+
+const day = dateLabel("2026-03-06T00:30:00+09:00")
+console.log(day)
+if (day !== "2026-03-06") process.exitCode = 1
+```
+
+`node day.js` prints `2026-03-05` and ends with an error: at half past midnight on Friday in Tokyo it is still Thursday in UTC. In that folder, give Eva the task and the command that decides:
+
+```sh
+eva run --check "node day.js" "Fix only dateLabel in day.js, so that it keeps the calendar day written in the timestamp. Leave the check below it unchanged."
+```
+
+A new Eva does this without a question. At the [level Safe](safety.md#the-safety-level) she asks before each change and command: press **1** for yes. When the model says it is finished, Eva runs `node day.js` herself. If it still fails, the model sees the output and goes on. After the third failure Eva stops, says so and ends with [exit code 6](commands.md#eva-run).
+
+Open the file to see the changed line. The check covers one date, no more. To put the file back, run `eva -c` in the same folder and type `/undo`. Eva names the files and asks: press **y**. It takes back the whole job, also when the check needed two rounds.
+
+A hosted model gets the file and can charge for the request. To turn a bug report of your own into such a check, see [Worked recipes](recipes.md#turn-a-bug-report-into-a-regression-test).
 
 ## Installing beside another Eva
 
@@ -143,10 +189,9 @@ EVA_HOME=~/eva-test/home ~/eva-test/bin/eva setup --no-autostart
 EVA_HOME=~/eva-test/home ~/eva-test/bin/eva-d
 ```
 
-In another terminal, copy its token and open it (listening on port `4311` when `4310` is taken):
+In another terminal, open it (on port `4311` when `4310` is taken). The first time, this also signs your browser in:
 
 ```sh
-EVA_HOME=~/eva-test/home ~/eva-test/bin/eva setup token --copy
 EVA_HOME=~/eva-test/home ~/eva-test/bin/eva open
 ```
 
