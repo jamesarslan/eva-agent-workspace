@@ -57,7 +57,8 @@ async fn slow_server() -> (String, Arc<AtomicUsize>, Arc<AtomicBool>) {
     let server = format!("http://{}/v1", listener.local_addr().unwrap());
     let (asked, open) = (Arc::<AtomicUsize>::default(), Arc::<AtomicBool>::default());
     let (count, wait) = (Arc::clone(&asked), Arc::clone(&open));
-    let chat = move || {
+    // Read the whole POST before counting it. Dropping a late body can reset the response stream.
+    let chat = move |_: axum::body::Bytes| {
         let (count, wait) = (Arc::clone(&count), Arc::clone(&wait));
         async move {
             count.fetch_add(1, Ordering::SeqCst);
