@@ -341,8 +341,9 @@ mod tests {
     use crate::omp_rpc::{parse_allow_tool_title, translate_omp_frame};
     use serde_json::json;
 
+    // macOS may try to mount a network home for every path lookup under /home.
     #[cfg(not(windows))]
-    const PROJECT: &str = "/home/user/notes-app";
+    const PROJECT: &str = "/eva-no-such-folder/user/notes-app";
     #[cfg(windows)]
     const PROJECT: &str = "C:/Users/user/notes-app";
 
@@ -795,7 +796,7 @@ mod tests {
     fn a_read_cannot_hide_a_second_place() {
         let root = std::env::temp_dir().join(format!("eva-places-{}", uuid::Uuid::new_v4().simple()));
         let proj = root.join("my app");
-        for dir in ["my app/src", "my app/my notes", "my app two", "my", "other"] {
+        for dir in ["my app/src", "my app/my notes", "my app two", "other"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         for file in ["other/note.txt", "my app two/note.txt", "my app/my notes/a, b.md"] {
@@ -827,7 +828,6 @@ mod tests {
                 format!("{project} two/note.txt:1-5"),
                 format!("{project} two/*.txt"),
                 format!("../my app two;src"),
-                format!("{root_text}/my src"),
                 format!("https://example.com/a/../../../../other/note.txt"),
                 format!("{outside}\nProvider safety checks:"),
                 "a ".repeat(MAX_READ_PIECES + 1),
@@ -848,6 +848,13 @@ mod tests {
             }
             assert!(allowed(tool, "https://example.com/a, https://example.com/b; src", &web), "{tool}");
         }
+        // Only add this sibling after the unambiguous reads. If the temp folder
+        // contains a space, "my" can be the end of another existing path.
+        std::fs::create_dir(root.join("my")).unwrap();
+        let place = format!("{root_text}/my src");
+        for tool in ["read", "grep", "glob"] {
+            assert!(!allowed(tool, &place, &web), "{tool} {place:?}");
+        }
         let writes = |place: &str| matches!(
             evaluate(TrustMode::ExperiencedEngineer, WorkLevel::Balanced, &none, &proj, "write", &format!("Path: {place}\nContent:\nx")),
             PolicyDecision::AutoAllow { .. }
@@ -861,6 +868,28 @@ mod tests {
             assert!(!allowed("read", "my link/note.txt", &none));
             assert!(!writes("my link/note.txt"));
             assert!(!writes("settings/config.yml"));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_read_asks_when_a_spaced_path_also_names_an_outside_folder() {
+        let root = std::env::temp_dir().join(format!("eva places-{}", uuid::Uuid::new_v4().simple()));
+        let proj = root.join("my app");
+        std::fs::create_dir_all(&proj).unwrap();
+        let read = |tool: &str| {
+            let label = if tool == "grep" { "Pattern: TODO\n" } else { "" };
+            let detail = format!("{label}Path: {}", proj.display());
+            evaluate(TrustMode::Strict, WorkLevel::Safe, &HashSet::new(), &proj, tool, &detail)
+        };
+        for tool in ["read", "grep", "glob"] {
+            assert!(matches!(read(tool), PolicyDecision::AutoAllow { .. }), "{tool}");
+        }
+        std::fs::create_dir(root.join("my")).unwrap();
+        for tool in ["read", "grep", "glob"] {
+            let decision = read(tool);
+            assert!(matches!(&decision, PolicyDecision::AskHuman { reason: r, irreversible: false }
+                if r == reason::READ_OUTSIDE), "{tool} {decision:?}");
         }
         std::fs::remove_dir_all(&root).unwrap();
     }
