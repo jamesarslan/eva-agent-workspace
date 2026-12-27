@@ -20,10 +20,27 @@ fn child() {
     let wait = if how == "late" { 100 } else { 3_000 };
     let known = ask_terminal(Duration::from_millis(wait));
     let mut keys = TerminalKeys;
-    if ["keys", "late", "piped"].contains(&how.as_str()) {
+    if ["keys", "late", "piped", "split"].contains(&how.as_str()) {
         // Say which keys arrived, up to Enter.
         print!("[ready {}]", known.keys);
         std::io::stdout().flush().unwrap();
+        if how == "split" {
+            // Measure the gap at the reader. A sleep in the parent can take
+            // longer than a whole SSH escape timeout on a busy machine.
+            let wait_for_input = || {
+                let until = Instant::now() + Duration::from_secs(10);
+                while rustix::io::ioctl_fionread(std::io::stdin()).unwrap() == 0 {
+                    assert!(Instant::now() < until, "missing part of the key");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            wait_for_input();
+            assert_eq!(keys.next(Duration::from_millis(30)).unwrap(), None, "early Esc");
+            assert_eq!(rustix::io::ioctl_fionread(std::io::stdin()).unwrap(), 0, "missing first read");
+            print!("[send rest]");
+            std::io::stdout().flush().unwrap();
+            wait_for_input();
+        }
         let mut typed = String::new();
         loop {
             match keys.next(Duration::from_secs(20)).unwrap() {
@@ -270,11 +287,11 @@ fn a_new_size_is_told_at_once_while_nobody_types() {
 
 #[test]
 fn a_key_that_a_connection_cuts_in_two_is_one_key() {
-    let mut pane = Pane::with("keys", &[("SSH_CONNECTION", "192.0.2.1 1 192.0.2.2 22")], |_| {});
+    let mut pane = Pane::with("split", &[("SSH_CONNECTION", "192.0.2.1 1 192.0.2.2 22")], |_| {});
     pane.answer();
     pane.said("ready");
     pane.send("\x1b");
-    std::thread::sleep(Duration::from_millis(30));
+    pane.until("[send rest]");
     pane.send("[D");
     pane.send("a\r");
     assert_eq!(pane.said("typed"), "Lefta");
