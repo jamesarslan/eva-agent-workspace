@@ -484,9 +484,12 @@ impl<K: Keys, W: Write> Screen<K, W> {
     fn settle(&mut self) -> io::Result<()> {
         let since = self.keys.now();
         let (quiet, most) = self.keys.settles();
+        // A single output frame drawn between two jumps in width can put the work row
+        // over words already in the terminal. Give a stream one calm frame to settle.
+        let mut pause = if self.streaming() && self.ahead.is_empty() { quiet.max(CALM_PACE) } else { quiet };
         let mut last = since;
         loop {
-            let left = (last + quiet).saturating_duration_since(self.keys.now());
+            let left = (last + pause).saturating_duration_since(self.keys.now());
             if left.is_zero() {
                 break;
             }
@@ -499,6 +502,8 @@ impl<K: Keys, W: Write> Screen<K, W> {
                 }
             } else {
                 self.ahead.push_back(next);
+                // Typing and Esc still get the usual short wait.
+                pause = quiet;
             }
             if interrupt {
                 break;
@@ -507,6 +512,10 @@ impl<K: Keys, W: Write> Screen<K, W> {
         self.size = self.keys.size();
         self.pulled = true;
         Ok(())
+    }
+
+    fn streaming(&self) -> bool {
+        self.zone.work.as_ref().is_some_and(|work| work.doing == crate::Doing::Writing || self.live.holds())
     }
 
     /// Columns and rows of the window, once it keeps them.
@@ -525,9 +534,15 @@ impl<K: Keys, W: Write> Screen<K, W> {
             return self.speak();
         }
         let (columns, height) = self.window()?;
-        self.live.resize(columns, height);
         let now = self.keys.now();
         let (rows, cursor, next_change) = self.live_rows(now, columns, height, true);
+        // Layout itself can take long enough for another resize. Keep the pending text
+        // for the next draw instead of committing it at a width that no longer fits.
+        if self.streaming() && self.keys.size() != (columns, height) {
+            self.due = true;
+            return Ok(());
+        }
+        self.live.resize(columns, height);
         self.next_change = next_change;
         self.show(&rows, cursor)
     }
@@ -1412,6 +1427,77 @@ mod tests {
         s.poll(Duration::ZERO, false).unwrap();
         assert!(s.written().1 > before);
         assert_eq!(s.shown(), ["Text", "› k"]);
+    }
+
+    #[test]
+    fn a_stream_waits_for_the_last_width_in_a_resize_burst() {
+        let script = Script::new().sized(146, 24)
+            .after(5, Event::Resize(90, 24))
+            .after(160, Event::Resize(60, 24))
+            .after(160, Event::Resize(41, 24));
+        let mut s = screen(script);
+        s.editor.set("a message of some length that is typed and not sent yet");
+        s.print("word0080 word0081 word0082 word0083 word0084 word0085").unwrap();
+        s.work(Some(busy(crate::Doing::Writing, &s)));
+        s.draw().unwrap();
+        let mut term = crate::testing::Term::new(146, 24);
+        term.feed(s.live.out());
+        let before = s.live.out().len();
+        s.print(" word0086 word0087 word0088 word0089\n").unwrap();
+        assert_eq!(s.poll(wait(), true).unwrap(), None);
+        assert_eq!(s.size, (41, 24));
+        for width in [90, 60, 41] {
+            term.resize(width);
+        }
+        term.feed(&s.live.out()[before..]);
+        let text = term.all().join("").replace(' ', "");
+        assert!(text.starts_with("word0080word0081word0082word0083word0084word0085word0086word0087word0088word0089"), "{text}");
+        assert_eq!(text.matches("word").count(), 10);
+        assert_eq!(text.matches("Writing").count(), 1);
+        assert_eq!(text.matches("amessageofsomelengththatistypedandnotsentyet").count(), 1);
+    }
+
+    #[test]
+    fn a_streaming_resize_does_not_hold_back_typing_or_stop_keys() {
+        for event in [key('x'), press(KeyCode::Esc), ctrl('c')] {
+            let mut s = screen(Script::new().after(10, event.clone()));
+            s.work(Some(busy(crate::Doing::Writing, &s)));
+            let start = Keys::now(&s.keys);
+            s.settle().unwrap();
+            let limit = if is_interrupt(&event) { Duration::from_millis(10) } else { s.keys.settles().0 };
+            assert!(Keys::now(&s.keys) - start <= limit);
+            assert_eq!(s.event(Duration::ZERO).unwrap(), Some(event));
+        }
+    }
+
+    #[test]
+    fn a_resize_during_layout_preserves_the_pending_stream() {
+        struct Jump {
+            width: std::cell::Cell<usize>,
+            moving: bool,
+        }
+        impl Keys for Jump {
+            fn next(&mut self, _: Duration) -> io::Result<Option<Event>> {
+                Ok(None)
+            }
+            fn size(&self) -> (usize, usize) {
+                let width = if self.moving { self.width.replace(41) } else { self.width.get() };
+                (width, 24)
+            }
+        }
+        let keys = Jump { width: std::cell::Cell::new(60), moving: false };
+        let mut s = Screen::new(keys, Vec::new(), Paint::PLAIN, Editor::new(Vec::new(), &[]));
+        s.set_status("Writing").unwrap();
+        s.live.hold("word0086 word0087 word0088 word0089");
+        let before = s.live.out().len();
+        s.keys.moving = true;
+        s.draw().unwrap();
+        assert_eq!(s.live.out().len(), before, "a stale layout must never be written");
+        assert!(s.due && s.live.holds());
+        s.draw().unwrap();
+        assert_eq!(s.size, (41, 24));
+        let written = String::from_utf8_lossy(&s.live.out()[before..]);
+        assert_eq!(written.matches("word0086 word0087 word0088 word0089").count(), 1);
     }
 
     /// While the edge is pulled the terminal may already have another width than the one it told.
