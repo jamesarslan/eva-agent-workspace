@@ -270,6 +270,7 @@ fn run_one(env: &dyn HostEnv, key: &str) -> Vec<Row> {
 struct CachedDataDirEnv<'a> {
     inner: &'a dyn HostEnv,
     data_dir: OnceLock<PathBuf>,
+    process: OnceLock<(u32, Result<Option<ProcessIdentity>, &'static str>)>,
 }
 
 impl<'a> CachedDataDirEnv<'a> {
@@ -277,6 +278,7 @@ impl<'a> CachedDataDirEnv<'a> {
         Self {
             inner,
             data_dir: OnceLock::new(),
+            process: OnceLock::new(),
         }
     }
 }
@@ -380,6 +382,17 @@ impl HostEnv for CachedDataDirEnv<'_> {
 
     fn process_identity(&self, pid: u32) -> Option<ProcessIdentity> {
         self.inner.process_identity(pid)
+    }
+
+    fn try_process_identity(&self, pid: u32) -> Result<Option<ProcessIdentity>, &'static str> {
+        // The row and its offer share one Windows probe. A repair checks afresh.
+        if self.inner.os() == Os::Windows {
+            let (seen, result) = self.process.get_or_init(|| (pid, self.inner.try_process_identity(pid)));
+            if *seen == pid {
+                return result.clone();
+            }
+        }
+        self.inner.try_process_identity(pid)
     }
 
     fn wsl_docker(&self) -> bool {

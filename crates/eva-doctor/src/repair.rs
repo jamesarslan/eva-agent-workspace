@@ -262,6 +262,9 @@ pub fn repair(env: &dyn HostEnv, files: &dyn RepairFiles, row: &Row, dry_run: bo
     if matches!(row.status, Status::Ok | Status::Skip) {
         return Repair::new(row, Outcome::Skipped, "There is nothing to repair.");
     }
+    if row.id == "port-model" && row.repair.is_none() && env.os() == Os::Windows {
+        return Repair::new(row, Outcome::Skipped, "No repair was offered for the model server record. Run the check again.");
+    }
     let steps = match plan(env, row) {
         Ok(steps) => steps,
         Err(reason) => return Repair::new(row, Outcome::Skipped, reason),

@@ -43,6 +43,7 @@ Choose a model on another computer, send a correction while Eva works and come b
 
 ### Fixed
 
+- On Windows, `eva doctor --fix` keeps a model server’s record when Windows takes too long to say whether the server is still running.
 - While Eva works, press Enter to queue a correction. With the input empty, press Enter again when offered to send it after the current step. Eva keeps the work so far. Esc still stops the turn. [How the queue works](docs/commands.md)
 - The sidebar keeps connected computers and their new chat buttons within reach on short touch screens.
 - Smart permission checks use the same local server address as the chat, even if you leave off `/v1`.

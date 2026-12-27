@@ -147,6 +147,11 @@ pub trait HostEnv {
         None
     }
 
+    /// A failed probe is different from a process that is no longer there.
+    fn try_process_identity(&self, pid: u32) -> Result<Option<ProcessIdentity>, &'static str> {
+        Ok(self.process_identity(pid))
+    }
+
     /// Whether Docker is available inside the WSL distribution on Windows.
     fn wsl_docker(&self) -> bool {
         false
@@ -337,6 +342,11 @@ impl HostEnv for RealEnv {
 
     fn process_identity(&self, pid: u32) -> Option<ProcessIdentity> {
         real_process_identity(pid)
+    }
+
+    #[cfg(windows)]
+    fn try_process_identity(&self, pid: u32) -> Result<Option<ProcessIdentity>, &'static str> {
+        windows_process_identity(pid, run_command)
     }
 }
 
@@ -1185,35 +1195,71 @@ fn real_process_identity(pid: u32) -> Option<ProcessIdentity> {
     }
     #[cfg(windows)]
     {
-        let script = format!(
-            "$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction SilentlyContinue; \
-             if ($null -ne $p) {{ Write-Output \"$($p.CreationDate.ToFileTimeUtc())|$($p.ExecutablePath)\" }}"
-        );
-        let (code, stdout) = run_command(
-            &["powershell", "-NoProfile", "-NonInteractive", "-Command", &script],
-            Duration::from_secs(3),
-        );
-        if code != Some(0) {
-            return None;
-        }
-        let line = stdout.lines().find(|l| !l.trim().is_empty())?.trim();
-        let mut parts = line.splitn(2, '|');
-        let start_id = parts.next()?.trim().to_string();
-        if start_id.is_empty() {
-            return None;
-        }
-        let program = parts.next().unwrap_or("").trim().to_string();
-        Some(ProcessIdentity {
-            pid,
-            start_id,
-            program,
-        })
+        windows_process_identity(pid, run_command).ok().flatten()
     }
+}
+
+#[cfg(any(windows, test))]
+fn windows_process_identity(
+    pid: u32,
+    mut run: impl FnMut(&[&str], Duration) -> (Option<i32>, String),
+) -> Result<Option<ProcessIdentity>, &'static str> {
+    const UNKNOWN: &str = "Eva could not check the model server process. Its record was left alone.";
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; $p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; \
+         if ($null -eq $p) {{ 'absent' }} else {{ \"$($p.CreationDate.ToFileTimeUtc())|$($p.ExecutablePath)\" }}"
+    );
+    let args = ["powershell", "-NoProfile", "-NonInteractive", "-Command", &script];
+    // Loading CIM for the first time can take longer than one probe. A missing
+    // process gives a definite answer and needs no retry.
+    let mut probe = || run(&args, Duration::from_secs(3));
+    let (mut code, mut text) = probe();
+    if code.is_none() {
+        (code, text) = probe();
+    }
+    if code != Some(0) {
+        return Err(UNKNOWN);
+    }
+    if text == "absent" {
+        return Ok(None);
+    }
+    let (start, program) = text.split_once('|').ok_or(UNKNOWN)?;
+    if start.parse::<u64>().unwrap_or(0) == 0 || program.trim().is_empty() || program.contains(['|', '\r', '\n']) {
+        return Err(UNKNOWN);
+    }
+    Ok(Some(ProcessIdentity { pid, start_id: start.into(), program: program.into() }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_first_windows_process_probe_is_retried_once() {
+        let mut calls = 0;
+        let found = windows_process_identity(42, |args, timeout| {
+            assert!(args[4].contains("ProcessId=42"));
+            assert_eq!(timeout, Duration::from_secs(3));
+            calls += 1;
+            if calls == 1 { (None, String::new()) } else { (Some(0), r"123450|C:\demo folder\server.exe".into()) }
+        });
+        assert_eq!(found, Ok(Some(ProcessIdentity {
+            pid: 42, start_id: "123450".into(), program: r"C:\demo folder\server.exe".into(),
+        })));
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn only_a_confirmed_absence_means_a_windows_process_is_gone() {
+        for (code, text) in [(None, ""), (Some(1), "absent"), (Some(0), ""), (Some(0), "0|app"), (Some(0), "1|")] {
+            let mut calls = 0;
+            assert!(windows_process_identity(42, |_, _| { calls += 1; (code, text.into()) }).is_err());
+            assert_eq!(calls, if code.is_none() { 2 } else { 1 });
+        }
+        let mut calls = 0;
+        assert_eq!(windows_process_identity(42, |_, _| { calls += 1; (Some(0), "absent".into()) }), Ok(None));
+        assert_eq!(calls, 1);
+    }
 
     #[cfg(any(unix, windows))]
     #[test]

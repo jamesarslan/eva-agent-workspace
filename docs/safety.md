@@ -748,7 +748,7 @@ A repair runs when you ask for it: with `eva doctor --fix`, with **Fix** in Sett
 | `settings-file` | Lets your account read the file again. |
 | `settings-file`, when the file can be read but not used | Keeps the broken file as `eva.toml.broken-<time>` and puts the last settings that worked back. This is a repair of its own, with its own approval. |
 | `data-dir` | Makes the data folder and `secrets.env` private to your account. |
-| `ports` | Moves the record of a model server that is no longer running aside, as `serve.json.stale-<time>`. |
+| `ports` | Moves a stopped model server’s record to `serve.json.stale-<time>`. If Windows cannot confirm whether the server is still running, Eva leaves the record in place. |
 | `hidden-browser`, on a Mac | Ends a copy of your Chrome, Edge, Chromium or Brave that has no window and a data folder of its own, so that your browser opens again. It never ends a browser with a window or one that uses your profile. Only you can do this, on the computer where Eva runs: with **Fix** in Settings or with `eva doctor hidden-browser --fix`. An agent that runs this command for itself is refused. |
 | `small-browser`, on a Mac | Gets [the browser of your agents](agent-workspaces.md#the-small-browser-on-a-mac) from Google, about 100 MB. In a terminal only when you name it: `eva doctor small-browser --fix`. |
 

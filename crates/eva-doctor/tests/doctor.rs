@@ -85,6 +85,7 @@ struct FakeEnv {
     page: String,
     local_pages: HashMap<(u16, String), String>,
     processes: HashMap<u32, ProcessIdentity>,
+    failed_probe: bool,
     env_vars: HashMap<String, String>,
     free_bytes: Option<u64>,
     copies: FolderTotal,
@@ -130,6 +131,7 @@ impl FakeEnv {
             page: String::new(),
             local_pages: HashMap::new(),
             processes: HashMap::new(),
+            failed_probe: false,
             env_vars: HashMap::new(),
             free_bytes: Some(100 * 1024 * 1024 * 1024),
             copies: FolderTotal { complete: true, ..Default::default() },
@@ -324,6 +326,10 @@ impl HostEnv for FakeEnv {
 
     fn process_identity(&self, pid: u32) -> Option<ProcessIdentity> {
         self.processes.get(&pid).cloned()
+    }
+
+    fn try_process_identity(&self, pid: u32) -> Result<Option<ProcessIdentity>, &'static str> {
+        if self.failed_probe { Err("Process check failed.") } else { Ok(self.process_identity(pid)) }
     }
 
     fn wsl_docker(&self) -> bool {
@@ -961,6 +967,37 @@ fn test_port_states() {
     assert_row(&rows[0], Status::Warn, "stale", "eva serve stop");
     assert!(rows[0].fix.contains("eva endpoints http://127.0.0.1:10532"));
     assert!(rows[0].fix.contains("eva serve --port N"));
+}
+
+#[test]
+fn an_uncertain_server_identity_never_offers_or_performs_a_repair() {
+    use eva_doctor::{repair, DiskFiles, Outcome};
+
+    let tmp = TempDir::new("eva-doc-server");
+    let mut env = FakeEnv::new(tmp.path());
+    env.os = Os::Windows;
+    let path = env.data_dir.join("run").join("serve.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let record = r#"{"pid":42,"port":10532}"#;
+    fs::write(&path, record).unwrap();
+    env.files.insert(path.to_string_lossy().into_owned(), record.into());
+    let row = |e: &FakeEnv| run(e, Some(&["ports"]), false).unwrap().remove(0);
+    let shown = row(&env);
+    assert!(shown.repair.is_some(), "a missing process allows repair of an older record");
+    env.failed_probe = true;
+    let unknown = row(&env);
+    assert_eq!(unknown.status, Status::Warn);
+    assert!(unknown.detail.contains("Process check failed") && unknown.repair.is_none());
+    assert_eq!(repair(&env, &DiskFiles, &shown, false).outcome, Outcome::Skipped);
+    env.failed_probe = false;
+    // The full CLI asks about all warnings. A later successful probe must not
+    // turn an unavailable check into a repair that was never offered.
+    assert_eq!(repair(&env, &DiskFiles, &unknown, false).outcome, Outcome::Skipped);
+    assert_eq!(fs::read_to_string(&path).unwrap(), record);
+    env.processes.insert(42, ProcessIdentity { pid: 42, start_id: "10".into(), program: "app".into() });
+    assert!(row(&env).repair.is_none(), "a live PID with no saved identity is ambiguous");
+    assert_eq!(repair(&env, &DiskFiles, &shown, false).outcome, Outcome::Skipped);
+    assert_eq!(fs::read_to_string(path).unwrap(), record);
 }
 
 #[test]

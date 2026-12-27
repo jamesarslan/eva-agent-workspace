@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 use crate::env::{first_line, quote_path, CommandOutcome, HostEnv};
 use crate::settings::{hide_values, last_good_path, path_in_use, problem_with, SettingsProblem};
-use crate::{Os, ProcessIdentity, Row, Status};
+use crate::{Os, Row, Status};
 
 /// Maximum time allowed for checking whether Google application-default credentials work.
 pub const GOOGLE_SIGNIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -485,12 +485,18 @@ struct ServeRecord {
     model_id: String,
 }
 
-fn is_same_process(record: &ServeRecord, identity: &ProcessIdentity) -> bool {
-    identity.pid == record.pid
+fn server_running(env: &dyn HostEnv, record: &ServeRecord) -> Result<bool, &'static str> {
+    let Some(identity) = env.try_process_identity(record.pid)? else {
+        return Ok(false);
+    };
+    if env.os() == Os::Windows && (record.process_start_id.is_empty() || record.process_program.is_empty()) {
+        return Err("The record does not identify the running program. Eva left it alone.");
+    }
+    Ok(identity.pid == record.pid
         && !record.process_start_id.is_empty()
         && identity.start_id == record.process_start_id
         && !record.process_program.is_empty()
-        && identity.program == record.process_program
+        && identity.program == record.process_program)
 }
 
 fn format_unix_utc(secs: u64) -> String {
@@ -534,8 +540,7 @@ pub(crate) fn stale_serve_record(env: &dyn HostEnv) -> Result<PathBuf, String> {
                 .to_string(),
         );
     };
-    let live = env.process_identity(record.pid).is_some_and(|id| is_same_process(&record, &id));
-    if live {
+    if server_running(env, &record)? {
         return Err("Eva's model server is running. A repair does not stop it.".to_string());
     }
     let port = if record.port > 0 { record.port } else { DEFAULT_MODEL_PORT };
@@ -563,10 +568,10 @@ pub fn check_ports(env: &dyn HostEnv) -> Vec<Row> {
                 } else {
                     rec.model_id.trim()
                 };
-                let live = env
-                    .process_identity(rec.pid)
-                    .is_some_and(|id| is_same_process(&rec, &id));
-                if live {
+                let live = server_running(env, &rec);
+                if let Err(why) = live {
+                    Row::new("port-model", "Model port", Status::Warn, why, "Run the check again.")
+                } else if live == Ok(true) {
                     let since = format_unix_utc(rec.started_at);
                     if env.listening(port) {
                         Row::ok(
