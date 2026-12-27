@@ -997,7 +997,17 @@ fn an_uncertain_server_identity_never_offers_or_performs_a_repair() {
     env.processes.insert(42, ProcessIdentity { pid: 42, start_id: "10".into(), program: "app".into() });
     assert!(row(&env).repair.is_none(), "a live PID with no saved identity is ambiguous");
     assert_eq!(repair(&env, &DiskFiles, &shown, false).outcome, Outcome::Skipped);
-    assert_eq!(fs::read_to_string(path).unwrap(), record);
+    assert_eq!(fs::read_to_string(&path).unwrap(), record);
+
+    let legacy = r#"{"pid":42,"process_start_id":"10","process_program":"d?mo.exe","port":10532}"#;
+    fs::write(&path, legacy).unwrap();
+    env.files.insert(path.to_string_lossy().into_owned(), legacy.into());
+    env.processes.get_mut(&42).unwrap().program = "démo.exe".into();
+    assert!(row(&env).repair.is_none(), "a different path spelling is not proof of PID reuse");
+    assert_eq!(repair(&env, &DiskFiles, &shown, false).outcome, Outcome::Skipped);
+    assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+    env.processes.get_mut(&42).unwrap().start_id = "20".into();
+    assert!(row(&env).repair.is_some(), "a different birth confirms reuse");
 }
 
 #[test]

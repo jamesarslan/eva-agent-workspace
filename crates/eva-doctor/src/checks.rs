@@ -489,8 +489,14 @@ fn server_running(env: &dyn HostEnv, record: &ServeRecord) -> Result<bool, &'sta
     let Some(identity) = env.try_process_identity(record.pid)? else {
         return Ok(false);
     };
-    if env.os() == Os::Windows && (record.process_start_id.is_empty() || record.process_program.is_empty()) {
-        return Err("The record does not identify the running program. Eva left it alone.");
+    if env.os() == Os::Windows {
+        // Older records may have lost non-ASCII path characters in PowerShell.
+        // A different spelling alone cannot establish that the PID was reused.
+        if record.process_start_id.is_empty() || record.process_program.is_empty()
+            || (identity.start_id == record.process_start_id && identity.program != record.process_program)
+        {
+            return Err("The record does not identify the running program. Eva left it alone.");
+        }
     }
     Ok(identity.pid == record.pid
         && !record.process_start_id.is_empty()

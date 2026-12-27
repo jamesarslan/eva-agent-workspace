@@ -346,7 +346,7 @@ impl HostEnv for RealEnv {
 
     #[cfg(windows)]
     fn try_process_identity(&self, pid: u32) -> Result<Option<ProcessIdentity>, &'static str> {
-        windows_process_identity(pid, run_command)
+        checked_windows_process(pid)
     }
 }
 
@@ -1195,8 +1195,47 @@ fn real_process_identity(pid: u32) -> Option<ProcessIdentity> {
     }
     #[cfg(windows)]
     {
-        windows_process_identity(pid, run_command).ok().flatten()
+        checked_windows_process(pid).ok().flatten()
     }
+}
+
+#[cfg(any(windows, test))]
+fn windows_start_id(ticks: u64) -> Option<String> {
+    // Serve records use the microsecond precision of Win32_Process.CreationDate.
+    // FILETIME counts 100 ns units. Preserve the integer precision of old records.
+    let birth = ticks - ticks % 10;
+    (birth != 0).then(|| birth.to_string())
+}
+
+#[cfg(windows)]
+fn checked_windows_process(pid: u32) -> Result<Option<ProcessIdentity>, &'static str> {
+    use winsafe::{co, prelude::*, HPROCESS};
+
+    const UNKNOWN: &str = "Eva could not check the model server process. Its record was left alone.";
+    if pid == 0 {
+        return Err(UNKNOWN);
+    }
+    // Read the path and birth from one handle. It cannot change owners if a
+    // process exits and Windows reuses its PID during the check.
+    let access = co::PROCESS::QUERY_LIMITED_INFORMATION | co::PROCESS::SYNCHRONIZE;
+    let process = match HPROCESS::OpenProcess(access, false, pid) {
+        Ok(handle) => handle,
+        // A missing PID can give this error. Confirm absence independently
+        // before offering to move the record. Access denied is inconclusive.
+        Err(err) if err == co::ERROR::INVALID_PARAMETER => return windows_process_identity(pid, run_command),
+        Err(_) => return Err(UNKNOWN),
+    };
+    let mut created = winsafe::FILETIME::default();
+    process
+        .GetProcessTimes(&mut created, &mut Default::default(), &mut Default::default(), &mut Default::default())
+        .map_err(|_| UNKNOWN)?;
+    let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    let start_id = windows_start_id(ticks).ok_or(UNKNOWN)?;
+    let program = process.QueryFullProcessImageName(co::PROCESS_NAME::WIN32).map_err(|_| UNKNOWN)?;
+    if program.is_empty() || process.WaitForSingleObject(Some(0)) != Ok(co::WAIT::TIMEOUT) {
+        return Err(UNKNOWN);
+    }
+    Ok(Some(ProcessIdentity { pid, start_id, program }))
 }
 
 #[cfg(any(windows, test))]
@@ -1233,6 +1272,16 @@ fn windows_process_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_birth_matches_the_precision_of_saved_server_records() {
+        let start = 133_000_000_000_000_120;
+        for tail in 0..10 {
+            assert_eq!(windows_start_id(start + tail), Some(start.to_string()));
+        }
+        assert_ne!(windows_start_id(start), windows_start_id(start + 10));
+        assert_eq!(windows_start_id(0), None);
+    }
 
     #[test]
     fn a_slow_first_windows_process_probe_is_retried_once() {
