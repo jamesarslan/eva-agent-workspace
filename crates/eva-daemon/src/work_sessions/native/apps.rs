@@ -27,7 +27,7 @@ pub(super) struct Worker {
 
 pub(super) fn worker(db: &EvaDb, assignment: Option<&Assignment>) -> Result<Worker, String> {
     let named = assignment.map(|a| a.role(db)).transpose()?.flatten();
-    let dot = assignment.map(|a| a.agent_id.clone()).filter(|id| !id.is_empty()).unwrap_or_else(|| "eva".into());
+    let dot = super::super::assignment::agent(assignment).to_owned();
     if let Some(spec) = named {
         let mut prompt = format!("\n\n{}", spec.prompt);
         if spec.role == ToolRole::ReadOnly {

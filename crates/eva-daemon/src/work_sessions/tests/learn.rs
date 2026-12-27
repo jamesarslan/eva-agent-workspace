@@ -39,6 +39,9 @@ async fn a_way_that_worked_after_another_failed_becomes_a_skill_the_next_session
         // The next session.
         sse_text("Hello."),
     ]);
+    // Let the review start as soon as the guard permits. It must see the
+    // complete answer even when there is no grace period to save the turn.
+    db.learning.wait_only(Duration::ZERO);
     let sid = mgr.create_session("local-owner", request(&project)).await.unwrap().id;
     mgr.send_input("local-owner", &sid, "send", "Copy the files", None).await.unwrap();
     idle_after(&mgr, &db, &sid, 1).await;

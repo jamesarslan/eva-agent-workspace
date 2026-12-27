@@ -51,8 +51,6 @@ pub(super) struct Going {
     answers: Vec<String>,
     /// A turn began and the page has not heard of its end.
     open: bool,
-    /// No look back at the session starts between two rounds.
-    quiet: Option<Busy>,
     /// The goal rests until an agent on another computer is done or waits for somebody.
     rests: bool,
     /// The steps of the turn that runs.
@@ -61,7 +59,7 @@ pub(super) struct Going {
 
 impl Going {
     fn new_request(&mut self) {
-        *self = Self { answers: std::mem::take(&mut self.answers), quiet: self.quiet.take(), ..Self::default() };
+        *self = Self { answers: std::mem::take(&mut self.answers), ..Self::default() };
     }
 }
 
@@ -90,7 +88,10 @@ pub(super) async fn drive(
 ) {
     // A folder check can wake an idle driver while another task is awaiting approval.
     // Only the driver that began a turn may return it to idle.
-    let mut ran = false;
+    // The model returns before turn_end stores the streamed answer as
+    // assistant_text. Keep the review waiting through that write and any
+    // follow-up rounds. Dropping the driver also releases the guard.
+    let mut working: Option<Busy> = None;
     loop {
         if live.comes_to_the_folder(&mut interrupts) {
             match live.about_folder(&mut stop, &mut interrupts).await {
@@ -117,8 +118,9 @@ pub(super) async fn drive(
             QueuedMessage::by_eva(&words)
         } else {
             let wait = live.wait();
-            if wait.is_none_or(|(_, resting)| resting) && std::mem::take(&mut ran) {
+            if wait.is_none_or(|(_, resting)| resting) && working.is_some() {
                 live.rest();
+                drop(working.take());
             }
             tokio::select! {
                 _ = live.wake.notified() => {}
@@ -131,7 +133,7 @@ pub(super) async fn drive(
             }
             continue;
         };
-        ran = true;
+        working.get_or_insert_with(|| live.db.learning.work_started(assignment::agent(live.assignment.as_ref()), &live.id));
         live.going(|going| going.open = true);
         live.waits_no_more();
         let done = live.goal().map_or(0, |goal| goal.done());
@@ -484,7 +486,6 @@ impl LiveWorkSession {
     /// Nothing runs now. The person is next.
     fn rest(&self) {
         self.end_turn(if self.was_stopped() { "aborted" } else { "completed" }, None);
-        drop(self.going(|going| going.quiet.take()));
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if matches!(inner.status.as_str(), "running" | "needs_you") {
             inner.running_turn = false;
@@ -495,15 +496,12 @@ impl LiveWorkSession {
 
     /// The next round starts after `time`. `text` says so on the page.
     fn plan_round(&self, time: Duration, why: String, text: &str) {
-        let mut quiet = Some(self.db.learning.work_started("eva", &self.id));
         let planned = self.going(|going| {
             if !going.stopped {
                 going.next = Some((Instant::now() + time, why));
-                std::mem::swap(&mut going.quiet, &mut quiet);
             }
             !going.stopped
         });
-        drop(quiet);
         if planned && !text.is_empty() {
             self.append_event("status", json!({"state": "going_on", "text": text}));
         }

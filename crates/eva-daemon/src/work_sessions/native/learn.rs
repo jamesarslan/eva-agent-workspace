@@ -1,7 +1,7 @@
 //! What Eva Native keeps from a Work session. The skills are the ones of the same agent in Chat.
 //! A lesson shows as one quiet line in the session, also when it comes after the answer.
 use super::*;
-use crate::agent_spaces::learning::{self, Busy};
+use crate::agent_spaces::learning;
 use crate::agent_spaces::own_skills::tool::{Ask, ManageSkill, NAME, PROMPT, SHORT};
 use crate::agent_spaces::own_skills::{self, By, Change, Learning, Origin};
 use crate::agent_spaces::Preferences;
@@ -18,7 +18,6 @@ pub(super) struct Lessons {
     person: Option<String>,
     learning: Learning,
     lane_read_only: Arc<AtomicBool>,
-    _busy: Busy,
 }
 
 impl Lessons {
@@ -29,7 +28,6 @@ impl Lessons {
         let mut db = live.db.clone();
         db.trace = Arc::default();
         Self {
-            _busy: db.learning.work_started(agent, &live.id),
             learning: if may { Learning::of(&db, prefs) } else { Learning::Off },
             live: Arc::clone(live), db, agent: agent.into(), person, lane_read_only: Arc::default(),
         }

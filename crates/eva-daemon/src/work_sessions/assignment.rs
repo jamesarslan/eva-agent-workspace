@@ -20,6 +20,11 @@ pub struct Assignment {
     pub revision: i64,
 }
 
+/// Native turns and the review of those turns share the same agent.
+pub(super) fn agent(assignment: Option<&Assignment>) -> &str {
+    assignment.map(|a| a.agent_id.as_str()).filter(|id| !id.is_empty()).unwrap_or("eva")
+}
+
 pub(super) fn schema(conn: &rusqlite::Connection) -> Result<(), String> {
     for (name, def) in [
         ("launch_ticket", "TEXT NOT NULL DEFAULT ''"),
