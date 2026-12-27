@@ -545,7 +545,7 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
-    use std::sync::Arc;
+    use eva_harness::{HarnessError, ModelReply, ToolSpec};
 
     fn step(agents: usize, usual: f64) -> Step {
         Step { agents, usual, slowest: usual, together: usual * agents as f64, first_word: 0.4 }
@@ -611,56 +611,92 @@ mod tests {
         assert_eq!((at_work("python_info 1.0\n"), room("vllm:cache_config_info{kv_cache_size_tokens=\"None\"} 1.0\n")), (None, None));
     }
 
-    /// A server that writes slower the more it has to do, and keeps every prompt it got.
-    fn server(prompts: Arc<Mutex<Vec<String>>>, most: Arc<AtomicUsize>) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let at_work = Arc::new(AtomicUsize::new(0));
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                let (prompts, most, at_work) = (prompts.clone(), most.clone(), at_work.clone());
-                std::thread::spawn(move || {
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let (mut line, mut length) = (String::new(), 0);
-                    while reader.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
-                        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                            length = n.trim().parse().unwrap();
-                        }
-                        line.clear();
-                    }
-                    let mut body = vec![0; length];
-                    reader.read_exact(&mut body).unwrap();
-                    prompts.lock().unwrap().push(String::from_utf8(body).unwrap());
-                    most.fetch_max(at_work.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
-                    for _ in 0..25 {
-                        let _ = write!(stream, "data: {{\"choices\":[{{\"delta\":{{\"content\":\"word \"}}}}]}}\n\n");
-                        std::thread::sleep(Duration::from_millis(3 * at_work.load(Ordering::SeqCst) as u64));
-                    }
-                    let _ = write!(stream, "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":9,\"completion_tokens\":50}}}}\n\ndata: [DONE]\n\n");
-                    at_work.fetch_sub(1, Ordering::SeqCst);
-                });
+    /// Stop at a known number of requests. The server holds every reply until all
+    /// agents have asked, so each batch includes exactly one turn from each agent.
+    struct Sample<'a> {
+        client: &'a OpenAiClient,
+        remaining: AtomicUsize,
+    }
+
+    impl Model for Sample<'_> {
+        fn complete(&self, messages: &[Message], tools: &[ToolSpec], on_text: &mut dyn FnMut(&str)) -> Result<ModelReply, HarnessError> {
+            self.client.complete(messages, tools, on_text)
+        }
+
+        fn complete_stream(
+            &self, messages: &[Message], tools: &[ToolSpec], stop: &AtomicBool,
+            on_text: &mut dyn FnMut(&str), _on_thinking: &mut dyn FnMut(&str),
+        ) -> Result<ModelReply, HarnessError> {
+            // Prevent the next turn, but let all requests in this batch finish.
+            if self.remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
+                stop.store(true, Ordering::SeqCst);
             }
-        });
-        url
+            self.complete(messages, tools, on_text)
+        }
+    }
+
+    fn first_text(stream: &std::net::TcpStream) -> String {
+        let mut reader = BufReader::new(stream);
+        let (mut line, mut length) = (String::new(), 0);
+        while reader.read_line(&mut line).unwrap() > 0 && !line.trim().is_empty() {
+            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = n.trim().parse().unwrap();
+            }
+            line.clear();
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        body["messages"][1]["content"].as_str().unwrap().to_owned()
     }
 
     #[test]
     fn agents_work_at_the_same_time_with_texts_the_server_has_not_seen() {
-        let (prompts, most) = (Arc::<Mutex<Vec<String>>>::default(), Arc::<AtomicUsize>::default());
-        let client = OpenAiClient::new(OpenAiConfig::new(server(prompts.clone(), most.clone()), "demo"));
-        let times = Times { start: Duration::from_secs(30), measured: Duration::from_millis(600), end: Duration::from_secs(30) };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let client = OpenAiClient::new(OpenAiConfig::new(url, "demo").with_timeout(Duration::from_secs(10)));
+        let server = std::thread::spawn(move || {
+            let mut texts = std::collections::BTreeSet::new();
+            let mut counts = Vec::new();
+            for agents in [1, 4, 4, 4] {
+                let mut pending = Vec::new();
+                for _ in 0..agents {
+                    let stream = listener.accept().unwrap().0;
+                    texts.insert(first_text(&stream));
+                    pending.push(stream);
+                }
+                counts.push(texts.len());
+                for mut stream in pending {
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+                    for _ in 0..25 {
+                        write!(stream, "data: {{\"choices\":[{{\"delta\":{{\"content\":\"word \"}}}}]}}\n\n").unwrap();
+                    }
+                    write!(stream, "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":9,\"completion_tokens\":50}}}}\n\ndata: [DONE]\n\n").unwrap();
+                }
+            }
+            counts
+        });
+        let sample = |requests| Sample { client: &client, remaining: AtomicUsize::new(requests) };
         let mut talks = Vec::new();
-        let alone = measure(&client, &mut talks, 1, &times).unwrap();
-        let four = measure(&client, &mut talks, 4, &times).unwrap();
-        assert_eq!((alone.agents, four.agents, most.load(Ordering::SeqCst)), (1, 4, 4));
-        assert!(alone.usual > four.usual && four.slowest <= four.usual, "{alone:?} {four:?}");
-        let prompts = prompts.lock().unwrap();
-        let first = |body: &String| serde_json::from_str::<serde_json::Value>(body).unwrap()["messages"][1]["content"].to_string();
-        let mut texts: Vec<String> = prompts.iter().map(first).collect();
-        texts.sort();
-        texts.dedup();
-        assert!(texts.len() >= 5, "four agents, and one that began anew: {}", texts.len());
+        let alone = measure(&sample(1), &mut talks, 1, &TIMES).unwrap();
+        let batch = sample(3 * 4);
+        let four = measure(&batch, &mut talks, 4, &TIMES).unwrap();
+        assert_eq!(batch.remaining.load(Ordering::SeqCst), 0, "all three batches reached the server");
+        assert_eq!((alone.agents, four.agents), (1, 4));
+        assert!(alone.usual > 0.0 && four.slowest > 0.0 && four.slowest <= four.usual, "{alone:?} {four:?}");
+        assert_eq!(server.join().unwrap(), [1, 4, 5, 6], "one continues and three join, then two start anew in successive turns");
+    }
+
+    #[test]
+    fn the_clock_counts_only_the_tokens_written_during_the_measurement() {
+        let start = Instant::now();
+        let end = start + Duration::from_secs(1);
+        let answer = |agent, seconds| Answer {
+            agent, usual: true, asked: start, first: start, last: start + Duration::from_secs(seconds), tokens: 100.0,
+        };
+        let alone = count(1, start, end, &[answer(0, 1)]).unwrap();
+        let four = count(4, start, end, &[answer(0, 5), answer(1, 4), answer(2, 2), answer(3, 2)]).unwrap();
+        assert_eq!((alone.usual, four.usual, four.slowest, four.together), (100.0, 50.0, 20.0, 145.0));
     }
 
     #[test]

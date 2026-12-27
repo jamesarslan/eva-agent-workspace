@@ -579,6 +579,19 @@ fn slow_model_status_shows_only_one_time_in_the_work_row() {
     }
 }
 
+// The reader types one key per poll. On a busy runner it can still be typing
+// when a fixed timer ends the turn. Complete the fake job when the reader sees
+// the requested view. Reader itself also has a deadline for missing output.
+fn finish_when_visible(send: Sender<TurnEvent>, screen: eva_tui::testing::Paper, words: &'static str) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        while !screen.text().contains(words) && started.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = send.send(TurnEvent::Done(None));
+    })
+}
+
 #[test]
 fn usage_while_eva_works_shows_the_numbers_of_now() {
     let dir = tempfile::tempdir().unwrap();
@@ -591,11 +604,7 @@ fn usage_while_eva_works_shows_the_numbers_of_now() {
         ("4.2k tokens", eva_tui::testing::line("/settings")),
         ("What should be different?", vec![eva_tui::testing::press(eva_tui::KeyCode::Esc)]),
     ]);
-    let end = send.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(600));
-        let _ = end.send(TurnEvent::Done(None));
-    });
+    let job = finish_when_visible(send.clone(), paper.clone(), "What should be different?");
     let mut stop = |_| {};
     let asking = Arc::new(crate::asking_off::LocalAsking::new(dir.path().to_path_buf(), send.clone(), (false, false)));
     let spot = super::super::commands::shared::Spot {
@@ -617,6 +626,7 @@ fn usage_while_eva_works_shows_the_numbers_of_now() {
     };
     let mut worker = super::super::working::Answering { steering: None, stop: &mut stop, spot, ask: None, waiting: Vec::new(), handoff_blocker: None };
     let watched = watch(&mut screen, &events, false, &mut Facts::default(), &mut worker).unwrap();
+    job.join().unwrap();
     screen.close().unwrap();
     let bytes = paper.text();
     assert!(watched.waiting.is_empty(), "it does not wait for the end");
@@ -633,11 +643,7 @@ fn help_while_working_includes_own_commands() {
     let (send, events) = channel();
     send.send(TurnEvent::Step(Step { kind: StepKind::Run, ..Step::said("s1", StepState::Running, "Running sleep 10") })).unwrap();
     let (mut screen, paper) = Reader::sit((80, 24), vec![("Running sleep 10", eva_tui::testing::line("/help"))]);
-    let end = send.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(400));
-        let _ = end.send(TurnEvent::Done(None));
-    });
+    let job = finish_when_visible(send.clone(), paper.clone(), "Say what changed");
     let mut stop = |_| {};
     let asking = Arc::new(crate::asking_off::LocalAsking::new(dir.path().to_path_buf(), send.clone(), (false, false)));
     let spot = super::super::commands::shared::Spot {
@@ -659,6 +665,7 @@ fn help_while_working_includes_own_commands() {
     };
     let mut worker = super::super::working::Answering { steering: None, stop: &mut stop, spot, ask: None, waiting: Vec::new(), handoff_blocker: None };
     watch(&mut screen, &events, false, &mut Facts::default(), &mut worker).unwrap();
+    job.join().unwrap();
     screen.close().unwrap();
     let bytes = paper.text();
     assert!(bytes.contains("Your own") && bytes.contains("/news") && bytes.contains("Say what changed"), "{bytes}");
