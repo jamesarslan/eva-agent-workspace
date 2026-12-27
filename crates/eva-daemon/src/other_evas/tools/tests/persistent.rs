@@ -220,9 +220,11 @@ fn waits_there(last: &str) -> There {
 
 async fn answer_there(pair: &Pair, says: &str) {
     let sessions = pair.there.sessions();
-    let (id, ..) = sessions.live_states().remove(0);
-    let request = sessions.get_live(&id).unwrap().snapshot_details().0[0].request_id.clone();
-    sessions.decide_approval("owner", &id, &request, says).await.unwrap();
+    // The local goal can rest or pause before the other agent has asked its question.
+    pair.until("the approval on the other computer", || !sessions.list_needs_you().is_empty()).await;
+    let [request]: [_; 1] = sessions.list_needs_you().try_into().unwrap();
+    assert_eq!(request.kind, "approval");
+    sessions.decide_approval("owner", &request.session_id, &request.request_id, says).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -323,7 +325,7 @@ async fn a_goal_that_was_paused_is_not_woken_and_hears_the_result_afterwards() {
     pair.until("the question", || pair.cards().len() == 1).await;
     let id = pair.cards()[0].request_id.clone();
     pair.own.sessions().decide_approval("local-owner", &pair.sid, &id, "allow").await.unwrap();
-    pair.until("the rest", || !pair.goal()["note"].as_str().unwrap().is_empty()).await;
+    pair.until("the rest", || pair.goal()["note"] == "It waits for the agent on gpu-box in demo-repo.").await;
     let press = |action: &str| {
         let (sessions, sid) = (Arc::clone(pair.own.sessions()), pair.sid.clone());
         let change = serde_json::from_value(json!({"action": action})).unwrap();
@@ -331,8 +333,10 @@ async fn a_goal_that_was_paused_is_not_woken_and_hears_the_result_afterwards() {
     };
     press("pause").await;
     pair.until("the pause", || pair.own.sessions().get_session(&pair.sid).unwrap().status == "idle").await;
-    answer_there(&pair, "allow").await;
     let asked = pair.asked();
+    answer_there(&pair, "allow").await;
+    // Give the paused goal a real result to leave unread before resuming it.
+    pair.until("the result there", || matches!(pair.there.sessions().live_states().as_slice(), [(_, _, state, _)] if state == "idle")).await;
     for _ in 0..5 {
         late::tests::look_now(&pair.own.st.db).await;
     }
