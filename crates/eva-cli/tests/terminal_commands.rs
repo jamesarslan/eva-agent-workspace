@@ -160,8 +160,11 @@ impl Place {
         }
         let mut place = Self::new();
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // This is a real daemon, so its unit-test guard cannot suppress desktop
+        // notices. A prompt here belongs only to the test terminal.
         let settings = format!(
             "chat_engine = \"harness\"\n[server]\nbind = \"127.0.0.1:{port}\"\nlocal_socket = true\n[telegram]\nenabled = false\n\
+             [routines]\nnotifications = false\n\
              [[lanes]]\nid = \"local\"\nlabel = \"Demo\"\nkind = \"openai\"\nenabled = true\nbase_url = \"{}\"\nmodel = \"demo-model\"\ntimeout_secs = 60\n",
             place.server
         );
