@@ -601,6 +601,16 @@ fn main() -> ExitCode {
     win_tray::run(args)
 }
 
+#[cfg(any(windows, test))]
+fn first_window_args(home: &Path, page: Option<&str>) -> Vec<std::ffi::OsString> {
+    let mut args = vec!["open".into(), "--app".into(), "--home".into(), home.into()];
+    if let Some(page) = page {
+        args.push("--page".into());
+        args.push(page.into());
+    }
+    args
+}
+
 /// A program of Windows itself, from its own folder and without a console window.
 #[cfg(windows)]
 fn hidden(program: &str) -> std::process::Command {
@@ -1149,8 +1159,7 @@ mod win_tray {
         // `eva open` fetches the one-time link that signs the very first window in.
         if eva_setup::first_open_is_due(home) {
             let opened = without_window(&beside_me("eva.exe"))
-                .args(["open", "--app", "--home"])
-                .arg(home)
+                .args(first_window_args(home, page))
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -2100,6 +2109,17 @@ mod tests {
         for more in [["--home", "/tmp/other"], ["--stop-in", "/tmp/other"]] {
             assert!(parse_tray_args(["--page", "eva:#/work", more[0], more[1]]).is_err());
         }
+    }
+
+    #[test]
+    fn the_first_window_keeps_the_page_from_the_notification() {
+        let home = Path::new("demo folder");
+        let parsed = parse_tray_args(["--page", "eva:#/routines?routine=r-1&tab=work"]).unwrap();
+        assert_eq!(
+            first_window_args(home, parsed.page.as_deref()),
+            ["open", "--app", "--home", "demo folder", "--page", "#/routines?routine=r-1&tab=work"]
+        );
+        assert_eq!(first_window_args(home, None), ["open", "--app", "--home", "demo folder"]);
     }
 
     #[test]

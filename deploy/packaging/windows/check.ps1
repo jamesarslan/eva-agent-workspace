@@ -78,7 +78,7 @@ try {
     Expect ((Get-Process -Name 'eva-tray').Count -eq 1) 'one Eva runs after the update'
 
     Run "$app\eva-tray.exe" '--page "eva:#/routines"'
-    Wait-Until { !(Test-Path "$data\first-open") } 'the first window opened with a link that signs it in'
+    Wait-Until { !(Test-Path "$data\first-open") } 'Eva issued a sign-in link for the first window'
     $refused = Start-Process -FilePath "$app\eva-tray.exe" -ArgumentList '--page "https://example.com/#/"' -PassThru
     $null = $refused.Handle
     Expect ($refused.WaitForExit(20000) -and $refused.ExitCode -eq 2) 'a link to another place is refused'
