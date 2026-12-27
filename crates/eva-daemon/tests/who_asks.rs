@@ -153,7 +153,8 @@ fn routes() -> BTreeSet<(String, String)> {
     files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut all);
     let mut found = BTreeSet::new();
     for file in all {
-        let text = std::fs::read_to_string(&file).unwrap();
+        // Windows checkouts can use CRLF. Match the same module boundaries on every platform.
+        let text = std::fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
         // Without the modules of tests, which end at the first bracket at the edge.
         let mut parts = text.split("\n#[cfg(test)]\nmod ");
         let mut text = parts.next().unwrap().to_string();
