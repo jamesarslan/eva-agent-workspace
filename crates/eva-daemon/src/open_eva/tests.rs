@@ -10,6 +10,10 @@ use tokio::task::JoinHandle;
 const BOX: &str = "demo@192.0.2.10";
 const TOKEN: &str = "demo-sign-in-of-the-other-eva-0123";
 
+// All doors use the same few ports. While a test checks that one is closed or restores it,
+// another test must not open a different door on the newly free port.
+static DOOR_PORTS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// The Eva on the other computer, and a stand-in for ssh that can break and can hang.
 struct Fake {
     home: PathBuf,
@@ -196,6 +200,7 @@ fn audit(st: &AppState) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn one_press_opens_the_other_eva_and_its_sign_in_goes_to_that_page_alone() {
+    let _ports = DOOR_PORTS.read().await;
     let two = two().await;
     let (status, opened) = two.press("/api/local/open-eva").await;
     assert_eq!((status, &opened["name"]), (200, &json!("gpu-box")), "{opened}");
@@ -226,6 +231,7 @@ async fn one_press_opens_the_other_eva_and_its_sign_in_goes_to_that_page_alone()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_page_of_this_eva_on_this_computer_can_open_another_one() {
+    let _ports = DOOR_PORTS.read().await;
     let two = two().await;
     let own_port = two.base.rsplit(':').next().unwrap();
     let plain = || agent().post(&format!("{}/api/local/open-eva", two.base));
@@ -255,6 +261,7 @@ async fn only_a_page_of_this_eva_on_this_computer_can_open_another_one() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn each_reason_why_it_cannot_be_opened_has_its_own_sentence() {
+    let _ports = DOOR_PORTS.read().await;
     let two = two().await;
     let says = async |code: &str, words: &str| {
         let (status, said) = two.press("/api/local/open-eva").await;
@@ -305,6 +312,7 @@ async fn each_reason_why_it_cannot_be_opened_has_its_own_sentence() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_finds_its_way_again_after_a_break_a_sleep_and_a_restart_there() {
+    let _ports = DOOR_PORTS.read().await;
     let two = two().await;
     let (address, _) = two.open().await;
     assert_eq!(send(health(&address), None).await.unwrap().0, 200);
@@ -341,6 +349,7 @@ async fn a_page_finds_its_way_again_after_a_break_a_sleep_and_a_restart_there() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ssh_ends_when_nobody_uses_it_and_the_door_keeps_its_port() {
+    let _ports = DOOR_PORTS.write().await;
     let two = two().await;
     let (address, _) = two.open().await;
     assert_eq!(two.state().await, "open");
@@ -372,6 +381,7 @@ async fn ssh_ends_when_nobody_uses_it_and_the_door_keeps_its_port() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn removing_the_computer_ends_what_is_open_there() {
+    let _ports = DOOR_PORTS.write().await;
     let two = two().await;
     let (mut address, _) = two.open().await;
     let door = address.strip_prefix("http://").unwrap().to_string();
@@ -384,7 +394,13 @@ async fn removing_the_computer_ends_what_is_open_there() {
         open.read(&mut [0; 8])
     });
     assert!(matches!(cut.await.unwrap(), Ok(0)) , "the open connection ends");
-    assert!(closed(&address).await);
+    // The command gives us no acknowledgement. The page and the listener each learn of
+    // removal independently, so the page can close first.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !closed(&address).await {
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("the listener ends after removal by command");
     assert!(machines(&two.fake.home).eva_doors().is_empty());
     assert_eq!(two.press("/api/local/open-eva").await.0, 404);
 
@@ -395,7 +411,8 @@ async fn removing_the_computer_ends_what_is_open_there() {
     assert_eq!(send(health(&address), None).await.unwrap().0, 200);
     two.here.db.doors.end(BOX).await;
     assert_eq!(two.here.db.doors.state(BOX), DoorState::Idle);
-    assert!(two.fake.ssh.lock().unwrap().is_none() && closed(&address).await);
+    assert!(two.fake.ssh.lock().unwrap().is_none(), "end returned with ssh still running");
+    assert!(closed(&address).await, "end returned with the door still listening");
 }
 
 #[test]

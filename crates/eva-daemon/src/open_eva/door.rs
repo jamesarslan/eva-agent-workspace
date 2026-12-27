@@ -62,16 +62,21 @@ pub(crate) struct Doors(Arc<Mutex<Hung>>);
 
 #[derive(Default)]
 struct Hung {
-    doors: HashMap<String, Arc<Door>>,
+    doors: HashMap<String, Listening>,
     /// The ports of computers that were removed. A page that is still open there holds the sign-in
     /// of its Eva, so the next computer gets another port as long as there is one.
     left: HashSet<u16>,
 }
 
+struct Listening {
+    door: Arc<Door>,
+    task: tokio::task::JoinHandle<()>,
+}
+
 impl Hung {
     fn clear(&mut self) {
         let left = &mut self.left;
-        self.doors.retain(|_, door| {
+        self.doors.retain(|_, Listening { door, .. }| {
             let stays = !door.is_over();
             if !stays {
                 left.insert(door.port());
@@ -103,7 +108,7 @@ impl Doors {
         let (known, left) = {
             let mut all = self.all();
             all.clear();
-            (all.doors.get(target).cloned(), all.left.clone())
+            (all.doors.get(target).map(|open| Arc::clone(&open.door)), all.left.clone())
         };
         let door = match known {
             Some(door) => door,
@@ -127,25 +132,29 @@ impl Doors {
     fn hang(&self, door: Arc<Door>, listener: TcpListener) -> Arc<Door> {
         let mut all = self.all();
         all.clear();
-        let hung = all.doors.entry(door.target.clone()).or_insert_with(|| {
-            tokio::spawn(serve(Arc::clone(&door), listener));
-            door
+        let hung = all.doors.entry(door.target.clone()).or_insert_with(|| Listening {
+            task: tokio::spawn(serve(Arc::clone(&door), listener)),
+            door,
         });
-        Arc::clone(hung)
+        Arc::clone(&hung.door)
     }
 
     pub fn state(&self, target: &str) -> State {
-        self.all().doors.get(target).map_or(State::Idle, |door| door.now().state)
+        self.all().doors.get(target).map_or(State::Idle, |open| open.door.now().state)
     }
 
     /// The computer is removed. Whatever is open there ends now, and nothing starts after this.
     pub async fn end(&self, target: &str) {
-        let door = self.all().doors.get(target).cloned();
-        if let Some(door) = door {
-            door.ended.send_replace(true);
-            self.all().clear();
-            door.close(State::Idle).await;
-        }
+        let Listening { door, task } = {
+            let mut all = self.all();
+            let Some(open) = all.doors.remove(target) else { return };
+            open.door.ended.send_replace(true);
+            all.left.insert(open.door.port());
+            open
+        };
+        door.close(State::Idle).await;
+        // Closing ssh does not release the listening port. Wait for serve to drop it too.
+        let _ = task.await;
     }
 
     /// This Eva stops, and no way to another computer stays behind. The doors open again with her.
