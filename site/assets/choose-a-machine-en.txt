@@ -1,0 +1,18 @@
+Choose a computer and a model in Eva 0.28.0
+Silent screen recording · 32 seconds · Demo data
+
+The Eva web interface is in light mode. Desk and Studio are simulated connected computers. The highlighted pointer follows the steps below.
+
+00:00  In the sidebar, choose the plus sign next to Studio. Eva opens a new chat on Studio instead of Desk.
+
+00:06  The selected project is Demo Shop. Type “Which items need restocking this week?” and leave it in the message box.
+
+00:11  Open “Choose a model” at the bottom right of the message box.
+
+00:15  The menu lists models available on Studio. Its sign-ins and API keys stay on that computer.
+
+00:20  Under Studio, open the arrow beside Muse Quality to see the reasoning options.
+
+00:23  Under Effort, choose High. It is the default for this example.
+
+00:27  The message box shows Studio and Muse Quality with High selected. The question is still there, unsent.

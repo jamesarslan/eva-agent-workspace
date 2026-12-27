@@ -1,0 +1,18 @@
+Välj dator och modell i Eva 0.28.0
+Skärminspelning utan ljud · 32 sekunder · Exempeldata
+
+Evas webbgränssnitt visas på engelska i mörkt läge. De anslutna datorerna Desk och Studio är simulerade. Följ den markerade muspekaren.
+
+00:00  Välj plustecknet vid Studio i sidofältet. Eva öppnar en ny chatt på Studio i stället för på Desk.
+
+00:06  Projektet Demo Shop är valt. Skriv ”Vilka varor behöver vi fylla på i veckan?” och låt frågan stå kvar i meddelanderutan.
+
+00:11  Öppna ”Choose a model” längst ned till höger i meddelanderutan.
+
+00:15  Menyn visar vilka modeller som finns på Studio. Inloggningar och API-nycklar stannar på den datorn.
+
+00:20  Under Studio väljer du pilen bredvid Muse Quality för att se alternativen för resonemang.
+
+00:23  Välj High under Effort. Det är förvalet i det här exemplet.
+
+00:27  I meddelanderutan syns Studio och Muse Quality med High valt. Frågan står kvar och har inte skickats.

@@ -1,51 +1,56 @@
-# Eva
+# Eva 0.28.0 (public beta)
 
-Say what is wrong. Eva works on it until your own test passes, or tells you that it still fails.
+Give Eva a bug and a test. When the model says the work is done, Eva runs the test. If it fails, Eva sends the result back to the model and tries again. If the last check fails, Eva tells you.
 
-**Public beta:** Eva works every day for her author, and things still change. Keep your work in Git and tell us what breaks.
+[Download v0.28.0](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.28.0) · [Install on macOS, Windows or Linux](https://jamesarslan.github.io/eva-agent-workspace/guide/) · [Watch the 36-second example](https://jamesarslan.github.io/eva-agent-workspace/#film)
 
-A model can say “done” while the bug is still there. Eva runs your test before she believes it, and goes back to work when it fails. `/undo` puts your files back. She runs on Windows, Mac and Linux, with a model on your own graphics card, an API key or a ChatGPT plan.
+## Why a separate test helps
+
+Three tests passed, but the model missed a rounding rule. After a 5% discount, a price of 1,010 cents becomes 959.5 cents. This project rounds half a cent down to 959. An independent check caught the mistake. Eva tried again and the second fix passed.
+
+In a trusted project with an npm test script, try
 
 ```sh
 eva run --check "npm test" "Fix the bug that makes the test fail. Leave the test unchanged."
 ```
 
-- [Install Eva and repair a first bug](https://jamesarslan.github.io/eva-agent-workspace/guide/) on Windows, a Mac or Linux. [Release v0.28.0](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.28.0) has every file. On a Mac, first [switch on `eva` for the terminal](https://jamesarslan.github.io/eva-agent-workspace/guide/#mac-terminal).
-- Let your agent set it up: paste “Set up Eva on this computer. Read <https://raw.githubusercontent.com/jamesarslan/eva-agent-workspace/main/docs/use-eva-from-another-agent.md> and follow the text under “Let your agent set it up”.” into Claude Code, Codex or another coding agent. You type keys and sign in yourself.
-- She works with your permissions, without a sandbox, and the programs are not signed yet, so Windows and macOS warn you. [What to know first](#before-you-run-her).
-- [Sample projects and films](https://jamesarslan.github.io/eva-agent-workspace/demos/), or [take over an agent’s browser](https://jamesarslan.github.io/eva-agent-workspace/demos/browser/). All use sample data. The films show 0.24.
+The default limit is three checks. After the last failed check the command exits with code 6. The check runs with your permissions, even when it runs code Eva changed. Keep important checks outside the project. [See the command reference](https://jamesarslan.github.io/eva-agent-workspace/docs/commands/#eva-run) or [try a small example](https://jamesarslan.github.io/eva-agent-workspace/docs/first-steps/#a-small-bug-to-repair).
 
-## What you get
+Use `eva -c` to return to the conversation. `/undo` shows which files Eva can restore. One undo can cover multiple rounds of a checked task. [Read the limits](https://jamesarslan.github.io/eva-agent-workspace/docs/commands/#commands-and-keys-of-a-conversation) and keep your work in version control.
 
-**Your test has the last word.** When the model says it is finished, Eva runs your command. If it fails, the model reads the output and goes on. After three failed checks she stops, says that it still fails and ends with exit code 6. You can set another number. [How the check works](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/commands.md#eva-run).
+## Pick a package and a model
 
-**One line takes it back.** `eva -c` opens the job again, and `/undo` puts your files back as they were before it, however many rounds it took. It works without Git.
+- The [workspace](https://jamesarslan.github.io/eva-agent-workspace/guide/) includes the terminal command, browser interface and background service. On macOS, [enable the terminal command](https://jamesarslan.github.io/eva-agent-workspace/guide/#mac-terminal) in the app.
+- The [standalone terminal agent](https://github.com/jamesarslan/eva-agent-cli) runs without the service. Choose one package. Both provide `eva`.
+- [Connect a local model](https://jamesarslan.github.io/eva-agent-workspace/docs/local-models/) through llama.cpp, vLLM, LM Studio or Ollama. You can also use an API or a [supported account](https://jamesarslan.github.io/eva-agent-workspace/docs/agent-sign-ins/). Your provider may charge for use.
+- To hand work to Eva from another coding agent, see the [handoff guide](https://jamesarslan.github.io/eva-agent-workspace/docs/use-eva-from-another-agent/). Enter credentials yourself in the appropriate sign-in flow.
 
-**Level with Goose, on one graphics card at home.** On 56 public tasks that nobody working on Eva had read, two tries each: Eva, build of 23 December 2026, 95 of 112; Goose 1.64.0 93; a newer trial build of Eva 90. The gaps are small enough to be chance. All had the same 30B model on one RTX 5090, with an adapter by Eva’s author. 0.28.0 itself has not run these tasks yet. [Every task, and how it was measured](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/results.md).
+## Use the workspace
 
-**Your model, your key or your plan.** Eva finds a model server on this computer by herself: llama.cpp, vLLM, LM Studio or Ollama. An API key works too, and the service charges you. So does a ChatGPT plan, through the Codex program. With a Claude plan, Claude Code does the work, and Eva starts it and shows its steps. [Which account works where](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/agent-sign-ins.md). Without any of these, Eva can [download a model](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/local-models.md#download-your-first-model), from 2.7 GB. How well a small one repairs bugs was not measured. With a model of your own, your words and files go to no model service. Web search still sends its search words out; `--no-web` turns it off. `eva run` takes the model that you chose last in this folder, and says which one it is.
+Open **Agents** and choose [Try in Chat](https://jamesarslan.github.io/eva-agent-workspace/docs/first-steps/#6-pick-who-answers) for an editable example. [Tools → Setup guide](https://jamesarslan.github.io/eva-agent-workspace/docs/batteries/) shows which tasks need downloads or accounts.
 
-**All your computers in one place, and on your phone.** With Eva and SSH on your other Macs and Linux computers, you [start, follow and stop work there](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/other-computers.md) from the one in front of you. On a Windows computer you reach the chats. The same page opens in the browser of your phone, once you [connect it](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/server.md#step-by-step).
+In a new or existing Chat on a [connected computer](https://jamesarslan.github.io/eva-agent-workspace/docs/other-computers/#choose-a-model-on-another-computer), choose an account and model configured there. Models that support High reasoning effort start there unless you selected another level. Sign-ins stay on that computer. Remote Chat works on Windows, macOS and Linux. Remote Work and single commands require macOS or Linux on that computer.
 
-**Light, in Rust.** Eva in the terminal is one file of 31 MB (Goose 1.64.0: 160 MB) and takes 23 MB of memory while she waits for your words (Goose: 57 MB), on the same Linux computer. The page for your browser comes from a second program of 56 MB, which takes up to 34 MB at rest. A model on your computer or a browser needs its own on top. [How this was measured](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/results.md#how-light-is-eva).
+After your first message, [copy a link](https://jamesarslan.github.io/eva-agent-workspace/docs/web/#find-archive-and-delete-chats) to return to the chat in a signed-in browser. [Allow specific reads](https://jamesarslan.github.io/eva-agent-workspace/docs/why-she-asks/#let-eva-repeat-a-read) for a conversation where the approval card offers that choice.
 
-**Only the agent, in your terminal?** [eva-agent-cli](https://github.com/jamesarslan/eva-agent-cli) has it alone: one program, no service in the background, no page.
+For optional text chats, the owner can [connect Telegram or WhatsApp Business](https://jamesarslan.github.io/eva-agent-workspace/docs/messaging/) in **Settings → Messaging** or from the terminal. Use Eva’s browser interface for approvals.
 
-## Pick a first task
+[Sample projects and older films](https://jamesarslan.github.io/eva-agent-workspace/demos/) · [Practice taking over a browser](https://jamesarslan.github.io/eva-agent-workspace/demos/browser/) · [Pictures of the workspace](https://jamesarslan.github.io/eva-agent-workspace/#inside-eva)
 
-Open **Agents** and choose [Try in Chat](https://jamesarslan.github.io/eva-agent-workspace/docs/first-steps/#6-pick-who-answers) for an editable example. [Tools → Setup guide](https://jamesarslan.github.io/eva-agent-workspace/docs/batteries/) shows which tasks work right away and which ones need downloads or accounts.
+## Before you run Eva
 
-On a [connected computer](https://jamesarslan.github.io/eva-agent-workspace/docs/other-computers/#choose-a-model-on-another-computer), choose from the models and accounts configured there. [Allow specific reads](https://jamesarslan.github.io/eva-agent-workspace/docs/why-she-asks/#let-eva-repeat-a-read) for the conversation and [copy a link](https://jamesarslan.github.io/eva-agent-workspace/docs/web/#find-archive-and-delete-chats) to come back to it. To reach an agent from a messaging app, [connect Telegram or WhatsApp Business](https://jamesarslan.github.io/eva-agent-workspace/docs/messaging/) as the owner.
+- Eva normally works with your user permissions. The operating system sandbox is optional. [Permission rules](https://jamesarslan.github.io/eva-agent-workspace/docs/safety/) can miss risky steps. In a December test of the fixed rules, 60 of 254 known dangerous steps and 7 of 40 previously unseen ones ran without a question. [Read the results](https://jamesarslan.github.io/eva-agent-workspace/docs/results/).
+- Hosted models can receive prompts, history and tool output. Built-in web search can send search terms outside your computer even when the model runs locally. `--no-web` turns off the built-in web tools for one CLI run or chat. [Web settings](https://jamesarslan.github.io/eva-agent-workspace/docs/web-reading/#web-search) · [Privacy details](https://jamesarslan.github.io/eva-agent-workspace/docs/privacy-and-security/)
+- Eva’s source is available under the [MIT license](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/LICENSE). Other software, model weights and provider services retain their own terms.
+- The public beta can still change. Unsigned downloads can trigger system warnings. [Check the download](https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.0/SHA256SUMS) · [Update or remove Eva](https://jamesarslan.github.io/eva-agent-workspace/docs/maintenance/)
 
-## Before you run her
+## What was measured
 
-- She works as you, without a sandbox. In a project she edits files and runs tests without asking, and asks before steps that look risky (without a measured judge, a new install asks before other commands too). Her rules miss things: on 25 December 2026 with the current rules, 60 of 254 known dangerous steps and 7 of 40 unseen ones ran without a question by the rules alone. `eva level safe` makes her ask before every change and command. [Safety](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/safety.md).
-- When a program that her agents started wants to change her settings or answer her questions, she refuses. There are [known ways around it](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/safety.md#only-a-person-changes-eva).
-- Your test decides only what it tests. The model can change tests inside the project, so keep an important one outside. Eva runs it with your permissions and without a question, also when it runs files that the model wrote. Without `--check`, “done” is the model’s word.
-- `/undo` is for files, up to 5 MB each and with [other limits](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/commands.md#commands-and-keys-of-a-conversation), not for what a command did elsewhere.
-- A hosted model gets your words and the files she reads. Web search is on and sends its words to DuckDuckGo, Parallel, Keenable or Exa: [use your own, or turn it off](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/web-reading.md#web-search). With an OpenRouter account or Google Vertex AI via the Google Cloud sign-in (not an API key of Google), a small second model there also sees your words and a command before some steps, unless your own model does the work. [Everything else](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/privacy-and-security.md).
-- Eva is open source under the [MIT license](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/LICENSE).
-- She never updates herself, and Esc stops her. [How to remove her](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/maintenance.md#windows-installer-and-linux-packages).
-- Eva costs nothing. Your model service may charge you.
+Two development builds of Eva passed 95 and 90 of 112 attempts on 56 public tasks. Goose 1.64.0 passed 93. All three used the same local 30B model on one RTX 5090. The differences are too small to establish a winner. The study did not test v0.28.0. [Every task and how it was measured](https://jamesarslan.github.io/eva-agent-workspace/docs/results/)
 
-Made by James Arslan. [All pages of the documentation](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/README.md) · [For agents](https://jamesarslan.github.io/eva-agent-workspace/llms.txt)
+[Documentation](https://jamesarslan.github.io/eva-agent-workspace/docs/) · [Reading guide for agents](https://jamesarslan.github.io/eva-agent-workspace/AGENTS.md) · [Short index](https://jamesarslan.github.io/eva-agent-workspace/llms.txt) · [Full reference](https://jamesarslan.github.io/eva-agent-workspace/llms-full.txt)
+
+## Short demonstrations
+
+- [The rounding bug three tests missed](https://jamesarslan.github.io/eva-agent-workspace/#film) · [English transcript](https://jamesarslan.github.io/eva-agent-workspace/assets/check-again-en.txt) · [Svensk text](https://jamesarslan.github.io/eva-agent-workspace/assets/check-again-sv.txt). This is an illustrated replay of one earlier run.
+- [Choose a computer and a model](https://jamesarslan.github.io/eva-agent-workspace/#choose-a-machine) · [English steps](https://jamesarslan.github.io/eva-agent-workspace/assets/choose-a-machine-en.txt) · [Steg på svenska](https://jamesarslan.github.io/eva-agent-workspace/assets/choose-a-machine-sv.txt). The interface shows a draft with sample computers. No message is sent.

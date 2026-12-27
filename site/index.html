@@ -3,25 +3,31 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
   <meta name="color-scheme" content="light dark">
-  <title>Eva: works on it until your own test passes</title>
-  <meta name="description" content="Say what is wrong. Eva works on it until your own test passes, or tells you that it still fails. With your own model, an API key or a ChatGPT plan. Windows, Mac and Linux.">
-  <meta name="robots" content="index, follow, max-image-preview:large">
+  <title>Eva · Open-source coding agent for your terminal and browser</title>
+  <meta name="description" content="Fix a bug with a local model or a cloud provider. Eva runs your test, retries failed checks and lets you undo file edits on macOS, Linux and Windows.">
+  <meta name="robots" content="index, follow, max-image-preview:large, max-video-preview:-1">
   <link rel="canonical" href="https://jamesarslan.github.io/eva-agent-workspace/">
   <link rel="alternate" type="text/markdown" href="index.md" title="Eva in Markdown">
   <link rel="alternate" type="text/plain" href="llms.txt" title="Documentation for agents">
+  <link rel="alternate" type="text/plain" href="llms-full.txt" title="Full Eva reference">
+  <link rel="describedby" type="text/markdown" href="AGENTS.md" title="Reading guide for agents">
   <link rel="sitemap" type="application/xml" href="sitemap.xml">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Say what is wrong. Eva works on it until your own test passes.">
-  <meta property="og:description" content="Or tells you that it still fails. The model can run on your own computer.">
+  <meta property="og:site_name" content="Eva">
+  <meta property="og:title" content="Eva · Let your tests decide when it’s fixed">
+  <meta property="og:description" content="Three tests passed. A separate check caught a one-cent bug. Watch Eva fix it with a local model.">
   <meta property="og:url" content="https://jamesarslan.github.io/eva-agent-workspace/">
   <meta property="og:image" content="https://jamesarslan.github.io/eva-agent-workspace/assets/eva-workflow.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
   <meta property="og:image:alt" content="A terminal: the project’s tests pass, the check fails with exit code 1, Eva goes on, and the check passes on the second run.">
   <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Eva · Let your tests decide when it’s fixed">
+  <meta name="twitter:description" content="Watch a local model fix the one-cent bug that three tests missed.">
+  <meta name="twitter:image:alt" content="The project tests pass, an independent check fails, and Eva fixes the rounding on the next attempt.">
   <meta name="twitter:image" content="https://jamesarslan.github.io/eva-agent-workspace/assets/eva-workflow.png">
   <link rel="icon" type="image/svg+xml" href="assets/eva-app-dark.svg">
   <link rel="apple-touch-icon" href="assets/eva-180.png">
@@ -41,7 +47,7 @@
   <header class="wrap nav">
     <a class="brand" href="#top"><img width="36" height="36" alt="" src="assets/eva-app-dark.svg">Eva</a>
     <nav aria-label="Main">
-      <a href="#test">How it works</a><a href="#results">Results</a><a href="demos/">Demos</a><a href="guide/">Guide</a><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/README.md">Docs</a>
+      <a href="#test">How it works</a><a href="#results">Results</a><a href="demos/">Demos</a><a href="guide/">Guide</a><a href="docs/">Docs</a>
     </nav>
     <div class="tools">
       <button id="theme" hidden aria-label="Switch theme" class="icon">
@@ -54,23 +60,49 @@
   <main id="main">
     <section class="wrap intro" aria-labelledby="headline">
       <div class="pitch">
-        <h1 id="headline">Say what is wrong. Eva works on it <em>until your own test passes,</em> or tells you that it still fails.</h1>
-        <p><strong>Public beta 0.28.0</strong> · <a href="#try-an-agent">Meet the agents</a> · <a href="docs/other-computers/#choose-a-model-on-another-computer">Choose a model on another computer</a></p>
-        <p itemprop="description">A model can say “done” while the bug is still there. Eva runs your test before she believes it, and goes back to work when it fails. <code>/undo</code> puts your files back. She runs on Windows, Mac and Linux, with a model on your own graphics card, an API key or a ChatGPT plan.</p>
+        <div class="eyebrow"><i aria-hidden="true"></i>Public beta 0.28.0 · MIT</div>
+        <h1 id="headline">Let your tests decide <em>when it’s fixed.</em></h1>
+        <p itemprop="description">Eva is an open-source coding agent for your terminal and browser. Give Eva a bug and a check to run. If it fails, Eva reads the error and tries again. Use a local model, an API key or a ChatGPT plan.</p>
         <div class="buttons">
           <a class="button solid" id="get" href="#install"><span>Get Eva</span> <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg></a>
           <a class="more" href="#install" id="other" hidden>Other systems</a>
-          <a class="more" href="demos/">Watch a film (38 s) →</a>
+          <a class="more" href="#try-an-agent">Meet the agents →</a>
         </div>
         <pre class="copyable"><code>eva run --check "npm test" "Fix the bug that makes the test fail. Leave the test unchanged."</code></pre>
-        <p class="meta">Free, also for paid work. No Eva account. She works with your permissions, without a sandbox, and the programs are not signed yet: <a href="#before">read this first</a>.</p>
+        <p class="meta">macOS, Linux and Windows · No Eva account needed.<br>Eva runs with your permissions and has no sandbox. <a href="#before">Read the safety notes</a>.</p>
       </div>
-      <figure class="still">
-        <a href="assets/check-decides.png">
-          <img src="assets/check-decides.png" width="1520" height="978" fetchpriority="high" alt="A terminal. Eva changes price.js. The model reports that npm test passed and writes: Not verified: nothing. Then Eva runs the check, and it fails with exit code 1. Eva changes price.js again, and the check passes on the second of three runs.">
-        </a>
-        <figcaption>A real run in a sample project, with a 30B model on one graphics card and an adapter by Eva’s author. The model wrote that nothing was left to verify. The check, a test kept outside the project, found a mistake in the rounding, so Eva went on. That rule stood only in the test, not in the task. Ten runs of this job all ended with a passing check. “…” marks what was left out.</figcaption>
-      </figure>
+      <div class="stage">
+        <figure id="film" class="film" itemprop="video" itemscope itemtype="https://schema.org/VideoObject">
+          <meta itemprop="uploadDate" content="2026-12-27">
+          <meta itemprop="duration" content="PT36S">
+          <meta itemprop="inLanguage" content="en">
+          <link itemprop="thumbnailUrl" href="assets/check-again-en.webp">
+          <div class="player">
+            <video itemprop="contentUrl" aria-labelledby="film-title" controls playsinline preload="none" width="1920" height="1080" poster="assets/check-again-en.webp" src="assets/check-again-en.mp4">
+              <track kind="captions" label="English" src="assets/check-again-en.vtt" srclang="en">
+              <track kind="subtitles" label="Svenska" src="assets/check-again-sv.vtt" srclang="sv">
+              <a href="assets/check-again-en.mp4">Download the film</a>
+            </video>
+            <button type="button" class="play-demo" hidden><span aria-hidden="true">▶</span> Watch the fix <small>0:36</small></button>
+          </div>
+          <p class="film-error" role="status" hidden>Use the player controls or <a href="assets/check-again-en.mp4" download>download the film</a>.</p>
+          <figcaption>
+            <strong itemprop="name" id="film-title">The rounding bug three tests missed</strong>
+            <p itemprop="description">An animation of a real run in a sample shop. A local model reported success. Eva’s separate check caught a one-cent error.</p>
+          </figcaption>
+        </figure>
+        <div class="proof-links">
+          <a href="assets/check-decides.png">See the terminal output</a>
+          <a lang="sv" hreflang="sv" href="assets/check-again-sv.mp4">Se filmen på svenska</a>
+        </div>
+        <details class="proof-text">
+          <summary>Read the 36-second demo</summary>
+          <p>The local 30B model fixed the discount in <code>price.js</code>. All three project tests passed. Eva then ran <code>node --test ../acceptance/*.js</code>, a separate check outside the project.</p>
+          <p>Five percent off 1,010 cents is 959.5 cents. The shop rounds exact halves down, so 960 failed. The model changed the rounding rule. Eva ran the check again and 959 passed.</p>
+          <p>All ten runs of this one task ended with a passing check. They used an earlier build, one graphics card and an adapter by Eva’s author. The film condenses one run. The music is instrumental.</p>
+          <p><a href="assets/check-again-en.txt">Timed transcript</a> · <a lang="sv" hreflang="sv" href="assets/check-again-sv.txt">Text på svenska</a></p>
+        </details>
+      </div>
     </section>
 
     <section class="band" id="test">
@@ -92,8 +124,8 @@
     <section class="wrap section" id="results">
       <div class="split">
         <div>
-          <h2>Level with Goose, on one graphics card at home.</h2>
-          <p>56 public tasks that nobody working on Eva had read. Two tries each, and the same 30B model for all on one RTX 5090.</p>
+          <h2>One GPU, 56 tasks, two tries each.</h2>
+          <p>Eva and Goose ran the same public tasks with the same 30B model on one RTX 5090. The people working on Eva had not read the tasks beforehand.</p>
           <p>The gaps are small enough to be chance. The model had an adapter by Eva’s author, and 0.28.0 itself has not run these tasks yet.</p>
           <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/results.md">Every task, and how it was measured ↗</a>
         </div>
@@ -139,9 +171,36 @@
     </section>
 
     <section class="wrap section" id="computers">
-      <h2>All your computers in one place, and on your phone.</h2>
+      <h2>Choose where the work runs.</h2>
+      <p>Open a chat on your other computer. Pick a model and an account configured there. Your draft stays in the message box and your sign-ins stay on that computer.</p>
       <div class="both">
-        <figure><a href="assets/computers.png"><img src="assets/computers.png" width="1280" height="800" loading="lazy" alt="Eva’s page in the browser. The side bar has a group for this computer and one for gpu-box. A chat of gpu-box is open."></a><figcaption>With Eva and SSH on your other Macs and Linux computers, you start, follow and stop work there from the one in front of you. On a Windows computer you reach the chats. Sample data.</figcaption></figure>
+        <div>
+          <figure id="choose-a-machine" class="film" itemprop="video" itemscope itemtype="https://schema.org/VideoObject">
+            <meta itemprop="uploadDate" content="2026-12-27">
+            <meta itemprop="duration" content="PT32S">
+            <meta itemprop="inLanguage" content="en">
+            <link itemprop="thumbnailUrl" href="assets/choose-a-machine-en.webp">
+            <div class="player">
+              <video itemprop="contentUrl" aria-labelledby="machine-title" controls playsinline muted preload="none" width="1920" height="1080" poster="assets/choose-a-machine-en.webp" src="assets/choose-a-machine-en.mp4">
+                <track kind="captions" label="English" src="assets/choose-a-machine-en.vtt" srclang="en">
+                <track kind="subtitles" label="Svenska" src="assets/choose-a-machine-sv.vtt" srclang="sv">
+                <a href="assets/choose-a-machine-en.mp4">Download the walkthrough</a>
+              </video>
+              <button type="button" class="play-demo" hidden><span aria-hidden="true">▶</span> Watch the steps <small>0:32</small></button>
+            </div>
+            <p class="film-error" role="status" hidden>Use the controls or <a href="assets/choose-a-machine-en.mp4" download>download the walkthrough</a>.</p>
+            <figcaption>
+              <strong itemprop="name" id="machine-title">Choose a computer and a model</strong>
+              <p itemprop="description">Start a chat on Studio, choose Muse Quality and set effort to High. This silent walkthrough uses the real interface with sample computers. The draft stays unsent.</p>
+            </figcaption>
+          </figure>
+          <div class="proof-links">
+            <a href="assets/choose-a-machine-en.txt">Read the steps</a>
+            <a lang="sv" hreflang="sv" href="assets/choose-a-machine-sv.mp4">Se filmen på svenska</a>
+            <a lang="sv" hreflang="sv" href="assets/choose-a-machine-sv.txt">Steg för steg</a>
+          </div>
+          <p class="machine-note"><a href="assets/computers.png">See connected computers</a>. Use Eva and SSH to chat on Windows, macOS or Linux. Starting a remote Work session or running a remote command requires macOS or Linux on that computer.</p>
+        </div>
         <figure class="phone" id="phone"><a href="assets/phone.png"><img src="assets/phone.png" width="780" height="1688" loading="lazy" alt="Eva’s page at the size of a phone. She wants to run git push in demo-shop and says: Pushing to a remote repository needs your approval. Below are the buttons Allow once, Allow everything for this session and Deny."></a><figcaption>In the phone’s browser: read along, answer her question, stop her.</figcaption></figure>
       </div>
       <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/other-computers.md">Work on another computer ↗</a> <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/server.md#step-by-step">Connect your phone’s browser ↗</a>
@@ -150,9 +209,9 @@
     <section class="band" id="light">
       <div class="wrap split">
         <div>
-          <h2>Light, in Rust.</h2>
-          <p>Both programs on the same Linux computer. Eva’s input line stands within 10 milliseconds.</p>
-          <p>The page for your browser comes from a second program of 56 MB, which takes up to 34 MB of memory at rest. A model on your computer or a browser needs its own on top.</p>
+          <h2>A small Rust client.</h2>
+          <p>In 21 starts on one Linux computer, Eva’s terminal prompt appeared in 2 to 5 milliseconds. These measurements used a development build close to 0.27.0 on 25 December 2026.</p>
+          <p>The optional browser service used 18 to 34 MB of memory at rest. The figures exclude the model server and browser.</p>
           <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.0/docs/results.md#how-light-is-eva">How this was measured ↗</a>
         </div>
         <dl class="panel rows numbers">
@@ -250,7 +309,7 @@
     </section>
   </main>
   <footer class="wrap"><a class="brand" href="#top"><img src="assets/eva-app-dark.svg" width="32" height="32" alt="">Eva</a>
-    <span>Made by James Arslan</span><a href="guide/">Guide</a><a href="index.md">Markdown</a><a href="llms.txt">llms.txt</a><a href="sitemap.xml">Sitemap</a><a href="https://github.com/jamesarslan/eva-agent-workspace">GitHub ↗</a>
+    <span>Made by James Arslan</span><a href="guide/">Guide</a><a href="index.md">Markdown</a><a href="llms.txt">llms.txt</a><a href="AGENTS.md">Agent guide</a><a href="sitemap.xml">Sitemap</a><a href="https://github.com/jamesarslan/eva-agent-workspace">GitHub ↗</a>
   </footer>
 </body>
 </html>

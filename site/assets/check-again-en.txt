@@ -1,0 +1,16 @@
+The rounding bug three tests missed
+
+An illustrated replay of one terminal session with a local model. The music is instrumental. No one speaks.
+
+00:00  [Music] Three tests pass, but the receipt is one cent off.
+
+00:05  A local model edits price.js to fix a discount. Three tests pass. They cover a 10% discount, no discount and a price that never falls below zero.
+
+00:11  Eva runs the separate acceptance check outside the project. It expects 959 cents but gets 960. The check fails.
+       eva run --check "node --test ../acceptance/*.js"
+
+00:16  Five percent off 1,010 cents leaves 959.5 cents. The first fix rounds up. The shop’s rule rounds an exact half cent down.
+
+00:24  Eva changes the rounding in price.js and runs the same check again. It passes on the second attempt.
+
+00:30  Let your test decide. Eva is open source under MIT. [Music fades]

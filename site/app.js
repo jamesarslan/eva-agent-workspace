@@ -78,10 +78,11 @@
       });
     }
 
-    // Each destination remains an ordinary full-size image link without JavaScript.
-    const film = document.querySelector(".player video");
-    const start = document.querySelector(".play-demo");
-    if (film && start) {
+    for (const demo of document.querySelectorAll(".film")) {
+      const film = demo.querySelector(".player video");
+      const start = demo.querySelector(".play-demo");
+      const error = demo.querySelector(".film-error");
+      if (!film || !start || !error) continue;
       // Keep native controls as the fallback, including when a browser blocks playback.
       film.controls = false;
       start.hidden = false;
@@ -89,16 +90,27 @@
         start.hidden = true;
         film.controls = true;
       }
-      film.addEventListener("play", revealPlayer, { once: true });
+      film.addEventListener("play", () => {
+        revealPlayer();
+        error.hidden = true;
+        for (const other of document.querySelectorAll(".player video")) {
+          if (other !== film && !other.paused) other.pause();
+        }
+      });
+      film.addEventListener("error", () => {
+        revealPlayer();
+        error.hidden = false;
+      });
       start.addEventListener("click", () => {
         revealPlayer();
         film.focus();
         film.play().catch(() => {
-          document.querySelector(".film-error").hidden = false;
+          error.hidden = false;
         });
       });
     }
 
+    // Each destination remains an ordinary full-size image link without JavaScript.
     const showcase = byId("inside-eva");
     if (showcase?.querySelector(".screen-tabs")) {
       const links = Array.from(showcase.querySelectorAll(".screen-tabs a"));

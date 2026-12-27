@@ -72,6 +72,37 @@ svg { flex: none; width: 20px; height: 20px; fill: none; stroke: currentColor; s
 figure { border-radius: 16px; overflow: hidden; background: var(--card); border: 1px solid var(--rule); box-shadow: 0 28px 40px -24px #16233447,0 6px 12px -8px #16233440 }
 figcaption { gap: 10px; font-size: .88rem; padding: 12px 21px; color: #fffefa; background: #192534 }
 figcaption span { color: #d5dce1; margin-left: auto; font-size: .75rem }
+/* Demo walkthroughs. The video loads only when requested. */
+.player { position: relative; background: #0e1319 }
+.film video { width: 100%; height: auto; display: block; aspect-ratio: 16 / 9 }
+.play-demo:not([hidden]) {
+  position: absolute; inset: auto auto 7% 50%; transform: translateX(-50%); white-space: nowrap;
+  display: flex; align-items: center; gap: .75rem; min-height: 44px; padding: 8px 18px;
+  color: #101419; background: #fcf8ee; border-radius: 30px; border: 0;
+  box-shadow: 0 2px 6px #0005,0 12px 32px #0009; font-size: .92rem; font-weight: 600
+}
+.play-demo small { font: .78rem var(--mono); padding-left: .75rem; border-left: 1px solid #77808c }
+.play-demo:hover { background: #9ce8d9 }
+.play-demo:focus-visible { outline: 3px solid #ff9879; outline-offset: 4px }
+.film-error { padding: .8rem 1rem 0 }
+@media(max-width: 460px) {
+  .play-demo:not([hidden]) { bottom: 4%; padding-inline: 12px; font-size: .84rem }
+}
+.film figcaption { display: block; padding: 14px 20px; font-size: .82rem; line-height: 1.5 }
+
+.film figcaption strong { display: block; font-size: 1.03rem; line-height: 1.38 }
+.film figcaption p { color: #d5dce1; margin-top: 5px }
+.proof-links { display: flex; flex-wrap: wrap; column-gap: 1.25rem; padding-top: 11px; font-size: .88rem }
+.proof-links a { display: inline-flex; min-height: 44px; align-items: center }
+.proof-text,.machine-note { font-size: .92rem }
+.stage .proof-links,.proof-text { background: var(--bg) }
+.proof-text { border-top: 1px solid var(--rule) }
+.proof-text summary { min-height: 44px; padding-block: 10px }
+.proof-text p { margin: 0 0 .85rem; max-width: 66ch; overflow-wrap: anywhere }
+.machine-note { margin-top: .5rem; max-width: 70ch }
+#computers>p { margin-top: 16px; max-width: 65ch }
+#computers .both>div { min-width: 0 }
+
 /* Real screens, with direct links when scripts are disabled. */
 .showcase { padding: 0 clamp(8px,1vw,14px); background: var(--band); border: 1px solid var(--rule); border-radius: 17px; box-shadow: 0 26px 56px -28px #15273c4a }
 .screen-tabs { display: flex; justify-content: space-around; gap: .25rem; padding: 6px 0 }

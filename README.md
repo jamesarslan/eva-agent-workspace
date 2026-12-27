@@ -2,13 +2,15 @@
 
 [![Latest release](https://img.shields.io/github/v/release/jamesarslan/eva-agent-workspace?sort=semver&label=release)](https://github.com/jamesarslan/eva-agent-workspace/releases/latest)
 
-**Say what is wrong. Eva works on it until your own test passes, or tells you that it still fails.**
+**Give Eva a bug and a test.** Eva is an open-source coding agent for your terminal, desktop and browser. With `eva run --check`, your test decides whether the fix worked.
 
 **[Public beta 0.28.0](CHANGELOG.md)** · [Install Eva](docs/getting-started.md) · [Try a starter agent](docs/first-steps.md#6-pick-who-answers) · [Choose optional tools](docs/batteries.md)
 
 Pick a model on a [connected computer](docs/other-computers.md), send a correction while Eva works and [reopen the chat by link](docs/web.md#find-archive-and-delete-chats). You can also [talk to an agent by text](docs/messaging.md) over Telegram or WhatsApp Business. Keep your work in Git while Eva is in beta.
 
-A model can say “done” while the bug is still there. Eva runs your test before she believes it, and goes back to work when it fails. `/undo` puts your files back. She runs on Windows, Mac and Linux, with a model on your own graphics card, an API key or a ChatGPT plan.
+[Watch the one-cent fix · 36 seconds](https://jamesarslan.github.io/eva-agent-workspace/#film) · [Choose a computer and model · 32 seconds](https://jamesarslan.github.io/eva-agent-workspace/#choose-a-machine) · [Docs for agents](https://jamesarslan.github.io/eva-agent-workspace/llms.txt)
+
+In the example below, all three project tests passed. A separate check caught a half-cent rounding error. Eva tried again and the same check passed. You can review the file edits and use `/undo` to take them back.
 
 <p align="center"><img src="docs/images/check-decides.png" width="520" alt="A terminal. Eva changes price.js. The model reports that npm test passed and writes: Not verified: nothing. Then Eva runs the check, and it fails with exit code 1. Eva changes price.js again, and the check passes on the second of three runs."></p>
 

@@ -1,0 +1,25 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:05.000
+[Instrumental music] Three tests pass.
+The receipt is still one cent off.
+
+00:00:05.000 --> 00:00:11.000
+A local model fixes the discount.
+All three project tests pass.
+
+00:00:11.000 --> 00:00:16.000
+Eva runs a separate check.
+It expects 959¢ but gets 960¢.
+
+00:00:16.000 --> 00:00:24.000
+After 5% off, the price is 959.5¢.
+The shop rounds half cents down.
+
+00:00:24.000 --> 00:00:30.000
+Eva fixes the rounding.
+The second check passes.
+
+00:00:30.000 --> 00:00:36.000
+Let your test decide. Eva is open source
+under MIT. [Music fades]
