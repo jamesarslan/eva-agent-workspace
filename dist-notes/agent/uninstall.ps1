@@ -21,11 +21,21 @@ if ($All) {
 
 # A folder in which this terminal stands cannot be removed.
 if ("$PWD\".StartsWith("$folder\", 'OrdinalIgnoreCase')) { Set-Location (Split-Path $folder) }
-try {
-    Get-ChildItem -LiteralPath $folder -Filter 'eva.exe.old-*' -Force | Remove-Item -Force
-    Remove-Item -LiteralPath $program -Force
+# Windows can hold the executable briefly after "forget" exits. Retry only the
+# file removal. Never repeat the data removal or change PATH on a failed uninstall.
+for ($attempt = 0; ; $attempt++) {
+    try {
+        Get-ChildItem -LiteralPath $folder -Filter 'eva.exe.old-*' -Force | Remove-Item -Force
+        Remove-Item -LiteralPath $program -Force
+        break
+    }
+    catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+        if ($attempt -ge 12) {
+            throw "Could not remove Eva. If it is running, use /quit and try again. $($_.Exception.Message)"
+        }
+        Start-Sleep -Milliseconds 250
+    }
 }
-catch { throw 'Eva is open in a terminal. Leave it with /quit and start this again.' }
 
 $added = Join-Path $folder 'path-added'
 if (Test-Path -LiteralPath $added) {
