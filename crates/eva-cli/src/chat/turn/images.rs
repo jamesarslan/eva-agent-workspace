@@ -465,8 +465,11 @@ mod tests {
     #[test]
     fn safe_loader_accepts_only_eva_png_in_conversation_folder() {
         let base = tempfile::tempdir().unwrap();
-        let project = base.path().join("demo-repo");
-        let other = base.path().join("other-repo");
+        // A temporary directory can contain a doubled separator on macOS.
+        // Supply a well-formed absolute path to the same folder.
+        let root: PathBuf = base.path().components().collect();
+        let project = root.join("demo-repo");
+        let other = root.join("other-repo");
         std::fs::create_dir_all(project.join(".eva")).unwrap();
         std::fs::create_dir_all(other.join(".eva")).unwrap();
         let png = project.join(".eva").join("chart_1.png");
@@ -578,7 +581,10 @@ mod tests {
     #[test]
     fn safe_loader_accepts_ordinary_root_and_nested_project_pngs_and_rejects_unsafe_paths() {
         let base = tempfile::tempdir().unwrap();
-        let project = base.path().join("demo-repo");
+        // A temporary directory can contain a doubled separator on macOS.
+        // Supply a well-formed absolute path to the same folder.
+        let root: PathBuf = base.path().components().collect();
+        let project = root.join("demo-repo");
         let nested = project.join("demo-scene");
         let deep_ok = project.join("a/b/c/d/e/f/g");
         let deep_bad = project.join("a/b/c/d/e/f/g/h");

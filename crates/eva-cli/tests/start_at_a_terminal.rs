@@ -679,7 +679,9 @@ fn a_plan_comes_first_and_the_person_says_when_it_is_done() {
     // An Eva that was here before keeps Smart, also without a judge.
     seat.until("Smart · Demo 32B");
     seat.send("/add-dir\r");
-    seat.until("Eva works in ");
+    // A long project path wraps just after "in". Check the folder as well.
+    let listing = seat.until_all(&["Eva works in", "demo-repo,"]);
+    assert!(listing.split_whitespace().collect::<Vec<_>>().join(" ").contains("Eva works in "));
     seat.leave();
     assert!(model.asked.lock().unwrap().iter().any(|request| request.contains("Plan first and change nothing yet")));
 }
