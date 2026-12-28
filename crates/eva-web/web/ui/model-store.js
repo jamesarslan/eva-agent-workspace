@@ -211,7 +211,7 @@ function routeLevel(route, value) {
 export async function takeRow(account, row, effort, program) {
   // A temporary result must be accepted before its switch or level can be saved.
   const made = row.route ? null : await changeModelMenu({ action: "choose", account: account.id, model: row.id, effort });
-  if (effort !== row.effort) {
+  if ((effort || "") !== (row.effort || "")) {
     row.effort = effort;
     // A menu that is still on its way was read before this and has the old level.
     store.asking = null;

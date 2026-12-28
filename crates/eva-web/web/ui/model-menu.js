@@ -581,7 +581,10 @@ async function choose({ account, row, extra }, effort, program) {
     const now = findRow(config.value, config.peer);
     const same = now?.account.id === account.id && now.row.id === row.id && !config.extra?.some(x => x.active);
     const level = effort ?? (same ? now.effort : row.effort);
-    const agent = program ?? config.program?.id ?? (same ? config.value.engine : undefined);
+    // An API profile can also match a route for another program. Only
+    // preserve a program this row still offers.
+    const current = same && row.engines?.includes(config.value.engine) ? config.value.engine : undefined;
+    const agent = program ?? config.program?.id ?? current;
     const pick = await picked(config, account, row, level, agent);
     if (open?.config.id === config.id) close(true);
     await config.onPick(pick);
