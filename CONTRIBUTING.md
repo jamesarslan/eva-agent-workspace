@@ -21,7 +21,7 @@ Contributor rules for people and coding agents are in [AGENTS.md](AGENTS.md). By
 
 ## Building and Testing
 
-Prerequisites: a current stable Rust toolchain (`rustup`, `cargo`).
+Install stable Rust (`rustup`, `cargo`) and a C compiler. For a Windows build, install the Visual Studio C++ build tools and CMake. The x64 build can use the assembly objects shipped with AWS-LC when NASM is unavailable.
 
 ```sh
 # Build the workspace without modifying Cargo.lock

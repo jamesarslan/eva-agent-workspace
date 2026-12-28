@@ -18,7 +18,7 @@ Windows PowerShell
 irm https://raw.githubusercontent.com/jamesarslan/eva-agent-cli/main/install.ps1 | iex
 ```
 
-**Build the full workspace from source** with Git and stable Rust in a new folder. This starts setup for the tagged build. Open it afterwards with `./target/debug/eva open`.
+**Build the full workspace from source** in a new folder with Git, stable Rust and a C compiler. On Windows, install the Visual Studio C++ build tools and CMake. This starts setup for the tagged build. Open it afterwards with `./target/debug/eva open`.
 
 ```sh
 git clone --depth 1 --branch v0.28.1 https://github.com/jamesarslan/eva-agent-workspace.git && cd eva-agent-workspace && cargo build --workspace --locked && ./target/debug/eva setup
