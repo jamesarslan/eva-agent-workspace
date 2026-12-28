@@ -194,6 +194,7 @@ pub struct Pipe {
     lines: mpsc::Receiver<Option<String>>,
     log: Arc<Mutex<String>>,
     group: bool,
+    readers_done: mpsc::Receiver<()>,
     pub talk: Talk,
 }
 
@@ -221,7 +222,11 @@ impl Pipe {
             .map_err(|e| e.to_string())?;
         let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let (send, lines) = mpsc::channel();
+        // Both readers hold the channel open until they finish, including on early return.
+        let (stdout_open, readers_done) = mpsc::channel();
+        let stderr_open = stdout_open.clone();
         std::thread::spawn(move || {
+            let _open = stdout_open;
             for line in stdout
                 .into_iter()
                 .flat_map(|out| BufReader::new(out).split(b'\n'))
@@ -236,6 +241,7 @@ impl Pipe {
         let log = Arc::new(Mutex::new(String::new()));
         let kept = Arc::clone(&log);
         std::thread::spawn(move || {
+            let _open = stderr_open;
             for line in stderr
                 .into_iter()
                 .flat_map(|err| BufReader::new(err).split(b'\n'))
@@ -250,7 +256,7 @@ impl Pipe {
                 }
             }
         });
-        let mut pipe = Self { child, stdin, lines, log, group, talk };
+        let mut pipe = Self { child, stdin, lines, log, group, readers_done, talk };
         if let Err(why) = pipe.send() {
             pipe.kill();
             return Err(why);
@@ -331,6 +337,12 @@ impl Pipe {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if self.group {
+            // The launcher can exit while its helpers are still handling the group signal.
+            // Wait for their inherited pipes to close. An unrelated process holding a
+            // descriptor must never block the caller indefinitely.
+            let _ = self.readers_done.recv_timeout(TIDY_UP);
+        }
     }
 }
 
