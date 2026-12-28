@@ -909,6 +909,7 @@ impl PlainRun {
                     as Arc<dyn Fn() -> Option<AskPerson> + Send + Sync>
             });
             let task_tool = crate::front::helpers::build_turn_task_tool(crate::front::helpers::TurnTaskParams {
+                plugins: self.plugins.0.clone(),
                 connection_lane: self.connection.lane(),
                 helper_options: self.connection.helper_options(),
                 conversation_model: self.connection.model.clone(),

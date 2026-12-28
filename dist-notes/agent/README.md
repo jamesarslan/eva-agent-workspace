@@ -34,7 +34,7 @@ No Eva account, no service in the background, and she never updates herself. You
 
 ## Use a tool server
 
-Connect an MCP server with `eva mcp add` and check `eva plugins list`. Try `eva run "List my connected tools without making changes."` Eva checks arguments before calling a tool and can read structured results even when a server returns no text.
+Connect an MCP server with `eva mcp add` and check `eva plugins list`. Try `eva run "List my connected tools without making changes."` Helpers can read from the same connections. Eva checks arguments before calling a tool and can read structured results even when a server returns no text.
 
 ## Give her a model
 

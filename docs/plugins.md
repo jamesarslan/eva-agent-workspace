@@ -70,6 +70,8 @@ Opening **Plugins** starts no app and contacts nobody. The rows and pages show w
 
 After connecting a server, try `eva run "List the tools available from my connected apps. Do not change anything."` Use `eva plugins list` to find a saved account. To use one account for a run, pass `--plugin ACCOUNT`. A separately registered custom server uses `--plugin custom:ID`. The server must be enabled and shared with Eva. A local command must already be approved.
 
+In a terminal chat or `eva run`, helpers share the main agent’s MCP connections. Helpers can look up information under the same approval rules. The main agent handles changes, sends and browser work. If an app is missing, check that it is enabled and shared with Eva before opening a new chat.
+
 When a call fails, open the step in Work to see the saved input and output. Eva checks the types and required fields it understands before calling the server. It can correct an unambiguous spelling like `itemId` for `item_id` on a strict read tool. A tool hint cannot grant permission. A structured reply is visible even if the server supplies no text.
 
 If a service times out, try a smaller read. Eva pauses identical requests for 30 seconds. A rate limit pauses that tool for one minute. A missing scope or unavailable method pauses it for five minutes on that connection in the session. Check delivery before repeating any send.
