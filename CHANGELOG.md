@@ -6,11 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.28.1] - 2026-12-28
+## [0.28.2] - 2026-12-28
 
 **Public beta** · [Install Eva](docs/getting-started.md) · [Run a private hub](docs/hosting.md)
 
 ### Fixed
+
+- Windows release builds now remove the build account’s path from native library error strings. The privacy check stopped the 0.28.1 workspace release. The standalone CLI shipped that version. This update brings both downloads back to the same version.
+- When a coding agent exits, Eva waits briefly for its helpers to close their output streams.
 
 - Work shows the current model and thinking level after a switch. Model defaults distinguish the programs that run them. The launcher no longer repeats a model ID in a preset name.
 - Native helpers get a share of the configured turn budget. Expand a helper in the conversation to inspect its task and any findings, including partial results.

@@ -1,5 +1,7 @@
 # Release bundles
 
+For Windows release bundles, install LLVM and put `clang.exe` on PATH. Eva uses it for the C sources in AWS-LC so file names in error reports omit the build account’s home folder. Other native dependencies keep their normal compiler.
+
 Eva includes a Rust build helper in `crates/xtask` that packages the four shipped programs (`eva`, `eva-d`, `wb` and `eva-evals`, and on a Mac also `eva-ears`) into a deterministic archive with a SHA-256 checksum sidecar. Nothing is uploaded, pushed, or published; publishing a release is the job of the release workflow (`.github/workflows/release.yml`), which runs the same commands for five platforms when a version tag is pushed. The workflow also makes the [installers](#installers) from the same programs.
 
 ## Building a bundle

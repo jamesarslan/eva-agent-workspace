@@ -188,12 +188,13 @@ pub fn build_release_command_for_os(
         args.push("--bin".to_string());
         args.push(bin.to_string());
     }
-    CommandSpec {
-        program: "cargo".to_string(),
-        args,
-        cwd: workspace_root.to_path_buf(),
-        env: vec![("CARGO_ENCODED_RUSTFLAGS".to_string(), rustflags)],
+    let mut env = vec![("CARGO_ENCODED_RUSTFLAGS".to_string(), rustflags)];
+    if os == "windows" {
+        // Rust's remapping does not reach C __FILE__ strings. aws-lc-sys applies its
+        // own prefix map with the Clang driver, but skips it for cl and clang-cl.
+        env.push(("AWS_LC_SYS_CC".to_string(), "clang.exe".to_string()));
     }
+    CommandSpec { program: "cargo".to_string(), args, cwd: workspace_root.to_path_buf(), env }
 }
 
 /// Query git for the HEAD commit timestamp (Unix seconds), falling back to `FALLBACK_TIMESTAMP`.

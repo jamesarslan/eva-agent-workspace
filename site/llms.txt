@@ -1,4 +1,4 @@
-# Eva 0.28.1 (public beta)
+# Eva 0.28.2 (public beta)
 
 > Eva is a Rust coding agent for macOS, Windows and Linux. Give it a task and a test. When the test fails, Eva can use the output to try again. Choose a local model, a supported account or an API.
 
@@ -6,7 +6,7 @@
 
 - [Overview in Markdown](https://jamesarslan.github.io/eva-agent-workspace/index.md) · [Reading guide for agents](https://jamesarslan.github.io/eva-agent-workspace/AGENTS.md) · [Full reference](https://jamesarslan.github.io/eva-agent-workspace/llms-full.txt)
 - [Install the workspace](https://jamesarslan.github.io/eva-agent-workspace/guide/) with its terminal command and browser interface. On a Mac, [enable the terminal command](https://jamesarslan.github.io/eva-agent-workspace/guide/#mac-terminal).
-- [Download v0.28.1](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.28.1) · [SHA256SUMS](https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.1/SHA256SUMS) · [Release packages](https://jamesarslan.github.io/eva-agent-workspace/docs/release-bundles/) · [Container and hosting](https://jamesarslan.github.io/eva-agent-workspace/docs/hosting/)
+- [Download v0.28.2](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.28.2) · [SHA256SUMS](https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.2/SHA256SUMS) · [Release packages](https://jamesarslan.github.io/eva-agent-workspace/docs/release-bundles/) · [Container and hosting](https://jamesarslan.github.io/eva-agent-workspace/docs/hosting/)
 - [Standalone terminal program](https://github.com/jamesarslan/eva-agent-cli) for terminal-only use. Choose one package. Both provide `eva`.
 - [Find a model](https://jamesarslan.github.io/eva-agent-workspace/docs/local-models/) · [Choose an account](https://jamesarslan.github.io/eva-agent-workspace/docs/agent-sign-ins/) · [Compare model connections](https://jamesarslan.github.io/eva-agent-workspace/docs/model-connections/)
 
@@ -23,7 +23,7 @@
 
 ## Verify a claim
 
-- [Documentation](https://jamesarslan.github.io/eva-agent-workspace/docs/) · [Index of all Markdown guides](https://jamesarslan.github.io/eva-agent-workspace/docs/llms.txt) · [Guides at the v0.28.1 tag](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.28.1/docs)
+- [Documentation](https://jamesarslan.github.io/eva-agent-workspace/docs/) · [Index of all Markdown guides](https://jamesarslan.github.io/eva-agent-workspace/docs/llms.txt) · [Guides at the v0.28.2 tag](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.28.2/docs)
 - [Permissions and limits](https://jamesarslan.github.io/eva-agent-workspace/docs/safety/) · [What leaves the computer](https://jamesarslan.github.io/eva-agent-workspace/docs/privacy-and-security/) · [Web search settings](https://jamesarslan.github.io/eva-agent-workspace/docs/web-reading/#web-search)
 - [Evaluation methods and results](https://jamesarslan.github.io/eva-agent-workspace/docs/results/) distinguish development builds from the released version.
-- [Release history](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/CHANGELOG.md) · [Source at v0.28.1](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.28.1) · [MIT license](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/LICENSE)
+- [Release history](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/CHANGELOG.md) · [Source at v0.28.2](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.28.2) · [MIT license](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/LICENSE)

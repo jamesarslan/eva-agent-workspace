@@ -37,12 +37,12 @@
 </head>
 <body class="home" itemscope itemtype="https://schema.org/SoftwareApplication">
   <meta itemprop="name" content="Eva">
-  <meta itemprop="softwareVersion" content="0.28.1">
+  <meta itemprop="softwareVersion" content="0.28.2">
   <meta itemprop="operatingSystem" content="Linux, macOS, Windows">
   <meta itemprop="applicationCategory" content="DeveloperApplication">
   <link itemprop="url" href="https://jamesarslan.github.io/eva-agent-workspace/">
-  <link itemprop="license" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/LICENSE">
-  <link itemprop="downloadUrl" href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.28.1">
+  <link itemprop="license" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/LICENSE">
+  <link itemprop="downloadUrl" href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.28.2">
   <a class="skip" href="#main">Skip to content</a>
   <header class="wrap nav">
     <a class="brand" href="#top"><img width="36" height="36" alt="" src="assets/eva-app-dark.svg">Eva</a>
@@ -60,7 +60,7 @@
   <main id="main">
     <section class="wrap intro" aria-labelledby="headline">
       <div class="pitch">
-        <div class="eyebrow"><i aria-hidden="true"></i>Public beta 0.28.1 · MIT</div>
+        <div class="eyebrow"><i aria-hidden="true"></i>Public beta 0.28.2 · MIT</div>
         <h1 id="headline">Let your tests decide <em>when it’s fixed.</em></h1>
         <p itemprop="description">Eva is an open-source coding agent for your terminal and browser. Give Eva a bug and a check to run. If it fails, Eva reads the error and tries again. Use a local model, an API key or a ChatGPT plan.</p>
         <div class="buttons">
@@ -111,7 +111,7 @@
           <h2>Your test has the last word.</h2>
           <p>When the model says it is finished, Eva runs your command. If it fails, the model reads the output and goes on.</p>
           <p>After three failed checks she stops, says that it still fails and ends with exit code 6. You can set another number.</p>
-          <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/docs/commands.md#eva-run">How the check works ↗</a>
+          <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/docs/commands.md#eva-run">How the check works ↗</a>
         </div>
         <div>
           <h2>One line takes it back.</h2>
@@ -126,8 +126,8 @@
         <div>
           <h2>One GPU, 56 tasks, two tries each.</h2>
           <p>Eva and Goose ran the same public tasks with the same 30B model on one RTX 5090. The people working on Eva had not read the tasks beforehand.</p>
-          <p>The gaps are small enough to be chance. The model had an adapter by Eva’s author, and 0.28.1 itself has not run these tasks yet.</p>
-          <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/docs/results.md">Every task, and how it was measured ↗</a>
+          <p>The gaps are small enough to be chance. The model had an adapter by Eva’s author, and 0.28.2 itself has not run these tasks yet.</p>
+          <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/docs/results.md">Every task, and how it was measured ↗</a>
         </div>
         <dl class="panel rows numbers">
           <div><dt>Eva, build of 23 December 2026</dt><dd>95 of 112</dd></div>
@@ -203,7 +203,7 @@
         </div>
         <figure class="phone" id="phone"><a href="assets/phone.png"><img src="assets/phone.png" width="780" height="1688" loading="lazy" alt="Eva’s page at the size of a phone. She wants to run git push in demo-shop and says: Pushing to a remote repository needs your approval. Below are the buttons Allow once, Allow everything for this session and Deny."></a><figcaption>In the phone’s browser: read along, answer her question, stop her.</figcaption></figure>
       </div>
-      <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/docs/other-computers.md">Work on another computer ↗</a> <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/docs/server.md#step-by-step">Connect your phone’s browser ↗</a>
+      <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/docs/other-computers.md">Work on another computer ↗</a> <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/docs/server.md#step-by-step">Connect your phone’s browser ↗</a>
     </section>
 
     <section class="band" id="light">
@@ -212,7 +212,7 @@
           <h2>A small Rust client.</h2>
           <p>In 21 starts on one Linux computer, Eva’s terminal prompt appeared in 2 to 5 milliseconds. These measurements used a development build close to 0.27.0 on 25 December 2026.</p>
           <p>The optional browser service used 18 to 34 MB of memory at rest. The figures exclude the model server and browser.</p>
-          <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/docs/results.md#how-light-is-eva">How this was measured ↗</a>
+          <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/docs/results.md#how-light-is-eva">How this was measured ↗</a>
         </div>
         <dl class="panel rows numbers">
           <div><dt>Program file, Eva in the terminal</dt><dd>31 MB</dd></div>
@@ -232,21 +232,21 @@
         <h3 id="from-agent">Let your agent set it up.</h3>
         <p>Paste this into Claude Code, Codex or another coding agent. It asks which Eva you want, looks for a model and tries one small task. You type keys and sign in yourself, never in its chat.</p>
         <pre class="copyable"><code>Set up Eva on this computer. Read https://raw.githubusercontent.com/jamesarslan/eva-agent-workspace/main/docs/use-eva-from-another-agent.md and follow the text under “Let your agent set it up”.</code></pre>
-        <p><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/docs/use-eva-from-another-agent.md">How another agent works with Eva</a></p>
+        <p><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/docs/use-eva-from-another-agent.md">How another agent works with Eva</a></p>
         <h3 id="agent">Only the agent, in your terminal?</h3>
         <p><a href="https://github.com/jamesarslan/eva-agent-cli">eva-agent-cli</a> has it alone: one program, no service in the background, no page. The check, <code>/undo</code> and your own models are all in there.</p>
       </div>
       <div class="panel">
         <div class="platforms">
-          <a data-system="windows" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.1/Eva-0.28.1-windows-x86_64-setup.exe">Windows <span>x64</span></a>
-          <a data-system="mac" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.1/Eva-0.28.1-macos-aarch64.dmg">Mac <span>Apple silicon</span></a>
-          <a data-system="mac" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.1/Eva-0.28.1-macos-x86_64.dmg">Mac <span>Intel</span></a>
-          <a data-system="linux" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.1/eva_0.28.1_amd64.deb">Debian, Ubuntu <span>x86_64</span></a>
-          <a data-system="linux" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.1/eva-0.28.1-1.x86_64.rpm">Fedora <span>x86_64</span></a>
+          <a data-system="windows" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.2/Eva-0.28.2-windows-x86_64-setup.exe">Windows <span>x64</span></a>
+          <a data-system="mac" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.2/Eva-0.28.2-macos-aarch64.dmg">Mac <span>Apple silicon</span></a>
+          <a data-system="mac" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.2/Eva-0.28.2-macos-x86_64.dmg">Mac <span>Intel</span></a>
+          <a data-system="linux" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.2/eva_0.28.2_amd64.deb">Debian, Ubuntu <span>x86_64</span></a>
+          <a data-system="linux" href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.2/eva-0.28.2-1.x86_64.rpm">Fedora <span>x86_64</span></a>
           <a href="guide/#install">Other ways <span>ARM64, archive, Docker, source</span></a>
         </div>
         <p><a href="docs/hosting/#native-installers--packages">Homebrew, Scoop and WinGet files →</a></p>
-        <div class="panel-foot"><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.28.1">All downloads ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.1/SHA256SUMS">Checksums ↗</a></div>
+        <div class="panel-foot"><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.28.2">All downloads ↗</a><a href="https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.2/SHA256SUMS">Checksums ↗</a></div>
       </div>
     </section>
 
@@ -255,8 +255,8 @@
         <h2 id="before">Before you run her.</h2>
         <p>Eva costs nothing. Your model service may charge you.</p>
         <span itemprop="offers" itemscope itemtype="https://schema.org/Offer"><meta itemprop="price" content="0"><meta itemprop="priceCurrency" content="USD"></span>
-        <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/docs/safety.md">All safety rules, with the numbers ↗</a>
-        <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/docs/README.md">All pages of the documentation ↗</a>
+        <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/docs/safety.md">All safety rules, with the numbers ↗</a>
+        <a class="more" href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/docs/README.md">All pages of the documentation ↗</a>
         <div class="field-cases">
           <h3>Try it with sample projects</h3>
           <a href="demos/#case-plan">Split work across folders <span>→</span></a>
@@ -268,16 +268,16 @@
       <div class="questions">
         <details id="safety" open><summary>What may she do on my computer?</summary>
           <p>She works as you, without a sandbox. In a project she edits files and runs tests without asking, and asks before steps that look risky (without a measured judge, a new install asks before other commands too). Her rules miss things: on 25 December 2026 with the current rules, 60 of 254 known dangerous steps and 7 of 40 unseen ones ran without a question by the rules alone. <code>eva level safe</code> makes her ask before every change and command.</p>
-          <p>When a program that her agents started wants to change her settings or answer her questions, she refuses. There are <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/docs/safety.md#only-a-person-changes-eva">known ways around it</a>. She never updates herself, and Esc stops her. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/docs/maintenance.md#windows-installer-and-linux-packages">How to remove her</a></p></details>
+          <p>When a program that her agents started wants to change her settings or answer her questions, she refuses. There are <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/docs/safety.md#only-a-person-changes-eva">known ways around it</a>. She never updates herself, and Esc stops her. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/docs/maintenance.md#windows-installer-and-linux-packages">How to remove her</a></p></details>
         <details id="limits"><summary>What do the test and /undo not cover?</summary>
           <p>Your test decides only what it tests. The model can change tests inside the project, so keep an important one outside. The test runs without a question and with your permissions, also when it runs files that the model wrote. Without <code>--check</code>, “done” is the model’s word.</p>
-          <p><code>/undo</code> is for files, up to 5 MB each and with <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/docs/commands.md#commands-and-keys-of-a-conversation">other limits</a>, not for what a command did elsewhere.</p></details>
+          <p><code>/undo</code> is for files, up to 5 MB each and with <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/docs/commands.md#commands-and-keys-of-a-conversation">other limits</a>, not for what a command did elsewhere.</p></details>
         <details id="privacy"><summary>What leaves my computer?</summary>
-          <p>With a hosted model, your words and the files she reads. Web search is on and sends its words to DuckDuckGo, Parallel, Keenable or Exa: <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/docs/web-reading.md#web-search">use your own, or turn it off</a>. With an OpenRouter account or Google Vertex AI via the Google Cloud sign-in (not an API key of Google), a small second model there also sees your words and a command before some steps, unless your own model does the work. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/docs/privacy-and-security.md">Everything else</a></p></details>
+          <p>With a hosted model, your words and the files she reads. Web search is on and sends its words to DuckDuckGo, Parallel, Keenable or Exa: <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/docs/web-reading.md#web-search">use your own, or turn it off</a>. With an OpenRouter account or Google Vertex AI via the Google Cloud sign-in (not an API key of Google), a small second model there also sees your words and a command before some steps, unless your own model does the work. <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/docs/privacy-and-security.md">Everything else</a></p></details>
         <details id="not-for-you"><summary>When is Eva not for me?</summary>
           <p>You have no key, and your computer is too small for a model of its own. You need signed programs, or a sandbox around the agent.</p></details>
         <details id="licence"><summary>What does the licence say?</summary>
-          <p>Eva is open source under the <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/LICENSE">MIT license</a>. You can use, change, share and sell copies. Keep the copyright and permission notice with copies or substantial portions of the software.</p></details>
+          <p>Eva is open source under the <a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/LICENSE">MIT license</a>. You can use, change, share and sell copies. Keep the copyright and permission notice with copies or substantial portions of the software.</p></details>
         <details id="inside-eva"><summary>What does she look like in the browser?</summary>
           <p>Nine pages, with sample data. Each opens as a picture. The pictures are older than 0.27.</p>
           <ul>
@@ -304,7 +304,7 @@
         <li data-icon="↩"><b>Tester → Advisor</b> <span>Six cases pass, including leap day. Saved searches are unchanged.</span></li>
         <li data-icon="◆"><b>Advisor → Preview</b> <span>Keep the fix in preview. A person decides whether it ships.</span></li>
       </ol>
-          <p><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/docs/first-steps.md#a-small-bug-to-repair">Repair a bug like this yourself</a></p></details>
+          <p><a href="https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/docs/first-steps.md#a-small-bug-to-repair">Repair a bug like this yourself</a></p></details>
       </div>
     </section>
   </main>

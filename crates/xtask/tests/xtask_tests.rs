@@ -433,6 +433,19 @@ fn shipped_dist_notes_readme_is_clean() {
 }
 
 #[test]
+fn windows_release_remaps_native_sources_without_changing_other_c_compilers() {
+    for os in ["windows", "linux", "macos"] {
+        let spec = xtask::runner::build_release_command_for_os(
+            Path::new("demo-repo"), None, None, None, os,
+        );
+        let value = |name| spec.env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        assert_eq!(value("AWS_LC_SYS_CC"), (os == "windows").then_some("clang.exe"));
+        assert_eq!(value("CC"), None);
+        assert!(value("CARGO_ENCODED_RUSTFLAGS").unwrap().contains("--remap-path-prefix="));
+    }
+}
+
+#[test]
 fn command_builders_produce_expected_cargo_and_git_invocations() {
     let ws = Path::new("/home/alice-builder/src/eva");
     let home = Path::new("/home/alice-builder");

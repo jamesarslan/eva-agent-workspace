@@ -29,7 +29,7 @@ sudo loginctl enable-linger "$USER"
 
 ## Docker & Docker Compose
 
-Each release publishes a container image for `linux/amd64` and `linux/arm64` at `ghcr.io/jamesarslan/eva-agent-workspace`, tagged with the version (for example `0.28.1`), the minor version (`0.28`) and `latest`.
+Each release publishes a container image for `linux/amd64` and `linux/arm64` at `ghcr.io/jamesarslan/eva-agent-workspace`, tagged with the version (for example `0.28.2`), the minor version (`0.28`) and `latest`.
 
 Run the published image on its own, with its data in a named volume and the port bound to loopback:
 
@@ -253,7 +253,7 @@ worker. This check does not reserve memory for jobs that start at the same time.
 
 ## Owner access for Native Work
 
-For a personal hub, keep Eva on loopback. Put the whole hostname behind Cloudflare Tunnel and an Access policy with your exact email. Keep Eva sign-in enabled. See the [tunnel guide](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.1/deploy/vps/cloudflare-tunnel.md).
+For a personal hub, keep Eva on loopback. Put the whole hostname behind Cloudflare Tunnel and an Access policy with your exact email. Keep Eva sign-in enabled. See the [tunnel guide](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/deploy/vps/cloudflare-tunnel.md).
 
 If you already use Turbo and want to approve a session from that browser, add this table to the end of `eva.toml` on the host. Use the hostname without a scheme, the first label of your Access team domain and the Application Audience (AUD) tag from the Access application. Restart Eva after saving.
 
