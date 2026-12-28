@@ -15,7 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Eva Native checks MCP arguments before asking for access, shows structured replies and explains how to recover from missing permissions, timeouts and rate limits. A narrower read can still run after a timeout.
 - The terminal can use enabled custom servers shared with Eva. Local commands still need approval. Work shows saved input and output when you open a tool step.
 - On the built-in Slack connection with the full tool list, search selected channels or read a document by file ID. Saving a copy is a separate action. A partial search says what it covered.
-- Eva recognises several command errors even when the program exits with code zero.
+- Eva recognises several command errors even when the program exits with code zero. Home and data folders remain protected when their paths contain a parent component (`..`).
 
 ## [0.28.2] - 2026-12-28
 
