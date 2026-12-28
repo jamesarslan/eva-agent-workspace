@@ -42,6 +42,8 @@ fn names_of(tool: &str) -> &'static [SameName] {
             ("max_matches", &["maxresults", "limit", "headlimit"]),
         ],
         "run_command" => COMMAND,
+        "call_plugin" | "use_plugin_tool" => &[("arguments", &["args", "parameters"]), ("tool", &["toolname"])],
+        "load_tools" => &[("names", &["plugins", "toolnames"])],
         "read_skill" => &[("name", &["skill", "skillname"])],
         _ => &[],
     }

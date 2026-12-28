@@ -104,10 +104,10 @@ impl Tool for McpTool {
         let timeout = self.client.call_timeout().min(ctx.command_timeout_max);
         match self
             .client
-            .call_tool(&self.server_tool_name, args, Some(timeout), Some(ctx.cancel))
+            .native_call(&self.server_tool_name, args, timeout, ctx)
         {
             Ok(result) => {
-                let rendered = ctx.without_secrets(&render_content_blocks(&result.content));
+                let rendered = ctx.without_secrets(&result.native_text());
                 let bounded = fit_result(&rendered, ctx.output_limit);
                 if result.is_error {
                     let msg = if bounded.trim().is_empty() {

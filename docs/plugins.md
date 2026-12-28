@@ -66,6 +66,16 @@ Each connected app has a row with its state and who uses it. The name opens [the
 
 Opening **Plugins** starts no app and contacts nobody. The rows and pages show what Eva saw the last time. Eva renews the list of tools when an agent uses the app, and when you press **Test**.
 
+## Native tool calls
+
+After connecting a server, try `eva run "List the tools available from my connected apps. Do not change anything."` Use `eva plugins list` to find a saved account. To use one account for a run, pass `--plugin ACCOUNT`. A separately registered custom server uses `--plugin custom:ID`. The server must be enabled and shared with Eva. A local command must already be approved.
+
+In a terminal chat or `eva run`, helpers share the main agent’s MCP connections. Helpers can look up information under the same approval rules. The main agent handles changes, sends and browser work. If an app is missing, check that it is enabled and shared with Eva before opening a new chat.
+
+When a call fails, open the step in Work to see the saved input and output. Eva checks the types and required fields it understands before calling the server. It can correct an unambiguous spelling like `itemId` for `item_id` on a strict read tool. A tool hint cannot grant permission. A structured reply is visible even if the server supplies no text.
+
+If a service times out, try a smaller read. Eva pauses identical requests for 30 seconds. A rate limit pauses that tool for one minute. A missing scope or unavailable method pauses it for five minutes on that connection in the session. Check delivery before repeating any send.
+
 ## What an app may do
 
 Eva puts each tool of an app into one of three groups:
@@ -275,6 +285,10 @@ Open **Plugins → Slack**. The computer running Eva needs Node.js and npx for t
 3. Invite the bot to a channel in Slack. Ask your agent to list the bot’s channels with `channels_me`, then use a channel ID to read messages with `conversations_history` or thread replies with `conversations_replies`.
 
 The template requests channel metadata, [history in channels the bot has joined](https://docs.slack.dev/reference/methods/conversations.history/) and user details to identify message authors. It requests no direct messages or posting. For looking only, Eva starts only those three tools and skips the startup directory cache. Prefer channel IDs because a name lookup can trigger a directory refresh.
+
+**Read recent messages and files.** With the full built-in tool list, ask Eva to search specific channels with `search_recent`. It checks up to 15 recent top-level messages per channel in up to eight channels, three at a time. Follow up on skipped channels or missing read markers. A partial result cannot establish that the workspace has no matches. A bot has no personal unread list. [Workspace search](https://docs.slack.dev/reference/methods/search.all/) needs a user connection with `search:read`.
+
+For an attachment, give the file ID to Slack’s `read_file`. It uses [files.info](https://docs.slack.dev/reference/methods/files.info/) and needs `files:read`. Eva stages the file temporarily for extraction. Use `files_download` to keep a copy in the project. It refuses to overwrite a file. Only hosted documents and text files up to 16 MiB are supported. These extra tools stay off when the connection starts with a restricted list of readers.
 
 **Send from Slack.** The bot needs [chat:write](https://docs.slack.dev/reference/methods/chat.postMessage/). Add the scope under OAuth & Permissions in Slack, reinstall the app and invite the bot to the channel. The bot posts as itself.
 

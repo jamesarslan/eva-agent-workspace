@@ -1400,6 +1400,7 @@ impl FolderSide {
             None => connection.with_files(),
         };
         let Engine { harness, gate, plugins, settings, .. } = &mut **engine;
+        let helper_plugins = plugins.clone();
         let (client, cancel) = (&client, &self.cancel);
         let (send, meter) = (self.send.clone(), &self.meter);
         let (args, asking, helpers, one_question) = (&self.args, &self.asking, &self.helpers, &self.one_question);
@@ -1438,6 +1439,7 @@ impl FolderSide {
                     connection.counted_by(meter, &window);
                     behind::refresh_search(harness, args, settings, asking, &crate::base::resolve_eva_home());
                     let turn_helpers = helpers::for_folder_turn(
+                        helper_plugins,
                         connection,
                         window.window().tokens,
                         args,

@@ -763,6 +763,7 @@ pub(crate) fn idle_task_tool(
 
 /// Parameters for building a live per-turn `TaskTool` in folder chat or `eva run`.
 pub(crate) struct TurnTaskParams {
+    pub(crate) plugins: Option<Arc<crate::plugin_bridge::PluginBridge>>,
     pub(crate) connection_lane: eva_router::Lane,
     pub(crate) helper_options: eva_turns::LaneModelOptions,
     pub(crate) conversation_model: String,
@@ -783,6 +784,7 @@ pub(crate) struct TurnTaskParams {
 /// shared approvals, shared usage meter, and conversation-scoped `FolderHelpers`.
 pub(crate) fn build_turn_task_tool(params: TurnTaskParams) -> TaskTool {
     let TurnTaskParams {
+        plugins,
         connection_lane,
         helper_options,
         conversation_model,
@@ -803,6 +805,8 @@ pub(crate) fn build_turn_task_tool(params: TurnTaskParams) -> TaskTool {
     let secrets: Arc<dyn eva_harness::ToolSecretHook> = Arc::new(Hidden::new(eva_data_dir()));
     let observer = TurnObserver::new(Arc::clone(&helpers), conversation_model);
 
+    let bridge = plugins.and_then(|parent| parent.for_helpers());
+    let tool_bridge = bridge.clone();
     let tool_args = args.clone();
     let tool_settings = settings.clone();
     let tool_asking = Arc::clone(&asking);
@@ -818,7 +822,11 @@ pub(crate) fn build_turn_task_tool(params: TurnTaskParams) -> TaskTool {
         |_| {},
     )
     .with_folder(Duration::from_secs(args.command_timeout), move |_| {
-        folder_helper_tools(&tool_args, &tool_settings, &tool_asking)
+        let mut tools = folder_helper_tools(&tool_args, &tool_settings, &tool_asking);
+        if let Some(bridge) = &tool_bridge {
+            tools.extend(bridge.harness_tools());
+        }
+        tools
     })
     .with_windows(ContextWindowStore::for_turns(eva_data_dir()))
     .with_window_tokens(window_tokens)
@@ -844,7 +852,7 @@ pub(crate) fn build_turn_task_tool(params: TurnTaskParams) -> TaskTool {
         };
         build_approval_gate(
             &gate_args,
-            None,
+            bridge.clone(),
             mode,
             folder,
             Arc::clone(&gate_asking),
@@ -869,6 +877,7 @@ pub(crate) fn build_turn_task_tool(params: TurnTaskParams) -> TaskTool {
 
 /// Build the per-turn `TaskTool` from a `Connection` for folder chat.
 pub(crate) fn for_folder_turn(
+    plugins: Option<Arc<crate::plugin_bridge::PluginBridge>>,
     connection: &Connection,
     window_tokens: usize,
     args: &HarnessCommonArgs,
@@ -880,6 +889,7 @@ pub(crate) fn for_folder_turn(
     send: &Sender<TurnEvent>,
 ) -> TaskTool {
     build_turn_task_tool(TurnTaskParams {
+        plugins,
         connection_lane: connection.lane(),
         helper_options: connection.helper_options(),
         conversation_model: connection.model.clone(),
@@ -1185,6 +1195,7 @@ mod tests {
             let settings = crate::settings_cmd::load_settings(&Default::default()).unwrap();
             let _ = eva_worklevel::set(data, eva_worklevel::WorkLevel::Balanced, eva_worklevel::SetFrom::Computer);
             build_turn_task_tool(TurnTaskParams {
+                plugins: None,
                 connection_lane: test_lane(url),
                 helper_options: LaneModelOptions::default(),
                 conversation_model: "demo-model".into(),

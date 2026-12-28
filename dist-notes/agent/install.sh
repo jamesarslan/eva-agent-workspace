@@ -11,7 +11,7 @@
 # Remove chats and keys too: sh ~/.local/share/eva-agent/uninstall.sh --all
 #
 # Settings (environment):
-#   EVA_VERSION       a version such as 0.28.2 instead of the newest one
+#   EVA_VERSION       a version such as 0.29.0 instead of the newest one
 #   EVA_BIN_DIR       where the link goes, instead of ~/.local/bin
 #   EVA_AGENT_DIR     where the files go, instead of ~/.local/share/eva-agent
 #   EVA_DOWNLOAD_URL  a folder with the archives, for a mirror

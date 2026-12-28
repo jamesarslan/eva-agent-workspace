@@ -1543,7 +1543,7 @@ fn format_federated_tools(account: &str, app: Option<&App>, defs: &BTreeMap<Stri
     })
 }
 
-fn custom_server_to_plugin_config(srv: &CustomMcpServer) -> Result<PluginConfig, String> {
+pub(crate) fn custom_server_to_plugin_config(srv: &CustomMcpServer) -> Result<PluginConfig, String> {
     let transport = match &srv.transport {
         CustomMcpTransport::Stdio {
             command,

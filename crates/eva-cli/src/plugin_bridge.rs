@@ -44,7 +44,7 @@ impl SelectedPlugin {
             return if account.read_only {
                 "Slack is read-only. For sending, show the user `eva plugins slack-posting ACCOUNT on` and ask them to reopen this chat. Never change permissions or retry sends automatically."
             } else {
-                "Slack. Check for conversations_add_message. If missing_scope, ask the user to add chat:write and reinstall the Slack app. Never retry a send automatically."
+                "Slack. Use search_recent for a partial search and read_file for documents when listed. Never look for credentials. For sends, check for conversations_add_message. If sending reports missing_scope, ask the user to add chat:write and reinstall the Slack app. Never retry a send automatically."
             };
         }
         if account.ready && account.enabled.includes("eva", None) && account.enabled.eva != Some(false) {
@@ -66,10 +66,12 @@ struct LoadedAccount {
 pub(crate) struct PluginBridge {
     data_dir: PathBuf,
     selected: Vec<SelectedPlugin>,
+    custom: BTreeMap<String, eva_mcp::CustomMcpServer>,
     /// Tools of `--allow-tool` per `account_id`. They run without a question in this command.
     allowed: BTreeMap<String, BTreeSet<String>>,
     /// Started MCP clients keyed by `account_id`.
-    loaded: Mutex<BTreeMap<String, LoadedAccount>>,
+    loaded: Arc<Mutex<BTreeMap<String, Arc<LoadedAccount>>>>,
+    only_reads: bool,
     browsing: Browsing,
 }
 
@@ -324,7 +326,7 @@ impl PluginBridge {
         if args.all_plugins || !args.plugins.is_empty() || !args.allow_tools.is_empty() {
             return Self::from_cli(dir, &runtime, args).map(|bridge| (bridge, None));
         }
-        if !dir.join(eva_plugins::STORE_FILE).exists() {
+        if !dir.join(eva_plugins::STORE_FILE).exists() && !dir.join(eva_mcp::CUSTOM_SERVERS_FILE).exists() {
             return Ok((None, None));
         }
         Ok(match Self::from_cli(dir.clone(), &runtime, args) {
@@ -367,7 +369,26 @@ impl PluginBridge {
             }
         }
 
+        let mut custom = BTreeMap::new();
+        if data_dir.join(eva_mcp::CUSTOM_SERVERS_FILE).exists() {
+            let policy = EvaPluginPolicy::read(&data_dir,runtime)?;
+            let servers = eva_mcp::CustomMcpStore::new(&data_dir).list().map_err(|e|e.to_string())?;
+            for srv in servers {
+                let key = format!("custom:{}",srv.id);
+                if !srv.enabled || (!srv.approved_command && matches!(srv.transport,eva_mcp::CustomMcpTransport::Stdio{..}))
+                    || !(policy.allows(Some(&key)) || policy.allows(Some(&srv.id))) {continue}
+                if !args.plugins.is_empty() && !args.all_plugins && !args.plugins.iter().any(|id|id==&key){continue}
+                let mut app = App::custom(&srv.name);
+                app.account.name = key.clone();
+                app.account.id = key.clone();
+                app.account.ready = true;
+                app.account.service_label = "Custom MCP".into();
+                selected.push(SelectedPlugin{account:app.account, summary:"Connected MCP server. Load its current tools before calling.".into()});
+                custom.insert(key,srv);
+            }
+        }
         for raw in &args.plugins {
+            if custom.contains_key(raw){continue}
             let acc = find_account_any(&store, raw)?;
             let Some(entry) = acc.entry(store.catalog()) else {
                 return Err(format!(
@@ -392,18 +413,24 @@ impl PluginBridge {
         let mut allowed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for raw in &args.allow_tools {
             let (account_ref, tool_name) = parse_allow_tool_arg(raw)?;
-            let acc = find_account_any(&store, &account_ref)?;
-            allowed.entry(acc.id).or_default().insert(tool_name);
+            let id = if custom.contains_key(&account_ref) {
+                account_ref
+            } else {
+                find_account_any(&store, &account_ref)?.id
+            };
+            allowed.entry(id).or_default().insert(tool_name);
         }
 
         if selected.is_empty() && !args.all_plugins {
             return Ok(None);
         }
         Ok(Some(Arc::new(Self {
+            custom,
             data_dir,
             selected,
             allowed,
-            loaded: Mutex::new(BTreeMap::new()),
+            loaded: Arc::default(),
+            only_reads: false,
             browsing: Browsing::default(),
         })))
     }
@@ -443,10 +470,34 @@ impl PluginBridge {
         Some(lines.join("\n"))
     }
 
+    /// A folder helper shares live connections with its parent. It has no browser
+    /// session or page grants and cannot dispatch writes even under full access.
+    pub(crate) fn for_helpers(&self) -> Option<Arc<Self>> {
+        let selected: Vec<_> = self.selected.iter()
+            .filter(|p| !is_own_browser(&p.account) && p.account.service != "my-chrome")
+            .cloned().collect();
+        if selected.is_empty() { return None; }
+        Some(Arc::new(Self {
+            data_dir: self.data_dir.clone(),
+            selected,
+            custom: self.custom.clone(),
+            allowed: self.allowed.clone(),
+            loaded: Arc::clone(&self.loaded),
+            only_reads: true,
+            browsing: Browsing::default(),
+        }))
+    }
+
     /// Build the two harness tools (`load_plugin` and `call_plugin`) backed by this bridge.
     pub(crate) fn harness_tools(self: &Arc<Self>) -> Vec<Box<dyn Tool>> {
         vec![
             Box::new(LoadPluginTool {
+                description: if self.only_reads {
+                    let names = self.selected.iter().map(|p| p.account.name.as_str()).collect::<Vec<_>>().join(", ");
+                    format!("Load read tools from a connected app. Use call_plugin to run one. Available apps: {names}")
+                } else {
+                    "Start a listed plugin on demand and return the tools it provides.".into()
+                },
                 bridge: Arc::clone(self),
             }),
             Box::new(CallPluginTool {
@@ -491,6 +542,13 @@ impl PluginBridge {
 
     /// The account as the person has set it at this moment.
     fn app(&self, account: &AccountView) -> Result<App, String> {
+        if let Some(server)=self.custom.get(&account.id) {
+            let current=eva_mcp::CustomMcpStore::new(&self.data_dir).list().map_err(|e|e.to_string())?;
+            if !current.contains(server) || !server.enabled { return Err("The MCP connection changed. Reopen this chat to review it.".into()); }
+            let mut app=App::custom(&server.name);
+            app.account=account.clone();
+            return Ok(app);
+        }
         let app = PluginStore::open_default(&self.data_dir).and_then(|store| store.app(&account.id)).map_err(|e| e.to_string())?;
         if app.account.id != account.id || app.account.service != account.service || app.account.native_revision != account.native_revision {
             return Err("The connection changed. Reopen this chat to review it.".into());
@@ -509,10 +567,21 @@ impl PluginBridge {
             Err(why) => return Some(Err(why)),
         };
         let def = self.loaded.lock().ok().and_then(|map| map.get(&account.id)?.defs.get(tool_name).cloned());
-        let empty = json!({});
-        let input = args.get("arguments").unwrap_or(&empty);
+        let mut input = args.get("arguments").cloned().unwrap_or_else(||json!({}));
+        if let Some(def) = &def {
+            let loaded = self.loaded.lock().ok()?;
+            let client = &loaded.get(&account.id)?.client;
+            input = match client.prepare_native(def, input) {
+                Ok(value) => value,
+                Err(why) => return Some(Err(why)),
+            };
+        }
+        let input = &input;
+        if self.only_reads && !def.as_ref().is_some_and(|d| helper_read(&app, d, input, folder)) {
+            return Some(Err("Load the app first. Helpers can only read from apps.".into()));
+        }
         // "Allow everything" is looked at where the person can also be asked.
-        let caller = Caller { who: Who::Terminal { mode: Mode::Strict }, only_reads: false };
+        let caller = Caller { who: Who::Terminal { mode: Mode::Strict }, only_reads: self.only_reads };
         let answer = match &def {
             Some(def) => app.decide(def, input, folder, &caller),
             None => app.decide_named(tool_name, input, folder, &caller),
@@ -543,30 +612,31 @@ impl PluginBridge {
         let selected = self.find_selected(plugin_query)?;
         let account_id = selected.account.id.clone();
 
-        {
-            let guard = self
-                .loaded
-                .lock()
-                .map_err(|_| "Plugin state lock poisoned.".to_string())?;
-            if let Some(existing) = guard.get(&account_id) {
-                let app = self.app(&selected.account)?;
-                return Ok((selected, shown(&app, &existing.defs)));
-            }
+        // Serialize first discovery so concurrent helpers cannot start two copies
+        // or replace the connection between a policy decision and dispatch.
+        let mut guard = self.loaded.lock().map_err(|_| "Plugin state lock poisoned.".to_string())?;
+        if let Some(existing) = guard.get(&account_id) {
+            let app = self.app(&selected.account)?;
+            return Ok((selected, shown(&app, &existing.defs, self.only_reads)));
         }
 
         let store = PluginStore::open_default(&self.data_dir).map_err(|e| e.to_string())?;
-        let config = store
-            .mcp_config(&account_id, &CliProgramLookup)
-            .map_err(|e| e.to_string())?;
+        let custom = self.custom.get(&account_id);
+        let config = if let Some(server)=custom {
+            self.app(&selected.account)?;
+            crate::mcp_cmd::custom_server_to_plugin_config(server)?
+        } else {
+            store.mcp_config(&account_id, &CliProgramLookup).map_err(|e|e.to_string())?
+        };
 
-        let client = Arc::new(McpClient::connect(&config).map_err(|err| {
+        let client = Arc::new(McpClient::connect_native(&config, selected.account.service == "slack").map_err(|err| {
             format!(
                 "Could not start plugin '{}' ({}): {}",
                 selected.account.name, selected.account.service_label, err.about(&selected.account.service_label)
             )
         })?);
 
-        let defs_vec = match client.list_tools() {
+        let defs_vec = match client.native_tools() {
             Ok(d) => d,
             Err(err) => {
                 let _ = client.shutdown();
@@ -577,10 +647,14 @@ impl PluginBridge {
             }
         };
 
-        let app = store.saw_tools(&account_id, &defs_vec).map_err(|e| {
-            let _ = client.shutdown();
-            e.to_string()
-        })?;
+        let app = if custom.is_some() {
+            self.app(&selected.account)?
+        } else {
+            store.saw_tools(&account_id, &defs_vec).map_err(|e| {
+                let _ = client.shutdown();
+                e.to_string()
+            })?
+        };
         let mut tools = BTreeMap::new();
         let mut defs = BTreeMap::new();
         for def in defs_vec {
@@ -591,12 +665,8 @@ impl PluginBridge {
             }
         }
 
-        let mut guard = self
-            .loaded
-            .lock()
-            .map_err(|_| "Plugin state lock poisoned.".to_string())?;
-        let offered = shown(&app, &defs);
-        guard.insert(account_id, LoadedAccount { client, tools, defs });
+        let offered = shown(&app, &defs, self.only_reads);
+        guard.insert(account_id, Arc::new(LoadedAccount { client, tools, defs }));
         Ok((selected, offered))
     }
 
@@ -697,12 +767,13 @@ impl PluginBridge {
             Ok(g) => g,
             Err(_) => return ToolOutput::err("Plugin state lock poisoned."),
         };
-        let Some(loaded) = guard.get(&selected.account.id) else {
+        let Some(loaded) = guard.get(&selected.account.id).cloned() else {
             return ToolOutput::err(format!(
                 "Plugin '{}' is not loaded yet. Call `load_plugin` first.",
                 selected.account.name
             ));
         };
+        drop(guard);
         let Some(tool) = loaded.tools.get(tool_name) else {
             return ToolOutput::err(format!(
                 "Plugin '{}' does not have a tool named '{tool_name}'.",
@@ -716,6 +787,15 @@ impl PluginBridge {
         };
         if app.account.enabled.paused || !loaded.defs.get(tool_name).is_some_and(|def| app.shows(def)) {
             return ToolOutput::err("This tool is off. Review the connection in Plugins.");
+        }
+        if let Some(def) = loaded.defs.get(tool_name) {
+            tool_args = match loaded.client.prepare_native(def, tool_args) {
+                Ok(args) => args,
+                Err(why) => return ToolOutput::err(why),
+            };
+        }
+        if self.only_reads && !helper_read(&app, &loaded.defs[tool_name], &tool_args, ctx.workspace.root()) {
+            return ToolOutput::err("Helpers can only read from apps. Leave changes and sends to the main agent.");
         }
         let title = loaded.defs.get(tool_name).and_then(|d| d.title.as_deref()).map(str::trim).filter(|s| !s.is_empty());
         let tool_title = title.map_or_else(|| in_words(tool_name), str::to_string);
@@ -754,7 +834,7 @@ impl PluginBridge {
     /// Cleanly shut down every started plugin process or HTTP session.
     pub(crate) fn shutdown_all(&self) {
         if let Ok(mut guard) = self.loaded.lock() {
-            let drained: Vec<LoadedAccount> = std::mem::take(&mut *guard).into_values().collect();
+            let drained: Vec<Arc<LoadedAccount>> = std::mem::take(&mut *guard).into_values().collect();
             for acc in drained {
                 let _ = acc.client.shutdown();
             }
@@ -764,12 +844,23 @@ impl PluginBridge {
 
 impl Drop for PluginBridge {
     fn drop(&mut self) {
-        self.shutdown_all();
+        if !self.only_reads {
+            self.shutdown_all();
+        }
     }
 }
 
-fn shown(app: &App, defs: &BTreeMap<String, McpToolDef>) -> BTreeMap<String, McpToolDef> {
-    defs.iter().filter(|(_, def)| app.shows(def)).map(|(name, def)| (name.clone(), def.clone())).collect()
+fn helper_read(app: &App, def: &McpToolDef, args: &Value, project: &Path) -> bool {
+    let caller = Caller { who: Who::Terminal { mode: Mode::Strict }, only_reads: true };
+    let answer = app.decide(def, args, project, &caller);
+    answer.says != eva_plugins::access::Says::Off
+        && !answer.tool.sorted.unsure
+        && !def.annotations.as_ref().is_some_and(|h| h.destructive_hint == Some(true))
+}
+
+fn shown(app: &App, defs: &BTreeMap<String, McpToolDef>, only_reads: bool) -> BTreeMap<String, McpToolDef> {
+    defs.iter().filter(|(_, def)| app.shows(def)
+        && (!only_reads || helper_read(app, def, &json!({}), Path::new("")))).map(|(name, def)| (name.clone(), def.clone())).collect()
 }
 
 /// What the model reads about the tools of a plugin, or about the one named `only`. When that takes
@@ -808,7 +899,12 @@ fn describe_tools(
 const ASK_FOR_ONE_TOOL: &str = "This plugin has too many tools to show all about them. Before you call one, call `load_plugin` again with its name in \"tool\" to see its arguments.";
 
 pub(crate) fn parse_allow_tool_arg(raw: &str) -> Result<(String, String), String> {
-    let Some((account, tool)) = raw.split_once(':') else {
+    let parts = if let Some(id) = raw.strip_prefix("custom:") {
+        id.split_once(':').map(|(key, tool)| (&raw[..7 + key.len()], tool))
+    } else {
+        raw.split_once(':')
+    };
+    let Some((account, tool)) = parts else {
         return Err(format!(
             "Invalid --allow-tool value '{raw}'. Use <account>:<tool>."
         ));
@@ -824,6 +920,7 @@ pub(crate) fn parse_allow_tool_arg(raw: &str) -> Result<(String, String), String
 }
 
 struct LoadPluginTool {
+    description: String,
     bridge: Arc<PluginBridge>,
 }
 
@@ -833,7 +930,7 @@ impl Tool for LoadPluginTool {
     }
 
     fn description(&self) -> &str {
-        "Start a listed plugin on demand and return the tools it provides."
+        &self.description
     }
 
     fn parameters_schema(&self) -> Value {
@@ -1030,6 +1127,63 @@ mod tests {
     }
 
     #[test]
+    fn helpers_only_see_reads_and_share_the_parent_connection_pool() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, id) = saved(home.path(), |_, _| ());
+        let parent = PluginBridge {
+            data_dir: home.path().into(),
+            selected: usual(&store, home.path()).unwrap(),
+            custom: BTreeMap::new(),
+            allowed: BTreeMap::new(),
+            loaded: Arc::default(),
+            browsing: Browsing::default(),
+            only_reads: false,
+        };
+        let helper = parent.for_helpers().unwrap();
+        assert!(Arc::ptr_eq(&parent.loaded, &helper.loaded));
+        let app = store.app(&id).unwrap();
+        let defs = ["get_item", "send_message", "delete_item", "get_dangerous"].map(|name| {
+            let def: McpToolDef = serde_json::from_value(json!({"name":name,
+                "annotations":{"readOnlyHint":true,"destructiveHint":name=="get_dangerous"},
+                "inputSchema":{"type":"object","properties":{}}})).unwrap();
+            (name.to_owned(), def)
+        }).into_iter().collect();
+        let offered = shown(&app, &defs, helper.only_reads);
+        assert_eq!(offered.keys().cloned().collect::<Vec<_>>(), ["get_item"]);
+        assert!(helper.harness_tools()[0].description().contains(&app.account.name));
+    }
+
+    #[test]
+    fn cli_checks_custom_mcp_approval_scope_and_revocation() {
+        #[derive(clap::Parser)]
+        struct Typed {
+            #[command(flatten)]
+            args: HarnessCommonArgs,
+        }
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let db = eva_mcp::CustomMcpStore::new(dir);
+        let mut server = eva_mcp::CustomMcpServer::new_stdio("demo", "Demo", "demo", vec![], vec![]);
+        server.enabled = true;
+        db.add(server.clone()).unwrap();
+        let args = <Typed as clap::Parser>::parse_from(["eva", "--plugin", "custom:demo", "--allow-tool", "custom:demo:lookup"]).args;
+        let select = || PluginBridge::from_cli(dir.into(), dir, &args);
+        assert!(select().is_err());
+        db.remove("demo").unwrap();
+        server.approved_command = true;
+        db.add(server).unwrap();
+        let bridge = select().unwrap().unwrap();
+        let acc = &bridge.find_selected("custom:demo").unwrap().account;
+        assert!(bridge.allowed[&acc.id].contains("lookup"));
+        assert!(bridge.app(acc).is_ok());
+        db.set_enabled("demo", false).unwrap();
+        assert!(bridge.app(acc).is_err());
+        db.set_enabled("demo", true).unwrap();
+        std::fs::write(dir.join("eva.toml"), "[agents.eva]\nplugins = []").unwrap();
+        assert!(select().is_err());
+    }
+
+    #[test]
     fn a_replaced_connection_cannot_reuse_the_loaded_plugin_or_its_grants() {
         let home = tempfile::tempdir().unwrap();
         let (store, id) = saved(home.path(), |_, _| ());
@@ -1037,8 +1191,10 @@ mod tests {
             data_dir: home.path().into(),
             selected: usual(&store, home.path()).unwrap(),
             allowed: BTreeMap::new(),
-            loaded: Mutex::default(),
+            loaded: Arc::default(),
+            only_reads: false,
             browsing: Browsing::default(),
+            custom: BTreeMap::new(),
         };
         let request = json!({"plugin":"Pages","tool":"find_articles","arguments":{}});
         assert!(bridge.resolve_call(&request, home.path()).unwrap().is_ok());
@@ -1060,8 +1216,10 @@ mod tests {
             data_dir: home.path().into(),
             selected: usual(&store, home.path()).unwrap(),
             allowed: BTreeMap::new(),
-            loaded: Mutex::default(),
+            loaded: Arc::default(),
+            only_reads: false,
             browsing: Browsing::default(),
+            custom: BTreeMap::new(),
         });
         let ask = |tool: &str, kind| ApprovalRequest {
             tool_name: tool.into(), kind, summary: String::new(), arguments: json!({"plugin": "Pages", "tool": "browser_click"}),
@@ -1105,8 +1263,10 @@ mod tests {
             data_dir: home.path().into(),
             selected: vec![SelectedPlugin { summary: String::new(), account: account.clone() }],
             allowed: BTreeMap::new(),
-            loaded: Mutex::default(),
+            loaded: Arc::default(),
+            only_reads: false,
             browsing: Browsing::default(),
+            custom: BTreeMap::new(),
         });
         let args = <Typed as clap::Parser>::parse_from(["eva"]).args;
         let asking = Arc::new(LocalAsking::new(home.path().into(), std::sync::mpsc::channel().0, (false, false)));
@@ -1199,8 +1359,10 @@ mod tests {
             data_dir: home.path().into(),
             selected: accounts.into_iter().map(|account| SelectedPlugin { summary: String::new(), account }).collect(),
             allowed: BTreeMap::new(),
-            loaded: Mutex::default(),
+            loaded: Arc::default(),
+            only_reads: false,
             browsing: Browsing::default(),
+            custom: BTreeMap::new(),
         };
         let only_browser = bridge(vec![browser.clone()]);
         assert_eq!(only_browser.count(), 0, "Eva's own browser is not counted as a connected plugin");

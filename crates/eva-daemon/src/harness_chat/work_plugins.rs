@@ -18,10 +18,13 @@ impl WorkPlugins {
         scope: Option<&NativeScope>,
         notices: &Arc<Mutex<Vec<MessageNotice>>>,
         (agent, folder): (&str, &Path),
+        failures: eva_mcp::FailureMemory,
         ask: impl Fn(&ApprovalRequest, &AppCall, &AtomicBool) -> ApprovalOutcome + Send + Sync + 'static,
     ) -> Option<Self> {
         let asks = Asks::Work { agent: agent.into(), folder: folder.into(), ask: Arc::new(ask) };
-        Self::with_loader(default_plugin_loader(data_dir)?, policy, scope, notices, asks)
+        let mut work = Self::with_loader(default_plugin_loader(data_dir)?, policy, scope, notices, asks)?;
+        Arc::get_mut(&mut work.0)?.failures = failures;
+        Some(work)
     }
 
     pub(super) fn with_loader(loader: Arc<dyn PluginLoader>, policy: &PluginSelection, scope: Option<&NativeScope>, notices: &Arc<Mutex<Vec<MessageNotice>>>, asks: Asks) -> Option<Self> {

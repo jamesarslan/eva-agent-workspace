@@ -49,11 +49,11 @@ impl Tool for ReadFileTool {
     }
 
     fn description(&self) -> &str {
-        "Read a file inside the workspace, also pictures, PDFs, Office files and videos, optionally between start_line and end_line. Set numbered: true only when you need line numbers to name a line to a person; never write numbered text back into a file."
+        "Read a file inside the workspace, also pictures, PDFs, DOCX, XLSX, PPTX and videos without Python, optionally between start_line and end_line. Set numbered: true only when you need line numbers to name a line to a person; never write numbered text back into a file."
     }
 
     fn compact_description(&self) -> &str {
-        "Read a workspace file (text, picture, PDF, Office, video), optionally by 1-based line range. Set numbered: true only to name a line to a person; never write numbered text back."
+        "Read a workspace file (text, picture, PDF, DOCX, XLSX, Office, video), optionally by 1-based line range. Set numbered: true only to name a line to a person; never write numbered text back."
     }
 
     fn usage_hint(&self) -> Option<&str> {

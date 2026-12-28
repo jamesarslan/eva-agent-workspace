@@ -259,9 +259,23 @@ pub(crate) fn eva_folder() -> PathBuf {
     }
 }
 
+fn normalized_root(folder: &Path) -> Option<PathBuf> {
+    (folder.is_absolute() && folder.components().any(|c| c == Component::ParentDir))
+        .then(|| crate::judge::normalize(folder))
+}
+
 fn own_folders() -> Vec<PathBuf> {
     let mut all = OWN_FOLDERS.read().unwrap_or_else(|p| p.into_inner()).clone();
     all.push(eva_folder());
+    // An environment path may contain a parent component. Keep the original
+    // spelling too, since resolving a link before ".." may give a different path.
+    for index in 0..all.len() {
+        if let Some(clean) = normalized_root(&all[index]) {
+            if !all.contains(&clean) {
+                all.push(clean);
+            }
+        }
+    }
     all
 }
 
@@ -887,7 +901,9 @@ pub(crate) fn is_ground(path: &Path, letters: bool) -> bool {
         };
         // `/home/user`, `/Users/user`, and another disk in `/Volumes` on a Mac.
         let a_home = parts.len() == 3 && parts[0] == std::path::MAIN_SEPARATOR_STR && matches!(parts[1].as_str(), "users" | "home" | "volumes");
-        a_home || holds(&home_dir()) || own_folders().iter().any(|own| holds(own)) || SYSTEM.iter().any(|folder| holds(Path::new(folder)))
+        let home = home_dir();
+        a_home || holds(&home) || normalized_root(&home).as_deref().is_some_and(holds)
+            || own_folders().iter().any(|own| holds(own)) || SYSTEM.iter().any(|folder| holds(Path::new(folder)))
     })
 }
 
@@ -962,6 +978,17 @@ mod tests {
             assert_eq!(super::file_url_path(url).as_deref(), Some("C:/demo/future key.txt"), "{url}");
         }
         assert!(super::file_url_path("file://example.com/C:/demo/future.txt").is_none());
+    }
+
+    #[test]
+    fn protected_roots_also_match_the_path_after_parent_components_are_resolved() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("child/../private-data");
+        super::keeps_data_in(&data);
+        let clean = crate::judge::normalize(temp.path()).join("private-data");
+        assert_eq!(super::normalized_root(&data), Some(clean.clone()));
+        assert!(super::is_own_path(&clean.join("settings"), None));
+        assert!(super::normalized_root(&clean).is_none());
     }
 
     #[test]

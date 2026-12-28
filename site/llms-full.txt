@@ -1,4 +1,4 @@
-# Eva 0.28.2 (public beta)
+# Eva 0.29.0 (public beta)
 
 Eva is a coding agent written in Rust for macOS, Windows and Linux. It can read a project, propose and make changes, and use your own test to check a fix. The terminal runs on the computer with the project. The full workspace also lets you follow that work from a browser or phone. The model can run locally or at a provider.
 
@@ -6,12 +6,12 @@ Eva is a coding agent written in Rust for macOS, Windows and Linux. It can read 
 
 ## Choose one package
 
-The [v0.28.2 workspace release](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.28.2) includes the `eva` command, `eva-d` with the browser interface, the `wb` workbench and the `eva-evals` measurement tool.
+The [v0.29.0 workspace release](https://github.com/jamesarslan/eva-agent-workspace/releases/tag/v0.29.0) includes the `eva` command, `eva-d` with the browser interface, the `wb` workbench and the `eva-evals` measurement tool.
 
 - macOS has DMGs for Apple silicon and Intel. The app requires macOS 13 or later. [Enable the terminal command](https://jamesarslan.github.io/eva-agent-workspace/guide/#mac-terminal) before using `eva` in a shell.
 - Windows has an x64 setup program. Linux has .deb packages for amd64 and arm64 and .rpm packages for x86_64 and aarch64.
-- Portable archives cover the same platforms. Compare the download with the [release checksums](https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.28.2/SHA256SUMS). Unsigned downloads can trigger a system warning.
-- The [container image](https://jamesarslan.github.io/eva-agent-workspace/docs/hosting/) for Linux amd64 and arm64 is `ghcr.io/jamesarslan/eva-agent-workspace:0.28.2`.
+- Portable archives cover the same platforms. Compare the download with the [release checksums](https://github.com/jamesarslan/eva-agent-workspace/releases/download/v0.29.0/SHA256SUMS). Unsigned downloads can trigger a system warning.
+- The [container image](https://jamesarslan.github.io/eva-agent-workspace/docs/hosting/) for Linux amd64 and arm64 is `ghcr.io/jamesarslan/eva-agent-workspace:0.29.0`.
 
 The [standalone terminal agent](https://github.com/jamesarslan/eva-agent-cli) runs without the browser interface or a background service. Both installations provide `eva`. A workspace user already has the command.
 
@@ -80,11 +80,11 @@ For optional messaging, the owner can use **Settings → Messaging** or run `eva
 
 ## Evidence and terms
 
-The [published comparison](https://jamesarslan.github.io/eva-agent-workspace/docs/results/) used 56 tasks with two attempts each on one RTX 5090. Two development builds of Eva passed 95 and 90 of 112 attempts. Goose 1.64.0 passed 93. The comparison establishes no clear winner. It does not report a score for v0.28.2. Older [sample project films](https://jamesarslan.github.io/eva-agent-workspace/demos/) show 0.24 with fictional data.
+The [published comparison](https://jamesarslan.github.io/eva-agent-workspace/docs/results/) used 56 tasks with two attempts each on one RTX 5090. Two development builds of Eva passed 95 and 90 of 112 attempts. Goose 1.64.0 passed 93. The comparison establishes no clear winner. It does not report a score for v0.29.0. Older [sample project films](https://jamesarslan.github.io/eva-agent-workspace/demos/) show 0.24 with fictional data.
 
-Eva’s source is available under the [MIT license](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/LICENSE). Other bundled programs, model weights and provider services retain their own terms.
+Eva’s source is available under the [MIT license](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.29.0/LICENSE). Other bundled programs, model weights and provider services retain their own terms.
 
-[Original source at v0.28.2](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.28.2) · [Release notes](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.28.2/CHANGELOG.md) · [Documentation](https://jamesarslan.github.io/eva-agent-workspace/docs/)
+[Original source at v0.29.0](https://github.com/jamesarslan/eva-agent-workspace/tree/v0.29.0) · [Release notes](https://github.com/jamesarslan/eva-agent-workspace/blob/v0.29.0/CHANGELOG.md) · [Documentation](https://jamesarslan.github.io/eva-agent-workspace/docs/)
 
 ## Short demonstrations
 

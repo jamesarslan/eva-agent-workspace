@@ -236,7 +236,16 @@ impl Tool for RunCommandTool {
         let benign = (end == End::Exited && exit_code == Some(1))
             .then(|| super::command_exit::benign_exit_one(program, &arg_list, &out.text(4096), &err.text(16384)))
             .flatten();
-        let ok = end == End::Exited && (status.is_some_and(|s| s.success()) || benign.is_some());
+        let reported_error = end == End::Exited && exit_code == Some(0)
+            && reported_failure(&out.text(4096), &err.text(4096));
+        let ok = end == End::Exited && !reported_error
+            && (status.is_some_and(|s| s.success()) || benign.is_some());
+        if reported_error {
+            push_line(&mut content, "The command returned 0 but reported a failure. Check its output before continuing.");
+        }
+        if !ok && content.contains("No module named 'docx'") {
+            push_line(&mut content, "Use read_file on the document directly.");
+        }
         if end == End::Exited && !is_shell_program(program) {
             if let Some(note) = shell_note(program, &shown_args, ok) {
                 push_line(&mut content, &note);
@@ -252,6 +261,7 @@ impl Tool for RunCommandTool {
             (End::Cancelled, _, _) => STOPPED.to_string(),
             (End::TimedOut | End::Interrupted, _, _) => format!("{STOPPED} after {} seconds", timeout.as_secs()),
             (End::Exited, _, Some(note)) => note.to_string(),
+            (End::Exited, Some(0), None) if reported_error => "reported an error (exit 0)".into(),
             (End::Exited, Some(code), None) => format!("exit {code}"),
             (End::Exited, None, None) => "terminated".to_string(),
         };
@@ -270,6 +280,26 @@ pub fn run_mark() -> &'static str {
         let part = || RandomState::new().build_hasher().finish();
         format!("{:016x}{:016x}", part(), part())
     })
+}
+
+// Some command wrappers swallow a service failure. Only consider an explicit diagnostic
+// at the start of a stream, never an incidental word in a transcript or a test log.
+fn reported_failure(out: &str, err: &str) -> bool {
+    [err, out].iter().any(|text| {
+        let line = text.trim_start().lines().next().unwrap_or("").to_ascii_lowercase();
+        line.starts_with("error: imap select failed")
+            || line.starts_with("error: unrecognized subcommand ")
+            || line.starts_with("error: unexpected argument '")
+            || line.starts_with("http error 404: not found")
+    })
+}
+
+#[test]
+fn command_wrapper_errors_are_distinct_from_diagnostic_logs() {
+    assert!(reported_failure("", "Error: IMAP SELECT failed for folder"));
+    assert!(reported_failure("error: unrecognized subcommand 'lookup'", ""));
+    assert!(!reported_failure("tests passed\nerror: unrecognized subcommand 'lookup'", ""));
+    assert!(!reported_failure("0 errors", "warning: checked HTTP Error 404: Not Found"));
 }
 
 fn command(program: &str, args: &[String], folder: &Path) -> Command {
