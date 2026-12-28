@@ -139,13 +139,43 @@ mod tests {
         assert!(!by_this_run(taken));
 
         // The newer kind of address, so that two programs can have the same port.
-        let serve = "import socket,sys\ns=socket.socket(socket.AF_INET6)\ns.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)\ns.bind(('::1',int(sys.argv[1])))\ns.listen()\nprint(s.getsockname()[1],flush=True)\nheld=[s.accept() for _ in range(99)]";
+        // A v6-only ephemeral port may already have an unrelated IPv4 listener. Reserve
+        // both families before reporting readiness. The guard never listens. The shared
+        // port case intentionally keeps the other program's IPv4 listener instead.
+        let serve = r#"import errno, socket, sys
+port = int(sys.argv[1])
+for _ in range(64):
+    s = socket.socket(socket.AF_INET6)
+    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    s.bind(('::1', port))
+    if port:
+        break
+    guard = socket.socket(socket.AF_INET)
+    try:
+        guard.bind(('', s.getsockname()[1]))
+        break
+    except OSError as error:
+        if error.errno != errno.EADDRINUSE:
+            raise
+        guard.close()
+        s.close()
+else:
+    print('no free port', flush=True)
+    sys.exit(1)
+s.listen()
+print(s.getsockname()[1], flush=True)
+held = [s.accept() for _ in range(99)]
+"#;
         let start = |port: u16, mark: &str| {
             let started = Command::new("python3").args(["-c", serve, &port.to_string()]).env(eva_harness::RUN_MARK, mark).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
             let mut program = started.ok()?;
             let mut line = String::new();
             BufReader::new(program.stdout.take()?).read_line(&mut line).ok()?;
-            Some((line.trim().parse::<u16>().ok()?, program))
+            if line.is_empty() {
+                let _ = program.wait();
+                return None;
+            }
+            Some((line.trim().parse::<u16>().expect("a free test port"), program))
         };
         for (port, mark, counts) in [(0, eva_harness::run_mark(), true), (0, "another-run", false), (taken, eva_harness::run_mark(), false)] {
             // Without Python, or without that kind of address, there is nothing to look at.

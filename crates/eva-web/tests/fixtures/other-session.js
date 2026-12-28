@@ -48,7 +48,8 @@
     if (!pathname.startsWith("/api/local/other-evas/id%3Ademo%40192.0.2.10/")) return real(path, options);
     calls.push(body);
     if (body.do === "chat_places" && placesWait) await new Promise((go) => { const done = placesWait; placesWait = null; done(go); });
-    if (fail === body.do) { fail = null; return Response.json({ error: "gpu-box did not answer. It may have been done all the same. Look again before you repeat it.", code: "not_reachable" }, { status: 502 }); }
+    const unreachable = () => Response.json({ error: "gpu-box did not answer. It may have been done all the same. Look again before you repeat it.", code: "not_reachable" }, { status: 502 });
+    if (fail === body.do) { fail = null; return unreachable(); }
     if (body.do === "work_options") return Response.json({ projects: [{ id: "p1", name: "demo-repo", folder: "~/demo-repo", sandbox: false }, { id: "p2", name: "demo-repo", folder: "~/old/demo-repo", sandbox: true }],
       folders: ["demo-repo", "notes"], programs: [{ id: "eva", name: "Eva Native" }, { id: "claude", name: "Claude Code" }], presets: [{ program: "eva", name: "Local model" }], no_sandbox: noSandbox });
     if (body.do === "chat_places") return Response.json(placesFor[body.agent] || { places: [], usual: "" });
@@ -61,7 +62,9 @@
     }
     if (body.do.endsWith("_read")) {
       // What changed after the last answer is told at once.
-      if (body.wait && body.after === last() && told === there) await held(() => hears, options);
+      if (!eva.problem && body.wait && body.after === last() && told === there) await held(() => hears, options);
+      // An in-flight read must also fail while the computer is away.
+      if (body.do === "chat_read" && eva.problem?.code === "not_reachable") return unreachable();
       told = there;
       return Response.json({ state: there.state, events: there.events.filter((e) => e.number > body.after), waiting: there.waiting, now: there.now, number: last(), more: false });
     }
@@ -165,10 +168,9 @@
   push({ state: "idle", waiting: [], events: [event(6, "answer", "A long line.\n\n".repeat(60))] });
   await until(() => log().textContent.includes("A long line."), "a long answer");
   write("Kept words");
-  fail = "chat_read";
   card({ problem: { code: "not_reachable", text: "gpu-box did not answer." } });
   hears.splice(0).forEach((go) => go());
-  await until(() => shown("Try again") && go().disabled, "away is told");
+  if (!await until(() => shown("Try again") && go().disabled, "away is told")) return problems;
   check(box().value === "Kept words" && log().textContent.includes("Peas") && $(".there-where", pane()).textContent.includes("Away"), "the chat and the draft stay");
   const tells = button("Try again").getBoundingClientRect(), form = box().closest("form, .chat-composer, .there-box")?.getBoundingClientRect();
   check(form && tells.bottom <= form.top + 1, "the reason is not behind the message box: " + tells.bottom + " " + form?.top);
