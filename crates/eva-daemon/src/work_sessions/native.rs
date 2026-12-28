@@ -716,7 +716,7 @@ fn turn(
     let limit = cfg.harness.command_limit();
     let cards = cards::Cards::default();
     let plugins = worker.apps(&cfg, &dir).and_then(|(policy, scope)| {
-        WorkPlugins::open(&dir, &policy, scope.as_ref(), &cards.0, (dot, &live.cwd), move |request, call, stop| told(approve_app(&ask, request, call, limit, stop)))
+        WorkPlugins::open(&dir, &policy, scope.as_ref(), &cards.0, (dot, &live.cwd), live.mcp_failures.clone(), move |request, call, stop| told(approve_app(&ask, request, call, limit, stop)))
     });
     if let Some(plugins) = &plugins {
         words.say(&plugins.prompt());

@@ -1112,7 +1112,7 @@ Key options (`--file`, `--output-format`, `--check` and `--check-rounds` are onl
 - `--no-web` turns off `read_page` and `search_web` and leaves Firecrawl Local out of the default plugins. Explicit plugin selections still apply.
 - `--kit <KIT>`: offer skills from this starter kit by ID (may be repeated).
 - `--no-kits`: turn off starter-kit skills for this run.
-- `--plugin <ACCOUNT>`: use only this saved plugin account in this run (may be repeated). Without it, the run uses the apps that are ready and shared with Eva for all agents.
+- `--plugin <ACCOUNT>`: use only this saved plugin account in this run (may be repeated). Use `custom:ID` for a separately registered, enabled [custom server](plugins.md#native-tool-calls). Without it, the run uses the apps that are ready and shared with Eva for all agents.
 - `--plugins`: enable all saved plugin accounts for this run.
 - `--no-plugins`: use no plugins in this run.
 - `--allow-tool <ACCOUNT:TOOL>`: allow a plugin tool to run without asking for this run (may be repeated).
@@ -1926,5 +1926,5 @@ eva version
 Example output:
 
 ```text
-eva 0.28.2
+eva 0.29.0
 ```

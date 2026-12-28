@@ -97,6 +97,7 @@ impl Sorted {
 /// Tools of pinned servers that the rule places wrongly.
 const EXCEPTIONS: &[(&str, &[&str], Group, Option<Mark>)] = &[
     ("chrome-devtools", &["take_snapshot", "take_screenshot", "get_network_request"], Group::Reads, None),
+    ("slack", &["files_download"], Group::Changes, None),
     ("notion", &["API-post-search", "API-query-data-source"], Group::Reads, None),
     ("notion", &["API-post-page"], Group::Changes, None),
     (

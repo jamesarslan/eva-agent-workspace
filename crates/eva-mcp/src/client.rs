@@ -18,6 +18,7 @@ use crate::transport::Transport;
 
 /// Connected client for one MCP plugin server (stdio or Streamable HTTP).
 pub struct McpClient {
+    pub(crate) native: crate::native::Native,
     plugin_id: String,
     transport: Box<dyn Transport>,
     next_id: AtomicU64,
@@ -130,6 +131,7 @@ impl McpClient {
         }
 
         Ok(Self {
+            native: Default::default(),
             plugin_id,
             transport,
             next_id: AtomicU64::new(2),

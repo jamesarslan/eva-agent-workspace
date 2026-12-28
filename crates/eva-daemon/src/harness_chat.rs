@@ -1253,7 +1253,7 @@ impl<V: Vault + Send + Sync> PluginLoader for StorePluginLoader<V> {
             let catalogue_line = if entry.id == "slack" && acct.read_only {
                 format!("{key}: Slack is read-only. For sending, tell the user to open Slack access in Work or their Slack app in Tools. Never change permissions yourself or replay a message.")
             } else if entry.id == "slack" {
-                format!("{key}: Slack. For sending, check for conversations_add_message. If Slack reports missing_scope, the app needs chat:write and reinstallation. Do not retry sends automatically.")
+                format!("{key}: Slack. Use search_recent for a partial search and read_file for documents when listed. Never look for credentials. For sending, check for conversations_add_message. If sending reports missing_scope, the app needs chat:write and reinstallation. Do not retry sends automatically.")
             } else {
                 catalogue_line
             };
@@ -1532,6 +1532,7 @@ struct PluginSession {
     asks: Asks,
     lane_read_only: Arc<AtomicBool>,
     tool_outputs: Arc<Mutex<Vec<String>>>,
+    failures: eva_mcp::FailureMemory,
     chrome_seen: my_chrome::Seen,
 }
 
@@ -1566,6 +1567,7 @@ impl PluginSession {
             asks: Asks::Chat(approval),
             lane_read_only,
             tool_outputs,
+            failures: Default::default(),
             chrome_seen: my_chrome::Seen::default(),
         }
     }
@@ -1588,6 +1590,7 @@ impl PluginSession {
             asks,
             lane_read_only,
             tool_outputs: Arc::new(Mutex::new(Vec::new())),
+            failures: Default::default(),
             chrome_seen: my_chrome::Seen::default(),
         }
     }
@@ -1736,8 +1739,9 @@ impl PluginSession {
         .map_err(|err| unavailable(&plain_plugin_error_reason(&err)))?;
         self.check_consent(cand)?;
         let failed = |err: eva_mcp::McpError| unavailable(&crate::secrets::without_keys(&err.about(&cand.plugin_name)));
-        let client = Arc::new(McpClient::connect(&config).map_err(failed)?);
-        let defs = client.list_tools().map_err(|err| {
+        let client = Arc::new(McpClient::connect_native(&config, !cand.account_id.starts_with("custom:") && cand.plugin_name == "Slack").map_err(failed)?
+            .with_failure_memory(self.failures.clone(),cand.consent.scope.clone()));
+        let defs = client.native_tools().map_err(|err| {
             let _ = client.shutdown();
             failed(err)
         })?;
@@ -1836,6 +1840,10 @@ impl PluginSession {
             )
         };
 
+        let arguments = match client.prepare_native(&def, arguments) {
+            Ok(valid) => valid,
+            Err(reason) => return ToolOutput::err(reason),
+        };
         let tool_title = tool_in_words(&def, account.my_chrome);
         if let Err(refused) = self.allowed(account, &def, &arguments, ctx.cancel) {
             return refused;
@@ -1858,7 +1866,7 @@ impl PluginSession {
             }
             _ => {
                 let timeout = client.call_timeout().min(ctx.command_timeout_max);
-                client.call_tool(&def.name, arguments, Some(timeout), Some(ctx.cancel))
+                client.native_call(&def.name, arguments, timeout, ctx)
             }
         };
         // Whatever a call still returned after sharing stopped is dropped.
@@ -1869,7 +1877,7 @@ impl PluginSession {
         }
         match result {
             Ok(result) => {
-                let returned = eva_mcp::render_content_blocks(&result.content);
+                let returned = result.native_text();
                 let rendered = ctx.without_secrets(&returned);
                 let limit = if ctx.output_limit == 0 {
                     MAX_PLUGIN_RESULT_BYTES
@@ -1962,6 +1970,9 @@ pub(crate) fn enrich_plugin_tool_error(
     setup_guidance: &[String],
 ) -> String {
     let base = raw_error.trim();
+    if ["missing_scope", "insufficient_scope", "timed out", "Skipped a repeated call", "rate limiting calls", "Invalid arguments for", "Partial.", "This tool is unavailable"].iter().any(|needle|base.contains(needle)) {
+        return base.to_owned();
+    }
     let mut out = if base.is_empty() {
         format!("{plugin_name} returned an error.")
     } else {

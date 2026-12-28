@@ -5,13 +5,18 @@ let native = true, works = false;
 const session = "/api/local/work-sessions/ws_demo1", plugins = "/api/local/plugins/";
 const refused = { kind: "key_refused", text: "Demo Search refused the key. Change the key in Plugins, under Demo Search.",
   data: { account: "acc-search", app: "Demo Search", said: "Demo Search refused the key." } };
+let details = 0;
+answers["GET " + session + "/steps/t1"] = () => {
+  details++;
+  return { input: "demo lookup", output: "missing_scope <b>read</b>" };
+};
 answers["GET " + session] = async (_, original) => {
   const detail = await original(), last = Math.max(...detail.events.map(e => e.seq));
   const event = (n, kind, payload) => ({ session_id: "ws_demo1", seq: last + n, kind, payload, created_at: new Date().toISOString() });
   return { ...detail, session: { ...detail.session, harness: native ? "eva" : "omp", native_tools: native, status: "idle" }, events: [...detail.events,
     event(1, "user_message", { message: "Search for tides" }),
-    event(2, "tool_start", { id: "t1", name: "use_plugin_tool" }),
-    event(3, "tool_end", { id: "t1", name: "use_plugin_tool", is_error: true, summary: "Demo Search refused the key" }),
+    event(2, "tool_start", { tool_call_id: "t1", tool_name: "use_plugin_tool" }),
+    event(3, "tool_end", { tool_call_id: "t1", tool_name: "use_plugin_tool", ms: 212, is_error: true, summary: "Demo Search refused the key" }),
     event(4, "assistant_text", { text: "Demo Search refused the key." }), event(5, "card", refused), event(6, "turn_end", { status: "completed" }), ...goal(event, 6)] };
 };
 // A goal goes on beside two questions. Both are answered late, while another command fails.
@@ -88,6 +93,13 @@ const steps = ["one", "two", "three"].map(id => q(`[data-tool-call-id=${id}]`)),
 check(told[0].startsWith("Skipped running touch ../one") && told[0].includes("You said no") && !told[0].includes("nobody answered"), "the late no: " + told[0]);
 check(told[1].includes("Asked you and went on") && told[1].includes("You allowed this") && !told[1].includes("Failed"), "the late yes: " + told[1]);
 check(told[2].includes("Failed") && !told[2].includes("You "), "the command that failed: " + told[2]);
+
+const step = q("[data-tool-call-id=t1]");
+check(step && step.textContent.includes("212 ms") && !details, "time without a request");
+step.closest("details:not(.work-tool)")?.setAttribute("open", "");
+step.open = true;
+await wait(() => step.textContent.includes("missing_scope"), "step details");
+check(details === 1 && step.textContent.includes("demo lookup") && !step.querySelector(".work-step-evidence b"), "plain text from the saved step");
 
 // Another program has its own tools: no such line.
 location.hash = "#/settings";

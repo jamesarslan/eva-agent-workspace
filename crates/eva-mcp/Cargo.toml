@@ -1,6 +1,6 @@
 [package]
 name = "eva-mcp"
-version = "0.28.2"
+version = "0.29.0"
 edition = "2021"
 license.workspace = true
 repository.workspace = true
@@ -10,6 +10,9 @@ description = "Connects plugin servers that speak the Model Context Protocol to 
 publish = false
 
 [dependencies]
+eva-files = { path = "../eva-files" }
+eva-video = { path = "../eva-video" }
+tempfile = "3"
 eva-harness = { path = "../eva-harness" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

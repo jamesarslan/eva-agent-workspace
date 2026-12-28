@@ -4,9 +4,11 @@
 
 **Give Eva a bug and a test.** Eva is an open-source coding agent for your terminal, desktop and browser. With `eva run --check`, your test decides whether the fix worked.
 
-**[Public beta 0.28.2](CHANGELOG.md)** · [Install Eva](docs/getting-started.md) · [Try a starter agent](docs/first-steps.md#6-pick-who-answers) · [Choose optional tools](docs/batteries.md)
+**[Public beta 0.29.0](CHANGELOG.md)** · [Install Eva](docs/getting-started.md) · [Try a starter agent](docs/first-steps.md#6-pick-who-answers) · [Choose optional tools](docs/batteries.md)
 
 Pick a model on a [connected computer](docs/other-computers.md), send a correction while Eva works and [reopen the chat by link](docs/web.md#find-archive-and-delete-chats). You can also [talk to an agent by text](docs/messaging.md) over Telegram or WhatsApp Business. Keep your work in Git while Eva is in beta.
+
+**Using MCP servers?** [Connect an app](docs/plugins.md#native-tool-calls) and ask Eva to look something up. In Work, open a tool step to inspect the saved input and output.
 
 [Watch the one-cent fix · 36 seconds](https://jamesarslan.github.io/eva-agent-workspace/#film) · [Choose a computer and model · 32 seconds](https://jamesarslan.github.io/eva-agent-workspace/#choose-a-machine) · [Docs for agents](https://jamesarslan.github.io/eva-agent-workspace/llms.txt)
 
@@ -70,7 +72,7 @@ No test at hand? Type `eva` in a folder and tell her what you need.
 | Goose 1.64.0 | 93 of 112 |
 | Eva, a newer trial build | 90 of 112 |
 
-The gaps are small enough to be chance. The model had an adapter by Eva’s author, and 0.28.2 itself has not run these tasks yet. [Every task, and how it was measured](docs/results.md)
+The gaps are small enough to be chance. The model had an adapter by Eva’s author, and 0.29.0 itself has not run these tasks yet. [Every task, and how it was measured](docs/results.md)
 
 ### Your model, your key or your plan
 

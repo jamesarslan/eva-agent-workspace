@@ -80,6 +80,7 @@ import {
   streamWorkSessionEvents,
   workPlace,
   trialPage,
+  request,
 } from "./api.js";
 
 export const WORK_LEDE = "Coding sessions that run in your projects, even when this page is closed.";
@@ -4695,7 +4696,10 @@ function buildDisclosure(key, summaryChildren, bodyNodes, attrs = {}) {
       on: {
         toggle: (ev) => {
           if (!ev.target.isConnected) return;
-          if (ev.target.open) state.openDetails.add(key);
+          if (ev.target.open) {
+            state.openDetails.add(key);
+            ev.target.querySelector(".work-step-evidence")?.loadStep?.();
+          }
           else state.openDetails.delete(key);
         },
       },
@@ -4703,6 +4707,34 @@ function buildDisclosure(key, summaryChildren, bodyNodes, attrs = {}) {
     el("summary", { class: "work-tool-summary" }, summaryChildren, el("span", { class: "work-tool-chev", attrs: { "aria-hidden": "true" } })),
     el("div", { class: "work-tool-body" }, bodyNodes),
   );
+}
+
+// Pull the scrubbed detail only on demand. A late reply belongs to this disclosure
+// alone, including when another session has reused the same call ID.
+function savedStep(item) {
+  const session = state.sessionId;
+  const panel = el("div", { class: "work-step-evidence" });
+  let loaded = false;
+  panel.loadStep = async () => {
+    if (loaded || state.sessionId !== session) return;
+    loaded = true;
+    panel.replaceChildren(el("p", { class: "work-tool-note", text: "Loading step…" }));
+    try {
+      const row = await request("/api/local/work-sessions/" + encodeURIComponent(session) + "/steps/" + encodeURIComponent(item.callId));
+      if (!panel.isConnected || state.sessionId !== session) return;
+      panel.replaceChildren();
+      for (const [title, value] of [["Input", row.input], ["Output", row.output]]) {
+        if (typeof value !== "string" || !value) continue;
+        panel.append(el("strong", { text: title }), el("pre", { class: "work-code-pre", text: value }));
+      }
+      if (row.cut || row.more) panel.append(el("p", { class: "work-tool-note", text: "Only part of this output was kept." }));
+      if (!panel.childNodes.length) panel.textContent = "No further details were saved.";
+    } catch {
+      loaded = false;
+      panel.textContent = "Details unavailable. Open this step again to retry.";
+    }
+  };
+  return panel;
 }
 
 function buildToolRow(item) {
@@ -4715,8 +4747,10 @@ function buildToolRow(item) {
     failed ? el("span", { class: "work-tool-failed", text: "Failed" }) : null,
     item.outcome || stateKey === "unknown" ? el("span", { class: "work-tool-note", text: toolStateText(item) }) : null,
     item.allowed ? allowedMark() : null,
+    Number.isFinite(item.ms) ? el("span", { class: "work-tool-note", text: item.ms < 1000 ? item.ms + " ms" : (item.ms / 1000).toFixed(1) + " s" }) : null,
   ];
   const body = toolKind(item.toolName) === "todo" && item.done && !item.isError ? [] : toolBodyNodes(item);
+  if (item.saved && !item.result) body.push(savedStep(item));
   return buildDisclosure(item.key, summaryChildren, body, {
     "data-tool-call-id": item.callId,
     "data-tool-error": stateKey === "error" ? "true" : "false",
@@ -4962,6 +4996,10 @@ function buildTimelineBlocks(events, session) {
         if (text) item.partial = text;
       } else if (kind === "tool_end") {
         item.result = p.result;
+        if (session?.harness === "eva" && p.tool_call_id && !helper) {
+          item.ms = p.ms;
+          item.saved = ["use_plugin_tool", "load_tools", "run_command", "read_file", "read_page"].includes(item.toolName);
+        }
         item.isError = Boolean(p.is_error);
         item.incomplete = p.incomplete === true;
         item.done = true;

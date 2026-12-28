@@ -32,6 +32,10 @@ When the model says that it is finished, Eva runs your command and shows the mod
 
 No Eva account, no service in the background, and she never updates herself. You bring the model. You use another agent already? [Coming from Pi, OMP, Claude Code or Codex](#coming-from-pi-omp-claude-code-or-codex) says what is different and when to stay.
 
+## Use a tool server
+
+Connect an MCP server with `eva mcp add` and check `eva plugins list`. Try `eva run "List my connected tools without making changes."` Eva checks arguments before calling a tool and can read structured results even when a server returns no text.
+
 ## Give her a model
 
 **A server on your computer** (llama.cpp, vLLM, LM Studio, Ollama): start it, then type `eva`. She finds it on the usual ports. For another address:
@@ -233,7 +237,7 @@ On 56 public tasks that nobody of us had looked at, two tries each, with the sam
 
 ## What the install script does
 
-It compares the SHA-256 checksum of the download, needs no administrator and starts no service. On Windows it adds its folder to your own PATH; on macOS and Linux it says when `~/.local/bin` is not in it. It stops when it finds another program named `eva`. `EVA_VERSION=0.28.2` before `sh` takes that version and not the newest. You can read [install.sh](install.sh) and [install.ps1](install.ps1) first, or take the archive from the [releases](https://github.com/@REPOSITORY@/releases) yourself. The programs are not signed yet: when you download one in a browser, Windows and macOS warn you.
+It compares the SHA-256 checksum of the download, needs no administrator and starts no service. On Windows it adds its folder to your own PATH; on macOS and Linux it says when `~/.local/bin` is not in it. It stops when it finds another program named `eva`. `EVA_VERSION=0.29.0` before `sh` takes that version and not the newest. You can read [install.sh](install.sh) and [install.ps1](install.ps1) first, or take the archive from the [releases](https://github.com/@REPOSITORY@/releases) yourself. The programs are not signed yet: when you download one in a browser, Windows and macOS warn you.
 
 The program is one file. See the [latest release](https://github.com/@REPOSITORY@/releases/latest) for the download size on each system.
 

@@ -5,7 +5,7 @@ use serde_json::Value;
 /// Validate `value` against a JSON Schema subset used by tool definitions.
 ///
 /// Supports `type`, `required`, `properties`, `additionalProperties`, `items`,
-/// `enum`, `minimum`, `maximum`, and `minItems`. Returns a plain-English error message when
+/// `enum`, `minimum`, `maximum`, `minItems` and `maxItems`. Returns a plain-English error message when
 /// the value does not fit the schema.
 pub fn validate(schema: &Value, value: &Value) -> Result<(), String> {
     check(schema, value, "").map_err(|misfit| misfit.why)
@@ -28,7 +28,7 @@ impl From<String> for Misfit {
 /// the names are wrong, one answer lists every argument, so that the next call can be right.
 /// `hint` shows how the tool is called. It is left out where it does not fit into `max_chars`
 /// next to the list.
-pub(crate) fn refusal(tool: &str, schema: &Value, args: &Value, hint: Option<&str>, max_chars: usize) -> Option<String> {
+pub fn refusal(tool: &str, schema: &Value, args: &Value, hint: Option<&str>, max_chars: usize) -> Option<String> {
     let misfit = check(schema, args, "").err()?;
     let mut answer = format!("Invalid arguments for {tool}: {}.", misfit.why);
     let hint = hint.filter(|hint| !hint.is_empty());
@@ -120,6 +120,11 @@ fn check(schema: &Value, value: &Value, path: &str) -> Result<(), Misfit> {
         };
     }
 
+    if let Some(types) = schema_obj.get("type").and_then(Value::as_array) {
+        if !types.iter().filter_map(Value::as_str).any(|ty|matches_type(ty,value)) {
+            return Err(format!("{}expected one of {}, got {}", prefix(path), Value::Array(types.clone()), json_type_name(value)).into());
+        }
+    }
     if let Some(expected_type) = schema_obj.get("type").and_then(Value::as_str) {
         if !matches_type(expected_type, value) {
             return Err(format!(
@@ -187,6 +192,11 @@ fn check(schema: &Value, value: &Value, path: &str) -> Result<(), Misfit> {
         let least = schema_obj.get("minItems").and_then(Value::as_u64).unwrap_or(0);
         if (arr.len() as u64) < least {
             return Err(format!("{}must have at least {least}, got {}", prefix(path), arr.len()).into());
+        }
+        if let Some(max) = schema_obj.get("maxItems").and_then(Value::as_u64) {
+            if arr.len() as u64 > max {
+                return Err(format!("{}must have at most {max} items",prefix(path)).into());
+            }
         }
         if let Some(item_schema) = schema_obj.get("items") {
             for (idx, item) in arr.iter().enumerate() {
