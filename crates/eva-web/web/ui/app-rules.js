@@ -3,7 +3,35 @@
 import { announce, el } from "./dom.js";
 import { icon } from "./components.js";
 import { request } from "./api.js";
-import { chip, failure, flash, note, stack, sub } from "./studio.js";
+import { action, chip, failure, flash, note, sheet, stack, sub } from "./studio.js";
+
+// Changing the connection never submits the draft or resumes a tool call.
+export function slackAccess(account, readOnly, changed) {
+  const panel = sheet("Slack access", { center: true });
+  const errors = stack();
+  panel.body.append(
+    el("strong", { text: account.label }),
+    el("p", { text: readOnly
+      ? "Read only. Enable Slack write tools to send messages. This affects everyone using this connection. Existing rules may allow actions without asking."
+      : "Write tools are enabled. Check the rules for sending in Tools if a message is still blocked." }),
+    sub("The Slack app needs chat:write. After adding this permission in Slack, reinstall the app and invite its bot to the channel."),
+    sub("Changing access resets tool sharing with other programs. It won’t send or retry a message."),
+    errors);
+  const save = action(readOnly ? "Enable Slack writes" : "Switch to read only", async () => {
+    save.disabled = true;
+    try {
+      await request("/api/local/plugins/accounts/" + encodeURIComponent(account.id), { method: "PUT", body: { read_only: !readOnly } });
+    } catch (error) {
+      errors.replaceChildren(note(failure(error), "error"));
+      save.disabled = false;
+      return;
+    }
+    panel.close();
+    changed();
+    flash(readOnly ? "Slack write tools enabled. Ask again when ready to send." : "Slack is read-only for new turns.");
+  }, "primary");
+  panel.foot.append(action("Cancel", panel.close), save);
+}
 
 const WORDS = [["allow", "Allow"], ["ask", "Ask"], ["off", "Off"]];
 const path = (account, part) => "/api/local/plugins/" + encodeURIComponent(account) + "/" + part;

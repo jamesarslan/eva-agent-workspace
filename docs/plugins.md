@@ -276,7 +276,18 @@ Open **Plugins → Slack**. The computer running Eva needs Node.js and npx for t
 
 The template requests channel metadata, [history in channels the bot has joined](https://docs.slack.dev/reference/methods/conversations.history/) and user details to identify message authors. It requests no direct messages or posting. For looking only, Eva starts only those three tools and skips the startup directory cache. Prefer channel IDs because a name lookup can trigger a directory refresh.
 
-Posting requires a separate permission change in Slack, reinstalling the app and **Let it make changes** on its page in Eva. It asks before each message.
+**Send from Slack.** The bot needs [chat:write](https://docs.slack.dev/reference/methods/chat.postMessage/). Add the scope under OAuth & Permissions in Slack, reinstall the app and invite the bot to the channel. The bot posts as itself.
+
+In a Native Work session, choose **Apps → Slack access → Enable Slack writes**. You can also open the Slack connection in **Tools**. This changes the shared connection and resets tool sharing with other programs. Check **What it may do** before you give a new instruction. Existing rules can allow a send without another question.
+
+In a terminal, use `eva plugins list` to find the account ID. Replace `ACCOUNT` below.
+
+```sh
+eva plugins slack-posting ACCOUNT on
+eva plugins tools ACCOUNT
+```
+
+Look for `conversations_add_message`. Reopen a running CLI chat. Ask again in Work. Changing the setting never sends an earlier draft. Use `eva plugins slack-posting ACCOUNT off` to return to read-only mode.
 
 ## Choosing in a terminal
 

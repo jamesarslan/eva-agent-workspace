@@ -41,6 +41,25 @@ press("Allow for Eva", line());
 await wait(() => q("[data-apps-now]").textContent === "Notes, Demo Search", "allowed, and an app with two accounts named once");
 check(calls.some(c => c.path.endsWith("acc-notes/give") && JSON.parse(c.raw).agent === "eva") && !q("[data-app-off=acc-notes]"), "one press");
 
+// Read access alone is not permission to post. Opening and cancelling must not write.
+const slack = { id: "acc-slack", label: "Team", usable: true, slack_read_only: true };
+apps.push(slack);
+window.dispatchEvent(new Event("eva:apps-changed"));
+const path = plugins + "accounts/acc-slack";
+const writes = () => calls.filter(c => c.path === path);
+answers["PUT " + path] = () => { slack.slack_read_only = false; return {}; };
+await wait(() => line().textContent.includes("Slack access"), "Slack action");
+press("Slack access", line());
+const slackBox = () => q('dialog[open][aria-label="Slack access"]');
+check(slackBox().textContent.includes("chat:write"), "Slack installation help");
+press("Cancel", slackBox());
+check(!writes().length, "no changes on cancel");
+press("Slack access", line());
+press("Enable Slack writes", slackBox());
+await wait(() => line().textContent.includes("Write tools enabled"), "Slack setting refreshed");
+check(writes().length === 1 && writes()[0].raw === '{"read_only":false}', "only the Slack setting changed");
+check(location.hash.includes("ws_demo1"), "the session stays open");
+
 // The connect box opens in a window over the session, and the page stays where it is.
 press("Add an app", line());
 const sheet = await wait(() => q("dialog[open]"), "the window");

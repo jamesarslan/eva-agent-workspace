@@ -377,6 +377,20 @@ fn a_delayed_smart_choice_cannot_answer_after_strict_takes_over() {
 }
 
 #[test]
+fn slack_guidance_follows_each_accounts_mode_without_sharing_its_label() {
+    let asks = Asks::new();
+    let store = PluginStore::with_default_catalog(asks.f.db.data_dir(), eva_plugins::MemoryVault::new()).unwrap();
+    let id = store.save_account("slack", "Private label", &BTreeMap::new(),
+        &BTreeMap::from([("bot_token".into(), "fixture".into())]), None, &[]).unwrap().id;
+    store.open_connection(&id).unwrap();
+    let loader = StorePluginLoader::new(store, Box::new(PathLookup));
+    let line = || loader.chat_candidates(&PluginSelection::CatalogOnly(vec![id.clone()]))[0].catalogue_line.clone();
+    assert!(line().contains("Slack access") && !line().contains("Private label"));
+    loader.store.set_read_only(&id, false).unwrap();
+    assert!(line().contains("conversations_add_message") && !line().contains("Private label"));
+}
+
+#[test]
 fn allow_everything_covers_new_slack_reads_without_turning_on_an_off_tool() {
     use eva_plugins::{access::Rule, known::AccessChange, MemoryVault};
     let asks = Asks::new();

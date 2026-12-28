@@ -5,7 +5,7 @@ import { commandBox, icon } from "./components.js";
 import { request } from "./api.js";
 import { menuFor, moreButton } from "./menu.js";
 import { action, failure, link, loading, note, row, sheet, stack, sub } from "./studio.js";
-import { appRules, letItLook, readRules, saveProgram, toolCount } from "./app-rules.js";
+import { appRules, slackAccess, letItLook, readRules, saveProgram, toolCount } from "./app-rules.js";
 import { chooseWho } from "./app-who.js";
 import { accountState, appActions, usedBy } from "./plugin-rows.js";
 import { MY_CHROME } from "./plugin-my-chrome.js";
@@ -60,7 +60,7 @@ function onePage(id) {
     const look = letItLook(report), active = document.activeElement;
     may.replaceChildren(
       el("h2", { text: "What it may do" }),
-      report.looks_only ? el("div", { class: "app-line" }, el("span", { text: "Connected for looking only." }), press("Let it make changes", changes)) : "",
+      plugin.id !== "slack" && report.looks_only ? el("div", { class: "app-line" }, el("span", { text: "Connected for looking only." }), press("Let it make changes", changes)) : "",
       rules.node, look ? row(press(look, () => rules.letLook(), "primary")) : "",
       sub("Ask follows the mode of the chat or session. A routine leaves out what asks."));
     // The rows were put in again, which takes the focus away.
@@ -88,6 +88,9 @@ function onePage(id) {
         el("div", { class: "app-name" }, el("h1", { class: "title", text: account.label, tabindex: -1 }), stateLine()),
         does.power(), mine ? null : moreButton("More for " + account.label)),
       fix ? row(fix) : "",
+      plugin.id === "slack" ? el("div", { class: "app-line" },
+        el("span", { text: account.read_only ? "Read only" : "Write tools enabled" }),
+        press("Slack access", () => slackAccess(account, account.read_only, options.changed))) : "",
       mine ? "" : el("button", { type: "button", class: "app-who", on: { click: who } },
         el("span", { text: "Who may use it" }), el("span", { class: "app-who-now", text: used }), icon("chevron")));
   }

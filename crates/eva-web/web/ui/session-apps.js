@@ -2,6 +2,7 @@
 // connected app is not there, and the button that adds one.
 import { announce, el } from "./dom.js";
 import { request } from "./api.js";
+import { slackAccess } from "./app-rules.js";
 import { chooseWho } from "./app-who.js";
 import { appsChanged, connectSheet } from "./plugin-connect.js";
 import { action, failure, link, loading, note } from "./studio.js";
@@ -32,6 +33,8 @@ const fixesFor = (agent) => ({
 let listed = null;
 window.addEventListener("eva:apps-changed", () => { listed = null; });
 // Two accounts of one app are one app to a person.
+const hasSlackAccess = app => app.usable && typeof app.slack_read_only === "boolean";
+const openSlack = app => slackAccess(app, app.slack_read_only, appsChanged);
 const usableApps = apps => [...new Set(apps.filter(app => app.usable).map(app => app.label))];
 
 export function appEntries(session) {
@@ -50,6 +53,8 @@ export function appEntries(session) {
       const { agent, apps, can_add: open } = found();
       return [
         ...apps.map((app) => {
+          if (hasSlackAccess(app)) return { id: "app-" + app.id, text: app.label,
+            line: app.slack_read_only ? "Slack · Read only" : "Slack · Write tools enabled", note: "Slack access", pick: () => openSlack(app) };
           const fix = !app.usable && fixesFor(agent)[app.fix]?.(app);
           return { id: "app-" + app.id, text: app.label, line: app.usable ? "" : app.why, note: app.usable ? "On" : fix?.label || "", href: fix?.href, stay: app.usable,
             pick: app.usable ? () => {} : fix?.run && (() => fix.run().catch((error) => announce(failure(error)))) };
@@ -102,9 +107,12 @@ function line(id) {
       const fix = fixes[app.fix]?.(app);
       return fix?.href ? link(fix.label, fix.href) : fix && press(fix.label, fix.run);
     };
-    const usable = usableApps(apps);
+    const usable = usableApps(apps.filter(app => !hasSlackAccess(app)));
     node.replaceChildren(
-      el("span", { attrs: { "data-apps-now": "" }, text: usable.join(", ") || (found.reads_only ? "None. This agent only reads here." : "None yet") }),
+      el("span", { attrs: { "data-apps-now": "" }, text: usable.join(", ") || (apps.some(hasSlackAccess) ? "" : found.reads_only ? "None. This agent only reads here." : "None yet") }),
+      ...apps.filter(hasSlackAccess).map(app => el("div", { class: "session-app-off" },
+        el("span", { text: app.label + (app.slack_read_only ? " · Read only" : " · Write tools enabled") }),
+        action("Slack access", () => openSlack(app)))),
       ...apps.filter(app => !app.usable).map(app => el("div", { class: "session-app-off", attrs: { "data-app-off": app.id } },
         el("span", { text: app.label + ": " + app.why.charAt(0).toLowerCase() + app.why.slice(1) + "." }), fixButton(app))),
       open ? action("Add an app", () => add(agent), "", "plus") : "");

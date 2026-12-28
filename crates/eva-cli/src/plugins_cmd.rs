@@ -46,6 +46,15 @@ pub(crate) enum PluginsAction {
     /// Also use existing active connections in Eva Native. Keeps agent limits and tool rules.
     EnableNative,
 
+    /// Enable Slack write tools for this account, or switch it back to read-only.
+    /// Applies to all users of the connection. Existing tool rules still apply.
+    SlackPosting {
+        /// Saved Slack account name or ID. Use slack if there is only one.
+        account: String,
+        #[arg(value_parser = ["on", "off"])]
+        mode: String,
+    },
+
     /// Let an app do something without a question.
     Allow(Choice),
 
@@ -231,6 +240,23 @@ pub(crate) fn run_plugins(
         Some(PluginsAction::Tools { account }) => {
             run_tools(&store, &account, &CliProgramLookup, json, style)
         }
+        Some(PluginsAction::SlackPosting { account, mode }) => {
+            let on = mode == "on";
+            let saved = match slack_posting(&store, &account, on) {
+                Ok(saved) => saved,
+                Err(why) => return emit_error(&why, json, 1),
+            };
+            let note = if on {
+                "Slack write tools enabled for this connection. The app needs chat:write. Reinstall it in Slack after adding that scope. Check tool rules and reopen your CLI chat. No message was sent."
+            } else {
+                "Slack is read-only for new turns. No message was sent."
+            };
+            if json {
+                return print_json(&serde_json::json!({"account": saved.id, "read_only": saved.read_only, "message": note}));
+            }
+            out_line(note)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Some(PluginsAction::EnableNative) => {
             let count = match enable_native(&store, &crate::base::resolve_eva_home()) {
                 Ok(count) => count,
@@ -305,6 +331,18 @@ pub(crate) fn describe_reach(entry: Option<&ServiceEntry>, read_only: bool) -> (
         }
         ServiceReach::NotAToolServer => ("not a tool server".to_string(), Vec::new()),
     }
+}
+
+fn slack_posting<V: Vault>(store: &PluginStore<V>, query: &str, on: bool) -> Result<AccountView, String> {
+    let account = find_account_any(store, query)?;
+    if account.service != "slack" {
+        return Err("Choose a built-in Slack connection from eva plugins list.".into());
+    }
+    let read_only = !on;
+    if account.read_only == read_only {
+        return Ok(account);
+    }
+    store.set_read_only(&account.id, read_only).map_err(|e| e.to_string())
 }
 
 fn enable_native<V: Vault>(store: &PluginStore<V>, runtime: &std::path::Path) -> Result<usize, String> {
@@ -788,6 +826,9 @@ fn run_tools<V: Vault>(
     if json {
         return print_json(&report);
     }
+    if account.service == "slack" && account.read_only {
+        out_line("Slack is read-only. To enable write tools, use eva plugins slack-posting ACCOUNT on with this account’s ID. The Slack app needs chat:write.")?;
+    }
     for line in format_report_plain(&report, style) {
         out_line(&line)?;
     }
@@ -1194,6 +1235,25 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn slack_posting_is_reversible_and_never_switches_a_different_account() {
+        let dir = TempDir::new("slack-posting");
+        let store = PluginStore::with_default_catalog(&dir.0, MemoryVault::new()).unwrap();
+        let other = store.save_unassigned_account("context7", "Docs", &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        assert!(slack_posting(&store, &other.id, true).is_err());
+        let add = |name| store.save_account("slack", name, &BTreeMap::new(),
+            &BTreeMap::from([("bot_token".into(), "demo".into())]), None, &[]).unwrap();
+        let first = add("One");
+        let second = add("Two");
+        assert!(first.read_only && second.read_only);
+        assert!(slack_posting(&store, "slack", true).is_err());
+        let saved = slack_posting(&store, &first.id, true).unwrap();
+        assert!(!saved.read_only);
+        assert_eq!(saved.access, first.access);
+        assert!(store.account(&second.id).unwrap().read_only);
+        assert!(slack_posting(&store, &first.id, false).unwrap().read_only);
     }
 
     #[test]

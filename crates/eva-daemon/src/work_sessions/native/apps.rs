@@ -88,7 +88,11 @@ fn shown(cfg: &EvaConfig, db: &EvaDb, session: &WorkSession) -> Result<Option<Va
     let mut apps: Vec<Value> = accounts.iter().map(|account| {
         let usable = may.iter().any(|c| c.account_id == account.id);
         let (why, fix) = if usable { unready(account) } else { closed(cfg, &worker, account, &names, can_add) };
-        json!({"id": account.id, "label": app_name(account), "usable": usable && why.is_empty(), "why": why, "fix": fix})
+        let mut view = json!({"id": account.id, "label": app_name(account), "usable": usable && why.is_empty(), "why": why, "fix": fix});
+        if account.service == "slack" && usable && why.is_empty() && can_add {
+            view["slack_read_only"] = json!(account.read_only);
+        }
+        view
     }).collect();
     // A server of the person's own MCP list is no account, and is there only while it may be used.
     apps.extend(may.iter().filter(|c| c.account_id.starts_with("custom:")).map(|c| {

@@ -190,6 +190,22 @@ fn slack_template_and_read_only_launch_use_only_the_reviewed_permissions() {
         "-y", "slack-mcp-server@1.3.0", "--transport", "stdio", "--no-cache",
         "--enabled-tools", "channels_me,conversations_history,conversations_replies",
     ]);
+
+    store.set_read_only(&account.id, false).unwrap();
+    let local = FakeProgramLookup::new(&["node", "npx"]);
+    for cfg in [store.mcp_config(&account.id, &local), store.attended_mcp_config(&account.id, &local)] {
+        let TransportConfig::Stdio { args, env, .. } = cfg.unwrap().transport else {
+            panic!("expected local Slack adapter");
+        };
+        assert_eq!(env.get("SLACK_MCP_ADD_MESSAGE_TOOL").map(String::as_str), Some("true"));
+        assert!(!args.iter().any(|arg| arg == "--enabled-tools"));
+    }
+    store.set_read_only(&account.id, true).unwrap();
+    let TransportConfig::Stdio { args, env, .. } = store.attended_mcp_config(&account.id, &local).unwrap().transport else {
+        panic!("expected local Slack adapter");
+    };
+    assert!(!env.contains_key("SLACK_MCP_ADD_MESSAGE_TOOL"));
+    assert!(args.iter().any(|arg| arg == "--enabled-tools"));
 }
 
 #[test]

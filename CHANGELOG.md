@@ -19,11 +19,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - On a Turbo hub, a configured Cloudflare Access owner can choose **Allow everything** for one Eva Native Work session. Eva verifies the signed identity. Other sessions keep their own access settings.
+- Open **Slack access** beside a Work session or run `eva plugins slack-posting ACCOUNT on` to enable write tools. The Slack app needs `chat:write`. Changing access never sends a draft.
 - Give Eva Native access to eligible connected apps together in Tools or with `eva plugins enable-native`. Explicit tool restrictions stay in place.
 
 ### Changed
 
-- Updated the networking, JSON and archive libraries. This patch has no new benchmark score.
+- Updated token validation, networking, JSON and archive libraries. This patch has no new benchmark score.
 
 ## [0.28.0] - 2026-12-27
 

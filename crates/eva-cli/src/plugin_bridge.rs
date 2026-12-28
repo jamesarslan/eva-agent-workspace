@@ -40,6 +40,13 @@ impl SelectedPlugin {
     /// Keep the catalogue to one line per plugin, including for small local models.
     fn description(&self) -> &str {
         let account = &self.account;
+        if account.service == "slack" {
+            return if account.read_only {
+                "Slack is read-only. For sending, show the user `eva plugins slack-posting ACCOUNT on` and ask them to reopen this chat. Never change permissions or retry sends automatically."
+            } else {
+                "Slack. Check for conversations_add_message. If missing_scope, ask the user to add chat:write and reinstall the Slack app. Never retry a send automatically."
+            };
+        }
         if account.ready && account.enabled.includes("eva", None) && account.enabled.eva != Some(false) {
             if let Some(hint) = account.access.reader_hint(&account.service) {
                 return hint;

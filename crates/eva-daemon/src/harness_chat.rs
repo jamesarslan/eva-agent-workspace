@@ -1250,6 +1250,13 @@ impl<V: Vault + Send + Sync> PluginLoader for StorePluginLoader<V> {
             } else {
                 line.replacen(&entry.id, &key, 1)
             };
+            let catalogue_line = if entry.id == "slack" && acct.read_only {
+                format!("{key}: Slack is read-only. For sending, tell the user to open Slack access in Work or their Slack app in Tools. Never change permissions yourself or replay a message.")
+            } else if entry.id == "slack" {
+                format!("{key}: Slack. For sending, check for conversations_add_message. If Slack reports missing_scope, the app needs chat:write and reinstallation. Do not retry sends automatically.")
+            } else {
+                catalogue_line
+            };
             // Context7 needs no key. Firecrawl Local needs its installed adapter.
             // Keep catalogue discovery local, without opening a vault or starting a server.
             let reader_hint = acct.access.reader_hint(&entry.id).filter(|_| {
