@@ -107,7 +107,7 @@ impl Tool for DefaultModel {
                 // The line stays in the chat. Whether another model may take over can change with one press
                 // below it, so the page writes that part itself.
                 let mut notice = MessageNotice::new(NOTICE, if now.asks { now.starts.clone() } else { now.to_string() });
-                notice.data = now.asks.then(|| json!({ "asks": true }));
+                notice.data = now.asks.then(|| json!({ "asks": true, "account": now.chat.0, "model": now.chat.1 }));
                 push_notice(&self.notices, notice);
                 let mut told = format!("Done, the person agreed on the card. {now}");
                 if now.asks {

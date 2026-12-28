@@ -120,6 +120,7 @@ struct Found {
 /// What answers new chats now and what takes over.
 pub(crate) struct Standing {
     pub(crate) starts: String,
+    pub(crate) chat: (String, String),
     more: String,
     /// The person was never asked whether another provider may answer. The page asks, as long as that holds.
     pub(crate) asks: bool,
@@ -140,7 +141,7 @@ pub(crate) fn standing(cfg: &EvaConfig, db: &EvaDb) -> Result<Standing, String> 
         names if names.is_empty() => "No other model takes over.".into(),
         names => format!("If it does not answer, these take over in this order: {}.", names.join(", ")),
     };
-    Ok(Standing { starts: format!("New chats start with {}.", now.first), more, asks })
+    Ok(Standing { starts: format!("New chats start with {}.", now.first), chat: now.chat, more, asks })
 }
 
 /// Work out one change. Nothing is saved yet.

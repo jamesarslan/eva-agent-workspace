@@ -108,7 +108,10 @@ fn a_new_default_waits_for_a_yes() {
     let (out, _) = answered(&tool, dir, json!({"change":"default","model":"router studio first"}), true);
     assert!(out.content.contains("no other model takes over yet. Under your reply the page asks"), "{}", out.content);
     let asks = line(&tool);
-    assert_eq!((asks.text.as_str(), asks.data), ("New chats start with First.", Some(json!({"asks": true}))));
+    let saved = crate::local::menu::wish::standing(&tool.cfg, &tool.db).unwrap();
+    assert_eq!(asks.text, "New chats start with First.");
+    assert!(!saved.chat.0.is_empty() && !saved.chat.1.is_empty());
+    assert_eq!(asks.data, Some(json!({"asks": true, "account": saved.chat.0, "model": saved.chat.1})));
 
     // A backup model that may only read changes nothing.
     tool.lane_read_only.store(true, Ordering::Relaxed);

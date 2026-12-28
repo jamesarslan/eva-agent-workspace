@@ -150,13 +150,20 @@
 
     // A default that was made in the chat asks there who answers for it, and says what the press did.
     Object.assign(menu.next, { undecided: true, models: [{ id: "neon", name: "Demo Neon", on: true, ready: true }] });
-    messages.push({ id: 91, sender: "assistant", content: "Done", turn_id: "t10", notices: [{ kind: "default_model", text: "New chats start with Demo Writer.", data: { asks: true } }] });
+    const current = { asks: true, account: menu.current.chat.account, model: menu.current.chat.model };
+    messages.push({ id: 91, sender: "assistant", content: "Done", turn_id: "t10", notices: [
+      { kind: "default_model", text: "New chats start with Demo Coder.", data: { ...current, account: "shared:one" } },
+      { kind: "default_model", text: "New chats start with Demo Writer.", data: current },
+    ] });
     await again();
     await menuKit.until(() => $("[data-takeover-yes]")?.textContent === "Let Demo Neon take over", () => "the chat does not ask: " + text());
+    check(document.querySelectorAll("[data-takeover-yes]").length === 1, "an older default offers to change this one");
     $("[data-takeover-yes]").click();
     await menuKit.until(() => !$("[data-takeover-yes]") && text().includes("If it does not answer, Demo Neon takes over."), () => "the chat does not say what the press did: " + text());
     await again();
     await menuKit.until(() => text().includes("New chats start with Demo Writer."), "the line about the default is gone");
+    await menuKit.until(() => text().includes("If it does not answer, Demo Neon takes over."), "the saved fallback disappeared after refresh");
+    check(text().split("If it does not answer, Demo Neon takes over.").length === 2, "another account shows the saved fallback");
     check(!text().includes("nothing takes over yet"), "the saved line denies what the press did: " + text());
 
     // Nothing was sent, so no empty chat stays in the list. The draft does, and goes on with one press.

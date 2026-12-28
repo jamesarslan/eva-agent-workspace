@@ -153,6 +153,9 @@ for _ in range(64):
     guard = socket.socket(socket.AF_INET)
     try:
         guard.bind(('', s.getsockname()[1]))
+        # macOS probes both loopback addresses. A bound but idle socket stalls that probe.
+        if sys.platform == 'darwin':
+            guard.close()
         break
     except OSError as error:
         if error.errno != errno.EADDRINUSE:

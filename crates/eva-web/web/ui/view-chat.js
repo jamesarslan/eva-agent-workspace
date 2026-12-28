@@ -36,7 +36,7 @@ import { isSettingsCommand } from "./settings-guide.js";
 import { messageActions } from "./chat-actions.js";
 import { fileInput, goodFiles, sentFiles, waitingFiles } from "./chat-attachments.js";
 import { takeFiles } from "./file-drop.js";
-import { takeoverQuestion } from "./takeover-question.js";
+import { chatTakeover } from "./takeover-question.js";
 import { videoFix } from "./video-watch.js";
 import { ownWords } from "./own-words.js";
 import { chatChangePlace, chatChangeTarget, isNativeChat, lastChange } from "./last-change.js";
@@ -1507,7 +1507,7 @@ export function buildMessageNotices(notices, { hasPendingApprovals = false, onOp
       kind === "memory_saved" ? undoNote(item) : null,
       videoFix(kind),
       accountFix(kind, item.data),
-      kind === "default_model" && item.data?.asks ? takeoverQuestion() : null,
+      kind === "default_model" && item.data?.asks ? chatTakeover(item.data, text) : null,
       showOpenApprovals
         ? el("button", {
             class: "btn link sm chat-notice-link",
