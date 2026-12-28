@@ -44,6 +44,7 @@
   const line = (note) => $(`.work-milestone[data-note="${note}"]`);
   const press = (node, text) => [...node.querySelectorAll("button")].find(b => b.textContent === text)?.click();
   const shown = () => menuKit.shown("work-session-model");
+  const detail = name => [...document.querySelectorAll(".kv dt")].find(node => node.textContent === name)?.nextElementSibling.textContent;
   try {
     say("user_message", { message: "Hello" });
     say("status", { state: "routing", text: "Using Demo One", model: "one", context: "1M tokens", thinking: "High, the model's own" });
@@ -51,6 +52,8 @@
     location.hash = "#/work/s/" + session.id;
     await wait(() => shown() === "Demo One · High, the model's own", () => "level nobody chose: " + shown());
 
+    check(detail("Thinking") === "High, the model's own" && detail("Working context") === "1M tokens", "missing route details");
+    say("status", { state: "routing", model: "one", context: "1M tokens", thinking: "Medium, set for this model", effort: "medium" });
     say("user_message", { message: "demo one xhigh: check it with demo two" });
     choose({ preset: "lane:one", agent_model: "thinking:xhigh" },
       { as_written: true, text: "Thinking: Extra high, as you wrote", before: { preset: "lane:one", agent_model: "" } });
@@ -64,6 +67,7 @@
     say("turn_end", { status: "completed" });
     await reopen();
     await wait(() => shown() === "Demo One · Extra high", () => "level as written: " + shown());
+    check(detail("Thinking") === "Extra high" && !detail("Working context"), "the previous turn still decides the session details");
     check(line("as_written").textContent === "Thinking: Extra high, as you wrote Undo", "line: " + line("as_written").textContent);
     check(line("model_named").textContent.endsWith("This session uses Demo One. Switch to Demo Two"), "no button for the named model");
     check(line("adding_sources").textContent === "Adding the sources", "no quiet step");
@@ -79,6 +83,12 @@
     check(changes[0].preset === "lane:two" && changes[0].agent_model === "thinking:low", JSON.stringify(changes[0]));
     await reopen();
     await wait(() => shown() === "Demo Two · Low", () => "after the switch: " + shown());
+    check(detail("Thinking") === "Low" && $(".work-session-agent").textContent.includes("Low"), "the drawer and header disagree after a model switch");
+    // A delayed route report from a previous choice must not become the next model and level.
+    say("status", { state: "routing", model: "two", preset: "lane:two", model_effort: "", effort: "medium",
+      thinking: "Medium, set for this model", context: "1M tokens" });
+    await reopen();
+    check(detail("Thinking") === "Low" && !detail("Working context"), "a late retry replaced the saved choice");
     check(!line("as_written").querySelector("button") && !line("model_named").querySelector("button"), "old buttons stay after another choice");
 
     choose({ preset: "lane:two", agent_model: "thinking:high" },

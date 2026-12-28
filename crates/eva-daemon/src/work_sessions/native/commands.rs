@@ -196,8 +196,9 @@ impl WorkSessionManager {
 }
 
 fn answers<'a>(live: &'a Arc<LiveWorkSession>, cfg: &EvaConfig) -> Result<impl Fn(&str, &[(String, String)], &str) -> Option<String> + Sync + 'a, WorkSessionError> {
-    let lanes = super::super::native_tool_lanes(cfg, &live.db, &live.choice().preset).map_err(not_now)?;
-    let mut lanes = live.with_chosen_effort(lanes);
+    let choice = live.choice();
+    let lanes = super::super::native_tool_lanes(cfg, &live.db, &choice.preset).map_err(not_now)?;
+    let mut lanes = choice.with_chosen_effort(lanes);
     crate::agent_profiles::lent::check_accounts(&live.db, &mut lanes).map_err(not_now)?;
     Ok(move |system: &str, history: &[(String, String)], asked: &str| {
         ask(&lanes, "eva", system, history, asked).map(|said| live.db.secrets_vault.scrub_output(&said))

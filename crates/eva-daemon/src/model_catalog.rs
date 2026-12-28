@@ -755,7 +755,11 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
             }
         }
     } else if chat_engine_enum == ChatEngine::Omp {
-        if let Some(ref selector) = omp_default_model {
+        // An unnamed chat uses the owner's pick for this program, even when OMP itself
+        // starts with another model. Keep OMP's own default separate for Work and presets.
+        let chosen = input.db.and_then(|db| crate::local::menu::defaults(&db.open_conn().ok()?).chat)
+            .filter(|pick| pick.route.engine == "omp" && pick.route.profile.is_empty() && !pick.route.model.is_empty());
+        if let Some(selector) = chosen.as_ref().map(|pick| &pick.route.model).or(omp_default_model.as_ref()) {
             let prov = selector
                 .split_once('/')
                 .map(|(p, _)| p)
@@ -770,7 +774,7 @@ pub(crate) fn build(input: CatalogInput<'_>) -> CatalogBundle {
                 provider_label: format_provider_label(prov),
                 model: selector.clone(),
                 model_label: omp_model_label(selector, &input.omp_caps.models),
-                thinking_level: omp_default_thinking.clone().unwrap_or_default(),
+                thinking_level: chosen.as_ref().map_or_else(|| omp_default_thinking.clone().unwrap_or_default(), |pick| pick.effort.clone()),
                 account_id: String::new(),
                 preset: "default".into(),
                 ready: omp_ready,

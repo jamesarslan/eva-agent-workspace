@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.28.1] - 2026-12-28
+
+**Public beta** · [Install Eva](docs/getting-started.md) · [Run a private hub](docs/hosting.md)
+
+### Fixed
+
+- Work shows the current model and thinking level after a switch. Model defaults distinguish the programs that run them. The launcher no longer repeats a model ID in a preset name.
+- Native helpers get a share of the configured turn budget. Expand a helper in the conversation to inspect its task and any findings, including partial results.
+- Terminal tests distinguish background titles from replies.
+
+### Added
+
+- On a Turbo hub, a configured Cloudflare Access owner can choose **Allow everything** for one Eva Native Work session. Eva verifies the signed identity. Other sessions keep their own access settings.
+- Give Eva Native access to eligible connected apps together in Tools or with `eva plugins enable-native`. Explicit tool restrictions stay in place.
+
+### Changed
+
+- Updated the networking, JSON and archive libraries. This patch has no new benchmark score.
+
 ## [0.28.0] - 2026-12-27
 
 **Public beta** · [Install Eva](docs/getting-started.md) · [Try your first task](docs/first-steps.md)

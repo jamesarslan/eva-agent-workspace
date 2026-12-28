@@ -18,6 +18,7 @@ mod agent_screen;
 mod agent_spaces;
 mod agent_usage;
 mod asking_off;
+mod work_access;
 mod caller;
 mod vertex_accounts;
 mod market;

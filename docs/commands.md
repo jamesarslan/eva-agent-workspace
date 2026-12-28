@@ -1831,6 +1831,7 @@ eva plugins remove <NAME>
 eva plugins remove <SERVICE> <ACCOUNT>
 eva plugins tools <ACCOUNT>
 eva plugins test <ACCOUNT>
+eva plugins enable-native
 eva plugins enable <ACCOUNT> <HARNESS>
 eva plugins disable <ACCOUNT> <HARNESS>
 eva plugins allow <ACCOUNT> [WHAT...]
@@ -1925,5 +1926,5 @@ eva version
 Example output:
 
 ```text
-eva 0.28.0
+eva 0.28.1
 ```

@@ -4,7 +4,7 @@
 // The daemon finishes an answer whether or not a page is reading it. So leaving a chat only
 // closes this page's reader, and coming back opens a new one.
 import { formatDuration } from "./dom.js";
-import { MODEL_WAIT } from "./step-groups.js";
+import { helperDetails, MODEL_WAIT } from "./step-groups.js";
 
 // After this long without a word from the model or a tool, the live line says how long it has been.
 const QUIET = 15_000;
@@ -204,7 +204,15 @@ export function createAnswer(chat, question, host) {
         const row = workerUpdate(st);
         if (row) {
           const old = helpers.get(row.number);
-          if (old && old.state !== "working" && old.state !== "waiting") return;
+          // A short activity notice can arrive just before its detailed snapshot.
+          // Only enrich that same outcome. A late start or success cannot replace it.
+          if (old && old.state !== "working" && old.state !== "waiting"
+              && (old.state !== row.state || old.report || st.helper_calls == null)) return;
+          const detail = helperDetails(st);
+          row.calls = Math.max(old?.calls || 0, detail.calls || 0);
+          row.task = typeof st.helper_task === "string" ? st.helper_task : old?.task;
+          row.model = detail.model || old?.model;
+          if (row.state === "done" || row.state === "incomplete") row.report = detail.report;
           if (!question.local && st.worker_id == null) view.partialHelpers = true;
           helpers.set(row.number, row);
           view.helpers = [...helpers.values()];
@@ -255,7 +263,7 @@ export function createAnswer(chat, question, host) {
       questions: view.questions.length ? view.questions.map((b) => ({ ...b })) : null,
     };
   };
-  const worthKeeping = (message) => message.content || message.approval || message.questions;
+  const worthKeeping = (message) => message.content || message.approval || message.questions || message.helpers?.some(row => row.report);
 
   // The finished message for this conversation, or null when there is nothing to show.
   answer.finish = async (result) => {

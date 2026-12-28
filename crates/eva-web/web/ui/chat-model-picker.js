@@ -13,7 +13,7 @@ const EFFORTS = {
   max: ["Max", "The most thinking, slowest"],
 };
 const LEVELS = Object.keys(EFFORTS);
-// Only a model on your own server has this choice. Without a choice Eva asks it for a middle level.
+// Only a model on your own server has this choice. It leaves the level up to the model.
 EFFORTS.default = ["Model’s own", "Eva asks for no level"];
 
 export function effortLabel(level) {
@@ -38,8 +38,9 @@ export function splitCliModel(raw) {
   const value = String(raw || "").trim();
   const at = value.lastIndexOf(":");
   const effort = at > 0 ? value.slice(at + 1) : "";
-  if (!LEVELS.includes(effort)) return { model: value, effort: "" };
   const model = value.slice(0, at);
+  const own = effort === "default" && (model === "thinking" || model.startsWith("lane:"));
+  if (!own && !LEVELS.includes(effort)) return { model: value, effort: "" };
   return { model: model === "thinking" ? "" : model, effort };
 }
 

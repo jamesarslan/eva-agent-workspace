@@ -9,9 +9,9 @@ import { chatPrograms, startChatsIn } from "./chat-programs.js";
 import { changeMenu, loadMenu, menuProblem, menuRefreshing, menuView, refreshMenu, watchMenu } from "./model-store.js";
 
 const PLACES = {
-  chat: ["Chats", "chat", () => "New chats start with it. An open chat uses the model in its message box."],
-  work: ["Work sessions", "work", () => menuView()?.next?.work ? "Follows the default for chats, and the next model takes over here too."
-    : "A session stays with its model. No other one takes over."],
+  chat: ["Chats", "chat", () => "New chats start here. Open chats use the model in their message box."],
+  work: ["Work sessions", "work", () => menuView()?.next?.work ? "Follows the default for chats, including backups."
+    : "Applies to new sessions unless the project has saved settings."],
 };
 
 // Before the first account there is no model to choose, so nothing about defaults and bills stands here yet.
@@ -54,8 +54,10 @@ function defaults(watch) {
     });
     const about = el("span", { class: "row-meta" });
     const paint = () => {
-      about.textContent = hint();
       const now = menuView()?.current?.[place];
+      const account = menuView()?.accounts.find(a => a.id === now?.account);
+      const program = account?.engine_label || programs.find(p => p.id === now?.engine)?.name;
+      about.textContent = program ? program + " · " + hint() : hint();
       button.update({
         value: now?.account ? { account: now.account, model: now.model, effort: now.effort } : null,
         fallback: { name: now?.label || (menuView() ? "Choose a model" : "Loading…") },

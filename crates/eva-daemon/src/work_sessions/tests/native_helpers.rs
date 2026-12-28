@@ -7,8 +7,8 @@ use super::*;
 use crate::harness_chat::tests::{spawn_scripted_openai, sse_text, sse_tool_call};
 use eva_harness::ApprovalDecision;
 
-/// The steps that one helper has.
-const STEPS: usize = 20;
+/// A default Native turn allows 40 steps per helper.
+const STEPS: usize = 40;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn helpers_search_the_web_with_the_questions_of_the_session() {
@@ -174,10 +174,16 @@ async fn a_helper_that_ran_out_of_steps_still_reports_what_it_found() {
     let home = TestHome::new("native-helper-limit");
     let (_, db, project_id) = native_manager(&home);
     eva_worklevel::set(&db.data_dir(), WorkLevel::Balanced, eva_worklevel::SetFrom::Computer).unwrap();
-    let read = |n: usize| sse_tool_call(&format!("r{n}"), "read_file", &format!(r#"{{"path":"missing-{n}.txt"}}"#));
+    let read = |n: usize| {
+        let path = if n == 0 { "notes.txt".into() } else { format!("notes-{n}.txt") };
+        let row = if n == 0 { "Herons return.".into() } else { format!("Observation {n}") };
+        std::fs::write(home.0.join("example-project").join(&path), row).unwrap();
+        sse_tool_call(&format!("r{n}"), "read_file", &json!({ "path": path }).to_string())
+    };
     let mut replies = vec![sse_tool_call("a", "task", r#"{"tasks":["Read the notes"]}"#)];
     replies.extend((0..STEPS).map(read));
-    replies.extend(["Something is left.", "Herons return, says notes.txt.", "Done."].map(sse_text));
+    // A wrap-up with no visible answer still gets one last tool-free report.
+    replies.extend(["<think>Something is left.</think>", "Herons return, says notes.txt.", "Done."].map(sse_text));
     let (url, requests) = spawn_scripted_openai(replies);
     let lanes = format!("[[lanes]]\nid = \"desk\"\nkind = \"openai\"\nbase_url = \"{url}\"\nmodel = \"demo-model\"\n");
     let mgr = Arc::new(WorkSessionManager::new(Arc::new(toml::from_str(&lanes).unwrap()), db.clone()));
@@ -185,6 +191,12 @@ async fn a_helper_that_ran_out_of_steps_still_reports_what_it_found() {
     mgr.send_input("owner", &sid, "send", "Read the notes with a helper", None).await.unwrap();
     idle_after(&mgr, &db, &sid, 1).await;
     let sent = requests.lock().unwrap().clone();
+    assert_eq!(sent.len(), STEPS + 4);
     assert!(sent.last().unwrap()["messages"].to_string().contains("Herons return, says notes.txt."), "{}", sent.len());
+    let events = all_events(&db, &sid);
+    let helper = events.iter().find(|e| e.kind == "tool_end" && e.payload["helper_report"].is_string()).unwrap();
+    assert_eq!(helper.payload["helper_report"], "Herons return, says notes.txt.");
+    assert_eq!(helper.payload["incomplete"], true);
+    assert_eq!(helper.payload["helper_calls"], STEPS);
     mgr.end_session("owner", &sid).await.unwrap();
 }

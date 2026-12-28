@@ -73,6 +73,67 @@ const HELPER: Caller = Caller { who: Who::Helper, only_reads: false };
 const OUTSIDE: Caller = Caller { who: Who::Outside, only_reads: false };
 
 #[test]
+fn adding_native_once_keeps_other_programs_tool_rules_and_private_accounts_separate() {
+    use crate::{Harness, OnlyFor};
+    let (home, store, id) = connected();
+    let engines = BTreeSet::from([Harness::Codex]);
+    store.set_account_engines(&id, false, &engines).unwrap();
+    store.change_access(&id, &AccessChange {
+        tools: BTreeMap::from([("get_note".into(), Some(Rule::Allow)), ("delete_note".into(), Some(Rule::Off))]),
+        ..AccessChange::default()
+    }).unwrap();
+    let before = store.account(&id).unwrap();
+    assert!(before.can_add_native());
+    assert!(!before.open_to_programs());
+    let add = |name: &str| {
+        let saved = store.save_unassigned_account("context7", name, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        store.set_account_engines(&saved.id, false, &engines).unwrap();
+        saved.id
+    };
+    let paused = add("Paused");
+    store.set_paused(&paused, true).unwrap();
+    let limited = add("Private");
+    store.set_only_for(&limited, Some(OnlyFor::Agents(vec!["other".into()]))).unwrap();
+    let nobody = add("Nobody");
+    store.set_account_engines(&nobody, false, &BTreeSet::new()).unwrap();
+    let chat = add("Chat");
+    store.set_account_engines(&chat, false, &BTreeSet::new()).unwrap();
+    store.set_program(&chat, Program::Omp, true).unwrap();
+    let blocked = add("Blocked");
+    store.change_access(&blocked, &groups([Rule::Off; 3])).unwrap();
+    let excluded = add("Excluded");
+    let apply = || store.enable_native(|a| a.id != excluded).unwrap();
+    assert_eq!(apply(), 2);
+    let shared = store.account(&chat).unwrap();
+    assert!(shared.enabled.shares_with(Program::Omp) && shared.enabled.eva == Some(true));
+    assert!(!shared.open_to_programs());
+    let path = home.path().join(STORE_FILE);
+    let saved = std::fs::read(&path).unwrap();
+    let previous: Value = serde_json::from_slice(&saved).unwrap();
+    for field in ["enabled", "enabled_now"] {
+        assert_eq!(previous["accounts"][&id][field]["eva"], false);
+    }
+    let after = store.account(&id).unwrap();
+    assert_eq!(after.enabled.eva, Some(true));
+    assert_ne!(after.native_revision, before.native_revision);
+    assert_eq!(after.enabled.harnesses, before.enabled.harnesses);
+    assert_eq!(after.access, before.access);
+    assert!(!after.open_to_programs());
+    let app = store.app(&id).unwrap();
+    let says = |name: &str, who: &Caller| app.decide(&named(name), &json!({}), home.path(), who).says;
+    assert_eq!(says("get_note", &agent(Mode::Smart)), Says::Allow);
+    assert_eq!(says("delete_note", &agent(EVERYTHING)), Says::Off);
+    assert_eq!(says("get_note", &OUTSIDE), Says::Off);
+    for other in [&paused, &limited, &nobody, &blocked, &excluded] {
+        assert_eq!(store.account(other).unwrap().enabled.eva, Some(false));
+    }
+    assert_eq!(apply(), 0);
+    assert_eq!(std::fs::read(path).unwrap(), saved);
+    store.set_account_engines(&id, false, &engines).unwrap();
+    assert_eq!(store.account(&id).unwrap().enabled.eva, Some(false));
+}
+
+#[test]
 fn a_connected_mcp_read_is_exact_and_ends_on_account_or_definition_change() {
     let (_home, store, id) = connected();
     let mut definition = tool("find_tickets", Some(true), Some(false));

@@ -76,8 +76,37 @@ export function helperCounts(states) {
     .map(state => counts.get(state) + " " + (state === "missing" ? "without a result" : HELPER_STATES[state].toLowerCase()));
 }
 
+// Native only sends a scrubbed final report. Never fall back to a tool result,
+// arguments, streamed text or a thinking block to populate this view.
+export function helperDetails(event) {
+  const calls = event.helper_calls;
+  return {
+    calls: Number.isSafeInteger(calls) && calls >= 0 ? calls : undefined,
+    model: typeof event.model === "string" ? event.model : "",
+    report: typeof event.helper_report === "string" ? event.helper_report : "",
+  };
+}
+
+function helperRow(row, held) {
+  const name = "Helper " + row.number;
+  const report = (row.state === "done" || row.state === "incomplete") && row.report;
+  const calls = row.calls > 0 ? plural(row.calls, "tool call", "tool calls") : "";
+  const facts = [row.model, calls].filter(Boolean).join(" · ");
+  const label = row.state === "incomplete" ? "Partial report" : "Report";
+  const old = held?.querySelector('[data-helper-number="' + row.number + '"] details');
+  return el("li", { attrs: { "data-helper-state": row.state, "data-helper-number": row.number, "data-tool-call-id": row.callId } },
+    el("strong", { text: name }),
+    row.task && el("span", { class: "helper-task", text: row.task }),
+    el("span", { class: "helper-state", text: HELPER_STATES[row.state] }),
+    report ? el("details", { class: "helper-detail", open: old?.open },
+      el("summary", {}, el("span", { class: "sr-only", text: name + " " }), label,
+        facts && el("span", { text: " · " + facts })),
+      el("div", { class: "helper-report", text: report }))
+      : facts && el("span", { class: "helper-detail", text: facts }));
+}
+
 // Keep the summary mounted while helpers report, including when someone has keyboard focus.
-export function helperProgress(rows, { previous, open, partial } = {}) {
+export function helperProgress(rows, { previous, held = previous, open, partial } = {}) {
   const states = rows.map(row => row.state);
   const details = previous || el("details", { class: "helper-progress", open: open ?? states.some(state => state !== "done") },
     el("summary", {}, icon("people"), el("strong", { text: "Helpers" }),
@@ -87,11 +116,9 @@ export function helperProgress(rows, { previous, open, partial } = {}) {
   if (summary.textContent !== counts.join(" · ")) {
     summary.replaceChildren(...counts.flatMap((text, i) => [i ? " · " : "", el("span", { text })]));
   }
-  const list = el("ol", {}, [...rows].sort((a, b) => a.number - b.number).map(row =>
-    el("li", { attrs: { "data-helper-state": row.state, "data-tool-call-id": row.callId } },
-      el("strong", { text: "Helper " + row.number }),
-      row.task && el("span", { class: "helper-task", text: row.task }),
-      el("span", { class: "helper-state", text: HELPER_STATES[row.state] }))));
+  const focused = previous?.contains(document.activeElement)
+    && document.activeElement.closest("[data-helper-number]")?.dataset.helperNumber;
+  const list = el("ol", {}, [...rows].sort((a, b) => a.number - b.number).map(row => helperRow(row, held)));
   const note = [
     states.includes("waiting") && "Waiting for a free place on the model server.",
     states.includes("incomplete") && "A helper reached its step limit.",
@@ -101,5 +128,6 @@ export function helperProgress(rows, { previous, open, partial } = {}) {
   const body = el("div", {}, list, note && el("p", { text: note }));
   if (previous) details.lastElementChild.replaceWith(body);
   else details.append(body);
+  if (focused) list.querySelector('[data-helper-number="' + focused + '"] summary')?.focus({ preventScroll: true });
   return details;
 }

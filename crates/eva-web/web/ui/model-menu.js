@@ -576,7 +576,13 @@ async function choose({ account, row, extra }, effort, program) {
   open.busy = true;
   open.root.setAttribute("aria-busy", "true");
   try {
-    const pick = await picked(config, account, row, effort ?? row.effort, program ?? config.program?.id);
+    // Re-selecting the checked row must keep its session level and program. The
+    // row's remembered level may have changed in another chat.
+    const now = findRow(config.value, config.peer);
+    const same = now?.account.id === account.id && now.row.id === row.id && !config.extra?.some(x => x.active);
+    const level = effort ?? (same ? now.effort : row.effort);
+    const agent = program ?? config.program?.id ?? (same ? config.value.engine : undefined);
+    const pick = await picked(config, account, row, level, agent);
     if (open?.config.id === config.id) close(true);
     await config.onPick(pick);
   } catch (error) {
@@ -664,7 +670,7 @@ function drawSide() {
 // A choice here counts for this chat. The default for new chats is one press away.
 function defaultRow({ account, row }, effort) {
   const now = menuView()?.current?.chat;
-  if (now?.account === account.id && now.model === row.id) {
+  if (now?.account === account.id && now.model === row.id && (now.effort || row.default_effort) === (effort || row.default_effort)) {
     return el("div", {}, el("p", { class: "model-side-facts", text: "New chats start with it." }), takeoverQuestion());
   }
   return el("button", { type: "button", class: "model-side-item", attrs: { "data-side": "default" }, on: { click: async () => {

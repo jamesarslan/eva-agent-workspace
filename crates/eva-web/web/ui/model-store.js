@@ -8,6 +8,17 @@ const watchers = new Set();
 const RETRY_STALE = 10 * 60 * 1000;
 
 export const menuView = () => store.view;
+// An unnamed chat gets Eva's saved OMP choice. OMP's own startup model can be different.
+export function ompChatDefault(report) {
+  const saved = menuView()?.current?.chat;
+  if (saved?.route?.engine === "omp" && !saved.route.profile && saved.route.model) {
+    return { model: saved.route.model, level: saved.effort || "" };
+  }
+  const active = report?.active_summary?.chat;
+  return active?.engine === "omp" && !active.account_id && active.model
+    ? { model: active.model, level: active.thinking_level || "" } : null;
+}
+
 export const menuProblem = () => store.problem;
 export const menuRefreshing = () => store.refreshing;
 
@@ -71,11 +82,16 @@ export async function refreshMenu({ account, stale = false } = {}) {
   if (store.refreshing) return "";
   if (stale && Date.now() - store.triedStale < RETRY_STALE) return "";
   if (stale) store.triedStale = Date.now();
+  const revision = currentSessionRevision(), before = store.view;
   store.refreshing = true;
   changed();
   try {
     const view = await changeModelMenu({ action: "refresh", stale, ...(account ? { account } : {}) });
-    if (Array.isArray(view?.accounts)) Object.assign(store, { view, problem: "" });
+    if (revision !== currentSessionRevision()) return "";
+    // A provider refresh can finish after a default was changed. Read the
+    // current choices rather than replacing them with its older snapshot.
+    if (store.view !== before || store.asking) await loadMenu({ force: true });
+    else if (Array.isArray(view?.accounts)) Object.assign(store, { view, problem: "" });
     return "";
   } catch (error) {
     return error?.message || "Refreshing the models failed. Try again.";

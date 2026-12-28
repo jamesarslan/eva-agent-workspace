@@ -417,6 +417,12 @@ choose(preset, "default");
 expect(!query(submit).disabled && !chatSends && !accountActions.length, "recovering OMP changed a sign-in");
 await leave();
 report.preferred_harness = "eva";
+profile = { harness: "eva", preset: "lane:desk-demo", model_connection: "", agent_model: "thinking:default" };
+await launch();
+await waitForState(() => query("#work-launch-thinking")?.value === "default", "the saved model's own level");
+expect(menuKit.shown("work-launch-pick").endsWith(" · Model’s own"), "model's own level missing from the picker");
+await leave();
+profile = null;
 await launch();
 expect(query(preset)?.value === "lane:cloud-demo", "reviewed launcher ignored the first native model");
 // A model on the owner's own server takes a level for this session. A hosted one shows none.

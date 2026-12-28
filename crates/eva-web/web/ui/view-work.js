@@ -45,7 +45,7 @@ import { modelMenu } from "./model-menu.js";
 import { menuView, routeIn, rowName } from "./model-store.js";
 import { workModelView } from "./work-model-button.js";
 import { goalReport, nextSteps, persistence } from "./persistent.js";
-import { foldSteps, groupTime, groupWords, helperProgress, MODEL_WAIT } from "./step-groups.js";
+import { foldSteps, groupTime, groupWords, helperDetails, helperProgress, MODEL_WAIT } from "./step-groups.js";
 import { handleTemplateCommand, templateCommand, withTemplates } from "./template-picker.js";
 import { voiceLine, voiceListens, voiceSends } from "./voice.js";
 import { joinWords } from "./voice-line.js";
@@ -2119,7 +2119,9 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   }
   let connection = options?.model_connection ?? choice?.model_connection ?? initProf?.model_connection ??
     (!initProf?.harness && !choice ? defaults(selectedHarness).model_connection : "");
-  if (!options && !choice) loadAgentModel((initProf?.harness ? initProf : defaults(selectedHarness)).agent_model);
+  if (options?.agent_model || (!options && !choice)) {
+    loadAgentModel((initProf?.harness ? initProf : defaults(selectedHarness)).agent_model);
+  }
   function ompDefaultPresetMeta() {
     const def = presetsForHarness("omp").find((p) => p && String(p.name || "").toLowerCase() === "default");
     const sum = state.presets?.active_summary?.work;
@@ -2613,7 +2615,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   const quickSwitchBar = el("div", { class: "work-quick-switch", hidden: true });
   const accessValue = el("span", { class: "work-setting-value" });
   const initEverything = !saved && choice?.fromChat ? choice.allowEverything || null : null;
-  const everything = everythingChoice(() => { syncTrust(); syncProjectWarnings(); }, initEverything);
+  const everything = everythingChoice(() => { syncTrust(); syncProjectWarnings(); }, initEverything, !saved && !choice?.fromChat);
   const onceTitle = el("strong");
   const onceHint = el("span", { id: "work-once-hint", class: "hint" });
   const onceButton = el("button", {
@@ -2639,7 +2641,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   const launchScope = () => JSON.stringify([selectedProjectId, selectedHarness, effectiveWorkPreset(), sessionPrimary(), connection, worktree, advisor]);
 
   function syncSessionAccess() {
-    everything.sync((usingNativeTools() || selectedHarness === "omp") && Boolean(findProject()));
+    everything.sync((usingNativeTools() || selectedHarness === "omp") && Boolean(findProject()), usingNativeTools());
     const show = canUseOnce && selectedHarness === "omp" && Boolean(findProject()) &&
       Array.isArray(state.presets?.trust_modes);
     const allowed = show && ["balanced", "turbo"].includes(currentWorkLevel()) &&
@@ -2732,6 +2734,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
       // Until the models arrive, the agent shown is only a guess.
       options: refreshing && !modelTouched ? null : {
         harness: selectedHarness, preset: effectiveWorkPreset(), omp_primary: sessionPrimary(), cliModel, model_connection: connection,
+        agent_model: selectedHarness === "eva" && !connection ? joinCliModel("", selectedThinking) : "",
         trust_mode: once?.previous ?? selectedTrust,
         advisor, worktree, rememberLaunch, reviewedNative, native_tools: nativeTools,
       },
@@ -2873,7 +2876,8 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
   function syncModelButton() {
     const view = workModelView({
       harness: selectedHarness, label: harnessLabel(selectedHarness), preset: selectedPreset, connection, primary: sessionPrimary(),
-      effort: selectedThinking, cliModel, omp: ompDefaultPresetMeta(), presets: presetsForHarness(selectedHarness).filter(p => p.ready !== false),
+      effort: selectedThinking, cliModel, omp: ompDefaultPresetMeta(), base: selectedHarness === "omp" && basePrimary(),
+      presets: presetsForHarness(selectedHarness).filter(p => p.ready !== false),
       account: connection ? workConnectionInfo(connectionReport, selectedHarness, connection)?.row : null,
       onPreset: name => {
         modelTouched = true;
@@ -3198,6 +3202,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
           change: () => {
             if (!m.allowed) return;
             once = null;
+            everything.reset();
             selectedTrust = savedTrust = m.id;
             trustTouched = true;
             if (selectedHarness === "eva") rememberMode(m.id);
@@ -3249,7 +3254,7 @@ function openLauncherDialog(initialProjectId = "", initialPrompt = "", choice = 
     }
     if (!selectedTrust) accessDetails.open = true;
     for (const input of trustInputs) {
-      input.checked = input.value === selectedTrust;
+      input.checked = !everything.chosen() && input.value === selectedTrust;
       const row = input.closest(".work-trust-option");
       if (row) row.classList.toggle("is-selected", input.checked);
     }
@@ -4787,14 +4792,14 @@ function helperSteps(steps) {
     const state = step.outcome === "stopped" ? "stopped" : step.unconfirmed ? "unknown"
       : step.isError ? "missing" : step.incomplete ? "incomplete" : step.done ? "done"
       : label[2].trim() === MODEL_WAIT ? "waiting" : "working";
-    group.helpers.push({ number: Number(id[2]), state, task: label[3], callId: step.callId });
+    group.helpers.push({ number: Number(id[2]), state, task: label[3], callId: step.callId, ...step.helper });
   }
   // The launch line is redundant once each assignment has its own row. Keep
   // refusals, errors and partial histories where only some helpers are known.
   return rows.filter((item, index) => {
     const next = rows[index + 1]?.helpers;
     if (!next || item.toolName !== "task" || item.isError || item.allowed || item.unconfirmed) return true;
-    const count = /^Starting (one|\d+) helpers?$/.exec(item.title) || /^\d+ of (\d+) helpers? finished$/.exec(item.title);
+    const count = /^Starting (one|\d+) helpers?$/.exec(item.title) || /^\d+ of (\d+) helpers? (?:finished|reported \(\d+ incomplete\))$/.exec(item.title);
     return !count || next.length !== (count[1] === "one" ? 1 : Number(count[1]));
   });
 }
@@ -4810,7 +4815,7 @@ function buildActivity(block) {
       const key = "helpers-" + helpers[0].callId;
       const old = state.sessionSlots?.timelineRows.get(block.key)?.nodes[0];
       const held = old?.querySelector('[data-detail-key="' + key + '"]');
-      const group = helperProgress(helpers, { open: held?.open });
+      const group = helperProgress(helpers, { held, open: held?.open });
       group.dataset.detailKey = key;
       return [group];
     }
@@ -4922,7 +4927,8 @@ function buildTimelineBlocks(events, session) {
       const callId = String(p.tool_call_id || "seq-" + seq);
       let item = toolByCallId.get(callId);
       // OMP can still send output for a step that has already ended.
-      if (!item && kind !== "tool_start" && finished.has(callId)) continue;
+      const helper = session?.harness === "eva" && p.tool_name === "task" && /^helper_[0-9a-f]{32}_[1-9]\d?$/.test(callId);
+      if (!item && (kind !== "tool_start" || helper) && finished.has(callId)) continue;
       // The first event in a tail may already be a partial or final output.
       if (!item) {
         item = {
@@ -4944,6 +4950,7 @@ function buildTimelineBlocks(events, session) {
         Object.assign(item, { args: p.args, intent: p.intent || "" });
       }
       item.version = seq;
+      if (helper) item.helper = helperDetails(p);
       if (typeof p.summary === "string" && p.summary.trim()) item.title = p.summary.trim();
       if (kind === "tool_update") {
         // OMP sends snapshots. FreeHand sends ACP content blocks, including nested text.
@@ -5329,6 +5336,7 @@ function renderTimeline() {
   // Keep earlier Markdown, focus, selection and expanded tools mounted as tokens arrive.
   const held = document.activeElement;
   const groupKey = held?.closest(".helper-progress")?.dataset.detailKey;
+  const helperNumber = held?.closest("[data-helper-number]")?.dataset.helperNumber;
   const next = new Map();
   for (const block of visible) {
     // Events are immutable by sequence, except merged text. Never serialise large tool bodies.
@@ -5365,7 +5373,9 @@ function renderTimeline() {
   }
   slots.timelineRows = next;
   if (groupKey && !held.isConnected) {
-    slots.timelineSlot.querySelector('[data-detail-key="' + CSS.escape(groupKey) + '"] > summary')?.focus({ preventScroll: true });
+    const group = slots.timelineSlot.querySelector('[data-detail-key="' + CSS.escape(groupKey) + '"]');
+    const child = helperNumber && group?.querySelector('[data-helper-number="' + helperNumber + '"] summary');
+    (child || group?.querySelector("summary"))?.focus({ preventScroll: true });
   }
   hydrateArtifactImages(slots.timelineSlot);
   linkFiles();
@@ -5523,10 +5533,26 @@ function movedToModel() {
   return model;
 }
 
+// An older turn can retry after the person chose the next model or level.
+function routingMatches(route, session) {
+  return (route.preset == null || route.preset === session?.preset) &&
+    (route.model_effort == null || route.model_effort === (session?.model_effort || ""));
+}
+
 /** The start of Eva Native's last answer. `context` is how much text the model gets, `thinking`
  * the level and who chose it. */
 function lastRouting() {
-  return sortedEvents().findLast(({ kind, payload: p }) => kind === "status" && p?.state === "routing" && p.context)?.payload || {};
+  // A new choice ends the previous route, even on the same model. Parked sessions
+  // have no live stream, so also check the model and level in the saved session.
+  const route = sortedEvents().findLast(({ kind, payload: p }) =>
+    kind === "status" && (p?.state === "routing" || p?.state === "model_selected"))?.payload;
+  if (route?.state !== "routing") return {};
+  const s = state.session;
+  if (!routingMatches(route, s) || (s?.current_model && route.model && route.model !== s.current_model)) return {};
+  // Older backends only sent a display string. Prefer the session's saved level on a mismatch.
+  const level = s?.current_effort || s?.model_effort;
+  if (route.model_effort == null && level && route.thinking && route.thinking.split(",")[0] !== formatEffortLabel(level)) return {};
+  return route;
 }
 
 function renderSessionHeader() {
@@ -5730,8 +5756,7 @@ function syncSessionModel(slots, s) {
   const disabled = Boolean(state.composerBusy || state.resumeBusy || slots.switching);
   const using = movedToModel() || s?.current_model || s?.model_override;
   // Without a choice, the start of the last answer says which level the model took by itself.
-  const told = s?.model_effort ? "" : lastRouting().thinking || "";
-  const used = /model's own$/.test(told) ? told : "";
+  const used = s?.model_effort ? "" : lastRouting().thinking || "";
   const key = JSON.stringify([s?.id, eligible, free, canStart, disabled, s?.preset, s?.model_override, s?.model_effort, s?.current_effort,
     using, used, slots.switching, live]);
   if (slots.modelKey === key) return;
@@ -7027,6 +7052,8 @@ function renderSidePane() {
       : "Off";
     const launch = workPluginLaunch(s);
     const connection = s.model_connection ? sessionConnection() : null;
+    const route = lastRouting();
+    const effort = s.current_effort || s.model_effort;
     slots.infoSlot.append(
       kv([
         ["Project", s.project_name || "—"],
@@ -7035,9 +7062,8 @@ function renderSidePane() {
         ["Preset", workPresetLabel(s) || "Default"],
         ...(s.current_model || s.model_override ? [["Main model", modelName(s, s.current_model || s.model_override)]] : []),
         ...(movedToModel() && movedToModel() !== s.current_model ? [["Answers now", modelName(s, movedToModel())]] : []),
-        ...(lastRouting().thinking ? [["Thinking", lastRouting().thinking]]
-          : s.current_effort || s.model_effort ? [["Thinking", formatEffortLabel(s.current_effort || s.model_effort)]] : []),
-        ...(lastRouting().context ? [["Working context", lastRouting().context]] : []),
+        ["Thinking", route.thinking || (effort && formatEffortLabel(effort))],
+        ["Working context", route.context],
         ...(connection ? [["Model connection", connection.label],
           ["Tools", launch ? connection.detail : connection.tools]] : []),
         ["Access", sessionAccess(s, access.name())],
@@ -7182,10 +7208,15 @@ function applyIncomingEvent(ev) {
       Object.assign(state.session, { trust_mode: p.trust_mode, access: p.access });
       parts.push("header", "side");
     } else if (st === "model_selected" && state.session && typeof p.model === "string") {
-      state.session.model_override = state.session.current_model = p.model;
+      state.session.current_model = p.model;
+      state.session.model_override = state.session.harness === "eva" && !state.session.model_connection ? "" : p.model;
       state.session.model_effort = state.session.current_effort = typeof p.effort === "string" ? p.effort : "";
       if (typeof p.preset === "string") state.session.preset = p.preset;
       state.sessionSlots?.files.forget();
+      parts.push("header", "side", "composer");
+    } else if (st === "routing" && state.session?.harness === "eva" && routingMatches(p, state.session)) {
+      if (typeof p.model === "string" && p.model) state.session.current_model = p.model;
+      if (typeof p.effort === "string") state.session.current_effort = p.effort;
       parts.push("header", "side", "composer");
     } else if (/^(omp_|helper_|routing$)/.test(st)) {
       parts.push("side");

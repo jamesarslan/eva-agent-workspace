@@ -212,7 +212,7 @@ import { createAnswer } from "./chat-streams.js";
 import { chatModelName } from "./chat-model-name.js";
 import { ACP_ENGINE_LABELS, activeRoutes, catalogChoices, matchesModel, selectorOf } from "./agent-model.js";
 import { CLI_MODEL_AGENTS, hostSignIn } from "./chat-model-picker.js";
-import { findRow, loadMenu, menuView, nextName, othersAnswer, rowName, watchMenu } from "./model-store.js";
+import { findRow, loadMenu, menuView, nextName, ompChatDefault, othersAnswer, rowName, watchMenu } from "./model-store.js";
 import { installCompanion, activity as petActivity, waiting as petWaiting, workNews as petNews } from "./pet.js";
 import { renderModels, stopModels } from "./view-models.js";
 import { stopConnectionAccounts } from "./connection-accounts.js";
@@ -9250,9 +9250,7 @@ function ompBaseModel(raw) {
 function defaultOmpModel() {
   const presets = Array.isArray(state.chatAccounts?.omp_presets) ? state.chatAccounts.omp_presets : [];
   const def = presets.find(p => p?.name?.toLowerCase() === "default");
-  const chat = state.chatAccounts?.active_summary?.chat;
-  return String(def?.model || state.chatAccounts?.omp_default_model ||
-    (chat?.engine === "omp" && !chat.account_id ? chat.model : "") || "").trim();
+  return String(ompChatDefault(state.chatAccounts)?.model || def?.model || state.chatAccounts?.omp_default_model || "").trim();
 }
 
 function defaultNativeLane(space) {

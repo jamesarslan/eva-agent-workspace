@@ -49,19 +49,22 @@ export function newFolder({ onMade, onCancel }) {
   return { close, box, open: () => { box.hidden = false; box.replaceChildren(...row); name.value = ""; say(""); name.focus(); } };
 }
 
-// The choice under Access. It shows only where Eva offers it: to the owner, at this computer, not
-// at the Safe level. It never comes back with a draft or the project's settings.
-export function everythingChoice(onChange, initial = null) {
-  let terms = null, offer = null, possible = false, want = initial, checking = Boolean(initial);
-  const input = el("input", { type: "checkbox", id: "work-launch-everything", on: { change: () => onChange() } });
+// A one-session grant never comes from a saved draft. A verified hub owner
+// can opt in to preselect it for fresh Native launches on this computer.
+export function everythingChoice(onChange, initial = null, fresh = true) {
+  let terms = null, offer = null, possible = false, native = false, want = initial, checking = Boolean(initial);
+  let untouched = fresh;
+  const input = el("input", { type: "checkbox", id: "work-launch-everything", on: { change: () => { untouched = false; onChange(); } } });
   const box = el("label", { class: "work-check-row work-everything", htmlFor: input.id, hidden: true }, input,
     el("span", { class: "work-check-copy" },
       el("span", { class: "work-check-title", text: ALLOW_ALL }),
-      el("span", { class: "work-check-desc", text: "No questions, except for the two groups you leave ticked." })));
+      el("span", { class: "work-check-desc", text: "Run commands and connected tools without asking. You can keep exceptions below." })));
   const draw = () => {
-    box.hidden = !(possible && offer?.offered);
+    const hub = native && offer?.native_work;
+    box.hidden = !(possible && (offer?.offered || hub));
     if (box.hidden) input.checked = false;
-    else if (want) {
+    else if (want || (untouched && hub && offer.preselect)) {
+      untouched = false;
       input.checked = true;
       want = null;
       onChange();
@@ -82,12 +85,13 @@ export function everythingChoice(onChange, initial = null) {
   return {
     box,
     reset() {
+      untouched = false;
       want = null;
       checking = false;
       input.checked = false;
       if (offer) terms = allowAllTerms(offer);
     },
-    sync(fits) { possible = fits; draw(); },
+    sync(fits, isNative) { possible = fits; native = isNative; draw(); },
     pending: () => checking,
     chosen: () => input.checked && !box.hidden,
     warning: () => el("div", { class: "notice danger allow-all-terms" }, terms.parts),

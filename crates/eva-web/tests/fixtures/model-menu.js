@@ -50,6 +50,13 @@
     const now = menuKit.find(id, "Demo Coder");
     check(now.getAttribute("aria-selected") === "true" && now.querySelector(".model-row-level").textContent === "High", "the model in use has no tick or level");
 
+    check($("#" + id).closest(".models-default").querySelector(".row-meta").textContent.includes("Eva Native"), "no program for the saved model");
+    // Its last level in another chat is different. Clicking the checked model keeps High.
+    now.click();
+    await menuKit.until(() => menu.asked?.some(body => body.action === "default"), "the checked model was not picked");
+    check(menu.asked.find(body => body.action === "default").effort === "high", "the row forgot the displayed level");
+    await menuKit.open(id);
+
     // Typing answers at once, also with this many models.
     const start = performance.now();
     type("maker 599");
@@ -110,6 +117,30 @@
     await menuKit.until(() => menu.asked.at(-1).effort === "off", "Thinking was not switched off");
 
     check(document.documentElement.scrollWidth <= innerWidth + 1, "the page is wider than the screen");
+
+    // A provider refresh already on the way cannot replace a newer default.
+    const { loadMenu, refreshMenu } = await import("/ui/model-store.js");
+    const { chatModelButton } = await import("/ui/chat-model-button.js");
+    const prior = window.fetch;
+    let release;
+    window.fetch = (url, opts = {}) => {
+      const response = prior(url, opts);
+      return new URL(url, location.href).pathname === "/api/local/model-menu" && opts.method === "POST" && JSON.parse(opts.body).action === "refresh"
+        ? new Promise(resolve => { release = () => resolve(response); }) : response;
+    };
+    const refreshing = refreshMenu();
+    await menuKit.until(() => release, "provider refresh did not start");
+    const route = { engine: "omp", profile: "", model: "demo/second" };
+    menu.accounts.push(menuKit.account("omp:demo", "Demo in OMP", ["omp", "OMP"], [
+      menuKit.row("demo/second", "Demo Second", route, { efforts: ["medium", "high"] })]));
+    menu.current.chat = { account: "omp:demo", model: "demo/second", effort: "high", route };
+    await loadMenu({ force: true });
+    release();
+    await refreshing;
+    check(menuKit.shown(id) === "Demo Second · High", "a late refresh replaced the default");
+    const button = chatModelButton({ engine: "omp", profile: "", selector: "", omp: { model: "demo/first", level: "medium", presets: [] } });
+    check(button.querySelector(".model-trigger-name").textContent === "Demo Second" &&
+      button.querySelector(".model-trigger-effort").textContent === "High", "new chat showed OMP's startup model instead of the saved choice");
     return "ok";
   } catch (error) {
     return error.stack || String(error);

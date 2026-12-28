@@ -1,14 +1,14 @@
 // Tools: what every chat can do already, then the apps and MCP servers of the current Eva host. Models have a page of their own. Setup uses the
 // existing, guarded forms. Visiting this page never starts an OAuth flow.
 import { el } from "./dom.js";
-import { currentSessionRevision, fetchCustomMcpServers, fetchLocalPlugins } from "./api.js";
+import { currentSessionRevision, fetchCustomMcpServers, fetchLocalPlugins, request } from "./api.js";
 import { icon } from "./components.js";
 import { connectPlanner } from "./work-brief.js";
 import { pluginAccountsList } from "./view-plugins.js";
 import { viewState } from "./drafts.js";
-import { connectBox } from "./plugin-connect.js";
+import { appsChanged, connectBox } from "./plugin-connect.js";
 import { toolGuide, toolsFront } from "./tools-front.js";
-import { action, chip, failure, head, link, loading, nav, note, row, stack, sub } from "./studio.js";
+import { action, chip, failure, flash, head, link, loading, nav, note, row, stack, sub } from "./studio.js";
 
 const sections = {
   code: "Engineering", work: "Productivity", chat: "Messaging", mail: "Mail & calendars",
@@ -53,7 +53,9 @@ export function renderConnections(host, { openPlugin, openMcp, canConnect }) {
   guide.setAttribute("aria-haspopup","dialog");
   const header=el("header",{class:"studio-mast"},
     el("h1",{text:"Tools"}),row(guide,canConnect ? null : action("Add MCP server",openMcp,"","plus")));
-  const yours=el("div",{class:"tools-apps",tabIndex:-1},head("Your apps"),sub("Choose in Agents which agent may use which app."));
+  const native=stack();
+  const yours=el("div",{class:"tools-apps",tabIndex:-1},head("Your apps"),
+    sub("Eva Native uses enabled MCP servers and apps your agent can access. Choose access in Agents."),native);
   const shortcuts=row(link("Agent access","#/agents","quiet"),link("Models","#/models","quiet"),
     link("Manage plugins","#/plugins","quiet"),action("Connect an assistant",connectPlanner,"quiet"),action("Refresh",()=>load(true),"quiet","refresh"));
   shortcuts.lastElementChild.id="refresh-connections";
@@ -101,7 +103,37 @@ export function renderConnections(host, { openPlugin, openMcp, canConnect }) {
     if (pending) messages.append(loading("Reading local connections…"));
   }
 
+  function offerNative(report) {
+    const eva = report.agents?.find(agent => agent.id === "eva" && agent.enabled);
+    const choices = (report.plugins || []).flatMap(plugin => plugin.preview ? [] : plugin.accounts || [])
+      .filter(account => account.can_add_native && eva?.policy_accounts?.includes(account.id));
+    if (!choices.length) return;
+    const accounts = choices.map(account => account.id);
+    const status = stack();
+    const button = action("Enable for Eva Native", async () => {
+      if (revision !== currentSessionRevision() || !button.isConnected || button.disabled) return;
+      button.disabled = true;
+      status.replaceChildren();
+      try {
+        const { enabled } = await request("/api/local/plugins/enable-native", { method:"POST", body:{ accounts } });
+        if (revision !== currentSessionRevision()) return;
+        appsChanged();
+        if (!button.isConnected) return;
+        flash(enabled === accounts.length ? "Eva Native can use these connections." : "Connections changed. Check the refreshed list.");
+        yours.focus({ preventScroll:true });
+        load(true);
+      } catch (e) {
+        button.disabled = false;
+        status.replaceChildren(note(failure(e), "error"));
+      }
+    });
+    button.id = "enable-native";
+    native.append(sub("Also use " + choices.map(a => a.label || a.name).join(", ") +
+      " in Eva Native? Agent limits and tool rules stay in place."), row(button), status);
+  }
+
   function apps(report){
+    offerNative(report);
     for(const plugin of report.plugins||[]){
       const accounts=pluginAccountsList(plugin);
       const saved=accounts.length>0 || plugin.added;
@@ -128,7 +160,7 @@ export function renderConnections(host, { openPlugin, openMcp, canConnect }) {
 
   function load(fresh=false){
     const key=++generation;
-    pending=2; errors=[]; items=[]; filters(); draw();
+    pending=2; errors=[]; items=[]; native.replaceChildren(); filters(); draw();
     const alive=()=>key===generation && revision===currentSessionRevision() && root.isConnected;
     const add=async (label,task,apply)=>{
       try {const data=await task;if(alive()) apply(data);}

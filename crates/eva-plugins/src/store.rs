@@ -67,6 +67,9 @@ pub struct AccountEnabled {
     /// Older accounts had no engine picker for Eva and were available by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eva: Option<bool>,
+    /// Native was added without opening the account to outside MCP clients.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_only: bool,
     /// Old accounts without any engine choices were available in FreeHand
     /// chat. That never granted delivery to a separate project launch.
     #[serde(default)]
@@ -409,6 +412,18 @@ pub struct AccountView {
 }
 
 impl AccountView {
+    /// Add Native alongside an existing engine. Never take an account out of
+    /// "On for nobody", a private audience, or the separate My Chrome flow.
+    pub fn can_add_native(&self) -> bool {
+        let on = &self.enabled;
+        on.eva == Some(false) && on.open_to_all() && self.service != my_chrome::SERVICE
+            && (on.freehand_chat_only || self.harnesses.values().any(|&active| active)
+                || Program::ALL.iter().any(|&program| on.shares_with(program)))
+            && self.ready && self.runs.is_some()
+            && (Group::ALL.iter().any(|&group| self.access.group(group) != Rule::Off)
+                || self.access.tools.values().any(|own| *own != Own::Off))
+    }
+
     /// The catalogue entry this account works with.
     pub fn entry<'a>(&self, catalog: &'a Catalog) -> Option<&'a ServiceEntry> {
         catalog.for_account(&self.service, self.signed_in)
@@ -990,6 +1005,33 @@ impl<V: Vault> PluginStore<V> {
         self.set_enabled(&resolved.id, Some(harness), None, enabled, false)
     }
 
+    /// One owner action, restricted to existing connections the caller selected.
+    /// Check readiness outside the lock. A later change wins over this request.
+    pub fn enable_native(&self, selected: impl Fn(&AccountView) -> bool) -> Result<usize, Error> {
+        let accounts: Vec<_> = self.list_accounts(None)?.into_iter().filter(|a| a.can_add_native() && selected(a)).collect();
+        if accounts.is_empty() {
+            return Ok(0);
+        }
+        let (_guard, mut store) = self.load_for_update()?;
+        let mut count = 0;
+        for account in accounts {
+            let Some(record) = store.accounts.get_mut(&account.id) else { continue };
+            if record.native_revision != account.native_revision || record.updated != account.updated
+                || record.enabled != account.enabled || record.access != account.access {
+                continue;
+            }
+            record.enabled.eva = Some(true);
+            record.enabled.native_only = true;
+            record.native_revision = Some(random_hex_16()?);
+            record.updated = now_utc();
+            count += 1;
+        }
+        if count > 0 {
+            self.write_store_atomic(&store)?;
+        }
+        Ok(count)
+    }
+
     /// Replace the engine selection in one write, preserving any project settings.
     pub fn set_account_engines(
         &self,
@@ -1006,6 +1048,9 @@ impl<V: Vault> PluginStore<V> {
             record.native_revision = Some(random_hex_16()?);
         }
         record.enabled.eva = Some(eva);
+        if !eva {
+            record.enabled.native_only = false;
+        }
         // A web form round-trips the effective chat choices, including the
         // legacy default. Do not turn that default into a new project grant.
         let chat_only = record.enabled.freehand_chat_only && harnesses.contains(&Harness::Freehand);
@@ -1560,10 +1605,18 @@ impl<V: Vault> PluginStore<V> {
         let mut saved = serde_json::to_value(store).map_err(|_| Error::damaged())?;
         for (id, record) in &store.accounts {
             let before = record.enabled_before();
+            // Older versions use the Eva switch for the outward MCP gateway too.
+            // Leave their switch off in both saved representations.
+            if record.enabled.native_only {
+                saved["accounts"][id]["enabled"]["eva"] = Value::Bool(false);
+            }
             if before != record.enabled {
                 let account = &mut saved["accounts"][id];
                 account[CHOSEN] = account["enabled"].take();
                 account["enabled"] = serde_json::to_value(before).map_err(|_| Error::damaged())?;
+                if record.enabled.native_only {
+                    account["enabled"]["eva"] = Value::Bool(false);
+                }
             }
         }
         let serialized = serde_json::to_string_pretty(&saved).map_err(|_| Error::damaged())?;
@@ -1841,14 +1894,14 @@ fn parse_record(raw: &Value, ident: &str) -> Option<AccountRecord> {
         }
         names
     };
+    let native_only = enabled_obj.and_then(|e| e.get("native_only")).and_then(Value::as_bool) == Some(true);
     let enabled = AccountEnabled {
+        native_only,
         codex_chat_tools: cli_names("codex_chat_tools"),
         claude_chat_tools: cli_names("claude_chat_tools"),
         omp_chat_tools,
         pi_chat_tools,
-        eva: enabled_obj
-            .and_then(|e| e.get("eva"))
-            .and_then(Value::as_bool),
+        eva: if native_only { Some(true) } else { enabled_obj.and_then(|e| e.get("eva")).and_then(Value::as_bool) },
         freehand_chat_only: enabled_obj
             .and_then(|e| e.get("freehand_chat_only"))
             .map_or(legacy_chat, |v| v.as_bool() == Some(true)),

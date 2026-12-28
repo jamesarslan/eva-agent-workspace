@@ -866,6 +866,19 @@ body:not(.keyboard-open) .chat-view.is-start .chat-composer-wrap { position: sta
   padding-block: var(--space-3);
   border-top: 1px solid var(--border);
 }
+.helper-progress .helper-detail { grid-column: 1 / -1; min-width: 0; }
+.helper-detail > summary { cursor: pointer; color: var(--text); padding-block: var(--space-1); }
+.helper-detail > summary span { color: var(--text-muted); }
+.helper-detail > summary:focus-visible { outline: 2px solid var(--focus); }
+.helper-report {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  background: var(--surface-sunken);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  margin-top: var(--space-2);
+}
 .helper-progress .helper-state { grid-column: 3; color: var(--text-muted); }
 .helper-progress .helper-state::before {
   content: "";

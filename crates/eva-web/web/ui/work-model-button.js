@@ -7,7 +7,7 @@ import { withLevel } from "./model-store.js";
  * preset, `omp` is OMP's own default, `presets` the ready presets of the agent, `account` the row of
  * a pinned account. `onPreset` gets the name of a preset that the person takes from the menu.
  */
-export function workModelView({ harness, label, preset, connection, primary, effort, cliModel, omp, presets, account, onPreset }) {
+export function workModelView({ harness, label, preset, connection, primary, effort, cliModel, omp, base, presets, account, onPreset }) {
   const own = presets.find(p => p.name === preset);
   const chosen = joinCliModel(cliModel.model, cliModel.effort);
   const value = { harness, model_connection: connection, preset, agent_model: "" };
@@ -16,9 +16,9 @@ export function workModelView({ harness, label, preset, connection, primary, eff
   const named = own?.label || (preset.startsWith("lane:") ? "" : preset);
   let fallback = { name: modelName(own?.model) || named, title: own?.model, effort: effort || own?.thinking_level };
   if (harness === "omp" && !connection) {
-    const direct = preset.includes("/");
-    const main = primary?.selector || (direct ? preset : preset === "default" ? omp.model : own?.model) || "";
-    const level = effort || (primary?.selector && primary.selector !== omp.model ? "" : preset === "default" ? omp.thinking : direct ? "" : own?.thinking_level) || "";
+    // The launcher already resolved any effort suffix and checked exact model IDs.
+    const main = primary?.selector || base.model;
+    const level = effort || (primary?.selector && primary.selector !== base.model ? "" : base.thinking) || "";
     value.preset = withLevel(main, level);
     fallback = { name: modelName(main) || own?.label || "OMP default", title: main, effort: level };
     for (const row of presets) {

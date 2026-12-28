@@ -1,6 +1,6 @@
 [package]
 name = "eva-runtime"
-version = "0.28.0"
+version = "0.28.1"
 edition = "2021"
 license.workspace = true
 repository.workspace = true
@@ -63,6 +63,7 @@ eva-acp = { path = "../eva-acp" }
 flate2 = "1.1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.2"
+jsonwebtoken = { version = "9.3.1", default-features = false }
 ring = "0.17"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 serde = { version = "1.0", features = ["derive"] }

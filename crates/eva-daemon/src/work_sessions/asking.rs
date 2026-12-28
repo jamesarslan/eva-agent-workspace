@@ -358,6 +358,10 @@ impl WorkSessionManager {
         revoked
     }
 
+    pub(crate) fn native_owner_session(&self, id: &str) -> bool {
+        self.get_live(id).is_some_and(|s| s.harness == HarnessKind::Eva && s.native_tools && s.assignment.is_none())
+    }
+
     /// A message written on a phone or another computer is not followed without questions, just as
     /// in Chat. Eva asks again in this session from before that message is sent.
     pub(crate) fn written_elsewhere(&self, actor: &str, id: &str) {

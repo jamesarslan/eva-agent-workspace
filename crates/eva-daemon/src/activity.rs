@@ -753,7 +753,7 @@ impl TurnRecorder {
     /// Tell of a step without a secret in its words.
     pub(crate) fn news(&self, name: &'static str, mut what: serde_json::Value) {
         let Some(sink) = &self.news else { return };
-        for key in ["label", "note", "path", "why"] {
+        for key in ["label", "note", "path", "why", "helper_task", "helper_report"] {
             if let Some(text) = what[key].as_str() {
                 what[key] = serde_json::json!(self.db.secrets_vault.scrub_output(text));
             }

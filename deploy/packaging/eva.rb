@@ -3,7 +3,7 @@
 class Eva < Formula
   desc "Coding agent for the terminal and browser with local or cloud models"
   homepage "https://jamesarslan.github.io/eva-agent-workspace/"
-  version "0.28.0"
+  version "0.28.1"
   license "MIT"
 
   on_macos do

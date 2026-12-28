@@ -4,6 +4,30 @@ Install Eva with the app, the setup file or the package for your system, connect
 
 ## 1. Install Eva
 
+**Only need the terminal?** The [standalone installer](https://github.com/jamesarslan/eva-agent-cli#what-the-install-script-does) checks the download and installs one program in your account. Review the script before running it.
+
+macOS or Linux
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jamesarslan/eva-agent-cli/main/install.sh | sh
+```
+
+Windows PowerShell
+
+```powershell
+irm https://raw.githubusercontent.com/jamesarslan/eva-agent-cli/main/install.ps1 | iex
+```
+
+**Build the full workspace from source** with Git and stable Rust in a new folder. This starts setup for the tagged build. Open it afterwards with `./target/debug/eva open`.
+
+```sh
+git clone --depth 1 --branch v0.28.1 https://github.com/jamesarslan/eva-agent-workspace.git && cd eva-agent-workspace && cargo build --workspace --locked && ./target/debug/eva setup
+```
+
+**Give this to a coding agent**
+
+> Install Eva from https://github.com/jamesarslan/eva-agent-workspace on this computer. Read docs/getting-started.md, check the latest public release and its SHA-256 sums, preserve existing data, then show me the installed version and wait for me to sign in.
+
 ### On a Mac: the Eva app
 
 1. Download `Eva-<version>-macos-<arch>.dmg` from the [releases page](https://github.com/jamesarslan/eva-agent-workspace/releases): `aarch64` for Apple silicon, `x86_64` for Intel. The app needs macOS 13 or later.

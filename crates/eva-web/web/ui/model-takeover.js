@@ -158,7 +158,7 @@ export function takeover(watch) {
     alone.hidden = on || Boolean(asks);
     alone.textContent = next.can ? "Only this model answers."
       : (menuView().accounts.find(a => a.id === menuView().current?.chat?.account)?.engine_label || "This program") +
-        " answers by itself, so no other model can take over.";
+        " answers by itself. Choose a model in Eva Native to use automatic backups.";
     list.hidden = !on || !models.length;
     add.hidden = !on || !others;
     draw(focus);

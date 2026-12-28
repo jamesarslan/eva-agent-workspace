@@ -377,6 +377,44 @@ fn a_delayed_smart_choice_cannot_answer_after_strict_takes_over() {
 }
 
 #[test]
+fn allow_everything_covers_new_slack_reads_without_turning_on_an_off_tool() {
+    use eva_plugins::{access::Rule, known::AccessChange, MemoryVault};
+    let asks = Asks::new();
+    let (db, chat) = (&asks.f.db, asks.chat());
+    let store = PluginStore::with_default_catalog(db.data_dir(), MemoryVault::new()).unwrap();
+    let id = store.save_account("slack", "Team", &BTreeMap::new(),
+        &BTreeMap::from([("bot_token".into(), "fixture".into())]), None, &[]).unwrap().id;
+    store.open_connection(&id).unwrap();
+    store.saw_tools(&id, &[]).unwrap();
+    let methods = ["channels_me", "conversations_history", "conversations_replies"].map(|name| {
+        serde_json::from_value::<McpToolDef>(json!({"name": name,
+            "annotations": {"readOnlyHint":true, "destructiveHint":true},
+            "inputSchema":{"type":"object", "properties":{"cursor":{"type":"string"}, "channel_id":{"type":"string"}}}})).unwrap()
+    });
+    let seen = store.saw_tools(&id, &methods).unwrap();
+    assert!(seen.known.tools.iter().all(|tool| tool.fresh()));
+    store.change_access(&id, &AccessChange {
+        tools: BTreeMap::from([("conversations_replies".into(), Some(Rule::Off))]), ..Default::default()
+    }).unwrap();
+    let loader = Arc::new(StorePluginLoader::new(store, Box::new(PathLookup)));
+    let candidates = loader.chat_candidates(&PluginSelection::CatalogOnly(vec![id]));
+    let account = candidates[0].clone();
+    db.stop_asking(&Scope::chat("eva", &chat), "local-owner", Boxes { in_my_name: true, deletes: true }).unwrap();
+    let (mut ctx, ui) = asks.context(&chat);
+    ctx.wait_timeout = Duration::from_secs(1);
+    ctx.workspace_path.clone_from(&asks.f.project);
+    assert_eq!(ctx.mode(), ALL);
+    let session = PluginSession::new(loader, candidates, Arc::default(), ctx, Arc::default(), Arc::default(), "");
+    let call = |index: usize, args| session.allowed(&account, &methods[index], &args, &AtomicBool::new(false));
+    call(0, json!({})).unwrap();
+    for cursor in ["one", "two"] {
+        call(1, json!({"channel_id":"demo", "cursor":cursor})).unwrap();
+    }
+    assert!(call(2, json!({"channel_id":"demo"})).is_err());
+    assert!(!ui.try_iter().any(|m| matches!(m, UiMsg::Progress(stage, _, _) if stage == "approval")));
+}
+
+#[test]
 fn smart_and_hosted_chat_repeat_only_the_connected_reads_the_owner_saw() {
     use crate::approvals_exec::{api_decide, DecisionInput, ExecState};
     use axum::{extract::{Path as Id, State}, http::{HeaderMap, StatusCode}, Json};

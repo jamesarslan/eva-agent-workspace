@@ -238,8 +238,9 @@ fn eva_model_presets(cfg: &EvaConfig, extra: Vec<eva_router::Lane>) -> Vec<eva_l
             // A lane without a name of its own is called as its model.
             let own = lane.display_label(&lane.id);
             let label = if own == lane.id { crate::local::menu::called::lane_name(&lane) } else { own.to_string() };
-            // The name of a ChatGPT sign-in has its model already.
-            let named = label == model.as_str() || matches!(lane.kind, LaneKind::Codex { .. } | LaneKind::ChatGpt { .. });
+            // Sign-ins and generated labels such as "Google Vertex AI (model)" already name the model.
+            let named = model.is_empty() || label == model.as_str() || label.ends_with(&format!(" ({model})"))
+                || label.ends_with(&format!(" · {model}")) || matches!(lane.kind, LaneKind::Codex { .. } | LaneKind::ChatGpt { .. });
             let uses = if model.is_empty() { "the usual model of this sign-in" } else { model.as_str() };
             Some(eva_local::presets::HarnessPreset {
                 id: format!("eva:lane:{}", lane.id),
@@ -603,9 +604,14 @@ async fn api_create_work_session(
             Err(_) => return map_err(WorkSessionError::Internal("Eva could not find out whether this session is still open. Try again.".into())),
         }
     }
-    body.written_elsewhere = written_elsewhere(peer.clone(), &headers);
-    if body.allow_everything.0.is_some() {
-        if let Some(why) = crate::asking_off::why_not(&st.cfg, st.manager.current_work_level(), peer, &headers, &actor) {
+    let level = st.manager.current_work_level();
+    let hub = body.harness.as_deref() == Some("eva") && body.native_tools
+        && body.assignment.is_none() && body.machine.is_none()
+        && headers.get("x-eva-agent").is_some_and(|v| v == "active")
+        && crate::work_access::verified(&st.cfg, level, peer.clone(), &headers, true).await;
+    body.written_elsewhere = !hub && written_elsewhere(peer.clone(), &headers);
+    if body.allow_everything.0.is_some() && !hub {
+        if let Some(why) = crate::asking_off::why_not(&st.cfg, level, peer, &headers, &actor) {
             return crate::asking_off::refuse(StatusCode::FORBIDDEN, "cannot_stop_asking", why);
         }
     }
@@ -1149,6 +1155,14 @@ fn written_elsewhere(peer: Peer, headers: &HeaderMap) -> bool {
         || matches!(crate::approvals_exec::client_via(headers).as_str(), "ios" | "telegram")
 }
 
+// A forwarded message normally revokes automatic answers. Recheck the
+// signed identity on every write, including a queued message and a goal.
+async fn outside_work(st: &WorkSessionsApiState, id: &str, peer: Peer, headers: &HeaderMap) -> bool {
+    written_elsewhere(peer.clone(), headers)
+        && !(st.manager.native_owner_session(id)
+            && crate::work_access::verified(&st.cfg, st.manager.current_work_level(), peer, headers, true).await)
+}
+
 /// `POST /api/local/work-sessions/{id}/input`
 async fn api_work_session_input(
     State(st): State<WorkSessionsApiState>,
@@ -1161,7 +1175,7 @@ async fn api_work_session_input(
         Ok(a) => a,
         Err(r) => return r,
     };
-    if written_elsewhere(peer, &headers) {
+    if outside_work(&st, &id, peer, &headers).await {
         st.manager.written_elsewhere(&actor, &id);
     }
     match st
@@ -1191,6 +1205,7 @@ async fn api_work_session_input(
 /// its limits.
 async fn api_work_goal_change(
     State(st): State<WorkSessionsApiState>,
+    peer: Peer,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<crate::work_sessions::goal::GoalChange>,
@@ -1199,6 +1214,9 @@ async fn api_work_goal_change(
         Ok(a) => a,
         Err(r) => return r,
     };
+    if outside_work(&st, &id, peer, &headers).await {
+        st.manager.written_elsewhere(&actor, &id);
+    }
     match st.manager.change_goal(&actor, &id, body).await {
         Ok(goal) => Json(json!({"goal": st.protected(goal)})).into_response(),
         Err(e) => map_err(e),
@@ -1218,7 +1236,7 @@ async fn api_work_session_send_held<const GUIDE: bool>(
         Err(r) => return r,
     };
     crate::phone_pair::drain_body(body).await;
-    if written_elsewhere(peer, &headers) {
+    if outside_work(&st, &id, peer, &headers).await {
         st.manager.written_elsewhere(&actor, &id);
     }
     let result = if GUIDE {
@@ -1391,7 +1409,7 @@ async fn api_work_session_answer(
         )
             .into_response();
     }
-    if written_elsewhere(peer, &headers) {
+    if outside_work(&st, &id, peer, &headers).await {
         st.manager.written_elsewhere(&actor, &id);
     }
     match st
@@ -1429,7 +1447,7 @@ async fn api_work_session_decide(
         )
             .into_response();
     }
-    st.manager.decided_here(&id, !written_elsewhere(peer, &headers));
+    st.manager.decided_here(&id, !outside_work(&st, &id, peer, &headers).await);
     match st
         .manager
         .decide_approval(&actor, &id, body.request_id.trim(), &body.decision)
@@ -1518,6 +1536,21 @@ mod tests {
         for private in ["example-test-value", "EXAMPLE_KEY", "example.com", "127.0.0.1"] {
             assert!(!report.contains(private));
         }
+    }
+
+    #[test]
+    fn native_work_presets_name_the_model_only_once() {
+        let cfg: EvaConfig = toml::from_str(r#"
+            [[lanes]]
+            id = "cloud"
+            label = "Google Vertex AI (gemini-4-neon)"
+            kind = "vertex"
+            project_id = "example-project"
+            location = "global"
+            model = "gemini-4-neon"
+        "#).unwrap();
+        let presets = eva_model_presets(&cfg, Vec::new());
+        assert_eq!(presets[0].label, "Google Vertex AI (gemini-4-neon)");
     }
 
     struct TempDir(PathBuf);

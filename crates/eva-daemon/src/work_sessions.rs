@@ -5454,9 +5454,10 @@ impl WorkSessionManager {
                 );
 
                 // Recheck because models may have been switched off mid-session.
-                let preset = session.choice().preset;
-                let lanes = work_lanes_for_preset_with_db(&cfg, &db, &preset)
-                    .map(|lanes| session.with_chosen_effort(lanes));
+                let choice = session.choice();
+                let preset = choice.preset.as_str();
+                let lanes = work_lanes_for_preset_with_db(&cfg, &db, preset)
+                    .map(|lanes| choice.with_chosen_effort(lanes));
                 let pinned = preset == NATIVE_CHAT_DEFAULT || preset.starts_with("lane:");
                 let prompt = queued.message.clone();
                 let cwd_display = session.cwd.display().to_string();
@@ -8785,6 +8786,14 @@ done
         assert_eq!(live.inner.lock().unwrap().session_allows.len(), 1, "another level is the same model");
         mgr.change_model("owner", &id, &level).unwrap();
         assert_eq!(live.choice(), session_choice::Choice { preset: "lane:cloud".into(), agent_model: "thinking:high".into() });
+        for previous in [
+            session_choice::Choice { preset: "lane:cloud".into(), agent_model: "thinking:low".into() },
+            session_choice::Choice { preset: "lane:desk".into(), agent_model: "thinking:high".into() },
+        ] {
+            live.note_model_for("Previous model", "low", Some(&previous));
+            let saved = mgr.get_session(&id).unwrap();
+            assert_eq!((saved.current_model.as_str(), saved.current_effort.as_str()), ("Gemini 3.5 Flash", "high"));
+        }
         for refused in [
             json!({"harness":"codex","preset":"default"}),
             json!({"harness":"eva","preset":"lane:cloud","model_connection":"mc_00000000000000000000000000000000"}),

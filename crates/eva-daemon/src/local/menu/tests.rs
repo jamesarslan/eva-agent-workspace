@@ -525,6 +525,29 @@ fn what_eva_learned_about_a_chatgpt_plan_fills_in_its_models() {
 }
 
 #[test]
+fn the_omp_chat_default_is_the_saved_model_and_level_not_the_programs_startup_model() {
+    let s = setup("studio/first");
+    let model = |id: &str| eva_local::presets::OmpAvailableModel {
+        provider: "demo".into(), id: id.into(), model: id.into(), selector: format!("demo/{id}"),
+        name: id.into(), reasoning: true, thinking: vec!["medium".into(), "high".into()],
+    };
+    let caps = OmpCapabilities {
+        installed: true, default_model: Some("demo/first".into()), default_thinking_level: Some("medium".into()),
+        models: vec![model("first"), model("second")], ..Default::default()
+    };
+    let facts = Facts::read(&s.cfg, &s.db, (caps, false)).unwrap();
+    let accounts = facts.accounts();
+    let (_, row) = find(&accounts, "omp:demo", "demo/second").unwrap();
+    let pick = choose_row(&s.db, "owner", "omp:demo", "demo/second", "high", row).unwrap();
+    set_default(&s.cfg, &s.db, "owner", Place::Chat, pick).unwrap();
+    let menu = view(&s.cfg, &s.db, &facts, None, None).unwrap();
+    assert_eq!(menu["current"]["chat"]["model"], "demo/second");
+    assert_eq!(menu["current"]["chat"]["effort"], "high");
+    assert_eq!(menu["current"]["work"]["model"], "demo/first");
+    assert_eq!(unnamed_choice(&s.db, ChatEngine::Omp, None, None).as_deref(), Some("demo/second:high"));
+}
+
+#[test]
 fn omp_models_start_off_when_another_account_has_them() {
     let s = setup("studio/first");
     let model = |provider: &str, id: &str| eva_local::presets::OmpAvailableModel {

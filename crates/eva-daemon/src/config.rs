@@ -814,6 +814,9 @@ pub struct ServerConfig {
     pub bind: String,
     #[serde(default)]
     pub cf_access_allowed_emails: Vec<String>,
+    /// Optional, single verified browser identity for native Work on a private hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_access: Option<crate::work_access::Owner>,
     /// v0.9.0: route clearly single-source read-only questions to one fast per-source sub-agent.
     /// Off by default: measured 28-140 s against ~65 s for the heavier lane, with thinner answers.
     #[serde(default)]
@@ -2104,6 +2107,7 @@ impl Default for ServerConfig {
         Self {
             bind: default_bind(),
             cf_access_allowed_emails: Vec::new(),
+            work_access: None,
             fast_single_source: false,
             local_socket: true,
             public_url: String::new(),
@@ -2636,6 +2640,7 @@ const WEB_KEYS: &[&str] = &[
 const SERVER_KEYS: &[&str] = &[
     "bind",
     "cf_access_allowed_emails",
+    "work_access",
     "fast_single_source",
     "local_socket",
     "public_url",

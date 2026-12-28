@@ -1,6 +1,6 @@
 //! "Allow everything": Eva stops asking in one chat or one Work session until the person turns it
 //! off or the session ends. A restart of Eva keeps it. What it runs, asks and refuses is decided in
-//! `eva-approvals`. Only the owner at this computer may turn it on, and only a turn that person
+//! `eva-approvals`. Only the local owner (or a verified hub owner in Native Work) may turn it on. A turn that person
 //! started here follows it: a routine, a phone or a messaging channel still asks.
 //!
 //! Two more yeses let two computers of one owner work together without questions, see
@@ -473,10 +473,26 @@ fn shown(st: &AppState, scope: &Scope, here: bool) -> Response {
     }
 }
 
+// Never grant desktop, Chat or machine-management privileges to a tunnel.
+async fn hub_work(st: &AppState, scope: &Scope, peer: Peer, headers: &HeaderMap, write: bool) -> bool {
+    let Scope::Work(id) = scope else { return false };
+    headers.get("x-eva-agent").is_some_and(|v| v == "active")
+        && st.work_sessions.as_ref().is_some_and(|work| work.native_owner_session(id))
+        && crate::work_access::verified(&st.cfg, st.db.level(), peer, headers, write).await
+}
+
 /// `GET /api/asking-off/offer`: the same choice before a session is there.
 pub(crate) async fn api_offer(State(st): State<AppState>, peer: Peer, headers: HeaderMap) -> Response {
     match crate::check_cf_access(&st.cfg, &headers) {
-        Ok(actor) => Json(offer(&st, peer, headers, &actor)).into_response(),
+        Ok(actor) => {
+            let mut data = offer(&st, peer.clone(), headers.clone(), &actor);
+            if headers.get("x-eva-agent").is_some_and(|v| v == "active")
+                && crate::work_access::verified(&st.cfg, st.db.level(), peer, &headers, false).await {
+                data["native_work"] = json!(true);
+                data["preselect"] = json!(st.cfg.server.work_access.as_ref().is_some_and(|o| o.preselect));
+            }
+            Json(data).into_response()
+        }
         Err(e) => e.into_response(),
     }
 }
@@ -491,7 +507,8 @@ pub(crate) async fn api_show(State(st): State<AppState>, peer: Peer, headers: He
         Ok(scope) => scope,
         Err(refused) => return refused,
     };
-    let here = scope.may_start(&st.cfg, peer, &looking(headers), &actor);
+    let here = hub_work(&st, &scope, peer.clone(), &headers, false).await
+        || scope.may_start(&st.cfg, peer, &looking(headers), &actor);
     shown(&st, &scope, here)
 }
 
@@ -505,7 +522,8 @@ pub(crate) async fn api_start(State(st): State<AppState>, peer: Peer, headers: H
         Ok(scope) => scope,
         Err(refused) => return refused,
     };
-    if !scope.may_start(&st.cfg, peer, &headers, &actor) {
+    if !hub_work(&st, &scope, peer.clone(), &headers, true).await
+        && !scope.may_start(&st.cfg, peer, &headers, &actor) {
         st.db.append_audit(&actor, "asking_off_refused", &scope.in_log(&st.db));
         return refuse(StatusCode::FORBIDDEN, "not_the_owner_here", scope.not_here());
     }

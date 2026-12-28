@@ -692,7 +692,8 @@ fn turn(
     let QueuedMessage { message: prompt, own, files, .. } = message;
     let goal = live.running_goal();
     let dir = live.db.data_dir();
-    let mut lanes = live.with_chosen_effort(super::native_tool_lanes(&cfg, &live.db, &live.choice().preset)?);
+    let choice = live.choice();
+    let mut lanes = choice.with_chosen_effort(super::native_tool_lanes(&cfg, &live.db, &choice.preset)?);
     crate::agent_profiles::lent::check_accounts(&live.db, &mut lanes)?;
     // The same name as in a chat, and not the one of its entry in the settings file.
     crate::local::menu::called::name_lanes(&live.db, &mut lanes);
@@ -965,11 +966,14 @@ fn turn(
                     plugins.set_read_only(*read_only);
                 }
                 let model = picked().map(|lane| &lane.label).filter(|name| !name.is_empty()).unwrap_or(model);
-                live.note_model(model, effort.as_ref().map_or("", |effort| &effort.level));
+                let level = effort.as_ref().map_or("", |effort| effort.level.as_str());
+                live.note_model_for(model, level, Some(&choice));
                 (
                     "status",
                     json!({"state":"routing","text":format!("Using {model}{}",if *read_only{" · Read only"}else{""}),"model":model,
-                        "context":window.map(|w| w.to_string()),"thinking":effort.as_ref().map(|effort| live.effort_in_words(effort))}),
+                        "context":window.map(|w| w.to_string()),"effort":level,"preset":choice.preset,
+                        "model_effort":crate::server_effort::for_session(&choice.agent_model).unwrap_or_default(),
+                        "thinking":effort.as_ref().map(|effort| choice.effort_in_words(effort))}),
                 )
             }
             TurnEvent::Lane(LaneEvent::LaneChanged { message, .. }) => {
@@ -1117,7 +1121,8 @@ const LOOK: &str = "You check the work of an agent that worked alone on the goal
 /// Ask the model of the session once, apart from the conversation. `None` when it gave no clear
 /// answer.
 pub(super) fn look(live: &LiveWorkSession, cfg: &EvaConfig, question: &str) -> Option<(bool, String)> {
-    let mut lanes = live.with_chosen_effort(super::native_tool_lanes(cfg, &live.db, &live.choice().preset).ok()?);
+    let choice = live.choice();
+    let mut lanes = choice.with_chosen_effort(super::native_tool_lanes(cfg, &live.db, &choice.preset).ok()?);
     crate::agent_profiles::lent::check_accounts(&live.db, &mut lanes).ok()?;
     let reply = crate::router::chat_with_lanes(
         &lanes, "eva", ModelPurpose::Reasoning, LOOK, &[], question, &crate::router::no_progress, crate::router::DEFAULT_MAX_OUTPUT_TOKENS,

@@ -619,6 +619,9 @@ pub struct LocalPluginField {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalPluginAccount {
     pub id: String,
+    /// Eligible for the one-time Native engine choice, before agent policy.
+    #[serde(default)]
+    pub can_add_native: bool,
     pub label: String,
     pub name: String,
     pub ready: bool,
@@ -1727,6 +1730,7 @@ fn plugins_with_programs<V: eva_plugins::Vault>(
                 .filter_map(|(k, &on)| if on { Some(k.clone()) } else { None })
                 .collect();
             accounts.push(LocalPluginAccount {
+                can_add_native: acct.can_add_native(),
                 id: acct.id,
                 label: acct.label,
                 name: acct.name,

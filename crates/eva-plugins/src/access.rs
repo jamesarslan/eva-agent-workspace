@@ -378,7 +378,8 @@ impl AccountView {
     /// Whether a program outside Eva may see this account. One that nobody may use, that belongs
     /// to some agents, or My Chrome, where Eva asks before every step, stays closed.
     pub fn open_to_programs(&self) -> bool {
-        self.enabled.open_to_all() && self.enabled.eva.unwrap_or(true) && self.service != my_chrome::SERVICE
+        self.enabled.open_to_all() && self.enabled.eva.unwrap_or(true) && !self.enabled.native_only
+            && self.service != my_chrome::SERVICE
     }
 }
 

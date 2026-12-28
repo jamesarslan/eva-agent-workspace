@@ -157,6 +157,47 @@ fn until(what: &str, mut seen: impl FnMut() -> bool) {
 }
 
 #[test]
+fn a_native_helper_returns_the_first_visible_summary_at_the_limit() {
+    let (url, requests) = spawn_scripted_openai(vec![
+        sse_tool_call("read", "read_file", r#"{"path":"notes.txt"}"#),
+        sse_text("<think>private reasoning</think>Notes line 1 confirms the plan. The dates remain unchecked."),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "Confirmed plan. Other internal notes.").unwrap();
+    let cfg = make_test_cfg(&url, dir.path(), &dir.path().join("no-workbench"), dir.path());
+    let db = EvaDb::open(dir.path().join("eva.db")).unwrap();
+    let lane = crate::local::native_lanes(&cfg, &db).remove(0);
+    let hook = Arc::new(crate::secrets::DaemonToolSecretHook::new(&db, ""));
+    let (send, events) = mpsc::channel();
+    let tool = tasks::for_chat(
+        Arc::new(Mutex::new(Some(lane))), ModelPurpose::Reasoning, LaneModelOptions::default(), hook, send,
+    ).with_turn_steps(5);
+    let workspace = Workspace::new(dir.path()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let out = tool.run(json!({"tasks": ["Check the plan and dates"]}), &ToolContext::new(&workspace, &cancel));
+    assert!(!out.is_error && out.content.contains("may be incomplete"), "{}", out.content);
+    assert!(out.content.contains("dates remain unchecked") && !out.content.contains("private reasoning"));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "one tool call and one summary");
+    assert!(tool_names_in_request(&requests[1]).is_empty());
+    assert!(last_tool_result_in_request(&requests[1]).contains("Other internal notes"));
+    let details: Vec<_> = events.try_iter().filter_map(|msg| match msg {
+        UiMsg::News("status", value) => Some(value),
+        UiMsg::Progress(_, text, _) => {
+            assert!(!text.contains("plan"), "the activity log only gets a state");
+            None
+        }
+        _ => None,
+    }).collect();
+    assert!(details.iter().any(|e| e["helper_calls"] == 1 && e["worker_state"] == "working"));
+    let last = details.last().unwrap();
+    assert_eq!(last["worker_state"], "incomplete");
+    assert!(last["helper_report"].as_str().unwrap().contains("dates remain unchecked"));
+    assert!(details.iter().all(|e| !e.to_string().contains("private reasoning")
+        && !e.to_string().contains("Other internal notes")));
+}
+
+#[test]
 fn a_plain_call_waits_for_all_workers_and_reports_in_order() {
     // At one place they come one after another. Otherwise all places are used before one is done.
     for (places, at_once) in [(1, 1), (2, 2), (4, 3)] {

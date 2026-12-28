@@ -49,6 +49,15 @@ Open **Found on this computer** under the box. Eva reads the servers you set up 
 
 ### Your apps
 
+Eva Native already uses enabled MCP servers and connected apps when the agent’s settings allow them.
+For apps already on in another engine, **Tools → Your apps → Enable for Eva Native** adds the listed
+connections in one step. On the computer running Eva you can use `eva plugins enable-native`.
+The command checks the current connections once. It installs nothing and starts no server.
+
+Paused apps, connections shared with nobody or limited to certain agents or one chat, and
+**My Chrome** keep their own settings. Tool rules, agent limits and access for outside programs
+stay in place. Adding a connection does not grant permission to run its tools without asking.
+
 Each connected app has a row with its state and who uses it. The name opens [the page of the app](#the-page-of-an-app).
 
 - The switch turns the app off for everyone. Your choices stay for when you turn it on again.
@@ -315,7 +324,7 @@ Enter an account name and any required settings, then choose **Save & Connect**.
 
 | Chat engine | What it can use |
 |---|---|
-| Eva Native | Every app that is on and that the agent's settings allow. Eva asks where a tool is on **Ask**. |
+| Eva Native | Every app that is on and that the agent's settings allow. Tools on **Ask** follow the chat’s mode. |
 | OMP, Pi, Codex and Claude Code | The tools on **Allow**, once the program is on under [Other programs](#other-programs). OMP and Pi need a shared account or a supported agent default. Claude Code asks before each call. |
 | FreeHand | The whole app, once **FreeHand** is on under **Without Eva in between**. FreeHand calls its tools without asking. Saved CLI profiles and the text fallback receive no direct plugin links. |
 | Antigravity and Classic | No apps from Eva. |

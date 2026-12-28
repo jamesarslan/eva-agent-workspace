@@ -23,12 +23,13 @@ fn status(step: &Step<'_>) -> &'static str {
         (Some(false), _) => FAILED,
         (None, Some(true)) => WAITS,
         (None, Some(false)) => WORKING,
+        (None, None) if step.advanced() => WORKING,
         (None, None) => STARTED,
     }
 }
 
 /// The progress callback carries text. Only recognize states emitted here,
-/// without sending any part of the assignment or report to the page.
+/// without passing assignments or reports through the activity log.
 pub(crate) fn worker_state(text: &str) -> Option<(usize, &'static str)> {
     let (id, line) = text.strip_prefix("Worker ")?.split_once(' ')?;
     let id = id.parse().ok()?;
@@ -47,6 +48,19 @@ pub(crate) fn worker_state(text: &str) -> Option<(usize, &'static str)> {
     Some((id, state))
 }
 
+/// Only the bounded final answer and a count. No tool output, arguments or private thoughts.
+pub(crate) fn details(event: &mut serde_json::Value, step: &Step<'_>, safe: impl Fn(&str) -> String) {
+    event["helper_calls"] = serde_json::json!(step.calls);
+    if let (Some(true), Some(text)) = (step.done, step.report) {
+        let mut report = safe(text);
+        if report.len() > 8192 {
+            report.truncate(report.floor_char_boundary(8192));
+            report.push_str("\n[Report shortened]");
+        }
+        event["helper_report"] = serde_json::json!(report);
+    }
+}
+
 /// Build the `task` tool for a daemon Chat turn, forwarding helper status lines to `ui`.
 pub(super) fn for_chat(
     lane: CurrentLane,
@@ -55,12 +69,18 @@ pub(super) fn for_chat(
     secrets: Arc<dyn ToolSecretHook>,
     ui: mpsc::Sender<UiMsg>,
 ) -> TaskTool {
-    TaskTool::reporting(lane, purpose, options, secrets, move |step| {
-        let status = status(&step);
-        let _ = ui.send(UiMsg::Progress(
-            "worker".into(),
-            format!("Worker {} {status}", step.n),
-            Some(step.model.into()),
+    TaskTool::reporting(lane, purpose, options, Arc::clone(&secrets), move |step| {
+        let text = format!("Worker {} {}", step.n, status(&step));
+        if !step.advanced() {
+            let _ = ui.send(UiMsg::Progress("worker".into(), text.clone(), Some(step.model.into())));
+        }
+        // Only the live answer receives details. A page joining later gets the
+        // latest complete snapshot for this number, including the final report.
+        let mut event = crate::sse_status_payload("worker", &text, Some(step.model));
+        details(&mut event, &step, |s| secrets.scrub_output(s));
+        event["helper_task"] = serde_json::json!(crate::work_sessions::truncate_title(
+            &secrets.scrub_output(&eva_router::strip_thinking(step.task)), 120,
         ));
+        let _ = ui.send(UiMsg::News("status", event));
     })
 }

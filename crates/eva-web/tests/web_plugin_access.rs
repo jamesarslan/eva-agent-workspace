@@ -34,6 +34,11 @@ fn tools_guide_previews_the_terminal_batteries_without_installing() {
 }
 
 #[test]
+fn tools_adds_only_visible_eligible_native_connections_after_a_press() {
+    check_plugins(include_str!("fixtures/tools-native.js"), PreviewScenario::NothingSetUp);
+}
+
+#[test]
 fn the_catalogue_connects_an_app_and_a_project_only_with_a_press() {
     check_plugins(
         include_str!("fixtures/plugin-catalogue.js"),

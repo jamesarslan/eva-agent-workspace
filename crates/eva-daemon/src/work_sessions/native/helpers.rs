@@ -25,16 +25,17 @@ pub(super) fn tool(
     };
     let (live, cfg, plugins) = (Arc::clone(live), Arc::clone(cfg), plugins.clone());
     let pages = Arc::clone(pages);
+    let steps = cfg.harness.max_steps;
     let named = plugins.as_ref().map(|plugins| plugins.prompt()).unwrap_or_default();
     TaskTool::reporting(Arc::clone(lane), ModelPurpose::Reasoning, options, Arc::clone(secrets), report).with_look_up(named, move |stop| {
         let apps = plugins.as_ref().map(|plugins| plugins.tools()).unwrap_or_default();
         web::tools(&live, &cfg, online, limit, stop, &pages).into_iter().chain(pages.watch(apps)).collect()
-    })
+    }).with_turn_steps(steps)
 }
 
 /// What the session shows of one helper: a step that runs until the helper is done.
 fn event(turn: &str, step: &Step<'_>, safe: impl Fn(&str) -> String) -> (&'static str, Value) {
-    let task = crate::work_sessions::truncate_title(&safe(step.task), 120);
+    let task = crate::work_sessions::truncate_title(&safe(&eva_router::strip_thinking(step.task)), 120);
     let id = format!("helper_{turn}_{}", step.n);
     let text = match step.done {
         None if step.waits == Some(true) => format!("Helper {} {WAITS}: {task}", step.n),
@@ -44,8 +45,9 @@ fn event(turn: &str, step: &Step<'_>, safe: impl Fn(&str) -> String) -> (&'stati
         Some(false) => format!("Helper {} stopped without a result: {task}", step.n),
     };
     let mut event = json!({"tool_call_id": id, "tool_name": "task", "summary": text, "title": text, "model": step.model});
+    crate::harness_chat::tasks::details(&mut event, step, safe);
     let Some(ok) = step.done else {
-        return (if step.waits.is_some() { "tool_update" } else { "tool_start" }, event);
+        return (if step.waits.is_some() || step.advanced() { "tool_update" } else { "tool_start" }, event);
     };
     event["is_error"] = json!(!ok);
     event["ok"] = json!(ok);
@@ -60,7 +62,7 @@ fn event(turn: &str, step: &Step<'_>, safe: impl Fn(&str) -> String) -> (&'stati
 fn a_partial_report_is_distinct_from_a_completed_or_failed_task() {
     let mut step = Step {
         n: 1, name: "", task: "private details", model: "local",
-        waits: None, done: Some(true), incomplete: true,
+        waits: None, done: Some(true), incomplete: true, calls: 3, report: Some("private details"),
     };
     let read = |step: &Step<'_>| event("turn", step, |_| "Check the build".into());
     let (kind, partial) = read(&step);
@@ -68,6 +70,8 @@ fn a_partial_report_is_distinct_from_a_completed_or_failed_task() {
     assert_eq!(partial["summary"], "Helper 1 reached the step limit: Check the build");
     assert!(!partial.to_string().contains("private details"));
     assert_eq!(partial["incomplete"], true);
+    assert_eq!(partial["helper_report"], "Check the build");
+    assert_eq!(partial["helper_calls"], 3);
     assert_eq!(partial["ok"], true);
     step.incomplete = false;
     let (_, complete) = read(&step);
@@ -77,6 +81,12 @@ fn a_partial_report_is_distinct_from_a_completed_or_failed_task() {
     let (_, stopped) = read(&step);
     assert_eq!(stopped["is_error"], true);
     assert!(stopped.get("incomplete").is_none());
+    assert!(stopped.get("helper_report").is_none());
+    step.done = None;
+    let (kind, update) = read(&step);
+    assert_eq!(kind, "tool_update");
+    assert_eq!(update["helper_calls"], 3);
+    assert!(update.get("helper_report").is_none());
 }
 
 /// Wait until no other question of this session stands. Waiting takes nothing from the time to

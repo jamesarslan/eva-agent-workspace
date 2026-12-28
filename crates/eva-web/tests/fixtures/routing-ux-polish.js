@@ -63,6 +63,8 @@
   await menuKit.level("models-default-work", "GPT-5", "High");
   await wait(() => menuKit.shown("models-default-work") === "GPT-5 · High", "the default for Work: " + menuKit.shown("models-default-work"));
   expect(!menuKit.shown("models-default-chat").includes("GPT-5"), "the default for Work changed the one for Chat");
+  const program = place => document.getElementById("models-default-" + place).closest(".models-default").querySelector(".row-meta").textContent;
+  expect(program("chat").includes("Eva Native") && program("work").includes("OMP"), "unclear programs: " + [program("chat"), program("work")]);
 
   // Open Change model dialog and unlock from openrouter/free -> openrouter/auto (xhigh) via PATCH.
   const manage = row("Federated Router").querySelector(".model-account-manage");

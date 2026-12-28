@@ -4,7 +4,7 @@
 
 **Give Eva a bug and a test.** Eva is an open-source coding agent for your terminal, desktop and browser. With `eva run --check`, your test decides whether the fix worked.
 
-**[Public beta 0.28.0](CHANGELOG.md)** · [Install Eva](docs/getting-started.md) · [Try a starter agent](docs/first-steps.md#6-pick-who-answers) · [Choose optional tools](docs/batteries.md)
+**[Public beta 0.28.1](CHANGELOG.md)** · [Install Eva](docs/getting-started.md) · [Try a starter agent](docs/first-steps.md#6-pick-who-answers) · [Choose optional tools](docs/batteries.md)
 
 Pick a model on a [connected computer](docs/other-computers.md), send a correction while Eva works and [reopen the chat by link](docs/web.md#find-archive-and-delete-chats). You can also [talk to an agent by text](docs/messaging.md) over Telegram or WhatsApp Business. Keep your work in Git while Eva is in beta.
 
@@ -15,6 +15,20 @@ In the example below, all three project tests passed. A separate check caught a 
 <p align="center"><img src="docs/images/check-decides.png" width="520" alt="A terminal. Eva changes price.js. The model reports that npm test passed and writes: Not verified: nothing. Then Eva runs the check, and it fails with exit code 1. Eva changes price.js again, and the check passes on the second of three runs."></p>
 
 *A real run in a sample project, with a 30B model on one graphics card and an adapter by Eva’s author. The model wrote that nothing was left to verify. The check, a test kept outside the project, found a mistake in the rounding, so Eva went on. That rule stood only in the test, not in the task. Ten runs of this job all ended with a passing check. “…” marks what was left out.*
+
+**Only need the terminal?** The [standalone installer](https://github.com/jamesarslan/eva-agent-cli#what-the-install-script-does) checks the download and installs one program in your account. Review the script before running it.
+
+macOS or Linux
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jamesarslan/eva-agent-cli/main/install.sh | sh
+```
+
+Windows PowerShell
+
+```powershell
+irm https://raw.githubusercontent.com/jamesarslan/eva-agent-cli/main/install.ps1 | iex
+```
 
 **Get Eva:** [Windows · Mac · Linux](https://github.com/jamesarslan/eva-agent-workspace/releases/latest) ([step by step](docs/getting-started.md)). On a Mac, first [switch on `eva` for the terminal](docs/getting-started.md#on-a-mac-the-eva-app). Then, in your project:
 
@@ -56,7 +70,7 @@ No test at hand? Type `eva` in a folder and tell her what you need.
 | Goose 1.64.0 | 93 of 112 |
 | Eva, a newer trial build | 90 of 112 |
 
-The gaps are small enough to be chance. The model had an adapter by Eva’s author, and 0.28.0 itself has not run these tasks yet. [Every task, and how it was measured](docs/results.md)
+The gaps are small enough to be chance. The model had an adapter by Eva’s author, and 0.28.1 itself has not run these tasks yet. [Every task, and how it was measured](docs/results.md)
 
 ### Your model, your key or your plan
 

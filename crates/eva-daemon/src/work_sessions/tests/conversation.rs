@@ -501,6 +501,9 @@ async fn a_native_session_uses_and_shows_the_thinking_level_for_a_local_model() 
         let events = all_events(&db, &sid);
         let status = events.iter().find(|e| e.payload["state"] == "routing").unwrap();
         assert_eq!(status.payload["thinking"], shown);
+        assert_eq!(status.payload["effort"], sent.unwrap_or_default());
+        assert_eq!(status.payload["preset"], "lane:desk");
+        assert_eq!(status.payload["model_effort"], chosen.map_or("", |c| &c["thinking:".len()..]));
         let told = events.iter().any(|e| e.payload["text"] == "Max is not available for this model. Used Extra high.");
         assert_eq!(told, chosen == Some("thinking:max"));
         let saved = mgr.get_session(&sid).unwrap();

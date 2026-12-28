@@ -68,9 +68,19 @@
     summary.focus();
     summary.click();
     worker(1, "incomplete", "Worker 1 reached the step limit");
+    sse("status", { stage: "worker", worker_id: 1, worker_state: "incomplete", text: "Worker 1 reached the step limit",
+      helper_task: "Check sources", model: "demo-model", helper_calls: 3, helper_report: "<b>Found</b> one source.\nOne left.",
+      reasoning: "not for display" });
+    worker(1, "finished", "Worker 1 finished");
     worker(2, "working", "Worker 2 works");
     await wait(() => live()?.textContent.includes("1 working · 1 incomplete"), "model slot opened");
     check(!live().open && document.activeElement === summary, "an update opened or unfocused the group");
+    summary.click();
+    const report = () => live()?.querySelector('[data-helper-state="incomplete"] .helper-detail');
+    await wait(() => report()?.textContent.includes("3 tool calls"), "report missing from detailed worker snapshot");
+    report().querySelector("summary").click();
+    check(report().innerText.includes("<b>Found</b>") && !report().querySelector("b")
+      && !live().textContent.includes("not for display") && fit(live()), "unsafe or overflowing Chat report");
     worker(1, "started", "Worker 1 started");
     sse("activity", { turn_id: "first", running: false, state: "failed" });
     await wait(() => live()?.textContent.includes("1 incomplete · 1 unconfirmed"), "no false success after a lost result");
@@ -101,10 +111,22 @@
     check(!q("[data-work-timeline]").textContent.includes("Other chat") && !q('[data-tool-call-id="start"]'), "wrong session or counted launcher");
     group().querySelector("summary").focus();
     step("tool_end", 1, "Helper 1 stopped without a result: Compare notes", { is_error: true });
-    step("tool_end", 2, "Helper 2 reached the step limit: Compare sources", { ok: true, incomplete: true });
+    step("tool_end", 2, "Helper 2 reached the step limit: Compare sources", { ok: true, incomplete: true,
+      helper_report: "Found <img>. " + "x".repeat(240), model: "demo-model", helper_calls: 4, result: "raw tool output" });
     await wait(() => group()?.innerText.includes("1 working · 1 incomplete · 1 without a result"), "partial report counted as done");
     check(document.activeElement === group().querySelector("summary"), "Work lost keyboard focus during the update");
     check(group().querySelector('[data-helper-state="missing"]').innerText.includes("Compare notes"), "which helper stopped");
+    const detail = () => group().querySelector('[data-helper-state="incomplete"] .helper-detail');
+    detail().querySelector("summary").click();
+    detail().querySelector("summary").focus();
+    check(detail().innerText.includes("Found <img>") && !detail().querySelector("img") && !group().textContent.includes("raw tool output")
+      && detail().innerText.includes("4 tool calls") && fit(group()), "wrong Work report or overflow");
+    step("tool_start", 2, "Helper 2: stale");
+    step("tool_end", 2, "Helper 2 is done: stale", { ok: true });
+    step("tool_update", 3, "Helper 3: Read sources", { model: "demo-model", helper_calls: 1 });
+    await wait(() => group().innerText.includes("1 tool call"), "active helper progress");
+    check(detail()?.open && document.activeElement === detail().querySelector("summary")
+      && !group().innerText.includes("stale"), "updates changed an earlier result or lost disclosure focus");
     tell("turn_end", { status: "completed" });
     await wait(() => group()?.innerText.includes("Unconfirmed"), "no result on a cut-off turn");
     check(!group().innerText.includes("Working") && fit(group()), "wrong end state or overflow");

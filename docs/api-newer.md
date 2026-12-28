@@ -25,7 +25,7 @@ Response (`200 OK`):
 ```json
 {
   "service": "eva-d",
-  "version": "0.28.0",
+  "version": "0.28.1",
   "status": "ok",
   "features": [
     "chat_stream",
@@ -1425,7 +1425,7 @@ Request:
 Response (`200 OK`):
 
 ```json
-{ "token": "<the sign-in token>", "server_name": "studio", "version": "0.28.0" }
+{ "token": "<the sign-in token>", "server_name": "studio", "version": "0.28.1" }
 ```
 
 This is the only answer from Eva that contains the sign-in token. The code is used up; Eva remembers the device name, what the code was made for and the time (shown by `GET /api/local/phone/pair`) and writes `phone_paired` with the device name to its audit trail, or `browser_paired` when the code was made for a browser. The token and the code are never written there.

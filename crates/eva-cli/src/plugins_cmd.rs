@@ -1,5 +1,5 @@
 //! Plugin catalogue, account management, and what an app may do
-//! (`eva plugins [list|catalogue|tools|allow|ask|off|who|enable|disable|test|add|remove]`).
+//! (`eva plugins [list|catalogue|tools|allow|ask|off|who|enable-native|enable|disable|test|add|remove]`).
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -42,6 +42,9 @@ pub(crate) enum PluginsAction {
         /// Saved account name, label, service, or ID.
         account: String,
     },
+
+    /// Also use existing active connections in Eva Native. Keeps agent limits and tool rules.
+    EnableNative,
 
     /// Let an app do something without a question.
     Allow(Choice),
@@ -228,6 +231,22 @@ pub(crate) fn run_plugins(
         Some(PluginsAction::Tools { account }) => {
             run_tools(&store, &account, &CliProgramLookup, json, style)
         }
+        Some(PluginsAction::EnableNative) => {
+            let count = match enable_native(&store, &crate::base::resolve_eva_home()) {
+                Ok(count) => count,
+                Err(why) => return emit_error(&why, json, 1),
+            };
+            if json {
+                return print_json(&serde_json::json!({"enabled": count}));
+            }
+            out_line(&match count {
+                0 => "No more active connections to add to Eva Native.".into(),
+                1 => "Added one connection to Eva Native.".into(),
+                _ => format!("Added {count} connections to Eva Native."),
+            })?;
+            out_line("Agent limits and tool rules stay in place.")?;
+            Ok(ExitCode::SUCCESS)
+        }
         Some(PluginsAction::Allow(choice)) => run_choice(&store, &choice, Rule::Allow, json, style),
         Some(PluginsAction::Ask(choice)) => run_choice(&store, &choice, Rule::Ask, json, style),
         Some(PluginsAction::Off(choice)) => run_choice(&store, &choice, Rule::Off, json, style),
@@ -286,6 +305,12 @@ pub(crate) fn describe_reach(entry: Option<&ServiceEntry>, read_only: bool) -> (
         }
         ServiceReach::NotAToolServer => ("not a tool server".to_string(), Vec::new()),
     }
+}
+
+fn enable_native<V: Vault>(store: &PluginStore<V>, runtime: &std::path::Path) -> Result<usize, String> {
+    let policy = crate::plugin_bridge::EvaPluginPolicy::read(store.data_dir(), runtime)?;
+    store.enable_native(|a| !only_with_the_workspace(&a.service) && policy.allows(Some(&a.id))
+        && (a.service != "firecrawl-local" || policy.web_enabled)).map_err(|e| e.to_string())
 }
 
 fn build_list_output<V: Vault>(store: &PluginStore<V>) -> Result<PluginsListOutput, String> {
@@ -1169,6 +1194,23 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn enable_native_keeps_the_terminal_allowlist() {
+        let dir = TempDir::new("native");
+        let store = PluginStore::with_default_catalog(&dir.0, MemoryVault::new()).unwrap();
+        let add = |name| {
+            let account = store.save_unassigned_account("context7", name, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+            store.set_account_engines(&account.id, false, &[eva_plugins::Harness::Codex].into()).unwrap();
+            account.id
+        };
+        let (first, second) = (add("One"), add("Two"));
+        fs::write(dir.0.join(crate::base::CONFIG_FILE_NAME), format!("[agents.eva]\nplugins = ['{first}']")).unwrap();
+        assert_eq!(enable_native(&store, &dir.0).unwrap(), 1);
+        assert!(store.account(&first).unwrap().enabled.eva.unwrap());
+        assert!(!store.account(&second).unwrap().enabled.eva.unwrap());
+        assert_eq!(enable_native(&store, &dir.0).unwrap(), 0);
     }
 
     #[test]

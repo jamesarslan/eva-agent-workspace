@@ -1,7 +1,7 @@
 // The model button of the message box: what the next message uses, in the words of the model menu.
 import { CLI_MODEL_AGENTS, hostSignIn, modelAndLevel, modelName, splitCliModel } from "./chat-model-picker.js";
 import { modelMenu } from "./model-menu.js";
-import { menuView } from "./model-store.js";
+import { menuView, ompChatDefault, withLevel } from "./model-store.js";
 
 // A chat that names no model gets the saved default, when that is for the same program and account.
 // Eva Native finds its default sign-in without the chat naming it.
@@ -39,9 +39,12 @@ export function chatModelButton({ engine, profile, selector, agent, lanes, first
     });
     else if (first && !base) model = "lane:" + first.id + (effort ? ":" + effort : "");
   } else if (engine === "omp" && !profile) {
-    fallback = { name: modelName(base || omp.model) || "OMP default", title: base || omp.model, effort: base ? effort : omp.level };
-    if (!base && omp.model) model = omp.model + (omp.level ? ":" + omp.level : "");
-    if (base && omp.model) extra.push({ name: "OMP default", detail: modelAndLevel(omp.model), onPick: pick("") });
+    const usual = ompChatDefault(report) || omp;
+    fallback = { name: modelName(base || usual.model) || "OMP default", title: base || usual.model, effort: base ? effort : usual.level };
+    if (!base && usual.model) model = withLevel(usual.model, usual.level);
+    const override = usual.model !== omp.model || usual.level !== omp.level;
+    if ((base || override) && omp.model) extra.push({ name: "OMP default", detail: modelAndLevel(omp.model),
+      onPick: pick(override ? withLevel(omp.model, omp.level) : "") });
     for (const preset of omp.presets) {
       if (preset.name.toLowerCase() === "default" || preset.ready === false) continue;
       extra.push({ name: preset.name, detail: [modelAndLevel(preset.model), "OMP preset"].filter(Boolean).join(" · "),

@@ -65,6 +65,8 @@
   select("preset", "fast");
   const description = q("#work-launch-preset-uses").textContent;
   expect(description.includes("low thinking") && !description.includes(":low"), "duplicate effort in model name");
+  expect(!menuKit.shown("work-launch-pick").includes(":low") && menuKit.shown("work-launch-pick").endsWith(" · Low"),
+    "the model button lost or repeated the preset level: " + menuKit.shown("work-launch-pick"));
   select("model", primary);
   select("thinking", "medium");
   expect(q("#work-launch-preset").value === "fast", "primary change replaced the preset");

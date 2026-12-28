@@ -38,10 +38,10 @@ pub(super) fn unnamed(project: &str, harness: &str) -> String {
 }
 
 
-impl LiveWorkSession {
+impl session_choice::Choice {
     /// The lanes of Eva Native with the thinking level that was chosen for this session.
     pub(super) fn with_chosen_effort(&self, mut lanes: Vec<Lane>) -> Vec<Lane> {
-        if let Some(level) = crate::server_effort::for_session(&self.choice().agent_model) {
+        if let Some(level) = crate::server_effort::for_session(&self.agent_model) {
             lanes.iter_mut().for_each(|lane| crate::server_effort::choose(lane, level));
         }
         lanes
@@ -50,23 +50,32 @@ impl LiveWorkSession {
     /// How hard the model of a turn thinks, and why. A level that nobody chose for this session comes
     /// from the settings of the model.
     pub(super) fn effort_in_words(&self, effort: &eva_turns::Effort) -> String {
-        let chosen_here = crate::server_effort::for_session(&self.choice().agent_model).is_some();
+        let chosen_here = crate::server_effort::for_session(&self.agent_model).is_some();
         if chosen_here || effort.source != eva_turns::EffortSource::Chosen || !effort.instead_of.is_empty() {
             return effort.to_string();
         }
         format!("{}, set for this model", eva_router::effort_name(&effort.level))
     }
+}
 
+impl LiveWorkSession {
     /// Keep the model and thinking level the agent reports, so a page can show them at any time.
     pub(super) fn note_model(&self, model: &str, effort: &str) {
+        self.note_model_for(model, effort, None);
+    }
+
+    /// A retry from an earlier turn cannot overwrite the choice for the next message.
+    pub(super) fn note_model_for(&self, model: &str, effort: &str, choice: Option<&session_choice::Choice>) {
         if model.is_empty() {
             return;
         }
         if let Ok(conn) = self.db.open_conn() {
             let _ = conn.execute(
                 "UPDATE work_sessions SET current_model = ?1, current_effort = ?2
-                 WHERE id = ?3 AND (current_model <> ?1 OR current_effort <> ?2)",
-                params![model, effort, self.id],
+                 WHERE id = ?3 AND (current_model <> ?1 OR current_effort <> ?2)
+                   AND (?4 IS NULL OR (preset = ?4 AND model_effort = ?5))",
+                params![model, effort, self.id, choice.map(|c| &c.preset),
+                    choice.and_then(|c| crate::server_effort::for_session(&c.agent_model)).unwrap_or_default()],
             );
         }
     }

@@ -1,0 +1,273 @@
+//! An optional Cloudflare Access identity for the Work screen. This is separate
+//! from desktop access, account setup, agent permissions and machine pairing.
+//! The bearer middleware still runs first. No sign-in tokens are stored.
+use crate::config::EvaConfig;
+use axum::{extract::ConnectInfo, http::HeaderMap, Extension};
+use eva_worklevel::WorkLevel;
+use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::Read,
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Owner {
+    pub host: String,
+    pub team: String,
+    pub audience: String,
+    pub email: String,
+    #[serde(default)]
+    pub preselect: bool,
+}
+
+#[derive(Deserialize)]
+struct Identity {
+    email: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+fn single<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(key).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+impl Owner {
+    fn accepts(&self, headers: &HeaderMap, write: bool) -> bool {
+        let label = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 63
+                && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        };
+        let origin = format!("https://{}", self.host);
+        label(&self.team)
+            && self.host.contains('.')
+            && self.host.split('.').all(label)
+            && !self.audience.is_empty()
+            && self.email.contains('@')
+            && single(headers, "host") == Some(self.host.as_str())
+            && (if write || headers.contains_key("origin") {
+                single(headers, "origin") == Some(origin.as_str())
+            } else {
+                single(headers, "sec-fetch-site") == Some("same-origin")
+            })
+            && single(headers, "cf-access-authenticated-user-email")
+                .is_some_and(|s| s.eq_ignore_ascii_case(&self.email))
+            && single(headers, "authorization")
+                .is_some_and(|s| s.starts_with("Bearer ") && s.len() > 7)
+            && (!headers.contains_key("sec-fetch-site")
+                || single(headers, "sec-fetch-site") == Some("same-origin"))
+            && !headers
+                .get_all("sec-ch-ua-mobile")
+                .iter()
+                .any(|v| v != "?0")
+            && single(headers, "user-agent").is_some_and(|ua| {
+                let ua = ua.to_ascii_lowercase();
+                !["android", "iphone", "ipad", "ipod", "mobile"]
+                    .iter()
+                    .any(|s| ua.contains(s))
+            })
+            && crate::approvals_exec::client_via(headers) == "dashboard"
+            && single(headers, "cf-access-jwt-assertion").is_some()
+    }
+
+    fn confirms(&self, issuer: &str, jwt: &str, keys: &JwkSet) -> Option<()> {
+        let header = decode_header(jwt).ok()?;
+        if header.alg != Algorithm::RS256 {
+            return None;
+        }
+        let key = DecodingKey::from_jwk(keys.find(&header.kid?)?).ok()?;
+        let mut policy = Validation::new(Algorithm::RS256);
+        policy.set_issuer(&[issuer]);
+        policy.set_audience(&[&self.audience]);
+        policy.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        policy.validate_nbf = true;
+        policy.leeway = 0;
+        let id = decode::<Identity>(jwt, &key, &policy).ok()?.claims;
+        (id.kind == "app" && id.email.eq_ignore_ascii_case(&self.email)).then_some(())
+    }
+}
+
+trait PublicKeys {
+    fn load(&self, issuer: &str) -> Option<JwkSet>;
+}
+struct Access;
+impl PublicKeys for Access {
+    fn load(&self, issuer: &str) -> Option<JwkSet> {
+        let response = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout(Duration::from_secs(4))
+            .build()
+            .get(&format!("{issuer}/cdn-cgi/access/certs"))
+            .call()
+            .ok()?;
+        if response.status() != 200 {
+            return None;
+        }
+        serde_json::from_reader(response.into_reader().take(128 * 1024)).ok()
+    }
+}
+
+// Limit refreshes even on an unavailable endpoint. Never reuse stale keys after expiry.
+struct Cache {
+    issuer: String,
+    fetched: Instant,
+    keys: Option<Arc<JwkSet>>,
+}
+impl Cache {
+    fn fresh(&self, issuer: &str) -> bool {
+        let ttl = if self.keys.is_some() { 300 } else { 15 };
+        self.issuer == issuer && self.fetched.elapsed() < Duration::from_secs(ttl)
+    }
+}
+
+async fn public_keys(
+    slot: &tokio::sync::Mutex<Option<Cache>>,
+    issuer: &str,
+    source: impl PublicKeys + Send + 'static,
+) -> Option<Arc<JwkSet>> {
+    let mut slot = slot.lock().await;
+    if let Some(old) = slot.as_ref().filter(|c| c.fresh(issuer)) {
+        return old.keys.clone();
+    }
+    let target = issuer.to_owned();
+    let keys = tokio::task::spawn_blocking(move || source.load(&target))
+        .await
+        .ok()?
+        .map(Arc::new);
+    *slot = Some(Cache {
+        issuer: issuer.to_owned(),
+        fetched: Instant::now(),
+        keys: keys.clone(),
+    });
+    keys
+}
+
+pub(crate) async fn verified(
+    cfg: &EvaConfig,
+    level: WorkLevel,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+    write: bool,
+) -> bool {
+    let Some(owner) = cfg.server.work_access.as_ref() else {
+        return false;
+    };
+    if level != WorkLevel::Turbo
+        || !peer.is_some_and(|p| p.0 .0.ip().is_loopback())
+        || !owner.accepts(headers, write)
+    {
+        return false;
+    }
+    let issuer = format!("https://{}.cloudflareaccess.com", owner.team);
+    static KEYS: OnceLock<tokio::sync::Mutex<Option<Cache>>> = OnceLock::new();
+    let slot = KEYS.get_or_init(|| tokio::sync::Mutex::new(None));
+    public_keys(slot, &issuer, Access)
+        .await
+        .and_then(|k| owner.confirms(&issuer, single(headers, "cf-access-jwt-assertion")?, &k))
+        .is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn demo() -> (Owner, HeaderMap) {
+        let owner = Owner {
+            host: "hub.example.com".into(),
+            team: "demo".into(),
+            audience: "demo-app".into(),
+            email: "owner@example.com".into(),
+            preselect: false,
+        };
+        let mut h = HeaderMap::new();
+        for (k, v) in [
+            ("host", "hub.example.com"),
+            ("origin", "https://hub.example.com"),
+            ("cf-access-authenticated-user-email", "owner@example.com"),
+            ("cf-access-jwt-assertion", "invalid"),
+            ("user-agent", "Mozilla/5.0"),
+            ("authorization", "Bearer demo"),
+            ("sec-fetch-site", "same-origin"),
+        ] {
+            h.insert(k, v.parse().unwrap());
+        }
+        (owner, h)
+    }
+
+    #[test]
+    fn hub_needs_one_desktop_origin_and_the_configured_identity() {
+        let (owner, h) = demo();
+        assert!(owner.accepts(&h, true));
+        for key in [
+            "host",
+            "origin",
+            "cf-access-authenticated-user-email",
+            "cf-access-jwt-assertion",
+            "authorization",
+        ] {
+            let mut changed = h.clone();
+            changed.append(key, h[key].clone());
+            assert!(!owner.accepts(&changed, true), "{key}");
+            changed.remove(key);
+            assert!(!owner.accepts(&changed, true), "{key}");
+        }
+        for (key, value) in [
+            ("origin", "https://else.example.com"),
+            ("host", "else.example.com"),
+            ("cf-access-authenticated-user-email", "other@example.com"),
+            ("user-agent", "Mozilla/5.0 Mobile"),
+            ("x-eva-client", "telegram"),
+            ("sec-fetch-site", "cross-site"),
+        ] {
+            let mut changed = h.clone();
+            changed.insert(key, value.parse().unwrap());
+            assert!(!owner.accepts(&changed, true), "{key}");
+        }
+        let mut read = h;
+        read.remove("origin");
+        assert!(owner.accepts(&read, false));
+        assert!(owner
+            .confirms("https://example.com", "invalid", &JwkSet { keys: vec![] })
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_bearer_and_forwarded_email_never_replace_a_verified_access_token() {
+        let (owner, h) = demo();
+        let mut cfg = EvaConfig::default();
+        let peer = Some(Extension(ConnectInfo("127.0.0.1:4310".parse().unwrap())));
+        assert!(!verified(&cfg, WorkLevel::Turbo, peer.clone(), &h, true).await);
+        cfg.server.work_access = Some(owner);
+        assert!(!verified(&cfg, WorkLevel::Balanced, peer, &h, true).await);
+        assert!(!verified(&cfg, WorkLevel::Turbo, None, &h, true).await);
+        let remote = Some(Extension(ConnectInfo("192.0.2.10:4310".parse().unwrap())));
+        assert!(!verified(&cfg, WorkLevel::Turbo, remote, &h, true).await);
+    }
+
+    #[tokio::test]
+    async fn rotation_never_uses_an_expired_or_different_teams_key_set() {
+        #[derive(Clone, Default)]
+        struct Keys(Arc<AtomicUsize>);
+        impl PublicKeys for Keys {
+            fn load(&self, _: &str) -> Option<JwkSet> {
+                (self.0.fetch_add(1, Ordering::Relaxed) == 0).then_some(JwkSet { keys: vec![] })
+            }
+        }
+        let source = Keys::default();
+        let slot = tokio::sync::Mutex::new(None);
+        assert!(public_keys(&slot, "a", source.clone()).await.is_some());
+        assert!(public_keys(&slot, "a", source.clone()).await.is_some());
+        slot.lock().await.as_mut().unwrap().fetched -= Duration::from_secs(301);
+        assert!(public_keys(&slot, "a", source.clone()).await.is_none());
+        assert!(public_keys(&slot, "a", source.clone()).await.is_none());
+        assert!(public_keys(&slot, "b", source.clone()).await.is_none());
+        assert_eq!(source.0.load(Ordering::Relaxed), 3);
+    }
+}

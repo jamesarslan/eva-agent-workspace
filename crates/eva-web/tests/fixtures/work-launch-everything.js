@@ -13,12 +13,12 @@
   };
   const prior = window.fetch;
   const creates = [], folders = [];
-  let finishFolder;
+  let finishFolder, hub = false;
   window.fetch = async (path, opts = {}) => {
     const url = new URL(path, location.href);
     check(url.origin === location.origin, "external request");
     if (url.pathname === "/api/asking-off/offer") {
-      return Response.json({ offered:true, reason:null, warning:"It can delete things.", never:"Eva never wipes a disk.",
+      return Response.json({ offered:!hub, native_work:hub, preselect:hub, reason:null, warning:"It can delete things.", never:"Eva never wipes a disk.",
         boxes:[{ id:"in_my_name", label:"Ask before paying", ticked:true }, { id:"deletes", label:"Ask before deleting", ticked:true }] });
     }
     if (url.pathname === "/api/local/projects" && opts.method === "POST") {
@@ -50,6 +50,20 @@
     field.dispatchEvent(new Event("change", { bubbles:true }));
   };
   try {
+    const { everythingChoice } = await import("/ui/work-launch.js");
+    hub = true;
+    const owner = everythingChoice(() => {});
+    owner.sync(true, true);
+    await wait(() => owner.chosen(), "the verified owner's Native setting");
+    owner.sync(true, false);
+    check(owner.box.hidden && !owner.chosen(), "owner access leaked to another program");
+    owner.sync(true, true);
+    check(!owner.chosen(), "owner grant returned after switching programs");
+    const draft = everythingChoice(() => {}, null, false);
+    draft.sync(true, true);
+    await wait(() => !draft.box.hidden, "hub choice after restoring a draft");
+    check(!draft.chosen(), "restoring a draft preselected full access");
+    hub = false;
     location.hash = "#/work";
     await open();
     check(!q("#work-new-folder-name"), "asked for a folder name too early");
