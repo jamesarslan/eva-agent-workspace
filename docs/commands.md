@@ -1031,6 +1031,14 @@ preset. Selecting a preset lets the main model assign independent checks to
 read-only helpers. Helpers can make additional model calls. Pass `--no-workers`
 to use only the main model.
 
+To get a plan before any edits, use `eva run --preset coding --plan-first "Repair the date parser"`.
+The preset's helper gets the text of the request and can inspect the project. It cannot
+run commands, edit files or delegate. The primary gets the report as advice for this
+run. The report stays out of the saved conversation. The helper uses up to five steps
+and a final report from the first turn's budget. Choose at least three steps. Eva starts
+no more helpers, even when a check fails. If the planner cannot return a report, the
+primary can continue alone. Look for `eva-plan-first` in the stream of tool events.
+
 For a new folder conversation or run, `--preset NAME` wins over the folder choice.
 Otherwise an explicit model, a resumed conversation or the model chosen last in this
 folder takes priority over the Native default. In those cases helpers use the same
@@ -1083,7 +1091,32 @@ With `--check "COMMAND"` your own command decides when the work is done. Eva run
 - When it fails, the model gets the exit code and what the command printed (the start and the larger part of the end when that is long), in a message that is marked as written by Eva. Then it goes on in the same conversation.
 - `--check-rounds <N>` says how often the check may run (default `3`). When it fails the last time, the run ends with exit code `6`.
 
-The check takes its command only from your command line, never from the folder or the model. It runs without asking and with your rights, also when it runs files that the model wrote, such as tests or a `Makefile`. It is a line for `sh`, or for `cmd` on Windows, where it cannot hold double quotes. It may run as long as `--command-timeout` says; after that it is stopped and counts as failed. A program that the check starts in the background and leaves behind keeps running, so stop it in the check itself. `--max-steps` counts for each round. The check does not run when a turn ends at a limit, with an error or with Ctrl+C.
+**Offline project commands.** For a new foreground Native run, use a disposable
+project copy without credentials. For example, from a Python project with its
+dependencies already available to the system Python, run
+
+```sh
+eva run --allow files --sandbox-commands --check "python3 -m unittest discover" "Repair the date parser"
+```
+
+This grants the model permission to change files and run commands without asking
+inside the copy. It requires at least Balanced access. It applies to the model's
+commands and your independent `--check`, including retries. Both see the same
+project files, so use a separate grader if you need tests the model cannot change.
+A command can delete project files. Each command gets a fresh temporary home,
+system tools and no network. The parent still contacts your chosen model and
+can send it project text and command output.
+
+Eva checks for a working sandbox before starting. Use macOS with `sandbox-exec`
+or Linux with Bubblewrap and user namespaces. On macOS, programs can see
+file metadata outside the project. This is a command sandbox, not a virtual
+machine. Use a clean copy without links, special files, nested repositories
+or local secrets. Git metadata is hidden. Package downloads, tools installed
+only in your home and document conversion are unavailable. This mode turns
+off web tools, plugins, memory and kits. Extra folders, custom step programs,
+full access, background runs and resumed sessions are incompatible.
+
+**Checks without the sandbox.** The check takes its command only from your command line, never from the folder or the model. By default it runs without asking and with your rights, also when it runs files that the model wrote, such as tests or a `Makefile`. It is a line for `sh`, or for `cmd` on Windows, where it cannot hold double quotes. It may run as long as `--command-timeout` says; after that it is stopped and counts as failed. A program that the check starts in the background and leaves behind keeps running, so stop it in the check itself. `--max-steps` counts for each round. The check does not run when a turn ends at a limit, with an error or with Ctrl+C.
 
 What it prints:
 
@@ -1123,7 +1156,7 @@ The exit code says how it ended:
 | `6` | Finished, but the check still fails |
 | `130` | Stopped with Ctrl+C, or with SIGTERM on Unix |
 
-Key options (`--file`, `--output-format`, `--check` and `--check-rounds` are only for `eva run`; `eva chat` has the others too):
+Key options (`--plan-first`, `--sandbox-commands`, `--file`, `--output-format`, `--check` and `--check-rounds` are only for `eva run`; `eva chat` has the others too):
 
 - `--file <PATH>`: send this file along (may be repeated).
 - `--check <COMMAND>`, `--check-rounds <N>`: let a command decide when the work is done (see above).

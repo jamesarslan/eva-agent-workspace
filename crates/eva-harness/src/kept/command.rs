@@ -197,7 +197,12 @@ impl Kept {
         drop(starting);
         let started_wall = SystemTime::now();
         let mut shared = self.copies.lock().unwrap_or_else(|e| e.into_inner());
-        let (git, mut looked) = GitBefore::take(workspace.root(), &copies, &mut shared.index).unzip();
+        // Git may invoke a configured file monitor or filter on the host.
+        let (git, mut looked) = if workspace.commands_sandboxed() {
+            (None, None)
+        } else {
+            GitBefore::take(workspace.root(), &copies, &mut shared.index).unzip()
+        };
         let changed = looked
             .as_mut()
             .map(|looked| {

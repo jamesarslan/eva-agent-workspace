@@ -782,6 +782,8 @@ pub(crate) fn instruction(directives: &eva_helpers::Directives, no_workers: bool
 
 /// Parameters for building a live per-turn `TaskTool` in folder chat or `eva run`.
 pub(crate) struct TurnTaskParams {
+    /// Run one bounded planning pass with only built-in read tools.
+    pub(crate) planner: bool,
     /// Interactive folder tools remain available unless a preset is offering read-only checks.
     pub(crate) folder_tools: bool,
     pub(crate) plugins: Option<Arc<crate::plugin_bridge::PluginBridge>>,
@@ -805,6 +807,7 @@ pub(crate) struct TurnTaskParams {
 /// shared approvals, shared usage meter, and conversation-scoped `FolderHelpers`.
 pub(crate) fn build_turn_task_tool(params: TurnTaskParams) -> TaskTool {
     let TurnTaskParams {
+        planner,
         folder_tools,
         plugins,
         connection_lane,
@@ -824,7 +827,7 @@ pub(crate) fn build_turn_task_tool(params: TurnTaskParams) -> TaskTool {
     } = params;
 
     // A read-only lane cannot receive the command tool even in an explicit swarm.
-    let folder_tools = folder_tools && !connection_lane.read_only;
+    let folder_tools = folder_tools && !planner && !connection_lane.read_only;
     let lane: CurrentLane = Arc::new(Mutex::new(Some(connection_lane)));
     let secrets: Arc<dyn eva_harness::ToolSecretHook> = Arc::new(Hidden::new(eva_data_dir()));
     let observer = TurnObserver::new(Arc::clone(&helpers), conversation_model);
@@ -877,7 +880,9 @@ pub(crate) fn build_turn_task_tool(params: TurnTaskParams) -> TaskTool {
         )
     });
 
-    tool = if folder_tools {
+    tool = if planner {
+        tool.with_planner(args.max_steps)
+    } else if folder_tools {
         tool.with_folder(Duration::from_secs(args.command_timeout), move |_| {
             let mut tools = folder_helper_tools(&tool_args, &tool_settings, &tool_asking);
             if let Some(bridge) = &tool_bridge {
@@ -919,6 +924,7 @@ pub(crate) fn for_folder_turn(
     send: &Sender<TurnEvent>,
 ) -> TaskTool {
     build_turn_task_tool(TurnTaskParams {
+        planner: false,
         folder_tools,
         plugins,
         connection_lane: connection.helper_lane(),
@@ -1226,6 +1232,7 @@ mod tests {
             let settings = crate::settings_cmd::load_settings(&Default::default()).unwrap();
             let _ = eva_worklevel::set(data, eva_worklevel::WorkLevel::Balanced, eva_worklevel::SetFrom::Computer);
             build_turn_task_tool(TurnTaskParams {
+                planner: false,
                 folder_tools: true,
                 plugins: None,
                 connection_lane: test_lane(url),

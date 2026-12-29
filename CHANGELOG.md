@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- In a foreground Native run, use `--plan-first` with a preset for one read-only investigation before edits. Use `--sandbox-commands --allow files` in a disposable project to run commands and checks offline on supported macOS and Linux systems. [Examples and limits](docs/commands.md#eva-run)
+
 - Choose a [Native preset](docs/models-and-lanes.md#native-presets) in Models or with `eva native`. Chat, Work, the terminal, bots and routines can share a main model and a read-only worker. Pinned models keep their own settings. Run `eva run --no-workers` to work alone.
 
 ### Fixed

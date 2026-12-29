@@ -109,7 +109,21 @@ fn serve(mut stream: TcpStream, places: usize, levels: &[&str], requests: &Mutex
         stream,
         "HTTP/1.1 200 OK\r\nServer: llama.cpp\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
     );
-    let reply = if has_task && !has_tool_result && user_text.to_ascii_lowercase().contains("spawn") {
+    let planning = messages.iter().any(|m| m["role"] == "system" && m["content"].to_string().contains("read-only planner"));
+    let reply = if planning && !has_tool_result {
+        let call = json!({
+            "index": 0, "id": "inspect", "type": "function",
+            "function": {"name": "read_file", "arguments": json!({"path":"entry.txt"}).to_string()}
+        });
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]})
+    } else if !has_tool_result && user_text == "Run the fixture command" {
+        let line = "printf done > result.txt && ! cat ../outside.txt";
+        let call = json!({
+            "index": 0, "id": "test-command", "type": "function",
+            "function": {"name": "run_command", "arguments": json!({"program":"sh", "args":["-c", line]}).to_string()}
+        });
+        json!({"choices": [{"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]})
+    } else if has_task && !has_tool_result && user_text.to_ascii_lowercase().contains("spawn") {
         let args = json!({
             "tasks": [
                 {"name": "Alpha", "task": "Inspect alpha"},
@@ -177,6 +191,54 @@ fn tool_names(req: &Value) -> Vec<String> {
         .flatten()
         .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
         .collect()
+}
+
+#[test]
+fn sandbox_commands_refuses_wider_grants_and_host_programs_before_model_use() {
+    let place = Place::new();
+    let server = ScriptedServer::start(1, vec![]);
+    assert!(place.cli(&["level", "balanced"]).0);
+    for args in [
+        vec!["--sandbox-commands"],
+        vec!["--sandbox-commands", "--allow", "all"],
+        vec!["--sandbox-commands", "--allow", "files", "--add-dir", ".."],
+        vec!["--sandbox-commands", "--allow", "files", "--background"],
+        vec!["--sandbox-commands", "--allow", "files", "--kit", "demo"],
+    ] {
+        let (ok, out, err) = place.run(&server.url, &[&args[..], &["Check the project"]].concat());
+        assert!(!ok && format!("{out}{err}").contains("sandbox-commands"), "{out} {err}");
+    }
+    assert!(place.cli(&["settings", "set", "programs.after_step", "echo demo"]).0);
+    let (ok, out, err) = place.run(&server.url, &["--sandbox-commands", "--allow", "files", "Check the project"]);
+    assert!(!ok && format!("{out}{err}").contains("custom step"), "{out} {err}");
+    assert!(server.requests().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sandbox_commands_confines_model_and_check_and_leaves_plain_runs_strict() {
+    let place = Place::new();
+    let server = ScriptedServer::start(4, vec![]);
+    let result_file = place.at("demo-repo/result.txt");
+    std::fs::write(place.at("outside.txt"), "outside the project").unwrap();
+    assert!(place.cli(&["level", "balanced"]).0);
+    let permissions = ["--allow", "files", "--ask", "everything", "--output-format", "stream-json"];
+    let request = "Run the fixture command";
+    let (ok, out, err) = place.run(&server.url, &[&permissions[..], &[request]].concat());
+    assert!(!ok && !result_file.exists(), "{out} {err}");
+    let refused: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+    assert!(!refused["refused"].as_array().unwrap().is_empty(), "{out}");
+
+    let check = r#"test "$(cat result.txt)" = done && ! cat ../outside.txt && printf checked > check.txt"#;
+    let scoped = ["--sandbox-commands", "--check", check, "--check-rounds", "1", request];
+    let (ok, out, err) = place.run(&server.url, &[&permissions[..], &scoped].concat());
+    assert!(ok, "{out} {err}");
+    let stream: Vec<Value> = out.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(stream.iter().any(|e| e["type"] == "tool_finished" && e["name"] == "run_command" && e["ok"] == true), "{out}");
+    assert_eq!(stream.last().unwrap()["checks"][0]["passed"], true, "{out}");
+    assert_eq!(std::fs::read_to_string(result_file).unwrap(), "done");
+    assert_eq!(std::fs::read_to_string(place.at("demo-repo/check.txt")).unwrap(), "checked");
+    assert!(!out.contains("outside the project"));
 }
 
 #[test]
@@ -277,6 +339,111 @@ enabled = true
 base_url = "{}"
 model = "demo-model"
 "#, primary.url, worker.url)
+}
+
+#[test]
+fn plan_first_counts_one_read_only_investigation_before_the_primary_and_keeps_it_out_of_history() {
+    let primary = ScriptedServer::start(4, vec![]);
+    let worker = ScriptedServer::start(4, vec![]);
+    let place = Place::new();
+    std::fs::write(place.at("data/eva.toml"), preset_lanes(&primary, &worker)).unwrap();
+    std::fs::write(place.at("demo-repo/entry.txt"), "Local evidence").unwrap();
+    assert!(place.cli(&["level", "balanced"]).0);
+    let (ok, _, err) = place.cli(&["native", "add", "coding", "--primary", "main", "--worker", "fast"]);
+    assert!(ok, "{err}");
+    let request = "swarm: spawn two checks";
+    let (ok, out, err) = place.cli(&[
+        "run", "--preset", "coding", "--plan-first", "--max-steps", "7",
+        "--ask", "everything", "--allow", "files", "--output-format", "stream-json", request,
+    ]);
+    assert!(ok, "{out} {err}");
+    let stream: Vec<Value> = out.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let events: Vec<_> = stream.iter().filter(|v| v["tool_call_id"] == "eva-plan-first").collect();
+    assert_eq!(events.len(), 2, "{out}");
+    assert_eq!(events[0]["type"], "tool_started");
+    assert_eq!(events[1]["type"], "tool_finished");
+    assert_eq!(events[1]["ok"], true);
+    for event in events {
+        assert_eq!(event["name"], "task");
+        assert!(event["summary"].as_str().unwrap().contains("demo-model"));
+    }
+    let result = stream.last().unwrap();
+    assert_eq!(result["helpers_started"], 1);
+    assert_eq!(result["steps"], 3);
+    assert_eq!(result["usage"]["requests"], 3);
+    let helpers = worker.requests();
+    assert_eq!(helpers.len(), 2);
+    assert!(helpers[1]["messages"].to_string().contains("Local evidence"));
+    for helper in &helpers {
+        let tools = tool_names(helper);
+        assert!(tools.iter().any(|t| t == "read_file"));
+        assert!(tools.iter().all(|t| matches!(t.as_str(), "read_file" | "list_dir" | "search_files")), "{tools:?}");
+    }
+    let calls = primary.requests();
+    assert_eq!(calls.len(), 1);
+    assert!(!tool_names(&calls[0]).iter().any(|name| name == "task"));
+    let messages = calls[0]["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|m| m["role"] == "user" && m["content"].to_string().contains("Combined findings")));
+    assert_eq!(messages.last().unwrap()["content"], request);
+    let session = result["session_id"].as_str().unwrap();
+    let (ok, _, err) = place.cli(&["run", "--session", session, "Continue"]);
+    assert!(ok, "{err}");
+    assert!(!primary.requests()[1]["messages"].to_string().contains("Combined findings"));
+    assert_eq!(worker.requests().len(), 2);
+}
+
+#[test]
+fn plan_first_rejects_conflicting_flags_and_reports_when_a_request_is_too_long() {
+    let place = Place::new();
+    let server = ScriptedServer::start(4, vec![]);
+    std::fs::write(place.at("data/eva.toml"), preset_lanes(&server, &server)).unwrap();
+    assert!(place.cli(&["native", "add", "coding", "--primary", "main"]).0);
+    for args in [
+        vec!["run", "--plan-first", "test"],
+        vec!["run", "--plan-first", "--preset", "coding", "--no-workers", "test"],
+        vec!["run", "--plan-first", "--preset", "coding", "--background", "test"],
+        vec!["run", "--plan-first", "--preset", "coding", "--max-steps", "2", "test"],
+    ] {
+        assert!(!place.cli(&args).0, "{args:?}");
+    }
+    assert!(server.requests().is_empty());
+    let (ok, out, err) = place.cli(&[
+        "run", "--plan-first", "--preset", "coding", "--output-format", "stream-json", &"long ".repeat(1300),
+    ]);
+    assert!(ok, "{out} {err}");
+    let stream: Vec<Value> = out.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(stream.iter().any(|event| event["type"] == "tool_finished" && event["name"] == "task" && event["ok"] == false));
+    assert_eq!(stream.last().unwrap()["helpers_started"], 0);
+    let calls = server.requests();
+    assert_eq!(calls.len(), 1);
+    assert!(!tool_names(&calls[0]).iter().any(|name| name == "task"));
+    assert!(calls[0]["messages"].to_string().contains("did not return a report"));
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_first_counts_the_last_tool_free_report_and_never_replans_on_a_failed_check() {
+    let place = Place::new();
+    let server = ScriptedServer::start(4, vec![]);
+    std::fs::write(place.at("data/eva.toml"), preset_lanes(&server, &server)).unwrap();
+    std::fs::write(place.at("demo-repo/entry.txt"), "Local evidence").unwrap();
+    assert!(place.cli(&["native", "add", "coding", "--primary", "main"]).0);
+    let (ok, out, err) = place.cli(&[
+        "run", "--plan-first", "--preset", "coding", "--max-steps", "3",
+        "--check", "exit 1", "--check-rounds", "2", "--output-format", "json", "Fix this",
+    ]);
+    assert!(!ok, "{out} {err}");
+    let result: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(result["checks"].as_array().unwrap().len(), 2, "{out} {err}");
+    assert_eq!(result["helpers_started"], 1);
+    assert_eq!(result["usage"]["requests"], 4);
+    assert_eq!(result["steps"], 4);
+    let calls = server.requests();
+    assert_eq!(calls.len(), 4);
+    assert!(tool_names(&calls[1]).is_empty(), "final planner report has no tools");
+    assert!(calls[2]["messages"].to_string().contains("Combined findings"));
+    assert!(!calls[3]["messages"].to_string().contains("Combined findings"));
+    assert!(calls.iter().all(|call| !tool_names(call).iter().any(|name| name == "task")));
 }
 
 #[test]

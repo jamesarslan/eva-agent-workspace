@@ -127,9 +127,14 @@ fn read_file(args: &Value, ctx: &ToolContext<'_>, machine: Arc<dyn Machine>) -> 
         ));
     }
 
-    let shown = match eva_files::read(&resolved, raw_path, machine, ctx.cancel) {
-        Ok(shown) => shown,
-        Err(why) => return ToolOutput::err(format!("'{raw_path}' was not read. {why}")),
+    // Document conversion may start host programs. Only read text in a sandbox.
+    let shown = if ctx.workspace.commands_sandboxed() {
+        None
+    } else {
+        match eva_files::read(&resolved, raw_path, machine, ctx.cancel) {
+            Ok(shown) => shown,
+            Err(why) => return ToolOutput::err(format!("'{raw_path}' was not read. {why}")),
+        }
     };
     let (content, about, pictures) = match shown {
         Some(shown) if shown.text.trim().is_empty() => {

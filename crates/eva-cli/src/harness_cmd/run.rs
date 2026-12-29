@@ -64,6 +64,14 @@ pub(crate) struct RunArgs {
     #[arg(long)]
     background: bool,
 
+    /// Ask the preset's worker to inspect the folder before the primary starts. One read-only plan, no further helpers.
+    #[arg(long, requires = "preset", conflicts_with_all = ["no_workers", "background"])]
+    plan_first: bool,
+
+    /// Allow offline commands without prompting in a disposable project (requires --allow files). Confines --check too. Needs macOS sandbox-exec or Linux Bubblewrap.
+    #[arg(long, requires = "allow", conflicts_with_all = ["background", "yolo", "add_dirs", "session", "continue_session", "plugins", "all_plugins", "allow_tools", "kits"])]
+    sandbox_commands: bool,
+
     #[command(flatten)]
     check: CheckArgs,
 
@@ -272,6 +280,12 @@ fn should_print_run_footer(
 /// preserved faithfully by `eva-d` Work. Fails clearly before doing any work rather than silently
 /// dropping flags, limits, prompts, workspace additions, or permission overrides.
 pub(super) fn check_background_args(args: &RunArgs) -> Result<(), String> {
+    if args.sandbox_commands {
+        return Err("The command sandbox is only available in foreground runs.".into());
+    }
+    if args.plan_first {
+        return Err("`--plan-first` needs a foreground run.".into());
+    }
     if args.check.is_configured() {
         return Err("`--check` cannot be used with `--background`.".into());
     }
@@ -560,7 +574,20 @@ fn run_in_background(_args: &RunArgs, _format: OutputFormat) -> io::Result<ExitC
 /// Do the task and fill in the report. The inner error is one for the person or script, the outer
 /// one means that nobody reads the output any more.
 fn work(args: &RunArgs, view: View, report: &mut Report, moved_to_background: &mut bool) -> io::Result<Result<u8, Failure>> {
-    let common = &args.common;
+    let mut scoped;
+    let common = if args.sandbox_commands {
+        if !matches!(args.common.allow, Some(super::AllowArg::Files)) {
+            return Ok(Err(Failure::new(EXIT_BAD_ARGUMENTS, "Use --sandbox-commands with --allow files and a disposable project folder.")));
+        }
+        scoped = args.common.clone();
+        scoped.sandbox_commands = true;
+        scoped.no_plugins = true;
+        scoped.no_web = true;
+        scoped.no_kits = true;
+        &scoped
+    } else {
+        &args.common
+    };
     let check = match args.check.check(common.command_limit()) {
         Ok(check) => check,
         Err(failure) => return Ok(Err(failure)),
@@ -569,6 +596,9 @@ fn work(args: &RunArgs, view: View, report: &mut Report, moved_to_background: &m
     if let Err(message) = check_args(common) {
         return Ok(Err(Failure::new(EXIT_BAD_ARGUMENTS, message)));
     }
+    if args.plan_first && common.max_steps < 3 {
+        return Ok(Err(Failure::new(EXIT_BAD_ARGUMENTS, "`--plan-first` needs at least 3 steps.")));
+    }
     // Holds a piped file until the run is over.
     let mut pasted = Pasted::new();
     let (task, files) = match asked(args, &mut pasted) {
@@ -576,6 +606,9 @@ fn work(args: &RunArgs, view: View, report: &mut Report, moved_to_background: &m
         Err(message) => return Ok(Err(Failure::new(EXIT_BAD_ARGUMENTS, message))),
     };
     if let Some(chosen) = crate::front::programs::resolve_run_target(&crate::eva_data_dir(), common) {
+        if args.sandbox_commands || args.plan_first {
+            return Ok(Err(Failure::new(EXIT_BAD_ARGUMENTS, "Choose an Eva Native model for sandboxed commands or planning.")));
+        }
         let folder = crate::harness_cmd::resolve_workspace(common.workspace.as_deref())
             .map(|w| w.root().to_path_buf())
             .map_err(Failure::from)
@@ -633,6 +666,7 @@ fn work(args: &RunArgs, view: View, report: &mut Report, moved_to_background: &m
         Ok(run) => run,
         Err(failure) => return Ok(Err(failure)),
     };
+    run.plan_first = args.plan_first;
     let refusals = Arc::new(Mutex::new(Refusals::default()));
     run.approval = noting_refusals(run.approval, Arc::clone(&refusals), never(&run.folder));
     report.model = Some(run.connection.model.clone());
