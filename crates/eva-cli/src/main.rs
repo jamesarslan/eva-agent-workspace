@@ -434,7 +434,7 @@ const COMMAND_GROUPS: &[HelpCommandGroup] = &[
             },
             HelpCommandEntry {
                 name: "update",
-                summary: "Check installed version, install mode, and safe upgrade instructions",
+                summary: "Update Eva or show upgrade steps. Use --check to only check",
             },
             #[cfg(not(feature = "full"))]
             HelpCommandEntry {
@@ -533,7 +533,7 @@ Build (tune and manage):
   recommend   Recommend what local model this computer can run
   engines     Inspect, plan, install, or check updates for local model engines
   hardware    Show this computer's processor, memory, and GPUs
-  update      Check installed version, install mode, and safe upgrade instructions
+  update      Update Eva or show upgrade steps. Use --check to only check
   shortcut    Create, preview, or remove a desktop shortcut for Eva
   hook        Run fast safety checks for coding agent tool calls
   version     Print the version of eva
@@ -581,7 +581,7 @@ Build (tune and manage):
   lanes       List, add, enable, disable, reorder, or remove models
   settings    Show, set, or unset Eva's model and provider settings
   endpoints   Find running model servers on this computer, or check one address
-  update      Check installed version, install mode, and safe upgrade instructions
+  update      Update Eva or show upgrade steps. Use --check to only check
   forget      Delete all chats, settings and saved keys of Eva on this computer
   version     Print the version of eva
   help        Print this message or the help of the given subcommand(s)
