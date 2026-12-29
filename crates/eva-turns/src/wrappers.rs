@@ -55,6 +55,10 @@ impl Tool for SharedTool {
     fn run(&self, args: Value, ctx: &ToolContext<'_>) -> ToolOutput {
         self.0.run(args, ctx)
     }
+
+    fn run_with_budget(&self, args: Value, ctx: &ToolContext<'_>, remaining: usize) -> (ToolOutput, usize) {
+        self.0.run_with_budget(args, ctx, remaining)
+    }
 }
 
 /// Replaces the start and finish summaries of a tool with plain-language phrases derived from
@@ -108,6 +112,12 @@ impl Tool for PlainTool {
         out.summary = tool_finish_phrase(self.0.name(), &args, &out);
         out
     }
+
+    fn run_with_budget(&self, args: Value, ctx: &ToolContext<'_>, remaining: usize) -> (ToolOutput, usize) {
+        let (mut out, steps) = self.0.run_with_budget(args.clone(), ctx, remaining);
+        out.summary = tool_finish_phrase(self.0.name(), &args, &out);
+        (out, steps)
+    }
 }
 
 #[cfg(test)]
@@ -146,6 +156,9 @@ mod tests {
         fn run(&self, _: Value, _: &ToolContext<'_>) -> ToolOutput {
             ToolOutput::ok("done", "Probed")
         }
+        fn run_with_budget(&self, _: Value, _: &ToolContext<'_>, remaining: usize) -> (ToolOutput, usize) {
+            (ToolOutput::ok(format!("{remaining} available"), "Probed"), remaining.min(2))
+        }
         fn spec(&self) -> ToolSpec {
             spec("own spec")
         }
@@ -174,6 +187,20 @@ mod tests {
             for size in [PromptSize::Compact, PromptSize::Standard, PromptSize::Full] {
                 assert_eq!(tool.spec_for(size), Probe.spec_for(size), "{wrapper}");
             }
+        }
+    }
+
+    #[test]
+    fn wrappers_forward_the_remaining_steps_and_report_the_actual_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = eva_harness::Workspace::new(dir.path()).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let ctx = ToolContext::new(&workspace, &cancel);
+        let nested = PlainTool(Box::new(SharedTool(Arc::new(Probe))));
+        for remaining in [0, 1, 7] {
+            let (output, charged) = nested.run_with_budget(json!({}), &ctx, remaining);
+            assert_eq!(output.content, format!("{remaining} available"));
+            assert_eq!(charged, remaining.min(2));
         }
     }
 

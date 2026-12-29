@@ -1031,6 +1031,15 @@ preset. Selecting a preset lets the main model assign independent checks to
 read-only helpers. Helpers can make additional model calls. Pass `--no-workers`
 to use only the main model.
 
+With `eva run --preset coding --auto-plan "Repair the date parser"`, the primary
+decides whether to ask the preset's worker for one read-only plan. It can start
+working immediately or ask after inspecting the project. Look for a `task` call
+and `helpers_started` in the JSON output. The worker sees the assignment the
+primary sends it. The tool result becomes part of the conversation. Planning
+shares the primary's step budget and leaves room for the primary to respond.
+Use at least four steps. If there are too few left for a plan, Eva declines the
+call. The choice is available only in the first turn of a new foreground run.
+
 To get a plan before any edits, use `eva run --preset coding --plan-first "Repair the date parser"`.
 The preset's helper gets the text of the request and can inspect the project. It cannot
 run commands, edit files or delegate. The primary gets the report as advice for this
@@ -1038,6 +1047,12 @@ run. The report stays out of the saved conversation. The helper uses up to five 
 and a final report from the first turn's budget. Choose at least three steps. Eva starts
 no more helpers, even when a check fails. If the planner cannot return a report, the
 primary can continue alone. Look for `eva-plan-first` in the stream of tool events.
+
+Both planning options replace the usual team of helpers. Select just one.
+At the investigation limit the planner gets a final request without tools.
+For that reply to count as complete, the planner must identify a file and
+symbol it saw together, propose a change and give a check and its expected
+result. A partial report can still help. The primary should verify the plan.
 
 For a new folder conversation or run, `--preset NAME` wins over the folder choice.
 Otherwise an explicit model, a resumed conversation or the model chosen last in this
@@ -1134,7 +1149,7 @@ The final object always has these fields, also when the run failed:
 | `stop_reason` | How the last turn ended: `completed`, `max_steps`, `no_progress`, `length_limit`, `cancelled`, or `error` when the run failed |
 | `steps`, `tool_calls` | Replies of the model, and the tools it started |
 | `helpers_started` | Helpers that started during this run, across all check rounds. A queued assignment that never started counts as zero. |
-| `usage` | `requests`, `tokens_in`, `tokens_cached` (the part of `tokens_in` that the service had kept) and `tokens_out`, added up over the run. A service that does not count tokens leaves `0` |
+| `usage` | `requests`, `tokens_in`, `tokens_cached` (the part of `tokens_in` that the service had kept) and `tokens_out`, added up over the run. A service that does not count tokens leaves `0`. If OpenRouter reports the cost of every reply so far, `reported_cost_usd` gives their sum, including helper replies |
 | `refused` | Steps that were not allowed, each one once |
 | `session_id` | Pass it to `--session` to go on. `null` when there is no chat, or when it could not be saved, for example because the program that started Eva lets her write nothing in her folder |
 | `session` | Short ID for `eva resume` and `--session` |
@@ -1157,7 +1172,7 @@ The exit code says how it ended:
 | `6` | Finished, but the check still fails |
 | `130` | Stopped with Ctrl+C, or with SIGTERM on Unix |
 
-Key options (`--plan-first`, `--sandbox-commands`, `--file`, `--output-format`, `--check` and `--check-rounds` are only for `eva run`; `eva chat` has the others too):
+Key options (`--auto-plan`, `--plan-first`, `--sandbox-commands`, `--file`, `--output-format`, `--check` and `--check-rounds` are only for `eva run`; `eva chat` has the others too):
 
 - `--file <PATH>`: send this file along (may be repeated).
 - `--check <COMMAND>`, `--check-rounds <N>`: let a command decide when the work is done (see above).
