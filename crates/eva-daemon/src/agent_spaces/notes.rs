@@ -94,23 +94,16 @@ pub(crate) async fn inspect(
     headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
-    let actor = match crate::check_cf_access(&st.cfg, &headers) {
-        Ok(actor) => actor,
-        Err(e) => return e.into_response(),
+    let owner = match notebook_owner(&st, peer, &headers).await {
+        Ok(owner) => owner,
+        Err(e) => return e,
     };
-    if !same_desktop(peer, &headers) || !crate::memory::memory_owner(&st.cfg, &actor) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error":"Open memory on the computer running Eva."})),
-        )
-            .into_response();
-    }
     let read = || -> Result<_, String> {
         let mut c = st.db.open_conn()?;
         let t = c.transaction().map_err(|_| STORE)?;
         let revision = super::read(&t, &id)?.map_or(0, |p| p.revision);
         let book = Notebook::read(&t, &id)?;
-        Ok(json!({"revision":revision,"memory":book}))
+        Ok(json!({"revision":revision,"memory":book,"notes_only":owner.hub}))
     };
     match read() {
         Ok(data) => (
@@ -123,5 +116,85 @@ pub(crate) async fn inspect(
             Json(json!({"error":STORE})),
         )
             .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Update {
+    revision: i64,
+    preferences: String,
+    facts: String,
+}
+
+fn replace(db: &EvaDb, id: &str, change: Update) -> Result<(), String> {
+    let book = Notebook {
+        preferences: change.preferences,
+        facts: change.facts,
+    };
+    book.check(db)?;
+    let mut c = db.open_conn()?;
+    let t = c
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| STORE)?;
+    let name: String = t
+        .query_row("SELECT name FROM dots WHERE id=?1", [id], |r| r.get(0))
+        .optional()
+        .map_err(|_| STORE)?
+        .ok_or("There is no agent by that name.")?;
+    let current = super::read(&t, id)?;
+    if change.revision != current.as_ref().map_or(0, |p| p.revision)
+        || current.as_ref().is_some_and(|p| p.archived)
+    {
+        return Err(STALE.into());
+    }
+    require_idle(&t, id)?;
+    if current.is_some() {
+        t.execute(
+            "UPDATE agent_settings SET revision=revision+1 WHERE dot_id=?1",
+            [id],
+        )
+        .map_err(|_| STORE)?;
+    } else {
+        // A built-in agent's first notebook keeps its existing defaults.
+        let key = uuid::Uuid::new_v4().simple().to_string();
+        t.execute(
+            "INSERT INTO agent_settings(dot_id,revision,profile_id,custom,archived,options)
+                   VALUES(?1,1,?2,0,0,'{}')",
+            params![id, key],
+        )
+        .map_err(|_| STORE)?;
+        saved::write(&t, id, &Options::unsaved(id, &name))?;
+    }
+    book.save(&t, id)?;
+    t.commit().map_err(|_| STORE.into())
+}
+
+pub(crate) async fn update(
+    State(st): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    body: Result<Json<Update>, JsonRejection>,
+) -> Response {
+    let owner = match notebook_owner(&st, peer, &headers).await {
+        Ok(owner) => owner,
+        Err(e) => return e,
+    };
+    let Ok(Json(change)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"Send both notebook fields and the current revision."})),
+        )
+            .into_response();
+    };
+    match replace(&st.db, &id, change) {
+        Ok(()) => {
+            st.db.screens.invalidate(&id);
+            st.db
+                .append_audit(&owner.actor, "save_agent_memory", &format!("agent={id}"));
+            Json(json!({"id":id,"ok":true})).into_response()
+        }
+        Err(e) => (StatusCode::CONFLICT, Json(json!({"error":e}))).into_response(),
     }
 }

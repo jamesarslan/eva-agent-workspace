@@ -27,7 +27,7 @@
     check(item, label + " missing " + text);
     select(label,item.value);
   }
-  const real = window.fetch, calls = [];
+  const real = window.fetch, calls = [], notes = [];
   const catalog = ["one", "two", "three", "four"].map(name => ({
     kind:"lane",engine:"harness",provider_label:"Example",model_label:"Model " + name,
     selector:"lane:" + name,can_use_in_chat:true,ready:true,thinking_levels:["medium","high"],
@@ -46,6 +46,14 @@
     const listed = menuKit.answer(menu, u, opts);
     if (listed) return listed;
     if (u.pathname === "/api/local/model-connections") return Response.json({ catalog });
+    if (u.pathname === "/api/agents/eva/memory") {
+      check(new Headers(opts.headers).get("X-Eva-Agent") === "active", "missing agent guard");
+      if (opts.method === "PUT") {
+        notes.push(JSON.parse(opts.body));
+        return Response.json({ok:true,id:"eva"});
+      }
+      return Response.json({revision:0, notes_only:true, memory:{preferences:"Short answers",facts:"Existing fact"}});
+    }
     if (u.pathname === "/api/agents" && opts.method === "POST") {
       calls.push({ payload:JSON.parse(opts.body),guard:new Headers(opts.headers).get("X-Eva-Agent") });
       return Response.json({ok:true,id:"agent-workshop"});
@@ -125,6 +133,19 @@
     check(o.context_window===32768,"lost working context");
     check(o.model.model === "lane:one" && o.model.effort === "high" && o.worker_model.model === "lane:four" &&
       o.fallbacks.map(m => m.model).join() === "lane:three,lane:two", "changed the route on save");
+    const open = await wait(() => !editor() && q('[data-agent="eva"] .agent-open'), "existing agent");
+    open.click();
+    await wait(editor,"hub editor");
+    button("Memory").click();
+    const prefs = await wait(() => field("Your preferences"), "hub memory");
+    check(prefs.value === "Short answers" && !button("Review suggestions"), "wrong hub controls");
+    prefs.value = "Use bullet points";
+    prefs.dispatchEvent(new Event("input",{bubbles:true}));
+    button("Save notes").click();
+    await wait(() => notes.length && !editor(), "saved hub notes");
+    check(calls.length === 1 && Object.keys(notes[0]).sort().join() === "facts,preferences,revision" &&
+      notes[0].revision === 0 && notes[0].preferences === "Use bullet points" &&
+      notes[0].facts === "Existing fact", "hub save changed more than the notebook");
     return "ok";
   } finally { window.fetch = real; }
 })()

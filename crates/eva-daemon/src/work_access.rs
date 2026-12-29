@@ -1,4 +1,4 @@
-//! An optional Cloudflare Access identity for the Work screen. This is separate
+//! An optional Cloudflare Access identity for Work, Usage and agent notes. This is separate
 //! from desktop access, account setup, agent permissions and machine pairing.
 //! The bearer middleware still runs first. No sign-in tokens are stored.
 use crate::config::EvaConfig;
@@ -7,7 +7,6 @@ use eva_worklevel::WorkLevel;
 use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::Read,
     net::SocketAddr,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -97,8 +96,10 @@ trait PublicKeys {
     fn load(&self, issuer: &str) -> Option<JwkSet>;
 }
 struct Access;
+#[cfg(not(test))]
 impl PublicKeys for Access {
     fn load(&self, issuer: &str) -> Option<JwkSet> {
+        use std::io::Read;
         let response = ureq::AgentBuilder::new()
             .redirects(0)
             .timeout(Duration::from_secs(4))
@@ -174,9 +175,24 @@ pub(crate) async fn verified(
 }
 
 #[cfg(test)]
+#[path = "../../eva-signin-openai/tests/provider/mod.rs"]
+mod provider;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Use the existing test provider's made-up key. Tests never contact Access.
+    impl PublicKeys for Access {
+        fn load(&self, issuer: &str) -> Option<JwkSet> {
+            (issuer == "https://demo.cloudflareaccess.com").then(|| {
+                serde_json::from_value(json!({"keys":[provider::jwk("demo", provider::KEY_DER)]}))
+                    .unwrap()
+            })
+        }
+    }
 
     fn demo() -> (Owner, HeaderMap) {
         let owner = Owner {
@@ -249,6 +265,111 @@ mod tests {
         assert!(!verified(&cfg, WorkLevel::Turbo, None, &h, true).await);
         let remote = Some(Extension(ConnectInfo("192.0.2.10:4310".parse().unwrap())));
         assert!(!verified(&cfg, WorkLevel::Turbo, remote, &h, true).await);
+    }
+
+    #[tokio::test]
+    async fn verified_hub_owner_can_read_usage_and_edit_only_agent_notes() {
+        use crate::{agent_spaces, agent_usage};
+        use axum::{
+            extract::{Path, State},
+            Json,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::asking_off::tests::state(dir.path(), None);
+        let (owner, mut h) = demo();
+        let peer = Some(Extension(ConnectInfo("127.0.0.1:4310".parse().unwrap())));
+        Arc::make_mut(&mut st.cfg).server.work_access = Some(owner);
+        eva_worklevel::set(
+            dir.path(),
+            WorkLevel::Turbo,
+            eva_worklevel::SetFrom::Computer,
+        )
+        .unwrap();
+        h.insert("x-eva-agent", "active".parse().unwrap());
+        let usage = |headers| {
+            agent_usage::handle(
+                State(st.clone()),
+                peer.clone(),
+                headers,
+                Ok(Json(serde_json::from_value(json!({"days":7})).unwrap())),
+            )
+        };
+        let read = |headers| {
+            agent_spaces::notes::inspect(
+                State(st.clone()),
+                peer.clone(),
+                headers,
+                Path("eva".into()),
+            )
+        };
+        let save = |headers, revision| {
+            agent_spaces::notes::update(
+                State(st.clone()),
+                peer.clone(),
+                headers,
+                Path("eva".into()),
+                Ok(Json(
+                    serde_json::from_value(json!({
+                        "revision":revision, "preferences":"Keep it short.", "facts":""
+                    }))
+                    .unwrap(),
+                )),
+            )
+        };
+        let sign = |email: &str| {
+            provider::sign_rs256(
+                &json!({"alg":"RS256","kid":"demo"}),
+                &json!({"iss":"https://demo.cloudflareaccess.com","aud":["demo-app"],"sub":"demo",
+                "type":"app","email":email,"exp":chrono::Utc::now().timestamp()+300}),
+                provider::KEY_DER,
+            )
+        };
+        for token in ["invalid".into(), sign("other@example.com")] {
+            h.insert("cf-access-jwt-assertion", token.parse().unwrap());
+            assert_eq!(usage(h.clone()).await.status(), 403);
+            assert_eq!(read(h.clone()).await.status(), 403);
+            assert_eq!(save(h.clone(), 0).await.status(), 403);
+        }
+        h.insert(
+            "cf-access-jwt-assertion",
+            sign("owner@example.com").parse().unwrap(),
+        );
+        let mut missing = h.clone();
+        missing.remove("x-eva-agent");
+        assert_eq!(save(missing, 0).await.status(), 403);
+        assert_eq!(usage(h.clone()).await.status(), 200);
+        assert_eq!(save(h.clone(), 0).await.status(), 200);
+        assert_eq!(save(h.clone(), 0).await.status(), 409);
+        let reply = read(h.clone()).await;
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+        let data = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(data["memory"]["preferences"], "Keep it short.");
+        assert_eq!(data["notes_only"], true);
+        assert_eq!(data["revision"], 1);
+        assert!(
+            serde_json::from_value::<agent_spaces::notes::Update>(json!({
+                "revision":1,"preferences":"","facts":"","options":{"full":true}
+            }))
+            .is_err()
+        );
+        assert_eq!(
+            agent_spaces::save(
+                State(st.clone()),
+                peer.clone(),
+                h.clone(),
+                Ok(Json(json!({})))
+            )
+            .await
+            .status(),
+            403
+        );
+        assert_eq!(save(h, 1).await.status(), 200);
+        let prefs = agent_spaces::load(&st.db, "eva").unwrap().unwrap();
+        let options = serde_json::to_value(prefs.options).unwrap();
+        assert_eq!(options["shared_memory"], true);
+        assert_eq!(options["full"], false);
     }
 
     #[tokio::test]

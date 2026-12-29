@@ -17,11 +17,11 @@ function portable(agent, options) {
 }
 
 export async function readNotes(edit) {
-  if (edit.memory) return edit.memory;
-  if (!edit.id) return {preferences:"",facts:""};
+  if (edit.memory) return {memory:edit.memory};
+  if (!edit.id) return {memory:{preferences:"",facts:""}};
   const response = await send("/api/agents/" + encodeURIComponent(edit.id) + "/memory",{});
   if (response.revision !== edit.revision) throw Error("Agent settings changed. Close this editor and reopen it.");
-  return response.memory;
+  return response;
 }
 
 export function exportAgent(edit) {
@@ -43,11 +43,11 @@ export function exportAgent(edit) {
     input.disabled=save.disabled=true;
     status.replaceChildren(loading("Reading notes…"));
     try {
-      data.memory = await readNotes(edit);
+      data.memory = (await readNotes(edit)).memory;
       status.replaceChildren(note("Anyone with the file can read these notes. Keep the downloaded file private.","warn"));
     } catch(e) {input.checked=false;status.replaceChildren(note(failure(e),"error"));}
     finally { input.disabled=save.disabled=false; draw(); }
-  },"Preferences and facts stay on this computer unless you include them.");
+  },"Preferences and facts stay out of the template unless you include them.");
   ui.body.append(sub("Review the current text before saving. Access, models, accounts, browser data, files and chat history stay on this computer."));
   if (edit.options.tools) ui.body.append(check("Include selected skill names",true,v=>{
     if (v) data.skill_names=edit.options.tools.skills.slice(); else delete data.skill_names;

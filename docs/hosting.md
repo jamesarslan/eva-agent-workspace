@@ -270,4 +270,6 @@ Open **Work → Start a Work session → Eva Native**, select a project and turn
 
 Eva checks the desktop browser origin, local tunnel connection, Eva bearer and signed [Access application token](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/). The issuer, audience, expiry and email must match. A forwarded email alone cannot turn it on. If a signing key just rotated, allow up to five minutes for a refresh. A phone, messaging app or another computer does not inherit this access. Pairing machines and changing the host safety level still require local setup.
 
+With the same setup and Turbo active, the verified owner can open **Usage** and read or save **Your preferences** and **Facts and decisions** under **Agents → Memory**. **Save notes** changes only those two fields. Edit an agent’s tools, permissions and other settings on the computer running Eva.
+
 Run `eva plugins enable-native` on the host to make eligible app connections available to Eva Native. Review the [app rules](plugins.md) separately. A tool you switched off stays off.
