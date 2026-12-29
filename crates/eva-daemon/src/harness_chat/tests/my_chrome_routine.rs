@@ -240,7 +240,7 @@ async fn a_routine_reads_listed_sites_in_its_own_tab_and_nothing_else_reaches_th
     let (cfg, db, loader, id) = (home.cfg(&model), home.db.clone(), Arc::clone(&home.loader), rec.id.clone());
     let sites = rec.sites.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let reading = Reading { sites: &sites, chrome: Some(&id), given: Default::default() };
+        let reading = Reading { sites: &sites, chrome: Some(&id), ..Reading::default() };
         run_routine_harness_turn_with_plugins(
             &cfg, &db, &dot_with_cap("eva", "orchestrator"), "", "run", "Read my mail.", "", &[], reading, 9, &AtomicBool::new(false), Some(loader),
         )

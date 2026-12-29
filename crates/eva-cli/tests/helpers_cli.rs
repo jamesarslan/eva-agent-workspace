@@ -215,10 +215,28 @@ fn no_workers_omits_task_tool_while_swarm_and_several_agents_enable_it() {
 }
 
 #[test]
-fn plain_runs_offer_read_only_workers_and_count_only_real_starts() {
+fn plain_runs_require_a_preset_or_a_request_before_offering_workers() {
     let server = ScriptedServer::start(4, vec![]);
     let place = Place::new();
-    let (ok, stdout, err) = place.run(&server.url, &["--output-format", "json", "Check this folder"]);
+    let (ok, stdout, err) = place.run(&server.url, &["--output-format", "json", "spawn two checks"]);
+    assert!(ok, "{err}");
+    assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["helpers_started"], 0);
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(!tool_names(&reqs[0]).iter().any(|name| name == "task"));
+    assert!(!reqs[0]["messages"][0]["content"].as_str().unwrap_or("").contains("independent investigations"));
+}
+
+#[test]
+fn preset_runs_offer_read_only_workers_and_count_only_real_starts() {
+    let server = ScriptedServer::start(4, vec![]);
+    let place = Place::new();
+    let (ok, _, err) = place.cli(&["level", "balanced"]);
+    assert!(ok, "{err}");
+    std::fs::write(place.at("data/eva.toml"), preset_lanes(&server, &server)).unwrap();
+    let (ok, _, err) = place.cli(&["native", "add", "daily", "--primary", "main"]);
+    assert!(ok, "{err}");
+    let (ok, stdout, err) = place.cli(&["run", "--preset", "daily", "--output-format", "json", "Check this folder"]);
     assert!(ok, "{err}");
     assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["helpers_started"], 0);
     let reqs = server.requests();
@@ -226,8 +244,8 @@ fn plain_runs_offer_read_only_workers_and_count_only_real_starts() {
     assert!(tool_names(&reqs[0]).iter().any(|name| name == "task"));
     assert!(reqs[0]["messages"][0]["content"].as_str().unwrap_or("").contains("independent investigations"));
 
-    let (ok, stdout, err) = place.run(&server.url, &["--output-format", "stream-json", "--ask", "edits", "spawn two checks"]);
-    assert!(ok, "{err}");
+    let (ok, stdout, err) = place.cli(&["run", "--preset", "daily", "--output-format", "stream-json", "--ask", "edits", "spawn two checks"]);
+    assert!(ok, "{stdout} {err}");
     let result: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
     assert_eq!(result["helpers_started"], 2);
     assert_eq!(result["answer"], "Combined findings from helpers.");
@@ -280,12 +298,15 @@ fn preset_worker_stays_off_explicit_and_resumed_pins_even_for_the_same_primary()
     assert_eq!((primary.requests().len(), worker.requests().len()), (1, 0));
     for pin in [["--lane", "main"], ["--session", id]] {
         let result = run(&["run", pin[0], pin[1], "--output-format", "json", "spawn two checks"]);
-        assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["helpers_started"], 2);
+        assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["helpers_started"], 0);
+        assert!(!tool_names(primary.requests().last().unwrap()).iter().any(|name| name == "task"));
+        let requested = run(&["run", pin[0], pin[1], "--output-format", "json", "swarm: spawn two checks"]);
+        assert_eq!(serde_json::from_str::<Value>(&requested).unwrap()["helpers_started"], 2);
         assert!(worker.requests().is_empty(), "{pin:?} used another provider");
     }
-    assert_eq!(primary.requests().len(), 9);
+    assert_eq!(primary.requests().len(), 11);
     run(&["run", "--preset", "coding", "spawn two checks"]);
-    assert_eq!((primary.requests().len(), worker.requests().len()), (11, 2));
+    assert_eq!((primary.requests().len(), worker.requests().len()), (13, 2));
 }
 
 #[test]
@@ -305,7 +326,7 @@ fn preset_binds_worker_to_the_selected_primary_and_never_uses_a_label_in_its_pla
     run(&["native", "use", "coding"]);
     run(&["run", "spawn two checks"]);
     assert_eq!((primary.requests().len(), worker.requests().len()), (4, 4));
-    run(&["run", "--lane", "fast", "spawn two checks"]);
+    run(&["run", "--lane", "fast", "swarm: spawn two checks"]);
     assert_eq!((primary.requests().len(), worker.requests().len()), (4, 8));
 
     let inactive = config.replace("enabled = true\nbase_url", "enabled = false\nbase_url");

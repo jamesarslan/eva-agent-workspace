@@ -4584,7 +4584,7 @@ pub(crate) fn run_harness_turn_with_env_and_extras(
     };
     // A project opened just to read and a read-only lane keep their
     // existing tools unless the person explicitly asks for a team.
-    let automatic = (project.is_none() || role == ToolRole::FullAccess)
+    let automatic = preset.is_some() && (project.is_none() || role == ToolRole::FullAccess)
         && !lanes.iter().any(|lane| lane.enabled && lane.read_only);
     let team_enabled = (automatic || directives.workers) && !desktop && !reference && outside.agents
         && !project.as_ref().is_some_and(|p| p.sandbox_enabled)
@@ -5794,7 +5794,9 @@ pub fn run_routine_harness_turn(
     let data_dir = db.data_dir();
     let loader = default_plugin_loader(&data_dir);
     run_routine_harness_turn_with_plugins(
-        cfg, db, dot, thread_id, run_id, prompt, "", plugins, Reading::default(), max_steps, cancel, loader,
+        cfg, db, dot, thread_id, run_id, prompt, "", plugins,
+        Reading { workers_requested: directives::Directives::parse(prompt).workers, ..Reading::default() },
+        max_steps, cancel, loader,
     )
 }
 
@@ -5804,6 +5806,8 @@ pub struct Reading<'a> {
     pub sites: &'a [String],
     /// The ID of the routine when it reads in the person's Chrome instead of its agent's browser.
     pub chrome: Option<&'a str>,
+    /// Only the saved instructions can request a team. Never use text from a preceding step.
+    pub workers_requested: bool,
     /// What stands in the request besides the person's own words.
     pub given: crate::custom_routines::Given,
 }
@@ -5931,7 +5935,7 @@ pub(crate) fn run_routine_harness_turn_with_env(
     };
     crate::agent_profiles::lent::check_accounts(db, &mut lanes)?;
     let purpose = if preset.is_some() { ModelPurpose::Reasoning } else { purpose_for_dot(dot_id) };
-    let team_enabled = outside.agents
+    let team_enabled = (preset.is_some() || reading.workers_requested) && outside.agents
         && matches!(cap, CapabilityLevel::Orchestrator | CapabilityLevel::WorktreeWrite);
     // A routine pinned to one model may only send its task to that same model.
     let agent_worker = if team_enabled && model.is_empty() {

@@ -2998,7 +2998,10 @@ fn start_custom_inner(
                     &w_prompt,
                     &w_rec.model,
                     &w_rec.plugins,
-                    Reading { sites: &w_rec.sites, chrome: (w_rec.browser != Browser::Own).then_some(&w_rec.id), given },
+                    Reading {
+                        sites: &w_rec.sites, chrome: (w_rec.browser != Browser::Own).then_some(&w_rec.id), given,
+                        workers_requested: eva_helpers::Directives::parse(&w_rec.prompt).workers,
+                    },
                     max_steps,
                     &w_cancel,
                     w_loader.clone(),

@@ -32,8 +32,12 @@ change before a queued message runs or a session resumes, choose a specific
 model or start a new session. Eva compares lane IDs. Changing the server behind
 an existing ID keeps that ID, so use a new one when changing destinations.
 
-Eva offers helpers for independent questions when the mode and agent allow it.
-The main model can handle the entire request itself. A preset does not turn a
+In Native Chat, bots, custom routines and one-shot terminal runs, Eva offers
+helpers when you select a Native preset or request a team with `swarm` or
+`orchestrate`. For a routine, put the request in its saved instructions.
+The agent’s permissions and the session mode still apply. Interactive folder
+chats and tool-enabled Work keep their existing helper tools. The main model
+can handle the entire request itself. A preset does not turn a
 text-only session into a tool session or switch another program to Eva Native.
 Classic and external runners keep their own configuration.
 

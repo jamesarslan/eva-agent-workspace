@@ -915,7 +915,8 @@ impl PlainRun {
             Some(deep) => self.connection.with_files_for(deep.as_ref()),
             None => self.connection.with_files(),
         };
-        if !self.args.no_workers {
+        let use_helpers = self.mode == ApprovalMode::Chat || directives.workers || self.connection.preset_active;
+        if use_helpers && !self.args.no_workers {
             self.helpers.set_sender(self.taken.sender());
             let cancel = self.ctrlc.cancel.clone();
             let nobody = self.nobody;
@@ -925,7 +926,7 @@ impl PlainRun {
                     as Arc<dyn Fn() -> Option<AskPerson> + Send + Sync>
             });
             let task_tool = crate::front::helpers::build_turn_task_tool(crate::front::helpers::TurnTaskParams {
-                explicit_swarm: directives.workers,
+                folder_tools: directives.workers || !self.connection.preset_active,
                 plugins: self.plugins.0.clone(),
                 connection_lane: self.connection.helper_lane(),
                 helper_options: self.connection.helper_options(),
@@ -947,7 +948,7 @@ impl PlainRun {
             self.harness.remove_tool("task");
         }
         let prev_note = self.harness.standing_note().map(str::to_string);
-        let extra = crate::front::helpers::instruction(&directives, self.args.no_workers);
+        let extra = crate::front::helpers::instruction(&directives, self.args.no_workers, self.connection.preset_active);
         if !extra.is_empty() {
             let combined = match &prev_note {
                 Some(base) if !base.is_empty() => format!("{base}\n\n{extra}"),

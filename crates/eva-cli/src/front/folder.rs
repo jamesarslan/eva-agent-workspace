@@ -1455,7 +1455,7 @@ impl FolderSide {
                     behind::refresh_search(harness, args, settings, asking, &crate::base::resolve_eva_home());
                     if !args.no_workers {
                         let turn_helpers = helpers::for_folder_turn(
-                            directives.workers,
+                            directives.workers || !connection.preset_active,
                             helper_plugins,
                             connection,
                             window.window().tokens,
@@ -1470,7 +1470,7 @@ impl FolderSide {
                         harness.register_tool(Box::new(turn_helpers));
                     }
                     let prev_note = harness.standing_note().map(str::to_string);
-                    let extra = helpers::instruction(&directives, args.no_workers);
+                    let extra = helpers::instruction(&directives, args.no_workers, connection.preset_active);
                     if !extra.is_empty() {
                         let combined = match &prev_note {
                             Some(base) if !base.is_empty() => format!("{base}\n\n{extra}"),

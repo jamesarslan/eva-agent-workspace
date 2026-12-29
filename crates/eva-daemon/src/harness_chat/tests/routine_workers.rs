@@ -13,13 +13,14 @@ fn routine_preset_workers_are_read_only_and_respect_private_and_pinned_runs() {
         sse_text("Nothing due."),
         sse_text("Nothing due today."),
         sse_text("Private summary."),
+        sse_text("No workers requested."),
     ]);
     let (dir, cfg, db, dot) = with_preset(&url);
     let file = dir.join("ws/private.md");
     std::fs::write(&file, "DO_NOT_FORWARD").unwrap();
     eva_approvals::protect_secret_file(&file);
 
-    let run = |run_id: &str, model: &str, given| {
+    let run = |run_id: &str, model: &str, given, workers_requested| {
         run_routine_harness_turn_with_env(
             &cfg,
             &db,
@@ -31,6 +32,7 @@ fn routine_preset_workers_are_read_only_and_respect_private_and_pinned_runs() {
             &[],
             Reading {
                 given,
+                workers_requested,
                 ..Reading::default()
             },
             20,
@@ -40,24 +42,25 @@ fn routine_preset_workers_are_read_only_and_respect_private_and_pinned_runs() {
         )
         .unwrap()
     };
-    let result = run("automatic", "", Given::Nothing);
+    let result = run("automatic", "", Given::Nothing, false);
     assert_eq!(result.answer, "No notes available.");
     assert_eq!(result.refused.len(), 1);
     assert!(!result.any_tool_succeeded);
     assert_eq!(
-        run("pinned", "lane:first", Given::Nothing).answer,
+        run("pinned", "lane:first", Given::Nothing, true).answer,
         "Nothing due today."
     );
     assert_eq!(
-        run("private", "", Given::Private).answer,
+        run("private", "", Given::Private, true).answer,
         "Private summary."
     );
 
+    assert_eq!(run("alone", "lane:first", Given::Nothing, false).answer, "No workers requested.");
     let log = requests.lock().unwrap();
     let models: Vec<_> = log.iter().map(|r| r["model"].as_str().unwrap()).collect();
     assert_eq!(
         models,
-        ["lead", "helper", "helper", "lead", "first", "first", "first", "lead"]
+        ["lead", "helper", "helper", "lead", "first", "first", "first", "lead", "first"]
     );
     assert!(tool_names_in_request(&log[0]).contains("task"));
     let child = tool_names_in_request(&log[1]);
@@ -75,6 +78,7 @@ fn routine_preset_workers_are_read_only_and_respect_private_and_pinned_runs() {
     assert!(!log.iter().any(|r| r.to_string().contains("DO_NOT_FORWARD")));
     assert!(last_tool_result_in_request(&log[3]).contains("could not be opened"));
     assert!(!tool_names_in_request(&log[7]).contains("task"));
+    assert!(!tool_names_in_request(&log[8]).contains("task"));
     assert!(db.list_approvals(100).unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -114,7 +118,7 @@ fn routine_preset_workers_never_replace_an_agents_own_choices_even_for_the_same_
             "Read today's notes",
             "",
             &[],
-            Reading::default(),
+            Reading { workers_requested: true, ..Reading::default() },
             20,
             &AtomicBool::new(false),
             None,

@@ -82,6 +82,8 @@ pub(crate) struct Connection {
     pub(crate) place: String,
     /// What decides how much text the model gets to work with.
     pub(super) target: Target,
+    /// Even a same-model preset is a deliberate choice. A pinned or resumed lane isn't.
+    pub(crate) preset_active: bool,
     /// Separate target only when the selected preset matches the primary.
     pub(super) worker: Option<Target>,
     /// What the start found out about that, for whoever asks next.
@@ -250,6 +252,7 @@ pub(crate) fn connect(
     let exact = preset.as_ref().map(|p| ("primary", p.primary.as_str()));
     let mut primary = connect_model(args, saved, listens, exact)?;
     primary.target.check_primary()?;
+    primary.preset_active = preset.is_some();
     if let Some(preset) = preset.filter(|_| !args.no_workers) {
         if let Some(worker) = primary.keep.get("lane").and_then(|id| preset.worker_for(id)) {
             let (lanes, _) = load_resume_lanes(&eva_data_dir())?;
@@ -1018,6 +1021,7 @@ fn ready(
         keep.insert("lane".into(), lane.id.clone());
     }
     Ok(Connection {
+        preset_active: false,
         worker: None,
         client: Arc::from(model.model),
         fallback_client: std::sync::OnceLock::new(),
@@ -1203,6 +1207,7 @@ fn on_vertex(
         .called(models::called(lane, &model));
     let effort = target.hosted_effort(&model);
     Ok(Connection {
+        preset_active: false,
         worker: None,
         client: Arc::new(client),
         fallback_client: std::sync::OnceLock::new(),

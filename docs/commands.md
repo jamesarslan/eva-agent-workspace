@@ -1026,6 +1026,11 @@ eva run --preset coding "Review the parser and the formatter"
 the default and keeps all saved presets. `eva native remove coding` removes an inactive
 preset. A preset leaves your permissions, plugins and workspace alone.
 
+A plain `eva run` works alone unless you request a team or select a Native
+preset. Selecting a preset lets the main model assign independent checks to
+read-only helpers. Helpers can make additional model calls. Pass `--no-workers`
+to use only the main model.
+
 For a new folder conversation or run, `--preset NAME` wins over the folder choice.
 Otherwise an explicit model, a resumed conversation or the model chosen last in this
 folder takes priority over the Native default. In those cases helpers use the same
@@ -1186,7 +1191,7 @@ A conversation in a folder takes the options of `eva run`, such as `--server`, `
 - **How full** (`38% used`) counts up to the point where Eva makes the conversation shorter by herself. A `~` before the number means that Eva counted, because the model did not say.
 - **What it cost** is `free` on your own server, `worth $X.XX, in plan` with a subscription (computed from public list prices with reused tokens priced at the cache rate when known), or an amount paid with an API key. Plan worth and paid money are never added together; an unknown model stays `price not known`, never `0`. At 80 % and 95 % of a plan window, Eva prints one quiet line after the answer.
 - **While Eva works** one line says what she does and for how long, and with a llama.cpp server how much of the text the model has read. The plan and the helpers stand above that line. When the dot is empty (`○`), nothing was heard from the model for ten seconds.
-- **Helpers and per-message words.** In a Native folder chat or `eva run`, Eva can assign independent checks to up to four read-only helpers per message. They can read and search project files. Use `--no-workers` to work alone, even for a swarm request. Writing `swarm`, `orchestrate`, `subagents`, `several agents`, `more agents`, `multiple agents` or `parallel agents` asks for a team explicitly. These helpers can also use available web tools and run commands under the same approval rules as the parent. A swarm can use up to four helpers at once and twelve per message. Helpers cannot delegate. Writing `ultrathink` asks for the deepest thinking level the main model supports for that message alone.
+- **Helpers and per-message words.** In an interactive folder chat Eva can use helpers under your approval rules. With a Native preset, both folder chat and `eva run` can offer up to four read-only helpers per message to read and search project files. Use `--no-workers` to work alone, even for a swarm request. Writing `swarm`, `orchestrate`, `subagents`, `several agents`, `more agents`, `multiple agents` or `parallel agents` asks for a team explicitly. These helpers can also use available web tools and run commands under the same approval rules as the parent. A swarm can use up to four helpers at once and twelve per message. Helpers cannot delegate. Writing `ultrathink` asks for the deepest thinking level the main model supports for that message alone.
 - **Ctrl+L** draws the rows at the bottom again after another program wrote over them. When you pull the edge of the window, Eva waits until it stands still (in tmux up to ten seconds, elsewhere one); what comes meanwhile is shown then.
 - **Ctrl+Z** gives the terminal back to the shell, and `fg` brings Eva back. When Eva is ended from outside, with `kill` or a closed window, the terminal works as before. Only `kill -9` leaves her no time: type `reset` and Enter then, even if you do not see what you type. The next start of Eva repairs it too.
 
