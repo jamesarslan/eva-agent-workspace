@@ -93,7 +93,7 @@ fn the_list_and_the_overview_step_aside_when_there_is_no_room_and_come_back() {
     session
         .open_and_wait(
             &format!("http://{addr}/#/"),
-            1500,
+            1920,
             900,
             false,
             "!!document.querySelector('#one-list .chat-thread-item')",
@@ -102,7 +102,10 @@ fn the_list_and_the_overview_step_aside_when_there_is_no_room_and_come_back() {
         )
         .unwrap();
     let steps = include_str!("fixtures/look-panes.js");
-    for (step, width) in [("start", 1500), ("narrow", 760), ("phone", 390), ("narrow again", 760), ("wide again", 1500)] {
+    for (step, width) in [
+        ("start", 1920), ("laptop", 1193), ("narrow", 760), ("phone", 390),
+        ("narrow again", 760), ("wide again", 1500),
+    ] {
         session
             .send_command(
                 "Emulation.setDeviceMetricsOverride",
